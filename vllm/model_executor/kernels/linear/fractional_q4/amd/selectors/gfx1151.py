@@ -2,50 +2,50 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from ..rdna3.types import (
+    BurstM16Config,
+    BurstM32Config,
     DotConfig,
-    DrafterM32Config,
-    DrafterMidMConfig,
-    Gfx11V3AbIu4Config,
-    Gfx11V3StreamConfig,
+    Iu4LdsConfig,
     Iu8KSplitConfig,
+    MultiWaveConfig,
+    PersistentPanelConfig,
     PrefetchActivationLdsConfig,
     PrefillConfig,
     PrefillWeightLdsConfig,
-    StrixDrafterM16Config,
-    StrixDrafterM32Config,
+    TiledM32Config,
     WmmaConfig,
 )
 from .drafter import pick_w4a16_config
 
 DRAFTER_PINS = {
-    (1, 6144, 6656): StrixDrafterM16Config(waves_n=4, w_hint=2, lds_cap_kb=0),
-    (1, 6656, 4096): StrixDrafterM16Config(waves_n=7, w_hint=2, lds_cap_kb=16),
-    (1, 6656, 19968): StrixDrafterM16Config(waves_n=7, w_hint=2, lds_cap_kb=32),
-    (1, 6656, 33280): StrixDrafterM16Config(waves_n=7, w_hint=2, lds_cap_kb=32),
-    (1, 10240, 6656): StrixDrafterM16Config(waves_n=4, w_hint=2, lds_cap_kb=32),
-    (1, 39936, 6656): StrixDrafterM16Config(waves_n=4, w_hint=2, lds_cap_kb=32),
-    (8, 6144, 6656): StrixDrafterM16Config(waves_n=4, w_hint=2, lds_cap_kb=16),
-    (8, 6656, 4096): StrixDrafterM16Config(waves_n=7, w_hint=2, lds_cap_kb=16),
-    (8, 6656, 19968): StrixDrafterM16Config(waves_n=7, w_hint=2, lds_cap_kb=32),
-    (8, 6656, 33280): StrixDrafterM16Config(waves_n=7, w_hint=2, lds_cap_kb=0),
-    (8, 10240, 6656): StrixDrafterM16Config(waves_n=8, w_hint=0, lds_cap_kb=16),
-    (8, 39936, 6656): StrixDrafterM16Config(waves_n=4, w_hint=2, lds_cap_kb=32),
-    (12, 6144, 6656): StrixDrafterM16Config(waves_n=4, w_hint=2, lds_cap_kb=16),
-    (12, 6656, 4096): StrixDrafterM16Config(waves_n=7, w_hint=0, lds_cap_kb=16),
-    (12, 6656, 19968): StrixDrafterM16Config(waves_n=7, w_hint=2, lds_cap_kb=32),
-    (12, 6656, 33280): StrixDrafterM16Config(waves_n=7, w_hint=2, lds_cap_kb=16),
-    (12, 10240, 6656): StrixDrafterM16Config(waves_n=4, w_hint=2, lds_cap_kb=32),
-    (12, 39936, 6656): StrixDrafterM16Config(waves_n=4, w_hint=2, lds_cap_kb=32),
-    (16, 6144, 6656): StrixDrafterM16Config(waves_n=4, w_hint=2, lds_cap_kb=0),
-    (16, 6656, 4096): StrixDrafterM16Config(waves_n=7, w_hint=0, lds_cap_kb=0),
-    (16, 6656, 19968): StrixDrafterM16Config(waves_n=7, w_hint=2, lds_cap_kb=32),
-    (16, 6656, 33280): StrixDrafterM16Config(waves_n=7, w_hint=0, lds_cap_kb=0),
-    (16, 10240, 6656): StrixDrafterM16Config(waves_n=4, w_hint=2, lds_cap_kb=32),
-    (16, 39936, 6656): StrixDrafterM16Config(waves_n=4, w_hint=2, lds_cap_kb=32),
-    (32, 6144, 6656): StrixDrafterM32Config(waves_n=4, w_hint=2, lds_cap_kb=0),
-    (32, 6656, 4096): StrixDrafterM32Config(waves_n=4, w_hint=2, lds_cap_kb=0),
-    (32, 10240, 6656): StrixDrafterM32Config(waves_n=8, w_hint=0, lds_cap_kb=0),
-    (32, 39936, 6656): StrixDrafterM32Config(waves_n=4, w_hint=2, lds_cap_kb=0),
+    (1, 6144, 6656): BurstM16Config(waves_n=4, w_hint=2, lds_cap_kb=0),
+    (1, 6656, 4096): BurstM16Config(waves_n=7, w_hint=2, lds_cap_kb=16),
+    (1, 6656, 19968): BurstM16Config(waves_n=7, w_hint=2, lds_cap_kb=32),
+    (1, 6656, 33280): BurstM16Config(waves_n=7, w_hint=2, lds_cap_kb=32),
+    (1, 10240, 6656): BurstM16Config(waves_n=4, w_hint=2, lds_cap_kb=32),
+    (1, 39936, 6656): BurstM16Config(waves_n=4, w_hint=2, lds_cap_kb=32),
+    (8, 6144, 6656): BurstM16Config(waves_n=4, w_hint=2, lds_cap_kb=16),
+    (8, 6656, 4096): BurstM16Config(waves_n=7, w_hint=2, lds_cap_kb=16),
+    (8, 6656, 19968): BurstM16Config(waves_n=7, w_hint=2, lds_cap_kb=32),
+    (8, 6656, 33280): BurstM16Config(waves_n=7, w_hint=2, lds_cap_kb=0),
+    (8, 10240, 6656): BurstM16Config(waves_n=8, w_hint=0, lds_cap_kb=16),
+    (8, 39936, 6656): BurstM16Config(waves_n=4, w_hint=2, lds_cap_kb=32),
+    (12, 6144, 6656): BurstM16Config(waves_n=4, w_hint=2, lds_cap_kb=16),
+    (12, 6656, 4096): BurstM16Config(waves_n=7, w_hint=0, lds_cap_kb=16),
+    (12, 6656, 19968): BurstM16Config(waves_n=7, w_hint=2, lds_cap_kb=32),
+    (12, 6656, 33280): BurstM16Config(waves_n=7, w_hint=2, lds_cap_kb=16),
+    (12, 10240, 6656): BurstM16Config(waves_n=4, w_hint=2, lds_cap_kb=32),
+    (12, 39936, 6656): BurstM16Config(waves_n=4, w_hint=2, lds_cap_kb=32),
+    (16, 6144, 6656): BurstM16Config(waves_n=4, w_hint=2, lds_cap_kb=0),
+    (16, 6656, 4096): BurstM16Config(waves_n=7, w_hint=0, lds_cap_kb=0),
+    (16, 6656, 19968): BurstM16Config(waves_n=7, w_hint=2, lds_cap_kb=32),
+    (16, 6656, 33280): BurstM16Config(waves_n=7, w_hint=0, lds_cap_kb=0),
+    (16, 10240, 6656): BurstM16Config(waves_n=4, w_hint=2, lds_cap_kb=32),
+    (16, 39936, 6656): BurstM16Config(waves_n=4, w_hint=2, lds_cap_kb=32),
+    (32, 6144, 6656): BurstM32Config(waves_n=4, w_hint=2, lds_cap_kb=0),
+    (32, 6656, 4096): BurstM32Config(waves_n=4, w_hint=2, lds_cap_kb=0),
+    (32, 10240, 6656): BurstM32Config(waves_n=8, w_hint=0, lds_cap_kb=0),
+    (32, 39936, 6656): BurstM32Config(waves_n=4, w_hint=2, lds_cap_kb=0),
 }
 
 
@@ -645,11 +645,11 @@ def select_schedule(m: int, n: int, k: int, bits: int):
     split = 1 if n > 16384 else 4
     if bits == 16:
         if (m, n, k) == (32, 6656, 33280):
-            return DrafterM32Config(waves_n=8)
+            return TiledM32Config(waves_n=8)
         if (m, n, k) in ((48, 10240, 6656), (128, 39936, 6656)):
-            return DrafterMidMConfig(waves_n=4, waves_m=2, tm=2, tn=2)
+            return MultiWaveConfig(waves_n=4, waves_m=2, tm=2, tn=2)
         if (m, n, k) == (64, 10240, 6656):
-            return DrafterMidMConfig(waves_n=4, waves_m=2, tm=2, tn=2, lds_cap_kb=48)
+            return MultiWaveConfig(waves_n=4, waves_m=2, tm=2, tn=2, lds_cap_kb=48)
         if (tile := DRAFTER_PINS.get((m, n, k))) is not None:
             return tile
         if m <= 32:
@@ -669,7 +669,7 @@ def select_schedule(m: int, n: int, k: int, bits: int):
                 return WmmaConfig(tiles_m=2, split=4, waves_n=2, stage_k=32, bits=16)
     if bits == 8:
         if (m, n, k) in ((1, 6656, 4096), (1, 8704, 6656), (16, 6656, 19968)):
-            return Gfx11V3StreamConfig(
+            return PersistentPanelConfig(
                 waves_n=4, persistent_wgs=80, w_hint=2, lds_cap_kb=48
             )
         if m >= 32 and (n, k) in _TILES and not (n == 202048 and m == 32):
@@ -687,9 +687,9 @@ def select_schedule(m: int, n: int, k: int, bits: int):
             return DotConfig(rows=16, split=split)
         if (n, k) == (39936, 6656):
             if m == 64:
-                return Gfx11V3AbIu4Config(bm=64, bn=128, waves_m=2, waves_n=4)
+                return Iu4LdsConfig(bm=64, bn=128, waves_m=2, waves_n=4)
             if m == 128:
-                return Gfx11V3AbIu4Config(
+                return Iu4LdsConfig(
                     bm=32,
                     bn=128,
                     waves_m=2,

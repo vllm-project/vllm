@@ -8,10 +8,10 @@ from typing import get_args
 import torch
 
 from .rdna3.types import (
-    DrafterW4A16V3Config,
+    BurstW4A16Config,
+    OnePassW4A16Config,
     Rdna3Config,
-    StrixDrafterW4A16Config,
-    W4A16Schedule,
+    TiledW4A16Config,
     WmmaConfig,
 )
 from .rdna4.types import Rdna4Config, W4A16Config
@@ -69,9 +69,9 @@ def validate_schedule(
             variant,
             (
                 W4A16Config,
-                W4A16Schedule,
-                StrixDrafterW4A16Config,
-                DrafterW4A16V3Config,
+                OnePassW4A16Config,
+                BurstW4A16Config,
+                TiledW4A16Config,
             ),
         ) or (type(variant) is WmmaConfig and variant.bits == 16)
         expected = Layout.CENTERED if w16 and not gfx12 else Layout.RDNA

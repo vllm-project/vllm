@@ -15,7 +15,7 @@ def segment_groups(groups: int) -> int:
 
 
 @dataclass(frozen=True, kw_only=True)
-class StagedV2Config:
+class WeightLdsConfig:
     """Zero-scratch A-direct (weights-only LDS) W4A8 tile for RDNA 4 (gfx1201)."""
 
     bm: int
@@ -79,7 +79,7 @@ Rdna4Config = (
     | DecodeRegConfig
     | DecodeLdsConfig
     | StagedConfig
-    | StagedV2Config
+    | WeightLdsConfig
     | StreamConfig
     | W4A16Config
 )

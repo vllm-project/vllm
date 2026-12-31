@@ -62,7 +62,7 @@ class PrefetchActivationLdsConfig:
 
 
 @dataclass(frozen=True, kw_only=True)
-class Gfx11V3StreamConfig:
+class PersistentPanelConfig:
     """Schedule for persistent CU-aligned N-panel W4A8 (`1 <= M <= 16`)."""
 
     waves_n: int = 4  # BN = 16 * waves_n (default 64 -> 4 waves = 128 threads)
@@ -76,7 +76,7 @@ class Gfx11V3StreamConfig:
 
 
 @dataclass(frozen=True, kw_only=True)
-class XtxRegSplitConfig:
+class RegisterSplitConfig:
     split: int
     tiles_m: int
     waves_n: int
@@ -84,7 +84,7 @@ class XtxRegSplitConfig:
 
 
 @dataclass(frozen=True, kw_only=True)
-class XtxUnpackedLdsConfig:
+class UnpackedLdsConfig:
     bm: int
     bn: int
     waves_m: int
@@ -95,7 +95,7 @@ class XtxUnpackedLdsConfig:
 
 
 @dataclass(frozen=True, kw_only=True)
-class XtxIu4Config:
+class Iu4Config:
     tiles_m: int
     waves_m: int
     tiles_n: int
@@ -106,7 +106,7 @@ class XtxIu4Config:
 
 
 @dataclass(frozen=True, kw_only=True)
-class Gfx11V3AbIu4Config:
+class Iu4LdsConfig:
     """Schedule for 2D wave-tiled A+B LDS `v_wmma_i32_16x16x16_iu4` W4A8."""
 
     bm: int  # 32, 64, or 128
@@ -143,7 +143,7 @@ class PrefillConfig:
 
 
 @dataclass(frozen=True, kw_only=True)
-class W4A16Schedule:
+class OnePassW4A16Config:
     waves_m: int
     waves_n: int
     kw: int
@@ -151,30 +151,23 @@ class W4A16Schedule:
 
 
 @dataclass(frozen=True, kw_only=True)
-class DrafterW4A16V3Config:
-    """Configuration for one RDNA Drafter W4A16 v3 kernel schedule."""
+class TiledW4A16Config:
+    """Tile geometry for W4A16 projections with BF16 activations."""
 
-    family: str  # "m16" | "m32" | "midm"
-    waves_n: int  # m16/m32: 4/6/7/8 (BN=16*wn); midm: 2/4/8
-    waves_m: int = 1  # m16/m32: 1; midm: 1/2
-    tm: int = 1  # midm: BM = 16 * tm * waves_m
-    tn: int = 1  # midm: BN = 16 * tn * waves_n
-    depth: int = 2  # b128 FIFO depth: 2 or 3 (m16), 2 (m32/midm)
+    waves_n: int  # m16/m32: 4/6/7/8 (BN=16*wn); multi_wave: 2/4/8
+    waves_m: int = 1  # m16/m32: 1; multi_wave: 1/2
+    tm: int = 1  # multi_wave: BM = 16 * tm * waves_m
+    tn: int = 1  # multi_wave: BN = 16 * tn * waves_n
+    depth: int = 2  # b128 FIFO depth: 2 or 3 (m16), 2 (m32/multi_wave)
     w_hint: int = 0  # buffer_load aux hint (0=default, 1=NT on gfx12, 2=SLC)
     lds_cap_kb: int = 0  # zero-recompile dynamic smem cap (gfx1151 only)
 
     @property
     def bm(self) -> int:
-        if self.family == "m16":
-            return 16
-        if self.family == "m32":
-            return 32
         return 16 * self.tm * self.waves_m
 
     @property
     def bn(self) -> int:
-        if self.family in ("m16", "m32"):
-            return 16 * self.waves_n
         return 16 * self.tn * self.waves_n
 
     def __post_init__(self):
@@ -182,12 +175,12 @@ class DrafterW4A16V3Config:
             self.depth not in (2, 3)
             or min(self.tm, self.tn, self.waves_n, self.waves_m) <= 0
         ):
-            raise ValueError("Invalid DrafterW4A16V3Config dimensions")
+            raise ValueError("Invalid TiledW4A16Config dimensions")
 
 
 @dataclass(frozen=True, kw_only=True)
-class StrixDrafterW4A16Config:
-    """K2-style 2 KiB contiguous-burst 1-pass W4A16 schedule for Strix Halo."""
+class BurstW4A16Config:
+    """Read weights in contiguous 2 KiB bursts on gfx1151."""
 
     tiles_m: int  # 1 (M=1..16, full K256 double-buf) or 2 (M=17..32, K128 double-buf)
     waves_n: int  # 2, 4, 6, 7, or 8 (16 * waves_n output cols per WG)
@@ -204,27 +197,31 @@ class StrixDrafterW4A16Config:
 
 
 @dataclass(frozen=True, kw_only=True)
-class DrafterM16Config(DrafterW4A16V3Config):
-    family: str = field(default="m16", init=False)
+class TiledM16Config(TiledW4A16Config):
+    tm: int = field(default=1, init=False)
+    tn: int = field(default=1, init=False)
+    waves_m: int = field(default=1, init=False)
 
 
 @dataclass(frozen=True, kw_only=True)
-class DrafterM32Config(DrafterW4A16V3Config):
-    family: str = field(default="m32", init=False)
+class TiledM32Config(TiledW4A16Config):
+    tm: int = field(default=2, init=False)
+    tn: int = field(default=1, init=False)
+    waves_m: int = field(default=1, init=False)
 
 
 @dataclass(frozen=True, kw_only=True)
-class DrafterMidMConfig(DrafterW4A16V3Config):
-    family: str = field(default="midm", init=False)
+class MultiWaveConfig(TiledW4A16Config):
+    """Distribute the M and N tiles across a two-dimensional wave grid."""
 
 
 @dataclass(frozen=True, kw_only=True)
-class StrixDrafterM16Config(StrixDrafterW4A16Config):
+class BurstM16Config(BurstW4A16Config):
     tiles_m: int = field(default=1, init=False)
 
 
 @dataclass(frozen=True, kw_only=True)
-class StrixDrafterM32Config(StrixDrafterW4A16Config):
+class BurstM32Config(BurstW4A16Config):
     tiles_m: int = field(default=2, init=False)
 
 
@@ -234,16 +231,16 @@ Rdna3Config = (
     | Iu8KSplitConfig
     | PrefillWeightLdsConfig
     | PrefetchActivationLdsConfig
-    | Gfx11V3StreamConfig
-    | XtxRegSplitConfig
-    | XtxUnpackedLdsConfig
-    | XtxIu4Config
-    | Gfx11V3AbIu4Config
+    | PersistentPanelConfig
+    | RegisterSplitConfig
+    | UnpackedLdsConfig
+    | Iu4Config
+    | Iu4LdsConfig
     | PrefillConfig
-    | W4A16Schedule
-    | DrafterM16Config
-    | DrafterM32Config
-    | DrafterMidMConfig
-    | StrixDrafterM16Config
-    | StrixDrafterM32Config
+    | OnePassW4A16Config
+    | TiledM16Config
+    | TiledM32Config
+    | MultiWaveConfig
+    | BurstM16Config
+    | BurstM32Config
 )

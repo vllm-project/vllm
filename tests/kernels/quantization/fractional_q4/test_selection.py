@@ -14,8 +14,8 @@ from vllm.model_executor.kernels.linear.fractional_q4.amd.rdna3.types import (
     DotConfig,
     Iu8KSplitConfig,
     PrefetchActivationLdsConfig,
+    RegisterSplitConfig,
     WmmaConfig,
-    XtxRegSplitConfig,
 )
 from vllm.model_executor.kernels.linear.fractional_q4.amd.schedule import (
     FractionalQ4RowSplitConfig,
@@ -67,8 +67,8 @@ def test_unsupported_device_uses_checkpoint_layout():
     assert _pick("", 1, 8704, 6656, 8) is None
 
 
-def test_xtx_midrange_pins_are_specific_to_measured_rows():
-    for rows, family in ((32, XtxRegSplitConfig), (64, Iu8KSplitConfig)):
+def test_gfx1100_midrange_pins_are_specific_to_measured_rows():
+    for rows, family in ((32, RegisterSplitConfig), (64, Iu8KSplitConfig)):
         schedule = _pick("gfx1100", rows, 6656, 4096, 8)
         assert type(schedule) is family
         for adjacent in (rows - 1, rows + 1):
@@ -122,7 +122,7 @@ def test_unvalidated_rdna4_uses_checkpoint_layout():
 
 def test_r9700_tp_tile_requires_tp2():
     from vllm.model_executor.kernels.linear.fractional_q4.amd.rdna4.types import (
-        StagedV2Config,
+        WeightLdsConfig,
     )
 
     def pick(tp):
@@ -140,8 +140,8 @@ def test_r9700_tp_tile_requires_tp2():
             alignment=16,
         )
 
-    assert type(pick(2).config) is StagedV2Config
-    assert type(pick(1).config) is not StagedV2Config
+    assert type(pick(2).config) is WeightLdsConfig
+    assert type(pick(1).config) is not WeightLdsConfig
     assert pick(2) is pick(2)
 
 
@@ -163,7 +163,7 @@ def test_gfx1100_pins_are_reachable():
     # Identity matters here. An earlier rule may produce an equal tile.
     for bits, table in (
         (8, gfx1100._PINNED_W4),
-        (16, gfx1100._GFX1100_DRAFTER_W4A16_V3_PINS),
+        (16, gfx1100._W4A16_PINS),
     ):
         for (n, k), entries in table.items():
             for lo, hi, config in entries:
@@ -189,8 +189,23 @@ def test_gfx1201_measured_tiles_are_reachable():
         for m, config in tiles.items():
             chosen = _pick("gfx1201", m, n, k, 8)
             if config is None:
-                assert chosen == rdna4.pick_staged_v2(m, n, k)
+                assert chosen == rdna4.pick_weight_lds(m, n, k)
             else:
                 assert chosen is config
     for (n, k), m in rdna4._TP2_FIRST_K3_ROW.items():
-        assert _pick("gfx1201", m, n, k, 8, tp_size=2) == rdna4.pick_staged_v2(m, n, k)
+        assert _pick("gfx1201", m, n, k, 8, tp_size=2) == rdna4.pick_weight_lds(m, n, k)
+
+
+@pytest.mark.parametrize(
+    "arch, m, n, expected",
+    [
+        ("gfx1100", 16, 10240, (16, 112)),
+        ("gfx1100", 32, 10240, (32, 64)),
+        ("gfx1100", 48, 19968, (64, 64)),
+        ("gfx1151", 16, 10240, (16, 64)),
+        ("gfx1151", 32, 10240, (32, 128)),
+    ],
+)
+def test_drafter_tile_geometry(arch, m, n, expected):
+    config = _pick(arch, m, n, 6656, 16)
+    assert (config.bm, config.bn) == expected

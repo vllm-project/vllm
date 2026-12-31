@@ -69,9 +69,8 @@ def test_rdna4_launchers_are_per_device():
         for i in range(2)
     ):
         pytest.skip("requires two gfx1201 GPUs")
-    from vllm.model_executor.kernels.linear.fractional_q4.amd.rdna4.act_quant import (
-        _build_act_quant,
-        act_quant,
+    from vllm.model_executor.kernels.linear.fractional_q4.amd.rdna4.w4a8 import (
+        quantize,
     )
 
     runners = []
@@ -79,7 +78,7 @@ def test_rdna4_launchers_are_per_device():
         with torch.accelerator.device_index(i):
             device = torch.device("cuda", i)
             x = torch.full((2, 4096), 127.0, device=device, dtype=torch.bfloat16)
-            q, _, _ = act_quant(x)
+            q, _, _ = quantize.act_quant(x)
             torch.testing.assert_close(q, torch.full_like(q, 127))
-            runners.append(_build_act_quant(device, 4096))
+            runners.append(quantize._build_act_quant(device, 4096))
     assert runners[0] is not runners[1]

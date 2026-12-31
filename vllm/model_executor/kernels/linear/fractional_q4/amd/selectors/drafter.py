@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from ..rdna3.types import W4A16Schedule
+from ..rdna3.types import OnePassW4A16Config
 from ..types import GROUP
 
 
@@ -28,7 +28,7 @@ def _pick_kw(n: int, k: int) -> int:
     return 1
 
 
-def pick_w4a16_config(m: int, n: int, k: int) -> W4A16Schedule:
+def pick_w4a16_config(m: int, n: int, k: int) -> OnePassW4A16Config:
     """Choose `(waves_m, waves_n, kw, w_hint)` for 1-pass W4A16 linear."""
     kw = _pick_kw(n, k)
     strips = n // 32
@@ -45,4 +45,4 @@ def pick_w4a16_config(m: int, n: int, k: int) -> W4A16Schedule:
             waves_n = 2
         else:
             waves_n = 1
-    return W4A16Schedule(waves_m=waves_m, waves_n=waves_n, kw=kw, w_hint=0)
+    return OnePassW4A16Config(waves_m=waves_m, waves_n=waves_n, kw=kw, w_hint=0)

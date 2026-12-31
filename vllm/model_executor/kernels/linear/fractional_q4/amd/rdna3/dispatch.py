@@ -2,36 +2,34 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from .types import (
+    BurstM16Config,
+    BurstM32Config,
     DotConfig,
-    DrafterM16Config,
-    DrafterM32Config,
-    DrafterMidMConfig,
-    Gfx11V3AbIu4Config,
-    Gfx11V3StreamConfig,
+    Iu4Config,
+    Iu4LdsConfig,
     Iu8KSplitConfig,
+    MultiWaveConfig,
+    OnePassW4A16Config,
+    PersistentPanelConfig,
     PrefetchActivationLdsConfig,
     PrefillConfig,
     PrefillWeightLdsConfig,
-    StrixDrafterM16Config,
-    StrixDrafterM32Config,
-    W4A16Schedule,
+    RegisterSplitConfig,
+    TiledM16Config,
+    TiledM32Config,
+    UnpackedLdsConfig,
     WmmaConfig,
-    XtxIu4Config,
-    XtxRegSplitConfig,
-    XtxUnpackedLdsConfig,
 )
 
 
 def run(config, x, prepared, peak, *, is_strix):
-    from .act_quant import act_quant, group_sums
+    if type(config) in (BurstM16Config, BurstM32Config):
+        from .w4a16.burst import launch_burst
 
-    if type(config) in (StrixDrafterM16Config, StrixDrafterM32Config):
-        from .w4a16_drafter import w4a16_drafter_v2
+        return launch_burst(x, *prepared, config=config)
 
-        return w4a16_drafter_v2(x, *prepared, config=config)
-
-    if type(config) is W4A16Schedule:
-        from .w4a16_onepass import w4a16_onepass
+    if type(config) is OnePassW4A16Config:
+        from .w4a16.one_pass import w4a16_onepass
 
         return w4a16_onepass(
             x,
@@ -39,10 +37,10 @@ def run(config, x, prepared, peak, *, is_strix):
             is_strix=is_strix,
             config=config,
         )
-    if type(config) in (DrafterM16Config, DrafterM32Config, DrafterMidMConfig):
-        from .w4a16_v3 import w4a16_drafter_v3
+    if type(config) in (TiledM16Config, TiledM32Config, MultiWaveConfig):
+        from .w4a16.tiled import launch_tiled
 
-        return w4a16_drafter_v3(
+        return launch_tiled(
             x,
             *prepared,
             is_strix=is_strix,
@@ -50,13 +48,17 @@ def run(config, x, prepared, peak, *, is_strix):
         )
 
     if type(config) is WmmaConfig and config.bits == 16:
+        from .w4a16.group_sums import group_sums
+
         x = x.as_strided(x.shape, (x.shape[1], 1))
         sums = group_sums(x)
         acts = (x, sums, sums)
     else:
+        from .w4a8.quantize import act_quant
+
         acts = act_quant(x, peak=peak)
     if type(config) is DotConfig:
-        from .w4a8_dot import dot
+        from .w4a8.dot import dot
 
         return dot(*acts, *prepared, config.rows, config.split, config.lds_cap_kb)
     if type(config) is WmmaConfig:
@@ -73,19 +75,19 @@ def run(config, x, prepared, peak, *, is_strix):
         )
 
     if type(config) in (Iu8KSplitConfig, PrefillWeightLdsConfig):
-        from .w4a8_iu8 import iu8_w4a8
+        from .w4a8.iu8 import iu8_w4a8
 
         return iu8_w4a8(*acts, *prepared, config=config)
-    if type(config) is Gfx11V3StreamConfig:
-        from .w4a8_npanel import gfx11_v3_w4a8
+    if type(config) is PersistentPanelConfig:
+        from .w4a8.persistent_panel import launch_persistent_panel
 
-        return gfx11_v3_w4a8(*acts, *prepared, config=config)
-    if type(config) is Gfx11V3AbIu4Config:
-        from .xtx_ab_iu4 import launch
+        return launch_persistent_panel(*acts, *prepared, config=config)
+    if type(config) is Iu4LdsConfig:
+        from .w4a8.iu4_lds import launch
 
         return launch(*acts, *prepared, config)
     if type(config) is PrefillConfig:
-        from .w4a8_prefill import w4a8
+        from .w4a8.prefill import w4a8
 
         return w4a8(
             *acts,
@@ -97,13 +99,13 @@ def run(config, x, prepared, peak, *, is_strix):
             extra_smem=config.extra_smem,
         )
     if type(config) is PrefetchActivationLdsConfig:
-        from .w4a8_prefetch import launch
-    elif type(config) is XtxRegSplitConfig:
-        from .xtx_reg_split import launch
-    elif type(config) is XtxUnpackedLdsConfig:
-        from .xtx_unpacked_lds import launch
-    elif type(config) is XtxIu4Config:
-        from .xtx_iu4 import launch
+        from .w4a8.prefetch import launch
+    elif type(config) is RegisterSplitConfig:
+        from .w4a8.register_split import launch
+    elif type(config) is UnpackedLdsConfig:
+        from .w4a8.unpacked_lds import launch
+    elif type(config) is Iu4Config:
+        from .w4a8.iu4 import launch
     else:
         raise TypeError(type(config))
     return launch(*acts, *prepared, config)

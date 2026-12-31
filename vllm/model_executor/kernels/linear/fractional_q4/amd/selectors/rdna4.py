@@ -7,27 +7,27 @@ from ..rdna4.types import (
     DecodeLdsConfig,
     DecodeRegConfig,
     StagedConfig,
-    StagedV2Config,
     StreamConfig,
     W4A16Config,
+    WeightLdsConfig,
     segment_groups,
 )
 
 
-def pick_staged_v2(rows: int, n: int, k: int) -> StagedV2Config:
+def pick_weight_lds(rows: int, n: int, k: int) -> WeightLdsConfig:
     """Select a zero-scratch, A-direct W4A8 tile for `(rows, n, k)` on R9700."""
     gn = 8 if k <= 8192 else 4
     # Only the 96- and 128-row buckets reach this helper before prefill.
     if rows <= 128:
         if n == 8704:
-            return StagedV2Config(
+            return WeightLdsConfig(
                 bm=rows, bn=144, waves_m=rows // 16, waves_n=3, group_n=4
             )
         if n == 6656:
-            return StagedV2Config(bm=128, bn=112, waves_m=8, waves_n=2, group_n=4)
+            return WeightLdsConfig(bm=128, bn=112, waves_m=8, waves_n=2, group_n=4)
     # Large-M prefill (M > 128): high weight-reuse A-direct tiles.
     if rows >= 512 and n >= 16384:
-        return StagedV2Config(
+        return WeightLdsConfig(
             bm=256,
             bn=128,
             waves_m=8,
@@ -37,7 +37,7 @@ def pick_staged_v2(rows: int, n: int, k: int) -> StagedV2Config:
             group_n=gn,
             db_b=True,
         )
-    return StagedV2Config(
+    return WeightLdsConfig(
         bm=128,
         bn=128,
         waves_m=8,
@@ -51,7 +51,7 @@ def pick_staged_v2(rows: int, n: int, k: int) -> StagedV2Config:
 
 _R9700_MEASURED_TILES = {
     (8704, 6656): {
-        48: StagedV2Config(
+        48: WeightLdsConfig(
             bm=32,
             bn=144,
             waves_m=2,
@@ -62,7 +62,7 @@ _R9700_MEASURED_TILES = {
             db_b=False,
             hint=0,
         ),
-        64: StagedV2Config(
+        64: WeightLdsConfig(
             bm=64,
             bn=128,
             waves_m=4,
@@ -80,7 +80,7 @@ _R9700_MEASURED_TILES = {
         2048: None,
     },
     (6656, 4096): {
-        96: StagedV2Config(
+        96: WeightLdsConfig(
             bm=96,
             bn=144,
             waves_m=6,
@@ -91,7 +91,7 @@ _R9700_MEASURED_TILES = {
             db_b=False,
             hint=0,
         ),
-        128: StagedV2Config(
+        128: WeightLdsConfig(
             bm=128,
             bn=128,
             waves_m=8,
@@ -103,7 +103,7 @@ _R9700_MEASURED_TILES = {
             hint=0,
         ),
         512: None,
-        1024: StagedV2Config(
+        1024: WeightLdsConfig(
             bm=128,
             bn=128,
             waves_m=8,
@@ -114,7 +114,7 @@ _R9700_MEASURED_TILES = {
             db_b=False,
             hint=0,
         ),
-        2048: StagedV2Config(
+        2048: WeightLdsConfig(
             bm=128,
             bn=128,
             waves_m=8,
@@ -127,7 +127,7 @@ _R9700_MEASURED_TILES = {
         ),
     },
     (39936, 6656): {
-        96: StagedV2Config(
+        96: WeightLdsConfig(
             bm=96,
             bn=144,
             waves_m=6,
@@ -138,7 +138,7 @@ _R9700_MEASURED_TILES = {
             db_b=False,
             hint=0,
         ),
-        128: StagedV2Config(
+        128: WeightLdsConfig(
             bm=128,
             bn=128,
             waves_m=8,
@@ -149,7 +149,7 @@ _R9700_MEASURED_TILES = {
             db_b=False,
             hint=0,
         ),
-        256: StagedV2Config(
+        256: WeightLdsConfig(
             bm=128,
             bn=128,
             waves_m=8,
@@ -160,7 +160,7 @@ _R9700_MEASURED_TILES = {
             db_b=False,
             hint=0,
         ),
-        512: StagedV2Config(
+        512: WeightLdsConfig(
             bm=128,
             bn=128,
             waves_m=8,
@@ -171,7 +171,7 @@ _R9700_MEASURED_TILES = {
             db_b=False,
             hint=0,
         ),
-        1024: StagedV2Config(
+        1024: WeightLdsConfig(
             bm=256,
             bn=128,
             waves_m=8,
@@ -182,7 +182,7 @@ _R9700_MEASURED_TILES = {
             db_b=True,
             hint=0,
         ),
-        2048: StagedV2Config(
+        2048: WeightLdsConfig(
             bm=128,
             bn=128,
             waves_m=8,
@@ -195,7 +195,7 @@ _R9700_MEASURED_TILES = {
         ),
     },
     (6656, 19968): {
-        96: StagedV2Config(
+        96: WeightLdsConfig(
             bm=96,
             bn=144,
             waves_m=6,
@@ -206,7 +206,7 @@ _R9700_MEASURED_TILES = {
             db_b=False,
             hint=0,
         ),
-        512: StagedV2Config(
+        512: WeightLdsConfig(
             bm=128,
             bn=128,
             waves_m=8,
@@ -217,7 +217,7 @@ _R9700_MEASURED_TILES = {
             db_b=False,
             hint=0,
         ),
-        1024: StagedV2Config(
+        1024: WeightLdsConfig(
             bm=128,
             bn=128,
             waves_m=8,
@@ -228,7 +228,7 @@ _R9700_MEASURED_TILES = {
             db_b=False,
             hint=0,
         ),
-        2048: StagedV2Config(
+        2048: WeightLdsConfig(
             bm=128,
             bn=128,
             waves_m=8,
@@ -251,14 +251,14 @@ _TP2_FIRST_K3_ROW = {
 }
 
 
-def _r9700_measured_tile(rows: int, n: int, k: int) -> StagedV2Config | None:
+def _r9700_measured_tile(rows: int, n: int, k: int) -> WeightLdsConfig | None:
     """Use cold-ring winners on measured decode rows and large prefill buckets."""
     tp2_minimum = _TP2_FIRST_K3_ROW.get((n, k))
     if tp2_minimum is not None:
         # The TP2 gate-up 1024-row band regressed in the cold silicon retest.
         if (n, k) == (19968, 6656) and 768 <= rows < 1536:
             return None
-        return pick_staged_v2(rows, n, k) if rows >= tp2_minimum else None
+        return pick_weight_lds(rows, n, k) if rows >= tp2_minimum else None
     if rows >= 1536:
         bucket = 2048
     elif rows >= 768:
@@ -272,7 +272,7 @@ def _r9700_measured_tile(rows: int, n: int, k: int) -> StagedV2Config | None:
         return None
     tile = tiles[bucket]
     if tile is None:
-        return pick_staged_v2(bucket, n, k)
+        return pick_weight_lds(bucket, n, k)
     return tile
 
 

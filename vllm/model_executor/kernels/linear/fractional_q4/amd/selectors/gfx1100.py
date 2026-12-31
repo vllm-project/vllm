@@ -3,58 +3,58 @@
 
 from ..rdna3.types import (
     DotConfig,
-    DrafterM16Config,
-    DrafterM32Config,
-    DrafterMidMConfig,
-    Gfx11V3AbIu4Config,
-    Gfx11V3StreamConfig,
+    Iu4Config,
+    Iu4LdsConfig,
     Iu8KSplitConfig,
+    MultiWaveConfig,
+    PersistentPanelConfig,
     PrefetchActivationLdsConfig,
     PrefillConfig,
+    RegisterSplitConfig,
+    TiledM16Config,
+    TiledM32Config,
+    UnpackedLdsConfig,
     WmmaConfig,
-    XtxIu4Config,
-    XtxRegSplitConfig,
-    XtxUnpackedLdsConfig,
 )
 from .drafter import pick_w4a16_config
 
-_GFX1100_DRAFTER_W4A16_V3_PINS = {
+_W4A16_PINS = {
     (6144, 6656): (
-        (1, 4, DrafterM16Config(waves_n=8, depth=2, w_hint=0)),
-        (8, 8, DrafterM16Config(waves_n=8, depth=3, w_hint=1)),
-        (15, 15, DrafterM16Config(waves_n=8, depth=2, w_hint=0)),
-        (16, 16, DrafterM16Config(waves_n=8, depth=3, w_hint=1)),
+        (1, 4, TiledM16Config(waves_n=8, depth=2, w_hint=0)),
+        (8, 8, TiledM16Config(waves_n=8, depth=3, w_hint=1)),
+        (15, 15, TiledM16Config(waves_n=8, depth=2, w_hint=0)),
+        (16, 16, TiledM16Config(waves_n=8, depth=3, w_hint=1)),
     ),
     (6656, 2048): (
-        (4, 4, DrafterM16Config(waves_n=4, depth=2, w_hint=0)),
-        (8, 15, DrafterM16Config(waves_n=4)),
-        (16, 16, DrafterM16Config(waves_n=4, depth=2, w_hint=0)),
+        (4, 4, TiledM16Config(waves_n=4, depth=2, w_hint=0)),
+        (8, 15, TiledM16Config(waves_n=4)),
+        (16, 16, TiledM16Config(waves_n=4, depth=2, w_hint=0)),
     ),
     (10240, 6656): (
-        (8, 15, DrafterM16Config(waves_n=8, depth=2, w_hint=0)),
-        (16, 16, DrafterM16Config(waves_n=7, depth=2, w_hint=0)),
-        (32, 32, DrafterM32Config(waves_n=4)),
+        (8, 15, TiledM16Config(waves_n=8, depth=2, w_hint=0)),
+        (16, 16, TiledM16Config(waves_n=7, depth=2, w_hint=0)),
+        (32, 32, TiledM32Config(waves_n=4)),
     ),
     (19968, 6656): (
-        (1, 4, DrafterM16Config(waves_n=4)),
-        (8, 8, DrafterM16Config(waves_n=4, depth=2, w_hint=0)),
-        (15, 16, DrafterM16Config(waves_n=4)),
+        (1, 4, TiledM16Config(waves_n=4)),
+        (8, 8, TiledM16Config(waves_n=4, depth=2, w_hint=0)),
+        (15, 16, TiledM16Config(waves_n=4)),
         (
             48,
             48,
-            DrafterMidMConfig(waves_n=4, waves_m=2, tm=2, tn=1, depth=2, w_hint=0),
+            MultiWaveConfig(waves_n=4, waves_m=2, tm=2, tn=1, depth=2, w_hint=0),
         ),
     ),
     (39936, 6656): (
-        (1, 1, DrafterM16Config(waves_n=4)),
-        (4, 16, DrafterM16Config(waves_n=8, depth=2, w_hint=0)),
-        (32, 32, DrafterM32Config(waves_n=8)),
+        (1, 1, TiledM16Config(waves_n=4)),
+        (4, 16, TiledM16Config(waves_n=8, depth=2, w_hint=0)),
+        (32, 32, TiledM32Config(waves_n=8)),
     ),
 }
 
 
-def pick_gfx1100_drafter_w4a16_v3(m, n, k):
-    for lo, hi, tile in _GFX1100_DRAFTER_W4A16_V3_PINS.get((n, k), ()):
+def _pick_tiled_w4a16(m, n, k):
+    for lo, hi, tile in _W4A16_PINS.get((n, k), ()):
         if lo <= m <= hi:
             return tile
     return None
@@ -62,18 +62,18 @@ def pick_gfx1100_drafter_w4a16_v3(m, n, k):
 
 _PINNED_W4 = {
     (6656, 4096): (
-        (5, 32, XtxRegSplitConfig(split=4, tiles_m=1, waves_n=2, w_hint=0)),
+        (5, 32, RegisterSplitConfig(split=4, tiles_m=1, waves_n=2, w_hint=0)),
         (
             65,
             255,
-            XtxUnpackedLdsConfig(
+            UnpackedLdsConfig(
                 bm=64, bn=32, waves_m=2, waves_n=2, k_stage=64, group_n=2, w_hint=0
             ),
         ),
         (
             256,
             511,
-            XtxIu4Config(
+            Iu4Config(
                 tiles_m=2,
                 waves_m=1,
                 tiles_n=2,
@@ -86,7 +86,7 @@ _PINNED_W4 = {
         (
             512,
             1023,
-            XtxIu4Config(
+            Iu4Config(
                 tiles_m=4,
                 waves_m=1,
                 tiles_n=2,
@@ -99,7 +99,7 @@ _PINNED_W4 = {
         (
             1024,
             2048,
-            XtxIu4Config(
+            Iu4Config(
                 tiles_m=4,
                 waves_m=1,
                 tiles_n=2,
@@ -111,18 +111,18 @@ _PINNED_W4 = {
         ),
     ),
     (6656, 19968): (
-        (5, 32, XtxRegSplitConfig(split=4, tiles_m=1, waves_n=2, w_hint=0)),
+        (5, 32, RegisterSplitConfig(split=4, tiles_m=1, waves_n=2, w_hint=0)),
         (
             65,
             255,
-            XtxUnpackedLdsConfig(
+            UnpackedLdsConfig(
                 bm=64, bn=32, waves_m=2, waves_n=2, k_stage=64, group_n=2, w_hint=0
             ),
         ),
         (
             512,
             1023,
-            XtxIu4Config(
+            Iu4Config(
                 tiles_m=4,
                 waves_m=1,
                 tiles_n=2,
@@ -135,31 +135,31 @@ _PINNED_W4 = {
         (
             1024,
             2048,
-            XtxUnpackedLdsConfig(
+            UnpackedLdsConfig(
                 bm=128, bn=128, waves_m=4, waves_n=4, k_stage=64, group_n=4, w_hint=0
             ),
         ),
     ),
     (8704, 6656): (
-        (5, 32, XtxRegSplitConfig(split=4, tiles_m=1, waves_n=2, w_hint=0)),
+        (5, 32, RegisterSplitConfig(split=4, tiles_m=1, waves_n=2, w_hint=0)),
         (
             33,
             64,
-            XtxUnpackedLdsConfig(
+            UnpackedLdsConfig(
                 bm=64, bn=64, waves_m=2, waves_n=4, k_stage=64, group_n=2, w_hint=0
             ),
         ),
         (
             65,
             255,
-            XtxUnpackedLdsConfig(
+            UnpackedLdsConfig(
                 bm=128, bn=64, waves_m=4, waves_n=4, k_stage=128, group_n=4, w_hint=0
             ),
         ),
         (
             256,
             1023,
-            XtxIu4Config(
+            Iu4Config(
                 tiles_m=4,
                 waves_m=1,
                 tiles_n=2,
@@ -172,7 +172,7 @@ _PINNED_W4 = {
         (
             1024,
             2048,
-            XtxIu4Config(
+            Iu4Config(
                 tiles_m=4,
                 waves_m=1,
                 tiles_n=2,
@@ -189,25 +189,25 @@ _PINNED_W4 = {
             16,
             PrefetchActivationLdsConfig(rolling=True, tiles_m=1, waves_n=8, w_hint=0),
         ),
-        (17, 32, XtxRegSplitConfig(split=4, tiles_m=1, waves_n=2, w_hint=0)),
+        (17, 32, RegisterSplitConfig(split=4, tiles_m=1, waves_n=2, w_hint=0)),
         (
             33,
             64,
-            XtxUnpackedLdsConfig(
+            UnpackedLdsConfig(
                 bm=64, bn=128, waves_m=2, waves_n=4, k_stage=64, group_n=2, w_hint=0
             ),
         ),
         (
             65,
             255,
-            XtxUnpackedLdsConfig(
+            UnpackedLdsConfig(
                 bm=128, bn=128, waves_m=4, waves_n=4, k_stage=64, group_n=4, w_hint=0
             ),
         ),
         (
             256,
             511,
-            XtxIu4Config(
+            Iu4Config(
                 tiles_m=4,
                 waves_m=1,
                 tiles_n=2,
@@ -220,7 +220,7 @@ _PINNED_W4 = {
         (
             512,
             2048,
-            XtxUnpackedLdsConfig(
+            UnpackedLdsConfig(
                 bm=128, bn=128, waves_m=4, waves_n=4, k_stage=64, group_n=4, w_hint=0
             ),
         ),
@@ -239,25 +239,25 @@ _PINNED_W4 = {
         (
             33,
             64,
-            XtxUnpackedLdsConfig(
+            UnpackedLdsConfig(
                 bm=64, bn=128, waves_m=2, waves_n=4, k_stage=64, group_n=2, w_hint=0
             ),
         ),
         (
             65,
             255,
-            XtxUnpackedLdsConfig(
+            UnpackedLdsConfig(
                 bm=128, bn=128, waves_m=4, waves_n=4, k_stage=64, group_n=4, w_hint=0
             ),
         ),
     ),
     (2048, 6656): (
-        (5, 16, XtxRegSplitConfig(split=4, tiles_m=1, waves_n=1, w_hint=0)),
-        (17, 32, XtxRegSplitConfig(split=4, tiles_m=2, waves_n=1, w_hint=0)),
+        (5, 16, RegisterSplitConfig(split=4, tiles_m=1, waves_n=1, w_hint=0)),
+        (17, 32, RegisterSplitConfig(split=4, tiles_m=2, waves_n=1, w_hint=0)),
         (
             256,
             511,
-            XtxIu4Config(
+            Iu4Config(
                 tiles_m=3,
                 waves_m=1,
                 tiles_n=2,
@@ -270,7 +270,7 @@ _PINNED_W4 = {
         (
             512,
             1023,
-            XtxIu4Config(
+            Iu4Config(
                 tiles_m=4,
                 waves_m=1,
                 tiles_n=2,
@@ -283,18 +283,18 @@ _PINNED_W4 = {
         (
             1024,
             2048,
-            XtxUnpackedLdsConfig(
+            UnpackedLdsConfig(
                 bm=128, bn=128, waves_m=4, waves_n=4, k_stage=64, group_n=4, w_hint=0
             ),
         ),
     ),
     (2304, 6656): (
-        (5, 16, XtxRegSplitConfig(split=4, tiles_m=1, waves_n=1, w_hint=0)),
-        (17, 32, XtxRegSplitConfig(split=4, tiles_m=2, waves_n=1, w_hint=0)),
+        (5, 16, RegisterSplitConfig(split=4, tiles_m=1, waves_n=1, w_hint=0)),
+        (17, 32, RegisterSplitConfig(split=4, tiles_m=2, waves_n=1, w_hint=0)),
         (
             256,
             1023,
-            XtxIu4Config(
+            Iu4Config(
                 tiles_m=2,
                 waves_m=1,
                 tiles_n=2,
@@ -307,18 +307,18 @@ _PINNED_W4 = {
         (
             1024,
             2048,
-            XtxUnpackedLdsConfig(
+            UnpackedLdsConfig(
                 bm=128, bn=128, waves_m=4, waves_n=4, k_stage=64, group_n=4, w_hint=0
             ),
         ),
     ),
     (4352, 6656): (
-        (5, 16, XtxRegSplitConfig(split=4, tiles_m=1, waves_n=1, w_hint=0)),
-        (17, 32, XtxRegSplitConfig(split=4, tiles_m=1, waves_n=2, w_hint=0)),
+        (5, 16, RegisterSplitConfig(split=4, tiles_m=1, waves_n=1, w_hint=0)),
+        (17, 32, RegisterSplitConfig(split=4, tiles_m=1, waves_n=2, w_hint=0)),
         (
             65,
             511,
-            XtxIu4Config(
+            Iu4Config(
                 tiles_m=2,
                 waves_m=1,
                 tiles_n=2,
@@ -331,7 +331,7 @@ _PINNED_W4 = {
         (
             512,
             1023,
-            XtxIu4Config(
+            Iu4Config(
                 tiles_m=2,
                 waves_m=1,
                 tiles_n=2,
@@ -344,7 +344,7 @@ _PINNED_W4 = {
         (
             1024,
             2048,
-            XtxIu4Config(
+            Iu4Config(
                 tiles_m=4,
                 waves_m=1,
                 tiles_n=2,
@@ -356,25 +356,25 @@ _PINNED_W4 = {
         ),
     ),
     (6656, 2048): (
-        (5, 32, XtxRegSplitConfig(split=4, tiles_m=1, waves_n=2, w_hint=0)),
+        (5, 32, RegisterSplitConfig(split=4, tiles_m=1, waves_n=2, w_hint=0)),
         (
             33,
             64,
-            XtxUnpackedLdsConfig(
+            UnpackedLdsConfig(
                 bm=64, bn=64, waves_m=2, waves_n=4, k_stage=64, group_n=2, w_hint=0
             ),
         ),
         (
             65,
             255,
-            XtxUnpackedLdsConfig(
+            UnpackedLdsConfig(
                 bm=64, bn=32, waves_m=2, waves_n=2, k_stage=64, group_n=2, w_hint=0
             ),
         ),
         (
             512,
             1023,
-            XtxIu4Config(
+            Iu4Config(
                 tiles_m=3,
                 waves_m=1,
                 tiles_n=2,
@@ -387,7 +387,7 @@ _PINNED_W4 = {
         (
             1024,
             2048,
-            XtxIu4Config(
+            Iu4Config(
                 tiles_m=4,
                 waves_m=1,
                 tiles_n=2,
@@ -399,18 +399,18 @@ _PINNED_W4 = {
         ),
     ),
     (6656, 9984): (
-        (5, 32, XtxRegSplitConfig(split=4, tiles_m=1, waves_n=2, w_hint=0)),
+        (5, 32, RegisterSplitConfig(split=4, tiles_m=1, waves_n=2, w_hint=0)),
         (
             65,
             255,
-            XtxUnpackedLdsConfig(
+            UnpackedLdsConfig(
                 bm=64, bn=32, waves_m=2, waves_n=2, k_stage=64, group_n=2, w_hint=0
             ),
         ),
         (
             256,
             511,
-            XtxIu4Config(
+            Iu4Config(
                 tiles_m=2,
                 waves_m=1,
                 tiles_n=2,
@@ -427,18 +427,18 @@ _PINNED_W4 = {
             16,
             PrefetchActivationLdsConfig(rolling=True, tiles_m=1, waves_n=8, w_hint=0),
         ),
-        (17, 32, XtxRegSplitConfig(split=4, tiles_m=1, waves_n=2, w_hint=0)),
+        (17, 32, RegisterSplitConfig(split=4, tiles_m=1, waves_n=2, w_hint=0)),
         (
             33,
             64,
-            XtxUnpackedLdsConfig(
+            UnpackedLdsConfig(
                 bm=64, bn=128, waves_m=2, waves_n=4, k_stage=64, group_n=2, w_hint=0
             ),
         ),
         (
             65,
             255,
-            XtxIu4Config(
+            Iu4Config(
                 tiles_m=2,
                 waves_m=1,
                 tiles_n=2,
@@ -451,7 +451,7 @@ _PINNED_W4 = {
         (
             256,
             1023,
-            XtxIu4Config(
+            Iu4Config(
                 tiles_m=4,
                 waves_m=1,
                 tiles_n=2,
@@ -464,7 +464,7 @@ _PINNED_W4 = {
         (
             1024,
             2048,
-            XtxUnpackedLdsConfig(
+            UnpackedLdsConfig(
                 bm=128, bn=128, waves_m=4, waves_n=4, k_stage=64, group_n=4, w_hint=0
             ),
         ),
@@ -475,11 +475,11 @@ _PINNED_W4 = {
             16,
             PrefetchActivationLdsConfig(rolling=True, tiles_m=1, waves_n=8, w_hint=0),
         ),
-        (17, 32, XtxRegSplitConfig(split=4, tiles_m=2, waves_n=2, w_hint=0)),
+        (17, 32, RegisterSplitConfig(split=4, tiles_m=2, waves_n=2, w_hint=0)),
         (
             33,
             255,
-            XtxUnpackedLdsConfig(
+            UnpackedLdsConfig(
                 bm=64, bn=128, waves_m=2, waves_n=4, k_stage=64, group_n=2, w_hint=0
             ),
         ),
@@ -487,26 +487,26 @@ _PINNED_W4 = {
 }
 
 
-def pick_xtx_w4a8_v2(m: int, n: int, k: int):
+def _pick_pinned_w4a8(m: int, n: int, k: int):
     for first, last, config in _PINNED_W4.get((n, k), ()):
         if first <= m <= last:
             return config
     return None
 
 
-def pick_xtx(m, n, k):
+def _pick_w4a8(m, n, k):
     if m == 16 and (n, k) in {(6656, 19968), (19968, 6656), (39936, 6656)}:
-        return Gfx11V3StreamConfig(
+        return PersistentPanelConfig(
             waves_n=4, persistent_wgs=192, w_hint=0, lds_cap_kb=0
         )
     if (m, n, k) in {(32, 39936, 6656), (128, 39936, 6656), (1024, 6656, 2048)}:
-        return Gfx11V3AbIu4Config(
+        return Iu4LdsConfig(
             bm=32, bn=128, waves_m=2, waves_n=4, both_planes=True, group_n=4, w_hint=2
         )
     if (m, n, k) == (32, 19968, 6656):
-        return Gfx11V3AbIu4Config(bm=32, bn=128, waves_m=2, waves_n=4, both_planes=True)
+        return Iu4LdsConfig(bm=32, bn=128, waves_m=2, waves_n=4, both_planes=True)
     if (m, n, k) == (128, 4352, 6656):
-        return Gfx11V3AbIu4Config(
+        return Iu4LdsConfig(
             bm=64, bn=64, waves_m=4, waves_n=2, both_planes=True, group_n=4, w_hint=2
         )
     if (
@@ -516,10 +516,10 @@ def pick_xtx(m, n, k):
         or (n, k) == (6656, 2048)
         and 256 <= m <= 512
     ):
-        return Gfx11V3AbIu4Config(bm=64, bn=64, waves_m=4, waves_n=2, both_planes=True)
+        return Iu4LdsConfig(bm=64, bn=64, waves_m=4, waves_n=2, both_planes=True)
     if (n, k) == (39936, 6656) and 4096 <= m <= 8192:
-        return Gfx11V3AbIu4Config(bm=64, bn=128, waves_m=2, waves_n=4)
-    if pinned := pick_xtx_w4a8_v2(m, n, k):
+        return Iu4LdsConfig(bm=64, bn=128, waves_m=2, waves_n=4)
+    if pinned := _pick_pinned_w4a8(m, n, k):
         return pinned
     if (n, k) == (6656, 19968) and 256 <= m < 512:
         return PrefillConfig(tiles_m=2, waves_n=4, lead=2)
@@ -544,7 +544,7 @@ def select_schedule(m: int, n: int, k: int, bits: int):
     # Preserve the FP32 reduction order across row counts.
     split = 1 if n > 16384 else 4
     if bits == 16:
-        if pinned := pick_gfx1100_drafter_w4a16_v3(m, n, k):
+        if pinned := _pick_tiled_w4a16(m, n, k):
             return pinned
         if m <= 32:
             return pick_w4a16_config(m, n, k)
@@ -556,7 +556,7 @@ def select_schedule(m: int, n: int, k: int, bits: int):
         and (n, k) in {(6656, 19968), (8704, 6656), (6656, 4096), (202048, 6656)}
     ):
         if m == 32 and (n, k) == (6656, 4096):
-            return XtxRegSplitConfig(split=4, tiles_m=2, waves_n=1, w_hint=0)
+            return RegisterSplitConfig(split=4, tiles_m=2, waves_n=1, w_hint=0)
         return Iu8KSplitConfig(
             tiles_m=m // 16,
             tiles_n=1,
@@ -566,7 +566,7 @@ def select_schedule(m: int, n: int, k: int, bits: int):
             split_k=split,
             w_depth=4,
         )
-    if bits == 8 and (pinned := pick_xtx(m, n, k)):
+    if bits == 8 and (pinned := _pick_w4a8(m, n, k)):
         return pinned
     if m in (32, 64):
         return WmmaConfig(tiles_m=m // 32, split=split, waves_n=1, bits=bits)
