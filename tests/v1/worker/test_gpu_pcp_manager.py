@@ -643,6 +643,11 @@ def test_profile_partition_locks_workspace_for_worst_case_local_batches(
     )
     assert not profile_batch.is_padding.any()
     assert (profile_batch.input_ids != 0).all()
+    manager.prepare_draft_prefill(dummy, dummy.input_ids)
+    assert manager.draft_prefill_batch is profile_batch
+    if profile_batch.num_tokens_after_padding > profile_batch.num_tokens:
+        tail = profile_batch.input_ids[profile_batch.num_tokens :]
+        assert torch.equal(tail, profile_batch.input_ids[: len(tail)])
 
 
 def test_block_table_rebind_updates_interleave():

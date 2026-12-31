@@ -277,6 +277,7 @@ class PCPManager:
         is_prefilling: np.ndarray,
         query_start_loc_np: np.ndarray,
         padded_num_tokens: int | None = None,
+        route_padding: bool = False,
     ) -> tuple[list[list[QuerySegment]], list[int]]:
         segments_by_rank = self._partition_queries(num_scheduled_tokens, is_prefilling)
         per_rank_num_tokens = [
@@ -304,10 +305,13 @@ class PCPManager:
         gathered_kv_write_mask = np.zeros(num_expanded_tokens, dtype=np.bool_)
         for rank, segments in enumerate(segments_by_rank):
             start = rank * padded_num_tokens
-            end = start + per_rank_num_tokens[rank]
-            padded_gather_idx[start:end] = segment_token_ids(
-                segments, query_start_loc_np
-            )
+            token_ids = segment_token_ids(segments, query_start_loc_np)
+            if route_padding and len(token_ids) > 0:
+                padded_gather_idx[start : start + padded_num_tokens] = np.resize(
+                    token_ids, padded_num_tokens
+                )
+            else:
+                padded_gather_idx[start : start + len(token_ids)] = token_ids
         # Replicated rows contain identical KV, so rank 0 is the canonical
         # writer: assigning in reverse keeps each token's first occurrence.
         hidden_restore_idx[padded_gather_idx[::-1]] = np.arange(
@@ -375,11 +379,27 @@ class PCPManager:
         return self._global_batch
 
     def partition_batch(
+        self, input_batch: InputBatch, batch_desc: "BatchExecutionDescriptor"
+    ) -> InputBatch:
+        padded_num_tokens = None
+        padded_num_reqs = None
+        if batch_desc.cg_mode != CUDAGraphMode.NONE:
+            padded_num_tokens = batch_desc.num_tokens
+            if batch_desc.cg_mode == CUDAGraphMode.FULL:
+                padded_num_reqs = batch_desc.num_reqs
+        return self._partition_batch(
+            input_batch,
+            padded_num_tokens=padded_num_tokens,
+            padded_num_reqs=padded_num_reqs,
+        )
+
+    def _partition_batch(
         self,
         input_batch: InputBatch,
-        batch_desc: "BatchExecutionDescriptor",
         *,
         padded_num_tokens: int | None = None,
+        padded_num_reqs: int | None = None,
+        route_padding: bool = False,
     ) -> InputBatch:
         assert self._input_buffers is not None
         input_buffers = self._input_buffers
@@ -391,18 +411,13 @@ class PCPManager:
         num_computed_tokens = global_batch.num_computed_tokens_np
         is_prefilling = global_batch.is_prefilling_np
 
-        padded_num_reqs = None
-        if batch_desc.cg_mode != CUDAGraphMode.NONE:
-            padded_num_tokens = batch_desc.num_tokens
-            if batch_desc.cg_mode == CUDAGraphMode.FULL:
-                padded_num_reqs = batch_desc.num_reqs
-
         segments_by_rank, per_rank_num_tokens = self._build_batch_layout(
             num_scheduled_tokens,
             num_computed_tokens,
             is_prefilling,
             global_batch.query_start_loc_np,
             padded_num_tokens=padded_num_tokens,
+            route_padding=route_padding,
         )
 
         local_segments = segments_by_rank[self.pcp_rank] or [QuerySegment(0, 0, 0)]
@@ -509,8 +524,8 @@ class PCPManager:
         seq_lens[num_local_reqs:].zero_()
         is_padding = input_buffers.is_padding[:num_local_tokens_padded]
         is_padding[:num_local_tokens].fill_(False)
-        is_padding[num_local_tokens:].fill_(True)
-        if num_local_tokens_padded > num_local_tokens:
+        is_padding[num_local_tokens:].fill_(not route_padding)
+        if not route_padding and num_local_tokens_padded > num_local_tokens:
             input_buffers.input_ids[:num_local_tokens_padded].masked_fill_(
                 is_padding, 0
             )
@@ -619,19 +634,13 @@ class PCPManager:
         """
         if input_batch.has_prefill:
             assert batch_desc is not None
-            padded_num_tokens = self.get_profile_num_tokens(
-                input_batch.num_tokens, input_batch.num_reqs
+            input_batch = self._partition_batch(
+                input_batch,
+                padded_num_tokens=self.get_profile_num_tokens(
+                    input_batch.num_tokens, input_batch.num_reqs
+                ),
+                route_padding=True,
             )
-            local_batch = self.partition_batch(
-                input_batch, batch_desc, padded_num_tokens=padded_num_tokens
-            )
-            num_local = local_batch.num_tokens
-            num_padded = local_batch.num_tokens_after_padding
-            if num_padded > num_local:
-                local_batch.input_ids[num_local:num_padded].copy_(
-                    input_batch.input_ids[: num_padded - num_local]
-                )
-            local_batch.is_padding.fill_(False)
             if dp_sync_state is not None:
                 # Each DP rank runs the same padded PCP shard size. The forward
                 # context and drafter must see that size and prefill semantics.
@@ -639,12 +648,12 @@ class PCPManager:
                     dp_sync_state,
                     num_tokens_across_dp=torch.full_like(
                         dp_sync_state.num_tokens_across_dp,
-                        num_padded,
+                        input_batch.num_tokens_after_padding,
                     ),
                     uniform_token_count=None,
                     max_query_len=None,
                 )
-            return local_batch, dp_sync_state
+            return input_batch, dp_sync_state
 
         input_buffers = self.input_buffers
         num_reqs = input_batch.num_reqs_after_padding
