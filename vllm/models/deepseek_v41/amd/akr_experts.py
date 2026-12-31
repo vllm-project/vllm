@@ -24,17 +24,17 @@ layer's MoE input is MXFP8 codes on every call. The kernel's weights hold the
 routed experts followed by the shared one, and the MegaMoE tensors become views
 of them, so the routed bytes stay single.
 
-`kernel_config.amd_kernels.fused_ep8_fp8_return` (experimental, target
-layers): the calls in the kernel's 128-row tier return the routed rows as
-MXFP8 (`ExpertParallel(fp8_return=True)`); a context that cannot is built
+`kernel_config.amd_kernels.fused_ep8_fp8_return` (experimental, target layers):
+the calls the kernel sizes for 511 or more rows per rank return the routed rows
+as MXFP8 (`ExpertParallel(fp8_return=True)`); a context that cannot is built
 without it. `kernel_config.amd_kernels.fused_ep8_fp4_dispatch` (experimental,
 target layers): the calls above the kernel package's bound (DP-group maximum
 rows per rank, the kernel's rows hint) send the routed rows as MXFP4
 (`ExpertParallel(fp4_dispatch=True)`); a context that cannot is built without
 it. `kernel_config.amd_kernels.fused_ep8_fp4_gemm2` (experimental, with
-`fused_ep8_fp4_dispatch`): those calls also run the routed experts' second
-GEMM as FP4 x FP4 on MXFP4 activations (`ExpertParallel(fp4_gemm2=True)`); a
-context that cannot is built without it.
+`fused_ep8_fp4_dispatch`): those calls also run the routed experts' second GEMM
+as FP4 x FP4 on MXFP4 activations (`ExpertParallel(fp4_gemm2=True)`); a context
+that cannot is built without it.
 """
 
 from typing import Any
@@ -225,7 +225,7 @@ def post_load(model, draft: bool) -> None:
         "amd_kernels fused_ep8 on %d layers, fused shared expert on %d%s%s%s",
         len(layers),
         len(routed_and_shared),
-        ", MXFP8 return in the 128-row tier" if fp8_return else "",
+        ", MXFP8 return" if fp8_return else "",
         ", MXFP4 dispatch" if fp4_dispatch else "",
         ", FP4 x FP4 GEMM2" if fp4_gemm2 else "",
     )
@@ -251,7 +251,7 @@ def _context(
     """`moe.prepare_expert_parallel` for the layers' geometry (a collective:
     every rank gets the same answer from the same static arguments); with
     `shared`, the context whose calls may also run the shared expert; with
-    `fp8_return`, the one whose 128-row-tier calls return MXFP8 rows; with
+    `fp8_return`, the one whose larger calls return MXFP8 rows; with
     `fp4_dispatch`, the one whose calls above its bound send MXFP4 rows; with
     `fp4_gemm2`, whose those calls also run GEMM2 as FP4 x FP4."""
     from amd_kernels.moe import prepare_expert_parallel

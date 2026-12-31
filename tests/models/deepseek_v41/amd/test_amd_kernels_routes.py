@@ -455,10 +455,7 @@ def test_fused_ep8_options_reach_the_target_context(ep_entry, caplog_vllm):
     layers = _fused_ep8_load(**_ALL)
     assert [_asked(c) for c in calls] == [_OPTIONS]
     assert all(e.akr.ep is layers[0].akr.ep for e in layers)
-    assert (
-        "MXFP8 return in the 128-row tier, MXFP4 dispatch, FP4 x FP4 GEMM2"
-        in caplog_vllm.text
-    )
+    assert "MXFP8 return, MXFP4 dispatch, FP4 x FP4 GEMM2" in caplog_vllm.text
 
 
 def test_fused_ep8_options_skip_the_draft(ep_entry):

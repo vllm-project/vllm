@@ -357,7 +357,8 @@ class AmdKernelsConfig:
 
     fused_ep8_fp8_return: bool = False
     """DeepSeek-V4.1 `fused_ep8` route (experimental): the target model's calls
-    in the kernel's 128-row tier (above 512 rows per rank, every rank in it)
+    that the kernel sizes for 511 or more rows per rank on every rank (its
+    128-row tier and the top of its 64-row tier, amd-kernels `FP8_RETURN_FROM`)
     return the routed experts' rows to their token's rank as MXFP8 (E4M3 with
     an E8M0 scale per 32 values) instead of BF16: about half the bytes over
     xGMI, at ~2-2.5% relative RMS error of the MoE output on DeepSeek-V4.1-Flash
