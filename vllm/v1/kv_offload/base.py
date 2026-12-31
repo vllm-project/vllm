@@ -153,6 +153,39 @@ class OffloadingParent(ABC):
         no deferred lookup are skipped.
         """
 
+    @abstractmethod
+    def lookup(
+        self, keys: Sequence[OffloadKey], req_context: ReqContext
+    ) -> Sequence[LookupResult]:
+        """Whether the device holds each of `keys`, one result per key.
+
+        HIT if every block of the chunk is prefix-cached and computed, MISS if
+        not, RETRY if the answer is not available yet; ask again later. RETRY
+        is for an asynchronous parent. Advisory: blocks may be evicted at any
+        time. Callable from any thread under the manager lock; it never waits
+        on the scheduler. Discovery only: no pins.
+        """
+
+    @abstractmethod
+    def request_store(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+    ) -> None:
+        """Ask the parent to store the device copies of `keys` into the manager.
+
+        At its next step, the parent calls
+        `prepare_store(keys, positions, req_context, trigger=StoreTrigger.ON_DEMAND)`
+        with the positions it reads from the device, for the keys the device
+        still holds; a key it does not hold, or whose position it cannot tell,
+        is dropped with no such call and no error. No on_request_keys() report
+        precedes this prepare_store(), and a key the manager declines in it
+        (absent from keys_to_store, including keys_to_retry) is not offered
+        again. `req_context` must name a request the manager keeps tracking
+        until the store completes. Does not call the manager. Scheduler thread
+        only.
+        """
+
 
 class StoreTrigger(Enum):
     """Why the connector asks the manager to store the keys."""
@@ -167,6 +200,8 @@ class StoreTrigger(Enum):
     ON_HANDOFF = "on_handoff"
     # The request is preempted and its GPU blocks are about to be freed.
     ON_PREEMPTION = "on_preemption"
+    # A consumer demanded keys that only the device holds.
+    ON_DEMAND = "on_demand"
 
 
 class OffloadPolicy(Enum):
@@ -589,9 +624,10 @@ class OffloadingManager(ABC):
         loads or stores, such as a prefix that is already on the GPU, and any
         other key it selects for a load or a store. It runs before the
         commit_hits() or prepare_store() that first passes the keys, and before
-        on_request_finished(). A key is reported again only after the request's
-        tokens change. The sequences are valid only during the call, so copy
-        what must outlive it.
+        on_request_finished(), except for an ON_DEMAND store requested through
+        the parent's request_store(), which no report precedes. A key is
+        reported again only after the request's tokens change. The sequences
+        are valid only during the call, so copy what must outlive it.
 
         Args:
             keys: The new keys.
