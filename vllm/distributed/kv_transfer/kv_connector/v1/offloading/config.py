@@ -6,6 +6,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
+    canonical_format_id,
     certify_canonical_layer,
 )
 from vllm.utils.math_utils import cdiv, round_up
@@ -310,6 +311,7 @@ def build_offloading_config(
     # create_worker fails closed on this flag.
     is_parallelism_agnostic = False
     canonical_kv_replicas = 1
+    canonical_format: str | None = None
     if canonical_layout:
         replicated_layout = False
         tp_size = parallel_config.tensor_parallel_size
@@ -319,6 +321,8 @@ def build_offloading_config(
         total_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
         raw_layout = vllm_config.cache_config.kv_cache_layout
         kv_cache_layout = raw_layout if isinstance(raw_layout, str) else None
+        if kv_cache_layout is not None:
+            canonical_format = canonical_format_id(kv_cache_layout)
 
         # Certify per layer, as the mapping derivation does. Shared CPU rows
         # use one canonical_kv_replicas divisor and need uniform writer counts
@@ -428,6 +432,7 @@ def build_offloading_config(
         ),
         replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,
+        canonical_format=canonical_format,
         canonical_kv_replicas=canonical_kv_replicas,
         kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
         default_num_blocks=default_num_blocks,
