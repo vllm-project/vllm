@@ -822,7 +822,9 @@ def qsa_sparse_paged_attention(
 
     paired_sm80 opts into single-request BF16 prefill. Each row must select
     512 distinct complete blocks of four tokens with no padding. Request IDs
-    must be zero and positions must fit the page table.
+    must be zero and positions must fit the page table. Eager calls
+    synchronize to reject invalid selections. During CUDA graph replay,
+    invalid pairs produce zero output for both rows.
     """
     if q.ndim != 3 or k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
         raise ValueError("QSA sparse attention received invalid Q/K/V shapes")
