@@ -160,7 +160,8 @@ class ProducerPushManager:
         tensor: torch.Tensor,
         ready_event: torch.Event | None,
         acquire_source_release: Callable[[], Callable[[], None] | None] | None = None,
-    ) -> None:
+    ) -> bool:
+        bound = False
         with self._lock:
             waiters = self._source_waiters.pop(mm_hash, OrderedDict())
             for transfer_id in waiters:
@@ -174,7 +175,9 @@ class ProducerPushManager:
                 record.source_event = ready_event
                 if acquire_source_release is not None:
                     record.source_release = acquire_source_release()
+                bound = True
         self._wake()
+        return bound
 
     def submit_batches(
         self,
@@ -206,10 +209,20 @@ class ProducerPushManager:
                     grouped.setdefault(key, []).append(record)
             batches = list(grouped.values())
             for records in batches:
-                future = executor.submit(run_batch, records)
-                for record in records:
-                    record.batch_future = future
-                    self._batch_ids[record.spec.transfer_id] = None
+                accepted: Future[bool] = Future()
+                ready = False
+                try:
+                    future = executor.submit(
+                        lambda records=records, accepted=accepted: (
+                            run_batch(records) if accepted.result() else None
+                        )
+                    )
+                    for record in records:
+                        record.batch_future = future
+                        self._batch_ids[record.spec.transfer_id] = None
+                    ready = True
+                finally:
+                    accepted.set_result(ready)
         return pending_event
 
     def resolve_reservations(self, record: ProducerPushRecord) -> list[dict[str, Any]]:
@@ -514,8 +527,18 @@ class ProducerPushManager:
 
     @property
     def pending(self) -> bool:
+        """Whether any push has work in flight.
+
+        A reserved push without its image has none. It waits for its request to
+        be scheduled, which a paused engine does not do.
+        """
         with self._lock:
-            return bool(self._active_ids or self._batch_ids)
+            return bool(self._batch_ids) or any(
+                record.state is not ProducerPushState.WAITING_INPUTS
+                or record.source_tensor is not None
+                or not record.reservation_future.done()
+                for record in map(self._records.__getitem__, self._active_ids)
+            )
 
     def _release_source(self, record: ProducerPushRecord) -> Callable[[], None] | None:
         record.source_tensor = None

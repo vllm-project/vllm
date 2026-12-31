@@ -78,6 +78,11 @@ class ECCPUScheduler:
         self._is_consumer: bool = ec_config.is_ec_consumer
 
         self._region = create_ec_shared_region(vllm_config)
+        # Ray kills workers without running their cleanup, so remove the file
+        # name now that every worker has mapped the region. Other executors keep
+        # it until shutdown: CRIU cannot dump a large file that has no name.
+        if vllm_config.parallel_config.use_ray:
+            self._region.unlink()
         # Block allocator + LRU eviction policy for the shared region.
         ec_events_config = vllm_config.ec_events_config
         self._cache = EmbeddingCache(
@@ -1333,14 +1338,15 @@ class ECCPUScheduler:
     def has_pending_push_work(self) -> bool:
         """Keep the engine stepping so this connector's polls keep running.
 
-        With NIXL enabled the engine tick is the only driver of
+        For instances serving P2P reads, the engine tick is the only driver of
         `ProducerSession.poll_step()`, and a producer's work arrives from a
-        remote consumer, so nothing local would otherwise wake it. Without NIXL
-        this only has to outlive dispatched saves and loads, so the engine can
-        quiesce once the worker has confirmed them. The keep-alive is dropped
-        once shutdown is requested.
+        remote consumer, so nothing local would otherwise wake it. Other
+        instances can idle once pending saves, loads, and consumer reads settle.
+        The keep-alive is dropped once shutdown is requested.
         """
-        keep_alive = self._nixl_enabled and not self._shutdown_requested
+        keep_alive = (
+            self._nixl_enabled and self._is_producer and not self._shutdown_requested
+        )
         # Teardown retains the mapping for quarantined READs that cannot settle.
         # Keep draining ordinary saves, loads, and transfers.
         quarantined = (

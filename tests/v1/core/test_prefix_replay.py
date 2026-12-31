@@ -160,21 +160,24 @@ def test_hit_replays_window_without_reallocating():
         out.num_scheduled_tokens[second.request_id] == NUM_PROMPT_TOKENS - replay_start
     )
 
-    first_blocks = manager.get_blocks(first.request_id).blocks
-    second_blocks = manager.get_blocks(second.request_id).blocks
+    first_blocks = manager.get_block_ids(first.request_id)
+    second_blocks = manager.get_block_ids(second.request_id)
     # The full-attention hit is shared (replayed tokens included); only the
     # tail block is new.
     num_hit_blocks = HIT_TOKENS // BLOCK_SIZE
     assert second_blocks[FULL][:num_hit_blocks] == first_blocks[FULL][:num_hit_blocks]
-    assert all(b.ref_cnt == 2 for b in second_blocks[FULL][:num_hit_blocks])
+    assert all(
+        manager.get_block_ref_count(b) == 2
+        for b in second_blocks[FULL][:num_hit_blocks]
+    )
     assert len(second_blocks[FULL]) == num_hit_blocks + 1
     # The window group never hits: blocks below the window are null, the
     # window (replayed and new tokens) gets fresh blocks.
     num_skipped_blocks = (HIT_TOKENS - WINDOW + 1) // BLOCK_SIZE
-    assert all(b.is_null for b in second_blocks[SWA][:num_skipped_blocks])
+    assert not any(second_blocks[SWA][:num_skipped_blocks])
     num_window_blocks = len(second_blocks[SWA]) - num_skipped_blocks
     assert num_window_blocks == -(-NUM_PROMPT_TOKENS // BLOCK_SIZE) - num_skipped_blocks
-    assert not any(b.is_null for b in second_blocks[SWA][num_skipped_blocks:])
+    assert all(second_blocks[SWA][num_skipped_blocks:])
 
     scheduler.update_from_output(out, _step_output(out, [first, second]))
     assert second.num_computed_tokens == NUM_PROMPT_TOKENS
@@ -238,10 +241,10 @@ def test_state_rebuilt_by_replay_is_not_prefix_cached():
     out = scheduler.schedule()
 
     assert _new_req_data(out, second).replay_start == HIT_TOKENS - WINDOW
-    first_state = scheduler.kv_cache_manager.get_blocks(first.request_id).blocks[2]
-    second_state = scheduler.kv_cache_manager.get_blocks(second.request_id).blocks[2]
-    live = [b for b in second_state if not b.is_null]
-    assert live and not {b.block_id for b in live} & {b.block_id for b in first_state}
+    first_state = scheduler.kv_cache_manager.get_block_ids(first.request_id)[2]
+    second_state = scheduler.kv_cache_manager.get_block_ids(second.request_id)[2]
+    live = set(second_state) - {0}
+    assert live and live.isdisjoint(first_state)
 
 
 def test_replay_only_chunks_make_progress():
@@ -262,7 +265,7 @@ def test_replay_only_chunks_make_progress():
     scheduler.add_request(second)
 
     def full_blocks():
-        return scheduler.kv_cache_manager.get_blocks(second.request_id).blocks[FULL]
+        return scheduler.kv_cache_manager.get_block_ids(second.request_id)[FULL]
 
     scheduled: list[int] = []
     while second.num_computed_tokens < NUM_PROMPT_TOKENS:
@@ -330,9 +333,8 @@ def test_remote_kv_hit_is_taken_in_whole_blocks():
     hit = 3 * BLOCK_SIZE
     assert new_req.replay_start == hit - WINDOW
     assert new_req.num_computed_tokens == hit - WINDOW
-    swa_manager = scheduler.kv_cache_manager.coordinator.single_type_managers[SWA]
-    swa_blocks = scheduler.kv_cache_manager.get_blocks(request.request_id).blocks[SWA]
-    assert swa_blocks[new_req.replay_start // BLOCK_SIZE] is not swa_manager._null_block
+    swa_blocks = scheduler.kv_cache_manager.get_block_ids(request.request_id)[SWA]
+    assert swa_blocks[new_req.replay_start // BLOCK_SIZE] != 0
 
 
 @pytest.mark.parametrize("is_async", [False, True])
@@ -469,18 +471,13 @@ def test_kv_load_zeroing_respects_loaded_groups(is_async, loads_window):
 
     manager = scheduler.kv_cache_manager
     hit_ids = {
-        b.block_id for g in manager.get_blocks(first.request_id).blocks for b in g
+        bid for group in manager.get_block_ids(first.request_id) for bid in group
     }
-    swa_blocks = manager.get_blocks(request.request_id).blocks[SWA]
-    assert any(
-        not b.is_null and b.block_id not in hit_ids
-        for b in swa_blocks[: local // BLOCK_SIZE]
-    )
+    swa_blocks = manager.get_block_ids(request.request_id)[SWA]
+    assert any(bid and bid not in hit_ids for bid in swa_blocks[: local // BLOCK_SIZE])
     zeroed = set(out.new_block_ids_to_zero or ())
-    for group_id, blocks in enumerate(manager.get_blocks(request.request_id).blocks):
-        new_ids = {
-            b.block_id for b in blocks if not b.is_null and b.block_id not in hit_ids
-        }
+    for group_id, blocks in enumerate(manager.get_block_ids(request.request_id)):
+        new_ids = set(blocks) - hit_ids - {0}
         assert new_ids
         if is_async and (group_id == FULL or loads_window):
             assert not new_ids & zeroed
