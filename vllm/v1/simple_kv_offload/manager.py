@@ -839,6 +839,18 @@ class SimpleCPUOffloadScheduler:
             resolved_hashes[block_idx], group_id
         )
 
+    def _is_reallocated(
+        self, gpu_block_id: int, expected_hash: BlockHashWithGroupId
+    ) -> bool:
+        """Whether the block is cached under another key than `expected_hash`.
+
+        The table keeps the ID of a page that left the sliding window, and the
+        block may since hold another position, group or request.
+        """
+        assert self._kv_cache_manager is not None
+        block_hash = self._kv_cache_manager.get_block_hash_info(gpu_block_id).block_hash
+        return block_hash is not None and block_hash != expected_hash
+
     def _select_eager_blocks_to_store(
         self,
         state: StoreRequestState,
@@ -851,9 +863,6 @@ class SimpleCPUOffloadScheduler:
         """Return confirmed eager blocks, cursor advances, and event metadata."""
         assert self._kv_cache_manager is not None
         gpu_block_ids: list[int] = []
-        # A block table can repeat a GPU block (e.g. SWA reuse), and in-flight
-        # tracking only covers earlier requests.
-        selected_gpu_block_ids: set[int] = set()
         advanced_per_group = [0] * len(self.cpu_kv_cache_config.kv_cache_groups)
         block_meta: list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None = (
             [] if self.enable_kv_cache_events else None
@@ -887,7 +896,9 @@ class SimpleCPUOffloadScheduler:
             secondary_mm_idx = 0
             start = state.num_stored_blocks[g]
             for i, gpu_block_id in enumerate(group_gpu_ids[start:ready], start=start):
-                if gpu_block_id == NULL_BLOCK_ID:
+                if gpu_block_id == NULL_BLOCK_ID or self._is_reallocated(
+                    gpu_block_id, make_block_hash_with_group_id(resolved_hashes[i], g)
+                ):
                     # Sliding-window groups null pages that left the window
                     # before the connector sees the block table, but the
                     # retained prefix-cache tail stays hashed in the GPU free
@@ -901,8 +912,7 @@ class SimpleCPUOffloadScheduler:
                     gpu_block_id
                 ).block_hash
                 if (
-                    gpu_block_id in selected_gpu_block_ids
-                    or self._classify_store_candidate(gpu_block_id, primary_block_hash)
+                    self._classify_store_candidate(gpu_block_id, primary_block_hash)
                     is not _StoreAdmission.READY
                 ):
                     advanced_per_group[g] += 1
@@ -910,7 +920,6 @@ class SimpleCPUOffloadScheduler:
                 if len(gpu_block_ids) >= num_free:
                     break
                 assert primary_block_hash is not None
-                selected_gpu_block_ids.add(gpu_block_id)
                 gpu_block_ids.append(gpu_block_id)
                 advanced_per_group[g] += 1
                 if block_meta is not None:

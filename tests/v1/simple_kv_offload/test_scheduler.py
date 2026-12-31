@@ -1370,6 +1370,39 @@ def test_eager_intra_request_dedup_swa_reuse() -> None:
     assert len(meta.store_cpu_blocks) == len(meta.store_gpu_blocks)
 
 
+def test_eager_skips_block_reallocated_to_another_request() -> None:
+    """A page that left the window can belong to another request by store time."""
+    fix = make_scheduler(num_cpu_blocks=16, num_gpu_blocks=8, lazy=False)
+    sched, pool = fix.scheduler, fix.gpu_block_pool
+    req = make_request(num_blocks=4)
+    kv_blocks = _alloc_and_register(fix, req, num_blocks=4)
+    sched.update_state_after_alloc(req, kv_blocks, num_external_tokens=0)
+    block_ids = kv_blocks.get_block_ids()[0]
+
+    # The first page is freed, evicted and cached again for another request.
+    reallocated = pool.blocks[block_ids[0]]
+    pool.free_blocks([reallocated])
+    assert reallocated in pool.get_new_blocks(pool.get_num_free_blocks())
+    other = make_request(num_blocks=1)
+    pool.cache_full_blocks(
+        request=other,
+        blocks=[reallocated],
+        num_cached_blocks=0,
+        num_full_blocks=1,
+        block_size=BLOCK_SIZE,
+        kv_cache_group_id=0,
+    )
+
+    req.num_computed_tokens = 4 * BLOCK_SIZE
+    meta = sched.build_connector_meta(
+        make_scheduler_output(
+            {req.request_id: req.num_computed_tokens},
+            new_reqs={req.request_id: (block_ids,)},
+        )
+    )
+    assert meta.store_gpu_blocks == block_ids[1:]
+
+
 # ---------------------------------------------------------------------------
 # Test 2c: Lazy duplicate store is skipped
 # ---------------------------------------------------------------------------
