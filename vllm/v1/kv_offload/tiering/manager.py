@@ -1322,7 +1322,8 @@ class TieringOffloadingManager(OffloadingManager):
         promotes = False
         only_new_promotions = True
         first_without_space = None
-        for key in sorted(position_of, key=position_of.__getitem__):
+        keys = sorted(position_of, key=position_of.__getitem__)
+        for key in keys:
             evictable = self.primary_tier.is_evictable(key)
             if evictable is None:
                 promotes = True
@@ -1334,7 +1335,7 @@ class TieringOffloadingManager(OffloadingManager):
             if first_without_space is None and promotes and num_needed > num_free:
                 first_without_space = key
         return NoSpace(
-            max_position=position_of[first_without_space or key] - 1,
+            max_position=position_of[first_without_space or keys[-1]] - 1,
             max_num_keys=num_free if only_new_promotions else None,
         )
 

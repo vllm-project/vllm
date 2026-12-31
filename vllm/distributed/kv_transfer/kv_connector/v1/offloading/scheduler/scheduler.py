@@ -1192,7 +1192,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         *,
         probe: _LookupProbe,
     ) -> int | None:
-        """Plan and walk one admission in at most seven manager calls."""
+        """Plan one admission in a single walk of at most seven manager calls."""
         req_context = req_status.make_req_context()
         results = probe.results
         self._prefetch_lookup(
@@ -1694,13 +1694,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 return result
             # Walk again below the first chunk without space, which may end past
             # this hit. Only a partial tail can end inside it without reading it.
+            # Another request may have pinned that tail, so no key limit applies.
             end = min(result.max_position, end - 1)
             if not self.config.supports_partial_tail:
                 groups = self.config.kv_group_configs
                 end = round_down(end, min(group.tokens_per_chunk for group in groups))
-            if result.max_num_keys is not None:
-                # The windows below that chunk need space too.
-                end = self._largest_load_of(req_status, end, result.max_num_keys)
+                if result.max_num_keys is not None:
+                    # The windows below that chunk need space too.
+                    end = self._largest_load_of(req_status, end, result.max_num_keys)
             max_num_new_tokens = end - start
 
     def _recommit_pending_plan(

@@ -2751,6 +2751,41 @@ def test_refused_commit_loads_the_primary_tier_hit(commit_readable_hits):
 
 
 @pytest.mark.cpu_test
+def test_refused_load_retries_a_partial_tail_that_is_already_pinned():
+    """The retry at 28 reads two keys that the refused load to 44 did not. Another
+    request has pinned both, so the only free slot is enough."""
+    scheduler = _make_partial_tail_scheduler()
+    request, _ = _make_anchored_partial_tail_request(scheduler, {}, num_tokens=46)
+    pinned = _resident_lookup({0: {b"h6"}, 1: {b"h6"}})
+    secondary = _resident_lookup({0: {b"h3", b"h7", b"h10"}, 1: {b"h10"}})
+
+    def lookup(key, req_context):
+        if secondary(key, req_context) is LookupResult.HIT:
+            return LookupResult.HIT_PENDING
+        return pinned(key, req_context)
+
+    def commit_hits(keys, positions, req_context):
+        need_slot = sorted(
+            position
+            for position, key in zip(positions, keys)
+            if pinned(key, req_context) is not LookupResult.HIT
+        )
+        if len(need_slot) > 1:
+            return NoSpace(need_slot[1] - 1, max_num_keys=1)
+        return CommittedHits(dict.fromkeys(keys, CacheHitSource.DISK), readable=False)
+
+    manager = scheduler.manager
+    _as_mock(manager.lookup).side_effect = _as_batched(lookup)
+    commit = _as_mock(manager.commit_hits)
+    commit.side_effect = commit_hits
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+    refused, committed = commit.call_args_list
+    assert sorted(refused.args[1]) == [16, 32, 44, 44]
+    assert sorted(committed.args[1]) == [16, 28, 28]
+
+
+@pytest.mark.cpu_test
 def test_committed_set_must_be_readable_before_the_hit_is_reported():
     """A committed key the walk saw pending defers the request without any
     extra lookup; the plan is then committed again, not re-walked, until the
