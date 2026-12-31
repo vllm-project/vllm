@@ -8,6 +8,7 @@ PrometheusInstrumentatorMiddleware before being caught by ServerErrorMiddleware.
 """
 
 from argparse import Namespace
+from http import HTTPStatus
 
 import httpx
 import pytest
@@ -16,8 +17,12 @@ from prometheus_client import CollectorRegistry
 
 from vllm.entrypoints.launchers.api_server.entry import build_app
 from vllm.exceptions import (
+    GracefulHTTPError,
+    RetryableRequestError,
+    VLLMClientError,
     VLLMNotFoundError,
     VLLMServerError,
+    VLLMUnprocessableEntityError,
     VLLMValidationError,
 )
 
@@ -117,6 +122,22 @@ def app(registry):
     async def raise_runtime_error():
         raise RuntimeError("unexpected server error")
 
+    @app.get("/raise_vllm_client_error")
+    async def raise_vllm_client_error():
+        raise VLLMClientError("bad client request")
+
+    @app.get("/raise_vllm_unprocessable_entity_error")
+    async def raise_vllm_unprocessable_entity_error():
+        raise VLLMUnprocessableEntityError("cannot process image URL")
+
+    @app.get("/raise_graceful_http_error_429")
+    async def raise_graceful_http_error_429():
+        raise GracefulHTTPError("rate limit exceeded", HTTPStatus.TOO_MANY_REQUESTS)
+
+    @app.get("/raise_retryable_request_error")
+    async def raise_retryable_request_error():
+        raise RetryableRequestError("request failed; please retry")
+
     @app.get("/success")
     async def success():
         return {"status": "ok"}
@@ -158,6 +179,10 @@ def _get_http_requests_total(registry, method: str, handler: str):
         ("/raise_overflow_error", "4xx", 400, {}),
         ("/raise_not_implemented_error", "5xx", 501, {}),
         ("/raise_runtime_error", "5xx", 500, {}),
+        ("/raise_vllm_client_error", "4xx", 400, {}),
+        ("/raise_vllm_unprocessable_entity_error", "4xx", 422, {}),
+        ("/raise_graceful_http_error_429", "4xx", 429, {}),
+        ("/raise_retryable_request_error", "5xx", 503, {}),
         ("/success", "2xx", 200, {}),
     ],
     ids=[
@@ -172,6 +197,10 @@ def _get_http_requests_total(registry, method: str, handler: str):
         "OverflowError->4xx",
         "NotImplementedError->5xx",
         "RuntimeError->5xx",
+        "VLLMClientError->4xx",
+        "VLLMUnprocessableEntityError->4xx",
+        "GracefulHTTPError(429)->4xx",
+        "RetryableRequestError->5xx",
         "success->2xx",
     ],
 )
