@@ -26,6 +26,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_tri
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.candidates import (  # noqa: E501
     StoreCandidates,
     add_store_job,
+    decode_alignment,
     final_swa_tail_start_chunk,
     select_store_candidates,
 )
@@ -64,6 +65,9 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         events_tracker: OffloadingEventsTracker,
     ):
         super().__init__(config, events_tracker)
+        self._decode_alignments = tuple(
+            decode_alignment(config, group) for group in config.kv_group_configs
+        )
         # req_id -> per group, the index of the next chunk to offer.
         self._next_stored_chunk_idxs: dict[ReqId, list[int]] = {}
         # Finished requests whose unstored tail is still offered.
@@ -145,7 +149,10 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             return 0
         # The final SWA tail at finish can start below the stored progress.
         tail_start = final_swa_tail_start_chunk(
-            self._config, req_status, config_group_idx
+            self._config,
+            req_status,
+            config_group_idx,
+            self._decode_alignments[config_group_idx],
         )
         if tail_start is None:
             return next_idxs[config_group_idx]
