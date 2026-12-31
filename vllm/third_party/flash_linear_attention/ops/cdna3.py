@@ -128,7 +128,10 @@ def _recompute_w_u_warmup_inputs(
     return dict(
         k=TritonWarmupTensor(dtype, shape=(1, BT, Hg, K)),
         v=TritonWarmupTensor(dtype, shape=(1, BT, H, V)),
-        beta=TritonWarmupTensor(dtype, shape=(1, BT, H)),
+        beta=WarmupChoices(
+            TritonWarmupTensor(dtype, shape=(1, BT, H)),
+            TritonWarmupTensor(torch.float32, shape=(1, BT, H)),
+        ),
         w=TritonWarmupTensor(dtype, shape=(1, BT, H, K)),
         u=TritonWarmupTensor(dtype, shape=(1, BT, H, V)),
         A=TritonWarmupTensor(dtype, shape=(1, BT, H, BT)),

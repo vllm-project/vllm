@@ -237,6 +237,12 @@ class KVConnectorBase_V1(ABC):
         """
         return False
 
+    def can_skip_mamba_prefill_checkpoints(self, request: "Request") -> bool:
+        """Whether the scheduler may skip intermediate Mamba prefix-cache
+        checkpoint splits for a synchronous external-KV load completing prefill
+        in a single forward step. Defaults to False."""
+        return False
+
     @classmethod
     def supports_lookahead_block_hashes(
         cls, kv_transfer_config: "KVTransferConfig"

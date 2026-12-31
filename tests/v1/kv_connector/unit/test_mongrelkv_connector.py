@@ -292,6 +292,9 @@ def _make_qwen4_page(
     n_pos: int = 8,
     kv_type: HybridKvType = HybridKvType.F16,
     head_dim: int = 64,
+    n_kv_heads: int = 2,
+    idx_hd: int = 2,
+    idx_kpool: int = 2,
     gdn_nv: int = 4,
     gdn_dk: int = 8,
     gdn_dv: int = 8,
@@ -302,10 +305,10 @@ def _make_qwen4_page(
         n_layers=2,
         n_qsa=1,
         n_gdn=1,
-        n_kv_heads=2,
+        n_kv_heads=n_kv_heads,
         head_dim=head_dim,
-        idx_hd=2,
-        idx_kpool=2,
+        idx_hd=idx_hd,
+        idx_kpool=idx_kpool,
         ple_index=0,
         hc=2,
         gdn_nk=2,
@@ -333,7 +336,7 @@ def _make_qwen4_page(
         k_bytes = _make_q8_0_kv_bytes(k_f32)
         v_bytes = _make_q8_0_kv_bytes(v_f32)
 
-    pool_stride = 2
+    pool_stride = idx_kpool
     n_pool = n_pos // pool_stride
     ring_el = hdr.indexer_ring_elements()
     pooled_el = n_pool * hdr.idx_hd
@@ -12659,3 +12662,788 @@ def test_long_context_capacity_profile_config_and_codecs(
     c_small = MongrelKVConnector(cfg_small, KVConnectorRole.SCHEDULER, kv_cfg)
     assert c_small._max_page_bytes == 16 * 1024 * 1024
     assert c_small._max_inline_bytes == 16 * 1024 * 1024
+
+
+def test_mamba_prefill_checkpoint_split_bypass_for_mhsp_loads(tmp_path: Path):
+    """Non-aligned MHSP external loads complete suffix prefill in a single
+    scheduled step instead of forcing intermediate Mamba block-boundary splits,
+    while preserving budget caps, dual-block hydration, and ordinary APC."""
+    block_size = 16
+    n_pos = 7  # intentionally mid-block (not a multiple of block_size=16)
+    page = _make_qwen4_page(
+        n_pos=n_pos,
+        kv_type=HybridKvType.Q8_0,
+        head_dim=64,
+        gdn_nv=4,
+        gdn_dk=8,
+        gdn_dv=16,
+        has_mtp=0,
+    )
+    mhsp_bytes = page.encode(HybridRecurrentQuant.INT8_G32)
+    (tmp_path / "midblock.mhsp").write_bytes(mhsp_bytes)
+
+    cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=block_size,
+    )
+    hdr = page.header
+    attn_spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=hdr.n_kv_heads,
+        head_size=hdr.head_dim,
+        dtype=torch.bfloat16,
+    )
+    gdn_spec = MambaSpec(
+        block_size=block_size,
+        shapes=((hdr.gdn_dconv - 1, hdr.gdn_c), (hdr.gdn_nv, hdr.gdn_dv, hdr.gdn_dk)),
+        dtypes=(torch.float32, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    max_page = max(attn_spec.page_size_bytes, gdn_spec.page_size_bytes)
+    if attn_spec.page_size_bytes < max_page:
+        attn_spec = replace(attn_spec, page_size_padded=max_page)
+    if gdn_spec.page_size_bytes < max_page:
+        gdn_spec = replace(gdn_spec, page_size_padded=max_page)
+
+    groups = [
+        make_kv_cache_group(
+            ["model.layers.0.self_attn"], attn_spec, manager_cls=FullAttentionManager
+        ),
+        make_kv_cache_group(
+            ["model.layers.1.linear_attn"],
+            gdn_spec,
+            manager_config=MambaManager.config(enable_prefix_caching=True),
+        ),
+    ]
+    kv_cfg, kv_caches = allocate_kv_caches(cfg, groups, num_blocks=32, device="cpu")
+    sched = _make_hybrid_scheduler(cfg, kv_cfg)
+    worker = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(kv_caches)
+
+    # Suffix spans 38 tokens (7 -> 45, crossing Mamba block boundaries 16 & 32).
+    suffix_ids = list(range(100, 138))
+    req = _create_request_with_tokens(
+        page.tok_hist.tolist() + suffix_ids, max_tokens=1, block_size=block_size
+    )
+    req.kv_transfer_params = {"mongrel_kv_page": "midblock.mhsp"}
+    sched.add_request(req)
+    assert sched.connector.can_skip_mamba_prefill_checkpoints(req)
+
+    sched_out = sched.schedule()
+    assert sched_out.num_scheduled_tokens[req.request_id] == len(suffix_ids)
+    meta = sched_out.kv_connector_metadata
+    assert meta is not None and len(meta.loads) == 1
+    assert meta.loads[0].first_step_end_token == n_pos + len(suffix_ids)
+
+    # Hydrate and verify BOTH column 0 (src) and column 2 (running block for 45)
+    # received the injected GDN state (crossing columns 0 -> 2 cleanly).
+    worker.bind_connector_metadata(meta)
+    worker.start_load_kv(_make_dummy_forward_context())
+    xfer = worker.get_transfer_results(set())
+    worker.clear_connector_metadata()
+    assert xfer.failed_sync_recving == set()
+
+    gdn_blks = sched_out.scheduled_new_reqs[0].block_ids[1]
+    assert len(gdn_blks) == 3  # cols 0, 1(null), 2
+    assert gdn_blks[1] == 0  # skipped middle column is null
+    assert gdn_blks[0] > 0 and gdn_blks[2] > 0
+    gdn_views = gdn_spec.split_states(kv_caches["model.layers.1.linear_attn"])
+    assert torch.allclose(gdn_views[1][gdn_blks[0]], gdn_views[1][gdn_blks[2]])
+
+    # Ordinary non-MongrelKV request must NOT trigger the bypass.
+    req_plain = _create_request_with_tokens(
+        list(range(200, 245)), max_tokens=1, block_size=block_size
+    )
+    sched.add_request(req_plain)
+    assert not sched.connector.can_skip_mamba_prefill_checkpoints(req_plain)
+
+    # Shared-prefix junction strictly inside (start, end) MUST still stop cleanly.
+    req_junc = _create_request_with_tokens(
+        page.tok_hist.tolist() + list(range(300, 338)),
+        max_tokens=1,
+        block_size=block_size,
+    )
+    req_junc.kv_transfer_params = {"mongrel_kv_page": "midblock.mhsp"}
+    req_junc.shared_prefix_boundary = 24  # strictly inside (7, 45)
+    sched.add_request(req_junc)
+    assert sched.connector.can_skip_mamba_prefill_checkpoints(req_junc)
+    split = sched._mamba_block_aligned_split(
+        req_junc,
+        num_new_tokens=38,
+        num_new_local_computed_tokens=0,
+        num_external_computed_tokens=n_pos,
+    )
+    assert n_pos + split < n_pos + 38
+
+
+@pytest.mark.parametrize("n_pos", [8, 9, 10, 11])
+@pytest.mark.parametrize("kv_type", [HybridKvType.F16, HybridKvType.Q8_0])
+def test_vllm_mtp_sidecar_codec_and_security_fail_closed(
+    n_pos: int, kv_type: HybridKvType
+):
+    """VMTP v1 binary codec round-trips all 4 P % 4 residues (F16 & Q8_0,
+    with and without indexer) and fails closed on every corruption vector."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
+        VllmMtpSidecar,
+        decode_vllm_mtp_sidecar,
+        encode_hybrid_kv_tensor,
+        encode_vllm_mtp_sidecar,
+    )
+
+    n_valid = n_pos - 1
+    n_kv_heads, head_dim = 2, 64
+    idx_hd, idx_kpool = 32, 4
+    n_groups = n_valid // idx_kpool
+    n_open = n_valid - n_groups * idx_kpool
+    rng = np.random.default_rng(1000 + n_pos)
+    k_f32 = rng.standard_normal((n_valid, n_kv_heads, head_dim)).astype(np.float32)
+    v_f32 = rng.standard_normal((n_valid, n_kv_heads, head_dim)).astype(np.float32)
+    comp = rng.standard_normal((n_groups, idx_hd)).astype(np.float32)
+    open_raw = rng.standard_normal((n_open, idx_hd)).astype(np.float32)
+
+    sc = VllmMtpSidecar(
+        parent_mhsp_sha256=bytes([0x11]) * 32,
+        prefix_token_sha256=bytes([0x22]) * 32,
+        model_fingerprint=bytes([0x33]) * 32,
+        adapter_fingerprint=bytes([0x44]) * 32,
+        n_pos=n_pos,
+        n_valid_tokens=n_valid,
+        n_kv_heads=n_kv_heads,
+        head_dim=head_dim,
+        kv_type=kv_type,
+        has_indexer=True,
+        idx_hd=idx_hd,
+        idx_kpool=idx_kpool,
+        n_complete_groups=n_groups,
+        n_open_raw=n_open,
+        k_bytes=encode_hybrid_kv_tensor(k_f32, kv_type),
+        v_bytes=encode_hybrid_kv_tensor(v_f32, kv_type),
+        compressed_f32=comp,
+        open_raw_f32=open_raw,
+    )
+    blob = encode_vllm_mtp_sidecar(sc)
+    dec = decode_vllm_mtp_sidecar(blob, validate_numeric=True)
+    assert dec.n_pos == n_pos and dec.n_valid_tokens == n_valid
+    assert dec.n_complete_groups == n_groups and dec.n_open_raw == n_open
+    assert dec.k_bytes == sc.k_bytes and dec.v_bytes == sc.v_bytes
+    assert dec.compressed_f32 is not None and np.array_equal(dec.compressed_f32, comp)
+    assert dec.open_raw_f32 is not None and np.array_equal(dec.open_raw_f32, open_raw)
+
+    # Flipped byte fails SHA-256 trailer check
+    tampered = bytearray(blob)
+    tampered[20] ^= 0x01
+    with pytest.raises(MongrelKVSecurityError, match="SHA-256"):
+        decode_vllm_mtp_sidecar(bytes(tampered))
+
+    # Truncated & trailing bytes fail closed
+    with pytest.raises(MongrelKVCodecError):
+        decode_vllm_mtp_sidecar(blob[:64])
+    with pytest.raises(MongrelKVSecurityError):
+        decode_vllm_mtp_sidecar(blob + b"\x00")
+
+    # Also verify has_indexer=False round-trip
+    sc_no_idx = VllmMtpSidecar(
+        parent_mhsp_sha256=bytes([0x11]) * 32,
+        prefix_token_sha256=bytes([0x22]) * 32,
+        model_fingerprint=bytes([0x33]) * 32,
+        adapter_fingerprint=bytes([0x44]) * 32,
+        n_pos=n_pos,
+        n_valid_tokens=n_valid,
+        n_kv_heads=n_kv_heads,
+        head_dim=head_dim,
+        kv_type=kv_type,
+        has_indexer=False,
+        idx_hd=0,
+        idx_kpool=0,
+        n_complete_groups=0,
+        n_open_raw=0,
+        k_bytes=sc.k_bytes,
+        v_bytes=sc.v_bytes,
+        compressed_f32=None,
+        open_raw_f32=None,
+    )
+    dec_no_idx = decode_vllm_mtp_sidecar(
+        encode_vllm_mtp_sidecar(sc_no_idx), validate_numeric=True
+    )
+    assert not dec_no_idx.has_indexer
+    assert dec_no_idx.compressed_f32 is None and dec_no_idx.open_raw_f32 is None
+
+    # Non-finite indexer fails closed on encode
+    if n_groups > 0:
+        bad_comp = comp.copy()
+        bad_comp[0, 0] = np.nan
+        with pytest.raises(MongrelKVCodecError, match="non-finite"):
+            encode_vllm_mtp_sidecar(replace(sc, compressed_f32=bad_comp))
+
+
+@pytest.mark.parametrize("n_pos", [12, 13, 14, 15])
+def test_qwen4_mtp_sidecar_e2e_capture_cold_hydrated_and_poison(
+    tmp_path: Path, n_pos: int
+):
+    """End-to-end Qwen4 MTP sidecar capture + cold load + hydrated-cache hit
+    across all 4 P % 4 residues:
+    - Parent .mhsp remains 100% normative has_mtp=0.
+    - Draft KV [0..P-2], compressed QSA [0..complete_groups-1], and open-group
+      raw QSA ring [open_start..P-2] (with packed MRoPE) are restored accurately.
+    - Boundary slot P-1, incomplete compressed group, and all unused raw ring
+      slots are strictly zeroed even when destination blocks are pre-poisoned.
+    - enable_mtp_sidecar=False and missing sidecar fall back to zeroed draft;
+      corrupted/mismatched/symlinked sidecars fail closed."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
+        VLLM_MTP_SIDECAR_SUFFIX,
+        decode_any_page,
+    )
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
+
+    block_size = 8
+    idx_hd = 16
+    idx_kpool = 4
+    raw_cap = 8
+    head_dim = 32
+    n_kv_heads = 2
+    num_spec = 3
+
+    page = _make_qwen4_page(
+        n_pos=n_pos,
+        kv_type=HybridKvType.F16,
+        head_dim=head_dim,
+        n_kv_heads=n_kv_heads,
+        idx_hd=idx_hd,
+        idx_kpool=idx_kpool,
+        has_mtp=0,
+    )
+    hdr = page.header
+    cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "allowed_capture_dirs": [str(tmp_path)],
+        },
+        block_size=block_size,
+    )
+    cfg.speculative_config = _make_real_mtp_spec_config(
+        method="mtp", num_speculative_tokens=num_spec
+    )
+
+    attn_spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=n_kv_heads,
+        head_size=head_dim,
+        dtype=torch.bfloat16,
+    )
+    comp_spec = MLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=idx_hd,
+        dtype=torch.bfloat16,
+        tokens_per_state=idx_kpool,
+        cache_role=SparseCacheRole.INDEXER,
+    )
+    rope_off = ((idx_hd + 3) // 4) * 4
+    raw_head_size = rope_off + 12
+    raw_spec = AttentionSpec(
+        block_size=raw_cap,
+        num_kv_heads=1,
+        head_size=raw_head_size,
+        head_size_v=0,
+        dtype=torch.bfloat16,
+    )
+    gdn_l = hdr.gdn_dconv - 1
+    gdn_spec = MambaSpec(
+        block_size=block_size,
+        shapes=((gdn_l + num_spec, hdr.gdn_c), (hdr.gdn_nv, hdr.gdn_dv, hdr.gdn_dk)),
+        dtypes=(torch.float32, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    max_page = max(
+        attn_spec.page_size_bytes,
+        comp_spec.page_size_bytes,
+        raw_spec.page_size_bytes,
+        gdn_spec.page_size_bytes,
+    )
+    attn_spec = replace(attn_spec, page_size_padded=max_page)
+    comp_spec = replace(comp_spec, page_size_padded=max_page)
+    raw_spec = replace(raw_spec, page_size_padded=max_page)
+    gdn_spec = replace(gdn_spec, page_size_padded=max_page)
+
+    full_mgr = FullAttentionManager.config()
+    circ_mgr = CircularBufferManager.config()
+    groups = [
+        KVCacheGroup.from_layers(
+            {
+                "model.layers.0.self_attn": KVCacheLayerConfig(
+                    full_mgr, attn_spec, is_draft=False
+                ),
+                "mtp.layers.0.self_attn": KVCacheLayerConfig(
+                    full_mgr, attn_spec, is_draft=True
+                ),
+            }
+        ),
+        KVCacheGroup.from_layers(
+            {
+                "model.layers.0.self_attn.indexer.compressed_k_cache": (
+                    KVCacheLayerConfig(full_mgr, comp_spec, is_draft=False)
+                ),
+                "mtp.layers.0.self_attn.indexer.compressed_k_cache": (
+                    KVCacheLayerConfig(full_mgr, comp_spec, is_draft=True)
+                ),
+            }
+        ),
+        KVCacheGroup.from_layers(
+            {
+                "model.layers.0.self_attn.indexer.raw_k_cache": KVCacheLayerConfig(
+                    circ_mgr, raw_spec, is_draft=False
+                ),
+                "mtp.layers.0.self_attn.indexer.raw_k_cache": KVCacheLayerConfig(
+                    circ_mgr, raw_spec, is_draft=True
+                ),
+            }
+        ),
+        make_kv_cache_group(
+            ["model.layers.1.linear_attn"],
+            gdn_spec,
+            manager_config=MambaManager.config(enable_prefix_caching=True),
+        ),
+    ]
+    kv_cfg, kv_caches = allocate_kv_caches(cfg, groups, num_blocks=48, device="cpu")
+    worker = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(kv_caches)
+
+    # Seed source blocks with DISJOINT physical block IDs per KV group
+    # (unified hybrid KV cache shares the physical page pool across groups)
+    # and poison slot P-1 / incomplete compressed group / non-open raw slots
+    # to prove they are NEVER captured or restored.
+    src_blks = ((1, 2), (3, 4), (5,), (6, 7))
+    kv_caches["model.layers.0.self_attn"].zero_()
+    kv_caches["model.layers.0.self_attn.indexer.compressed_k_cache"].zero_()
+    kv_caches["model.layers.0.self_attn.indexer.raw_k_cache"].zero_()
+    kv_caches["model.layers.1.linear_attn"].zero_()
+
+    draft_kv = kv_caches["mtp.layers.0.self_attn"]
+    draft_comp = kv_caches["mtp.layers.0.self_attn.indexer.compressed_k_cache"]
+    draft_raw = kv_caches["mtp.layers.0.self_attn.indexer.raw_k_cache"]
+    draft_kv.zero_()
+    draft_comp.zero_()
+    draft_raw.zero_()
+
+    n_valid = n_pos - 1
+    n_groups = n_valid // idx_kpool
+    open_start = n_groups * idx_kpool
+    exp_draft_kv: dict[int, torch.Tensor] = {}
+    for p in range(n_pos):
+        b = src_blks[0][p // block_size]
+        s = p % block_size
+        val = torch.full(
+            (n_kv_heads, 2 * head_dim),
+            777.0 if p == n_pos - 1 else float(p + 1) * 0.25,
+            dtype=torch.bfloat16,
+        )
+        draft_kv[b, :, s, :] = val
+        if p < n_valid:
+            exp_draft_kv[p] = val.clone()
+
+    num_comp_states = int(comp_spec.num_states)
+    exp_draft_comp: dict[int, torch.Tensor] = {}
+    for g in range(n_groups + 1):
+        b = src_blks[1][g // num_comp_states]
+        s = g % num_comp_states
+        cval = torch.full(
+            (1, idx_hd),
+            888.0 if g == n_groups else float(g + 1) * 0.5,
+            dtype=torch.bfloat16,
+        )
+        draft_comp[b, :, s, :] = cval
+        if g < n_groups:
+            exp_draft_comp[g] = cval.clone()
+
+    exp_draft_raw: dict[int, torch.Tensor] = {}
+    src_raw_blk = src_blks[2][0]
+    draft_raw[src_raw_blk].fill_(555.0)
+    for p in range(open_start, n_valid):
+        slot = p % raw_cap
+        rval = torch.full((idx_hd,), float(p + 10) * 0.125, dtype=torch.bfloat16)
+        draft_raw[src_raw_blk, 0, slot, :idx_hd] = rval
+        exp_draft_raw[p] = rval.clone()
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector import (
+        MongrelKVCaptureTask,
+    )
+
+    cap_task = MongrelKVCaptureTask(
+        req_id=f"cap-{n_pos}",
+        page_format="mhsp",
+        start_token=0,
+        n_tokens=n_pos,
+        block_ids_by_group=src_blks,
+        output_path="cap.mhsp",
+        kv_type="f16",
+        recurrent_quant="int8_g32",
+        tmax=64,
+        tok_hist=tuple(page.tok_hist.tolist()),
+        model_fingerprint=page.envelope.model_fingerprint,
+        tokenizer_fingerprint=page.envelope.tokenizer_fingerprint,
+        adapter_fingerprint=page.envelope.adapter_fingerprint,
+        hidden=hdr.hidden,
+        vocab=hdr.vocab,
+        hc=hdr.hc,
+        ple_conv_k=hdr.ple_conv_k,
+        ple_ngram=hdr.ple_ngram,
+        idx_hd=idx_hd,
+        idx_kpool=idx_kpool,
+        gdn_nk=hdr.gdn_nk,
+        gdn_nv=hdr.gdn_nv,
+        gdn_dk=hdr.gdn_dk,
+        gdn_dv=hdr.gdn_dv,
+        gdn_dconv=hdr.gdn_dconv,
+    )
+    cap_res = worker._execute_capture_task(cap_task)
+    parent_path = tmp_path / "cap.mhsp"
+    sidecar_path = tmp_path / f"cap.mhsp{VLLM_MTP_SIDECAR_SUFFIX}"
+    assert parent_path.exists() and sidecar_path.exists()
+    assert cap_res["mtp_sidecar_sha256"] == compute_sha256_hex(
+        sidecar_path.read_bytes()
+    )
+
+    # Parent MHSP must remain 100% normative has_mtp=0!
+    parent_dec = decode_any_page(parent_path.read_bytes())
+    assert isinstance(parent_dec, Qwen4StatePage)
+    assert parent_dec.header.has_mtp == 0
+
+    sched = _make_hybrid_scheduler(cfg, kv_cfg)
+    for pass_name in ("cold", "hydrated"):
+        # Pre-poison every possible free draft cache block before cold & hydrated loads.
+        for blk_i in range(1, 48):
+            draft_kv[blk_i].fill_(999.0)
+            draft_comp[blk_i].fill_(999.0)
+            draft_raw[blk_i].fill_(999.0)
+
+        req = _create_request_with_tokens(
+            page.tok_hist.tolist() + [41, 42, 43, 44],
+            max_tokens=1,
+            block_size=block_size,
+        )
+        req.kv_transfer_params = {
+            "mongrel_kv_page": "cap.mhsp",
+            "mtp_sidecar_sha256": cap_res["mtp_sidecar_sha256"],
+        }
+        sched.add_request(req)
+        sched_out = sched.schedule()
+        dst_blks = sched_out.scheduled_new_reqs[0].block_ids
+        # Verify the allocated destination blocks are indeed pre-poisoned.
+        assert all(b > 0 for grp in dst_blks[:3] for b in grp)
+        assert torch.all(draft_kv[dst_blks[0][0]] == 999.0)
+
+        if pass_name == "hydrated":
+            assert len(worker._worker_hydrated_cache._entries) >= 1
+            # Prove hydrated cache hit serves draft state without touching disk.
+            sidecar_saved = sidecar_path.read_bytes()
+            sidecar_path.unlink()
+            try:
+                worker.bind_connector_metadata(sched_out.kv_connector_metadata)
+                worker.start_load_kv(_make_dummy_forward_context())
+                xfer = worker.get_transfer_results(set())
+                worker.clear_connector_metadata()
+            finally:
+                sidecar_path.write_bytes(sidecar_saved)
+        else:
+            worker.bind_connector_metadata(sched_out.kv_connector_metadata)
+            worker.start_load_kv(_make_dummy_forward_context())
+            xfer = worker.get_transfer_results(set())
+            worker.clear_connector_metadata()
+        assert xfer.failed_sync_recving == set(), f"{pass_name} failed: {xfer}"
+
+        # 1) Draft attention KV: [0..P-2] restored, slot P-1 strictly zeroed
+        for p in range(n_pos):
+            b = dst_blks[0][p // block_size]
+            s = p % block_size
+            got = draft_kv[b, :, s, :]
+            if p < n_valid:
+                assert torch.equal(got, exp_draft_kv[p]), f"{pass_name} kv p={p}"
+            else:
+                assert torch.all(got == 0), f"{pass_name} boundary P-1 not zeroed"
+
+        # 2) Draft compressed QSA: [0..n_groups-1] restored, tail group zeroed
+        p_end_groups = (n_pos + idx_kpool - 1) // idx_kpool
+        for g in range(p_end_groups):
+            b = dst_blks[1][g // num_comp_states]
+            s = g % num_comp_states
+            got = draft_comp[b, :, s, :]
+            if g < n_groups:
+                assert torch.equal(got, exp_draft_comp[g]), f"{pass_name} comp g={g}"
+            else:
+                assert torch.all(got == 0), f"{pass_name} incomplete group {g} not zero"
+
+        # 3) Draft raw QSA ring: ONLY [open_start..P-2] restored + MRoPE; all others 0
+        rb = dst_blks[2][0]
+        restored_slots = {p % raw_cap: p for p in range(open_start, n_valid)}
+        for slot in range(raw_cap):
+            if slot in restored_slots:
+                p = restored_slots[slot]
+                assert torch.equal(draft_raw[rb, 0, slot, :idx_hd], exp_draft_raw[p])
+                mrope = draft_raw[rb, 0, slot, rope_off:].contiguous().view(torch.int64)
+                assert mrope.tolist() == [p, p, p]
+            else:
+                assert torch.all(draft_raw[rb, 0, slot, :] == 0), (
+                    f"{pass_name} unused raw slot {slot} not zeroed"
+                )
+        sched.finish_requests(req.request_id, RequestStatus.FINISHED_STOPPED)
+
+    # 4) enable_mtp_sidecar=False falls back to all-zero draft caches
+    cfg_off = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "allowed_capture_dirs": [str(tmp_path)],
+            "enable_mtp_sidecar": False,
+        },
+        block_size=block_size,
+    )
+    cfg_off.speculative_config = _make_real_mtp_spec_config(
+        method="mtp", num_speculative_tokens=num_spec
+    )
+    sched_off = _make_hybrid_scheduler(cfg_off, kv_cfg)
+    worker_off = MongrelKVConnector(cfg_off, KVConnectorRole.WORKER, kv_cfg)
+    worker_off.register_kv_caches(kv_caches)
+    req_off = _create_request_with_tokens(
+        page.tok_hist.tolist() + [41, 42], max_tokens=1, block_size=block_size
+    )
+    req_off.kv_transfer_params = {"mongrel_kv_page": "cap.mhsp"}
+    sched_off.add_request(req_off)
+    out_off = sched_off.schedule()
+    worker_off.bind_connector_metadata(out_off.kv_connector_metadata)
+    worker_off.start_load_kv(_make_dummy_forward_context())
+    assert worker_off.get_transfer_results(set()).failed_sync_recving == set()
+    worker_off.clear_connector_metadata()
+    off_blks = out_off.scheduled_new_reqs[0].block_ids
+    assert torch.all(draft_kv[off_blks[0][0]] == 0)
+    assert torch.all(draft_raw[off_blks[2][0]] == 0)
+
+    # 5) Tampered sidecar fails closed on scheduler prepare
+    orig_sidecar_bytes = sidecar_path.read_bytes()
+    bad = bytearray(orig_sidecar_bytes)
+    bad[10] ^= 0xFF
+    sidecar_path.write_bytes(bytes(bad))
+    req_bad = _create_request_with_tokens(
+        page.tok_hist.tolist() + [41, 42], max_tokens=1, block_size=block_size
+    )
+    req_bad.kv_transfer_params = {"mongrel_kv_page": "cap.mhsp"}
+    with pytest.raises(MongrelKVSecurityError, match="SHA-256"):
+        sched.add_request(req_bad)
+
+    # 6) Worker-side TOCTOU: sidecar valid at schedule time, tampered before worker load
+    sidecar_path.write_bytes(orig_sidecar_bytes)
+    req_toctou = _create_request_with_tokens(
+        page.tok_hist.tolist() + [41, 42], max_tokens=1, block_size=block_size
+    )
+    req_toctou.kv_transfer_params = {"mongrel_kv_page": "cap.mhsp"}
+    sched.add_request(req_toctou)
+    out_toctou = sched.schedule()
+    sidecar_path.write_bytes(bytes(bad))
+    worker_fresh = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker_fresh.register_kv_caches(kv_caches)
+    worker_fresh.bind_connector_metadata(out_toctou.kv_connector_metadata)
+    worker_fresh.start_load_kv(_make_dummy_forward_context())
+    xfer_toctou = worker_fresh.get_transfer_results(set())
+    worker_fresh.clear_connector_metadata()
+    assert req_toctou.request_id in xfer_toctou.failed_sync_recving
+    sched.finish_requests(req_toctou.request_id, RequestStatus.FINISHED_STOPPED)
+
+    # 7) Missing sidecar: fails closed when digest requested; zero-fallback when omitted
+    sidecar_path.unlink()
+    req_req_sha = _create_request_with_tokens(
+        page.tok_hist.tolist() + [41, 42], max_tokens=1, block_size=block_size
+    )
+    req_req_sha.kv_transfer_params = {
+        "mongrel_kv_page": "cap.mhsp",
+        "mtp_sidecar_sha256": cap_res["mtp_sidecar_sha256"],
+    }
+    with pytest.raises(MongrelKVSecurityError, match="missing"):
+        sched.add_request(req_req_sha)
+
+    req_no_sc = _create_request_with_tokens(
+        page.tok_hist.tolist() + [41, 42], max_tokens=1, block_size=block_size
+    )
+    req_no_sc.kv_transfer_params = {"mongrel_kv_page": "cap.mhsp"}
+    sched.add_request(req_no_sc)
+    out_no_sc = sched.schedule()
+    worker_fresh.bind_connector_metadata(out_no_sc.kv_connector_metadata)
+    worker_fresh.start_load_kv(_make_dummy_forward_context())
+    assert worker_fresh.get_transfer_results(set()).failed_sync_recving == set()
+    worker_fresh.clear_connector_metadata()
+    no_sc_blks = out_no_sc.scheduled_new_reqs[0].block_ids
+    assert torch.all(draft_kv[no_sc_blks[0][0]] == 0)
+    assert torch.all(draft_raw[no_sc_blks[2][0]] == 0)
+    sched.finish_requests(req_no_sc.request_id, RequestStatus.FINISHED_STOPPED)
+
+    # 8) Overwriting cap.mhsp with capture_mtp=False removes stale sidecar
+    sidecar_path.write_bytes(orig_sidecar_bytes)
+    assert sidecar_path.exists()
+    cap_no_mtp = replace(cap_task, capture_mtp=False)
+    worker._execute_capture_task(cap_no_mtp)
+    assert not sidecar_path.exists()
+
+    # 9) Strict capture_mtp boolean parsing and disabled-server fail-closed
+    req_str_flag = _create_request_with_tokens(
+        page.tok_hist.tolist(), max_tokens=1, block_size=block_size
+    )
+    req_str_flag.kv_transfer_params = {
+        "mongrel_kv_capture": {
+            "format": "mhsp",
+            "output_path": "cap.mhsp",
+            "n_tokens": n_pos,
+            "capture_mtp": "false",
+        }
+    }
+    with pytest.raises(MongrelKVCodecError, match="must be a bool"):
+        sched.add_request(req_str_flag)
+
+    req_force_off = _create_request_with_tokens(
+        page.tok_hist.tolist(), max_tokens=1, block_size=block_size
+    )
+    req_force_off.kv_transfer_params = {
+        "mongrel_kv_capture": {
+            "format": "mhsp",
+            "output_path": "cap.mhsp",
+            "n_tokens": n_pos,
+            "capture_mtp": True,
+        }
+    }
+    with pytest.raises(MongrelKVCodecError, match="enable_mtp_sidecar=False"):
+        sched_off.add_request(req_force_off)
+
+    # 10) immutable_page_cache=True caches verified .vllm_mtp digest on scheduler
+    #     without re-reading disk on subsequent requests (while still rejecting
+    #     mismatched expected_mtp_sidecar_sha256).
+    worker._execute_capture_task(cap_task)
+    assert sidecar_path.exists()
+    cfg_imm = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "immutable_page_cache": True,
+        },
+        block_size=block_size,
+    )
+    cfg_imm.speculative_config = _make_real_mtp_spec_config(
+        method="mtp", num_speculative_tokens=num_spec
+    )
+    sched_imm = _make_hybrid_scheduler(cfg_imm, kv_cfg)
+    req_imm1 = _create_request_with_tokens(
+        page.tok_hist.tolist() + [41, 42], max_tokens=1, block_size=block_size
+    )
+    req_imm1.kv_transfer_params = {"mongrel_kv_page": "cap.mhsp"}
+    sched_imm.add_request(req_imm1)
+    # Remove sidecar from disk; immutable scheduler snapshot must still hit
+    # without disk I/O, and must still reject wrong expected sha256.
+    saved_sc = sidecar_path.read_bytes()
+    sidecar_path.unlink()
+    try:
+        req_imm2 = _create_request_with_tokens(
+            page.tok_hist.tolist() + [41, 42], max_tokens=1, block_size=block_size
+        )
+        req_imm2.kv_transfer_params = {"mongrel_kv_page": "cap.mhsp"}
+        sched_imm.add_request(req_imm2)
+        plan2 = sched_imm.connector._prepared_plans[req_imm2.request_id]
+        assert plan2.pages[0].mtp_sidecar_sha256 == compute_sha256_hex(saved_sc)
+
+        req_imm_bad = _create_request_with_tokens(
+            page.tok_hist.tolist() + [41, 42], max_tokens=1, block_size=block_size
+        )
+        req_imm_bad.kv_transfer_params = {
+            "mongrel_kv_page": "cap.mhsp",
+            "mtp_sidecar_sha256": "0" * 64,
+        }
+        with pytest.raises(MongrelKVSecurityError, match="SHA-256 mismatch"):
+            sched_imm.add_request(req_imm_bad)
+    finally:
+        sidecar_path.write_bytes(saved_sc)
+
+
+def test_amd_qsa_sparse_config_and_cdna3_beta_warmup_dtype(monkeypatch):
+    """Verify AMD QSA sparse profile helper and CDNA3 beta float32 warmup."""
+    import sys
+    import types
+
+    if not torch.cuda.is_available() and "vllm.platforms.rocm" not in sys.modules:
+        fake_rocm = types.ModuleType("vllm.platforms.rocm")
+        fake_rocm.get_cdna_version = lambda: 3  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "vllm.platforms.rocm", fake_rocm)
+
+    from vllm.model_executor.warmup.jit_warmup import WarmupChoices
+    from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
+    from vllm.models.qwen4_exp.amd.ops.qsa import _select_amd_qsa_sparse_config
+    from vllm.triton_utils import HAS_TRITON
+
+    # CDNA3 BF16 profiles (MI325X Qwen4-35B-A3B: 16 q_heads, 2 kv_heads, topk=2051)
+    cfgs = {
+        _select_amd_qsa_sparse_config(
+            rows, 2, 8, 2051, torch.bfloat16, 3, is_rocm=True
+        )
+        for rows in (1, 4, 16, 32, 64, 128, 512, 2048)
+    }
+    assert len(cfgs) >= 4
+    assert all(c[5] == 1 for c in cfgs)  # partial_stages == 1 on ROCm
+
+    # Verify warmup_amd_qsa_mqa_paged passes int64 query_positions_ptr and
+    # covers num_requests=(1, 7, 16) + columns=(1, 64, 65).
+    import vllm.models.qwen4_exp.amd.ops.qsa as amd_qsa_mod
+
+    mqa_calls: list[tuple[tuple, dict]] = []
+    rows_calls: list[tuple[tuple, dict]] = []
+
+    class _FakeKernel:
+        def __init__(self, sink):
+            self._sink = sink
+
+        def warmup(self, *args, **kwargs):
+            self._sink.append((args, kwargs))
+
+    monkeypatch.setattr(amd_qsa_mod, "HAS_TRITON", True)
+    monkeypatch.setattr(amd_qsa_mod, "_qsa_mqa_paged_kernel", _FakeKernel(mqa_calls))
+    monkeypatch.setattr(
+        amd_qsa_mod, "_qsa_mqa_paged_rows_kernel", _FakeKernel(rows_calls)
+    )
+    monkeypatch.setattr(
+        amd_qsa_mod, "triton", types.SimpleNamespace(next_power_of_2=lambda n: n)
+    )
+    fake_k = torch.zeros((4, 8, 1, 16), dtype=torch.bfloat16)
+    fake_bt = torch.zeros((4, 4), dtype=torch.int32)
+    warmed = amd_qsa_mod.warmup_amd_qsa_mqa_paged(
+        fake_k, fake_bt, num_heads=16, head_dim=16, compress_ratio=4
+    )
+    assert "mqa_tiled" in warmed and "mqa_rows" in warmed
+    assert mqa_calls and rows_calls
+    # 5th positional arg (index 4) is query_positions_ptr -> must be torch.int64
+    assert all(args[4].dtype == torch.int64 for args, _ in mqa_calls)
+    assert all(args[4].dtype == torch.int64 for args, _ in rows_calls)
+    # num_requests (index 20 in tiled, 19 in rows) covers (1, 7, 16)
+    assert {args[20] for args, _ in mqa_calls} == {1, 7, 16}
+    assert {args[19] for args, _ in rows_calls} == {1, 7, 16}
+    # columns (index 18 in tiled, 17 in rows) covers (1, 64, 65)
+    assert {args[18] for args, _ in mqa_calls} == {1, 64, 65}
+    assert {args[17] for args, _ in rows_calls} == {1, 64, 65}
+
+    # CDNA3 recompute_w_u_fwd warmup covers torch.float32 beta from fused prefill
+    if HAS_TRITON:
+        from vllm.third_party.flash_linear_attention.ops.cdna3 import (
+            _recompute_w_u_warmup_inputs,
+        )
+
+        wu = _recompute_w_u_warmup_inputs(
+            dtype=torch.bfloat16, H=32, Hg=16, K=128, V=128
+        )
+        beta_spec = wu["beta"]
+        assert isinstance(beta_spec, WarmupChoices)
+        dtypes = {
+            v.dtype for v in beta_spec.values if isinstance(v, TritonWarmupTensor)
+        }
+        assert torch.float32 in dtypes and torch.bfloat16 in dtypes
+    else:
+        # CPU-only venv without Triton: verify the helper source declares float32 beta
+        import inspect
+        from pathlib import Path as _Path
+
+        cdna3_src = (
+            _Path(__file__).resolve().parents[4]
+            / "vllm/third_party/flash_linear_attention/ops/cdna3.py"
+        ).read_text(encoding="utf-8")
+        assert "def _recompute_w_u_warmup_inputs" in cdna3_src
+        assert "TritonWarmupTensor(torch.float32, shape=(1, BT, H))" in cdna3_src
+        assert inspect.isfunction(_select_amd_qsa_sparse_config)

@@ -1282,6 +1282,89 @@ def qsa_select_paged_tokens(
     return out
 
 
+def _next_power_of_2(n: int) -> int:
+    return 1 if n <= 1 else 1 << (n - 1).bit_length()
+
+
+def _select_amd_qsa_sparse_config(
+    num_rows: int,
+    num_kv_heads: int,
+    group_size: int,
+    selection_width: int,
+    kv_cache_dtype: torch.dtype,
+    cdna_version: int | None,
+    *,
+    is_rocm: bool,
+) -> tuple[int, int, int, int, int, int, bool, bool]:
+    """Return `(block_m, block_n, num_tiles, num_splits, partial_warps,
+    partial_stages, fp8_qk_dots, fp8_pv_dots)` for AMD QSA sparse attention."""
+    is_fp8 = kv_cache_dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+    block_m = _next_power_of_2(group_size)
+    base_programs = num_rows * num_kv_heads
+    cdna_bf16 = cdna_version in (3, 4) and kv_cache_dtype == torch.bfloat16
+    fp8_qk_dots = (
+        cdna_version in (3, 4)
+        and is_fp8
+        and not (cdna_version == 3 and base_programs < 32 and block_m >= 16)
+    )
+    fp8_pv_dots = fp8_qk_dots and cdna_version == 4
+    if cdna_bf16 or fp8_qk_dots:
+        # tl.dot with fewer than 16 rows is slow on CDNA3/4; pad the head group.
+        block_m = max(block_m, 16)
+    small_profile_limit = 8 if block_m <= 8 else 4
+
+    few_cus_profile = (
+        _fp8_few_cus_profile(base_programs, cdna_version) if fp8_qk_dots else None
+    )
+    if few_cus_profile:
+        block_n, target_splits, partial_warps = few_cus_profile
+    elif fp8_qk_dots and base_programs < 32:
+        block_n, partial_warps = 32, 4
+        target_splits = 64 if base_programs <= small_profile_limit else 32
+    elif fp8_qk_dots and cdna_version == 3:
+        block_n, partial_warps = 64, 1
+        target_splits = min(16, _next_power_of_2(-(-1024 // base_programs)))
+    elif fp8_qk_dots and base_programs <= 128:
+        block_n, partial_warps = 32, 2
+        target_splits = _next_power_of_2(-(-1024 // base_programs))
+    elif fp8_qk_dots:
+        block_n, partial_warps = 64, 1
+        target_splits = min(4, _next_power_of_2(-(-2048 // base_programs)))
+    elif cdna_bf16 and base_programs >= 32:
+        block_n = 16
+        target_splits = min(16, _next_power_of_2(-(-2048 // base_programs)))
+        partial_warps = 2 if base_programs <= 128 else 1
+        if cdna_version == 4 and base_programs <= 128:
+            target_splits = _next_power_of_2(-(-1024 // base_programs))
+            partial_warps = 4
+    elif base_programs <= small_profile_limit:
+        block_n, target_splits, partial_warps = 16, 64, 4
+    elif base_programs < 32:
+        block_n, target_splits, partial_warps = 16, 32, 4
+    elif base_programs <= 256:
+        block_n, target_splits, partial_warps = 64, 8, 2
+    elif base_programs <= 512:
+        block_n, target_splits, partial_warps = 64, 4, 2
+    else:
+        block_n, target_splits, partial_warps = 64, 1, 2
+        if cdna_version in (3, 4):
+            partial_warps = 1
+    partial_stages = 1 if is_rocm else 2
+    num_tiles = (selection_width + block_n - 1) // block_n
+    max_useful_splits = 1 << (num_tiles.bit_length() - 1)
+    num_splits = min(max_useful_splits, target_splits)
+    return (
+        block_m,
+        block_n,
+        num_tiles,
+        num_splits,
+        partial_warps,
+        partial_stages,
+        fp8_qk_dots,
+        fp8_pv_dots,
+    )
+
+
 def qsa_sparse_paged_attention(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -1332,76 +1415,25 @@ def qsa_sparse_paged_attention(
         return out
 
     group_size = q.shape[1] // k_cache.shape[2]
-    block_m = triton.next_power_of_2(group_size)
-    base_programs = q.shape[0] * k_cache.shape[2]
     cdna_version = get_cdna_version()
-    cdna_bf16 = cdna_version in (3, 4) and k_cache.dtype == torch.bfloat16
-    # With FP8 K/V on CDNA3/4 the QK dot runs as FP8 MFMA on hi + lo e4m3
-    # parts of the query, and K is never widened. On CDNA4 the PV dot does the
-    # same with P; on CDNA3 those two dots cost more than widening V to FP16.
-    # A full head group under 32 programs runs faster on CDNA3 with K/V widened.
-    fp8_qk_dots = (
-        cdna_version in (3, 4)
-        and is_fp8
-        and not (cdna_version == 3 and base_programs < 32 and block_m >= 16)
+    (
+        block_m,
+        block_n,
+        num_tiles,
+        num_splits,
+        partial_warps,
+        partial_stages,
+        fp8_qk_dots,
+        fp8_pv_dots,
+    ) = _select_amd_qsa_sparse_config(
+        q.shape[0],
+        k_cache.shape[2],
+        group_size,
+        logical_indices.shape[1],
+        k_cache.dtype,
+        cdna_version,
+        is_rocm=current_platform.is_rocm(),
     )
-    fp8_pv_dots = fp8_qk_dots and cdna_version == 4
-    if cdna_bf16 or fp8_qk_dots:
-        # tl.dot with fewer than 16 rows is slow on CDNA3/4; pad the head group.
-        block_m = max(block_m, 16)
-    small_profile_limit = 8 if block_m <= 8 else 4
-
-    few_cus_profile = (
-        _fp8_few_cus_profile(base_programs, cdna_version) if fp8_qk_dots else None
-    )
-    if few_cus_profile:
-        block_n, target_splits, partial_warps = few_cus_profile
-    elif fp8_qk_dots and base_programs < 32:
-        block_n, partial_warps = 32, 4
-        target_splits = 64 if base_programs <= small_profile_limit else 32
-    elif fp8_qk_dots and cdna_version == 3:
-        # 64-wide tiles and one warp, with enough splits for about 1024 programs.
-        block_n, partial_warps = 64, 1
-        target_splits = min(16, triton.next_power_of_2(-(-1024 // base_programs)))
-    elif fp8_qk_dots and base_programs <= 128:
-        block_n, partial_warps = 32, 2
-        target_splits = triton.next_power_of_2(-(-1024 // base_programs))
-    elif fp8_qk_dots:
-        block_n, partial_warps = 64, 1
-        target_splits = min(4, triton.next_power_of_2(-(-2048 // base_programs)))
-    elif cdna_bf16 and base_programs >= 32:
-        # Narrow tiles, one warp, and enough splits for about 2048 programs.
-        # CDNA4 decode prefers about 1024 programs with four warps.
-        block_n = 16
-        target_splits = min(16, triton.next_power_of_2(-(-2048 // base_programs)))
-        partial_warps = 2 if base_programs <= 128 else 1
-        if cdna_version == 4 and base_programs <= 128:
-            target_splits = triton.next_power_of_2(-(-1024 // base_programs))
-            partial_warps = 4
-    # The shared profiles were tuned on GB300 for the Qwen-Air TP1, TP2, and TP4
-    # attention shapes. Narrow tiles favor decode; wide tiles improve throughput
-    # for prefill.
-    elif base_programs <= small_profile_limit:
-        block_n, target_splits, partial_warps = 16, 64, 4
-    elif base_programs < 32:
-        block_n, target_splits, partial_warps = 16, 32, 4
-    elif base_programs <= 256:
-        block_n, target_splits, partial_warps = 64, 8, 2
-    elif base_programs <= 512:
-        block_n, target_splits, partial_warps = 64, 4, 2
-    else:
-        block_n, target_splits, partial_warps = 64, 1, 2
-        if cdna_version in (3, 4):
-            # Two warps fault on gfx942 with FP16 K/V and 8-row head groups.
-            partial_warps = 1
-    # gfx942 and gfx950 have a 64 KiB LDS limit. One software-pipelining
-    # stage keeps the wide TP4 tile within that shared-memory budget.
-    partial_stages = 1 if current_platform.is_rocm() else 2
-
-    num_tiles = triton.cdiv(logical_indices.shape[1], block_n)
-    # Avoid empty splits when the selection width is smaller than the profile.
-    max_useful_splits = 1 << (num_tiles.bit_length() - 1)
-    num_splits = min(max_useful_splits, target_splits)
 
     # Split=1 writes output directly and compiles out all workspace accesses.
     if num_splits == 1:
@@ -1634,6 +1666,344 @@ def qsa_compress_groups_with_ratio(
     return pooled, first_positions
 
 
+def warmup_amd_qsa_mqa_paged(
+    k_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    *,
+    num_heads: int,
+    head_dim: int,
+    compress_ratio: int,
+) -> tuple[str, ...]:
+    """Compile-only Triton warmup for AMD QSA paged MQA indexer kernels."""
+    if not HAS_TRITON or k_cache.numel() == 0 or block_table.numel() == 0:
+        return ()
+    from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+        TritonWarmupTensor,
+        triton_ptr_range,
+    )
+
+    q_dtype = k_cache.dtype
+    if q_dtype == torch.float32:
+        return ()
+    cdna_version = get_cdna_version()
+    k_ptr = TritonWarmupTensor(
+        q_dtype,
+        shape=tuple(k_cache.shape),
+        strides=tuple(k_cache.stride()),
+        ptr_range_bytes=triton_ptr_range(k_cache),
+    )
+    table_ptr = TritonWarmupTensor(
+        block_table.dtype,
+        shape=tuple(block_table.shape),
+        strides=tuple(block_table.stride()),
+        ptr_range_bytes=triton_ptr_range(block_table),
+    )
+    i32_ptr = TritonWarmupTensor(torch.int32, shape=(16,))
+    i64_ptr = TritonWarmupTensor(torch.int64, shape=(16,))
+    score_divisor = float(math.sqrt(head_dim))
+    block_d = triton.next_power_of_2(head_dim)
+    warmed: list[str] = []
+
+    # Cover all Triton integer specialization classes (==1, non-div16, div16)
+    # for runtime-varying `num_rows`, `num_columns`, and `num_requests`.
+    req_classes = (1, 7, 16)
+    col_classes = (1, 64, 65)
+    for num_rows in (1, 7, 16):
+        q_ptr = TritonWarmupTensor(q_dtype, shape=(num_rows, num_heads, head_dim))
+        for columns in col_classes:
+            logits_ptr = TritonWarmupTensor(torch.float32, shape=(num_rows, columns))
+            for num_reqs in req_classes:
+                _qsa_mqa_paged_kernel.warmup(
+                    q_ptr,
+                    k_ptr,
+                    table_ptr,
+                    i32_ptr,
+                    i64_ptr,
+                    i32_ptr,
+                    i32_ptr,
+                    logits_ptr,
+                    num_heads * head_dim,
+                    head_dim,
+                    1,
+                    k_cache.stride(0),
+                    k_cache.stride(1),
+                    k_cache.stride(3),
+                    block_table.stride(0),
+                    block_table.stride(1),
+                    columns,
+                    num_rows,
+                    columns,
+                    k_cache.shape[0],
+                    num_reqs,
+                    score_divisor,
+                    PAGE_SIZE=k_cache.shape[1],
+                    PAGE_TABLE_WIDTH=block_table.shape[1],
+                    NUM_HEADS=num_heads,
+                    HEAD_DIM=head_dim,
+                    BLOCK_M=16,
+                    BLOCK_N=64,
+                    BLOCK_D=block_d,
+                    COMPRESS_RATIO=compress_ratio,
+                    UPCAST_FP8=(
+                        q_dtype == current_platform.fp8_dtype() and cdna_version != 3
+                    ),
+                    num_warps=4,
+                    grid=(1, 1),
+                )
+    warmed.append("mqa_tiled")
+
+    rows_profile = _ROWS_KERNEL_PROFILES.get(cdna_version)
+    if rows_profile is not None:
+        _, rows_block_n, rows_warps = rows_profile
+        q_ptr = TritonWarmupTensor(q_dtype, shape=(1, num_heads, head_dim))
+        for columns in col_classes:
+            logits_ptr = TritonWarmupTensor(torch.float32, shape=(1, columns))
+            for num_reqs in req_classes:
+                _qsa_mqa_paged_rows_kernel.warmup(
+                    q_ptr,
+                    k_ptr,
+                    table_ptr,
+                    i32_ptr,
+                    i64_ptr,
+                    i32_ptr,
+                    i32_ptr,
+                    logits_ptr,
+                    num_heads * head_dim,
+                    head_dim,
+                    1,
+                    k_cache.stride(0),
+                    k_cache.stride(1),
+                    k_cache.stride(3),
+                    block_table.stride(0),
+                    block_table.stride(1),
+                    columns,
+                    columns,
+                    k_cache.shape[0],
+                    num_reqs,
+                    score_divisor,
+                    PAGE_SIZE=k_cache.shape[1],
+                    PAGE_TABLE_WIDTH=block_table.shape[1],
+                    NUM_HEADS=num_heads,
+                    HEAD_DIM=head_dim,
+                    BLOCK_N=rows_block_n,
+                    BLOCK_D=block_d,
+                    COMPRESS_RATIO=compress_ratio,
+                    num_warps=rows_warps,
+                    grid=(1, 1),
+                )
+        warmed.append("mqa_rows")
+    return tuple(warmed)
+
+
+def warmup_amd_qsa_sparse_paged_attention(
+    kv_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    *,
+    num_query_heads: int,
+    token_topk: int,
+    compress_ratio: int,
+    query_dtype: torch.dtype,
+    kv_cache_dtype: str,
+) -> tuple[tuple[int, int, int], ...]:
+    """Compile-only Triton warmup for AMD QSA sparse paged GQA split-K/merge."""
+    if not HAS_TRITON or kv_cache.numel() == 0 or block_table.numel() == 0:
+        return ()
+    if query_dtype not in (torch.bfloat16, torch.float16):
+        return ()
+    from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+        TritonWarmupTensor,
+        triton_ptr_range,
+    )
+
+    head_dim = kv_cache.shape[-1] // 2
+    if head_dim < 16 or (head_dim & (head_dim - 1)) != 0:
+        return ()
+    key_cache, value_cache = kv_cache.transpose(1, 2).split(head_dim, dim=-1)
+    if kv_cache_dtype in ("fp8", "fp8_e4m3"):
+        fp8_dtype = current_platform.fp8_dtype()
+        key_cache = key_cache.view(fp8_dtype)
+        value_cache = value_cache.view(fp8_dtype)
+    is_fp8 = key_cache.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+    if not is_fp8 and key_cache.dtype != query_dtype:
+        return ()
+
+    num_kv_heads = key_cache.shape[2]
+    if num_query_heads % num_kv_heads != 0:
+        return ()
+    group_size = num_query_heads // num_kv_heads
+    selection_width = token_topk + compress_ratio - 1
+    cdna_version = get_cdna_version()
+    is_rocm = current_platform.is_rocm()
+
+    # Enumerate representative row counts across decode + prefill and group
+    # reachable `num_rows` divisibility classes (==1, non-div16, div16) per
+    # distinct kernel configuration so every live dispatch hits compiled cache.
+    sample_rows = (
+        1,
+        2,
+        4,
+        7,
+        8,
+        15,
+        16,
+        24,
+        31,
+        32,
+        48,
+        63,
+        64,
+        96,
+        127,
+        128,
+        192,
+        255,
+        256,
+        384,
+        511,
+        512,
+        513,
+        768,
+        769,
+        1024,
+        1025,
+        2048,
+        2049,
+    )
+    configs: dict[tuple[int, int, int, int, int, int, bool, bool], set[int]] = {}
+    for rows in sample_rows:
+        cfg = _select_amd_qsa_sparse_config(
+            rows,
+            num_kv_heads,
+            group_size,
+            selection_width,
+            key_cache.dtype,
+            cdna_version,
+            is_rocm=is_rocm,
+        )
+        rep = 1 if rows == 1 else (16 if rows % 16 == 0 else 7)
+        configs.setdefault(cfg, set()).add(rep)
+
+    kv_range = triton_ptr_range(kv_cache)
+    k_ptr = TritonWarmupTensor(
+        key_cache.dtype,
+        shape=tuple(key_cache.shape),
+        strides=tuple(key_cache.stride()),
+        ptr_range_bytes=kv_range,
+    )
+    v_ptr = TritonWarmupTensor(
+        value_cache.dtype,
+        shape=tuple(value_cache.shape),
+        strides=tuple(value_cache.stride()),
+        ptr_range_bytes=kv_range,
+    )
+    table_ptr = TritonWarmupTensor(
+        block_table.dtype,
+        shape=tuple(block_table.shape),
+        strides=tuple(block_table.stride()),
+        ptr_range_bytes=triton_ptr_range(block_table),
+    )
+    token_to_req_ptr = TritonWarmupTensor(torch.int32, shape=(16,))
+    row_stride = num_query_heads * head_dim
+    head_stride = head_dim
+
+    warmed_merge: set[tuple[int, int]] = set()
+    warmed: list[tuple[int, int, int]] = []
+    for cfg, rep_set in sorted(configs.items()):
+        (
+            block_m,
+            block_n,
+            num_tiles,
+            num_splits,
+            partial_warps,
+            partial_stages,
+            fp8_qk_dots,
+            fp8_pv_dots,
+        ) = cfg
+        for rep_rows in sorted(rep_set):
+            q_ptr = TritonWarmupTensor(
+                query_dtype, shape=(rep_rows, num_query_heads, head_dim)
+            )
+            out_ptr = TritonWarmupTensor(
+                query_dtype, shape=(rep_rows, num_query_heads, head_dim)
+            )
+            idx_ptr = TritonWarmupTensor(torch.int32, shape=(rep_rows, selection_width))
+            if num_splits == 1:
+                partial_out_ptr = out_ptr
+                partial_lse_ptr = out_ptr
+            else:
+                partial_out_ptr = TritonWarmupTensor(
+                    torch.float32,
+                    shape=(num_splits, rep_rows, num_query_heads, head_dim),
+                )
+                partial_lse_ptr = TritonWarmupTensor(
+                    torch.float32,
+                    shape=(num_splits, rep_rows, num_query_heads),
+                )
+            for num_reqs in (1, 7, 16):
+                _qsa_sparse_paged_gqa_splitk_kernel.warmup(
+                    q_ptr,
+                    k_ptr,
+                    v_ptr,
+                    idx_ptr,
+                    table_ptr,
+                    token_to_req_ptr,
+                    partial_out_ptr,
+                    partial_lse_ptr,
+                    out_ptr,
+                    row_stride,
+                    head_stride,
+                    key_cache.stride(0),
+                    key_cache.stride(1),
+                    key_cache.stride(2),
+                    value_cache.stride(0),
+                    value_cache.stride(1),
+                    value_cache.stride(2),
+                    selection_width,
+                    block_table.stride(0),
+                    row_stride,
+                    head_stride,
+                    rep_rows,
+                    key_cache.shape[0],
+                    num_reqs,
+                    TOPK=selection_width,
+                    PAGE_SIZE=key_cache.shape[1],
+                    PAGE_TABLE_WIDTH=block_table.shape[1],
+                    GROUP_SIZE=group_size,
+                    HEAD_DIM=head_dim,
+                    NUM_QUERY_HEADS=num_query_heads,
+                    NUM_SPLITS=num_splits,
+                    NUM_TILES=num_tiles,
+                    BLOCK_M=block_m,
+                    BLOCK_N=block_n,
+                    IS_FP8=is_fp8,
+                    FP8_QK_DOTS=fp8_qk_dots,
+                    FP8_PV_DOTS=fp8_pv_dots,
+                    P_SCALE=128.0 if fp8_pv_dots else 1.0,
+                    num_warps=partial_warps,
+                    num_stages=partial_stages,
+                    grid=(1, 1, 1),
+                )
+            if num_splits > 1 and (num_splits, rep_rows) not in warmed_merge:
+                warmed_merge.add((num_splits, rep_rows))
+                _qsa_merge_splitk_kernel.warmup(
+                    partial_out_ptr,
+                    partial_lse_ptr,
+                    out_ptr,
+                    row_stride,
+                    head_stride,
+                    rep_rows,
+                    HEAD_DIM=head_dim,
+                    NUM_QUERY_HEADS=num_query_heads,
+                    NUM_SPLITS=num_splits,
+                    BLOCK_SPLITS=triton.next_power_of_2(num_splits),
+                    num_warps=2,
+                    num_stages=1,
+                    grid=(1, 1),
+                )
+        warmed.append((block_n, num_splits, partial_warps))
+    return tuple(warmed)
+
+
 __all__ = [
     "expand_qsa_block_indices_cuda",
     "qsa_compress_groups_with_ratio",
@@ -1641,4 +2011,6 @@ __all__ = [
     "qsa_select_paged_tokens",
     "qsa_sparse_paged_attention",
     "qsa_store_cache_rows",
+    "warmup_amd_qsa_mqa_paged",
+    "warmup_amd_qsa_sparse_paged_attention",
 ]

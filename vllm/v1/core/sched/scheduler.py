@@ -683,6 +683,16 @@ class Scheduler(SchedulerInterface):
         )
 
         end = start + num_new_tokens
+        junction = request.shared_prefix_boundary
+        if (
+            num_external_computed_tokens > 0
+            and num_new_local_computed_tokens == 0
+            and end >= prefill_end
+            and not (start < junction < end)
+            and self.connector is not None
+            and self.connector.can_skip_mamba_prefill_checkpoints(request)
+        ):
+            return num_new_tokens
         prompt_checkpoint = get_reusable_prefix_length(
             request.num_prompt_tokens,
             num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,

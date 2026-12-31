@@ -971,6 +971,47 @@ def read_confined_page_blob(
     )
 
 
+def read_confined_optional_sidecar_blob(
+    raw_path: str | Path,
+    allowed_dirs: Sequence[str | Path],
+    *,
+    max_page_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
+) -> tuple[bytes, Path] | None:
+    """Read an optional sidecar file via descriptor-pinned ``O_NOFOLLOW`` inside
+    ``allowed_dirs``. Returns ``None`` ONLY when the sidecar does not exist;
+    fails closed on path escape, symlinks, non-regular files, or oversize."""
+    max_page_bytes = _validate_byte_limit(
+        max_page_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_page_bytes"
+    )
+    candidates = _extract_root_and_rel_parts(raw_path, allowed_dirs)
+    last_sec_err: MongrelKVSecurityError | None = None
+    for root, parts in candidates:
+        parent_fd = -1
+        try:
+            parent_fd, leaf, display_path = _open_confined_parent_dirfd(
+                root, parts, str(raw_path)
+            )
+            data = _read_confined_leaf(
+                parent_fd, leaf, max_page_bytes, str(raw_path), optional=True
+            )
+            if data is None:
+                continue
+            return data, display_path
+        except FileNotFoundError:
+            continue
+        except MongrelKVSecurityError as exc:
+            last_sec_err = exc
+            if "symlink" in str(exc).lower() or "regular file" in str(exc).lower():
+                raise
+            continue
+        finally:
+            if parent_fd >= 0:
+                os.close(parent_fd)
+    if last_sec_err is not None:
+        raise last_sec_err
+    return None
+
+
 def read_confined_page_bundle(
     raw_path: str | Path,
     allowed_dirs: Sequence[str | Path],
@@ -5365,3 +5406,328 @@ class MongrelKVPageStore:
             self._cur_bytes -= removed.memory_bytes
             self._generation += 1
             return True
+
+
+# ---------------------------------------------------------------------------
+# vLLM-specific optional MTP draft-state sidecar (VMTP v1)
+# ---------------------------------------------------------------------------
+
+VLLM_MTP_SIDECAR_MAGIC: bytes = b"VMTP"
+VLLM_MTP_SIDECAR_VERSION: int = 1
+VLLM_MTP_SIDECAR_SUFFIX: str = ".vllm_mtp"
+VLLM_MTP_SIDECAR_FLAG_HAS_INDEXER: int = 0x01
+_VLLM_MTP_HEADER_FMT: str = "<4sII32s32s32s32s9IQ"
+_VLLM_MTP_HEADER_BYTES: int = struct.calcsize(_VLLM_MTP_HEADER_FMT)  # 184
+_VLLM_MTP_TRAILER_BYTES: int = 32
+
+
+@dataclass(frozen=True, slots=True)
+class VllmMtpSidecar:
+    """Cryptographically bound vLLM MTP draft-state sidecar paired with a
+    normative ``has_mtp=0`` MHSP v2 page.
+
+    Stores strictly suffix-independent draft state over ``[0 .. P-2]``:
+    - Attention KV for positions ``0..n_valid_tokens-1`` (``n_pos - 1``)
+    - Optional QSA compressed indexer complete groups ``0..n_complete_groups-1``
+    - Optional QSA raw indexer open-group rows
+      ``[n_complete_groups * idx_kpool .. n_valid_tokens - 1]``
+    """
+
+    parent_mhsp_sha256: bytes
+    prefix_token_sha256: bytes
+    model_fingerprint: bytes
+    adapter_fingerprint: bytes
+    n_pos: int
+    n_valid_tokens: int
+    n_kv_heads: int
+    head_dim: int
+    kv_type: HybridKvType
+    has_indexer: bool
+    idx_hd: int
+    idx_kpool: int
+    n_complete_groups: int
+    n_open_raw: int
+    k_bytes: bytes
+    v_bytes: bytes
+    compressed_f32: np.ndarray | None = None
+    open_raw_f32: np.ndarray | None = None
+
+
+def encode_vllm_mtp_sidecar(
+    sidecar: VllmMtpSidecar,
+    *,
+    max_blob_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
+    max_decoded_bytes: int = MAX_MONGREL_KV_DECODED_BYTES,
+) -> bytes:
+    """Serialize a ``VllmMtpSidecar`` into a self-verifying ``VMTP`` v1 blob."""
+    max_blob_bytes = _validate_byte_limit(
+        max_blob_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_blob_bytes"
+    )
+    max_decoded_bytes = _validate_byte_limit(
+        max_decoded_bytes, HARD_MAX_MONGREL_KV_DECODED_BYTES, "max_decoded_bytes"
+    )
+    for label, digest in (
+        ("parent_mhsp_sha256", sidecar.parent_mhsp_sha256),
+        ("prefix_token_sha256", sidecar.prefix_token_sha256),
+        ("model_fingerprint", sidecar.model_fingerprint),
+        ("adapter_fingerprint", sidecar.adapter_fingerprint),
+    ):
+        if not isinstance(digest, (bytes, bytearray)) or len(digest) != 32:
+            raise MongrelKVCodecError(f"VMTP {label} must be 32 bytes")
+    if sidecar.n_pos < 2 or sidecar.n_valid_tokens != sidecar.n_pos - 1:
+        raise MongrelKVCodecError(
+            f"VMTP requires n_pos>=2 and n_valid_tokens==n_pos-1 "
+            f"(got n_pos={sidecar.n_pos}, n_valid_tokens={sidecar.n_valid_tokens})"
+        )
+    if sidecar.n_kv_heads < 1 or sidecar.head_dim < 1:
+        raise MongrelKVCodecError("VMTP n_kv_heads and head_dim must be >= 1")
+    kv_t = HybridKvType(sidecar.kv_type)
+    kv_bytes = (
+        sidecar.n_valid_tokens
+        * sidecar.n_kv_heads
+        * kv_t.head_bytes(sidecar.head_dim, family="VMTP KV")
+    )
+    if len(sidecar.k_bytes) != kv_bytes or len(sidecar.v_bytes) != kv_bytes:
+        raise MongrelKVCodecError(
+            f"VMTP K/V byte length mismatch (expected {kv_bytes}, "
+            f"got K={len(sidecar.k_bytes)}, V={len(sidecar.v_bytes)})"
+        )
+    flags = 0
+    comp_bytes = b""
+    raw_bytes = b""
+    if sidecar.has_indexer:
+        flags |= VLLM_MTP_SIDECAR_FLAG_HAS_INDEXER
+        if sidecar.idx_hd < 1 or not (1 <= sidecar.idx_kpool <= 64):
+            raise MongrelKVCodecError(
+                f"VMTP invalid indexer geometry idx_hd={sidecar.idx_hd}, "
+                f"idx_kpool={sidecar.idx_kpool}"
+            )
+        exp_groups = sidecar.n_valid_tokens // sidecar.idx_kpool
+        exp_open = sidecar.n_valid_tokens - exp_groups * sidecar.idx_kpool
+        if sidecar.n_complete_groups != exp_groups or sidecar.n_open_raw != exp_open:
+            raise MongrelKVCodecError(
+                f"VMTP indexer counts mismatch (expected groups={exp_groups}, "
+                f"open={exp_open}; got {sidecar.n_complete_groups}, "
+                f"{sidecar.n_open_raw})"
+            )
+        if sidecar.compressed_f32 is None or sidecar.open_raw_f32 is None:
+            raise MongrelKVCodecError("VMTP has_indexer requires compressed & open_raw")
+        comp_arr = np.ascontiguousarray(sidecar.compressed_f32, dtype="<f4")
+        raw_arr = np.ascontiguousarray(sidecar.open_raw_f32, dtype="<f4")
+        if comp_arr.shape != (exp_groups, sidecar.idx_hd):
+            raise MongrelKVCodecError(
+                f"VMTP compressed_f32 shape mismatch: {comp_arr.shape}"
+            )
+        if raw_arr.shape != (exp_open, sidecar.idx_hd):
+            raise MongrelKVCodecError(
+                f"VMTP open_raw_f32 shape mismatch: {raw_arr.shape}"
+            )
+        if (comp_arr.size and not np.all(np.isfinite(comp_arr))) or (
+            raw_arr.size and not np.all(np.isfinite(raw_arr))
+        ):
+            raise MongrelKVCodecError("VMTP indexer payload contains non-finite values")
+        comp_bytes = comp_arr.tobytes()
+        raw_bytes = raw_arr.tobytes()
+    else:
+        if (
+            sidecar.idx_hd != 0
+            or sidecar.idx_kpool != 0
+            or sidecar.n_complete_groups != 0
+            or sidecar.n_open_raw != 0
+        ):
+            raise MongrelKVCodecError(
+                "VMTP without indexer must set idx_hd/idx_kpool/counts to 0"
+            )
+
+    payload_bytes = (
+        len(sidecar.k_bytes) + len(sidecar.v_bytes) + len(comp_bytes) + len(raw_bytes)
+    )
+    total_bytes = _VLLM_MTP_HEADER_BYTES + payload_bytes + _VLLM_MTP_TRAILER_BYTES
+    if total_bytes > max_blob_bytes:
+        raise MongrelKVCodecError(
+            f"VMTP sidecar wire size {total_bytes} exceeds limit {max_blob_bytes}"
+        )
+    materialized = (
+        2 * sidecar.n_valid_tokens * sidecar.n_kv_heads * sidecar.head_dim * 4
+        + len(comp_bytes)
+        + len(raw_bytes)
+    )
+    if materialized > max_decoded_bytes:
+        raise MongrelKVCodecError(
+            f"VMTP sidecar decoded size {materialized} exceeds limit "
+            f"{max_decoded_bytes}"
+        )
+
+    header = struct.pack(
+        _VLLM_MTP_HEADER_FMT,
+        VLLM_MTP_SIDECAR_MAGIC,
+        VLLM_MTP_SIDECAR_VERSION,
+        flags,
+        bytes(sidecar.parent_mhsp_sha256),
+        bytes(sidecar.prefix_token_sha256),
+        bytes(sidecar.model_fingerprint),
+        bytes(sidecar.adapter_fingerprint),
+        sidecar.n_pos,
+        sidecar.n_valid_tokens,
+        sidecar.n_kv_heads,
+        sidecar.head_dim,
+        kv_t.value,
+        sidecar.idx_hd,
+        sidecar.idx_kpool,
+        sidecar.n_complete_groups,
+        sidecar.n_open_raw,
+        payload_bytes,
+    )
+    body = b"".join((header, sidecar.k_bytes, sidecar.v_bytes, comp_bytes, raw_bytes))
+    digest = hashlib.sha256(body).digest()
+    return body + digest
+
+
+def decode_vllm_mtp_sidecar(
+    blob: bytes | bytearray | memoryview,
+    *,
+    validate_numeric: bool = True,
+    max_blob_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
+    max_decoded_bytes: int = MAX_MONGREL_KV_DECODED_BYTES,
+) -> VllmMtpSidecar:
+    """Decode and strictly validate a ``VMTP`` v1 sidecar blob (fail closed)."""
+    max_blob_bytes = _validate_byte_limit(
+        max_blob_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_blob_bytes"
+    )
+    max_decoded_bytes = _validate_byte_limit(
+        max_decoded_bytes, HARD_MAX_MONGREL_KV_DECODED_BYTES, "max_decoded_bytes"
+    )
+    mv = memoryview(blob)
+    if len(mv) < _VLLM_MTP_HEADER_BYTES + _VLLM_MTP_TRAILER_BYTES:
+        raise MongrelKVCodecError("VMTP sidecar truncated before header/trailer")
+    if len(mv) > max_blob_bytes:
+        raise MongrelKVCodecError(
+            f"VMTP sidecar size {len(mv)} exceeds limit {max_blob_bytes}"
+        )
+    body_mv = mv[:-_VLLM_MTP_TRAILER_BYTES]
+    want_digest = bytes(mv[-_VLLM_MTP_TRAILER_BYTES:])
+    got_digest = hashlib.sha256(body_mv).digest()
+    if not hmac.compare_digest(got_digest, want_digest):
+        raise MongrelKVSecurityError("VMTP sidecar integrity SHA-256 mismatch")
+
+    (
+        magic,
+        version,
+        flags,
+        parent_sha,
+        prefix_sha,
+        model_fp,
+        adapter_fp,
+        n_pos,
+        n_valid_tokens,
+        n_kv_heads,
+        head_dim,
+        kv_type_raw,
+        idx_hd,
+        idx_kpool,
+        n_complete_groups,
+        n_open_raw,
+        payload_bytes,
+    ) = struct.unpack_from(_VLLM_MTP_HEADER_FMT, body_mv, 0)
+    if magic != VLLM_MTP_SIDECAR_MAGIC:
+        raise MongrelKVCodecError(f"VMTP bad magic: {magic!r}")
+    if version != VLLM_MTP_SIDECAR_VERSION:
+        raise MongrelKVCodecError(f"VMTP unsupported version: {version}")
+    if flags & ~VLLM_MTP_SIDECAR_FLAG_HAS_INDEXER:
+        raise MongrelKVCodecError(f"VMTP unknown flags: 0x{flags:x}")
+    if n_pos < 2 or n_valid_tokens != n_pos - 1:
+        raise MongrelKVCodecError(
+            f"VMTP invalid token counts n_pos={n_pos}, n_valid_tokens={n_valid_tokens}"
+        )
+    if n_kv_heads < 1 or head_dim < 1:
+        raise MongrelKVCodecError("VMTP invalid KV geometry")
+    try:
+        kv_t = HybridKvType(kv_type_raw)
+    except ValueError as exc:
+        raise MongrelKVCodecError(f"VMTP unsupported kv_type={kv_type_raw}") from exc
+
+    has_indexer = bool(flags & VLLM_MTP_SIDECAR_FLAG_HAS_INDEXER)
+    if has_indexer:
+        if idx_hd < 1 or not (1 <= idx_kpool <= 64):
+            raise MongrelKVCodecError(
+                f"VMTP invalid indexer header idx_hd={idx_hd}, idx_kpool={idx_kpool}"
+            )
+        exp_groups = n_valid_tokens // idx_kpool
+        exp_open = n_valid_tokens - exp_groups * idx_kpool
+        if n_complete_groups != exp_groups or n_open_raw != exp_open:
+            raise MongrelKVCodecError(
+                f"VMTP indexer count mismatch: got ({n_complete_groups}, {n_open_raw})"
+            )
+    elif idx_hd != 0 or idx_kpool != 0 or n_complete_groups != 0 or n_open_raw != 0:
+        raise MongrelKVCodecError("VMTP non-zero indexer fields without HAS_INDEXER")
+
+    kv_tensor_bytes = (
+        n_valid_tokens * n_kv_heads * kv_t.head_bytes(head_dim, family="VMTP KV")
+    )
+    comp_bytes = (n_complete_groups * idx_hd * 4) if has_indexer else 0
+    open_raw_bytes = (n_open_raw * idx_hd * 4) if has_indexer else 0
+    expected_payload = 2 * kv_tensor_bytes + comp_bytes + open_raw_bytes
+    if payload_bytes != expected_payload:
+        raise MongrelKVCodecError(
+            f"VMTP payload_bytes {payload_bytes} != expected {expected_payload}"
+        )
+    if len(body_mv) != _VLLM_MTP_HEADER_BYTES + expected_payload:
+        raise MongrelKVCodecError("VMTP length mismatch / unexpected trailing bytes")
+
+    materialized = (
+        2 * n_valid_tokens * n_kv_heads * head_dim * 4 + comp_bytes + open_raw_bytes
+    )
+    if materialized > max_decoded_bytes:
+        raise MongrelKVCodecError(
+            f"VMTP decoded size {materialized} exceeds limit {max_decoded_bytes}"
+        )
+
+    off = _VLLM_MTP_HEADER_BYTES
+    k_bytes = bytes(body_mv[off : off + kv_tensor_bytes])
+    off += kv_tensor_bytes
+    v_bytes = bytes(body_mv[off : off + kv_tensor_bytes])
+    off += kv_tensor_bytes
+    if validate_numeric:
+        _validate_hybrid_kv_bytes_finite(k_bytes, kv_t, "VMTP K")
+        _validate_hybrid_kv_bytes_finite(v_bytes, kv_t, "VMTP V")
+
+    compressed_f32: np.ndarray | None = None
+    open_raw_f32: np.ndarray | None = None
+    if has_indexer:
+        compressed_f32 = (
+            np.frombuffer(body_mv[off : off + comp_bytes], dtype="<f4")
+            .copy()
+            .reshape(n_complete_groups, idx_hd)
+        )
+        off += comp_bytes
+        open_raw_f32 = (
+            np.frombuffer(body_mv[off : off + open_raw_bytes], dtype="<f4")
+            .copy()
+            .reshape(n_open_raw, idx_hd)
+        )
+        off += open_raw_bytes
+        if (compressed_f32.size and not np.all(np.isfinite(compressed_f32))) or (
+            open_raw_f32.size and not np.all(np.isfinite(open_raw_f32))
+        ):
+            raise MongrelKVCodecError("VMTP indexer contains non-finite values")
+
+    return VllmMtpSidecar(
+        parent_mhsp_sha256=parent_sha,
+        prefix_token_sha256=prefix_sha,
+        model_fingerprint=model_fp,
+        adapter_fingerprint=adapter_fp,
+        n_pos=n_pos,
+        n_valid_tokens=n_valid_tokens,
+        n_kv_heads=n_kv_heads,
+        head_dim=head_dim,
+        kv_type=kv_t,
+        has_indexer=has_indexer,
+        idx_hd=idx_hd,
+        idx_kpool=idx_kpool,
+        n_complete_groups=n_complete_groups,
+        n_open_raw=n_open_raw,
+        k_bytes=k_bytes,
+        v_bytes=v_bytes,
+        compressed_f32=compressed_f32,
+        open_raw_f32=open_raw_f32,
+    )
