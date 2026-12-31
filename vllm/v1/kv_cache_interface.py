@@ -825,6 +825,11 @@ class KVCacheGroup:
     # source group after a connector load.
     enable_kv_transfer: bool = True
     role: KVCacheGroupRole = KVCacheGroupRole.DEFAULT
+    # Layer names in this group owned by a speculative-decoding draft model.
+    # Preserved from KVCacheLayerConfig.is_draft because mixed groups (e.g.
+    # Qwen4 target QSA + MTP) share one block table while owning distinct
+    # KV cache tensor storage.
+    draft_layer_names: frozenset[str] = frozenset()
 
     @classmethod
     def from_layers(
@@ -840,6 +845,10 @@ class KVCacheGroup:
             and lc.spec.dcp_sharded == first.spec.dcp_sharded
             for lc in layer_configs.values()
         ), "Layers in a KV cache group must share a manager policy and block size."
+        if "draft_layer_names" not in kwargs:
+            kwargs["draft_layer_names"] = frozenset(
+                name for name, lc in layer_configs.items() if lc.is_draft
+            )
         return cls(
             {name: lc.spec for name, lc in layer_configs.items()},
             first.manager_config,
@@ -861,6 +870,9 @@ class KVCacheGroup:
                 for name, spec in self.kv_cache_specs.items()
                 if name in layers
             },
+            draft_layer_names=frozenset(
+                name for name in self.draft_layer_names if name in layers
+            ),
         )
 
     @property

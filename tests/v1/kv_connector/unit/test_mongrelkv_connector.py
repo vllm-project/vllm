@@ -9832,3 +9832,2504 @@ def test_warmup_mongrelkv_kernels_cpu_noop_and_specialization_coverage(
     worker_conn2 = MongrelKVConnector(cfg_no_jit, KVConnectorRole.WORKER, kv_cfg)
     worker_conn2.register_kv_caches(caches)
     assert len(warmup_calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# Speculative Decoding (MTP + DFlash / DFlash2) Support Tests
+# ---------------------------------------------------------------------------
+
+
+def test_kv_cache_group_draft_layer_names_preservation_and_serialization():
+    """KVCacheGroup.draft_layer_names preserves draft ownership through
+    from_layers(), for_layers(), deepcopy, and pickle while leaving
+    KVCacheLayerConfig equality/grouping behavior untouched."""
+    import copy
+    import pickle
+
+    from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
+
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    mgr = FullAttentionManager.config()
+    lc_target = KVCacheLayerConfig(mgr, spec, is_draft=False)
+    lc_draft = KVCacheLayerConfig(mgr, spec, is_draft=True)
+    # is_draft has compare=False so mixed target+MTP grouping is unchanged.
+    assert lc_target == lc_draft
+
+    mixed = KVCacheGroup.from_layers(
+        {
+            "model.layers.0.self_attn.attn": lc_target,
+            "mtp.layers.40.self_attn.attn": lc_draft,
+        }
+    )
+    assert mixed.draft_layer_names == frozenset({"mtp.layers.40.self_attn.attn"})
+
+    # Stage-local projection intersects draft_layer_names cleanly.
+    target_only = mixed.for_layers({"model.layers.0.self_attn.attn"})
+    assert target_only.layer_names == ["model.layers.0.self_attn.attn"]
+    assert target_only.draft_layer_names == frozenset()
+
+    draft_only_proj = mixed.for_layers({"mtp.layers.40.self_attn.attn"})
+    assert draft_only_proj.draft_layer_names == frozenset(
+        {"mtp.layers.40.self_attn.attn"}
+    )
+
+    # Pickle + deepcopy roundtrip preserve draft_layer_names.
+    for cloned in (copy.deepcopy(mixed), pickle.loads(pickle.dumps(mixed))):
+        assert cloned == mixed
+        assert cloned.draft_layer_names == frozenset({"mtp.layers.40.self_attn.attn"})
+
+    # Draft-only DFlash group & legacy positional constructor default.
+    dflash_grp = KVCacheGroup.from_layers(
+        {
+            "draft.layers.0.self_attn": KVCacheLayerConfig(
+                DFlashSlidingWindowManager.config(sliding_window=128),
+                spec,
+                is_draft=True,
+            )
+        }
+    )
+    assert dflash_grp.draft_layer_names == frozenset({"draft.layers.0.self_attn"})
+    legacy_grp = KVCacheGroup({"layer.0": spec}, mgr, 16)
+    assert legacy_grp.draft_layer_names == frozenset()
+
+
+def _make_real_mtp_spec_config(
+    *,
+    method: str = "mtp",
+    num_speculative_tokens: int = 3,
+    **extra: Any,
+) -> Any:
+    from types import SimpleNamespace
+
+    from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
+
+    attrs: dict[str, Any] = {
+        "method": method,
+        "num_speculative_tokens": num_speculative_tokens,
+        "rejection_sample_method": "standard",
+        "prefill_skip_draft_verification": False,
+        "prefill_context_kv_only": False,
+        "num_speculative_tokens_per_batch_size": None,
+        "enable_adaptive_verification": False,
+        "disable_by_batch_size": None,
+        "max_num_new_slots_for_drafting": 0,
+        "max_model_len": None,
+        "draft_model_config": None,
+        "use_multi_module_mtp": lambda: False,
+        "uses_dynamic_speculative_decoding": lambda: False,
+    }
+    attrs.update(extra)
+    sc = SimpleNamespace(**attrs)
+    sc.speculator_config = MTPSpeculatorConfig(sc)
+    return sc
+
+
+def _make_real_dflash_spec_config(
+    *,
+    num_speculative_tokens: int = 7,
+    block_size: int | None = 8,
+    dflash2: bool = True,
+    sample_from_anchor: bool | None = None,
+    architectures: list[str] | None = None,
+    model_type: str = "qwen3_dflash2",
+    **extra: Any,
+) -> Any:
+    from types import SimpleNamespace
+
+    from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
+    from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
+
+    dflash_cfg: dict[str, Any] = {"target_layer_ids": [19, 23, 27, 31, 35]}
+    if block_size is not None:
+        dflash_cfg["block_size"] = block_size
+    if sample_from_anchor is not None:
+        dflash_cfg["sample_from_anchor"] = sample_from_anchor
+    archs = architectures or (
+        ["DFlash2DraftModel"] if dflash2 else ["DFlashDraftModel"]
+    )
+    draft_mc = SimpleNamespace(
+        architectures=archs,
+        hf_config=SimpleNamespace(
+            architectures=archs,
+            model_type=model_type,
+            dflash_config=dflash_cfg,
+        ),
+    )
+    sc = SimpleNamespace(
+        method="dflash",
+        num_speculative_tokens=num_speculative_tokens,
+        rejection_sample_method="standard",
+        prefill_skip_draft_verification=False,
+        prefill_context_kv_only=False,
+        num_speculative_tokens_per_batch_size=None,
+        enable_adaptive_verification=False,
+        disable_by_batch_size=None,
+        max_num_new_slots_for_drafting=0,
+        max_model_len=None,
+        draft_model_config=draft_mc,
+        uses_dynamic_speculative_decoding=lambda: False,
+        **extra,
+    )
+    cls = DFlash2SpeculatorConfig if dflash2 else DFlashSpeculatorConfig
+    sc.speculator_config = cls(sc)
+    return sc
+
+
+def test_speculative_decoding_topology_allowlist_and_fail_closed_matrix(
+    tmp_path: Path,
+):
+    """Verify strict speculative topology allowlist: exact resolved
+    MTPSpeculatorConfig / DFlashSpeculatorConfig / DFlash2SpeculatorConfig pass,
+    while unverified methods, missing or spoofed speculator_config, derived
+    subclasses, missing DFlash block_size, shared-KV draft aliases, hybrid
+    MKKV, or unsafe options fail closed."""
+    from types import SimpleNamespace
+
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
+    from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+    from vllm.v1.worker.gpu.spec_decode.dspine.config import DSpineSpeculatorConfig
+    from vllm.v1.worker.gpu.spec_decode.gemma4.config import (
+        Gemma4MTPSpeculatorConfig,
+    )
+    from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.config import (
+        MultiModuleMTPSpeculatorConfig,
+    )
+
+    kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=16, seed=77)
+    blob_mkkv = encode_mkkv_v1(
+        scope="fa_5_11_17_23", quant=KvQuantKind.BF16, n_tokens=16, layers_kv=kv
+    )
+    (tmp_path / "m.mkkv").write_bytes(blob_mkkv)
+
+    base_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=16,
+    )
+    # Pure full-attention target group (no target SWA) to test allowlist directly.
+    attn_spec = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    kv_cfg, _ = allocate_kv_caches(
+        base_cfg,
+        [
+            KVCacheGroup.from_layers(
+                {
+                    "model.layers.0.self_attn": KVCacheLayerConfig(
+                        FullAttentionManager.config(), attn_spec
+                    ),
+                    "mtp.layers.40.self_attn": KVCacheLayerConfig(
+                        FullAttentionManager.config(), attn_spec, is_draft=True
+                    ),
+                }
+            )
+        ],
+        num_blocks=16,
+        device="cpu",
+    )
+
+    # Spoofed same-named classes MUST be rejected by exact class identity checks.
+    class MTPSpeculatorConfig:
+        pass
+
+    class DFlash2SpeculatorConfig:
+        num_query_tokens = 8
+
+    def _make_conn(spec_obj: Any, *, cfg_mutator=None, custom_kv_cfg=None):
+        cfg = _make_hybrid_vllm_config(
+            kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+            block_size=16,
+        )
+        cfg.speculative_config = spec_obj
+        if cfg_mutator is not None:
+            cfg_mutator(cfg)
+        return MongrelKVConnector(
+            cfg, KVConnectorRole.SCHEDULER, custom_kv_cfg or kv_cfg
+        )
+
+    # 1. Verified allowlist passes _check_supported_execution_topology().
+    for ok_spec in (
+        _make_real_mtp_spec_config(
+            method="mtp", num_speculative_tokens=3, kv_cache_dtype="bfloat16"
+        ),
+        _make_real_mtp_spec_config(method="qwen4_exp_mtp", num_speculative_tokens=1),
+        _make_real_dflash_spec_config(
+            num_speculative_tokens=7,
+            block_size=8,
+            dflash2=False,
+            model_type="qwen3_dflash",
+        ),
+        _make_real_dflash_spec_config(
+            num_speculative_tokens=7,
+            block_size=8,
+            dflash2=True,
+        ),
+        _make_real_dflash_spec_config(
+            num_speculative_tokens=8,
+            block_size=8,
+            dflash2=True,
+            sample_from_anchor=True,
+        ),
+    ):
+        _make_conn(ok_spec)._check_supported_execution_topology()
+
+    # 2. Every unverified method / config / option fails closed.
+    def _with_subcls(base_sc: Any, sub_cls: type) -> Any:
+        base_sc.speculator_config = sub_cls(base_sc)
+        return base_sc
+
+    rejected_cases: list[tuple[Any, str]] = [
+        (SimpleNamespace(method="ngram", num_speculative_tokens=3), "method"),
+        (SimpleNamespace(method="suffix", num_speculative_tokens=3), "method"),
+        (SimpleNamespace(method="draft_model", num_speculative_tokens=3), "method"),
+        (SimpleNamespace(method="eagle", num_speculative_tokens=3), "method"),
+        (SimpleNamespace(method="eagle3", num_speculative_tokens=3), "method"),
+        (SimpleNamespace(method="dspark", num_speculative_tokens=3), "method"),
+        (
+            SimpleNamespace(
+                method="mtp", custom_method="my_plugin", num_speculative_tokens=3
+            ),
+            "custom",
+        ),
+        (SimpleNamespace(method="mtp", num_speculative_tokens=0), "positive integer"),
+        (
+            SimpleNamespace(method="mtp", num_speculative_tokens=True),
+            "positive integer",
+        ),
+        (
+            SimpleNamespace(
+                method="mtp",
+                num_speculative_tokens=3,
+                rejection_sample_method="block",
+            ),
+            "rejection_sample_method",
+        ),
+        (
+            SimpleNamespace(
+                method="mtp",
+                num_speculative_tokens=3,
+                prefill_context_kv_only=True,
+            ),
+            "prefill_context_kv_only",
+        ),
+        (
+            SimpleNamespace(
+                method="mtp",
+                num_speculative_tokens=3,
+                prefill_skip_draft_verification=True,
+            ),
+            "prefill_skip_draft_verification",
+        ),
+        (
+            SimpleNamespace(
+                method="mtp",
+                num_speculative_tokens=3,
+                target_lm_head_quantization="fp8",
+            ),
+            "target_lm_head_quantization",
+        ),
+        (
+            SimpleNamespace(
+                method="dflash",
+                num_speculative_tokens=7,
+                draft_decode_context_parallel_size=2,
+            ),
+            "draft context parallelism",
+        ),
+        (
+            SimpleNamespace(
+                method="dflash",
+                num_speculative_tokens=7,
+                draft_tensor_parallel_size=2,
+            ),
+            "draft_tensor_parallel_size",
+        ),
+        (
+            SimpleNamespace(
+                method="dflash",
+                num_speculative_tokens=7,
+                kv_cache_dtype="fp8",
+            ),
+            "kv_cache_dtype",
+        ),
+        # Missing speculator_config fails closed (never assumed valid).
+        (
+            SimpleNamespace(method="mtp", num_speculative_tokens=3),
+            "resolved speculative speculator_config",
+        ),
+        (
+            SimpleNamespace(
+                method="dflash",
+                num_speculative_tokens=7,
+                speculator_config=None,
+            ),
+            "resolved speculative speculator_config",
+        ),
+        # Spoofed same-named classes fail closed.
+        (
+            SimpleNamespace(
+                method="mtp",
+                num_speculative_tokens=3,
+                speculator_config=MTPSpeculatorConfig(),
+            ),
+            "exact MTPSpeculatorConfig",
+        ),
+        (
+            SimpleNamespace(
+                method="dflash",
+                num_speculative_tokens=7,
+                speculator_config=DFlash2SpeculatorConfig(),
+                draft_model_config=SimpleNamespace(
+                    architectures=["DFlash2DraftModel"],
+                    hf_config=SimpleNamespace(dflash_config={"block_size": 8}),
+                ),
+            ),
+            "exact DFlashSpeculatorConfig or DFlash2SpeculatorConfig",
+        ),
+        # Real unsupported subclasses fail closed.
+        (
+            _with_subcls(
+                _make_real_mtp_spec_config(num_speculative_tokens=3),
+                MultiModuleMTPSpeculatorConfig,
+            ),
+            "exact MTPSpeculatorConfig",
+        ),
+        (
+            _make_real_mtp_spec_config(
+                num_speculative_tokens=3,
+                use_multi_module_mtp=lambda: True,
+            ),
+            "MultiModuleMTPSpeculator",
+        ),
+        (
+            _with_subcls(
+                _make_real_mtp_spec_config(num_speculative_tokens=1),
+                Gemma4MTPSpeculatorConfig,
+            ),
+            "exact MTPSpeculatorConfig",
+        ),
+        (
+            _make_real_mtp_spec_config(
+                num_speculative_tokens=1,
+                draft_model_config=SimpleNamespace(
+                    architectures=["Gemma4MTPModel"],
+                    hf_config=SimpleNamespace(model_type="gemma4_mtp"),
+                ),
+            ),
+            "Gemma4MTPModel",
+        ),
+        (
+            _with_subcls(
+                _make_real_dflash_spec_config(num_speculative_tokens=7),
+                DSpineSpeculatorConfig,
+            ),
+            "DSpineSpeculatorConfig",
+        ),
+        (
+            _with_subcls(
+                _make_real_dflash_spec_config(num_speculative_tokens=7),
+                DSparkSpeculatorConfig,
+            ),
+            "DSparkSpeculatorConfig",
+        ),
+        (
+            _make_real_dflash_spec_config(
+                num_speculative_tokens=7,
+                architectures=["DFlash2RicursiveDraftModel"],
+            ),
+            "DFlash2RicursiveDraftModel",
+        ),
+        # Missing mandatory trained block_size in DFlash draft config fails closed.
+        (
+            _make_real_dflash_spec_config(num_speculative_tokens=7, block_size=None),
+            "missing or invalid trained block_size",
+        ),
+        # DFlash2 trained block_size=8 mismatches num_speculative_tokens=8 (needs 7)
+        (
+            _make_real_dflash_spec_config(num_speculative_tokens=8, block_size=8),
+            "block_size=8",
+        ),
+    ]
+    for bad_spec, err_pat in rejected_cases:
+        with pytest.raises(MongrelKVCodecError, match=err_pat):
+            _make_conn(bad_spec)._check_supported_execution_topology()
+
+    # HiSparse + spec decode fails closed
+    with pytest.raises(MongrelKVCodecError, match="HiSparse"):
+        _make_conn(
+            _make_real_mtp_spec_config(num_speculative_tokens=3),
+            cfg_mutator=lambda c: setattr(
+                c.attention_config, "hisparse_config", object()
+            ),
+        )._check_supported_execution_topology()
+
+    # ReplaySSM + spec decode fails closed
+    with pytest.raises(MongrelKVCodecError, match="ReplaySSM"):
+        _make_conn(
+            _make_real_mtp_spec_config(num_speculative_tokens=3),
+            cfg_mutator=lambda c: setattr(c.cache_config, "use_replayssm", True),
+        )._check_supported_execution_topology()
+
+    # Shared-KV draft alias (e.g. Gemma4 MTP style) fails closed on topology check
+    with pytest.raises(MongrelKVCodecError, match="shares KV cache"):
+        _make_conn(
+            _make_real_mtp_spec_config(num_speculative_tokens=1),
+            cfg_mutator=lambda c: (
+                c.compilation_config.static_forward_context.__setitem__(
+                    "mtp.layers.40.self_attn",
+                    SimpleNamespace(
+                        is_draft_layer=True,
+                        kv_sharing_target_layer_name="model.layers.0.self_attn",
+                    ),
+                )
+            ),
+        )._check_supported_execution_topology()
+
+    # Compact SWA skips combined with speculative decoding fail closed
+    bolt_kv_cfg, _ = _make_bolt_hybrid_kv_cache_config(base_cfg, num_blocks=32)
+    swa_spec_conn = _make_conn(
+        _make_real_mtp_spec_config(num_speculative_tokens=1),
+        custom_kv_cfg=bolt_kv_cfg,
+    )
+    req_swa = create_request(num_tokens=20, max_tokens=1)
+    req_swa.kv_transfer_params = {"mongrel_kv_page": "m.mkkv"}
+    with pytest.raises(MongrelKVCodecError, match="target SWA"):
+        swa_spec_conn.on_new_request(req_swa)
+
+    # Speculative MKKV injection on hybrid target (with Mamba/GDN or QSA indexer
+    # caches) fails closed even if all global attention layers are covered!
+    mkkv_attn_spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=BOLT_KV_HEADS,
+        head_size=BOLT_GLOBAL_HEAD_DIM,
+        dtype=torch.bfloat16,
+    )
+    mkkv_gdn_spec = MambaSpec(
+        shapes=((3 + 1, 64), (4, 8, 8)),
+        dtypes=(torch.float32, torch.float32),
+        block_size=16,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    max_hyb_p = max(mkkv_attn_spec.page_size_bytes, mkkv_gdn_spec.page_size_bytes)
+    hybrid_mkkv_kv_cfg, _ = allocate_kv_caches(
+        base_cfg,
+        [
+            make_kv_cache_group(
+                [f"model.layers.{lid}.self_attn" for lid in (5, 11, 17, 23)],
+                replace(mkkv_attn_spec, page_size_padded=max_hyb_p),
+                manager_cls=FullAttentionManager,
+            ),
+            make_kv_cache_group(
+                ["model.layers.0.linear_attn"],
+                replace(mkkv_gdn_spec, page_size_padded=max_hyb_p),
+                manager_cls=MambaManager,
+            ),
+        ],
+        num_blocks=16,
+        device="cpu",
+    )
+    hyb_mkkv_conn = _make_conn(
+        _make_real_mtp_spec_config(num_speculative_tokens=1),
+        custom_kv_cfg=hybrid_mkkv_kv_cfg,
+    )
+    req_hyb_mkkv = create_request(num_tokens=20, max_tokens=1)
+    req_hyb_mkkv.kv_transfer_params = {"mongrel_kv_page": "m.mkkv"}
+    with pytest.raises(MongrelKVCodecError, match="recurrent/indexer"):
+        hyb_mkkv_conn.on_new_request(req_hyb_mkkv)
+
+    # Speculative MKKV with QSA indexer cache also fails closed!
+    idx_spec = MLAAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=32,
+        dtype=torch.bfloat16,
+        tokens_per_state=4,
+        cache_role=SparseCacheRole.INDEXER,
+    )
+    max_idx_p = max(mkkv_attn_spec.page_size_bytes, idx_spec.page_size_bytes)
+    idx_mkkv_kv_cfg, _ = allocate_kv_caches(
+        base_cfg,
+        [
+            make_kv_cache_group(
+                [f"model.layers.{lid}.self_attn" for lid in (5, 11, 17, 23)],
+                replace(mkkv_attn_spec, page_size_padded=max_idx_p),
+                manager_cls=FullAttentionManager,
+            ),
+            make_kv_cache_group(
+                ["model.layers.5.self_attn.indexer.compressed_k_cache"],
+                replace(idx_spec, page_size_padded=max_idx_p),
+                manager_cls=FullAttentionManager,
+            ),
+        ],
+        num_blocks=16,
+        device="cpu",
+    )
+    idx_mkkv_conn = _make_conn(
+        _make_real_mtp_spec_config(num_speculative_tokens=1),
+        custom_kv_cfg=idx_mkkv_kv_cfg,
+    )
+    with pytest.raises(MongrelKVCodecError, match="recurrent/indexer"):
+        idx_mkkv_conn.on_new_request(req_hyb_mkkv)
+
+    # Nonzero pos_offset combined with speculative decoding fails closed
+    pure_mkkv_kv_cfg, _ = allocate_kv_caches(
+        base_cfg,
+        [
+            make_kv_cache_group(
+                [f"model.layers.{lid}.self_attn" for lid in (5, 11, 17, 23)],
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=BOLT_KV_HEADS,
+                    head_size=BOLT_GLOBAL_HEAD_DIM,
+                    dtype=torch.bfloat16,
+                ),
+                manager_cls=FullAttentionManager,
+            )
+        ],
+        num_blocks=16,
+        device="cpu",
+    )
+    pos_conn = _make_conn(
+        _make_real_mtp_spec_config(num_speculative_tokens=1),
+        custom_kv_cfg=pure_mkkv_kv_cfg,
+    )
+    req_off = create_request(num_tokens=48, max_tokens=1)
+    req_off.kv_transfer_params = {"mongrel_kv_page": "m.mkkv", "pos_offset": 16}
+    with pytest.raises(MongrelKVCodecError, match="pos_offset=0"):
+        pos_conn.on_new_request(req_off)
+
+
+@pytest.mark.parametrize("num_spec", [1, 3, 7])
+@pytest.mark.parametrize("dim_first", [False, True])
+def test_qwen4_mtp_spec_decode_mhsp_inject_capture_conv_capacity_and_draft_zeroing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    num_spec: int,
+    dim_first: bool,
+):
+    """End-to-end Qwen4 + MTP speculative MHSP test:
+    - Mixed target+MTP attention, compressed QSA, and circular raw QSA (with
+      packed int64 MRoPE tail) groups.
+    - Enlarged speculative GDN and PLE conv_state capacity (L + K, both SD & DS).
+    - Cold load AND hydrated-cache hit both populate target states cleanly,
+      zero GDN/PLE speculative extension slots [L : L+K], zero readable draft
+      MTP caches (preserving boundary suffix slots and physical block 0),
+      and isolate per-request salts.
+    - Capture extracts exact logical [:L] conv state even when unused [L : L+K]
+      slots contain NaNs, and excludes MTP draft layers."""
+    from vllm.distributed.kv_transfer.kv_connector.v1 import (
+        mongrelkv_connector as mc_mod,
+    )
+    from vllm.model_executor.layers.mamba import mamba_utils as mamba_utils_mod
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
+
+    monkeypatch.setattr(mamba_utils_mod, "is_conv_state_dim_first", lambda: dim_first)
+    monkeypatch.setattr(mc_mod, "is_conv_state_dim_first", lambda: dim_first)
+
+    block_size = 8
+    n_pos = (
+        12  # deliberately crosses block boundary (block 0 full + block 1 slots [0:4])
+    )
+    page = _make_qwen4_page(n_pos=n_pos, kv_type=HybridKvType.F16, has_mtp=0)
+    hdr = page.header
+    mhsp_bytes = page.encode(HybridRecurrentQuant.INT8_G32)
+    (tmp_path / "qwen4_mtp.mhsp").write_bytes(mhsp_bytes)
+
+    # Also write a has_mtp=1 page to verify explicit MTP payloads fail closed
+    # when speculative decoding is active.
+    page_with_mtp = _make_qwen4_page(n_pos=n_pos, kv_type=HybridKvType.F16, has_mtp=1)
+    (tmp_path / "qwen4_has_mtp.mhsp").write_bytes(
+        page_with_mtp.encode(HybridRecurrentQuant.INT8_G32)
+    )
+
+    cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=block_size,
+    )
+    cfg.speculative_config = _make_real_mtp_spec_config(
+        method="mtp", num_speculative_tokens=num_spec
+    )
+
+    attn_spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=hdr.n_kv_heads,
+        head_size=hdr.head_dim,
+        dtype=torch.bfloat16,
+    )
+    comp_spec = MLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=hdr.idx_hd,
+        dtype=torch.bfloat16,
+        tokens_per_state=hdr.idx_kpool,
+        cache_role=SparseCacheRole.INDEXER,
+    )
+    # QSA raw circular buffer with packed int64 MRoPE position tail (+12 BF16)
+    raw_head_size = ((hdr.idx_hd + 3) // 4) * 4 + 12
+    raw_cap = 16
+    raw_spec = AttentionSpec(
+        block_size=raw_cap,
+        num_kv_heads=1,
+        head_size=raw_head_size,
+        head_size_v=0,
+        dtype=torch.bfloat16,
+    )
+    gdn_l = hdr.gdn_dconv - 1
+    gdn_c = hdr.gdn_c
+    gdn_conv_shape = (
+        (gdn_c, gdn_l + num_spec) if dim_first else (gdn_l + num_spec, gdn_c)
+    )
+    gdn_spec = MambaSpec(
+        shapes=(gdn_conv_shape, (hdr.gdn_nv, hdr.gdn_dv, hdr.gdn_dk)),
+        dtypes=(torch.float32, torch.float32),
+        block_size=block_size,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    ple_l = (hdr.ple_conv_k - 1) * hdr.ple_ngram
+    ple_d = hdr.hc * hdr.hidden
+    ple_conv_shape = (
+        (ple_d, ple_l + num_spec) if dim_first else (ple_l + num_spec, ple_d)
+    )
+    ple_spec = MambaSpec(
+        shapes=(ple_conv_shape,),
+        dtypes=(torch.float32,),
+        block_size=block_size,
+        mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
+        tp_replicated=True,
+    )
+
+    # Pad page sizes so all groups allocate cleanly in one KVCacheConfig
+    all_specs = [attn_spec, comp_spec, raw_spec, gdn_spec, ple_spec]
+    max_p = max(s.page_size_bytes for s in all_specs)
+    attn_spec = replace(attn_spec, page_size_padded=max_p)
+    comp_spec = replace(comp_spec, page_size_padded=max_p)
+    raw_spec = replace(raw_spec, page_size_padded=max_p)
+    gdn_spec = replace(gdn_spec, page_size_padded=max_p)
+    ple_spec = replace(ple_spec, page_size_padded=max_p)
+
+    tgt_comp_name = "model.layers.0.self_attn.indexer.compressed_key_cache"
+    mtp_comp_name = "mtp.layers.40.self_attn.indexer.compressed_key_cache"
+    groups = [
+        KVCacheGroup.from_layers(
+            {
+                "model.layers.0.self_attn.attn": KVCacheLayerConfig(
+                    FullAttentionManager.config(), attn_spec, is_draft=False
+                ),
+                "mtp.layers.40.self_attn.attn": KVCacheLayerConfig(
+                    FullAttentionManager.config(), attn_spec, is_draft=True
+                ),
+            }
+        ),
+        KVCacheGroup.from_layers(
+            {
+                tgt_comp_name: KVCacheLayerConfig(
+                    FullAttentionManager.config(), comp_spec, is_draft=False
+                ),
+                mtp_comp_name: KVCacheLayerConfig(
+                    FullAttentionManager.config(), comp_spec, is_draft=True
+                ),
+            }
+        ),
+        KVCacheGroup.from_layers(
+            {
+                "model.layers.0.self_attn.indexer.raw_key_cache": KVCacheLayerConfig(
+                    CircularBufferManager.config(), raw_spec, is_draft=False
+                ),
+                "mtp.layers.40.self_attn.indexer.raw_key_cache": KVCacheLayerConfig(
+                    CircularBufferManager.config(), raw_spec, is_draft=True
+                ),
+            }
+        ),
+        KVCacheGroup.from_layers(
+            {
+                "model.layers.1.linear_attn": KVCacheLayerConfig(
+                    MambaManager.config(enable_prefix_caching=True),
+                    gdn_spec,
+                    is_draft=False,
+                )
+            }
+        ),
+        KVCacheGroup.from_layers(
+            {
+                "model.layers.0.ple_conv": KVCacheLayerConfig(
+                    MambaManager.config(enable_prefix_caching=True),
+                    ple_spec,
+                    is_draft=False,
+                )
+            }
+        ),
+    ]
+    kv_cfg, kv_caches = allocate_kv_caches(cfg, groups, num_blocks=32, device="cpu")
+    sched_conn = MongrelKVConnector(cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+    worker_conn = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker_conn.register_kv_caches(kv_caches)
+
+    # Draft bindings are cleanly partitioned from target bindings
+    assert set(sched_conn._draft_layer_bindings) == {
+        "mtp.layers.40.self_attn.attn",
+        "mtp.layers.40.self_attn.indexer.compressed_key_cache",
+        "mtp.layers.40.self_attn.indexer.raw_key_cache",
+    }
+    assert not (set(sched_conn._draft_layer_bindings) & set(sched_conn._layer_bindings))
+
+    # Explicit MTP payload (has_mtp=1) fails closed under speculative decoding
+    req_bad_mtp = create_request(num_tokens=n_pos + 2, max_tokens=1)
+    req_bad_mtp.prompt_token_ids = list(page.tok_hist) + [98, 99]
+    req_bad_mtp.kv_transfer_params = {"mongrel_kv_page": "qwen4_has_mtp.mhsp"}
+    with pytest.raises(MongrelKVCodecError, match="has_mtp"):
+        sched_conn.on_new_request(req_bad_mtp)
+
+    # Missing prompt_token_ids fails closed under speculative MHSP
+    req_no_toks = create_request(num_tokens=n_pos + 2, max_tokens=1)
+    req_no_toks.prompt_token_ids = None
+    req_no_toks.kv_transfer_params = {"mongrel_kv_page": "qwen4_mtp.mhsp"}
+    with pytest.raises(MongrelKVSecurityError, match="prompt_token_ids"):
+        sched_conn.on_new_request(req_no_toks)
+
+    # Helper to poison all draft + target caches and run full load
+    salts: list[str] = []
+    for run_idx, block_offset in enumerate((1, 12)):
+        req = create_request(
+            request_id=100 + run_idx,
+            num_tokens=n_pos + 3,
+            max_tokens=1,
+        )
+        req.prompt_token_ids = list(page.tok_hist) + [97, 98, 99]
+        req.kv_transfer_params = {"mongrel_kv_page": "qwen4_mtp.mhsp"}
+        sched_conn.on_new_request(req)
+        assert req.cache_salt is not None
+        salts.append(req.cache_salt)
+
+        # Synthetic local hit (> 0) must fail closed via request-scoped rejection
+        if run_idx == 0:
+            matched_err, load_err_async = sched_conn.get_num_new_matched_tokens(req, 4)
+            assert (matched_err, load_err_async) == (None, False)
+            assert sched_conn.is_request_rejected(req.request_id)
+            assert sched_conn._prepared_plans[req.request_id].deferred_error is not None
+            taken = sched_conn.take_rejected_requests()
+            assert req.request_id in taken
+
+        matched, load_async = sched_conn.get_num_new_matched_tokens(req, 0)
+        assert (matched, load_async) == (n_pos, False)
+
+        # Allocate disjoint HMA physical block IDs per group (block 0 untouched).
+        a0, a1 = block_offset, block_offset + 1
+        c0, c1 = block_offset + 2, block_offset + 3
+        r0 = block_offset + 4
+        g0, g1 = block_offset + 5, block_offset + 6
+        p0, p1 = block_offset + 7, block_offset + 8
+        blks_by_grp = (
+            (a0, a1),  # Group 0: QSA + MTP attn
+            (c0, c1),  # Group 1: QSA + MTP compressed indexer
+            (r0,),  # Group 2: QSA + MTP circular raw indexer
+            (g0, g1),  # Group 3: GDN Mamba (n_pos=12 -> col 1 = g1)
+            (p0, p1),  # Group 4: PLE Mamba (n_pos=12 -> col 1 = p1)
+        )
+
+        # Poison physical block 0, draft caches (NaN + boundary suffix sentinel),
+        # and target Mamba conv buffers (NaN) before load.
+        mtp_attn = kv_caches["mtp.layers.40.self_attn.attn"]
+        mtp_comp = kv_caches["mtp.layers.40.self_attn.indexer.compressed_key_cache"]
+        mtp_raw = kv_caches["mtp.layers.40.self_attn.indexer.raw_key_cache"]
+        mtp_attn[0].fill_(9.25)
+        mtp_attn[a0].fill_(float("nan"))
+        mtp_attn[a1, :, :4, :].fill_(float("nan"))
+        mtp_attn[a1, :, 4:, :].fill_(7.75)
+        mtp_comp[0].fill_(9.25)
+        mtp_comp[c0].fill_(float("nan"))
+        mtp_comp[c1].fill_(float("nan"))
+        mtp_raw[0].fill_(9.25)
+        mtp_raw[r0].fill_(float("nan"))
+        kv_caches["model.layers.1.linear_attn"][g1].view(torch.uint8).fill_(0xFF)
+        kv_caches["model.layers.0.ple_conv"][p1].view(torch.uint8).fill_(0xFF)
+
+        plan = sched_conn._prepared_plans[req.request_id]
+        task = MongrelKVLoadTask(
+            req_id=req.request_id,
+            start_token=0,
+            num_tokens=n_pos,
+            block_ids_by_group=blks_by_grp,
+            pages=plan.pages,
+            loaded_group_ids=plan.loaded_group_ids,
+            tenant_id=plan.tenant_id,
+            first_step_end_token=n_pos + 3,  # still in col 1 (14 // 8 == 1)
+        )
+        worker_conn.bind_connector_metadata(MongrelKVConnectorMetadata(loads=[task]))
+        worker_conn.start_load_kv(
+            ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+        )
+        assert req.request_id in worker_conn._last_loaded_req_ids
+        assert worker_conn._worker_hydrated_cache.entry_count == 1
+
+        # Draft MTP attention: [0, 12) zeroed, [12, 16) intact, block 0 intact.
+        assert torch.all(mtp_attn[a0] == 0)
+        assert torch.all(mtp_attn[a1, :, :4, :] == 0)
+        assert torch.all(mtp_attn[a1, :, 4:, :] == 7.75)
+        assert torch.all(mtp_attn[0] == 9.25)
+
+        # Draft MTP compressed indexer: pooled [0, 6) zeroed (c0 has 4, c1[:2] has 2).
+        assert torch.all(mtp_comp[c0] == 0)
+        assert torch.all(mtp_comp[c1, :, :2, :] == 0)
+        assert torch.all(mtp_comp[0] == 9.25)
+
+        # Draft MTP raw indexer circular block (keys + MRoPE tail) completely zeroed.
+        assert torch.all(mtp_raw[r0] == 0)
+        assert torch.all(mtp_raw[0] == 9.25)
+
+        # Target GDN & PLE conv logical [:L] matches page; [L : L+K] is zeroed.
+        gdn_conv_v, gdn_ssm_v = gdn_spec.split_states(
+            kv_caches["model.layers.1.linear_attn"]
+        )
+        ple_conv_v = ple_spec.split_states(kv_caches["model.layers.0.ple_conv"])[0]
+        exp_gdn_conv = page.layers[1].gdn.conv_state.reshape(gdn_l, gdn_c)
+        exp_ple_conv = page.ple_conv.reshape(ple_l, ple_d)
+        if not dim_first:
+            np.testing.assert_allclose(
+                gdn_conv_v[g1, :gdn_l, :].numpy(), exp_gdn_conv, atol=1e-5
+            )
+            assert torch.all(gdn_conv_v[g1, gdn_l:, :] == 0)
+            np.testing.assert_allclose(
+                ple_conv_v[p1, :ple_l, :].numpy(), exp_ple_conv, atol=1e-5
+            )
+            assert torch.all(ple_conv_v[p1, ple_l:, :] == 0)
+        else:
+            np.testing.assert_allclose(
+                gdn_conv_v[g1, :, :gdn_l].numpy(), exp_gdn_conv.T, atol=1e-5
+            )
+            assert torch.all(gdn_conv_v[g1, :, gdn_l:] == 0)
+            np.testing.assert_allclose(
+                ple_conv_v[p1, :, :ple_l].numpy(), exp_ple_conv.T, atol=1e-5
+            )
+            assert torch.all(ple_conv_v[p1, :, ple_l:] == 0)
+        assert torch.all(torch.isfinite(gdn_ssm_v[g1]))
+
+        # Poison unused speculative conv extension slots [L : L+K] with NaNs and
+        # verify MHSP capture extracts exact logical [:L] without failing or
+        # including draft MTP layers!
+        if run_idx == 1:
+            if not dim_first:
+                gdn_conv_v[g1, gdn_l:, :].fill_(float("nan"))
+                ple_conv_v[p1, ple_l:, :].fill_(float("nan"))
+            else:
+                gdn_conv_v[g1, :, gdn_l:].fill_(float("nan"))
+                ple_conv_v[p1, :, ple_l:].fill_(float("nan"))
+            extracted = worker_conn.extract_mhsp_page(
+                blks_by_grp,
+                n_pos=n_pos,
+                tmax=64,
+                tok_hist=page.tok_hist,
+                model_fingerprint=page.envelope.model_fingerprint,
+                tokenizer_fingerprint=page.envelope.tokenizer_fingerprint,
+                kv_type=HybridKvType.F16,
+                recurrent_quant=HybridRecurrentQuant.INT8_G32,
+                hidden=hdr.hidden,
+                hc=hdr.hc,
+                ple_conv_k=hdr.ple_conv_k,
+                ple_ngram=hdr.ple_ngram,
+                gdn_nk=hdr.gdn_nk,
+                gdn_nv=hdr.gdn_nv,
+                gdn_dk=hdr.gdn_dk,
+                gdn_dv=hdr.gdn_dv,
+                gdn_dconv=hdr.gdn_dconv,
+                vocab=hdr.vocab,
+            )
+            dec = decode_mhsp(extracted)
+            assert dec.header.n_qsa == 1
+            assert dec.header.n_gdn == 1
+            assert dec.header.has_mtp == 0
+            assert len(dec.layers) == 2
+            np.testing.assert_allclose(
+                dec.layers[1].gdn.conv_state.reshape(gdn_l, gdn_c),
+                exp_gdn_conv,
+                atol=1e-5,
+            )
+            np.testing.assert_allclose(
+                dec.ple_conv.reshape(ple_l, ple_d), exp_ple_conv, atol=1e-5
+            )
+
+    # Distinct requests received unique per-request isolation salts (no local reuse).
+    assert salts[0] != salts[1]
+
+
+def test_qwen4_dflash2_spec_decode_mhsp_null_blocks_tail_zeroing_and_alias_guard(
+    tmp_path: Path,
+):
+    """End-to-end Qwen4 + DFlash2 (`block_size=8`, `num_speculative_tokens=7`):
+    - Draft-only DFlashSlidingWindowManager group is NOT treated as target
+      unpopulated SWA (`request.sparse_kv_group_skips is None`).
+    - Leading unbacked NULL_BLOCK_ID (0) slots in DFlash block table NEVER
+      touch physical block 0.
+    - Backed tail prefix slots in [0, n_pos) are zeroed on BOTH cold loads and
+      hydrated-cache hits, while suffix slots [n_pos, ...) stay untouched.
+    - Shared-KV draft tensor aliasing fails closed BEFORE mutating target KV."""
+    from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
+
+    block_size = 8
+    num_spec = 7
+    n_pos = 20  # 3 logical blocks: [0..8), [8..16), [16..20) + suffix [20..24)
+    page = _make_qwen4_page(n_pos=n_pos, kv_type=HybridKvType.Q8_0, has_mtp=0)
+    hdr = page.header
+    (tmp_path / "qwen4_dflash2.mhsp").write_bytes(
+        page.encode(HybridRecurrentQuant.INT8_G32)
+    )
+
+    cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=block_size,
+    )
+    cfg.speculative_config = _make_real_dflash_spec_config(
+        num_speculative_tokens=num_spec, block_size=8, dflash2=True
+    )
+
+    attn_spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=hdr.n_kv_heads,
+        head_size=hdr.head_dim,
+        dtype=torch.bfloat16,
+    )
+    gdn_spec = MambaSpec(
+        shapes=(
+            (hdr.gdn_dconv - 1 + num_spec, hdr.gdn_c),
+            (hdr.gdn_nv, hdr.gdn_dv, hdr.gdn_dk),
+        ),
+        dtypes=(torch.float32, torch.float32),
+        block_size=block_size,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    ple_spec = MambaSpec(
+        shapes=(
+            ((hdr.ple_conv_k - 1) * hdr.ple_ngram + num_spec, hdr.hc * hdr.hidden),
+        ),
+        dtypes=(torch.float32,),
+        block_size=block_size,
+        mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
+        tp_replicated=True,
+    )
+    dflash_spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.bfloat16,
+    )
+    max_p = max(s.page_size_bytes for s in (attn_spec, gdn_spec, ple_spec, dflash_spec))
+    attn_spec = replace(attn_spec, page_size_padded=max_p)
+    gdn_spec = replace(gdn_spec, page_size_padded=max_p)
+    ple_spec = replace(ple_spec, page_size_padded=max_p)
+    dflash_spec = replace(dflash_spec, page_size_padded=max_p)
+
+    groups = [
+        KVCacheGroup.from_layers(
+            {
+                "model.layers.0.self_attn.attn": KVCacheLayerConfig(
+                    FullAttentionManager.config(), attn_spec
+                )
+            }
+        ),
+        KVCacheGroup.from_layers(
+            {
+                "model.layers.1.linear_attn": KVCacheLayerConfig(
+                    MambaManager.config(enable_prefix_caching=True), gdn_spec
+                )
+            }
+        ),
+        KVCacheGroup.from_layers(
+            {
+                "model.layers.0.ple_conv": KVCacheLayerConfig(
+                    MambaManager.config(enable_prefix_caching=True), ple_spec
+                )
+            }
+        ),
+        KVCacheGroup.from_layers(
+            {
+                "draft.layers.0.self_attn": KVCacheLayerConfig(
+                    DFlashSlidingWindowManager.config(sliding_window=16),
+                    dflash_spec,
+                    is_draft=True,
+                ),
+                "draft.layers.1.self_attn": KVCacheLayerConfig(
+                    DFlashSlidingWindowManager.config(sliding_window=16),
+                    dflash_spec,
+                    is_draft=True,
+                ),
+            }
+        ),
+    ]
+    kv_cfg, kv_caches = allocate_kv_caches(cfg, groups, num_blocks=24, device="cpu")
+    sched_conn = MongrelKVConnector(cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+    worker_conn = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker_conn.register_kv_caches(kv_caches)
+
+    for run_idx, base_blk in enumerate((1, 10)):
+        req = create_request(
+            request_id=200 + run_idx,
+            num_tokens=n_pos + 3,
+            max_tokens=1,
+        )
+        req.prompt_token_ids = list(page.tok_hist) + [91, 92, 93]
+        req.kv_transfer_params = {"mongrel_kv_page": "qwen4_dflash2.mhsp"}
+        sched_conn.on_new_request(req)
+        # DFlash draft SWA must NOT produce target sparse_kv_group_skips!
+        assert req.sparse_kv_group_skips is None
+
+        matched, _ = sched_conn.get_num_new_matched_tokens(req, 0)
+        assert matched == n_pos
+
+        # DFlash block table: logical block 0 is NULL_BLOCK_ID (0),
+        # logical block 1 (base_blk+4) and logical block 2 (base_blk+5) are backed.
+        d_b1, d_b2 = base_blk + 4, base_blk + 5
+        blks_by_grp = (
+            (base_blk, base_blk + 1, base_blk + 2),  # Target QSA
+            (base_blk, base_blk + 1, base_blk + 2),  # Target GDN (col 2)
+            (base_blk, base_blk + 1, base_blk + 2),  # Target PLE (col 2)
+            (0, d_b1, d_b2),  # Draft DFlash2 (block 0 null!)
+        )
+        for dname in ("draft.layers.0.self_attn", "draft.layers.1.self_attn"):
+            dc = kv_caches[dname]
+            dc[0].fill_(11.5)
+            dc[d_b1].fill_(float("nan"))
+            dc[d_b2, :, :4, :].fill_(float("nan"))
+            dc[d_b2, :, 4:, :].fill_(5.25)
+
+        plan = sched_conn._prepared_plans[req.request_id]
+        task = MongrelKVLoadTask(
+            req_id=req.request_id,
+            start_token=0,
+            num_tokens=n_pos,
+            block_ids_by_group=blks_by_grp,
+            pages=plan.pages,
+            loaded_group_ids=plan.loaded_group_ids,
+            tenant_id=plan.tenant_id,
+            first_step_end_token=n_pos + 3,
+        )
+        worker_conn.bind_connector_metadata(MongrelKVConnectorMetadata(loads=[task]))
+        worker_conn.start_load_kv(
+            ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+        )
+        assert req.request_id in worker_conn._last_loaded_req_ids
+        assert worker_conn._worker_hydrated_cache.entry_count == 1
+
+        for dname in ("draft.layers.0.self_attn", "draft.layers.1.self_attn"):
+            dc = kv_caches[dname]
+            assert torch.all(dc[0] == 11.5)  # physical block 0 untouched!
+            assert torch.all(dc[d_b1] == 0)  # backed prefix block zeroed!
+            assert torch.all(dc[d_b2, :, :4, :] == 0)  # boundary prefix slots zeroed!
+            assert torch.all(dc[d_b2, :, 4:, :] == 5.25)  # suffix slots untouched!
+
+    # Alias guard: if a draft cache aliases a target KV tensor, worker MUST
+    # fail closed BEFORE mutating target KV.
+    target_snap = kv_caches["model.layers.0.self_attn.attn"].clone()
+    aliased_caches = dict(kv_caches)
+    aliased_caches["draft.layers.0.self_attn"] = kv_caches[
+        "model.layers.0.self_attn.attn"
+    ]
+    worker_conn.register_kv_caches(aliased_caches)
+    worker_conn._raise_on_worker_error = True
+    plan0 = sched_conn._prepared_plans["id-200"]
+    bad_task = MongrelKVLoadTask(
+        req_id="alias-test",
+        start_token=0,
+        num_tokens=n_pos,
+        block_ids_by_group=((1, 2, 3), (1, 2, 3), (1, 2, 3), (0, 4, 5)),
+        pages=plan0.pages,
+        loaded_group_ids=plan0.loaded_group_ids,
+        tenant_id=plan0.tenant_id,
+    )
+    worker_conn.bind_connector_metadata(MongrelKVConnectorMetadata(loads=[bad_task]))
+    with pytest.raises(MongrelKVCodecError, match="aliases a target KV"):
+        worker_conn.start_load_kv(
+            ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+        )
+    assert torch.equal(kv_caches["model.layers.0.self_attn.attn"], target_snap)
+
+
+@pytest.mark.parametrize("n_pos", [7, 8, 9])
+def test_mamba_prefix_cache_boundary_crossing_dual_hydration_and_no_scratch_fallback(
+    tmp_path: Path,
+    n_pos: int,
+):
+    """Verify Mamba state hydration across block boundaries B-1, B, B+1:
+    - When enable_prefix_caching=True and first_step_end_token crosses a Mamba
+      block boundary, BOTH src_bid and run_bid are hydrated on cold loads AND
+      hydrated-cache hits (fixing preprocess_state() -> start_load_kv() ordering).
+    - When enable_prefix_caching=False with speculative scratch blocks,
+      resolver deterministically selects column 0 and NEVER falls back to
+      speculative scratch blocks."""
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
+
+    block_size = 8
+    page = _make_qwen4_page(n_pos=n_pos, kv_type=HybridKvType.F16, has_mtp=0)
+    hdr = page.header
+    (tmp_path / f"b_{n_pos}.mhsp").write_bytes(
+        page.encode(HybridRecurrentQuant.INT8_G32)
+    )
+
+    cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "raise_on_worker_error": True,
+        },
+        block_size=block_size,
+    )
+
+    cfg.speculative_config = _make_real_mtp_spec_config(
+        method="mtp", num_speculative_tokens=3
+    )
+    attn_spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=hdr.n_kv_heads,
+        head_size=hdr.head_dim,
+        dtype=torch.bfloat16,
+    )
+    gdn_spec = MambaSpec(
+        shapes=(
+            (hdr.gdn_dconv - 1 + 3, hdr.gdn_c),
+            (hdr.gdn_nv, hdr.gdn_dv, hdr.gdn_dk),
+        ),
+        dtypes=(torch.float32, torch.float32),
+        block_size=block_size,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    ple_spec = MambaSpec(
+        shapes=(((hdr.ple_conv_k - 1) * hdr.ple_ngram + 3, hdr.hc * hdr.hidden),),
+        dtypes=(torch.float32,),
+        block_size=block_size,
+        mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
+        tp_replicated=True,
+    )
+    max_p = max(s.page_size_bytes for s in (attn_spec, gdn_spec, ple_spec))
+    attn_spec = replace(attn_spec, page_size_padded=max_p)
+    gdn_spec = replace(gdn_spec, page_size_padded=max_p)
+    ple_spec = replace(ple_spec, page_size_padded=max_p)
+
+    # 1) enable_prefix_caching=True with first_step_end_token = n_pos + 2
+    groups_pc = [
+        KVCacheGroup.from_layers(
+            {
+                "model.layers.0.self_attn": KVCacheLayerConfig(
+                    FullAttentionManager.config(), attn_spec
+                )
+            }
+        ),
+        KVCacheGroup.from_layers(
+            {
+                "model.layers.1.linear_attn": KVCacheLayerConfig(
+                    MambaManager.config(enable_prefix_caching=True), gdn_spec
+                )
+            }
+        ),
+        KVCacheGroup.from_layers(
+            {
+                "model.layers.0.ple_conv": KVCacheLayerConfig(
+                    MambaManager.config(enable_prefix_caching=True), ple_spec
+                )
+            }
+        ),
+    ]
+    kv_cfg_pc, caches_pc = allocate_kv_caches(
+        cfg, groups_pc, num_blocks=32, device="cpu"
+    )
+    sched_pc = MongrelKVConnector(cfg, KVConnectorRole.SCHEDULER, kv_cfg_pc)
+    worker_pc = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg_pc)
+    worker_pc.register_kv_caches(caches_pc)
+
+    exp_conv = page.layers[1].gdn.conv_state.reshape(hdr.gdn_dconv - 1, hdr.gdn_c)
+    exp_ple = page.ple_conv.reshape(
+        (hdr.ple_conv_k - 1) * hdr.ple_ngram, hdr.hc * hdr.hidden
+    )
+
+    # Run twice: run 0 = cold load, run 1 = hydrated hit (disjoint HMA block IDs).
+    for run_idx, base in enumerate((1, 10)):
+        a0, a1 = base, base + 1
+        g0, g1 = base + 2, base + 3
+        p0, p1 = base + 4, base + 5
+        req = create_request(
+            request_id=300 + n_pos * 10 + run_idx,
+            num_tokens=n_pos + 2,
+            max_tokens=1,
+        )
+        req.prompt_token_ids = list(page.tok_hist) + [88, 89]
+        req.kv_transfer_params = {"mongrel_kv_page": f"b_{n_pos}.mhsp"}
+        sched_pc.on_new_request(req)
+        plan = sched_pc._prepared_plans[req.request_id]
+        gdn_conv_v, gdn_ssm_v = gdn_spec.split_states(
+            caches_pc["model.layers.1.linear_attn"]
+        )
+        ple_conv_v = ple_spec.split_states(caches_pc["model.layers.0.ple_conv"])[0]
+        gdn_conv_v[g0].fill_(-99.0)
+        gdn_conv_v[g1].fill_(-88.0)
+        ple_conv_v[p0].fill_(-99.0)
+        ple_conv_v[p1].fill_(-88.0)
+
+        task = MongrelKVLoadTask(
+            req_id=req.request_id,
+            start_token=0,
+            num_tokens=n_pos,
+            block_ids_by_group=((a0, a1), (g0, g1), (p0, p1)),
+            pages=plan.pages,
+            loaded_group_ids=plan.loaded_group_ids,
+            tenant_id=plan.tenant_id,
+            first_step_end_token=n_pos + 2,
+        )
+        worker_pc.bind_connector_metadata(MongrelKVConnectorMetadata(loads=[task]))
+        worker_pc.start_load_kv(
+            ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+        )
+        assert worker_pc._worker_hydrated_cache.entry_count == 1
+
+        src_col = (n_pos - 1) // block_size
+        run_col = (n_pos + 2 - 1) // block_size
+        cols_expected = {src_col, run_col}
+        for col, g_bid, p_bid in ((0, g0, p0), (1, g1, p1)):
+            if col in cols_expected:
+                np.testing.assert_allclose(
+                    gdn_conv_v[g_bid, : hdr.gdn_dconv - 1, :].numpy(),
+                    exp_conv,
+                    atol=1e-5,
+                )
+                np.testing.assert_allclose(
+                    ple_conv_v[
+                        p_bid, : (hdr.ple_conv_k - 1) * hdr.ple_ngram, :
+                    ].numpy(),
+                    exp_ple,
+                    atol=1e-5,
+                )
+                assert torch.all(torch.isfinite(gdn_ssm_v[g_bid]))
+            else:
+                # Uninvolved block remains untouched
+                assert torch.all(gdn_conv_v[g_bid] == -99.0)
+                assert torch.all(ple_conv_v[p_bid] == -99.0)
+
+    # Crossing into a missing/null run_bid fails closed before mutating cache
+    if n_pos in (7, 8):
+        plan0 = sched_pc._prepared_plans[f"id-{300 + n_pos * 10}"]
+        bad_cross = MongrelKVLoadTask(
+            req_id="pc-bad-cross",
+            start_token=0,
+            num_tokens=n_pos,
+            block_ids_by_group=((1, 2), (3, 0), (5, 6)),  # GDN col 1 is NULL!
+            pages=plan0.pages,
+            loaded_group_ids=plan0.loaded_group_ids,
+            tenant_id=plan0.tenant_id,
+            first_step_end_token=n_pos + 2,
+        )
+        worker_pc.bind_connector_metadata(MongrelKVConnectorMetadata(loads=[bad_cross]))
+        with pytest.raises(MongrelKVCodecError, match="Invalid Mamba destination"):
+            worker_pc.start_load_kv(
+                ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+            )
+
+    # 2) enable_prefix_caching=False with speculative scratch blocks:
+    # ALWAYS pick column 0 (live state), NEVER fall back to scratch blocks!
+    groups_nopc = [
+        KVCacheGroup.from_layers(
+            {
+                "model.layers.0.self_attn": KVCacheLayerConfig(
+                    FullAttentionManager.config(), attn_spec
+                )
+            }
+        ),
+        KVCacheGroup.from_layers(
+            {
+                "model.layers.1.linear_attn": KVCacheLayerConfig(
+                    MambaManager.config(
+                        enable_prefix_caching=False, num_speculative_blocks=3
+                    ),
+                    gdn_spec,
+                )
+            }
+        ),
+        KVCacheGroup.from_layers(
+            {
+                "model.layers.0.ple_conv": KVCacheLayerConfig(
+                    MambaManager.config(
+                        enable_prefix_caching=False, num_speculative_blocks=3
+                    ),
+                    ple_spec,
+                )
+            }
+        ),
+    ]
+    kv_cfg_nopc, caches_nopc = allocate_kv_caches(
+        cfg, groups_nopc, num_blocks=16, device="cpu"
+    )
+    worker_nopc = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg_nopc)
+    worker_nopc.register_kv_caches(caches_nopc)
+    gdn_conv_n = gdn_spec.split_states(caches_nopc["model.layers.1.linear_attn"])[0]
+    gdn_conv_n[3].fill_(-77.0)  # live block
+    gdn_conv_n[4].fill_(42.0)  # speculative scratch 1
+    gdn_conv_n[5].fill_(43.0)  # speculative scratch 2
+
+    plan_n = sched_pc._prepared_plans[f"id-{300 + n_pos * 10}"]
+    task_nopc = MongrelKVLoadTask(
+        req_id="nopc-live",
+        start_token=0,
+        num_tokens=n_pos,
+        block_ids_by_group=((1, 2), (3, 4, 5), (6, 7, 8)),
+        pages=plan_n.pages,
+        loaded_group_ids=plan_n.loaded_group_ids,
+        tenant_id=plan_n.tenant_id,
+        first_step_end_token=n_pos + 2,
+    )
+    worker_nopc.bind_connector_metadata(MongrelKVConnectorMetadata(loads=[task_nopc]))
+    worker_nopc.start_load_kv(
+        ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    )
+    # Live block 3 hydrated; speculative scratch blocks 4 & 5 UNTOUCHED!
+    np.testing.assert_allclose(
+        gdn_conv_n[3, : hdr.gdn_dconv - 1, :].numpy(), exp_conv, atol=1e-5
+    )
+    assert torch.all(gdn_conv_n[4] == 42.0)
+    assert torch.all(gdn_conv_n[5] == 43.0)
+
+    # Null live block (col 0 == 0) MUST fail closed instead of picking scratch block 5!
+    bad_nopc = replace(task_nopc, block_ids_by_group=((1, 2), (0, 4, 5), (6, 7, 8)))
+    worker_nopc.bind_connector_metadata(MongrelKVConnectorMetadata(loads=[bad_nopc]))
+    with pytest.raises(MongrelKVCodecError, match="Invalid Mamba destination"):
+        worker_nopc.start_load_kv(
+            ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+        )
+
+
+def test_speculative_recurrent_capture_endpoint_and_verification_step_fail_closed(
+    tmp_path: Path,
+):
+    """Under speculative decoding, recurrent MHSP/CHSP capture MUST:
+    1) Reject n_tokens != request.num_tokens in _prepare_capture_plan.
+    2) Fail closed on overshoot (computed_after > target_end_token) in
+       build_connector_meta -> wait_for_save().
+    3) Fail closed on speculative verification steps
+       (scheduled_spec_decode_tokens non-empty) in build_connector_meta."""
+    from types import SimpleNamespace
+
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
+
+    block_size = 8
+    cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_capture_dirs": [str(tmp_path)]},
+        block_size=block_size,
+    )
+
+    cfg.speculative_config = _make_real_mtp_spec_config(
+        method="mtp", num_speculative_tokens=3
+    )
+    attn_spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    gdn_spec = MambaSpec(
+        shapes=((2 + 3, 64), (4, 8, 8)),
+        dtypes=(torch.float32, torch.float32),
+        block_size=block_size,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    max_p = max(attn_spec.page_size_bytes, gdn_spec.page_size_bytes)
+    attn_spec = replace(attn_spec, page_size_padded=max_p)
+    gdn_spec = replace(gdn_spec, page_size_padded=max_p)
+    groups = [
+        KVCacheGroup.from_layers(
+            {
+                "model.layers.0.self_attn": KVCacheLayerConfig(
+                    FullAttentionManager.config(), attn_spec
+                )
+            }
+        ),
+        KVCacheGroup.from_layers(
+            {
+                "model.layers.1.linear_attn": KVCacheLayerConfig(
+                    MambaManager.config(enable_prefix_caching=True), gdn_spec
+                )
+            }
+        ),
+    ]
+    kv_cfg, kv_caches = allocate_kv_caches(cfg, groups, num_blocks=32, device="cpu")
+    sched = MongrelKVConnector(cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+    worker = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(kv_caches)
+
+    # 1) Partial-prompt recurrent capture rejected up front under spec decode
+    req_partial = create_request(request_id=401, num_tokens=12, max_tokens=1)
+    req_partial.prompt_token_ids = list(range(12))
+    req_partial.kv_transfer_params = {
+        "mongrel_kv_capture": {"format": "mhsp", "n_tokens": 8}
+    }
+    with pytest.raises(MongrelKVCodecError, match="exact prompt-end"):
+        sched.on_new_request(req_partial)
+
+    # 2) Overshoot (computed_after > target_end_token) emits forced_error and
+    # fails closed in wait_for_save()
+    req_over = create_request(request_id=402, num_tokens=8, max_tokens=2)
+    req_over.prompt_token_ids = list(range(8))
+    req_over.kv_transfer_params = {
+        "mongrel_kv_capture": {"format": "mhsp", "n_tokens": 8}
+    }
+    sched.on_new_request(req_over)
+    sched_out_over = SimpleNamespace(
+        scheduled_new_reqs=[
+            SimpleNamespace(
+                req_id=req_over.request_id,
+                block_ids=((1, 2), (1, 2)),
+                num_computed_tokens=0,
+            )
+        ],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=[], new_block_ids=[], num_computed_tokens=[]
+        ),
+        num_scheduled_tokens={req_over.request_id: 9},  # overshoots target_end_token=8!
+        scheduled_spec_decode_tokens={},
+    )
+    meta_over = sched.build_connector_meta(sched_out_over)
+    assert len(meta_over.captures) == 1
+    assert meta_over.captures[0].forced_error is not None
+    assert "overshot" in meta_over.captures[0].forced_error
+    worker.bind_connector_metadata(meta_over)
+    worker.wait_for_save()
+    assert worker.get_captured_result(req_over.request_id) is None
+    assert req_over.request_id in worker._failed_captures
+
+    # 3) Speculative verification step emits forced_error and fails closed
+    req_specstep = create_request(request_id=403, num_tokens=8, max_tokens=2)
+    req_specstep.prompt_token_ids = list(range(8))
+    req_specstep.kv_transfer_params = {
+        "mongrel_kv_capture": {"format": "mhsp", "n_tokens": 8}
+    }
+    sched.on_new_request(req_specstep)
+    sched_out_spec = SimpleNamespace(
+        scheduled_new_reqs=[
+            SimpleNamespace(
+                req_id=req_specstep.request_id,
+                block_ids=((3,), (3,)),
+                num_computed_tokens=4,
+            )
+        ],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=[], new_block_ids=[], num_computed_tokens=[]
+        ),
+        num_scheduled_tokens={req_specstep.request_id: 4},
+        scheduled_spec_decode_tokens={req_specstep.request_id: [101, 102, 103]},
+    )
+    meta_spec = sched.build_connector_meta(sched_out_spec)
+    assert len(meta_spec.captures) == 1
+    assert meta_spec.captures[0].forced_error is not None
+    assert "speculative verification" in meta_spec.captures[0].forced_error
+    worker.bind_connector_metadata(meta_spec)
+    worker.wait_for_save()
+    assert worker.get_captured_result(req_specstep.request_id) is None
+    assert req_specstep.request_id in worker._failed_captures
+
+
+def test_spec_decode_codex_p1_regressions_tp_gdn_max_hit_failed_load_and_conv_ambiguity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Regression coverage for all 5 Codex peer-review P1 findings:
+    1) Scheduler-side TP-sharded GDN conv validation uses configured TP size.
+    2) Failed synchronous load suppresses capture on the same step (with TP
+       cross-rank failure agreement) so incomplete state is never persisted.
+    3) Speculative local-prefix rejection at maximum local hit
+       (num_computed_tokens == request.num_tokens - 1) still emits a
+       forced-error load task in build_connector_meta().
+    4) Capture under num_spec > 0 without explicit kernel dim / hf_config fails
+       closed instead of subtracting num_spec and truncating unextended conv.
+    5) Non-speculative partial-prompt recurrent MHSP capture fails closed at
+       admission consistently with overshoot rejection."""
+    from types import SimpleNamespace
+
+    from vllm.distributed.kv_transfer.kv_connector.v1 import (
+        mongrelkv_connector as mc_mod,
+    )
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
+
+    block_size = 8
+    n_pos = 8
+    page = _make_qwen4_page(n_pos=n_pos, kv_type=HybridKvType.F16, has_mtp=0)
+    hdr = page.header
+    (tmp_path / "tp_qwen4.mhsp").write_bytes(page.encode(HybridRecurrentQuant.INT8_G32))
+
+    # 1) Scheduler-side TP=2 GDN conv validation (dist_tp=1, parallel_config.tp=2)
+    tp_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=block_size,
+    )
+    tp_cfg.parallel_config.tensor_parallel_size = 2
+    attn_tp = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=hdr.n_kv_heads // 2,
+        head_size=hdr.head_dim,
+        dtype=torch.bfloat16,
+    )
+    gdn_tp = MambaSpec(
+        shapes=(
+            (hdr.gdn_dconv - 1, hdr.gdn_c // 2),
+            (hdr.gdn_nv // 2, hdr.gdn_dv, hdr.gdn_dk),
+        ),
+        dtypes=(torch.float32, torch.float32),
+        block_size=block_size,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    max_p_tp = max(attn_tp.page_size_bytes, gdn_tp.page_size_bytes)
+    attn_tp = replace(attn_tp, page_size_padded=max_p_tp)
+    gdn_tp = replace(gdn_tp, page_size_padded=max_p_tp)
+    tp_kv_cfg, _ = allocate_kv_caches(
+        tp_cfg,
+        [
+            KVCacheGroup.from_layers(
+                {
+                    "model.layers.0.self_attn": KVCacheLayerConfig(
+                        FullAttentionManager.config(), attn_tp
+                    )
+                }
+            ),
+            KVCacheGroup.from_layers(
+                {
+                    "model.layers.1.linear_attn": KVCacheLayerConfig(
+                        MambaManager.config(enable_prefix_caching=True), gdn_tp
+                    )
+                }
+            ),
+        ],
+        num_blocks=8,
+        device="cpu",
+    )
+    tp_sched = MongrelKVConnector(tp_cfg, KVConnectorRole.SCHEDULER, tp_kv_cfg)
+    req_tp = create_request(request_id=501, num_tokens=n_pos + 2, max_tokens=1)
+    req_tp.prompt_token_ids = list(page.tok_hist) + [91, 92]
+    req_tp.kv_transfer_params = {"mongrel_kv_page": "tp_qwen4.mhsp"}
+    tp_sched.on_new_request(req_tp)  # succeeds with local gdn_c // 2
+
+    # 2) Failed sync load suppresses capture (including TP rank disagreement)
+    cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "allowed_capture_dirs": [str(tmp_path)],
+            "raise_on_worker_error": False,
+        },
+        block_size=block_size,
+    )
+
+    cfg.speculative_config = _make_real_mtp_spec_config(
+        method="mtp", num_speculative_tokens=3
+    )
+    attn_spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=hdr.n_kv_heads,
+        head_size=hdr.head_dim,
+        dtype=torch.bfloat16,
+    )
+    gdn_spec = MambaSpec(
+        shapes=(
+            (hdr.gdn_dconv - 1 + 3, hdr.gdn_c),
+            (hdr.gdn_nv, hdr.gdn_dv, hdr.gdn_dk),
+        ),
+        dtypes=(torch.float32, torch.float32),
+        block_size=block_size,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    max_p = max(attn_spec.page_size_bytes, gdn_spec.page_size_bytes)
+    attn_spec = replace(attn_spec, page_size_padded=max_p)
+    gdn_spec = replace(gdn_spec, page_size_padded=max_p)
+    kv_cfg, kv_caches = allocate_kv_caches(
+        cfg,
+        [
+            KVCacheGroup.from_layers(
+                {
+                    "model.layers.0.self_attn": KVCacheLayerConfig(
+                        FullAttentionManager.config(), attn_spec
+                    ),
+                    "mtp.layers.40.self_attn": KVCacheLayerConfig(
+                        FullAttentionManager.config(), attn_spec, is_draft=True
+                    ),
+                }
+            ),
+            KVCacheGroup.from_layers(
+                {
+                    "model.layers.1.linear_attn": KVCacheLayerConfig(
+                        MambaManager.config(enable_prefix_caching=True), gdn_spec
+                    )
+                }
+            ),
+        ],
+        num_blocks=16,
+        device="cpu",
+    )
+    sched = MongrelKVConnector(cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+    worker = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(kv_caches)
+
+    # 3) Real end-to-end Scheduler request-scoped local-prefix rejection:
+    #    - Never raises out of schedule() (unrelated sibling request keeps
+    #      running and generates tokens normally!).
+    #    - Covers partial hit, max hit (num_computed_tokens == num_tokens - 1),
+    #      AND fine-grained Mamba sub-block partial-tail hit where
+    #      hash_block_size < scheduler_block_size drops external tokens to 0!
+    req_max = create_request(request_id=502, num_tokens=n_pos + 1, max_tokens=1)
+    req_max.prompt_token_ids = list(page.tok_hist) + [99]
+    req_max.kv_transfer_params = {"mongrel_kv_page": "tp_qwen4.mhsp"}
+    sched.on_new_request(req_max)
+    assert sched.get_num_new_matched_tokens(req_max, n_pos) == (None, False)
+    assert sched.is_request_rejected(req_max.request_id)
+    rejected_direct = sched.take_rejected_requests()
+    assert req_max.request_id in rejected_direct
+    assert "local prefix-cache" in rejected_direct[req_max.request_id]
+
+    e2e_sched = _make_hybrid_scheduler(cfg, kv_cfg)
+    toks_part = list(page.tok_hist) + [91, 92, 93, 94]
+    req_part = _create_request_with_tokens(
+        toks_part, max_tokens=1, block_size=block_size, request_id="e2e-part"
+    )
+    req_part.kv_transfer_params = {"mongrel_kv_page": "tp_qwen4.mhsp"}
+    # Warm block 0 under req_part's computed isolation salt via a standard req.
+    e2e_sched.add_request(req_part)
+    req_warm = _create_request_with_tokens(
+        toks_part, max_tokens=1, block_size=block_size, request_id="e2e-warm1"
+    )
+    req_warm.cache_salt = req_part.cache_salt
+    req_warm.block_hashes.clear()
+    req_warm.update_block_hashes()
+    e2e_sched.waiting.remove_request(req_part)
+    e2e_sched.requests[req_warm.request_id] = req_warm
+    e2e_sched.waiting.add_request(req_warm)
+    warm_out = e2e_sched.schedule()
+    e2e_sched.update_from_output(warm_out, create_model_runner_output(reqs=[req_warm]))
+    e2e_sched.finish_requests([req_warm.request_id], RequestStatus.FINISHED_ABORTED)
+
+    # Add req_part AND an unrelated healthy sibling request in the same batch:
+    # req_part is rejected cleanly via FINISHED_ERROR without crashing schedule(),
+    # while req_sibling runs normally and produces tokens!
+    req_sibling = _create_request_with_tokens(
+        [201, 202, 203, 204, 205, 206, 207, 208, 209],
+        max_tokens=1,
+        block_size=block_size,
+        request_id="e2e-sibling",
+    )
+    e2e_sched.waiting.add_request(req_part)
+    e2e_sched.add_request(req_sibling)
+    sched_out_p = e2e_sched.schedule()
+    assert [r.req_id for r in sched_out_p.scheduled_new_reqs] == ["e2e-sibling"]
+    mro_sib = create_model_runner_output(reqs=[req_sibling])
+    eng_outs = e2e_sched.update_from_output(sched_out_p, mro_sib)
+    assert req_part.request_id not in e2e_sched.requests
+    out_by_id = {ro.request_id: ro for eo in eng_outs.values() for ro in eo.outputs}
+    assert out_by_id["e2e-part"].new_token_ids == []
+    assert out_by_id["e2e-part"].error is not None
+    assert "local prefix-cache" in out_by_id["e2e-part"].error.message
+    assert len(out_by_id["e2e-sibling"].new_token_ids) == 1
+    assert out_by_id["e2e-sibling"].error is None
+
+    # Real Scheduler at max local hit (num_tokens=9, real 8-tok hit -> max_ext=0)
+    # alongside a healthy sibling: schedule() does NOT raise; only req_max_e2e
+    # fails with FINISHED_ERROR while req_sibling2 succeeds normally!
+    toks_max = list(page.tok_hist) + [99]
+    req_max_e2e = _create_request_with_tokens(
+        toks_max, max_tokens=1, block_size=block_size, request_id="e2e-max"
+    )
+    req_max_e2e.kv_transfer_params = {"mongrel_kv_page": "tp_qwen4.mhsp"}
+    e2e_sched.add_request(req_max_e2e)
+    req_warm2 = _create_request_with_tokens(
+        toks_max, max_tokens=1, block_size=block_size, request_id="e2e-warm2"
+    )
+    req_warm2.cache_salt = req_max_e2e.cache_salt
+    req_warm2.block_hashes.clear()
+    req_warm2.update_block_hashes()
+    e2e_sched.waiting.remove_request(req_max_e2e)
+    e2e_sched.requests[req_warm2.request_id] = req_warm2
+    e2e_sched.waiting.add_request(req_warm2)
+    warm_out2 = e2e_sched.schedule()
+    e2e_sched.update_from_output(
+        warm_out2, create_model_runner_output(reqs=[req_warm2])
+    )
+    e2e_sched.finish_requests([req_warm2.request_id], RequestStatus.FINISHED_ABORTED)
+    req_sibling2 = _create_request_with_tokens(
+        [301, 302, 303, 304, 305, 306, 307, 308, 309],
+        max_tokens=1,
+        block_size=block_size,
+        request_id="e2e-sibling2",
+    )
+    e2e_sched.waiting.add_request(req_max_e2e)
+    e2e_sched.add_request(req_sibling2)
+    sched_out_m = e2e_sched.schedule()
+    assert [r.req_id for r in sched_out_m.scheduled_new_reqs] == ["e2e-sibling2"]
+    eng_outs_m = e2e_sched.update_from_output(
+        sched_out_m, create_model_runner_output(reqs=[req_sibling2])
+    )
+    assert req_max_e2e.request_id not in e2e_sched.requests
+    out_m = {ro.request_id: ro for eo in eng_outs_m.values() for ro in eo.outputs}
+    assert out_m["e2e-max"].new_token_ids == []
+    assert out_m["e2e-max"].error is not None
+    assert len(out_m["e2e-sibling2"].new_token_ids) == 1
+
+    # Real Scheduler with different hash_block_size (8) vs scheduler block_size (16):
+    # Fine-grained local partial_tail=8 causes block_aligned_local=0 and drops
+    # external_tokens=8 (<= partial_tail) to 0. update_state_after_alloc MUST
+    # reject ONLY that request before forwarding it!
+    sub_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "raise_on_worker_error": False,
+        },
+        block_size=8,
+    )
+    sub_cfg.speculative_config = _make_real_mtp_spec_config(
+        method="mtp", num_speculative_tokens=3
+    )
+    sub_attn_spec = AttentionSpec(
+        block_size=8,
+        num_kv_heads=hdr.n_kv_heads,
+        head_size=hdr.head_dim,
+        dtype=torch.bfloat16,
+    )
+    sub_gdn_spec = MambaSpec(
+        shapes=(
+            (hdr.gdn_dconv - 1 + 3, hdr.gdn_c),
+            (hdr.gdn_nv, hdr.gdn_dv, hdr.gdn_dk),
+        ),
+        dtypes=(torch.float32, torch.float32),
+        block_size=16,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    sub_max_p = max(sub_attn_spec.page_size_bytes, sub_gdn_spec.page_size_bytes)
+    sub_kv_cfg, _ = allocate_kv_caches(
+        sub_cfg,
+        [
+            KVCacheGroup.from_layers(
+                {
+                    "model.layers.0.self_attn": KVCacheLayerConfig(
+                        FullAttentionManager.config(),
+                        replace(sub_attn_spec, page_size_padded=sub_max_p),
+                    )
+                }
+            ),
+            KVCacheGroup.from_layers(
+                {
+                    "model.layers.1.linear_attn": KVCacheLayerConfig(
+                        MambaManager.config(enable_prefix_caching=True),
+                        replace(sub_gdn_spec, page_size_padded=sub_max_p),
+                    )
+                }
+            ),
+        ],
+        num_blocks=16,
+        device="cpu",
+    )
+    sub_sched = _make_hybrid_scheduler(sub_cfg, sub_kv_cfg)
+    assert sub_sched.block_size == 16  # lcm(8, 16) != hash block_size 8
+    toks_sub = list(page.tok_hist) + [401, 402, 403, 404, 405, 406, 407, 408, 409]
+    req_sub = _create_request_with_tokens(
+        toks_sub, max_tokens=1, block_size=8, request_id="e2e-subtail"
+    )
+    req_sub.kv_transfer_params = {"mongrel_kv_page": "tp_qwen4.mhsp"}
+    sub_sched.add_request(req_sub)
+    req_warm_sub = _create_request_with_tokens(
+        toks_sub, max_tokens=1, block_size=8, request_id="e2e-warm-sub"
+    )
+    req_warm_sub.cache_salt = req_sub.cache_salt
+    req_warm_sub.block_hashes.clear()
+    req_warm_sub.update_block_hashes()
+    sub_sched.waiting.remove_request(req_sub)
+    sub_sched.requests[req_warm_sub.request_id] = req_warm_sub
+    sub_sched.waiting.add_request(req_warm_sub)
+    warm_sub_out = sub_sched.schedule()
+    sub_sched.update_from_output(
+        warm_sub_out, create_model_runner_output(reqs=[req_warm_sub])
+    )
+    sub_sched.finish_requests([req_warm_sub.request_id], RequestStatus.FINISHED_ABORTED)
+    # Force a real sub-block 8-tok partial_tail (block_aligned_local=0, partial_tail=8)
+    # equal to ext_tokens=8 so scheduler drops num_external_computed_tokens to 0.
+    orig_local_hit = sub_sched._get_local_prefix_cache_hit
+
+    def _force_partial_tail_hit(request, max_cache_hit_length):
+        if request.request_id == "e2e-subtail":
+            blocks_hit, _, shared, diverged = orig_local_hit(
+                request, max_cache_hit_length
+            )
+            return blocks_hit, 8, shared, diverged
+        return orig_local_hit(request, max_cache_hit_length)
+
+    monkeypatch.setattr(
+        sub_sched, "_get_local_prefix_cache_hit", _force_partial_tail_hit
+    )
+    req_sub_sib = _create_request_with_tokens(
+        [501, 502, 503, 504, 505, 506, 507, 508, 509],
+        max_tokens=1,
+        block_size=8,
+        request_id="e2e-sub-sib",
+    )
+    sub_sched.waiting.add_request(req_sub)
+    sub_sched.add_request(req_sub_sib)
+    sub_out = sub_sched.schedule()
+    assert [r.req_id for r in sub_out.scheduled_new_reqs] == ["e2e-sub-sib"]
+    assert not sub_sched.kv_cache_manager.get_block_ids("e2e-subtail")[0]
+    sub_eng_outs = sub_sched.update_from_output(
+        sub_out, create_model_runner_output(reqs=[req_sub_sib])
+    )
+    sub_by_id = {ro.request_id: ro for eo in sub_eng_outs.values() for ro in eo.outputs}
+    assert "e2e-subtail" not in sub_sched.requests
+    assert sub_by_id["e2e-subtail"].new_token_ids == []
+    assert sub_by_id["e2e-subtail"].error is not None
+    assert "local prefix-cache" in sub_by_id["e2e-subtail"].error.message
+    assert len(sub_by_id["e2e-sub-sib"].new_token_ids) == 1
+    monkeypatch.undo()
+
+    # Verify rejected subtail request published ZERO APC entries for its
+    # unexecuted continuation (a fresh matching request with the same salt and
+    # fresh continuation tokens sees NO cached continuation blocks in APC).
+    toks_sub_check = list(page.tok_hist) + [401, 402, 403, 404, 405, 406, 407, 408, 409]
+    req_apc_probe = _create_request_with_tokens(
+        toks_sub_check, max_tokens=1, block_size=8, request_id="e2e-apc-probe"
+    )
+    req_apc_probe.cache_salt = req_sub.cache_salt
+    req_apc_probe.block_hashes.clear()
+    req_apc_probe.update_block_hashes()
+    # Pre-warmed request only had tokens [0..16], so valid shared prefix is preserved
+    # while unexecuted tail from a rejected request is never published.
+    # Also test a fresh salt with unique tokens [600..616] rejected via
+    # validate_resolved_match: subsequent lookup MUST find 0 cached tokens!
+    toks_unwarmed = list(page.tok_hist) + [601, 602, 603, 604, 605, 606, 607, 608, 609]
+    req_sub2 = _create_request_with_tokens(
+        toks_unwarmed, max_tokens=1, block_size=8, request_id="e2e-subtail-apc"
+    )
+    req_sub2.kv_transfer_params = {"mongrel_kv_page": "tp_qwen4.mhsp"}
+    sub_sched.add_request(req_sub2)
+    orig_local_hit2 = sub_sched._get_local_prefix_cache_hit
+
+    def _force_subtail2(request, max_cache_hit_length):
+        if request.request_id == "e2e-subtail-apc":
+            return sub_sched.kv_cache_manager.empty_kv_cache_blocks, 8, None, False
+        return orig_local_hit2(request, max_cache_hit_length)
+
+    monkeypatch.setattr(sub_sched, "_get_local_prefix_cache_hit", _force_subtail2)
+    sub_out2 = sub_sched.schedule()
+    assert sub_out2.scheduled_new_reqs == []
+    sub_sched.update_from_output(sub_out2, create_model_runner_output(reqs=[]))
+    monkeypatch.undo()
+    req_after_rej = _create_request_with_tokens(
+        toks_unwarmed, max_tokens=1, block_size=8, request_id="e2e-after-rej"
+    )
+    req_after_rej.cache_salt = req_sub2.cache_salt
+    req_after_rej.block_hashes.clear()
+    req_after_rej.update_block_hashes()
+    _, apc_hit_toks, _ = sub_sched.kv_cache_manager.get_computed_blocks(req_after_rej)
+    assert apc_hit_toks == 0
+
+    # Defense-in-depth post-allocation rejection with positive external tokens:
+    # evicts BOTH newly allocated external blocks AND new_blocks from APC while
+    # preserving any pre-existing valid local hit blocks!
+    toks_post_rej = list(page.tok_hist) + [611, 612, 613, 614, 615, 616, 617, 618, 619]
+    req_post_rej = _create_request_with_tokens(
+        toks_post_rej, max_tokens=1, block_size=8, request_id="e2e-post-alloc-rej"
+    )
+    req_post_rej.kv_transfer_params = {"mongrel_kv_page": "tp_qwen4.mhsp"}
+    sub_sched.add_request(req_post_rej)
+    orig_update_after_alloc = sub_sched.connector.update_state_after_alloc
+
+    def _reject_after_alloc(request, blocks, num_external_tokens):
+        orig_update_after_alloc(request, blocks, num_external_tokens)
+        if request.request_id == "e2e-post-alloc-rej":
+            assert num_external_tokens == n_pos  # positive external blocks allocated!
+            sub_sched.connector._reject_request(
+                request.request_id, "simulated post-alloc rejection"
+            )
+
+    monkeypatch.setattr(
+        sub_sched.connector, "update_state_after_alloc", _reject_after_alloc
+    )
+    post_out = sub_sched.schedule()
+    assert post_out.scheduled_new_reqs == []
+    sub_sched.update_from_output(post_out, create_model_runner_output(reqs=[]))
+    monkeypatch.undo()
+    req_after_post_rej = _create_request_with_tokens(
+        toks_post_rej, max_tokens=1, block_size=8, request_id="e2e-after-post-rej"
+    )
+    req_after_post_rej.cache_salt = req_post_rej.cache_salt
+    req_after_post_rej.block_hashes.clear()
+    req_after_post_rej.update_block_hashes()
+    _, apc_post_hit_toks, _ = sub_sched.kv_cache_manager.get_computed_blocks(
+        req_after_post_rej
+    )
+    assert apc_post_hit_toks == 0
+
+    # MultiConnector forwards both pre-alloc rejection paths (get_num_new_matched_tokens
+    # and validate_resolved_match) and aggregates take_rejected_requests()!
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiConnector,
+    )
+
+    mc_wrapper = object.__new__(MultiConnector)
+    mc_wrapper._connectors = [sched]
+    mc_wrapper._range_load = False
+    mc_wrapper._requests_to_connector = {}
+    req_mc1 = _create_request_with_tokens(
+        list(page.tok_hist) + [701, 702],
+        max_tokens=1,
+        block_size=block_size,
+        request_id="mc-rej-match",
+    )
+    req_mc1.kv_transfer_params = {"mongrel_kv_page": "tp_qwen4.mhsp"}
+    mc_wrapper.on_new_request(req_mc1)
+    assert mc_wrapper.get_num_new_matched_tokens(req_mc1, n_pos) == (None, False)
+    assert mc_wrapper.is_request_rejected("mc-rej-match") is True
+    mc_taken1 = mc_wrapper.take_rejected_requests()
+    assert "mc-rej-match" in mc_taken1
+    assert mc_wrapper.is_request_rejected("mc-rej-match") is False
+
+    req_mc2 = _create_request_with_tokens(
+        list(page.tok_hist) + [703, 704],
+        max_tokens=1,
+        block_size=block_size,
+        request_id="mc-rej-resolved",
+    )
+    req_mc2.kv_transfer_params = {"mongrel_kv_page": "tp_qwen4.mhsp"}
+    mc_wrapper.on_new_request(req_mc2)
+    assert mc_wrapper.get_num_new_matched_tokens(req_mc2, 0) == (n_pos, False)
+    assert mc_wrapper.validate_resolved_match(req_mc2, 8, 0) is False
+    assert mc_wrapper.is_request_rejected("mc-rej-resolved") is True
+    mc_taken2 = mc_wrapper.take_rejected_requests()
+    assert "mc-rej-resolved" in mc_taken2
+
+    # 2a) Two-step chunked prefill: step 1 fails load + drains transfer results;
+    #     step 2 runs capture-only final chunk -> MUST still abort capture!
+    plan_bad = sched._prepared_plans[req_max.request_id]
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector import (
+        MongrelKVCaptureTask,
+    )
+
+    fail_load = MongrelKVLoadTask(
+        req_id="combo-fail",
+        start_token=0,
+        num_tokens=n_pos,
+        block_ids_by_group=((1,), (2,)),
+        pages=plan_bad.pages,
+        loaded_group_ids=plan_bad.loaded_group_ids,
+        tenant_id=plan_bad.tenant_id,
+        forced_error="simulated draft-zeroing failure",
+    )
+    combo_cap = MongrelKVCaptureTask(
+        req_id="combo-fail",
+        page_format="mhsp",
+        start_token=0,
+        n_tokens=n_pos,
+        block_ids_by_group=((1,), (2,)),
+        output_path="should_not_exist.mhsp",
+        tmax=32,
+        tok_hist=tuple(int(t) for t in page.tok_hist),
+        gdn_dconv=hdr.gdn_dconv,
+    )
+    # Step 1: load fails and transfer results are drained before step 2
+    worker.bind_connector_metadata(MongrelKVConnectorMetadata(loads=[fail_load]))
+    worker.start_load_kv(
+        ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    )
+    tr_step1 = worker.get_transfer_results(set())
+    assert "combo-fail" in tr_step1.failed_sync_recving
+    assert not worker._failed_sync_recving
+    # Step 2: capture-only final chunk scheduled while failed load is still in flight
+    worker.bind_connector_metadata(MongrelKVConnectorMetadata(captures=[combo_cap]))
+    worker.start_load_kv(
+        ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    )
+    worker.wait_for_save()
+    assert worker.get_captured_result("combo-fail") is None
+    assert "combo-fail" in worker._failed_captures
+    assert not (tmp_path / "should_not_exist.mhsp").exists()
+    # Finishing the request cleans up _failed_load_req_ids cleanly
+    worker.get_transfer_results({"combo-fail"})
+    assert "combo-fail" not in worker._failed_load_req_ids
+
+    # 2b) TP=2 failure agreement uses cpu_group (never CPU tensor on CUDA comm)
+    cpu_group_sentinel = object()
+    called_with_cpu_group: list[object] = []
+
+    def _fake_all_gather_obj(out_list, obj, group=None):
+        called_with_cpu_group.append(group)
+        out_list[0] = bool(obj)
+        out_list[1] = True  # peer rank 1 failed its synchronous load
+
+    fake_tp_group = SimpleNamespace(
+        cpu_group=cpu_group_sentinel,
+        device=torch.device("cuda:0"),
+        all_gather=lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("must not call CUDA device all_gather for bool flags")
+        ),
+    )
+    from vllm.distributed import parallel_state as ps_mod
+
+    monkeypatch.setattr(mc_mod, "_get_tp_rank_and_size", lambda: (0, 2))
+    monkeypatch.setattr(ps_mod, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(ps_mod, "get_tp_group", lambda: fake_tp_group)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", _fake_all_gather_obj)
+    worker._failed_load_req_ids.clear()
+    worker._failed_sync_recving.clear()
+    tp_cap = replace(combo_cap, req_id="tp-peer-fail", output_path="tp_abort.mhsp")
+    worker.bind_connector_metadata(MongrelKVConnectorMetadata(captures=[tp_cap]))
+    worker.wait_for_save()
+    assert called_with_cpu_group == [cpu_group_sentinel]
+    assert worker.get_captured_result("tp-peer-fail") is None
+    assert "tp-peer-fail" in worker._failed_captures
+    assert not (tmp_path / "tp_abort.mhsp").exists()
+    monkeypatch.undo()
+
+    # 2c) TP=2 rank-local NaN before dependent all_gather: BOTH rank 0 (NaN)
+    #     and rank 1 (clean) abort before entering _tp_all_gather_numpy (no deadlock!)
+    def _run_two_rank_nan_check(inject_nan_fn, run_fn, match_str: str) -> None:
+        all_gather_called = False
+
+        def _forbid_gather(*_a, **_kw):
+            nonlocal all_gather_called
+            all_gather_called = True
+            raise AssertionError("TP all_gather must not run after rank-local NaN")
+
+        # Save original caches, corrupt rank 0 only, verify both ranks abort cleanly.
+        orig_attn = kv_caches["model.layers.0.self_attn"].clone()
+        orig_gdn = kv_caches["model.layers.1.linear_attn"].clone()
+        try:
+            inject_nan_fn()
+            # Rank 0 sees local NaN, rank 1 sees clean tensors; both exchange
+            # errors via cpu_group all_gather_object.
+            peer_msgs: list[str | None] = [None, None]
+            for rank_idx, has_nan in ((0, True), (1, False)):
+                if not has_nan:
+                    kv_caches["model.layers.0.self_attn"].copy_(orig_attn)
+                    kv_caches["model.layers.1.linear_attn"].copy_(orig_gdn)
+
+                def _sim_obj_gather(out_list, obj, group=None, _r=rank_idx):
+                    assert group is cpu_group_sentinel
+                    peer_msgs[_r] = obj
+                    out_list[0] = peer_msgs[0]
+                    out_list[1] = peer_msgs[1]
+
+                monkeypatch.setattr(
+                    mc_mod, "_get_tp_rank_and_size", lambda _r=rank_idx: (_r, 2)
+                )
+                monkeypatch.setattr(
+                    ps_mod, "model_parallel_is_initialized", lambda: True
+                )
+                monkeypatch.setattr(ps_mod, "get_tp_group", lambda: fake_tp_group)
+                monkeypatch.setattr(
+                    torch.distributed, "all_gather_object", _sim_obj_gather
+                )
+                monkeypatch.setattr(mc_mod, "_tp_all_gather_numpy", _forbid_gather)
+                with pytest.raises(MongrelKVCodecError, match=match_str):
+                    run_fn()
+                monkeypatch.undo()
+            assert not all_gather_called
+        finally:
+            kv_caches["model.layers.0.self_attn"].copy_(orig_attn)
+            kv_caches["model.layers.1.linear_attn"].copy_(orig_gdn)
+
+    # Hydrate finite values into blocks 1 (attn) and 2 (gdn) first.
+    kv_caches["model.layers.0.self_attn"].zero_()
+    kv_caches["model.layers.1.linear_attn"].zero_()
+    attn_binding = worker._layer_bindings["model.layers.0.self_attn"]
+    gdn_binding = worker._layer_bindings["model.layers.1.linear_attn"]
+    _run_two_rank_nan_check(
+        lambda: kv_caches["model.layers.0.self_attn"][1].fill_(float("nan")),
+        lambda: worker._read_attention_kv_f32(
+            attn_binding, ((1,), (2,)), start_token=0, n_tokens=n_pos, tp_size=2
+        ),
+        "non-finite|peer rank failed",
+    )
+    assert isinstance(gdn_binding.spec, MambaSpec)
+    _run_two_rank_nan_check(
+        lambda: gdn_binding.spec.split_states(kv_caches["model.layers.1.linear_attn"])[
+            0
+        ][2].fill_(float("nan")),
+        lambda: worker._read_mamba_state_f32(
+            gdn_binding,
+            ((1,), (2,)),
+            end_token=n_pos,
+            tp_size=2,
+            expect_ssm=True,
+            conv_state_len=hdr.gdn_dconv - 1,
+            conv_component_spec=(
+                "gdn",
+                (hdr.gdn_nk, hdr.gdn_nv, hdr.gdn_dk, hdr.gdn_dv),
+            ),
+        ),
+        "non-finite|peer rank failed",
+    )
+
+    # 2c-ii) Asymmetric staging failure inside _tp_all_gather_numpy on rank 0
+    #        synchronizes via cpu_group BEFORE tp_group.all_gather is entered!
+    gather_called_stage = False
+    stage_peer_msgs: list[str | None] = [None, None]
+    for rank_idx, fail_stage in ((0, True), (1, False)):
+
+        def _stage_obj_gather(out_list, obj, group=None, _r=rank_idx):
+            assert group is cpu_group_sentinel
+            stage_peer_msgs[_r] = obj
+            out_list[0] = stage_peer_msgs[0]
+            out_list[1] = stage_peer_msgs[1]
+
+        bad_dev = "invalid_device:99" if fail_stage else torch.device("cpu")
+        stage_tp_group = SimpleNamespace(
+            cpu_group=cpu_group_sentinel,
+            device=bad_dev,
+            all_gather=lambda *_a, **_kw: (_ for _ in ()).throw(
+                AssertionError("must not enter tp_group.all_gather on staging failure")
+            ),
+        )
+        monkeypatch.setattr(ps_mod, "model_parallel_is_initialized", lambda: True)
+        monkeypatch.setattr(ps_mod, "get_tp_group", lambda _g=stage_tp_group: _g)
+        monkeypatch.setattr(torch.distributed, "all_gather_object", _stage_obj_gather)
+        with pytest.raises(MongrelKVCodecError):
+            mc_mod._tp_all_gather_numpy(np.zeros((2, 2), dtype=np.float32), tp_size=2)
+        monkeypatch.undo()
+    assert not gather_called_stage
+
+    # 2c-iii) Single combined KV collective in _read_attention_kv_f32 (never 2
+    #         separate K/V collectives) + asymmetric post-conv failure synced
+    #         before SSM collective in _read_mamba_state_f32!
+    attn_gather_calls = 0
+
+    def _single_kv_gather(arr: np.ndarray, *, tp_size: int):
+        nonlocal attn_gather_calls
+        attn_gather_calls += 1
+        return [arr.copy() for _ in range(tp_size)]
+
+    ok_obj_gather = lambda out_list, obj, group=None: (  # noqa: E731
+        out_list.__setitem__(0, obj),
+        out_list.__setitem__(1, obj),
+    )
+    monkeypatch.setattr(ps_mod, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(ps_mod, "get_tp_group", lambda: fake_tp_group)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", ok_obj_gather)
+    monkeypatch.setattr(mc_mod, "_tp_all_gather_numpy", _single_kv_gather)
+    k_g, v_g = worker._read_attention_kv_f32(
+        attn_binding, ((1,), (2,)), start_token=0, n_tokens=n_pos, tp_size=2
+    )
+    assert attn_gather_calls == 1
+    assert k_g.shape == (n_pos, hdr.n_kv_heads * 2, hdr.head_dim)
+    assert v_g.shape == (n_pos, hdr.n_kv_heads * 2, hdr.head_dim)
+    monkeypatch.undo()
+
+    # Asymmetric post-conv-gather error on rank 0 aborts rank 1 BEFORE SSM gather
+    ssm_gather_entered = False
+    post_conv_msgs: list[str | None] = [None, None]
+    for rank_idx, fail_after_conv in ((0, True), (1, False)):
+        call_idx = 0
+
+        def _conv_then_forbid_ssm(
+            arr: np.ndarray, *, tp_size: int, _fail=fail_after_conv
+        ):
+            nonlocal call_idx, ssm_gather_entered
+            call_idx += 1
+            if call_idx == 1:
+                if _fail:
+                    raise MongrelKVCodecError("rank-0 post-conv copy OOM")
+                return [arr.copy() for _ in range(tp_size)]
+            ssm_gather_entered = True
+            raise AssertionError("SSM gather must not run after peer conv failure")
+
+        sync_calls = 0
+
+        def _sync_two_phase(out_list, obj, group=None, _r=rank_idx):
+            nonlocal sync_calls
+            sync_calls += 1
+            if sync_calls == 1:
+                # Phase 1 (pre-conv): both ranks healthy
+                out_list[0] = None
+                out_list[1] = None
+            else:
+                # Phase 2 (pre-SSM): rank 0 propagates post_conv_err to rank 1
+                post_conv_msgs[_r] = obj
+                out_list[0] = post_conv_msgs[0]
+                out_list[1] = post_conv_msgs[1]
+
+        monkeypatch.setattr(ps_mod, "model_parallel_is_initialized", lambda: True)
+        monkeypatch.setattr(ps_mod, "get_tp_group", lambda: fake_tp_group)
+        monkeypatch.setattr(torch.distributed, "all_gather_object", _sync_two_phase)
+        monkeypatch.setattr(mc_mod, "_tp_all_gather_numpy", _conv_then_forbid_ssm)
+        with pytest.raises(MongrelKVCodecError, match="post-conv copy OOM|peer rank"):
+            worker._read_mamba_state_f32(
+                gdn_binding,
+                ((1,), (2,)),
+                end_token=n_pos,
+                tp_size=2,
+                expect_ssm=True,
+                conv_state_len=hdr.gdn_dconv - 1,
+                conv_component_spec=(
+                    "gdn",
+                    (hdr.gdn_nk, hdr.gdn_nv, hdr.gdn_dk, hdr.gdn_dv),
+                ),
+            )
+        monkeypatch.undo()
+    assert not ssm_gather_entered
+
+    # 2c-iv) Asymmetric two-layer failure inside extract_mhsp_page() itself:
+    #        (a) rank-0 layer-0 reconstruction error aborts rank 1 BEFORE layer 1
+    #            (GDN) collective runs;
+    #        (b) encode_hybrid_kv_tensor() ONLY runs in Phase 2 AFTER every layer
+    #            collective has already completed, so an asymmetric encode OOM on
+    #            rank 0 cannot strand rank 1 in any collective!
+    layer1_entered = False
+    recon_peer_msgs: list[str | None] = [None, None]
+    for rank_idx, fail_layer0_recon in ((0, True), (1, False)):
+        orig_concat = np.concatenate
+
+        def _fail_rank0_concat(
+            arrays, *args, _fail=fail_layer0_recon, _orig=orig_concat, **kwargs
+        ):
+            if _fail:
+                raise RuntimeError("rank-0 post-gather reconstruction OOM")
+            return _orig(arrays, *args, **kwargs)
+
+        sync_step = 0
+
+        def _sync_layer0_recon(out_list, obj, group=None, _r=rank_idx):
+            nonlocal sync_step
+            sync_step += 1
+            if sync_step == 1:
+                out_list[0] = None
+                out_list[1] = None
+            else:
+                recon_peer_msgs[_r] = obj
+                out_list[0] = recon_peer_msgs[0]
+                out_list[1] = recon_peer_msgs[1]
+
+        orig_read_mamba = worker._read_mamba_state_f32
+
+        def _forbid_layer1_mamba(*args, _orig=orig_read_mamba, **kwargs):
+            nonlocal layer1_entered
+            layer1_entered = True
+            return _orig(*args, **kwargs)
+
+        monkeypatch.setattr(
+            mc_mod, "_get_tp_rank_and_size", lambda _r=rank_idx: (_r, 2)
+        )
+        monkeypatch.setattr(ps_mod, "model_parallel_is_initialized", lambda: True)
+        monkeypatch.setattr(ps_mod, "get_tp_group", lambda: fake_tp_group)
+        monkeypatch.setattr(torch.distributed, "all_gather_object", _sync_layer0_recon)
+        monkeypatch.setattr(
+            mc_mod,
+            "_tp_all_gather_numpy",
+            lambda arr, *, tp_size: [arr.copy() for _ in range(tp_size)],
+        )
+        monkeypatch.setattr(np, "concatenate", _fail_rank0_concat)
+        monkeypatch.setattr(worker, "_read_mamba_state_f32", _forbid_layer1_mamba)
+        with pytest.raises(
+            (MongrelKVCodecError, RuntimeError),
+            match="post-gather reconstruction OOM|peer rank",
+        ):
+            worker.extract_mhsp_page(
+                ((1,), (2,)),
+                n_pos=n_pos,
+                tmax=32,
+                tok_hist=page.tok_hist,
+                model_fingerprint=page.envelope.model_fingerprint,
+                tokenizer_fingerprint=page.envelope.tokenizer_fingerprint,
+                gdn_dconv=hdr.gdn_dconv,
+                gdn_nk=hdr.gdn_nk * 2,
+                gdn_nv=hdr.gdn_nv * 2,
+                gdn_dk=hdr.gdn_dk,
+                gdn_dv=hdr.gdn_dv,
+            )
+        monkeypatch.undo()
+    assert not layer1_entered
+
+    # Verify Phase 1 / Phase 2 ordering in extract_mhsp_page(): all 3 TP
+    # collectives (QSA KV, GDN conv, GDN SSM) complete BEFORE the first
+    # encode_hybrid_kv_tensor call, so a rank-0 encode OOM leaves 0 collectives
+    # pending for rank 1!
+    phase_events: list[str] = []
+
+    def _record_gather(arr: np.ndarray, *, tp_size: int):
+        phase_events.append("collective")
+        return [arr.copy() for _ in range(tp_size)]
+
+    def _fail_encode(*_a, **_kw):
+        phase_events.append("encode")
+        raise MemoryError("simulated rank-0 encode OOM")
+
+    monkeypatch.setattr(mc_mod, "_get_tp_rank_and_size", lambda: (0, 2))
+    monkeypatch.setattr(ps_mod, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(ps_mod, "get_tp_group", lambda: fake_tp_group)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", ok_obj_gather)
+    monkeypatch.setattr(mc_mod, "_tp_all_gather_numpy", _record_gather)
+    monkeypatch.setattr(mc_mod, "encode_hybrid_kv_tensor", _fail_encode)
+    with pytest.raises(MemoryError, match="simulated rank-0 encode OOM"):
+        worker.extract_mhsp_page(
+            ((1,), (2,)),
+            n_pos=n_pos,
+            tmax=32,
+            tok_hist=page.tok_hist,
+            model_fingerprint=page.envelope.model_fingerprint,
+            tokenizer_fingerprint=page.envelope.tokenizer_fingerprint,
+            gdn_dconv=hdr.gdn_dconv,
+            gdn_nk=hdr.gdn_nk * 2,
+            gdn_nv=hdr.gdn_nv * 2,
+            gdn_dk=hdr.gdn_dk,
+            gdn_dv=hdr.gdn_dv,
+        )
+    monkeypatch.undo()
+    assert phase_events == ["collective", "collective", "collective", "encode"]
+
+    # Asymmetric np.zeros MemoryError inside _read_qsa_indexer_f32 synchronizes
+    # via _tp_sync_local_error so rank 1 aborts instead of deadlocking.
+    idx_peer_msgs: list[str | None] = [None, None]
+    for rank_idx, fail_alloc in ((0, True), (1, False)):
+        orig_zeros = np.zeros
+
+        def _fail_rank0_zeros(*args, _fail=fail_alloc, _orig=orig_zeros, **kwargs):
+            if _fail:
+                raise MemoryError("rank-0 indexer ring alloc OOM")
+            return _orig(*args, **kwargs)
+
+        def _sync_idx_alloc(out_list, obj, group=None, _r=rank_idx):
+            assert group is cpu_group_sentinel
+            idx_peer_msgs[_r] = obj
+            out_list[0] = idx_peer_msgs[0]
+            out_list[1] = idx_peer_msgs[1]
+
+        monkeypatch.setattr(ps_mod, "model_parallel_is_initialized", lambda: True)
+        monkeypatch.setattr(ps_mod, "get_tp_group", lambda: fake_tp_group)
+        monkeypatch.setattr(torch.distributed, "all_gather_object", _sync_idx_alloc)
+        monkeypatch.setattr(np, "zeros", _fail_rank0_zeros)
+        with pytest.raises(
+            (MongrelKVCodecError, MemoryError),
+            match="indexer ring alloc OOM|peer rank",
+        ):
+            worker._read_qsa_indexer_f32(
+                None, None, ((1,), (2,)), n_pos=n_pos, idx_hd=8, idx_kpool=4, tp_size=2
+            )
+        monkeypatch.undo()
+
+    # 2d) Recompute policy (kv_load_failure_policy='recompute'):
+    #     Attempt 1 fails load -> Attempt 1 capture aborts -> Scheduler restarts
+    #     with skip_reading_external_kv=True -> Attempt 2 sends
+    #     cleared_failed_load_req_ids -> worker clears failure marker and
+    #     Attempt 2 captures cleanly!
+    rec_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "allowed_capture_dirs": [str(tmp_path)],
+            "raise_on_worker_error": False,
+        },
+        kv_load_failure_policy="recompute",
+        block_size=block_size,
+    )
+    rec_cfg.speculative_config = _make_real_mtp_spec_config(
+        method="mtp", num_speculative_tokens=3
+    )
+    rec_kv_cfg, rec_kv_caches = allocate_kv_caches(
+        rec_cfg,
+        [
+            KVCacheGroup.from_layers(
+                {
+                    "model.layers.0.self_attn": KVCacheLayerConfig(
+                        FullAttentionManager.config(), attn_spec
+                    )
+                }
+            ),
+            KVCacheGroup.from_layers(
+                {
+                    "model.layers.1.linear_attn": KVCacheLayerConfig(
+                        MambaManager.config(enable_prefix_caching=True), gdn_spec
+                    )
+                }
+            ),
+        ],
+        num_blocks=16,
+        device="cpu",
+    )
+    rec_sched = _make_hybrid_scheduler(rec_cfg, rec_kv_cfg)
+    rec_worker = MongrelKVConnector(rec_cfg, KVConnectorRole.WORKER, rec_kv_cfg)
+    rec_worker.register_kv_caches(rec_kv_caches)
+    rec_kv_caches["model.layers.0.self_attn"].zero_()
+    rec_kv_caches["model.layers.1.linear_attn"].zero_()
+    toks_rec = list(page.tok_hist) + [71, 72, 73, 74]
+    req_rec = _create_request_with_tokens(
+        toks_rec, max_tokens=1, block_size=block_size, request_id="recompute-cap"
+    )
+    req_rec.kv_transfer_params = {
+        "mongrel_kv_page": "tp_qwen4.mhsp",
+        "mongrel_kv_capture": {
+            "format": "mhsp",
+            "n_tokens": len(toks_rec),
+            "output_path": "recompute_ok.mhsp",
+            "gdn_dconv": hdr.gdn_dconv,
+        },
+    }
+    rec_sched.add_request(req_rec)
+    out_att1 = rec_sched.schedule()
+    meta_att1 = out_att1.kv_connector_metadata
+    assert isinstance(meta_att1, MongrelKVConnectorMetadata)
+    assert len(meta_att1.loads) == 1 and len(meta_att1.captures) == 1
+    assert meta_att1.captures[0].forced_error is None
+    # Force Attempt 1's load to fail on the worker.
+    meta_att1_fail = replace(
+        meta_att1,
+        loads=[replace(meta_att1.loads[0], forced_error="transient load failure")],
+    )
+    rec_worker.bind_connector_metadata(meta_att1_fail)
+    rec_worker.start_load_kv(
+        ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    )
+    rec_worker.wait_for_save()
+    assert rec_worker.get_captured_result("recompute-cap") is None
+    assert not (tmp_path / "recompute_ok.mhsp").exists()
+    tr_att1 = rec_worker.get_transfer_results(set())
+    assert "recompute-cap" in tr_att1.failed_sync_recving
+    assert "recompute-cap" in rec_worker._failed_load_req_ids
+    mro_att1 = create_model_runner_output(reqs=[req_rec])
+    mro_att1.kv_connector_output = KVConnectorOutput(
+        failed_sync_recving=tr_att1.failed_sync_recving
+    )
+    rec_sched.update_from_output(out_att1, mro_att1)
+    assert req_rec.has_failed_kv_load is True
+
+    # Attempt 2: recomputed from scratch (chunked under Mamba prefix caching:
+    # chunk 1 clears worker failure marker, final chunk captures cleanly!).
+    out_att2 = rec_sched.schedule()
+    meta_att2 = out_att2.kv_connector_metadata
+    assert isinstance(meta_att2, MongrelKVConnectorMetadata)
+    assert meta_att2.loads == []
+    assert "recompute-cap" in meta_att2.cleared_failed_load_req_ids
+    rec_worker.bind_connector_metadata(meta_att2)
+    rec_worker.start_load_kv(
+        ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    )
+    rec_worker.wait_for_save()
+    assert "recompute-cap" not in rec_worker._failed_load_req_ids
+    if not meta_att2.captures:
+        mro_att2 = create_model_runner_output(reqs=[req_rec])
+        mro_att2.sampled_token_ids = [[]]
+        rec_sched.update_from_output(out_att2, mro_att2)
+        out_att3 = rec_sched.schedule()
+        meta_att3 = out_att3.kv_connector_metadata
+        assert isinstance(meta_att3, MongrelKVConnectorMetadata)
+        assert len(meta_att3.captures) == 1
+        assert meta_att3.captures[0].forced_error is None
+        rec_worker.bind_connector_metadata(meta_att3)
+        rec_worker.start_load_kv(
+            ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+        )
+        rec_worker.wait_for_save()
+    assert rec_worker.get_captured_result("recompute-cap") is not None
+    assert (tmp_path / "recompute_ok.mhsp").exists()
+
+    # 4) Ambiguous conv kernel dim under num_spec > 0 fails closed (never truncates!)
+    with pytest.raises(MongrelKVCodecError, match="linear_conv_kernel_dim"):
+        worker.extract_mhsp_page(
+            ((1,), (2,)),
+            n_pos=n_pos,
+            tmax=32,
+            tok_hist=page.tok_hist,
+            model_fingerprint=page.envelope.model_fingerprint,
+            tokenizer_fingerprint=page.envelope.tokenizer_fingerprint,
+            # gdn_dconv omitted and hf_config has no linear_conv_kernel_dim
+        )
+
+    # 5) Non-speculative partial-prompt recurrent MHSP capture fails closed at admission
+    nonspec_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_capture_dirs": [str(tmp_path)]},
+        block_size=block_size,
+    )
+    nonspec_sched = MongrelKVConnector(nonspec_cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+    req_ns_part = create_request(request_id=503, num_tokens=12, max_tokens=1)
+    req_ns_part.prompt_token_ids = list(range(12))
+    req_ns_part.kv_transfer_params = {
+        "mongrel_kv_capture": {"format": "mhsp", "n_tokens": 8}
+    }
+    with pytest.raises(MongrelKVCodecError, match="exact prompt-end"):
+        nonspec_sched.on_new_request(req_ns_part)

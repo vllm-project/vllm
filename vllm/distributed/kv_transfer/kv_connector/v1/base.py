@@ -815,6 +815,30 @@ class KVConnectorBase_V1(ABC):
         """
         return
 
+    def validate_resolved_match(
+        self,
+        request: "Request",
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+    ) -> bool:
+        """Optional pre-allocation gate invoked once the scheduler resolves
+        final local and external computed-token counts (after partial-tail and
+        prefix-replay reconciliation). Return False (and record the request in
+        ``take_rejected_requests``) to reject the request before any KV cache
+        blocks are allocated or published into APC."""
+        return True
+
+    def is_request_rejected(self, request_id: str) -> bool:
+        """Return True if the scheduler-side connector rejected ``request_id``
+        and queued it for per-request ``FINISHED_ERROR`` completion."""
+        return False
+
+    def take_rejected_requests(self) -> dict[str, str]:
+        """Return and clear request IDs rejected by the scheduler-side
+        connector (mapping ``req_id -> error_message``) so the scheduler can
+        fail only those requests without terminating the engine."""
+        return {}
+
     def may_load_async(self, request: "Request") -> bool:
         """Whether `get_num_new_matched_tokens` may return
         `load_kv_async=True` for this request. With --max-num-inflight-kv-loads,

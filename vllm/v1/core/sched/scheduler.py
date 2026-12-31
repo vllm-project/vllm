@@ -1324,10 +1324,12 @@ class Scheduler(SchedulerInterface):
                             self.ec_connector.set_waiting_kv_lookup_blocked(
                                 request, ext_tokens is None
                             )
-                        if ext_tokens is None:
+                        if ext_tokens is None or self.connector.is_request_rejected(
+                            request_id
+                        ):
                             # The request cannot be scheduled because
                             # the KVConnector couldn't determine
-                            # the number of matched tokens.
+                            # the number of matched tokens or rejected it.
                             skip_request(request_queue)
                             continue
 
@@ -1422,6 +1424,17 @@ class Scheduler(SchedulerInterface):
                         connector_prefix_cache_hits = 0
                         num_computed_tokens = 0
                         load_kv_async = False
+
+                    if (
+                        self.connector is not None
+                        and not self.connector.validate_resolved_match(
+                            request,
+                            num_new_local_computed_tokens,
+                            num_external_computed_tokens,
+                        )
+                    ):
+                        skip_request(request_queue)
+                        continue
 
                     # Computed tokens after the replay rewind applied later by
                     # _mark_prefix_replay; must match its calculation.
@@ -1738,6 +1751,29 @@ class Scheduler(SchedulerInterface):
                             self.kv_cache_manager.get_blocks(request_id),
                             num_external_computed_tokens,
                         )
+                        if self.connector.is_request_rejected(request_id):
+                            all_req_blocks = self.kv_cache_manager.get_block_ids(
+                                request_id
+                            )
+                            local_hit_blocks = new_computed_blocks.get_block_ids()
+                            self.kv_cache_manager.evict_blocks_by_group(
+                                [
+                                    set(req_ids) - set(hit_ids)
+                                    for req_ids, hit_ids in zip(
+                                        all_req_blocks,
+                                        local_hit_blocks,
+                                        strict=True,
+                                    )
+                                ]
+                            )
+                            self.kv_cache_manager.free(request)
+                            if (
+                                request.has_encoder_inputs
+                                and not self.is_encoder_decoder
+                            ):
+                                self.encoder_cache_manager.free(request)
+                            skip_request(request_queue)
+                            continue
                     if (
                         self.connector_prefix_cache_stats is not None
                         and connector_prefix_cache_queries != 0
@@ -3094,6 +3130,18 @@ class Scheduler(SchedulerInterface):
             error_req_ids.update(failed_kv_load_req_ids)
             if self.aux_output_connector is not None:
                 self.aux_output_connector.loads_failed(failed_kv_load_req_ids)
+        if self.connector is not None:
+            rejected_kv_reqs = self.connector.take_rejected_requests()
+            if rejected_kv_reqs:
+                error_req_ids.update(rejected_kv_reqs)
+                for req_id, err_msg in rejected_kv_reqs.items():
+                    request_errors.setdefault(
+                        req_id,
+                        RequestError(
+                            code="generation_error",
+                            message=err_msg,
+                        ),
+                    )
         if self.ec_connector is not None:
             # An encoder input the connector can no longer obtain. Failing is
             # retryable: re-issuing the request re-runs the encode.

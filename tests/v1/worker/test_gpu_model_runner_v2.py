@@ -1297,6 +1297,7 @@ def test_persistent_group_seq_lens_eligibility_and_capture_refresh():
     from vllm.config import KVTransferConfig
     from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
     from vllm.v1.core.single_type_kv_cache_manager import (
+        DFlashSlidingWindowManager,
         FullAttentionManager,
         SlidingWindowManager,
     )
@@ -1372,6 +1373,52 @@ def test_persistent_group_seq_lens_eligibility_and_capture_refresh():
     assert get_persistent_group_seq_lens_groups(kv_cfg, attn_groups, base_vllm_cfg) == (
         1,
     )
+
+    # DFlash draft SWA and draft-only SWA groups must be excluded from persistent
+    # target group_seq_lens eligibility.
+    draft_swa_spec = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    g_dflash = KVCacheGroup.from_layers(
+        {
+            "draft.layers.0": KVCacheLayerConfig(
+                DFlashSlidingWindowManager.config(sliding_window=128),
+                draft_swa_spec,
+                is_draft=True,
+            )
+        }
+    )
+    g_draft_only_swa = KVCacheGroup.from_layers(
+        {
+            "draft.layers.1": KVCacheLayerConfig(
+                SlidingWindowManager.config(sliding_window=128),
+                draft_swa_spec,
+                is_draft=True,
+            )
+        }
+    )
+    kv_cfg_with_draft = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            *kv_cfg.kv_cache_groups,
+            g_dflash,
+            g_draft_only_swa,
+        ],
+    )
+    ag_dflash = AttentionGroup(
+        TritonAttentionBackend, ["draft.layers.0"], draft_swa_spec, 2
+    )
+    ag_dflash.metadata_builders = [attn_groups[1][0].metadata_builders[0]]
+    ag_draft_swa = AttentionGroup(
+        TritonAttentionBackend, ["draft.layers.1"], draft_swa_spec, 3
+    )
+    ag_draft_swa.metadata_builders = [attn_groups[1][0].metadata_builders[0]]
+    assert get_persistent_group_seq_lens_groups(
+        kv_cfg_with_draft,
+        [*attn_groups, [ag_dflash], [ag_draft_swa]],
+        base_vllm_cfg,
+    ) == (1,)
 
     # No KV connector -> disabled
     no_conn_cfg = VllmConfig(

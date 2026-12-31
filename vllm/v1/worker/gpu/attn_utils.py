@@ -22,7 +22,10 @@ from vllm.v1.attention.backend import (
     AttentionCGSupport,
     CommonAttentionMetadata,
 )
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
+    SlidingWindowManager,
+)
 from vllm.v1.hisparse.binding import (
     init_hisparse_kv_cache,
     resolve_hisparse_specs,
@@ -489,7 +492,12 @@ def get_persistent_group_seq_lens_groups(
     for gid, kv_group in enumerate(kv_cache_config.kv_cache_groups):
         if (
             not issubclass(kv_group.manager_cls, SlidingWindowManager)
+            or issubclass(kv_group.manager_cls, DFlashSlidingWindowManager)
             or kv_group.sliding_window_reach <= 0
+            or (
+                kv_group.kv_cache_specs
+                and kv_group.draft_layer_names.issuperset(kv_group.kv_cache_specs)
+            )
         ):
             continue
         if gid >= len(attn_groups):
