@@ -37,6 +37,8 @@ from openai.types.responses import (
     ResponseWebSearchCallCompletedEvent,
     ResponseWebSearchCallInProgressEvent,
     ResponseWebSearchCallSearchingEvent,
+    ToolChoiceCustom,
+    ToolChoiceFunction,
 )
 from openai.types.responses import (
     ResponseCompletedEvent as OpenAIResponseCompletedEvent,
@@ -316,7 +318,7 @@ def _tool_keys(tools: list[Any]) -> set[tuple]:
                 keys.add(
                     (_tool_field(member, "type"), name, _tool_field(member, "name"))
                 )
-        else:
+        elif isinstance(name, str):
             keys.add((_tool_field(tool, "type"), None, name))
     return keys
 
@@ -434,45 +436,53 @@ def _without_tools(tools: list[Any], hidden: set[tuple]) -> list[Any]:
     return kept
 
 
-def _resolve_named_tool_choice(tool_name: str, tools: list[Any]) -> str:
-    """Resolve a named tool choice to the flat `<namespace>__<name>` form."""
+def _resolve_named_tool_choice(
+    choice: ToolChoiceFunction | ToolChoiceCustom, tools: list[Tool]
+) -> str:
+    """Match exact names before namespace aliases within the requested type."""
     from vllm.tool_parsers.utils import flat_namespace_tool_name
 
-    exact_names: set[str] = set()
-    local_names: dict[str, list[str]] = {}
-    for tool in tools:
-        if _tool_field(tool, "type") == "namespace":
-            namespace = _tool_field(tool, "name")
-            namespaced_tools = _tool_field(tool, "tools")
-            if not isinstance(namespaced_tools, list) or not isinstance(namespace, str):
-                return tool_name
-            for namespaced_tool in namespaced_tools:
-                local_name = _tool_field(namespaced_tool, "name")
-                if not isinstance(local_name, str):
-                    continue
-                flat_name = flat_namespace_tool_name(namespace, local_name)
-                exact_names.add(flat_name)
-                local_names.setdefault(local_name, []).append(flat_name)
-        else:
-            name = _tool_field(tool, "name")
-            if isinstance(name, str):
-                exact_names.add(name)
-    if tool_name in exact_names:
-        return tool_name
-    candidates = local_names.get(tool_name, [])
-    if len(candidates) == 1:
-        return candidates[0]
-    if len(candidates) > 1:
+    exact_match = False
+    other_type_names: set[str] = set()
+    candidates: list[str] = []
+    for kind, namespace, name in _tool_keys(tools):
+        if kind not in ("function", "custom"):
+            continue
+        flat_name = (
+            flat_namespace_tool_name(namespace, name) if namespace is not None else name
+        )
+        if kind != choice.type:
+            other_type_names.add(flat_name)
+        elif flat_name == choice.name:
+            exact_match = True
+        elif name == choice.name:
+            candidates.append(flat_name)
+
+    if exact_match:
+        resolved = choice.name
+    elif len(candidates) == 1:
+        resolved = candidates[0]
+    elif candidates:
         raise VLLMValidationError(
-            f"Tool choice '{tool_name}' is ambiguous: it is defined in more "
-            f"than one namespace ({', '.join(candidates)}). Select it by its "
+            f"Tool choice '{choice.name}' is ambiguous: it is defined in more "
+            f"than one namespace ({', '.join(sorted(candidates))}). Select it by its "
             "full '<namespace>__<name>' name.",
             parameter="tool_choice",
         )
-    raise VLLMValidationError(
-        "Tool choice 'function' not found in 'tools' parameter.",
-        parameter="tool_choice",
-    )
+    else:
+        raise VLLMValidationError(
+            f"Tool choice '{choice.type}' not found in 'tools' parameter.",
+            parameter="tool_choice",
+        )
+
+    # The model and output parsers identify tools by flat name alone.
+    if resolved in other_type_names:
+        raise VLLMValidationError(
+            f"Tool choice '{resolved}' is ambiguous because a function and a custom "
+            "tool share the same full name.",
+            parameter="tool_choice",
+        )
+    return resolved
 
 
 # OpenAI's response allows only in_memory / 24h; older request SDKs sent "in-memory"
@@ -1213,12 +1223,13 @@ class ResponsesRequest(OpenAIBaseModel):
             # Leave it to field validation, which answers with a 400.
             return data
         tool_choice = data.get("tool_choice", "auto")
-        has_tools = tools is not None and len(tools) > 0
-        is_named_tool_choice = isinstance(tool_choice, dict) and tool_choice.get(
-            "type"
-        ) in ("function", "custom")
-
-        if not has_tools:
+        tool_type = _tool_field(tool_choice, "type")
+        if tool_type in ("function", "custom") and not _tool_field(tool_choice, "name"):
+            raise VLLMValidationError(
+                f"Tool choice '{tool_type}' not found in 'tools' parameter.",
+                parameter="tool_choice",
+            )
+        if not tools:
             if tool_choice in ("auto", "none"):
                 data["tool_choice"] = "none"
             elif tool_choice == "required":
@@ -1226,23 +1237,17 @@ class ResponsesRequest(OpenAIBaseModel):
                     "Tool choice 'required' must be specified with 'tools' parameter.",
                     parameter="tool_choice",
                 )
-            elif is_named_tool_choice:
-                raise VLLMValidationError(
-                    "Tool choice 'function' not found in 'tools' parameter.",
-                    parameter="tool_choice",
-                )
-        elif is_named_tool_choice and tools is not None:
-            tool_name = tool_choice.get("name")
-            if not tool_name:
-                raise VLLMValidationError(
-                    "Tool choice 'function' not found in 'tools' parameter.",
-                    parameter="tool_choice",
-                )
-            resolved = _resolve_named_tool_choice(tool_name, tools)
-            if resolved != tool_name:
-                data["tool_choice"] = {**tool_choice, "name": resolved}
 
         return data
+
+    @model_validator(mode="after")
+    def resolve_named_tool_choice(self):
+        choice = self.tool_choice
+        if isinstance(choice, (ToolChoiceFunction, ToolChoiceCustom)):
+            resolved = _resolve_named_tool_choice(choice, self.tools)
+            if resolved != choice.name:
+                self.tool_choice = choice.model_copy(update={"name": resolved})
+        return self
 
     @model_validator(mode="after")
     def check_tool_search_tools(self):

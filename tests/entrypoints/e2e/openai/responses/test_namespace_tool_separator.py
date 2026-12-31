@@ -73,6 +73,29 @@ async def test_namespace_tool_separator(client: openai.AsyncOpenAI, model_name: 
     _assert_namespace_tool_call(tool_call)
 
 
+@pytest.mark.skip_rust_frontend("does not support custom tools yet")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_named_function_with_same_name_as_custom_tool(
+    client: openai.AsyncOpenAI, stream: bool
+):
+    response = await client.responses.create(
+        model=MODEL_NAME,
+        input=prompt,
+        tools=[*tools, {"type": "custom", "name": TOOL_NAME}],
+        tool_choice={"type": "function", "name": TOOL_NAME},
+        temperature=0.0,
+        stream=stream,
+        extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+    )
+    if stream:
+        events = [event async for event in response]
+        assert events[-1].type == "response.completed"
+        response = events[-1].response
+
+    _assert_namespace_tool_call(response.output[-1])
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
 async def test_namespace_tool_separator_streaming(

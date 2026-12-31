@@ -19,6 +19,7 @@ SAMPLE_TOOL = {
         "required": ["location"],
     },
 }
+CUSTOM_TOOL = {"type": "custom", "name": "get_weather"}
 
 NAMED_TOOL_CHOICE = {
     "type": "function",
@@ -106,14 +107,50 @@ def test_responses_request_named_tool_choice_matching():
     assert request.tool_choice.name == "get_weather"
 
 
-def test_responses_request_named_tool_choice_not_matching():
-    with pytest.raises(VLLMValidationError, match="not found in 'tools' parameter"):
+def _namespace(name: str, *tools: dict) -> dict:
+    return {"type": "namespace", "name": name, "description": "", "tools": list(tools)}
+
+
+@pytest.mark.parametrize(
+    "member, other", [(SAMPLE_TOOL, CUSTOM_TOOL), (CUSTOM_TOOL, SAMPLE_TOOL)]
+)
+@pytest.mark.parametrize("other_namespaced", [False, True])
+def test_named_tool_choice_resolves_local_name_by_type(member, other, other_namespaced):
+    if other_namespaced:
+        other = _namespace("other", other)
+    request = ResponsesRequest(
+        input="Hello",
+        tools=[other, _namespace("weather", member)],
+        tool_choice={"type": member["type"], "name": "get_weather"},
+    )
+    assert request.tool_choice.name == "weather__get_weather"
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        [SAMPLE_TOOL, CUSTOM_TOOL],
+        [_namespace("weather", SAMPLE_TOOL, CUSTOM_TOOL)],
+        [_namespace("a", SAMPLE_TOOL), _namespace("b", SAMPLE_TOOL)],
+    ],
+)
+def test_named_tool_choice_rejects_ambiguous_name(tools):
+    with pytest.raises(VLLMValidationError, match="ambiguous"):
+        ResponsesRequest(input="Hello", tools=tools, tool_choice=NAMED_TOOL_CHOICE)
+
+
+@pytest.mark.parametrize(
+    "tool_choice", [{"type": "function", "name": "nonexistent"}, CUSTOM_TOOL]
+)
+def test_responses_request_named_tool_choice_not_matching(tool_choice):
+    message = f"'{tool_choice['type']}' not found in 'tools' parameter"
+    with pytest.raises(VLLMValidationError, match=message):
         ResponsesRequest.model_validate(
             {
                 "input": "Hello",
                 "model": "test-model",
                 "tools": [SAMPLE_TOOL],
-                "tool_choice": {"type": "function", "name": "nonexistent"},
+                "tool_choice": tool_choice,
             }
         )
 
