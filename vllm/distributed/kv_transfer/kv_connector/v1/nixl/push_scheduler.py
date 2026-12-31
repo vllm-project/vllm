@@ -127,6 +127,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
 
         self._chunk_wise_push_enabled = (
             vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and vllm_config.parallel_config.decode_context_parallel_size == 1
             and vllm_config.kv_transfer_config.get_from_extra_config(
                 "chunk_wise_push", False
             )

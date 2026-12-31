@@ -93,7 +93,7 @@ class _Pushing:
         w._reqs_to_process.add("r")
         w._remote_agents = {"decode-engine": {(0, 0): "agent0", (0, 1): "agent1"}}
         w._single_remote_stage = lambda engine_id: SimpleNamespace(pp_rank=0)
-        w._push_write_target_ranks = lambda engine_id: [0, 1]
+        w.source_ranks = {"decode-engine": [(0, 1)] * groups}
         w._log_failure = MagicMock()
         w.nixl_wrapper = MagicMock()
         self.handshake = None  # None: done
@@ -606,7 +606,9 @@ def test_cancelling_a_failed_push_expires_its_lease():
     p.failing.add(100)
     p.land()
     assert not p.w._finished_pushes
-    p.w._evict_finished_inbox.put("r")  # the request is aborted, not expired
+    meta = NixlConnectorMetadata()
+    meta.push_cancelled_reqs.add("r")
+    p.w.start_load_kv(meta)
     p.step()
     assert p.w._finished_pushes == {"r"}
     assert p.w._reqs_to_send["r"] <= time.perf_counter()
@@ -677,7 +679,6 @@ def test_released_request_waits_for_its_writes_then_goes():
     p.put(FIRST)
     p.step()
     p.w._reqs_to_process.discard("r")
-    p.w._evict_finished_inbox.put("r")
     p.step()
     assert not p.w._finished_pushes and p.w._inflight_pushes
     assert p.notifs == []  # a WRITE still reads the blocks
@@ -693,7 +694,6 @@ def test_released_request_with_nothing_in_flight_tells_d_at_once():
     p.step()
     p.land()
     p.w._reqs_to_process.discard("r")
-    p.w._evict_finished_inbox.put("r")
     p.step()
     assert "r" not in p.w._push_generators
     assert p.notifs == [PUSH_FAIL_NOTIF_PREFIX + b"r-d:1"] * 2
@@ -709,7 +709,6 @@ def test_completed_request_released_tells_d_nothing_more():
     assert p.w._finished_pushes == {"r"}
     notifs = list(p.notifs)
     p.w._reqs_to_process.discard("r")
-    p.w._evict_finished_inbox.put("r")
     p.step()
     assert "r" not in p.w._push_generators and p.notifs == notifs
 
@@ -894,9 +893,12 @@ def test_scheduler_does_not_chunk_a_request_without_transfer_id():
     assert not meta.push_chunks
 
 
-def test_pcp_disables_chunk_tracking_and_uses_the_normal_abort_path():
+@pytest.mark.parametrize("pcp,dcp", [(2, 1), (1, 2)])
+def test_context_parallelism_disables_chunk_tracking_and_uses_normal_abort(pcp, dcp):
     sched = make_nixl_push_scheduler()
-    sched.vllm_config.parallel_config.prefill_context_parallel_size = 2
+    sched.vllm_config.parallel_config.prefill_context_parallel_size = pcp
+    sched.vllm_config.parallel_config.decode_context_parallel_size = dcp
+    sched.vllm_config.kv_transfer_config.get_from_extra_config.return_value = True
     with patch.object(sched.__class__.__mro__[1], "__init__", return_value=None):
         sched.__init__(sched.vllm_config, "decode-engine", sched.kv_cache_config)
     assert not sched._chunk_wise_push_enabled
@@ -909,7 +911,7 @@ def test_pcp_disables_chunk_tracking_and_uses_the_normal_abort_path():
 
     delay, params = sched.request_finished(request, ([20, 21],))
 
-    # PCP never starts a chunk push, so abort needs no cancellation aggregate.
+    # Without chunk pushes, abort needs no cancellation aggregate.
     assert delay is False and params is None
     assert "r" in sched._reqs_not_processed
     assert not sched._newly_cancelled_push_reqs
@@ -990,7 +992,7 @@ def test_d_registration_tells_p_how_many_blocks_d_already_holds():
 # ----------------------------------------------------------------- #
 
 
-def _vllm_config(enabled=True, device="cuda", pcp=1):
+def _vllm_config(enabled=True, device="cuda", pcp=1, dcp=1):
     transfer = SimpleNamespace(
         kv_buffer_device=device,
         get_from_extra_config=lambda key, default: (
@@ -999,7 +1001,9 @@ def _vllm_config(enabled=True, device="cuda", pcp=1):
     )
     return SimpleNamespace(
         kv_transfer_config=transfer,
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=pcp, decode_context_parallel_size=dcp
+        ),
         cache_config=SimpleNamespace(kv_cache_host_pinned=False),
     )
 
@@ -1080,7 +1084,9 @@ def test_non_default_or_host_resident_groups_are_not_pushed_chunk_by_chunk(kwarg
 
 
 @pytest.mark.parametrize(
-    "kwargs", [{"device": "cpu"}, {"pcp": 2}], ids=["cpu-buffer", "pcp"]
+    "kwargs",
+    [{"device": "cpu"}, {"pcp": 2}, {"dcp": 2}],
+    ids=["cpu-buffer", "pcp", "dcp"],
 )
 def test_unsupported_setups_fall_back_to_whole_request_push(kwargs):
     config = make_kv_cache_config(block_size=16)

@@ -166,11 +166,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 Mapping[ReqId, _PushItem],
             ]
         ] = deque()
-        # Main thread → writer: cancellations, and req_ids whose lease has
-        # expired or whose WRITE has completed. Writer drops them from
-        # ``_push_generators`` so an unmatched entry doesn't keep the
-        # writer busy-polling forever.
-        self._evict_finished_inbox: queue.Queue[str] = queue.Queue()
+        self._cancel_inbox: queue.Queue[ReqId] = queue.Queue()
 
         # Wake signal from engine main thread (start_load_kv / get_transfer_results).
         # Writer self-polls at _PUSH_WRITER_POLL_INTERVAL_MS while it has
@@ -201,8 +197,11 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         reason = None
         if kv_transfer_config.kv_buffer_device == "cpu":
             reason = "kv_buffer_device='cpu' is not supported"
-        elif vllm_config.parallel_config.prefill_context_parallel_size > 1:
-            reason = "prefill context parallelism is not supported"
+        elif (
+            vllm_config.parallel_config.prefill_context_parallel_size > 1
+            or vllm_config.parallel_config.decode_context_parallel_size > 1
+        ):
+            reason = "context parallelism (PCP or DCP) is not supported"
         if reason is not None:
             logger.warning_once("Disabling NIXL chunk-wise push: %s.", reason)
             return {}
@@ -320,7 +319,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                         )
                     self._reqs_to_send[req_id] = expiration_time
         for req_id in metadata.push_cancelled_reqs:
-            self._evict_finished_inbox.put(req_id)
+            self._cancel_inbox.put(req_id)
 
         # Heartbeats still leave from the main thread (base worker behaviour).
         self._send_heartbeats(metadata)
@@ -404,7 +403,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         for rid, rd in _drain_queue(self._reg_send_inbox):
             self._send_registration_to_p(rid, rd)
 
-        for rid in _drain_queue(self._evict_finished_inbox):
+        for rid in _drain_queue(self._cancel_inbox):
             with self._sending_transfers_lock:
                 if rid in self._reqs_to_process:
                     self._reqs_to_send[rid] = time.perf_counter()
@@ -796,12 +795,12 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
     def _reap_expired_send_leases(self, done_sending: set[str]) -> None:
         with self._sending_transfers_lock:
             super()._reap_expired_send_leases(done_sending)
-        now = time.perf_counter()
-        if now < self._next_held_lease_check:
-            return
-        self._next_held_lease_check = now + _HELD_LEASE_WARNING_INTERVAL_S
-        # Expired leases left after reaping are held for in-flight WRITEs.
-        held = [(t, r) for r, t in self._reqs_to_send.items() if now >= t]
+            now = time.perf_counter()
+            if now < self._next_held_lease_check:
+                return
+            self._next_held_lease_check = now + _HELD_LEASE_WARNING_INTERVAL_S
+            # Expired leases left after reaping are held for in-flight WRITEs.
+            held = [(t, r) for r, t in self._reqs_to_send.items() if now >= t]
         if held:
             expires, req_id = min(held)
             logger.warning(
@@ -839,11 +838,20 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             return (list(block_ids),)
         return block_ids
 
-    def _push_write_target_ranks(self, engine_id: EngineId) -> list[int]:
+    def _push_write_target_ranks(
+        self, engine_id: EngineId, block_ids: BlockIds | None = None
+    ) -> list[int]:
         """D's TP ranks this rank WRITEs to, each expecting its notif."""
         # Each D rank takes the byte ranges the specs slice for it, so KV that
         # D's ranks replicate (e.g. MLA's latent) reaches every one.
-        return sorted(set().union(*self.source_ranks[engine_id]))
+        return sorted(
+            {
+                rank
+                for group, ranks in enumerate(self.source_ranks[engine_id])
+                if block_ids is None or block_ids[group]
+                for rank in ranks
+            }
+        )
 
     def _submit_blocks_for_req(
         self,
@@ -866,6 +874,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         """
         assert self.transfer_topo is not None
         engine_id = registration["decode_engine_id"]
+        local_ids = self._as_grouped_block_ids(local_ids)
         with self._sending_transfers_lock:
             if self._push_writer_stop.is_set():
                 raise _PushAborted
@@ -878,20 +887,24 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             if expires is not None and time.perf_counter() >= expires:
                 logger.warning("Not pushing KV for %s: its lease expired.", req_id)
                 raise _PushAborted
+            if not self._groups_match(engine_id):
+                raise NotImplementedError(
+                    "NixlPushConnector does not support different producer and "
+                    "consumer cache-group layouts"
+                )
+            # A final notification must reach every target, even without blocks.
+            target_ranks = self._push_write_target_ranks(
+                engine_id, None if notif else local_ids
+            )
+            self._engine_last_active[engine_id] = time.perf_counter()
+            if not target_ranks:
+                return
             self._inflight_pushes[req_id] = engine_id
-        # Keep the engine alive while it is actively receiving pushes, mirroring
-        # how pull-mode transfers touch _engine_last_active in start_load_kv.
-        self._engine_last_active[engine_id] = time.perf_counter()
 
         stage = self._single_remote_stage(engine_id)
-        if not self._groups_match(engine_id):
-            raise NotImplementedError(
-                "NixlPushConnector does not support different producer and "
-                "consumer cache-group layouts"
-            )
         # Logical IDs of both sides, expanded to the kernel blocks they span.
         local_physical = self._logical_to_kernel_block_ids(
-            self._as_grouped_block_ids(local_ids), self._physical_blocks_per_group
+            local_ids, self._physical_blocks_per_group
         )
         remote_physical = self._logical_to_kernel_block_ids(
             self._as_grouped_block_ids(remote_ids),
@@ -905,7 +918,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 for g, group in enumerate(block_ids)
             ]
 
-        for rank in self._push_write_target_ranks(engine_id):
+        for rank in target_ranks:
             logger.debug(
                 "Remote agent %s available, calling _xfer_blocks on remote rank %s "
                 "for req %s",
@@ -1083,14 +1096,6 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                     done_sending.add(req_id)
 
             self._preempted_chunk_reqs.difference_update(done_sending)
-
-        # Tell the writer to drop any state it still holds for any
-        # request that just finished (push completed) or expired
-        # (lease ran out without a D registration ever arriving).
-        for req_id in done_sending:
-            self._evict_finished_inbox.put(req_id)
-        if done_sending:
-            self._push_writer_wake.set()
 
         results.kv_checksums = self._received_kv_checksums
         self._received_kv_checksums = {}

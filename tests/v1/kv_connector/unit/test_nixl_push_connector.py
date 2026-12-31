@@ -15,7 +15,7 @@ requiring a real NIXL agent or network:
 * The worker matches D registrations against P finished blocks (both
   scenario directions) and forwards non-PUSH_REG NIXL notifs to the main
   thread's `_get_new_notifs`.
-* `get_transfer_results` enqueues evictions for the writer.
+* `get_transfer_results` reports completed pushes and expired leases once.
 """
 
 from __future__ import annotations
@@ -442,7 +442,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._queued_push_items = deque()
         w._reg_send_inbox = queue.Queue()
         w._pending_format_notifs = queue.Queue()
-        w._evict_finished_inbox = queue.Queue()
+        w._cancel_inbox = queue.Queue()
         w._push_writer_wake = threading.Event()
         w._push_writer_stop = threading.Event()
         w._push_writer_thread = None
@@ -467,6 +467,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._physical_blocks_per_group = [1]
         w._replicated_pcp_done_sending = set()
         w.consumer_notification_counts_by_req = defaultdict(int)
+        w.expected_consumer_notifications_by_req = {}
         w.tp_rank = 0
         w.pcp_rank = 0
         w.pcp_dcp_sharded = False
@@ -1225,28 +1226,20 @@ class TestPushWriterNotifs:
         assert results.kv_checksums == expected
         assert consumer._received_kv_checksums == {}
 
-    def test_get_transfer_results_evicts_completed_state(self):
-        """Transfer completion should enqueue evictions and wake the writer."""
-        w = _StubWriterWorker.fresh()
+    def test_expired_push_stops_polling_for_registration(self):
+        w = self._pollable_worker()
+        meta = NixlConnectorMetadata()
+        meta.reqs_in_batch = {"req"}
+        meta.reqs_to_send = {"req": time.perf_counter() + 60}
+        meta.push_finished_blocks = {"req": _finished(([1],))}
+        w.start_load_kv(meta)
+        assert w._push_writer_step()  # Waiting for D's registration.
 
-        with patch.object(
-            NixlPushConnectorWorker.__mro__[1],
-            "get_transfer_results",
-            return_value=KVConnectorTransferResults(finished_sending={"req-done"}),
-        ):
-            results = w.get_transfer_results()
-
-        assert results.finished_sending == {"req-done"}
-        assert results.finished_recving == set()
-        # Eviction enqueued for the writer.
-        evicted = []
-        while True:
-            try:
-                evicted.append(w._evict_finished_inbox.get_nowait())
-            except queue.Empty:
-                break
-        assert evicted == ["req-done"]
-        assert w._push_writer_wake.is_set()
+        w._reqs_to_send["req"] = 0
+        w.start_load_kv(NixlConnectorMetadata())
+        assert w.get_transfer_results().finished_sending == {"req"}
+        assert not w._push_writer_step()
+        assert not w.get_transfer_results().finished_sending
 
     @staticmethod
     def _pollable_worker() -> _StubWriterWorker:
@@ -1264,7 +1257,7 @@ class TestPushWriterNotifs:
         # Standalone terminal notifications target the handshaked write rank.
         w._remote_agents = {"decode-engine": {(0, 0): "agent-decode"}}
         w._remote_stages = {"decode-engine": {0: SimpleNamespace(pp_rank=0)}}
-        w._push_write_target_ranks = lambda engine_id: [0]
+        w.source_ranks = {"decode-engine": [(0,)]}
         w._engine_last_active = {}
         w._inflight_pushes = {}
         w._chunk_group_block_sizes = {}
@@ -1329,15 +1322,12 @@ class TestPushWriterNotifs:
         assert request_id in w._reqs_to_send
         # Only the finished WRITE was released; the other is still on the wire.
         assert w.nixl_wrapper.release_xfer_handle.call_count == 1
-        assert w._evict_finished_inbox.empty()
 
         results = self._step(w)
         assert results.finished_sending == {request_id}
         assert request_id not in w._reqs_to_send
         assert request_id not in w._reqs_to_process
-        assert w._evict_finished_inbox.get_nowait() == request_id
         assert self._step(w).finished_sending == set()
-        assert w._evict_finished_inbox.empty()
         assert w.nixl_wrapper.release_xfer_handle.call_count == 2
         assert isinstance(w.xfer_stats, MagicMock)
         w.xfer_stats.record_kv_expired_req.assert_not_called()
@@ -1355,7 +1345,6 @@ class TestPushWriterNotifs:
         assert self._step(w).finished_sending == {request_id}
         assert request_id not in w._inflight_pushes
         assert request_id not in w._reqs_to_send
-        assert w._evict_finished_inbox.get_nowait() == request_id
 
     @pytest.mark.parametrize("release_fails", [False, True])
     def test_push_submission_failure_stops_remaining_ranks(
@@ -1395,7 +1384,6 @@ class TestPushWriterNotifs:
         assert w._finished_pushes == {request_id}
         assert request_id in w._reqs_to_send
         assert request_id not in w._inflight_pushes
-        assert w._evict_finished_inbox.empty()
 
     @pytest.mark.parametrize("first_state", ["ERR", "DONE"])
     def test_push_completion_after_expiry_is_not_reported_twice(self, first_state):
@@ -1414,22 +1402,18 @@ class TestPushWriterNotifs:
         ]
         assert self._step(w).finished_sending == set()
 
-        w.expected_consumer_notifications_by_req = {}
         w._reqs_to_send[request_id] = time.perf_counter() - 1
         # The second WRITE is still in flight: the lease does not expire yet.
         assert self._step(w).finished_sending == set()
         assert request_id in w._reqs_to_send
-        assert w._evict_finished_inbox.empty()
 
         reported = self._step(w).finished_sending
         # Success and failure both report once their handles have drained.
         assert reported == {request_id}
-        assert w._evict_finished_inbox.get_nowait() == request_id
 
         assert self._step(w).finished_sending == set()
         assert request_id not in w._reqs_to_send
         assert request_id not in w._inflight_pushes
-        assert w._evict_finished_inbox.empty()
 
     def test_expired_lease_waits_for_submission(self, monkeypatch: pytest.MonkeyPatch):
         """A lease expiring while the request's WRITEs are being submitted
@@ -1437,7 +1421,6 @@ class TestPushWriterNotifs:
         w = self._pollable_worker()
         request_id = "req-submit"
         w._reqs_to_send[request_id] = time.perf_counter() + 60
-        w.expected_consumer_notifications_by_req = {}
         w._ensure_handshake = lambda *a, **k: None
         during: list[set[str]] = []
 
@@ -1509,7 +1492,6 @@ class TestPushWriterNotifs:
         w = self._pollable_worker()
         request_id = "req-dst"
         w._reqs_to_send[request_id] = time.perf_counter() + 60
-        w.expected_consumer_notifications_by_req = {}
         w._ensure_handshake = lambda *a, **k: None
 
         def write(req_id, reg, local, remote, handles, notif=b""):
@@ -1711,47 +1693,6 @@ class TestPushWriterNegative:
         assert len(w._pending_d_registrations) == 1
         assert w.write_calls == []
 
-    def test_get_transfer_results_enqueues_each_completed_request(self):
-        """`get_transfer_results` must enqueue every completed request
-        in `done_sending` so the writer can drop stale matching state.
-        Unlike the happy-path test, this verifies the *cardinality*: N
-        completed requests -> N evictions, in order."""
-        w = _StubWriterWorker.fresh()
-        with patch.object(
-            NixlPushConnectorWorker.__mro__[1],
-            "get_transfer_results",
-            return_value=KVConnectorTransferResults(
-                finished_sending={"req-1", "req-2", "req-3"}
-            ),
-        ):
-            results = w.get_transfer_results()
-        assert results.finished_sending == {"req-1", "req-2", "req-3"}
-
-        evicted: list[str] = []
-        while True:
-            try:
-                evicted.append(w._evict_finished_inbox.get_nowait())
-            except queue.Empty:
-                break
-        assert sorted(evicted) == ["req-1", "req-2", "req-3"]
-
-    def test_empty_transfer_results_do_not_enqueue_eviction(self):
-        """If there's nothing newly done, no eviction should be enqueued.
-        The wake event IS still set because `get_finished` always wakes
-        the writer to drain notifs."""
-        w = _StubWriterWorker.fresh()
-        with patch.object(
-            NixlPushConnectorWorker.__mro__[1],
-            "get_transfer_results",
-            return_value=KVConnectorTransferResults(),
-        ):
-            results = w.get_transfer_results()
-        assert results.finished_sending == set()
-        assert results.finished_recving == set()
-        assert w._evict_finished_inbox.qsize() == 0
-        # Wake set so the writer drains NIXL notifs even when idle.
-        assert w._push_writer_wake.is_set()
-
     def test_failed_push_transfer_reports_terminal_result(
         self, monkeypatch: pytest.MonkeyPatch
     ):
@@ -1780,7 +1721,6 @@ class TestPushWriterNegative:
         assert "req-failed" not in w._inflight_pushes
         assert "req-failed" not in w._reqs_to_send
         assert "req-failed" not in w._reqs_to_process
-        assert w._evict_finished_inbox.get_nowait() == "req-failed"
         w.nixl_wrapper.release_xfer_handle.assert_called_once_with(17)
 
     def test_get_new_notifs_unknown_request_is_logged_and_skipped(self, caplog):
@@ -2036,6 +1976,20 @@ class TestPushWriterMlaReplication:
 
         assert writes == [(0, [[10], []]), (1, [[10], [20]])]
         assert sorted(handles) == [1000, 1001]
+
+    @pytest.mark.parametrize("other_group_ranks", [(), (0,)])
+    def test_chunk_with_no_target_does_not_hold_source_blocks(self, other_group_ranks):
+        # Only group 0 has new blocks; another P rank writes that group.
+        w, _ = self._mla_worker_writing_to(
+            d_ranks=(0,), source_ranks=[(), other_group_ranks]
+        )
+        w._submit_blocks_for_req(
+            "p-req", _registration_data("d-req"), ([10], []), ([50], []), []
+        )
+        w._reqs_to_send["p-req"] = 0
+        released: set[str] = set()
+        w._reap_expired_send_leases(released)
+        assert released == {"p-req"}
 
     def test_replica_rank_with_nothing_to_write_finishes_at_once(self):
         """With P TP > D TP, another P rank writes the replicated latent; this

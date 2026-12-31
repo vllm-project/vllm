@@ -73,8 +73,7 @@ sequenceDiagram
     DSched->>DSched: clear watchdog deadline
 
     note over PWorker,PWriter: P side - reclaim
-    PWorker->>PWorker: get_transfer_results, report _finished_pushes, queue eviction
-    PWriter->>PWriter: drain _evict_finished_inbox, drop finished or cancelled push
+    PWorker->>PWorker: get_transfer_results, report completed pushes and expired leases
     PWorker->>PSched: update_connector_output(finished_sending)
     PSched->>PSched: free lease
 
@@ -107,7 +106,7 @@ event:
 1. **``start_load_kv``** (worker main thread, called once per engine
    step with the scheduler's metadata) — sets the wake only when the
    step actually hands the writer new work, i.e. when
-   ``meta.push_registrations``, ``meta.push_finished_blocks``,
+   ``meta.push_registrations``, ``meta.push_finished_blocks``, ``meta.reqs_to_send``,
    ``meta.reqs_not_processed`` or ``meta.push_cancelled_reqs`` is
    non-empty. ``wait_for_save`` also wakes the writer after recording
    the device event for new chunks or armed final tables.
@@ -136,10 +135,9 @@ In addition to event-driven wakes, the writer self-polls at
 ``_PUSH_WRITER_POLL_INTERVAL_MS = 1.0`` ms while a P request has no
 ``PUSH_REG`` yet, a device event is pending or WRITEs are in flight.
 
-When a request completes on P (lease expires or the WRITE finishes),
-``get_transfer_results`` enqueues the request id onto
-``_evict_finished_inbox``, which the writer drains to drop the request's
-push state and stop self-polling.
+Only cancellations go through ``_cancel_inbox``. A completed push exits its
+generator; a push still waiting for a registration or handshake observes
+lease expiry on its next writer round.
 
 ## Writer-local matching tables
 
@@ -346,8 +344,8 @@ arrives after prefill has nothing left to overlap.
 * A group whose state straddles a block boundary
   (`block_size % tokens_per_state != 0`) is not pushed per chunk.
 * Chunk-wise push is disabled, with a warning, for `kv_buffer_device="cpu"`,
-  for prefill context parallelism, and for models without a qualifying group;
-  the request is then pushed whole.
+  for prefill or decode context parallelism (PCP or DCP), and for models
+  without a qualifying group; the request is then pushed whole.
 * Each chunk carries the request's `transfer_id`, so the writer can pair the
   request with D's registration before the request finishes. A request the
   router gave no `transfer_id` is not pushed at all: P frees its blocks and D
@@ -399,8 +397,7 @@ Two per-request timers are armed on the scheduler:
   and ``update_connector_output(finished_sending=...)`` clears it once
   drained WRITEs are reported. Stale leases are reaped during the worker's
   per-step housekeeping in ``start_load_kv``; the next ``get_transfer_results``
-  reports them and enqueues the eviction onto ``_evict_finished_inbox`` so the
-  writer also stops self-polling.
+  reports them and wakes the writer.
 
 ## Failure handling
 
