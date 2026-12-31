@@ -94,7 +94,7 @@ from .kv_cache_test_utils import (
     make_python_manager,
     make_request,
 )
-from .utils import new_kv_cache_group, sliding_window_layer
+from .utils import new_kv_cache_group, new_kv_cache_layer, sliding_window_layer
 
 pytestmark = pytest.mark.cpu_test
 
@@ -2731,6 +2731,24 @@ def test_prefill(hash_fn):
         free_block_queue.fake_free_list_tail.prev_free_block
         is free_block_queue.fake_free_list_head
     )
+
+
+def test_chunked_local_prefix_without_hashes(make_manager):
+    """A completed chunk is skipped even when lookahead delays its first hash."""
+    layer = new_kv_cache_layer(block_size=16, attention_chunk_size=16)
+    config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group(["layer"], layer)],
+    )
+    manager = make_manager(
+        config, max_model_len=256, hash_block_size=16, num_hash_lookahead_tokens=2
+    )
+    req = make_request("req", list(range(17)), 16, sha256, num_hash_lookahead_tokens=2)
+    assert not req.block_hashes
+    assert manager.get_computed_blocks(req)[1] == 16
+    assert manager.get_num_cached_tokens(req) == 16
+    assert manager.get_num_cached_tokens_per_group(req) == (16,)
 
 
 def test_extend_cached_prefix(make_manager):

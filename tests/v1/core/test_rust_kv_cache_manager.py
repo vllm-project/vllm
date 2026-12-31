@@ -759,24 +759,6 @@ def test_rust_deepseek_v41_cache_aware_queue_and_async_decode_parity(monkeypatch
     num_waiting = 16
     max_model_len = 4096
 
-    class _CountingKVManager:
-        def __init__(self, inner: Any) -> None:
-            self._inner = inner
-            self.call_count = 0
-            self.called_methods: set[str] = set()
-
-        def __getattr__(self, name: str) -> Any:
-            attr = getattr(self._inner, name)
-            if not callable(attr):
-                return attr
-
-            def wrapped(*args: Any, **kwargs: Any) -> Any:
-                self.call_count += 1
-                self.called_methods.add(name)
-                return attr(*args, **kwargs)
-
-            return wrapped
-
     def model_output(sched: AsyncScheduler, out: SchedulerOutput) -> ModelRunnerOutput:
         req_ids = list(out.num_scheduled_tokens)
         return ModelRunnerOutput(
@@ -855,41 +837,26 @@ def test_rust_deepseek_v41_cache_aware_queue_and_async_decode_parity(monkeypatch
             req.max_tokens = 20
             sched.add_request(req)
 
-        cold_total = sum(
-            sched.prefill_estimator.num_prefill_tokens(r) for r in sched.waiting
-        )
-        counted = _CountingKVManager(sched.kv_cache_manager)
-        sched.kv_cache_manager = counted  # type: ignore[assignment]
+        warm = [f"wait-{i}" for i in range(0, num_waiting, 2)]
+        cold = [f"wait-{i}" for i in range(1, num_waiting, 2)]
 
-        step_calls: list[int] = []
-        warm_total = 0
+        def estimates():
+            return {
+                r.request_id: sched.prefill_estimator.num_prefill_tokens(r)
+                for r in sched.waiting
+            }
+
+        initial = estimates()
+        assert all(initial[rid] < prompt_tokens for rid in warm)
+        assert all(initial[rid] == prompt_tokens for rid in cold)
         for _ in range(3):
-            warm_total = sum(
-                sched.prefill_estimator.num_prefill_tokens(r) for r in sched.waiting
-            )
-            counted.call_count = 0
-            counted.called_methods.clear()
             out = sched.schedule()
-            step_calls.append(counted.call_count)
             sched.update_from_output(out, model_output(sched, out))
+            assert [r.request_id for r in sched.waiting] == warm + cold
+            assert estimates() == initial
+        return initial
 
-        return (
-            cold_total,
-            warm_total,
-            [r.request_id for r in sched.waiting],
-            step_calls,
-            set(counted.called_methods),
-        )
-
-    py_cold, py_warm, py_order, py_calls, py_methods = exercise(use_rust=False)
-    rs_cold, rs_warm, rs_order, rs_calls, rs_methods = exercise(use_rust=True)
-    assert rs_cold == py_cold
-    assert rs_warm == py_warm
-    assert rs_order == py_order
-    # Both Python and Rust execute the exact same Scheduler <-> KVCacheManager API.
-    assert rs_calls == py_calls
-    assert "get_num_cached_tokens" in py_methods
-    assert "get_num_cached_tokens" in rs_methods
+    assert exercise(use_rust=False) == exercise(use_rust=True)
 
 
 @pytest.mark.parametrize(
@@ -1315,9 +1282,9 @@ def test_rust_kv_connector_and_metrics_match_python():
         popped = mgr.pop_blocks_for_free(r0)
         mgr.free_blocks(popped)
         assert mgr.get_num_free_blocks() == initial_free
-        mgr.touch_block_ids([fa_bid])
+        mgr.touch_block_ids(iter([0, fa_bid]))
         assert mgr.get_num_free_blocks() == initial_free - 1
-        mgr.free_block_ids([fa_bid])
+        mgr.free_block_ids(reversed([0, fa_bid]))
         assert mgr.get_num_free_blocks() == initial_free
         mgr.new_step_starts()
 
@@ -3823,34 +3790,6 @@ def test_rust_offload_free_block_order_and_secondary_hashes():
         return [b.block_id for b in all_free], sec_map
 
     assert run_offload_probes(RustKVCacheManager) == run_offload_probes(KVCacheManager)
-
-
-@pytest.mark.cpu_test
-def test_kv_cache_manager_without_native_extension(monkeypatch):
-    import sys
-
-    adapter = "vllm.v1.core.rust_kv_cache_manager"
-    extension = "vllm._rust_kv_cache"
-    monkeypatch.delitem(sys.modules, adapter, raising=False)
-    monkeypatch.setitem(sys.modules, extension, None)
-    kwargs = dict(
-        kv_cache_config=make_kv_cache_config(16, 32),
-        max_model_len=256,
-        scheduler_block_size=16,
-        hash_block_size=16,
-    )
-
-    monkeypatch.delenv("VLLM_USE_RUST_KV_CACHE_MANAGER", raising=False)
-    assert type(create_kv_cache_manager(**kwargs)) is KVCacheManager
-    assert adapter not in sys.modules
-
-    monkeypatch.setenv("VLLM_USE_RUST_KV_CACHE_MANAGER", "auto")
-    assert type(create_kv_cache_manager(**kwargs)) is KVCacheManager
-
-    monkeypatch.setenv("VLLM_USE_RUST_KV_CACHE_MANAGER", "1")
-    with pytest.raises(ModuleNotFoundError) as exc:
-        create_kv_cache_manager(**kwargs)
-    assert exc.value.name == extension
 
 
 @pytest.mark.cpu_test

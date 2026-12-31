@@ -657,13 +657,13 @@ class RustKVCacheManager:
         return self.enable_caching and request.prefix_cache_hit_limit != 0
 
     def get_num_cached_tokens(self, request: Request) -> int:
-        if not self.prefix_cache_lookup_enabled(request) or not request.block_hashes:
+        if not self.prefix_cache_lookup_enabled(request):
             return 0
         max_len = max(0, request.num_tokens - 1)
         return self._core.probe_prefix(request.block_hashes, max_len) if max_len else 0
 
     def get_num_cached_tokens_per_group(self, request: Request) -> tuple[int, ...]:
-        if not self.prefix_cache_lookup_enabled(request) or not request.block_hashes:
+        if not self.prefix_cache_lookup_enabled(request):
             return (0,) * self._num_groups
         max_len = max(0, request.num_tokens - 1)
         if not max_len:
@@ -827,19 +827,19 @@ class RustKVCacheManager:
         self.free_block_ids(blocks)
 
     def touch_block_ids(self, block_ids: Iterable[int]) -> None:
-        ids = [bid for bid in block_ids if bid != 0]
+        ids = list(block_ids)
         if ids:
             self._core.touch_block_ids(ids)
             if self._has_post_hooks:
                 self._flush_post_hooks()
 
     def free_block_ids(self, block_ids: Iterable[int]) -> None:
-        ids = [bid for bid in block_ids if bid != 0]
+        ids = list(block_ids)
         if ids:
             self._core.free_block_ids(ids)
 
     def deprioritize_block_ids(self, block_ids: Iterable[int]) -> None:
-        ids = [bid for bid in block_ids if bid != 0]
+        ids = list(block_ids)
         if ids:
             self._core.deprioritize_block_ids(ids)
 
