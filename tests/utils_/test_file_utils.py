@@ -13,12 +13,15 @@ from vllm.utils.file_utils import atomic_writer
 def test_atomic_writer_replaces_file_on_success(tmp_path):
     target = tmp_path / "info.json"
     target.write_text("old", encoding="utf-8")
+    sibling = tmp_path / "backup.json"
+    sibling.hardlink_to(target)
 
     with atomic_writer(target, encoding="utf-8") as f:
         f.write("new")
 
     assert target.read_text(encoding="utf-8") == "new"
-    assert [p.name for p in tmp_path.iterdir()] == ["info.json"]
+    assert sibling.read_text(encoding="utf-8") == "old"
+    assert set(tmp_path.iterdir()) == {target, sibling}
 
 
 def test_atomic_writer_keeps_original_on_error(tmp_path):
@@ -76,3 +79,21 @@ def test_atomic_writer_rejects_fifo_before_writing(tmp_path):
         pytest.fail("The writer should reject the FIFO before yielding")
 
     assert fifo.is_fifo()
+
+
+@pytest.mark.parametrize("preserve_permissions", [False, True])
+def test_atomic_writer_unwritable_directory(tmp_path, preserve_permissions):
+    parent = tmp_path / "readonly"
+    parent.mkdir(mode=0o555)
+    target = parent / "data"
+
+    writable = os.access(parent, os.W_OK)
+    with (
+        nullcontext()
+        if writable
+        else pytest.raises(PermissionError, match="writable directory"),
+        atomic_writer(target, preserve_permissions=preserve_permissions) as f,
+    ):
+        f.write("new")
+
+    assert target.exists() == writable

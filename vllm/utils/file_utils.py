@@ -66,23 +66,23 @@ def atomic_writer(
 
     parent = os.path.dirname(filepath) or "."
     with ExitStack() as stack:
-        if preserve_permissions:
-            # Let the OS apply umask without exposing partial contents.
-            try:
+        try:
+            if preserve_permissions:
+                # Let the OS apply umask without exposing partial contents.
                 tmp = stack.enter_context(tempfile.TemporaryDirectory(dir=parent))
-            except PermissionError as exc:
-                raise PermissionError(
-                    f"Atomic writes require a writable directory: {parent}"
-                ) from exc
-            directory = Path(tmp)
-            directory.chmod(directory.stat().st_mode | stat.S_IRWXU)
-            temp_path = directory / "output"
-            temp_file = temp_path.open(mode, encoding=encoding)
-        else:
-            fd, name = tempfile.mkstemp(dir=parent)
-            temp_path = Path(name)
-            stack.callback(temp_path.unlink, missing_ok=True)
-            temp_file = os.fdopen(fd, mode=mode, encoding=encoding)
+                directory = Path(tmp)
+                directory.chmod(directory.stat().st_mode | stat.S_IRWXU)
+                temp_path = directory / "output"
+                temp_file = temp_path.open(mode, encoding=encoding)
+            else:
+                fd, name = tempfile.mkstemp(dir=parent)
+                temp_path = Path(name)
+                stack.callback(temp_path.unlink, missing_ok=True)
+                temp_file = os.fdopen(fd, mode=mode, encoding=encoding)
+        except PermissionError as exc:
+            raise PermissionError(
+                exc.errno, "Atomic writes require a writable directory", parent
+            ) from exc
 
         try:
             with temp_file:
