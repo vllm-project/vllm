@@ -45,14 +45,14 @@ from vllm.forward_context import ForwardContext
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
 from .data import MooncakeStoreConnectorMetadata
 from .metrics import MooncakeStoreConnectorStats, MooncakeStorePromMetrics
 from .scheduler import MooncakeStoreScheduler
-from .worker import KVCacheMapping, MooncakeStoreWorker, _is_mla_group
+from .worker import MooncakeStoreWorker, _is_mla_group
 
 
 class MooncakeStoreKVEvents(KVConnectorKVEvents):
@@ -395,7 +395,7 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             return None
         return self.connector_worker.get_mem_pool_context()
 
-    def register_kv_caches(self, kv_caches: KVCacheMapping):
+    def register_kv_caches(self, kv_caches: KVCacheViews):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)
 
