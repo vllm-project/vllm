@@ -58,7 +58,7 @@ from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.cp_common import direct_cp_enabled
 from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
-from vllm.v1.attention.ops.shardq import build_shardq_split
+from vllm.v1.attention.ops.shardq import build_shardq_split, get_shardq_settings
 from vllm.v1.hisparse.runtime import (
     HiSparsePrefillStagingPlan,
     build_hisparse_prefill_staging_plan,
@@ -278,6 +278,8 @@ class SparseMLACommonMetadata(MLACommonMetadata[MLACommonDecodeMetadata]):
     num_decode_tokens: int = 0
     decode_max_query_len: int = 0
     prefill_max_seq_len: int = 0
+    prefill_total_seq_len: int = 0
+    prefill_seq_lens_cpu: torch.Tensor | None = None
     prefill: SparseMLAPrefillMetadata | None = None
     cp_kv_cache_interleave_size: int = 1
     # Index of the first query token's top-k in the top-k buffer.
@@ -337,9 +339,9 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         workspace_head_size = (
             self.mla_dims.kv_lora_rank + self.mla_dims.qk_rope_head_dim
         )
-        attention_layer = vllm_config.compilation_config.static_forward_context[
-            layer_names[0]
-        ]
+        context = vllm_config.compilation_config.static_forward_context
+        layers = [context[name] for name in layer_names]
+        attention_layer = layers[0]
         layer_prefill_backend = attention_layer.prefill_backend
         kv_cache_dtype = attention_layer.kv_cache_dtype
         self.q_data_type = self.model_config.dtype
@@ -410,10 +412,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         self._prefill_backend = (
             layer_prefill_backend.clone() if layer_prefill_backend is not None else None
         )
-        layers = vllm_config.compilation_config.static_forward_context
-        self.use_shardq = any(
-            getattr(layers[name], "use_shardq", False) for name in layer_names
-        )
+        self.use_shardq, use_q_proj_pcp = get_shardq_settings(layers)
         # Under DCP, ShardQ steps attend a gathered copy of their context.
         self.dcp_shardq: DcpShardQPlanner | None = None
         if self.use_shardq and self.dcp_world_size > 1:
@@ -422,18 +421,13 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             )
 
             # Only MLAAttention layers set use_shardq.
-            mla_layer = layers[layer_names[0]]
-            assert isinstance(mla_layer, MLAAttention)
+            assert isinstance(attention_layer, MLAAttention)
             self.dcp_shardq = make_dcp_shardq_planner(
-                kv_cache_spec, mla_layer, self.device
+                kv_cache_spec, attention_layer, self.device
             )
             self.use_shardq = self.dcp_shardq is not None
         self.use_q_proj_pcp = (
-            self.use_shardq
-            and self.dcp_world_size == 1
-            and all(
-                getattr(layers[name], "use_q_proj_pcp", False) for name in layer_names
-            )
+            self.use_shardq and self.dcp_world_size == 1 and use_q_proj_pcp
         )
 
     def _init_reorder_batch_threshold(
@@ -561,7 +555,8 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             )
             if gathered_context is None:
                 shardq_split = None
-        prefill_max_seq_len = 0
+        prefill_max_seq_len = prefill_total_seq_len = 0
+        prefill_seq_lens_cpu = None
         prefill: SparseMLAPrefillMetadata | None = None
         if num_prefills > 0 and (
             self._prefill_backend is not None
@@ -569,9 +564,11 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         ):
             seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
             assert seq_lens_cpu is not None
-            prefill_max_seq_len = int(
-                seq_lens_cpu[num_decodes : num_decodes + num_prefills].max().item()
-            )
+            prefill_seq_lens_cpu = seq_lens_cpu[
+                num_decodes : num_decodes + num_prefills
+            ]
+            prefill_max_seq_len = int(prefill_seq_lens_cpu.max().item())
+            prefill_total_seq_len = int(prefill_seq_lens_cpu.sum().item())
             block_table = common_attn_metadata.block_table_tensor[num_decodes:, ...]
             chunked_context = self._build_chunked_context_fields(
                 common_attn_metadata,
@@ -586,7 +583,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                     common_attn_metadata.seq_lens[num_decodes:],
                     self.kv_cache_spec.block_size,
                     hisparse_staging_block_capacity(
-                        seq_lens_cpu[num_decodes : num_decodes + num_prefills],
+                        prefill_seq_lens_cpu,
                         self.kv_cache_spec.block_size,
                     ),
                     first_request=num_decodes,
@@ -634,6 +631,8 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             num_decode_tokens=num_decode_tokens,
             decode_max_query_len=decode_max_query_len,
             prefill_max_seq_len=prefill_max_seq_len,
+            prefill_total_seq_len=prefill_total_seq_len,
+            prefill_seq_lens_cpu=prefill_seq_lens_cpu,
             prefill=prefill,
             cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
         )
@@ -1025,8 +1024,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         indexer_dcp_size = indexer.decode_context_parallel_size
         # The indexer follows this layer's split of the tokens.
         if (
-            parallel_config.prefill_context_parallel_size == 1
-            and attention_pcp_size > 1
+            parallel_config.use_attention_pcp
             and max(dcp_size, indexer_dcp_size) > 1
             and {attention_pcp_size, dcp_size, indexer_dcp_size}
             != {parallel_config.tensor_parallel_size}
@@ -1045,7 +1043,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         # The attention layer decides whether to use ShardQ.
         self.use_shardq = (
             self.supports_shardq
-            and attention_pcp_size > 1
+            and parallel_config.use_attention_pcp
             and (
                 dcp_size == 1
                 or (
@@ -1061,7 +1059,6 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                     and direct_cp_enabled(get_dcp_group(), torch.uint8, None)
                 )
             )
-            and parallel_config.prefill_context_parallel_size == 1
             and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL
         )
 

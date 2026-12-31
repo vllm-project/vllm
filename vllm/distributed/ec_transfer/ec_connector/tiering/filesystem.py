@@ -302,6 +302,7 @@ class ECFileSystemTierManager:
             self._backpressure_detector = EMABackpressureDetector(
                 high_water_s=backpressure.high_water_s,
                 low_water_s=backpressure.low_water_s,
+                failure_threshold=EMABackpressureDetector.DEFAULT_FAILURE_THRESHOLD,
             )
         self._accepting = True
         self._shutdown = False
@@ -673,6 +674,8 @@ class ECFileSystemTierManager:
                 [self._lookup.key(completion.cache_key, entry.file_size_bytes)]
             )
         else:
+            if self._backpressure_detector is not None:
+                self._backpressure_detector.on_store_failed()
             self._temporary_cleanup[temporary_path] = entry.file_size_bytes
             self._temporary_cleanup_bytes += entry.file_size_bytes
             self._retry_temporary_cleanup()
@@ -759,14 +762,18 @@ class ECFileSystemTierManager:
 
     def _evict_to_capacity(self, required_bytes: int = 0) -> bool:
         target_bytes = self._capacity_bytes - required_bytes
+        evict_target_bytes = (
+            self._capacity_bytes
+            if self._reserved_write_bytes + self._temporary_cleanup_bytes > target_bytes
+            else target_bytes
+        )
         # Pending deletes will free space, but cannot fund a write until confirmed.
-        while (
-            self._invalid_keys - self._deleting_keys
-            or self._used_bytes + self._reserved_write_bytes > target_bytes
-        ):
+        while True:
             needs_capacity = (
-                self._used_bytes + self._reserved_write_bytes > target_bytes
+                self.used_bytes - self._pending_delete_bytes > evict_target_bytes
             )
+            if not (needs_capacity or self._invalid_keys - self._deleting_keys):
+                break
             victim: tuple[str, ECFileEntry] | None = None
             for cache_key, indexed_entry in self._entries.items():
                 if (

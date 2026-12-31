@@ -87,6 +87,7 @@ All2AllBackend = Literal[
     "deepep_high_throughput",
     "deepep_low_latency",
     "deepep_v2",
+    "mooncake_ep_v2",
     "mori_high_throughput",
     "mori_low_latency",
     "moonep",
@@ -414,6 +415,8 @@ class ParallelConfig:
       token only to the ranks owning its experts, in batched activation format
     - "deepep_high_throughput": Use deepep high-throughput kernels
     - "deepep_low_latency": Use deepep low-latency kernels
+    - "mooncake_ep_v2": Mooncake EP `ElasticBuffer`, which follows the DeepEP v2 API
+      on CUDA
     - "mori_high_throughput": MoRI EP with InterNodeV1 for multi-node
       (deprecated; use "mori")
     - "mori_low_latency": MoRI EP with InterNodeV1LL for multi-node
@@ -1069,6 +1072,12 @@ class ParallelConfig:
         return self.world_size * self.data_parallel_size
 
     @property
+    def use_attention_pcp(self) -> bool:
+        """Whether attention is configured to split prefill across TP ranks."""
+        sizes = self.prefill_context_parallel_group_sizes
+        return sizes.get(ParallelGroup.ATTENTION, 1) > 1
+
+    @property
     def pcp_shard_decode_requests(self) -> bool:
         """Whether PCP can shard decode requests across its ranks.
 
@@ -1205,6 +1214,7 @@ class ParallelConfig:
                 "deepep_high_throughput",
                 "deepep_low_latency",
                 "deepep_v2",
+                "mooncake_ep_v2",
                 "flashinfer_nvlink_one_sided",
                 "passthrough",
                 "mori_high_throughput",

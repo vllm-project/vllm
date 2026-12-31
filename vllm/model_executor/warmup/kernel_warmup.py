@@ -49,6 +49,9 @@ from vllm.model_executor.warmup.replayssm_warmup import (
     replayssm_autotune_warmup,
     replayssm_lifecycle_warmup,
 )
+from vllm.model_executor.warmup.rocm_aiter_mxfp4_w4a16_moe_warmup import (
+    rocm_aiter_mxfp4_w4a16_moe_warmup,
+)
 from vllm.model_executor.warmup.rocm_mxfp4_indexer_warmup import (
     rocm_mxfp4_indexer_warmup,
 )
@@ -349,6 +352,9 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
         triton_moe_warmup(worker)
         if current_platform.is_rocm():
             rocm_mxfp4_indexer_warmup(worker)
+            rocm_aiter_mxfp4_w4a16_moe_warmup(
+                worker.get_model(), worker.scheduler_config.max_num_batched_tokens
+            )
 
     if enable_jit_warmup and current_platform.is_device_capability_family(100):
         _warmup_bf16x3_router_gemm(
@@ -395,6 +401,10 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     flashinfer_sparse_mla_decode_autotune_warmup(worker)
     deepseek_v4_sparse_mla_attention_warmup(worker)
     step5_dsa_warmup(worker)
+    if current_platform.is_cuda():
+        from vllm.models.glm_loop.nvidia.warmup import glm_loop_prefill_warmup
+
+        glm_loop_prefill_warmup(worker)
 
     # Deep GEMM warmup
     do_deep_gemm_warmup = (
@@ -554,8 +564,10 @@ def _run_flashinfer_autotune_dummy_runs(
                 max_tuning_tokens, num_draft_reqs * num_query_per_req
             )
 
+        # Every DP rank's tokens are gathered into one MoE call.
+        dp_size = runner.parallel_config.data_parallel_size
         tuning_buckets = fi_utils.flashinfer_get_hybrid_num_tokens_buckets(
-            max_tuning_tokens
+            max(max_tuning_tokens, num_tokens * dp_size)
         )
         logger.info(
             "Running FlashInfer autotune with %d tokens and token buckets %s.",
