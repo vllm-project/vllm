@@ -64,6 +64,7 @@ pub enum MmProcessorCacheType {
 }
 
 #[derive(Args, Debug, Clone)]
+#[command(mut_args(crate::cli::accept_underscores))]
 pub struct MmProcessorArgs {
     /// Model to serve and benchmark (Hugging Face id or local path).
     #[arg(long)]
@@ -679,6 +680,8 @@ fn write_result_json(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -700,16 +703,16 @@ mod tests {
         else {
             panic!("expected multipart user message");
         };
-        assert!(matches!(
+        assert_matches!(
             &parts[1..],
             [
                 ChatContentPart::ImageUrl { image_url: u1, detail: None, uuid: Some(id) },
                 ChatContentPart::ImageUrl { image_url: u2, detail: None, uuid: None },
             ] if u1.ends_with("AAA") && id == "b0" && u2.ends_with("BBB")
-        ));
-        assert!(build_chat_request(&mk(&[
+        );
+        build_chat_request(&mk(&[
             r#"{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,AAA"},"uuid":123}"#,
         ]))
-        .is_err());
+        .unwrap_err();
     }
 }

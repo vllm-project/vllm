@@ -51,9 +51,6 @@ from kvcr.types import (
 )
 from typing_extensions import override
 
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
-    OffloadingConnectorStats,
-)
 from vllm.logger import init_logger
 from vllm.utils.host_memory import exclude_from_core_dump
 from vllm.utils.import_utils import resolve_obj_by_qualname
@@ -71,9 +68,15 @@ from vllm.v1.kv_offload.base import (
     OffloadingMetricMetadata,
     OffloadKey,
     ReqContext,
+    ScheduleEndContext,
     get_offload_block_hash,
 )
-from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.config import (
+    OffloadAccessMode,
+    check_bool_option,
+    get_bool_option,
+)
+from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentContext,
@@ -301,7 +304,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
     def build_metric_definitions(
         cls, extra_config: dict[str, Any]
     ) -> dict[str, OffloadingMetricMetadata]:
-        if not extra_config.get("enable_telemetry", False):
+        if not get_bool_option(extra_config, "enable_telemetry", False):
             return {}
         return _kvcr_metric_definitions()
 
@@ -339,6 +342,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         )
         primary_kv_view = parent_ctx.kv_view
         selected_policy = _resolve_policy(policy)
+        check_bool_option("enable_telemetry", enable_telemetry)
         if (kvcr_service_socket_path is None) != (compatibility_digest is None):
             raise ValueError(
                 "kvcr_service_socket_path and compatibility_digest must be "
@@ -459,9 +463,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                     framework_control=control,
                     key_adapter=self._key_adapter,
                     inventory_sink=(self._record_inventory if events_enabled else None),
-                    stats_factory=(
-                        OffloadingConnectorStats if enable_telemetry else None
-                    ),
+                    stats_factory=(OffloadingStats if enable_telemetry else None),
                     policy=selected_policy,
                 ),
                 KVCRBackendConfigs(
@@ -506,16 +508,28 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         self._jobs_by_op: dict[OpHandle, _JobState] = {}
         # End-token positions of each active request's keys, by req_id.
         self._request_positions: dict[str, dict[OffloadKey, int]] = {}
+        self._failed_load_req_ids: set[str] = set()
 
     @override
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
-        block_key = self._key_adapter.decode_from_framework(key)
-        status, _ = self._kvcr.query((block_key,), req_context.req_id)[0]
-        if status is QueryStatus.FETCHING:
-            return LookupResult.RETRY
-        if status in (QueryStatus.HIT, QueryStatus.FETCHABLE):
-            return LookupResult.HIT
-        return LookupResult.MISS
+    def lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+    ) -> Sequence[LookupResult]:
+        if req_context.req_id in self._failed_load_req_ids:
+            return [LookupResult.MISS] * len(keys)
+        if not keys:
+            return []
+        block_keys = tuple(self._key_adapter.decode_from_framework(key) for key in keys)
+        results: list[LookupResult] = []
+        for status, _ in self._kvcr.query(block_keys, req_context.req_id):
+            if status is QueryStatus.FETCHING:
+                results.append(LookupResult.RETRY)
+            elif status in (QueryStatus.HIT, QueryStatus.FETCHABLE):
+                results.append(LookupResult.HIT)
+            else:
+                results.append(LookupResult.MISS)
+        return results
 
     @override
     def submit_load(self, job_metadata: TransferJob) -> None:
@@ -539,9 +553,22 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             )
             return
 
-        op_handle = self._kvcr.deliver(
-            blocks, request_id=job_metadata.req_context.req_id
-        )
+        try:
+            op_handle = self._kvcr.deliver(
+                blocks, request_id=job_metadata.req_context.req_id
+            )
+        except Exception:
+            logger.warning(
+                "KVCR deliver submission failed for job %d (request %s)",
+                job_metadata.job_id,
+                job_metadata.req_context.req_id,
+                exc_info=True,
+            )
+            self._failed_load_req_ids.add(job_metadata.req_context.req_id)
+            self._finished_jobs.append(
+                JobResult(job_id=job_metadata.job_id, success=False)
+            )
+            return
         self._jobs_by_op[op_handle] = _JobState(
             job_metadata,
             len(blocks),
@@ -593,8 +620,8 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         return results
 
     @override
-    def get_stats(self) -> OffloadingConnectorStats | None:
-        stats = cast(OffloadingConnectorStats | None, self._kvcr.get_stats())
+    def get_stats(self) -> OffloadingStats | None:
+        stats = cast(OffloadingStats | None, self._kvcr.get_stats())
         if stats is not None:
             # Add the framework namespace only at the vLLM boundary.
             for metrics in stats.metric_sections():
@@ -710,6 +737,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
 
     @override
     def on_request_finished(self, req_context: ReqContext) -> None:
+        self._failed_load_req_ids.discard(req_context.req_id)
         # The scheduler finalizes request recency instead of issuing touches.
         computed_tokens = req_context.num_computed_tokens
         in_flight = req_context.num_in_flight_tokens
@@ -735,6 +763,10 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         self._kvcr.discard_hint(req_context.req_id)
 
     @override
+    def on_schedule_end(self, context: ScheduleEndContext) -> None:
+        self._failed_load_req_ids.difference_update(context.preempted_req_ids)
+
+    @override
     def drain_jobs(self) -> None:
         while self._jobs_by_op or self._framework_pin_adapter.has_active_pins():
             drained = self._poll_finished_jobs()
@@ -742,6 +774,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 self._finished_jobs.extend(drained)
             else:
                 time.sleep(0.001)
+        self._failed_load_req_ids.clear()
 
     @override
     def shutdown(self) -> None:

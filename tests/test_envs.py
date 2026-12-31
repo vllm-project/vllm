@@ -68,6 +68,15 @@ def test_grammar_compile_worker_limit_preserves_compile_factors(
     assert envs.compile_factors() == factors
 
 
+def test_allow_long_max_model_len_is_not_compile_factor(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # Only validates max_model_len at startup; max_model_len itself is hashed.
+    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
+
+    assert "VLLM_ALLOW_LONG_MAX_MODEL_LEN" not in envs.compile_factors()
+
+
 def test_frontend_and_install_envs_are_not_compile_factors(
     monkeypatch: pytest.MonkeyPatch,
 ):
