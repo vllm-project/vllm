@@ -11,7 +11,7 @@ from vllm.platforms import current_platform
     "model",
     [
         pytest.param(
-            "vllm-project/Qwen2.5-1.5B-apeach",
+            "vllm/Qwen2.5-1.5B-apeach",
             marks=[
                 pytest.mark.core_model,
                 pytest.mark.cpu_model,
@@ -104,3 +104,81 @@ def test_bert_model_runner_v2(hf_runner, vllm_runner) -> None:
         rtol=1e-2,
         atol=1e-4,
     )
+
+
+def _save_tiny_cross_encoder(arch: str, path) -> None:
+    from transformers import (
+        BertTokenizer,
+        ElectraConfig,
+        ElectraForSequenceClassification,
+        GteConfig,
+        GteForSequenceClassification,
+    )
+
+    vocab = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", "a", "b", "c", "d"]
+    BertTokenizer(vocab={s: i for i, s in enumerate(vocab)}).save_pretrained(path)
+    common = dict(
+        vocab_size=len(vocab),
+        hidden_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        intermediate_size=256,
+        max_position_embeddings=64,
+        type_vocab_size=2,
+        num_labels=1,
+        initializer_range=0.12,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(123)
+        if arch == "electra":
+            ElectraForSequenceClassification(ElectraConfig(**common)).save_pretrained(
+                path
+            )
+            return
+
+        assert arch == "gte"
+        model = GteForSequenceClassification(GteConfig(**common))
+
+    # GteNew uses the original fused checkpoint format with a "new." prefix.
+    weights = {k.replace("gte.", "new."): v for k, v in model.state_dict().items()}
+    model.save_pretrained(path, state_dict=weights, save_original_format=True)
+    model.config.architectures = ["GteNewForSequenceClassification"]
+    model.config.save_pretrained(path)
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="requires CUDA graph replay"
+)
+@pytest.mark.parametrize("arch", ["electra", "gte"])
+def test_cross_encoder_token_type_ids_cudagraph(
+    vllm_runner, tmp_path, arch: str
+) -> None:
+    _save_tiny_cross_encoder(arch, tmp_path)
+
+    def run_scores(enforce_eager: bool) -> tuple[float, ...]:
+        with vllm_runner(
+            str(tmp_path),
+            runner="pooling",
+            dtype="half",
+            enforce_eager=enforce_eager,
+            max_model_len=32,
+            max_num_seqs=4,
+            max_num_batched_tokens=64,
+            compilation_config={
+                "prefill_cudagraph_capture_token_sizes": [8, 16],
+            },
+        ) as model:
+            # First two pairs and classify share identical token IDs
+            # (`[CLS] a [SEP] b [SEP] c [SEP]`); only `token_type_ids` differ.
+            return (
+                model.score("a", "b [SEP] c")[0],
+                model.score("a [SEP] b", "c")[0],
+                model.score("a b c", "d c b a d")[0],
+                model.classify(["a [SEP] b [SEP] c"])[0][0],
+            )
+
+    eager = run_scores(True)
+    assert eager[0] != pytest.approx(eager[1], abs=1e-3)
+    assert eager[0] != pytest.approx(eager[3], abs=1e-3)
+    assert run_scores(False) == pytest.approx(eager, abs=1e-3)

@@ -118,6 +118,22 @@ async def test_streaming_input_bunched(engine: AsyncLLM):
 
     # Verify we generated some text
     assert len(full_text) > 0, "Should have generated text"
+
+    # Each turn's prompt extends the prior turn's prompt and kept output tokens
+    turns: list[tuple[list[int], list[int]]] = []
+    token_ids: list[int] = []
+    for output in outputs:
+        for completion in output.outputs:
+            token_ids.extend(completion.token_ids)
+            if completion.finish_reason is not None:
+                turns.append((output.prompt_token_ids, token_ids))
+                token_ids = []
+    assert len(turns) == 3
+    for (prompt, generated), (next_prompt, _) in zip(turns, turns[1:]):
+        context = prompt + generated[:-1]
+        assert next_prompt[: len(context)] == context
+        assert len(next_prompt) > len(context)
+
     print(f"Bunched test generated: {full_text}")
 
 
@@ -522,6 +538,29 @@ async def test_streaming_input_per_chunk_sampling_params(engine: AsyncLLM):
 
 
 @pytest.mark.asyncio(loop_scope="module")
+async def test_streaming_input_chunk_cut_mid_character(engine: AsyncLLM):
+    """A chunk that stops partway through a character must not leak U+FFFD into
+    the next chunk's text."""
+    tokenizer = engine.input_processor.get_tokenizer()
+    emoji_ids = tokenizer.encode("😀", add_special_tokens=False)
+    ok_ids = tokenizer.encode(" ok", add_special_tokens=False)
+    assert len(emoji_ids) == 2 and len(ok_ids) == 1
+
+    async def inputs() -> AsyncGenerator[StreamingInput, None]:
+        for prompt, token_id in (("Hello", emoji_ids[0]), (" there", ok_ids[0])):
+            params = get_sampling_params(max_tokens=1)
+            params.allowed_token_ids = [token_id]
+            yield StreamingInput(prompt=prompt, sampling_params=params)
+
+    outputs, full_text = await collect_outputs(
+        engine.generate(inputs(), get_sampling_params(), "test_cut_mid_character")
+    )
+    token_ids = [t for out in outputs for c in out.outputs for t in c.token_ids]
+    assert token_ids == [emoji_ids[0], ok_ids[0]]
+    assert full_text == " ok"
+
+
+@pytest.mark.asyncio(loop_scope="module")
 async def test_streaming_input_empty_generator(engine: AsyncLLM):
     """Test behavior when the input generator yields nothing.
 
@@ -627,6 +666,63 @@ async def test_streaming_input_validation_errors(engine: AsyncLLM):
         params_stop = SamplingParams(max_tokens=10, stop=["stop"])
         async for _ in engine.generate(dummy_generator(), params_stop, "test_stop"):
             pass
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_streaming_input_overflow_chunk_dropped_session_continues(
+    engine: AsyncLLM,
+):
+    """A chunk that would overflow max_model_len gets an empty "length" turn
+    and a later chunk that fits continues the session (#62707)."""
+    request_id = "test_overflow_dropped"
+    sampling_params = get_sampling_params(max_tokens=10)
+
+    # max_model_len is 2048: the second chunk overflows, the third fits.
+    first_chunk = "hello " * 1500
+    overflow_chunk = "world " * 700
+    fitting_chunk = " The end is near and"
+
+    first_turn_done = asyncio.Event()
+    finish_count = 0
+
+    async def input_generator() -> AsyncGenerator[StreamingInput, None]:
+        yield StreamingInput(prompt=first_chunk)
+        yield StreamingInput(prompt=overflow_chunk)
+        await first_turn_done.wait()
+        yield StreamingInput(prompt=fitting_chunk)
+
+    outputs: list[RequestOutput] = []
+    full_text = ""
+
+    async def consume() -> None:
+        nonlocal finish_count, full_text
+        async for output in engine.generate(
+            input_generator(), sampling_params, request_id
+        ):
+            outputs.append(output)
+            if output.outputs and output.outputs[0].text:
+                full_text += output.outputs[0].text
+            if output.outputs and output.outputs[0].finish_reason is not None:
+                finish_count += 1
+                if finish_count == 1:
+                    first_turn_done.set()
+
+    await asyncio.wait_for(consume(), timeout=180)
+
+    assert finish_count == 3
+    assert outputs[-1].finished
+    assert len(full_text) > 0
+    empty_turns = [
+        out
+        for out in outputs
+        if out.outputs
+        and out.outputs[0].finish_reason == "length"
+        and not out.outputs[0].text
+    ]
+    assert len(empty_turns) == 1, "the dropped chunk must end one empty reply"
+    assert empty_turns[0].prompt_token_ids == outputs[0].prompt_token_ids
+    assert outputs[-1].prompt == first_chunk + fitting_chunk
+    assert not engine.output_processor.has_unfinished_requests()
 
 
 @pytest.mark.asyncio(loop_scope="module")

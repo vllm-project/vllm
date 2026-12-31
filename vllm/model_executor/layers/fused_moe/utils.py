@@ -34,6 +34,7 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     xpu_mxfp8_quantize,
 )
 from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
+    nvfp4_per_token_quant_dequant,
     ref_nvfp4_quant_dequant,
 )
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
@@ -41,6 +42,9 @@ from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.flashinfer import (
+    nvfp4_block_scale_interleave as block_scale_interleave,
+)
 from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
@@ -168,29 +172,24 @@ def _count_expert_num_tokens(
     num_experts,
     topk_numel,
     expert_map,
-    HAS_EXPERT_MAP: tl.constexpr,
+    BLOCK_E: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    SINGLE_BLOCK: tl.constexpr,
 ):
-    curr_expert = tl.program_id(0)
+    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    ids = tl.load(topk_ids_ptr + offsets, offsets < topk_numel, -1)
+    if expert_map is not None:
+        ids = tl.load(expert_map + ids, ids >= 0, -1)
 
-    offsets = tl.arange(0, BLOCK_SIZE)
-    topk_ids_ptrs = topk_ids_ptr + offsets
-
-    acc = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
-    for x in range(tl.cdiv(topk_numel, BLOCK_SIZE)):
-        mask = offsets < (topk_numel - x * BLOCK_SIZE)
-        expert_ids = tl.load(topk_ids_ptrs, mask=mask, other=-1)
-        if HAS_EXPERT_MAP:
-            expert_map_ptrs = expert_map + expert_ids
-            expert_map_mask = expert_ids >= 0
-            expert_ids = tl.load(expert_map_ptrs, mask=expert_map_mask, other=-1)
-
-        has_curr_expert = tl.where(expert_ids == curr_expert, 1, 0)
-        acc = acc + has_curr_expert
-        topk_ids_ptrs += BLOCK_SIZE
-
-    if curr_expert < num_experts:
-        tl.store(expert_num_tokens_ptr + curr_expert, tl.sum(acc))
+    valid = (ids >= 0) & (ids < num_experts)
+    counts = tl.histogram(ids.to(tl.int32), BLOCK_E, mask=valid)
+    experts = tl.arange(0, BLOCK_E)
+    if SINGLE_BLOCK:
+        tl.store(expert_num_tokens_ptr + experts, counts, experts < num_experts)
+    else:
+        tl.atomic_add(
+            expert_num_tokens_ptr + experts, counts, counts != 0, sem="relaxed"
+        )
 
 
 def count_expert_num_tokens(
@@ -211,22 +210,25 @@ def count_expert_num_tokens(
 
     """
     assert topk_ids.dtype.is_signed, "The kernel uses -1 to represent invalid topk_ids"
-    expert_num_tokens = torch.empty(
-        (num_local_experts), device=topk_ids.device, dtype=torch.int32
+    # One block can write all bins directly, including for empty inputs.
+    n = topk_ids.numel()
+    single = n <= 4096
+    expert_num_tokens = (torch.empty if single else torch.zeros)(
+        num_local_experts, device=topk_ids.device, dtype=torch.int32
     )
 
-    grid = num_local_experts
-    BLOCK_SIZE = min(topk_ids.numel(), 1024)
-    BLOCK_SIZE = triton.next_power_of_2(BLOCK_SIZE)
-
+    block_size = 2048 if n <= 2048 else 4096 if single else 256
+    grid = 1 if single else triton.cdiv(n, block_size)
     _count_expert_num_tokens[(grid,)](
         topk_ids,
         expert_num_tokens,
         num_local_experts,
-        topk_ids.numel(),
+        n,
         expert_map,
-        HAS_EXPERT_MAP=expert_map is not None,
-        BLOCK_SIZE=BLOCK_SIZE,
+        BLOCK_E=triton.next_power_of_2(num_local_experts),
+        BLOCK_SIZE=block_size,
+        SINGLE_BLOCK=single,
+        num_warps=8 if single else 1,
     )
 
     return expert_num_tokens
@@ -621,10 +623,11 @@ def moe_kernel_quantize_input(
     elif quant_dtype == "nvfp4":
         if not quantization_emulation:
             return _nvfp4_quantize(A, A_scale, is_sf_swizzled_layout=is_scale_swizzled)
-        else:
-            assert A_scale is not None
-            A = ref_nvfp4_quant_dequant(A, A_scale, block_size=16)
-            return A, None
+        if per_act_token_quant:
+            # Derive a fresh global scale for each row instead of using A_scale.
+            return nvfp4_per_token_quant_dequant(A), None
+        assert A_scale is not None
+        return ref_nvfp4_quant_dequant(A, A_scale, block_size=16), None
     elif quant_dtype == "mxfp4":
         if not current_platform.is_xpu() and not quantization_emulation:
             raise NotImplementedError(
@@ -668,6 +671,39 @@ def moe_kernel_quantize_input(
         return _mxfp6_e2m3_quantize(A, A_scale, per_act_token_quant, block_shape)
     else:
         return A, A_scale
+
+
+# Quant dtypes whose activation scales use the swizzled 128x4 layout when the
+# kernel declares is_scale_swizzled=True. Must cover every quant_dtype branch in
+# moe_kernel_quantize_input that honors is_scale_swizzled.
+_SWIZZLED_SCALE_DTYPES = ("nvfp4", "mxfp8")
+
+
+def restore_dispatched_scale_layout(
+    a1q_scale: torch.Tensor | None,
+    quant_dtype: None | torch.dtype | str,
+    is_scale_swizzled: bool,
+) -> torch.Tensor | None:
+    """Swizzle activation scales after an a2a dispatch, if the kernel
+    expects it.
+
+    Dispatch paths quantize with is_scale_swizzled=False, since the swizzled
+    layout is padded and would not line up row-for-row with the hidden states
+    in the a2a. For kernels that expect swizzled scales, convert the
+    dispatched row-major scales to the swizzled 128x4 layout here; otherwise
+    return the scales unchanged.
+    """
+    if (
+        a1q_scale is None
+        or not is_scale_swizzled
+        or quant_dtype not in _SWIZZLED_SCALE_DTYPES
+    ):
+        return a1q_scale
+    if a1q_scale.element_size() == 1:
+        a1q_scale = a1q_scale.view(torch.uint8)
+    # despite its name, this is flashinfer's generic block_scale_interleave
+    # and handles mxfp8 scale vectors as well
+    return block_scale_interleave(a1q_scale)
 
 
 def normalize_scales_shape(scales: torch.Tensor | None) -> torch.Tensor | None:

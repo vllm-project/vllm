@@ -45,13 +45,17 @@ from vllm.model_executor.models.qwen3_dspark import (
     DSparkMarkovHead,
 )
 from vllm.model_executor.models.utils import extract_layer_index, maybe_prefix
+from vllm.model_executor.utils import get_runtime_scratch_device
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
     sp_shard,
 )
 from vllm.models.deepseek_v4.common.eplb_util import collect_moe_layers
-from vllm.models.deepseek_v4.nvidia.dspark import _duplicate_context_wkv_weights
+from vllm.models.deepseek_v4.common.spec_decode import (
+    context_wkv_quant_config,
+    duplicate_context_wkv_weights,
+)
 
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 from .model import (
@@ -59,6 +63,7 @@ from .model import (
     DeepseekV4MixtureOfExperts,
     DeepseekV4Model,
     DeepseekV4MoE,
+    DeepseekV41LLMForCausalLM,
     _linear_scale_param_name,
     _use_mega_gate,
     _use_sequence_parallel,
@@ -123,6 +128,7 @@ class DSparkDeepseekV4Model(nn.Module):
             vllm_config.scheduler_config.max_num_batched_tokens,
             config.index_topk,
             dtype=torch.int32,
+            device=get_runtime_scratch_device(),
         )
 
         current_vllm_config = get_current_vllm_config()
@@ -147,7 +153,10 @@ class DSparkDeepseekV4Model(nn.Module):
             [config.head_dim] * self.num_dspark_layers,
             bias=False,
             return_bias=False,
-            quant_config=vllm_config.quant_config,
+            quant_config=context_wkv_quant_config(
+                vllm_config.quant_config,
+                maybe_prefix(prefix, f"layers.{self.num_hidden_layers}.attn.wkv"),
+            ),
             prefix=maybe_prefix(prefix, "context_wkv_proj"),
             disable_tp=True,
         )
@@ -310,6 +319,8 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
     # Full-vocab draft: draft ids are target ids, no remapping needed.
     draft_id_to_target_id = None
 
+    packed_modules_mapping = DeepseekV41LLMForCausalLM.packed_modules_mapping
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         assert vllm_config.speculative_config is not None
@@ -351,7 +362,11 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
                 or (isinstance(extra, dict) and extra.get("dspark_fused_markov", False))
             )
             and spec_config.draft_sample_method == "probabilistic"
-            and not spec_config.enable_adaptive_verification
+            # Under adaptive verification, validated for the specialized decode only.
+            and (
+                specialized_decode_requested
+                or not spec_config.enable_adaptive_verification
+            )
             and not vllm_config.model_config.use_fp64_gumbel
             and getattr(vllm_config, "watermark_config", None) is None
             and not vllm_config.parallel_config.enable_batch_sharded_sampling
@@ -540,7 +555,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
 
-        weights = _duplicate_context_wkv_weights(weights, len(self.model.layers))
+        weights = duplicate_context_wkv_weights(weights, len(self.model.layers))
         for name, loaded_weight in weights:
             mapped = self._remap_dspark_name(name)
             if mapped is None:

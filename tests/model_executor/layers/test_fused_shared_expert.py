@@ -3,6 +3,7 @@
 
 import importlib
 import inspect
+import os
 import sys
 from copy import deepcopy
 from functools import partial
@@ -16,14 +17,27 @@ from torch import nn
 from transformers import MiniMaxM3VLTextConfig, Qwen3_5MoeTextConfig
 
 import vllm.config as vllm_config_module
-from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+from vllm.config import (
+    KernelConfig,
+    ParallelConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.logger import _print_warning_once
 from vllm.model_executor.layers.fused_moe import utils as fused_moe_utils
 from vllm.model_executor.layers.fused_moe.layer import determine_expert_counts
+from vllm.model_executor.layers.fused_moe.router.aiter_shared_routed_fused_moe_router import (  # noqa: E501
+    AiterSharedRoutedFusedMoERouter,
+)
 from vllm.model_executor.layers.quantization.experts_int8 import ExpertsInt8Config
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
-from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptMixedPrecisionConfig,
+    ModelOptMxFp8Config,
+    ModelOptNvFp4Config,
+)
 from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
 from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
 from vllm.model_executor.layers.quantization.utils.config_utils import (
@@ -290,33 +304,6 @@ def get_fse_test_model_config(
         from vllm.models.qwen4_exp.amd.model import Qwen4ExpModel
 
         return config, Qwen4ExpModel
-    if model_type == "AXK1":
-        from transformers import AXK1Config
-
-        from vllm.model_executor.models.AXK1 import AXK1Model
-
-        config = AXK1Config(
-            vocab_size=256,
-            hidden_size=128,
-            intermediate_size=32,
-            moe_intermediate_size=32,
-            num_hidden_layers=2,
-            num_attention_heads=1,
-            num_key_value_heads=1,
-            n_shared_experts=1,
-            n_routed_experts=2,
-            num_experts_per_tok=1,
-            n_group=1,
-            topk_group=1,
-            first_k_dense_replace=0,
-            q_lora_rank=0,
-            kv_lora_rank=0,
-            qk_nope_head_dim=0,
-            qk_rope_head_dim=0,
-            v_head_dim=0,
-            quantization_config=quantization_config,
-        )
-        return config, AXK1Model
     if model_type == "glm4_moe_lite":
         from transformers.models.glm4_moe_lite import Glm4MoeLiteConfig
 
@@ -1262,6 +1249,8 @@ def _build_mtp_model(
     speculative_config: dict[str, object] = {
         "draft_model_config": SimpleNamespace(**draft_model_config),
         "method": "mtp",
+        "num_speculative_tokens": 1,
+        "max_num_new_slots_for_drafting": 0,
         "speculator_config": SimpleNamespace(speculator_class="MTP"),
         "enable_adaptive_verification": False,
         "use_dspark": lambda: False,
@@ -1327,65 +1316,6 @@ def _build_mtp_for_model(
     return _build_mtp_model(getattr(module, class_name), vllm_config, config, **kwargs)
 
 
-# TODO: move to conftest.py.
-class _SingleRankGroup:
-    """No-op single-rank stand-in for a compiled `GroupCoordinator`."""
-
-    world_size = 1
-    rank_in_group = 0
-    local_rank = 0
-    is_first_rank = True
-    is_last_rank = True
-
-    @property
-    def device_group(self):
-        return self
-
-    @property
-    def cpu_group(self):
-        return self
-
-    @property
-    def device_communicator(self):
-        return self
-
-    def rank(self) -> int:
-        return 0
-
-    def size(self) -> int:
-        return 1
-
-    def all_reduce(self, input_: torch.Tensor, *args: Any, **kwargs: Any):
-        return input_
-
-    def all_gather(self, input_: torch.Tensor, dim: int = 0):
-        return input_
-
-    def all_gatherv(self, inputs: Any, dim: int = 0, sizes: Any = None):
-        return inputs
-
-    def reduce_scatter(self, input_: torch.Tensor, dim: int = 0):
-        return input_
-
-    def reduce_scatterv(self, input_: Any, dim: int = 0, sizes: Any = None):
-        return input_
-
-    def broadcast(self, input_: torch.Tensor, src: int = 0):
-        return input_
-
-    def send(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-    def recv(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-    def barrier(self) -> None:
-        return None
-
-    def destroy(self) -> None:
-        return None
-
-
 def _load_minimax_m3_weights(
     model: nn.Module, weights: list[tuple[str, torch.Tensor]]
 ) -> set[str]:
@@ -1394,24 +1324,6 @@ def _load_minimax_m3_weights(
     mapper = minimax_m3_model.MiniMaxM3SparseForCausalLM.hf_to_vllm_mapper
     mapper = mapper | WeightsMapper(weights_transforms=[redirect])
     return AutoWeightsLoader(model).load_weights(weights, mapper=mapper)
-
-
-@pytest.fixture
-def single_rank_parallel_state(monkeypatch: pytest.MonkeyPatch):
-    """Single rank parallel groups without initializing a process group.
-
-    This is faster than the `dist_init` fixture.
-    """
-    for name in ("_WORLD", "_TP", "_ETP", "_DCP", "_PP", "_DP", "_EP", "_PCP"):
-        monkeypatch.setattr(
-            f"vllm.distributed.parallel_state.{name}", _SingleRankGroup()
-        )
-    monkeypatch.setattr(
-        "vllm.model_executor.parameter.get_tensor_model_parallel_rank", lambda: 0
-    )
-    monkeypatch.setattr(
-        "vllm.model_executor.parameter.get_tensor_model_parallel_world_size", lambda: 1
-    )
 
 
 @pytest.mark.parametrize(
@@ -1425,7 +1337,6 @@ def single_rank_parallel_state(monkeypatch: pytest.MonkeyPatch):
         "alice_ai",
         "glm4_moe",
         "deepseek_v2",
-        "AXK1",
         "glm4_moe_lite",
         "deepseek_v32",
         "glm5_next",
@@ -1441,12 +1352,13 @@ def single_rank_parallel_state(monkeypatch: pytest.MonkeyPatch):
         (True, [r"re:.*\.shared_experts?\..*"]),
     ],
 )
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
 def test_models_fse_init(
     model_type: str,
     shared_expert_precision: str,
     use_fse: bool,
     exclude: list[str],
-    single_rank_parallel_state: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Construction and loading preserve each shared expert's precision."""
@@ -1464,7 +1376,6 @@ def test_models_fse_init(
             "deepseek_v4",
             "glm4_moe",
             "deepseek_v2",
-            "AXK1",
             "glm4_moe_lite",
             "deepseek_v32",
             "glm5_next",
@@ -1668,6 +1579,11 @@ def test_models_fse_init(
                     moe.experts.moe_config.is_fused_shared_expert_requested
                     is aiter_fse_enabled
                 )
+                router = moe.experts.router
+                if isinstance(router, AiterSharedRoutedFusedMoERouter):
+                    assert router.has_shared_expert_gate is (
+                        shared_name == "shared_expert"
+                    )
                 if not fused and not exclude and model_type != "deepseek_v4":
                     scheme = getattr(moe, shared_name).gate_up_proj.scheme
                     expected_dtype = (
@@ -1951,6 +1867,64 @@ def test_glm5_next_fuses_shared_experts_only_in_tuned_setups(
         assert warning.call_args.args[1] == reason
 
 
+@pytest.mark.parametrize(
+    ("env", "gpu", "quant", "tp", "ep", "expected"),
+    [
+        (None, "gfx950", "mxfp4", 4, False, "1"),
+        (None, "gfx950", "mxfp4", 8, False, "1"),
+        ("0", "gfx950", "mxfp4", 4, False, "0"),
+        (None, "cuda", "mxfp4", 4, False, None),
+        (None, "gfx942", "mxfp4", 4, False, None),
+        (None, "gfx950", "mxfp4", 2, False, None),
+        (None, "gfx950", "mxfp4", 4, True, None),
+        (None, "gfx950", "mxfp4_a16", 4, False, None),
+        (None, "gfx950", "fp8", 4, False, None),
+    ],
+)
+def test_glm_moe_dsa_defaults_fused_shared_experts_where_aiter_is_tuned(
+    monkeypatch: pytest.MonkeyPatch,
+    env: str | None,
+    gpu: str,
+    quant: str,
+    tp: int,
+    ep: bool,
+    expected: str | None,
+) -> None:
+    """GLM-5.x turns the flag on only when it is unset and AITER has tuned
+    MXFP4 configs for the per-rank fused shared-expert shape."""
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.models.config import GlmMoeDsaForCausalLM
+
+    name = "VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS"
+    # setenv first so monkeypatch also removes the value the hook writes.
+    monkeypatch.setenv(name, env or "")
+    if env is None:
+        monkeypatch.delenv(name)
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: gpu != "cuda")
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx950", lambda: gpu == "gfx950")
+    monkeypatch.setattr(rocm_aiter_ops, "is_fused_moe_enabled", lambda: True)
+    monkeypatch.setattr(rocm_aiter_ops, "refresh_env_variables", lambda: None)
+    quant_config = deepcopy(_QUARK_FSE_CONFIG)
+    if quant == "mxfp4_a16":
+        quant_config["global_quant_config"]["input_tensors"] = None
+    elif quant == "fp8":
+        quant_config = {"quant_method": "fp8", "weight_block_size": [128, 128]}
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(quantization_config=quant_config)
+        ),
+        cache_config=SimpleNamespace(cache_dtype="fp8"),
+        kernel_config=KernelConfig(),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=tp, enable_expert_parallel=ep
+        ),
+    )
+
+    GlmMoeDsaForCausalLM.verify_and_update_config(cast(VllmConfig, config))
+
+    assert os.environ.get(name) == expected
+
+
 def test_glm5_next_fused_shared_expert_loads_into_the_shared_slot() -> None:
     from vllm.models.glm5next.common import model as glm5_next_model
 
@@ -2153,6 +2127,51 @@ def test_modelopt_mxfp8_shared_expert_fse_compatibility(
             "MXFP8 excludes routed and shared experts inconsistently at "
             "model.layers.0.mlp.shared_experts"
         )
+
+
+@pytest.mark.parametrize("moe_backend", [None, "aiter_mega_moe"])
+@pytest.mark.parametrize(
+    ("config_cls", "hf_config"),
+    [
+        (ModelOptNvFp4Config, {"quant_algo": "NVFP4"}),
+        (
+            ModelOptMixedPrecisionConfig,
+            {
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "model.layers.0.mlp.experts": {"quant_algo": "NVFP4"}
+                },
+            },
+        ),
+    ],
+)
+def test_online_shared_expert_fse_refuses_modelopt_nvfp4_checkpoints(
+    config_cls: type[ModelOptNvFp4Config | ModelOptMixedPrecisionConfig],
+    hf_config: dict[str, Any],
+    moe_backend: str | None,
+) -> None:
+    """FSE is not implemented for ModelOpt NVFP4 and mixed-precision
+    checkpoints, also when the routed and shared experts are re-quantized
+    online to MXFP4, as AITER MegaMoE requires."""
+    quant_config = config_cls.from_config(hf_config)
+    quant_config.online_quantization_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(
+            targets={"*.mlp.experts": "mxfp4", "*.shared_experts.*": "mxfp4"}
+        )
+    )
+
+    compatible, reason = is_shared_expert_quant_fse_compatible(
+        quant_config,
+        "model.layers.0.mlp.experts",
+        "model.layers.0.mlp.shared_experts",
+        moe_backend=moe_backend,
+    )
+
+    assert not compatible
+    assert reason == (
+        "shared-expert FSE quantization compatibility is not implemented for "
+        f"{config_cls.__name__}"
+    )
 
 
 def test_quark_shared_expert_fse_exclude_is_scoped_to_the_layer() -> None:
@@ -2487,6 +2506,8 @@ def test_store_dtype_fp8_shared_expert_fse_is_incompatible(store_dtype: str) -> 
         ["model.layers.0.mlp.experts"],
         ["model.layers.0.mlp.shared_experts.gate_up_proj"],
         ["model.layers.0.mlp.shared_experts.down_proj"],
+        # A whole module covers every layer under it.
+        ["model.layers.0.mlp.shared_experts"],
     ],
 )
 def test_fp8_shared_expert_fse_rejects_asymmetric_ignored_layers(
@@ -2505,16 +2526,23 @@ def test_fp8_shared_expert_fse_rejects_asymmetric_ignored_layers(
     )
 
 
-def test_fp8_shared_expert_fse_allows_symmetric_ignored_layers() -> None:
+@pytest.mark.parametrize(
+    "ignored_layers",
+    [
+        [
+            "model.layers.0.mlp.experts",
+            "model.layers.0.mlp.shared_experts.gate_up_proj",
+            "model.layers.0.mlp.shared_experts.down_proj",
+        ],
+        ["model.layers.0.mlp"],
+    ],
+)
+def test_fp8_shared_expert_fse_allows_symmetric_ignored_layers(
+    ignored_layers: list[str],
+) -> None:
     """Both sides unquantized is still a consistent scheme."""
     compatible, reason = is_shared_expert_quant_fse_compatible(
-        _fp8_config(
-            ignored_layers=[
-                "model.layers.0.mlp.experts",
-                "model.layers.0.mlp.shared_experts.gate_up_proj",
-                "model.layers.0.mlp.shared_experts.down_proj",
-            ]
-        ),
+        _fp8_config(ignored_layers=ignored_layers),
         "model.layers.0.mlp.experts",
         "model.layers.0.mlp.shared_experts",
     )

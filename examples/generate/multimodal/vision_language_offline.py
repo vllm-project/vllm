@@ -104,7 +104,6 @@ def run_bagel(questions: list[str], modality: str) -> ModelRequestData:
 
     engine_args = EngineArgs(
         model=model_name,
-        trust_remote_code=True,
         max_model_len=8192,
         max_num_seqs=2,
         limit_mm_per_prompt={modality: 1},
@@ -777,7 +776,6 @@ def run_interns1(questions: list[str], modality: str) -> ModelRequestData:
         max_model_len=8192,
         max_num_seqs=2,
         limit_mm_per_prompt=mm_limit,
-        enforce_eager=True,
     )
 
     image_placeholder = "<IMG_CONTEXT>"
@@ -1137,6 +1135,33 @@ def run_llava_onevision(questions: list[str], modality: str) -> ModelRequestData
     )
 
 
+# LLaVA-OneVision-2.5
+def run_llava_onevision2_5(questions: list[str], modality: str) -> ModelRequestData:
+    assert modality in ("image", "video", "image+video")
+    model_name = "lmms-lab-encoder/LLaVA-OneVision-2.5-4B-Instruct"
+    modalities = modality.split("+")
+
+    # For codec video, install codec-video-prep==0.3.2 from TestPyPI and ffprobe.
+    # Set allowed_local_media_path and pass prepare_codec_video_input(path)
+    # from vllm.model_executor.models.llava_onevision2 instead of decoded frames.
+    engine_args = EngineArgs(
+        model=model_name,
+        trust_remote_code=True,
+        max_model_len=16384,
+        limit_mm_per_prompt={kind: 1 for kind in modalities},
+    )
+    media = [{"type": kind} for kind in modalities]
+    messages = [
+        [{"role": "user", "content": [*media, {"type": "text", "text": question}]}]
+        for question in questions
+    ]
+    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
+    prompts = tokenizer.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True
+    )
+    return ModelRequestData(engine_args=engine_args, prompts=prompts)
+
+
 # MiniCPM-V
 def run_minicpmv_base(questions: list[str], modality: str, model_name):
     assert modality in ["image", "video", "image+video"]
@@ -1410,7 +1435,7 @@ def run_openvla(questions: list[str], modality: str) -> ModelRequestData:
     chat_template = get_chat_template_fallback_path("openvla", model_name)
     assert chat_template is not None
 
-    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
     messages = [{"role": "user", "content": "pick up the red block"}]
     prompt = tokenizer.apply_chat_template(
         messages,
@@ -1420,7 +1445,6 @@ def run_openvla(questions: list[str], modality: str) -> ModelRequestData:
     prompts = [prompt for _ in questions]
     engine_args = EngineArgs(
         model=model_name,
-        trust_remote_code=True,
         max_model_len=512,
         limit_mm_per_prompt={modality: 1},
     )
@@ -1436,18 +1460,17 @@ def run_openvla(questions: list[str], modality: str) -> ModelRequestData:
 def run_ovis(questions: list[str], modality: str) -> ModelRequestData:
     assert modality == "image"
 
-    model_name = "AIDC-AI/Ovis2-1B"
+    model_name = "ATH-MaaS/Ovis2-1B"
 
     engine_args = EngineArgs(
         model=model_name,
         max_model_len=4096,
         max_num_seqs=2,
-        trust_remote_code=True,
         dtype="half",
         limit_mm_per_prompt={modality: 1},
     )
 
-    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
     messages = [
         [{"role": "user", "content": f"<image>\n{question}"}] for question in questions
     ]
@@ -1463,7 +1486,7 @@ def run_ovis(questions: list[str], modality: str) -> ModelRequestData:
 
 # Ovis2_5
 def run_ovis2_5(questions: list[str], modality: str) -> ModelRequestData:
-    model_name = "AIDC-AI/Ovis2.5-2B"
+    model_name = "ATH-MaaS/Ovis2.5-2B"
 
     mm_limit = {"image": 1, "video": 1} if modality == "image+video" else {modality: 1}
     engine_args = EngineArgs(
@@ -1507,7 +1530,6 @@ def run_paddleocr_vl(questions: list[str], modality: str) -> ModelRequestData:
         max_model_len=4096,
         max_num_seqs=2,
         limit_mm_per_prompt={modality: 1},
-        trust_remote_code=True,
     )
 
     placeholder = "<|IMAGE_START|><|IMAGE_PLACEHOLDER|><|IMAGE_END|>"
@@ -1987,6 +2009,7 @@ def run_r_vl(questions: list[str], modality: str) -> ModelRequestData:
 
     engine_args = EngineArgs(
         model=model_name,
+        trust_remote_code=True,
         max_model_len=16384,
         limit_mm_per_prompt={modality: 1},
     )
@@ -2147,6 +2170,7 @@ model_example_map = {
     "llava-next": run_llava_next,
     "llava-next-video": run_llava_next_video,
     "llava-onevision": run_llava_onevision,
+    "llava-onevision2-5": run_llava_onevision2_5,
     "minicpmo": run_minicpmo,
     "minicpmv": run_minicpmv,
     "mistral3": run_mistral3,
@@ -2185,6 +2209,7 @@ MODELS_NEED_VIDEO_METADATA = [
     "glm_ocr",
     "glm4_5v",
     "glm4_5v_fp8",
+    "llava-onevision2-5",
     "molmo2",
     "qwen2_5_vl",
     "qwen3_vl",
@@ -2195,7 +2220,9 @@ MODELS_NEED_VIDEO_METADATA = [
 
 
 MODELS_SUPPORT_VIT_CUDA_GRAPH = [
+    "command_a_vision",
     "llama4",
+    "llava-onevision",
     "gemma4",
     "qwen2_vl",
     "qwen2_5_vl",
@@ -2205,14 +2232,22 @@ MODELS_SUPPORT_VIT_CUDA_GRAPH = [
     "qwen3_5",
     "qwen3_5_moe",
     "internvl_chat",
+    "interns1",
+    "nemotron_vl",
     "stepvl",
     "glm4_1v",
     "deepseek_ocr",
+    "deepseek_ocr2",
     "deepseek_vl_v2",
+    "dots_ocr",
     "ernie45_vl",
     "minicpmv2_5_vl",
     "minicpmv2_6_vl",
     "minicpmv4_vl",
+    "paddleocr_vl",
+    "phi4_siglip",
+    "eagle2_5",
+    "llava-next",
 ]
 
 

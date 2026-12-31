@@ -31,7 +31,11 @@ from vllm.v1.attention.ops.triton_attention_helpers import (
     softmax_step,
     store_segm_reduce_scalars,
 )
-from vllm.v1.attention.ops.triton_unified_attention import reduce_segments
+from vllm.v1.attention.ops.triton_reshape_and_cache_flash import ONE_WAVE_WRITE
+from vllm.v1.attention.ops.triton_unified_attention import (
+    kv_tile_alignment,
+    reduce_segments,
+)
 
 float8_info = torch.finfo(current_platform.fp8_dtype())
 
@@ -114,6 +118,15 @@ def _reshape_cache_int4_kernel(
     k_even = tl.load(key_base + even_offs, mask=even_k_mask, other=0.0).to(tl.float32)
     k_odd = tl.load(key_base + odd_offs, mask=odd_k_mask, other=0.0).to(tl.float32)
 
+    # V is loaded before K is stored so that both loads are in flight together.
+    half_v = head_size_v // 2
+    even_v_mask = even_offs < head_size_v
+    odd_v_mask = odd_offs < head_size_v
+    val_base = value_ptr + tok * stride_val_tok + head * stride_val_head
+
+    v_even = tl.load(val_base + even_offs, mask=even_v_mask, other=0.0).to(tl.float32)
+    v_odd = tl.load(val_base + odd_offs, mask=odd_v_mask, other=0.0).to(tl.float32)
+
     k_min = tl.minimum(
         tl.min(tl.where(even_k_mask, k_even, float("inf"))),
         tl.min(tl.where(odd_k_mask, k_odd, float("inf"))),
@@ -122,38 +135,17 @@ def _reshape_cache_int4_kernel(
         tl.max(tl.where(even_k_mask, k_even, float("-inf"))),
         tl.max(tl.where(odd_k_mask, k_odd, float("-inf"))),
     )
+    # The 4-bit zero-point only fits ranges that contain zero.
+    k_min = tl.minimum(k_min, 0.0)
+    k_max = tl.maximum(k_max, 0.0)
     k_scale = tl.maximum((k_max - k_min) / 15.0, 1e-6)
-    k_zp_f = tl.clamp(
-        tl.where(
-            -k_min / k_scale >= 0,
-            (-k_min / k_scale + 0.5).to(tl.int32),
-            (-k_min / k_scale - 0.5).to(tl.int32),
-        ).to(tl.float32),
-        0.0,
-        15.0,
-    )
+    k_zp_f = tl.clamp((-k_min / k_scale + 0.5).to(tl.int32).to(tl.float32), 0.0, 15.0)
 
     inv_k = 1.0 / k_scale
     k_even_s = k_even * inv_k + k_zp_f
     k_odd_s = k_odd * inv_k + k_zp_f
-    k_even_q = tl.clamp(
-        tl.where(
-            k_even_s >= 0,
-            (k_even_s + 0.5).to(tl.int32),
-            (k_even_s - 0.5).to(tl.int32),
-        ).to(tl.float32),
-        0.0,
-        15.0,
-    )
-    k_odd_q = tl.clamp(
-        tl.where(
-            k_odd_s >= 0,
-            (k_odd_s + 0.5).to(tl.int32),
-            (k_odd_s - 0.5).to(tl.int32),
-        ).to(tl.float32),
-        0.0,
-        15.0,
-    )
+    k_even_q = tl.clamp((k_even_s + 0.5).to(tl.int32).to(tl.float32), 0.0, 15.0)
+    k_odd_q = tl.clamp((k_odd_s + 0.5).to(tl.int32).to(tl.float32), 0.0, 15.0)
 
     k_zp_int = k_zp_f.to(tl.int32)
     k_scale_bits = k_scale.to(tl.int32, bitcast=True)
@@ -180,14 +172,6 @@ def _reshape_cache_int4_kernel(
         mask=half_offs < half_k,
     )
 
-    half_v = head_size_v // 2
-    even_v_mask = even_offs < head_size_v
-    odd_v_mask = odd_offs < head_size_v
-    val_base = value_ptr + tok * stride_val_tok + head * stride_val_head
-
-    v_even = tl.load(val_base + even_offs, mask=even_v_mask, other=0.0).to(tl.float32)
-    v_odd = tl.load(val_base + odd_offs, mask=odd_v_mask, other=0.0).to(tl.float32)
-
     v_min = tl.minimum(
         tl.min(tl.where(even_v_mask, v_even, float("inf"))),
         tl.min(tl.where(odd_v_mask, v_odd, float("inf"))),
@@ -196,38 +180,17 @@ def _reshape_cache_int4_kernel(
         tl.max(tl.where(even_v_mask, v_even, float("-inf"))),
         tl.max(tl.where(odd_v_mask, v_odd, float("-inf"))),
     )
+    # The 4-bit zero-point only fits ranges that contain zero.
+    v_min = tl.minimum(v_min, 0.0)
+    v_max = tl.maximum(v_max, 0.0)
     v_scale = tl.maximum((v_max - v_min) / 15.0, 1e-6)
-    v_zp_f = tl.clamp(
-        tl.where(
-            -v_min / v_scale >= 0,
-            (-v_min / v_scale + 0.5).to(tl.int32),
-            (-v_min / v_scale - 0.5).to(tl.int32),
-        ).to(tl.float32),
-        0.0,
-        15.0,
-    )
+    v_zp_f = tl.clamp((-v_min / v_scale + 0.5).to(tl.int32).to(tl.float32), 0.0, 15.0)
 
     inv_v = 1.0 / v_scale
     v_even_s = v_even * inv_v + v_zp_f
     v_odd_s = v_odd * inv_v + v_zp_f
-    v_even_q = tl.clamp(
-        tl.where(
-            v_even_s >= 0,
-            (v_even_s + 0.5).to(tl.int32),
-            (v_even_s - 0.5).to(tl.int32),
-        ).to(tl.float32),
-        0.0,
-        15.0,
-    )
-    v_odd_q = tl.clamp(
-        tl.where(
-            v_odd_s >= 0,
-            (v_odd_s + 0.5).to(tl.int32),
-            (v_odd_s - 0.5).to(tl.int32),
-        ).to(tl.float32),
-        0.0,
-        15.0,
-    )
+    v_even_q = tl.clamp((v_even_s + 0.5).to(tl.int32).to(tl.float32), 0.0, 15.0)
+    v_odd_q = tl.clamp((v_odd_s + 0.5).to(tl.int32).to(tl.float32), 0.0, 15.0)
 
     v_zp_int = v_zp_f.to(tl.int32)
     v_scale_bits = v_scale.to(tl.int32, bitcast=True)
@@ -275,7 +238,7 @@ def _run_reshape_kernel(
         max(head_size, head_size_v) // packing_factor
     )
     if current_platform.is_rocm() or current_platform.is_xpu():
-        num_warps = 4
+        num_warps = 1 if ONE_WAVE_WRITE else 4
     else:
         num_warps = min(16, max(1, packed_padded // 32))
 
@@ -384,9 +347,25 @@ def _attn_packed(
     # 2 → INT4 nibble pair (asymmetric + zp).  The packed KV cache stores
     # one byte per ``packed_offs``, holding PACKING_FACTOR values.
     PACKING_FACTOR: tl.constexpr,
+    # K/V alignment and offset of V from K (kv_tile_alignment).
+    v_cache_delta: tl.int64,
+    K_ALIGN: tl.constexpr,
+    V_ALIGN: tl.constexpr,
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
 ):
+    # Strides as visible multiples of the alignment found by kv_tile_alignment,
+    # and V addressed from K, let the K/V tile loads compile to vector loads.
+    if K_ALIGN > 1:
+        stride_k_cache_0 = stride_k_cache_0 // K_ALIGN * K_ALIGN
+        stride_k_cache_1 = stride_k_cache_1 // K_ALIGN * K_ALIGN
+        stride_k_cache_2 = stride_k_cache_2 // K_ALIGN * K_ALIGN
+    if V_ALIGN > 1:
+        value_cache_ptr = key_cache_ptr + v_cache_delta // V_ALIGN * V_ALIGN
+        stride_v_cache_0 = stride_v_cache_0 // V_ALIGN * V_ALIGN
+        stride_v_cache_1 = stride_v_cache_1 // V_ALIGN * V_ALIGN
+        stride_v_cache_2 = stride_v_cache_2 // V_ALIGN * V_ALIGN
+
     # Shared prologue: sequence lookup, q-block bounds, early returns.
     q_block_global_idx = tl.program_id(0)
     kv_head_idx = tl.program_id(1)
@@ -761,6 +740,8 @@ def _launch_packed_attn(
         grid = (total_num_q_blocks, num_kv_heads)
         tile_size = TILE_SIZE_PREFILL
 
+    k_align, v_align, v_cache_delta = kv_tile_alignment(k_cache, v_cache)
+
     _attn_packed[grid](
         output_ptr=out,
         segm_output_ptr=segm_output_ptr,
@@ -823,6 +804,9 @@ def _launch_packed_attn(
         USE_FP8=output_scale is not None,
         IS_3D=use_3d,
         PACKING_FACTOR=packing_factor,
+        v_cache_delta=v_cache_delta,
+        K_ALIGN=k_align,
+        V_ALIGN=v_align,
     )
 
     if use_3d:

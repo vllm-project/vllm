@@ -16,6 +16,7 @@ from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     finalize_model_weights,
 )
+from vllm.model_executor.utils import is_weights_pre_processed
 
 from .meta import (
     SKIP_LOAD_TENSORS,
@@ -71,16 +72,20 @@ def get_layerwise_info(layer: torch.nn.Module) -> LayerReloadingInfo:
     return LAYERWISE_INFO[layer]
 
 
-def record_metadata_for_reloading(model: torch.nn.Module):
+def record_metadata_for_reloading(
+    model: torch.nn.Module,
+    restore_device: torch.device | None = None,
+):
     """Record layer metadata needed for later reloading.
 
     Stores parameter and buffer metadata as meta tensors for restoration.
     Must be called before `initialize_layerwise_reload`.
     """
+    device = restore_device or torch.get_default_device()
     for layer in model.modules():
         info = get_layerwise_info(layer)
         info.restore_metadata = capture_layer_to_meta(layer)
-        info.restore_device = torch.get_default_device()
+        info.restore_device = device
 
 
 def max_layer_reload_bytes(model: torch.nn.Module) -> int:
@@ -113,15 +118,18 @@ def initialize_layerwise_reload(
 
     With defer_processing=True, only finalize_layerwise_reload triggers processing.
     """
-    # disable torchao reloading to avoid infinite recursion
-    model._original_do_torchao_reload = getattr(model, "_do_torchao_reload", False)
-    model._do_torchao_reload = False
-
     for layer in model.modules():
+        if getattr(layer, "_skip_layerwise_reload", False):
+            continue
+
         info = get_layerwise_info(layer)
 
-        # Skip if the layer has already been initialized
+        # Drop buffered state from an aborted update while keeping saved tensors
         if info.can_load():
+            info.load_numel = 0
+            info.loaded_weights.clear()
+            info.defer_processing = defer_processing
+            LOADING_LAYERS.discard(layer)
             continue
 
         # Save current tensors for later copying
@@ -146,6 +154,8 @@ def initialize_online_processing(layer: torch.nn.Module):
         layer: layer whose parameter weight loaders will be wrapped
 
     """
+    if is_weights_pre_processed():
+        return
     info = get_layerwise_info(layer)
 
     # Track loading progress to determine when to process/copy
@@ -258,9 +268,6 @@ def finalize_layerwise_processing(model: torch.nn.Module, model_config: ModelCon
         model_config: config needed for applying processing to attention layers
 
     """
-    if hasattr(model, "_original_do_torchao_reload"):
-        model._do_torchao_reload = model._original_do_torchao_reload
-
     deferred_attn: list[tuple[torch.nn.Module, LayerReloadingInfo]] = []
 
     for layer in model.modules():
@@ -293,6 +300,7 @@ def finalize_layerwise_processing(model: torch.nn.Module, model_config: ModelCon
         # Having too many of these delayed layers can lead to excess memory usage
         # see Limitations(4)
         elif info.defer_processing or info.load_numel < info.load_numel_total:  # type: ignore[operator]
+            _check_requantization_source_fully_loaded(layer, info)
             logger.debug("%s: Delayed processing", layer.__class__.__name__)
             _layerwise_process(layer, info)
 
@@ -304,6 +312,31 @@ def finalize_layerwise_processing(model: torch.nn.Module, model_config: ModelCon
         info.reset()
 
     LOADING_LAYERS.clear()
+
+
+def _check_requantization_source_fully_loaded(
+    layer: torch.nn.Module, info: LayerReloadingInfo
+) -> None:
+    """Raise if a requantization source layer was only partially loaded.
+
+    Serialized weights are created at their exact size, so unlike padded
+    full-precision weights every element must be loaded. A missing checkpoint
+    tensor would otherwise be materialized as zeros and silently requantized.
+    """
+    for attr in ("quant_method", "_quant_method"):
+        method = getattr(layer, attr, None)
+        if getattr(method, "requantization_source", None) is not None:
+            break
+    else:
+        return
+    assert info.load_numel_total is not None
+    if info.load_numel <= 0 or info.load_numel >= info.load_numel_total:
+        return
+    raise ValueError(
+        f"{getattr(layer, 'prefix', layer.__class__.__name__)}: the checkpoint is "
+        f"missing weights to requantize ({info.load_numel} of "
+        f"{info.load_numel_total} elements loaded)."
+    )
 
 
 def finalize_layerwise_reload(model: torch.nn.Module, model_config: ModelConfig):

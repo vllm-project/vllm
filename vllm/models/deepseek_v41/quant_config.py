@@ -12,18 +12,22 @@ import regex as re
 from vllm.config import get_current_vllm_config
 from vllm.config.quantization import QuantSpec
 from vllm.model_executor.layers.fused_moe import (
+    FusedMoEConfig,
     RoutedExperts,
     UnquantizedFusedMoEMethod,
+)
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+    resolve_default_moe_activation_key,
 )
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization import QuantizationMethods
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    is_layer_skipped,
     kMxfp8Dynamic,
     kMxfp8Static,
 )
+from vllm.platforms import current_platform
 
 _DEEPSEEK_V4_EXPERT_DTYPES = ("fp4", "fp8")
 _EXPERTS_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.ffn\.experts$")
@@ -31,6 +35,17 @@ _EXPERTS_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.ffn\.experts$")
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.modelopt import (
         ModelOptNvFp4Config,
+    )
+
+
+def _mxfp4_moe_method(moe: FusedMoEConfig) -> Mxfp4MoEMethod:
+    """The method of the MXFP4 routed experts."""
+    if current_platform.is_cuda():
+        return Mxfp4MoEMethod(moe, activation_key=kMxfp8Dynamic)
+    # The checkpoint does not serialize an activation scheme for its experts;
+    # MXFP8 is only a default the user may override.
+    return Mxfp4MoEMethod(
+        moe, activation_key=resolve_default_moe_activation_key(kMxfp8Dynamic)
     )
 
 
@@ -224,12 +239,7 @@ class DeepseekV4FP8Config(Fp8Config):
             and self.weight_block_size == [32, 32]
             and self.is_scale_e8m0
         ):
-            if is_layer_skipped(
-                prefix=prefix,
-                ignored_layers=self.ignored_layers,
-                fused_mapping=self.packed_modules_mapping,
-                match_mode=self.ignored_layers_match_mode,
-            ):
+            if self.is_ignored(prefix):
                 return UnquantizedLinearMethod()
             from vllm.model_executor.layers.quantization.modelopt import (
                 CkptCtx,
@@ -242,11 +252,7 @@ class DeepseekV4FP8Config(Fp8Config):
                 CkptCtx(scale_block_size=(rows, cols)),
             )
         if isinstance(layer, RoutedExperts):
-            if is_layer_skipped(
-                prefix=prefix,
-                ignored_layers=self.ignored_layers,
-                fused_mapping=self.packed_modules_mapping,
-            ):
+            if self.is_ignored(prefix):
                 return UnquantizedFusedMoEMethod(layer.moe_config)
             if self.expert_dtype == "fp4":
                 if self._is_nvfp4_expert_layer(prefix):
@@ -258,7 +264,7 @@ class DeepseekV4FP8Config(Fp8Config):
                         quant_config=self._get_nvfp4_config(),
                         moe_config=layer.moe_config,
                     )
-                return Mxfp4MoEMethod(layer.moe_config, activation_key=kMxfp8Dynamic)
+                return _mxfp4_moe_method(layer.moe_config)
             # expert_dtype == "fp8": fall through to Fp8Config which
             # returns Fp8MoEMethod with block-wise float32 scales.
         return super().get_quant_method(layer, prefix)

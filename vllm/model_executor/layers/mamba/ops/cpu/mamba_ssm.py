@@ -6,6 +6,87 @@ import torch
 import vllm._cpu_ops as ops
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
+# The `_C` build with this op also loads on AVX512-BF16 CPUs without AMX.
+_HAS_SSD_KERNEL = (
+    hasattr(torch.ops._C, "mamba_chunk_scan_fwd_ssd_cpu")
+    and torch.cpu._is_amx_tile_supported()
+)
+
+
+def _per_head(t: torch.Tensor | None) -> torch.Tensor | None:
+    """Strip broadcast dims from a per-head parameter, e.g. D expanded to
+    (nheads, headdim)."""
+    if t is None:
+        return None
+    while t.dim() > 1 and t.stride(-1) == 0:
+        t = t[..., 0]
+    return t
+
+
+def _mamba_chunk_scan_fwd_ssd(
+    x,
+    dt,
+    A,
+    B,
+    C,
+    chunk_size,
+    out,
+    D,
+    dt_bias,
+    initial_states,
+    return_intermediate_states,
+    cu_seqlens,
+    cu_chunk_seqlens,
+    dt_softplus,
+    dt_limit,
+    state_dtype,
+    final_states_out,
+    final_state_indices,
+):
+    seqlen, nheads, headdim = x.shape
+    dstate = B.shape[-1]
+    batch = cu_seqlens.size(0) - 1
+    if initial_states is not None:
+        initial_states = initial_states.to(state_dtype).contiguous()
+    chunk_states = None
+    if return_intermediate_states:
+        chunk_states = x.new_empty(
+            cu_chunk_seqlens.size(0) - 1,
+            nheads,
+            headdim,
+            dstate,
+            dtype=state_dtype,
+        )
+    if final_states_out is None:
+        final_states_out = x.new_empty(
+            batch, nheads, headdim, dstate, dtype=state_dtype
+        )
+        final_state_indices = torch.arange(batch, dtype=torch.int32)
+        returned = final_states_out
+    else:
+        returned = None
+    ops.mamba_chunk_scan_fwd_ssd_cpu(
+        out,
+        x,
+        dt,
+        A.float(),
+        B,
+        C,
+        _per_head(D),
+        _per_head(dt_bias),
+        initial_states,
+        cu_seqlens,
+        cu_chunk_seqlens,
+        chunk_size,
+        chunk_states,
+        final_states_out,
+        final_state_indices,
+        dt_softplus,
+        float(dt_limit[0]),
+        float(dt_limit[1]),
+    )
+    return chunk_states if chunk_states is not None else returned
+
 
 def _mamba_chunk_scan_combined_fwd_cpu(
     x,
@@ -35,6 +116,39 @@ def _mamba_chunk_scan_combined_fwd_cpu(
     assert cu_seqlens is not None
     batch = cu_seqlens.size(0) - 1
 
+    out_dtype = state_dtype if state_dtype is not None else x.dtype
+    if (
+        _HAS_SSD_KERNEL
+        and z is None
+        and cu_chunk_seqlens is not None
+        and x.dtype == torch.bfloat16
+        and B.dtype == C.dtype == dt.dtype == torch.bfloat16
+        and out_dtype in (torch.float32, torch.bfloat16)
+        and headdim % 32 == 0
+        and dstate % 32 == 0
+        and nheads % ngroups == 0
+    ):
+        return _mamba_chunk_scan_fwd_ssd(
+            x,
+            dt,
+            A,
+            B,
+            C,
+            chunk_size,
+            out,
+            D,
+            dt_bias,
+            initial_states,
+            return_intermediate_states,
+            cu_seqlens,
+            cu_chunk_seqlens,
+            dt_softplus,
+            dt_limit,
+            out_dtype,
+            kwargs.get("final_states_out"),
+            kwargs.get("final_state_indices"),
+        )
+
     dt_f = dt.float()
     if dt_bias is not None:
         dt_f = dt_f + dt_bias.float().unsqueeze(0)
@@ -61,6 +175,13 @@ def _mamba_chunk_scan_combined_fwd_cpu(
             d = d.squeeze(-1)
         D_1d = d.contiguous()
 
+    chunk_states = None
+    if return_intermediate_states:
+        assert cu_chunk_seqlens is not None
+        chunk_states = all_states.new_empty(
+            cu_chunk_seqlens.size(0) - 1, nheads, headdim, dstate
+        )
+
     ops.mamba_chunk_scan_fwd_cpu(
         out,
         all_states,
@@ -72,12 +193,14 @@ def _mamba_chunk_scan_combined_fwd_cpu(
         D_1d,
         z,
         cu_seqlens.to(torch.int32),
+        chunk_states,
+        cu_chunk_seqlens,
     )
 
-    out_dtype = state_dtype if state_dtype is not None else x.dtype
-    all_states = all_states.to(out_dtype)
-
-    return all_states
+    if chunk_states is not None:
+        # Same contract as the Triton path: states at every chunk end.
+        return chunk_states.to(out_dtype)
+    return all_states.to(out_dtype)
 
 
 def selective_state_update(

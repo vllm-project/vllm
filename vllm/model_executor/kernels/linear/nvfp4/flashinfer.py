@@ -32,6 +32,8 @@ from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
 class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
     """BF16 x NVFP4 GEMM via FlashInfer's CuTe-DSL backend."""
 
+    backend = "flashinfer_cutedsl"
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
@@ -60,6 +62,9 @@ class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
 
     @classmethod
     def can_implement(cls, config: NvFp4LinearLayerConfig) -> tuple[bool, str | None]:
+        act_dtype = config.act_dtype if config is not None else None
+        if act_dtype not in (None, torch.bfloat16):
+            return False, f"requires BF16 activations, got {act_dtype}"
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
@@ -116,6 +121,8 @@ class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
 class FlashInferCuteDslNvFp4LinearKernel(NvFp4LinearKernel):
     """NVFP4 GEMM via FlashInfer's cutedsl backend."""
 
+    backend = "flashinfer_cutedsl"
+
     def input_quant_key(self) -> QuantKey | None:
         return kNvfp4Dynamic
 
@@ -171,6 +178,8 @@ class FlashInferCuteDslNvFp4LinearKernel(NvFp4LinearKernel):
 
 class FlashInferCutlassNvFp4LinearKernel(NvFp4LinearKernel):
     """NVFP4 GEMM via FlashInfer's CUTLASS wrapper."""
+
+    backend = "flashinfer_cutlass"
 
     def input_quant_key(self) -> QuantKey | None:
         """This kernel supports dynamic quantization of the input. By
@@ -234,6 +243,8 @@ class FlashInferCutlassNvFp4LinearKernel(NvFp4LinearKernel):
 
 class FlashInferTrtllmNvFp4LinearKernel(NvFp4LinearKernel):
     """NVFP4 GEMM via FlashInfer's TensorRT-LLM wrapper."""
+
+    backend = "flashinfer_trtllm"
 
     @classmethod
     def is_supported(
@@ -310,6 +321,8 @@ class FlashInferTrtllmNvFp4LinearKernel(NvFp4LinearKernel):
 class FlashInferCudnnNvFp4LinearKernel(NvFp4LinearKernel):
     """NVFP4 GEMM via FlashInfer's cuDNN wrapper."""
 
+    backend = "flashinfer_cudnn"
+
     def input_quant_key(self) -> QuantKey:
         return kNvfp4Dynamic
 
@@ -367,6 +380,8 @@ class FlashInferCudnnNvFp4LinearKernel(NvFp4LinearKernel):
 
 class FlashInferB12xNvFp4LinearKernel(NvFp4LinearKernel):
     """NVFP4 GEMM via FlashInfer's b12x CuTe DSL warp-level MMA kernel (SM12x)."""
+
+    backend = "flashinfer_b12x"
 
     def input_quant_key(self) -> QuantKey:
         return kNvfp4Dynamic

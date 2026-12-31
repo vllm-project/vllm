@@ -36,6 +36,8 @@ const PYTHON_ONLY: &[&str] = &[
     // spec_bench dataset
     "--spec-bench-category",
     "--spec-bench-output-len",
+    // random-mm dataset: Rust's random-mm only generates images
+    "--random-mm-video-encode-fps",
     // client-side chat templating / request shaping
     "--chat-template-kwargs",
     "--custom-ensure-client-side-data",
@@ -107,4 +109,27 @@ fn python_only_entries_exist_in_snapshot() {
         gone.is_empty(),
         "PYTHON_ONLY entries no longer exist in the Python parser, remove them: {gone:?}"
     );
+}
+
+#[test]
+fn flags_accept_python_underscore_names() {
+    let known = rust_flags();
+    let missing: Vec<String> = (known.iter())
+        .map(|flag| format!("--{}", flag[2..].replace('-', "_")))
+        .filter(|flag| !known.contains(flag))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "flags rejected with underscores: {missing:?}"
+    );
+
+    let cli = [
+        "vllm-bench",
+        "--result_filename",
+        "my_run.json",
+        "--num_prompts=5",
+    ];
+    let TestCli { args } = TestCli::try_parse_from(cli).unwrap();
+    assert_eq!(args.result_filename.as_deref(), Some("my_run.json"));
+    assert_eq!(args.num_prompts, 5);
 }

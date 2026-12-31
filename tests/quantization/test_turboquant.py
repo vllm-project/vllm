@@ -248,7 +248,7 @@ class TestHybridAttentionIndices:
         mc = self._fake_model_config(text_cfg=cfg)
         assert _get_full_attention_layer_indices(mc) == [2, 4, 5]
 
-    def test_layers_block_type_jamba(self):
+    def test_layers_block_type_zamba2(self):
         from vllm.model_executor.layers.quantization.turboquant.config import (
             _get_full_attention_layer_indices,
         )
@@ -782,3 +782,35 @@ class TestStoreDecodeRoundTrip:
             assert cos_sim > threshold, (
                 f"Preset {preset} head {h}: cosine_sim={cos_sim:.4f} < {threshold}"
             )
+
+    @pytest.mark.parametrize("preset", ["turboquant_k8v4", "turboquant_4bit_nc"])
+    def test_soa_store_into_padded_pages(self, preset):
+        """Slot 16 writes block 1 and leaves block 0 and the padding row zero."""
+        from vllm.v1.attention.ops.turboquant_soa import triton_turboquant_store as soa
+
+        cfg = TurboQuantConfig.from_cache_dtype(preset, head_dim=128)
+        device = DEVICE_TYPE
+        storage = torch.zeros(
+            2, 17, 1, cfg.slot_size_aligned, device=device, dtype=torch.uint8
+        )
+        centroids = get_centroids(128, cfg.centroid_bits).to(device)
+        token = torch.arange(128, device=device, dtype=torch.float16).view(1, 1, -1)
+
+        soa.triton_turboquant_store(
+            key=token,
+            value=token,
+            kv_cache=storage[:, :16],
+            slot_mapping=torch.tensor([16], device=device, dtype=torch.int32),
+            PiT=_build_hadamard(128, device),
+            midpoints=(centroids[:-1] + centroids[1:]) / 2,
+            mse_bits=cfg.key_mse_bits,
+            key_packed_size=cfg.key_packed_size,
+            value_quant_bits=cfg.effective_value_quant_bits,
+            key_fp8=cfg.key_fp8,
+            centroids=centroids,
+            norm_correction=cfg.norm_correction,
+        )
+
+        assert not storage[0].any()
+        assert storage[1, 0].any()
+        assert not storage[1, 16].any()

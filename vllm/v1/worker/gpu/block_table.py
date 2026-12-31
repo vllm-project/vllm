@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
 import torch
 
@@ -32,7 +32,7 @@ def make_slot_mappings(
 
 
 class BlockTables:
-    # Set by the elastic EP warmup so KV writes land in the null block.
+    # Set by warmups so their KV writes land in the null block.
     redirect_writes_to_null_block = False
 
     def __init__(
@@ -89,6 +89,7 @@ class BlockTables:
         self.num_blocks = UvaBackedTensor(
             (self.num_kv_cache_groups, self.max_num_reqs), dtype=torch.int32
         )
+        self._num_blocks_dirty = False
         self.fused_writer: FusedStagedWriter | None = None
         if self.num_kv_cache_groups > 1:
             # Only the multi-group path uses the fused writer.
@@ -138,7 +139,7 @@ class BlockTables:
     def append_block_ids(
         self,
         req_index: int,
-        new_block_ids: tuple[list[int], ...],
+        new_block_ids: tuple[Sequence[int], ...],
         overwrite: bool,
     ) -> None:
         for i in range(self.num_kv_cache_groups):
@@ -155,6 +156,7 @@ class BlockTables:
                 )
             self.block_tables[i].stage_write(req_index, start, block_ids)
             self.num_blocks.np[i, req_index] = end
+            self._num_blocks_dirty = True
 
     def apply_staged_writes(self) -> None:
         if self.num_kv_cache_groups == 0:
@@ -168,7 +170,9 @@ class BlockTables:
             self.fused_writer.apply(
                 self.block_tables, self.block_table_ptrs, self.block_table_strides
             )
-        self.num_blocks.copy_to_uva()
+        if self._num_blocks_dirty:
+            self.num_blocks.copy_to_uva()
+            self._num_blocks_dirty = False
 
     def gather_block_tables(
         self,
@@ -219,7 +223,7 @@ class BlockTables:
             self.sliding_window_reach,
             self.block_sizes_tensor,
             MASK_SLIDING_WINDOW=mask_sliding_window,
-            BLOCK_SIZE=1024,  # type: ignore
+            BLOCK_SIZE=1024,
         )
         return tuple(bt[:num_reqs_padded] for bt in out)
 
@@ -268,7 +272,7 @@ class BlockTables:
             CP_SIZE=self.cp_size,
             CP_INTERLEAVE=self.cp_interleave,
             PAD_ID=PAD_SLOT_ID,
-            TRITON_BLOCK_SIZE=1024,  # type: ignore
+            TRITON_BLOCK_SIZE=1024,
         )
         return slot_mappings[:, :num_tokens_padded]
 

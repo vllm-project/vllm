@@ -27,6 +27,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.reload import weight_update_active
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.qwen3_dspark import (
     DSparkConfidenceHead,
@@ -36,6 +37,7 @@ from vllm.model_executor.models.utils import maybe_prefix
 
 from .model import (
     DeepseekV4DecoderLayer,
+    DeepseekV4ForCausalLM,
     make_deepseek_v4_expert_params_mapping,
 )
 
@@ -162,7 +164,9 @@ class DSparkDeepseekV4Model(nn.Module):
         if inputs_embeds is None:
             inputs_embeds = self.embed_input_ids(input_ids)
         # Expand to hc_mult copies for hyper-connections ([T, H] -> [T, hc, H]).
-        hidden_states = inputs_embeds.unsqueeze(-2).repeat(1, self.hc_mult, 1)
+        hidden_states = (
+            inputs_embeds.unsqueeze(-2).expand(-1, self.hc_mult, -1).contiguous()
+        )
 
         residual = post_mix = res_mix = None
         for layer in self.layers:
@@ -232,6 +236,8 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
     has_own_embed_tokens = False
     has_own_lm_head = False
     draft_id_to_target_id = None
+
+    packed_modules_mapping = DeepseekV4ForCausalLM.packed_modules_mapping
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -408,7 +414,12 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
                 weight_loader(param, loaded_weight)
                 loaded_params.add(name)
 
-        if self.model.confidence_head is not None and not loaded_confidence_head:
+        # During a weight update one call may hold only part of the checkpoint.
+        if (
+            self.model.confidence_head is not None
+            and not loaded_confidence_head
+            and not weight_update_active()
+        ):
             self.model.confidence_head = None
         logger.info_once("DSpark XPU draft model loaded: %d params", len(loaded_params))
         return loaded_params

@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import pickle
 import secrets
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager, suppress
@@ -406,6 +407,14 @@ class MsgpackSerde(ObjectSerde):
         return value, nbytes, serialized_metadata, len(serialized_metadata)
 
     def deserialize(self, data_view: memoryview) -> Any:
+        # Format marker 0x01: the rest of the payload is a single raw msgpack
+        # body encoding a MultiModalKwargsItem with all tensors inline as ext
+        # type 3 raw views (written by the Rust frontend's shm cache). Pickle
+        # protocol >= 2 streams always start with \x80 (PROTO), so the marker
+        # byte is unambiguous against the legacy format below.
+        if data_view[0] == 0x01:
+            return self.mm_decoder.decode([data_view[1:]])
+
         # pickle.loads do not read past the end of a pickled object
         # within a large buffer, so we can skip storing the metadata size
         type_name, nbytes, len_arr = pickle.loads(data_view)
@@ -528,8 +537,10 @@ class SingleWriterShmObjectStorage:
             # Writer flag to track in-use status: monotonic_id -> count
             self.writer_flag: dict[int, int] = {}
             # Items touch() keeps from being freed until they are looked up
-            # or release_touches() is called
-            self._touched: set[int] = set()
+            # or release_touches() is called, refcounted per thread so
+            # concurrent writer threads cannot drop each other's protection.
+            self._touched: dict[int, int] = {}
+            self._touched_by_thread: dict[int, dict[int, int]] = {}
         else:
             if reader_lock is None:
                 raise ValueError("Lock must be provided for readers.")
@@ -544,6 +555,7 @@ class SingleWriterShmObjectStorage:
             self.id_index.clear()
             self.writer_flag.clear()
             self._touched.clear()
+            self._touched_by_thread.clear()
             logger.debug("Object storage cleared and reinitialized.")
 
     def copy_to_buffer(
@@ -664,16 +676,40 @@ class SingleWriterShmObjectStorage:
         """Check if the object with the given key is cached."""
         return key in self.key_index
 
+    def _untrack_touch(self, monotonic_id: int, thread_id: int) -> None:
+        thread_touches = self._touched_by_thread.get(thread_id)
+        if not thread_touches or monotonic_id not in thread_touches:
+            return
+        if thread_touches[monotonic_id] <= 1:
+            del thread_touches[monotonic_id]
+            if not thread_touches:
+                del self._touched_by_thread[thread_id]
+        else:
+            thread_touches[monotonic_id] -= 1
+        remaining = self._touched.get(monotonic_id, 0) - 1
+        if remaining <= 0:
+            self._touched.pop(monotonic_id, None)
+        else:
+            self._touched[monotonic_id] = remaining
+
     def get_cached(self, key: str) -> tuple[int, int]:
         """Get the cached object by key if it exists."""
         address, monotonic_id = self.key_index[key]
         self.increment_writer_flag(monotonic_id)
-        self._touched.discard(monotonic_id)
+        self._untrack_touch(monotonic_id, threading.get_ident())
         return address, monotonic_id
 
     def release_touches(self) -> None:
-        """Stop protecting touched items that were not looked up."""
-        self._touched.clear()
+        """Stop protecting items touched by the calling thread."""
+        thread_touches = self._touched_by_thread.pop(threading.get_ident(), None)
+        if not thread_touches:
+            return
+        for monotonic_id, count in thread_touches.items():
+            remaining = self._touched.get(monotonic_id, 0) - count
+            if remaining <= 0:
+                self._touched.pop(monotonic_id, None)
+            else:
+                self._touched[monotonic_id] = remaining
 
     def get_signature(self, key: str) -> list[int]:
         """Sign the handle of a cached object so readers can verify it."""
@@ -781,7 +817,11 @@ class SingleWriterShmObjectStorage:
         if self._reader_lock is None:
             if key not in self.key_index:
                 return None
-            self._touched.add(self.key_index[key][1])
+            monotonic_id = self.key_index[key][1]
+            self._touched[monotonic_id] = self._touched.get(monotonic_id, 0) + 1
+            tid = threading.get_ident()
+            thread_touches = self._touched_by_thread.setdefault(tid, {})
+            thread_touches[monotonic_id] = thread_touches.get(monotonic_id, 0) + 1
         else:
             # Reject forged handles before dereferencing the supplied address.
             self.verify_signature(key, address, monotonic_id, signature)
