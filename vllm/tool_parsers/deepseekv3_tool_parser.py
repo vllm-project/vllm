@@ -190,10 +190,14 @@ class DeepSeekV3ToolParser(ToolParser):
 
             if cur_tool_start_count > cur_tool_end_count:
                 if cur_tool_start_count > prev_tool_start_count:
-                    # Anchor the header to the special ID. Ordinary tokens can
-                    # spell the same marker in the preamble or JSON arguments.
+                    # The open call starts at the last special start ID in the
+                    # delta. Ordinary tokens can spell the same marker in JSON.
                     start = len(previous_text)
-                    offset = delta_token_ids.index(self.tool_call_start_token_id)
+                    offset = (
+                        len(delta_token_ids)
+                        - 1
+                        - delta_token_ids[::-1].index(self.tool_call_start_token_id)
+                    )
                     if offset or request.stop:
                         # A grouped delta or stop buffer can put the marker
                         # beyond the text delivered so far.

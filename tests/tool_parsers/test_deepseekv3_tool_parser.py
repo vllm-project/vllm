@@ -151,6 +151,24 @@ class TestDeepSeekV3ToolParser(ToolParserTests):
         assert second.function.name == "read_file"
         assert json.loads(second.function.arguments) == {"path": "notes.txt"}
 
+    def test_open_call_after_complete_call_in_same_delta(self, tool_parser) -> None:
+        deltas = [
+            "<｜tool▁calls▁begin｜>",
+            (
+                "<｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n"
+                '```json\n{"city": "Paris"}\n```<｜tool▁call▁end｜>'
+                "<｜tool▁call▁begin｜>function<｜tool▁sep｜>get_time\n"
+                '```json\n{"zone": "'
+            ),
+            'UTC"}\n```',
+            "<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
+        ]
+
+        result = run_tool_extraction_streaming(tool_parser, deltas)
+        last = result.tool_calls[-1].function
+        assert last.name == "get_time"
+        assert json.loads(last.arguments) == {"zone": "UTC"}
+
     @pytest.mark.parametrize(
         "preamble, buffered",
         [
