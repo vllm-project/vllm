@@ -104,6 +104,8 @@ else:
 class GlmLoopTextMRoPE(SupportsMRoPE):
     """Text-only GLM-5.4: all three MRoPE axes are the token index."""
 
+    supports_linear_text_mrope = True
+
     def get_mrope_input_positions(
         self,
         input_tokens: list[int],

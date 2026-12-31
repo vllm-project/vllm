@@ -1945,6 +1945,16 @@ class SupportsMRoPE(Protocol):
         MRO of your model class.
     """
 
+    supports_linear_text_mrope: ClassVar[bool] = False
+    """
+    A flag that indicates `get_mrope_input_positions` returns sequential
+    positions `arange(len(input_tokens))` in every channel with delta 0
+    whenever `mm_features` is empty. When True, Model Runner V2 computes
+    text-only M-RoPE positions directly on the GPU instead of staging
+    per-request position tables from the host, and omits the host
+    `prefill_positions` table entirely when multimodal inputs are disabled.
+    """
+
     def get_mrope_input_positions(
         self,
         input_tokens: list[int],
