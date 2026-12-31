@@ -1163,6 +1163,7 @@ def test_fp8_chunked_prefill_writes_the_replay_checkpoint(forward_context):
     checkpoint.view(torch.uint8).fill_(127)  # NaN, including in recycled slots.
     state_scale.fill_(float("nan"))
     ref_checkpoint = reference.kv_cache[1]
+    prompt_chunks: list[list[torch.Tensor]] = [[] for _ in range(BATCH)]
     for slot_ids, lengths, resumes in [
         ([3, 1], [2, 5], [False, False]),
         ([4, 3, 2, 1, 0], [33, 4, 17, 1, 0], [False, True, False, True, False]),
@@ -1173,6 +1174,9 @@ def test_fp8_chunked_prefill_writes_the_replay_checkpoint(forward_context):
         slots = torch.tensor(slot_ids, dtype=torch.int32, device="cuda")
         has_state = torch.tensor(resumes, device="cuda")
         starts = _loc(lengths)
+        for slot, chunk in zip(slot_ids, rows.split(lengths), strict=True):
+            if slot != 0:
+                prompt_chunks[slot - 1].append(chunk)
         actual = mixer._replay_prefill(rows.clone(), starts, slots, has_state, None)
         expected = reference._replay_prefill(
             rows.clone(), starts, slots, has_state, None
@@ -1200,8 +1204,15 @@ def test_fp8_chunked_prefill_writes_the_replay_checkpoint(forward_context):
     assert torch.isnan(state_scale[0]).all()
     assert not u_scale.any()
     _, steps = _sequences(HEADS)
+    prompts = [torch.cat(chunks) for chunks in prompt_chunks]
+    windows = _reference("fp8_chunked", HEADS, weights, prompts, steps)
     outs, flushes = _decode(mixer, steps)
-    assert all(torch.isfinite(out).all() for out in outs)
+    # Match FlashInfer's aggregate FP8 smoke-test bound. Decode rounds K,
+    # Q, U and the checkpoint to E4M3, in addition to the prefill stores.
+    for step, (out, window) in enumerate(zip(outs, windows, strict=True)):
+        expected = torch.cat(window).float()
+        relative_error = (out.float() - expected).norm() / expected.norm()
+        assert relative_error <= 2.0**-4, f"FP8 step {step}: {relative_error}"
     assert flushes >= 2
     assert torch.isfinite(state_scale[1:]).all()
     assert u_scale[1:].any()
