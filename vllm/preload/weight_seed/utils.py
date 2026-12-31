@@ -3,8 +3,7 @@
 """Helpers for weight shard seeding (manifest format and fingerprint)."""
 
 from collections.abc import Mapping
-from dataclasses import is_dataclass
-from typing import Any, TypedDict, cast, get_type_hints
+from typing import Any, TypedDict, cast
 
 import torch
 from pydantic import TypeAdapter
@@ -124,20 +123,6 @@ def allocate_storage(storage: Mapping[str, Any], device: torch.device) -> torch.
     return torch.empty(storage["nbytes"], dtype=torch.uint8, device=device)
 
 
-def _unknown_key_fields(
-    cls: type, data: Mapping[str, Any], prefix: str = ""
-) -> list[str]:
-    hints = get_type_hints(cls)
-    unknown: list[str] = []
-    for name, value in data.items():
-        path = f"{prefix}{name}"
-        if name not in hints:
-            unknown.append(path)
-        elif is_dataclass(hints[name]) and isinstance(value, Mapping):
-            unknown.extend(_unknown_key_fields(hints[name], value, f"{path}."))
-    return unknown
-
-
 def seed_mismatches(
     local: WeightCacheKey,
     source: WeightCacheKey,
@@ -179,8 +164,6 @@ def validate_weights_payload(
     cache_config = payload.get("cache_config")
     if not isinstance(cache_config, dict):
         raise ValueError("Seed daemon returned a malformed cache key")
-    if unknown := _unknown_key_fields(WeightCacheKey, cache_config):
-        raise ValueError(f"Unknown WeightCacheKey fields: {sorted(unknown)}")
     source_key = _WEIGHT_CACHE_KEY_ADAPTER.validate_python(cache_config)
     mismatched = seed_mismatches(expected_key, source_key, model, source_model)
     if mismatched:

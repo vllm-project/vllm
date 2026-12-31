@@ -19,22 +19,13 @@ import stat
 import struct
 import tempfile
 from contextlib import suppress
-from dataclasses import dataclass, field, fields, is_dataclass
-from typing import Any, Literal, NamedTuple
+from dataclasses import dataclass, fields, is_dataclass
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple
 
 import torch
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 import vllm.version
-from vllm.config import (
-    AttentionConfig,
-    CacheConfig,
-    EngramConfig,
-    KernelConfig,
-    ModelConfig,
-    ParallelConfig,
-    VllmConfig,
-)
 from vllm.config.utils import normalize_value
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.platforms import current_platform
@@ -46,6 +37,9 @@ from vllm.preload.ipc_backends.serial_utils import (
 )
 from vllm.preload.utils import get_engine_dp_placement
 from vllm.utils.hashing import safe_hash
+
+if TYPE_CHECKING:
+    from vllm.config import ModelConfig, VllmConfig
 
 SOCKET_DIR_TEMPLATE = "vllm_weight_cache_{uid}"
 VAULT_SOCKET_NAME = "vllm_weight_vault.sock"
@@ -101,7 +95,7 @@ def check_ipc_platform_support() -> None:
 
 
 def check_weight_cache_loader_support(
-    vllm_config: VllmConfig, model_config: ModelConfig, *, is_draft: bool
+    vllm_config: "VllmConfig", model_config: "ModelConfig", *, is_draft: bool
 ) -> None:
     """Reject deployments a weight cache loader cannot serve (platform, EPLB, role)."""
     check_ipc_platform_support()
@@ -263,7 +257,7 @@ def _hash_quant_config(quant_config: Any, runtime_quant_config: Any = None) -> s
     return safe_hash(payload.encode(), usedforsecurity=False).hexdigest()
 
 
-def hash_rope_parameters(model_config: ModelConfig) -> str:
+def hash_rope_parameters(model_config: "ModelConfig") -> str:
     """Fingerprint the text RoPE parameters used to construct cached buffers."""
 
     def normalize_numbers(value: Any) -> Any:
@@ -325,7 +319,7 @@ def hash_checkpoint(model: str) -> str | None:
     return hasher.hexdigest()
 
 
-def resolve_checkpoint(model_config: ModelConfig) -> str:
+def resolve_checkpoint(model_config: "ModelConfig") -> str:
     """Identify a checkpoint by its safetensors header hash or fallback path."""
     path = getattr(model_config, "model_weights", None) or model_config.model
     return hash_checkpoint(path) or path
@@ -333,13 +327,14 @@ def resolve_checkpoint(model_config: ModelConfig) -> str:
 
 @dataclass(frozen=True, slots=True)
 class ModelKey:
-    checkpoint: str = ""
-    arch: str = ""
-    revision: str | None = None
-    dtype: str = ""
-    quantization: str | None = None
-    quant_config_hash: str = ""
-    rope_parameters_hash: str = ""
+    __pydantic_config__: ClassVar[dict[str, str]] = {"extra": "forbid"}
+    checkpoint: str
+    arch: str
+    revision: str | None
+    dtype: str
+    quantization: str | None
+    quant_config_hash: str
+    rope_parameters_hash: str
     is_draft: bool = False
     language_model_only: bool = False
     mm_encoder_only: bool = False
@@ -347,7 +342,7 @@ class ModelKey:
 
     @classmethod
     def from_config(
-        cls, model_config: ModelConfig, *, is_draft: bool = False
+        cls, model_config: "ModelConfig", *, is_draft: bool = False
     ) -> "ModelKey":
         hf_config = model_config.hf_config
         mm_config = model_config.multimodal_config
@@ -374,8 +369,9 @@ class ModelKey:
 
 @dataclass(frozen=True, slots=True)
 class ParallelKey:
-    tp_size: int = 1
-    tp_rank: int = 0
+    __pydantic_config__: ClassVar[dict[str, str]] = {"extra": "forbid"}
+    tp_size: int
+    tp_rank: int
     pp_size: int = 1
     pp_rank: int = 0
     dp_size: int = 1
@@ -385,26 +381,21 @@ class ParallelKey:
 
     @classmethod
     def from_config(
-        cls,
-        parallel_config: ParallelConfig,
-        *,
-        dp_size: int | None = None,
-        dp_rank: int | None = None,
-        is_draft: bool = False,
+        cls, vllm_config: "VllmConfig", *, is_draft: bool = False
     ) -> "ParallelKey":
+        parallel_config = vllm_config.parallel_config
         tp_size = parallel_config.tensor_parallel_size
         rank = parallel_config.rank
+        dp_size, dp_rank = get_engine_dp_placement(
+            vllm_config, parallel_config.data_parallel_rank
+        )
         return cls(
             tp_size=tp_size,
             tp_rank=rank % tp_size,
             pp_size=1 if is_draft else parallel_config.pipeline_parallel_size,
             pp_rank=0 if is_draft else rank // tp_size,
-            dp_size=(
-                parallel_config.data_parallel_size if dp_size is None else dp_size
-            ),
-            dp_rank=(
-                parallel_config.data_parallel_rank if dp_rank is None else dp_rank
-            ),
+            dp_size=dp_size,
+            dp_rank=dp_rank,
             enable_expert_parallel=parallel_config.enable_expert_parallel,
             expert_placement_strategy=parallel_config.expert_placement_strategy,
         )
@@ -412,18 +403,17 @@ class ParallelKey:
 
 @dataclass(frozen=True, slots=True)
 class CacheKey:
-    kv_cache_dtype: str = "auto"
-    kv_cache_dtype_skip_layers: tuple[str, ...] = ()
+    __pydantic_config__: ClassVar[dict[str, str]] = {"extra": "forbid"}
+    kv_cache_dtype: str
+    kv_cache_dtype_skip_layers: tuple[str, ...]
     kv_cache_dtype_per_layer: tuple[tuple[int, str], ...] = ()
     sliding_window_cache_dtype: str | None = None
     indexer_kv_dtype: str = "auto"
 
     @classmethod
-    def from_config(
-        cls,
-        cache_config: CacheConfig,
-        attention_config: AttentionConfig | None = None,
-    ) -> "CacheKey":
+    def from_config(cls, vllm_config: "VllmConfig") -> "CacheKey":
+        cache_config = vllm_config.cache_config
+        attention_config = vllm_config.attention_config
         return cls(
             kv_cache_dtype=cache_config.cache_dtype,
             kv_cache_dtype_skip_layers=tuple(
@@ -446,12 +436,14 @@ class KernelKey:
     """Kernel backends pick the processed weight layout (e.g. shuffled or
     repacked), so weights processed for one backend are wrong for another."""
 
+    __pydantic_config__: ClassVar[dict[str, str]] = {"extra": "forbid"}
     moe_backend: str = "auto"
     linear_backend: str = "auto"
     linear_backend_per_quant: tuple[tuple[str, str], ...] = ()
 
     @classmethod
-    def from_config(cls, kernel_config: KernelConfig | None) -> "KernelKey":
+    def from_config(cls, vllm_config: "VllmConfig") -> "KernelKey":
+        kernel_config = vllm_config.kernel_config
         if kernel_config is None:
             return cls()
         return cls(
@@ -465,12 +457,14 @@ class KernelKey:
 
 @dataclass(frozen=True, slots=True)
 class EngramKey:
+    __pydantic_config__: ClassVar[dict[str, str]] = {"extra": "forbid"}
     cpu_offload: bool = False
     dp_shared_memory: bool = False
     embedding_across_dp: bool = False
 
     @classmethod
-    def from_config(cls, engram_config: EngramConfig | None) -> "EngramKey":
+    def from_config(cls, vllm_config: "VllmConfig") -> "EngramKey":
+        engram_config = vllm_config.engram_config
         if engram_config is None:
             return cls()
         return cls(
@@ -478,20 +472,6 @@ class EngramKey:
             dp_shared_memory=bool(engram_config.dp_shared_memory),
             embedding_across_dp=bool(engram_config.embedding_across_dp),
         )
-
-
-def _mismatched_fields(left: Any, right: Any, prefix: str = "") -> list[str]:
-    mismatched: list[str] = []
-    for f in fields(left):
-        a, b = getattr(left, f.name), getattr(right, f.name)
-        if a == b:
-            continue
-        path = f"{prefix}{f.name}"
-        if is_dataclass(a) and is_dataclass(b):
-            mismatched.extend(_mismatched_fields(a, b, f"{path}."))
-        else:
-            mismatched.append(path)
-    return mismatched
 
 
 @dataclass(frozen=True, slots=True)
@@ -502,18 +482,19 @@ class WeightCacheKey:
     cached weights cannot be reused and the engine must load from disk.
     """
 
-    vllm_version: str = ""
-    model: ModelKey = field(default_factory=ModelKey)
-    parallel: ParallelKey = field(default_factory=ParallelKey)
-    cache: CacheKey = field(default_factory=CacheKey)
-    kernel: KernelKey = field(default_factory=KernelKey)
-    engram: EngramKey = field(default_factory=EngramKey)
+    __pydantic_config__: ClassVar[dict[str, str]] = {"extra": "forbid"}
+    vllm_version: str
+    model: ModelKey
+    parallel: ParallelKey
+    cache: CacheKey
+    kernel: KernelKey
+    engram: EngramKey
 
     @classmethod
     def from_vllm_config(
         cls,
-        vllm_config: VllmConfig,
-        model_config: ModelConfig | None = None,
+        vllm_config: "VllmConfig",
+        model_config: "ModelConfig | None" = None,
         *,
         is_draft: bool = False,
     ) -> "WeightCacheKey":
@@ -523,25 +504,30 @@ class WeightCacheKey:
         may mutate hf_config.quantization_config, which would change the hash.
         """
         target_model_config = model_config or vllm_config.model_config
-        parallel_config = vllm_config.parallel_config
-        dp_size, dp_rank = get_engine_dp_placement(
-            vllm_config, parallel_config.data_parallel_rank
-        )
         return cls(
             vllm_version=vllm.version.__version__,
             model=ModelKey.from_config(target_model_config, is_draft=is_draft),
-            parallel=ParallelKey.from_config(
-                parallel_config, dp_size=dp_size, dp_rank=dp_rank, is_draft=is_draft
-            ),
-            cache=CacheKey.from_config(
-                vllm_config.cache_config, vllm_config.attention_config
-            ),
-            kernel=KernelKey.from_config(vllm_config.kernel_config),
-            engram=EngramKey.from_config(vllm_config.engram_config),
+            parallel=ParallelKey.from_config(vllm_config, is_draft=is_draft),
+            cache=CacheKey.from_config(vllm_config),
+            kernel=KernelKey.from_config(vllm_config),
+            engram=EngramKey.from_config(vllm_config),
         )
 
     def mismatched_fields(self, other: "WeightCacheKey") -> list[str]:
-        return _mismatched_fields(self, other)
+        mismatched: list[str] = []
+        for f in fields(self):
+            a, b = getattr(self, f.name), getattr(other, f.name)
+            if a == b:
+                continue
+            if type(a) is type(b) and is_dataclass(a) and not isinstance(a, type):
+                mismatched.extend(
+                    f"{f.name}.{sub.name}"
+                    for sub in fields(a)
+                    if getattr(a, sub.name) != getattr(b, sub.name)
+                )
+            else:
+                mismatched.append(f.name)
+        return mismatched
 
 
 class WeightCacheState(NamedTuple):

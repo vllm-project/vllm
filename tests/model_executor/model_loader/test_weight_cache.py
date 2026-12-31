@@ -1104,13 +1104,50 @@ def test_daemon_keys_dense_dp_ranks_like_the_engine():
     assert get_engine_dp_placement(daemon_config(is_moe=True), dp_rank=3) == (4, 3)
 
 
-def test_weight_cache_key_distinguishes_dp_ranks():
-    from vllm.preload.protocol import EngramKey, ModelKey, ParallelKey, WeightCacheKey
+def _make_cache_key(
+    *,
+    vllm_version: str = "1.2.3",
+    model: Any = None,
+    parallel: Any = None,
+    cache: Any = None,
+    kernel: Any = None,
+    engram: Any = None,
+):
+    from vllm.preload.protocol import (
+        CacheKey,
+        EngramKey,
+        KernelKey,
+        ModelKey,
+        ParallelKey,
+        WeightCacheKey,
+    )
 
-    key = WeightCacheKey(
-        vllm_version="v",
-        model=ModelKey(checkpoint="ckpt", arch="Arch", dtype="bf16"),
-        parallel=ParallelKey(dp_size=16, dp_rank=3, pp_size=2, pp_rank=1),
+    return WeightCacheKey(
+        vllm_version=vllm_version,
+        model=model
+        or ModelKey(
+            checkpoint="ckpt",
+            arch="Arch",
+            revision=None,
+            dtype="bf16",
+            quantization=None,
+            quant_config_hash="qh",
+            rope_parameters_hash="rh",
+        ),
+        parallel=parallel or ParallelKey(tp_size=1, tp_rank=0),
+        cache=cache or CacheKey(kv_cache_dtype="auto", kv_cache_dtype_skip_layers=()),
+        kernel=kernel or KernelKey(),
+        engram=engram or EngramKey(),
+    )
+
+
+def test_weight_cache_key_distinguishes_dp_ranks():
+    from vllm.preload.protocol import EngramKey, ParallelKey
+
+    key = _make_cache_key(
+        parallel=ParallelKey(
+            tp_size=1, tp_rank=0, dp_size=16, dp_rank=3, pp_size=2, pp_rank=1
+        ),
     )
     assert key.mismatched_fields(
         replace(key, parallel=replace(key.parallel, dp_rank=4))
@@ -1129,7 +1166,7 @@ def test_weight_cache_key_distinguishes_dp_ranks():
 def test_weight_cache_key_round_trip_and_payload_validation():
     from dataclasses import asdict
 
-    from pydantic import TypeAdapter
+    from pydantic import ValidationError
 
     from vllm.preload.ipc_backends import serial_utils
     from vllm.preload.protocol import (
@@ -1138,12 +1175,10 @@ def test_weight_cache_key_round_trip_and_payload_validation():
         KernelKey,
         ModelKey,
         ParallelKey,
-        WeightCacheKey,
     )
     from vllm.preload.weight_seed.utils import validate_weights_payload
 
-    key = WeightCacheKey(
-        vllm_version="1.2.3",
+    key = _make_cache_key(
         model=ModelKey(
             checkpoint="ckpt-hash",
             arch="LlamaForCausalLM",
@@ -1152,37 +1187,19 @@ def test_weight_cache_key_round_trip_and_payload_validation():
             quantization="fp8",
             quant_config_hash="qh",
             rope_parameters_hash="rh",
-            is_draft=True,
-            language_model_only=True,
             mm_disabled_modalities=("audio", "image"),
         ),
-        parallel=ParallelKey(
-            tp_size=4,
-            tp_rank=2,
-            pp_size=2,
-            pp_rank=1,
-            dp_size=8,
-            dp_rank=3,
-            enable_expert_parallel=True,
-            expert_placement_strategy="round_robin",
-        ),
+        parallel=ParallelKey(tp_size=4, tp_rank=2, enable_expert_parallel=True),
         cache=CacheKey(
             kv_cache_dtype="fp8",
             kv_cache_dtype_skip_layers=("0", "31"),
             kv_cache_dtype_per_layer=((1, "fp8_e4m3"), (2, "bf16")),
-            sliding_window_cache_dtype="bf16",
-            indexer_kv_dtype="fp8",
         ),
         kernel=KernelKey(
             moe_backend="cutlass",
-            linear_backend="cutlass",
             linear_backend_per_quant=(("fp8", "cutlass"), ("mxfp4", "triton")),
         ),
-        engram=EngramKey(
-            cpu_offload=True,
-            dp_shared_memory=True,
-            embedding_across_dp=True,
-        ),
+        engram=EngramKey(cpu_offload=True),
     )
 
     assert {key: "ok"}[key] == "ok"
@@ -1191,7 +1208,6 @@ def test_weight_cache_key_round_trip_and_payload_validation():
         serial_utils.send_msg(server, key)
         assert serial_utils.recv_msg(client) == key
     wire = json.loads(json.dumps(asdict(key)))
-    assert TypeAdapter(WeightCacheKey).validate_python(wire) == key
 
     def make_payload(cache_config: dict[str, Any], model: str = "org/model") -> dict:
         return {
@@ -1205,19 +1221,52 @@ def test_weight_cache_key_round_trip_and_payload_validation():
 
     validate_weights_payload(make_payload(wire), key, "org/model")
 
-    with pytest.raises(ValueError, match=r"Unknown WeightCacheKey fields: \['extra'\]"):
+    with pytest.raises(ValidationError, match="extra"):
         validate_weights_payload(make_payload({**wire, "extra": 1}), key, "org/model")
+    with pytest.raises(ValidationError, match=r"cache\.future_flag"):
+        validate_weights_payload(
+            make_payload({**wire, "cache": {**wire["cache"], "future_flag": True}}),
+            key,
+            "org/model",
+        )
 
-    bad_nested = {**wire, "cache": {**wire["cache"], "future_flag": True}}
-    with pytest.raises(
-        ValueError,
-        match=r"Unknown WeightCacheKey fields: \['cache\.future_flag'\]",
-    ):
-        validate_weights_payload(make_payload(bad_nested), key, "org/model")
+    # Omitted sub-key or required nested field must fail even on default values.
+    default_key = _make_cache_key()
+    default_wire = json.loads(json.dumps(asdict(default_key)))
+    with pytest.raises(ValidationError, match="cache"):
+        validate_weights_payload(
+            make_payload({k: v for k, v in default_wire.items() if k != "cache"}),
+            default_key,
+            "org/model",
+        )
+    with pytest.raises(ValidationError, match=r"parallel\.tp_size"):
+        validate_weights_payload(
+            make_payload(
+                {
+                    **default_wire,
+                    "parallel": {
+                        k: v
+                        for k, v in default_wire["parallel"].items()
+                        if k != "tp_size"
+                    },
+                }
+            ),
+            default_key,
+            "org/model",
+        )
+    with pytest.raises(ValidationError, match="cache"):
+        validate_weights_payload(
+            make_payload({**wire, "cache": None}), key, "org/model"
+        )
 
-    diff_cache = {**wire, "cache": {**wire["cache"], "kv_cache_dtype": "auto"}}
     with pytest.raises(ValueError, match=r"\['cache\.kv_cache_dtype'\]"):
-        validate_weights_payload(make_payload(diff_cache), key, "org/model")
+        validate_weights_payload(
+            make_payload(
+                {**wire, "cache": {**wire["cache"], "kv_cache_dtype": "auto"}}
+            ),
+            key,
+            "org/model",
+        )
 
     # Model-path fallback: source hashed local safetensors, mirror has no files.
     unhashed_local = replace(key, model=replace(key.model, checkpoint="org/model"))
@@ -1243,7 +1292,9 @@ def test_weight_cache_key_from_vllm_config_and_resolve_checkpoint(tmp_path):
         VllmConfig,
     )
     from vllm.preload.protocol import (
+        CacheKey,
         EngramKey,
+        KernelKey,
         ParallelKey,
         WeightCacheKey,
         resolve_checkpoint,
@@ -1268,19 +1319,15 @@ def test_weight_cache_key_from_vllm_config_and_resolve_checkpoint(tmp_path):
     model_config.model_weights = "s3://bucket/my-model"
     assert resolve_checkpoint(model_config) == "s3://bucket/my-model"
 
-    parallel_config = ParallelConfig(
-        tensor_parallel_size=2,
-        pipeline_parallel_size=2,
-        rank=3,
-    )
-    cache_config = CacheConfig(
-        cache_dtype="fp8",
-        kv_cache_dtype_skip_layers=["0"],
-    )
+    cache_config = CacheConfig(cache_dtype="fp8", kv_cache_dtype_skip_layers=["0"])
     cache_config.resolved_kv_cache_dtype_per_layer = {1: "fp8_e4m3"}
     vllm_config = VllmConfig(
         model_config=model_config,
-        parallel_config=parallel_config,
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2,
+            pipeline_parallel_size=2,
+            rank=3,
+        ),
         cache_config=cache_config,
         attention_config=AttentionConfig(indexer_kv_dtype="fp8"),
         kernel_config=KernelConfig(
@@ -1289,39 +1336,37 @@ def test_weight_cache_key_from_vllm_config_and_resolve_checkpoint(tmp_path):
             linear_backend_per_quant={"fp8": "cutlass"},
         ),
     )
+    vllm_config.parallel_config.enable_expert_parallel = True
+    vllm_config.parallel_config.expert_placement_strategy = "round_robin"
+    vllm_config.engram_config = EngramConfig(
+        cpu_offload=True, dp_shared_memory=None, embedding_across_dp=True
+    )
 
     target_key = WeightCacheKey.from_vllm_config(vllm_config)
     assert target_key.model.checkpoint == "s3://bucket/my-model"
     assert target_key.model.is_draft is False
-    assert target_key.parallel.tp_size == 2
-    assert target_key.parallel.tp_rank == 1
-    assert target_key.parallel.pp_size == 2
-    assert target_key.parallel.pp_rank == 1
-    assert target_key.parallel.enable_expert_parallel is False
-    assert target_key.cache.kv_cache_dtype == "fp8"
-    assert target_key.cache.kv_cache_dtype_skip_layers == ("0",)
-    assert target_key.cache.kv_cache_dtype_per_layer == ((1, "fp8_e4m3"),)
-    assert target_key.cache.indexer_kv_dtype == "fp8"
-    assert target_key.kernel.moe_backend == "triton"
-    assert target_key.kernel.linear_backend == "cutlass"
-    assert target_key.kernel.linear_backend_per_quant == (("fp8", "cutlass"),)
-    assert target_key.engram == EngramKey()
-    assert ParallelKey.from_config(
-        ParallelConfig(
-            enable_expert_parallel=True,
-            expert_placement_strategy="round_robin",
-        )
-    ) == ParallelKey(
+    assert target_key.parallel == ParallelKey(
+        tp_size=2,
+        tp_rank=1,
+        pp_size=2,
+        pp_rank=1,
         enable_expert_parallel=True,
         expert_placement_strategy="round_robin",
     )
-    assert EngramKey.from_config(
-        EngramConfig(
-            cpu_offload=True,
-            dp_shared_memory=None,
-            embedding_across_dp=True,
-        )
-    ) == EngramKey(cpu_offload=True, dp_shared_memory=False, embedding_across_dp=True)
+    assert target_key.cache == CacheKey(
+        kv_cache_dtype="fp8",
+        kv_cache_dtype_skip_layers=("0",),
+        kv_cache_dtype_per_layer=((1, "fp8_e4m3"),),
+        indexer_kv_dtype="fp8",
+    )
+    assert target_key.kernel == KernelKey(
+        moe_backend="triton",
+        linear_backend="cutlass",
+        linear_backend_per_quant=(("fp8", "cutlass"),),
+    )
+    assert target_key.engram == EngramKey(
+        cpu_offload=True, dp_shared_memory=False, embedding_across_dp=True
+    )
 
     draft_key = WeightCacheKey.from_vllm_config(
         vllm_config, model_config, is_draft=True
@@ -1344,7 +1389,7 @@ def test_weight_cache_key_distinguishes_nvfp4_activation_override(
     import torch
 
     from vllm.config.quantization import QuantizationConfigArgs
-    from vllm.preload.protocol import ModelKey, WeightCacheKey
+    from vllm.preload.protocol import ModelKey
     from vllm.utils.hashing import safe_hash
 
     model_config = SimpleNamespace(
@@ -1360,11 +1405,11 @@ def test_weight_cache_key_distinguishes_nvfp4_activation_override(
             quantization_config=hf_quant_config,
         ),
     )
-    static_key = WeightCacheKey(model=ModelKey.from_config(model_config))
+    static_key = _make_cache_key(model=ModelKey.from_config(model_config))
     model_config.quantization_config = QuantizationConfigArgs(
         moe={"activation": "nvfp4_per_token"}
     )
-    per_token_key = WeightCacheKey(model=ModelKey.from_config(model_config))
+    per_token_key = _make_cache_key(model=ModelKey.from_config(model_config))
     assert static_key.mismatched_fields(per_token_key) == ["model.quant_config_hash"]
 
     legacy_hash = (
@@ -1523,7 +1568,7 @@ def test_ipc_cache_key_tracks_skipped_mm_components(
             max_model_len=128,
             **mm_kwargs,
         )
-        return WeightCacheKey(model=ModelKey.from_config(model_config))
+        return _make_cache_key(model=ModelKey.from_config(model_config))
 
     daemon_key = key(**daemon_mm_kwargs)
     assert daemon_key.mismatched_fields(key(**engine_mm_kwargs)) == mismatched_fields
