@@ -189,8 +189,9 @@ def _names_contract(node: ast.ClassDef) -> bool:
     """True if `node` lists the contract among its bases, by name.
 
     By name, not by resolving the import, so a class called `DecodeNumerics`
-    that is not the contract would be counted. Under a warning the cost of being
-    wrong there is one line of output rather than a blocked push.
+    that is not the contract would be counted. The cost of being wrong here is
+    crediting a package whose test does not actually run the contract, never
+    rejecting one that does, which is the side a blocking check must err on.
     """
     for base in node.bases:
         if isinstance(base, ast.Name) and base.id == BASE_CLASS:
@@ -261,7 +262,8 @@ def declarations_in(source: str, where: str) -> tuple[list[str], list[str]]:
 
     Every class in the module counts, including one nested in a function or
     another class, which pytest would not collect. So this can credit a package
-    whose adapter never runs: the direction a warning should be wrong in.
+    whose adapter never runs: the direction a blocking check must be wrong in,
+    never the reverse.
     """
     try:
         tree = ast.parse(source)
