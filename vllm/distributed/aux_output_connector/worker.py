@@ -252,7 +252,7 @@ class _WorkerRequestState:
     finished: bool = False
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, eq=False)
 class PendingAuxOutput:
     """Own one step's R3 snapshot until its asynchronous copy is consumed."""
 

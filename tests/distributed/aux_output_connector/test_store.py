@@ -408,12 +408,11 @@ def test_prefix_cache_reset_drops_the_output_in_flight():
 
     # The next generation's first step arrives before `stale` is consumed.
     worker.begin_step(_metadata(1, [request], {}).metadata)
-    assert worker.process_output(stale) == {}
-
     pending = worker.prepare_output(
         _input_batch(["request"], np.array([0]), np.array([0, 4]))
     )
     pending.enqueue_cpu_copy(np.array([1]), np.array([0]))
+    assert worker.process_output(stale) == {}
     np.testing.assert_array_equal(worker.process_output(pending)["request"].rows, rows)
     worker.close()
 
