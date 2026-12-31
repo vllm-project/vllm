@@ -104,6 +104,8 @@ class KVCacheCoordinator(ABC):
     block_pool_cls: type[BlockPool] = BlockPool
     enable_partial_hash_hits = False
     snapshot_cache: "SnapshotCache | None" = None
+    # Whether the connector can supply the recurrent state a local hit lacks.
+    accepts_kv_only_hits = False
 
     def __init__(
         self,

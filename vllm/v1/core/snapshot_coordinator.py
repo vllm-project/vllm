@@ -196,10 +196,15 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
                 max(0, request.num_computed_tokens - request.num_in_flight_tokens),
                 len(request.block_hashes) * self.hash_block_size,
             )
+            params = request.kv_transfer_params or {}
             if (
-                self.retention_interval is not None
+                self.accepts_kv_only_hits
+                and self.retention_interval is not None
                 and self.snapshot_cache.full_context_ids
-                and request.has_remote_recurrent_state
+                and self.kv_cache_config.has_mamba_layers
+                # Connectors clear do_remote_prefill once they load.
+                and "do_remote_prefill" in params
+                and not params.get("do_remote_decode")
                 and not request.skip_reading_external_kv
                 and request.is_finished()
             ):

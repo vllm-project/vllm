@@ -4825,7 +4825,7 @@ def test_abort_preempted_decode_request_with_output_in_flight():
     """Preemption resets the computed tokens before the last output returns."""
     manager = _make_hybrid_manager(["full", "mamba"], retention_interval=0)
     request = make_request("0", list(range(20)), 16, sha256)
-    request.has_remote_recurrent_state = True
+    request.kv_transfer_params = {"do_remote_prefill": False}
     request.num_in_flight_tokens = 16
     request.status = RequestStatus.FINISHED_ABORTED
     manager.free(request)

@@ -395,6 +395,10 @@ class Scheduler(SchedulerInterface):
         self.hash_block_size = hash_block_size
         self.kv_cache_manager = KVCacheManager(
             enable_snapshot_cache=self.cache_config.enable_snapshot_cache,
+            accepts_kv_only_hits=(
+                self.connector is not None
+                and self.connector.supports_divergent_local_hybrid_hits
+            ),
             kv_cache_config=kv_cache_config,
             max_model_len=self.max_model_len,
             max_in_flight_tokens=vllm_config.max_in_flight_tokens,
@@ -3593,10 +3597,6 @@ class Scheduler(SchedulerInterface):
                     # Count P/D requests on arrival: connector matching is
                     # skipped while all run slots are taken.
                     self._set_kv_fetch_stage(request, KV_FETCH_WAITING_TO_START)
-                    request.has_remote_recurrent_state = (
-                        self.connector.supports_divergent_local_hybrid_hits
-                        and self.has_mamba_layers
-                    )
             if self.collect_stats:
                 request.record_event(EngineCoreEventType.QUEUED)
 
