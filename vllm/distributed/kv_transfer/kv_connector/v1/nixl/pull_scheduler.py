@@ -64,6 +64,8 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             if count > 0:
                 return count, True
 
+        # D->P reuse is only active with bidirectional transfer; otherwise
+        # update_state_after_alloc would not register the receive for it.
         if (
             params is not None
             and params.get("do_remote_decode")
@@ -77,6 +79,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                     "remote_port",
                 )
             )
+            and self.is_bidirectional_kv_xfer_enabled
         ):
             remote_num_tokens = params.get("remote_num_tokens") or 0
             # P may have shortened this turn's prompt in on_new_request.
