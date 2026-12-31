@@ -64,7 +64,7 @@ def test_varlen_conv_and_gdn_graph_replays_changed_state_slots(ssm_dtype):
     output = torch.empty(tokens, value_heads, dim, device=device, dtype=x.dtype)
 
     def forward(conv_state, ssm_state, out):
-        out.zero_()
+        out.fill_(float("nan"))
         q, k, v, g, beta = gdn_prefill_conv(
             x,
             weight,
@@ -136,6 +136,157 @@ def test_varlen_conv_and_gdn_graph_replays_changed_state_slots(ssm_dtype):
         assert torch.isnan(conv[NULL_BLOCK_ID]).all()
         assert torch.isnan(recurrent[NULL_BLOCK_ID]).all()
         assert torch.count_nonzero(output[sum(lengths) :]) == 0
+
+
+@pytest.mark.skipif(
+    not (
+        current_platform.is_device_capability(90)
+        or current_platform.is_device_capability_family(100)
+    ),
+    reason="In-graph varlen GDN checkpoint path requires SM90 or SM100.",
+)
+@pytest.mark.parametrize("ssm_dtype", [torch.float32, torch.bfloat16])
+def test_varlen_gdn_graph_exports_checkpoints_in_place(ssm_dtype):
+    """Captured varlen FULL graph must export APC checkpoints directly into pools."""
+    torch.manual_seed(1)
+    device = "cuda"
+    tokens, heads, value_heads, dim, blocks = 256, 2, 4, 128, 16
+    every_n = 64
+    max_slots = tokens // every_n
+    channels = (2 * heads + value_heads) * dim
+    x = torch.randn(tokens, channels, device=device, dtype=torch.bfloat16) * 0.2
+    weight = torch.randn(channels, 4, device=device, dtype=torch.bfloat16) * 0.1
+    a = torch.randn(tokens, value_heads, device=device, dtype=torch.bfloat16)
+    b = torch.randn_like(a)
+    a_log = torch.zeros(value_heads, device=device)
+    dt_bias = torch.zeros(value_heads, device=device)
+
+    qsl = torch.tensor([0, 64, 128, 192, 256], dtype=torch.int32, device=device)
+    slots = torch.tensor([1, 2, 3, 4], dtype=torch.int32, device=device)
+    has_state = torch.zeros(4, dtype=torch.bool, device=device)
+    ckpt_cu_starts = torch.tensor([0, 1, 2, 3, 4], dtype=torch.int64, device=device)
+    ckpt_slots = torch.full((max_slots,), -1, dtype=torch.int64, device=device)
+    ckpt_offsets = torch.zeros(4, dtype=torch.int32, device=device)
+    ckpt_state_idx = torch.full((4,), NULL_BLOCK_ID, dtype=torch.int32, device=device)
+
+    conv = torch.randn(blocks, channels, 3, device=device, dtype=torch.bfloat16)
+    recurrent = (
+        torch.randn(blocks, value_heads, dim, dim, device=device, dtype=ssm_dtype)
+        * 0.01
+    )
+    conv[NULL_BLOCK_ID] = float("nan")
+    recurrent[NULL_BLOCK_ID] = float("nan")
+    output = torch.empty(tokens, value_heads, dim, device=device, dtype=x.dtype)
+    exporter = MambaPrefillCheckpointExporter(state_len=3)
+    ckpt_meta = MambaPrefillCheckpointMetadata(
+        checkpoint_offsets=ckpt_offsets,
+        state_indices=ckpt_state_idx,
+    )
+
+    def forward(conv_state, ssm_state, out):
+        out.fill_(float("nan"))
+        q, k, v, g, beta = gdn_prefill_conv(
+            x,
+            weight,
+            conv_state,
+            qsl,
+            slots,
+            has_state,
+            a,
+            b,
+            a_log,
+            dt_bias,
+            heads,
+            dim,
+            output_g_exp=True,
+        )
+        padding = (torch.arange(tokens, device=device) >= qsl[-1]).view(-1, 1, 1)
+        k.masked_fill_(padding, float("nan"))
+        v.masked_fill_(padding, float("nan"))
+        fi_chunk_gated_delta_rule(
+            q=q.unsqueeze(0),
+            k=k.unsqueeze(0),
+            v=v.unsqueeze(0),
+            g=g.unsqueeze(0),
+            beta=beta.unsqueeze(0),
+            initial_state=ssm_state,
+            output_final_state=True,
+            cu_seqlens=qsl,
+            use_qk_l2norm_in_kernel=False,
+            use_cp=False,
+            state_checkpoints=ssm_state,
+            checkpoint_cu_starts=ckpt_cu_starts,
+            checkpoint_every_n_tokens=every_n,
+            checkpoint_state_indices=ckpt_slots,
+            state_indices=torch.where(has_state, slots, -1),
+            output_state_indices=slots.masked_fill(slots == NULL_BLOCK_ID, -1),
+            output=out,
+            padded_varlen=True,
+        )
+        exporter.export(
+            ckpt_meta,
+            raw_qkv=x,
+            conv_state=conv_state,
+            cu_seqlens=qsl,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        forward(conv, recurrent, output)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        forward(conv, recurrent, output)
+
+    for lengths, state_slots, initial, ckpts in [
+        ([150, 70, 0, 0], [5, 6, 0, 0], [False, False, False, False], {0: (128, 10)}),
+        (
+            [80, 90, 20, 0],
+            [7, 8, 9, 0],
+            [True, False, True, False],
+            {0: (64, 11), 1: (64, 12)},
+        ),
+        ([17, 23, 0, 0], [5, 6, 0, 0], [True, True, False, False], {}),
+        ([0, 0, 0, 0], [0, 0, 0, 0], [False] * 4, {}),
+    ]:
+        qsl[1:] = torch.tensor(lengths, device=device, dtype=torch.int32).cumsum(0)
+        slots.copy_(torch.tensor(state_slots, device=device, dtype=torch.int32))
+        has_state.copy_(torch.tensor(initial, device=device, dtype=torch.bool))
+        cu = [0]
+        for length in lengths:
+            cu.append(cu[-1] + length // every_n)
+        c_slots = [-1] * max_slots
+        c_offs = [0] * 4
+        c_idx = [NULL_BLOCK_ID] * 4
+        for row, (off, blk) in ckpts.items():
+            c_slots[cu[row] + off // every_n - 1] = blk
+            c_offs[row] = off
+            c_idx[row] = blk
+            conv[blk].fill_(float("nan"))
+            recurrent[blk].fill_(float("nan"))
+        ckpt_cu_starts.copy_(torch.tensor(cu, device=device, dtype=torch.int64))
+        ckpt_slots.copy_(torch.tensor(c_slots, device=device, dtype=torch.int64))
+        ckpt_offsets.copy_(torch.tensor(c_offs, device=device, dtype=torch.int32))
+        ckpt_state_idx.copy_(torch.tensor(c_idx, device=device, dtype=torch.int32))
+
+        ref_conv, ref_recurrent = conv.clone(), recurrent.clone()
+        ref_out = torch.empty_like(output)
+        forward(ref_conv, ref_recurrent, ref_out)
+        graph.replay()
+
+        torch.testing.assert_close(output, ref_out, rtol=0, atol=0)
+        torch.testing.assert_close(conv, ref_conv, rtol=0, atol=0, equal_nan=True)
+        torch.testing.assert_close(
+            recurrent, ref_recurrent, rtol=0, atol=0, equal_nan=True
+        )
+        assert torch.isfinite(output).all()
+        assert torch.count_nonzero(output[sum(lengths) :]) == 0
+        for _, (_, blk) in ckpts.items():
+            assert torch.isfinite(conv[blk]).all()
+            assert torch.isfinite(recurrent[blk]).all()
+        assert torch.isnan(conv[NULL_BLOCK_ID]).all()
+        assert torch.isnan(recurrent[NULL_BLOCK_ID]).all()
 
 
 def test_flashinfer_gdn_prefill_passes_cu_seqlens_through(monkeypatch):

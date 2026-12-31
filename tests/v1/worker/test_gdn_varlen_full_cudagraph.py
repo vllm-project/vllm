@@ -309,7 +309,7 @@ def test_build_unified_varlen_masks_inactive_padding_rows(
 @pytest.mark.parametrize(
     "reason",
     [
-        "apc_checkpoints",
+        "pure_decode",
         "exceeds_max_bs",
         "exceeds_max_tokens",
         "not_full_mode",
@@ -329,7 +329,9 @@ def test_build_unified_varlen_fallback_conditions(
         max_cudagraph_capture_size=64,
         max_num_seqs=4,
     )
-    if reason == "exceeds_max_bs":
+    if reason == "pure_decode":
+        batch = BatchSpec(seq_lens=[32, 32], query_lens=[1, 1])
+    elif reason == "exceeds_max_bs":
         batch = BatchSpec(seq_lens=[16] * 5, query_lens=[4] * 5)
     elif reason == "exceeds_max_tokens":
         batch = BatchSpec(seq_lens=[80], query_lens=[80])
@@ -337,18 +339,66 @@ def test_build_unified_varlen_fallback_conditions(
         batch = BatchSpec(seq_lens=[32, 32], query_lens=[32, 1])
 
     common = create_common_attn_metadata(batch, BLOCK_SIZE, DEVICE)
-    if reason == "apc_checkpoints":
-        common = common.replace(mamba_prefill_checkpoints={0: (64, 41)})
+    if reason == "pure_decode":
+        common = common.replace(
+            is_prefilling=torch.tensor([False, False], dtype=torch.bool)
+        )
 
     meta = builder.build(0, common)
     assert meta.unified_varlen_full_cg is False
+    if reason == "pure_decode":
+        assert meta.num_decodes == 2
+        assert meta.num_prefills == 0
+
+
+def test_build_unified_varlen_exports_apc_checkpoints_in_graph(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    builder = _create_qwen_builder(
+        monkeypatch,
+        max_cudagraph_capture_size=256,
+        max_num_seqs=4,
+        enable_prefix_caching=True,
+    )
+    batch = BatchSpec(seq_lens=[150, 32, 0, 0], query_lens=[150, 32, 0, 0])
+    common = create_common_attn_metadata(batch, BLOCK_SIZE, DEVICE).replace(
+        mamba_prefill_checkpoints={0: (128, 41)}
+    )
+
+    meta = builder.build(0, common)
+    assert meta.unified_varlen_full_cg is True
+    assert meta.checkpoint is not None
+    assert meta.flashinfer_checkpoint_plan is not None
+    assert meta.flashinfer_checkpoint_plan.every_n_tokens == 64
+    assert meta.flashinfer_checkpoint_plan.num_checkpoints == 1
+    assert meta.flashinfer_checkpoint_plan.cu_starts.tolist() == [0, 2, 2, 2, 2]
+    assert meta.flashinfer_checkpoint_plan.slots is not None
+    assert meta.flashinfer_checkpoint_plan.slots.tolist() == [-1, 41]
+    assert meta.checkpoint.checkpoint_offsets.tolist() == [128, 0, 0, 0]
+    assert meta.checkpoint.state_indices.tolist() == [
+        41,
+        NULL_BLOCK_ID,
+        NULL_BLOCK_ID,
+        NULL_BLOCK_ID,
+    ]
+    assert (
+        meta.flashinfer_checkpoint_plan.cu_starts.data_ptr()
+        == builder.varlen_ckpt_cu_starts.data_ptr()
+    )
+    assert (
+        meta.flashinfer_checkpoint_plan.slots.data_ptr()
+        == builder.varlen_ckpt_slots.data_ptr()
+    )
 
 
 def test_build_unified_varlen_treats_empty_checkpoints_dict_as_no_checkpoints(
     monkeypatch: pytest.MonkeyPatch,
 ):
     builder = _create_qwen_builder(
-        monkeypatch, max_cudagraph_capture_size=64, max_num_seqs=4
+        monkeypatch,
+        max_cudagraph_capture_size=64,
+        max_num_seqs=4,
+        enable_prefix_caching=True,
     )
     batch = BatchSpec(seq_lens=[32, 32], query_lens=[32, 1])
     common = create_common_attn_metadata(batch, BLOCK_SIZE, DEVICE).replace(
@@ -357,6 +407,9 @@ def test_build_unified_varlen_treats_empty_checkpoints_dict_as_no_checkpoints(
 
     meta = builder.build(0, common)
     assert meta.unified_varlen_full_cg is True
+    assert meta.flashinfer_checkpoint_plan is not None
+    assert meta.flashinfer_checkpoint_plan.num_checkpoints == 0
+    assert meta.flashinfer_checkpoint_plan.cu_starts.tolist() == [0, 0, 0]
 
 
 @pytest.mark.parametrize("enable_prefix_caching", [False, True])

@@ -134,8 +134,8 @@ def test_qwen_gdn_varlen_full_graph_apc_and_wake(vllm_runner):
             hot = comparable(hot_requests)
             if mode == CUDAGraphMode.FULL:
                 assert steps(llm, mode, "prefill") > full_before
-                # Every chunk fits a graph; checkpoint export needs eager.
-                assert steps(llm, CUDAGraphMode.NONE, "prefill") > eager_before
+                # Checkpoint-export prefills now replay FULL graphs in-graph.
+                assert steps(llm, CUDAGraphMode.NONE, "prefill") == eager_before
                 llm.sleep(level=1)
                 llm.wake_up(tags=["weights"])
                 llm.wake_up(tags=["kv_cache"])
