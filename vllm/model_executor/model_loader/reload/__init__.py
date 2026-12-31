@@ -31,6 +31,7 @@ __all__ = [
     "maybe_rewrap_lora",
     "maybe_unwrap_lora",
     "start_reload",
+    "unwrapped_lora",
     "weight_update_active",
 ]
 
@@ -45,6 +46,7 @@ from .lifecycle import (
     maybe_rewrap_lora,
     maybe_unwrap_lora,
     start_reload,
+    unwrapped_lora,
     weight_update_active,
 )
 from .plan import (
