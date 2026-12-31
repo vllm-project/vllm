@@ -19,7 +19,7 @@ from vllm.model_executor.layers.linear import (
     LinearMethodBase,
     register_weight_loader_v2_supported_method,
 )
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import retire_parameter, set_weight_attrs
 
 logger = init_logger(__name__)
 
@@ -148,7 +148,7 @@ class InputHadamardLinearMethod(LinearMethodBase):
                         "The checkpoint did not provide the input_rotation of an "
                         "online-rotated layer."
                     )
-                del layer.input_rotation
+                retire_parameter(layer, "input_rotation")
         self.quant_method.process_weights_after_loading(layer)
         layer.input_hadamard_fused = isinstance(
             self.quant_method, InputHadamardFusable
