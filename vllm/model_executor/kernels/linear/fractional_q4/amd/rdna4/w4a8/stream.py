@@ -4,6 +4,7 @@ import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import torch
 from flydsl.expr import const_expr, range_constexpr
 
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
@@ -22,18 +23,20 @@ from ..common import (
     _load,
     _load_f16,
     _nibbles,
+    _w4a8_args,
     _wmma_iu4,
 )
-from ..types import GROUP, segment_groups
+from ..types import GROUP, StreamConfig, segment_groups
 
 
 @functools.cache
-def _build_stream(_device, K: int, rows: int, tiles: int, waves: int, hint: int):
+def _build_stream(_device, K: int, cfg: StreamConfig):
     """Stream each weight once from memory for a band of up to `rows` rows.
 
     A wave owns `tiles` blocks of 16 outputs. `waves` waves split K at segment
     boundaries and add their parts through LDS.
     """
+    rows, tiles, waves, hint = cfg.rows, cfg.tiles, cfg.waves, cfg.hint
     G = K // GROUP
     SEG = segment_groups(G)
     SEGS = G // SEG
@@ -45,9 +48,11 @@ def _build_stream(_device, K: int, rows: int, tiles: int, waves: int, hint: int)
     ROWS_LANE = rows if DOT else 8
     THREADS = 32 * waves
     COLS = 16 * tiles
+    op_kind = "dot" if DOT else "wmma"
+    kname = f"gfx12_w4a8_stream_{op_kind}_k{K}_{rows}x{COLS}_w{waves}_h{hint}"
 
-    @flyc.kernel
-    def glimmer_int4_w4a8_stream(
+    @flyc.kernel(name=kname)
+    def _rdna4_w4a8_stream(
         qx: fx.Tensor,
         xs: fx.Tensor,
         sx: fx.Tensor,
@@ -252,8 +257,19 @@ def _build_stream(_device, K: int, rows: int, tiles: int, waves: int, hint: int)
         grid_m: fx.Int32,
         stream: fx.Stream,
     ):
-        glimmer_int4_w4a8_stream(qx, xs, sx, qw, ws, off, out, m, n).launch(
+        _rdna4_w4a8_stream(qx, xs, sx, qw, ws, off, out, m, n).launch(
             grid=(grid_n, grid_m), block=(THREADS,), stream=stream
         )
 
     return functools.partial(_run_compiled, launch)
+
+
+def w4a8_stream(qx, xs, sx, qw, ws, off, out, cfg: StreamConfig):
+    (m, k), n = qx.shape, ws.shape[0]
+    launch = _build_stream(qx.device, k, cfg)
+    launch(
+        *_w4a8_args(qx, xs, sx, qw, ws, off, out),
+        n // (16 * cfg.tiles),
+        -(-m // cfg.rows),
+        torch.cuda.current_stream(qx.device),
+    )

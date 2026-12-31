@@ -4,6 +4,7 @@ import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import torch
 from flydsl.expr import const_expr, range_constexpr
 
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
@@ -24,6 +25,7 @@ from ..common import (
     _load_f16_raw,
     _nibbles,
     _uniform,
+    _w4a8_args,
     _wmma_iu4_ab,
     _wmma_iu8,
 )
@@ -613,3 +615,14 @@ def _build_weight_lds(_device, K: int, cfg: WeightLdsConfig):
         ).launch(grid=(grid_m * grid_n,), block=(THREADS,), stream=stream)
 
     return functools.partial(_run_compiled, launch)
+
+
+def w4a8_weight_lds(qx, xs, sx, qw, ws, off, out, cfg: WeightLdsConfig):
+    (m, k), n = qx.shape, ws.shape[0]
+    launch = _build_weight_lds(qx.device, k, cfg)
+    launch(
+        *_w4a8_args(qx, xs, sx, qw, ws, off, out.view(torch.int32)),
+        -(-m // cfg.bm),
+        -(-n // cfg.bn),
+        torch.cuda.current_stream(qx.device),
+    )

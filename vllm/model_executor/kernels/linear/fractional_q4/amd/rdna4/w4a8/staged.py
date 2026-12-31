@@ -4,6 +4,7 @@ import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import torch
 from flydsl.expr import const_expr, range_constexpr
 
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
@@ -20,28 +21,20 @@ from ..common import (
     _load,
     _load_f16,
     _nibbles,
+    _w4a8_args,
     _wmma_iu4,
 )
-from ..types import GROUP, segment_groups
+from ..types import GROUP, StagedConfig, segment_groups
 
 
 @functools.cache
-def _build_staged(
-    _device,
-    K: int,
-    tiles: int,
-    rows: int = 64,
-    bands: int = 2,
-    wave_tiles: int = 2,
-    hint: int = 0,
-    double_buffer: bool = True,
-    tail: bool = False,
-):
+def _build_staged(_device, K: int, cfg: StagedConfig, tail: bool):
     """Stage each K256 group through shared LDS and preserve FP32 group order."""
     G = K // GROUP
     SEG = segment_groups(G)
     SEGS = G // SEG
-    ROWS, BANDS, WAVE_TILES = rows, bands, wave_tiles
+    ROWS, BANDS, WAVE_TILES = cfg.rows, cfg.bands, cfg.wave_tiles
+    tiles, hint, double_buffer = cfg.tiles, cfg.hint, cfg.double_buffer
     ROW_GROUPS = ROWS // (16 * BANDS)
     assert ROWS % (16 * BANDS) == 0 and tiles % WAVE_TILES == 0
     WAVES = ROW_GROUPS * (tiles // WAVE_TILES)
@@ -52,9 +45,13 @@ def _build_staged(
     X_COPIES, W_COPIES = (ROWS // 4) // WAVES, tiles * 4 // WAVES
     BUFFERS = 2 if double_buffer else 1
     assert BUFFERS * BUF_DW * 4 <= 64 * 1024
+    kname = (
+        f"gfx12_w4a8_staged_k{K}_{ROWS}x{16 * tiles}_b{BANDS}_wt{WAVE_TILES}"
+        f"_buf{BUFFERS}_h{hint}_tail{int(tail)}"
+    )
 
-    @flyc.kernel
-    def glimmer_int4_w4a8_staged(
+    @flyc.kernel(name=kname)
+    def _rdna4_w4a8_staged(
         qx: fx.Tensor,
         xs: fx.Tensor,
         sx: fx.Tensor,
@@ -242,8 +239,19 @@ def _build_staged(
         stream: fx.Stream,
     ):
         # Bands of one weight block run together, so its bytes stay in L2.
-        glimmer_int4_w4a8_staged(qx, xs, sx, qw, ws, off, out, m, n).launch(
+        _rdna4_w4a8_staged(qx, xs, sx, qw, ws, off, out, m, n).launch(
             grid=(grid_m, grid_n), block=(THREADS,), stream=stream
         )
 
     return functools.partial(_run_compiled, launch)
+
+
+def w4a8_staged(qx, xs, sx, qw, ws, off, out, cfg: StagedConfig):
+    (m, k), n = qx.shape, ws.shape[0]
+    launch = _build_staged(qx.device, k, cfg, n % (16 * cfg.tiles) != 0)
+    launch(
+        *_w4a8_args(qx, xs, sx, qw, ws, off, out),
+        -(-m // cfg.rows),
+        -(-n // (16 * cfg.tiles)),
+        torch.cuda.current_stream(qx.device),
+    )

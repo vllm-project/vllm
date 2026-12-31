@@ -6,6 +6,7 @@ import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import torch
 from flydsl.expr import const_expr, range_constexpr
 
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
@@ -23,12 +24,13 @@ from ..common import (
     _sload1,
     _sload4,
     _uniform,
+    _w4a8_args,
 )
 from ..types import GROUP, DecodeDotConfig, segment_groups
 
 
 @functools.cache
-def _build_m1_dot4(
+def _build_decode_dot(
     _device,
     K: int,
     cfg: DecodeDotConfig,
@@ -54,10 +56,10 @@ def _build_m1_dot4(
     THREADS = 32 * WAVES
     HAS_TOTAL = SEGS > 1
     CELLS = STRIPS * rows
-    kname = f"glimmer_v4_m1dot4_k{K}_r{rows}_bn{bn}_d{depth}_h{hint}"
+    kname = f"gfx12_w4a8_decode_dot_k{K}_r{rows}_bn{bn}_d{depth}_h{hint}"
 
     @flyc.kernel(name=kname, known_block_size=[THREADS, 1, 1])
-    def glimmer_v4_m1_dot4(
+    def _rdna4_w4a8_decode_dot(
         qx: fx.Tensor,
         xs: fx.Tensor,
         sx: fx.Tensor,
@@ -153,8 +155,8 @@ def _build_m1_dot4(
                     _sload1(sp, _uniform(s_row_dw[r] + g_val))
                     for r in range_constexpr(rows)
                 ]
-                ws_raw = None
-                off_raw = None
+                ws_raw = []
+                off_raw = []
 
                 for k32 in range_constexpr(8):
                     # Wave-uniform SMEM activation loads (`<= 128`-bit ONLY,
@@ -266,8 +268,18 @@ def _build_m1_dot4(
         grid_n: fx.Int32,
         stream: fx.Stream,
     ):
-        glimmer_v4_m1_dot4(qx, xs, sx, qw, ws, off, out, m, n).launch(
+        _rdna4_w4a8_decode_dot(qx, xs, sx, qw, ws, off, out, m, n).launch(
             grid=(grid_n,), block=(THREADS,), stream=stream
         )
 
     return functools.partial(_run_compiled, launch)
+
+
+def w4a8_decode_dot(qx, xs, sx, qw, ws, off, out, cfg: DecodeDotConfig):
+    k, n = qx.shape[1], ws.shape[0]
+    launch = _build_decode_dot(qx.device, k, cfg)
+    launch(
+        *_w4a8_args(qx, xs, sx, qw, ws, off, out),
+        -(-n // cfg.bn),
+        torch.cuda.current_stream(qx.device),
+    )

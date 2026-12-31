@@ -3,8 +3,7 @@
 
 from .types import (
     DecodeDotConfig,
-    DecodeLdsConfig,
-    DecodeRegConfig,
+    DecodeWmmaConfig,
     StagedConfig,
     StreamConfig,
     W4A16Config,
@@ -13,8 +12,6 @@ from .types import (
 
 
 def run(config, x, prepared, peak=None):
-    import torch
-
     qw, ws, off = prepared
     if type(config) is W4A16Config:
         from .w4a16.wmma import w4a16
@@ -28,59 +25,20 @@ def run(config, x, prepared, peak=None):
         from ..rdna3.w4a8.quantize import act_quant as quant_from_peak
 
         qx, xs, sx = quant_from_peak(x, peak=peak)
-    m, k = x.shape
-    n = ws.shape[0]
-    out = x.new_empty((m, n))
-    stream = torch.cuda.current_stream()
-    flat = out.view(-1)
-    if type(config) in (WeightLdsConfig, DecodeRegConfig, DecodeLdsConfig):
-        flat = flat.view(torch.int32)
-    args = (
-        qx.view(-1).view(torch.int32),
-        xs,
-        sx.view(-1),
-        qw.view(-1).view(torch.int32),
-        ws.view(-1),
-        off.view(-1),
-        flat,
-        m,
-        n,
-    )
-    if type(config) in (DecodeDotConfig, DecodeLdsConfig, DecodeRegConfig):
-        if type(config) is DecodeDotConfig:
-            from .w4a8.decode_dot import _build_m1_dot4 as build
-        elif type(config) is DecodeLdsConfig:
-            from .w4a8.decode_lds import _build_m16_lds_x as build
-        else:
-            from .w4a8.decode_register import _build_m16_reg as build
-        build(x.device, k, config)(*args, -(-n // config.bn), stream)
+
+    if type(config) is DecodeDotConfig:
+        from .w4a8.decode_dot import w4a8_decode_dot as launch
+    elif type(config) is DecodeWmmaConfig:
+        from .w4a8.decode_wmma import w4a8_decode_wmma as launch
     elif type(config) is WeightLdsConfig:
-        from .w4a8.weight_lds import _build_weight_lds
-
-        _build_weight_lds(x.device, k, config)(
-            *args, -(-m // config.bm), -(-n // config.bn), stream
-        )
+        from .w4a8.weight_lds import w4a8_weight_lds as launch
     elif type(config) is StagedConfig:
-        from .w4a8.staged import _build_staged
-
-        columns = 16 * config.tiles
-        _build_staged(
-            x.device,
-            k,
-            config.tiles,
-            config.rows,
-            config.bands,
-            config.wave_tiles,
-            config.hint,
-            config.double_buffer,
-            n % columns != 0,
-        )(*args, -(-m // config.rows), -(-n // columns), stream)
+        from .w4a8.staged import w4a8_staged as launch
     elif type(config) is StreamConfig:
-        from .w4a8.stream import _build_stream
-
-        _build_stream(
-            x.device, k, config.rows, config.tiles, config.waves, config.hint
-        )(*args, n // (16 * config.tiles), -(-m // config.rows), stream)
+        from .w4a8.stream import w4a8_stream as launch
     else:
         raise ValueError(f"Unsupported RDNA4 schedule {config}")
+
+    out = x.new_empty((x.shape[0], ws.shape[0]))
+    launch(qx, xs, sx, qw, ws, off, out, config)
     return out

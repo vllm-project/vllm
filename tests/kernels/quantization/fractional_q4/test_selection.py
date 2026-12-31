@@ -20,6 +20,10 @@ from vllm.model_executor.kernels.linear.fractional_q4.amd.rdna3.types import (
     W4A16WmmaConfig,
     WmmaConfig,
 )
+from vllm.model_executor.kernels.linear.fractional_q4.amd.rdna4.types import (
+    DecodeWmmaConfig,
+    WeightLdsConfig,
+)
 from vllm.model_executor.kernels.linear.fractional_q4.amd.schedule import (
     FractionalQ4RowSplitConfig,
     Schedule,
@@ -124,10 +128,6 @@ def test_unvalidated_rdna4_uses_checkpoint_layout():
 
 
 def test_r9700_tp_tile_requires_tp2():
-    from vllm.model_executor.kernels.linear.fractional_q4.amd.rdna4.types import (
-        WeightLdsConfig,
-    )
-
     def pick(tp):
         return select_schedule(
             "gfx1201",
@@ -185,6 +185,31 @@ def test_gfx1151_pins_are_reachable():
     for (n, k), entries in gfx1151._TILES.items():
         for bound, config in entries:
             assert _pick("gfx1151", bound, n, k, 8) is config
+
+
+@pytest.mark.parametrize(
+    "n, k, expected",
+    [
+        (6656, 4096, DecodeWmmaConfig(waves_n=4, stage_x=True, prefetch_depth=2)),
+        (6656, 19968, DecodeWmmaConfig(waves_n=2)),
+        (8704, 6656, DecodeWmmaConfig(waves_n=2)),
+    ],
+)
+def test_gfx1201_decode_wmma_boundaries(n, k, expected):
+    assert expected.bn == 64
+    for m in (3, 16):
+        assert _pick("gfx1201", m, n, k, 8) == expected
+        assert _pick("gfx1201", m, n, k, 8, tp_size=2) == expected
+        assert not isinstance(_pick("gfx1201", m, n, k, 8, tp_size=3), DecodeWmmaConfig)
+    for m in (2, 17):
+        assert not isinstance(_pick("gfx1201", m, n, k, 8), DecodeWmmaConfig)
+
+
+def test_gfx1201_decode_wmma_rejects_incompatible_loads():
+    with pytest.raises(ValueError, match="staged"):
+        DecodeWmmaConfig(waves_n=4, stage_x=True)
+    with pytest.raises(ValueError, match="register"):
+        DecodeWmmaConfig(waves_n=2, prefetch_depth=2)
 
 
 def test_gfx1201_measured_tiles_are_reachable():

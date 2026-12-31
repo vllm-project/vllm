@@ -53,31 +53,42 @@ class W4A16Config:
 
 
 @dataclass(frozen=True, kw_only=True)
-class DecodeConfig:
-    rows: int = 16
+class DecodeDotConfig:
+    rows: int
     bn: int = 64
     hint: int = 1
-
-
-@dataclass(frozen=True, kw_only=True)
-class DecodeDotConfig(DecodeConfig):
     depth: int = 3
 
 
 @dataclass(frozen=True, kw_only=True)
-class DecodeLdsConfig(DecodeConfig):
-    depth: int = 2
+class DecodeWmmaConfig:
+    """Decode up to 16 rows, with direct or LDS-staged activation loads."""
 
+    waves_n: int
+    stage_x: bool = False
+    prefetch_depth: int = 1
+    hint: int = 1
 
-@dataclass(frozen=True, kw_only=True)
-class DecodeRegConfig(DecodeConfig):
-    pass
+    @property
+    def tiles_n(self) -> int:
+        # A direct load feeds both 16-column tiles in a packed weight strip.
+        return 1 if self.stage_x else 2
+
+    @property
+    def bn(self) -> int:
+        return 16 * self.tiles_n * self.waves_n
+
+    def __post_init__(self):
+        if self.stage_x:
+            if self.waves_n not in (2, 4, 8) or self.prefetch_depth not in (2, 3):
+                raise ValueError("Invalid staged decode WMMA geometry")
+        elif self.waves_n not in (1, 2) or self.prefetch_depth != 1:
+            raise ValueError("Invalid register decode WMMA geometry")
 
 
 Rdna4Config = (
     DecodeDotConfig
-    | DecodeRegConfig
-    | DecodeLdsConfig
+    | DecodeWmmaConfig
     | StagedConfig
     | WeightLdsConfig
     | StreamConfig

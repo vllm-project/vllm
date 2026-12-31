@@ -4,8 +4,7 @@
 from ..rdna4.types import (
     GROUP,
     DecodeDotConfig,
-    DecodeLdsConfig,
-    DecodeRegConfig,
+    DecodeWmmaConfig,
     StagedConfig,
     StreamConfig,
     W4A16Config,
@@ -289,9 +288,9 @@ def select_schedule(m: int, n: int, k: int, bits: int, *, arch: str, tp_size: in
         return DecodeDotConfig(rows=m)
     if 3 <= m <= 16:
         if (n, k) == (6656, 4096):
-            return DecodeLdsConfig()
+            return DecodeWmmaConfig(waves_n=4, stage_x=True, prefetch_depth=2)
         if (n, k) in {(6656, 19968), (8704, 6656)}:
-            return DecodeRegConfig()
+            return DecodeWmmaConfig(waves_n=2)
     measured = (
         _r9700_measured_tile(m, n, k)
         if ((n, k) in _TP2_FIRST_K3_ROW) == (tp_size == 2)

@@ -17,6 +17,7 @@ rows run with it:
 """
 
 import flydsl.expr as fx
+import torch
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import gpu, llvm
 from flydsl._mlir.dialects import math as fmath
@@ -206,3 +207,18 @@ def _wmma_iu4_ab(w2, x2, acc, signed_x: bool):
         v8, a_v, b_v, acc.ir_value(), sign_a=False, sign_b=signed_x, clamp=False
     )
     return fx.Vector(res, shape=8, dtype=fx.Int32)
+
+
+def _w4a8_args(qx, xs, sx, qw, ws, off, out):
+    """Flat buffers shared by the W4A8 launchers. Out uses the kernel's store type."""
+    return (
+        qx.view(-1).view(torch.int32),
+        xs,
+        sx.view(-1),
+        qw.view(-1).view(torch.int32),
+        ws.view(-1),
+        off.view(-1),
+        out.view(-1),
+        qx.shape[0],
+        ws.shape[0],
+    )
