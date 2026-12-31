@@ -85,7 +85,7 @@ def _fake_worker(
         wrapper.sent_fields.append(message_fields)
 
     wrapper.send_notify = send_notify
-    wrapper.waiting_for_transfer_complete = lambda statuses: (
+    wrapper.waiting_for_transfer_complete = lambda statuses, fail_fast=True: (
         wrapper.waited_statuses.append(list(statuses))
     )
     wrapper._mark_transfer_terminal_locked = lambda transfer_id: None

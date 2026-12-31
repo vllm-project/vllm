@@ -574,9 +574,28 @@ class MoRIIOWriter:
 
         for target, target_engine_id in zip(targets, engine_ids):
             # Get or create sessions
-            sessions, remote_moriio_meta = self.worker._get_built_session(
-                target_engine_id
-            )
+            try:
+                sessions, remote_moriio_meta = self.worker._get_built_session(
+                    target_engine_id
+                )
+            except KeyError:
+                # The peer's cached handshake metadata was invalidated by a
+                # transport failure while this task was queued (a failed
+                # sibling transfer on the same peer dropped it, see
+                # _invalidate_peer). Nothing has been posted for this request
+                # yet, so fail it cleanly: without this the KeyError only
+                # freed the blocks and the consumer waited for a write_done
+                # that would never come.
+                logger.error(
+                    "Failing the KV transfer of request %s: the cached "
+                    "handshake state with %s was invalidated by a transport "
+                    "failure; notifying the consumer",
+                    task.request_id,
+                    target_engine_id,
+                )
+                self._mark_request_done(task.transfer_id)
+                self._send_write_failed(task, request_info.decode_dp_rank)
+                return
             if is_mamba:
                 plans = self._prepare_mamba_transfer_plans(
                     task, request_info, target, remote_moriio_meta, target_engine_id
@@ -882,9 +901,18 @@ class MoRIIOWriter:
             request_info.completion_notified = True
             bytes_written = request_info.bytes_written
 
-        # Wait for this request's transfers to complete.
+        # Wait for this request's transfers to complete. fail_fast=False so a
+        # batch that already has one failed work request still waits for the
+        # rest to settle: only then is the batch known to be terminal and the
+        # FatalTransferError below reachable. Stopping at the first failure
+        # left the batch "mixed" (some posted writes still pending), which is
+        # classified as a plain TransferError: the consumer was never told and
+        # the request sat in its deferred queue (observed on SQ-full, where
+        # the statuses are a failed post plus in-flight layer writes).
         try:
-            self.worker.moriio_wrapper.waiting_for_transfer_complete(transfer_statuses)
+            self.worker.moriio_wrapper.waiting_for_transfer_complete(
+                transfer_statuses, fail_fast=False
+            )
         except FatalTransferError:
             # Every work request of the batch reached a terminal transport
             # error -- a queue pair in the error state flushed them, as happens

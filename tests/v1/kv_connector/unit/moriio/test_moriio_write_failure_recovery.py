@@ -10,6 +10,7 @@ re-handshakes. A mere timeout must do neither: a late write may still land.
 """
 
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     FatalTransferError,
     RemoteAllocInfo,
     TransferError,
+    WriteTask,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_connector import (
     MoRIIOConnectorWorker,
@@ -137,7 +139,7 @@ def _setup_writer():
 def test_fatal_write_failure_notifies_consumer_and_invalidates_peer():
     h = _setup_writer()
 
-    def fatal(statuses):
+    def fatal(statuses, fail_fast=True):
         raise FatalTransferError("MoRIIO batch wait failed: Work Request Flushed")
 
     h.wrapper.waiting_for_transfer_complete = fatal
@@ -159,7 +161,7 @@ def test_write_timeout_keeps_current_behaviour():
     reaches the write worker loop's handler."""
     h = _setup_writer()
 
-    def slow(statuses):
+    def slow(statuses, fail_fast=True):
         raise TransferError("RDMA transfer timed out after 5s")
 
     h.wrapper.waiting_for_transfer_complete = slow
@@ -203,3 +205,130 @@ def test_invalidate_peer_evicts_only_that_peer():
     assert set(worker.load_ready_flag) == set()
     # The peer's registered MoRI engines were deregistered exactly once each.
     assert h.deregistrations == [b"packed-decode-engine"]
+
+
+# --- a peer invalidated while other requests for it are still queued ------
+
+
+def _setup_invalidated_peer():
+    """A writer whose peer's cached handshake state was just dropped.
+
+    After _invalidate_peer the per-peer session metadata is gone, so the real
+    _get_built_session raises KeyError for any task still queued for that peer.
+    """
+    notifications = []
+    wrapper = _wrapper(transfer_timeout=5.0)
+    wrapper.local_memory_registered = True
+    wrapper.send_notify = lambda tid, host, port, message_type, **kw: (
+        notifications.append((tid, message_type))
+    )
+    vars(wrapper).update(async_wait_reqid=lambda: None)
+
+    def invalidated(engine_id):
+        raise KeyError(f"{engine_id}_dp0_tp0")
+
+    worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
+    vars(worker).update(
+        world_size=1,
+        tp_rank=0,
+        pp_rank=0,
+        pp_size=1,
+        moriio_wrapper=wrapper,
+        moriio_config=SimpleNamespace(defer_timeout=60),
+        is_producer=True,
+        get_engine_name_with_dp=lambda engine, dp: f"{engine}_dp{dp}",
+        _is_mamba_layer=lambda layer: False,
+        _get_built_session=invalidated,
+        remote_moriio_metadata={},
+    )
+    writer = MoRIIOWriter(worker)
+    vars(writer).update(ensure_worker_started=lambda: None)
+    return SimpleNamespace(
+        worker=worker, writer=writer, wrapper=wrapper, notifications=notifications
+    )
+
+
+def _deferred_task(writer, transfer_id, request_id):
+    task = WriteTask(
+        request_id,
+        transfer_id,
+        "10.0.0.2:6301",
+        [[1]],
+        None,
+        "layer",
+        SimpleNamespace(synchronize=lambda: None),
+        7000,
+        "10.0.0.2",
+    )
+    allocation = RemoteAllocInfo([[2]])
+    allocation.completion_request_id = request_id
+    allocation.dst_engine_id = "10.0.0.2:6301"
+    allocation.completion_remote_ip = "10.0.0.2"
+    allocation.completion_notify_port = 7000
+    writer.worker.moriio_wrapper.done_remote_allocate_req_dict[transfer_id] = allocation
+    return task
+
+
+def test_deferred_tasks_fail_cleanly_after_peer_invalidation():
+    """Two deferred write tasks on one peer, the peer invalidated in between:
+    the second must send write_failed (fail the consumer's request) instead of
+    only releasing its source blocks, which left the consumer waiting in its
+    deferred queue."""
+    h = _setup_invalidated_peer()
+    t1 = _deferred_task(h.writer, "transfer-1", "request-1")
+    t2 = _deferred_task(h.writer, "transfer-2", "request-2")
+    h.writer._deferred_tasks = [t1, t2]
+
+    h.writer._process_deferred_tasks()
+
+    assert sorted(h.notifications) == [
+        ("transfer-1", "write_failed"),
+        ("transfer-2", "write_failed"),
+    ]
+    assert sorted(ack.transfer_id for ack in h.wrapper.done_req_ids) == [
+        "transfer-1",
+        "transfer-2",
+    ]
+    assert h.writer._deferred_tasks == []
+
+
+def test_finalize_waits_for_pending_before_classifying():
+    """A batch with one failed and one still-pending work request is not yet
+    terminal: _finalize_if_complete must wait for the pending one (fail_fast
+    False) so the FatalTransferError path -- and with it the consumer
+    notification -- is reachable instead of a silent mark-done."""
+    h = _setup_writer()
+    seen = {}
+
+    def classify(statuses, fail_fast=True):
+        seen["fail_fast"] = fail_fast
+        raise FatalTransferError("MoRIIO batch wait failed: Work Request Flushed")
+
+    h.wrapper.waiting_for_transfer_complete = classify
+    h.writer._finalize_if_complete("transfer", h.allocation)
+
+    assert seen["fail_fast"] is False
+    assert h.notifications == [("transfer", "write_failed")]
+    assert h.invalidations == ["10.0.0.2:6301"]
+
+
+def test_mixed_batch_that_settles_is_fatal():
+    """SQ full: one post failed, the sibling writes were still in flight. Once
+    they settle the batch is terminal with a failure and the recovery runs."""
+    wrapper = _wrapper(transfer_timeout=0.5)
+    failed = FakeStatus("failed", "SQ full (batch)")
+    settling = _SettlingStatus(delay=0.02, message="SQ full (batch)")
+
+    with pytest.raises(FatalTransferError, match="SQ full"):
+        wrapper.waiting_for_transfer_complete([failed, settling], fail_fast=False)
+
+
+class _SettlingStatus(FakeStatus):
+    """Pending until `delay`, then failed."""
+
+    def __init__(self, delay: float, message: str = ""):
+        super().__init__("in_progress", message)
+        self._until = time.monotonic() + delay
+
+    def Failed(self) -> bool:
+        return time.monotonic() >= self._until
