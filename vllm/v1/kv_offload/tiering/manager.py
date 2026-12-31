@@ -1369,7 +1369,11 @@ class TieringOffloadingManager(OffloadingManager):
             return
         assert len(keys) == len(positions)
         key_set = frozenset(keys)
-        if any(job.key_set == key_set for job in self._prefetch_jobs.values()):
+        if any(
+            job.key_set == key_set
+            and job.req_context.load_tier_filter == req_context.load_tier_filter
+            for job in self._prefetch_jobs.values()
+        ):
             logger.debug("Dropping prefetch hint: an open job already holds its keys")
             self._metrics.on_prefetch_hint_ignored()
             return

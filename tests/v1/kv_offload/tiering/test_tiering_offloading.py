@@ -6163,6 +6163,24 @@ def test_prefetch_skips_a_key_set_held_by_an_open_job():
     assert job.keys == tuple(keys)
 
 
+def test_prefetch_keeps_a_different_tier_filter_for_the_same_keys():
+    mgr, sec = _make_hint_tiering(2)
+    sec.locality = Locality.REMOTE
+    keys = to_keys([1, 2])
+    local_only = ReqContext(
+        "local",
+        load_tier_filter=TierFilter(matchers=(TierMatcher(locality=Locality.LOCAL),)),
+    )
+
+    mgr.prefetch(keys, [16, 32], local_only)
+    mgr.prefetch(keys, [16, 32], _prefetch_ctx())
+
+    assert len(mgr._prefetch_jobs) == 2
+    assert [
+        job.req_context.load_tier_filter for job in mgr._prefetch_jobs.values()
+    ] == [local_only.load_tier_filter, TierFilter.ALL]
+
+
 def test_prefetch_reports_keys_and_clears_carrier_token_counts(monkeypatch):
     mgr, sec = _make_hint_tiering(2)
     calls = []
