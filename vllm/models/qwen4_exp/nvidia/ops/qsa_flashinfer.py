@@ -117,8 +117,12 @@ def _zero_partial_tail_kernel(
     cols = tl.arange(0, ROW_BLOCK)
     for k in tl.static_range(KV_BLOCK - 1):
         pos = seq_len + k
-        if pos < block_end:
-            page = tl.load(block_table_ptr + req * stride_table + pos // PAGE_SIZE)
+        page = tl.load(
+            block_table_ptr + req * stride_table + pos // PAGE_SIZE,
+            mask=pos < block_end,
+            other=-1,
+        )
+        if page >= 0:
             base = page.to(tl.int64) * stride_block + (pos % PAGE_SIZE) * stride_token
             for h in tl.static_range(NUM_KV_HEADS):
                 tl.store(

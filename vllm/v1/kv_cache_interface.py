@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from enum import IntEnum, StrEnum, unique
 from fractions import Fraction
 from functools import cached_property
+from itertools import product
 from math import prod
 from typing import TYPE_CHECKING, NamedTuple, Self
 
@@ -164,6 +165,14 @@ class KVCacheSpecKind(StrEnum):
     ENCODER_ONLY_ATTENTION = "encoder_only_attention"
     CROSS_ATTENTION = "cross_attention"
     UNKNOWN = "unknown"
+
+
+class KVHeadSlotLayout(StrEnum):
+    """How a backend packs KV heads into custom head slots."""
+
+    OPAQUE = "opaque"  # The slots transfer together.
+    HEAD_MAJOR = "head_major"  # [head, slot, N, C]
+    SLOT_MAJOR = "slot_major"  # [slot, head, N, C]
 
 
 class SparseCacheRole(StrEnum):
@@ -606,10 +615,7 @@ class AttentionSpec(KVCacheSpec):
     """
     state_content_bytes: int | None = None
     """C in bytes when packed; None means dense K/V content."""
-    kv_head_major_slots: bool = False
-    """Whether `num_head_slots` slots are grouped by KV head (`H2ND`: head
-    `h`'s K and V slots are adjacent), so every KV head is one contiguous run
-    of the page and the page re-shards across TP by byte offset."""
+    head_slot_layout: KVHeadSlotLayout = KVHeadSlotLayout.OPAQUE
     tokens_per_state: int | Fraction = 1
     cache_role: SparseCacheRole | None = None
     """Role in a sparse-attention index group; None for dense attention."""
@@ -631,15 +637,17 @@ class AttentionSpec(KVCacheSpec):
     # NOTE: KV-head placement across TP belongs to a GQA spec subclass; it
     # moves there (or goes away) with the spec split of RFC #42449 (#61452).
     def slice_for_tp_transfer(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
-        """`cache` itself: its dim 1, the KV heads, is what TP shards.
+        """Expose KV heads on dim 1. Custom slots become [B, H, N, slots, C]."""
+        if self.num_head_slots is None:
+            return {"": cache}
 
-        `cache` is this rank's `[B, H, N, C]` (or head-slot) layer view. Head
-        slots (custom `num_head_slots`) are viewed `[B, H, N, slots, C]`: cut
-        by KV head if grouped by it (`kv_head_major_slots`), else not cut,
-        with an `H` of one.
-        """
-        if cache.shape[_LAYER_DIM_H] != self.num_kv_heads:
-            heads = self.num_kv_heads if self.kv_head_major_slots else 1
+        if self.head_slot_layout == KVHeadSlotLayout.SLOT_MAJOR:
+            blocks, slots, states, _ = cache.shape
+            cache = cache.view(blocks, slots, self.num_kv_heads, states, -1)
+            cache = cache.movedim(_LAYER_DIM_H, _LAYER_DIM_C)
+        else:
+            by_head = self.head_slot_layout == KVHeadSlotLayout.HEAD_MAJOR
+            heads = self.num_kv_heads if by_head else 1
             cache = cache.unflatten(_LAYER_DIM_H, (heads, -1))
             cache = cache.movedim(_LAYER_DIM_N, _LAYER_DIM_C)
         return {"": cache}
@@ -1097,6 +1105,74 @@ class KVCacheConfig:
         """Number of blocks addressable by the pool backing `tensor`."""
         return self.pool_num_blocks(int(tensor.host_resident))
 
+    @cached_property
+    def group_id_by_layer(self) -> dict[str, int]:
+        """Cache group index for each layer in `kv_cache_groups`."""
+        return {
+            layer_name: group_id
+            for group_id, group in enumerate(self.kv_cache_groups)
+            for layer_name in group.kv_cache_specs
+        }
+
+    def layer_spans(
+        self, layout: KVCacheLayout
+    ) -> dict[str, tuple[KVCacheBlockSpan, ...]]:
+        """Per-layer `KVCacheMemory.layer_spans` for memory allocated with this
+        config's block counts, using the same strides as `create_kv_cache_views`.
+
+        Connectors should read `kv_caches.memory.layer_spans` rather than
+        calling this on their `KVCacheConfig`, which `ExtensibleKVCache` may
+        have rewritten for committed storages.
+        """
+        spans: dict[str, tuple[KVCacheBlockSpan, ...]] = {}
+        for tensor in self.kv_cache_tensors:
+            first_layer = tensor.layers[0]
+            group_id = self.group_id_by_layer[first_layer]
+            spec = self.kv_cache_groups[group_id].kv_cache_specs[first_layer]
+            pool = self.block_pool_ids[group_id]
+            page_spans = _page_byte_spans(
+                spec, self.num_blocks_of(tensor), layout, tensor
+            )
+            stride = tensor.block_stride
+            for layer_idx, layer_name in enumerate(tensor.layers):
+                start = tensor.offset + layer_idx * tensor.layer_stride
+                spans[layer_name] = tuple(
+                    KVCacheBlockSpan(pool, start + offset, stride, length)
+                    for offset, length in page_spans
+                )
+        return spans
+
+    def segments(self, layout: KVCacheLayout) -> tuple[KVCacheBlockSpan, ...]:
+        """Disjoint whole-slot segments (`length == block_stride`) tiling each
+        pool's allocation, ordered by `(pool, offset)`.
+
+        Each segment is one contiguous `[num_blocks, block_stride]` array of
+        whole block slots (the unit of VMM growth and whole-pool block copies):
+
+        - Block-outermost (`BLHNC`, `BLNHC`, `BHLNC`): 1 segment at offset 0
+          holding all layers packed inside each block slot.
+        - Layer-outermost (`LBNHC`, `LBHNC`): 1 segment per layer (shared by
+          overlaid cache groups).
+        - Head-split (`LHBNC`): 1 segment per `(layer, head)`.
+
+        Connectors should read `kv_caches.memory.segments` rather than calling
+        this on their `KVCacheConfig`.
+        """
+        spans_by_layer = self.layer_spans(layout)
+        segs: set[KVCacheBlockSpan] = set()
+        for tensor in self.kv_cache_tensors:
+            stride = tensor.block_stride
+            # Block-outermost tensors (including HiSparse's device pool, while
+            # its host pool is layer-outermost) pack layers inside one segment
+            # starting at offset 0; otherwise each layer span starts its own.
+            in_block = stride > tensor.layer_stride
+            for layer_name in tensor.layers:
+                segs.update(
+                    span._replace(offset=0 if in_block else span.offset, length=stride)
+                    for span in spans_by_layer[layer_name]
+                )
+        return tuple(sorted(segs))
+
     @property
     def has_mamba_layers(self) -> bool:
         return any(
@@ -1118,3 +1194,132 @@ class KVCacheConfig:
                 if isinstance(spec, AttentionSpec)
             )
         return len(kv_cache_precisions) > 1
+
+
+class KVCacheBlockSpan(NamedTuple):
+    """Per-block byte span in block pool `pool`: for each block `b`, `length`
+    bytes starting at `offset + b * block_stride` from the pool's base tensor.
+    All offsets, strides and lengths are in bytes, with `length <= block_stride`.
+    """
+
+    pool: int
+    offset: int
+    block_stride: int
+    length: int
+
+
+def _page_byte_spans(
+    spec: KVCacheSpec, num_blocks: int, layout: KVCacheLayout, tensor: KVCacheTensor
+) -> list[tuple[int, int]]:
+    """`(offset, length)` in bytes of each contiguous byte span making up one
+    layer's page for block 0, relative to the start of that layer's block 0.
+
+    Examples:
+    - `LBNHC`, `LBHNC`, `BLHNC`, `BLNHC`: `(H, N, C)` are adjacent, so a page
+      is one span `[(0, spec.page_size_bytes)]` (page padding included).
+    - `LHBNC` (e.g. `H=4`, `num_blocks=16`, 2 KiB per head-block): `H` sits
+      outside `B`, so heads are `16 * 2 KiB = 32 KiB` apart ->
+      `[(0, 2048), (32768, 2048), (65536, 2048), (98304, 2048)]`.
+    - `BHLNC` (`H > 1`, `L > 1`): `H` sits outside `L`, so heads are separated
+      by other layers' pages -> `H` spans, one per head.
+
+    """
+    if not spec.has_layer_views:
+        return [(0, spec.page_size_bytes)]
+    _, _, *page_strides = compute_layout_strides(
+        spec,
+        num_blocks,
+        len(tensor.layers),
+        layout,
+        fixed_strides=(tensor.layer_stride, tensor.block_stride, None, None, None),
+    )
+    page_shape = compute_layer_kv_cache_shape_bytes(spec, num_blocks)[1:]
+    span_length, outer_offsets = 1, []
+    for stride, size in sorted(zip(page_strides, page_shape)):
+        if size == 1:
+            continue
+        # Bound by `block_stride` so LHBNC with `num_blocks == 1` does not
+        # merge separate head segments into one span exceeding its block slot.
+        if stride == span_length and span_length * size <= tensor.block_stride:
+            span_length *= size
+        else:
+            outer_offsets.append(range(0, size * stride, stride))
+    if not outer_offsets:
+        return [(0, spec.page_size_bytes)]
+    return sorted((sum(offsets), span_length) for offsets in product(*outer_offsets))
+
+
+@dataclass(frozen=True, eq=False)
+class KVCacheMemory:
+    """The backing memory of a worker's KV cache and where each layer's pages
+    live in it. Addresses stay fixed until shutdown, across sleep and wake-up."""
+
+    base_tensors: tuple[torch.Tensor, ...]
+    """Each block pool's byte-addressable base tensor, by pool ID: span offsets
+    count from byte 0 of this tensor. May span uncommitted virtual addresses
+    (under `ExtensibleKVCache`) or be a sub-slice of a larger pinned allocation
+    (under HiSparse); use `registration_tensors` for transport registration."""
+
+    registration_tensors: tuple[tuple[torch.Tensor, ...], ...]
+    """Each block pool's contiguous, physically backed tensors, by pool ID: what
+    a transport registers (one memory region each). Together they cover every
+    live block of the pool."""
+
+    segments: tuple[KVCacheBlockSpan, ...]
+    """Whole block slots (`length == block_stride`) partitioning each pool into
+    disjoint contiguous `[num_blocks, block_stride]` arrays, ordered by
+    `(pool, offset)`:
+
+    - `BLHNC` / `BLNHC` / `BHLNC`: 1 segment covering all packed layers.
+    - `LBNHC` / `LBHNC`: 1 segment per layer (shared across overlaid groups).
+    - `LHBNC`: 1 segment per `(layer, head)`.
+
+    This is the unit of VMM growth (`ExtensibleKVCache`) and whole-pool block
+    copies (`SimpleCPUOffload`, packed `OffloadingConnector`)."""
+
+    layer_spans: dict[str, tuple[KVCacheBlockSpan, ...]]
+    """Each layer's page as one `KVCacheBlockSpan` per contiguous byte span:
+    one unless the layout separates heads (`LHBNC`, `BHLNC`). A padded page is
+    one span, padding included. Layers sharing another layer's KV are absent."""
+
+    def address(self, span: KVCacheBlockSpan) -> int:
+        """Byte address of block 0 of `span`."""
+        return self.base_tensors[span.pool].data_ptr() + span.offset
+
+    def span_view(self, span: KVCacheBlockSpan, num_blocks: int) -> torch.Tensor:
+        """The first `num_blocks` blocks of `span` as a `[num_blocks, length]`
+        int8 tensor (`num_blocks` at most the pool's block count). Its storage
+        is `base_tensors[span.pool]`, which under `ExtensibleKVCache` includes
+        uncommitted virtual addresses: access only these blocks, and register
+        `registration_tensors` rather than this storage."""
+        base = self.base_tensors[span.pool].view(torch.int8)
+        return base.as_strided(
+            (num_blocks, span.length),
+            (span.block_stride, 1),
+            base.storage_offset() + span.offset,
+        )
+
+
+class KVCacheViews(dict[str, torch.Tensor]):
+    """A worker's per-layer `[B, H, N, C]` KV cache views by layer name, the
+    memory they view, and the kernel block sizes they are viewed with. Core
+    builds and changes it; connectors only read it. `dict(kv_caches)`, `copy()`
+    and `|` return plain dicts without `memory` and `kernel_block_sizes`."""
+
+    def __init__(
+        self,
+        views: Mapping[str, torch.Tensor],
+        memory: KVCacheMemory,
+        kernel_block_sizes: tuple[int, ...],
+    ):
+        super().__init__(views)
+        self.memory = memory
+        self.kernel_block_sizes = kernel_block_sizes
+        """Tokens per kernel block of each cache group: a page of the group
+        splits into `block_size // kernel_block_size` equal kernel pages."""
+
+    def clear(self) -> None:
+        """Drop this mapping's references to the views and to the memory's
+        tensors; references held elsewhere keep them alive."""
+        super().clear()
+        self.memory = replace(self.memory, base_tensors=(), registration_tensors=())
