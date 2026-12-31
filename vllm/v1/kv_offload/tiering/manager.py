@@ -457,9 +457,6 @@ class _SecondaryTierFacingParent(ParentManager):
             keys, {}, req_context, self._origin_idx, kind=JobKind.SERVE, promote=promote
         )
 
-    def is_landing(self, key: OffloadKey, req_context: ReqContext) -> bool:
-        return self._m._is_landing(key, req_context)
-
     def on_request_finished(self, req_context: ReqContext) -> None:
         return self._m.on_request_finished(
             req_context, exclude_tier_idx=self._origin_idx
@@ -676,6 +673,8 @@ class TieringOffloadingManager(OffloadingManager):
                 continue
             stalled_since = None
             try:
+                if self._tier_poll_stop.is_set():
+                    return
                 self.poll_tiers()
                 failing_since = None
                 failures = 0
@@ -1243,6 +1242,12 @@ class TieringOffloadingManager(OffloadingManager):
             self._release_plan(req_id)
             return None
         if len(wanted) > self.primary_tier._num_chunks:
+            if not self._metrics.has_promotion_without_space(req_context) and any(
+                source_tier is not None
+                for _, _, source_tier in self._locate(list(wanted), req_context)
+            ):
+                # The set needs a promotion of its own, besides any it waits on.
+                self._metrics.on_promotion_without_space(req_context)
             return self._refuse_for_space(req_id, position_of)
         for key in [k for k in state.plan_sources if k not in wanted]:
             del state.plan_sources[key]
@@ -1282,6 +1287,8 @@ class TieringOffloadingManager(OffloadingManager):
         ) and not self._has_promotion_space(
             len(to_promote), len(self._pending_evictable_residents(to_pin))
         ):
+            if to_promote:
+                self._metrics.on_promotion_without_space(req_context)
             return self._refuse_for_space(req_id, position_of)
         for tier_idx, key in to_promote:
             self._queue_promotion(tier_idx, key, position_of[key], req_context)
@@ -1439,7 +1446,7 @@ class TieringOffloadingManager(OffloadingManager):
             # Primary tier is full
             if state is not None:
                 self._unpin(state, list(state.commit_pins))
-            self._metrics.on_promotion_allocation_failure()
+            self._metrics.on_promotion_allocation_failure(req_context)
             return None
 
         store_spec = primary_write_result.store_spec
@@ -1479,21 +1486,13 @@ class TieringOffloadingManager(OffloadingManager):
         if key in self._inflight_promotion_keys:
             return True
         state = self._req_state[req_context.req_id]
-        if not self._may_promote(state, [key]) or not self._has_promotion_space(
-            1, num_pending_residents
-        ):
+        if not self._may_promote(state, [key]):
+            return False
+        if not self._has_promotion_space(1, num_pending_residents):
+            self._metrics.on_promotion_without_space(req_context)
             return False
         self._queue_promotion(tier_idx, key, position, req_context)
         return True
-
-    def _is_landing(self, key: OffloadKey, req_context: ReqContext) -> bool:
-        """Whether `key` is queued or being promoted, or written into the
-        primary, so it lands without another claim."""
-        return (
-            key in self._inflight_promotion_keys
-            or self.primary_tier.lookup([key], req_context)[0]
-            is LookupResult.HIT_PENDING
-        )
 
     def _promotion_cannot_hit(self, key: OffloadKey) -> bool:
         """An invalidated chunk stays in primary until its transfers finish
@@ -1797,6 +1796,7 @@ class TieringOffloadingManager(OffloadingManager):
                     )
                 if popped is not None:
                     self._metrics.on_job_unregistered(popped)
+                    self._metrics.on_promotion_transfer_failure(job_metadata)
                     self._maybe_update_plan_sources(popped, job_metadata.requested_keys)
                 # Drop this batch: its keys are no longer in flight, so the
                 # request reports them missing and recomputes instead of

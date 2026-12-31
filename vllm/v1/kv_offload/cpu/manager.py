@@ -619,8 +619,7 @@ class CPUOffloadingManager(OffloadingManager):
             keys = list(keys)
         # Expire elapsed leases before eviction and re-insert, even when an idle
         # engine has not run on_schedule_end.
-        if self._retention.has_leases:
-            self._retention.sweep_expired()
+        self._retention.sweep_expired()
         state = self._get_request_cache_access(req_context)
         if self.counts is not None:
             self._record_accesses(keys, state.counted_keys)
@@ -631,8 +630,6 @@ class CPUOffloadingManager(OffloadingManager):
         keys_to_store: list[OffloadKey] = []
         ready_existing_keys: list[OffloadKey] = []
         pending_existing_keys: list[OffloadKey] = []
-        evictable_existing: set[OffloadKey] | None = None
-        evictable_existing_slots = 0
         has_invalidated = False
         for key in keys:
             chunk = policy_get(key)
@@ -643,13 +640,6 @@ class CPUOffloadingManager(OffloadingManager):
                 continue
             elif chunk.ref_cnt >= 0:
                 ready_existing_keys.append(key)
-                if chunk.ref_cnt == 0:
-                    if evictable_existing is None:
-                        evictable_existing = {key}
-                        evictable_existing_slots = chunk.num_slots
-                    elif key not in evictable_existing:
-                        evictable_existing.add(key)
-                        evictable_existing_slots += chunk.num_slots
             else:
                 pending_existing_keys.append(key)
 
@@ -701,14 +691,11 @@ class CPUOffloadingManager(OffloadingManager):
                 protected = state.seen_keys.copy()
             else:
                 protected = state.seen_keys | set(keys)
-            num_evictable_protected_slots: int | None = None
         elif ready_existing_keys or pending_existing_keys:
             protected = set(keys)
-            num_evictable_protected_slots = evictable_existing_slots
         else:
             # None of the offered keys are currently resident in the cache.
             protected = set()
-            num_evictable_protected_slots = 0
 
         has_layouts = bool(self._group_slot_layouts)
         keys_to_retry: list[OffloadKey] = []
@@ -722,20 +709,16 @@ class CPUOffloadingManager(OffloadingManager):
                 self._get_num_free_chunks() + self._num_evictable_cache_chunks
             )
             # Protected chunks are not evicted, so they are not room for the offer.
-            if num_evictable_protected_slots is None and (
+            num_evictable_protected_slots = 0
+            if protected and (
                 has_layouts or needed_slots > num_available - len(protected)
             ):
-                if has_layouts:
-                    num_evictable_protected_slots = sum(
-                        self._slots_per_key(key)
-                        for key in protected
-                        if self.is_evictable(key)
-                    )
-                else:
-                    num_evictable_protected_slots = sum(
-                        1 for key in protected if self.is_evictable(key)
-                    )
-            num_storable_slots = num_available - (num_evictable_protected_slots or 0)
+                num_evictable_protected_slots = sum(
+                    self._slots_per_key(key)
+                    for key in protected
+                    if self.is_evictable(key)
+                )
+            num_storable_slots = num_available - num_evictable_protected_slots
             if needed_slots > num_storable_slots:
                 # Store the lowest positions, so that the groups stay aligned.
                 order = {
@@ -834,11 +817,14 @@ class CPUOffloadingManager(OffloadingManager):
             "Chunk pool did not allocate the expected number of chunks"
         )
 
-        if self._retention.has_leases:
-            on_key_inserted = self._retention.on_key_inserted
-            for key, chunk in zip(keys_to_store, chunks):
+        has_leases = self._retention.has_leases
+        on_key_inserted = self._retention.on_key_inserted
+        policy_insert = policy.insert
+        positions_get = positions.get
+        for key, chunk in zip(keys_to_store, chunks):
+            if has_leases:
                 on_key_inserted(key, chunk)
-        policy.insert(keys_to_store, chunks, positions, req_context)
+            policy_insert(key, chunk, positions_get(key), req_context)
         self._num_write_pending_chunks += num_slots
         state.inserted_keys.update(keys_to_store)
         # Promotions are not recorded, so a request-scoped invalidate keeps them.
