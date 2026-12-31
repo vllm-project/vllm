@@ -3250,30 +3250,43 @@ def test_finished_mamba_decode_checkpoint_reaches_cpu() -> None:
 
 
 @pytest.mark.cpu_test
-def test_abort_during_cpu_load_does_not_publish_decode_checkpoint() -> None:
-    """An aborted async load does not publish its checkpoint before recv completes."""
+@pytest.mark.parametrize("num_prompt_tokens", [52, 129])
+def test_abort_during_cpu_load_does_not_publish_checkpoint(num_prompt_tokens) -> None:
+    """An aborted async load does not publish its checkpoint, as it may fail."""
     engine = _make_dcp_hybrid_engine(draft_sliding_window=False)
     prompt = list(range(52))
     _run_engine_request(engine, prompt, max_tokens=77)
+    tokens = prompt + [99] * 77
     assert engine.reset_prefix_cache(reset_connector=False)
     request = Request(
-        "aborted-decode-replay",
-        prompt,
+        "aborted-replay",
+        tokens[:num_prompt_tokens],
         SamplingParams(max_tokens=78),
         None,
         block_hasher=get_request_block_hasher(BLOCK_SIZE // 4, sha256),
     )
-    request.append_output_token_ids([99] * 77)
+    request.append_output_token_ids(tokens[num_prompt_tokens:])
     request.status = RequestStatus.PREEMPTED
     request.num_preemptions = 1
     engine.add_request(request)
-    engine.schedule()
+    output = engine.schedule()
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     boundary_hash = request.block_hashes[128 // (BLOCK_SIZE // 4) - 1]
+    pool = engine.kv_cache_manager.block_pool
     engine.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
-    assert (
-        engine.kv_cache_manager.block_pool.get_cached_block(boundary_hash, [0]) is None
+    assert pool.get_cached_block(boundary_hash, [0]) is None
+    failed = {request.request_id}
+    engine.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=[],
+            kv_connector_output=KVConnectorOutput(
+                finished_recving=failed, failed_recving=failed
+            ),
+        ),
     )
+    assert request.request_id not in engine.requests
+    assert pool.get_cached_block(boundary_hash, [0]) is None
 
 
 def test_hybrid_store_uses_resolved_group_block_sizes() -> None:
