@@ -259,6 +259,13 @@ class KVConnectorBase_V1(ABC):
 
         Connectors that return False are called exactly once per step, as
         before, with no `phase` keyword. Defaults to False.
+
+        A connector that returns True can still receive that unphased call.
+        `MultiConnector` returns False when any child does, and forwards the
+        call to every child. The unphased call is the step's only call, so
+        the connector must submit every load of the step. When the step has
+        sync loads the call comes from `pre_forward()`, and those loads must
+        be finished before it returns.
         """
         return False
 
@@ -504,8 +511,9 @@ class KVConnectorBase_V1(ABC):
         Args:
             forward_context (ForwardContext): the forward context.
             **kwargs: additional arguments for the load operation. A connector
-                with `supports_phased_load_submission` also gets `phase`
-                (a `LoadPhase`), and may be called twice in a step.
+                with `supports_phased_load_submission` may be called twice in
+                a step, with `phase` (a `LoadPhase`). It may also be called
+                once with no `phase`; see `supports_phased_load_submission`.
 
         Note:
             The number of elements in kv_caches and layer_names should be
