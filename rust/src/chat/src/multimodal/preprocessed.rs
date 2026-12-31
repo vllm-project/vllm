@@ -208,6 +208,7 @@ fn same_batching(left: &MmField, right: &MmField) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::collections::BTreeMap;
 
     use vllm_engine_core_client::protocol::multimodal::{
@@ -336,8 +337,9 @@ mod tests {
         ];
         for (case, mut features) in cases {
             let error = validate_features(&mut features, 4).unwrap_err();
-            assert!(
-                matches!(error, Error::InvalidPreprocessedMultimodal { .. }),
+            assert_matches!(
+                error,
+                Error::InvalidPreprocessedMultimodal { .. },
                 "{case}: {error:?}"
             );
         }
@@ -376,10 +378,10 @@ mod tests {
         let original = feature(0, batched());
         let mut cached = original.clone();
         cached.data = None;
-        assert!(info.prepare_preprocessed(vec![cached], 4).is_err());
+        info.prepare_preprocessed(vec![cached], 4).unwrap_err();
         let mut field_cached = original.clone();
         field_cached.data.as_mut().unwrap().get_mut("pixels").unwrap().data = None;
-        assert!(info.prepare_preprocessed(vec![field_cached], 4).is_err());
+        info.prepare_preprocessed(vec![field_cached], 4).unwrap_err();
         for tensor in [
             WireTensor {
                 dtype: TensorDtype::F32,
@@ -392,7 +394,7 @@ mod tests {
             let mut item = original.clone();
             item.data.as_mut().unwrap().get_mut("pixels").unwrap().data =
                 Some(MmKwargValue::Tensor(tensor));
-            assert!(info.prepare_preprocessed(vec![item], 4).is_err());
+            info.prepare_preprocessed(vec![item], 4).unwrap_err();
         }
     }
 
@@ -415,16 +417,16 @@ mod tests {
         for (offset, length) in [(usize::MAX, 2), (0, 0)] {
             let mut item = feature(offset, batched());
             item.mm_position.length = length;
-            assert!(info.prepare_preprocessed(vec![item], 4).is_err());
+            info.prepare_preprocessed(vec![item], 4).unwrap_err();
         }
-        assert!(info.prepare_preprocessed(vec![feature(2, batched())], 3).is_err());
+        info.prepare_preprocessed(vec![feature(2, batched())], 3).unwrap_err();
         for mask in [
             WireTensor::from_bool(vec![1], vec![true]).unwrap(),
             WireTensor::from_u32(vec![2], vec![1, 0]).unwrap(),
         ] {
             let mut item = feature(0, batched());
             item.mm_position.is_embed = Some(mask);
-            assert!(info.prepare_preprocessed(vec![item], 4).is_err());
+            info.prepare_preprocessed(vec![item], 4).unwrap_err();
         }
     }
 
@@ -436,14 +438,12 @@ mod tests {
             dim: 2,
             keep_on_cpu: false,
         });
-        assert!(info.prepare_preprocessed(vec![feature(0, flat)], 4).is_err());
+        info.prepare_preprocessed(vec![feature(0, flat)], 4).unwrap_err();
         let shared = MmField::Shared(MmSharedField {
             batch_size: 1,
             keep_on_cpu: false,
         });
-        assert!(
-            info.prepare_preprocessed(vec![feature(0, batched()), feature(2, shared)], 4)
-                .is_err()
-        );
+        info.prepare_preprocessed(vec![feature(0, batched()), feature(2, shared)], 4)
+            .unwrap_err();
     }
 }

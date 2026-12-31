@@ -796,7 +796,7 @@ class NixlBaseConnectorWorker:
         )
         self.transfer_tp_rank = self.pcp_rank if self.pcp_dcp_sharded else self.tp_rank
 
-        # MLA is either fully replicated or fully sharded across transfer ranks.
+        # DCP groups are contiguous transfer ranks.
         self.dcp_rank = self.transfer_tp_rank % self.dcp_size
 
         self.num_blocks = kv_cache_config.num_blocks
@@ -3039,10 +3039,10 @@ class NixlBaseConnectorWorker:
         # not per-token data, so trimming would corrupt the transfer.
         if not self._has_mamba:
             for i, prefill_group in enumerate(prefill_block_ids):
-                num_decode_blocks = len(decode_block_ids[i])
-                assert num_decode_blocks <= len(prefill_group)
-                if num_decode_blocks < len(prefill_group):
-                    prefill_block_ids[i] = prefill_group[-num_decode_blocks:]
+                num_skipped = len(prefill_group) - len(decode_block_ids[i])
+                assert num_skipped >= 0
+                if num_skipped:
+                    prefill_block_ids[i] = prefill_group[num_skipped:]
         else:
             # (NOTE: ZhanqiuHu) HeteroTP can cause different kernel block counts
             # due to logical block rounding.

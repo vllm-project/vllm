@@ -34,6 +34,23 @@ def test_concat_mla_q_contiguous(num_tokens, num_heads, nope_dim, rope_dim, dtyp
     torch.testing.assert_close(q_out, ref, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("rope_dim", [64, 0])
+def test_concat_mla_q_dcp_strided_inputs(rope_dim):
+    """DCP packs transposed BMM rows and a RoPE slice, including NoPE models."""
+    from vllm.model_executor.layers.attention.mla_attention import _concat_dcp_query
+
+    torch.manual_seed(42)
+    nope = torch.randn(16, 513, 512, dtype=torch.bfloat16, device="cuda")
+    ql_nope = nope.transpose(0, 1)
+    q_pe = torch.randn(513, 16, 128 + rope_dim, dtype=nope.dtype, device="cuda")
+    q_pe = q_pe[..., 128:]
+    actual = _concat_dcp_query(ql_nope, q_pe)
+    assert actual.is_contiguous()
+    torch.testing.assert_close(
+        actual, torch.cat((ql_nope, q_pe), dim=-1), atol=0, rtol=0
+    )
+
+
 def test_concat_mla_q_padded_output_heads():
     """The fused concat can write directly into a head-padded workspace."""
     ql_nope = torch.randn(4, 8, 512, dtype=torch.bfloat16, device="cuda")
