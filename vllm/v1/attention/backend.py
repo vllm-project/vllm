@@ -27,6 +27,7 @@ if TYPE_CHECKING:
         KVCacheSpec,
         KVQuantMode,
     )
+    from vllm.v1.worker.gpu.pcp_manager import PCPBatchMetadata
 
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout, get_kv_quant_mode
 
@@ -466,6 +467,8 @@ class CommonAttentionMetadata:
 
     block_table_tensor: torch.Tensor
     slot_mapping: torch.Tensor
+    kv_cache_group_id: int = 0
+    """The KV cache group of the block table and slot mapping."""
 
     causal: bool | torch.Tensor = True
 
@@ -476,6 +479,9 @@ class CommonAttentionMetadata:
     rank-local forwards, including draft decodes on PCP workers. This
     describes the runtime forward layout only; the physical PCP topology lives
     in ParallelConfig."""
+
+    pcp: "PCPBatchMetadata | None" = None
+    """How PCP split the batch, if it did."""
 
     # Needed by FastPrefillAttentionBuilder
     logits_indices_padded: torch.Tensor | None = None
@@ -591,6 +597,31 @@ class CommonAttentionMetadata:
             dcp_local_seq_lens_cpu_upper_bound=dcp_local_upper_bound,
             positions=batch.positions,
             **kwargs,
+        )
+
+    def for_pcp_size(self, pcp_size: int) -> "CommonAttentionMetadata":
+        """The metadata for layers with this PCP size: the model's, or 1 to compute
+        whole requests on every rank."""
+        pcp = self.pcp
+        if pcp is None or pcp_size > 1:
+            return self
+        return CommonAttentionMetadata(
+            query_start_loc=pcp.query_start_loc,
+            query_start_loc_cpu=torch.from_numpy(pcp.query_start_loc_np),
+            seq_lens=pcp.seq_lens,
+            seq_lens_cpu_upper_bound=pcp.seq_lens_cpu_upper_bound,
+            num_reqs=pcp.num_reqs,
+            num_actual_tokens=pcp.num_tokens,
+            max_query_len=int(pcp.num_scheduled_tokens.max()),
+            max_seq_len=int(pcp.seq_lens_cpu_upper_bound.max()),
+            block_table_tensor=pcp.block_tables[self.kv_cache_group_id],
+            slot_mapping=pcp.slot_mappings[self.kv_cache_group_id],
+            kv_cache_group_id=self.kv_cache_group_id,
+            causal=self.causal,
+            pcp=pcp,
+            positions=pcp.positions,
+            is_prefilling=torch.from_numpy(pcp.runs_as_prefill_np),
+            mamba_prefill_checkpoints=self.mamba_prefill_checkpoints,
         )
 
     def batch_size(self) -> int:

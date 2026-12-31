@@ -19,7 +19,6 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import (
-    AttentionBatch,
     AttentionCGSupport,
     CommonAttentionMetadata,
 )
@@ -53,6 +52,7 @@ if TYPE_CHECKING:
         BatchExecutionDescriptor,
         CudaGraphManager,
     )
+    from vllm.v1.worker.gpu.input_batch import DraftBatch, InputBatch
 
 logger = init_logger(__name__)
 
@@ -293,8 +293,16 @@ def init_attn_backend(
             num_heads_q = getattr(attn_layers[layer_name], "num_heads", 0)
             key = (attn_backend.full_cls_name(), layer_kv_cache_spec, num_heads_q)
             if key not in group_map:
+                parallel_group = getattr(
+                    attn_layers[layer_name], "parallel_group", None
+                )
+                sizes = vllm_config.parallel_config.for_group(parallel_group)
                 group_map[key] = AttentionGroup(
-                    attn_backend, [layer_name], layer_kv_cache_spec, kv_cache_group_id
+                    attn_backend,
+                    [layer_name],
+                    layer_kv_cache_spec,
+                    kv_cache_group_id,
+                    pcp_size=sizes.prefill_context_parallel_size,
                 )
                 group_order.append(key)
             else:
@@ -496,7 +504,7 @@ def build_slot_mappings_by_layer(
 
 def build_attn_metadata(
     attn_groups: list[list[AttentionGroup]],
-    batch: AttentionBatch,
+    batch: "InputBatch | DraftBatch",
     block_tables: Sequence[torch.Tensor],
     slot_mappings: torch.Tensor,
     kv_cache_config: KVCacheConfig,
@@ -512,7 +520,6 @@ def build_attn_metadata(
     ubatch_idx: int = 0,
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
-    pcp_partitioned: bool = False,
 ) -> dict[str, Any]:
     num_reqs = batch.num_reqs_after_padding if padded else batch.num_reqs
     if rswa_prefix_lens is not None and rswa_prefix_lens.shape[0] < num_reqs:
@@ -561,10 +568,12 @@ def build_attn_metadata(
             batch,
             block_table,
             slot_mapping,
+            kv_cache_group_id=i,
             padded=padded,
             max_seq_len=max_seq_len,
             causal=group_causal,
-            pcp_partitioned=pcp_partitioned,
+            pcp_partitioned=batch.pcp is not None,
+            pcp=batch.pcp,
             is_prefilling=group_is_prefilling,
             mm_req_doc_ranges=mm_req_doc_ranges,
             rswa_prefix_lens=rswa_prefix_lens,
@@ -575,32 +584,35 @@ def build_attn_metadata(
 
         for attn_group in groups:
             attn_metadata_builder = attn_group.get_metadata_builder(ubatch_idx)
+            group_attn_metadata = common_attn_metadata.for_pcp_size(attn_group.pcp_size)
             reuse_key = None
             if (
                 attn_metadata_builder.supports_update_block_table
                 and isinstance(attn_group.kv_cache_spec, MambaSpec)
-                and common_attn_metadata.mamba_prefill_checkpoints is None
+                and group_attn_metadata.mamba_prefill_checkpoints is None
             ):
                 reuse_key = (attn_group.kv_cache_spec, type(attn_metadata_builder))
             if reuse_key in cached_metadata:
                 metadata = attn_metadata_builder.update_block_table(
-                    cached_metadata[reuse_key], block_table, slot_mapping
+                    cached_metadata[reuse_key],
+                    group_attn_metadata.block_table_tensor,
+                    group_attn_metadata.slot_mapping,
                 )
             elif for_cudagraph_capture:
                 metadata = attn_group.build_metadata_for_cudagraph_capture(
-                    common_attn_metadata, ubatch_idx
+                    group_attn_metadata, ubatch_idx
                 )
             else:
                 attn_metadata_extra_kwargs = (
                     model_specific_attn_metadata.get_extra_attn_kwargs(
                         attn_metadata_builder,
-                        num_reqs,
+                        group_attn_metadata.num_reqs,
                     )
                     if model_specific_attn_metadata is not None
                     else {}
                 )
                 metadata = attn_group.build_metadata(
-                    common_attn_metadata, ubatch_idx, **attn_metadata_extra_kwargs
+                    group_attn_metadata, ubatch_idx, **attn_metadata_extra_kwargs
                 )
             if reuse_key is not None and reuse_key not in cached_metadata:
                 cached_metadata[reuse_key] = metadata

@@ -15,6 +15,7 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
 from vllm.v1.attention.ops import pcp as attention_pcp
 from vllm.v1.worker.gpu import cp_utils as gpu_cp_utils
 from vllm.v1.worker.gpu import pcp_manager as pcp_manager_module
+from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers, set_dummy_context
@@ -34,6 +35,7 @@ def _make_config(cudagraph_mode: CUDAGraphMode):
     return SimpleNamespace(
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=2,
+            decode_context_parallel_size=1,
             max_dcp_size=1,
             pipeline_parallel_size=1,
             dcp_comm_backend="ag_rs",
@@ -49,7 +51,9 @@ def _make_config(cudagraph_mode: CUDAGraphMode):
     )
 
 
-def _make_capture_manager(block_table: torch.Tensor):
+def _make_capture_manager(
+    block_table: torch.Tensor, *, pcp_rank=0, has_whole_request_layers=False
+):
     block_tables = SimpleNamespace(
         input_block_tables=(block_table,),
         num_kv_cache_groups=1,
@@ -58,13 +62,14 @@ def _make_capture_manager(block_table: torch.Tensor):
     )
     manager = PCPManager(
         pcp_world_size=2,
-        pcp_rank=0,
+        pcp_rank=pcp_rank,
         device=torch.device("cpu"),
         shard_decode_requests=False,
         max_num_reqs=4,
         max_num_tokens=8,
-        block_tables=block_tables,
+        has_whole_request_layers=has_whole_request_layers,
     )
+    manager.set_block_tables(block_tables)
     return manager, block_tables
 
 
@@ -100,12 +105,21 @@ def test_validate_config_dcp_for_dspark(draft_uses_mla, dcp_size):
     config.model_config.hf_text_config.index_topk = 1
     config.speculative_config = fake_speculative_config(
         DSparkSpeculatorConfig,
+        enable_adaptive_verification=False,
         draft_decode_context_parallel_size=dcp_size if draft_uses_mla else 1,
     )
     if draft_uses_mla and dcp_size == 2:
         with pytest.raises(NotImplementedError, match="requires DCP=1 or DCP=PCP"):
             PCPManager.validate_config(config, supports_mm_inputs=False)
         return
+    PCPManager.validate_config(config, supports_mm_inputs=False)
+
+
+def test_pcp_allows_dspark_adaptive_verification():
+    config = _make_config(CUDAGraphMode.NONE)
+    config.speculative_config = fake_speculative_config(
+        DSparkSpeculatorConfig, enable_adaptive_verification=True
+    )
     PCPManager.validate_config(config, supports_mm_inputs=False)
 
 
@@ -314,6 +328,42 @@ def test_capture_uses_pcp_persistent_inputs():
         actual = getattr(input_batch, name)
         torch.testing.assert_close(actual, getattr(dummy_batch, name))
         assert actual.data_ptr() == getattr(manager.input_buffers, name).data_ptr()
+
+
+@pytest.mark.parametrize("pcp_rank", [0, 1])
+def test_hybrid_pcp_restores_causal_rows_across_capture_and_replay(dist_init, pcp_rank):
+    manager, _ = _make_capture_manager(
+        torch.ones((4, 2), dtype=torch.int32),
+        pcp_rank=pcp_rank,
+        has_whole_request_layers=True,
+    )
+    buffers = InputBuffers(4, 8, torch.device("cpu"))
+    dummy = InputBatch.make_dummy(4, 4, buffers, max_query_len=1)
+    captured, _ = manager.prepare_inputs_for_capture_or_profile(dummy)
+    ctx = captured.pcp
+
+    batch = InputBatch.make_dummy(1, 7, buffers, is_prefill=True, is_padding=False)
+    batch.input_ids.copy_(torch.arange(7))
+    local = manager.partition_batch(batch, _profile_desc(batch))
+    rank_rows = torch.tensor([[0, 1, 6, 0], [2, 3, 4, 5]])
+    assert local.input_ids.tolist() == rank_rows[pcp_rank].tolist()
+    # Replay updates the captured indices, also those of sampling and partitioning.
+    assert ctx.restore_indices.data_ptr() == manager._hidden_restore_idx.data_ptr()
+    assert ctx.local_indices.data_ptr() == manager._local_gather_idx.data_ptr()
+    causal = ctx.gather(rank_rows.reshape(-1, 1))
+    assert causal[:7, 0].tolist() == list(range(7))
+    expected = [10, 11, 16, 0] if pcp_rank == 0 else [12, 13, 14, 15]
+    assert ctx.scatter(causal + 10)[:, 0].tolist() == expected
+
+    # An unsharded dummy step must not inherit the preceding partition.
+    dummy = InputBatch.make_dummy(2, 2, buffers, max_query_len=1)
+    staged, _ = manager.prepare_inputs_for_capture_or_profile(dummy)
+    assert staged.pcp.global_num_tokens is None
+    assert staged.pcp.block_tables[0].shape[0] == 2
+    assert staged.pcp.slot_mappings[0].shape == (2,)
+    assert not staged.pcp.restore_indices.any() and not staged.pcp.local_indices.any()
+    manager.prepare_draft_prefill(staged, staged.input_ids)
+    assert manager.draft_prefill_batch is None
 
 
 def _profile_desc(batch: InputBatch) -> BatchExecutionDescriptor:
@@ -541,6 +591,18 @@ def test_profile_partition_keeps_global_extent_for_sampling(monkeypatch):
     assert aux_hidden_states is None
     assert batch is manager.global_batch
     assert restored.shape[0] == dummy.num_tokens
+
+
+def test_block_table_rebind_updates_whole_requests():
+    manager, _ = _make_capture_manager(
+        torch.zeros((4, 2), dtype=torch.int32), has_whole_request_layers=True
+    )
+    tables = BlockTables([2], 4, 8, [2], torch.device("cpu"))
+    manager.set_block_tables(tables)
+    batch = InputBatch.make_dummy(2, 2, manager.input_buffers, max_query_len=1)
+    local, _ = manager.prepare_inputs_for_capture_or_profile(batch)
+    tables_ptr = tables.input_block_tables[0].data_ptr()
+    assert local.pcp.block_tables[0].data_ptr() == tables_ptr
 
 
 def test_block_table_rebind_updates_interleave():

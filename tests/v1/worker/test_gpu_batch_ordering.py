@@ -144,13 +144,13 @@ def test_one_new_prompt_token_over_context_runs_as_decode():
     )
     state, _ = runner.gather_batch_req_state(scheduler_output, False)
     assert state is not None
-    runs_as_decode = dict(zip(state.req_ids, state.prefill_runs_as_decode_np))
-    assert runs_as_decode == {
+    runs_as_prefill = dict(zip(state.req_ids, state.runs_as_prefill_np))
+    assert runs_as_prefill == {
         "d0": False,
-        "tail": True,
-        "mid": True,
-        "fresh": False,
-        "chunk": False,
+        "tail": False,
+        "mid": False,
+        "fresh": True,
+        "chunk": True,
     }
 
 

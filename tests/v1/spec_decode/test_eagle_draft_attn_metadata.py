@@ -14,6 +14,7 @@ backends (e.g. `ROCM_AITER_FA` with eagle/eagle3 spec decode):
 """
 
 from types import MethodType, SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import numpy as np
@@ -77,10 +78,10 @@ def _run_build(
     num_query_per_req=1,
     cg_mode=CUDAGraphMode.FULL,
 ):
-    captured: dict[str, object] = {}
+    captured: dict[str, Any] = {}
 
-    def fake_build_attn_metadata(**kwargs):
-        captured.update(kwargs)
+    def fake_build_attn_metadata(attn_groups, batch, *args, **kwargs):
+        captured.update(kwargs, batch=batch)
         return {}
 
     # Request padding only occurs under FULL graphs, where the captured batch
@@ -114,8 +115,8 @@ def test_build_draft_attn_metadata_sets_seq_lens_cpu_upper_bound():
 
     captured = _run_build(fake, num_reqs=3, num_reqs_padded=4, base=base, step=2)
 
-    assert torch.equal(captured["positions"], fake.input_buffers.positions[:4])
-    bound = captured["seq_lens_cpu_upper_bound"]
+    assert torch.equal(captured["batch"].positions, fake.input_buffers.positions[:4])
+    bound = captured["batch"].seq_lens_cpu_upper_bound
     assert isinstance(bound, torch.Tensor), (
         "seq_lens_cpu_upper_bound must be a tensor, not None"
     )
@@ -136,7 +137,7 @@ def test_build_draft_attn_metadata_zeroes_padded_upper_bound_tail():
 
     captured = _run_build(fake, num_reqs=1, num_reqs_padded=2, base=base, step=1)
 
-    bound = captured["seq_lens_cpu_upper_bound"]
+    bound = captured["batch"].seq_lens_cpu_upper_bound
     assert isinstance(bound, torch.Tensor)
     assert bound.shape == (2,)
     # base is all zeros, so the real entry is 0 + step and the pad entry is 0.
@@ -151,7 +152,7 @@ def test_build_draft_attn_metadata_clamps_to_max_model_len():
 
     captured = _run_build(fake, num_reqs=2, num_reqs_padded=2, base=base, step=3)
 
-    bound = captured["seq_lens_cpu_upper_bound"]
+    bound = captured["batch"].seq_lens_cpu_upper_bound
     # 1023 + 3 = 1026 -> clamped to 1024; 500 + 3 = 503 unaffected.
     assert torch.equal(bound, torch.tensor([1024, 503], dtype=torch.int32))
 
@@ -182,13 +183,13 @@ def test_build_draft_attn_metadata_recomputes_dcp_local_seq_lens(draft_dcp_size)
             step=0,
         )
 
-    local = captured["dcp_local_seq_lens"]
+    local = captured["batch"].dcp_local_seq_lens
     if draft_dcp_size == 1:
         assert local is None
         return
     assert isinstance(local, torch.Tensor)
     assert local.data_ptr() == fake.input_buffers.dcp_local_seq_lens.data_ptr()
-    assert local.tolist() == [1, 4, 8, 0]
+    assert local[:4].tolist() == [1, 4, 8, 0]
 
 
 @pytest.mark.parametrize(

@@ -83,6 +83,9 @@ class InputBatch:
     num_computed_prefill_tokens_np: np.ndarray
     # [num_reqs] CPU bool array == (num_computed_prefill_tokens_np < prefill_len_np).
     is_prefilling_np: np.ndarray
+    # [num_reqs] prefilling rows, except those that schedule one new prompt token
+    # (excluding drafts) over existing context and so compute exactly like decodes.
+    runs_as_prefill_np: np.ndarray
     # == np.any(is_prefilling_np)
     has_prefill: bool
     # No prefills, or only prefill rows that run as decodes.
@@ -122,11 +125,6 @@ class InputBatch:
     # Set by PCPManager on PCP-partitioned batches, including capture and
     # profiling batches (see CommonAttentionMetadata.pcp_partitioned).
     pcp: "PCPBatchMetadata | None" = None
-
-    # [num_reqs] prefilling rows that schedule one new prompt token (excluding
-    # drafts) over existing context and so compute exactly like decodes.
-    # None if there are no prefills.
-    prefill_runs_as_decode_np: np.ndarray | None = None
 
     # [num_reqs] admitted draft counts in flight to the host. Set only under
     # adaptive verification with batch-sharded sampling, when the budget binds.
@@ -254,6 +252,7 @@ class InputBatch:
             prefill_len_np=prefill_len_np,
             num_computed_prefill_tokens_np=np.zeros(num_reqs, dtype=np.int32),
             is_prefilling_np=is_prefilling_np,
+            runs_as_prefill_np=is_prefilling_np,
             has_prefill=has_prefill,
             max_seq_len_np=None,
             decode_graph_eligible=decode_graph_eligible,
@@ -285,6 +284,8 @@ class DraftBatch:
     dcp_local_seq_lens: torch.Tensor | None = None
     dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
     max_query_len: int | None = None
+    # Unset: every PCP rank computes all of a draft step.
+    pcp: "PCPBatchMetadata | None" = None
 
 
 def set_dummy_context(
