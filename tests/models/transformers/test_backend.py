@@ -84,6 +84,7 @@ from vllm.model_executor.parameter import (
 )
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+from ...config_utils import create_test_vllm_config
 from ...conftest import HfRunner, VllmRunner
 from ...single_rank_group import SingleRankGroup, override_parallel_groups
 from ...utils import create_new_process_for_each_test, multi_gpu_test, prep_prompts
@@ -315,6 +316,40 @@ def test_eagle3_mm(vllm_runner: type[VllmRunner], tmp_path) -> None:
         },
     ) as llm:
         llm.generate_greedy(["Hello"], max_tokens=8)
+
+
+@create_new_process_for_each_test("spawn")
+@override_parallel_groups(SingleRankGroup())
+def test_aux_hidden_states_average_residual_streams():
+    class Decoder(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList([nn.ReLU()])
+
+        def forward(self, inputs_embeds, **kwargs):
+            hidden_states = self.layers[0](inputs_embeds)
+            hidden_states.add_(1)  # Simulate a later fused layer.
+            return (hidden_states,)
+
+    config = create_test_vllm_config(
+        model_config_kwargs={"model_impl": "transformers", "enforce_eager": True}
+    )
+    with set_current_vllm_config(config):
+        model = Base(vllm_config=config)
+        model.model = Decoder()
+        model.set_aux_hidden_state_layers((0, 1))
+
+        values = torch.arange(-30, 30, dtype=torch.float32).view(3, 4, 5)
+        for count in (1, 2, 4):
+            streams = values[:, :count]
+            inputs = streams.squeeze(1)  # Ordinary decoders have no stream dimension.
+            main, (before, after) = model(
+                None, torch.arange(3), inputs_embeds=inputs[None]
+            )
+            torch.testing.assert_close(main, inputs.relu() + 1, rtol=0, atol=0)
+            torch.testing.assert_close(before, streams.mean(dim=1), rtol=0, atol=0)
+            expected = streams.relu().mean(dim=1)
+            torch.testing.assert_close(after, expected, rtol=0, atol=0)
 
 
 def test_infer_dynamic_arg_dims():
