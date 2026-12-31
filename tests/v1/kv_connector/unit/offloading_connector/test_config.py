@@ -2570,3 +2570,32 @@ def test_block_outer_replicated_groups_roundtrip(
         for worker in workers:
             if worker is not None:
                 worker.shutdown()
+
+
+@pytest.mark.parametrize(
+    "layout,expected",
+    [
+        ("LBNHC", "v3-nhd"),
+        ("LBHNC", "v3-hnd"),
+        ("BLHNC", "v3-blhnc"),
+        ("BLNHC", "v3-blnhc"),
+    ],
+)
+def test_build_offloading_config_resolves_canonical_format(layout, expected):
+    spec = _full_attention_spec()
+    groups = [make_kv_cache_group(["layer.0"], spec)]
+    kv_cfg = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups)
+
+    canonical_cfg = _make_vllm_config(extra_config={"canonical_layout": True})
+    canonical_cfg.cache_config.kv_cache_layout = layout
+    assert (
+        build_offloading_config(canonical_cfg, as_single_stage(kv_cfg)).canonical_format
+        == expected
+    )
+
+    direct_cfg = _make_vllm_config(extra_config={"canonical_layout": False})
+    direct_cfg.cache_config.kv_cache_layout = layout
+    assert (
+        build_offloading_config(direct_cfg, as_single_stage(kv_cfg)).canonical_format
+        is None
+    )
