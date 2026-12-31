@@ -5,6 +5,9 @@ import weakref
 
 import pytest
 
+from vllm import PoolingParams
+from vllm.exceptions import VLLMValidationError
+
 from .util import make_base64_image, make_image_mm_param
 
 MODEL_NAME = "vidore/colpali-v1.3-hf"
@@ -25,6 +28,20 @@ def llm(vllm_runner):
         # pytest caches yielded fixtures until after teardown, so use a proxy to
         # avoid retaining the LLM while VllmRunner.__exit__ releases ROCm memory.
         yield weakref.proxy(runner.llm)
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"cache_salt": ""},
+        {"pooling_params": PoolingParams(extra_kwargs={"cache_salt": ""})},
+    ],
+)
+def test_invalid_cache_salt_rejected_before_image_decode(llm, kwargs):
+    doc = make_image_mm_param("data:image/png;base64,bm90IGFuIGltYWdl")
+    with pytest.raises(VLLMValidationError, match="cache_salt"):
+        llm.score("query", doc, **kwargs)
 
 
 @pytest.mark.skip_global_cleanup

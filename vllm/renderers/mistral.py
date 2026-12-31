@@ -24,7 +24,7 @@ from .hf import (
 )
 from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
-from .params import ChatParams
+from .params import EMPTY_MM_PARAMS, ChatParams, MMParams
 
 logger = init_logger(__name__)
 
@@ -116,10 +116,11 @@ class MistralRenderer(BaseHfRenderer[MistralTokenizer]):
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
+        mm_params: MMParams = EMPTY_MM_PARAMS,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         tokenizer = self.get_tokenizer()
         conversation, mm_data, mm_uuids = self._parse_chat_messages(
-            messages, params, content_format="string"
+            messages, mm_params, content_format="string"
         )
 
         prompt_raw = safe_apply_chat_template(
@@ -138,10 +139,11 @@ class MistralRenderer(BaseHfRenderer[MistralTokenizer]):
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
+        mm_params: MMParams = EMPTY_MM_PARAMS,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         tokenizer = self.get_tokenizer()
         conversation, mm_data, mm_uuids = await self._parse_chat_messages_async(
-            messages, params, content_format="string"
+            messages, mm_params, content_format="string"
         )
 
         prompt_raw = await self._apply_chat_template_async(

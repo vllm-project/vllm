@@ -51,6 +51,7 @@ from vllm.logprobs import Logprob
 from vllm.outputs import WeightVersionSpan
 from vllm.renderers import (
     RawChatParams,
+    RawMMParams,
     ReasoningEffort,
     TokenizeParams,
     merge_kwargs,
@@ -688,8 +689,6 @@ class ChatCompletionRequest(OpenAIBaseModel):
                 extra_kwargs,
             ),
             tools=tools,
-            media_io_kwargs=self.media_io_kwargs,
-            mm_processor_kwargs=self.mm_processor_kwargs,
             reasoning_effort=self.reasoning_effort,
             # No-tools requests default to tool_choice="none" at the API
             # layer. Collapse that default before rendering, so K3 emits a
@@ -698,6 +697,12 @@ class ChatCompletionRequest(OpenAIBaseModel):
             tool_choice=self.tool_choice if self.tools else None,
             parallel_tool_calls=self.parallel_tool_calls is not False,
             response_format=self.response_format,
+        )
+
+    def build_mm_params(self) -> RawMMParams:
+        return RawMMParams(
+            media_io_kwargs=self.media_io_kwargs,
+            mm_processor_kwargs=self.mm_processor_kwargs,
         )
 
     def build_tok_params(self, model_config: ModelConfig) -> TokenizeParams:

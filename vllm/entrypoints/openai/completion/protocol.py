@@ -32,7 +32,7 @@ from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
 from vllm.exceptions import VLLMValidationError
 from vllm.logprobs import Logprob
 from vllm.outputs import WeightVersionSpan
-from vllm.renderers import TokenizeParams
+from vllm.renderers import RawMMParams, TokenizeParams
 from vllm.sampling_params import (
     BeamSearchParams,
     RepetitionDetectionParams,
@@ -305,6 +305,12 @@ class CompletionRequest(OpenAIBaseModel):
 
     # Only generation consumes internal source spans for echoed logprobs.
     _retain_echo_offsets: bool = PrivateAttr(default=False)
+
+    def build_mm_params(self) -> RawMMParams:
+        return RawMMParams(
+            media_io_kwargs=getattr(self, "media_io_kwargs", None),
+            mm_processor_kwargs=getattr(self, "mm_processor_kwargs", None),
+        )
 
     def build_tok_params(self, model_config: ModelConfig) -> TokenizeParams:
         return TokenizeParams(

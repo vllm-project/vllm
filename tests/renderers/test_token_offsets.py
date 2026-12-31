@@ -49,7 +49,7 @@ def _make_base_renderer_with(tokenizer):
             # Mirror HfRenderer: offsets only for fast tokenizers.
             return self.tokenizer is not None and self.tokenizer.is_fast
 
-        def render_messages(self, messages, params):  # pragma: no cover
+        def render_messages(self, *args, **kwargs):  # pragma: no cover
             raise NotImplementedError
 
     return _StubRenderer(tokenizer)
@@ -114,7 +114,7 @@ class TestTokenizePromptOffsets:
             def get_tokenizer(self):
                 return self.tokenizer
 
-            def render_messages(self, messages, params):  # pragma: no cover
+            def render_messages(self, *args, **kwargs):  # pragma: no cover
                 raise NotImplementedError
 
         renderer = _BareRenderer(fast_tokenizer)

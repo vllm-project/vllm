@@ -345,6 +345,7 @@ class EmbedIOProcessor(PoolingIOProcessor):
             EncodeChatRenderParams(
                 conversations=all_messages[i],
                 chat_params=chat_params,
+                mm_params=ctx.raw_mm_params,
                 tok_params=chat_tok_params,
                 prompt_extras=ctx.prompt_extras,
                 params=params_seq[i],

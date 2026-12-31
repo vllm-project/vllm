@@ -18,7 +18,7 @@ from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 from .hf import BaseHfRenderer
 from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
-from .params import ChatParams
+from .params import EMPTY_MM_PARAMS, ChatParams, MMParams
 
 
 def _reorder_tool_results(
@@ -130,11 +130,12 @@ class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
+        mm_params: MMParams = EMPTY_MM_PARAMS,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         messages = _reorder_tool_results(messages)
         conversation, mm_data, mm_uuids = self._parse_chat_messages(
             messages,
-            params,
+            mm_params,
             content_format="openai",
             # The native encoder tokenizes each tool-result part separately;
             # Jinja-oriented joining changes its token IDs.
@@ -151,11 +152,12 @@ class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
+        mm_params: MMParams = EMPTY_MM_PARAMS,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         messages = _reorder_tool_results(messages)
         conversation, mm_data, mm_uuids = await self._parse_chat_messages_async(
             messages,
-            params,
+            mm_params,
             content_format="openai",
             # The native encoder tokenizes each tool-result part separately;
             # Jinja-oriented joining changes its token IDs.

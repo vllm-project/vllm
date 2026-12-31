@@ -16,6 +16,7 @@ from vllm.entrypoints.pooling.base.protocol import (
 )
 from vllm.entrypoints.pooling.types import OfflineInputsContext
 from vllm.exceptions import VLLMValidationError
+from vllm.renderers import RawMMParams
 
 
 @dataclass
@@ -255,11 +256,11 @@ class TestOnlineBuildPromptExtras:
         )
 
         result = _call_online_build_prompt_extras(req)
-        assert result == {
-            "cache_salt": "salt-abc-123",
-            "mm_processor_kwargs": {"do_rescale": False},
-            "media_io_kwargs": {"image": {"resize": [224, 224]}},
-        }
+        assert result == {"cache_salt": "salt-abc-123"}
+        assert req.build_mm_params() == RawMMParams(
+            mm_processor_kwargs={"do_rescale": False},
+            media_io_kwargs={"image": {"resize": [224, 224]}},
+        )
 
 
 class TestOfflineBuildPromptExtras:
@@ -287,12 +288,11 @@ class TestOfflineBuildPromptExtras:
 
         result = _call_offline_build_prompt_extras(ctx, params=params)
 
-        # Context `media_io_kwargs` takes precedence over `params.extra_kwargs`.
-        assert result == {
-            "cache_salt": "from-context",
-            "mm_processor_kwargs": {"from_context": True},
-            "media_io_kwargs": {"image": {"source": "context"}},
-        }
+        assert result == {"cache_salt": "from-context"}
+        assert ctx.build_mm_params(params) == RawMMParams(
+            mm_processor_kwargs={"from_context": True},
+            media_io_kwargs={"image": {"source": "context"}},
+        )
 
     def test_none_context_fields_fall_back_to_extra_kwargs(self):
         params = _make_pooling_params(
@@ -310,11 +310,11 @@ class TestOfflineBuildPromptExtras:
 
         result = _call_offline_build_prompt_extras(ctx, params=params)
 
-        assert result == {
-            "cache_salt": "from-params",
-            "mm_processor_kwargs": {"from_params": 1},
-            "media_io_kwargs": {"image": {"from_params": "yes"}},
-        }
+        assert result == {"cache_salt": "from-params"}
+        assert ctx.build_mm_params(params) == RawMMParams(
+            mm_processor_kwargs={"from_params": 1},
+            media_io_kwargs={"image": {"from_params": "yes"}},
+        )
 
 
 # =============================================================================

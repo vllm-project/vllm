@@ -57,7 +57,12 @@ from vllm.multimodal.media import (
 from vllm.multimodal.processing import cached_encode
 from vllm.outputs import RequestOutput
 from vllm.pooling_params import PoolingParams
-from vllm.renderers import RawChatParams, TokenizeParams, filter_unset_kwargs
+from vllm.renderers import (
+    RawChatParams,
+    RawMMParams,
+    TokenizeParams,
+    filter_unset_kwargs,
+)
 from vllm.renderers.inputs.preprocess import extract_prompt_components
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
@@ -160,6 +165,9 @@ class ReadPromptRequest(OpenAIBaseModel):
         return RawChatParams(
             chat_template_kwargs=self.chat_template_kwargs, tools=tools
         )
+
+    def build_mm_params(self) -> RawMMParams:
+        return RawMMParams()
 
     def build_tok_params(self, model_config: ModelConfig) -> TokenizeParams:
         return TokenizeParams(

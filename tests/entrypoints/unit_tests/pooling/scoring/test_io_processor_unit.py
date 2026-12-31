@@ -61,7 +61,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import PoolingOutput, PoolingRequestOutput, RequestError
-from vllm.renderers import TokenizeParams
+from vllm.renderers import MMParams, RawMMParams, TokenizeParams
 from vllm.renderers.chat_utils import (
     AsyncMultiModalItemTracker,
     ChatTemplateConfig,
@@ -211,6 +211,7 @@ async def test_pooling_workers_share_only_their_request_media_budget(
     )
     params = EncodeCMPLRenderParams(
         prompts=TokensPrompt(prompt_token_ids=[3]),
+        mm_params=RawMMParams(),
         tok_params=TokenizeParams(max_total_tokens=64),
         prompt_extras=None,
         params=PoolingParams(),
@@ -378,6 +379,7 @@ def test_truncation_keeps_jinavl_score_token(
 
     engine_input = processor.render(
         ScoringRenderParams(
+            mm_params=MMParams(),
             data_1="a",
             data_2="bc bc bc bc",
             chat_template=None,
@@ -786,9 +788,11 @@ def test_scoring_detects_structured_content_with_saved_template(
 
 def _make_render_params_with_extras(
     *,
+    mm_params: MMParams,
     prompt_extras: dict[str, object] | None = None,
 ) -> ScoringRenderParams:
     return ScoringRenderParams(
+        mm_params=mm_params,
         data_1="a",
         data_2="bc",
         chat_template=None,
@@ -880,10 +884,8 @@ class TestCrossEncoderRenderExtrasAndCacheFlags:
         )
 
         render_params = _make_render_params_with_extras(
-            prompt_extras={
-                "mm_processor_kwargs": {"do_rescale": False},
-                "cache_salt": "tenant-salt-01",
-            }
+            mm_params=MMParams(mm_processor_kwargs={"do_rescale": False}),
+            prompt_extras={"cache_salt": "tenant-salt-01"},
         )
         target_prompt = llm_reranker_processor.render(render_params)["prompts"]
 

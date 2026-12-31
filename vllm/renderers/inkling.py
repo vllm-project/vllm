@@ -36,7 +36,7 @@ from .inkling_encoding import (
 )
 from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
-from .params import ChatParams
+from .params import EMPTY_MM_PARAMS, ChatParams, MMParams
 
 logger = init_logger(__name__)
 
@@ -199,9 +199,10 @@ class InklingRenderer(BaseHfRenderer[HfTokenizer]):
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
+        mm_params: MMParams = EMPTY_MM_PARAMS,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         conversation, mm_data, mm_uuids = self._parse_chat_messages(
-            messages, params, content_format="string"
+            messages, mm_params, content_format="string"
         )
 
         token_ids = self._render(messages, params)
@@ -218,9 +219,10 @@ class InklingRenderer(BaseHfRenderer[HfTokenizer]):
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
+        mm_params: MMParams = EMPTY_MM_PARAMS,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         conversation, mm_data, mm_uuids = await self._parse_chat_messages_async(
-            messages, params, content_format="string"
+            messages, mm_params, content_format="string"
         )
 
         token_ids = await self._render_async(messages, params)

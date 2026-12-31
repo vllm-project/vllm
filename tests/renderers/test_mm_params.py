@@ -8,7 +8,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionReque
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.entrypoints.serve.tokenize.protocol import TokenizeChatRequest
 from vllm.exceptions import VLLMValidationError
-from vllm.renderers.params import RawChatParams
+from vllm.renderers.params import MMParams, RawMMParams
 
 
 class TestValidateRequestMMKwargsUntrusted:
@@ -52,7 +52,7 @@ class TestValidateRequestMMKwargsEmpty:
             )
 
 
-class TestResolveChatParamsMediaIOKwargs:
+class TestResolveMMParams:
     """Filter startup-only video options regardless of other defaults."""
 
     def test_configured_gpu_backend_survives_request(self, make_renderer) -> None:
@@ -60,10 +60,10 @@ class TestResolveChatParamsMediaIOKwargs:
         renderer.model_config.multimodal_config = MultiModalConfig(
             media_io_kwargs={"video": {"backend": "deepstream", "pool_size": 2}}
         )
-        request = RawChatParams(
+        mm_params = RawMMParams(
             media_io_kwargs={"video": {"backend": "deepstream", "pool_size": 4}}
         )
-        resolved = renderer.resolve_chat_params(request)
+        resolved = renderer.resolve_mm_params(mm_params)
         assert resolved.media_io_kwargs == {
             "video": {"backend": "deepstream", "pool_size": 2}
         }
@@ -72,34 +72,22 @@ class TestResolveChatParamsMediaIOKwargs:
     def test_empty_media_io_kwargs_resolve_to_none(
         self, make_renderer, media_io_kwargs
     ) -> None:
-        request = RawChatParams(media_io_kwargs=media_io_kwargs)
-        assert make_renderer().resolve_chat_params(request).media_io_kwargs is None
+        request = RawMMParams(media_io_kwargs=media_io_kwargs)
+        assert make_renderer().resolve_mm_params(request) == MMParams()
 
     @pytest.mark.parametrize(
-        "defaults",
-        [
-            {},
-            {"tools": []},
-            {"mm_processor_kwargs": {"image": {"crop": None}, "detail": "auto"}},
-        ],
-        ids=["none", "tools", "processor"],
+        "processor", [None, {}, {"image": {"crop": None}, "detail": "auto"}]
     )
     def test_video_request_drops_only_startup_options(
-        self, make_renderer, defaults
+        self, make_renderer, processor
     ) -> None:
-        request = RawChatParams(
-            media_io_kwargs={"video": {"num_frames": 8, "max_width": 512}},
-            **defaults,
+        media = {"video": {"num_frames": 8, "max_width": 512}}
+        raw = RawMMParams(media_io_kwargs=media, mm_processor_kwargs=processor)
+        resolved = make_renderer().resolve_mm_params(raw)
+        assert resolved == MMParams(
+            media_io_kwargs={"video": {"num_frames": 8}}, mm_processor_kwargs=processor
         )
-        renderer = make_renderer()
-        params = request.resolve(renderer.chat_template_config)
-        assert params.media_io_kwargs == request.media_io_kwargs
-        assert params.mm_processor_kwargs == request.mm_processor_kwargs
-
-        resolved = renderer.resolve_chat_params(request)
-        assert resolved.mm_processor_kwargs == request.mm_processor_kwargs
-        assert resolved.media_io_kwargs == {"video": {"num_frames": 8}}
-        assert request.media_io_kwargs == {"video": {"num_frames": 8, "max_width": 512}}
+        assert raw.media_io_kwargs == {"video": {"num_frames": 8, "max_width": 512}}
 
 
 @pytest.mark.parametrize(
@@ -110,10 +98,20 @@ class TestResolveChatParamsMediaIOKwargs:
         (TokenizeChatRequest, {"messages": [{"role": "user", "content": "Hi"}]}),
     ],
 )
-def test_request_forwards_tools_and_processor_kwargs(request_cls, payload):
+def test_request_forwards_tools_and_mm_params(request_cls, payload):
+    media = {"video": {"num_frames": 8}}
     processor = {"image": {"size": 2}}
     tools = [{"type": "function", "function": {"name": "weather"}}]
-    request = request_cls(model="test-model", mm_processor_kwargs=processor, **payload)
-    raw = request.build_chat_params(tools=tools)
-    assert raw.tools == tools
-    assert raw.mm_processor_kwargs == processor
+    request = request_cls(
+        model="test-model",
+        media_io_kwargs=media,
+        mm_processor_kwargs=processor,
+        **payload,
+    )
+    chat = request.build_chat_params(tools=tools)
+    assert chat.tools == tools
+    text_request = request_cls(model="test-model", **payload)
+    assert chat == text_request.build_chat_params(tools=tools)
+    assert request.build_mm_params() == RawMMParams(
+        media_io_kwargs=media, mm_processor_kwargs=processor
+    )

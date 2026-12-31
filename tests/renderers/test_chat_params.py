@@ -12,6 +12,33 @@ from vllm.renderers.params import ChatParams, RawChatParams
 from vllm.renderers.types import ChatTemplateConfig
 
 
+@pytest.mark.parametrize("params_cls", [RawChatParams, ChatParams])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("template",),
+        ("template", "string"),
+        (None, "auto", {"image": {"image_mode": "RGB"}}),
+        (None, "auto", None, {"num_crops": 2}),
+    ],
+)
+def test_chat_params_reject_positional_arguments(params_cls, args):
+    with pytest.raises(TypeError, match="positional"):
+        params_cls(*args)
+
+
+@pytest.mark.parametrize("params_cls", [RawChatParams, ChatParams])
+def test_chat_params_accept_keyword_arguments(params_cls):
+    params = params_cls(
+        chat_template="template",
+        chat_template_content_format="string",
+        tool_choice="auto",
+    )
+    assert params.chat_template == "template"
+    assert params.chat_template_content_format == "string"
+    assert params.tool_choice == "auto"
+
+
 class TestValidateChatTemplateUntrusted:
     """Without trust, a request-supplied template must be rejected.
 

@@ -101,6 +101,7 @@ class PoolingIOProcessor:
                 EncodeChatRenderParams(
                     conversations=request.messages,
                     chat_params=chat_params,
+                    mm_params=ctx.raw_mm_params,
                     tok_params=chat_tok_params,
                     prompt_extras=ctx.prompt_extras,
                     params=params_seq[i],
@@ -139,6 +140,7 @@ class PoolingIOProcessor:
                 EncodeCMPLRenderParams(
                     prompts=parsed_prompts[i],
                     tok_params=cmpl_tok_params,
+                    mm_params=ctx.raw_mm_params,
                     prompt_extras=ctx.prompt_extras,
                     params=params_seq[i],
                     lora_requests=seq_lora_requests[i],
@@ -188,12 +190,12 @@ class PoolingIOProcessor:
 
         if isinstance(pooling_params, Sequence):
             logger.warning(
-                "Received a Sequence of PoolingParams; skipping prompt_extras"
-                "construction because per-item pooling params are not supported here."
+                "Ignoring per-item extra_kwargs for a sequence of PoolingParams."
             )
             target_params = None
         else:
             target_params = pooling_params
+        mm_params = ctx.build_mm_params(target_params)
         prompt_extras = ctx.build_prompt_extras(target_params)
 
         # Clone to avoid modifying the caller's pooling parameters.
@@ -220,6 +222,7 @@ class PoolingIOProcessor:
                 yield EncodeCMPLRenderParams(
                     prompts=parsed_prompts[i],
                     tok_params=cmpl_tok_params,
+                    mm_params=mm_params,
                     prompt_extras=prompt_extras,
                     params=params_seq[i],
                     lora_requests=seq_lora_requests[i],
@@ -248,6 +251,7 @@ class PoolingIOProcessor:
             (_,), engine_input = self.renderer.render_chat(
                 conversations=[render_params["conversations"]],
                 chat_params=render_params["chat_params"],
+                mm_params=render_params["mm_params"],
                 tok_params=render_params["tok_params"],
                 prompt_extras=render_params["prompt_extras"],
             )
@@ -261,6 +265,7 @@ class PoolingIOProcessor:
             engine_input = self.renderer.render_cmpl(
                 prompts=prompts,
                 tok_params=render_params["tok_params"],
+                mm_params=render_params["mm_params"],
                 prompt_extras=render_params["prompt_extras"],
             )
         else:

@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import torch
+from PIL import Image
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import SmolVLMConfig, TokenizersBackend
@@ -45,10 +46,14 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     PlaceholderRange,
 )
+from vllm.multimodal.media.connector import MODALITY_IO_MAP
+from vllm.multimodal.media.image import ImageMediaIO
+from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import CompletionOutput, RequestOutput, SamplingMask
 from vllm.renderers import renderer_from_config
 from vllm.renderers.online_derenderer import OnlineDerenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.types import MultiModalRequestPolicy
 from vllm.sampling_params import SamplingParams
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.metrics.stats import RequestSpecDecodeMetrics
@@ -372,6 +377,107 @@ async def test_serve_tokens_rejects_invalid_shm_handle_before_engine_handoff():
     assert validated_hash == "image_A"
     assert validated_item["address"].data == 224
     engine.generate.assert_not_called()
+
+
+@pytest.fixture
+def image_serving():
+    engine = MagicMock(spec=AsyncLLM)
+    engine.errored = False
+    engine.model_config = ModelConfig(
+        model="Qwen/Qwen2.5-VL-3B-Instruct",
+        max_model_len=2048,
+        media_io_kwargs={"image": {"image_mode": "RGB"}},
+    )
+    engine.vllm_config = VllmConfig(model_config=engine.model_config)
+    engine.renderer = renderer_from_config(engine.vllm_config)
+    engine.renderer.set_mm_request_policy(
+        MultiModalRequestPolicy(trust_request_mm_kwargs=True)
+    )
+    try:
+        yield _build_serving_tokens(engine)
+    finally:
+        engine.renderer.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fragment", [None, "image"])
+async def test_content_parts_resolve_media_options_once(
+    image_serving, monkeypatch, fragment
+):
+    merges = []
+
+    class RecordingImageIO(ImageMediaIO):
+        @classmethod
+        def merge_kwargs(cls, default_kwargs, runtime_kwargs):
+            merged = super().merge_kwargs(default_kwargs, runtime_kwargs)
+            merges.append(merged)
+            return merged
+
+    monkeypatch.setitem(MODALITY_IO_MAP, "image", RecordingImageIO)
+
+    async def generate(prompt, *args, **kwargs):
+        assert prompt.get("skip_mm_cache", False) is bool(fragment)
+        assert prompt["cache_salt"] == "salt"
+        yield _make_request_output(
+            "req-1",
+            [10],
+            finish_reason="stop",
+            finished=True,
+            prompt_token_ids=prompt["prompt_token_ids"],
+        )
+
+    image_serving.engine_client.generate = generate
+    url = encode_image_url(Image.new("RGB", (112, 112)), format="PNG")
+    request = GenerateRequest(
+        model=MODEL_NAME,
+        token_ids=[image_serving.model_config.hf_config.image_token_id],
+        content_parts=[{"type": "image_url", "url": url}],
+        media_io_kwargs={"image": {"image_backend": "pil"}},
+        sampling_params=SamplingParams(max_tokens=1),
+        cache_salt="salt",
+        return_token_ids=True,
+        return_prompt_features=bool(fragment),
+        encode_media_fragment=fragment,
+    )
+    response = await image_serving.serve_tokens(request)
+    assert isinstance(response, GenerateTokensResponse)
+    assert response.mm_placeholders is not None
+    assert len(response.mm_placeholders["image"]) == 1
+    assert response.media_fragment is (True if fragment else None)
+    assert merges == [{"image_mode": "RGB", "image_backend": "pil"}]
+
+
+@pytest.mark.asyncio
+async def test_content_parts_reject_unresolved_mm_params(image_serving):
+    request = GenerateRequest(
+        model=MODEL_NAME,
+        token_ids=[1],
+        content_parts=[{"type": "image_url", "url": "invalid-url"}],
+        sampling_params=SamplingParams(max_tokens=1),
+    )
+    with pytest.raises(TypeError, match="resolved MMParams"):
+        await image_serving.build_engine_input(
+            request, mm_params=request.build_mm_params()
+        )
+
+
+@pytest.mark.asyncio
+async def test_fragment_rejects_list_inherited_from_model_before_loading(image_serving):
+    config = image_serving.model_config.get_multimodal_config()
+    config.media_io_kwargs["image"]["rgba_background_color"] = [1, 2, 3]
+    request = GenerateRequest(
+        model=MODEL_NAME,
+        token_ids=[image_serving.model_config.hf_config.image_token_id],
+        content_parts=[{"type": "image_url", "url": "invalid-url"}],
+        media_io_kwargs={"image": {"image_backend": "pil"}},
+        sampling_params=SamplingParams(max_tokens=1),
+        return_prompt_features=True,
+        encode_media_fragment="image",
+    )
+    response = await image_serving.serve_tokens(request)
+    assert isinstance(response, ErrorResponse)
+    assert response.error.code == 501
+    assert response.error.type == "MediaFragmentUnsupported"
 
 
 @pytest.mark.asyncio

@@ -16,6 +16,7 @@ from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers import (
     RawChatParams,
+    RawMMParams,
     ReasoningEffort,
     TokenizeParams,
     merge_kwargs,
@@ -40,6 +41,12 @@ class TokenizeCompletionRequest(OpenAIBaseModel):
             "If true, also return the token strings corresponding to the token ids."
         ),
     )
+
+    def build_mm_params(self) -> RawMMParams:
+        return RawMMParams(
+            media_io_kwargs=getattr(self, "media_io_kwargs", None),
+            mm_processor_kwargs=getattr(self, "mm_processor_kwargs", None),
+        )
 
     def build_tok_params(self, model_config: ModelConfig) -> TokenizeParams:
         return TokenizeParams(
@@ -205,10 +212,14 @@ class TokenizeChatRequest(OpenAIBaseModel):
                 extra_kwargs,
             ),
             tools=tools,
-            media_io_kwargs=self.media_io_kwargs,
-            mm_processor_kwargs=self.mm_processor_kwargs,
             reasoning_effort=self.reasoning_effort,
             response_format=self.response_format,
+        )
+
+    def build_mm_params(self) -> RawMMParams:
+        return RawMMParams(
+            media_io_kwargs=self.media_io_kwargs,
+            mm_processor_kwargs=self.mm_processor_kwargs,
         )
 
     def build_tok_params(self, model_config: ModelConfig) -> TokenizeParams:

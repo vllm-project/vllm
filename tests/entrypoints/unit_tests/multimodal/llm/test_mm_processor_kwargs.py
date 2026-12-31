@@ -9,7 +9,7 @@ import pytest
 from vllm import LLM, SamplingParams
 from vllm.inputs import TextPrompt
 from vllm.outputs import RequestOutput
-from vllm.renderers import ChatParams
+from vllm.renderers import ChatParams, RawMMParams
 from vllm.renderers.chat_utils import ChatCompletionMessageParam, ChatTemplateConfig
 
 
@@ -226,7 +226,7 @@ def test_preprocess_cmpl_applies_mm_processor_kwargs_to_renderer(
     renderer.render_cmpl.assert_called_once_with(
         [prompt],
         "tok-params",
-        prompt_extras={"mm_processor_kwargs": mm_processor_kwargs},
+        mm_params=RawMMParams(mm_processor_kwargs=mm_processor_kwargs),
     )
 
 
@@ -257,12 +257,12 @@ def test_preprocess_cmpl_keeps_prompt_mm_processor_kwargs_when_no_override(
     renderer.render_cmpl.assert_called_once_with(
         [prompt],
         "tok-params",
-        prompt_extras=None,
+        mm_params=RawMMParams(),
     )
 
 
 @pytest.mark.parametrize("mm_processor_kwargs", [None, {"num_crops": 8}])
-def test_preprocess_chat_passes_processor_kwargs_in_chat_params(mm_processor_kwargs):
+def test_preprocess_chat_passes_processor_kwargs_in_mm_params(mm_processor_kwargs):
     llm = _make_mock_llm()
     messages: list[list[ChatCompletionMessageParam]] = [
         [{"role": "user", "content": "Describe this image."}]
@@ -271,10 +271,14 @@ def test_preprocess_chat_passes_processor_kwargs_in_chat_params(mm_processor_kwa
     renderer.default_chat_tok_params.with_kwargs.return_value = "tok-params"
     renderer.render_chat.return_value = (messages, ["engine-input"])
     llm.renderer = renderer
-    params = ChatParams(mm_processor_kwargs=mm_processor_kwargs)
+    params = ChatParams()
+    mm_params = RawMMParams(mm_processor_kwargs=mm_processor_kwargs)
 
-    assert llm._preprocess_chat(messages, params) == ["engine-input"]
-    renderer.render_chat.assert_called_once_with(messages, params, "tok-params")
+    inputs = llm._preprocess_chat(messages, params, mm_params=mm_params)
+    assert inputs == ["engine-input"]
+    renderer.render_chat.assert_called_once_with(
+        messages, params, "tok-params", mm_params=mm_params
+    )
 
 
 def test_preprocess_chat_defaults_add_special_tokens_to_false() -> None:

@@ -26,7 +26,7 @@ from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 from .hf import BaseHfRenderer
 from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
-from .params import ChatParams, TokenizeParams
+from .params import EMPTY_MM_PARAMS, ChatParams, MMParams, TokenizeParams
 
 # Keep the original image mode (including the alpha channel) for K3 instead of
 # flattening images onto a background color. Server-level (--media-io-kwargs)
@@ -42,7 +42,7 @@ def _merge_k3_media_io_kwargs(
     return merge_media_io_kwargs(_K3_MEDIA_IO_DEFAULTS, media_io_kwargs)
 
 
-def _with_k3_media_io_defaults(params: ChatParams) -> ChatParams:
+def _with_k3_media_io_defaults(params: MMParams) -> MMParams:
     return replace(
         params, media_io_kwargs=_merge_k3_media_io_kwargs(params.media_io_kwargs)
     )
@@ -341,10 +341,11 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
+        mm_params: MMParams = EMPTY_MM_PARAMS,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         messages, tool_attrs = _order_k3_tool_messages(messages)
         conversation, mm_data, mm_uuids = self._parse_chat_messages(
-            messages, _with_k3_media_io_defaults(params), content_format="openai"
+            messages, _with_k3_media_io_defaults(mm_params), content_format="openai"
         )
 
         _prepare_k3_conversation(messages, conversation, tool_attrs)
@@ -361,10 +362,11 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
+        mm_params: MMParams = EMPTY_MM_PARAMS,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         messages, tool_attrs = _order_k3_tool_messages(messages)
         conversation, mm_data, mm_uuids = await self._parse_chat_messages_async(
-            messages, _with_k3_media_io_defaults(params), content_format="openai"
+            messages, _with_k3_media_io_defaults(mm_params), content_format="openai"
         )
 
         _prepare_k3_conversation(messages, conversation, tool_attrs)

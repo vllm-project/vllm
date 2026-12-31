@@ -605,13 +605,8 @@ class TestChunkedEmbeddingProcessing:
 
 
 def _make_embed_serve_context(
-    *,
-    prompt_extras: dict[str, object] | None = None,
+    request: EmbeddingCompletionRequest,
 ) -> PoolingServeContext[EmbeddingCompletionRequest]:
-    request: EmbeddingRequest = TypeAdapter(EmbeddingRequest).validate_python(
-        {"model": "test", "input": [[1, 2, 3]]}
-    )
-    assert isinstance(request, EmbeddingCompletionRequest)
     pooling_params = PoolingParams()
     return PoolingServeContext(
         request=request,
@@ -628,21 +623,23 @@ def _make_embed_serve_context(
         ],
         lora_request=None,
         priorities=0,
-        prompt_extras=prompt_extras,  # type: ignore[arg-type]
+        prompt_extras=request.build_prompt_extras(),
     )
 
 
 class TestEmbedPromptExtrasAndCache:
-    def test_context_preserves_mm_and_cache_prompt_extras(self):
-        # Verify context holds explicit cache and multimodal extras as passed.
-        extras = {
-            "cache_salt": "embed-salt-01",
-            "mm_processor_kwargs": {"do_rescale": False},
-            "media_io_kwargs": {"image": {"resize": [64, 64]}},
-        }
-        ctx = _make_embed_serve_context(prompt_extras=extras)
+    def test_context_preserves_mm_params_separately_from_cache_salt(self):
+        request = EmbeddingCompletionRequest(
+            model="test",
+            input=[[1, 2, 3]],
+            cache_salt="embed-salt-01",
+            mm_processor_kwargs={"do_rescale": False},
+            media_io_kwargs={"image": {"resize": [64, 64]}},
+        )
+        ctx = _make_embed_serve_context(request)
 
-        assert ctx.prompt_extras == extras
+        assert ctx.raw_mm_params == request.build_mm_params()
+        assert ctx.prompt_extras == {"cache_salt": "embed-salt-01"}
 
 
 class TestEmbedRequestCacheSaltValidation:
@@ -686,8 +683,11 @@ class TestChatMediaIOOptions:
                 }
             ],
             media_io_kwargs={"image": {"image_mode": None}},
+            mm_processor_kwargs={"do_rescale": False},
+            cache_salt="salt-abc-123",
         )
 
-        assert request.build_prompt_extras()["media_io_kwargs"] == {
-            "image": {"image_mode": None}
-        }
+        mm_params = request.build_mm_params()
+        assert mm_params.media_io_kwargs == {"image": {"image_mode": None}}
+        assert mm_params.mm_processor_kwargs == {"do_rescale": False}
+        assert request.build_prompt_extras() == {"cache_salt": "salt-abc-123"}

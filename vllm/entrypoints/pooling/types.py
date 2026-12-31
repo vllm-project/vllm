@@ -12,7 +12,7 @@ from vllm import PoolingParams, PoolingRequestOutput, PromptType
 from vllm.inputs import DataPrompt, EngineInput
 from vllm.lora.request import LoRARequest
 from vllm.outputs import LateChunkingMetadata
-from vllm.renderers import ChatParams, TokenizeParams
+from vllm.renderers import ChatParams, MMParams, RawMMParams, TokenizeParams
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ChatTemplateContentFormatOption,
@@ -106,6 +106,7 @@ class PoolingServeContext(Generic[PoolingRequestT]):
     pooling_params: PoolingParams
     lora_request: LoRARequest | None
     priorities: int | Sequence[int] | None
+    raw_mm_params: RawMMParams = field(init=False)
     prompt_extras: dict[str, Any] | None
 
     created_time: int = field(default_factory=lambda: int(time.time()))
@@ -133,6 +134,9 @@ class PoolingServeContext(Generic[PoolingRequestT]):
     late_interaction_query_keys: list[str] | None = None
     late_interaction_doc_keys: list[str] | None = None
 
+    def __post_init__(self):
+        self.raw_mm_params = self.request.build_mm_params()
+
 
 @dataclass(kw_only=True, slots=True)
 class OfflineInputsContext:
@@ -146,7 +150,6 @@ class OfflineInputsContext:
     add_special_tokens: bool | None = None
     tokenization_kwargs: dict[str, Any] | None = None
 
-    # mm_params->prompt_extras:
     cache_salt: str | None = None
     media_io_kwargs: dict[str, dict[str, Any]] | None = None
     mm_processor_kwargs: dict[str, Any] | None = None
@@ -164,40 +167,25 @@ class OfflineInputsContext:
             return default_tok_params
         return default_tok_params.with_kwargs(**tok_kwargs)
 
-    def build_prompt_extras(
-        self,
-        params: PoolingParams | None,
-    ) -> dict[str, Any]:
-        prompt_extras: dict[str, Any] = dict(
-            params.extra_kwargs if params and params.extra_kwargs else {}
-        )
-        merged = {
-            k: v
-            for k in ("cache_salt", "mm_processor_kwargs")
-            if (v := prompt_extras.get(k)) is not None
-        }
-
-        req_media_io_kwargs = (
-            self.media_io_kwargs
+    def build_mm_params(self, params: PoolingParams | None) -> RawMMParams:
+        extra = (params.extra_kwargs if params else None) or {}
+        return RawMMParams(
+            media_io_kwargs=self.media_io_kwargs
             if self.media_io_kwargs is not None
-            else prompt_extras.get("media_io_kwargs")
+            else extra.get("media_io_kwargs"),
+            mm_processor_kwargs=self.mm_processor_kwargs
+            if self.mm_processor_kwargs is not None
+            else extra.get("mm_processor_kwargs"),
         )
 
-        if self.cache_salt is not None:
-            merged["cache_salt"] = self.cache_salt
-
-        if req_media_io_kwargs is not None:
-            merged["media_io_kwargs"] = req_media_io_kwargs
-
-        if self.mm_processor_kwargs is not None:
-            merged["mm_processor_kwargs"] = self.mm_processor_kwargs
-
-        # Validate the final resolved `cache_salt` (from context or `extra_kwargs`)
-        # before passing `prompt_extras` downstream.
-        if "cache_salt" in merged:
-            validate_cache_salt(merged["cache_salt"])
-
-        return merged
+    def build_prompt_extras(self, params: PoolingParams | None) -> dict[str, Any]:
+        cache_salt = self.cache_salt
+        if cache_salt is None and params and params.extra_kwargs:
+            cache_salt = params.extra_kwargs.get("cache_salt")
+        if cache_salt is None:
+            return {}
+        validate_cache_salt(cache_salt)
+        return {"cache_salt": cache_salt}
 
 
 @dataclass(slots=True)
@@ -247,14 +235,17 @@ class RenderParams(TypedDict):
 
 class EncodeCMPLRenderParams(RenderParams):
     prompts: DictPrompt
+    mm_params: RawMMParams
 
 
 class EncodeChatRenderParams(RenderParams):
     conversations: list["ChatCompletionMessageParam"]
     chat_params: ChatParams
+    mm_params: RawMMParams
 
 
 class ScoringRenderParams(RenderParams):
+    mm_params: MMParams
     data_1: ScoreData
     data_2: ScoreData
     chat_template: str | None

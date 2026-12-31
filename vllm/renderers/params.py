@@ -111,6 +111,44 @@ def validate_reasoning_effort_map(effort_map: Any) -> None:
 
 
 @dataclass(frozen=True, slots=True)
+class _BaseMMParams:
+    media_io_kwargs: dict[str, dict[str, Any]] | None = None
+    """Per-modality kwargs for media I/O (loading/decoding images, videos, etc.)."""
+
+    mm_processor_kwargs: dict[str, Any] | None = None
+    """Multi-modal processor overrides. `None` preserves the prompt's kwargs.
+    An explicit dict, including `{}`, replaces them."""
+
+
+@dataclass(frozen=True, slots=True)
+class RawMMParams(_BaseMMParams):
+    """Request overrides before applying model or per-prompt media defaults."""
+
+
+@dataclass(frozen=True, slots=True)
+class MMParams(_BaseMMParams):
+    """Effective media options and processor kwargs for message parsing."""
+
+
+EMPTY_MM_PARAMS = MMParams()
+
+
+def require_raw_mm_params(mm_params: RawMMParams | None) -> RawMMParams:
+    if mm_params is None:
+        return RawMMParams()
+    if not isinstance(mm_params, RawMMParams):
+        raise TypeError("Expected RawMMParams before resolving media defaults.")
+    return mm_params
+
+
+def validate_prompt_extras(prompt_extras: dict[str, Any] | None) -> None:
+    if prompt_extras and (
+        "media_io_kwargs" in prompt_extras or "mm_processor_kwargs" in prompt_extras
+    ):
+        raise ValueError("Pass multimodal options via mm_params.")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class _BaseChatParams:
     """Configuration to control how to parse chat messages."""
 
@@ -119,12 +157,6 @@ class _BaseChatParams:
 
     chat_template_content_format: "ChatTemplateContentFormatOption" = "auto"
     """The format of the chat template."""
-
-    media_io_kwargs: dict[str, dict[str, Any]] | None = None
-    """Per-modality kwargs for media I/O (loading/decoding images, videos, etc.)."""
-
-    mm_processor_kwargs: dict[str, Any] | None = None
-    """The kwargs to pass to the multi-modal processor."""
 
     tool_choice: Any | None = None
     """Request-level tool choice for renderers that need API metadata."""
@@ -135,12 +167,12 @@ class _BaseChatParams:
     response_format: Any | None = None
     """Request-level response format for renderers that need API metadata."""
 
-    request_has_tools: bool | None = field(default=None, kw_only=True)
+    request_has_tools: bool | None = None
     """Whether request tools omitted from parser kwargs are nonempty.
     None defers to the template kwargs."""
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class RawChatParams(_BaseChatParams):
     """Request parameters before applying renderer defaults."""
 
@@ -177,15 +209,13 @@ class RawChatParams(_BaseChatParams):
             chat_template_content_format=content_format,
             chat_template_kwargs=kwargs,
             request_has_tools=request_has_tools,
-            media_io_kwargs=self.media_io_kwargs or None,
-            mm_processor_kwargs=self.mm_processor_kwargs,
             tool_choice=self.tool_choice,
             parallel_tool_calls=self.parallel_tool_calls,
             response_format=self.response_format,
         )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class ChatParams(_BaseChatParams):
     """Effective chat parameters without injecting defaults into template kwargs."""
 
