@@ -1442,14 +1442,6 @@ class Scheduler(SchedulerInterface):
                         skip_request(request_queue)
                         continue
 
-                    # Track first scheduled prefill, not post-preemption repeat prefills
-                    if request.prefill_stats and request.num_preemptions <= 0:
-                        assert num_computed_tokens <= request.num_prompt_tokens
-                        request.prefill_stats.set(
-                            num_prompt_tokens=request.num_prompt_tokens,
-                            num_local_cached_tokens=num_new_local_computed_tokens,
-                            num_external_cached_tokens=num_external_computed_tokens,
-                        )
                     self._set_kv_fetch_stage(
                         request, KV_FETCH_WAITING_TO_START if load_kv_async else None
                     )
@@ -1701,6 +1693,21 @@ class Scheduler(SchedulerInterface):
                         self.encoder_cache_manager.free(request)
                     stopped_on_kv = True
                     break
+
+                if (
+                    request.prefill_stats is not None
+                    and request.prefill_stats.num_prompt_tokens == 0
+                ):
+                    num_local_cached_tokens = (
+                        num_new_local_computed_tokens
+                        if did_prefix_cache_lookup
+                        else num_computed_tokens
+                    )
+                    request.prefill_stats.set(
+                        num_prompt_tokens=request.num_prompt_tokens,
+                        num_local_cached_tokens=num_local_cached_tokens,
+                        num_external_cached_tokens=num_external_computed_tokens,
+                    )
 
                 if num_recyclable_hit_blocks:
                     for parked in self._parked_reservations:
@@ -2245,13 +2252,8 @@ class Scheduler(SchedulerInterface):
         session.max_tokens = update.max_tokens
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
-        # A new streaming turn reuses tokens already materialized by earlier turns.
+        # The next schedule records what this turn actually reuses and computes.
         session.prefill_stats = PrefillStats()
-        session.prefill_stats.set(
-            num_prompt_tokens=session.num_prompt_tokens,
-            num_local_cached_tokens=session.num_computed_tokens,
-            num_external_cached_tokens=0,
-        )
         session.status = RequestStatus.WAITING
         self._refresh_queued_workload(session)
 
