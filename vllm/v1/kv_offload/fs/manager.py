@@ -145,8 +145,13 @@ class FSOffloadingManager(OffloadingManager):
         trigger: StoreTrigger,
         drain: bool = False,
     ) -> PrepareStoreOutput | None:
+        # The bounded index can forget a hit's files; do not rewrite them.
         keys_to_store = [
-            k for k in keys if k not in self._index and k not in self._storing
+            k
+            for k in keys
+            if trigger is not StoreTrigger.ON_HIT
+            and k not in self._index
+            and k not in self._storing
         ]
         self._storing.update(keys_to_store)
         # Empty, not None: None counts as an allocation failure.
@@ -210,7 +215,9 @@ class FSOffloadingManager(OffloadingManager):
         self._fs_lookup.cleanup(req_context.req_id)
 
     @override
-    def reset_cache(self) -> None:
+    def reset_cache(
+        self, flushed_keys: Collection[OffloadKey] = (), *, reset_id: int = 0
+    ) -> None:
         # Pre-reset jobs never reach complete_store, so drop them here too.
         self._index.clear()
         self._storing.clear()

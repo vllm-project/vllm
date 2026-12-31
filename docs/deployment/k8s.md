@@ -5,6 +5,7 @@ Deploying vLLM on Kubernetes is a scalable and efficient way to serve machine le
 - [Deployment with CPUs](#deployment-with-cpus)
 - [Deployment with GPUs](#deployment-with-gpus)
 - [Serving with gRPC](#serving-with-grpc)
+- [Drain Shutdown](#drain-shutdown)
 - [Troubleshooting](#troubleshooting)
     - [Startup Probe or Readiness Probe Failure, container log contains "KeyboardInterrupt: terminated"](#startup-probe-or-readiness-probe-failure-container-log-contains-keyboardinterrupt-terminated)
 - [Conclusion](#conclusion)
@@ -489,6 +490,54 @@ This server does not enable gRPC reflection, so check a service manually with [`
 ```bash
 grpc_health_probe -addr=localhost:50051 -service=readiness
 ```
+
+## Drain Shutdown
+
+By default, vLLM aborts in-flight requests when Kubernetes terminates the pod. Set `--shutdown-timeout` to let them finish first, so rolling updates and scale-downs do not cut them off.
+
+### How It Works
+
+When the vLLM process receives `SIGTERM` (sent by Kubernetes when a pod terminates):
+
+1. The server stops taking new requests. A request that still reaches it during the drain fails.
+1. In-flight requests keep running until they finish, for at most `--shutdown-timeout` seconds.
+1. The engine and the server exit.
+
+Requests that do not finish in time end early: the client gets an error or a closed connection instead of a complete answer. With the default `--shutdown-timeout=0`, that is every in-flight request.
+
+### Example Deployment
+
+!!! warning
+    `SIGTERM` has to reach the vLLM process itself. With `command: ["/bin/sh", "-c"]`, as in the examples above, the shell is the container's main process and does not forward `SIGTERM`: the drain never starts, and the pod is killed when `terminationGracePeriodSeconds` runs out. Pass the model and flags as `args` to the image's `vllm serve` entrypoint, as below, or start vLLM with `exec vllm serve ...`.
+
+```yaml
+spec:
+  template:
+    spec:
+      # 5 s preStop + 40 s drain + 15 s margin
+      terminationGracePeriodSeconds: 60
+      containers:
+      - name: vllm
+        image: vllm/vllm-openai:latest
+        # The image's entrypoint is `vllm serve`, which then receives SIGTERM directly.
+        args: ["mistralai/Mistral-7B-Instruct-v0.3", "--shutdown-timeout", "40"]
+        ports:
+        - containerPort: 8000
+        lifecycle:
+          preStop:
+            exec:
+              command: ["/bin/sleep", "5"]
+```
+
+### Key Considerations
+
+- **`terminationGracePeriodSeconds`**: When it runs out (30 seconds by default), Kubernetes kills the pod regardless of the drain. Set it to at least the `preStop` sleep plus `--shutdown-timeout` plus a margin for engine teardown; leave at least 10 seconds.
+
+- **Pre-stop hook**: Delays `SIGTERM` while the pod's removal from the Service endpoints reaches every node. 5 seconds is typically enough; allow more if an ingress controller or a cloud load balancer routes to the pod.
+
+- **Proxies**: A proxy can still send requests over keep-alive connections it opened earlier, and these fail during the drain. Configure it to retry them on another replica; nginx, for example, does not retry a POST by default.
+
+- **Choosing a timeout**: Pick a value that covers most of your requests, for example the p99 of `vllm:e2e_request_latency_seconds` from `/metrics`. As a rough guide, 40 seconds is enough to generate about 2000 tokens at 50 tokens/s per request. Increase `--shutdown-timeout`, and `terminationGracePeriodSeconds` with it, for workloads with longer requests.
 
 ## Troubleshooting
 

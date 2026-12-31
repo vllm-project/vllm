@@ -30,10 +30,14 @@ dependencies:
     command: 'uv pip install "transformers>=5.5.1"'
   - note: "PaddlePaddle runtime (install in a separate venv from vllm to avoid conflicts)"
     command: "uv pip install paddlepaddle-gpu==3.2.1 --extra-index-url https://www.paddlepaddle.org.cn/packages/stable/cu126/"
-  - note: "PaddleOCR document-parsing helpers (1.5 ships under the same paddleocr[doc-parser] extra)"
-    command: 'uv pip install -U "paddleocr[doc-parser]"'
-  - note: "Safetensors loader used by the doc-parser path"
+    optional: true
+    brand: NVIDIA
+  - note: "Install the v1.5 document parser in the client environment."
+    command: 'uv pip install -U "paddleocr[doc-parser]>=3.4.0"'
+    optional: true
+  - note: "Install safetensors in the client environment."
     command: "uv pip install safetensors"
+    optional: true
 
 features:
   text_only:
@@ -45,15 +49,26 @@ features:
     args:
       - "--mm-encoder-tp-mode"
       - "data"
+  paddleocr_pipeline:
+    label: "Trust PaddleOCR request parameters (vLLM 0.31.0+)"
+    description: >-
+      Allow trusted PaddleOCR clients to set image size limits per request.
+      Enable this for full-page parsing on vLLM 0.31.0 and later.
+      Omit this flag on earlier versions of vLLM.
+      Leave this off on public endpoints.
+    args:
+      - "--trust-request-mm-kwargs"
 
 opt_in_features:
   - text_only
   - encoder_parallel
+  - paddleocr_pipeline
 
 variants:
   default:
     precision: bf16
     vram_minimum_gb: 2
+    supported_frontends: [python]
     description: "BF16 weights — small footprint, runs on most GPUs"
 
 compatible_strategies:
@@ -85,8 +100,7 @@ guide: |
   - **Multilingual** — adds Tibetan and Bengali
   - Cross-page table merging and paragraph-heading recognition
 
-  Architecture is identical to PaddleOCR-VL, so the vLLM launch command and feature
-  flags are the same.
+  The recognition architecture and base vLLM command match PaddleOCR-VL.
 
   ## Prerequisites
 
@@ -108,25 +122,6 @@ guide: |
   uv venv --python 3.12
   source .venv/bin/activate
   uv pip install vllm "transformers>=5.5.1" --extra-index-url https://wheels.vllm.ai/rocm
-  ```
-
-  ## Launch command
-
-  ```bash
-  vllm serve PaddlePaddle/PaddleOCR-VL-1.5 \
-    --max-num-batched-tokens 16384 \
-    --no-enable-prefix-caching \
-    --mm-processor-cache-gb 0
-  ```
-
-  AMD MI300X/MI325X/MI355X:
-
-  ```bash
-  export SAFETENSORS_FAST_GPU=1
-
-  vllm serve PaddlePaddle/PaddleOCR-VL-1.5 \
-    --max-num-batched-tokens 16384 \
-    --mm-processor-cache-gb 0
   ```
 
   Tip: OCR workloads don't benefit much from prefix caching or image reuse, so disable
@@ -164,15 +159,29 @@ guide: |
   print(response.choices[0].message.content)
   ```
 
-  ## Offline Inference with PP-DocLayoutV2
+  ## Full-page parsing with PP-DocLayoutV3
 
-  Use separate venvs for `vllm` and `paddlepaddle` to avoid conflicts. If you see
-  "The model PaddleOCR-VL-1.5-0.9B does not exist.", add
-  `--served-model-name PaddleOCR-VL-1.5-0.9B`.
+  PaddleOCR sends image size limits in `mm_processor_kwargs` with each
+  region request. On vLLM 0.31.0 and later, enable
+  **Trust PaddleOCR request parameters (vLLM 0.31.0+)** for trusted clients
+  to add `--trust-request-mm-kwargs` and avoid HTTP 400 errors.
+  The version requirement applies only to this flag. Omit it on earlier
+  versions of vLLM.
+
+  Leave this option off on public endpoints. For local use, bind the
+  server to loopback. Leave **Text Only** off so the vision encoder can
+  process images.
+
+  Set `pipeline_version="v1.5"` to use the matching pipeline with
+  [PP-DocLayoutV3](https://huggingface.co/PaddlePaddle/PP-DocLayoutV3).
+  Set `vl_rec_api_model_name` to the model ID returned by `/v1/models`.
+
+  Install the optional client dependencies in a separate environment.
+  The following commands assume an NVIDIA GPU for layout detection.
 
   ```bash
   uv pip install paddlepaddle-gpu==3.2.1 --extra-index-url https://www.paddlepaddle.org.cn/packages/stable/cu126/
-  uv pip install -U "paddleocr[doc-parser]"
+  uv pip install -U "paddleocr[doc-parser]>=3.4.0"
   uv pip install safetensors
   ```
 
@@ -180,11 +189,10 @@ guide: |
   from paddleocr import PaddleOCRVL
 
   pipeline = PaddleOCRVL(
-      vl_rec_model_name="PaddleOCR-VL-1.5-0.9B",
+      pipeline_version="v1.5",
       vl_rec_backend="vllm-server",
       vl_rec_server_url="http://localhost:8000/v1",
-      layout_detection_model_name="PP-DocLayoutV2",
-      layout_detection_model_dir="/path/to/your/PP-DocLayoutV2/",
+      vl_rec_api_model_name="PaddlePaddle/PaddleOCR-VL-1.5",
   )
 
   output = pipeline.predict("https://paddle-model-ecology.bj.bcebos.com/paddlex/imgs/demo_image/paddleocr_vl_demo.png")
