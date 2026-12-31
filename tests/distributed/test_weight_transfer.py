@@ -2350,7 +2350,7 @@ class PausingRecordingClient(RecordingClient):
 def test_ipc_device_plugin_reuses_the_full_transfer_lifecycle(monkeypatch, packed):
     """A device plugin inherits both transfer modes and reloads new values."""
     from vllm.config import DeviceConfig, VllmConfig
-    from vllm.distributed.weight_transfer import ipc_engine, packed_tensor
+    from vllm.distributed.weight_transfer import ipc_engine
     from vllm.platforms.cpu import CpuPlatform
 
     monkeypatch.setattr(ipc_engine, "current_platform", CpuPlatform())
@@ -2369,7 +2369,6 @@ def test_ipc_device_plugin_reuses_the_full_transfer_lifecycle(monkeypatch, packe
         return rebuild, (len(exports) - 1, None, None, None, None, None, 0)
 
     monkeypatch.setattr(reductions, "reduce_tensor", registered_reduce)
-    monkeypatch.setattr(packed_tensor, "reduce_tensor", registered_reduce)
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     monkeypatch.setattr(torch.accelerator, "device_index", lambda _: nullcontext())
     monkeypatch.setattr(torch.accelerator, "synchronize", torch.cpu.synchronize)
@@ -2387,12 +2386,10 @@ def test_ipc_device_plugin_reuses_the_full_transfer_lifecycle(monkeypatch, packe
             return "cpu-plugin"
 
     class Trainer(IPCTrainerWeightTransferEngine):
+        _ipc_cleanup = staticmethod(torch.cpu.synchronize)
+
         def _get_device_key(self):
             return "cpu-plugin"
-
-        @classmethod
-        def _post_send_sync(cls):
-            torch.cpu.synchronize()
 
     class Recorder(torch.nn.Module):
         def load_weights(self, weights):

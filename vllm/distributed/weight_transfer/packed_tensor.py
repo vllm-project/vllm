@@ -10,7 +10,8 @@ from functools import cache
 from typing import Any, NamedTuple
 
 import torch
-from torch.multiprocessing.reductions import rebuild_cuda_tensor, reduce_tensor
+from torch.multiprocessing import reductions
+from torch.multiprocessing.reductions import rebuild_cuda_tensor
 
 from vllm.utils.math_utils import round_down, round_up
 
@@ -435,7 +436,9 @@ class PackedIpcChunk:
 
 def _resolve_device(device: torch.device | None, device_index: int) -> torch.device:
     if device is not None:
-        assert device.index is None or device.index == device_index, (
+        if device.index is None:
+            return torch.device(device.type, device_index)
+        assert device.index == device_index, (
             f"Device {device} does not match device_index={device_index}"
         )
         return device
@@ -473,7 +476,7 @@ def packed_ipc_producer(
     """
     capacity = chunk_capacity(buffer_size_bytes)
     device = _resolve_device(device, device_index)
-    current_stream = torch.accelerator.current_stream(device)
+    caller_stream = torch.accelerator.current_stream(device)
     buf: torch.Tensor | None = None  # at the first byte: none for no bytes
     filled = 0  # the bytes of the current chunk's copied pieces end at
     items = iter(iterator)
@@ -496,7 +499,7 @@ def packed_ipc_producer(
     def pack(pieces: list[Piece]) -> None:
         nonlocal buf, filled
         end = _bytes_end(pieces)
-        with torch.accelerator.device_index(device_index), current_stream:
+        with torch.accelerator.device_index(device_index), caller_stream:
             if end:
                 buf = grow_buffer(buf, end, capacity, device, filled)
                 filled = end
@@ -504,10 +507,10 @@ def packed_ipc_producer(
             if dsts:
                 assert buf is not None
                 torch._foreach_copy_(dsts, srcs)
-                _record_sources(srcs, buf.device, current_stream)
+                _record_sources(srcs, buf.device, caller_stream)
 
     for k, chunk in enumerate(chunks(specs(), buffer_size_bytes, before_pull=pack)):
-        current_stream.synchronize()  # before the consumer reads
+        caller_stream.synchronize()  # before the consumer reads
         # the last chunk ends a tensor, and no item follows
         last = chunk.pieces[-1].position not in tensors
         if last and chunk.full:
@@ -515,7 +518,7 @@ def packed_ipc_producer(
             last = ahead[0] is None
         handle = None
         if k == 0 and buf is not None:  # only the first chunk grows `buf`
-            handle = {gpu_uuid: reduce_tensor(buf)[1]}
+            handle = {gpu_uuid: reductions.reduce_tensor(buf)[1]}
         yield PackedIpcChunk(
             names=[name for name, _, _ in started],
             shapes=[shape for _, shape, _ in started],

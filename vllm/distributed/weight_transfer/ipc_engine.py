@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, ClassVar, Self
 
 import pybase64 as base64
 import torch
+from torch.multiprocessing import reductions
 
 from vllm import envs
 from vllm.config.weight_transfer import WeightTransferConfig
@@ -141,10 +142,6 @@ class IPCWeightTransferEngine(
         # The current packed transfer, between start and finish.
         self._packed_consumer: PackedIpcConsumer | None = None
 
-    def _local_gpu(self) -> tuple[str, int]:
-        """This worker's physical-device key and local device index."""
-        return self._get_device_key(), self.device.index
-
     def _get_device_key(self) -> str:
         """Return the physical-device key used in the trainer's handle map."""
         return str(current_platform.get_device_properties(self.device.index).uuid)
@@ -152,9 +149,7 @@ class IPCWeightTransferEngine(
     @staticmethod
     def _rebuild_ipc_tensor(*args) -> torch.Tensor:
         """Rebuild from IPC arguments already mapped to the worker's device."""
-        from torch.multiprocessing.reductions import rebuild_cuda_tensor
-
-        return rebuild_cuda_tensor(*args)
+        return reductions.rebuild_cuda_tensor(*args)
 
     def init_transfer_engine(self, init_info: IPCWeightTransferInitInfo) -> None:
         """Initialize the weight transfer mechanism. No data-plane rendezvous is
@@ -173,10 +168,9 @@ class IPCWeightTransferEngine(
 
         start_reload(self.model)
         if self.packed:
-            gpu_uuid, device_index = self._local_gpu()
             self._packed_consumer = PackedIpcConsumer(
-                device_index,
-                gpu_uuid,
+                self.device.index,
+                self._get_device_key(),
                 device=self.device,
                 rebuild_tensor=self._rebuild_ipc_tensor,
             )
@@ -232,7 +226,7 @@ class IPCWeightTransferEngine(
         else:
             assert isinstance(update_info.ipc_handles, list)
             weights = []
-            gpu_uuid, device_index = self._local_gpu()
+            gpu_uuid, device_index = self._get_device_key(), self.device.index
             for name, ipc_handle in zip(
                 update_info.names,
                 update_info.ipc_handles,
@@ -383,8 +377,12 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
 
     @classmethod
     def _post_send_sync(cls) -> None:
-        """Barrier + ipc_collect after a send."""
+        """Wait for all trainer ranks before cleaning up IPC resources."""
         cls._barrier()
+        cls._ipc_cleanup()
+
+    @staticmethod
+    def _ipc_cleanup() -> None:
         torch.cuda.ipc_collect()
 
     def _send_unpacked(self, source: WeightSource) -> list[torch.Tensor]:
@@ -410,7 +408,7 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
 
             weight = tensor.detach().contiguous()
             weight_refs.append(weight)
-            _, ipc_args = torch.multiprocessing.reductions.reduce_tensor(weight)
+            _, ipc_args = reductions.reduce_tensor(weight)
             ipc_handles.append({self.gpu_uuid: ipc_args})
 
         # The worker reads over IPC, outside this stream's ordering.
