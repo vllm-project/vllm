@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import uuid
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -45,6 +46,7 @@ class _Feature:
         self.identifier = identifier if identifier is not None else mm_hash
         self.mm_position = _Pos(0, length)
         self.modality = "image"
+        self.data: dict | None = None
 
 
 class _Request:
@@ -99,6 +101,7 @@ def _make_scheduler(
             tensor_parallel_size=tensor_parallel_size,
             prefill_context_parallel_size=1,
             distributed_executor_backend=executor_backend,
+            use_ray=executor_backend == "ray",
             data_parallel_index=0,
         )
     return ECCPUScheduler(vllm_config)
@@ -726,6 +729,33 @@ def test_reset_save_in_flight_reports_no_store(monkeypatch):
 # ── shutdown ────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize(("backend", "keeps_name"), [("ray", False), ("mp", True)])
+def test_scheduler_unlinks_the_region_at_startup_only_with_ray(
+    monkeypatch, backend, keeps_name
+):
+    """Ray kills workers without running their cleanup, so the name must be gone
+    while both sides still share the memory. A snapshot of a local engine needs
+    the name."""
+    engine_id = str(uuid.uuid4())
+    worker_region, scheduler_region = (
+        ECSharedRegion(engine_id=engine_id, num_blocks=2, block_size_bytes=_BS)
+        for _ in range(2)
+    )
+    monkeypatch.setattr(
+        sched_mod, "create_ec_shared_region", lambda cfg: scheduler_region
+    )
+    config = create_ec_vllm_config()
+    config.parallel_config.distributed_executor_backend = backend
+    s = ECCPUScheduler(config)
+    try:
+        assert os.path.exists(worker_region._mmap_path) == keeps_name
+        worker_region.blocks[1].fill_(7)
+        assert (scheduler_region.blocks[1] == 7).all()
+    finally:
+        s.shutdown()
+        worker_region.cleanup()
+
+
 def test_shutdown_disables_roles_and_cleans_region(monkeypatch):
     """After shutdown the scheduler serves no items and the region is
     cleaned up."""
@@ -735,3 +765,28 @@ def test_shutdown_disables_roles_and_cleans_region(monkeypatch):
 
     s.shutdown()
     assert s.has_cache_item("a") is False  # consumer role disabled
+
+
+# ── collect_stats ────────────────────────────────────────────────────────────
+
+
+def test_collect_stats_false_propagates_metadata_and_skips_stats(monkeypatch):
+    s = _make_scheduler(monkeypatch, num_blocks=4)
+    req = _Request([_Feature("a", 2)])
+
+    # Default collect_stats=True records counters and propagates True.
+    s._record_fallback(req, "a")
+    assert s.build_connector_meta(MagicMock()).collect_stats is True
+    assert s.get_ec_connector_stats() is not None
+
+    # Disabling collect_stats clears queued stats, skips future counters,
+    # and propagates collect_stats=False in step metadata.
+    s._record_fallback(_Request([_Feature("b", 2)]), "b")
+    s.set_collect_stats(False)
+    assert s.get_ec_connector_stats() is None
+
+    s.prepare_local_save(_Request([_Feature("c", 2)]), 0)
+    s._record_fallback(_Request([_Feature("d", 2)]), "d")
+    meta = s.build_connector_meta(MagicMock())
+    assert meta.collect_stats is False
+    assert s.get_ec_connector_stats() is None

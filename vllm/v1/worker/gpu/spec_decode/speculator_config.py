@@ -262,6 +262,7 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
             code_revision=spec.code_revision,
             tokenizer_revision=target.tokenizer_revision,
             max_model_len=spec.max_model_len,  # type: ignore[arg-type]
+            allow_long_max_model_len=target.allow_long_max_model_len,
             spec_target_max_model_len=target.max_model_len,
             quantization=spec.quantization,
             quantization_config=cls.draft_quantization_config(spec),
