@@ -82,6 +82,7 @@ def resolve_host_staging_bytes(
 
     Raises:
         ValueError: `configured` is not a usable size on this platform.
+
     """
     if configured is not None:
         if (

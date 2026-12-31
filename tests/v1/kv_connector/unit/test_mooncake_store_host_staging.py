@@ -395,7 +395,9 @@ def test_staged_transfer_drains_the_stream_when_a_copy_raises(monkeypatch, op):
     _, addrs, sizes = _device_pieces(2, [A])
     store.objects = {k: b"\x01" * A for k in "ab"}
     monkeypatch.setattr(
-        host_staging, "batch_memcpy", MagicMock(side_effect=[None, RuntimeError("boom")])
+        host_staging,
+        "batch_memcpy",
+        MagicMock(side_effect=[None, RuntimeError("boom")]),
     )
     config = SimpleNamespace(group_ids=["g0", "g1"])
     args = (config,) if op == "put" else ()
