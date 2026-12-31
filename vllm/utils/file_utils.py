@@ -61,6 +61,9 @@ def atomic_writer(
     """
     if follow_symlinks:
         filepath = Path(filepath).resolve()
+    if require_writable_file:
+        _target_permissions(filepath, require_writable=True)
+
     parent = os.path.dirname(filepath) or "."
     with ExitStack() as stack:
         if preserve_permissions:

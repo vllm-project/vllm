@@ -36,12 +36,12 @@ def test_atomic_writer_keeps_original_on_error(tmp_path):
 def test_atomic_writer_preserves_symlink_target_permissions(tmp_path):
     target = tmp_path / "data"
     target.touch()
-    target.chmod(0o640)
     link = tmp_path / "current"
     link.symlink_to(target.name)
 
     with atomic_writer(link, follow_symlinks=True, preserve_permissions=True) as f:
         f.write("new")
+        target.chmod(0o640)
 
     assert link.is_symlink()
     assert target.read_text() == "new"
@@ -59,6 +59,20 @@ def test_atomic_writer_respects_write_access(tmp_path):
         nullcontext() if writable else pytest.raises(PermissionError),
         atomic_writer(target, require_writable_file=True) as f,
     ):
+        assert writable
         f.write("new")
 
     assert target.read_text() == ("new" if writable else "old")
+
+
+def test_atomic_writer_rejects_fifo_before_writing(tmp_path):
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+
+    with (
+        pytest.raises(ValueError, match="non-regular file"),
+        atomic_writer(fifo, require_writable_file=True),
+    ):
+        pytest.fail("The writer should reject the FIFO before yielding")
+
+    assert fifo.is_fifo()
