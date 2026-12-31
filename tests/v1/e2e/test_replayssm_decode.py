@@ -3,12 +3,20 @@
 """Engine-level parity: ReplaySSM standard decode vs the baseline SSM kernel."""
 
 import os
+import time
+from collections import defaultdict
 from inspect import signature
 
 import pytest
+import torch
 
 import vllm.envs as envs
-from vllm import SamplingParams
+from vllm import SamplingParams, TokensPrompt
+from vllm.config import KVTransferConfig
+from vllm.distributed.kv_transfer import get_kv_transfer_group
+from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (
+    SimpleCPUOffloadConnector,
+)
 from vllm.platforms import current_platform
 from vllm.v1.metrics.reader import Counter
 
@@ -890,3 +898,222 @@ def test_triton_replayssm_gdn_mtp_prefix_cache_boundary_reuse(vllm_runner):
         name_0="baseline_gdn_mtp_uncached",
         name_1="replayssm_gdn_mtp_cached_boundary",
     )
+
+
+def _simple_cpu_offload_config(lazy_offload: bool) -> KVTransferConfig:
+    return KVTransferConfig(
+        kv_connector="SimpleCPUOffloadConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 8 << 30,
+            "lazy_offload": lazy_offload,
+        },
+    )
+
+
+def _generate_tokens(llm, tokens: list[int], max_tokens: int, read_cache: bool = True):
+    params = SamplingParams(
+        temperature=0, max_tokens=max_tokens, ignore_eos=True, logprobs=5
+    )
+    params.skip_reading_prefix_cache = not read_cache
+    prompt = TokensPrompt(prompt_token_ids=tokens)
+    return llm.generate(prompt, params, use_tqdm=False)[0]
+
+
+def _reset_gpu_prefix_cache(llm) -> None:
+    """Drop the GPU prefix cache but keep the CPU tier, once stores finished."""
+    deadline = time.monotonic() + 60
+    while not llm.reset_prefix_cache(reset_connector=False):
+        assert time.monotonic() < deadline, "CPU stores did not finish"
+        llm.llm_engine.step()
+
+
+def _record_loaded_blocks(llm, monkeypatch) -> list[int]:
+    """Collect the GPU blocks the connector loads from CPU. `num_cached_tokens`
+    also counts CPU hits, so it cannot tell which tier served a hit."""
+    connector = llm.llm_engine.engine_core.engine_core.scheduler.connector
+    build_connector_meta = connector.build_connector_meta
+    loaded_blocks: list[int] = []
+
+    def record_loads(scheduler_output):
+        meta = build_connector_meta(scheduler_output)
+        loaded_blocks.extend(meta.load_gpu_blocks)
+        return meta
+
+    monkeypatch.setattr(connector, "build_connector_meta", record_loads)
+    return loaded_blocks
+
+
+def _as_logprobs(output):
+    completion = output.outputs[0]
+    return [(list(completion.token_ids), "", completion.logprobs)]
+
+
+@large_gpu_mark(min_gb=24)
+def test_replayssm_simple_cpu_offload_hit_matches_gpu_hit(vllm_runner, monkeypatch):
+    """A Mamba block restored from the SimpleCPUOffloadConnector CPU tier
+    resumes ReplaySSM like a hit on the original GPU block, including the block
+    that decode completed.
+
+    A cold run is no reference: near-tied tokens can swap between it and a hit
+    even without a connector."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    envs.disable_envs_cache()
+    with vllm_runner(
+        GDN_MODEL,
+        use_replayssm=True,
+        replayssm_buffer_len=16,
+        mamba_backend="triton",
+        gdn_prefill_backend="triton",
+        max_model_len=8192,
+        max_num_seqs=1,
+        num_gpu_blocks_override=32,
+        enable_prefix_caching=True,
+        speculative_config={"method": "mtp", "num_speculative_tokens": 3},
+        disable_log_stats=False,  # required for llm.get_metrics()
+        kv_transfer_config=_simple_cpu_offload_config(lazy_offload=True),
+    ) as runner:
+        llm = runner.get_llm()
+        block = llm.llm_engine.vllm_config.cache_config.mamba_block_size
+        assert block is not None and 2 * block + 64 <= 8192
+        loaded_blocks = _record_loaded_blocks(llm, monkeypatch)
+
+        # Decode crosses the second block end, so decode, not the prefill
+        # checkpoint exporter, produces the block the next turn hits.
+        prompt = [100 + (7 * i) % 1000 for i in range(2 * block - 8)]
+        first = _generate_tokens(llm, prompt, 32)
+        next_turn = prompt + list(first.outputs[0].token_ids) + [11, 12, 13, 14]
+        gpu_hit = _generate_tokens(llm, next_turn, 32)
+        assert gpu_hit.num_cached_tokens == 2 * block
+        assert not loaded_blocks, loaded_blocks
+        # Unique requests walk the first turn's blocks out of the GPU pool; lazy
+        # offload copies them to CPU on the way.
+        for seed in range(12):
+            _generate_tokens(llm, [2000 + seed] * (block + 1), 1)
+        _reset_gpu_prefix_cache(llm)
+
+        before = _metric_counts(llm)
+        loaded_blocks.clear()
+        warm = _generate_tokens(llm, next_turn, 32)
+        # The block decode completed was stored on GPU eviction, so the CPU hit
+        # resumes at the second block.
+        assert warm.num_cached_tokens == 2 * block
+        assert loaded_blocks
+        after = _metric_counts(llm)
+        accepted = after["vllm:spec_decode_num_accepted_tokens"] - before.get(
+            "vllm:spec_decode_num_accepted_tokens", 0
+        )
+        assert accepted > 0, accepted
+
+    check_logprobs_close(
+        outputs_0_lst=_as_logprobs(gpu_hit),
+        outputs_1_lst=_as_logprobs(warm),
+        name_0="gpu_hit",
+        name_1="cpu_hit",
+    )
+
+
+@requires_flashinfer_replayssm_materialization
+@pytest.mark.parametrize("model_name", FLASHINFER_MODELS)
+def test_flashinfer_replayssm_simple_cpu_offload_one_token_tail(
+    vllm_runner, monkeypatch, model_name: str
+):
+    """The CPU copy of a page holds what postprocess wrote to it, and a one-token
+    tail after a CPU hit, which runs as decode straight from the restored page,
+    matches the same tail on the original GPU page and a cold run.
+
+    The page comes from the decode step that completes a block."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    envs.disable_envs_cache()
+    with vllm_runner(
+        model_name,
+        dtype="bfloat16",
+        use_replayssm=True,
+        replayssm_buffer_len=16,
+        mamba_backend="flashinfer",
+        max_model_len=16384,
+        max_num_seqs=1,
+        num_gpu_blocks_override=32,
+        enable_prefix_caching=True,
+        # Known token ids and dense retention hand a completed block to the
+        # connector in the step that writes it.
+        async_scheduling=False,
+        prefix_cache_retention_interval=None,
+        kv_transfer_config=_simple_cpu_offload_config(lazy_offload=False),
+    ) as runner:
+        llm = runner.get_llm()
+        block = llm.llm_engine.vllm_config.cache_config.mamba_block_size
+        assert block is not None and 2 * block + 64 <= 16384
+        scheduler = llm.llm_engine.engine_core.engine_core.scheduler
+        connector = scheduler.connector
+        worker_connector = get_kv_transfer_group()
+        assert isinstance(worker_connector, SimpleCPUOffloadConnector)
+        worker = worker_connector.worker_handler
+        assert worker is not None
+        assert worker.gpu_kv_caches is not None and worker.cpu_kv_caches is not None
+        loaded_blocks = _record_loaded_blocks(llm, monkeypatch)
+        build_connector_meta = connector.build_connector_meta
+        # Block end in tokens -> (GPU block, CPU block) pairs.
+        handed_off = defaultdict[int, list[tuple[int, int]]](list)
+
+        def record_handoffs(scheduler_output):
+            meta = build_connector_meta(scheduler_output)
+            store_pairs = dict(
+                zip(meta.store_gpu_blocks, meta.store_cpu_blocks, strict=True)
+            )
+            block_state = scheduler_output.kv_connector_block_state
+            for req_id, entries in block_state.boundary_state_offloads.items():
+                if req_id in scheduler.requests:  # not finished yet
+                    # Only blocks whose store starts in this very step.
+                    for _, block_id, tokens in entries:
+                        if block_id in store_pairs:
+                            handed_off[tokens].append((block_id, store_pairs[block_id]))
+            return meta
+
+        monkeypatch.setattr(connector, "build_connector_meta", record_handoffs)
+
+        # Decode crosses the second block end.
+        boundary = 2 * block
+        prompt = [100 + (7 * i) % 1000 for i in range(boundary - 8)]
+        first = _generate_tokens(llm, prompt, 32)
+        probe = (prompt + list(first.outputs[0].token_ids))[: boundary + 1]
+        assert len(probe) == boundary + 1
+        assert boundary in handed_off, handed_off
+
+        # The pages are final now, and stay in the GPU prefix cache until the reset.
+        gpu_blocks = scheduler.kv_cache_manager.block_pool.blocks
+        torch.accelerator.synchronize()
+        expected_pages = {}
+        for gpu_block, cpu_block in handed_off[boundary]:
+            assert gpu_blocks[gpu_block].block_hash is not None
+            expected_pages[cpu_block] = {
+                name: cache[gpu_block].cpu()
+                for name, cache in worker.gpu_kv_caches.items()
+            }
+
+        gpu_hit = _generate_tokens(llm, probe, 32)
+        assert gpu_hit.num_cached_tokens == boundary
+        assert not loaded_blocks, loaded_blocks
+        _reset_gpu_prefix_cache(llm)
+
+        # Exact, unlike logprobs, which vary between runs with some kernels. A
+        # copy taken before postprocess misses its writes.
+        for cpu_block, segments in expected_pages.items():
+            for name, expected in segments.items():
+                assert torch.equal(worker.cpu_kv_caches[name][cpu_block], expected), (
+                    f"CPU copy mismatch: CPU block {cpu_block}, segment {name}"
+                )
+
+        warm = _generate_tokens(llm, probe, 32)
+        assert warm.num_cached_tokens == boundary
+        assert loaded_blocks
+        cold = _generate_tokens(llm, probe, 32, read_cache=False)
+        assert cold.num_cached_tokens == 0
+
+    for name, output in (("gpu_hit", gpu_hit), ("cold", cold)):
+        check_logprobs_close(
+            outputs_0_lst=_as_logprobs(output),
+            outputs_1_lst=_as_logprobs(warm),
+            name_0=name,
+            name_1="cpu_hit",
+        )
