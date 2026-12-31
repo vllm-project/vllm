@@ -121,7 +121,7 @@ def test_hisparse_steady_state_concurrency_excludes_released_device_pages():
     block_size = 16
     config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=10 * block_size),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(max_dcp_size=1),
         max_in_flight_tokens=10 * block_size,
     )
     attn_spec = AttentionSpec(
@@ -202,6 +202,7 @@ def _hisparse_mla_layout_inputs(
             pipeline_parallel_size=1,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=1,
+            max_dcp_size=1,
             distributed_executor_backend="mp",
             nnodes_within_dp=1,
         ),
@@ -264,9 +265,12 @@ def test_hisparse_host_pool_shared_with_indexer_offload(monkeypatch, managed):
     )
 
 
-@pytest.mark.parametrize("shared_region,indexer_copies", [(True, 1), (False, 4)])
+@pytest.mark.parametrize(
+    "shared_region,indexer_dcp,indexer_copies",
+    [(True, 1, 1), (False, 1, 4), (True, 2, 4)],
+)
 def test_hisparse_host_pool_counts_indexer_offload_copies(
-    monkeypatch, shared_region, indexer_copies
+    monkeypatch, shared_region, indexer_dcp, indexer_copies
 ):
     """Under TP, the indexer tier's share of auto_total_host_mem_gib counts one
     copy when the ranks share it and one per rank otherwise."""
@@ -296,6 +300,7 @@ def test_hisparse_host_pool_counts_indexer_offload_copies(
         HiSparseConfig(auto_total_host_mem_gib=1),
         tp_size=4,
     )
+    config.parallel_config.max_dcp_size = indexer_dcp
     (indexer,) = [g for g in groups if g.role is KVCacheGroupRole.HISPARSE_INDEXER]
     host_budget = 1000 * 64 * 1024
 
@@ -303,7 +308,7 @@ def test_hisparse_host_pool_counts_indexer_offload_copies(
 
     indexer_bytes_per_block = cdiv(
         round_up(indexer.page_size_bytes, mmap.PAGESIZE) * 64 * indexer_copies,
-        indexer.block_size,
+        indexer.block_size * indexer_dcp,
     )
     assert layout.host_num_blocks == host_budget // (
         layout.host_block_stride + indexer_bytes_per_block
@@ -488,6 +493,7 @@ def make_request(
     cache_salt: str | None = None,
     prompt_embeds: torch.Tensor | None = None,
     num_hash_lookahead_tokens: int = 0,
+    num_prompt_embeds_hash_threads: int = 1,
 ):
     mm_features = []
     if mm_positions is not None:
@@ -513,7 +519,10 @@ def make_request(
         lora_request=None,
         cache_salt=cache_salt,
         block_hasher=get_request_block_hasher(
-            block_size, hash_fn, num_hash_lookahead_tokens
+            block_size,
+            hash_fn,
+            num_hash_lookahead_tokens,
+            num_prompt_embeds_hash_threads,
         ),
         prompt_embeds=prompt_embeds,
     )
@@ -1090,6 +1099,35 @@ def test_free_kv_cache_block_queue_reset_cached_head():
     assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 2, 3]
 
 
+def test_block_pool_free_and_deprioritize_blocks_ordering():
+    """free_blocks + deprioritize_blocks keeps [uncached, deprioritized, LRU]."""
+    from vllm.v1.core.block_pool import BlockPool
+
+    pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=16)
+    c_lru, d1, d2, d3, pinned, uncached = pool.get_new_blocks(6)
+    for idx, blk in enumerate((c_lru, d1, d2, d3, pinned)):
+        blk.set_block_hash(
+            make_block_hash_with_group_id(BlockHash(f"h{idx}".encode()), 0)
+        )
+    pool.touch([pinned])  # ref_cnt == 2; stays referenced after one free_blocks.
+
+    pool.free_blocks([c_lru])
+    for batch in ([d1, d2, pinned], [d3, uncached]):
+        pool.free_blocks(batch)
+        before_count = pool.free_block_queue.num_free_blocks
+        pool.deprioritize_blocks(b for b in batch if b.block_hash is not None)
+        assert pool.free_block_queue.num_free_blocks == before_count
+
+    # 8 blocks total: 1 null block + 1 still-pinned block -> 6 free blocks.
+    assert pool.free_block_queue.num_free_blocks == 6
+    free_ids = [b.block_id for b in pool.free_block_queue.get_all_free_blocks()]
+    assert free_ids[0] == uncached.block_id
+    assert free_ids[-4:] == [d1.block_id, d2.block_id, d3.block_id, c_lru.block_id]
+    assert pinned.block_id not in free_ids
+    assert pool.get_new_blocks(1)[0].block_id == uncached.block_id
+    assert d1.block_hash is not None
+
+
 def test_generate_block_hash_extra_keys():
     request = make_request(
         request_id="0",
@@ -1284,25 +1322,32 @@ def test_lora_name_and_cache_salt_block_hashes_do_not_collide(hash_fn):
 
 
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
-def test_lora_path_change_changes_block_hashes(hash_fn):
-    """Re-pointing a LoRA name at another adapter must not reuse its blocks."""
+def test_lora_path_or_version_change_changes_block_hashes(hash_fn):
+    """A LoRA name must not reuse blocks of another adapter or weight version."""
 
-    def make_lora_request(lora_path: str) -> Request:
+    def make_lora_request(lora_path: str, lora_version: str | None = None) -> Request:
         return Request(
-            request_id=lora_path,
+            request_id="lora",
             prompt_token_ids=[0, 1, 2],
             sampling_params=SamplingParams(max_tokens=1),
             pooling_params=None,
             lora_request=LoRARequest(
-                lora_name="foo", lora_int_id=1, lora_path=lora_path
+                lora_name="foo",
+                lora_int_id=1,
+                lora_path=lora_path,
+                lora_version=lora_version,
             ),
             block_hasher=get_request_block_hasher(3, hash_fn),
         )
 
-    first = make_lora_request("/path/to/lora_a")
-    second = make_lora_request("/path/to/lora_b")
+    requests = [
+        make_lora_request("/path/to/lora_a"),
+        make_lora_request("/path/to/lora_b"),
+        make_lora_request("/path/to/lora_a", "step-1"),
+        make_lora_request("/path/to/lora_a", "step-2"),
+    ]
 
-    assert first.block_hashes[0] != second.block_hashes[0]
+    assert len({request.block_hashes[0] for request in requests}) == len(requests)
 
 
 def test_to_event_extra_keys_keeps_untagged_event_format():
@@ -2456,6 +2501,56 @@ def test_request_with_prompt_embeds_and_mm_inputs(hash_fn: Callable[[Any], bytes
         )
     )
     assert block_hashes[1] == expected_hash2
+
+
+@pytest.mark.parametrize("layout", ["contiguous", "sliced", "non_contiguous"])
+@pytest.mark.parametrize("num_lookahead", [0, 1])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_parallel_prompt_embeds_hashing_matches_sequential(
+    layout: str, num_lookahead: int, dtype: torch.dtype
+):
+    """Hashing prompt embeds on the thread pool must not change any block hash,
+    including blocks hashed later as the request grows. With lookahead, the
+    last prompt block reads past the prompt embeds. bfloat16 has no numpy
+    dtype, so its bytes are exported through a uint8 view. A non-contiguous
+    tensor is hashed block by block, off the pool, since hashing it whole would
+    copy it."""
+    block_size = 16
+    num_prompt_tokens = 64 * block_size
+    if layout == "non_contiguous":
+        prompt_embeds = torch.randn(2048, num_prompt_tokens, dtype=dtype).t()
+    else:
+        offset = 3 if layout == "sliced" else 0
+        storage = torch.randn(offset + num_prompt_tokens, 2048, dtype=dtype)
+        prompt_embeds = storage[offset:]
+    block_nbytes = block_size * prompt_embeds[:1].nbytes
+    assert block_nbytes >= kv_cache_utils.PROMPT_EMBEDS_PARALLEL_HASH_MIN_BLOCK_BYTES
+    assert prompt_embeds.nbytes >= kv_cache_utils.PROMPT_EMBEDS_PARALLEL_HASH_MIN_BYTES
+    kv_cache_utils._prompt_embeds_hash_pool.cache_clear()
+
+    sequential, parallel = (
+        make_request(
+            request_id=str(num_threads),
+            prompt_token_ids=None,
+            block_size=block_size,
+            hash_fn=sha256,
+            prompt_embeds=prompt_embeds,
+            num_hash_lookahead_tokens=num_lookahead,
+            num_prompt_embeds_hash_threads=num_threads,
+        )
+        for num_threads in (1, 4)
+    )
+    # The pool is created only to hash blocks on it.
+    num_pools = kv_cache_utils._prompt_embeds_hash_pool.cache_info().currsize
+    assert num_pools == (0 if layout == "non_contiguous" else 1)
+    num_blocks = (num_prompt_tokens - num_lookahead) // block_size
+    assert len(parallel.block_hashes) == num_blocks
+    assert parallel.block_hashes == sequential.block_hashes
+
+    for request in (sequential, parallel):
+        request.append_output_token_ids(list(range(2 * block_size)))
+    assert len(parallel.block_hashes) == num_blocks + 2
+    assert parallel.block_hashes == sequential.block_hashes
 
 
 def test_unpadded_page_size_includes_per_token_head_scales():

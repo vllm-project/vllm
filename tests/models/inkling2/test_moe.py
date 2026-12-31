@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inkling2 MoE kernels vs. dequantized torch references."""
 
+from itertools import product
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -9,6 +10,7 @@ import pytest
 import torch
 
 from vllm.models.inkling2.amd import is_supported_rocm_arch
+from vllm.models.inkling2.configs import Inkling2ModelConfig
 from vllm.platforms import current_platform
 
 _cuda_sm12x = (
@@ -292,21 +294,38 @@ requires_packed_experts = pytest.mark.skipif(
     not (_is_rocm or use_sm100_kernels() or _cuda_sm12x),
     reason="Packed activation expert GEMMs (SM100, SM12x or ROCm)",
 )
+requires_sm12x = pytest.mark.skipif(not _cuda_sm12x, reason="SM12x native MXFP8")
+# Row 65 exercises the second 64-row subtile of each Mini projection.
+MINI_MXFP8_CASES = [
+    pytest.param(
+        [65, 0, 1],
+        (2304, k),
+        128,
+        "mxfp8",
+        marks=requires_sm12x,
+        id=f"sm12x-mini-{name}",
+    )
+    for name, k in (("w13", 2304), ("w2", 1152))
+]
 
 
 @requires_packed_experts
 @pytest.mark.parametrize("a16", A16)
-@pytest.mark.parametrize("fmt", FORMATS)
-@pytest.mark.parametrize("tile", TILES)
-@pytest.mark.parametrize("n,k", [(256, 1024), (2304, 1152), (1152, 2304)])
-@pytest.mark.parametrize("counts", COUNTS)
+@pytest.mark.parametrize(
+    "counts,shape,tile,fmt",
+    [
+        *product(COUNTS, [(256, 1024), (2304, 1152), (1152, 2304)], TILES, FORMATS),
+        *MINI_MXFP8_CASES,
+    ],
+)
 def test_bmm_matches_dequantized_matmul(
-    fmt: str, tile: int, n: int, k: int, counts: list[int], a16: bool
+    fmt: str, tile: int, shape: tuple[int, int], counts: list[int], a16: bool
 ):
     """Expert GEMM over tile-padded expert segments equals an fp64 matmul of
     the dequantized operands, scaled per row (NVFP4) and rounded to bf16.
     With `a16` (ROCm), of bf16 activations and the dequantized weights
     scaled per expert (NVFP4)."""
+    n, k = shape
     torch.manual_seed(0)
     nvfp4 = fmt == "nvfp4"
     random_q = random_nvfp4 if nvfp4 else random_mxfp8
@@ -736,14 +755,16 @@ MOE_CONFIG = SimpleNamespace(
 )
 
 
-def _random_moe_weights(fmt: str) -> dict[str, torch.Tensor]:
+def _random_moe_weights(
+    fmt: str, hidden: int = 512, intermediate: int = 256
+) -> dict[str, torch.Tensor]:
     torch.manual_seed(0)
     random_q = random_nvfp4 if fmt == "nvfp4" else random_mxfp8
     weights = {
-        "gate.weight": (torch.randn(16, 512, device="cuda") * 0.05).bfloat16(),
+        "gate.weight": (torch.randn(16, hidden, device="cuda") * 0.05).bfloat16(),
         "gate.bias": torch.randn(16, device="cuda") * 0.01,
     }
-    for name, n, k in (("w13", 512, 512), ("w2", 512, 256)):
+    for name, n, k in (("w13", 2 * intermediate, hidden), ("w2", hidden, intermediate)):
         prefix = f"experts.{name}_weight"
         weights[prefix], weights[f"{prefix}_scale"] = random_q(16, n, k)
         if fmt == "nvfp4":
@@ -755,7 +776,10 @@ def _random_moe_weights(fmt: str) -> dict[str, torch.Tensor]:
 
 
 def _build_moe(
-    fmt: str, weights: dict[str, torch.Tensor], a16: bool = False
+    fmt: str,
+    weights: dict[str, torch.Tensor],
+    a16: bool = False,
+    config: Inkling2ModelConfig | SimpleNamespace = MOE_CONFIG,
 ) -> "Inkling2MoE":
     """The MoE layer; on ROCm with bf16 activations (`a16`) or the quantized
     activations of the checkpoint."""
@@ -773,11 +797,11 @@ def _build_moe(
             )
         )
         with set_current_vllm_config(vllm_config), torch.device("cuda"):
-            moe = moe_module.Inkling2MoE(MOE_CONFIG, fmt)
+            moe = moe_module.Inkling2MoE(config, fmt)
         assert moe.experts.bf16_activations == a16
     else:
         with torch.device("cuda"):
-            moe = moe_module.Inkling2MoE(MOE_CONFIG, fmt)
+            moe = moe_module.Inkling2MoE(config, fmt)
     for name, param in moe.named_parameters():
         param.weight_loader(param, weights[name])
     # ROCm runs the experts in the checkpoint's layout.
@@ -854,7 +878,6 @@ def test_humming_experts_reload_in_place(dist_init, monkeypatch, fmt: str):
 def test_humming_nvfp4_preserves_quantized_experts(dist_init, tokens: int):
     """Repacked W4A4 experts reuse checkpoint storage and preserve graph output."""
     from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
-    from vllm.models.inkling2.configs import Inkling2ModelConfig
 
     config = Inkling2ModelConfig(**vars(MOE_CONFIG))
     weights = _random_moe_weights("nvfp4")
@@ -919,15 +942,34 @@ def test_gemm_operands_span_128kib(dist_init, monkeypatch, fmt: str):
 
 
 @pytest.mark.parametrize("a16", A16)
-@pytest.mark.parametrize("fmt", FORMATS)
-@pytest.mark.parametrize("tokens", [5, 64])
-def test_token_tiles_match(dist_init, monkeypatch, fmt: str, tokens: int, a16: bool):
-    """Every token tile (R8c4 and R128c4 scales, one or several tiles per
-    expert; on ROCm, 256 rows as two 128-row sub-tiles) gives bitwise the
-    same output."""
-    weights = _random_moe_weights(fmt)
+@pytest.mark.parametrize(
+    "tokens,fmt,mini",
+    [
+        *product([5, 64], FORMATS, [False]),
+        pytest.param(5000, "mxfp8", True, marks=requires_sm12x, id="sm12x-mini"),
+    ],
+)
+def test_token_tiles_match(
+    dist_init, monkeypatch, fmt: str, tokens: int, a16: bool, mini: bool
+):
+    """The same tokens must give bitwise identical outputs across expert tiles."""
+    config = MOE_CONFIG
+    if mini:
+        config = Inkling2ModelConfig(
+            **{**vars(MOE_CONFIG), "hidden_size": 2304, "intermediate_size": 1152}
+        )
+    weights = _random_moe_weights(fmt, config.hidden_size, config.intermediate_size)
     weights["gate.bias"][:6] += 1.0
-    moe = _build_moe(fmt, weights, a16)
+    moe = _build_moe(fmt, weights, a16, config)
+    if mini:
+        # Exercise all six tiles through the planner, including the 8/9 boundary.
+        torch.manual_seed(1)
+        x = torch.randn(tokens, config.hidden_size, device="cuda").bfloat16()
+        expected = moe(x)
+        for n in (8, 9, 128, 129, 385, 1024, 4096):
+            torch.testing.assert_close(moe(x[:n]), expected[:n], atol=0, rtol=0)
+        return
+
     x = torch.randn(tokens, 512, device="cuda").bfloat16()
 
     def run(tile: int) -> torch.Tensor:

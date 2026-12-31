@@ -546,6 +546,20 @@ class InternVLMultiModalProcessor(
         return prompt_repls
 
 
+def build_internvl_input_norm(
+    enabled: bool | None,
+) -> FusedMMInputNorm | IdentityInputNorm:
+    # Match the InternVL processor even for checkpoints without a processor config.
+    if not enabled:
+        return IdentityInputNorm()
+    return FusedMMInputNorm(
+        image_mean=list(IMAGENET_MEAN),
+        image_std=list(IMAGENET_STD),
+        rescale_factor=1 / 255,
+        layout="bchw",
+    )
+
+
 @MULTIMODAL_REGISTRY.register_processor(
     InternVLMultiModalProcessor,
     info=InternVLProcessingInfo,
@@ -611,15 +625,8 @@ class InternVLChatModel(
         self.ps_version = config.ps_version
 
         with self._mark_tower_model(vllm_config, {"image", "video"}):
-            self.input_norm = (
-                FusedMMInputNorm(
-                    image_mean=list(IMAGENET_MEAN),
-                    image_std=list(IMAGENET_STD),
-                    rescale_factor=1 / 255,
-                    layout="bchw",
-                )
-                if multimodal_config.mm_device_do_normalize
-                else IdentityInputNorm()
+            self.input_norm = build_internvl_input_norm(
+                multimodal_config.mm_device_do_normalize
             )
             self.vision_model = self._init_vision_model(
                 config,

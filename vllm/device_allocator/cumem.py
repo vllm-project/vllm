@@ -10,6 +10,7 @@
 # the only successful approach is to call cuda driver API in C.
 import atexit
 import ctypes
+import functools
 import gc
 import mmap
 from collections.abc import Collection, Generator
@@ -58,6 +59,14 @@ except ModuleNotFoundError:
     python_create_and_map = None
     python_unmap_and_release = None
     lib_name = None
+
+
+@functools.cache
+def _libc_mlock() -> Any:
+    fn = ctypes.CDLL(None, use_errno=True).mlock
+    fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    fn.restype = ctypes.c_int
+    return fn
 
 
 class CuMemAllocator:
@@ -137,11 +146,38 @@ class CuMemAllocator:
         python_unmap_and_release(*allocation_handle)
 
     @staticmethod
+    @functools.cache
+    def _uses_host_page_tables(device: int) -> bool:
+        if not current_platform.is_cuda():
+            return False
+        # cudaDevAttrPageableMemoryAccessUsesHostPageTables
+        value, error = libcudart.cudaDeviceGetAttribute(100, device)
+        if error:
+            libcudart.cudaGetLastError()
+        return not error and value == 1
+
+    @staticmethod
+    def _lock_cpu_backup(ptr: int, size_in_bytes: int) -> None:
+        # Where the GPU uses the CPU page tables (Grace), reclaim can unmap
+        # unlocked backup pages and make the next copy fault on every page.
+        device = torch.accelerator.current_device_index()
+        if not CuMemAllocator._uses_host_page_tables(device):
+            return
+        if _libc_mlock()(ptr, size_in_bytes) != 0:
+            logger.warning_once(
+                "Could not mlock sleep mode CPU backups (errno %d); under host "
+                "memory pressure, wake may slow down. Raise the memlock limit, "
+                "e.g. `docker run --ulimit memlock=-1`.",
+                ctypes.get_errno(),
+            )
+
+    @staticmethod
     def _create_cpu_backup(size_in_bytes: int) -> torch.Tensor:
         # On Grace, registered mmap pages get migrated, some into GPU memory.
         if PIN_MEMORY:
             ptr, error = libcudart.cudaHostAlloc(size_in_bytes)
             if not error:
+                CuMemAllocator._lock_cpu_backup(ptr, size_in_bytes)
                 buffer = (ctypes.c_uint8 * size_in_bytes).from_address(ptr)
                 return torch.frombuffer(buffer, dtype=torch.uint8)
             libcudart.cudaGetLastError()
@@ -326,11 +362,14 @@ class CuMemAllocator:
         torch.accelerator.empty_cache()
 
     def _put_to_sleep(self, ptr: int, data: AllocationData, offload: bool) -> None:
+        if data.needs_restore:
+            torch.accelerator.synchronize(data.handle[0])
         if offload:
-            if data.cpu_backup_tensor is None:
-                data.cpu_backup_tensor = self._create_cpu_backup(data.handle[1])
-            cpu_ptr = data.cpu_backup_tensor.data_ptr()
-            self._copy(ptr, cpu_ptr, data.handle[1])
+            if not data.needs_restore:
+                if data.cpu_backup_tensor is None:
+                    data.cpu_backup_tensor = self._create_cpu_backup(data.handle[1])
+                cpu_ptr = data.cpu_backup_tensor.data_ptr()
+                self._copy(ptr, cpu_ptr, data.handle[1])
         elif data.cpu_backup_tensor is not None:
             self._release_cpu_backup(data.cpu_backup_tensor)
             data.cpu_backup_tensor = None
@@ -338,6 +377,7 @@ class CuMemAllocator:
             self._unmap_and_release(data.handle)
         finally:
             data.is_asleep = True
+            data.needs_restore = False
 
     def discard(self, tags: tuple[str, ...] | str) -> None:
         """Discard mapped allocations with the given tags without CPU backup."""
@@ -383,13 +423,19 @@ class CuMemAllocator:
         gc.collect()
         torch.accelerator.empty_cache()
 
-        for ptr, data in self.pointer_to_data.items():
-            if not data.is_asleep:
+        for ptr, data in list(self.pointer_to_data.items()):
+            if ptr not in self.pointer_to_data:
+                continue
+            if not (data.is_asleep or data.needs_restore):
                 continue
             if tags is None or data.tag in tags or data.tag not in DEFERRABLE_TAGS:
                 handle = data.handle
-                self._create_and_map(handle)
-                data.is_asleep = False
+                if data.is_asleep:
+                    self._create_and_map(handle)
+                    data.is_asleep = False
+                    data.needs_restore = True
+                else:
+                    torch.accelerator.synchronize(handle[0])
                 if data.cpu_backup_tensor is not None:
                     cpu_ptr = data.cpu_backup_tensor.data_ptr()
                     self._copy(cpu_ptr, ptr, handle[1])
@@ -397,6 +443,7 @@ class CuMemAllocator:
                     # amdgpu <6.14 may return stale VRAM (#44972); drop with its support
                     libcudart.cudaMemset(ptr, 0, handle[1])
                     torch.accelerator.synchronize()
+                data.needs_restore = False
 
     @contextmanager
     def use_memory_pool(self, tag: str | None = None):

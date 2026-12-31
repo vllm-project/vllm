@@ -431,43 +431,6 @@ TL.update(
 TL_NAMES = TL_NAMES[:5] + ("own_land", "own_norm") + TL_NAMES[5:]  # type: ignore[assignment]
 TL_POINTS = 24
 
-
-def tl_participants(
-    s: int, orouter: bool = False, afinish: bool = False
-) -> dict[str, list[int]]:
-    """The CTAs that do the work a stamp closes (the harness reduces min / median / max
-    over them)."""
-    seam = list(range(SEAM0, SEAM0 + SEAM_TASKS))
-    rows = orouter_row_ctas(s) if orouter else list(range(s))
-    route = list(range(ROUTER0, ROUTER0 + s // TP)) if orouter else rows
-    router = list(range(ROUTER0, ROUTER0 + ROUTER_TASKS))
-    out = {
-        "entry": list(range(BLOCKS)),
-        "zero": router,
-        "push": seam,
-        "rs_land": seam,
-        "reduce": seam,
-        "ag_land": rows,
-        "norm": rows,
-        "r_rows": router,
-        "r_mfma": router,
-        "router": router,
-        "rt_land": route,
-        "route": route,
-        "done": list(range(BLOCKS)),
-        "epoch": [0],
-    }
-    for k in ("s_picks", "s_scan", "s_placed", "sort"):
-        out[k] = [SORT_CTA]
-    if afinish:
-        out["epoch"] = list(range(BLOCKS))
-    if orouter:
-        own = list(range(ROUTER0, ROUTER0 + s // TP))
-        out["own_land"] = out["own_norm"] = own
-        out["ag_land"] = out["norm"] = [b for b in rows if b not in own]
-    return out
-
-
 SORT_CTA = BLOCKS - 1  # a router CTA, free after its router task
 SORT_BLOCK = 16  # AITER A16W4 decode block_m
 MAX_PICKS = MAX_ROWS * TOPK  # 768
@@ -1323,16 +1286,6 @@ def peer_row(c, q):
     """Peer row q (0 .. 3G - 1) in owner order rank + 1, rank + 2, rank + 3."""
     g_rows = c["G"]
     return ((c["rank"] + 1 + q // g_rows) % TP) * g_rows + q % g_rows
-
-
-def orouter_row_ctas(s: int) -> list[int]:
-    g = s // TP
-    npeer = s - g
-    return (
-        list(range(ROUTER0, ROUTER0 + g))
-        + list(range(min(npeer, ROUTER0)))
-        + list(range(ROUTER0 + g, ROUTER0 + g + max(0, npeer - ROUTER0)))
-    )
 
 
 def row_stage(c, t):

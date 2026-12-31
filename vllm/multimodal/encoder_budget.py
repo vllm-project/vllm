@@ -87,7 +87,9 @@ class MultiModalBudget:
                 and mm_config.is_mm_embeds_enabled(modality)
             }
 
-            active_modalities = tower_modalities | embed_only_modalities
+            active_modalities = sorted(tower_modalities | embed_only_modalities)
+            sorted_tower_modalities = sorted(tower_modalities)
+            sorted_embed_only_modalities = sorted(embed_only_modalities)
 
             all_mm_max_toks_per_item = get_mm_max_toks_per_item(
                 processor,
@@ -95,10 +97,10 @@ class MultiModalBudget:
                 mm_counts=dict.fromkeys(active_modalities, 1),
             )
 
-        if embed_only_modalities:
+        if sorted_embed_only_modalities:
             logger.info_once(
                 "enable_mm_embeds is True; modalities handled as embedding-only: %s",
-                tuple(embed_only_modalities),
+                tuple(sorted_embed_only_modalities),
             )
 
         # Some models (e.g., Qwen3Omni with use_audio_in_video=True) share
@@ -112,7 +114,7 @@ class MultiModalBudget:
         }
         tower_mm_max_toks_per_item = {
             modality: active_mm_max_toks_per_item[modality]
-            for modality in tower_modalities
+            for modality in sorted_tower_modalities
             if modality in active_mm_max_toks_per_item
         }
 

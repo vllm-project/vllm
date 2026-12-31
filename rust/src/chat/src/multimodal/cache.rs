@@ -63,9 +63,11 @@ impl MultimodalModelInfo {
         let mut pending = Vec::new();
         let mut positions: Vec<(usize, Vec<usize>)> = Vec::new();
         let mut content_misses = HashMap::<String, usize>::new();
+        let mut hits = 0;
         for (index, (media, key)) in sources.into_iter().enumerate() {
             if let Some(MmCacheItem { data, replacement }) = cache.get_cached(&key) {
                 slots[index] = Some((replacement, PreparedItem { data, mm_hash: key }));
+                hits += 1;
                 continue;
             }
             // A client UUID can name different media within the same cold batch.
@@ -98,12 +100,19 @@ impl MultimodalModelInfo {
                     },
                 );
                 item.data = data;
+                // As in Python, a repeated item hits the first one's entry,
+                // unless that one could not be cached.
+                if !duplicates.is_empty() && cache.is_cached(&item.mm_hash) {
+                    hits += duplicates.len();
+                }
                 for index in duplicates {
                     slots[index] = Some((Arc::clone(&replacement), item.clone()));
                 }
                 slots[first] = Some((replacement, item));
             }
         }
+        // Like Python, count only media that was prepared successfully.
+        cache.record_lookups(count, hits);
         let (replacements, items) =
             slots.into_iter().map(|slot| slot.expect("one result per media item")).unzip();
         Ok(PreparedMedia {
@@ -140,6 +149,8 @@ pub(super) fn is_address_item(item: &MmKwargsItem) -> bool {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::assert_matches;
+
     use llm_multimodal::{FrameSampling, MediaContentPart, TransparencyPolicy, hasher};
     use thiserror_ext::AsReport as _;
     use vllm_engine_core_client::protocol::dtype::ModelDtype;
@@ -163,7 +174,7 @@ pub(super) mod tests {
     }
 
     fn test_replacement() -> PromptReplacement {
-        PromptReplacement::repeated(Modality::Image, "<|image_pad|>", 151_655, 2)
+        PromptReplacement::sequence(Modality::Image, "<|image_pad|>", vec![151_655; 2])
     }
 
     fn test_item(value: i64) -> MmKwargsItem {
@@ -178,6 +189,21 @@ pub(super) mod tests {
                 ),
             },
         )])
+    }
+
+    /// The query and hit counts of engine 0.
+    fn mm_cache_counts(metrics: &vllm_metrics::Metrics) -> (u64, u64) {
+        let labels = vllm_metrics::EngineLabels {
+            model_name: "model".to_string(),
+            engine: 0,
+        };
+        let count = |family: &vllm_metrics::Family<_, vllm_metrics::U64Counter>| {
+            family.get_or_create(&labels).get()
+        };
+        (
+            count(&metrics.mm_cache.queries),
+            count(&metrics.mm_cache.hits),
+        )
     }
 
     #[test]
@@ -218,7 +244,10 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn cold_content_duplicates_share_one_result_in_request_order() {
-        let pins = test_shm_cache().pins();
+        let cache = test_shm_cache();
+        let metrics = vllm_metrics::Metrics::new();
+        cache.set_metrics(metrics.mm_cache.resolve("model", 0));
+        let pins = cache.pins();
         let hot = pins
             .put_or_inline(
                 "content:hot",
@@ -271,6 +300,28 @@ pub(super) mod tests {
         assert!(Arc::ptr_eq(&replacements[0], &replacements[3]));
         assert!(is_address_item(&items[1].data));
         assert_eq!(items[4].data, test_item(4));
+
+        // The hits are `content:hot` and the second `content:a`.
+        assert_eq!(mm_cache_counts(&metrics), (5, 2));
+    }
+
+    #[tokio::test]
+    async fn failed_preparation_counts_no_lookups() {
+        let cache = test_shm_cache();
+        let metrics = vllm_metrics::Metrics::new();
+        cache.set_metrics(metrics.mm_cache.resolve("model", 0));
+        let info = qwen3_vl_info();
+        let result = info
+            .prepare_media(
+                Modality::Image,
+                &info.image.as_ref().unwrap().placeholder,
+                vec![((), "content:a".to_string())],
+                Some(&cache.pins()),
+                async |_| Err(crate::Error::Multimodal("undecodable image".to_string())),
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(mm_cache_counts(&metrics), (0, 0));
     }
 
     #[tokio::test]
@@ -284,6 +335,8 @@ pub(super) mod tests {
             .unwrap(),
         );
         shm.set_n_readers(1);
+        let metrics = vllm_metrics::Metrics::new();
+        shm.set_metrics(metrics.mm_cache.resolve("model", 0));
         let prepare = async |cache: Option<&MmCachePins>| {
             let media = MediaContentPart::ImageUrl {
                 max_long_side_pixel: None,
@@ -305,6 +358,8 @@ pub(super) mod tests {
             (tokens, features)
         };
         assert_eq!(prepare(Some(&shm.pins())).await, prepare(None).await);
+        // The second image reuses the first one's result, not a cached item.
+        assert_eq!(mm_cache_counts(&metrics), (2, 0));
     }
 
     /// Both prepares fetch the image. The second one reuses the
@@ -374,6 +429,7 @@ pub(super) mod tests {
     fn vid_url(url: impl Into<String>, uuid: Option<&str>, fps: Option<f64>) -> MediaContentPart {
         MediaContentPart::VideoUrl {
             url: Arc::new(url.into()),
+            detail: None,
             uuid: uuid.map(str::to_owned),
             fps,
             max_long_side_pixel: None,
@@ -393,7 +449,7 @@ pub(super) mod tests {
             Modality::ImageEmbeds => unreachable!(),
         };
         let ph = info.placeholder_token(m).unwrap();
-        let repl = Arc::new(PromptReplacement::repeated(m, ph, tok as i32, 2));
+        let repl = Arc::new(PromptReplacement::sequence(m, ph, vec![tok as i32; 2]));
         let sent = cache.pins().put_or_inline(key, entry(test_item(1), repl)).data;
         assert!(is_address_item(&sent));
         (sent, tok)
@@ -589,11 +645,15 @@ pub(super) mod tests {
             ..ChatRequest::for_test()
         };
         let parts = extract_media_parts(&req, None).unwrap();
-        assert!(
-            matches!(&parts[0], MediaContentPart::AudioUrl { url, uuid } if url.is_empty() && uuid.as_deref() == Some("aud-uuid"))
+        assert_matches!(
+            &parts[0],
+            MediaContentPart::AudioUrl { url, uuid }
+                if url.is_empty() && uuid.as_deref() == Some("aud-uuid")
         );
-        assert!(
-            matches!(&parts[1], MediaContentPart::AudioUrl { url, uuid } if url.as_str() == "data:audio/wav;base64," && uuid.is_none())
+        assert_matches!(
+            &parts[1],
+            MediaContentPart::AudioUrl { url, uuid }
+                if url.as_str() == "data:audio/wav;base64," && uuid.is_none()
         );
     }
 }
