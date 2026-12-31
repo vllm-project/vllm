@@ -94,7 +94,7 @@ export MOONCAKE_GLOBAL_SEGMENT_SIZE=80GB
 When an override is unset, the JSON value or its existing default is used. These
 settings are read when loading the configuration. They also apply to the Store
 client used by `ECMooncakeConnector` with
-[`cross_encoder_cache`](cross_encoder_cache.md) enabled.
+[`cross_encoder_cache`](disagg_encoder.md#cross-encoder-output-reuse) enabled.
 
 ## Usage
 
@@ -264,7 +264,11 @@ Cache groups marked `prefix_cacheable=False` are excluded from shared-layout
 validation, Store transfers, and prefix lookup. Unsupported layouts in participating
 groups use the rank-local fallback.
 
-For backends such as vLLM-Ascend that return multiple tensors per layer,
+Backends must pass `KVCacheViews` to preserve the memory registration ranges
+in `KVCacheMemory.registration_tensors`. Converting the views to a plain
+dictionary drops this metadata.
+
+For backends that return multiple tensors per layer,
 use rank-local Store with the same component order and layout on all ranks.
 Leave `store_tp_size` unset and `enable_store_tp_lcm` disabled. Use a distinct
 `cache_prefix` for deployments with incompatible layouts.

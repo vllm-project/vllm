@@ -291,7 +291,7 @@ class RankLocalStoreLayout(StoreLayout):
             assert all(0 < n <= s for n, s in zip(lengths, strides))
             self._range_segments.append(
                 (
-                    np.asarray(addrs, dtype=np.int64),
+                    np.asarray(addrs, dtype=np.uint64),
                     np.asarray(strides, dtype=np.int64),
                     list(lengths),
                 )
@@ -324,7 +324,9 @@ class RankLocalStoreLayout(StoreLayout):
             rows = np.flatnonzero(shards == shard_id)
             if rows.size == 0:
                 continue
-            shard_addrs = base[None, :] + bids[rows, None] * stride[None, :]
+            shard_addrs = base[None, :] + (bids[rows, None] * stride[None, :]).astype(
+                np.uint64
+            )
             for row, row_addrs in zip(rows.tolist(), shard_addrs.tolist()):
                 addrs[row] = row_addrs
                 sizes[row] = list(lengths)
