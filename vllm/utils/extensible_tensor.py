@@ -284,9 +284,11 @@ class ExtensibleTensor:
         if device is None:
             device = torch.accelerator.current_device_index()
         dev = device if isinstance(device, torch.device) else torch.device(device)
-        if dev.type not in ("cuda", "xpu"):
+        accel = torch.accelerator.current_accelerator()
+        if accel is None or dev.type != accel.type:
+            expected = f" ({accel.type})" if accel is not None else ""
             raise ValueError(
-                f"ExtensibleTensor requires a cuda or xpu device, got {dev}."
+                f"ExtensibleTensor requires an accelerator device{expected}, got {dev}."
             )
         self._device_type: str = dev.type
         self._device_index: int = (
