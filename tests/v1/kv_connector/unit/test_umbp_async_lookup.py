@@ -137,7 +137,8 @@ def test_async_lookup_discards_results_for_changed_request(monkeypatch, change):
             None,
             False,
         )
-        assert len(queries) == 2
+        # The new pool lookup; a local prefix hit also gets a residency lookup.
+        assert len(queries) == (3 if change == "local" else 2)
         queries[1][1].set_result([False] * len(queries[1][0]))
         assert scheduler.get_num_new_matched_tokens(request, local_tokens) == (0, False)
     finally:
