@@ -1648,8 +1648,18 @@ class OffloadingConnectorScheduler(OffloadingParent):
             # The sync load budget covers only the complete hit.
             return 0, False
         req_status = self._req_status[request.request_id]
+        start = req_status.num_locally_computed_tokens
         end = req_status.junction_boundary or 0
-        return max(0, end - req_status.num_locally_computed_tokens), True
+        if self._chunks_being_loaded:
+            # Stop before the first chunk that another request is loading.
+            for group_idx in self._full_attention_groups:
+                size = self.config.kv_group_configs[group_idx].tokens_per_chunk
+                keys = req_status.group_states[group_idx].offload_keys
+                for chunk_idx in range(start // size, cdiv(end, size)):
+                    if keys[chunk_idx] in self._chunks_being_loaded:
+                        end = chunk_idx * size
+                        break
+        return max(0, end - start), True
 
     def _report_request_keys(self, req_status: RequestOffloadState) -> None:
         """Report the keys the request gained to the manager. Call this before

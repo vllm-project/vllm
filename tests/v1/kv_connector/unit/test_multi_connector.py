@@ -1144,6 +1144,29 @@ def test_cpu_offload_full_attention_match(
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("local", [0, 32])
+def test_cpu_offload_full_attention_match_ends_before_a_chunk_in_flight(
+    local, hybrid_range_scheduler
+):
+    """While one request loads the chunks after `local`, another does not."""
+    scheduler, req, _ = hybrid_range_scheduler("swa", 96, 0, 159)
+    multi = scheduler.connector
+    cpu = multi.sub_connectors[0]
+    blocks = KVCacheBlocks(
+        tuple([KVCacheBlock(start + i) for i in range(10)] for start in (1, 11))
+    )
+    multi.on_new_request(req)
+    assert multi.get_num_new_matched_tokens(req, local) == (159 - local, True)
+    multi.update_state_after_alloc(req, blocks, 159 - local)
+
+    same_prompt = create_request(int(req.request_id.removeprefix("id-")), 160)
+    same_prompt.request_id = "same-prompt"
+    cpu.on_new_request(same_prompt)
+    assert cpu.get_num_new_matched_tokens(same_prompt, 0) == (0, False)
+    assert cpu.get_full_attention_match(same_prompt) == (local, True)
+
+
+@pytest.mark.cpu_test
 def test_cpu_offload_full_attention_match_needs_every_group():
     """After 128 of 160 tokens, the group with larger blocks has no block to load."""
     cache = _range_cache("swa")
