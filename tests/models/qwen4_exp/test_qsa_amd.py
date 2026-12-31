@@ -9,7 +9,9 @@ from typing import Any
 import pytest
 import torch
 
+from vllm import SamplingParams
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.inputs import TokensPrompt
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.models.qwen4_exp.amd import (
     model as _qwen4_exp_model,  # noqa: F401
@@ -20,6 +22,7 @@ from vllm.models.qwen4_exp.amd.ops.qsa_prepare import (
     qsa_prepare,
     supports_fused_pre_indexer,
 )
+from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAImpl
 from vllm.models.qwen4_exp.amd.qsa_indexer import (
     QSAIndexer,
     apply_qsa_rmsnorm,
@@ -29,6 +32,8 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import set_random_seed
+
+from ...utils import create_new_process_for_each_test
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_rocm(),
@@ -974,8 +979,6 @@ def test_qsa_sparse_paged_attention_fp8_large_queries(
 @pytest.mark.parametrize("kv_cache_dtype", ["fp8", "fp8_e4m3"])
 def test_qsa_impl_constructs_with_fp8_kv(kv_cache_dtype: str) -> None:
     """QSA accepts FP8 KV cache dtypes without probing FlashAttention."""
-    from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAImpl
-
     impl = Qwen4ExpQSAImpl(
         num_heads=24,
         head_size=128,
@@ -984,3 +987,119 @@ def test_qsa_impl_constructs_with_fp8_kv(kv_cache_dtype: str) -> None:
         kv_cache_dtype=kv_cache_dtype,
     )
     assert impl.kv_cache_dtype == kv_cache_dtype
+
+
+@requires_qsa_kernels
+@create_new_process_for_each_test("spawn")
+@pytest.mark.parametrize("num_heads,num_kv_heads", [(6, 1), (24, 2)])
+@pytest.mark.parametrize("kv_cache_dtype", ["bfloat16", "float16", "fp8"])
+def test_qsa_sparse_attention_warmup_covers_serving(
+    num_heads: int, num_kv_heads: int, kv_cache_dtype: str
+) -> None:
+    """After warmup, no batch shape compiles a sparse or merge kernel."""
+    from vllm.triton_utils import triton
+
+    head_dim, page_size, num_blocks, max_rows, max_requests = 64, 64, 40, 4096, 48
+    impl = Qwen4ExpQSAImpl(
+        num_heads, head_dim, head_dim**-0.5, num_kv_heads, kv_cache_dtype
+    )
+    query_dtype = torch.float16 if kv_cache_dtype == "float16" else torch.bfloat16
+    k_cache, v_cache = impl.kv_cache_views(
+        torch.zeros(
+            num_blocks,
+            num_kv_heads,
+            page_size,
+            2 * head_dim,
+            device="cuda",
+            dtype=torch.uint8 if kv_cache_dtype == "fp8" else query_dtype,
+        )
+    )
+    indices = torch.zeros(max_rows, 2051, device="cuda", dtype=torch.int32)
+    block_table = torch.zeros(max_requests, 34, device="cuda", dtype=torch.int32)
+    token_to_req = torch.zeros(max_rows, device="cuda", dtype=torch.int32)
+    query = torch.zeros(max_rows, num_heads, head_dim, device="cuda", dtype=query_dtype)
+    qsa_ops.warmup_qsa_sparse_paged_attention(
+        k_cache,
+        v_cache,
+        indices,
+        block_table,
+        num_query_heads=num_heads,
+        query_dtype=query_dtype,
+    )
+
+    def fail_compile(**kwargs):
+        pytest.fail(f"QSA compiled after warmup: {kwargs.get('fn')}")
+
+    # Reach every launch config: around the powers of two, plus 320 and 640 for
+    # the FP8 table of 128-CU CDNA4. Triton by default specializes integer
+    # arguments that are 1 or a multiple of 16, so use counts of each kind.
+    rows = {2**i + d for i in range(13) for d in (-1, 0, 1)} | {320, 640}
+    rows &= set(range(1, max_rows + 1))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(triton.knobs.runtime, "jit_post_compile_hook", fail_compile)
+        for num_rows in sorted(rows):
+            for num_requests, num_pages in ((1, 39), (3, 32), (48, 1)):
+                qsa_ops.qsa_sparse_paged_attention(
+                    query[:num_rows],
+                    k_cache[:num_pages],
+                    v_cache[:num_pages],
+                    indices[:num_rows],
+                    block_table[:num_requests],
+                    token_to_req[:num_rows],
+                )
+
+
+def _small_qwen4_exp(hf_config):
+    """Three GDN layers and the first QSA layer, without the PLE table."""
+    text_config = hf_config.get_text_config()
+    # Config parsing first calls overrides on an empty config.
+    if hasattr(text_config, "layer_types"):
+        text_config.num_hidden_layers = 4
+        text_config.layer_types = text_config.layer_types[:4]
+        text_config.ple_layer_ids = []
+        text_config.num_experts = 16
+        hf_config.vision_config.depth = 1
+    return hf_config
+
+
+def _record_compiles(worker) -> None:
+    from vllm.triton_utils import triton
+
+    worker.compiled_kernels = names = []
+    triton.knobs.runtime.jit_post_compile_hook = lambda **kwargs: names.append(
+        kwargs["fn"].name
+    )
+
+
+@requires_qsa_kernels
+def test_qsa_serving_compiles_no_sparse_kernel(vllm_runner, monkeypatch) -> None:
+    """Startup compiles every sparse and merge kernel that requests need."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    params = SamplingParams(temperature=0, max_tokens=4, ignore_eos=True)
+    with vllm_runner(
+        "Qwen/Qwen3.8-Flash-Next-FP8",
+        load_format="dummy",
+        hf_overrides=_small_qwen4_exp,
+        max_model_len=8192,
+        max_num_seqs=64,
+        # Triton keys cache tensors by whether their storage exceeds 2 GiB.
+        kv_cache_memory_bytes=4 << 30,
+        limit_mm_per_prompt={"image": 0, "video": 0},
+        kernel_config={"enable_jit_warmup": True},
+    ) as runner:
+        runner.llm.collective_rpc(_record_compiles)
+        for batch in ([1], [16], [300, 600], [2500], [5 + 97 * i for i in range(33)]):
+            runner.llm.generate(
+                [
+                    TokensPrompt(prompt_token_ids=[9 + i] * n)
+                    for i, n in enumerate(batch)
+                ],
+                params,
+            )
+        (compiled,) = runner.llm.collective_rpc(lambda worker: worker.compiled_kernels)
+    unexpected = {
+        qsa_ops._qsa_sparse_paged_gqa_splitk_kernel.fn.__name__,
+        qsa_ops._qsa_merge_splitk_kernel.fn.__name__,
+    }
+    assert not unexpected.intersection(compiled)

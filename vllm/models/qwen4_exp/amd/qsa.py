@@ -408,6 +408,24 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             self._slocks,
         )
 
+    def kv_cache_views(
+        self, kv_cache: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """K and V of an unquantized or fp8 cache as `[pages, page_size,
+        kv_heads, head_size]` views."""
+        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+        key_cache = canonicalize_singleton_dim_strides(key_cache)
+        value_cache = canonicalize_singleton_dim_strides(value_cache)
+        if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+            assert key_cache.dtype == torch.uint8, (
+                "fp8 KV cache must be uint8 storage; a config mismatch would "
+                "silently double the view's shape"
+            )
+            fp8_dtype = current_platform.fp8_dtype()
+            key_cache = key_cache.view(fp8_dtype)
+            value_cache = value_cache.view(fp8_dtype)
+        return key_cache, value_cache
+
     def forward(
         self,
         layer: torch.nn.Module,
@@ -476,17 +494,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
                 self._stags,
             )
             return output
-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
-        key_cache = canonicalize_singleton_dim_strides(key_cache)
-        value_cache = canonicalize_singleton_dim_strides(value_cache)
-        if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
-            assert key_cache.dtype == torch.uint8, (
-                "fp8 KV cache must be uint8 storage; a config mismatch would "
-                "silently double the view's shape"
-            )
-            fp8_dtype = current_platform.fp8_dtype()
-            key_cache = key_cache.view(fp8_dtype)
-            value_cache = value_cache.view(fp8_dtype)
+        key_cache, value_cache = self.kv_cache_views(kv_cache)
         if query.dtype not in _QSA_DTYPES:
             raise NotImplementedError("Qwen4Exp QSA requires BF16 or FP16 queries")
         if key_cache.dtype not in _QSA_DTYPES and (

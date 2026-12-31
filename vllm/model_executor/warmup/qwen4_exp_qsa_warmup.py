@@ -3,6 +3,7 @@
 """Connect loaded Qwen4Exp QSA modules to their kernel-owned warmup."""
 
 import sys
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -15,9 +16,59 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _block_table_for(worker: "Worker", prefix: str) -> torch.Tensor:
+    runner = worker.model_runner
+    group_id = next(
+        i
+        for i, group in enumerate(runner.kv_cache_config.kv_cache_groups)
+        if prefix in group.layer_names
+    )
+    return runner.block_tables.input_block_tables[group_id]
+
+
+def _amd_qsa_sparse_warmup(worker: "Worker") -> None:
+    """Warm the sparse attention split-K/merge configs of the AMD path."""
+    attn_module = sys.modules.get("vllm.models.qwen4_exp.amd.qsa")
+    if attn_module is None:
+        return
+    # One owner per KV dtype: `--kv-cache-dtype-skip-layers` can mix them.
+    # Octave caches have their own kernels.
+    owners: dict[str, torch.nn.Module] = {}
+    # The drafter is outside the target's module tree.
+    for model in (worker.get_model(), worker.get_draft_model()):
+        for layer in model.modules() if model is not None else ():
+            if (
+                isinstance(layer, attn_module.Qwen4ExpQSAAttention)
+                and layer.impl.octave_fmt is None
+            ):
+                owners.setdefault(layer.kv_cache_dtype, layer)
+
+    if not owners:
+        return
+
+    from vllm.models.qwen4_exp.amd.ops.qsa import warmup_qsa_sparse_paged_attention
+
+    for kv_cache_dtype, owner in owners.items():
+        assert owner.kv_cache.numel()
+        configs = warmup_qsa_sparse_paged_attention(
+            *owner.impl.kv_cache_views(owner.kv_cache),
+            owner.topk_indices_buffer,
+            _block_table_for(worker, owner.layer_name),
+            num_query_heads=owner.num_heads,
+            query_dtype=worker.vllm_config.model_config.dtype,
+        )
+        logger.info(
+            "Warmed up %d Qwen4Exp QSA sparse attention configs (%s KV cache).",
+            len(configs),
+            kv_cache_dtype,
+        )
+
+
 def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
     """Warm every reachable QSA specialization: indexer decode-query-length
-    profiles plus the sparse attention split-K/merge configs."""
+    profiles plus the sparse attention split-K/merge configs. On AMD only the
+    latter."""
+    _amd_qsa_sparse_warmup(worker)
     qsa_module = sys.modules.get("vllm.models.qwen4_exp.nvidia.qsa_indexer")
     attn_module = sys.modules.get("vllm.models.qwen4_exp.nvidia.qsa")
     if qsa_module is None or attn_module is None:
@@ -34,14 +85,7 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         return
 
     runner = worker.model_runner
-
-    def block_table_for(prefix: str) -> torch.Tensor:
-        group_id = next(
-            i
-            for i, group in enumerate(runner.kv_cache_config.kv_cache_groups)
-            if prefix in group.layer_names
-        )
-        return runner.block_tables.input_block_tables[group_id]
+    block_table_for = partial(_block_table_for, worker)
 
     from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
         qsa_prefill_logits_width,
