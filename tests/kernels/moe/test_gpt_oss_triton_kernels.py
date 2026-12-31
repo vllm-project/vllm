@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
 from dataclasses import dataclass, fields, is_dataclass
 
 import pytest
@@ -671,3 +672,28 @@ def test_masked_moe_sum_without_topk_ids():
     out = torch.empty((M, K), dtype=torch.bfloat16, device="cuda")
     masked_moe_sum(inp, None, out)
     torch.testing.assert_close(out, inp.float().sum(dim=1).to(torch.bfloat16))
+
+
+@pytest.mark.parametrize(
+    "ids_shape, output_shape, match",
+    [
+        ((4, 2), (4, 8), "topk_ids"),
+        ((2, 8), (4, 8), "topk_ids"),  # right element count, wrong layout
+        ((4, 4), (4, 7), "output"),
+        ((4, 4), (8, 4), "output"),  # right element count, wrong layout
+        (None, (2, 8), "output"),
+    ],
+)
+def test_masked_moe_sum_rejects_mismatched_shapes(
+    ids_shape: tuple[int, int] | None, output_shape: tuple[int, int], match: str
+):
+    """Bad shapes raise before the launch, so CPU tensors are enough here."""
+    intermediate = torch.ones(4, 4, 8)
+    # Views of full-size storage, so a missing check cannot corrupt memory.
+    topk_ids = None
+    if ids_shape is not None:
+        ids = torch.zeros(16, dtype=torch.int64)
+        topk_ids = ids[: math.prod(ids_shape)].view(ids_shape)
+    output = torch.zeros(32)[: math.prod(output_shape)].view(output_shape)
+    with pytest.raises(AssertionError, match=match):
+        masked_moe_sum(intermediate, topk_ids, output)
