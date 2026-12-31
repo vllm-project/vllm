@@ -3004,6 +3004,32 @@ async fn embeddings_route_requires_embed_task() {
     engine_task.abort_and_join().await;
 }
 
+/// A generation request would take down the engine of a pooling model, so like
+/// Python its server registers no generation or scale-out route.
+#[tokio::test]
+async fn generation_routes_require_generate_task() {
+    let (app, engine_task) =
+        test_embedding_app(|_, _| boxed_test_future(std::future::pending())).await;
+    for (method, uri, expected) in [
+        ("POST", "/v1/completions", StatusCode::NOT_FOUND),
+        ("POST", "/v1/chat/completions", StatusCode::NOT_FOUND),
+        ("POST", "/v1/responses", StatusCode::NOT_FOUND),
+        ("POST", "/v1/messages", StatusCode::NOT_FOUND),
+        ("POST", "/generative_scoring", StatusCode::NOT_FOUND),
+        ("POST", "/inference/v1/generate", StatusCode::NOT_FOUND),
+        ("GET", "/v1/models", StatusCode::OK),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::empty())
+            .expect("build request");
+        let response = app.clone().oneshot(request).await.expect("call app");
+        assert_eq!(response.status(), expected, "{method} {uri}");
+    }
+    engine_task.abort_and_join().await;
+}
+
 /// Like Python, a model whose default pooling task is `token_embed` serves
 /// token embeddings on `/v1/embeddings`, which the Rust frontend does not
 /// support yet.

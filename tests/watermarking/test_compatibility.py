@@ -410,6 +410,7 @@ def _preprocess_in_engine_core(
     core.mm_receiver_cache = None
     core.request_block_hasher = None
     core.prefix_hash_config = None
+    core.get_supported_tasks = lambda: ("generate",)
     request = _engine_core_request(params)
     core.preprocess_add_request(request)
     assert request.sampling_params is not None

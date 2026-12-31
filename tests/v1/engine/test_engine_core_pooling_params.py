@@ -10,6 +10,7 @@ import pytest
 from vllm.config import PoolerConfig, VllmConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.pooling_params import PoolingParams
+from vllm.sampling_params import SamplingParams
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.engine.core import EngineCore
 
@@ -31,12 +32,16 @@ def _engine_core(supported_tasks, *, is_matryoshka=False) -> EngineCore:
     return core
 
 
-def _preprocess(core: EngineCore, params: PoolingParams) -> PoolingParams:
+def _preprocess(
+    core: EngineCore,
+    params: PoolingParams | None,
+    sampling_params: SamplingParams | None = None,
+) -> PoolingParams:
     request = EngineCoreRequest(
         request_id="request",
         prompt_token_ids=[1],
         mm_features=None,
-        sampling_params=None,
+        sampling_params=sampling_params,
         pooling_params=params,
         arrival_time=0.0,
         lora_request=None,
@@ -58,6 +63,11 @@ def test_preprocess_resolves_pooler_config_defaults():
 def test_preprocess_rejects_unsupported_task():
     with pytest.raises(VLLMValidationError, match="Unsupported task: 'embed'"):
         _preprocess(_engine_core(("generate",)), PoolingParams(task="embed"))
+
+
+def test_preprocess_rejects_generation_on_pooling_model():
+    with pytest.raises(VLLMValidationError, match="does not support generation"):
+        _preprocess(_engine_core(("embed",)), None, SamplingParams())
 
 
 def test_preprocess_rejects_invalid_params():

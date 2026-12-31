@@ -51,7 +51,7 @@ from vllm.multimodal.cache import (
     engine_receiver_cache_from_config,
 )
 from vllm.outputs import RequestError
-from vllm.tasks import POOLING_TASKS, SupportedTask
+from vllm.tasks import GENERATION_TASKS, POOLING_TASKS, SupportedTask
 from vllm.tracing import instrument, maybe_init_worker_tracer
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
 from vllm.utils import numa_utils
@@ -1332,6 +1332,8 @@ class EngineCore:
             # Frontends without input processing (the Rust frontend) send the
             # request's own values; resolving them again is a no-op.
             pooling_params.verify(self.vllm_config.model_config)
+        elif not any(task in GENERATION_TASKS for task in self.get_supported_tasks()):
+            raise VLLMValidationError("This model does not support generation")
 
         lora_config = self.vllm_config.lora_config
         params = request.sampling_params

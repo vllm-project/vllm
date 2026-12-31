@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::protocol::dtype::ModelDtype;
 use crate::protocol::request::BlockHash;
-use crate::protocol::task::{EngineTask, PoolingTask};
+use crate::protocol::task::{EngineTask, GenerationTask, PoolingTask};
 
 /// Decoded engine startup-handshake payload sent on the handshake socket.
 ///
@@ -187,8 +187,9 @@ pub struct EngineCoreReadyResponse {
     /// metrics.
     #[serde(default)]
     pub kv_cache_metrics: bool,
-    /// Tasks the model runner supports.
-    #[serde(default)]
+    /// Tasks the model runner supports; `generate` from engines that predate
+    /// the field.
+    #[serde(default = "supported_tasks_default")]
     pub supported_tasks: Vec<EngineTask>,
     /// Pooling task the frontend serves by default (Python's
     /// `ModelConfig.get_pooling_task`), which selects the `/v1/embeddings`
@@ -220,6 +221,10 @@ impl EngineCoreReadyResponse {
 
 fn supports_prompt_logprobs_default() -> bool {
     true
+}
+
+fn supported_tasks_default() -> Vec<EngineTask> {
+    vec![GenerationTask::Generate.into()]
 }
 
 /// Frontend-owned ZMQ addresses that are sent to the engine during startup

@@ -4692,7 +4692,10 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(legacy_ready.kv_connectors.is_empty());
     assert!(!legacy_ready.kv_cache_metrics);
     assert_eq!(legacy_ready.kv_cache_device(), "GPU");
-    assert!(legacy_ready.supported_tasks.is_empty());
+    assert_eq!(
+        legacy_ready.supported_tasks,
+        [EngineTask::Generation(GenerationTask::Generate)]
+    );
     assert!(legacy_ready.pooling_task.is_none());
     assert!(legacy_ready.max_embed_len.is_none());
     assert!(!legacy_ready.enable_chunked_processing);
