@@ -1878,6 +1878,7 @@ def test_flashinfer_decode_wrappers_share_int_workspace(dist_init, monkeypatch):
             v = torch.randn_like(k)
             out = torch.empty_like(q)
             layer.impl.do_kv_cache_update(layer, k, v, kv_cache, common.slot_mapping)
+            replay_stream.wait_stream(torch.cuda.current_stream(device))
 
             with torch.cuda.stream(replay_stream):
                 baseline_meta = baseline_builder.build(0, common)
@@ -1948,10 +1949,9 @@ def test_flashinfer_decode_wrappers_share_int_workspace(dist_init, monkeypatch):
                 with torch.cuda.graph(graph, stream=replay_stream):
                     layer.impl.forward(layer, q, k, v, kv_cache, meta, output=out)
                 graphs[bs] = graph
-
-        for _, _, _, _, _, out in inputs.values():
-            out.fill_(float("nan"))
-        replay_stream.synchronize()
+            for _, _, _, _, _, out in inputs.values():
+                out.fill_(float("nan"))
+            replay_stream.synchronize()
 
         # Deterministically force replanning while an earlier plan's async H2D
         # copy is still pending on replay_stream using a host-function gate and
