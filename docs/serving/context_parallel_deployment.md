@@ -224,11 +224,25 @@ carries these counts before PCP partitions the requests. Idle replicas
 participate in the same collectives and discard their padding. Graph replay
 uses the agreed capture bucket for operations inside the graph.
 
-Embedding uses reduce-scatter followed by TP all-reduce.
+When the return would require two collectives, each rank uses the same
+inclusive byte limits across all vocabulary group sizes. The input gather
+is separate.
+
+| Layer | Single collective | Bytes measured per rank | Eager limit | Graph limit |
+| --- | --- | --- | --- | --- |
+| Embedding | All-reduce | Padded input | 48 MiB | 2 MiB |
+| LM head | All-gather | Full gathered output including all padded DP replicas | 64 MiB | 15 MiB |
+
+Above these limits, embedding uses reduce-scatter followed by TP all-reduce.
 The LM head uses DP all-to-all followed by PCP × TP all-gather.
 With TP size one, embedding only needs reduce-scatter. The LM head only
 needs all-gather within a single DP replica or all-to-all when sharded
 across DP alone.
+
+For large two-stage logits exchanges in eager mode, align each destination
+block of at least 8 MiB to 128 bytes before the DP all-to-all. The second
+collective can keep that alignment on full replicas. Short replicas
+discard unused rows before gathering within PCP × TP.
 
 Greedy and top-k selection account for all vocabulary shards. An LM head
 spanning multiple DP ranks supports pipeline parallelism with asynchronous

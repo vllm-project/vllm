@@ -242,11 +242,15 @@ def _layer_worker(rank, dp, pcp, tp, embed_tp, lm_head_tp, port, dtype):
             torch.testing.assert_close(captured_logits, ref_graph, atol=2e-5, rtol=0.02)
         _check_candidates(head, dtype, device, dp_rank)
         if (dp, pcp, tp) == (2, 1, 2):
-            _check_batched_logits(dp_rank, dtype)
+            _check_graph_logits(dp_rank, dtype)
     cleanup_dist_env_and_memory()
 
 
-def _check_batched_logits(dp_rank, dtype):
+def _check_graph_logits(dp_rank, dtype):
+    from vllm.model_executor.layers.vocab_parallel_exchange import vocab_graph_context
+
+    # A batch large enough to require different exchanges in graph warmup
+    # and eager mode. Both must restore the local rows and the vocabulary.
     vocab = 4099
     head = ParallelLMHead(
         vocab, HIDDEN, prefix="lm_head", params_dtype=dtype, bias=True
@@ -262,9 +266,10 @@ def _check_batched_logits(dp_rank, dtype):
     hidden[..., 0] = (torch.arange(64 * batch).view(64, batch) % 5 + dp_rank) / 4
     hidden = hidden.transpose(0, 1)
     expected = torch.nn.functional.linear(hidden, weights, bias)
-    with lmhead_step_capacity_context(8 * 64):
-        actual = processor(head, hidden, head.bias)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for graph in (True, False):
+        with lmhead_step_capacity_context(8 * 64), vocab_graph_context(graph):
+            actual = processor(head, hidden, head.bias)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def _check_packed_head(device):

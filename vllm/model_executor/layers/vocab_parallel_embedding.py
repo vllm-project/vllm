@@ -786,6 +786,7 @@ def _embed_across_ranks(flat_input: torch.Tensor, layer_key: str) -> torch.Tenso
 
     num_tokens = flat_input.shape[0]
     capacity = _step_embedding_capacity.get()
+    graph = False
     if is_forward_context_available():
         fc = get_forward_context()
         graph = fc.cudagraph_runtime_mode != CUDAGraphMode.NONE
@@ -817,7 +818,9 @@ def _embed_across_ranks(flat_input: torch.Tensor, layer_key: str) -> torch.Tenso
         output_parallel,
         num_tokens,
         layer.token_group,
+        layer.parallel_group,
         get_tp_group(),
+        graph=graph,
     )
     return local.view(output_dtype)
 

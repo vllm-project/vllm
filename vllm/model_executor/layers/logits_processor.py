@@ -10,12 +10,13 @@ from functools import cache
 import torch
 import torch.nn.functional as F
 
-from vllm.config import get_current_vllm_config
+from vllm.config import CUDAGraphMode, get_current_vllm_config
 from vllm.distributed import (
     GroupCoordinator,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_gather,
 )
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
@@ -63,7 +64,7 @@ _step_lmhead_capacity: ContextVar[int | None] = ContextVar(
 
 
 def get_lmhead_step_capacity() -> int | None:
-    """The agreed projection row count for this step."""
+    """The agreed projection row count, also used by draft candidate lookups."""
     return _step_lmhead_capacity.get()
 
 
@@ -83,6 +84,35 @@ def _all_gather(lm_head: VocabParallelEmbedding, x: torch.Tensor) -> torch.Tenso
     if parallel_group is not None:
         return parallel_group.all_gather(x.contiguous(), dim=-1)
     return tensor_model_parallel_all_gather(x, dim=-1)
+
+
+def _select_candidates(
+    logits: torch.Tensor, k: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if not logits.shape[0]:
+        # An idle DP rank still exchanges its shard, but has no local selection
+        # to launch. Some accelerator top-k kernels reject a zero-row input.
+        shape = (0, k)
+        return logits.new_empty(shape), logits.new_empty(shape, dtype=torch.long)
+    if k == 1:
+        # max breaks ties by first index, as does argmax on the full vocabulary.
+        return logits.max(dim=-1, keepdim=True)
+    return _topk(logits, k)
+
+
+def _return_vocab_columns(
+    lm_head: VocabParallelEmbedding, columns: torch.Tensor, rows: int
+) -> torch.Tensor:
+    assert lm_head.parallel_group is not None
+    return return_vocab_columns(
+        columns,
+        rows,
+        lm_head.parallel_group,
+        lm_head.dp_group,
+        lm_head.pcp_tp_group,
+        graph=is_forward_context_available()
+        and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE,
+    )
 
 
 # --8<-- [start:logits_processor]
@@ -257,14 +287,7 @@ class LogitsProcessor(PluggableLayer):
         if getattr(lm_head, "use_vocab_group", False) and not skip_gather:
             flat = hidden_states.reshape(-1, hidden_states.shape[-1])
             columns = self._project_vocab_shard(lm_head, flat, embedding_bias)
-            assert lm_head.parallel_group is not None
-            logits = return_vocab_columns(
-                columns,
-                flat.shape[0],
-                lm_head.parallel_group,
-                lm_head.dp_group,
-                lm_head.pcp_tp_group,
-            )
+            logits = _return_vocab_columns(lm_head, columns, flat.shape[0])
             return logits[..., : self.org_vocab_size].view(
                 *hidden_states.shape[:-1], self.org_vocab_size
             )
@@ -297,13 +320,81 @@ class LogitsProcessor(PluggableLayer):
         if cutoff < logits.shape[-1]:
             logits[..., max(cutoff, 0) :] = -float("inf")
 
+    def _vocab_candidates(
+        self,
+        lm_head: VocabParallelEmbedding,
+        hidden_states: torch.Tensor,
+        k: int,
+        embedding_bias: torch.Tensor | None,
+        *,
+        greedy: bool = False,
+        return_log_probs: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return one packet per shard for a model-wide candidate count k."""
+        if not 0 <= k <= self.org_vocab_size:
+            raise ValueError(f"k={k} exceeds vocabulary size {self.org_vocab_size}.")
+        shape = (*hidden_states.shape[:-1], k)
+        if k == 0:
+            return (
+                hidden_states.new_empty(shape, dtype=torch.int64),
+                hidden_states.new_empty(shape, dtype=torch.float32),
+            )
+        hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
+        rows = hidden.shape[0]
+        logits = self._project_vocab_shard(lm_head, hidden, embedding_bias)
+        if greedy or return_log_probs:
+            # Match forward's transform order and rounding *before* reducing.
+            # BF16 can turn unequal raw scores into a tie.
+            if self.soft_cap is not None:
+                logits.div_(self.soft_cap).tanh_().mul_(self.soft_cap)
+            if self.scale != 1.0:
+                logits *= self.scale
+
+        packet_width = 2 * k + int(return_log_probs)
+        # Float32 packets hold exact integer IDs up to 2**24. Exchange dense
+        # shards when a packet would lose bits or move at least as many bytes.
+        if (
+            self.org_vocab_size > 2**24
+            or packet_width * 4 >= logits.shape[-1] * logits.element_size()
+        ):
+            full = _return_vocab_columns(lm_head, logits, rows)[
+                :, : self.org_vocab_size
+            ]
+            if return_log_probs:
+                full = F.log_softmax(full.float(), dim=-1)
+            values, ids = _select_candidates(full, k)
+        else:
+            self._mask_outside_vocab(logits, lm_head)
+            values, ids = _select_candidates(logits, k)
+            ids = ids + lm_head.shard_indices.org_vocab_start_index
+            parts = [values.float(), ids.float()]
+            if return_log_probs:
+                parts.append(torch.logsumexp(logits.float(), dim=-1, keepdim=True))
+            packet = torch.cat(parts, dim=-1)
+            received = _return_vocab_columns(lm_head, packet, rows).view(
+                rows, lm_head.tp_size, packet_width
+            )
+            values, idx = _select_candidates(received[..., :k].flatten(1), k)
+            ids = received[..., k : 2 * k].flatten(1).gather(-1, idx.long())
+            if return_log_probs:
+                values -= torch.logsumexp(received[..., -1], dim=-1, keepdim=True)
+
+        values = values.float()
+        if not greedy and not return_log_probs:
+            # Draft candidate heads transform only the selected raw scores.
+            if self.scale != 1.0:
+                values *= self.scale
+            if self.soft_cap is not None:
+                values = torch.tanh(values / self.soft_cap) * self.soft_cap
+        return ids.long().view(shape), values.view(shape)
+
     def get_top_tokens(
         self,
         lm_head: VocabParallelEmbedding,
         hidden_states: torch.Tensor,
         embedding_bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Argmax over the full vocabulary, using local reduction for native TP.
+        """Vocab-parallel argmax without all-gathering full logits.
 
         Each TP rank computes local argmax, then only the (value, index) pairs
         are gathered and reduced. Communication: O(batch * 2 * tp_size) vs
@@ -316,9 +407,10 @@ class LogitsProcessor(PluggableLayer):
             )
         tp_size = lm_head.tp_size
         if getattr(lm_head, "use_vocab_group", False):
-            logits = self.forward(lm_head, hidden_states, embedding_bias)
-            assert logits is not None
-            return logits.argmax(dim=-1)
+            ids, _ = self._vocab_candidates(
+                lm_head, hidden_states, 1, embedding_bias, greedy=True
+            )
+            return ids.squeeze(-1)
 
         logits = self._apply_head(lm_head, hidden_states, embedding_bias)
         # In place, so that no second logits-sized tensor is live.
@@ -360,7 +452,7 @@ class LogitsProcessor(PluggableLayer):
         *,
         return_log_probs: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Top-k over the full vocabulary, using local reduction for native TP.
+        """Vocab-parallel top-k without all-gathering full logits.
 
         The `get_top_tokens` reduction widened from one token to k, returning
         the values as well as the global ids. Communication is
@@ -378,33 +470,13 @@ class LogitsProcessor(PluggableLayer):
                 "non-positive logit scaling factors."
             )
         if getattr(lm_head, "use_vocab_group", False):
-            if not 0 <= k <= self.org_vocab_size:
-                raise ValueError(
-                    f"k={k} exceeds vocabulary size {self.org_vocab_size}."
-                )
-            logits = (
-                self.forward(lm_head, hidden_states, embedding_bias)
-                if return_log_probs
-                else self._get_logits(hidden_states, lm_head, embedding_bias)
+            return self._vocab_candidates(
+                lm_head,
+                hidden_states,
+                k,
+                embedding_bias,
+                return_log_probs=return_log_probs,
             )
-            assert logits is not None
-            shape = (*hidden_states.shape[:-1], k)
-            flat = logits.reshape(-1, self.org_vocab_size)
-            if not flat.shape[0] or not k:
-                return (
-                    logits.new_empty(shape, dtype=torch.long),
-                    logits.new_empty(shape, dtype=torch.float32),
-                )
-            if return_log_probs:
-                flat = F.log_softmax(flat.float(), dim=-1)
-            values, ids = _topk(flat, k)
-            values = values.float()
-            if not return_log_probs:
-                if self.scale != 1.0:
-                    values *= self.scale
-                if self.soft_cap is not None:
-                    values = torch.tanh(values / self.soft_cap) * self.soft_cap
-            return ids.long().view(shape), values.view(shape)
 
         logits = self._apply_head(lm_head, hidden_states, embedding_bias)
         if return_log_probs:
