@@ -1115,6 +1115,67 @@ def test_lookup_evicts_entry_when_temporary_cleanup_holds_capacity(
     assert not list(tmp_path.rglob("*.lock"))
 
 
+def test_submit_write_keeps_valid_entry_when_unrecoverable_bytes_exceed_target(
+    tmp_path, monkeypatch
+):
+    from vllm.distributed.ec_transfer.ec_connector.tiering import io
+
+    unlink = Path.unlink
+    replace = io.os.replace
+    deny_tmp_unlink = True
+    fail_publish = False
+
+    def maybe_fail_publish(*args):
+        if fail_publish:
+            raise OSError("publish failed")
+        return replace(*args)
+
+    def deny_cleanup(path, *args, **kwargs):
+        if deny_tmp_unlink and path.suffix == ".tmp":
+            raise PermissionError("temporary unlink denied")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(io.os, "replace", maybe_fail_publish)
+    monkeypatch.setattr(Path, "unlink", deny_cleanup)
+    manager = ECFileSystemTierManager(tmp_path, _NAMESPACE_DIGEST, 12, 1, 1)
+    first, failed, second = (f"{number:064x}" for number in range(1, 4))
+    try:
+        assert manager.submit_write(first, [memoryview(b"old!")], 4)
+        manager.drain()
+        assert manager.poll_completed_writes()[0].success
+
+        fail_publish = True
+        assert manager.submit_write(failed, [memoryview(b"failfail")], 8)
+        manager.drain()
+        assert not manager.poll_completed_writes()[0].success
+        assert len(list(tmp_path.rglob("*.ec.*.tmp"))) == 1
+        assert manager.used_bytes == 12
+
+        fail_publish = False
+        assert not manager.submit_write(second, [memoryview(b"new12345")], 8)
+        manager.drain()
+        assert manager.contains(first)
+        assert not manager.contains(second)
+        assert manager.used_bytes == manager.capacity_bytes
+
+        destination = bytearray(4)
+        assert manager.submit_read(first, [memoryview(destination)])
+        manager.drain()
+        assert manager.poll_completed_reads()[0].success
+        assert destination == b"old!"
+
+        disk_bytes = sum(
+            path.stat().st_size
+            for pattern in ("*.ec", "*.ec.*.tmp")
+            for path in tmp_path.rglob(pattern)
+        )
+        assert disk_bytes == manager.capacity_bytes
+    finally:
+        deny_tmp_unlink = False
+        manager.shutdown()
+    assert not list(tmp_path.rglob("*.lock"))
+
+
 def test_recovery_many_dead_owners_uses_bounded_file_descriptors(tmp_path):
     namespace = get_ec_namespace_path(tmp_path, _NAMESPACE_DIGEST)
     (namespace / ".owners").mkdir(parents=True)
