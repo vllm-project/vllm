@@ -974,6 +974,13 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
         "csrc/rocm/rdna35_gdn_chunked.cu")
     endif()
 
+    set(VLLM_ROCM_HAS_GFX120X OFF)
+    if(VLLM_GPU_ARCHES MATCHES "gfx120[01]")
+      set(VLLM_ROCM_HAS_GFX120X ON)
+      list(APPEND VLLM_STABLE_EXT_SRC
+        "csrc/rocm/gemm_int4_wmma_gfx12.cu")
+    endif()
+
     # The W4A8 MoE decode kernel supports every gfx11 GPU (gfx1100-gfx1103,
     # gfx1150, gfx1151), so it does not need gfx1100 in the target list.
     set(VLLM_ROCM_HAS_GFX11 OFF)
@@ -1043,6 +1050,9 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   endif()
   if(VLLM_ROCM_HAS_GFX115X)
     target_compile_definitions(_C PRIVATE VLLM_ROCM_GFX115X)
+  endif()
+  if(VLLM_ROCM_HAS_GFX120X)
+    target_compile_definitions(_C PRIVATE VLLM_ROCM_GFX120X)
   endif()
   if(VLLM_ROCM_HAS_RDNA_ATTN)
     # Also brings the VLLM_RDNA_ATTN_<arch> definitions rdna_registry.cu reads.

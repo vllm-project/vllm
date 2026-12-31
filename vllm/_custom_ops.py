@@ -2061,6 +2061,29 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "wvSplitK_int4_g
         )
 
 
+def gemm_int4_wmma_gfx12(
+    activation: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+) -> torch.Tensor:
+    # Symmetric group-128 bf16 W4A16 WMMA GEMM for 1 <= M <= 32 on gfx120x.
+    # weight is [N, K/2] int8 in the wvSplitK_int4_g ExLlama-shuffle layout.
+    return torch.ops._rocm_C.gemm_int4_wmma_gfx12(activation, weight, scale)
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(
+    torch.ops._rocm_C, "gemm_int4_wmma_gfx12"
+):
+
+    @register_fake("_rocm_C::gemm_int4_wmma_gfx12")
+    def _gemm_int4_wmma_gfx12_fake(
+        a: torch.Tensor,
+        w: torch.Tensor,
+        scales: torch.Tensor,
+    ) -> torch.Tensor:
+        return torch.empty((a.size(0), w.size(0)), dtype=a.dtype, device=a.device)
+
+
 def mxfp4_w4a8_gemv_rdna3(
     a: torch.Tensor,
     b_q: torch.Tensor,
