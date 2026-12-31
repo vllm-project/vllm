@@ -83,6 +83,7 @@ def test_pooling_chat_uses_current_renderer_config(renderer: HfRenderer):
     request = ClassificationChatRequest(messages=[{"role": "user", "content": "Hi"}])
     ctx = PoolingServeContext(
         request=request,
+        raw_mm_params=request.build_mm_params(),
         model_name="test-model",
         request_id="test",
         pooling_params=request.to_pooling_params(),

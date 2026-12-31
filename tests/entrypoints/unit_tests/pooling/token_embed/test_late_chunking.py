@@ -344,6 +344,7 @@ def _online_chunk_context(texts, chunk_size=2):
     )
     return PoolingServeContext(
         request=request,
+        raw_mm_params=request.build_mm_params(),
         model_name="model",
         request_id="same-client-id",
         pooling_params=request.to_pooling_params(),

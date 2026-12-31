@@ -368,10 +368,7 @@ class ServingTokens(GenerateBaseServing):
         if request.content_parts:
             raw_mm_params = request.build_mm_params()
             try:
-                self.renderer.validate_request_mm_kwargs(
-                    mm_processor_kwargs=raw_mm_params.mm_processor_kwargs,
-                    media_io_kwargs=raw_mm_params.media_io_kwargs,
-                )
+                self.renderer.validate_request_mm_params(raw_mm_params)
             except VLLMValidationError as exc:
                 return self.create_error_response(exc)
             mm_params = self.online_renderer.renderer.resolve_mm_params(raw_mm_params)

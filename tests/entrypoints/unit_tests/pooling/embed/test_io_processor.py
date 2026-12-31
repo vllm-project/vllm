@@ -492,6 +492,7 @@ class TestChunkedEmbeddingProcessing:
         pooling_params = PoolingParams()
         return PoolingServeContext(
             request=request,
+            raw_mm_params=request.build_mm_params(),
             pooling_params=pooling_params,
             model_name="test",
             request_id="embd-client-prompt-999-chunk-888",
@@ -610,6 +611,7 @@ def _make_embed_serve_context(
     pooling_params = PoolingParams()
     return PoolingServeContext(
         request=request,
+        raw_mm_params=request.build_mm_params(),
         pooling_params=pooling_params,
         model_name="test",
         request_id="embd-test-req-1",

@@ -858,10 +858,7 @@ class OnlineRenderer:
 
     def _validated_mm_params(self, request: _CompletionRequest) -> RawMMParams:
         mm_params = request.build_mm_params()
-        self.renderer.validate_request_mm_kwargs(
-            mm_processor_kwargs=mm_params.mm_processor_kwargs,
-            media_io_kwargs=mm_params.media_io_kwargs,
-        )
+        self.renderer.validate_request_mm_params(mm_params)
         return mm_params
 
     async def preprocess_cmpl(

@@ -304,6 +304,7 @@ def _online_scoring_context(**kwargs):
         request=ScoreQueriesDocumentsRequest(
             queries="a", documents="bc", chat_template_kwargs=kwargs
         ),
+        raw_mm_params=RawMMParams(),
         model_name="reranker",
         request_id="score",
         pooling_params=PoolingParams(),
@@ -726,6 +727,7 @@ def test_scoring_reuses_renderer_mm_processor(
     bi_encoder.get_request_factory_online(
         PoolingServeContext(
             request=request,
+            raw_mm_params=request.build_mm_params(),
             model_name="model",
             request_id="request-0",
             pooling_params=request.to_pooling_params("embed"),

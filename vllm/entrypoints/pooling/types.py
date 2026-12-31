@@ -106,7 +106,7 @@ class PoolingServeContext(Generic[PoolingRequestT]):
     pooling_params: PoolingParams
     lora_request: LoRARequest | None
     priorities: int | Sequence[int] | None
-    raw_mm_params: RawMMParams = field(init=False)
+    raw_mm_params: RawMMParams
     prompt_extras: dict[str, Any] | None
 
     created_time: int = field(default_factory=lambda: int(time.time()))
@@ -133,9 +133,6 @@ class PoolingServeContext(Generic[PoolingRequestT]):
     query_final_res_batch: list[PoolingRequestOutput] | None = None
     late_interaction_query_keys: list[str] | None = None
     late_interaction_doc_keys: list[str] | None = None
-
-    def __post_init__(self):
-        self.raw_mm_params = self.request.build_mm_params()
 
 
 @dataclass(kw_only=True, slots=True)

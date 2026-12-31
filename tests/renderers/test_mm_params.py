@@ -11,44 +11,46 @@ from vllm.exceptions import VLLMValidationError
 from vllm.renderers.params import MMParams, RawMMParams
 
 
-class TestValidateRequestMMKwargsUntrusted:
+class TestValidateRequestMMParamsUntrusted:
     """Without trust, either override must be rejected (fail closed)."""
 
     def test_mm_processor_kwargs_raises(self, make_renderer) -> None:
         renderer = make_renderer()
         with pytest.raises(VLLMValidationError, match="mm_processor_kwargs"):
-            renderer.validate_request_mm_kwargs(
-                mm_processor_kwargs={"x": 1}, media_io_kwargs=None
+            renderer.validate_request_mm_params(
+                RawMMParams(mm_processor_kwargs={"x": 1})
             )
 
     def test_media_io_kwargs_raises(self, make_renderer) -> None:
         renderer = make_renderer()
         with pytest.raises(VLLMValidationError, match="media_io_kwargs"):
-            renderer.validate_request_mm_kwargs(
-                mm_processor_kwargs=None, media_io_kwargs={"image": {"x": 1}}
+            renderer.validate_request_mm_params(
+                RawMMParams(media_io_kwargs={"image": {"x": 1}})
             )
 
     def test_mm_processor_kwargs_checked_first(self, make_renderer) -> None:
         renderer = make_renderer()
         with pytest.raises(VLLMValidationError, match="mm_processor_kwargs"):
-            renderer.validate_request_mm_kwargs(
-                mm_processor_kwargs={"a": 1},
-                media_io_kwargs={"image": {"b": 2}},
+            renderer.validate_request_mm_params(
+                RawMMParams(
+                    mm_processor_kwargs={"a": 1},
+                    media_io_kwargs={"image": {"b": 2}},
+                )
             )
 
 
-class TestValidateRequestMMKwargsEmpty:
+class TestValidateRequestMMParamsEmpty:
     """`None` / empty payloads are not overrides and skip the trust gate."""
 
     def test_empty_payload_accepted_without_trust(self, make_renderer) -> None:
         renderer = make_renderer()
-        renderer.validate_request_mm_kwargs(
-            mm_processor_kwargs=None, media_io_kwargs=None
+        renderer.validate_request_mm_params(RawMMParams())
+        renderer.validate_request_mm_params(
+            RawMMParams(mm_processor_kwargs={}, media_io_kwargs={})
         )
-        renderer.validate_request_mm_kwargs(mm_processor_kwargs={}, media_io_kwargs={})
         with pytest.raises(VLLMValidationError):
-            renderer.validate_request_mm_kwargs(
-                mm_processor_kwargs={"x": 1}, media_io_kwargs=None
+            renderer.validate_request_mm_params(
+                RawMMParams(mm_processor_kwargs={"x": 1})
             )
 
 

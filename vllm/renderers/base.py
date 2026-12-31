@@ -818,16 +818,9 @@ class BaseRenderer(ABC, Generic[_T]):
             )
         self.validate_request_chat_template()
 
-    def validate_request_mm_kwargs(
-        self,
-        *,
-        mm_processor_kwargs: dict[str, Any] | None,
-        media_io_kwargs: dict[str, dict[str, Any]] | None,
-    ) -> None:
+    def validate_request_mm_params(self, mm_params: RawMMParams) -> None:
         """Reject untrusted per-request multimodal kwarg overrides."""
-        self.mm_request_policy.validate(
-            mm_processor_kwargs=mm_processor_kwargs, media_io_kwargs=media_io_kwargs
-        )
+        self.mm_request_policy.validate(mm_params)
 
     def validate_request_chat_template(self) -> None:
         """Check whether this renderer accepts template source from a request."""

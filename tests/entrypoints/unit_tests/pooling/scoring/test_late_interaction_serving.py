@@ -26,6 +26,7 @@ from vllm.outputs import PoolingOutput, PoolingRequestOutput, RequestError
 from vllm.pooling_params import LateInteractionParams, PoolingParams
 from vllm.renderers.chat_utils import ChatTemplateConfig
 from vllm.renderers.hf import HfRenderer
+from vllm.renderers.params import RawMMParams
 from vllm.tokenizers.hf import get_cached_tokenizer
 from vllm.utils.async_utils import merge_async_iterators
 from vllm.v1.engine.input_processor import InputProcessor
@@ -35,6 +36,7 @@ from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 def _make_context() -> PoolingServeContext:
     return PoolingServeContext(
         request=Mock(),
+        raw_mm_params=RawMMParams(),
         model_name="model",
         request_id="score-caller-controlled-id",
         pooling_params=PoolingParams(task="token_embed"),

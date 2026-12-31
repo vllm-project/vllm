@@ -185,10 +185,8 @@ class PoolingBaseServing(ABC, BaseServing):
         request: AnyPoolingRequest,
         raw_request: Request | None = None,
     ):
-        self.renderer.validate_request_mm_kwargs(
-            mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
-            media_io_kwargs=getattr(request, "media_io_kwargs", None),
-        )
+        raw_mm_params = request.build_mm_params()
+        self.renderer.validate_request_mm_params(raw_mm_params)
         base_request_id = self._base_request_id(
             raw_request, getattr(request, "request_id", None)
         )
@@ -203,6 +201,7 @@ class PoolingBaseServing(ABC, BaseServing):
 
         ctx = PoolingServeContext(
             request=request,
+            raw_mm_params=raw_mm_params,
             raw_request=raw_request,
             model_name=model_name,
             pooling_params=pooling_params,
