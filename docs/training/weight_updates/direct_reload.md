@@ -92,6 +92,7 @@ NVFP4A16 and MXFP4 checkpoints; see the case list for the rest.
 | ------------ | ------ | ------ |
 | `Inkling2ForConditionalGeneration`, `Inkling2LoopForConditionalGeneration` | Inkling 2 | Reloads directly; no refit test has run yet |
 | `MiniMaxM3SparseForCausalLM`, `MiniMaxM3SparseForConditionalGeneration` | MiniMax-M3 | Values match after a reload, but NVFP4 TRT-LLM experts reallocate two kernel constants on every reload: [#72546](https://github.com/vllm-project/vllm/pull/72546) |
+| `Mistral5ForCausalLM`, `Mistral5ForConditionalGeneration` | Mistral 5 NemoChonk Nano | Reloads directly from disk. A weight transfer must send each MXFP8 `weight` and its `qscale_weight` in the same chunk, otherwise the update raises. Updates that leave out weights are not detected |
 
 ### Known Limitations
 

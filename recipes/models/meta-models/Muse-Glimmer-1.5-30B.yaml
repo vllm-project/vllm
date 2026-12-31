@@ -6,7 +6,7 @@ meta:
   provider: "Muse (Meta)"
   description: "Dense 29.6B vision-language model (including a ~1.8B ViT-G/14 perception encoder) with a 1M-token context, built on Muse Glimmer 1.0 for agentic and coding work on local hardware. It ships BF16 and NVFP4 checkpoints, each with a DFlash2 drafter, and emits channel-scoped reasoning and ATEM tool calls, so it needs the `muse_glimmer` parsers."
   date_added: 2026-12-18
-  date_updated: 2026-12-20
+  date_updated: 2026-12-23
   tasks:
     - text
     - multimodal
@@ -22,6 +22,7 @@ meta:
     dgx_spark_gb10: verified
     rtx_pro_6000: supported
     rtx_5090: verified
+    mi355x: verified
     mi350x: verified
     # Restricted profile: the NVFP4 checkpoint, weight-only, with the limits below.
     rtx_4090: verified
@@ -135,6 +136,11 @@ compatible_strategies:
   - single_node_tp
 
 hardware_overrides:
+  amd:
+    # AITER has fast kernels for the sliding-window layers.
+    extra_args: ["--attention-backend", "ROCM_AITER_FA"]
+    extra_env:
+      VLLM_ROCM_USE_AITER: "1"
   dgx_spark_gb10:
     # Leave the CPU its share of the unified memory.
     extra_args: ["--gpu-memory-utilization", "0.7"]

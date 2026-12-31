@@ -11,11 +11,7 @@
   #include "nvfp4_ds_mla_cache.h"
 #endif
 
-#ifdef USE_ROCM
-  #include "quantization/w8a8/fp8/amd/quant_utils.cuh"
-#else
-  #include "quantization/w8a8/fp8/nvidia/quant_utils.cuh"
-#endif
+#include "quantization/w8a8/fp8/common.cuh"
 
 #include <algorithm>
 #include <cassert>
@@ -332,158 +328,85 @@ __global__ void reshape_and_cache_kernel(
   }
 }
 
-template <typename scalar_t, typename cache_t, Fp8KVCacheDataType kv_dt>
-__global__ void reshape_and_cache_flash_kernel(
-    const scalar_t* __restrict__ key,    // [num_tokens, num_heads, head_size]
-    const scalar_t* __restrict__ value,  // [num_tokens, num_heads, head_size]
-    cache_t* __restrict__ key_cache,     // NHD or HND, shape see comments below
-    cache_t* __restrict__ value_cache,   // same above
-    const int64_t* __restrict__ slot_mapping,  // [num_tokens]
-    const int64_t block_stride, const int64_t page_stride,
-    const int64_t head_stride, const int64_t key_stride,
-    const int64_t value_stride, const int num_heads, const int head_size,
-    const int block_size, const float* k_scale, const float* v_scale,
-    const int kv_scale_stride) {
-  const int64_t token_idx = blockIdx.x;
-  const int64_t slot_idx = slot_mapping[token_idx];
-  // NOTE: slot_idx can be -1 if the token is padded
-  if (slot_idx < 0) {
-    return;
-  }
-  const int64_t block_idx = slot_idx / block_size;
-  const int64_t block_offset = slot_idx % block_size;
-  const int n_elems = num_heads * head_size;
+// Copies one token's K or V heads, N elements per thread and iteration.
+// `src` and every head of `dst` must be aligned to N elements.
+template <int N, typename scalar_t, typename cache_t, Fp8KVCacheDataType kv_dt>
+__device__ __forceinline__ void copy_kv_heads(
+    const scalar_t* __restrict__ src, cache_t* __restrict__ dst,
+    const int64_t head_stride, const int num_heads, const int head_size,
+    const float* __restrict__ scale, const int scale_stride) {
+  using in_t = vec_n_t<scalar_t, N>;
+  using out_t = vec_n_t<cache_t, N>;
+  constexpr bool is_fp8 = kv_dt != Fp8KVCacheDataType::kAuto;
 
-  // pointers to the beginning of the source row for this token.
-  const scalar_t* __restrict__ key_src = key + token_idx * key_stride;
-  const scalar_t* __restrict__ value_src = value + token_idx * value_stride;
-
-  // find the start position inside the kv-cache for this token.
-  cache_t* __restrict__ key_dst =
-      key_cache + block_idx * block_stride + block_offset * page_stride;
-  cache_t* __restrict__ value_dst =
-      value_cache + block_idx * block_stride + block_offset * page_stride;
-
-  // this is true for the NHD layout where `head_stride == head_size`
-  const bool is_contiguous_heads = (head_stride == head_size);
-
-  constexpr int VEC_SIZE = (sizeof(scalar_t) == 2) ? 8 : 4;
-
-  if (is_contiguous_heads && kv_scale_stride == 0) {
-    // NHD layout and k/v_scales are [1] (i.e. single scale for all heads)
-    // kv cache: [num_blocks, block_size, num_heads, head_size]
-    float k_scale_val = (kv_dt == Fp8KVCacheDataType::kAuto) ? 0.f : *k_scale;
-    float v_scale_val = (kv_dt == Fp8KVCacheDataType::kAuto) ? 0.f : *v_scale;
-
-    CopyWithScaleOp<cache_t, scalar_t, kv_dt> k_op{k_scale_val};
-    CopyWithScaleOp<cache_t, scalar_t, kv_dt> v_op{v_scale_val};
-
-    vectorize_with_alignment<VEC_SIZE>(key_src, key_dst, n_elems, threadIdx.x,
-                                       blockDim.x, k_op);
-    vectorize_with_alignment<VEC_SIZE>(value_src, value_dst, n_elems,
-                                       threadIdx.x, blockDim.x, v_op);
-  } else {
-    // HND layout OR k/v_scales are [num_heads] (i.e. per-attn-head)
-    // HND layout: heads are strided, but each head_size segment is contiguous
-    // kv cache: [num_blocks, num_heads, block_size, head_size]
-    const int lane = threadIdx.x & 31;     // 0..31 within warp
-    const int warp_id = threadIdx.x >> 5;  // warp index within block
-    const int warps_per_block = blockDim.x >> 5;
-
-    for (int head = warp_id; head < num_heads; head += warps_per_block) {
-      const scalar_t* __restrict__ k_src_h = key_src + head * head_size;
-      const scalar_t* __restrict__ v_src_h = value_src + head * head_size;
-
-      cache_t* __restrict__ k_dst_h =
-          key_dst + static_cast<int64_t>(head) * head_stride;
-      cache_t* __restrict__ v_dst_h =
-          value_dst + static_cast<int64_t>(head) * head_stride;
-
-      float k_scale_val = (kv_dt == Fp8KVCacheDataType::kAuto)
-                              ? 0.f
-                              : k_scale[head * kv_scale_stride];
-      float v_scale_val = (kv_dt == Fp8KVCacheDataType::kAuto)
-                              ? 0.f
-                              : v_scale[head * kv_scale_stride];
-
-      CopyWithScaleOp<cache_t, scalar_t, kv_dt> k_op{k_scale_val};
-      CopyWithScaleOp<cache_t, scalar_t, kv_dt> v_op{v_scale_val};
-
-      // within each head, let the 32 threads of the warp perform the vector
-      // copy
-      vectorize_with_alignment<VEC_SIZE>(k_src_h, k_dst_h, head_size, lane, 32,
-                                         k_op);
-
-      vectorize_with_alignment<VEC_SIZE>(v_src_h, v_dst_h, head_size, lane, 32,
-                                         v_op);
+  const uint32_t vecs_per_head = head_size / N;
+  float inv_scale = is_fp8 ? fp8_reciprocal_scale(*scale) : 1.0f;
+  for (uint32_t i = threadIdx.x; i < num_heads * vecs_per_head;
+       i += blockDim.x) {
+    const uint32_t head = i / vecs_per_head;
+    const in_t in = reinterpret_cast<const in_t*>(src)[i];
+    out_t out;
+    if constexpr (!is_fp8) {
+      out = in;
+    } else {
+      if (scale_stride != 0) {
+        inv_scale = fp8_reciprocal_scale(scale[head * scale_stride]);
+      }
+      if constexpr (N == 1) {
+        out.val[0] = fp8::scaled_convert<cache_t, float, kv_dt>(
+            to_float(in.val[0]) * inv_scale, 1.0f);
+      } else {
+        auto* out_x2 = reinterpret_cast<uint16_t*>(&out);
+#pragma unroll
+        for (int j = 0; j < N; j += 2) {
+          const float2 x = make_float2(to_float(in.val[j]) * inv_scale,
+                                       to_float(in.val[j + 1]) * inv_scale);
+          out_x2[j / 2] = fp8::scaled_convert<uint16_t, float2, kv_dt>(x, 1.0f);
+        }
+      }
     }
+    // `i` already spans the preceding heads, so only add the gaps between them.
+    reinterpret_cast<out_t*>(dst + head * (head_stride - head_size))[i] = out;
   }
 }
 
-// Asymmetric K/V head widths. K and V are views of one packed buffer, so they
-// share a head stride and the head-contiguous path below cannot apply; this
-// kernel therefore walks heads explicitly and takes V's width as its one extra
-// argument. It is kept separate so the symmetric kernel's codegen is unchanged.
+// blockIdx.x selects the token, blockIdx.y selects K (0) or V (1).
 template <typename scalar_t, typename cache_t, Fp8KVCacheDataType kv_dt>
-__global__ void reshape_and_cache_flash_kernel_asym(
+__global__ void reshape_and_cache_flash_kernel(
     const scalar_t* __restrict__ key,    // [num_tokens, num_heads, head_size]
     const scalar_t* __restrict__ value,  // [num_tokens, num_heads, v_head_size]
-    // NHD or HND: [num_blocks, block_size, num_heads, head_size], addressed
-    // through the strides passed by the launcher
-    cache_t* __restrict__ key_cache,
-    cache_t* __restrict__ value_cache,         // same, with v_head_size
+    // NHD or HND, addressed through the strides
+    cache_t* __restrict__ key_cache, cache_t* __restrict__ value_cache,
     const int64_t* __restrict__ slot_mapping,  // [num_tokens]
     const int64_t block_stride, const int64_t page_stride,
     const int64_t head_stride, const int64_t key_stride,
     const int64_t value_stride, const int num_heads, const int head_size,
     const int v_head_size, const int block_size, const float* k_scale,
-    const float* v_scale, const int kv_scale_stride) {
+    const float* v_scale, const int kv_scale_stride, const bool vectorized) {
   const int64_t token_idx = blockIdx.x;
   const int64_t slot_idx = slot_mapping[token_idx];
   // NOTE: slot_idx can be -1 if the token is padded
   if (slot_idx < 0) {
     return;
   }
-  const int64_t block_idx = slot_idx / block_size;
-  const int64_t block_offset = slot_idx % block_size;
+  // Slots fit in 32 bits, where division is much cheaper.
+  const uint32_t slot = slot_idx;
+  const int64_t dst_offset =
+      slot / block_size * block_stride + slot % block_size * page_stride;
 
-  const scalar_t* __restrict__ key_src = key + token_idx * key_stride;
-  const scalar_t* __restrict__ value_src = value + token_idx * value_stride;
+  const bool is_key = blockIdx.y == 0;
+  const scalar_t* src =
+      is_key ? key + token_idx * key_stride : value + token_idx * value_stride;
+  cache_t* dst = (is_key ? key_cache : value_cache) + dst_offset;
+  const float* scale = is_key ? k_scale : v_scale;
+  const int width = is_key ? head_size : v_head_size;
 
-  cache_t* __restrict__ key_dst =
-      key_cache + block_idx * block_stride + block_offset * page_stride;
-  cache_t* __restrict__ value_dst =
-      value_cache + block_idx * block_stride + block_offset * page_stride;
-
-  constexpr int VEC_SIZE = (sizeof(scalar_t) == 2) ? 8 : 4;
-
-  const int lane = threadIdx.x & 31;     // 0..31 within warp
-  const int warp_id = threadIdx.x >> 5;  // warp index within block
-  const int warps_per_block = blockDim.x >> 5;
-
-  for (int head = warp_id; head < num_heads; head += warps_per_block) {
-    const scalar_t* __restrict__ k_src_h = key_src + head * head_size;
-    const scalar_t* __restrict__ v_src_h = value_src + head * v_head_size;
-
-    cache_t* __restrict__ k_dst_h =
-        key_dst + static_cast<int64_t>(head) * head_stride;
-    cache_t* __restrict__ v_dst_h =
-        value_dst + static_cast<int64_t>(head) * head_stride;
-
-    float k_scale_val = (kv_dt == Fp8KVCacheDataType::kAuto)
-                            ? 0.f
-                            : k_scale[head * kv_scale_stride];
-    float v_scale_val = (kv_dt == Fp8KVCacheDataType::kAuto)
-                            ? 0.f
-                            : v_scale[head * kv_scale_stride];
-
-    CopyWithScaleOp<cache_t, scalar_t, kv_dt> k_op{k_scale_val};
-    CopyWithScaleOp<cache_t, scalar_t, kv_dt> v_op{v_scale_val};
-
-    vectorize_with_alignment<VEC_SIZE>(k_src_h, k_dst_h, head_size, lane, 32,
-                                       k_op);
-    vectorize_with_alignment<VEC_SIZE>(v_src_h, v_dst_h, v_head_size, lane, 32,
-                                       v_op);
+  if (vectorized) {
+    copy_kv_heads<16 / sizeof(scalar_t), scalar_t, cache_t, kv_dt>(
+        src, dst, head_stride, num_heads, width, scale, kv_scale_stride);
+  } else {
+    copy_kv_heads<1, scalar_t, cache_t, kv_dt>(src, dst, head_stride, num_heads,
+                                               width, scale, kv_scale_stride);
   }
 }
 
@@ -872,6 +795,9 @@ void reshape_and_cache(
     const std::string& kv_cache_dtype, torch::stable::Tensor& k_scale,
     torch::stable::Tensor& v_scale, bool interleaved_v) {
   int num_tokens = slot_mapping.size(0);
+  if (num_tokens == 0) {
+    return;
+  }
   int num_heads = key.size(1);
   int head_size = key.size(2);
   int block_size = key_cache.size(3);
@@ -894,32 +820,19 @@ void reshape_and_cache(
 // KV_T is the data type of key and value tensors.
 // CACHE_T is the stored data type of kv-cache.
 // KV_DTYPE is the real data type of kv-cache.
-#define CALL_RESHAPE_AND_CACHE_FLASH_ASYM(KV_T, CACHE_T, KV_DTYPE)           \
-  vllm::reshape_and_cache_flash_kernel_asym<KV_T, CACHE_T, KV_DTYPE>         \
-      <<<grid, block, 0, stream>>>(                                          \
-          reinterpret_cast<KV_T*>(key.data_ptr()),                           \
-          reinterpret_cast<KV_T*>(value.data_ptr()),                         \
-          reinterpret_cast<CACHE_T*>(key_cache.data_ptr()),                  \
-          reinterpret_cast<CACHE_T*>(value_cache.data_ptr()),                \
-          slot_mapping.const_data_ptr<int64_t>(), block_stride, page_stride, \
-          head_stride, key_stride, value_stride, num_heads, head_size,       \
-          v_head_size, block_size,                                           \
-          reinterpret_cast<const float*>(k_scale.data_ptr()),                \
-          reinterpret_cast<const float*>(v_scale.data_ptr()),                \
-          kv_scale_stride);
-
-#define CALL_RESHAPE_AND_CACHE_FLASH(KV_T, CACHE_T, KV_DTYPE)                \
-  vllm::reshape_and_cache_flash_kernel<KV_T, CACHE_T, KV_DTYPE>              \
-      <<<grid, block, 0, stream>>>(                                          \
-          reinterpret_cast<KV_T*>(key.data_ptr()),                           \
-          reinterpret_cast<KV_T*>(value.data_ptr()),                         \
-          reinterpret_cast<CACHE_T*>(key_cache.data_ptr()),                  \
-          reinterpret_cast<CACHE_T*>(value_cache.data_ptr()),                \
-          slot_mapping.const_data_ptr<int64_t>(), block_stride, page_stride, \
-          head_stride, key_stride, value_stride, num_heads, head_size,       \
-          block_size, reinterpret_cast<const float*>(k_scale.data_ptr()),    \
-          reinterpret_cast<const float*>(v_scale.data_ptr()),                \
-          kv_scale_stride);
+#define CALL_RESHAPE_AND_CACHE_FLASH(KV_T, CACHE_T, KV_DTYPE)                  \
+  vllm::reshape_and_cache_flash_kernel<KV_T, CACHE_T, KV_DTYPE>                \
+      <<<grid, block, 0, stream>>>(                                            \
+          reinterpret_cast<KV_T*>(key.data_ptr()),                             \
+          reinterpret_cast<KV_T*>(value.data_ptr()),                           \
+          reinterpret_cast<CACHE_T*>(key_cache.data_ptr()),                    \
+          reinterpret_cast<CACHE_T*>(value_cache.data_ptr()),                  \
+          slot_mapping.const_data_ptr<int64_t>(), block_stride, page_stride,   \
+          head_stride, key_stride, value_stride, num_heads, head_size,         \
+          v_head_size, block_size,                                             \
+          reinterpret_cast<const float*>(k_scale.data_ptr()),                  \
+          reinterpret_cast<const float*>(v_scale.data_ptr()), kv_scale_stride, \
+          vectorized);
 
 void reshape_and_cache_flash(
     torch::stable::Tensor& key,    // [num_tokens, num_heads, head_size]
@@ -943,6 +856,9 @@ void reshape_and_cache_flash(
   // For compatibility with both cases, we use slot_mapping.size(0) as the
   // number of tokens.
   int num_tokens = slot_mapping.size(0);
+  if (num_tokens == 0) {
+    return;
+  }
   int num_heads = key.size(1);
   int head_size = key.size(2);
   int v_head_size = value.size(2);
@@ -987,32 +903,40 @@ void reshape_and_cache_flash(
                   "k_scale and v_scale must be of shape [1] or [num_heads]");
   int kv_scale_stride = (k_scale.numel() > 1) ? 1 : 0;
 
-  dim3 grid(num_tokens);
-  // Only models with v_head_size != head_size take the kernel below; everything
-  // else keeps using the kernel above, so its codegen is untouched.
-  if (v_head_size == head_size) {
-    dim3 block(std::min(num_heads * head_size, 512));
-    DISPATCH_BY_KV_CACHE_DTYPE(key.scalar_type(), kv_cache_dtype,
-                               CALL_RESHAPE_AND_CACHE_FLASH);
-  } else {
-    // V is a view of K's buffer, so the two must agree on geometry; these
-    // checks stay out of the symmetric path so its host-side work is unchanged.
-    STD_TORCH_CHECK(value_cache.stride(1) == page_stride,
-                    "key_cache and value_cache must share the page stride");
-    STD_TORCH_CHECK(key_cache.size(0) == value_cache.size(0) &&
-                        key_cache.size(1) == value_cache.size(1),
-                    "key_cache and value_cache must share block geometry");
-    STD_TORCH_CHECK(key.size(1) == value.size(1),
-                    "key and value must have the same number of heads");
-    STD_TORCH_CHECK(value_cache.stride(2) == head_stride,
-                    "key_cache and value_cache must share a head stride");
-    // Only the strided walk applies here, and V's width is the single extra
-    // argument. One warp per head, and at least one warp so the head loop
-    // always advances.
-    dim3 block(32 * std::min(num_heads, 16));
-    DISPATCH_BY_KV_CACHE_DTYPE(key.scalar_type(), kv_cache_dtype,
-                               CALL_RESHAPE_AND_CACHE_FLASH_ASYM);
+  // K and V share one set of cache strides.
+  STD_TORCH_CHECK(key.size(1) == value.size(1),
+                  "key and value must have the same number of heads");
+  STD_TORCH_CHECK(key_cache.size(0) == value_cache.size(0) &&
+                      key_cache.size(1) == value_cache.size(1),
+                  "key_cache and value_cache must share block geometry");
+  STD_TORCH_CHECK(value_cache.stride(1) == page_stride &&
+                      value_cache.stride(2) == head_stride,
+                  "key_cache and value_cache must share page and head strides");
+  // Contiguous heads with a single scale are copied as one long head.
+  if (head_stride == head_size && head_stride == v_head_size &&
+      kv_scale_stride == 0) {
+    head_size *= num_heads;
+    v_head_size = head_stride = head_size;
+    num_heads = 1;
   }
+
+  // Copy 16-byte vectors when every head starts and ends on a vector boundary.
+  const int64_t vec_size = 16 / key.element_size();
+  const auto elem_offset = [](const torch::stable::Tensor& t) {
+    return reinterpret_cast<int64_t>(t.data_ptr()) / t.element_size();
+  };
+  const bool vectorized =
+      ((elem_offset(key) | elem_offset(value) | elem_offset(key_cache) |
+        elem_offset(value_cache) | key_stride | value_stride | block_stride |
+        page_stride | head_stride | head_size | v_head_size) %
+       vec_size) == 0;
+
+  const int64_t threads = num_heads * std::max(head_size, v_head_size) /
+                          (vectorized ? vec_size : 1);
+  dim3 grid(num_tokens, 2);
+  dim3 block(std::min<int64_t>((threads + 31) / 32 * 32, 256));
+  DISPATCH_BY_KV_CACHE_DTYPE(key.scalar_type(), kv_cache_dtype,
+                             CALL_RESHAPE_AND_CACHE_FLASH);
 }
 
 // KV_T is the data type of key and value tensors.

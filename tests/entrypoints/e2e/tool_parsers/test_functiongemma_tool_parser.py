@@ -7,7 +7,7 @@ import regex as re
 
 from tests.utils import RemoteOpenAIServer
 
-pytestmark = pytest.mark.skip_rust_frontend("not triaged yet")
+pytestmark = pytest.mark.skip_rust_frontend("has no `functiongemma` tool parser")
 
 MODEL = "unsloth/functiongemma-270m-it"
 START = "<start_function_call>"

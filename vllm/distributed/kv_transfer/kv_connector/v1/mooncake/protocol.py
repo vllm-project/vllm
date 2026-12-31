@@ -1,14 +1,74 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
+from bisect import bisect_right
 from enum import IntEnum
+from itertools import pairwise
 
 import msgspec
 
+from vllm.distributed.kv_transfer.kv_connector.utils import SerializedLayerMetaTensors
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.metadata import (
     ReqId,
     TransferId,
     WorkerKey,
 )
+
+
+class TransferRegion(msgspec.Struct, frozen=True, array_like=True):
+    """Registered bytes of one layer in one kernel block."""
+
+    layer_name: str
+    base_addr: int
+    block_stride: int
+    page_size: int
+    group_index: int = 0
+    row_offset: int = 0
+    span_offsets: tuple[int, ...] = ()
+    views: SerializedLayerMetaTensors = msgspec.field(default_factory=dict)
+
+    @property
+    def contiguous(self) -> bool:
+        return not self.span_offsets
+
+    @property
+    def row(self) -> tuple[int, int]:
+        """Start and stride of the block row containing this layer."""
+        return self.base_addr - self.row_offset, self.block_stride
+
+    def validate_views(self) -> None:
+        if not self.views:
+            raise ValueError(f"Missing or incompatible TP views for {self.layer_name}")
+        offsets = self.span_offsets or (0,)
+        size, remainder = divmod(self.page_size, len(offsets))
+        if (
+            remainder
+            or not 0 < size <= self.block_stride
+            or offsets[0] != 0
+            or any(b - a < size for a, b in pairwise(offsets))
+        ):
+            raise ValueError(f"Invalid page spans for {self.layer_name}")
+        limit = offsets[-1] + size
+        for offset, shape, strides in self.views.values():
+            if (
+                len(shape) < 2
+                or len(shape) != len(strides)
+                or shape[0] != 1
+                or min(shape) <= 0
+                or min(strides) < 0
+                or math.prod(shape) > self.page_size
+                or offset < 0
+                or offset + sum((d - 1) * s for d, s in zip(shape, strides)) >= limit
+            ):
+                raise ValueError(f"Invalid TP view for {self.layer_name}")
+
+    def address(self, offset: int, size: int) -> int:
+        """Resolve a byte range without crossing a gap between page spans."""
+        if offsets := self.span_offsets:
+            start = offsets[bisect_right(offsets, offset) - 1]
+            if offset + size > start + self.page_size // len(offsets):
+                raise ValueError(f"TP slice outside page spans for {self.layer_name}")
+        return self.base_addr + offset
 
 
 class MooncakeXferMetadata(
@@ -20,22 +80,8 @@ class MooncakeXferMetadata(
     remote_tp_size: int
     remote_tp_rank: int
     req_blocks: dict[ReqId, tuple[TransferId, list[list[int]]]]
-    kv_caches_base_addr: list[int]
-    block_lens: list[int]
-    kv_block_lens: list[int]
-    registered_layer_names: list[str] = msgspec.field(default_factory=list)
-    registered_layer_indices: list[int] = msgspec.field(default_factory=list)
-    registered_group_indices: list[int] = msgspec.field(default_factory=list)
-    # Parallel to registered regions. Each entry is the groups that share
-    # that region. Empty means the peer did not send the field.
-    registered_shared_group_ids: list[list[int]] = msgspec.field(default_factory=list)
-    # Byte offset of each registered view from its block row. -1 means the
-    # peer did not send the field, so the run must not be promoted.
-    registered_row_offsets: list[int] = msgspec.field(default_factory=list)
+    regions: list[TransferRegion]
     remote_pp_size: int = 1
-    # Whether the sending worker's KV cache is replicated across its TP ranks.
-    # Only a reader that plans the copy itself needs this.
-    producer_cache_replicated: bool = False
     # Random per register_kv_caches, so ids never repeat across restarts.
     # 0 means the peer sends the layout on every pull.
     layout_id: int = 0
@@ -91,8 +137,7 @@ class MooncakeXferResponse(
     # A pull answer: the prefiller's regions when the reader asked for them,
     # and the blocks it resolved for this wave.
     metadata: MooncakeXferMetadata | None = None
-    # The pull's layout_id once P holds that layout. D omits the layout only
-    # after seeing it, so a P that predates this field always gets it.
+    # D may omit the layout once P acknowledges its layout_id.
     layout_id: int = 0
     covered_layers: list[str] = msgspec.field(default_factory=list)
     # Producer KV checksums of ok_reqs, keyed by decode req id.
