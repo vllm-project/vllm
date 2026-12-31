@@ -3,7 +3,7 @@
 import threading
 from dataclasses import replace
 from typing import cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -486,6 +486,160 @@ def test_handle_preemptions_without_flush_does_not_wait_for_submit():
 
     release.set()
     worker.shutdown()
+
+
+def test_load_submit_thread_uses_the_runner_device():
+    """The submit thread must bind the runner's device, not the thread default."""
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+    runner_ident = threading.get_ident()
+    bound: list[int] = []
+    submitted = threading.Event()
+
+    def _current_device() -> int:
+        # A new thread starts on the default device when every GPU is visible.
+        return 1 if threading.get_ident() == runner_ident else 0
+
+    def _set_device(index: int) -> None:
+        bound.append(index)
+
+    def _submit(*_args, **_kwargs):
+        submitted.set()
+        return True
+
+    assert worker.worker is not None
+    worker.worker.submit_load.side_effect = _submit
+    with (
+        patch("torch.cuda.is_available", return_value=True),
+        patch("torch.accelerator.current_device_index", side_effect=_current_device),
+        patch("torch.accelerator.set_device_index", side_effect=_set_device),
+    ):
+        worker.submit_loads_in_background(_load_metadata(11))
+        assert submitted.wait(timeout=5)
+        worker.shutdown()
+
+    assert bound == [1]
+
+
+def test_load_submit_setup_failure_does_not_block_the_next_flush():
+    """A setup failure before the first batch must not leave a later wait stuck."""
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+
+    def _fail_setup(_index: int) -> None:
+        raise RuntimeError("device setup failed")
+
+    with (
+        patch("torch.cuda.is_available", return_value=True),
+        patch("torch.accelerator.current_device_index", return_value=1),
+        patch("torch.accelerator.set_device_index", side_effect=_fail_setup),
+    ):
+        submit_error: BaseException | None = None
+        try:
+            worker.submit_loads_in_background(_load_metadata(11))
+        except RuntimeError as error:
+            submit_error = error
+
+        finished = threading.Event()
+        errors: list[BaseException] = []
+
+        def _flush() -> None:
+            metadata = _empty_metadata()
+            metadata.jobs_to_flush = {11}
+            try:
+                worker.handle_preemptions(metadata)
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                finished.set()
+
+        thread = threading.Thread(target=_flush, daemon=True)
+        thread.start()
+        assert finished.wait(timeout=1)
+        thread.join(timeout=1)
+
+    raised = submit_error or (errors[0] if errors else None)
+    assert isinstance(raised, RuntimeError)
+    assert "device setup failed" in str(raised)
+    stopped = threading.Event()
+
+    def _shutdown() -> None:
+        try:
+            worker.shutdown()
+        except RuntimeError:
+            pass
+        finally:
+            stopped.set()
+
+    threading.Thread(target=_shutdown, daemon=True).start()
+    assert stopped.wait(timeout=1)
+
+
+def test_deferred_store_does_not_wait_for_a_slow_load_submit():
+    """An empty flush must submit a deferred store without joining submit_load."""
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+    started = threading.Event()
+    release = threading.Event()
+
+    def _blocked_submit(*_args, **_kwargs):
+        started.set()
+        assert release.wait(timeout=5)
+        return True
+
+    assert worker.worker is not None
+    worker.worker.submit_load.side_effect = _blocked_submit
+    worker.prepare_store_kv(_store_metadata(14))
+    worker.submit_loads_in_background(_load_metadata(11))
+    assert started.wait(timeout=5)
+
+    finished = threading.Event()
+
+    def _flush_stores() -> None:
+        worker.handle_preemptions(_empty_metadata())
+        finished.set()
+
+    thread = threading.Thread(target=_flush_stores, daemon=True)
+    thread.start()
+    try:
+        assert finished.wait(timeout=1)
+        thread.join(timeout=1)
+        worker.worker.submit_store.assert_called_once()
+    finally:
+        release.set()
+        worker.shutdown()
+
+
+def test_shutdown_stops_the_submit_thread_if_the_submit_wait_fails():
+    """Shutdown must stop the submit thread even when the submit wait rethrows."""
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+    started = threading.Event()
+
+    def _fail_submit(*_args, **_kwargs):
+        started.set()
+        raise RuntimeError("submit failed")
+
+    assert worker.worker is not None
+    worker.worker.submit_load.side_effect = _fail_submit
+    before = {thread.ident for thread in threading.enumerate()}
+    worker.submit_loads_in_background(_load_metadata(11))
+    assert started.wait(timeout=5)
+    submit_thread = next(
+        thread
+        for thread in threading.enumerate()
+        if thread.name == "kv-load-submit" and thread.ident not in before
+    )
+
+    with pytest.raises(RuntimeError, match="submit failed"):
+        worker.shutdown()
+
+    submit_thread.join(timeout=1)
+    assert not submit_thread.is_alive()
 
 
 def test_start_load_kv_flushes_stores_when_there_are_no_loads():
