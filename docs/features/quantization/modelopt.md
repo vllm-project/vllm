@@ -184,13 +184,14 @@ vllm serve <path_to_exported_checkpoint> \
   --host 0.0.0.0 --port 8000
 ```
 
-## Testing (local checkpoints)
+## Testing
 
-vLLM's ModelOpt unit tests are gated by local checkpoint paths and are skipped
-by default in CI. To run the tests locally:
+vLLM's ModelOpt unit tests are in `tests/quantization/test_modelopt.py`.
+The FP8 checkpoint setup tests download small checkpoints from the Hugging
+Face Hub, so you don't need local checkpoint paths or environment variables.
+These tests are skipped if the download fails or your GPU doesn't support
+them. To run the test file:
 
 ```bash
-export VLLM_TEST_MODELOPT_FP8_PC_PT_MODEL_PATH=<path_to_fp8_pc_pt_checkpoint>
-export VLLM_TEST_MODELOPT_FP8_PB_WO_MODEL_PATH=<path_to_fp8_pb_wo_checkpoint>
 pytest -q tests/quantization/test_modelopt.py
 ```
