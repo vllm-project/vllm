@@ -797,3 +797,83 @@ def test_builder_selects_mqa_after_shardq_split(monkeypatch, hisparse):
         args=(world, uuid4().hex, hisparse),
         nprocs=world,
     )
+
+
+def _check_mistral_shardq_owner(rank, world, rendezvous, local_heads):
+    from transformers import PreTrainedConfig
+
+    from vllm.models.mistral.amd.attention import MistralMLAAttention
+    from vllm.models.mistral.common.layer_spec import get_layer_specs
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
+
+    torch.accelerator.set_device_index(rank)
+    device = torch.device("cuda", rank)
+    config = create_vllm_config(
+        model_name="deepseek-ai/DeepSeek-V3.2",
+        tensor_parallel_size=world,
+        max_model_len=4096,
+        max_num_batched_tokens=2112,
+        max_num_seqs=2,
+        num_gpu_blocks=128,
+        block_size=64,
+        dtype="bfloat16",
+    )
+    config.cache_config.cache_dtype = "fp8_ds_mla"
+    config.attention_config.set_shardq_defaults(config)
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    hf_config = PreTrainedConfig(
+        hidden_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=local_heads * world,
+        q_lora_rank=None,
+        kv_lora_rank=512,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        rms_norm_eps=1e-5,
+        index_topk=2048,
+        index_n_heads=32,
+        index_head_dim=128,
+        indexer_norm_eps=1e-5,
+        indexer_ssmax_scaling=True,
+    )
+    with set_current_vllm_config(config):
+        init_test_distributed_environment(world, 1, rank, rendezvous, local_rank=rank)
+        init_workspace_manager(device)
+        try:
+            with torch.device(device), set_default_torch_dtype(torch.bfloat16):
+                layer = MistralMLAAttention(
+                    config,
+                    hf_config,
+                    get_layer_specs(hf_config)[0],
+                    prefix="layers.0.self_attn",
+                    topk_indices_buffer=torch.empty((2112, 2048), dtype=torch.int32),
+                    index_group_builder=None,
+                    zero_kv_inputs=(torch.zeros(2112, 512), torch.zeros(2112, 1, 64)),
+                )
+            # Attention takes ShardQ below AITER's 16-head tile.
+            k_cache = layer.indexer.k_cache
+            assert layer.attn.use_shardq == (local_heads < 16)
+            assert k_cache.use_shardq
+            gathers = getattr(k_cache, "gather_shardq_topk", False)
+            assert gathers == (not layer.attn.use_shardq)
+        finally:
+            reset_workspace_manager()
+            destroy_model_parallel()
+            destroy_distributed_environment()
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only model code")
+@pytest.mark.parametrize("local_heads", [8, 16])
+def test_mistral_indexer_gathers_topk_only_without_attention_shardq(local_heads):
+    """Attention that takes ShardQ reads its own rank's top-k rows, so the indexer
+    gathers them back into token order only when attention stays head-sharded."""
+    world = 2
+    if torch.accelerator.device_count() < world:
+        pytest.skip("requires two GPUs")
+    mp.spawn(
+        _check_mistral_shardq_owner,
+        args=(world, uuid4().hex, local_heads),
+        nprocs=world,
+    )
