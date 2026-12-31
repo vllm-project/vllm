@@ -13,6 +13,7 @@ import torch
 from vllm import envs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from .index import prepare_chunk_indices, prepare_chunk_offsets
 from .op import exp, exp2
@@ -31,6 +32,19 @@ else:
 
 
 def _prune_configs(configs, named_args, **kwargs):
+    if (
+        kwargs["INPLACE_STATE"]
+        and kwargs["STORE_FINAL_STATE"]
+        and kwargs["h0"].shape[0] > 1
+    ):
+        # Autotuning replays the kernel, so only tune in-place stores on a null pool.
+        return [
+            c
+            for c in configs
+            if c.kwargs["BV"] == 32
+            and c.num_warps == 4
+            and c.num_stages == _CHUNK_DELTA_H_NUM_STAGES[0]
+        ]
     # Batch invariance: on sm100, num_warps=4 and num_warps=2 use different
     # MMA instructions that round differently. Cold prefills and prefix-cache
     # hits get separate autotune keys, so each could pick a different one.
@@ -53,6 +67,7 @@ def _prune_configs(configs, named_args, **kwargs):
         "SAVE_NEW_VALUE": lambda args: args["v_new"] is not None,
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
         "STORE_CHECKPOINT": lambda args: args["checkpoint_offsets"] is not None,
+        "INPLACE_STATE": lambda args: args["ssm_state_indices"] is not None,
     }
 )
 @triton.autotune(
@@ -62,13 +77,26 @@ def _prune_configs(configs, named_args, **kwargs):
         for num_stages in _CHUNK_DELTA_H_NUM_STAGES
         for BV in [32, 64]
     ],
-    key=["H", "K", "V", "BT"],
+    key=["H", "K", "V", "BT", "INPLACE_STATE"],
     prune_configs_by={"early_config_prune": _prune_configs},
     use_cuda_graph=use_cuda_graph,
 )
 @triton.jit(
-    do_not_specialize=["T"],
-    do_not_specialize_on_alignment=["cu_seqlens", "chunk_offsets", "checkpoint_offsets"],
+    do_not_specialize=[
+        "h0",
+        "ht",
+        "T",
+        "stride_state_n",
+        "stride_state_indices",
+        "stride_has_initial_state",
+    ],
+    do_not_specialize_on_alignment=[
+        "cu_seqlens",
+        "chunk_offsets",
+        "checkpoint_offsets",
+        "ssm_state_indices",
+        "has_initial_state",
+    ],
 )
 def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     k,
@@ -84,6 +112,11 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     chunk_offsets,
     checkpoint_state,
     checkpoint_offsets,
+    ssm_state_indices,
+    has_initial_state,
+    stride_state_n,
+    stride_state_indices,
+    stride_has_initial_state,
     T,
     H: tl.constexpr,
     Hg: tl.constexpr,
@@ -98,6 +131,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     SAVE_NEW_VALUE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     STORE_CHECKPOINT: tl.constexpr,
+    INPLACE_STATE: tl.constexpr,
+    NULL_BLOCK_ID: tl.constexpr,
     USE_EXP2: tl.constexpr,
 ):
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
@@ -136,10 +171,26 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     stride_h = H * V * K
     stride_k = Hg * K
     stride_w = H * K
-    if USE_INITIAL_STATE:
-        h0 = h0 + i_nh.to(tl.int64) * V * K
-    if STORE_FINAL_STATE:
-        ht = ht + i_nh.to(tl.int64) * V * K
+    if INPLACE_STATE:
+        state_idx = tl.load(ssm_state_indices + i_n * stride_state_indices).to(tl.int64)
+        has_init = tl.load(has_initial_state + i_n * stride_has_initial_state).to(
+            tl.int1
+        )
+        valid_slot = state_idx != NULL_BLOCK_ID
+        read_valid = has_init & valid_slot
+        stride_state_n = stride_state_n.to(tl.int64)
+        head_offset = i_h.to(tl.int64) * V * K
+        if USE_INITIAL_STATE:
+            h0 += tl.where(read_valid, state_idx, 0) * stride_state_n + head_offset
+        if STORE_FINAL_STATE:
+            ht += tl.where(valid_slot, state_idx, 0) * stride_state_n + head_offset
+    else:
+        read_valid = True
+        valid_slot = True
+        if USE_INITIAL_STATE:
+            h0 = h0 + i_nh.to(tl.int64) * V * K
+        if STORE_FINAL_STATE:
+            ht = ht + i_nh.to(tl.int64) * V * K
     if STORE_CHECKPOINT:
         # The state after o_c tokens is the one entering chunk o_c / BT. Only
         # offsets on a chunk boundary strictly inside the sequence are stored.
@@ -160,19 +211,19 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     m_k4 = o_k4 < K
     if USE_INITIAL_STATE:
         p_h0_1 = h0 + o_v[:, None] * K + o_k1[None, :]
-        m_h0_1 = m_v[:, None] & m_k1[None, :]
+        m_h0_1 = m_v[:, None] & m_k1[None, :] & read_valid
         b_h1 += tl.load(p_h0_1, mask=m_h0_1, other=0.0).to(tl.float32)
         if K > 64:
             p_h0_2 = h0 + o_v[:, None] * K + o_k2[None, :]
-            m_h0_2 = m_v[:, None] & m_k2[None, :]
+            m_h0_2 = m_v[:, None] & m_k2[None, :] & read_valid
             b_h2 += tl.load(p_h0_2, mask=m_h0_2, other=0.0).to(tl.float32)
         if K > 128:
             p_h0_3 = h0 + o_v[:, None] * K + o_k3[None, :]
-            m_h0_3 = m_v[:, None] & m_k3[None, :]
+            m_h0_3 = m_v[:, None] & m_k3[None, :] & read_valid
             b_h3 += tl.load(p_h0_3, mask=m_h0_3, other=0.0).to(tl.float32)
         if K > 192:
             p_h0_4 = h0 + o_v[:, None] * K + o_k4[None, :]
-            m_h0_4 = m_v[:, None] & m_k4[None, :]
+            m_h0_4 = m_v[:, None] & m_k4[None, :] & read_valid
             b_h4 += tl.load(p_h0_4, mask=m_h0_4, other=0.0).to(tl.float32)
 
     # main recurrence
@@ -313,19 +364,19 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     # epilogue
     if STORE_FINAL_STATE:
         p_ht = ht + o_v[:, None] * K + o_k1[None, :]
-        m_ht = m_v[:, None] & m_k1[None, :]
+        m_ht = m_v[:, None] & m_k1[None, :] & valid_slot
         tl.store(p_ht, b_h1.to(p_ht.dtype.element_ty), mask=m_ht)
         if K > 64:
             p_ht = ht + o_v[:, None] * K + o_k2[None, :]
-            m_ht = m_v[:, None] & m_k2[None, :]
+            m_ht = m_v[:, None] & m_k2[None, :] & valid_slot
             tl.store(p_ht, b_h2.to(p_ht.dtype.element_ty), mask=m_ht)
         if K > 128:
             p_ht = ht + o_v[:, None] * K + o_k3[None, :]
-            m_ht = m_v[:, None] & m_k3[None, :]
+            m_ht = m_v[:, None] & m_k3[None, :] & valid_slot
             tl.store(p_ht, b_h3.to(p_ht.dtype.element_ty), mask=m_ht)
         if K > 192:
             p_ht = ht + o_v[:, None] * K + o_k4[None, :]
-            m_ht = m_v[:, None] & m_k4[None, :]
+            m_ht = m_v[:, None] & m_k4[None, :] & valid_slot
             tl.store(p_ht, b_h4.to(p_ht.dtype.element_ty), mask=m_ht)
 
 
@@ -345,6 +396,8 @@ def chunk_gated_delta_rule_fwd_h(
     use_exp2: bool = False,
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
+    ssm_state_indices: torch.Tensor | None = None,
+    has_initial_state: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Run the chunk-state recurrence.
 
@@ -364,22 +417,58 @@ def chunk_gated_delta_rule_fwd_h(
     B, T, Hg, K, V = *k.shape, u.shape[-1]
     H = u.shape[-2]
     BT = chunk_size
+    N = B if cu_seqlens is None else len(cu_seqlens) - 1
+
+    if (ssm_state_indices is None) != (has_initial_state is None):
+        raise ValueError("ssm_state_indices and has_initial_state go together")
+    inplace_state = ssm_state_indices is not None
+    if inplace_state:
+        if (
+            initial_state is None
+            or initial_state.ndim != 4
+            or initial_state.shape[1:] != (H, V, K)
+            or initial_state.shape[0] == 0
+            or not initial_state[0].is_contiguous()
+        ):
+            raise ValueError("initial_state must have contiguous [H, V, K] rows")
+        if (
+            output_final_state
+            and initial_state.shape[0] > 1
+            and initial_state.stride(0) < H * V * K
+        ):
+            raise ValueError("initial_state rows must not overlap for in-place writes")
+        if ssm_state_indices.shape != (N,) or has_initial_state.shape != (N,):
+            raise ValueError(f"Pool indices and flags must both have shape [{N}]")
+        if ssm_state_indices.dtype not in (torch.int32, torch.int64):
+            raise ValueError("ssm_state_indices must be int32 or int64")
+        if has_initial_state.dtype != torch.bool:
+            raise ValueError("has_initial_state must be bool")
+        if not (
+            ssm_state_indices.device
+            == has_initial_state.device
+            == initial_state.device
+            == k.device
+        ):
+            raise ValueError("The state pool and its metadata must be on k's device")
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
-    # N: the actual number of sequences in the batch with either equal or variable lengths
     if cu_seqlens is None:
-        N, NT, chunk_offsets = B, triton.cdiv(T, BT), None
+        NT, chunk_offsets = triton.cdiv(T, BT), None
     else:
-        N, NT = len(cu_seqlens) - 1, len(chunk_indices)
+        NT = len(chunk_indices)
         if chunk_offsets is None:
             chunk_offsets = prepare_chunk_offsets(cu_seqlens, BT)
     assert K <= 256, "current kernel does not support head dimension larger than 256."
 
     h = k.new_empty(B, NT, H, V, K)
-    final_state = (
-        k.new_empty(N, H, V, K, dtype=torch.float32) if output_final_state else None
-    )
+    final_state = None
+    if output_final_state:
+        final_state = (
+            initial_state
+            if inplace_state
+            else k.new_empty(N, H, V, K, dtype=torch.float32)
+        )
 
     v_new = torch.empty_like(u) if save_new_value else None
 
@@ -400,12 +489,18 @@ def chunk_gated_delta_rule_fwd_h(
         chunk_offsets=chunk_offsets,
         checkpoint_state=checkpoint_state,
         checkpoint_offsets=checkpoint_offsets,
+        ssm_state_indices=ssm_state_indices,
+        has_initial_state=has_initial_state,
+        stride_state_n=initial_state.stride(0) if inplace_state else 0,
+        stride_state_indices=ssm_state_indices.stride(0) if inplace_state else 0,
+        stride_has_initial_state=has_initial_state.stride(0) if inplace_state else 0,
         T=T,
         H=H,
         Hg=Hg,
         K=K,
         V=V,
         BT=BT,
+        NULL_BLOCK_ID=NULL_BLOCK_ID,
         USE_EXP2=use_exp2,
     )
     if use_cdna3_launchers:
