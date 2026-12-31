@@ -299,6 +299,170 @@ async def test_generate_proxy_hands_d_only_kv(monkeypatch, modality, fragment_st
     assert decode["sampling_params"]["max_tokens"] == 20
 
 
+@asynccontextmanager
+async def _profile_client(dynamic, worker):
+    upstream = web.Application()
+    upstream.router.add_post("/{stage}/{cmd}_profile", worker)
+    app = build_app(EPDProxyConfig(probe_interval=0)) if dynamic else proxy_module.app
+    async with (
+        TestServer(upstream) as server,
+        app.router.lifespan_context(app),
+        AsyncClient(
+            transport=ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://proxy",
+        ) as client,
+    ):
+
+        def url(stage):
+            return str(server.make_url(f"/{stage}"))
+
+        with pytest.MonkeyPatch.context() as patch:
+            if dynamic:
+                for stage, role in [("e0", ENCODE), ("e1", ENCODE), ("pd", PD)]:
+                    app.state.registry.register(InstanceRecord(role, url(stage)))
+            else:
+                patch.setattr(app.state, "e_urls", [url("e0")], raising=False)
+                patch.setattr(app.state, "p_urls", [], raising=False)
+                patch.setattr(app.state, "d_urls", [url("pd")], raising=False)
+            yield client, app, url
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("body", [None, {"profile_prefix": "run", "max_iterations": 3}])
+async def test_profile_stops_the_workers_it_started(dynamic, body):
+    calls = {"start": {}, "stop": {}}
+
+    async def worker(request):
+        stage = request.match_info["stage"]
+        calls[request.match_info["cmd"]][stage] = await request.json()
+        return web.Response()
+
+    async with _profile_client(dynamic, worker) as (client, app, url):
+        response = await client.post("/start_profile", json=body)
+        assert response.status_code == 200
+        assert response.json()["encode"] == {}
+        assert len(calls["start"]) == 2 and "pd" in calls["start"]
+        assert all(payload == (body or {}) for payload in calls["start"].values())
+        if dynamic:
+            assert app.state.registry.pick(ENCODE).url == url("e0")
+            assert app.state.registry.pick(ENCODE).url == url("e1")
+        else:
+            app.state.e_urls = [url("e1")]
+        assert (await client.post("/stop_profile")).status_code == 200
+        assert calls["stop"].keys() == calls["start"].keys()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dynamic", [False, True])
+async def test_profile_skips_only_disabled_endpoints(dynamic):
+    stopped = []
+    disabled = True
+
+    async def worker(request):
+        stage = request.match_info["stage"]
+        if request.match_info["cmd"] == "stop":
+            stopped.append(stage)
+        return web.Response(status=404 if disabled or stage != "pd" else 200)
+
+    async with _profile_client(dynamic, worker) as (client, _, _):
+        assert (await client.post("/start_profile", json={})).status_code == 503
+        disabled = False
+        result = await client.post("/start_profile", json={})
+        assert result.status_code == 200
+        assert result.json()["encode"] is None
+        assert result.json()["prefill_decode" if dynamic else "decode"] == {}
+        assert (await client.post("/stop_profile", json={})).status_code == 200
+        assert stopped == ["pd"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unregister", [False, True])
+async def test_profile_retries_only_failed_stops(unregister):
+    stopped = []
+
+    async def worker(request):
+        stage = request.match_info["stage"]
+        if request.match_info["cmd"] == "stop":
+            stopped.append(stage)
+            if stage == "pd" and stopped.count("pd") == 1:
+                return web.Response(status=500)
+        return web.json_response({"ok": True})
+
+    async with _profile_client(True, worker) as (client, app, url):
+        response = await client.post("/start_profile", json={})
+        assert response.json()["encode"] == {"ok": True}
+        if unregister:
+            app.state.registry.unregister(url("pd"))
+        assert (await client.post("/stop_profile", json={})).status_code == 502
+        assert (await client.post("/start_profile")).status_code == 409
+        assert (await client.post("/stop_profile", json={})).status_code == 200
+        assert len(stopped) == 3 and stopped[-1] == "pd" and stopped.count("pd") == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remove_first", [False, True])
+async def test_profile_recovers_after_unreachable_worker_is_unregistered(remove_first):
+    async def worker(request):
+        return web.Response()
+
+    original = web.Application()
+    original.router.add_post("/start_profile", worker)
+    async with _profile_client(True, worker) as (client, app, url):
+        registry = app.state.registry
+        registry.unregister(url("pd"))
+        async with TestServer(original) as server:
+            old_url = str(server.make_url("")).rstrip("/")
+            registry.register(InstanceRecord(PD, old_url))
+            assert (await client.post("/start_profile")).status_code == 200
+
+        if remove_first:
+            registry.unregister(old_url)
+        assert (await client.post("/stop_profile")).status_code == 502
+        if not remove_first:
+            assert (await client.post("/start_profile")).status_code == 409
+            registry.unregister(old_url)
+        registry.register(InstanceRecord(PD, url("pd")))
+        response = await client.post("/start_profile")
+        assert response.status_code == 200
+        assert response.json()["prefill_decode"] == {}
+        assert (await client.post("/stop_profile")).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_profile_partial_start_can_be_stopped():
+    stopped = []
+
+    async def worker(request):
+        stage = request.match_info["stage"]
+        if request.match_info["cmd"] == "stop":
+            stopped.append(stage)
+        return web.Response(status=200 if stage == "pd" else 500)
+
+    async with _profile_client(True, worker) as (client, _, _):
+        assert (await client.post("/start_profile", json={})).status_code == 502
+        assert (await client.post("/start_profile", json={})).status_code == 409
+        assert (await client.post("/stop_profile")).status_code == 200
+        assert stopped == ["pd"]
+
+
+@pytest.mark.asyncio
+async def test_profile_stop_uses_the_original_urls_after_registration_changes():
+    calls = {"start": [], "stop": []}
+
+    async def worker(request):
+        calls[request.match_info["cmd"]].append(request.match_info["stage"])
+        return web.json_response({"ok": True})
+
+    async with _profile_client(True, worker) as (client, app, url):
+        assert (await client.post("/start_profile", json={})).status_code == 200
+        encoder = next(stage for stage in calls["start"] if stage != "pd")
+        app.state.registry.unregister(url(encoder))
+        assert (await client.post("/start_profile")).status_code == 409
+        assert (await client.post("/stop_profile", json={})).status_code == 200
+        assert sorted(calls["stop"]) == sorted(calls["start"])
+
+
 @pytest.fixture
 def proxy():
     registry = InstanceRegistry(probe_interval=0)

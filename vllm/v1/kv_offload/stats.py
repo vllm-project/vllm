@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Metrics payload of the offloading managers."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Self
 
@@ -145,3 +146,16 @@ class OffloadingStats:
         self._types.setdefault(histogram_name, MetricType.HISTOGRAM)
         histogram_values = self._values.setdefault(histogram_name, {})
         histogram_values.setdefault(labelvalues, []).append(histogram_value)
+
+    def observe_histogram_batch(
+        self,
+        histogram_name: str,
+        observations: Sequence[int | float],
+        labelvalues: tuple[str, ...] = (),
+    ) -> None:
+        """Record a batch of histogram observations on the stats payload."""
+        if not observations:
+            return
+        self._types.setdefault(histogram_name, MetricType.HISTOGRAM)
+        histogram_values = self._values.setdefault(histogram_name, {})
+        histogram_values.setdefault(labelvalues, []).extend(observations)
