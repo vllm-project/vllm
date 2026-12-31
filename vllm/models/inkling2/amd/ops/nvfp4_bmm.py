@@ -22,7 +22,7 @@ scaled by its expert's outer weight scale.
 
 import torch
 
-from vllm.platforms.rocm import on_rdna4
+from vllm.platforms.rocm import get_cdna_version, on_rdna4
 from vllm.triton_utils import tl, triton
 
 from .triton_bmm import ExpertPlan
@@ -37,7 +37,8 @@ def _e2m1_to_fp32_scaled(code):
     return bits.to(tl.float16, bitcast=True).to(tl.float32)
 
 
-# Avoids Triton 3.8 RDNA4 FP8 emulation; removable after triton-lang/triton#11809.
+# Avoids Triton 3.8 slow SW OCP FP8 decode on RDNA4 (triton-lang/triton#11809)
+# and CDNA3 (triton-lang/triton#12492); CDNA4/CDNA5 use native HW casts.
 @triton.jit
 def _e4m3_to_fp32_scaled(code):
     """`fp32` values times `2^-8` of `tl.float8e4nv` (`fp8_e4m3fn`) tensor
@@ -53,7 +54,9 @@ def _e4m3_to_fp32_scaled(code):
 
 
 @triton.jit
-def _dequant_nvfp4(packed, scales, ROWS: tl.constexpr, BK: tl.constexpr):
+def _dequant_nvfp4(
+    packed, scales, ROWS: tl.constexpr, BK: tl.constexpr, NATIVE_FP8: tl.constexpr
+):
     """`fp32` `(ROWS, BK)` values of `uint8` packed e2m1 pairs
     `(ROWS, BK // 2)` (low nibble first) with `fp8_e4m3fn` `scales`
     `(ROWS, BK // 16)`."""
@@ -62,15 +65,20 @@ def _dequant_nvfp4(packed, scales, ROWS: tl.constexpr, BK: tl.constexpr):
         _e2m1_to_fp32_scaled(packed & 0xF), _e2m1_to_fp32_scaled(packed >> 4)
     )
     values = tl.reshape(values, (ROWS, BK))
-    # Undo 2^-14 (e2m1) * 2^-8 (e4m3) = 2^-22 on the 16x-smaller scale tensor
-    # so decoded weights and accumulators stay unscaled across full fp32 range.
-    scales = _e4m3_to_fp32_scaled(scales) * 4194304.0
+    # Undo 2^-14 (e2m1), and 2^-8 from _e4m3_to_fp32_scaled when NATIVE_FP8 is
+    # False, on the 16x-smaller scale tensor so decoded weights stay unscaled.
+    if NATIVE_FP8:
+        scales = scales.to(tl.float32) * 16384.0
+    else:
+        scales = _e4m3_to_fp32_scaled(scales) * 4194304.0
     scales = tl.broadcast_to(scales[:, :, None], (ROWS, BK // 16, 16))
     return values * tl.reshape(scales, (ROWS, BK))
 
 
 @triton.jit
-def _dequant_mxfp8(values, exponents, ROWS: tl.constexpr, BK: tl.constexpr):
+def _dequant_mxfp8(
+    values, exponents, ROWS: tl.constexpr, BK: tl.constexpr, NATIVE_FP8: tl.constexpr
+):
     """`fp32` `(ROWS, BK)` values of `fp8_e4m3fn` `values` `(ROWS, BK)`
     times `2^(e - 127)` from `uint8` `ue8m0` `exponents` `(ROWS, BK // 32)`."""
     exponents = exponents.to(tl.uint32)
@@ -78,7 +86,11 @@ def _dequant_mxfp8(values, exponents, ROWS: tl.constexpr, BK: tl.constexpr):
     scales = scales.to(tl.float32, bitcast=True)
     scales = tl.where(exponents == 255, float("nan"), scales)
     scales = tl.broadcast_to(scales[:, :, None], (ROWS, BK // 32, 32))
-    return (_e4m3_to_fp32_scaled(values) * 256.0) * tl.reshape(scales, (ROWS, BK))
+    if NATIVE_FP8:
+        values = values.to(tl.float32)
+    else:
+        values = _e4m3_to_fp32_scaled(values) * 256.0
+    return values * tl.reshape(scales, (ROWS, BK))
 
 
 @triton.jit(do_not_specialize=["max_ctas"])
@@ -99,6 +111,7 @@ def _a16_gemm_kernel(
     BK: tl.constexpr,
     GATHER: tl.constexpr,
     NVFP4: tl.constexpr,
+    NATIVE_FP8: tl.constexpr,
 ):
     tile = tl.program_id(0)
     if tile >= tl.load(Tiles + 2 * max_ctas):
@@ -132,7 +145,7 @@ def _a16_gemm_kernel(
                 WeightScale + w_rows[:, None] * (K // 16) + groups[None, :],
                 col_mask[:, None],
             )
-            w = _dequant_nvfp4(w, w_scale, BN, BK).to(tl.bfloat16)
+            w = _dequant_nvfp4(w, w_scale, BN, BK, NATIVE_FP8).to(tl.bfloat16)
         else:
             groups = k * (BK // 32) + tl.arange(0, BK // 32)
             w = tl.load(
@@ -143,7 +156,7 @@ def _a16_gemm_kernel(
                 WeightScale + w_rows[:, None] * (K // 32) + groups[None, :],
                 col_mask[:, None],
             )
-            w = _dequant_mxfp8(w, w_scale, BN, BK).to(tl.bfloat16)
+            w = _dequant_mxfp8(w, w_scale, BN, BK, NATIVE_FP8).to(tl.bfloat16)
         acc = tl.dot(a, tl.trans(w), acc)
     if NVFP4:
         acc *= tl.load(ExpertScale + expert)
@@ -172,6 +185,7 @@ def _a16_gemv_kernel(
     BK: tl.constexpr,
     GATHER: tl.constexpr,
     NVFP4: tl.constexpr,
+    NATIVE_FP8: tl.constexpr,
 ):
     # For experts with at most ROWS routed rows, dequantize contiguous weight
     # and scale groups once per K block and loop only over active rows.
@@ -200,7 +214,7 @@ def _a16_gemv_kernel(
                 WeightScale + w_rows[:, None] * (K // 16) + groups[None, :],
                 col_mask[:, None],
             )
-            w = _dequant_nvfp4(w_u8, w_scale, BN, BK)
+            w = _dequant_nvfp4(w_u8, w_scale, BN, BK, NATIVE_FP8)
         else:
             groups = k * (BK // 32) + tl.arange(0, BK // 32)
             w_fp8 = tl.load(
@@ -211,7 +225,7 @@ def _a16_gemv_kernel(
                 WeightScale + w_rows[:, None] * (K // 32) + groups[None, :],
                 col_mask[:, None],
             )
-            w = _dequant_mxfp8(w_fp8, w_scale, BN, BK)
+            w = _dequant_mxfp8(w_fp8, w_scale, BN, BK, NATIVE_FP8)
         for r in range(0, m_e):
             row = row_start + r
             src = tl.load(RowIndex + row).to(tl.int64) if GATHER else row.to(tl.int64)
@@ -275,6 +289,7 @@ def bmm_a16(
         TILE=tile,
         GATHER=row_index is not None,
         NVFP4=nvfp4,
+        NATIVE_FP8=get_cdna_version() >= 4,
     )
     if gemv:
         gemv_bk = 256 if k % 256 == 0 else (128 if k % 128 == 0 else 64)
@@ -324,6 +339,7 @@ def _nvfp4_gemm_kernel(
     BN: tl.constexpr,
     BK: tl.constexpr,
     GATHER: tl.constexpr,
+    NATIVE_FP8: tl.constexpr,
 ):
     tile = tl.program_id(0)
     if tile >= tl.load(Tiles + 2 * max_ctas):
@@ -354,8 +370,8 @@ def _nvfp4_gemm_kernel(
             col_mask[:, None],
         )
         acc = tl.dot(
-            _dequant_nvfp4(a, a_scale, BM, BK).to(tl.float16),
-            tl.trans(_dequant_nvfp4(w, w_scale, BN, BK).to(tl.float16)),
+            _dequant_nvfp4(a, a_scale, BM, BK, NATIVE_FP8).to(tl.float16),
+            tl.trans(_dequant_nvfp4(w, w_scale, BN, BK, NATIVE_FP8).to(tl.float16)),
             acc,
         )
     acc *= tl.load(RowScale + rows, valid, other=0)[:, None]
@@ -418,6 +434,7 @@ def bmm(
         BN=block_n,
         BK=block_k,
         GATHER=row_index is not None,
+        NATIVE_FP8=get_cdna_version() >= 4,
         num_warps=4,
         num_stages=2,
     )
