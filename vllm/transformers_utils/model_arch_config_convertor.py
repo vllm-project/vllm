@@ -326,10 +326,13 @@ class ModelArchConfigConvertorBase:
             "deepseek_v4",
             "deepseek_v41",
             "dots3_note",
+            "eka_v1",
             "deepseek_mtp",
             "k3_dspark",
             "glm5_next",
             "glm5_next_text",
+            "glm_loop_text",
+            "glm_loop_mtp",
             "glm_moe_dsa",
             "glm4_moe_lite",
             "glm4_moe_lite_mtp",
@@ -581,6 +584,26 @@ class DeepSeekMTPModelArchConfigConvertor(ModelArchConfigConvertorBase):
         return getattr(self.hf_text_config, "num_nextn_predict_layers", 0)
 
 
+class GlmLoopModelArchConfigConvertor(ModelArchConfigConvertorBase):
+    def get_quantization_config(self):
+        quant_cfg = super().get_quantization_config()
+        if (
+            quant_cfg is not None
+            and quant_cfg.get("quant_method") == "mxfp8"
+            and quant_cfg.get("weight_block_size") is not None
+        ):
+            # The block-FP8 schema selects DeepGEMM and validates 1x32 scales.
+            # Plain MXFP8 metadata uses the native ModelOpt loader instead.
+            quant_cfg = {**quant_cfg, "quant_method": "fp8"}
+        return quant_cfg
+
+
+class GlmLoopMTPModelArchConfigConvertor(
+    GlmLoopModelArchConfigConvertor, DeepSeekMTPModelArchConfigConvertor
+):
+    pass
+
+
 class DeepseekV4ModelArchConfigConvertor(ModelArchConfigConvertorBase):
     def __init__(
         self,
@@ -642,6 +665,22 @@ class MimoV2ModelArchConfigConvertor(ModelArchConfigConvertorBase):
             hf_config.architectures = ["MiMoV2OmniForCausalLM"]
         super().__init__(hf_config, hf_text_config, revision)
         _strip_mimo_v2_attention_chunk_size(hf_config, hf_text_config)
+
+
+class MiniCPMOModelArchConfigConvertor(ModelArchConfigConvertorBase):
+    def __init__(
+        self,
+        hf_config: PreTrainedConfig,
+        hf_text_config: PreTrainedConfig,
+        revision: str | None = None,
+    ):
+        super().__init__(hf_config, hf_text_config, revision)
+        # MiniCPM-o 5.5 shares its HF architecture with earlier dense models.
+        if (
+            self.get_architectures() == ["MiniCPMO"]
+            and getattr(hf_config, "text_model_type", None) == "qwen3_5_moe_text"
+        ):
+            hf_config.architectures = ["MiniCPMO5_5"]
 
 
 def _select_joint_schema_head(
@@ -912,6 +951,8 @@ MODEL_ARCH_CONFIG_CONVERTORS = {
     "gemma4_unified_text": Gemma4ModelArchConfigConvertor,
     "glm4_moe_mtp": GLM4MoeMTPModelArchConfigConvertor,
     "glm_ocr_mtp": GLM4MoeMTPModelArchConfigConvertor,
+    "glm_loop": GlmLoopModelArchConfigConvertor,
+    "glm_loop_mtp": GlmLoopMTPModelArchConfigConvertor,
     "longcat_flash": LongCatFlashModelArchConfigConvertor,
     "longcat_flash_mtp": LongCatFlashMTPModelArchConfigConvertor,
     "mamba": MambaModelArchConfigConvertor,
@@ -920,6 +961,7 @@ MODEL_ARCH_CONFIG_CONVERTORS = {
     "mimo_v2_flash": MimoV2ModelArchConfigConvertor,
     "mimo_v2_mtp": MimoV2MTPModelArchConfigConvertor,
     "mimo_v2_omni_mtp": MimoV2MTPModelArchConfigConvertor,
+    "minicpmo": MiniCPMOModelArchConfigConvertor,
     "moss_audio": MossAudioModelArchConfigConvertor,
     "nemotron-nas": NemotronNasModelArchConfigConvertor,
     "bailing_hybrid_v3_mtp": BailingHybridV3MTPModelArchConfigConvertor,

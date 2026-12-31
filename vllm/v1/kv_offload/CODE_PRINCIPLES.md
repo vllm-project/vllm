@@ -26,6 +26,7 @@ and boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Components
 
+- CPU endpoints own host row layouts and per-direction group refs.
 - One component, one role. When a change adds substantial complexity, extract it
   into a new component behind a clear boundary instead of growing the existing
   one.
@@ -70,11 +71,13 @@ and boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
   No compatibility machinery (dual paths, deprecation shims, feature flags).
 - Wire protocols are the exception: version them and keep compatibility (the
   p2p tier's control and data protocols).
-- The manager boundary is the API surface: the target is small and serializable.
-  `ReqContext` is the current exception (ARCHITECTURE **API stability**).
+- The manager boundary is the API surface: the target is small and serializable
+  (ARCHITECTURE **API stability**).
 
 ## State
 
+- A CPU key owns all its physical slots through one lifetime; admission and
+  atomic eviction account for slot counts, while policy ordering stays over keys.
 - One typed holder per layer. Which layer owns `ReqContext` and which owns
   `RequestOffloadState` is ARCHITECTURE **Ownership**.
 - `ReqContext` is a frozen value built per call; keep per-request state with

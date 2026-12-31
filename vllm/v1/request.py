@@ -23,7 +23,8 @@ from vllm.v1.engine import (
     FinishReason,
 )
 from vllm.v1.kv_hints import KvHintsEnvelope
-from vllm.v1.metrics.stats import PrefillStats, RequestSpecDecodeMetrics
+from vllm.v1.metrics.spec_decode import SpecDecodeOutputStats
+from vllm.v1.metrics.stats import PrefillStats
 from vllm.v1.structured_output.request import StructuredOutputRequest
 from vllm.v1.token_buffer import TokenBuffer
 from vllm.v1.utils import ConstantList
@@ -87,10 +88,6 @@ class Request:
     ) -> None:
         self.request_id = request_id
         self.client_index = client_index
-        # Prefill progress: remaining tokens at the last report, and the
-        # interval between reports. ``None`` means it has not reported yet.
-        self.prefill_remaining_token_num: int | None = None
-        self.prefill_progress_report_interval = 0
         self.priority = priority
         self.sampling_params = sampling_params
         self.pooling_params = pooling_params
@@ -130,9 +127,11 @@ class Request:
                 self.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
 
             if sampling_params.extra_args is not None:
-                self.kv_transfer_params = sampling_params.extra_args.get(
-                    "kv_transfer_params"
-                )
+                # Parallel samples can share SamplingParams. Each request owns
+                # one dict so all its connectors observe the same updates.
+                params = sampling_params.extra_args.get("kv_transfer_params")
+                if params is not None:
+                    self.kv_transfer_params = params.copy()
                 self.ec_transfer_params = sampling_params.extra_args.get(
                     "ec_transfer_params"
                 )
@@ -237,11 +236,12 @@ class Request:
         self.num_preemptions = 0
 
         self.prefill_stats: PrefillStats | None = PrefillStats()
+        # Prefill tokens left at the last progress report; 0 before the first.
+        self.last_prefill_progress = 0
 
-        # Per-request speculative-decoding acceptance accumulator. Populated by
-        # the scheduler when --per-request-spec-decode-metrics is set (eagerly on
-        # add_request, then observed each verify step); stays None otherwise.
-        self.spec_decode_metrics: RequestSpecDecodeMetrics | None = None
+        # Verification counts since the last emitted EngineCoreOutput. A step
+        # without output (e.g. diffusion with no accepted tokens) stays pending.
+        self.pending_spec_decode_steps: list[tuple[int, int, int]] | None = None
 
         # Prompt block hashes precomputed by the frontend; the hasher continues
         # from the first block they don't cover. Hidden from the cyclic GC: it
@@ -323,6 +323,24 @@ class Request:
         )
         del self.block_hashes[num_valid_hashes:]
         self._prompt_embeds_per_block_hashes.clear()
+
+    def truncate_prompt(
+        self, stop: int, hash_block_size: int, num_hash_lookahead_tokens: int
+    ) -> None:
+        """Shorten an unscheduled prompt to its first `stop` tokens.
+
+        The cut must be inside the prompt and must not split a multimodal item.
+        """
+        if self.prompt_token_ids is not None:
+            del self.prompt_token_ids[stop:]
+        if self.prompt_embeds is not None:
+            self.prompt_embeds = self.prompt_embeds[:stop]
+        if self.prompt_is_token_ids is not None:
+            self.prompt_is_token_ids = self.prompt_is_token_ids[:stop]
+        del self._all_token_ids[stop:]
+        self.num_prompt_tokens = stop
+        self.mm_features = [f for f in self.mm_features if f.mm_position.offset < stop]
+        self.truncate_block_hashes(hash_block_size, num_hash_lookahead_tokens)
 
     @property
     def use_structured_output(self) -> bool:
@@ -410,6 +428,28 @@ class Request:
             return None
         events, self.events = self.events, []
         return events
+
+    def take_spec_decode_stats(
+        self, num_spec_tokens: int, detailed: bool
+    ) -> SpecDecodeOutputStats | None:
+        if self.pending_spec_decode_steps is None:
+            return None
+        steps, self.pending_spec_decode_steps = self.pending_spec_decode_steps, []
+        return SpecDecodeOutputStats(num_spec_tokens, detailed, steps)
+
+    def take_prefill_progress(self) -> int | None:
+        """Return the prefill tokens left, or None if no report is due.
+
+        A report is due once 1/32 of the prompt is computed since the last one,
+        or when the work left has grown (after a preemption).
+        """
+        computed = self.num_computed_tokens - self.num_in_flight_tokens
+        remaining = self.num_tokens - computed
+        progress = self.last_prefill_progress - remaining
+        if remaining <= 0 or 0 <= progress < self.num_tokens / 32:
+            return None
+        self.last_prefill_progress = remaining
+        return remaining
 
     def take_prefill_stats(self) -> PrefillStats | None:
         if self.prefill_stats is None:
