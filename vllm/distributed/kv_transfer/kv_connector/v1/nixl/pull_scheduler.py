@@ -34,6 +34,51 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
     ):
         super().__init__(vllm_config, engine_id, kv_cache_config)
 
+    def _producer_backoff(self, request: "Request") -> int:
+        from vllm.v1.request import PrefillHandoff
+
+        backoff = super()._producer_backoff(request)
+        params = request.kv_transfer_params or {}
+        config = self.vllm_config
+        if not self._mamba_checkpoint_backoff or config.kv_transfer_config is None:
+            return backoff
+        mode = config.kv_transfer_config.get_from_extra_config(
+            "mamba_handoff", "default"
+        )
+        if mode != "retain":
+            return backoff
+        if (
+            not self._has_mamba
+            or backoff <= 1
+            or self._prefill_backoff() != 1
+            or self.is_bidirectional_kv_xfer_enabled
+            or self.use_host_buffer
+            or config.parallel_config.world_size != 1
+            or not config.scheduler_config.enable_chunked_prefill
+            or request.skip_reading_external_kv
+            or request.resumable
+            or request.mm_features
+            or request.lora_request
+            or request.abort_immediately
+            or request.prompt_token_ids is None
+            or request.prompt_embeds is not None
+            or request.use_structured_output
+            or request.max_tokens != 1
+            or params.get("_p_side_truncated")
+            or params.get("remote_block_ids")
+            or params.get("do_remote_prefill")
+        ):
+            return backoff
+        manager = self._kv_cache_manager
+        cut = request.num_prompt_tokens - backoff
+        ratio = getattr(config.model_config.hf_text_config, "indexer_compress_ratio", 0)
+        if not manager.supports_handoff(cut, ratio):
+            return backoff
+        unit = manager.state_checkpoint_alignment
+        assert unit is not None
+        request.prefill_handoff = PrefillHandoff(cut + 1, cut, cut - unit)
+        return request.num_prompt_tokens - request.prefill_handoff.execution_end
+
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int, bool]:
@@ -265,9 +310,15 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             # trimming down after allocating for the whole sequence length. Empty
             # blocks are always at the start of the list.
             # Here we "unpad" blocks to send the actual remote blocks to be read.
-            block_ids = self.get_exchange_clipped_blocks(block_ids)
-
             remote_num_tokens = request.num_computed_tokens
+            plan = request.prefill_handoff
+            if plan is not None and remote_num_tokens == plan.execution_end:
+                selected = self._kv_cache_manager.acquire_handoff(request, block_ids)
+                # Fall back to the real running state if the checkpoint was evicted.
+                if selected is not None:
+                    block_ids = selected
+                    remote_num_tokens = plan.exchange_end
+            block_ids = self.get_exchange_clipped_blocks(block_ids)
 
         return delay_free_blocks, dict(
             do_remote_prefill=is_p_node,

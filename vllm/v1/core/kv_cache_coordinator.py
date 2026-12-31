@@ -357,10 +357,12 @@ class KVCacheCoordinator(ABC):
                 (including tokens that are already cached).
 
         """
-        boundaries = replay_boundaries(
+        boundaries: tuple[int, ...] = replay_boundaries(
             request.num_prompt_tokens,
             num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
         )
+        if request.extra_prefill_boundary:
+            boundaries = (*boundaries, request.extra_prefill_boundary)
         num_cacheable_tokens = self.get_num_cacheable_tokens(num_computed_tokens)
         for manager in self.single_type_managers:
             if not manager.enable_caching:

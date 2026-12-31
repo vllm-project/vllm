@@ -30,7 +30,16 @@ from vllm.v1.utils import ConstantList
 
 if TYPE_CHECKING:
     from vllm.lora.request import LoRARequest
-    from vllm.v1.core.kv_cache_utils import BlockHash
+    from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
+
+
+@dataclass(frozen=True, slots=True)
+class PrefillHandoff:
+    """The producer may execute past the state consumed by the decoder."""
+
+    execution_end: int
+    exchange_end: int
+    retain_at: int
 
 
 @dataclass(slots=True)
@@ -85,6 +94,8 @@ class Request:
         kv_hints: KvHintsEnvelope | None = None,
         block_hashes: list["BlockHash"] | None = None,
     ) -> None:
+        self.prefill_handoff: PrefillHandoff | None = None
+        self.handoff_refs: list[KVCacheBlock] = []
         self.request_id = request_id
         self.client_index = client_index
         self.priority = priority
@@ -358,6 +369,12 @@ class Request:
     @property
     def has_encoder_inputs(self) -> bool:
         return self.num_encoder_inputs > 0
+
+    @property
+    def extra_prefill_boundary(self) -> int:
+        if self.prefill_handoff is None or self.shared_prefix_boundary:
+            return 0
+        return self.prefill_handoff.retain_at
 
     def get_max_cache_hit_length(self, bound: int | None = None) -> int:
         """Longest prefix cache hit allowed, optionally tightened by bound."""
