@@ -11,8 +11,6 @@ from pydantic import TypeAdapter
 from vllm.preload.fingerprint import WeightCacheKey
 from vllm.preload.ipc_backends.base import TensorKind
 
-_WEIGHT_CACHE_KEY_ADAPTER = TypeAdapter(WeightCacheKey)
-
 
 class WeightsSeedPayload(TypedDict):
     """What a source daemon's `weights` resolve sends to a peer loader."""
@@ -164,7 +162,7 @@ def validate_weights_payload(
     cache_config = payload.get("cache_config")
     if not isinstance(cache_config, dict):
         raise ValueError("Seed daemon returned a malformed cache key")
-    source_key = _WEIGHT_CACHE_KEY_ADAPTER.validate_python(cache_config)
+    source_key = TypeAdapter(WeightCacheKey).validate_python(cache_config)
     mismatched = seed_mismatches(expected_key, source_key, model, source_model)
     if mismatched:
         hint = (
