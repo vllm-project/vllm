@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import weakref
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
@@ -3286,6 +3287,11 @@ class HiSparseHostManager(FullAttentionManager):
             event_owner=device_pool,
         )
         self._null_block = self.block_pool.null_block
+        if (
+            isinstance(device_pool, SnapshotBlockPool)
+            and (cache := device_pool.snapshot_cache) is not None
+        ):
+            cache.block_pools[self.kv_cache_group_id] = weakref.proxy(self.block_pool)
 
     def take_pending_cow_copies(self) -> list[tuple[KVCacheBlock, KVCacheBlock]]:
         """Host copies never reach the worker's generic block-copy path."""

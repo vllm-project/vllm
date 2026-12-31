@@ -197,7 +197,9 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             )
             if (
                 self.retention_interval is not None
+                and self.snapshot_cache.full_context_ids
                 and request.has_remote_recurrent_state
+                and not request.skip_reading_external_kv
                 and request.is_finished()
             ):
                 # Expect the next turn to receive its recurrent state too.

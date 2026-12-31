@@ -137,9 +137,6 @@ class HiSparseCoordinator:
                 self.host_manager = manager
                 manager.coordinator = self
                 manager.bind_host_pool(num_host_blocks)
-                cache = kv_cache_manager.coordinator.snapshot_cache
-                if cache is not None:
-                    cache.block_pools[group_id] = weakref.proxy(manager.block_pool)
         self.read_from_host_watermark = 0
         if self.device_managers:
             assert self.host_manager is not None
@@ -661,7 +658,9 @@ class HiSparseCoordinator:
             retention_interval=publication.retention_interval,
             replay_boundaries=publication.replay_boundaries,
         )
-        self.kv_cache_manager.cache_snapshots(publication.request, start, num_tokens)
+        self.kv_cache_manager.on_host_blocks_cached(
+            publication.request, start, num_tokens
+        )
         self._record_gpu_copies(request_id, num_tokens)
         if state.num_host_synced_prefix_pages >= publication.num_pages:
             state.pending_publication = None
@@ -1093,7 +1092,7 @@ class HiSparseCoordinator:
             block_size=self.host_manager.block_size,
             kv_cache_group_id=self.host_manager.kv_cache_group_id,
         )
-        self.kv_cache_manager.cache_snapshots(
+        self.kv_cache_manager.on_host_blocks_cached(
             publication.request,
             publication.num_cached_blocks * self.host_manager.block_size,
             num_full_blocks * self.host_manager.block_size,

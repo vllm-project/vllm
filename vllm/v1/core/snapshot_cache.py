@@ -160,6 +160,12 @@ class SnapshotCache:
                 key = next(iter(self._evict_first or self.lru))
             self.remove(key)
 
+    @property
+    def max_eviction_blocks(self) -> int:
+        """Blocks of the longest prefix in one full attention group."""
+        sizes = (self.block_sizes[gid] for gid in self.full_context_ids)
+        return max((cdiv(self.max_tokens, size) for size in sizes), default=0)
+
     def touch(self, key: BlockHash) -> None:
         """Refresh only the matched snapshot."""
         if key in self.lru:

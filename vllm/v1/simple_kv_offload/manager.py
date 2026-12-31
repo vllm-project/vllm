@@ -627,19 +627,15 @@ class SimpleCPUOffloadScheduler:
 
         cpu_pool = self.cpu_block_pool
         num_cpu_free = cpu_pool.get_num_free_blocks()
-        target = self._target_free
-        snapshots = kv_cache_manager.uses_snapshots
-        if snapshots:
-            # Steps draining transfers during reset must not pin more blocks.
-            if self._abandoned_store_event_to_blocks or self._abandoned_reqs_to_load:
-                return [], [], [], None
-            # A single eviction can release a full attention prefix.
-            max_tokens = kv_cache_manager.max_snapshot_tokens
-            target = max(target, cdiv(max_tokens, self.fa_block_size))
+        # Steps draining transfers during reset must not pin more blocks.
+        if kv_cache_manager.evicts_whole_prefixes and (
+            self._abandoned_store_event_to_blocks or self._abandoned_reqs_to_load
+        ):
+            return [], [], [], None
 
         gpu_ids: list[int] = []
 
-        for info in kv_cache_manager.iter_free_block_hashes(target):
+        for info in kv_cache_manager.iter_eviction_candidates(self._target_free):
             if len(gpu_ids) >= num_cpu_free:
                 break
 
@@ -650,7 +646,7 @@ class SimpleCPUOffloadScheduler:
             cached = cpu_pool.cached_block_hash_to_block.get_one_block(bhash)
             if cached is None:
                 gpu_ids.append(info.block_id)
-            elif snapshots:
+            elif kv_cache_manager.evicts_whole_prefixes:
                 cpu_pool.free_block_queue.move_to_end(cached)
 
         # Batch-allocate CPU blocks.

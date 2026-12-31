@@ -230,7 +230,8 @@ class KVCacheManager:
             metrics_collector=self.metrics_collector,
             enable_snapshot_cache=enable_snapshot_cache,
         )
-        self.uses_snapshots = self.coordinator.snapshot_cache is not None
+        # Evicting one cached prefix can free many blocks in the same step.
+        self.evicts_whole_prefixes = self.coordinator.snapshot_cache is not None
         # One predicate, read by both sides of the feature, so the scheduler
         # cannot end a chunk at a junction the manager would refuse -- a refused
         # junction costs a forward pass and displaces the block-boundary stop.
@@ -306,12 +307,6 @@ class KVCacheManager:
     def get_num_free_blocks(self) -> int:
         """Return the number of free blocks in the pool."""
         return self.block_pool.get_num_free_blocks()
-
-    @property
-    def max_snapshot_tokens(self) -> int:
-        """Largest prefix seen since the snapshot index was last empty."""
-        cache = self.coordinator.snapshot_cache
-        return cache.max_tokens if cache is not None else 0
 
     @property
     def hash_block_size(self) -> int:
@@ -395,6 +390,12 @@ class KVCacheManager:
                 secondary_hashes=tuple(secondary) if secondary else (),
                 num_tokens=block.block_hash_num_tokens,
             )
+
+    def iter_eviction_candidates(self, min_blocks: int) -> Iterator[BlockHashInfo]:
+        """Yield the next blocks to evict, at least the longest prefix's worth."""
+        if (cache := self.coordinator.snapshot_cache) is not None:
+            min_blocks = max(min_blocks, cache.max_eviction_blocks)
+        return self.iter_free_block_hashes(min_blocks)
 
     def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
         """Get (and reset) the prefix cache stats.
@@ -590,9 +591,6 @@ class KVCacheManager:
         computed, per_group_hits = coordinator.find_longest_cache_hit_per_group(
             request.block_hashes, max_cache_hit_length, request.num_tokens
         )
-        params = request.kv_transfer_params
-        if params and params.get("do_remote_prefill"):
-            request.has_remote_recurrent_state = True
         if any(hit > per_group_hits[fa_group_id] for hit in per_group_hits) or any(
             hit < per_group_hits[fa_group_id]
             for hit, group in zip(
@@ -607,7 +605,7 @@ class KVCacheManager:
 
         num_local = per_group_hits[fa_group_id]
         groups = self.kv_cache_config.kv_cache_groups
-        if self.uses_snapshots and all(
+        if coordinator.snapshot_cache is not None and all(
             hit == num_local or not group.prefix_cacheable
             for hit, group in zip(per_group_hits, groups, strict=True)
         ):
@@ -1162,8 +1160,8 @@ class KVCacheManager:
         if self.enable_caching:
             self.coordinator.cache_blocks(request, num_computed_tokens)
 
-    def cache_snapshots(self, request: Request, start: int, end: int) -> None:
-        """Index prefixes after their host blocks finish copying."""
+    def on_host_blocks_cached(self, request: Request, start: int, end: int) -> None:
+        """HiSparse finished copying these tokens of the request to the host."""
         if isinstance(self.coordinator, SnapshotKVCacheCoordinator):
             self.coordinator.cache_snapshots(request, start, end)
 

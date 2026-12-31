@@ -1524,6 +1524,28 @@ def test_lazy_store_after_snapshot_cache_drains() -> None:
     pool.free_blocks(fillers)
 
 
+def test_lazy_store_covers_a_whole_evicted_prefix() -> None:
+    """Evicting one long snapshot must not drop KV that has no CPU copy."""
+    config = _make_kv_cache_config(96, num_groups=2)
+    config.prefix_cache_retention_interval = 0
+    sched = make_scheduler(
+        num_cpu_blocks=96, lazy=True, kv_cache_config=config
+    ).scheduler
+    manager = KVCacheManager(config, 1024, BLOCK_SIZE, BLOCK_SIZE)
+    sched.bind_kv_cache_manager(manager)
+    sched._target_free = 1
+
+    request = make_request(32, extra_tokens=0)
+    assert manager.allocate_slots(request, request.num_tokens) is not None
+    request.num_computed_tokens = request.num_tokens
+    manager.free(request)
+    pool = manager.block_pool
+    pool.get_new_blocks(pool.get_num_uncached_free_blocks(config.num_blocks))
+
+    meta = sched.build_connector_meta(make_scheduler_output({}))
+    assert len(meta.store_gpu_blocks) >= 32
+
+
 # ---------------------------------------------------------------------------
 # Test 3: LRU eviction order
 # ---------------------------------------------------------------------------

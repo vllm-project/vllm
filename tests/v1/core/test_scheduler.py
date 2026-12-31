@@ -10119,6 +10119,8 @@ def _run_decode_turn(
     conversation: int = 0,
     remote: bool = True,
     finish: bool = True,
+    skip_cache: bool = False,
+    failed_load: bool = False,
 ) -> Request:
     """Load all but the last prompt token from the connector, then decode."""
     request = create_requests(
@@ -10127,6 +10129,8 @@ def _run_decode_turn(
     request.request_id = f"{conversation}-{num_tokens}"
     if remote:
         request.kv_transfer_params = {"do_remote_prefill": True}
+    if skip_cache:
+        request.prefix_cache_hit_limit = 0
     _, num_local, *_ = scheduler._get_local_prefix_cache_hit(request)
     connector = scheduler.connector
     assert isinstance(connector, MockKVConnector)
@@ -10135,6 +10139,8 @@ def _run_decode_turn(
         matched_tokens=num_tokens - 1 - num_local if remote else 0,
     )
     scheduler.add_request(request)
+    # Loads fail after the request has arrived.
+    request.has_failed_kv_load = failed_load
     while len(request.output_token_ids) < max_tokens - (not finish):
         output = scheduler.schedule()
         scheduler.update_from_output(
@@ -10185,15 +10191,22 @@ def test_decode_worker_keeps_kv_without_mamba_state():
         pool.free_blocks(held)
 
 
-@pytest.mark.parametrize("preempt", [True, False])
-def test_decode_worker_keeps_state_for_local_resume(preempt: bool):
-    """A preempted or local request still saves its Mamba state."""
+@pytest.mark.parametrize("case", ["preempted", "local", "skip_cache", "failed_load"])
+def test_decode_worker_keeps_state_for_local_resume(case: str):
+    """A request that computes its Mamba state here still saves it."""
     scheduler = _create_hybrid_mamba_connector_scheduler(0, retention_interval=0)
     manager = scheduler.kv_cache_manager
-    if preempt:
+    if case == "preempted":
         request = _run_decode_turn(scheduler, 56, 20, finish=False)
         request.status = RequestStatus.PREEMPTED
         manager.free(request)
+    elif case in ("skip_cache", "failed_load"):
+        request = _run_decode_turn(scheduler, 56, 20, **{case: True})
+        request.prefix_cache_hit_limit = None
+        # Only blocks that belong to a snapshot can still hit.
+        manager.block_pool.get_new_blocks(
+            manager.block_pool.free_block_queue.num_free_blocks
+        )
     else:
         # The local request upgrades the KV-only snapshot at the same boundary.
         _run_decode_turn(scheduler, 56, 20)

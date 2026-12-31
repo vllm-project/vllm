@@ -3593,6 +3593,10 @@ class Scheduler(SchedulerInterface):
                     # Count P/D requests on arrival: connector matching is
                     # skipped while all run slots are taken.
                     self._set_kv_fetch_stage(request, KV_FETCH_WAITING_TO_START)
+                    request.has_remote_recurrent_state = (
+                        self.connector.supports_divergent_local_hybrid_hits
+                        and self.has_mamba_layers
+                    )
             if self.collect_stats:
                 request.record_event(EngineCoreEventType.QUEUED)
 

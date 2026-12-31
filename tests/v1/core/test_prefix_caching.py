@@ -638,7 +638,7 @@ def test_hisparse_prefix_eviction(evict_host, with_mamba):
     manager = make_kv_cache_manager(
         config, max_model_len=128, enable_caching=True, hash_block_size=size
     )
-    assert manager.uses_snapshots == with_mamba
+    assert manager.evicts_whole_prefixes == with_mamba
     tokens = list(range(4 * size))
     request = make_request("original", tokens, size, sha256)
     assert _allocate_scheduled(manager, request, len(tokens))
@@ -667,7 +667,7 @@ def test_hisparse_snapshot_eviction_prefers_reclaimable_pool_victim(evict_host):
     manager = make_kv_cache_manager(
         config, max_model_len=128, enable_caching=True, hash_block_size=size
     )
-    assert manager.uses_snapshots
+    assert manager.evicts_whole_prefixes
     cache = manager.coordinator.snapshot_cache
     assert cache is not None
 
@@ -4802,7 +4802,7 @@ def test_evict_blocks_removes_invalid_duplicates_from_index():
 def test_reset_clears_snapshots(second, deferred_free):
     """No hit survives a reset, and every block can be allocated again."""
     manager = _make_hybrid_manager(["full", second])
-    assert manager.uses_snapshots
+    assert manager.evicts_whole_prefixes
     tokens = list(range(64))
     request = make_request("0", tokens, 16, sha256)
     assert manager.allocate_slots(request, 64) is not None
@@ -9024,7 +9024,7 @@ def test_evict_old_state_preserves_latest_snapshot(groups):
 
 def test_evict_full_attention_from_tail_of_oldest_prefix():
     manager = _make_hybrid_manager(["full", "full"])
-    assert not manager.uses_snapshots
+    assert not manager.evicts_whole_prefixes
     request = make_request("prompt", list(range(64)), 16, sha256)
     other = make_request("other", [99] * 64, 16, sha256)
     _run_finished_request(manager, request, [64])
