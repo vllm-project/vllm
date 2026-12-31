@@ -5687,6 +5687,11 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
 
         dev_u8, spans = self._staging_pool.copy_chunks_to_device(chunks, dev)
 
+        # Aggregate ALL device validation flags (canonical INT8, conv/SSM
+        # finiteness, narrowing casts) so the entire recurrent batch performs
+        # at most ONE host synchronization on the happy path.
+        nonfinite_checks: list[tuple[str, torch.Tensor]] = []
+
         batched_ssm_flat: torch.Tensor | None = None
         if homogeneous_raw_int8:
             raw_rows = [
@@ -5698,15 +5703,13 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 state_el,
                 layer_meta[0][2].dtype,
                 what="Hybrid recurrent state",
+                out_checks=nonfinite_checks,
             )
 
         staged_copies: list[
             tuple[str, list[tuple[torch.Tensor, int, torch.Tensor]]]
         ] = []
         cache_sources: list[tuple[str, str, tuple[torch.Tensor | None, ...]]] = []
-        # Aggregate per-layer device finiteness checks so the entire recurrent
-        # batch performs at most ONE host synchronization on the happy path.
-        nonfinite_checks: list[tuple[str, torch.Tensor]] = []
 
         for i, (
             binding,
@@ -5765,6 +5768,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                         state_el,
                         ssm_view.dtype,
                         what=f"Layer {binding.layer_name} recurrent state",
+                        out_checks=nonfinite_checks,
                     )[0].reshape(n_heads, d1, d2)
                 elif kind == "raw_bf16":
                     u16 = (

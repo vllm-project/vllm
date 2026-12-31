@@ -323,9 +323,7 @@ def _scatter_kv_layers_batched_kernel(
     NUM_HEADS: tl.constexpr,
     CONTENT_DIM: tl.constexpr,
     BLOCK_C: tl.constexpr,
-    DTYPE_ELEM_PTR: tl.constexpr,
 ):
-    del DTYPE_ELEM_PTR
     # Map tokens onto grid X (up to 2^31-1 blocks) and layers onto grid Y
     # (<= MAX_MONGREL_KV_LAYERS << 65,535) so long pages (>65,535 tokens) never
     # exceed CUDA/HIP grid-Y launch limits.
@@ -364,27 +362,36 @@ def _check_canonical_int8_g32_device(
     q_i8: torch.Tensor,
     s_i16: torch.Tensor,
     what: str,
+    *,
+    out_checks: list[tuple[str, torch.Tensor]] | None = None,
 ) -> None:
     """Validate ``spec/SECURITY.md §3.3-3.4`` canonical Int8Group32 invariants
-    across a whole batch on device in a single combined reduction."""
-    neg_scale = s_i16 < 0
-    nonfin_scale = (s_i16 & 0x7C00) == 0x7C00
-    bad_q = q_i8 == -128
-    zero_nz = (s_i16 == 0).unsqueeze(-1) & (q_i8 != 0)
-    if bool((neg_scale | nonfin_scale).any() or (bad_q | zero_nz).any()):
-        if bool(neg_scale.any()):
-            raise MongrelKVCodecError(f"{what} Int8Group32 contains negative scale")
-        if bool(nonfin_scale.any()):
-            raise MongrelKVCodecError(
-                f"{what} Int8Group32 contains non-finite FP16 scale"
-            )
-        if bool(bad_q.any()):
-            raise MongrelKVCodecError(
-                f"{what} Int8Group32 contains non-canonical quantized value -128"
-            )
-        raise MongrelKVCodecError(
-            f"{what} Int8Group32 has zero scale with non-zero quantized element"
-        )
+    across a whole batch on device in a single combined reduction (or append
+    device-resident flags to ``out_checks`` for zero host syncs)."""
+    neg_flag = (s_i16 < 0).any()
+    nonfin_flag = ((s_i16 & 0x7C00) == 0x7C00).any()
+    bad_q_flag = (q_i8 == -128).any()
+    zero_nz_flag = ((s_i16 == 0).unsqueeze(-1) & (q_i8 != 0)).any()
+    checks = (
+        (f"{what} Int8Group32 contains negative scale", neg_flag),
+        (f"{what} Int8Group32 contains non-finite FP16 scale", nonfin_flag),
+        (
+            f"{what} Int8Group32 contains non-canonical quantized value -128",
+            bad_q_flag,
+        ),
+        (
+            f"{what} Int8Group32 has zero scale with non-zero quantized element",
+            zero_nz_flag,
+        ),
+    )
+    if out_checks is not None:
+        out_checks.extend(checks)
+        return
+    any_bad = neg_flag | nonfin_flag | bad_q_flag | zero_nz_flag
+    if bool(any_bad):
+        for err_msg, flag in checks:
+            if bool(flag):
+                raise MongrelKVCodecError(err_msg)
 
 
 def dequant_mkkv_bf16_kv_batched(
@@ -395,11 +402,11 @@ def dequant_mkkv_bf16_kv_batched(
 ) -> torch.Tensor:
     """Validate and assemble batched BF16 ``(L, T, H, D)`` K+V into
     ``(L, T, H, 2*D)`` in ``target_dtype`` on device."""
-    nonfin = ((k_i16 & 0x7F80) == 0x7F80).any() or ((v_i16 & 0x7F80) == 0x7F80).any()
+    nonfin = ((k_i16 & 0x7F80) == 0x7F80).any() | ((v_i16 & 0x7F80) == 0x7F80).any()
     if bool(nonfin):
         raise MongrelKVCodecError(f"{what} contains non-finite BF16 value")
     if target_dtype == torch.float16:
-        ovf = ((k_i16 & 0x7FFF) >= 0x4780).any() or ((v_i16 & 0x7FFF) >= 0x4780).any()
+        ovf = ((k_i16 & 0x7FFF) >= 0x4780).any() | ((v_i16 & 0x7FFF) >= 0x4780).any()
         if bool(ovf):
             raise MongrelKVCodecError(
                 f"{what} BF16 cast to {target_dtype} produced non-finite value"
@@ -496,9 +503,7 @@ def dequant_mkkv_int4_g32_kv_batched(
 ) -> torch.Tensor:
     """Validate and dequantize batched INT4-G32 K+V directly into
     ``(L, T, H, 2*D)`` in ``target_dtype`` on device."""
-    nonfin = ((k_s_i16 & 0x7C00) == 0x7C00).any() or (
-        (v_s_i16 & 0x7C00) == 0x7C00
-    ).any()
+    nonfin = ((k_s_i16 & 0x7C00) == 0x7C00).any() | ((v_s_i16 & 0x7C00) == 0x7C00).any()
     if bool(nonfin):
         raise MongrelKVCodecError(f"{what} contains non-finite FP16 scale")
 
@@ -571,7 +576,7 @@ def dequant_hybrid_f16_kv_batched(
 ) -> torch.Tensor:
     """Validate and assemble batched F16 ``(L, T, H, D)`` K+V into
     ``(L, T, H, 2*D)`` in ``target_dtype`` on device."""
-    nonfin = ((k_i16 & 0x7C00) == 0x7C00).any() or ((v_i16 & 0x7C00) == 0x7C00).any()
+    nonfin = ((k_i16 & 0x7C00) == 0x7C00).any() | ((v_i16 & 0x7C00) == 0x7C00).any()
     if bool(nonfin):
         raise MongrelKVCodecError(f"{what} contains non-finite FP16 value")
     k_f16 = k_i16.view(torch.float16)
@@ -593,7 +598,7 @@ def dequant_hybrid_q8_0_kv_batched(
 ) -> torch.Tensor:
     """Validate and dequantize batched GGML ``Q8_0`` K+V blocks
     ``(L, T, H, G, 34)`` uint8 directly into ``(L, T, H, 2*D)`` on device."""
-    nonfin = ((k_u8[..., 1] & 0x7C) == 0x7C).any() or (
+    nonfin = ((k_u8[..., 1] & 0x7C) == 0x7C).any() | (
         (v_u8[..., 1] & 0x7C) == 0x7C
     ).any()
     if bool(nonfin):
@@ -654,10 +659,17 @@ def dequant_hybrid_int8_g32_recurrent_batched(
     n_elements: int,
     target_dtype: torch.dtype,
     what: str = "Hybrid Int8Group32 recurrent state",
+    *,
+    out_checks: list[tuple[str, torch.Tensor]] | None = None,
 ) -> torch.Tensor:
     """Validate canonical ``Int8Group32`` and dequantize ``(L, encoded_len)``
     uint8 recurrent state bytes (e.g. 30 Qwen4 GDN layers) on device in one
-    batched pass -> ``(L, n_elements)`` in ``target_dtype``."""
+    batched pass -> ``(L, n_elements)`` in ``target_dtype``.
+
+    When ``out_checks`` is supplied, device-resident boolean failure flags are
+    appended to ``out_checks`` with zero host synchronizations so the caller
+    can combine all recurrent validation checks into a single reduction.
+    """
     n_layers = int(raw_u8.shape[0])
     if n_elements == 0:
         return torch.empty((n_layers, 0), dtype=target_dtype, device=raw_u8.device)
@@ -672,6 +684,9 @@ def dequant_hybrid_int8_g32_recurrent_batched(
             f"{what} Int8Group32 length {raw_u8.shape[1]} != expected {exp_len}"
         )
 
+    local_checks: list[tuple[str, torch.Tensor]] = (
+        out_checks if out_checks is not None else []
+    )
     out = torch.empty((n_layers, n_elements), dtype=target_dtype, device=raw_u8.device)
     if full_groups > 0:
         full_view = raw_u8[:, :full_bytes].reshape(n_layers, full_groups, 2 + gs)
@@ -682,7 +697,7 @@ def dequant_hybrid_int8_g32_recurrent_batched(
             .squeeze(-1)
         )
         q_i8 = full_view[:, :, 2:].view(torch.int8)
-        _check_canonical_int8_g32_device(q_i8, s_i16, what)
+        _check_canonical_int8_g32_device(q_i8, s_i16, what, out_checks=local_checks)
         s_f32 = s_i16.view(torch.float16).to(torch.float32)
         vals = (q_i8.to(torch.float32) * s_f32.unsqueeze(-1)).reshape(
             n_layers, full_groups * gs
@@ -697,15 +712,32 @@ def dequant_hybrid_int8_g32_recurrent_batched(
             .view(torch.int16)
         )
         q_i8_t = tail_view[:, 2 : 2 + rem].view(torch.int8).unsqueeze(1)
-        _check_canonical_int8_g32_device(q_i8_t, s_i16_t, f"{what} tail")
+        _check_canonical_int8_g32_device(
+            q_i8_t, s_i16_t, f"{what} tail", out_checks=local_checks
+        )
         s_f32_t = s_i16_t.view(torch.float16).to(torch.float32)
         vals_t = q_i8_t.squeeze(1).to(torch.float32) * s_f32_t
         out[:, full_groups * gs :].copy_(vals_t.to(dtype=target_dtype))
 
-    if target_dtype != torch.float32 and not bool(torch.all(torch.isfinite(out))):
-        raise MongrelKVCodecError(
-            f"{what} cast to {target_dtype} produced non-finite value"
+    if target_dtype != torch.float32:
+        local_checks.append(
+            (
+                f"{what} cast to {target_dtype} produced non-finite value",
+                ~torch.all(torch.isfinite(out)),
+            )
         )
+
+    if out_checks is None and local_checks:
+        any_bad = torch.stack(
+            [
+                flag.to(device=raw_u8.device, dtype=torch.bool)
+                for _, flag in local_checks
+            ]
+        ).any()
+        if bool(any_bad):
+            for err_msg, flag in local_checks:
+                if bool(flag):
+                    raise MongrelKVCodecError(err_msg)
     return out
 
 
@@ -787,7 +819,6 @@ def scatter_kv_layers_batched(
             NUM_HEADS=num_heads,
             CONTENT_DIM=content_dim,
             BLOCK_C=block_c,
-            DTYPE_ELEM_PTR=2,
         )
         return written
 

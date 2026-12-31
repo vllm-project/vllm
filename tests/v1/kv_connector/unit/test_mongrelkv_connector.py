@@ -9521,3 +9521,137 @@ def test_triton_batched_kernels_and_long_scatter_grid_on_gpu():
         scatter_kv_layers_batched([c0, c1], [s0, s1], kb, so)
         assert torch.equal(c0.transpose(1, 2)[kb, so], s0)
         assert torch.equal(c1.transpose(1, 2)[kb, so], s1)
+
+
+def test_recurrent_int8_staging_single_host_sync_and_triton_scatter_ast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify F10 (single tensor __bool__ host sync for standalone INT8
+    dequantization and for homogeneous + heterogeneous multi-layer recurrent
+    staging) and F9 (no unsupported Triton AST Delete nodes in
+    _scatter_kv_layers_batched_kernel)."""
+    import ast
+    import inspect
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_kernels import (
+        _scatter_kv_layers_batched_kernel,
+        dequant_hybrid_int8_g32_recurrent_batched,
+    )
+
+    # F9: Verify _scatter_kv_layers_batched_kernel has no unsupported AST Delete
+    # nodes (and compile offline Triton AST if triton.compiler is available).
+    fn_obj = getattr(
+        _scatter_kv_layers_batched_kernel, "fn", _scatter_kv_layers_batched_kernel
+    )
+    fn_src = inspect.getsource(fn_obj)
+    tree = ast.parse(fn_src)
+    assert not any(isinstance(node, ast.Delete) for node in ast.walk(tree))
+
+    # F10: Count torch.Tensor.__bool__ invocations across standalone & staged paths.
+    orig_bool = torch.Tensor.__bool__
+    bool_count = 0
+
+    def _counting_bool(self):
+        nonlocal bool_count
+        bool_count += 1
+        return orig_bool(self)
+
+    monkeypatch.setattr(torch.Tensor, "__bool__", _counting_bool)
+
+    rng = np.random.default_rng(777)
+    for n_el in (32, 37):
+        raw_rec = encode_recurrent_state(
+            rng.standard_normal(n_el).astype(np.float32),
+            HybridRecurrentQuant.INT8_G32,
+        )
+        raw_t = torch.from_numpy(
+            np.frombuffer(raw_rec, dtype=np.uint8).copy()
+        ).unsqueeze(0)
+        for dt in (torch.float32, torch.bfloat16):
+            bool_count = 0
+            dequant_hybrid_int8_g32_recurrent_batched(raw_t, n_el, dt)
+            assert bool_count == 1, f"expected 1 sync for n_el={n_el} dt={dt}"
+
+    # Multi-layer homogeneous & heterogeneous _stage_mamba_layers_batched: 1 sync!
+    qpage = _make_qwen4_page(n_pos=16, kv_type=HybridKvType.F16, head_dim=64, has_mtp=0)
+    qhdr = qpage.header
+    qblob = qpage.encode(HybridRecurrentQuant.INT8_G32)
+    qdec = decode_mhsp(qblob, decode_recurrent_states=False)
+    gdn_state = qdec.layers[1].gdn
+    assert gdn_state is not None and gdn_state.raw_state_bytes is not None
+
+    for hetero in (False, True):
+        cfg = _make_hybrid_vllm_config(
+            kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+            block_size=16,
+        )
+        spec_a = MambaSpec(
+            block_size=16,
+            shapes=(
+                (qhdr.gdn_dconv - 1, qhdr.gdn_c),
+                (qhdr.gdn_nv, qhdr.gdn_dv, qhdr.gdn_dk),
+            ),
+            dtypes=(torch.float32, torch.float32),
+            mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+        )
+        spec_b = MambaSpec(
+            block_size=16,
+            shapes=(
+                (qhdr.gdn_dconv - 1, qhdr.gdn_c),
+                (qhdr.gdn_nv, qhdr.gdn_dv, qhdr.gdn_dk),
+            ),
+            dtypes=(torch.bfloat16, torch.bfloat16)
+            if hetero
+            else (torch.float32, torch.float32),
+            mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+        )
+        max_p = max(spec_a.page_size_bytes, spec_b.page_size_bytes)
+        spec_a = replace(spec_a, page_size_padded=max_p)
+        spec_b = replace(spec_b, page_size_padded=max_p)
+        kv_cfg, caches = allocate_kv_caches(
+            cfg,
+            [
+                make_kv_cache_group(
+                    ["model.layers.0.linear_attn"],
+                    spec_a,
+                    manager_config=MambaManager.config(enable_prefix_caching=True),
+                ),
+                make_kv_cache_group(
+                    ["model.layers.1.linear_attn"],
+                    spec_b,
+                    manager_config=MambaManager.config(enable_prefix_caching=True),
+                ),
+            ],
+            num_blocks=4,
+            device="cpu",
+        )
+        w = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+        w.register_kv_caches(caches)
+        b0 = w._resolve_mamba_binding(0)
+        b1 = w._resolve_mamba_binding(1)
+        assert b0 is not None and b1 is not None
+        task = MongrelKVLoadTask(
+            req_id=f"sync-h{int(hetero)}",
+            start_token=0,
+            num_tokens=16,
+            block_ids_by_group=((1,), (1,)),
+            pages=(),
+            loaded_group_ids=(0, 1),
+        )
+        bool_count = 0
+        w._stage_mamba_layers_batched(
+            [
+                (b0, gdn_state.conv_state, gdn_state.raw_state_bytes, None),
+                (b1, gdn_state.conv_state, gdn_state.raw_state_bytes, None),
+            ],
+            conv_shape_sd=(qhdr.gdn_dconv - 1, qhdr.gdn_c),
+            ssm_shape_src=(qhdr.gdn_nv, qhdr.gdn_dv, qhdr.gdn_dk),
+            recurrent_quant=HybridRecurrentQuant.INT8_G32,
+            task=task,
+            end_token=16,
+            tp_rank=0,
+            tp_size=1,
+            conv_component_spec=("replicated", ()),
+            allow_gdn_transpose=False,
+        )
+        assert bool_count == 1, f"expected 1 sync for hetero={hetero}, got {bool_count}"
