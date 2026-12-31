@@ -1094,6 +1094,8 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             BatchPrefillWithCausalBidirectionalRangesWrapper | None
         ) = None
         self._decode_wrapper = None  # Wrapper for decode (general shape)
+        self._decode_int_workspace_buffer: torch.Tensor | None = None
+        self._decode_pin_memory_int_workspace_buffer: torch.Tensor | None = None
         # plan() fills the wrapper's page-locked buffer and copies it to the
         # GPU asynchronously, so it must not run again before that copy has.
         self._plan_copied = torch.cuda.Event(blocking=True)
@@ -1848,6 +1850,19 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 use_tensor_cores=True,
                 backend=backend,
             )
+            # At most one decode wrapper per builder runs in a step, and
+            # _plan_copied serializes host writes before async H2D copies, so
+            # all decode wrappers on this builder can share one int workspace.
+            if self._decode_int_workspace_buffer is None:
+                self._decode_int_workspace_buffer = decode_wrapper._int_workspace_buffer
+                self._decode_pin_memory_int_workspace_buffer = (
+                    decode_wrapper._pin_memory_int_workspace_buffer
+                )
+            else:
+                decode_wrapper._int_workspace_buffer = self._decode_int_workspace_buffer
+                decode_wrapper._pin_memory_int_workspace_buffer = (
+                    self._decode_pin_memory_int_workspace_buffer
+                )
 
             # save the decode wrapper
             if use_cudagraph:
