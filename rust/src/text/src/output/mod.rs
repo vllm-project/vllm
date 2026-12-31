@@ -28,6 +28,7 @@ use crate::{Error, FinishReason, Result, TextOutputStream};
 #[derive(Debug, Clone, PartialEq)]
 pub struct CollectedTextOutput {
     pub text: String,
+    /// The original prompt IDs, or empty for embedding prompts.
     pub prompt_token_ids: Arc<[u32]>,
     pub prompt_logprobs: Option<DecodedPromptLogprobs>,
     /// Log probabilities of the request's `prompt_logprob_token_ids`, when
@@ -167,6 +168,7 @@ mod tests {
     async fn collect_output_retains_prompt_and_sample_logprobs() {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
+                prompt_token_count: 2,
                 prompt_token_ids: vec![10, 11].into(),
                 prompt_cache_usage: Default::default(),
                 prompt_logprobs: Some(DecodedPromptLogprobs {
@@ -246,6 +248,7 @@ mod tests {
     async fn collect_output_accumulates_intermediate_deltas() {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
+                prompt_token_count: 2,
                 prompt_token_ids: vec![10, 11].into(),
                 prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,

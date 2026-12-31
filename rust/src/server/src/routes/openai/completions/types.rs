@@ -24,7 +24,7 @@ use crate::routes::openai::utils::types::{
 /// Like Python and OpenAI, a batch holds either texts or token-ID lists, not
 /// a mix of both. An empty array is a single empty token-ID prompt, so there
 /// is always at least one prompt.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum CompletionPrompt {
     Single(Prompt),
@@ -351,6 +351,14 @@ mod tests {
     use vllm_text::Prompt;
 
     use super::CompletionRequest;
+
+    #[test]
+    fn prompt_embeds_are_not_a_json_prompt_variant() {
+        let request = serde_json::from_value::<CompletionRequest>(json!({
+            "prompt": { "tensor": [[1.0, 2.0]] },
+        }));
+        request.unwrap_err();
+    }
 
     #[test]
     fn prompt_accepts_one_prompt_or_a_batch_of_one_kind() {

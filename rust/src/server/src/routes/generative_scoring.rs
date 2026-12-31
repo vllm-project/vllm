@@ -80,6 +80,10 @@ pub async fn generative_scoring(
             .encode(&prompt, add_special_tokens)
             .map_err(|error| text_request_error("failed to tokenize input", error.into())),
         Prompt::TokenIds(token_ids) => Ok(token_ids),
+        Prompt::Embeddings(_) => Err(ApiError::invalid_request(
+            "Embedding prompts cannot be scored",
+            Some("prompt_embeds"),
+        )),
     };
     let query_token_ids = tokenize(query, add_special_tokens)?;
     let sampling_params = label_read_sampling_params(&label_token_ids);
@@ -98,7 +102,6 @@ pub async fn generative_scoring(
                 [&query_token_ids[..], &item_token_ids].concat()
             };
             let text_request = TextRequest {
-                prompt_embeds: None,
                 request_id: format!("{request_id}-{index}"),
                 prompt: Prompt::TokenIds(prompt_token_ids),
                 mm_inputs: None,

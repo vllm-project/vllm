@@ -1261,6 +1261,7 @@ async fn parse_completion(
             .encode(prompt, base_request.add_special_tokens)
             .context("failed to encode rendered prompt")?,
         Prompt::TokenIds(token_ids) => token_ids.clone(),
+        Prompt::Embeddings(_) => bail!("Cannot replay an embedding prompt"),
     };
 
     let mut request = base_request.clone();
@@ -1308,6 +1309,7 @@ fn decoded_completion_stream(
     assistant_stop_suffix: &str,
 ) -> Result<Pin<Box<dyn Stream<Item = vllm_chat::Result<DecodedTextEvent>> + Send>>> {
     let mut events = vec![DecodedTextEvent::Start {
+        prompt_token_count: prompt_token_ids.len(),
         prompt_token_ids: Arc::from(prompt_token_ids.clone().into_boxed_slice()),
         prompt_cache_usage: Default::default(),
         prompt_logprobs: None,
@@ -1438,6 +1440,7 @@ fn completion_body<'a>(
             };
             Ok(CompletionBody::TokenIds(body))
         }
+        Prompt::Embeddings(_) => bail!("Cannot strip a stop suffix from an embedding prompt"),
     }
 }
 
