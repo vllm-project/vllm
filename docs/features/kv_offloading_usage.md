@@ -44,6 +44,10 @@ blocks 0–7, and the next connector can supply blocks 0–9. The CPU restores
 blocks 2–7 and the next connector loads blocks 8–9. Both transfers use the
 same GPU block table. With asynchronous loads, decoding waits for both.
 
+On a hybrid model, the next connector also restores the sliding windows or
+recurrent states at the end of block 9. So the CPU can load blocks 2–7 even if
+its own window or state at block 7 is gone.
+
 Both connectors must support range loading and agree on synchronous or
 asynchronous loading. Leave `sync_load_budget_bytes` at its default of `0`
 when pairing CPU offload with an asynchronous source. If the two sources

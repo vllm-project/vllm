@@ -666,6 +666,17 @@ class KVConnectorBase_V1(ABC):
         """
         return ()
 
+    def get_full_attention_match(self, request: "Request") -> tuple[int, bool]:
+        """Get the number of tokens that a range load can restore beyond the
+        computed ones for the full-attention groups alone, and whether it loads
+        them asynchronously.
+
+        Called after `get_num_new_matched_tokens`, whose count needs a hit in
+        every group. A longer count here is used only if another connector
+        restores the windows and states of the prefix.
+        """
+        return 0, False
+
     @abstractmethod
     def get_num_new_matched_tokens(
         self,

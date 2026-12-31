@@ -87,6 +87,8 @@ finish before execution resumes.
 
 Full-attention KV is split by token range. Each sliding-window attention (SWA)
 cache group independently selects a source that provides its complete window.
+A source without the window can still supply a full-attention range that it
+reports in `get_full_attention_match`.
 The scheduler finalizes the load plan and window sources using the adopted
 prefix length.
 

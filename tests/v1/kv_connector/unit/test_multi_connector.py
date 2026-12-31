@@ -61,6 +61,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -414,6 +415,10 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
             self.options.get("async", True),
         )
 
+    def get_full_attention_match(self, request):
+        endpoint = self.options.get("full_attention", 0)
+        return max(0, endpoint - self.lookups[-1]), self.options.get("async", True)
+
     def get_loaded_kv_cache_group_ids(self, request):
         return tuple(self.options.get("groups", [0]))
 
@@ -757,6 +762,13 @@ def _open_cpu_range(config, cache, cpu_index=0):
         multi.shutdown()
 
 
+def _cpu_metadata(output: SchedulerOutput) -> OffloadingConnectorMetadata:
+    assert isinstance(output.kv_connector_metadata, MultiKVConnectorMetadata)
+    cpu = output.kv_connector_metadata.metadata[0]
+    assert isinstance(cpu, OffloadingConnectorMetadata)
+    return cpu
+
+
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "cpu_index,local,peer_end,adopted,cpu_range,peer_load",
@@ -1013,6 +1025,170 @@ def test_cpu_offload_failure_releases_split_load_blocks(range_scheduler):
     assert req.status == RequestStatus.FINISHED_ERROR
     assert req.request_id not in scheduler.requests
     assert scheduler.reset_prefix_cache(reset_connector=False)
+
+
+@pytest.fixture
+def hybrid_range_scheduler(request):
+    """Next to a peer, the CPU holds the full-attention blocks of a prompt up to
+    `full_end`, and its window or state at `window_end`, if any."""
+
+    def prepare(kind, full_end, window_end, peer_end, **cpu_options):
+        peer = {"endpoint": peer_end, "windows": {str(peer_end): [1]}}
+        config = _cpu_range_config(peer, **cpu_options)
+        cache = _range_cache(kind)
+        # A hit on a recurrent state can end inside a block.
+        unit = 8 if kind == "mamba" else 16
+        config.cache_config.prefix_match_unit = unit
+        cache.cache_hit_alignment_tokens = unit
+        scheduler = create_scheduler(
+            config, kv_cache_config=cache, hash_block_size=unit
+        )
+        request.addfinalizer(scheduler.shutdown)
+
+        req = create_request(num_tokens=160, block_size=unit)
+        stored = [(0, end) for end in range(16, full_end + 1, 16)]
+        if kind == "swa":
+            stored += [(1, end) for end in range(16, window_end + 1, 16)]
+        elif window_end:
+            stored += [(0, window_end), (1, window_end)]
+        keys = {
+            make_offload_key(req.block_hashes[end // unit - 1], group): (group, end)
+            for group, end in stored
+        }
+        multi = scheduler.connector
+        assert isinstance(multi, MultiConnector)
+        cpu = multi.sub_connectors[0]
+        assert isinstance(cpu, OffloadingConnector)
+        _seed_offload_keys(
+            cpu.scheduler.manager, list(keys), [end for _, end in keys.values()]
+        )
+        return scheduler, req, keys
+
+    return prepare
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "kind,full_end,window_end,peer_end,cpu_end",
+    [
+        ("swa", 96, 0, 159, 96),
+        ("swa", 96, 64, 159, 96),
+        # The peer loads only the window.
+        ("swa", 160, 0, 159, 159),
+        ("swa", 144, 64, 96, 96),
+        ("mamba", 96, 0, 159, 96),
+        # A state inside a block comes with the attention blocks up to it.
+        ("mamba", 96, 40, 159, 96),
+        ("mamba", 96, 104, 159, 96),
+        # A replayed window is not offloaded.
+        ("bounded", 96, 0, 159, 96),
+    ],
+)
+def test_cpu_offload_loads_full_attention_past_its_window(
+    kind, full_end, window_end, peer_end, cpu_end, hybrid_range_scheduler
+):
+    """The CPU loads full attention even if the window at its end is gone."""
+    scheduler, req, keys = hybrid_range_scheduler(kind, full_end, window_end, peer_end)
+    scheduler.add_request(req)
+    output = scheduler.schedule()
+    cpu, peer = scheduler.connector.sub_connectors
+    assert peer.loads == [KVLoadRange(cpu_end, peer_end, (1,), peer_end)]
+
+    ((job_id, job),) = _cpu_metadata(output).load_jobs.items()
+    num_blocks = cdiv(cpu_end, 16)
+    full_blocks, _ = scheduler.kv_cache_manager.get_block_ids(req.request_id)
+    assert isinstance(job.dst_spec, GPULoadStoreSpec)
+    assert job.dst_spec.block_ids.tolist() == full_blocks[:num_blocks]
+    loaded = [(0, 16 * (i + 1)) for i in range(num_blocks)]
+    manager = cpu.scheduler.manager
+    assert [keys[key] for key in keys if not manager.is_evictable(key)] == loaded
+    sources = {CacheHitSource.HOST: cpu_end}
+    if peer_end > cpu_end:
+        sources[CacheHitSource.DISK] = peer_end - cpu_end
+    assert scheduler.connector.get_external_cache_hit_sources(req, peer_end) == sources
+
+    report = OffloadingWorkerMetadata()
+    report.mark_completed(job_id)
+    _finish_range_load(scheduler, req, output, report)
+    assert scheduler.schedule().num_scheduled_tokens == {req.request_id: 160 - peer_end}
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "sync_load_budget_bytes,window_end,match,full_attention_match",
+    [
+        (0, 64, (48, True), (80, True)),
+        # The budget covers only the complete hit.
+        (1 << 20, 64, (48, False), (0, False)),
+        (1 << 20, 0, (0, False), (80, True)),
+    ],
+)
+def test_cpu_offload_full_attention_match(
+    sync_load_budget_bytes,
+    window_end,
+    match,
+    full_attention_match,
+    hybrid_range_scheduler,
+):
+    scheduler, req, _ = hybrid_range_scheduler(
+        "swa", 96, window_end, 159, sync_load_budget_bytes=sync_load_budget_bytes
+    )
+    cpu = scheduler.connector.sub_connectors[0]
+    cpu.on_new_request(req)
+    assert cpu.get_num_new_matched_tokens(req, 16) == match
+    assert cpu.get_full_attention_match(req) == full_attention_match
+    # A failed load is not tried again.
+    req.has_failed_kv_load = True
+    assert cpu.get_num_new_matched_tokens(req, 16) == (0, False)
+    assert cpu.get_full_attention_match(req)[0] == 0
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("local", [0, 32])
+def test_cpu_offload_full_attention_match_ends_before_a_chunk_in_flight(
+    local, hybrid_range_scheduler
+):
+    """While one request loads the chunks after `local`, another does not."""
+    scheduler, req, _ = hybrid_range_scheduler("swa", 96, 0, 159)
+    multi = scheduler.connector
+    cpu = multi.sub_connectors[0]
+    blocks = KVCacheBlocks(
+        tuple([KVCacheBlock(start + i) for i in range(10)] for start in (1, 11))
+    )
+    multi.on_new_request(req)
+    assert multi.get_num_new_matched_tokens(req, local) == (159 - local, True)
+    multi.update_state_after_alloc(req, blocks, 159 - local)
+
+    same_prompt = create_request(int(req.request_id.removeprefix("id-")), 160)
+    same_prompt.request_id = "same-prompt"
+    cpu.on_new_request(same_prompt)
+    assert cpu.get_num_new_matched_tokens(same_prompt, 0) == (0, False)
+    assert cpu.get_full_attention_match(same_prompt) == (local, True)
+
+
+@pytest.mark.cpu_test
+def test_cpu_offload_full_attention_match_needs_every_group():
+    """After 128 of 160 tokens, the group with larger blocks has no block to load."""
+    cache = _range_cache("swa")
+    spec = AttentionSpec(
+        block_size=32, num_kv_heads=1, head_size=32, dtype=torch.bfloat16
+    )
+    cache.kv_cache_groups.insert(1, make_kv_cache_group(["large"], spec))
+    multi = MultiConnector(
+        _cpu_range_config({}), KVConnectorRole.SCHEDULER, as_single_stage(cache)
+    )
+    try:
+        cpu = multi.sub_connectors[0]
+        assert isinstance(cpu, OffloadingConnector) and cpu.supports_load_range
+        req = create_request(num_tokens=160)
+        positions = list(range(16, 161, 16))
+        keys = [make_offload_key(block_hash, 0) for block_hash in req.block_hashes]
+        _seed_offload_keys(cpu.scheduler.manager, keys, positions)
+        cpu.on_new_request(req)
+        assert cpu.get_num_new_matched_tokens(req, 128) == (0, False)
+        assert cpu.get_full_attention_match(req)[0] == 0
+    finally:
+        multi.shutdown()
 
 
 @pytest.mark.cpu_test
@@ -1603,6 +1779,61 @@ def test_window_missing_at_shortened_endpoint_falls_back_before_allocation():
     assert connector.get_loaded_kv_cache_group_ids_for_prefix(request, 96) == (0, 1)
     connector.update_state_after_alloc(request, KVCacheBlocks(([], [])), 80)
     assert _range_loads(connector) == [[0], [80]]
+
+
+@pytest.mark.parametrize(
+    "options,end,expected",
+    [
+        (
+            [{"full_attention": 64}, {"endpoint": 96, "windows": {"96": [1]}}],
+            96,
+            [KVLoadRange(16, 64), KVLoadRange(64, 96, (1,), 96)],
+        ),
+        # The complete hit is longer.
+        (
+            [
+                {"endpoint": 80, "full_attention": 64},
+                {"endpoint": 96, "windows": {"96": [1]}},
+            ],
+            96,
+            [KVLoadRange(16, 80), KVLoadRange(80, 96, (1,), 96)],
+        ),
+        # No connector restores a window past 96.
+        (
+            [{"full_attention": 128}, {"endpoint": 96, "windows": {"96": [1]}}],
+            96,
+            [KVLoadRange(16, 96), KVLoadRange(96, 96, (1,), 96)],
+        ),
+        # Core shortens the prefix. Only the second connector can load it alone.
+        (
+            [{"full_attention": 128}, {"endpoint": 96, "windows": {"96": [1]}}],
+            80,
+            [0, 64],
+        ),
+        # No connector restores the window.
+        ([{"full_attention": 64}, {"endpoint": 96, "windows": {}}], 96, [0, 80]),
+        # The connector with the longest hit loads in another mode.
+        (
+            [
+                {"full_attention": 96},
+                {"endpoint": 96, "async": False, "range": False},
+                {"endpoint": 32, "windows": {"96": [1]}},
+            ],
+            96,
+            [0, 80, 0],
+        ),
+    ],
+)
+@pytest.mark.cpu_test
+def test_range_uses_full_attention_match(options, end, expected):
+    """A connector can load full attention for a window that another restores."""
+    connector = MultiConnector(
+        _range_config(options), KVConnectorRole.SCHEDULER, _range_cache("swa")
+    )
+    request = create_request(num_tokens=160)
+    assert connector.get_num_new_matched_tokens(request, 16)[0] == 80
+    connector.update_state_after_alloc(request, KVCacheBlocks(([], [])), end - 16)
+    assert _range_loads(connector) == [[load] for load in expected]
 
 
 @pytest.mark.parametrize("adopted", [32, 64, 80])
@@ -2756,6 +2987,7 @@ def test_multi_connector_overrides_all_base_methods(mc):
         "load_range_alignment",
         "update_state_after_alloc_for_range",
         # MultiConnector coordinates range loaders, but is not itself one.
+        "get_full_attention_match",
         "get_loadable_window_group_ids",
     }
 
