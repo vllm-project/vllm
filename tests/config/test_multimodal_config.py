@@ -6,14 +6,21 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from pydantic import TypeAdapter, ValidationError
 from transformers import PreTrainedConfig
 
 from tests.models.utils import build_model_context
 from vllm.config.ec_transfer import ECRole, ECTransferConfig
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.config.model import ModelConfig
-from vllm.config.multimodal import MultiModalConfig
-from vllm.config.utils import hash_config
+from vllm.config.multimodal import (
+    AudioDummyOptions,
+    BaseDummyOptions,
+    ImageDummyOptions,
+    MultiModalConfig,
+    VideoDummyOptions,
+)
+from vllm.config.utils import hash_config, replace, update_config
 from vllm.config.vllm import VllmConfig
 from vllm.transformers_utils.model_arch_config_convertor import (
     ModelArchConfigConvertorBase,
@@ -721,6 +728,74 @@ def test_mm_embeds_disabled_per_modality():
     assert mm_config.is_mm_embeds_enabled("image")
     assert mm_config.is_mm_embeds_enabled("audio")
     assert not mm_config.is_mm_embeds_enabled("video")
+
+
+def test_limit_per_prompt_accepts_validated_options():
+    """Already validated options, e.g. when `replace` or `update_config`
+    re-runs validation, must be accepted as is."""
+    image_opts = TypeAdapter(ImageDummyOptions).validate_python(
+        {"count": 2, "width": 64}
+    )
+    video_opts = TypeAdapter(VideoDummyOptions).validate_python(
+        {"count": 1, "num_frames": 8}
+    )
+    audio_opts = TypeAdapter(AudioDummyOptions).validate_python(
+        {"count": 3, "length": 16}
+    )
+    base_opts = TypeAdapter(BaseDummyOptions).validate_python(
+        {"count": 4, "allow_embeds": False}
+    )
+    limits = {
+        "image": image_opts,
+        "video": video_opts,
+        "audio": audio_opts,
+        "custom": base_opts,
+    }
+    mm_config = MultiModalConfig(limit_per_prompt=limits)
+    assert mm_config.limit_per_prompt == limits
+
+    upgraded = MultiModalConfig(limit_per_prompt={"image": base_opts})
+    assert isinstance(upgraded.limit_per_prompt["image"], ImageDummyOptions)
+    assert upgraded.limit_per_prompt["image"].count == 4
+    assert not upgraded.limit_per_prompt["image"].allow_embeds
+
+    mm_config = MultiModalConfig(limit_per_prompt={"image": 2, "video": 1})
+    for updated in (
+        replace(mm_config, enable_mm_embeds=True),
+        update_config(mm_config, {"enable_mm_embeds": True}),
+    ):
+        assert updated.enable_mm_embeds
+        assert updated.limit_per_prompt == mm_config.limit_per_prompt
+
+
+@pytest.mark.parametrize(
+    "limit_per_prompt",
+    [
+        {
+            "image": TypeAdapter(VideoDummyOptions).validate_python(
+                {"count": 1, "num_frames": 8}
+            )
+        },
+        {
+            "video": TypeAdapter(ImageDummyOptions).validate_python(
+                {"count": 2, "width": 64}
+            )
+        },
+        {
+            "custom": TypeAdapter(ImageDummyOptions).validate_python(
+                {"count": 2, "width": 64}
+            )
+        },
+        {"image": True},
+        {"image": False},
+        {"image": "2"},
+        ["image"],
+        None,
+    ],
+)
+def test_limit_per_prompt_invalid(limit_per_prompt):
+    with pytest.raises(ValidationError):
+        MultiModalConfig(limit_per_prompt=limit_per_prompt)
 
 
 def test_vllm_config_runs_the_mm_processor_device_check():
