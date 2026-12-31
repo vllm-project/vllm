@@ -2227,7 +2227,11 @@ class Scheduler(SchedulerInterface):
                 mm_feature.mm_position = replace(
                     mm_feature.mm_position, offset=mm_feature.mm_position.offset + base
                 )
+            start_index = len(session.mm_features)
             session.mm_features.extend(update.mm_features)
+            # Another request sharing the push can finish before we schedule.
+            if self.ec_connector is not None:
+                self.ec_connector.on_streaming_inputs_added(session, start_index)
 
         session._all_token_ids.extend(update.prompt_token_ids or ())
         session.prompt_token_ids.extend(update.prompt_token_ids or ())
@@ -3895,16 +3899,18 @@ class Scheduler(SchedulerInterface):
                 )
             # For logging.
             timestamp = time.monotonic()
-            # Invalidate all the current running requests KV's by pushing them to
-            # the waiting queue. In this case, we can reduce the ref count of all
-            # the kv blocks to 0 and thus we can make sure the reset is successful.
             # Preempt in reverse order so the requests will be added back to the
             # running queue in FIFO order.
             while self.running:
                 request = self.running.pop()
                 self._preempt_request(request, timestamp, drop_stale_output=True)
 
-        reset_successful = self.kv_cache_manager.reset_prefix_cache()
+        deferred_blocks = [
+            block for _, blocks in self.deferred_frees for block in blocks
+        ]
+        reset_successful = self.kv_cache_manager.reset_prefix_cache(
+            deferred_blocks=deferred_blocks
+        )
         if reset_running_requests and not reset_successful:
             raise RuntimeError(
                 "Failed to reset KV cache even when all the running requests are "
