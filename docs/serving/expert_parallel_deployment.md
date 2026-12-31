@@ -101,6 +101,9 @@ For example, with `TP=2, DP=4` (8 GPUs total):
 - Expert layers form an EP group of size 8, with experts distributed across all GPUs
 - Attention layers use TP=2 within each of the 4 DP groups
 
+!!! note "Sequence-parallel MoE and shared experts"
+    With EP, `TP > 1`, `DP > 1` and an `all2all_backend` that supports it (the default `allgather_reducescatter` on XPU), the MoE input is sequence parallel. DeepSeek-V4 on XPU then replicates its shared experts on every TP rank instead of sharding them (`disable_tp=True`), which costs about 0.76 GiB more per card on the full model (20.65 → 21.41 GiB). This needs no extra flag: it also applies when `--enable-hc-sp` is not set.
+
 !!! note "Key Difference from Data Parallel Deployment"
     Without `--enable-expert-parallel`, MoE layers would use tensor parallelism (forming a TP group of size `TP × DP`), similar to dense models. With EP enabled, expert layers switch to expert parallelism, which can provide better efficiency and locality for MoE models.
 
