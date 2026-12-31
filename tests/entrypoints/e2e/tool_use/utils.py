@@ -210,7 +210,6 @@ CONFIGS: dict[str, ServerConfig] = {
         "Use two-letter US state abbreviations in weather tool arguments. "
         "When a tool is required to answer the user query, respond with "
         "<|tool_call|> followed by a JSON list of tools used.",
-        "rust_frontend_skip": "has no `granite` tool parser",
     },
     "granite-3.1-8b": {
         "model": "ibm-granite/granite-3.1-8b-instruct",
@@ -221,7 +220,6 @@ CONFIGS: dict[str, ServerConfig] = {
             "granite",
         ],
         "supports_parallel": True,
-        "rust_frontend_skip": "has no `granite` tool parser",
     },
     "internlm": {
         "model": "internlm/internlm2_5-7b-chat",

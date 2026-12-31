@@ -11,9 +11,10 @@ use vllm_parser::tool::ToolParserContext;
 pub use vllm_parser::tool::{
     DeepSeekV3ToolParser, DeepSeekV4ToolParser, DeepSeekV31ToolParser, DeepSeekV32ToolParser,
     DeepSeekV41ToolParser, Glm45MoeToolParser, Glm47MoeToolParser, Granite4ToolParser,
-    HermesToolParser, Internlm2ToolParser, KimiK2ToolParser, Llama3JsonToolParser, MiMoToolParser,
-    MinimaxM2ToolParser, MinimaxM3ToolParser, MistralToolParser, Qwen3CoderToolParser,
-    Qwen3JsonToolParser, SeedOssToolParser, Step5ToolParser, ToolParser, ToolParserError,
+    GraniteToolParser, HermesToolParser, Internlm2ToolParser, KimiK2ToolParser,
+    Llama3JsonToolParser, MiMoToolParser, MinimaxM2ToolParser, MinimaxM3ToolParser,
+    MistralToolParser, Qwen3CoderToolParser, Qwen3JsonToolParser, SeedOssToolParser,
+    Step5ToolParser, ToolParser, ToolParserError,
 };
 
 use crate::parser::registered;
@@ -29,6 +30,7 @@ pub mod names {
     pub const DEEPSEEK_V41: &str = "deepseek_v41";
     pub const GLM45: &str = "glm45";
     pub const GLM47: &str = "glm47";
+    pub const GRANITE: &str = "granite";
     pub const GRANITE4: &str = "granite4";
     pub const HERMES: &str = "hermes";
     // Matches the Python CLI name `--tool-call-parser internlm`, which Python
@@ -71,6 +73,7 @@ pub(crate) fn register_builtin(registry: &mut ToolParserRegistry) {
         .register(names::DEEPSEEK_V41, DeepSeekV41ToolParser::create)
         .register(names::GLM45, Glm45MoeToolParser::create)
         .register(names::GLM47, Glm47MoeToolParser::create)
+        .register(names::GRANITE, GraniteToolParser::create)
         .register(names::GRANITE4, Granite4ToolParser::create)
         .register(names::HERMES, HermesToolParser::create)
         .register(names::INTERNLM, Internlm2ToolParser::create)
@@ -121,6 +124,7 @@ pub(crate) fn register_builtin(registry: &mut ToolParserRegistry) {
         .auto_by_model_id("glm-4.6", names::GLM45)
         .auto_by_model_id("glm-4.5", names::GLM45)
         .auto_by_model_id("granite-4", names::GRANITE4)
+        .auto_by_model_id("granite-3", names::GRANITE)
         .auto_by_model_id("kimi-k2", names::KIMI_K2)
         .auto_by_model_id("minimax-m3", names::MINIMAX_M3)
         .auto_by_model_id("mm-m3", names::MINIMAX_M3)

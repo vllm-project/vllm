@@ -197,6 +197,18 @@ fn factory_new_resolves_default_patterns() {
         Some(names::GRANITE4)
     );
     assert_eq!(
+        factory.resolve_auto(None, "ibm-granite/granite-3.0-8b-instruct"),
+        Some(names::GRANITE)
+    );
+    assert_eq!(
+        factory.resolve_auto(None, "ibm-granite/granite-3.1-8b-instruct"),
+        Some(names::GRANITE)
+    );
+    assert_eq!(
+        factory.resolve_auto(None, "vllm/granite-20b-functioncalling-FP8-KV"),
+        None
+    );
+    assert_eq!(
         factory.resolve_auto(None, "NousResearch/Hermes-3-Llama-3.1-8B"),
         Some(names::HERMES)
     );
@@ -267,4 +279,26 @@ fn factory_parses_mimo_parameter_tags() {
             serde_json::json!({"query":"\n杭州\n"})
         );
     }
+}
+
+#[test]
+fn factory_parses_granite_tool_calls() {
+    let factory = builtin();
+    let mut parser = factory.create(names::GRANITE, &[], tokenizer()).unwrap();
+    let tool_call = r#"<tool_call> [{"arguments": {"city": "Dallas", "state": "TX"}, "name": "get_current_weather"}]"#;
+    let mut output = ToolParserOutput::default();
+    parser.parse_into(DecodedText::unattributed(tool_call), &mut output).unwrap();
+    output.append(parser.finish().unwrap());
+    let output = output.coalesce();
+
+    assert!(output.normal_text().is_empty());
+    assert_eq!(output.calls().len(), 1);
+    assert_eq!(
+        output.calls()[0].name.as_deref(),
+        Some("get_current_weather")
+    );
+    assert_eq!(
+        output.calls()[0].arguments,
+        r#"{"city": "Dallas", "state": "TX"}"#
+    );
 }
