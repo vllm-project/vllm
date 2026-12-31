@@ -13,6 +13,7 @@ import torch.nn.functional as F
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops import chunk_gated_delta_rule
 from vllm.third_party.flash_linear_attention.ops.chunk_delta_h import (
+    chunk_gated_delta_rule_fwd_h,
     chunk_gated_delta_rule_fwd_kernel_h_blockdim64,
 )
 from vllm.triton_utils import triton
@@ -151,3 +152,33 @@ def test_offset_checkpoint_metadata_reuses_warmed_kernel(monkeypatch):
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     torch.testing.assert_close(snapshots, expected_snapshot, atol=0, rtol=0)
     assert "chunk_gated_delta_rule_fwd_kernel_h_blockdim64" not in compiled
+
+
+@torch.inference_mode()
+def test_chunk_delta_h_many_sequences():
+    """Sequences x heads can exceed the 65535 limit of one CUDA grid dimension."""
+    torch.set_default_device(current_platform.device_type)
+    set_random_seed(0)
+    num_seqs, heads, dim, seq_len = 1024, 64, 16, 2
+    tokens = num_seqs * seq_len
+    k, w, u = (torch.randn(1, tokens, heads, dim) * 0.1 for _ in range(3))
+    g = torch.full((1, tokens, heads), -0.05)
+    h0 = torch.randn(num_seqs, heads, dim, dim) * 0.1
+
+    def final_state(start, end):
+        span = slice(start * seq_len, end * seq_len)
+        return chunk_gated_delta_rule_fwd_h(
+            k[:, span].contiguous(),
+            w[:, span].contiguous(),
+            u[:, span].contiguous(),
+            g=g[:, span].contiguous(),
+            initial_state=h0[start:end].contiguous(),
+            output_final_state=True,
+            cu_seqlens=torch.arange(end - start + 1, dtype=torch.int32) * seq_len,
+        )[2]
+
+    half = num_seqs // 2
+    torch.testing.assert_close(
+        final_state(0, num_seqs),
+        torch.cat([final_state(0, half), final_state(half, num_seqs)]),
+    )

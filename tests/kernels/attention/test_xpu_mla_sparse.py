@@ -169,8 +169,9 @@ def test_bf16_triton_sparse_mla_masked_chunks(device_str, dtype):
     assert torch.allclose(lse[:2], ref_lse[:2], atol=1e-3, rtol=1e-3)
     # A row with no valid key yields zeros (the reference's convention); its
     # lse/max_logits are large-negative finite rather than the reference's
-    # +inf/-inf placeholders, so only the output is compared here.
+    # +inf/-inf placeholders, so only check they are finite.
     assert torch.allclose(out[2], torch.zeros_like(out[2]))
+    assert lse[2].isfinite().all() and max_logits[2].isfinite().all()
 
 
 requires_xpu = pytest.mark.skipif(
@@ -365,6 +366,7 @@ def test_v4_prefill_call_site_passes_attn_sink(monkeypatch):
         compress_ratio=1,
         scale=0.1,
         attn_sink=sink,
+        tp_weights=None,
         topk_indices_buffer=torch.zeros(4, 4, dtype=torch.int32, device="xpu"),
     )
     loc = torch.tensor([0, 4], dtype=torch.int32)
@@ -404,6 +406,20 @@ def test_v4_prefill_call_site_passes_attn_sink(monkeypatch):
     )
     assert seen["attn_sink"] is not None
     assert seen["attn_sink"] is sink
+
+    local_sink = sink[:_H]
+    layer.tp_weights = SimpleNamespace(attn_sink=local_sink)
+    seen.clear()
+    layer._forward_prefill(
+        q,
+        None,
+        None,
+        torch.zeros(1, device="xpu"),
+        torch.empty_like(q),
+        None,
+        swa_metadata,
+    )
+    assert seen["attn_sink"] is local_sink
 
 
 @requires_xpu
