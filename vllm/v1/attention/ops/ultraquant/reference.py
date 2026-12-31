@@ -2,11 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """PyTorch reference for the UltraQuant KV cache format.
 
-Scale is UE8M0 (power of two): after `s = c * absmax` snap
-`s = 2^round(log2(s))` and store one byte. Q is Hadamard-rotated then
+Each group stores one UE8M0 scale byte. Q is Hadamard-rotated then
 cast to FP8 E4M3 before the QK matmul, matching the kernel launcher.
 
-Same FP4 E2M1 grid. `c = 0.156`. No per-token L2 norm. No V rotation.
+Same FP4 E2M1 grid. No per-token L2 norm. No V rotation.
 K is rotated at encode; Q arrives pre-rotated at decode.
 
 This module is the bit-comparison ground truth for the kernels.
@@ -23,7 +22,6 @@ from vllm.v1.attention.ops.ultraquant.format import (
     MIDPOINTS_SORTED,
     SORTED_TO_BITS,
     UE8M0_BIAS,
-    get_constant_c,
 )
 
 _MIDPOINTS_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
@@ -147,7 +145,7 @@ class UltraQuantEncoded:
     Shapes assume input shape `[..., D]`:
     - codes_packed: `[..., D // 2]` uint8 — 2 FP4 nibbles per byte
     - scale_bytes:  `[..., D // GROUP_SIZE]` uint8 — E8M0 byte per group
-    Dequant is `code · 2^(byte - 127)` (`c` is folded into the byte).
+    Dequant is `code · 2^(byte - 127)`.
     """
 
     codes_packed: torch.Tensor  # uint8, [..., D//2]
@@ -167,6 +165,27 @@ class UltraQuantEncoded:
         return s
 
 
+def _dual_exponent_scale(
+    groups: torch.Tensor, absmax: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compare adjacent E2M1 grids, breaking ties toward the coarser one."""
+    # For 3.5 <= absmax / s < 7, larger scales cannot improve on s,
+    # and smaller scales than s/2 clip the maximum too much (RFC #67176).
+    mantissa, exponent = torch.frexp(absmax)
+    exp = (exponent - 3 + (mantissa >= 0.875).int()).clamp(-126, 127)
+    y = groups.abs() / torch.exp2(exp.float()).unsqueeze(-1)
+
+    # In units of s, the fine grid adds 0.25 and 0.75, but loses 4 and 6.
+    # Subtract squared errors before reducing to avoid cancellation at ties.
+    center = torch.where(y < 0.5, 0.25, 0.75)
+    gain = (0.0625 - 0.5 * (y - center).abs()).relu()
+    loss = (2 * y - 7).relu() + (4 * y - 20).relu()
+    use_fine = (loss - gain).sum(-1, dtype=torch.float64) < 0
+    exp = exp - (use_fine & (exp > -126)).int()
+    byte = torch.where(absmax == 0, 0, exp + UE8M0_BIAS)
+    return torch.exp2(exp.float()), byte.to(torch.uint8)
+
+
 def ultraquant_encode(
     x: torch.Tensor,
     *,
@@ -179,7 +198,7 @@ def ultraquant_encode(
     1. Optional Hadamard rotation: `x_rot = x @ H.T`
     2. Reshape to `[..., G, GROUP_SIZE]`.
     3. `absmax = max(|x_rot|)` per group.
-    4. `s_raw = c · absmax`; `s_snapped = 2^round(log2(s_raw))`.
+    4. Minimize group SSE or snap `constant_c * absmax` if specified.
        Zero-amax groups encode byte=0.
     5. `sorted_idx = bucketize(x_g / s_snapped, midpoints)` ∈ [0, 14].
     6. Remap sorted_idx → FP4 E2M1 bit pattern via SORTED_TO_BITS.
@@ -192,19 +211,23 @@ def ultraquant_encode(
         )
     D = x.shape[-1]
     G = D // GROUP_SIZE
-    c = constant_c if constant_c is not None else get_constant_c()
 
     x_f32 = x.to(torch.float32)
     if rotate:
-        H = hadamard_matrix(D, x.device, torch.float32)
-        x_rot = x_f32 @ H.T
-    else:
-        x_rot = x_f32
+        if D <= 0 or D & (D - 1):
+            raise ValueError(f"Hadamard rotation requires power-of-two dim, got {D}")
+        # Match the kernel's FP32 butterfly order at quantization boundaries.
+        for stage in range(D.bit_length() - 1):
+            pairs = x_f32.reshape(*x.shape[:-1], -1, 2, 1 << stage)
+            a, b = pairs.unbind(-2)
+            x_f32 = torch.stack((a + b, a - b), dim=-2) * (2**-0.5)
 
-    x_g = x_rot.reshape(*x.shape[:-1], G, GROUP_SIZE)
-    absmax = x_g.abs().amax(dim=-1, keepdim=True)  # [..., G, 1]
-    s_raw = absmax * c
-    s_snapped, scale_bytes = _ue8m0_snap_tensor(s_raw.squeeze(-1))
+    x_g = x_f32.reshape(*x.shape[:-1], G, GROUP_SIZE)
+    absmax = x_g.abs().amax(dim=-1)
+    if constant_c is None:
+        s_snapped, scale_bytes = _dual_exponent_scale(x_g, absmax)
+    else:
+        s_snapped, scale_bytes = _ue8m0_snap_tensor(absmax * constant_c)
     s_snapped = s_snapped.unsqueeze(-1)  # [..., G, 1]
     s_for_div = torch.where(s_snapped == 0, torch.ones_like(s_snapped), s_snapped)
 

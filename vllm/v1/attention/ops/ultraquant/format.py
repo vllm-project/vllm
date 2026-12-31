@@ -3,7 +3,7 @@
 """FP4 codepoint + UE8M0 scale constants for the UltraQuant KV cache.
 
 K/V codes are FP4 E2M1. Per-group scales are UE8M0 (one byte, a power of
-two): `s = 2^round(log2(c · absmax))` with `c = 0.156`. Decode
+two), chosen to minimize group reconstruction error by default. Decode
 consumes Q as FP8 E4M3 so scaled F8F6F4 MFMA can run natively on CDNA4.
 
 AoS slot layout (group_size=32), per (token, head):
@@ -99,7 +99,7 @@ elements along K. Other group sizes would force a fallback to plain MFMA
 + accumulator-side scale multiply (no hardware fast-path)."""
 
 DEFAULT_CONSTANT_C: float = 0.156
-"""MSE-optimal scale constant; `s_raw = c * absmax`, then UE8M0-snapped."""
+"""Legacy fixed-scale override; `s_raw = c * absmax`, then UE8M0-snapped."""
 
 
 def get_constant_c() -> float:
@@ -113,7 +113,7 @@ def get_group_size() -> int:
 
 
 # ── Scale encoding ────────────────────────────────────────────────────────
-# Per-group scale `s = pow2_round(c · absmax)` stored as the E8M0 byte;
+# Per-group power-of-two scale `s` stored as the E8M0 byte;
 # codebook is the raw FP4 grid {0, ±0.5, ..., ±6}; dequant = code · s.
 
 

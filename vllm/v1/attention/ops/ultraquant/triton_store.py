@@ -4,8 +4,7 @@
 
 Per-token, per-head, per-group-of-32 the kernel computes:
 
-    s_raw = c * absmax(group)            # c = 0.156 by default
-    s     = 2^round(log2(s_raw))         # UE8M0 snap (power of 2)
+    s     = minimum-error UE8M0 scale (or snapped c * absmax if supplied)
     code  = quantize_to_fp4(group / s)   # OCP E2M1, 4 bits/elt
 
 and stores `code` as packed nibbles + `s` as a single UE8M0 byte per
@@ -27,7 +26,6 @@ from vllm.v1.attention.ops.ultraquant.format import (
     MIDPOINTS_SORTED,
     SORTED_TO_BITS,
     UE8M0_BIAS,
-    get_constant_c,
     get_group_size,
     k_scales_offset,
     n_groups,
@@ -83,6 +81,73 @@ def _get_sorted_to_bits_tensor(device: torch.device) -> torch.Tensor:
 # ═══════════════════════════════════════════════════════════════════════════
 # Triton kernel
 # ═══════════════════════════════════════════════════════════════════════════
+
+
+@triton.jit
+def _quantize_groups(
+    x,
+    Midpoints_ptr,
+    SortedToBits_ptr,
+    FP4_C: tl.constexpr,
+    BIAS: tl.constexpr,
+    CONST_TABLES: tl.constexpr,
+    ROTATED: tl.constexpr,
+):
+    amax = tl.max(tl.abs(x), axis=1)
+    if FP4_C is None:
+        # Select s with 3.5 <= amax / s < 7 using the FP32 exponent and
+        # the top two fraction bits (significand >= 1.75). Avoid log2
+        # rounding across the boundary just below a multiple of 7.
+        bits = amax.to(tl.int32, bitcast=True)
+        exp = (bits >> 23) - 129 + ((bits & 0x600000) == 0x600000).to(tl.int32)
+        exp = tl.maximum(exp, -126)
+        inv = ((BIAS - exp) << 23).to(tl.float32, bitcast=True)
+        norm = x * inv[:, None]
+
+        # SSE(s/2) - SSE(s), divided by s**2 (see #67176). Only the
+        # extra fine levels 0.25, 0.75 and coarse levels 4, 6 differ.
+        y = tl.abs(norm)
+        center = tl.where(y < 0.5, 0.25, 0.75)
+        gain = tl.maximum(0.0625 - 0.5 * tl.abs(y - center), 0.0)
+        # Above 5, even the loss to level 4 already outweighs all 31
+        # possible gains (at most 1/16 each), so omit the correction for 6.
+        diff = tl.maximum(2.0 * y - 7.0, 0.0) - gain
+        if ROTATED:
+            # The smallest nonzero gain step is half an FP32 ulp at
+            # 1/8, i.e. 2**-27. Fixed point preserves ties across reduction
+            # orders. Each term fits int32, but 32 of them need int64.
+            units = (diff * (2.0**27)).to(tl.int32)
+            delta = tl.sum(units, axis=1, dtype=tl.int64)
+        else:
+            # Raw FP16/BF16 has enough trailing zeros for an exact FP32 sum.
+            delta = tl.sum(diff, axis=1)
+        fine = (delta < 0.0) & (exp > -126)
+        exp = exp - fine.to(tl.int32)
+        norm = tl.where(fine[:, None], norm * 2.0, norm)
+    else:
+        raw = amax * tl.cast(FP4_C, tl.float32)
+        valid = (raw > 0.0) & (raw < float("inf"))
+        safe = tl.where(valid, raw, 1.0)
+        exp = tl.floor(tl.log2(safe) + 0.5).to(tl.int32)
+        exp = tl.maximum(-126, tl.minimum(127, exp))
+        norm = tl.where(valid[:, None], x / tl.exp2(exp.to(tl.float32))[:, None], 0.0)
+        amax = tl.where(valid, amax, 0.0)
+    byte = tl.where(amax == 0.0, 0, exp + BIAS).to(tl.uint8)
+    if CONST_TABLES:
+        # Count positive midpoints. Bucketize rounds exact ties down,
+        # so negative inputs must include equality in the magnitude test.
+        mag = tl.abs(norm).to(tl.int32, bitcast=True) + (norm < 0).to(tl.int32)
+        magnitude = mag.to(tl.float32, bitcast=True)
+        code = tl.full(x.shape, 0, tl.int32)
+        for i in tl.static_range(7, 14):
+            code += (magnitude > _MIDPOINTS_C.value[i]).to(tl.int32)
+        bits = tl.where((norm < 0) & (code != 0), code | 8, code)
+    else:
+        idx = tl.full(x.shape, 0, tl.int32)
+        for i in tl.static_range(14):
+            idx += (norm > tl.load(Midpoints_ptr + i)).to(tl.int32)
+        bits = tl.load(SortedToBits_ptr + idx)
+    return bits, byte
 
 
 @triton.jit
@@ -157,46 +222,18 @@ def _ultraquant_store_kernel(
         k_rot = (_sign * k_rot + _pval) * INV_SQRT2
     k_rot = tl.where(d_mask, k_rot, 0.0)
 
-    # 2. Per-group absmax.
+    # Normalize each group and quantize to FP4.
     k_g = tl.reshape(k_rot, [N_GROUPS_C, GROUP_SIZE_C])
-    k_absmax = tl.max(tl.abs(k_g), axis=1)  # [N_GROUPS]
-    k_is_zero = k_absmax == 0.0
-
-    # 3. UE8M0 snap: s_raw = c * absmax; exp = round(log2(s_raw));
-    #    divisor = 2^exp (c folded in). Zero groups write byte=0.
-    k_s_raw = k_absmax * tl.cast(FP4_C, tl.float32)
-    k_s_safe = tl.where(k_is_zero, 1.0, k_s_raw)
-    k_log2 = tl.log2(k_s_safe)
-    k_exp = tl.cast(tl.floor(k_log2 + 0.5), tl.int32)  # round-half-up
-    k_s_snapped = tl.exp2(tl.cast(k_exp, tl.float32))
-    k_s_div = tl.where(k_is_zero, 1.0, k_s_snapped)
-
-    # 4. Normalize + snap to sorted FP4 idx via 14 sequential tl.where (`>` for
-    #    bucketize(right=False) parity with the reference).
-    k_norm = k_g / k_s_div[:, None]
-    k_sorted = tl.zeros([N_GROUPS_C, GROUP_SIZE_C], dtype=tl.int32)
-    for i in tl.static_range(14):
-        mid = _MIDPOINTS_C.value[i] if CONST_TABLES else tl.load(Midpoints_ptr + i)
-        k_sorted += tl.where(k_norm > mid, 1, 0)
-    k_sorted = tl.where(k_is_zero[:, None], 7, k_sorted)
-
-    # 5. Remap sorted idx → FP4 E2M1 bit pattern.
-    if CONST_TABLES:
-        k_bits = tl.where(k_sorted < 7, 15 - k_sorted, k_sorted - 7)
-    else:
-        k_bits = tl.load(SortedToBits_ptr + k_sorted)
-
-    # 6. Pack pairs of 4-bit codes into uint8 bytes.
+    k_bits, k_byte = _quantize_groups(
+        k_g, Midpoints_ptr, SortedToBits_ptr, FP4_C, UE8M0_BIAS_C, CONST_TABLES, True
+    )
     k_bits_flat = tl.reshape(k_bits, [HEAD_DIM])
     k_pairs = tl.reshape(k_bits_flat, [HEAD_DIM // 2, 2])
     k_packed = tl.sum((k_pairs & 0xF) << shifts_4[None, :], axis=1).to(tl.uint8)
     k_code_addrs = k_code_base + tl.arange(0, HEAD_DIM // 2)
     tl.store(KV_cache_ptr + k_code_addrs, k_packed)
 
-    # 7. Store K scales as E8M0 bytes (one per group). Zero-amax groups
-    #    write byte=0 (zero sentinel).
-    k_byte = tl.where(k_is_zero, 0, k_exp + UE8M0_BIAS_C)
-    k_byte = tl.where((k_byte < 0) | (k_byte > 255), 0, k_byte).to(tl.uint8)
+    # Store one E8M0 byte per group, with zero reserved for zero groups.
     k_scale_addrs = k_scale_base + g_offs
     tl.store(KV_cache_ptr + k_scale_addrs, k_byte)
 
@@ -205,35 +242,15 @@ def _ultraquant_store_kernel(
     v_raw = tl.where(d_mask, v_raw, 0.0)
 
     v_g = tl.reshape(v_raw, [N_GROUPS_C, GROUP_SIZE_C])
-    v_absmax = tl.max(tl.abs(v_g), axis=1)
-    v_is_zero = v_absmax == 0.0
-
-    v_s_raw = v_absmax * tl.cast(FP4_C, tl.float32)
-    v_s_safe = tl.where(v_is_zero, 1.0, v_s_raw)
-    v_log2 = tl.log2(v_s_safe)
-    v_exp = tl.cast(tl.floor(v_log2 + 0.5), tl.int32)
-    v_s_snapped = tl.exp2(tl.cast(v_exp, tl.float32))
-    v_s_div = tl.where(v_is_zero, 1.0, v_s_snapped)
-
-    v_norm = v_g / v_s_div[:, None]
-    v_sorted = tl.zeros([N_GROUPS_C, GROUP_SIZE_C], dtype=tl.int32)
-    for i in tl.static_range(14):
-        mid = _MIDPOINTS_C.value[i] if CONST_TABLES else tl.load(Midpoints_ptr + i)
-        v_sorted += tl.where(v_norm > mid, 1, 0)
-    v_sorted = tl.where(v_is_zero[:, None], 7, v_sorted)
-
-    if CONST_TABLES:
-        v_bits = tl.where(v_sorted < 7, 15 - v_sorted, v_sorted - 7)
-    else:
-        v_bits = tl.load(SortedToBits_ptr + v_sorted)
+    v_bits, v_byte = _quantize_groups(
+        v_g, Midpoints_ptr, SortedToBits_ptr, FP4_C, UE8M0_BIAS_C, CONST_TABLES, False
+    )
     v_bits_flat = tl.reshape(v_bits, [HEAD_DIM])
     v_pairs = tl.reshape(v_bits_flat, [HEAD_DIM // 2, 2])
     v_packed = tl.sum((v_pairs & 0xF) << shifts_4[None, :], axis=1).to(tl.uint8)
     v_code_addrs = v_code_base + tl.arange(0, HEAD_DIM // 2)
     tl.store(KV_cache_ptr + v_code_addrs, v_packed)
 
-    v_byte = tl.where(v_is_zero, 0, v_exp + UE8M0_BIAS_C)
-    v_byte = tl.where((v_byte < 0) | (v_byte > 255), 0, v_byte).to(tl.uint8)
     v_scale_addrs = v_scale_base + g_offs
     tl.store(KV_cache_ptr + v_scale_addrs, v_byte)
 
@@ -300,8 +317,6 @@ def ultraquant_store(
     stride_pos = kv_cache.stride(1)
     stride_head = kv_cache.stride(2)
 
-    c = constant_c if constant_c is not None else get_constant_c()
-
     _ensure_const_tables()
     grid = (NH,)
     _ultraquant_store_kernel[grid](
@@ -324,7 +339,7 @@ def ultraquant_store(
         K_SCALES_OFFSET=K_SCALES_OFFSET,
         V_CODES_OFFSET=V_CODES_OFFSET,
         V_SCALES_OFFSET=V_SCALES_OFFSET,
-        FP4_C=c,
+        FP4_C=constant_c,
         UE8M0_BIAS_C=UE8M0_BIAS,
         CONST_TABLES=1,
         num_warps=4,
