@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 
 import pytest
 
@@ -64,15 +64,13 @@ class _ExternalFIFOPolicy(CachePolicy):
 
     def insert(
         self,
-        keys: Sequence[OffloadKey],
-        chunks: Sequence[ChunkStatus],
-        positions: Mapping[OffloadKey, int],
+        key: OffloadKey,
+        chunk: ChunkStatus,
+        position: int | None,
         req_context: ReqContext,
     ) -> None:
-        del positions, req_context
-        for key, chunk in zip(keys, chunks):
-            self.inserted_retained.append((key, chunk.retained))
-            self.chunks[key] = chunk
+        self.inserted_retained.append((key, chunk.retained))
+        self.chunks[key] = chunk
 
     def remove(self, key: OffloadKey) -> None:
         self.chunks.pop(key, None)
