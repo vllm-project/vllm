@@ -82,6 +82,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
     _ConnectorMetricName,
+    _TransferMetricName,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     scheduler as scheduler_module,
@@ -5800,6 +5801,28 @@ def test_results_reported_before_a_read_add_up(request_runner):
     assert reported is not None
     assert reported.reduce()[_ConnectorMetricName.ALLOCATION_FAILURE] == 2
     assert runner.manager.on_step_end.call_count == 2
+
+
+@pytest.mark.cpu_test
+def test_scheduler_preserves_transfer_samples_across_steps_and_reads():
+    _, new_scheduler = _chunked_local_tier()
+    scheduler = new_scheduler()
+    for size in (8, 0, 16):
+        meta = OffloadingWorkerMetadata()
+        meta.transfer_stats.observe_histogram(_TransferMetricName.LOAD_SIZE, size)
+        scheduler.update_connector_output(
+            KVConnectorOutput(kv_connector_worker_meta=meta)
+        )
+
+    reported = scheduler.get_stats()
+    assert reported is not None
+
+    _, values = reported.metric_sections()
+    assert values[_TransferMetricName.LOAD_SIZE] == {(): [8, 0, 16]}
+    fresh = scheduler.get_stats()
+    assert fresh is not None
+    _, current = fresh.metric_sections()
+    assert _TransferMetricName.LOAD_SIZE not in current
 
 
 def test_step_without_transfers_asks_the_manager_once(request_runner):

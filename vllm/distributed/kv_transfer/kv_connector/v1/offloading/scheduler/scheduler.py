@@ -35,7 +35,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
     _ConnectorMetricName,
-    _TransferMetricName,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.events import (
     OffloadingEventsTracker,
@@ -2867,35 +2866,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     "KV offloading enabled: all %d workers ready",
                     self.config.num_workers,
                 )
-        if not meta.transfer_stats.is_empty():
-            transfer_stats = OffloadingConnectorStats()
-            if not meta.transfer_stats.load.is_empty():
-                transfer_stats.increase_counter(
-                    _TransferMetricName.LOAD_BYTES,
-                    meta.transfer_stats.load.bytes,
-                )
-                transfer_stats.increase_counter(
-                    _TransferMetricName.LOAD_TIME,
-                    meta.transfer_stats.load.time,
-                )
-                for size in meta.transfer_stats.load.sizes:
-                    transfer_stats.observe_histogram(
-                        _TransferMetricName.LOAD_SIZE, size
-                    )
-            if not meta.transfer_stats.store.is_empty():
-                transfer_stats.increase_counter(
-                    _TransferMetricName.STORE_BYTES,
-                    meta.transfer_stats.store.bytes,
-                )
-                transfer_stats.increase_counter(
-                    _TransferMetricName.STORE_TIME,
-                    meta.transfer_stats.store.time,
-                )
-                for size in meta.transfer_stats.store.sizes:
-                    transfer_stats.observe_histogram(
-                        _TransferMetricName.STORE_SIZE, size
-                    )
-            self._connector_stats.aggregate(transfer_stats)
+        self._connector_stats.aggregate(meta.transfer_stats)
 
         transfers: list[CompletedTransfer] = []
         done_req_ids: list[ReqId] = []
