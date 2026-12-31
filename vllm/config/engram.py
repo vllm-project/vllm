@@ -67,8 +67,8 @@ class EngramConfig:
     rows' aligned blocks with O_DIRECT, bypassing the page cache, on
     disk_offload_threads threads; io_uring needs a kernel and a seccomp profile
     that allow it (Docker's default profile does not). "buffered" reads through
-    the page cache. "auto" picks io_uring, then pread, then buffered when the
-    checkpoint files cannot be opened with O_DIRECT."""
+    the page cache. "auto" picks io_uring, or buffered when io_uring or
+    O_DIRECT is unavailable."""
 
     disk_offload_threads: int = 16
     """Reader threads for the O_DIRECT disk_offload readers."""

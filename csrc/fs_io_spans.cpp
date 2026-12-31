@@ -11,6 +11,7 @@
 //             every ring (READ_FIXED), many reads per io_uring_enter. Raw
 //             syscalls, no liburing.
 //   pread:    the same extents read with pread(2) by the worker threads.
+// The caller picks the backend; setting up io_uring fails where it is blocked.
 // A read small enough for one ring runs on the calling thread only, so short
 // decode steps do not wake the pool.
 
@@ -41,6 +42,9 @@
 namespace {
 
 constexpr int64_t kMaxExtentBytes = 64 << 10;
+// Smallest read, even on files that allow 512 B: NVMe drives are built around
+// 4 KiB pages and can be slower at 512 B.
+constexpr int64_t kMinBlockBytes = 4096;
 constexpr int kMaxThreads = 64;
 constexpr int kFdShift = 40;     // block key = fd << 40 | block index
 constexpr int kPieceShift = 30;  // io_uring registers buffers of <= 1 GiB
@@ -54,16 +58,17 @@ struct Extent {
   int64_t fsize;    // file size (the last block may be partial)
 };
 
-// O_DIRECT offset alignment of an open file, 4096 when the kernel cannot say.
+// Block size for O_DIRECT reads of an open file: kMinBlockBytes, or the file's
+// offset alignment if that is larger.
 int64_t dio_align(int fd) {
 #if defined(STATX_DIOALIGN)
   struct statx stx;
   if (syscall(__NR_statx, fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &stx) == 0 &&
       (stx.stx_mask & STATX_DIOALIGN) && stx.stx_dio_offset_align > 0) {
-    return stx.stx_dio_offset_align;
+    return std::max<int64_t>(kMinBlockBytes, stx.stx_dio_offset_align);
   }
 #endif
-  return 4096;
+  return kMinBlockBytes;
 }
 
 struct Ring {
@@ -179,7 +184,7 @@ int64_t pread_extents(const Extent* ext, int64_t e0, int64_t e1, uint8_t* stage,
 
 class SpanReader {
  public:
-  // Returns 0, or -errno when neither backend can be set up.
+  // Returns 0, or -errno when the requested backend cannot be set up.
   int init(int threads, int queue_depth, bool use_io_uring) {
     threads_ = threads;
     queue_depth_ = queue_depth;
@@ -189,7 +194,12 @@ class SpanReader {
       rings_.resize(threads);
       int rc = 0;
       for (int t = 0; t < threads && rc == 0; t++) rc = rings_[t].init(depth);
-      if (rc != 0) rings_.clear();  // fall back to pread
+      if (rc != 0) {
+        for (auto& r : rings_) {
+          if (r.fd >= 0) close(r.fd);
+        }
+        return rc;
+      }
     }
     // Allocate before starting the pool: on failure the caller deletes the
     // reader, which must not happen while detached workers wait on it.
@@ -208,7 +218,7 @@ class SpanReader {
                int64_t length, uint8_t* out) {
     std::lock_guard<std::mutex> guard(read_mu_);
     if (n == 0) return 0;
-    int64_t blk = 512;
+    int64_t blk = kMinBlockBytes;
     std::unordered_map<int, int64_t> fsize;
     for (int64_t i = 0; i < n; i++) {
       const int fd = static_cast<int>(fds[i]);

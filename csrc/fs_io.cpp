@@ -393,8 +393,9 @@ static PyMethodDef fs_io_C_methods[] = {
      "                use_io_uring: bool = True) -> str\n"
      "\n"
      "Set up the process-wide span reader once and return its backend, "
-     "'io_uring' or 'pread' (when io_uring cannot be set up, e.g. under a "
-     "seccomp profile that blocks it). Later calls return the backend."},
+     "'io_uring' or 'pread'. Raises OSError when io_uring is requested but "
+     "cannot be set up, e.g. under a seccomp profile that blocks it. Later "
+     "calls return the existing reader's backend."},
     {"batch_read_spans", batch_read_spans, METH_VARARGS,
      "batch_read_spans(fds: int64 buffer, offsets: int64 buffer,\n"
      "                 length: int, out: writable buffer) -> None\n"
