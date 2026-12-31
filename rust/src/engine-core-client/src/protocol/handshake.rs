@@ -222,9 +222,6 @@ impl EngineCoreReadyResponse {
         let width = self
             .prompt_embeds_size
             .ok_or_else(|| "the engine was not started with --enable-prompt-embeds".to_string())?;
-        if self.dtype != ModelDtype::BFloat16 {
-            return Err("the model dtype must be bfloat16".to_string());
-        }
         if hidden != width {
             return Err(format!(
                 "hidden_size {hidden} does not match the model's {width}"
