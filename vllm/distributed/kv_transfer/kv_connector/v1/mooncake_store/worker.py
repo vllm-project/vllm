@@ -1563,6 +1563,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         load_get_start = time.perf_counter()
         try:
             remaining_blocks = list(block_id_list_c)
+            load_event = req_meta.load_event
             for (
                 batch_keys,
                 batch_addrs,
@@ -1578,8 +1579,10 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                 load_get_start = time.perf_counter()
                 if self.staging is not None:
                     res = self.staging.get(
-                        batch_keys, batch_addrs, batch_sizes, req_meta.load_event
+                        batch_keys, batch_addrs, batch_sizes, load_event
                     )
+                    # The first get waited for it; later steps re-record it.
+                    load_event = None
                 else:
                     res = self.store_service.get(batch_keys, batch_addrs, batch_sizes)
                 if tiers_by_key is not None:

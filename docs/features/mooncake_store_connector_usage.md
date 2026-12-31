@@ -505,11 +505,15 @@ reset waits at most 60 seconds.
 - `host_staging_bytes` (int): Pinned host memory, in bytes, that each transfer
   thread uses to stage KV data between Mooncake and the GPU. Mooncake then copies
   host to host, so its synchronous `cudaMemcpy` no longer stalls kernel launches,
-  at the cost of lower bandwidth for a single load. Set to `0` to disable.
+  at the cost of lower bandwidth for a single load. Set to `0` to disable;
+  the minimum positive value is `512`. A key larger than `host_staging_bytes // 2`
+  is transferred directly, without staging.
   Default: `536870912` (512 MiB) in `embedded` mode with `protocol: "tcp"` on CUDA
   GPUs without NVLink-C2C. It is `0` on GPUs with NVLink-C2C (GB200, GB300), with
   RDMA or other protocols, `standalone-store` mode, `custom_mem_pool` or
-  `reuse_pd_transfer_engine`; a positive value enables staging there too. Each rank
+  `reuse_pd_transfer_engine`; a positive value enables staging there too. Staging
+  turns itself off when a KV cache group resides in host memory and, unless the
+  value is set explicitly, when the CUDA driver lacks `cuMemcpyBatchAsync`. Each rank
   pins `host_staging_bytes` per load thread (`VLLM_MOONCAKE_LOAD_RECV_THREADS`,
   default 1), plus once more if it saves to the Store: 1 GiB with the defaults.
 

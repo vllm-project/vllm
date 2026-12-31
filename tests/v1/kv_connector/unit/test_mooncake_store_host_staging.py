@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from tests.v1.kv_connector.unit.test_mooncake_store_worker import (
+    _DISK_OFFLOAD_BUDGET_FOR_SPLIT,
     _make_bare_worker,
     _make_load_req,
     _make_store_recving_thread,
@@ -137,7 +138,7 @@ def test_staging_stays_off_without_batch_memcpy(monkeypatch):
     monkeypatch.setattr(
         drv, "cuGetProcAddress", lambda *_: (drv.CUresult.CUDA_SUCCESS, 0, None)
     )
-    with pytest.raises(RuntimeError, match="cuMemcpyBatchAsync"):
+    with pytest.raises(RuntimeError, match="cuMemcpyBatchAsync.*ptr=0"):
         cuda_mem_ops.ensure_batch_memcpy()
     assert _resolve(monkeypatch) == 0
 
@@ -148,6 +149,24 @@ def test_batch_memcpy_of_nothing_is_a_noop(monkeypatch):
     monkeypatch.setattr(cuda_mem_ops, "_max_batch_descriptors", 0)
     empty = np.array([], dtype=np.uint64)
     cuda_mem_ops.batch_memcpy(empty, empty, empty, MagicMock(cuda_stream=0), 1)
+    fn.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "sizes",
+    [
+        np.ones(3, dtype=np.uint64),
+        np.ones(2, dtype=np.int64),
+        np.ones(4, dtype=np.uint64)[::2],
+    ],
+    ids=["length", "dtype", "strided"],
+)
+def test_batch_memcpy_rejects_arrays_the_driver_would_misread(monkeypatch, sizes):
+    fn = MagicMock()
+    monkeypatch.setattr(cuda_mem_ops, "_batch_memcpy", (fn, 1))
+    addrs = np.ones(2, dtype=np.uint64)
+    with pytest.raises(AssertionError):
+        cuda_mem_ops.batch_memcpy(addrs, addrs, sizes, MagicMock(cuda_stream=0), 1)
     fn.assert_not_called()
 
 
@@ -205,7 +224,8 @@ class _FakeStore:
                 continue
             offset = 0
             for a, n in zip(key_addrs, key_sizes):
-                ctypes.memmove(a, data[offset : offset + n], n)
+                piece = data[offset : offset + n]
+                ctypes.memmove(a, piece, len(piece))
                 offset += n
             results.append(len(data))
         return results
@@ -239,6 +259,19 @@ def _cpu_staging(monkeypatch, store: _FakeStore, buffer_bytes: int, log: list):
 
     monkeypatch.setattr(host_staging, "batch_memcpy", fake_batch_memcpy)
     return staging
+
+
+def _record_copies(monkeypatch) -> list[list[tuple[int, int]]]:
+    """Record the `(dst, size)` ranges of every batch copy."""
+    copies: list[list[tuple[int, int]]] = []
+    copy = host_staging.batch_memcpy
+
+    def recording_copy(dsts, srcs, sizes, *args):
+        copies.append(list(zip(dsts.tolist(), sizes.tolist())))
+        copy(dsts, srcs, sizes, *args)
+
+    monkeypatch.setattr(host_staging, "batch_memcpy", recording_copy)
+    return copies
 
 
 def _staging_ranges(staging):
@@ -321,6 +354,92 @@ def test_staged_get_orders_copies_and_buffer_reuse(monkeypatch):
     ]  # fmt: skip
 
 
+@pytest.mark.parametrize(
+    "oversized_middle, expected",
+    [
+        (
+            False,
+            [
+                # Buffer 1 fills while buffer 0 is stored, and so on.
+                ("copy", 1), ("record", 0), ("copy", 1), ("record", 1),
+                ("sync", 0), ("put", ["a"]),
+                # Buffer 0 is refilled only after the store has read it.
+                ("copy", 1), ("record", 0), ("sync", 1), ("put", ["b"]),
+                ("sync", 0), ("put", ["c"]), ("drain",),
+            ],
+        ),
+        (
+            True,
+            [
+                ("copy", 1), ("record", 0), ("sync", 0), ("put", ["a"]),
+                ("copy", 1), ("record", 0), ("put", ["b"]),
+                ("sync", 0), ("put", ["c"]), ("drain",),
+            ],
+        ),
+    ],
+)  # fmt: skip
+def test_staged_put_orders_copies_and_buffer_reuse(
+    monkeypatch, oversized_middle, expected
+):
+    store, log = _FakeStore(), []
+    staging = _cpu_staging(monkeypatch, store, A, log)
+    _, addrs, sizes = _device_pieces(3, [A, A])
+    for k in (0, 2) if oversized_middle else range(3):
+        addrs[k], sizes[k] = addrs[k][:1], sizes[k][:1]
+    data = [_read(a, s) for a, s in zip(addrs, sizes)]
+    store_put = store.batch_put_from_multi_buffers
+
+    def logged_put(keys, *args):
+        log.append(("put", keys))
+        return store_put(keys, *args)
+
+    store.batch_put_from_multi_buffers = logged_put
+
+    assert staging.put(["a", "b", "c"], addrs, sizes, SimpleNamespace()) == [0] * 3
+    assert log == expected
+    assert [store.objects[k] for k in "abc"] == data
+
+
+def test_shards_sharing_a_device_piece_write_it_once(monkeypatch):
+    """Mamba2 Store shards finer than a rank repeat its replicated B/C pieces.
+    One batch copy must not write them twice, but every shard stores them."""
+    store = _FakeStore()
+    staging = _cpu_staging(monkeypatch, store, 4 * A, [])
+    copies = _record_copies(monkeypatch)
+    memory = torch.randint(0, 256, (5 * 64,), dtype=torch.uint8)
+    own0, own1, shared, tail0, tail1 = (memory.data_ptr() + 64 * i for i in range(5))
+    addrs = [[own0, shared, tail0], [own1, shared, tail1]]
+    sizes = [[64, 32, 64]] * 2
+    expected = [_read(a, s) for a, s in zip(addrs, sizes)]
+
+    assert staging.put(["s0", "s1"], addrs, sizes, SimpleNamespace()) == [0, 0]
+    assert [store.objects[k] for k in ("s0", "s1")] == expected
+    assert [len(c) for c in copies] == [6]
+
+    copies.clear()
+    memory.zero_()
+    assert staging.get(["s0", "s1"], addrs, sizes) == [160, 160]
+    assert copies == [[(own0, 64), (shared, 32), (tail0, 64), (own1, 64), (tail1, 64)]]
+    # tail1 follows the skipped piece and still gets its own bytes.
+    assert [_read(a, s) for a, s in zip(addrs, sizes)] == expected
+
+
+@pytest.mark.parametrize("read_bytes", [0, A // 2])
+def test_staged_get_fails_a_short_read_without_copying_it(monkeypatch, read_bytes):
+    store = _FakeStore()
+    staging = _cpu_staging(monkeypatch, store, 2 * A, [])
+    memory, addrs, sizes = _device_pieces(2, [A])
+    store.objects = {"old": b"\x01" * A, "ok": b"\x02" * A}
+    store.objects["short"] = b"\x03" * read_bytes
+    assert staging.get(["old"], addrs[:1], sizes[:1]) == [A]
+    memory.fill_(7)
+
+    # "short" reuses the slot that still holds the bytes of "old".
+    assert staging.get(["short", "ok"], addrs, sizes) == [-1, A]
+    assert _read(addrs[0], sizes[0]) == b"\x07" * A
+    assert _read(addrs[1], sizes[1]) == b"\x02" * A
+
+
 def test_staged_get_copies_only_found_keys(monkeypatch):
     store, log = _FakeStore(), []
     staging = _cpu_staging(monkeypatch, store, 4 * A, log)
@@ -354,6 +473,22 @@ def test_staged_transfer_moves_an_oversized_key_directly(monkeypatch):
     assert staging.get(keys, addrs, sizes) == [A, 2 * A + 1, A]
     assert _read(addrs[1], sizes[1]) == expected[1]
     assert _read(addrs[0], sizes[0]) == expected[0][:A]
+
+
+def test_staged_get_waits_once_before_oversized_keys(monkeypatch):
+    store, log = _FakeStore(), []
+    staging = _cpu_staging(monkeypatch, store, A, log)
+    warning_once = MagicMock()
+    monkeypatch.setattr(host_staging.logger, "warning_once", warning_once)
+    _, addrs, sizes = _device_pieces(3, [2 * A])
+    store.objects = {k: b"\x01" * 2 * A for k in "abc"}
+    ready = MagicMock()
+
+    assert staging.get(["a", "b", "c"], addrs, sizes, ready) == [2 * A] * 3
+
+    ready.synchronize.assert_called_once_with()
+    assert log == [("wait", ready), ("drain",)]
+    assert warning_once.call_args.args[1:] == (2 * A, A)
 
 
 def test_staged_put_splits_group_ids_per_batch(monkeypatch):
@@ -392,21 +527,23 @@ def test_staged_transfer_drains_the_stream_when_a_copy_raises(monkeypatch, op):
     """A copy that fails half-way may have queued DMA that no event covers."""
     store, log = _FakeStore(), []
     staging = _cpu_staging(monkeypatch, store, A, log)
-    _, addrs, sizes = _device_pieces(2, [A])
-    store.objects = {k: b"\x01" * A for k in "ab"}
+    _, addrs, sizes = _device_pieces(3, [A])
+    store.objects = {k: b"\x01" * A for k in "abc"}
+    # The last copy fails after earlier keys were transferred.
     monkeypatch.setattr(
         host_staging,
         "batch_memcpy",
-        MagicMock(side_effect=[None, RuntimeError("boom")]),
+        MagicMock(side_effect=[None, None, RuntimeError("boom")]),
     )
-    config = SimpleNamespace(group_ids=["g0", "g1"])
+    config = SimpleNamespace(group_ids=["g0", "g1", "g2"])
     args = (config,) if op == "put" else ()
 
     with pytest.raises(RuntimeError, match="boom"):
-        getattr(staging, op)(["a", "b"], addrs, sizes, *args)
+        getattr(staging, op)(["a", "b", "c"], addrs, sizes, *args)
 
+    assert store.calls
     assert log[-1] == ("drain",)
-    assert config.group_ids == ["g0", "g1"]
+    assert config.group_ids == ["g0", "g1", "g2"]
 
 
 def test_staged_put_cleans_up_when_the_store_raises(monkeypatch):
@@ -422,19 +559,83 @@ def test_staged_put_cleans_up_when_the_store_raises(monkeypatch):
     assert config.group_ids == ["g0", "g1"]
 
 
+def test_staged_put_keeps_results_stored_before_the_store_raises(monkeypatch):
+    store, log = _FakeStore(), []
+    staging = _cpu_staging(monkeypatch, store, 2 * A, log)
+    _, addrs, sizes = _device_pieces(5, [A])
+    group_ids = [f"g{i}" for i in range(5)]
+    config = SimpleNamespace(group_ids=group_ids)
+    no_handle = mooncake_store_worker.MOONCAKE_NO_AVAILABLE_HANDLE
+    store.batch_put_from_multi_buffers = MagicMock(
+        side_effect=[[0, no_handle], RuntimeError("boom")]
+    )
+
+    results = staging.put([f"k{i}" for i in range(5)], addrs, sizes, config)
+
+    assert results == [0, no_handle, -1, -1, -1]
+    assert store.batch_put_from_multi_buffers.call_count == 2
+    assert log[-1] == ("drain",)
+    assert config.group_ids is group_ids
+
+
+@pytest.mark.parametrize(
+    "failure, unregister_ret, unpinned, retained",
+    [
+        ("register", 0, [0, 1], []),
+        # Mooncake may still use buffer 0, so it stays pinned and mapped.
+        ("register", -1, [1], [0]),
+        ("pin", 0, [0], []),
+    ],
+)
+def test_failed_init_releases_the_buffers(
+    monkeypatch, failure, unregister_ret, unpinned, retained
+):
+    """Buffer 1 fails after buffer 0 was pinned and registered."""
+    buffers = [torch.zeros(A, dtype=torch.int8) for _ in range(2)]
+    addrs = [buffer.data_ptr() for buffer in buffers]
+    store, unpin = MagicMock(), MagicMock()
+    store.register_buffer.side_effect = [0, -1]
+    store.unregister_buffer.return_value = unregister_ret
+    pin_error = RuntimeError("pin") if failure == "pin" else None
+    kept: list[torch.Tensor] = []
+    monkeypatch.setattr(host_staging, "_RETAINED_BUFFERS", kept)
+    monkeypatch.setattr(host_staging, "ensure_batch_memcpy", lambda: None)
+    monkeypatch.setattr(
+        host_staging, "alloc_host_buffer", MagicMock(side_effect=buffers)
+    )
+    monkeypatch.setattr(
+        host_staging, "pin_tensor", MagicMock(side_effect=[None, pin_error])
+    )
+    monkeypatch.setattr(host_staging, "unpin_tensor", unpin)
+
+    match = "host_staging_bytes" if failure == "pin" else "register_buffer"
+    with pytest.raises(RuntimeError, match=match):
+        MooncakeHostStaging(MooncakeStoreService(store), 2 * A, torch.device("cuda", 0))
+
+    store.unregister_buffer.assert_called_once_with(addrs[0])
+    assert [c.args[0].data_ptr() for c in unpin.call_args_list] == [
+        addrs[i] for i in unpinned
+    ]
+    assert [b.data_ptr() for b in kept] == [addrs[i] for i in retained]
+
+
 @pytest.mark.parametrize("in_flight", [False, True])
 def test_worker_close_survives_staging_errors(monkeypatch, in_flight):
-    """Every buffer is released despite errors and the store is still closed;
-    buffers that a stuck transfer may use are left alone."""
+    """Teardown goes on despite errors: a buffer that failed to unregister is
+    retained, the other one is unpinned and the store is closed. Buffers that a
+    stuck transfer may use are left alone."""
     w = _make_bare_worker()
     store = w.store
-    store.unregister_buffer.side_effect = RuntimeError("unregister")
+    store.unregister_buffer.side_effect = [RuntimeError("unregister"), 0]
     unpin = MagicMock(side_effect=RuntimeError("unpin"))
+    retained: list[torch.Tensor] = []
     monkeypatch.setattr(host_staging, "unpin_tensor", unpin)
+    monkeypatch.setattr(host_staging, "_RETAINED_BUFFERS", retained)
     thread = _make_store_sending_thread(store)
     thread.staging = _cpu_staging(monkeypatch, store, A, [])
     thread.staging.store_service = w.store_service
-    thread.staging._registered = [1, 2]
+    buffers = list(thread.staging._buffers)
+    thread.staging._registered = [buffer.data_ptr() for buffer in buffers]
     w.kv_send_thread = thread
     if in_flight:
         thread.request_queue.put(None)
@@ -444,8 +645,11 @@ def test_worker_close_survives_staging_errors(monkeypatch, in_flight):
     w.close()
 
     store.close.assert_called_once_with()
-    released = 0 if in_flight else 2
-    assert store.unregister_buffer.call_count == unpin.call_count == released
+    assert store.unregister_buffer.call_count == (0 if in_flight else 2)
+    assert [c.args[0] is buffers[1] for c in unpin.call_args_list] == (
+        [] if in_flight else [True]
+    )
+    assert [b is buffers[0] for b in retained] == ([] if in_flight else [True])
 
 
 def test_recv_thread_loads_through_staging_and_reports_failures():
@@ -462,6 +666,24 @@ def test_recv_thread_loads_through_staging_and_reports_failures():
     assert thread.staging.get.call_args.args[3] is load_event
     assert thread.get_and_clear_finished_requests() == {"req-a"}
     assert thread.get_and_clear_block_ids_with_load_errors() == {1, 2}
+
+
+def test_recv_thread_waits_for_the_load_event_once_per_request():
+    """Later steps re-record the shared event, so only the first sub-batch of a
+    disk-offload load waits for it."""
+    thread = _make_store_recving_thread(
+        MagicMock(), disk_offload_buffer_budget_bytes=_DISK_OFFLOAD_BUDGET_FOR_SPLIT
+    )
+    thread.staging = MagicMock()
+    thread.staging.get.side_effect = [[256, 256], [256]]
+    req = _make_load_req("req-a", [b"a0", b"a1", b"a2"], token_len=48)
+    req.load_event = load_event = MagicMock()
+
+    thread._handle_request(req)
+
+    events = [c.args[3] for c in thread.staging.get.call_args_list]
+    assert events == [load_event, None]
+    assert not thread.get_and_clear_block_ids_with_load_errors()
 
 
 def test_send_thread_stores_through_staging():

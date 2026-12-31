@@ -44,6 +44,10 @@ STAGING_ALIGNMENT = 256
 # GPU needs staging: two 256 MiB buffers, each holding several KV keys.
 DEFAULT_HOST_STAGING_BYTES = 512 * 1024 * 1024
 
+# Buffers Mooncake failed to unregister. It may still access them, so they stay
+# pinned and mapped for the life of the process.
+_RETAINED_BUFFERS: list[torch.Tensor] = []
+
 
 def uses_host_page_tables(device_index: int) -> bool:
     """Whether the GPU reads pageable host memory through the host's page tables.
@@ -158,17 +162,27 @@ def piece_copy_ranges(
     key_offsets: list[int],
     addrs: list[list[int]],
     sizes: list[list[int]],
+    *,
+    unique_device: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return `(device, staging, size)` arrays, one entry per piece."""
+    """Return `(device, staging, size)` arrays, one entry per piece.
+
+    `unique_device` keeps only the first of identical device pieces. Store
+    shards can share a replicated piece (see `MambaStoreLayout`), and a batch
+    copy must not write one destination twice.
+    """
+    seen: set[tuple[int, int]] = set()
     device_addrs: list[int] = []
     staging_addrs: list[int] = []
     piece_sizes: list[int] = []
     for key_offset, key_addrs, key_sizes in zip(key_offsets, addrs, sizes, strict=True):
         staging_addr = buffer_addr + key_offset
         for addr, size in zip(key_addrs, key_sizes, strict=True):
-            device_addrs.append(addr)
-            staging_addrs.append(staging_addr)
-            piece_sizes.append(size)
+            if not unique_device or (addr, size) not in seen:
+                seen.add((addr, size))
+                device_addrs.append(addr)
+                staging_addrs.append(staging_addr)
+                piece_sizes.append(size)
             staging_addr += size
     return (
         np.array(device_addrs, dtype=np.uint64),
@@ -183,6 +197,7 @@ class MooncakeHostStaging:
     `get` and `put` keep the contract of `MooncakeStoreService.get` / `put`:
     one result per key, and the transfer is complete when they return. While
     Mooncake fills or drains one buffer, the other buffer's copy is in flight.
+    A staged key that Mooncake read only partially counts as failed.
     """
 
     def __init__(
@@ -199,8 +214,16 @@ class MooncakeHostStaging:
         try:
             ensure_batch_memcpy()
             for _ in range(2):
-                buffer = alloc_host_buffer(self.buffer_bytes)
-                pin_tensor(buffer)
+                try:
+                    buffer = alloc_host_buffer(self.buffer_bytes)
+                    pin_tensor(buffer)
+                except (OSError, RuntimeError) as e:
+                    raise RuntimeError(
+                        "Mooncake host staging could not allocate and pin a "
+                        f"{self.buffer_bytes}-byte buffer. Lower host_staging_bytes "
+                        "in kv_connector_extra_config, or set it to 0 to disable "
+                        f"staging: {e}"
+                    ) from e
                 self._buffers.append(buffer)
                 addr = buffer.data_ptr()
                 ret = store_service.store.register_buffer(addr, buffer.nbytes)
@@ -227,16 +250,22 @@ class MooncakeHostStaging:
 
     def close(self) -> None:
         """Release the buffers. Errors are logged, so teardown always goes on."""
+        failed_unregisters: set[int] = set()
         for addr in self._registered:
             try:
                 if (ret := self.store_service.store.unregister_buffer(addr)) != 0:
+                    failed_unregisters.add(addr)
                     logger.warning(
                         "Mooncake unregister_buffer failed for %#x: %s", addr, ret
                     )
             except Exception as e:
+                failed_unregisters.add(addr)
                 logger.warning("Mooncake unregister_buffer failed for %#x: %s", addr, e)
         self._registered = []
         for buffer in self._buffers:
+            if buffer.data_ptr() in failed_unregisters:
+                _RETAINED_BUFFERS.append(buffer)
+                continue
             try:
                 unpin_tensor(buffer)
             except Exception as e:
@@ -248,6 +277,15 @@ class MooncakeHostStaging:
         if self._bound_thread != threading.get_ident():
             current_platform.set_device(self.device)
             self._bound_thread = threading.get_ident()
+
+    def _warn_direct_transfer(self, key_sizes: list[int]) -> None:
+        logger.warning_once(
+            "Mooncake key of %d bytes does not fit a %d-byte staging buffer and is "
+            "transferred directly, which can stall kernel launches. Raise "
+            "host_staging_bytes to at least twice the key size to stage it.",
+            sum(key_sizes),
+            self.buffer_bytes,
+        )
 
     def get(
         self,
@@ -266,8 +304,11 @@ class MooncakeHostStaging:
             for batch in plan_staging_batches(sizes, self.buffer_bytes):
                 s, e = batch.start, batch.end
                 if batch.key_offsets is None:
+                    self._warn_direct_transfer(sizes[s])
                     if ready_event is not None:
                         ready_event.synchronize()
+                        # Later steps re-record this event; do not wait for them.
+                        ready_event = None
                     results += self.store_service.get(keys[s:e], addrs[s:e], sizes[s:e])
                     continue
                 buffer, event = self._buffers[slot], self._events[slot]
@@ -275,13 +316,26 @@ class MooncakeHostStaging:
                 # The previous copy out of this buffer must be done.
                 event.synchronize()
                 base = buffer.data_ptr()
+                expected = [sum(key_sizes) for key_sizes in sizes[s:e]]
                 res = self.store_service.get(
                     keys[s:e],
                     [[base + offset] for offset in batch.key_offsets],
-                    [[sum(key_sizes)] for key_sizes in sizes[s:e]],
+                    [[nbytes] for nbytes in expected],
                 )
-                results += res
-                ok = [j for j, r in enumerate(res) if r >= 0]
+                ok: list[int] = []
+                for j, (r, want) in enumerate(zip(res, expected, strict=True)):
+                    if r == want:
+                        ok.append(j)
+                    elif r >= 0:
+                        # The rest of the slot holds bytes of an earlier load.
+                        logger.warning(
+                            "Mooncake returned %d of %d bytes for key %s",
+                            r,
+                            want,
+                            keys[s + j],
+                        )
+                        r = -1
+                    results.append(r)
                 if not ok:
                     continue
                 device, staging, nbytes = piece_copy_ranges(
@@ -289,6 +343,7 @@ class MooncakeHostStaging:
                     [batch.key_offsets[j] for j in ok],
                     [addrs[s + j] for j in ok],
                     [sizes[s + j] for j in ok],
+                    unique_device=True,
                 )
                 batch_memcpy(
                     device,
@@ -343,19 +398,29 @@ class MooncakeHostStaging:
                 s, e = batch.start, batch.end
                 if split_group_ids:
                     replicate_config.group_ids = group_ids[s:e]
+                put_addrs, put_sizes = addrs[s:e], sizes[s:e]
                 if batch.key_offsets is None:
+                    self._warn_direct_transfer(sizes[s])
+                else:
+                    self._events[i % 2].synchronize()
+                    base = self._buffers[i % 2].data_ptr()
+                    put_addrs = [[base + offset] for offset in batch.key_offsets]
+                    put_sizes = [[sum(key_sizes)] for key_sizes in put_sizes]
+                try:
                     results += self.store_service.put(
-                        keys[s:e], addrs[s:e], sizes[s:e], replicate_config
+                        keys[s:e], put_addrs, put_sizes, replicate_config
                     )
-                    continue
-                self._events[i % 2].synchronize()
-                base = self._buffers[i % 2].data_ptr()
-                results += self.store_service.put(
-                    keys[s:e],
-                    [[base + offset] for offset in batch.key_offsets],
-                    [[sum(key_sizes)] for key_sizes in sizes[s:e]],
-                    replicate_config,
-                )
+                except Exception:
+                    if not results:
+                        raise
+                    # Earlier batches are stored: report them, fail the rest.
+                    logger.exception(
+                        "Mooncake put failed after %d of %d keys",
+                        len(results),
+                        len(keys),
+                    )
+                    results += [-1] * (len(keys) - len(results))
+                    break
         finally:
             if split_group_ids:
                 replicate_config.group_ids = group_ids

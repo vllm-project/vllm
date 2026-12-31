@@ -120,7 +120,10 @@ def _resolve_batch_memcpy() -> tuple[Any, int]:
     err, ptr, _ = drv.cuGetProcAddress(b"cuMemcpyBatchAsync", 12080, 0)
     # A driver without the symbol may report success with a null pointer.
     if err != drv.CUresult.CUDA_SUCCESS or not ptr:
-        raise RuntimeError(f"cuGetProcAddress(cuMemcpyBatchAsync) failed: {err}")
+        raise RuntimeError(
+            "cuMemcpyBatchAsync is unavailable in this CUDA driver: "
+            f"cuGetProcAddress returned {err}, ptr={ptr}"
+        )
     return _BATCH_MEMCPY_FUNC_TYPE(ptr), 1
 
 
@@ -195,9 +198,6 @@ class BatchMemcpyParams(NamedTuple):
     # _num_attrs_for_hip_version).
     attrs: _CUmemcpyAttributes
     num_attrs: int
-    # NOTE: cuMemcpyBatchAsync_v2() removed fail_idx field, but we use
-    # cuMemcpyBatchAsync() with fail_idx for backward compatibility
-    fail_idx: ctypes.c_size_t
     stream_handle: int  # raw cudaStream_t / CUstream
 
 
@@ -232,7 +232,6 @@ def build_params(
         num_layers=len(src_tensors),
         attrs=attrs,
         num_attrs=num_attrs,
-        fail_idx=ctypes.c_size_t(0),
         stream_handle=stream.cuda_stream,
     )
 
@@ -245,6 +244,11 @@ def batch_memcpy(
     src_access_order: int,
 ) -> None:
     """Copy arbitrary `(dst, src, size)` uint64 ranges with one batch call."""
+    # The driver reads these arrays through raw pointers.
+    assert len(dsts) == len(srcs) == len(sizes)
+    assert all(
+        a.dtype == np.uint64 and a.flags.c_contiguous for a in (dsts, srcs, sizes)
+    )
     _, num_attrs = ensure_batch_memcpy()
     attrs = _CUmemcpyAttributes(
         srcAccessOrder=src_access_order, flags=_batch_copy_flags
@@ -255,7 +259,6 @@ def batch_memcpy(
         sizes,
         attrs,
         num_attrs,
-        ctypes.c_size_t(0),
         stream.cuda_stream,
     )
 
@@ -266,12 +269,14 @@ def _launch_batch(
     sz_all: np.ndarray,
     attrs: _CUmemcpyAttributes,
     num_attrs: int,
-    fail_idx: ctypes.c_size_t,
     stream_handle: int,
 ) -> None:
     assert _batch_memcpy is not None
     fn, _ = _batch_memcpy
     attrs_idx = ctypes.c_size_t(0)
+    # NOTE: cuMemcpyBatchAsync_v2() removed fail_idx, but we use
+    # cuMemcpyBatchAsync() with fail_idx for backward compatibility
+    fail_idx = ctypes.c_size_t(0)
     total = len(sz_all)
     if total == 0:
         return
@@ -326,6 +331,5 @@ def copy_blocks(
         sz_all,
         params.attrs,
         params.num_attrs,
-        params.fail_idx,
         params.stream_handle,
     )
