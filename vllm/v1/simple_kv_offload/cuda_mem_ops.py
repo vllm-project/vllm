@@ -194,7 +194,6 @@ class BatchMemcpyParams(NamedTuple):
     # 0, which is what ROCm runtimes older than 7.13 require (see
     # _num_attrs_for_hip_version).
     attrs: _CUmemcpyAttributes
-    attrs_idx: ctypes.c_size_t
     num_attrs: int
     # NOTE: cuMemcpyBatchAsync_v2() removed fail_idx field, but we use
     # cuMemcpyBatchAsync() with fail_idx for backward compatibility
@@ -232,7 +231,6 @@ def build_params(
         bpb=np.array(bpb, dtype=np.uint64),
         num_layers=len(src_tensors),
         attrs=attrs,
-        attrs_idx=ctypes.c_size_t(0),
         num_attrs=num_attrs,
         fail_idx=ctypes.c_size_t(0),
         stream_handle=stream.cuda_stream,

@@ -110,7 +110,6 @@ def _fake_params(num_layers: int, bytes_per_block: int = 512) -> BatchMemcpyPara
         bpb=np.full(num_layers, bytes_per_block, dtype=np.uint64),
         num_layers=num_layers,
         attrs=_CUmemcpyAttributes(),
-        attrs_idx=ctypes.c_size_t(0),
         num_attrs=0,
         fail_idx=ctypes.c_size_t(0),
         stream_handle=0,
