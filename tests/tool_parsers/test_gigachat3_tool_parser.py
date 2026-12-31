@@ -348,3 +348,31 @@ def test_streaming_tool_call_with_large_steps(
     assert call.function.name == "manage_user_memory"
     args_dict = json.loads(call.function.arguments)
     assert args_dict == COMPLEX_ARGS_DICT
+
+
+@pytest.mark.parametrize(
+    "model_output, expected_tool_calls, expected_content",
+    [
+        pytest.param(model_output, tool_calls, content, id=case.id)
+        for case in TEST_CASES
+        if case.values[0]
+        for model_output, tool_calls, content in [case.values[1:]]
+    ],
+)
+def test_streaming_tool_call_single_delta(
+    model_output: str,
+    expected_tool_calls: list[FunctionCall],
+    expected_content: str | None,
+    gigachat_tokenizer: TokenizerLike,
+):
+    """Header, name and arguments can arrive in the same streamed delta."""
+    tool_parser: ToolParser = ToolParserManager.get_tool_parser("gigachat3")(
+        gigachat_tokenizer
+    )
+    reconstructor = run_tool_extraction_streaming(tool_parser, [model_output])
+    assert reconstructor.other_content == (expected_content or "")
+    assert len(reconstructor.tool_calls) == len(expected_tool_calls)
+    for actual, expected in zip(reconstructor.tool_calls, expected_tool_calls):
+        assert actual.type == "function"
+        assert actual.function.name == expected.name
+        assert json.loads(actual.function.arguments) == json.loads(expected.arguments)

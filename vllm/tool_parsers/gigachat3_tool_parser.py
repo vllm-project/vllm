@@ -134,15 +134,12 @@ class GigaChat3ToolParser(ToolParser):
             if m_content:
                 content = m_content.group(1)
                 self.end_content = True
-            else:
-                if not self.end_content:
-                    content = delta_text
+            elif not self.end_content:
+                content = delta_text
             if m_func:
                 self.tool_started = True
-            if content:
-                return DeltaMessage(content=content)
         if not m_func:
-            return None
+            return DeltaMessage(content=content) if content else None
         json_tail = m_func.group(1).strip()
         name_match = NAME_REGEX.search(json_tail)
         if name_match:
@@ -161,51 +158,61 @@ class GigaChat3ToolParser(ToolParser):
                     pass
         if not self.prev_tool_call_arr:
             self.prev_tool_call_arr.append({})
+
+        # `current_text` is cumulative, so a single delta can contain the
+        # content before the header, the function name and the arguments.
+        # Emit a single DeltaMessage carrying both the content and the tool
+        # call delta (including initial arguments when available).
+        def _record_args(args_str: str) -> None:
+            self.prev_tool_call_arr[0]["arguments_str"] = args_str
+            try:
+                args_dict = json.loads(args_str, strict=False)
+                self.prev_tool_call_arr[0]["arguments"] = args_dict
+            except json.JSONDecodeError:
+                self.prev_tool_call_arr[0]["arguments"] = {}
+            if len(self.streamed_args_for_tool) <= 0:
+                self.streamed_args_for_tool.append("")
+            self.streamed_args_for_tool[0] = args_str
+
+        delta_args: str | None = None
+        if cur_args is not None:
+            prev_args = self.prev_tool_call_arr[0].get("arguments_str", "")
+            if not prev_args:
+                delta_args = cur_args
+            elif cur_args.startswith(prev_args):
+                delta_args = cur_args[len(prev_args) :]
+
+        tool_call_delta: DeltaToolCall | None = None
         if not self.tool_name_sent:
-            if not func_name:
-                return None
-            self.tool_name_sent = True
-            self.tool_id = make_tool_call_id()
-            self.prev_tool_call_arr[0]["name"] = func_name
-            return DeltaMessage(
-                tool_calls=[
-                    DeltaToolCall(
-                        index=0,
-                        id=self.tool_id,
-                        type="function",
-                        function=DeltaFunctionCall(
-                            name=func_name,
-                        ).model_dump(exclude_none=True),
-                    )
-                ],
-            )
-        if cur_args is None:
-            return None
-        prev_args = self.prev_tool_call_arr[0].get("arguments_str", "")
-        if not prev_args:
-            delta_args = cur_args
-        elif cur_args.startswith(prev_args):
-            delta_args = cur_args[len(prev_args) :]
-        else:
-            return None
-        if not delta_args:
-            return None
-        self.prev_tool_call_arr[0]["arguments_str"] = cur_args
-        try:
-            args_dict = json.loads(cur_args, strict=False)
-            self.prev_tool_call_arr[0]["arguments"] = args_dict
-        except json.JSONDecodeError:
-            self.prev_tool_call_arr[0]["arguments"] = {}
-        if len(self.streamed_args_for_tool) <= 0:
-            self.streamed_args_for_tool.append("")
-        self.streamed_args_for_tool[0] = cur_args
-        return DeltaMessage(
-            tool_calls=[
-                DeltaToolCall(
+            if func_name:
+                self.tool_name_sent = True
+                self.tool_id = make_tool_call_id()
+                self.prev_tool_call_arr[0]["name"] = func_name
+                if delta_args is not None:
+                    _record_args(cur_args or "")
+                tool_call_delta = DeltaToolCall(
                     index=0,
+                    id=self.tool_id,
+                    type="function",
                     function=DeltaFunctionCall(
-                        arguments=delta_args,
+                        name=func_name,
+                        arguments=delta_args or None,
                     ).model_dump(exclude_none=True),
                 )
-            ],
-        )
+        elif delta_args:
+            _record_args(cur_args or "")
+            tool_call_delta = DeltaToolCall(
+                index=0,
+                function=DeltaFunctionCall(
+                    arguments=delta_args,
+                ).model_dump(exclude_none=True),
+            )
+
+        if content:
+            return DeltaMessage(
+                content=content,
+                tool_calls=[tool_call_delta] if tool_call_delta is not None else [],
+            )
+        if tool_call_delta is not None:
+            return DeltaMessage(tool_calls=[tool_call_delta])
+        return None
