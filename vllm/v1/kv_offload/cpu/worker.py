@@ -583,6 +583,10 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         the rest. A backend that runs transfers out of submission order
         cannot rely on this.
         """
+        # A store fence may run while a load submit mutates this handler.
+        # Membership is a dict lookup; scanning `_transfers` is not.
+        if not any(job_id in self._job_transfers for job_id in job_ids):
+            return
         if self._fatal is not None:
             for transfer in reversed(self._transfers):
                 if transfer.job_id in job_ids:
@@ -700,22 +704,28 @@ class CPUOffloadingWorker(OffloadingWorker):
         handler = self._expedited_load_handler if expedited else self._load_handler
         return handler.transfer_async(job_id, device_ptrs, src_spec)
 
-    def get_finished(self) -> list[TransferResult]:
+    def get_finished_loads(self) -> list[TransferResult]:
         return (
-            self._store_handler.get_finished()
-            + self._load_handler.get_finished()
+            self._load_handler.get_finished()
             + self._expedited_load_handler.get_finished()
         )
 
-    def wait(self, job_ids: set[int]) -> None:
-        self._store_handler.wait(job_ids)
+    def get_finished_stores(self) -> list[TransferResult]:
+        return self._store_handler.get_finished()
+
+    def wait_loads(self, job_ids: set[int]) -> None:
         self._load_handler.wait(job_ids)
         self._expedited_load_handler.wait(job_ids)
 
-    def make_compute_wait(self, job_ids: set[int]) -> None:
-        self._store_handler.make_compute_wait(job_ids)
+    def wait_stores(self, job_ids: set[int]) -> None:
+        self._store_handler.wait(job_ids)
+
+    def make_compute_wait_loads(self, job_ids: set[int]) -> None:
         self._load_handler.make_compute_wait(job_ids)
         self._expedited_load_handler.make_compute_wait(job_ids)
+
+    def make_compute_wait_stores(self, job_ids: set[int]) -> None:
+        self._store_handler.make_compute_wait(job_ids)
 
     def shutdown(self) -> None:
         # Host setup must finish before the rows it touches are released.

@@ -924,14 +924,34 @@ class OffloadingWorker(ABC):
         """
 
     @abstractmethod
-    def get_finished(self) -> list[TransferResult]: ...
+    def get_finished_loads(self) -> list[TransferResult]:
+        """Return completed load jobs. Must not touch store state."""
 
     @abstractmethod
-    def wait(self, job_ids: set[int]) -> None: ...
+    def get_finished_stores(self) -> list[TransferResult]:
+        """Return completed store jobs. Must not touch load state."""
 
     @abstractmethod
-    def make_compute_wait(self, job_ids: set[int]) -> None:
-        """Order the compute work submitted next after these transfers end."""
+    def wait_loads(self, job_ids: set[int]) -> None:
+        """Block until these load jobs finish. Must not touch store state."""
+
+    @abstractmethod
+    def wait_stores(self, job_ids: set[int]) -> None:
+        """Block until these store jobs finish. Must not touch load state."""
+
+    @abstractmethod
+    def make_compute_wait_loads(self, job_ids: set[int]) -> None:
+        """Order the compute work submitted next after these loads end.
+
+        Must not touch store state.
+        """
+
+    @abstractmethod
+    def make_compute_wait_stores(self, job_ids: set[int]) -> None:
+        """Order the compute work submitted next after these stores end.
+
+        Must not touch load state.
+        """
 
     def start_deferred_setup(self) -> None:
         """Start setup deferred by async_init.

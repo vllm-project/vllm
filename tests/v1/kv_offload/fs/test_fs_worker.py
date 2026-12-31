@@ -267,7 +267,7 @@ def test_backend_transfer_time_requires_all_timings(monkeypatch, second, expecte
     monkeypatch.setattr(worker, "submit_io", MagicMock(return_value=[first, last]))
 
     worker.submit_load(1, FSLoadStoreSpec(_keys(2)), _make_device_ptrs(2, 1, 64, (0,)))
-    [result] = worker.get_finished()
+    [result] = worker.get_finished_loads()
     assert result.success
     assert result.transfer_time == expected
     assert result.transfer_size == 128
@@ -283,8 +283,8 @@ def test_store_counts_only_written_bytes(posix_worker, tmp_path, monkeypatch):
         [([a, b], 12), ([a, c], 4), ([a, b], 0)]
     ):
         posix_worker.submit_store(job_id, ptrs, FSLoadStoreSpec(batch))
-        posix_worker.wait({job_id})
-        [result] = posix_worker.get_finished()
+        posix_worker.wait_stores({job_id})
+        [result] = posix_worker.get_finished_stores()
         assert result.success
         assert result.transfer_size == expected
 
@@ -312,9 +312,9 @@ def test_transfer_time_ends_at_last_io_not_poll(posix_worker, tmp_path, monkeypa
     posix_worker.before_read = before_read
     ptrs = _make_device_ptrs(4, 1, 4, (0,))
     posix_worker.submit_load(1, FSLoadStoreSpec(_keys(2)), ptrs)
-    posix_worker.wait({1})
+    posix_worker.wait_loads({1})
     clock.perf_counter.return_value = 100.0
-    [result] = posix_worker.get_finished()
+    [result] = posix_worker.get_finished_loads()
     assert result.success
     assert result.transfer_time == 4.0
     assert result.transfer_size == 16
@@ -360,20 +360,21 @@ def test_transfer_time_spans_overlapping_files(monkeypatch, is_store):
         else:
             worker.submit_load(1, spec, ptrs)
 
-        assert worker.get_finished() == []
+        finished = worker.get_finished_stores if is_store else worker.get_finished_loads
+        assert finished() == []
         clock.perf_counter.return_value = 9.0
         release_first.set()
         if is_store:
-            worker.make_compute_wait({1})
+            worker.make_compute_wait_stores({1})
         else:
-            worker.wait({1})
+            worker.wait_loads({1})
 
         clock.perf_counter.return_value = 100.0
-        [result] = worker.get_finished()
+        [result] = finished()
         assert result.success
         assert result.transfer_time == 7.0
         assert result.transfer_size == 8
-        assert worker.get_finished() == []
+        assert finished() == []
     finally:
         release_first.set()
         worker.shutdown()
@@ -528,7 +529,7 @@ def test_wait_drains_remaining_completions_before_raising(
         job_ids = {1}
 
     with ThreadPoolExecutor(max_workers=1) as executor:
-        wait_future: Future[None] = executor.submit(worker.wait, job_ids)
+        wait_future: Future[None] = executor.submit(worker.wait_loads, job_ids)
         try:
             assert pending_started.wait(timeout=10)
             assert not wait_future.done()
@@ -568,7 +569,8 @@ def test_shutdown_drains_remaining_io_after_failed_transfer(monkeypatch):
         "shutdown_dispatch",
         "shutdown_backend",
     ]
-    assert worker.get_finished() == []
+    assert worker.get_finished_stores() == []
+    assert worker.get_finished_loads() == []
 
     # Second shutdown is a clean no-op.
     worker.shutdown()

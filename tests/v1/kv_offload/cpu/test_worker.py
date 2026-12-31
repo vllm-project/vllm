@@ -165,6 +165,25 @@ def test_unpinned_cpu_to_device_uses_dma() -> None:
     assert engine.config.copy_fn is ops.swap_blocks_batch
 
 
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and cuda_module.HAS_TRITON),
+    reason="Requires NVIDIA CUDA with Triton",
+)
+def test_pinned_whole_block_pages_cpu_to_device_uses_triton() -> None:
+    """Whole-block pages (32-64 KB) still take the Triton path for loads: the
+    DMA batch submit cost scales with descriptor count, while Triton pays a
+    single kernel launch."""
+    runtime = CudaRuntime()
+    for page_sizes in ((32 * 1024,), (64 * 1024,), (32 * 1024, 64 * 1024)):
+        engine = runtime.create_copy_engine(
+            device_to_cpu=False,
+            host_memory_is_pinned=True,
+            page_sizes=page_sizes,
+        )
+        assert isinstance(engine, TorchCopyEngine)
+        assert engine.config.copy_fn is not ops.swap_blocks_batch
+
+
 @pytest.mark.parametrize("confidential", [False, True])
 def test_cuda_runtime_disables_transfer_timing_under_cc(
     monkeypatch: pytest.MonkeyPatch, confidential: bool
@@ -946,7 +965,7 @@ def test_transfer(
     # wait for transfer to complete
     end_time = time.time() + 10
     while time.time() < end_time:
-        finished = worker.get_finished()
+        finished = worker.get_finished_stores() + worker.get_finished_loads()
         if finished:
             assert finished[0].job_id == 1
             assert finished[0].success
@@ -1173,7 +1192,7 @@ def test_transfer_multi_group(
 
     end_time = time.time() + 10
     while time.time() < end_time:
-        finished = worker.get_finished()
+        finished = worker.get_finished_stores() + worker.get_finished_loads()
         if finished:
             assert finished[0].job_id == 1
             assert finished[0].success
@@ -1281,7 +1300,7 @@ def test_load_waits_for_pending_compute_stream_writes(default_vllm_config) -> No
             deadline = time.time() + 10
             finished: list[TransferResult] = []
             while time.time() < deadline and not finished:
-                finished = worker.get_finished()
+                finished = worker.get_finished_stores() + worker.get_finished_loads()
                 if not finished:
                     time.sleep(0.001)
             assert finished and finished[0].success, f"load {trial} did not finish"
@@ -1364,7 +1383,7 @@ def test_device_fault_does_not_fail_the_next_kernel_launch(
         deadline = time.time() + 10
         finished: list[TransferResult] = []
         while time.time() < deadline and not finished:
-            finished = worker.get_finished()
+            finished = worker.get_finished_stores() + worker.get_finished_loads()
         assert [(r.job_id, r.success) for r in finished] == [(1, False)]
     finally:
         if engine.config.clear_error is not None:

@@ -30,12 +30,18 @@ logger = init_logger(__name__)
 # Triton fast path constants, tuned empirically on H100 (PCIe Gen5):
 #   NUM_SMS         - smallest SM slice within 5% of peak bandwidth at the
 #                     8-32 KB block sizes that matter in practice
-#   THRESHOLD_BYTES - max payload per descriptor where Triton beats DMA; above
-#                     this the C++ cuMemcpyBatchAsync path takes the lead
+#   THRESHOLD_BYTES - max payload per descriptor where Triton beats DMA. The
+#                     DMA path's submit cost scales with the number of copy
+#                     descriptors (one per (block, layer) page), not with the
+#                     bytes: a single 8K-token load is ~18K descriptors and
+#                     cuMemcpyBatchAsync spends tens of ms of CPU on them. On
+#                     the submit thread that competes with the runner's CUDA
+#                     work, so the Triton kernel's single launch is cheaper
+#                     even for 32-64 KB whole-block pages.
 #   MIN_N           - minimum batch size where Triton's per-launch cost is
 #                     amortized; below this DMA wins
 NUM_SMS = 12
-THRESHOLD_BYTES = 28 * 1024
+THRESHOLD_BYTES = 128 * 1024
 MIN_N = 16
 
 
