@@ -357,6 +357,7 @@ def test_bind_submits_loads_and_start_load_kv_does_not():
     metadata = _load_metadata(11)
 
     connector.bind_connector_metadata(metadata)
+    worker.submit_loads.assert_called_once_with(metadata)
     connector.start_load_kv(MagicMock())
 
     worker.submit_loads.assert_called_once_with(metadata)
