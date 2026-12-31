@@ -1064,6 +1064,24 @@ class TestJinaVLDocumentFirstScoring:
         assert [img.getpixel((0, 0)) for img in images] == expected_colors
         assert engine_prompt["multi_modal_uuids"] == {"image": expected_uuids}
 
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_explicit_template_controls_role_order(
+        self, jina_vl_reranker_processor: CrossEncoderIOProcessor, reverse: bool
+    ):
+        _, inputs = jina_vl_reranker_processor.get_score_prompt(
+            [_make_colored_image_part((0, 0, 255), "q")],
+            [_make_colored_image_part((255, 0, 0), "d")],
+            {},
+            chat_template=(
+                "{% for m in (messages | reverse if doc_first else messages) %}"
+                "{{ m.content }}{% endfor %}"
+            ),
+            chat_template_content_format="string",
+            chat_template_kwargs={"doc_first": reverse},
+        )
+        expected = ["d", "q"] if reverse else ["q", "d"]
+        assert inputs["multi_modal_uuids"] == {"image": expected}
+
     def test_template_fallback_also_orders_doc_before_query(
         self, jina_vl_reranker_processor: CrossEncoderIOProcessor, monkeypatch
     ):
