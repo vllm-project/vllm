@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     ROLE,
+    FatalTransferError,
     HandshakeError,
     LayerTransferPlan,
     MoRIIOAgentMetadata,
@@ -499,6 +500,9 @@ class MoRIIOWriter:
                 return
             request_info = self._get_remote_alloc_info(task.transfer_id)
             request_info.completion_request_id = task.request_id
+            # Remember the destination engine so a transport failure can
+            # invalidate exactly this peer's cached sessions.
+            request_info.dst_engine_id = task.dst_engine_id
             # Resolve the final notify endpoints under the lock so finalize
             # only reads them.
             notify_targets = self._resolve_notify_endpoints(
@@ -879,7 +883,19 @@ class MoRIIOWriter:
             bytes_written = request_info.bytes_written
 
         # Wait for this request's transfers to complete.
-        self.worker.moriio_wrapper.waiting_for_transfer_complete(transfer_statuses)
+        try:
+            self.worker.moriio_wrapper.waiting_for_transfer_complete(transfer_statuses)
+        except FatalTransferError:
+            # Every work request of the batch reached a terminal transport
+            # error -- a queue pair in the error state flushed them, as happens
+            # after a peer restart or once an idle QP dies -- so no further
+            # data will land in the consumer's blocks. Fail the transfer now:
+            # tell the consumer (it fails the request instead of waiting for a
+            # write_done that cannot arrive), release the source blocks, and
+            # drop this peer's cached transport state so the next request
+            # re-handshakes instead of reusing the dead sessions forever.
+            self._abort_failed_transfer(transfer_id, request_info, notify_targets)
+            return
 
         # Consider using RDMA immediate data in decode side
         # to eliminate the need for this notification.
@@ -923,6 +939,54 @@ class MoRIIOWriter:
             "num_writers": num_writers,
             "sender": [self.worker.pp_rank, self.worker.tp_rank],
         }
+
+    def _abort_failed_transfer(
+        self,
+        transfer_id: TransferId,
+        request_info: RemoteAllocInfo,
+        notify_targets: dict[tuple[str, int], int],
+    ) -> None:
+        """End a WRITE whose transport failed definitively.
+
+        The consumer is notified with the same accounting as a completion
+        (each `write_failed` reports one writer, so the consumer only
+        concludes once every writer answered) and fails the request instead
+        of waiting for KV that cannot arrive; the producer releases its
+        source blocks exactly as a completion does; and the peer's cached
+        handshake metadata and sessions are dropped so the next request
+        re-handshakes. On MoRI >= 1.2.6 the deregistration also cuts the dead
+        queue pairs, so the rebuilt sessions get fresh ones.
+        """
+        logger.error(
+            "Failing the KV transfer %s for request %s: the RDMA write failed "
+            "at the transport level; notifying the consumer and invalidating "
+            "the cached sessions of peer %s",
+            transfer_id,
+            request_info.completion_request_id,
+            request_info.dst_engine_id,
+        )
+        for (remote_ip, remote_port), num_writers in notify_targets.items():
+            try:
+                self.worker.moriio_wrapper.send_notify(
+                    transfer_id,
+                    remote_ip,
+                    remote_port,
+                    message_type="write_failed",
+                    # The consumer rank fails the request once every writer
+                    # reported, exactly as for a completion.
+                    message_fields=self._writer_fields(num_writers),
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to notify consumer at %s:%s that transfer %s failed",
+                    remote_ip,
+                    remote_port,
+                    transfer_id,
+                )
+        dst_engine_id = request_info.dst_engine_id
+        self._mark_request_done(transfer_id)
+        if dst_engine_id is not None:
+            self.worker._invalidate_peer(dst_engine_id)
 
     def _resolve_notify_endpoint(
         self,
@@ -1093,6 +1157,24 @@ class MoRIIOWrapper:
         self.moriio_engine.register_remote_engine(consumer_engine_metadata)
         return consumer_engine_metadata.key
 
+    def deregister_remote_engine(self, remote_packed_engine_metadata) -> None:
+        """Drop a remote engine from MoRI's transport state.
+
+        On MoRI builds whose ``DeregisterRemoteEngine`` resets the peer
+        (>= 1.2.6, ROCm/mori#1157) this cuts every queue pair to the engine,
+        fails its in-flight transfers and forgets its routes, memory regions
+        and cached sessions, so registering it again rebuilds them. On older
+        builds it only removes the control-plane entry, which is still safe:
+        the callers evict their own session caches and re-register on the next
+        handshake. Absent on builds without the binding; a no-op then.
+        """
+        assert self.moriio_engine is not None, "MoRIIO engine must be set first"
+        deregister = getattr(self.moriio_engine, "deregister_remote_engine", None)
+        if deregister is None:
+            return
+        consumer_engine_metadata = EngineDesc.unpack(remote_packed_engine_metadata)
+        deregister(consumer_engine_metadata)
+
     def register_local_tensor(self, tensor: torch.Tensor):
         assert self.moriio_engine is not None, "MoRIIO engine must be set first"
         try:
@@ -1226,9 +1308,28 @@ class MoRIIOWrapper:
         ]
         if not details and result in (StatusCode.INIT, StatusCode.IN_PROGRESS):
             details.append(f"RDMA transfer timed out after {self._transfer_timeout:g}s")
-        raise TransferError(
+        error = TransferError(
             f"MoRIIO batch wait failed ({result}): " + "; ".join(details)
         )
+        if self._batch_failed_definitively(transfers_to_wait):
+            raise FatalTransferError(str(error)) from error
+        raise error
+
+    @staticmethod
+    def _batch_failed_definitively(transfers_to_wait: list[Any]) -> bool:
+        """Whether every status is terminal with at least one failure.
+
+        Only then is it certain that no further data will land in the
+        destination blocks: a batch that still has a pending status may see a
+        late write complete, so its failure stays a plain TransferError.
+        """
+        any_failed = False
+        for status in transfers_to_wait:
+            if status.Failed():
+                any_failed = True
+            elif not status.Succeeded():
+                return False
+        return any_failed
 
     def _poll_transfers_until_done(
         self, transfers_to_wait: list[Any], fail_fast: bool = True
@@ -1271,10 +1372,13 @@ class MoRIIOWrapper:
             if remaining:
                 time.sleep(0.001)
         if errors:
-            raise TransferError(
+            error = TransferError(
                 f"{len(errors)}/{len(transfers_to_wait)} transfers failed:\n"
                 + "\n".join(errors)
             )
+            if self._batch_failed_definitively(transfers_to_wait):
+                raise FatalTransferError(str(error)) from error
+            raise error
 
     def async_wait_reqid(self):
         assert self.notify_port is not None, "Notify port cannot be None"

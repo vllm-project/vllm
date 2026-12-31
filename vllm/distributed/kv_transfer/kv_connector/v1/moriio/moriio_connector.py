@@ -2944,6 +2944,76 @@ class MoRIIOConnectorWorker:
             remote_engine_id
         ]
 
+    def _invalidate_peer(self, remote_engine_id: EngineId) -> None:
+        """Drop every cached handshake, session and ready flag of one peer.
+
+        A WRITE that failed at the transport level leaves the peer's queue
+        pairs in the error state -- MoRI below 1.2.5 never replaces a failed
+        QP, and a session rebuilt from the same endpoint pool reuses it -- and
+        a peer that restarted under the same ``host:handshake_port`` (vllm
+        #76285) hands out new memory registrations while this side keeps the
+        old ones. Neither is visible to the caches keyed by engine id, so
+        every later transfer to the peer would keep failing until this
+        process restarts. Evicting the entries here makes the next request
+        re-handshake and rebuild its sessions; on MoRI >= 1.2.6 the
+        deregistration also cuts the peer's queue pairs, so the rebuild gets
+        fresh ones.
+
+        The engine ids of one peer are the bare ``host:port`` plus its
+        ``_dp*`` and ``_dp*_tp*`` suffixed variants; matching on the suffix
+        keeps a peer whose address is a prefix of another's untouched.
+        """
+        packed_engines: list[bytes] = []
+        with self._handshake_lock:
+
+            def _is_peer(eid: EngineId) -> bool:
+                return eid == remote_engine_id or eid.startswith(
+                    remote_engine_id + "_dp"
+                )
+
+            # Every cache that keys a peer's engines, so an entry that only
+            # one of them holds (a flag set before a session was built, an
+            # allocation map without agents) is evicted too.
+            stale = {
+                eid
+                for eid in (
+                    set(self.built_write_session)
+                    | set(self._remote_agents)
+                    | set(self.write_ready_flags)
+                    | set(self.load_ready_flag)
+                    | set(self.layer_name_to_remote_kv_cache_metadata)
+                    | set(self.remote_moriio_metadata)
+                )
+                if _is_peer(eid)
+            }
+            for eid in stale:
+                self.built_write_session.pop(eid, None)
+                self._remote_agents.pop(eid, None)
+                self.write_ready_flags.pop(eid, None)
+                self.load_ready_flag.pop(eid, None)
+                self.layer_name_to_remote_kv_cache_metadata.pop(eid, None)
+                metadata = self.remote_moriio_metadata.pop(eid, None)
+                if metadata is not None:
+                    packed_engines.append(metadata.agent_metadata)
+        # Deregister outside the handshake lock: on MoRI >= 1.2.6 the call
+        # waits out a connection build already under way, which can take up
+        # to the control-plane timeout.
+        for packed in packed_engines:
+            try:
+                self.moriio_wrapper.deregister_remote_engine(packed)
+            except Exception:
+                logger.exception(
+                    "Failed to deregister engine of peer %s with MoRI",
+                    remote_engine_id,
+                )
+        if stale:
+            logger.warning(
+                "Invalidated %d cached engine session set(s) of peer %s after a "
+                "transport failure; the next request re-handshakes",
+                len(stale),
+                remote_engine_id,
+            )
+
     def _start_heartbeat(self) -> MoRIIOHeartbeat:
         payload = {
             "type": "P" if self.is_producer else "D",
