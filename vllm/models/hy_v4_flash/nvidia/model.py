@@ -129,7 +129,6 @@ class HYV4FlashDecoderLayer(HYV4DecoderLayer):
 
 class HYV4FlashModel(HYV4FlashModelMixin, HYV4Model):
     decoder_layer_cls = HYV4FlashDecoderLayer
-    supports_ihc_sequence_parallel = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
