@@ -15,7 +15,12 @@ from vllm.renderers.params import MMParams, RawMMParams
 from vllm.renderers.types import MultiModalRequestPolicy
 
 
+# =========================================================================
+# Request validation
+# =========================================================================
 class TestMultiModalRequestPolicy:
+    """Reject nonempty untrusted overrides, checking processor options first."""
+
     @pytest.mark.parametrize(
         ("processor", "media", "expected"),
         [
@@ -98,38 +103,44 @@ class TestResolveMMParams:
 # =========================================================================
 # Request extraction
 # =========================================================================
-@pytest.mark.parametrize(
-    ("request_cls", "payload"),
-    [
-        (ChatCompletionRequest, {"messages": [{"role": "user", "content": "Hi"}]}),
-        (ResponsesRequest, {"input": "Hi"}),
-        (TokenizeChatRequest, {"messages": [{"role": "user", "content": "Hi"}]}),
-    ],
-)
-def test_request_forwards_tools_and_mm_params(request_cls, payload):
-    media = {"video": {"num_frames": 8}}
-    processor = {"image": {"size": 2}}
-    tools = [{"type": "function", "function": {"name": "weather"}}]
-    request = request_cls(
-        model="test-model",
-        media_io_kwargs=media,
-        mm_processor_kwargs=processor,
-        **payload,
-    )
-    chat = request.build_chat_params(tools=tools)
-    assert chat.tools == tools
-    text_request = request_cls(model="test-model", **payload)
-    assert chat == text_request.build_chat_params(tools=tools)
-    assert RawMMParams.from_request(request) == RawMMParams(
-        media_io_kwargs=media, mm_processor_kwargs=processor
-    )
+class TestMMParamsFromRequest:
+    """Media options stay separate from chat settings and preserve empty overrides."""
 
-
-@pytest.mark.parametrize("request_cls", [CompletionRequest, TokenizeCompletionRequest])
-def test_completion_mm_extras_preserve_empty_overrides(request_cls):
-    assert RawMMParams.from_request(request_cls(prompt="Hi")) == RawMMParams()
-    media = {"video": {"num_frames": 8}}
-    request = request_cls(prompt="Hi", media_io_kwargs=media, mm_processor_kwargs={})
-    assert RawMMParams.from_request(request) == RawMMParams(
-        media_io_kwargs=media, mm_processor_kwargs={}
+    @pytest.mark.parametrize(
+        ("request_cls", "payload"),
+        [
+            (ChatCompletionRequest, {"messages": [{"role": "user", "content": "Hi"}]}),
+            (ResponsesRequest, {"input": "Hi"}),
+            (TokenizeChatRequest, {"messages": [{"role": "user", "content": "Hi"}]}),
+        ],
     )
+    def test_media_options_leave_chat_params_unchanged(self, request_cls, payload):
+        media = {"video": {"num_frames": 8}}
+        processor = {"image": {"size": 2}}
+        tools = [{"type": "function", "function": {"name": "weather"}}]
+        request = request_cls(
+            model="test-model",
+            media_io_kwargs=media,
+            mm_processor_kwargs=processor,
+            **payload,
+        )
+        chat = request.build_chat_params(tools=tools)
+        assert chat.tools == tools
+        text_request = request_cls(model="test-model", **payload)
+        assert chat == text_request.build_chat_params(tools=tools)
+        assert RawMMParams.from_request(request) == RawMMParams(
+            media_io_kwargs=media, mm_processor_kwargs=processor
+        )
+
+    @pytest.mark.parametrize(
+        "request_cls", [CompletionRequest, TokenizeCompletionRequest]
+    )
+    def test_completion_preserves_empty_processor_overrides(self, request_cls):
+        assert RawMMParams.from_request(request_cls(prompt="Hi")) == RawMMParams()
+        media = {"video": {"num_frames": 8}}
+        request = request_cls(
+            prompt="Hi", media_io_kwargs=media, mm_processor_kwargs={}
+        )
+        assert RawMMParams.from_request(request) == RawMMParams(
+            media_io_kwargs=media, mm_processor_kwargs={}
+        )

@@ -784,7 +784,7 @@ def test_scoring_detects_structured_content_with_saved_template(
 
 
 # =============================================================================
-# Multimodal & caching parameters tests for CrossEncoderIOProcessor
+# Multimodal options and caching for scoring
 # =============================================================================
 
 
@@ -809,36 +809,42 @@ def _make_render_params_with_extras(
     )
 
 
-@pytest.mark.parametrize("multimodal_reranker_processor", ["qwen3_vl"], indirect=True)
-@pytest.mark.parametrize("role", ["query", "document"])
-def test_bi_encoder_validates_video_audio_before_loading(
-    multimodal_reranker_processor, role
-):
-    cross = multimodal_reranker_processor
-    processor = BiEncoderIOProcessor(
-        cross.vllm_config, cross.renderer, ChatTemplateConfig()
+class TestBiEncoderVideoAudio:
+    """Validate requested audio before decoding query or document video."""
+
+    @pytest.mark.parametrize(
+        "multimodal_reranker_processor", ["qwen3_vl"], indirect=True
     )
-    video: ScoreContentPartParam = {
-        "type": "video_url",
-        "video_url": {"url": "data:video/mp4;base64,AA=="},
-    }
-    ctx = OfflineScoringInputsContext(
-        pooling_task="embed",
-        scoring_data=ScoringData(
-            data_1=[[video]] if role == "query" else ["query"],
-            data_2=[[video]] if role == "document" else ["document"],
-        ),
-        chat_template=None,
-        pooling_params=PoolingParams(task="embed"),
-        mm_processor_kwargs={"load_audio_from_video": True},
-    )
-    # Qwen3-VL accepts video but rejects audio before decoding the video.
-    with pytest.raises(VLLMValidationError) as exc:
-        processor.get_request_factory_offline(ctx)
-    assert exc.value.parameter == "audio"
+    @pytest.mark.parametrize("role", ["query", "document"])
+    def test_unsupported_audio_rejected_before_video_loading(
+        self, multimodal_reranker_processor, role
+    ):
+        cross = multimodal_reranker_processor
+        processor = BiEncoderIOProcessor(
+            cross.vllm_config, cross.renderer, ChatTemplateConfig()
+        )
+        video: ScoreContentPartParam = {
+            "type": "video_url",
+            "video_url": {"url": "data:video/mp4;base64,AA=="},
+        }
+        ctx = OfflineScoringInputsContext(
+            pooling_task="embed",
+            scoring_data=ScoringData(
+                data_1=[[video]] if role == "query" else ["query"],
+                data_2=[[video]] if role == "document" else ["document"],
+            ),
+            chat_template=None,
+            pooling_params=PoolingParams(task="embed"),
+            mm_processor_kwargs={"load_audio_from_video": True},
+        )
+        with pytest.raises(VLLMValidationError) as exc:
+            processor.get_request_factory_offline(ctx)
+        assert exc.value.parameter == "audio"
 
 
 class TestCrossEncoderMMParamsFallback:
+    """Template fallback must reuse the same media and processor options."""
+
     def test_get_score_prompt_preserves_mm_params_on_template_fallback(
         self, llm_reranker_processor: CrossEncoderIOProcessor, monkeypatch
     ):
