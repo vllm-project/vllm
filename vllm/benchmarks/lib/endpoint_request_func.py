@@ -115,6 +115,7 @@ class RequestFuncOutput:
     server_ttft: float | None = None
     input_audio_duration: float = 0.0  # in seconds
     num_input_sequences: int = 1
+    server_first_content_token_time: float | None = None
 
 
 def _update_server_metrics(
@@ -133,6 +134,9 @@ def _update_server_metrics(
     # The server sends metrics only on the final streaming usage chunk.
     output.server_queue_time = to_seconds(metrics.get("queue_time_ms"))
     output.server_ttft = to_seconds(metrics.get("time_to_first_token_ms"))
+    output.server_first_content_token_time = to_seconds(
+        metrics.get("time_to_first_content_token_ms")
+    )
 
 
 class RequestFunc(Protocol):

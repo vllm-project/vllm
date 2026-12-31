@@ -15,23 +15,25 @@ fn insert_server_metrics(
     result: &mut serde_json::Map<String, Value>,
     outputs: &[RequestFuncOutput],
 ) {
-    if !outputs
+    if outputs
         .iter()
         .any(|output| output.server_queue_time.is_some() || output.server_ttft.is_some())
     {
-        return;
+        result.insert(
+            "server_queue_times".into(),
+            outputs.iter().map(|output| output.server_queue_time).collect(),
+        );
+        result.insert(
+            "server_ttfts".into(),
+            outputs.iter().map(|output| output.server_ttft).collect(),
+        );
     }
-
-    result.insert(
-        "server_queue_times".into(),
-        serde_json::json!(
-            outputs.iter().map(|output| output.server_queue_time).collect::<Vec<_>>()
-        ),
-    );
-    result.insert(
-        "server_ttfts".into(),
-        serde_json::json!(outputs.iter().map(|output| output.server_ttft).collect::<Vec<_>>()),
-    );
+    if outputs.iter().any(|output| output.server_first_content_token_time.is_some()) {
+        result.insert(
+            "server_first_content_token_times".into(),
+            outputs.iter().map(|output| output.server_first_content_token_time).collect(),
+        );
+    }
 }
 
 /// Build the result JSON object matching the Python output schema exactly.
@@ -841,7 +843,8 @@ mod tests {
             "--percentile-metrics",
             "ttft,tpot,itl,e2el,client_queue_time,e2el_including_client_queue",
         ]);
-        let outputs = outputs();
+        let mut outputs = outputs();
+        outputs[0].server_first_content_token_time = Some(0.4);
         let (mut metrics, lens) = calculate_metrics(
             &outputs,
             2.0,
@@ -917,6 +920,7 @@ mod tests {
             "start_times",
             "generated_texts",
             "errors",
+            "server_first_content_token_times",
         ] {
             assert!(!rust_keys.contains(&key), "{key} needs --save-detailed");
         }
@@ -1197,6 +1201,7 @@ mod tests {
             RequestFuncOutput::default(),
             RequestFuncOutput {
                 server_ttft: Some(0.3),
+                server_first_content_token_time: Some(0.5),
                 ..Default::default()
             },
         ];
@@ -1209,12 +1214,34 @@ mod tests {
             serde_json::json!([0.0, null, null])
         );
         assert_eq!(result["server_ttfts"], serde_json::json!([0.2, null, 0.3]));
+        assert_eq!(
+            result["server_first_content_token_times"],
+            serde_json::json!([null, null, 0.5])
+        );
     }
 
     #[test]
     fn test_insert_server_metrics_omits_unavailable() {
-        let mut result = serde_json::Map::new();
-        insert_server_metrics(&mut result, &[RequestFuncOutput::default()]);
-        assert!(result.is_empty());
+        let metrics = |output| {
+            let mut result = serde_json::Map::new();
+            insert_server_metrics(&mut result, &[output]);
+            Value::Object(result)
+        };
+
+        assert_eq!(metrics(RequestFuncOutput::default()), serde_json::json!({}));
+        assert_eq!(
+            metrics(RequestFuncOutput {
+                server_ttft: Some(0.2),
+                ..Default::default()
+            }),
+            serde_json::json!({"server_queue_times": [null], "server_ttfts": [0.2]})
+        );
+        assert_eq!(
+            metrics(RequestFuncOutput {
+                server_first_content_token_time: Some(0.0),
+                ..Default::default()
+            }),
+            serde_json::json!({"server_first_content_token_times": [0.0]})
+        );
     }
 }

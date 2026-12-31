@@ -211,6 +211,7 @@ pub struct RequestFuncOutput {
     pub start_time: f64,
     pub server_queue_time: Option<f64>,
     pub server_ttft: Option<f64>,
+    pub server_first_content_token_time: Option<f64>,
     pub num_input_sequences: usize,
     /// Seconds between the scheduled arrival and the send, i.e. time spent
     /// waiting for a `--max-concurrency` slot.
@@ -233,6 +234,7 @@ impl Default for RequestFuncOutput {
             start_time: 0.0,
             server_queue_time: None,
             server_ttft: None,
+            server_first_content_token_time: None,
             num_input_sequences: 1,
             client_queue_time: 0.0,
         }
@@ -253,6 +255,7 @@ fn update_server_metrics(output: &mut RequestFuncOutput, metrics: Option<&serde_
 
     output.server_queue_time = to_seconds("queue_time_ms");
     output.server_ttft = to_seconds("time_to_first_token_ms");
+    output.server_first_content_token_time = to_seconds("time_to_first_content_token_ms");
 }
 
 impl Default for RequestFuncInput {
@@ -377,6 +380,7 @@ mod tests {
             "metrics": {
                 "queue_time_ms": 0.0,
                 "time_to_first_token_ms": 1250.0,
+                "time_to_first_content_token_ms": 1750.0,
             }
         }))
         .unwrap();
@@ -386,6 +390,7 @@ mod tests {
 
         assert_eq!(output.server_queue_time, Some(0.0));
         assert_eq!(output.server_ttft, Some(1.25));
+        assert_eq!(output.server_first_content_token_time, Some(1.75));
     }
 
     #[test]
@@ -395,6 +400,8 @@ mod tests {
             serde_json::json!({"metrics": null}),
             serde_json::json!({"metrics": "invalid"}),
             serde_json::json!({"metrics": {"queue_time_ms": null}}),
+            serde_json::json!({"metrics": {"time_to_first_content_token_ms": null}}),
+            serde_json::json!({"metrics": {"time_to_first_content_token_ms": false}}),
         ] {
             let chunk: StreamChunk<ChatChoice> = serde_json::from_value(value).unwrap();
             let mut output = RequestFuncOutput::default();
@@ -403,6 +410,7 @@ mod tests {
 
             assert_eq!(output.server_queue_time, None);
             assert_eq!(output.server_ttft, None);
+            assert_eq!(output.server_first_content_token_time, None);
         }
     }
 
@@ -415,6 +423,7 @@ mod tests {
 
         assert_eq!(output.server_queue_time, None);
         assert_eq!(output.server_ttft, Some(0.5));
+        assert_eq!(output.server_first_content_token_time, None);
     }
 
     /// Stream cases shared with the Python client, which runs the same file in
