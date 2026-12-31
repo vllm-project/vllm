@@ -2862,34 +2862,23 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     self.config.num_workers,
                 )
         if not meta.transfer_stats.is_empty():
-            transfer_stats = OffloadingConnectorStats()
-            if not meta.transfer_stats.load.is_empty():
-                transfer_stats.increase_counter(
-                    _TransferMetricName.LOAD_BYTES,
-                    meta.transfer_stats.load.bytes,
+            stats = self._connector_stats
+            load = meta.transfer_stats.load
+            if not load.is_empty():
+                stats.increase_counter(_TransferMetricName.LOAD_BYTES, load.bytes)
+                stats.increase_counter(_TransferMetricName.LOAD_TIME, load.time)
+                stats.observe_histogram_batch(
+                    _TransferMetricName.LOAD_SIZE,
+                    load.sizes,
                 )
-                transfer_stats.increase_counter(
-                    _TransferMetricName.LOAD_TIME,
-                    meta.transfer_stats.load.time,
+            store = meta.transfer_stats.store
+            if not store.is_empty():
+                stats.increase_counter(_TransferMetricName.STORE_BYTES, store.bytes)
+                stats.increase_counter(_TransferMetricName.STORE_TIME, store.time)
+                stats.observe_histogram_batch(
+                    _TransferMetricName.STORE_SIZE,
+                    store.sizes,
                 )
-                for size in meta.transfer_stats.load.sizes:
-                    transfer_stats.observe_histogram(
-                        _TransferMetricName.LOAD_SIZE, size
-                    )
-            if not meta.transfer_stats.store.is_empty():
-                transfer_stats.increase_counter(
-                    _TransferMetricName.STORE_BYTES,
-                    meta.transfer_stats.store.bytes,
-                )
-                transfer_stats.increase_counter(
-                    _TransferMetricName.STORE_TIME,
-                    meta.transfer_stats.store.time,
-                )
-                for size in meta.transfer_stats.store.sizes:
-                    transfer_stats.observe_histogram(
-                        _TransferMetricName.STORE_SIZE, size
-                    )
-            self._connector_stats.aggregate(transfer_stats)
 
         transfers: list[CompletedTransfer] = []
         done_req_ids: list[ReqId] = []

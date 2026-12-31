@@ -82,6 +82,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
     _ConnectorMetricName,
+    _TransferMetricName,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     scheduler as scheduler_module,
@@ -5768,6 +5769,46 @@ def test_results_reported_before_a_read_add_up(request_runner):
     assert reported is not None
     assert reported.reduce()[_ConnectorMetricName.ALLOCATION_FAILURE] == 2
     assert runner.manager.on_step_end.call_count == 2
+
+
+@pytest.mark.cpu_test
+def test_scheduler_preserves_transfer_samples_across_steps_and_reads():
+    _, new_scheduler = _chunked_local_tier()
+    scheduler = new_scheduler()
+    for load, stores in ((8, (12, 4)), (16, (0, 4))):
+        meta = OffloadingWorkerMetadata()
+        meta.transfer_stats.load.record(load, 0.125)
+        for size in stores:
+            meta.transfer_stats.store.record(size, 0.25)
+        scheduler.update_connector_output(
+            KVConnectorOutput(kv_connector_worker_meta=meta)
+        )
+        # The scheduler must own the samples after consuming the report.
+        meta.transfer_stats.load.sizes.clear()
+        meta.transfer_stats.store.sizes.clear()
+
+    reported = scheduler.get_stats()
+    assert reported is not None
+
+    # A zero-byte, zero-duration transfer is still one observation.
+    meta = OffloadingWorkerMetadata()
+    meta.transfer_stats.store.record(0, 0.0)
+    scheduler.update_connector_output(KVConnectorOutput(kv_connector_worker_meta=meta))
+    fresh = scheduler.get_stats()
+    assert fresh is not None
+    _, current = fresh.metric_sections()
+    assert _TransferMetricName.LOAD_SIZE not in current
+    assert current[_TransferMetricName.STORE_SIZE] == {(): [0]}
+    assert current[_TransferMetricName.STORE_BYTES] == {(): 0}
+    assert current[_TransferMetricName.STORE_TIME] == {(): 0.0}
+
+    _, values = reported.metric_sections()
+    assert values[_TransferMetricName.LOAD_SIZE] == {(): [8, 16]}
+    assert values[_TransferMetricName.LOAD_BYTES] == {(): 24}
+    assert values[_TransferMetricName.LOAD_TIME] == {(): 0.25}
+    assert values[_TransferMetricName.STORE_SIZE] == {(): [12, 4, 0, 4]}
+    assert values[_TransferMetricName.STORE_BYTES] == {(): 20}
+    assert values[_TransferMetricName.STORE_TIME] == {(): 1.0}
 
 
 def test_step_without_transfers_asks_the_manager_once(request_runner):
