@@ -414,6 +414,16 @@ class MultiComponentSpec(KVCacheSpec):
         }
 
 
+class ReplayRingSpec(MultiComponentSpec):
+    @property
+    def component_alignment(self) -> int:
+        return 16
+
+
+class ReplayPageSpec(ReplayRingSpec):
+    """Whole GDN or Mamba rings packed into a layer-major page."""
+
+
 def get_block_table_width(
     max_num_blocks: int,
     block_size: int,

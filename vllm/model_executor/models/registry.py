@@ -1069,6 +1069,7 @@ class _ModelInfo:
     is_hybrid: bool
     has_noops: bool
     supports_replayssm: bool
+    use_request_replay_ring: bool
     supports_transcription: bool
     supports_transcription_only: bool
     supports_kv_cache_grouping: bool
@@ -1105,6 +1106,8 @@ class _ModelInfo:
             is_attention_free=is_attention_free(model),
             is_hybrid=is_hybrid(model),
             supports_replayssm=supports_replayssm(model),
+            # Derived architectures must opt in independently.
+            use_request_replay_ring=vars(model).get("use_request_replay_ring", False),
             supports_transcription=supports_transcription(model),
             supports_transcription_only=(
                 supports_transcription(model) and model.supports_transcription_only

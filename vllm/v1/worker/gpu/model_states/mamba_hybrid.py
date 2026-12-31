@@ -181,34 +181,17 @@ class MambaHybridModelState(DefaultModelState):
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
     ) -> None:
         self._block_tables = block_tables
-        if self.vllm_config.use_request_replay and self._replay_indices is None:
-            from vllm.model_executor.layers.mamba.replay_ring import ReplayRingSpec
-
-            context = self.vllm_config.compilation_config.static_forward_context
-            groups = kv_cache_config.kv_cache_groups
-            states = sum(
-                any(
-                    getattr(context[n], "use_replayssm_trackers", False)
-                    for n in g.layer_names
-                )
-                for g in groups
-            )
-            rings = sum(
-                isinstance(next(iter(g.kv_cache_specs.values())), ReplayRingSpec)
-                for g in groups
-            )
-            self._request_replay_trackers = torch.zeros(
-                (self.max_num_reqs, states, 2), dtype=torch.int32, device=self.device
-            )
-            self._replay_indices = torch.zeros(
-                (rings, 3, self.max_num_reqs), dtype=torch.int32, device=self.device
-            )
         if self.cache_config.use_replayssm:
-            self._ring_leaders = assign_replayssm_decode_planners(
+            (
+                self._ring_leaders,
+                self._request_replay_trackers,
+                self._replay_indices,
+            ) = assign_replayssm_decode_planners(
                 kv_cache_config,
                 self.vllm_config.compilation_config.static_forward_context,
                 self._request_replay_trackers,
                 self._replay_indices,
+                self.max_num_reqs if self.vllm_config.use_request_replay else None,
             )
         if not (self.prefix_caching or self._use_replayssm_trackers):
             return

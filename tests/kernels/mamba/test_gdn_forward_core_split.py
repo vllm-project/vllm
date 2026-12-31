@@ -368,3 +368,220 @@ def test_flashinfer_prefill_correctness(
     if context_parallel:
         ssm_state[NULL_BLOCK_ID] = 0
     assert torch.equal(ssm[~in_batch], ssm_state[~in_batch])
+
+
+def _qwen35_config(moe=True, multimodal=False, prefix=False, drafts=0, window=16):
+    from tests.config_utils import create_test_model_config
+    from vllm.config import CacheConfig, ParallelConfig, SpeculativeConfig, VllmConfig
+
+    arch = (
+        "Qwen3_5"
+        + ("Moe" if moe else "")
+        + ("ForConditionalGeneration" if multimodal else "ForCausalLM")
+    )
+    model_type = "qwen3_5_moe" if moe else "qwen3_5"
+    text = dict(
+        model_type=model_type + "_text",
+        hidden_size=128,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+    )
+    hf = dict(model_type=model_type, text_config=text) if multimodal else text
+    model = create_test_model_config(
+        dict(hf, architectures=[arch]), dtype="bfloat16", max_model_len=2048
+    )
+    parallel = ParallelConfig()
+    spec = (
+        SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=drafts,
+            target_model_config=model,
+            target_parallel_config=parallel,
+        )
+        if drafts
+        else None
+    )
+    return VllmConfig(
+        model_config=model,
+        parallel_config=parallel,
+        speculative_config=spec,
+        cache_config=CacheConfig(
+            use_replayssm=True,
+            enable_prefix_caching=prefix,
+            replayssm_buffer_len=window,
+            mamba_block_size=BLOCK_SIZE if prefix else None,
+        ),
+        additional_config={"gdn_prefill_backend": "triton"},
+    )
+
+
+def _qwen35_layer(cfg, index=0):
+    with (
+        set_current_vllm_config(cfg),
+        torch.device("cuda"),
+        set_default_torch_dtype(torch.bfloat16),
+    ):
+        return QwenGatedDeltaNetAttention(
+            cfg.model_config.hf_text_config,
+            cfg,
+            prefix=f"model.layers.{index}.linear_attn",
+        )
+
+
+@pytest.mark.parametrize(
+    "moe,multimodal,drafts,prefix",
+    [
+        (False, False, 0, False),
+        (False, True, 0, True),
+        (True, False, 0, False),
+        (True, True, 0, True),
+        (True, True, 3, False),
+        (True, False, 3, True),
+    ],
+)
+@torch.inference_mode()
+def test_qwen35_replay_layout(dist_init, moe, multimodal, drafts, prefix):
+    cfg = _qwen35_config(moe, multimodal, prefix, drafts)
+    assert cfg.use_request_replay is moe
+    assert cfg.use_replayssm_trackers is bool(drafts)
+    model = cfg.model_config
+    cls, _ = model.registry.resolve_model_cls(model.architecture, model)
+    for index, enabled in enumerate((True, False)):
+        cfg.cache_config.use_replayssm = enabled
+        layer = _qwen35_layer(cfg, index)
+        spec = layer.get_kv_cache_spec(cfg)
+        assert spec.shapes == cls.get_mamba_state_shape_from_config(cfg)
+        assert spec.dtypes == cls.get_mamba_state_dtype_from_config(cfg)
+        assert len(spec.shapes) == (6 if enabled and not moe else 2)
+        assert hasattr(layer, "replay_ring") is (enabled and moe)
+        if enabled and moe:
+            assert layer.replay_ring.spec.block_size == 1
+            assert {s[1] for s in layer.replay_ring.shapes} == {20 if drafts else 16}
+    assert not cfg.use_request_replay and not cfg.use_replayssm_trackers
+    cfg.cache_config.use_replayssm = True
+    cfg.scheduler_config.disable_hybrid_kv_cache_manager = True
+    assert not cfg.use_request_replay
+
+
+@pytest.mark.parametrize("prefix", [False, True])
+@torch.inference_mode()
+def test_qwen35_request_replay_decode(dist_init, prefix):
+    from array import array
+
+    from vllm.models.qwen3_5 import Qwen3_5MoeForCausalLM
+    from vllm.v1.core.kv_cache_planning import (
+        get_global_kv_cache_groups,
+        get_kv_cache_config_from_groups,
+    )
+    from vllm.v1.core.sched.output import NewRequestData
+    from vllm.v1.kv_cache_interface import KVCacheLayout
+    from vllm.v1.worker.gpu.block_table import BlockTables
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+    from vllm.v1.worker.replayssm_utils import prepare_replay_indices
+    from vllm.v1.worker.utils import allocate_kv_cache, bind_kv_cache_to_layers
+
+    class GDNStack(torch.nn.ModuleList):
+        get_mamba_state_copy_funcs = Qwen3_5MoeForCausalLM.get_mamba_state_copy_funcs
+
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    cfg = _qwen35_config(prefix=prefix, window=3)
+    cfg.cache_config.kv_cache_layout = "LBNHC"
+    if prefix:
+        cfg.cache_config.cache_hit_alignment_tokens = BLOCK_SIZE
+        cfg.cache_config.prefix_match_unit = 4
+    layers = GDNStack([_qwen35_layer(cfg, i) for i in range(2)])
+    ctx = cfg.compilation_config.static_forward_context
+    groups = get_global_kv_cache_groups(
+        cfg, [{n: layer.get_kv_cache_config(cfg) for n, layer in ctx.items()}]
+    )
+    kv = get_kv_cache_config_from_groups(cfg, groups, 60)
+    pages = allocate_kv_cache(kv, device, KVCacheLayout.LBNHC)
+    bind_kv_cache_to_layers(pages, ctx)
+    state = MambaHybridModelState(cfg, layers, None, device)
+    tables = BlockTables(
+        [g.block_size for g in groups], state.max_num_reqs, 16, [2, 1], device
+    )
+    state.initialize_kv_cache(kv, tables)
+    tracker = layers[0].request_replay_tracker
+    assert tracker.data_ptr() == layers[1].request_replay_tracker.data_ptr()
+    tracker[:3, 0] = 2
+    state.add_request(
+        0,
+        NewRequestData(
+            req_id="hit",
+            prompt_token_ids=[1] * 17,
+            mm_features=[],
+            sampling_params=None,
+            pooling_params=None,
+            packed_block_ids=(array("i", [42]), array("i", [13])),
+            num_computed_tokens=16 if prefix else 0,
+            lora_request=None,
+            prefill_token_ids=[1] * 17,
+        ),
+    )
+    assert tracker[:3, 0].tolist() == [0, 2, 2]
+
+    ref_cfg = _qwen35_config(moe=False, prefix=prefix, window=3)
+    ref = _qwen35_layer(ref_cfg)
+    ref.kv_cache = tuple(
+        torch.zeros((60, *shape), dtype=dtype, device=device)
+        for shape, dtype in zip(ref.get_state_shape(), ref.get_state_dtype())
+    )
+    ref.conv1d.weight.normal_(0, 0.1)
+    ref.A_log.zero_()
+    ref.dt_bias.zero_()
+    for layer in layers:
+        layer.load_state_dict(ref.state_dict())
+        for buf in layer.replay_ring.kv_cache:
+            buf[[13, 7]] = float("nan")
+    builder = GDNAttentionMetadataBuilder(
+        layers[0].get_kv_cache_spec(cfg),
+        [layer.prefix for layer in layers],
+        cfg,
+        device,
+    )
+    # Mixed prefill, reordered decode, state migration, full and early flushes.
+    for step in range(5):
+        if step == 1:
+            for layer in (*layers, ref):
+                for buf in layer.kv_cache:
+                    buf[56].copy_(buf[42])
+        slots, blocks, rings, seq = [0, 2], [42, 9], [13, 7], [17, 1]
+        if step:
+            slots, blocks, rings = [2, 0], [9, 56, 0], [7, 13, 0]
+            seq = [1 + step, 17 + step, 0]
+        batch = BatchSpec(seq_lens=seq, query_lens=[1] * len(seq))
+        common = create_common_attn_metadata(batch, BLOCK_SIZE, device)
+        ids = common.seq_lens.new_tensor
+        meta = builder.build(
+            0,
+            common.replace(
+                block_table_tensor=ids(blocks)[:, None].repeat(1, 2),
+                is_prefilling=torch.tensor([s == 1 for s in seq]),
+            ),
+        )
+        assert meta.num_prefills == int(step == 0)
+        (leader,) = state._ring_leaders
+        prepare_replay_indices(
+            (leader,),
+            {leader: ids(rings), layers[0].prefix: meta},
+            ids(slots),
+            state._replay_indices,
+            len(seq),
+        )
+        x = torch.randn(len(seq), ref.conv_dim, device=device, dtype=torch.bfloat16)
+        a = torch.randn(len(seq), 4, device=device, dtype=x.dtype)
+        b = torch.randn_like(a)
+        expected = _run_forward_core(ref, ref_cfg, meta, x, b, a)
+        for layer in layers:
+            out = _run_forward_core(layer, cfg, meta, x, b, a)
+            assert out.equal(expected)
+            assert layer.kv_cache[1][blocks].equal(ref.kv_cache[1][blocks])
+        assert tracker[slots, 0].equal(ref.kv_cache[-1][blocks[:2], 0])
+        if step == 0:
+            assert tracker[0, 0] == 1 and tracker[2, 0] == 0
+        if step == 3:
+            assert tracker[0, 0] == (0 if prefix else 1)

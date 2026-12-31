@@ -13,7 +13,12 @@ from vllm.model_executor.layers.mamba.abstract import MambaBase, ReplaySSMPlan
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    MambaSpec,
+    ReplayPageSpec,
+    ReplayRingSpec,
+)
 
 logger = init_logger(__name__)
 
@@ -23,20 +28,36 @@ def assign_replayssm_decode_planners(
     forward_context: Mapping[str, Any],
     request_trackers: torch.Tensor | None = None,
     ring_indices: torch.Tensor | None = None,
-) -> tuple[str, ...]:
+    max_num_reqs: int | None = None,
+) -> tuple[tuple[str, ...], torch.Tensor | None, torch.Tensor | None]:
     """Bind each group's decode planner, request trackers and FlashInfer seeds."""
     seeded: list[str] = []
-    planners: list[str] = []
     ring_names: set[str] = set()
-    for group in kv_cache_config.kv_cache_groups:
+    groups = []
+    ring_groups = []
+    for gid, group in enumerate(kv_cache_config.kv_cache_groups):
+        if any(isinstance(s, ReplayRingSpec) for s in group.kv_cache_specs.values()):
+            ring_groups.append((gid, group))
+            continue
         names = [
             name
             for name in group.layer_names
             if isinstance(layer := forward_context.get(name), MambaBase)
             and layer.use_replayssm
         ]
-        if not names:
-            continue
+        if names:
+            groups.append(names)
+    if max_num_reqs is not None and request_trackers is None:
+        if not groups or not ring_groups:
+            raise ValueError("Request replay requires both state and ring groups")
+        device = forward_context[groups[0][0]].kv_cache[1].device
+        request_trackers = torch.zeros(
+            (max_num_reqs, len(groups), 2), dtype=torch.int32, device=device
+        )
+        ring_indices = torch.zeros(
+            (len(ring_groups), 3, max_num_reqs), dtype=torch.int32, device=device
+        )
+    for index, names in enumerate(groups):
         layers = [forward_context[name] for name in names]
         for layer in layers:
             layer._plans_replayssm_decode = False
@@ -44,8 +65,7 @@ def assign_replayssm_decode_planners(
         planner = min(names, key=extract_layer_index)
         forward_context[planner]._plans_replayssm_decode = True
         if request_trackers is not None:
-            tracker = request_trackers[:, len(planners)]
-            planners.append(planner)
+            tracker = request_trackers[:, index]
             for name, layer in zip(names, layers, strict=True):
                 ring = layer.replay_ring
                 assert ring.prefix == f"{name}.replay_ring"
@@ -61,13 +81,10 @@ def assign_replayssm_decode_planners(
     _bind_replayssm_rand_seeds(forward_context, seeded)
     if request_trackers is not None:
         assert ring_indices is not None
-        from vllm.model_executor.layers.mamba.replay_ring import ReplayPageSpec
         from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 
         leaders = []
-        for gid, group in enumerate(kv_cache_config.kv_cache_groups):
-            if not ring_names.intersection(group.layer_names):
-                continue
+        for gid, group in ring_groups:
             if (
                 group.manager_cls is not CircularBufferManager
                 or group.enable_kv_transfer
@@ -90,11 +107,11 @@ def assign_replayssm_decode_planners(
         logger.info(
             "ReplaySSM: %d ring groups, %d state groups, %d tracker bytes",
             len(leaders),
-            len(planners),
+            len(groups),
             request_trackers.nbytes,
         )
-        return tuple(leaders)
-    return ()
+        return tuple(leaders), request_trackers, ring_indices
+    return (), None, None
 
 
 def _bind_replayssm_rand_seeds(
@@ -749,7 +766,7 @@ def prepare_replay_indices(
     indices: torch.Tensor,
     num_rows: int,
 ) -> None:
-    """Verify consumes compact rows. Prefix materialization uses batch order."""
+    """Decode and materialization use batch order. Only mixed verify compacts."""
     assert len(idx_mapping) <= num_rows <= indices.size(2)
     for name, views in zip(leaders, indices, strict=True):
         state = metadata.get(name.removesuffix(".replay_ring"))
@@ -757,9 +774,7 @@ def prepare_replay_indices(
             continue
         ring_blocks = metadata[name]
         assert ring_blocks.is_contiguous() and len(ring_blocks) >= len(idx_mapping)
-        spec_mask = (
-            getattr(state, "spec_sequence_masks", None) if state.num_prefills else None
-        )
+        spec_mask = state.spec_sequence_masks if state.num_prefills else None
         _stage_replay_indices[(1,)](
             idx_mapping,
             ring_blocks,

@@ -2437,6 +2437,10 @@ class ModelConfig:
         return self._model_info.supports_replayssm
 
     @property
+    def use_request_replay_ring(self) -> bool:
+        return self._model_info.use_request_replay_ring
+
+    @property
     def use_mla(self) -> bool:
         if envs.VLLM_MLA_DISABLE:
             return False

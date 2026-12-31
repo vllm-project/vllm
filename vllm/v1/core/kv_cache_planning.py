@@ -48,6 +48,8 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
+    ReplayPageSpec,
+    ReplayRingSpec,
     compute_layout_strides,
 )
 
@@ -1013,6 +1015,95 @@ def get_kv_cache_groups(
     return groups
 
 
+def plan_replay_groups(
+    vllm_config: VllmConfig, layer_configs: dict[str, KVCacheLayerConfig]
+) -> list[KVCacheGroup]:
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    if layout not in (
+        KVCacheLayout.BLNHC,
+        KVCacheLayout.BLHNC,
+        KVCacheLayout.LBNHC,
+        KVCacheLayout.LBHNC,
+    ):
+        raise ValueError(f"Unsupported ReplaySSM ring layout: {layout}")
+    rings = {
+        n: lc for n, lc in layer_configs.items() if isinstance(lc.spec, ReplayRingSpec)
+    }
+    original = {n: lc for n, lc in layer_configs.items() if n not in rings}
+    groups = get_kv_cache_groups(vllm_config, original)
+    width = _get_kv_cache_bytes_per_block(groups, layout)
+    if not layout.is_block_outermost:
+        page_sizes = {
+            spec.page_size_bytes for g in groups for spec in g.kv_cache_specs.values()
+        }
+        if len(page_sizes) != 1:
+            raise ValueError(
+                "Layer-major replay requires uniform state and attention pages"
+            )
+        pages = pack_replay_pages(rings, page_sizes.pop())
+        # The builder partitions virtual pages. Members remain in each page spec.
+        for name in rings:
+            del layer_configs[name]
+        layer_configs.update(pages)
+        rings = pages
+    append_replay_groups(groups, rings, width)
+    assert _get_kv_cache_bytes_per_block(groups, layout) == width
+    return groups
+
+
+def _pack(rings: dict[str, KVCacheLayerConfig], width: int):
+    if width % 16:
+        raise ValueError(f"ReplaySSM needs a 16-byte aligned page, got {width}")
+    batch: dict[str, KVCacheLayerConfig] = {}
+    used = 0
+    for name, config in rings.items():
+        size = config.spec.page_size_bytes
+        if size > width:
+            raise ValueError(f"{name} requires {size} bytes, available {width} bytes")
+        if used + size > width:
+            yield batch
+            batch, used = {}, 0
+        batch[name] = config
+        used += size
+    if batch:
+        yield batch
+
+
+def pack_replay_pages(
+    rings: dict[str, KVCacheLayerConfig], page_bytes: int
+) -> dict[str, KVCacheLayerConfig]:
+    """Each page has one block stride and one representative in the block table."""
+    pages = {}
+    for batch in _pack(rings, page_bytes):
+        spec = ReplayPageSpec(
+            block_size=1,
+            page_size_padded=page_bytes,
+            component_specs=tuple((n, layer.spec) for n, layer in batch.items()),
+        )
+        pages[next(iter(batch))] = CircularBufferManager.layer_config(spec)
+    return pages
+
+
+def bind_worker_pages(
+    workers: list[dict[str, KVCacheLayerConfig]],
+    merged: dict[str, KVCacheLayerConfig],
+) -> None:
+    """Use the same virtual layer partition for per-stage capacity planning."""
+    for name, config in merged.items():
+        if isinstance(config.spec, ReplayPageSpec):
+            for worker in workers:
+                for member in config.spec.components:
+                    del worker[member]
+                worker[name] = config
+
+
+def append_replay_groups(
+    groups: list[KVCacheGroup], rings: dict[str, KVCacheLayerConfig], block_bytes: int
+) -> None:
+    for batch in _pack(rings, block_bytes):
+        groups.append(KVCacheGroup.from_layers(batch, enable_kv_transfer=False))
+
+
 def get_kv_cache_groups_from_builder(
     builder: KVCacheConfigBuilder,
     vllm_config: VllmConfig,
@@ -1506,10 +1597,7 @@ def get_global_kv_cache_groups(
     groups = get_kv_cache_groups_from_builder(
         builder, vllm_config, merged_layer_configs
     )
-    if vllm_config.use_request_replay:
-        from vllm.model_executor.layers.mamba.replay_ring import bind_worker_pages
-
-        bind_worker_pages(layer_configs, merged_layer_configs)
+    bind_worker_pages(layer_configs, merged_layer_configs)
     return groups
 
 
@@ -1536,12 +1624,6 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
 
         Enforces the default HMA and block-packing layout requirements.
         """
-        if vllm_config.use_request_replay:
-            from vllm.model_executor.layers.mamba.replay_ring import ReplayRingSpec
-
-            layer_configs = [
-                lc for lc in layer_configs if not isinstance(lc.spec, ReplayRingSpec)
-            ]
         supported_names = [layout.name for layout in candidates]
         filtered = list(candidates)
         # A block-compact layout means the block is densely packed in memory, so any
@@ -1550,7 +1632,11 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
         # HNC to alias the same page (this aliasing is done by the Hybrid Memory
         # Allocator, HMA). Specs without per-layer views lay out their own raw
         # backing tensor.
-        view_configs = tuple(lc for lc in layer_configs if lc.spec.has_layer_views)
+        view_configs = tuple(
+            lc
+            for lc in layer_configs
+            if lc.spec.has_layer_views and not isinstance(lc.spec, ReplayRingSpec)
+        )
         kv_cache_specs = [lc.spec for lc in view_configs]
         hnc_shapes = {
             (spec.num_heads, spec.num_states, spec.page_size_bytes)
@@ -1603,11 +1689,11 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
         A model implementing `SupportsKVCacheGrouping` owns the grouping
         decision; otherwise the default grouping is used.
         """
-        if vllm_config.use_request_replay:
-            from vllm.model_executor.layers.mamba.replay_ring import plan_replay_groups
-
-            return plan_replay_groups(vllm_config, layer_configs)
         if not vllm_config.model_config.supports_kv_cache_grouping:
+            if any(
+                isinstance(lc.spec, ReplayRingSpec) for lc in layer_configs.values()
+            ):
+                return plan_replay_groups(vllm_config, layer_configs)
             return get_kv_cache_groups(vllm_config, layer_configs)
         if vllm_config.attention_config.hisparse_config is not None:
             raise ValueError(

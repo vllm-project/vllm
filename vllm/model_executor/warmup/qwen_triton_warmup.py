@@ -434,6 +434,7 @@ def _warm_replayssm_decode_kernel(
         b, a = ba.chunk(2, dim=-1)
         for mixed_qkv in (packed_qkv, packed_qkv.contiguous()):
             # Null state slots: the kernel compiles, then skips every row.
+            slots = torch.zeros(num_reqs, dtype=torch.int32, device=device)
             fused_recurrent_gated_delta_rule_replayssm(
                 mixed_qkv=mixed_qkv,
                 a=a,
@@ -448,9 +449,8 @@ def _warm_replayssm_decode_kernel(
                 out=torch.empty(
                     (num_reqs, 1, config.hv, config.v), dtype=x_dtype, device=device
                 ),
-                ssm_state_indices=torch.zeros(
-                    num_reqs, dtype=torch.int32, device=device
-                ),
+                ssm_state_indices=slots,
+                ring_block_indices=slots if config.packed_replay else None,
                 write_pos=torch.zeros(num_reqs, dtype=torch.int32, device=device),
                 is_flush=torch.zeros(num_reqs, dtype=torch.int8, device=device),
                 use_qk_l2norm_in_kernel=True,

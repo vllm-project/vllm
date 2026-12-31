@@ -16,7 +16,7 @@ from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MambaSpec
 
 if TYPE_CHECKING:
-    from vllm.model_executor.layers.mamba.replay_ring import ReplayRing
+    from vllm.model_executor.layers.mamba.replay_ring import ReplayRingBuffer
 
 
 class ReplaySSMPlan(NamedTuple):
@@ -45,7 +45,7 @@ class MambaBase(AttentionLayerBase):
     use_flashinfer_replayssm: bool = False
     use_replayssm_trackers: bool = False
     replayssm_buffer_len: int | None = None
-    replay_ring: "ReplayRing"
+    replay_ring: "ReplayRingBuffer"
     request_replay_tracker: torch.Tensor | None = None
     requires_grid_checkpoint_alignment: bool = False
 

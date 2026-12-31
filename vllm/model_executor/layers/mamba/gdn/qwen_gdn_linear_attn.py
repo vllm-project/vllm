@@ -76,8 +76,11 @@ from vllm.model_executor.layers.mamba.ops.replayssm_config import GDN_MAX_BUFFER
 from vllm.model_executor.layers.mamba.ops.scatter_states import (
     scatter_states,
 )
-from vllm.model_executor.layers.mamba.ops.ssu_dispatch import plan_replayssm_decode
-from vllm.model_executor.layers.mamba.replay_ring import ReplayRing
+from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
+    plan_replayssm_decode,
+    reset_replayssm_requests,
+)
+from vllm.model_executor.layers.mamba.replay_ring import ReplayRingBuffer
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
 from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
@@ -1205,7 +1208,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
         if self.packed_replay:
-            self.replay_ring = ReplayRing(
+            self.replay_ring = ReplayRingBuffer(
                 vllm_config,
                 prefix,
                 "dkg",
@@ -2991,9 +2994,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 and self._plans_replayssm_decode
             ):
                 # Cached decode appends to the ring that prefill leaves empty.
-                self._replayssm_ring_start.index_fill_(
-                    0, prefill_state_indices.long(), 0
-                )
+                if self.packed_replay:
+                    start = attn_metadata.num_decodes
+                    end = start + attn_metadata.num_prefills
+                    reset_replayssm_requests(
+                        self._replayssm_ring_start,
+                        self.replay_ring.indices[0, start:end],
+                    )
+                else:
+                    self._replayssm_ring_start.index_fill_(
+                        0, prefill_state_indices.long(), 0
+                    )
 
             if split_non_spec and prefill_in_place:
                 core_attn_out[:num_decode_tokens] = core_attn_out_decode.squeeze(0)
@@ -3468,18 +3479,25 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         """
         assert attn_metadata.write_pos_d is not None
         assert attn_metadata.is_flush_d is not None
+        ssm_state = self.kv_cache[1]
+        d_cache, k_cache, g_cache, trackers = self.replayssm_buffers
+        indices = self.replay_ring.indices if self.packed_replay else None
+        ring_blocks = indices[1] if indices is not None else None
         if self._plans_replayssm_decode:
             assert self.replayssm_buffer_len is not None
             plan_replayssm_decode(
-                self._replayssm_ring_start,
+                trackers[:, 0],
                 state_indices,
                 attn_metadata.write_pos_d,
                 attn_metadata.is_flush_d,
                 buffer_len=self.replayssm_buffer_len,
                 seq_lens=attn_metadata.replayssm_seq_lens_d,
                 align_block_size=attn_metadata.replayssm_align_block_size,
+                request_indices=indices[0] if indices is not None else None,
+                ring_block_indices=ring_blocks,
+                num_states=ssm_state.size(0),
+                num_rings=d_cache.size(0),
             )
-        _, ssm_state, d_cache, k_cache, g_cache, _ = self.kv_cache
         fused_recurrent_gated_delta_rule_replayssm(
             mixed_qkv=mixed_qkv,
             a=a,
@@ -3493,6 +3511,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             g_cache=g_cache,
             out=out,
             ssm_state_indices=state_indices,
+            ring_block_indices=ring_blocks,
             write_pos=attn_metadata.write_pos_d,
             is_flush=attn_metadata.is_flush_d,
             use_qk_l2norm_in_kernel=True,

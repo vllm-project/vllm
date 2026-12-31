@@ -999,11 +999,9 @@ class TestSWABoundedReplayGrouping:
 def test_replay_groups_preserve_placement_and_own_one_block_per_request(layout):
     from tests.config_utils import create_test_vllm_config
     from vllm.config import DeviceConfig
-    from vllm.model_executor.layers.mamba.replay_ring import (
-        ReplayRing,
-        append_replay_groups,
-    )
+    from vllm.model_executor.layers.mamba.replay_ring import ReplayRingBuffer
     from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_planning import append_replay_groups
 
     config = create_test_vllm_config(device_config=DeviceConfig(device="cpu"))
     config.cache_config.kv_cache_layout = layout
@@ -1011,7 +1009,7 @@ def test_replay_groups_preserve_placement_and_own_one_block_per_request(layout):
     before = get_kv_cache_config_from_groups(config, groups.copy(), NUM_BLOCKS)
     width = before.kv_cache_tensors[0].block_stride
     rings = [
-        ReplayRing(
+        ReplayRingBuffer(
             config,
             f"layers.{i}",
             "dkg",
@@ -1048,24 +1046,30 @@ def test_replay_groups_preserve_placement_and_own_one_block_per_request(layout):
         for manager in managers:
             pool.free_blocks(manager.pop_blocks_for_free(req))
     assert pool.get_num_free_blocks() == 4
+    reused = {
+        manager.allocate_new_blocks("reused", 1, 1)[0].block_id for manager in managers
+    }
+    assert len(reused) == 2 and reused <= ids
     with pytest.raises(ValueError, match="requires 2080 bytes, available 2064 bytes"):
         append_replay_groups([], layers, 2064)
 
 
 @pytest.mark.parametrize("layout", ["LBNHC", "LBHNC"])
 def test_replay_page_preserves_layer_stride_and_separates_members(layout):
-    from vllm.model_executor.layers.mamba.replay_ring import ReplayRing
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import DeviceConfig
+    from vllm.model_executor.layers.mamba.replay_ring import ReplayRingBuffer
     from vllm.v1.core.kv_cache_planning import get_global_kv_cache_groups
+    from vllm.v1.kv_cache_interface import ReplayPageSpec
 
-    config = _mock_vllm_config(layout)
-    config.use_request_replay = True
+    config = create_test_vllm_config(device_config=DeviceConfig(device="cpu"))
+    config.cache_config.kv_cache_layout = layout
     config.scheduler_config.disable_hybrid_kv_cache_manager = False
-    config.compilation_config.static_forward_context = {}
     groups = [_uniform_group({"attn0": _full(), "attn1": _full()})]
     before = get_kv_cache_config_from_groups(config, groups.copy(), NUM_BLOCKS)
     page = _full().page_size_bytes
     rings = [
-        ReplayRing(
+        ReplayRingBuffer(
             config,
             f"layers.{i}",
             "dkg",
@@ -1078,19 +1082,27 @@ def test_replay_page_preserves_layer_stride_and_separates_members(layout):
     layers.update({n: full_layer(_full()) for n in ("attn0", "attn1")})
     workers = [layers, layers.copy()]
     groups = get_global_kv_cache_groups(config, workers)
+    pages = {
+        n: spec for group in groups[1:] for n, spec in group.kv_cache_specs.items()
+    }
     for worker in workers:
         assert {n for group in groups for n in group.layer_names} == worker.keys()
-    pages = {n: layers[n] for group in groups[1:] for n in group.layer_names}
+        members = []
+        for name, spec in pages.items():
+            worker_spec = worker[name].spec
+            assert isinstance(worker_spec, ReplayPageSpec) and worker_spec == spec
+            members.extend(worker_spec.components)
+        assert members == [ring.prefix for ring in rings]
     assert [len(g.layer_names) for g in groups] == [2, 2, 1]
     after = get_kv_cache_config_from_groups(config, groups, NUM_BLOCKS)
     assert before.kv_cache_tensors[0] == after.kv_cache_tensors[0]
     assert after.transfer_group_ids == after.prefix_cacheable_group_ids == (0,)
     bound = _bind(after, layout)
     context = config.compilation_config.static_forward_context
-    for name, layer_config in pages.items():
+    for name, spec in pages.items():
         leader = context[name]
         leader.bind_kv_cache(bound[name])
-        leader.bind_page(layer_config.spec, context)
+        leader.bind_page(spec, context)
     for i, ring in enumerate(rings):
         slot = i // 6 + 1
         for tensor in ring.kv_cache:

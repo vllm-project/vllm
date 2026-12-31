@@ -492,22 +492,24 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             # state; resumed one-token chunks can still use the decode kernels.
             assert m.seq_lens_cpu_upper_bound is not None
             query_lens_cpu = query_start_loc_cpu.diff()
-            no_prior_state = (query_lens_cpu > 0) & (
-                m.seq_lens_cpu_upper_bound <= query_lens_cpu
-            )
-            # Capture batches also have seq_len == query_len, but are not
-            # prefills.
             if self.packed_replay and self.use_spec_decode:
                 # Without verify rows the runner clears all request trackers.
                 # Even one-token prefill tails must write canonical state.
-                no_prior_state = query_lens_cpu > 0
-            elif m.is_prefilling is not None:
-                no_prior_state &= m.is_prefilling
+                prefill = query_lens_cpu > 0
+            elif m.is_prefilling is None:
+                prefill = torch.zeros_like(query_lens_cpu, dtype=torch.bool)
+            elif self.packed_replay:
+                # The runner already excluded final one-token prompt tails.
+                prefill = m.is_prefilling
             else:
-                no_prior_state = torch.zeros_like(no_prior_state)
+                prefill = (
+                    m.is_prefilling
+                    & (query_lens_cpu > 0)
+                    & (m.seq_lens_cpu_upper_bound <= query_lens_cpu)
+                )
             num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
                 split_decodes_and_prefills(
-                    m.replace(is_prefilling=no_prior_state),
+                    m.replace(is_prefilling=prefill),
                     decode_threshold=1,
                     treat_short_extends_as_decodes=False,
                 )
@@ -1010,8 +1012,15 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             non_spec_indices = self.non_spec_state_indices_tensor[:batch_size]
             non_spec_indices[m.num_decodes :].fill_(NULL_BLOCK_ID)
 
+        write_pos, is_flush = m.write_pos_d, m.is_flush_d
+        if self.packed_replay and write_pos is not None:
+            # Each state group has its own planner, even with shared metadata.
+            is_flush = self.decode_is_flush_d[: len(write_pos)]
+            write_pos = self.decode_write_pos_d[: len(write_pos)]
         return replace(
             m,
+            write_pos_d=write_pos,
+            is_flush_d=is_flush,
             spec_state_indices_tensor=spec_indices,
             non_spec_state_indices_tensor=non_spec_indices,
             prefill_state_indices=prefill_indices,
