@@ -52,12 +52,9 @@ from kvcr.types import (
 from typing_extensions import override
 
 from vllm.logger import init_logger
+from vllm.utils.hashing import maybe_convert_block_hash
 from vllm.utils.host_memory import exclude_from_core_dump
 from vllm.utils.import_utils import resolve_obj_by_qualname
-from vllm.v1.core.kv_cache_utils import (
-    BlockHash,
-    maybe_convert_block_hash,
-)
 from vllm.v1.kv_offload.base import (
     LookupResult,
     Medium,
@@ -266,8 +263,7 @@ class _VllmKeyAdapter:
         return BlockKey(framework_key)
 
     def encode_to_router(self, key: BlockKey) -> int | bytes:
-        block_hash = BlockHash(get_offload_block_hash(OffloadKey(key)))
-        return maybe_convert_block_hash(block_hash)
+        return maybe_convert_block_hash(get_offload_block_hash(OffloadKey(key)))
 
     def decode_from_router(self, router_key: int | bytes) -> BlockKey:
         raise NotImplementedError("Not used")

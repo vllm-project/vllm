@@ -19,8 +19,7 @@ from typing_extensions import override
 
 import vllm.envs as envs
 from vllm.logger import init_logger
-from vllm.utils.hashing import get_hash_fn_by_name
-from vllm.v1.core.kv_cache_utils import get_none_hash_seed
+from vllm.utils.hashing import get_hash_fn_by_name, get_none_hash_seed
 from vllm.v1.kv_offload.base import (
     LookupResult,
     OffloadKey,

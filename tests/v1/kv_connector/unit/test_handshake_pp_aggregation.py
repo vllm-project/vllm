@@ -12,6 +12,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorHandshakeMetadata,
 )
+from vllm.utils import hashing
 from vllm.v1.engine import core as engine_core_module
 from vllm.v1.worker import gpu_worker
 
@@ -90,7 +91,7 @@ def _run_engine_core_handshake(
     monkeypatch.setattr(
         engine_core_module.kv_cache_utils, "NONE_HASH", None, raising=False
     )
-    monkeypatch.setattr(engine_core_module.kv_cache_utils, "_NONE_HASH_SEED", None)
+    monkeypatch.setattr(hashing, "_NONE_HASH_SEED", None)
 
     vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(data_parallel_rank_local=0),

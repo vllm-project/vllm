@@ -15,17 +15,31 @@ from typing import (
     Any,
     NamedTuple,
     NewType,
-    TypeAlias,
     TypeVar,
     cast,
     overload,
 )
 
-from vllm import envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.multimodal.utils import get_mm_features_in_window
-from vllm.utils.hashing import xxhash, xxhash_cbor
+from vllm.utils.hashing import (
+    _NON_CRYPTO_HASH_FUNCTIONS,
+    resolve_none_hash_seed,
+    set_none_hash_seed,
+)
+from vllm.utils.hashing import (
+    DEFAULT_NONE_HASH_SEED as DEFAULT_NONE_HASH_SEED,
+)
+from vllm.utils.hashing import (
+    ExternalBlockHash as ExternalBlockHash,
+)
+from vllm.utils.hashing import (
+    get_none_hash_seed as get_none_hash_seed,
+)
+from vllm.utils.hashing import (
+    maybe_convert_block_hash as maybe_convert_block_hash,
+)
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import available_cpu_count
 from vllm.v1.kv_cache_interface import (
@@ -52,11 +66,6 @@ BlockHash = NewType("BlockHash", bytes)
 # functions below pack/unpack the `BlockHash` and group id into/from the key.
 BlockHashWithGroupId = NewType("BlockHashWithGroupId", bytes)
 
-# ExternalBlockHash is used for reproducible prefix-cache block hashing.
-# It's a union of `bytes` and `int` to keep backward compatibility
-# after we default block hashing to use sha256 bytes.
-ExternalBlockHash: TypeAlias = bytes | int
-
 
 def make_block_hash_with_group_id(
     block_hash: BlockHash, group_id: int
@@ -80,12 +89,6 @@ def get_group_id(key: BlockHashWithGroupId) -> int:
     return int.from_bytes(key[-4:], "big", signed=False)
 
 
-def maybe_convert_block_hash(hash_bytes: BlockHash) -> ExternalBlockHash:
-    if not envs.VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES:
-        return hash_bytes
-    return int.from_bytes(hash_bytes, byteorder="big") & ((1 << 64) - 1)
-
-
 logger = init_logger(__name__)
 
 # The hash seed for the first block of any prefix block sequence.
@@ -104,50 +107,12 @@ logger = init_logger(__name__)
 # The function `init_none_hash` initializes this variable globally.
 NONE_HASH: BlockHash
 
-# Fixed seed used when the PYTHONHASHSEED environment variable is not set and
-# the hash algorithm is cryptographic.
-DEFAULT_NONE_HASH_SEED = "vllm-none-hash"
-
-# Algorithms that are not collision resistant, so the seed must stay secret.
-_NON_CRYPTO_HASH_FUNCTIONS = frozenset({xxhash, xxhash_cbor})
-
-# The seed NONE_HASH was derived from, set by init_none_hash.
-_NONE_HASH_SEED: str | None = None
-
-
-def resolve_none_hash_seed(hash_fn: Callable[[Any], bytes]) -> str:
-    """Resolve the seed to derive NONE_HASH from.
-
-    PYTHONHASHSEED wins if set. Otherwise cryptographic algorithms get the
-    fixed default (shareable across processes) and non-cryptographic ones get
-    fresh random bytes, keeping the seed unpredictable where collision
-    resistance depends on it.
-    """
-    hash_seed = os.getenv("PYTHONHASHSEED")
-    if hash_seed is not None:
-        return hash_seed
-    if hash_fn in _NON_CRYPTO_HASH_FUNCTIONS:
-        return os.urandom(32).hex()
-    return DEFAULT_NONE_HASH_SEED
-
-
-def get_none_hash_seed() -> str:
-    """Return the seed NONE_HASH was derived from.
-
-    Components that must agree on NONE_HASH across processes (the P2P tier
-    advertises this during its connect handshake) read the resolved seed here
-    instead of re-deriving it, so they observe the random seed too. Falls back
-    to the deterministic seed before `init_none_hash` has run.
-    """
-    if _NONE_HASH_SEED is None:
-        return DEFAULT_NONE_HASH_SEED
-    return _NONE_HASH_SEED
-
 
 def init_none_hash(hash_fn: Callable[[Any], bytes]):
-    global NONE_HASH, _NONE_HASH_SEED
+    global NONE_HASH
 
-    _NONE_HASH_SEED = resolve_none_hash_seed(hash_fn)
+    seed = resolve_none_hash_seed(hash_fn)
+    set_none_hash_seed(seed)
     if hash_fn in _NON_CRYPTO_HASH_FUNCTIONS and os.getenv("PYTHONHASHSEED") is None:
         logger.warning(
             "Using a random per-process NONE_HASH seed because %s is not "
@@ -156,7 +121,7 @@ def init_none_hash(hash_fn: Callable[[Any], bytes]):
             "the prefix cache across instances, or use sha256.",
             hash_fn.__name__,
         )
-    NONE_HASH = BlockHash(hash_fn(_NONE_HASH_SEED))
+    NONE_HASH = BlockHash(hash_fn(seed))
 
 
 @dataclass(slots=True)

@@ -26,6 +26,7 @@ from tests.v1.kv_offload.conftest import (
     positions_for,
 )
 from tests.v1.kv_offload.tiering.test_tiering_offloading import _mock_mmap_region
+from vllm.utils import hashing
 from vllm.utils.hashing import get_hash_fn_by_name, sha256
 from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_utils import (
@@ -303,7 +304,7 @@ class TestInitHashSeed:
     ):
         """NONE_HASH is process-global: a second engine may set it with another
         algorithm, and the tier is built before its own engine sets it."""
-        monkeypatch.setattr(kv_cache_utils, "_NONE_HASH_SEED", None)
+        monkeypatch.setattr(hashing, "_NONE_HASH_SEED", None)
         # Set before deleting: it may not exist yet, and this restores it.
         monkeypatch.setattr(kv_cache_utils, "NONE_HASH", b"", raising=False)
         monkeypatch.delattr(kv_cache_utils, "NONE_HASH")

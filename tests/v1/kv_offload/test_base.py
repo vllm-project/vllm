@@ -2,13 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for the plain-data contract of the `OffloadingManager` boundary."""
 
+import ast
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 import msgspec
 import msgspec.inspect
 import pytest
 
+from vllm.utils import hashing
 from vllm.v1.kv_offload.base import (
     CommittedHits,
     CompletedTransfer,
@@ -174,3 +177,100 @@ def test_prepare_store_output_round_trips_through_vllm_msgpack(
         output.evicted_keys,
         output.keys_to_retry,
     )
+
+
+_KV_OFFLOAD_ROOT = Path(__file__).resolve().parents[3] / "vllm" / "v1" / "kv_offload"
+_FORBIDDEN_IMPORT_PREFIXES = (
+    "vllm.v1.core",
+    "vllm.config",
+    "vllm.v1.kv_cache_interface",
+    "vllm.v1.attention",
+    "vllm.v1.engine",
+    "vllm.v1.request",
+)
+
+
+def _matches_prefix(module: str, forbidden_prefixes: tuple[str, ...]) -> bool:
+    return any(
+        module == prefix or module.startswith(f"{prefix}.")
+        for prefix in forbidden_prefixes
+    )
+
+
+def _find_forbidden_imports(
+    tree: ast.AST,
+    forbidden_prefixes: tuple[str, ...],
+) -> list[tuple[int, str]]:
+    """Return `(lineno, imported_name)` pairs matching forbidden module prefixes."""
+    violations: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if _matches_prefix(alias.name, forbidden_prefixes):
+                    violations.append((node.lineno, alias.name))
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            if _matches_prefix(node.module, forbidden_prefixes):
+                violations.append((node.lineno, node.module))
+                continue
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                full_name = f"{node.module}.{alias.name}"
+                if _matches_prefix(full_name, forbidden_prefixes):
+                    violations.append((node.lineno, full_name))
+    return violations
+
+
+def test_kv_offload_does_not_import_forbidden_modules():
+    py_files = sorted(_KV_OFFLOAD_ROOT.rglob("*.py"))
+    assert py_files, f"No Python files found under {_KV_OFFLOAD_ROOT}"
+    repo_root = _KV_OFFLOAD_ROOT.parents[2]
+    violations: list[str] = []
+    for path in py_files:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for lineno, name in _find_forbidden_imports(tree, _FORBIDDEN_IMPORT_PREFIXES):
+            rel_path = path.relative_to(repo_root)
+            violations.append(f"{rel_path}:{lineno}: {name}")
+    assert not violations, "Forbidden imports in vllm/v1/kv_offload:\n" + "\n".join(
+        violations
+    )
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("from vllm.v1 import core", [(1, "vllm.v1.core")]),
+        (
+            "from vllm.v1.core.kv_cache_utils import get_none_hash_seed",
+            [(1, "vllm.v1.core.kv_cache_utils")],
+        ),
+        ("import vllm.config", [(1, "vllm.config")]),
+        ("from vllm.v1 import core as c, kv_offload", [(1, "vllm.v1.core")]),
+        ("from vllm.v1 import kv_offload", []),
+        ("from vllm.v1 import *", []),
+        ("from vllm.utils.hashing import get_none_hash_seed", []),
+        ("from vllm.v1.core_helpers import something", []),
+    ],
+)
+def test_find_forbidden_imports(source: str, expected: list[tuple[int, str]]):
+    tree = ast.parse(source)
+    assert _find_forbidden_imports(tree, _FORBIDDEN_IMPORT_PREFIXES) == expected
+
+
+def test_maybe_convert_block_hash(monkeypatch: pytest.MonkeyPatch):
+    raw_hash = bytes(range(16))
+
+    monkeypatch.setenv("VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES", "0")
+    assert hashing.maybe_convert_block_hash(raw_hash) == raw_hash
+
+    monkeypatch.setenv("VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES", "1")
+    expected_int = int.from_bytes(raw_hash, byteorder="big") & ((1 << 64) - 1)
+    assert hashing.maybe_convert_block_hash(raw_hash) == expected_int
+
+
+def test_get_and_set_none_hash_seed(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(hashing, "_NONE_HASH_SEED", None)
+    assert hashing.get_none_hash_seed() == hashing.DEFAULT_NONE_HASH_SEED
+
+    hashing.set_none_hash_seed("custom-seed")
+    assert hashing.get_none_hash_seed() == "custom-seed"

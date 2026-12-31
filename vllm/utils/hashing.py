@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import pickle
 from _hashlib import HASH, UnsupportedDigestmodError
 from collections.abc import Callable
-from typing import Any
+from typing import Any, TypeAlias
 
 import cbor2
+
+import vllm.envs as envs
 
 try:
     # It is important that this remains an optional dependency.
@@ -79,6 +82,66 @@ def xxhash_cbor(input: Any) -> bytes:
     """Hash objects serialized with CBOR using xxHash."""
     input_bytes = cbor2.dumps(input, canonical=True)
     return _xxhash_digest(input_bytes)
+
+
+# ExternalBlockHash is used for reproducible prefix-cache block hashing.
+# It's a union of `bytes` and `int` to keep backward compatibility
+# after we default block hashing to use sha256 bytes.
+ExternalBlockHash: TypeAlias = bytes | int
+
+
+def maybe_convert_block_hash(hash_bytes: bytes) -> ExternalBlockHash:
+    """Convert block hash bytes to an integer when configured for KV events."""
+    if not envs.VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES:
+        return hash_bytes
+    return int.from_bytes(hash_bytes, byteorder="big") & ((1 << 64) - 1)
+
+
+# Fixed seed used when the PYTHONHASHSEED environment variable is not set and
+# the hash algorithm is cryptographic.
+DEFAULT_NONE_HASH_SEED = "vllm-none-hash"
+
+# Algorithms that are not collision resistant, so the seed must stay secret.
+_NON_CRYPTO_HASH_FUNCTIONS = frozenset({xxhash, xxhash_cbor})
+
+# The seed NONE_HASH was derived from, set by set_none_hash_seed / init_none_hash.
+_NONE_HASH_SEED: str | None = None
+
+
+def resolve_none_hash_seed(hash_fn: Callable[[Any], bytes]) -> str:
+    """Resolve the seed to derive NONE_HASH from.
+
+    PYTHONHASHSEED wins if set. Otherwise cryptographic algorithms get the
+    fixed default (shareable across processes) and non-cryptographic ones get
+    fresh random bytes, keeping the seed unpredictable where collision
+    resistance depends on it.
+    """
+    hash_seed = os.getenv("PYTHONHASHSEED")
+    if hash_seed is not None:
+        return hash_seed
+    if hash_fn in _NON_CRYPTO_HASH_FUNCTIONS:
+        return os.urandom(32).hex()
+    return DEFAULT_NONE_HASH_SEED
+
+
+def get_none_hash_seed() -> str:
+    """Return the seed NONE_HASH was derived from.
+
+    Components that must agree on NONE_HASH across processes (the P2P tier
+    advertises this during its connect handshake) read the resolved seed here
+    instead of re-deriving it, so they observe the random seed too. Falls back
+    to the deterministic seed before `set_none_hash_seed` / `init_none_hash`
+    has run.
+    """
+    if _NONE_HASH_SEED is None:
+        return DEFAULT_NONE_HASH_SEED
+    return _NONE_HASH_SEED
+
+
+def set_none_hash_seed(seed: str) -> None:
+    """Record the seed NONE_HASH was derived from."""
+    global _NONE_HASH_SEED
+    _NONE_HASH_SEED = seed
 
 
 def get_hash_fn_by_name(hash_fn_name: str) -> Callable[[Any], bytes]:
