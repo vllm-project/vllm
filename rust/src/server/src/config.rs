@@ -337,7 +337,8 @@ impl ObservabilityConfig {
         if self.collect_detailed_traces.is_some() && self.otlp_traces_endpoint.is_none() {
             bail!("--collect-detailed-traces requires --otlp-traces-endpoint to be set");
         }
-        if self.otlp_traces_endpoint.is_some() {
+        if let Some(endpoint) = self.otlp_traces_endpoint.as_deref() {
+            crate::otel::validate_endpoint(endpoint)?;
             crate::otel::validate_protocol_env()?;
         }
         Ok(())

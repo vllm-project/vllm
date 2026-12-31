@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! OpenTelemetry trace-exporter bootstrap: a gRPC OTLP exporter (insecure by
-//! default) feeding a batch span processor on a `TracerProvider` tagged with the
-//! `vllm.*` resource attributes. No span is emitted here; this module only stands
-//! up the provider and flushes it on shutdown.
+//! OpenTelemetry trace-exporter bootstrap: a gRPC OTLP exporter (plaintext
+//! `http://` by default, TLS with system trust roots for `https://`) feeding a
+//! batch span processor on a `TracerProvider` tagged with the `vllm.*` resource
+//! attributes. No span is emitted here; this module only stands up the provider
+//! and flushes it on shutdown.
 
 use std::borrow::Cow;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use opentelemetry::KeyValue;
-use opentelemetry_otlp::{SpanExporter, WithExportConfig};
+use opentelemetry_otlp::{SpanExporter, WithExportConfig, WithTonicConfig};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use tokio::time::Instant;
+use tonic::transport::ClientTlsConfig;
 use tracing::{info, warn};
 
 use crate::config::ObservabilityConfig;
@@ -47,14 +49,41 @@ fn validate_protocol(protocol: Option<&str>) -> Result<()> {
     }
 }
 
+/// Validate the OTLP endpoint before startup, so an unsupported scheme fails
+/// closed instead of silently failing to export later.
+pub(crate) fn validate_endpoint(endpoint: &str) -> Result<()> {
+    let endpoint = endpoint.trim();
+    if endpoint.is_empty() {
+        bail!("OTLP traces endpoint must not be empty");
+    }
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
+        // Scheme-less `host:port` is normalized to `http://` below.
+        return Ok(());
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        bail!("unsupported OTLP traces endpoint scheme '{scheme}'; use http:// or https://");
+    }
+    if rest.trim().is_empty() {
+        bail!("OTLP traces endpoint '{endpoint}' is missing a host");
+    }
+    Ok(())
+}
+
 /// Default a scheme-less endpoint to plaintext `http://`, so a bare `host:port`
 /// is accepted.
 fn normalize_endpoint(endpoint: &str) -> Cow<'_, str> {
+    let endpoint = endpoint.trim();
     if endpoint.contains("://") {
         Cow::Borrowed(endpoint)
     } else {
         Cow::Owned(format!("http://{endpoint}"))
     }
+}
+
+fn is_https_endpoint(endpoint: &str) -> bool {
+    endpoint
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
 }
 
 /// Build the `Resource` carrying the same `vllm.*` attributes Python's
@@ -76,11 +105,15 @@ pub(crate) fn init_tracer_provider(obs: &ObservabilityConfig) -> Result<Option<S
     };
 
     let endpoint_url = normalize_endpoint(endpoint);
-    let exporter = SpanExporter::builder()
-        .with_tonic()
-        .with_endpoint(endpoint_url.as_ref())
-        .build()
-        .context("failed to build OTLP gRPC span exporter")?;
+    let mut tonic_builder =
+        SpanExporter::builder().with_tonic().with_endpoint(endpoint_url.as_ref());
+    if is_https_endpoint(&endpoint_url) {
+        // `SpanExporter::builder().with_tonic()` passes a bare `ClientTlsConfig`
+        // to tonic, which has no trust roots of its own. Attach the system trust
+        // store explicitly so `https://` endpoints verify certificates.
+        tonic_builder = tonic_builder.with_tls_config(ClientTlsConfig::new().with_native_roots());
+    }
+    let exporter = tonic_builder.build().context("failed to build OTLP gRPC span exporter")?;
 
     let provider = SdkTracerProvider::builder()
         .with_resource(build_resource())
@@ -98,11 +131,11 @@ pub(crate) fn init_tracer_provider(obs: &ObservabilityConfig) -> Result<Option<S
 pub(crate) async fn shutdown_provider(provider: SdkTracerProvider, deadline: Instant) {
     let budget = deadline.saturating_duration_since(Instant::now()).max(MIN_FLUSH);
     let flush = tokio::task::spawn_blocking(move || {
-        if let Err(error) = provider.force_flush() {
-            warn!(%error, "failed to flush OpenTelemetry spans on shutdown");
-        }
-        if let Err(error) = provider.shutdown() {
-            warn!(%error, "failed to shut down OpenTelemetry provider");
+        // `shutdown_with_timeout` flushes and shuts down the provider under one
+        // budget; bare `shutdown()` would use its own 5s default on top of a
+        // separate `force_flush()`.
+        if let Err(error) = provider.shutdown_with_timeout(budget) {
+            warn!(%error, "failed to flush/shut down OpenTelemetry provider");
         }
     });
     if tokio::time::timeout(budget, flush).await.is_err() {
@@ -119,7 +152,7 @@ mod tests {
 
     use super::{
         INSTRUMENTING_MODULE_NAME, ObservabilityConfig, build_resource, init_tracer_provider,
-        normalize_endpoint, validate_protocol,
+        is_https_endpoint, normalize_endpoint, validate_endpoint, validate_protocol,
     };
 
     #[test]
@@ -135,6 +168,39 @@ mod tests {
         );
         assert_eq!(normalize_endpoint("http://x:4317"), "http://x:4317");
         assert_eq!(normalize_endpoint("https://x:4317"), "https://x:4317");
+    }
+
+    #[test]
+    fn https_scheme_is_detected_case_insensitively() {
+        assert!(is_https_endpoint("https://x:4317"));
+        assert!(is_https_endpoint("HTTPS://x:4317"));
+        assert!(!is_https_endpoint("http://x:4317"));
+        assert!(!is_https_endpoint("x:4317"));
+    }
+
+    /// `normalize_endpoint` accepts `https://`, but that is only meaningful if
+    /// the exporter can actually be built with TLS enabled and roots attached.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn https_endpoint_builds_exporter() {
+        let obs = ObservabilityConfig {
+            otlp_traces_endpoint: Some("https://localhost:4317".to_string()),
+            collect_detailed_traces: None,
+        };
+        let provider = init_tracer_provider(&obs).unwrap().expect("provider initialized");
+        super::shutdown_provider(provider, tokio::time::Instant::now()).await;
+    }
+
+    #[test]
+    fn endpoint_scheme_is_validated() {
+        validate_endpoint("localhost:4317").unwrap();
+        validate_endpoint("http://localhost:4317").unwrap();
+        validate_endpoint("https://collector.example:4317").unwrap();
+        validate_endpoint("HTTPS://collector.example:4317").unwrap();
+        validate_endpoint("grpc://collector.example:4317").unwrap_err();
+        validate_endpoint("ftp://collector.example:4317").unwrap_err();
+        validate_endpoint("https://").unwrap_err();
+        validate_endpoint("   ").unwrap_err();
     }
 
     #[test]

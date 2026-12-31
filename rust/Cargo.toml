@@ -88,7 +88,16 @@ notify = "9"
 openssl = "0.10"
 openssl-sys = "0.9"
 opentelemetry = "0.32.0"
-opentelemetry-otlp = { version = "0.32.0", default-features = false, features = ["grpc-tonic", "trace"] }
+# TLS is feature-gated separately from the transport: `tls-ring` provides the
+# rustls crypto provider and `tls-roots` loads the system trust store for
+# `https://` endpoints (including operator-installed private CAs).
+# `default-features = false` drops both, so they must be explicit.
+opentelemetry-otlp = { version = "0.32.0", default-features = false, features = [
+    "grpc-tonic",
+    "trace",
+    "tls-ring",
+    "tls-roots",
+] }
 opentelemetry-proto = { version = "0.32.0", default-features = false, features = ["gen-tonic", "trace"] }
 opentelemetry_sdk = "0.32.1"
 parking_lot = "0.12.5"
