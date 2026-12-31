@@ -8606,3 +8606,497 @@ def test_scheduler_admission_skips_cpu_hybrid_dequant_and_enforces_toctou_and_im
     }
     with pytest.raises(MongrelKVSecurityError, match="SHA-256"):
         sched_imm.on_new_request(req_bad_sha)
+
+
+def test_worker_hydrated_cache_batched_slabs_and_zero_cpu_hybrid_dequant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify Commit 5 worker optimizations & security invariants:
+    1) Worker MHSP INT8_G32 load NEVER invokes CPU decode_hybrid_int8_g32;
+       batched StagingSlabPool reuses slabs across loads.
+    2) Worker hydrated-source cache serves repeat immutable loads with 0 disk
+       reads and pure D2D copies into distinct destination blocks (never sharing
+       destination blocks or mutating cached tensors).
+    3) Mutable file mode re-verifies SHA-256 + CRC32 on disk before hitting the
+       worker hydrated cache (catching 1-byte tamper fail-closed!).
+    4) Tenant isolation + bounded memory eviction + register_kv_caches reset.
+    """
+    import vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector as conn_mod
+    import vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page as page_mod
+
+    page_dir = tmp_path / "worker_opt"
+    page_dir.mkdir()
+
+    # Build MHSP v2 INT8_G32 page
+    mhsp_page = _make_qwen4_page(
+        n_pos=16,
+        kv_type=HybridKvType.Q8_0,
+        head_dim=64,
+        gdn_nv=4,
+        gdn_dk=8,
+        gdn_dv=16,
+        has_mtp=0,
+    )
+    mhsp_blob = mhsp_page.encode(HybridRecurrentQuant.INT8_G32)
+    mhsp_file = page_dir / "qwen4_opt.mhsp"
+    mhsp_file.write_bytes(mhsp_blob)
+
+    hdr = mhsp_page.header
+    attn_spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=hdr.n_kv_heads,
+        head_size=hdr.head_dim,
+        dtype=torch.float32,
+    )
+    gdn_spec = MambaSpec(
+        block_size=16,
+        shapes=((hdr.gdn_dconv - 1, hdr.gdn_c), (hdr.gdn_nv, hdr.gdn_dv, hdr.gdn_dk)),
+        dtypes=(torch.float32, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    max_page = max(attn_spec.page_size_bytes, gdn_spec.page_size_bytes)
+    if attn_spec.page_size_bytes < max_page:
+        attn_spec = replace(attn_spec, page_size_padded=max_page)
+    if gdn_spec.page_size_bytes < max_page:
+        gdn_spec = replace(gdn_spec, page_size_padded=max_page)
+    groups = [
+        make_kv_cache_group(
+            ["model.layers.0.self_attn"], attn_spec, manager_cls=FullAttentionManager
+        ),
+        make_kv_cache_group(
+            ["model.layers.1.linear_attn"],
+            gdn_spec,
+            manager_config=MambaManager.config(enable_prefix_caching=True),
+        ),
+    ]
+
+    vllm_cfg_imm = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(page_dir)],
+            "require_manifest": False,
+            "immutable_page_cache": True,
+            "worker_hydrated_cache_max_bytes": 32 * 1024 * 1024,
+            "worker_hydrated_cache_max_entries": 4,
+        },
+        block_size=16,
+    )
+    kv_cfg, kv_caches = allocate_kv_caches(
+        vllm_cfg_imm, groups, num_blocks=16, device="cpu"
+    )
+    sched = MongrelKVConnector(vllm_cfg_imm, KVConnectorRole.SCHEDULER, kv_cfg)
+    worker = MongrelKVConnector(vllm_cfg_imm, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(kv_caches)
+
+    # 1) Forbid CPU decode_hybrid_int8_g32 on BOTH scheduler and worker!
+    def _forbid_cpu_dequant(*_args, **_kwargs):
+        raise AssertionError(
+            "Neither scheduler nor worker may call CPU decode_hybrid_int8_g32"
+        )
+
+    monkeypatch.setattr(page_mod, "decode_hybrid_int8_g32", _forbid_cpu_dequant)
+
+    prompt = mhsp_page.tok_hist.tolist() + [20, 21, 22, 23]
+    req1 = _create_request_with_tokens(prompt, block_size=16)
+    req1.kv_transfer_params = {"tenant_id": "ta", "mongrel_kv_page": "qwen4_opt.mhsp"}
+    sched.on_new_request(req1)
+    plan1 = sched._prepared_plans[req1.request_id]
+    task1 = MongrelKVLoadTask(
+        req_id=req1.request_id,
+        start_token=0,
+        num_tokens=16,
+        block_ids_by_group=((1,), (1,)),
+        pages=plan1.pages,
+        loaded_group_ids=plan1.loaded_group_ids,
+        tenant_id="ta",
+    )
+    worker._execute_load_task(task1)
+    assert worker._worker_hydrated_cache.entry_count == 1
+    assert worker._worker_hydrated_cache.total_bytes > 0
+
+    # 2) Second load for same tenant into DIFFERENT blocks (2, 2): 0 disk reads!
+    orig_read_blob = conn_mod.read_confined_page_blob
+    disk_reads = 0
+
+    def _counting_blob(*args, **kwargs):
+        nonlocal disk_reads
+        disk_reads += 1
+        return orig_read_blob(*args, **kwargs)
+
+    monkeypatch.setattr(conn_mod, "read_confined_page_blob", _counting_blob)
+    task2 = MongrelKVLoadTask(
+        req_id="req-2",
+        start_token=0,
+        num_tokens=16,
+        block_ids_by_group=((2,), (2,)),
+        pages=plan1.pages,
+        loaded_group_ids=plan1.loaded_group_ids,
+        tenant_id="ta",
+    )
+    worker._execute_load_task(task2)
+    assert disk_reads == 0
+    assert torch.equal(
+        kv_caches["model.layers.0.self_attn"][1],
+        kv_caches["model.layers.0.self_attn"][2],
+    )
+    assert torch.equal(
+        kv_caches["model.layers.1.linear_attn"][1],
+        kv_caches["model.layers.1.linear_attn"][2],
+    )
+    # Mutating block 1 MUST NOT affect block 2 or cached tensors (no aliasing!)
+    kv_caches["model.layers.0.self_attn"][1].fill_(-123.0)
+    task3 = MongrelKVLoadTask(
+        req_id="req-3",
+        start_token=0,
+        num_tokens=16,
+        block_ids_by_group=((3,), (3,)),
+        pages=plan1.pages,
+        loaded_group_ids=plan1.loaded_group_ids,
+        tenant_id="ta",
+    )
+    worker._execute_load_task(task3)
+    assert torch.equal(
+        kv_caches["model.layers.0.self_attn"][2],
+        kv_caches["model.layers.0.self_attn"][3],
+    )
+
+    # 4) Tenant B misses tenant A's hydrated cache -> disk read + separate entry
+    task_tb = MongrelKVLoadTask(
+        req_id="req-tb",
+        start_token=0,
+        num_tokens=16,
+        block_ids_by_group=((4,), (4,)),
+        pages=plan1.pages,
+        loaded_group_ids=plan1.loaded_group_ids,
+        tenant_id="tb",
+    )
+    worker._execute_load_task(task_tb)
+    assert disk_reads == 1
+    assert worker._worker_hydrated_cache.entry_count == 2
+    assert worker._staging_pool.reuse_hits >= 1
+
+    # register_kv_caches clears worker hydrated cache & bumps generation
+    worker.register_kv_caches(kv_caches)
+    assert worker._worker_hydrated_cache.entry_count == 0
+    assert worker._worker_hydrated_cache.total_bytes == 0
+
+    # 3) Mutable mode (immutable_page_cache=False): re-verifies disk SHA-256 +
+    # CRC32 BEFORE using hydrated cache, catching 1-byte tamper fail-closed!
+    vllm_cfg_mut = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(page_dir)],
+            "require_manifest": False,
+            "immutable_page_cache": False,
+        },
+        block_size=16,
+    )
+    worker_mut = MongrelKVConnector(vllm_cfg_mut, KVConnectorRole.WORKER, kv_cfg)
+    worker_mut.register_kv_caches(kv_caches)
+    mut_page_spec = replace(plan1.pages[0], immutable_snapshot=False)
+    task_m1 = MongrelKVLoadTask(
+        req_id="req-m1",
+        start_token=0,
+        num_tokens=16,
+        block_ids_by_group=((5,), (5,)),
+        pages=(mut_page_spec,),
+        loaded_group_ids=plan1.loaded_group_ids,
+        tenant_id="ta",
+    )
+    worker_mut._execute_load_task(task_m1)
+    assert worker_mut._worker_hydrated_cache.entry_count == 1
+    # Tamper 1 byte on disk -> MUST fail closed even though cache has entry!
+    bad_blob = bytearray(mhsp_blob)
+    bad_blob[-1] ^= 0x01
+    mhsp_file.write_bytes(bytes(bad_blob))
+    task_m2 = MongrelKVLoadTask(
+        req_id="req-m2",
+        start_token=0,
+        num_tokens=16,
+        block_ids_by_group=((6,), (6,)),
+        pages=(mut_page_spec,),
+        loaded_group_ids=plan1.loaded_group_ids,
+        tenant_id="ta",
+    )
+    with pytest.raises(MongrelKVSecurityError, match="SHA-256"):
+        worker_mut._execute_load_task(task_m2)
+
+
+def test_batched_kernels_match_reference_and_reject_non_canonical():
+    """Verify mongrelkv_kernels batched dequantizers match CPU reference across
+    BF16, INT8_G32, INT4_G32, Q8_0, and odd-tail Int8Group32 recurrent states,
+    and fail closed on canonical violations."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_kernels import (
+        dequant_hybrid_int8_g32_recurrent_batched,
+        dequant_hybrid_q8_0_kv_batched,
+        dequant_mkkv_int4_g32_kv_batched,
+        dequant_mkkv_int8_g32_kv_batched,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
+        quantize_mkkv_tensor,
+    )
+
+    rng = np.random.default_rng(1234)
+    # INT8_G32 + INT4_G32 MKKV parity
+    k_f32 = rng.standard_normal((8, 2, 64)).astype(np.float32)
+    v_f32 = rng.standard_normal((8, 2, 64)).astype(np.float32)
+    for quant, fn in (
+        (KvQuantKind.INT8_G32, dequant_mkkv_int8_g32_kv_batched),
+        (KvQuantKind.INT4_G32, dequant_mkkv_int4_g32_kv_batched),
+    ):
+        kd, ks = quantize_mkkv_tensor(k_f32, quant)
+        vd, vs = quantize_mkkv_tensor(v_f32, quant)
+        k_ref = dequantize_mkkv_tensor(kd, ks, quant, (8, 2, 64))
+        v_ref = dequantize_mkkv_tensor(vd, vs, quant, (8, 2, 64))
+        ref_kv = np.concatenate([k_ref, v_ref], axis=-1)
+        if quant is KvQuantKind.INT8_G32:
+            kq = torch.from_numpy(np.frombuffer(kd, dtype=np.int8).copy()).reshape(
+                1, 8, 2, 2, 32
+            )
+            vq = torch.from_numpy(np.frombuffer(vd, dtype=np.int8).copy()).reshape(
+                1, 8, 2, 2, 32
+            )
+        else:
+            kq = torch.from_numpy(np.frombuffer(kd, dtype=np.int8).copy()).reshape(
+                1, 8, 2, 32
+            )
+            vq = torch.from_numpy(np.frombuffer(vd, dtype=np.int8).copy()).reshape(
+                1, 8, 2, 32
+            )
+        ks_t = torch.from_numpy(np.frombuffer(ks, dtype="<i2").copy()).reshape(
+            1, 8, 2, 2
+        )
+        vs_t = torch.from_numpy(np.frombuffer(vs, dtype="<i2").copy()).reshape(
+            1, 8, 2, 2
+        )
+        got = fn(kq, ks_t, vq, vs_t, torch.float32)[0].numpy()
+        np.testing.assert_allclose(got, ref_kv, atol=1e-6)
+
+    # Hybrid Q8_0 parity
+    kq8 = _make_q8_0_kv_bytes(k_f32)
+    vq8 = _make_q8_0_kv_bytes(v_f32)
+    k_q8_ref = dequantize_hybrid_kv_to_f32(kq8, HybridKvType.Q8_0, 8, 2, 64)
+    v_q8_ref = dequantize_hybrid_kv_to_f32(vq8, HybridKvType.Q8_0, 8, 2, 64)
+    got_q8 = dequant_hybrid_q8_0_kv_batched(
+        torch.from_numpy(np.frombuffer(kq8, dtype=np.uint8).copy()).reshape(
+            1, 8, 2, 2, 34
+        ),
+        torch.from_numpy(np.frombuffer(vq8, dtype=np.uint8).copy()).reshape(
+            1, 8, 2, 2, 34
+        ),
+        torch.float32,
+    )[0].numpy()
+    np.testing.assert_allclose(
+        got_q8, np.concatenate([k_q8_ref, v_q8_ref], axis=-1), atol=1e-6
+    )
+
+    # Hybrid INT8_G32 recurrent with odd tail (37 elements) parity + canonical reject
+    rec = rng.standard_normal(37).astype(np.float32)
+    raw_rec = encode_recurrent_state(rec, HybridRecurrentQuant.INT8_G32)
+    ref_rec = decode_hybrid_int8_g32(raw_rec, 37)
+    got_rec = dequant_hybrid_int8_g32_recurrent_batched(
+        torch.from_numpy(np.frombuffer(raw_rec, dtype=np.uint8).copy()).unsqueeze(0),
+        37,
+        torch.float32,
+    )[0].numpy()
+    np.testing.assert_allclose(got_rec, ref_rec, atol=1e-6)
+
+    for bad_bytes in (
+        bytes([0x00, 0x80, 0x00, 0x00]),  # -0.0 scale
+        bytes([0x00, 0x7C, 0x01, 0x00]),  # +Inf scale
+        bytes([0x00, 0x00, 0x01, 0x00]),  # zero scale + nonzero q
+        bytes([0x00, 0x3C, 0x80, 0x00]),  # q == -128
+    ):
+        with pytest.raises(MongrelKVCodecError):
+            dequant_hybrid_int8_g32_recurrent_batched(
+                torch.from_numpy(
+                    np.frombuffer(bad_bytes, dtype=np.uint8).copy()
+                ).unsqueeze(0),
+                2,
+                torch.float32,
+            )
+
+
+def test_worker_hydrated_cache_mkkv_partial_slice_lru_and_mhsp_bf16_fp32(
+    tmp_path: Path,
+):
+    """Verify full-page MKKV hydrated-cache entry serves partial-overlap slices,
+    respects bounded LRU max_entries, and MHSP BF16/FP32 recurrent states load
+    via raw device staging without crashing."""
+    # 1) MKKV full load -> cached -> partial slice hit + LRU eviction at max_entries=1
+    layers_a = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=32, seed=411)
+    layers_b = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=32, seed=412)
+    blob_a = encode_mkkv_v1(
+        scope="fa_5_11_17_23",
+        quant=KvQuantKind.INT8_G32,
+        n_tokens=32,
+        layers_kv=layers_a,
+    )
+    blob_b = encode_mkkv_v1(
+        scope="fa_5_11_17_23",
+        quant=KvQuantKind.BF16,
+        n_tokens=32,
+        layers_kv=layers_b,
+    )
+    file_a = tmp_path / "a.mkkv"
+    file_b = tmp_path / "b.mkkv"
+    file_a.write_bytes(blob_a)
+    file_b.write_bytes(blob_b)
+
+    cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "require_manifest": False,
+            "immutable_page_cache": True,
+            "worker_hydrated_cache_max_entries": 1,
+        },
+        block_size=16,
+    )
+    global_layers = [f"model.layers.{lid}.self_attn.attn" for lid in (5, 11, 17, 23)]
+    g_spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=2,
+        head_size=BOLT_GLOBAL_HEAD_DIM,
+        dtype=torch.bfloat16,
+    )
+    kv_cfg, caches = allocate_kv_caches(
+        cfg,
+        [make_kv_cache_group(global_layers, g_spec, manager_cls=FullAttentionManager)],
+        num_blocks=16,
+        device="cpu",
+    )
+    worker = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(caches)
+
+    spec_a_full = MongrelKVPageLoadSpec(
+        source_kind="file",
+        token_offset=0,
+        n_tokens=32,
+        expected_sha256=compute_sha256_hex(blob_a),
+        expected_crc32=compute_crc32(blob_a),
+        magic=MONGREL_KV_MAGIC,
+        path=str(file_a),
+        scheduler_policy_digest=worker._policy_digest,
+        immutable_snapshot=True,
+    )
+    worker._execute_load_task(
+        MongrelKVLoadTask(
+            req_id="mkkv-full",
+            start_token=0,
+            num_tokens=32,
+            block_ids_by_group=((1, 2),),
+            pages=(spec_a_full,),
+            loaded_group_ids=(0,),
+        )
+    )
+    assert worker._worker_hydrated_cache.entry_count == 1
+    # Partial slice [16, 32) hits cached full page directly into block 4!
+    spec_a_slice = replace(spec_a_full, source_token_start=16, load_token_count=16)
+    worker._execute_load_task(
+        MongrelKVLoadTask(
+            req_id="mkkv-slice",
+            start_token=16,
+            num_tokens=16,
+            block_ids_by_group=((3, 4),),
+            pages=(spec_a_slice,),
+            loaded_group_ids=(0,),
+        )
+    )
+    for lname in global_layers:
+        assert torch.equal(caches[lname][2], caches[lname][4])
+
+    # Loading page B evicts page A because worker_hydrated_cache_max_entries == 1
+    spec_b = MongrelKVPageLoadSpec(
+        source_kind="file",
+        token_offset=0,
+        n_tokens=32,
+        expected_sha256=compute_sha256_hex(blob_b),
+        expected_crc32=compute_crc32(blob_b),
+        magic=MONGREL_KV_MAGIC,
+        path=str(file_b),
+        scheduler_policy_digest=worker._policy_digest,
+        immutable_snapshot=True,
+    )
+    worker._execute_load_task(
+        MongrelKVLoadTask(
+            req_id="mkkv-b",
+            start_token=0,
+            num_tokens=32,
+            block_ids_by_group=((5, 6),),
+            pages=(spec_b,),
+            loaded_group_ids=(0,),
+        )
+    )
+    assert worker._worker_hydrated_cache.entry_count == 1
+
+    # 2) MHSP with BF16 and FP32 recurrent_quant loads cleanly via raw device path
+    qpage = _make_qwen4_page(n_pos=16, kv_type=HybridKvType.F16, head_dim=64, has_mtp=0)
+    qhdr = qpage.header
+    cfg_q = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "require_manifest": False,
+        },
+        block_size=16,
+    )
+    attn_spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=qhdr.n_kv_heads,
+        head_size=qhdr.head_dim,
+        dtype=torch.bfloat16,
+    )
+    gdn_spec = MambaSpec(
+        shapes=(
+            (qhdr.gdn_dconv - 1, qhdr.gdn_c),
+            (qhdr.gdn_nv, qhdr.gdn_dv, qhdr.gdn_dk),
+        ),
+        dtypes=(torch.float32, torch.float32),
+        block_size=16,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    max_p = max(attn_spec.page_size_bytes, gdn_spec.page_size_bytes)
+    attn_spec = replace(attn_spec, page_size_padded=max_p)
+    gdn_spec = replace(gdn_spec, page_size_padded=max_p)
+    kv_cfg_q, caches_q = allocate_kv_caches(
+        cfg_q,
+        [
+            make_kv_cache_group(
+                ["model.layers.0.self_attn"],
+                attn_spec,
+                manager_cls=FullAttentionManager,
+            ),
+            make_kv_cache_group(
+                ["model.layers.1.linear_attn"],
+                gdn_spec,
+                manager_config=MambaManager.config(enable_prefix_caching=True),
+            ),
+        ],
+        num_blocks=8,
+        device="cpu",
+    )
+    worker_q = MongrelKVConnector(cfg_q, KVConnectorRole.WORKER, kv_cfg_q)
+    worker_q.register_kv_caches(caches_q)
+    for rq in (HybridRecurrentQuant.BF16, HybridRecurrentQuant.FP32):
+        qblob = qpage.encode(rq)
+        qf = tmp_path / f"q_{rq.value}.mhsp"
+        qf.write_bytes(qblob)
+        qspec = MongrelKVPageLoadSpec(
+            source_kind="file",
+            token_offset=0,
+            n_tokens=16,
+            expected_sha256=compute_sha256_hex(qblob),
+            expected_crc32=compute_crc32(qblob),
+            magic=MHSP_MAGIC,
+            path=str(qf),
+            scheduler_policy_digest=worker_q._policy_digest,
+        )
+        worker_q._execute_load_task(
+            MongrelKVLoadTask(
+                req_id=f"mhsp-{rq.value}",
+                start_token=0,
+                num_tokens=16,
+                block_ids_by_group=((1,), (1,)),
+                pages=(qspec,),
+                loaded_group_ids=(0, 1),
+            )
+        )
+        _conv_v, ssm_v = gdn_spec.split_states(caches_q["model.layers.1.linear_attn"])
+        assert not torch.all(ssm_v[1] == 0)

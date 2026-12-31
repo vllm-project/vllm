@@ -63,6 +63,16 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
     SupportsHMA,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_kernels import (
+    StagingSlabPool,
+    dequant_hybrid_f16_kv_batched,
+    dequant_hybrid_int8_g32_recurrent_batched,
+    dequant_hybrid_q8_0_kv_batched,
+    dequant_mkkv_bf16_kv_batched,
+    dequant_mkkv_int4_g32_kv_batched,
+    dequant_mkkv_int8_g32_kv_batched,
+    scatter_kv_layers_batched,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
     _INT4_BYTE_LUT_F32,
     BASE_FINGERPRINT_FILENAME,
@@ -118,6 +128,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
     _f16_scale_bytes_to_f32,
     _normalize_hex_digest,
     _validate_canonical_mkkv_int8_g32,
+    _validate_hybrid_kv_bytes_finite,
     compute_combined_page_checksum,
     compute_crc32,
     compute_prefix_cache_isolation_salt,
@@ -1078,6 +1089,22 @@ def _parse_nonneg_int_extra(extra: Mapping[str, Any], key: str, default: int) ->
 
 
 @dataclass(frozen=True, slots=True)
+class _HydratedPageEntry:
+    """Immutable verified hydrated source tensors cached on the worker outside
+    vLLM's KV pool. Never aliases destination KV blocks or staging slabs."""
+
+    magic: bytes
+    n_tokens: int
+    mkkv_has_local_layers: bool
+    # (layer_name, source_tensor, is_qsa_compressed_indexer)
+    attn_sources: tuple[tuple[str, torch.Tensor, bool], ...]
+    # (layer_name, kind, (tensor_0, ...))
+    # kind in {"qsa_raw_indexer", "mamba_state"}
+    block_sources: tuple[tuple[str, str, tuple[torch.Tensor | None, ...]], ...]
+    total_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
 class MongrelKVConnectorConfig:
     """Strict typed configuration flags parsed from ``kv_connector_extra_config``."""
 
@@ -1087,6 +1114,9 @@ class MongrelKVConnectorConfig:
     immutable_page_cache_max_bytes: int = 64 * 1024 * 1024
     scheduler_digest_cache_max_entries: int = 512
     scheduler_digest_cache_max_bytes: int = 64 * 1024 * 1024
+    worker_hydrated_cache_max_bytes: int = 256 * 1024 * 1024
+    worker_hydrated_cache_max_entries: int = 16
+    staging_slab_max_bytes: int = 64 * 1024 * 1024
 
     @classmethod
     def from_extra_config(cls, extra: Mapping[str, Any]) -> MongrelKVConnectorConfig:
@@ -1108,6 +1138,15 @@ class MongrelKVConnectorConfig:
             ),
             scheduler_digest_cache_max_bytes=_parse_nonneg_int_extra(
                 extra, "scheduler_digest_cache_max_bytes", 64 * 1024 * 1024
+            ),
+            worker_hydrated_cache_max_bytes=_parse_nonneg_int_extra(
+                extra, "worker_hydrated_cache_max_bytes", 256 * 1024 * 1024
+            ),
+            worker_hydrated_cache_max_entries=_parse_nonneg_int_extra(
+                extra, "worker_hydrated_cache_max_entries", 16
+            ),
+            staging_slab_max_bytes=_parse_nonneg_int_extra(
+                extra, "staging_slab_max_bytes", 64 * 1024 * 1024
             ),
         )
 
@@ -1359,8 +1398,21 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         )
         self._immutable_cache_generation: int = 0
 
-        # Worker-side state
+        # Worker-side state, bounded hydrated-source cache & reusable staging slabs
         self._kv_caches: KVCacheViews | None = None
+        self._kv_cache_geometry_signature: tuple[
+            tuple[str, tuple[int, ...], str, str], ...
+        ] = ()
+        self._worker_cache_generation: int = 0
+        self._worker_hydrated_cache: _BoundedLruCache[
+            tuple[Any, ...], _HydratedPageEntry
+        ] = _BoundedLruCache(
+            max_entries=self._connector_config.worker_hydrated_cache_max_entries,
+            max_bytes=self._connector_config.worker_hydrated_cache_max_bytes,
+        )
+        self._staging_pool: StagingSlabPool = StagingSlabPool(
+            max_slab_bytes=self._connector_config.staging_slab_max_bytes
+        )
         self._last_loaded_req_ids: set[str] = set()
         self._failed_sync_recving: set[str] = set()
         self._loaded_layers_this_step: set[str] = set()
@@ -3824,16 +3876,83 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
 
     def register_kv_caches(self, kv_caches: KVCacheViews) -> None:
         self._kv_caches = kv_caches
+        self._worker_cache_generation += 1
+        self._worker_hydrated_cache.clear()
+        self._staging_pool.clear()
+        sig: list[tuple[str, tuple[int, ...], str, str]] = []
+        for lname in sorted(kv_caches.keys()):
+            t = kv_caches.get(lname)
+            if isinstance(t, torch.Tensor):
+                sig.append(
+                    (
+                        lname,
+                        tuple(int(d) for d in t.shape[1:]),
+                        str(t.dtype),
+                        str(t.device),
+                    )
+                )
+        self._kv_cache_geometry_signature = tuple(sig)
 
     def unregister_kv_caches(self) -> None:
         self._kv_caches = None
+        self._kv_cache_geometry_signature = ()
+        self._worker_cache_generation += 1
+        self._worker_hydrated_cache.clear()
+        self._staging_pool.clear()
+
+    def invalidate_worker_hydrated_cache(self) -> None:
+        """Clear all worker hydrated-source tensors and bump cache generation."""
+        self._worker_cache_generation += 1
+        self._worker_hydrated_cache.clear()
+
+    def _build_worker_hydrated_cache_key(
+        self,
+        *,
+        tenant_id: str,
+        spec: MongrelKVPageLoadSpec,
+        tp_rank: int,
+        tp_size: int,
+    ) -> tuple[Any, ...]:
+        delta_pos = spec.token_offset - spec.captured_token_origin
+        rope_key: tuple[Any, ...] = (
+            (
+                delta_pos,
+                spec.rope_style,
+                spec.rope_dim,
+                spec.rope_base,
+                spec.freq_scale,
+                spec.freq_factors,
+                spec.has_k_norm_after_rope,
+                spec.ext_factor,
+            )
+            if spec.magic == MONGREL_KV_MAGIC
+            else ()
+        )
+        return (
+            tenant_id,
+            spec.expected_sha256.strip().lower(),
+            parse_crc32(spec.expected_crc32),
+            spec.magic,
+            self._policy_digest,
+            self._worker_cache_generation,
+            tp_rank,
+            tp_size,
+            self._kv_cache_geometry_signature,
+            rope_key,
+            spec.gdn_state_transpose,
+            self._strict_bolt_geometry,
+            self._allow_partial_global_scopes,
+        )
 
     def _read_and_verify_page_on_worker(
-        self, spec: MongrelKVPageLoadSpec
+        self,
+        spec: MongrelKVPageLoadSpec,
+        *,
+        decode_recurrent_states: bool = True,
     ) -> ParsedMongrelPage:
         """Load raw bytes on the worker via pinned ``dirfd`` and re-verify
-        cryptographic SHA-256 (closing TOCTOU windows) without redundant
-        sidecar re-reads or multi-pass validation when scheduler policy matches."""
+        cryptographic SHA-256 and IEEE CRC32 (closing TOCTOU windows) without
+        redundant sidecar re-reads when scheduler policy matches."""
         policy_matched = (
             spec.scheduler_policy_digest is not None
             and self._security_policy.current_unix_ts is None
@@ -3870,11 +3989,12 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 )
             # Exact 256-bit SHA-256 + IEEE CRC32 match guarantees byte-identity
             # with the scheduler-verified page (spec/SECURITY.md §3.5);
-            # hydration still verifies finiteness on every layer it stages.
+            # hydration validates finiteness/canonical invariants on every layer.
             return decode_any_page(
                 blob,
                 strict_bolt_geometry=self._strict_bolt_geometry,
                 validate_numeric=False,
+                decode_recurrent_states=decode_recurrent_states,
             )
 
         manifest = spec.manifest
@@ -3908,6 +4028,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             blob,
             strict_bolt_geometry=self._strict_bolt_geometry,
             validate_numeric=True,
+            decode_recurrent_states=decode_recurrent_states,
         )
         verify_page_security(
             blob,
@@ -4892,6 +5013,986 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 zero_targets.append((kv_cache, whole_ids, boundary_spans))
         return zero_targets
 
+    def _try_load_verified_blob_fast(
+        self, spec: MongrelKVPageLoadSpec
+    ) -> tuple[bool, bytes]:
+        """When scheduler policy matches, read and verify SHA-256 + CRC32 via
+        confined ``dirfd`` without decoding tensors yet (allowing worker
+        hydrated-cache hits on mutable files to skip parsing completely)."""
+        policy_matched = (
+            spec.scheduler_policy_digest is not None
+            and self._security_policy.current_unix_ts is None
+            and hmac.compare_digest(spec.scheduler_policy_digest, self._policy_digest)
+        )
+        if not policy_matched:
+            return False, b""
+        if spec.source_kind == "file":
+            if not spec.path:
+                raise MongrelKVSecurityError("Missing file path in load spec")
+            blob, _resolved = read_confined_page_blob(
+                spec.path,
+                self._allowed_page_dirs,
+            )
+        elif spec.source_kind == "bytes":
+            if spec.inline_blob is None:
+                raise MongrelKVCodecError("Missing inline_blob in bytes load spec")
+            blob = spec.inline_blob
+        else:
+            raise MongrelKVCodecError(f"Unknown load source_kind {spec.source_kind!r}")
+        got_sha = compute_sha256_hex(blob)
+        want_sha = spec.expected_sha256.strip().lower()
+        if not hmac.compare_digest(got_sha, want_sha):
+            raise MongrelKVSecurityError("MongrelKV request SHA-256 mismatch")
+        got_crc = compute_crc32(blob)
+        want_crc = parse_crc32(spec.expected_crc32)
+        if not hmac.compare_digest(
+            format_crc32_hex(got_crc), format_crc32_hex(want_crc)
+        ):
+            raise MongrelKVSecurityError(
+                f"MongrelKV CRC32 mismatch: got 0x{got_crc:08x}, "
+                f"expected 0x{want_crc:08x}"
+            )
+        return True, blob
+
+    def _stage_mkkv_layers_batched(
+        self,
+        resolved_layers: Sequence[tuple[_LayerBinding, MkkvLayerBlob]],
+        page: MkkvPage,
+        *,
+        page_spec: MongrelKVPageLoadSpec,
+        delta_pos: int,
+        task: MongrelKVLoadTask,
+        tp_rank: int,
+        tp_size: int,
+        slot_idx_cache: dict[
+            tuple[int, int, int, int, int, int], tuple[torch.Tensor, torch.Tensor]
+        ],
+    ) -> list[tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """Batch-stage MKKV layers via reusable pinned slabs + batched GPU
+        dequantization (1 H2D transfer + 1 batched dequant per homogeneous
+        quant/dtype group when ``delta_pos == 0``)."""
+        if delta_pos != 0:
+            return [
+                self._stage_mkkv_layer_write(
+                    binding,
+                    page,
+                    layer,
+                    page_spec=page_spec,
+                    delta_pos=delta_pos,
+                    task=task,
+                    tp_rank=tp_rank,
+                    tp_size=tp_size,
+                    slot_idx_cache=slot_idx_cache,
+                )
+                for binding, layer in resolved_layers
+            ]
+
+        src_start = page_spec.source_token_start
+        load_tokens = page_spec.effective_load_tokens
+        if (
+            type(src_start) is not int
+            or type(load_tokens) is not int
+            or src_start < 0
+            or load_tokens <= 0
+            or src_start + load_tokens > page.n_tokens
+        ):
+            raise MongrelKVCodecError(
+                f"Invalid MKKV slice [{src_start}, {src_start + load_tokens}) "
+                f"for page n_tokens={page.n_tokens}"
+            )
+        t_end = src_start + load_tokens
+        dst_start_token = page_spec.token_offset + src_start
+
+        # Resolve targets and group homogeneous layers for batched slab H2D + dequant.
+        resolved_items: list[
+            tuple[
+                int,
+                _LayerBinding,
+                MkkvLayerBlob,
+                torch.Tensor,
+                int,
+                int,
+                torch.Tensor,
+                torch.Tensor,
+            ]
+        ] = []
+        groups: dict[
+            tuple[KvQuantKind, int, torch.dtype, torch.device, int, int],
+            list[int],
+        ] = {}
+        for idx, (binding, layer) in enumerate(resolved_layers):
+            kv_cache, _spec, h0, h1, kblk_ids, slot_offs = (
+                self._resolve_and_validate_attn_target(
+                    binding,
+                    page_heads=page.n_kv_heads,
+                    k_head_dim=layer.head_dim,
+                    v_head_dim=layer.head_dim,
+                    task=task,
+                    start_token=dst_start_token,
+                    n_tokens=load_tokens,
+                    tp_rank=tp_rank,
+                    tp_size=tp_size,
+                    slot_idx_cache=slot_idx_cache,
+                )
+            )
+            exp_data, exp_scales = expected_mkkv_layer_lengths(
+                layer.quant, page.n_tokens, page.n_kv_heads, layer.head_dim
+            )
+            for side_name, d_buf, s_buf in (
+                ("K", layer.k_data, layer.k_scales_f16),
+                ("V", layer.v_data, layer.v_scales_f16),
+            ):
+                if len(d_buf) != exp_data or len(s_buf) != exp_scales:
+                    raise MongrelKVCodecError(
+                        f"MKKV layer {layer.layer_id} {side_name} "
+                        f"({layer.quant.value}) buffer length mismatch: "
+                        f"data={len(d_buf)} (exp {exp_data}), "
+                        f"scales={len(s_buf)} (exp {exp_scales})"
+                    )
+            resolved_items.append(
+                (idx, binding, layer, kv_cache, h0, h1, kblk_ids, slot_offs)
+            )
+            gkey = (
+                layer.quant,
+                layer.head_dim,
+                kv_cache.dtype,
+                kv_cache.device,
+                h0,
+                h1,
+            )
+            groups.setdefault(gkey, []).append(idx)
+
+        out_by_idx: list[
+            tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
+        ] = [None] * len(resolved_items)
+
+        for (
+            quant,
+            head_dim,
+            target_dtype,
+            dev,
+            h0,
+            h1,
+        ), item_indices in groups.items():
+            n_layers_g = len(item_indices)
+            local_heads = h1 - h0
+            n_groups_hd = head_dim // 32
+            chunks: list[np.ndarray] = []
+
+            if quant is KvQuantKind.BF16:
+                full_shape = (page.n_tokens, page.n_kv_heads, head_dim)
+                for idx in item_indices:
+                    layer = resolved_items[idx][2]
+                    chunks.append(
+                        np.frombuffer(layer.k_data, dtype="<u2").reshape(full_shape)[
+                            src_start:t_end, h0:h1, :
+                        ]
+                    )
+                for idx in item_indices:
+                    layer = resolved_items[idx][2]
+                    chunks.append(
+                        np.frombuffer(layer.v_data, dtype="<u2").reshape(full_shape)[
+                            src_start:t_end, h0:h1, :
+                        ]
+                    )
+                dev_u8, spans = self._staging_pool.copy_chunks_to_device(chunks, dev)
+                k_list = [
+                    dev_u8[off : off + ln]
+                    .view(torch.int16)
+                    .reshape(load_tokens, local_heads, head_dim)
+                    for off, ln in spans[:n_layers_g]
+                ]
+                v_list = [
+                    dev_u8[off : off + ln]
+                    .view(torch.int16)
+                    .reshape(load_tokens, local_heads, head_dim)
+                    for off, ln in spans[n_layers_g:]
+                ]
+                batched_kv = dequant_mkkv_bf16_kv_batched(
+                    torch.stack(k_list, dim=0),
+                    torch.stack(v_list, dim=0),
+                    target_dtype,
+                    what="MKKV BF16",
+                )
+            elif quant is KvQuantKind.INT8_G32:
+                q_full_sh = (page.n_tokens, page.n_kv_heads, n_groups_hd, 32)
+                s_full_sh = (page.n_tokens, page.n_kv_heads, n_groups_hd)
+                for idx in item_indices:
+                    layer = resolved_items[idx][2]
+                    chunks.append(
+                        np.frombuffer(layer.k_data, dtype=np.int8).reshape(q_full_sh)[
+                            src_start:t_end, h0:h1, :, :
+                        ]
+                    )
+                for idx in item_indices:
+                    layer = resolved_items[idx][2]
+                    chunks.append(
+                        np.frombuffer(layer.k_scales_f16, dtype="<i2").reshape(
+                            s_full_sh
+                        )[src_start:t_end, h0:h1, :]
+                    )
+                for idx in item_indices:
+                    layer = resolved_items[idx][2]
+                    chunks.append(
+                        np.frombuffer(layer.v_data, dtype=np.int8).reshape(q_full_sh)[
+                            src_start:t_end, h0:h1, :, :
+                        ]
+                    )
+                for idx in item_indices:
+                    layer = resolved_items[idx][2]
+                    chunks.append(
+                        np.frombuffer(layer.v_scales_f16, dtype="<i2").reshape(
+                            s_full_sh
+                        )[src_start:t_end, h0:h1, :]
+                    )
+                dev_u8, spans = self._staging_pool.copy_chunks_to_device(chunks, dev)
+                kq_l = [
+                    dev_u8[off : off + ln]
+                    .view(torch.int8)
+                    .reshape(load_tokens, local_heads, n_groups_hd, 32)
+                    for off, ln in spans[0:n_layers_g]
+                ]
+                ks_l = [
+                    dev_u8[off : off + ln]
+                    .view(torch.int16)
+                    .reshape(load_tokens, local_heads, n_groups_hd)
+                    for off, ln in spans[n_layers_g : 2 * n_layers_g]
+                ]
+                vq_l = [
+                    dev_u8[off : off + ln]
+                    .view(torch.int8)
+                    .reshape(load_tokens, local_heads, n_groups_hd, 32)
+                    for off, ln in spans[2 * n_layers_g : 3 * n_layers_g]
+                ]
+                vs_l = [
+                    dev_u8[off : off + ln]
+                    .view(torch.int16)
+                    .reshape(load_tokens, local_heads, n_groups_hd)
+                    for off, ln in spans[3 * n_layers_g : 4 * n_layers_g]
+                ]
+                batched_kv = dequant_mkkv_int8_g32_kv_batched(
+                    torch.stack(kq_l, dim=0),
+                    torch.stack(ks_l, dim=0),
+                    torch.stack(vq_l, dim=0),
+                    torch.stack(vs_l, dim=0),
+                    target_dtype,
+                    validate_canonical=True,
+                    what="MKKV INT8_G32",
+                )
+            elif quant is KvQuantKind.INT4_G32:
+                p_full_sh = (page.n_tokens, page.n_kv_heads, head_dim // 2)
+                s_full_sh = (page.n_tokens, page.n_kv_heads, n_groups_hd)
+                for idx in item_indices:
+                    layer = resolved_items[idx][2]
+                    chunks.append(
+                        np.frombuffer(layer.k_data, dtype=np.int8).reshape(p_full_sh)[
+                            src_start:t_end, h0:h1, :
+                        ]
+                    )
+                for idx in item_indices:
+                    layer = resolved_items[idx][2]
+                    chunks.append(
+                        np.frombuffer(layer.k_scales_f16, dtype="<i2").reshape(
+                            s_full_sh
+                        )[src_start:t_end, h0:h1, :]
+                    )
+                for idx in item_indices:
+                    layer = resolved_items[idx][2]
+                    chunks.append(
+                        np.frombuffer(layer.v_data, dtype=np.int8).reshape(p_full_sh)[
+                            src_start:t_end, h0:h1, :
+                        ]
+                    )
+                for idx in item_indices:
+                    layer = resolved_items[idx][2]
+                    chunks.append(
+                        np.frombuffer(layer.v_scales_f16, dtype="<i2").reshape(
+                            s_full_sh
+                        )[src_start:t_end, h0:h1, :]
+                    )
+                dev_u8, spans = self._staging_pool.copy_chunks_to_device(chunks, dev)
+                kp_l = [
+                    dev_u8[off : off + ln]
+                    .view(torch.int8)
+                    .reshape(load_tokens, local_heads, head_dim // 2)
+                    for off, ln in spans[0:n_layers_g]
+                ]
+                ks_l = [
+                    dev_u8[off : off + ln]
+                    .view(torch.int16)
+                    .reshape(load_tokens, local_heads, n_groups_hd)
+                    for off, ln in spans[n_layers_g : 2 * n_layers_g]
+                ]
+                vp_l = [
+                    dev_u8[off : off + ln]
+                    .view(torch.int8)
+                    .reshape(load_tokens, local_heads, head_dim // 2)
+                    for off, ln in spans[2 * n_layers_g : 3 * n_layers_g]
+                ]
+                vs_l = [
+                    dev_u8[off : off + ln]
+                    .view(torch.int16)
+                    .reshape(load_tokens, local_heads, n_groups_hd)
+                    for off, ln in spans[3 * n_layers_g : 4 * n_layers_g]
+                ]
+                batched_kv = dequant_mkkv_int4_g32_kv_batched(
+                    torch.stack(kp_l, dim=0),
+                    torch.stack(ks_l, dim=0),
+                    torch.stack(vp_l, dim=0),
+                    torch.stack(vs_l, dim=0),
+                    target_dtype,
+                    what="MKKV INT4_G32",
+                )
+            else:
+                raise MongrelKVCodecError(f"Unsupported MKKV quant: {quant}")
+
+            for g_i, idx in enumerate(item_indices):
+                _, binding, _layer, kv_cache, _h0, _h1, kblk_ids, slot_offs = (
+                    resolved_items[idx]
+                )
+                out_by_idx[idx] = (
+                    binding.layer_name,
+                    kv_cache,
+                    kblk_ids,
+                    slot_offs,
+                    batched_kv[g_i],
+                )
+
+        return [item for item in out_by_idx if item is not None]
+
+    def _stage_hybrid_kv_layers_batched(
+        self,
+        items: Sequence[
+            tuple[
+                _LayerBinding,
+                bytes | bytearray | memoryview,
+                bytes | bytearray | memoryview,
+                str,
+            ]
+        ],
+        *,
+        kv_type: HybridKvType,
+        n_pos: int,
+        n_kv_heads: int,
+        head_dim: int,
+        task: MongrelKVLoadTask,
+        tp_rank: int,
+        tp_size: int,
+        slot_idx_cache: dict[
+            tuple[int, int, int, int, int, int], tuple[torch.Tensor, torch.Tensor]
+        ],
+    ) -> list[tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """Batch-stage MHSP/CHSP F16 or Q8_0 attention layers in one slab H2D
+        + one batched GPU dequant pass."""
+        if not items:
+            return []
+        head_bytes = kv_type.head_bytes(head_dim, family="hybrid KV")
+        exp_bytes = n_pos * n_kv_heads * head_bytes
+        resolved: list[
+            tuple[
+                int,
+                _LayerBinding,
+                bytes | bytearray | memoryview,
+                bytes | bytearray | memoryview,
+                str,
+                torch.Tensor,
+                int,
+                int,
+                torch.Tensor,
+                torch.Tensor,
+            ]
+        ] = []
+        groups: dict[tuple[torch.dtype, torch.device, int, int], list[int]] = {}
+        for idx, (binding, k_raw, v_raw, what_prefix) in enumerate(items):
+            if len(k_raw) != exp_bytes or len(v_raw) != exp_bytes:
+                raise MongrelKVCodecError(
+                    f"{what_prefix} KV byte length mismatch: "
+                    f"K={len(k_raw)}, V={len(v_raw)}, expected {exp_bytes}"
+                )
+            kv_cache, _spec, h0, h1, kblk_ids, slot_offs = (
+                self._resolve_and_validate_attn_target(
+                    binding,
+                    page_heads=n_kv_heads,
+                    k_head_dim=head_dim,
+                    v_head_dim=head_dim,
+                    task=task,
+                    start_token=0,
+                    n_tokens=n_pos,
+                    tp_rank=tp_rank,
+                    tp_size=tp_size,
+                    slot_idx_cache=slot_idx_cache,
+                )
+            )
+            resolved.append(
+                (
+                    idx,
+                    binding,
+                    k_raw,
+                    v_raw,
+                    what_prefix,
+                    kv_cache,
+                    h0,
+                    h1,
+                    kblk_ids,
+                    slot_offs,
+                )
+            )
+            groups.setdefault((kv_cache.dtype, kv_cache.device, h0, h1), []).append(idx)
+
+        out_by_idx: list[
+            tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
+        ] = [None] * len(resolved)
+        n_groups_hd = head_dim // 32
+
+        for (target_dtype, dev, h0, h1), item_indices in groups.items():
+            n_layers_g = len(item_indices)
+            local_heads = h1 - h0
+            chunks: list[np.ndarray] = []
+            if kv_type is HybridKvType.F16:
+                full_sh = (n_pos, n_kv_heads, head_dim)
+                for idx in item_indices:
+                    chunks.append(
+                        np.frombuffer(resolved[idx][2], dtype="<i2").reshape(full_sh)[
+                            :, h0:h1, :
+                        ]
+                    )
+                for idx in item_indices:
+                    chunks.append(
+                        np.frombuffer(resolved[idx][3], dtype="<i2").reshape(full_sh)[
+                            :, h0:h1, :
+                        ]
+                    )
+                dev_u8, spans = self._staging_pool.copy_chunks_to_device(chunks, dev)
+                k_l = [
+                    dev_u8[off : off + ln]
+                    .view(torch.int16)
+                    .reshape(n_pos, local_heads, head_dim)
+                    for off, ln in spans[:n_layers_g]
+                ]
+                v_l = [
+                    dev_u8[off : off + ln]
+                    .view(torch.int16)
+                    .reshape(n_pos, local_heads, head_dim)
+                    for off, ln in spans[n_layers_g:]
+                ]
+                batched_kv = dequant_hybrid_f16_kv_batched(
+                    torch.stack(k_l, dim=0),
+                    torch.stack(v_l, dim=0),
+                    target_dtype,
+                    what="Hybrid F16 KV",
+                )
+            elif kv_type is HybridKvType.Q8_0:
+                blk_sh = (n_pos, n_kv_heads, n_groups_hd, 34)
+                for idx in item_indices:
+                    chunks.append(
+                        np.frombuffer(resolved[idx][2], dtype=np.uint8).reshape(blk_sh)[
+                            :, h0:h1, :, :
+                        ]
+                    )
+                for idx in item_indices:
+                    chunks.append(
+                        np.frombuffer(resolved[idx][3], dtype=np.uint8).reshape(blk_sh)[
+                            :, h0:h1, :, :
+                        ]
+                    )
+                dev_u8, spans = self._staging_pool.copy_chunks_to_device(chunks, dev)
+                k_l = [
+                    dev_u8[off : off + ln].reshape(n_pos, local_heads, n_groups_hd, 34)
+                    for off, ln in spans[:n_layers_g]
+                ]
+                v_l = [
+                    dev_u8[off : off + ln].reshape(n_pos, local_heads, n_groups_hd, 34)
+                    for off, ln in spans[n_layers_g:]
+                ]
+                batched_kv = dequant_hybrid_q8_0_kv_batched(
+                    torch.stack(k_l, dim=0),
+                    torch.stack(v_l, dim=0),
+                    target_dtype,
+                    what="Hybrid Q8_0 KV",
+                )
+            else:
+                raise MongrelKVCodecError(f"Unsupported hybrid kv_type {kv_type!r}")
+
+            for g_i, idx in enumerate(item_indices):
+                _, binding, _, _, _, kv_cache, _, _, kblk_ids, slot_offs = resolved[idx]
+                out_by_idx[idx] = (
+                    binding.layer_name,
+                    kv_cache,
+                    kblk_ids,
+                    slot_offs,
+                    batched_kv[g_i],
+                )
+
+        return [item for item in out_by_idx if item is not None]
+
+    def _stage_mamba_layers_batched(
+        self,
+        items: Sequence[
+            tuple[
+                _LayerBinding,
+                np.ndarray | None,
+                bytes | memoryview | None,
+                np.ndarray | None,
+            ]
+        ],
+        *,
+        conv_shape_sd: tuple[int, int],
+        ssm_shape_src: tuple[int, int, int],
+        recurrent_quant: HybridRecurrentQuant,
+        task: MongrelKVLoadTask,
+        end_token: int,
+        tp_rank: int,
+        tp_size: int,
+        conv_component_spec: tuple[str, tuple[int, ...]],
+        allow_gdn_transpose: bool | None,
+    ) -> tuple[
+        list[tuple[str, list[tuple[torch.Tensor, int, torch.Tensor]]]],
+        list[tuple[str, str, tuple[torch.Tensor | None, ...]]],
+    ]:
+        """Batch-stage ALL Mamba/GDN layers (e.g. 30 Qwen4 GDN layers) in one
+        reusable pinned slab H2D + one batched GPU canonical ``Int8Group32``
+        dequantization (zero CPU ``decode_hybrid_int8_g32`` and zero unpinned
+        per-layer bounce copies)."""
+        assert self._kv_caches is not None
+        if not items:
+            return [], []
+
+        d_conv_m1, full_conv_dim = conv_shape_sd
+        n_heads, d1, d2 = ssm_shape_src
+        state_el = n_heads * d1 * d2
+
+        # Phase A: Validate bindings & prepare conv arrays + raw SSM chunks.
+        layer_meta: list[
+            tuple[
+                _LayerBinding,
+                torch.Tensor,
+                torch.Tensor,
+                tuple[torch.Tensor, ...],
+                int,
+                np.ndarray | None,
+                bytes | memoryview | None,
+                np.ndarray | None,
+            ]
+        ] = []
+        for binding, conv_f32, raw_ssm_bytes, decoded_ssm_f32 in items:
+            kv_cache = self._kv_caches.get(binding.layer_name)
+            if kv_cache is None:
+                raise MongrelKVCodecError(
+                    f"Mamba/GDN layer {binding.layer_name!r} missing from KVCacheViews"
+                )
+            spec = binding.spec
+            assert isinstance(spec, MambaSpec)
+            states = spec.split_states(kv_cache)
+            conv_view, ssm_view, replay_states = _check_supported_mamba_state_dtypes(
+                binding, states, expect_ssm=True
+            )
+            assert ssm_view is not None
+            block_id = self._resolve_mamba_block_id(
+                task.block_ids_by_group[binding.group_id],
+                binding.group_block_size,
+                end_token,
+                conv_view.shape[0],
+            )
+            conv_ready: np.ndarray | None = None
+            if conv_f32 is not None:
+                conv_2d = conv_f32.reshape(d_conv_m1, full_conv_dim)
+                if tp_size > 1 and not getattr(spec, "tp_replicated", False):
+                    conv_2d = self._shard_conv_state_for_tp(
+                        conv_2d,
+                        tp_rank=tp_rank,
+                        tp_size=tp_size,
+                        component_spec=conv_component_spec,
+                        layer_name=binding.layer_name,
+                    )
+                local_c = conv_2d.shape[1]
+                dst_shape = tuple(conv_view.shape[1:])
+                if dst_shape == (d_conv_m1, local_c):
+                    conv_ready = np.ascontiguousarray(conv_2d, dtype=np.float32)
+                elif dst_shape == (local_c, d_conv_m1):
+                    conv_ready = np.ascontiguousarray(conv_2d.T, dtype=np.float32)
+                else:
+                    raise MongrelKVCodecError(
+                        f"Conv shape {conv_2d.shape} incompatible with "
+                        f"{binding.layer_name} dst_shape={dst_shape}"
+                    )
+            layer_meta.append(
+                (
+                    binding,
+                    conv_view,
+                    ssm_view,
+                    replay_states,
+                    block_id,
+                    conv_ready,
+                    raw_ssm_bytes,
+                    decoded_ssm_f32,
+                )
+            )
+
+        # Phase B: Pack ALL convs + raw SSM payloads per device into 1 slab H2D!
+        dev = layer_meta[0][1].device
+        expected_raw_ssm_bytes = recurrent_quant.encoded_byte_len(
+            state_el, "Hybrid recurrent state"
+        )
+        all_same_dev = all(
+            m[1].device == dev and m[2].device == dev for m in layer_meta
+        )
+        homogeneous_raw_int8 = (
+            recurrent_quant is HybridRecurrentQuant.INT8_G32
+            and all_same_dev
+            and all(
+                m[2].dtype == layer_meta[0][2].dtype and m[6] is not None
+                for m in layer_meta
+            )
+        )
+        chunks: list[bytes | memoryview | np.ndarray] = []
+        conv_chunk_idx: list[int | None] = []
+        ssm_chunk_idx: list[int] = []
+        ssm_chunk_kind: list[str] = []
+
+        for _b, _cv, _sv, _rs, _bid, conv_ready, raw_ssm, dec_ssm in layer_meta:
+            if conv_ready is not None:
+                conv_chunk_idx.append(len(chunks))
+                chunks.append(conv_ready)
+            else:
+                conv_chunk_idx.append(None)
+            if raw_ssm is not None:
+                if len(raw_ssm) != expected_raw_ssm_bytes:
+                    raise MongrelKVCodecError(
+                        f"Hybrid recurrent state byte length {len(raw_ssm)} != "
+                        f"expected {expected_raw_ssm_bytes}"
+                    )
+                ssm_chunk_idx.append(len(chunks))
+                chunks.append(raw_ssm)
+                ssm_chunk_kind.append(f"raw_{recurrent_quant.value}")
+            elif dec_ssm is not None:
+                ssm_chunk_idx.append(len(chunks))
+                chunks.append(np.ascontiguousarray(dec_ssm, dtype=np.float32))
+                ssm_chunk_kind.append("dec_f32")
+            else:
+                raise MongrelKVCodecError(
+                    "Hybrid recurrent layer missing both raw and decoded SSM state"
+                )
+
+        dev_u8, spans = self._staging_pool.copy_chunks_to_device(chunks, dev)
+
+        batched_ssm_flat: torch.Tensor | None = None
+        if homogeneous_raw_int8:
+            raw_rows = [
+                dev_u8[spans[ci][0] : spans[ci][0] + spans[ci][1]]
+                for ci in ssm_chunk_idx
+            ]
+            batched_ssm_flat = dequant_hybrid_int8_g32_recurrent_batched(
+                torch.stack(raw_rows, dim=0),
+                state_el,
+                layer_meta[0][2].dtype,
+                what="Hybrid recurrent state",
+            )
+
+        staged_copies: list[
+            tuple[str, list[tuple[torch.Tensor, int, torch.Tensor]]]
+        ] = []
+        cache_sources: list[tuple[str, str, tuple[torch.Tensor | None, ...]]] = []
+
+        for i, (
+            binding,
+            conv_view,
+            ssm_view,
+            replay_states,
+            block_id,
+            conv_ready,
+            _raw_s,
+            _dec_s,
+        ) in enumerate(layer_meta):
+            writes: list[tuple[torch.Tensor, int, torch.Tensor]] = []
+            conv_t_owned: torch.Tensor | None = None
+            ci = conv_chunk_idx[i]
+            if ci is not None and conv_ready is not None:
+                off, ln = spans[ci]
+                c_f32 = (
+                    dev_u8[off : off + ln].view(torch.float32).reshape(conv_ready.shape)
+                )
+                if not bool(torch.all(torch.isfinite(c_f32))):
+                    raise MongrelKVCodecError(
+                        f"Layer {binding.layer_name} conv state contains "
+                        "non-finite value"
+                    )
+                if conv_view.dtype == torch.float32:
+                    conv_t_owned = c_f32.clone()
+                else:
+                    conv_t_owned = c_f32.to(dtype=conv_view.dtype)
+                    if not bool(torch.all(torch.isfinite(conv_t_owned))):
+                        raise MongrelKVCodecError(
+                            f"Layer {binding.layer_name} conv cast to "
+                            f"{conv_view.dtype} produced non-finite value"
+                        )
+                if conv_t_owned.device != conv_view.device:
+                    conv_t_owned = conv_t_owned.to(conv_view.device)
+                writes.append((conv_view, block_id, conv_t_owned))
+
+            if batched_ssm_flat is not None:
+                ssm_3d = batched_ssm_flat[i].reshape(n_heads, d1, d2)
+            else:
+                si = ssm_chunk_idx[i]
+                off, ln = spans[si]
+                kind = ssm_chunk_kind[i]
+                if kind == "raw_int8_g32":
+                    raw_row = dev_u8[off : off + ln].unsqueeze(0)
+                    ssm_3d = dequant_hybrid_int8_g32_recurrent_batched(
+                        raw_row,
+                        state_el,
+                        ssm_view.dtype,
+                        what=f"Layer {binding.layer_name} recurrent state",
+                    )[0].reshape(n_heads, d1, d2)
+                elif kind == "raw_bf16":
+                    u16 = (
+                        dev_u8[off : off + ln]
+                        .view(torch.int16)
+                        .reshape(n_heads, d1, d2)
+                    )
+                    if bool(torch.any((u16.to(torch.int32) & 0x7F80) == 0x7F80)):
+                        raise MongrelKVCodecError(
+                            f"Layer {binding.layer_name} BF16 SSM contains "
+                            "non-finite value"
+                        )
+                    s_bf16 = u16.view(torch.bfloat16)
+                    if ssm_view.dtype == torch.bfloat16:
+                        ssm_3d = s_bf16.clone()
+                    else:
+                        ssm_3d = s_bf16.to(dtype=ssm_view.dtype)
+                        if not bool(torch.all(torch.isfinite(ssm_3d))):
+                            raise MongrelKVCodecError(
+                                f"Layer {binding.layer_name} SSM cast to "
+                                f"{ssm_view.dtype} produced non-finite value"
+                            )
+                else:
+                    # "raw_fp32" or "dec_f32": little-endian float32 payload
+                    s_f32 = (
+                        dev_u8[off : off + ln]
+                        .view(torch.float32)
+                        .reshape(n_heads, d1, d2)
+                    )
+                    if not bool(torch.all(torch.isfinite(s_f32))):
+                        raise MongrelKVCodecError(
+                            f"Layer {binding.layer_name} SSM contains non-finite value"
+                        )
+                    if ssm_view.dtype == torch.float32:
+                        ssm_3d = s_f32.clone()
+                    else:
+                        ssm_3d = s_f32.to(dtype=ssm_view.dtype)
+                        if not bool(torch.all(torch.isfinite(ssm_3d))):
+                            raise MongrelKVCodecError(
+                                f"Layer {binding.layer_name} SSM cast to "
+                                f"{ssm_view.dtype} produced non-finite value"
+                            )
+
+            dst_shape = tuple(ssm_view.shape[1:])
+            if tp_size > 1:
+                if n_heads != dst_shape[0] * tp_size:
+                    raise MongrelKVCodecError(
+                        f"Recurrent state n_heads={n_heads} incompatible with "
+                        f"{binding.layer_name} local heads={dst_shape[0]} "
+                        f"(tp_size={tp_size})"
+                    )
+                h0 = tp_rank * dst_shape[0]
+                ssm_3d = ssm_3d[h0 : h0 + dst_shape[0]]
+
+            if allow_gdn_transpose is True or (
+                allow_gdn_transpose is None
+                and tuple(ssm_3d.shape) != dst_shape
+                and (ssm_3d.shape[0], ssm_3d.shape[2], ssm_3d.shape[1]) == dst_shape
+            ):
+                ssm_3d = ssm_3d.permute(0, 2, 1)
+
+            if tuple(ssm_3d.shape) != dst_shape:
+                raise MongrelKVCodecError(
+                    f"Recurrent state shape {tuple(ssm_3d.shape)} incompatible "
+                    f"with {binding.layer_name} dst_shape={dst_shape}"
+                )
+            ssm_t_owned = ssm_3d.contiguous()
+            if ssm_t_owned.device != ssm_view.device:
+                ssm_t_owned = ssm_t_owned.to(ssm_view.device)
+            writes.append((ssm_view, block_id, ssm_t_owned))
+
+            for r_view in replay_states:
+                writes.append(
+                    (
+                        r_view,
+                        block_id,
+                        torch.zeros(
+                            r_view.shape[1:], dtype=r_view.dtype, device=r_view.device
+                        ),
+                    )
+                )
+            staged_copies.append((binding.layer_name, writes))
+            cache_sources.append(
+                (binding.layer_name, "mamba_state", (conv_t_owned, ssm_t_owned))
+            )
+
+        return staged_copies, cache_sources
+
+    def _materialize_hydrated_cache_hit(
+        self,
+        entry: _HydratedPageEntry,
+        *,
+        page_spec: MongrelKVPageLoadSpec,
+        task: MongrelKVLoadTask,
+        slot_idx_cache: dict[
+            tuple[int, int, int, int, int, int], tuple[torch.Tensor, torch.Tensor]
+        ],
+    ) -> tuple[
+        list[tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
+        list[tuple[str, list[tuple[torch.Tensor, int, torch.Tensor]]]],
+    ]:
+        """Bind immutable cached hydrated source tensors onto ``task``'s fresh
+        destination blocks (never aliasing or mutating cached tensors)."""
+        assert self._kv_caches is not None
+        if entry.n_tokens != page_spec.n_tokens:
+            raise MongrelKVCodecError(
+                f"Hydrated cache n_tokens mismatch ({entry.n_tokens} != "
+                f"{page_spec.n_tokens})"
+            )
+        src_start = page_spec.source_token_start
+        load_tokens = page_spec.effective_load_tokens
+        is_partial = src_start != 0 or load_tokens != entry.n_tokens
+        if is_partial:
+            if entry.magic != MONGREL_KV_MAGIC:
+                raise MongrelKVCodecError(
+                    "Partial-overlap slice-injection is unsupported for hybrid pages"
+                )
+            if entry.mkkv_has_local_layers or task.unpopulated_swa_group_ids:
+                raise MongrelKVCodecError(
+                    "Partial-overlap slice-injection is unsupported for "
+                    "MKKV scopes with SWA / compact-skip groups"
+                )
+            if (
+                type(src_start) is not int
+                or type(load_tokens) is not int
+                or src_start < 0
+                or load_tokens <= 0
+                or src_start + load_tokens > entry.n_tokens
+            ):
+                raise MongrelKVCodecError(
+                    f"Invalid MKKV slice [{src_start}, {src_start + load_tokens}) "
+                    f"for cached page n_tokens={entry.n_tokens}"
+                )
+
+        hit_attn: list[
+            tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = []
+        hit_blocks: list[tuple[str, list[tuple[torch.Tensor, int, torch.Tensor]]]] = []
+
+        for layer_name, src_t, is_comp_idx in entry.attn_sources:
+            binding = self._layer_bindings.get(layer_name)
+            kv_cache = self._kv_caches.get(layer_name)
+            if binding is None or kv_cache is None:
+                raise MongrelKVCodecError(
+                    f"Cached layer {layer_name!r} missing from KVCacheViews"
+                )
+            if is_comp_idx:
+                spec = binding.spec
+                assert isinstance(spec, MLAAttentionSpec)
+                n_pool = int(src_t.shape[0])
+                kblk_ids, slot_offs = self._compute_attn_slot_indices(
+                    task.block_ids_by_group[binding.group_id],
+                    int(spec.num_states),
+                    int(kv_cache.shape[2]),
+                    0,
+                    n_pool,
+                    int(kv_cache.shape[0]),
+                )
+                hit_attn.append((layer_name, kv_cache, kblk_ids, slot_offs, src_t))
+            else:
+                dst_start = page_spec.token_offset + src_start
+                dst_count = load_tokens
+                use_src = (
+                    src_t[src_start : src_start + load_tokens] if is_partial else src_t
+                )
+                num_kblocks = int(kv_cache.shape[0])
+                kernel_bs = int(kv_cache.shape[2])
+                ckey = (
+                    binding.group_id,
+                    binding.group_block_size,
+                    kernel_bs,
+                    dst_start,
+                    dst_count,
+                    num_kblocks,
+                )
+                cached_idx = slot_idx_cache.get(ckey)
+                if cached_idx is None:
+                    cached_idx = self._compute_attn_slot_indices(
+                        task.block_ids_by_group[binding.group_id],
+                        binding.group_block_size,
+                        kernel_bs,
+                        dst_start,
+                        dst_count,
+                        num_kblocks,
+                    )
+                    slot_idx_cache[ckey] = cached_idx
+                kblk_ids, slot_offs = cached_idx
+                hit_attn.append((layer_name, kv_cache, kblk_ids, slot_offs, use_src))
+
+        for layer_name, kind, state_tensors in entry.block_sources:
+            binding = self._layer_bindings.get(layer_name)
+            kv_cache = self._kv_caches.get(layer_name)
+            if binding is None or kv_cache is None:
+                raise MongrelKVCodecError(
+                    f"Cached state layer {layer_name!r} missing from KVCacheViews"
+                )
+            if kind == "qsa_raw_indexer":
+                group_blocks = task.block_ids_by_group[binding.group_id]
+                if not group_blocks:
+                    raise MongrelKVCodecError(
+                        f"No circular-buffer block allocated for {layer_name}"
+                    )
+                block_id = int(group_blocks[0])
+                if block_id <= 0 or block_id >= kv_cache.shape[0]:
+                    raise MongrelKVCodecError(
+                        f"Invalid QSA raw indexer block_id={block_id}"
+                    )
+                assert state_tensors[0] is not None
+                hit_blocks.append(
+                    (layer_name, [(kv_cache, block_id, state_tensors[0])])
+                )
+            elif kind == "mamba_state":
+                spec = binding.spec
+                assert isinstance(spec, MambaSpec)
+                conv_t, ssm_t = state_tensors[0], state_tensors[1]
+                states = spec.split_states(kv_cache)
+                conv_view, ssm_view, replay_states = (
+                    _check_supported_mamba_state_dtypes(
+                        binding, states, expect_ssm=(ssm_t is not None)
+                    )
+                )
+                block_id = self._resolve_mamba_block_id(
+                    task.block_ids_by_group[binding.group_id],
+                    binding.group_block_size,
+                    entry.n_tokens,
+                    conv_view.shape[0],
+                )
+                writes: list[tuple[torch.Tensor, int, torch.Tensor]] = []
+                if conv_t is not None:
+                    writes.append((conv_view, block_id, conv_t))
+                if ssm_t is not None:
+                    assert ssm_view is not None
+                    writes.append((ssm_view, block_id, ssm_t))
+                for r_view in replay_states:
+                    writes.append(
+                        (
+                            r_view,
+                            block_id,
+                            torch.zeros(
+                                r_view.shape[1:],
+                                dtype=r_view.dtype,
+                                device=r_view.device,
+                            ),
+                        )
+                    )
+                hit_blocks.append((layer_name, writes))
+            else:
+                raise MongrelKVCodecError(f"Unknown cached block kind {kind!r}")
+
+        return hit_attn, hit_blocks
+
     def _execute_load_task(self, task: MongrelKVLoadTask) -> None:
         if task.forced_error is not None:
             raise MongrelKVCodecError(task.forced_error)
@@ -4914,10 +6015,78 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         slot_idx_cache: dict[
             tuple[int, int, int, int, int, int], tuple[torch.Tensor, torch.Tensor]
         ] = {}
+        custom_stage_mamba = "_stage_mamba_write" in self.__dict__
+        custom_read_worker = "_read_and_verify_page_on_worker" in self.__dict__
 
         for page_spec in task.pages:
-            page = self._read_and_verify_page_on_worker(page_spec)
+            cache_key = self._build_worker_hydrated_cache_key(
+                tenant_id=task.tenant_id,
+                spec=page_spec,
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+            )
+            policy_matched = (
+                page_spec.scheduler_policy_digest is not None
+                and self._security_policy.current_unix_ts is None
+                and hmac.compare_digest(
+                    page_spec.scheduler_policy_digest, self._policy_digest
+                )
+            )
+            can_bypass_disk_on_hit = (
+                not custom_stage_mamba
+                and not custom_read_worker
+                and policy_matched
+                and page_spec.source_kind == "file"
+                and page_spec.immutable_snapshot
+                and self._immutable_page_cache
+            )
+
+            cached_entry: _HydratedPageEntry | None = None
+            verified_fast_blob: bytes | None = None
+            if can_bypass_disk_on_hit:
+                cached_entry = self._worker_hydrated_cache.get(cache_key)
+
+            if cached_entry is None and not custom_read_worker:
+                matched_fast, fast_blob = self._try_load_verified_blob_fast(page_spec)
+                if matched_fast:
+                    verified_fast_blob = fast_blob
+                    if not custom_stage_mamba:
+                        cached_entry = self._worker_hydrated_cache.get(cache_key)
+
+            if cached_entry is not None:
+                if cached_entry.magic == MONGREL_KV_MAGIC:
+                    has_mkkv_page = True
+                hit_attn, hit_blocks = self._materialize_hydrated_cache_hit(
+                    cached_entry,
+                    page_spec=page_spec,
+                    task=task,
+                    slot_idx_cache=slot_idx_cache,
+                )
+                staged_attn.extend(hit_attn)
+                staged_block_copies.extend(hit_blocks)
+                continue
+
+            use_raw_recurrent = not custom_stage_mamba and page_spec.magic in (
+                MHSP_MAGIC,
+                CHSP_MAGIC,
+            )
+            if verified_fast_blob is not None:
+                page = decode_any_page(
+                    verified_fast_blob,
+                    strict_bolt_geometry=self._strict_bolt_geometry,
+                    validate_numeric=False,
+                    decode_recurrent_states=(not use_raw_recurrent),
+                )
+            else:
+                page = self._read_and_verify_page_on_worker(
+                    page_spec,
+                    decode_recurrent_states=(not use_raw_recurrent),
+                )
             delta_pos = page_spec.token_offset - page_spec.captured_token_origin
+            page_attn_sources: list[tuple[str, torch.Tensor, bool]] = []
+            page_block_sources: list[
+                tuple[str, str, tuple[torch.Tensor | None, ...]]
+            ] = []
 
             if isinstance(page, MkkvPage):
                 has_mkkv_page = True
@@ -4964,20 +6133,32 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 self._check_mkkv_global_layer_coverage(
                     page, covered_global_names, covered_global_cache_ids
                 )
-                for binding, layer in resolved_mkkv_layers:
-                    staged_attn.append(
-                        self._stage_mkkv_layer_write(
-                            binding,
-                            page,
-                            layer,
-                            page_spec=page_spec,
-                            delta_pos=delta_pos,
-                            task=task,
-                            tp_rank=tp_rank,
-                            tp_size=tp_size,
-                            slot_idx_cache=slot_idx_cache,
+                # On policy_matched fast-path, decode_any_page skips full-blob
+                # CPU numeric scan because batched GPU dequant checks every
+                # loaded byte; if only a slice or TP shard is loaded, validate
+                # the full wire page so out-of-slice/shard corrupt bytes still
+                # fail closed (spec/SECURITY.md §3.3).
+                if verified_fast_blob is not None and (is_partial_slice or tp_size > 1):
+                    page.validate_numeric()
+                mkkv_staged = self._stage_mkkv_layers_batched(
+                    resolved_mkkv_layers,
+                    page,
+                    page_spec=page_spec,
+                    delta_pos=delta_pos,
+                    task=task,
+                    tp_rank=tp_rank,
+                    tp_size=tp_size,
+                    slot_idx_cache=slot_idx_cache,
+                )
+                staged_attn.extend(mkkv_staged)
+                if not is_partial_slice:
+                    for lname, kv_c, _kb, _so, kv_t in mkkv_staged:
+                        src_dev = (
+                            kv_t
+                            if kv_t.device == kv_c.device
+                            else kv_t.to(kv_c.device, non_blocking=True)
                         )
-                    )
+                        page_attn_sources.append((lname, src_dev, False))
 
             elif isinstance(page, Qwen4StatePage):
                 if page_spec.token_offset != 0 or page_spec.captured_token_origin != 0:
@@ -4999,6 +6180,57 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                         "MHSP recurrent-state pages"
                     )
                 hdr = page.header
+                qsa_kv_items: list[
+                    tuple[
+                        _LayerBinding,
+                        bytes | bytearray | memoryview,
+                        bytes | bytearray | memoryview,
+                        str,
+                    ]
+                ] = []
+                gdn_batch_items: list[
+                    tuple[
+                        _LayerBinding,
+                        np.ndarray | None,
+                        bytes | memoryview | None,
+                        np.ndarray | None,
+                    ]
+                ] = []
+
+                if verified_fast_blob is not None:
+                    if not np.all(np.isfinite(page.last_h_nextn)):
+                        raise MongrelKVCodecError(
+                            "MHSP last_h_nextn contains non-finite values"
+                        )
+                    if not np.all(np.isfinite(page.ple_conv)):
+                        raise MongrelKVCodecError(
+                            "MHSP PLE conv contains non-finite values"
+                        )
+                    if tp_size > 1:
+                        for layer_state in page.layers:
+                            if layer_state.gdn is not None and (
+                                layer_state.gdn.conv_state is not None
+                                and not np.all(np.isfinite(layer_state.gdn.conv_state))
+                            ):
+                                raise MongrelKVCodecError(
+                                    f"MHSP layer {layer_state.row.layer_id} "
+                                    "non-finite conv state"
+                                )
+                            if (
+                                layer_state.k_bytes is not None
+                                and layer_state.v_bytes is not None
+                            ):
+                                _validate_hybrid_kv_bytes_finite(
+                                    layer_state.k_bytes,
+                                    hdr.kv_type,
+                                    f"MHSP layer {layer_state.row.layer_id} K",
+                                )
+                                _validate_hybrid_kv_bytes_finite(
+                                    layer_state.v_bytes,
+                                    hdr.kv_type,
+                                    f"MHSP layer {layer_state.row.layer_id} V",
+                                )
+
                 for layer_state in page.layers:
                     row = layer_state.row
                     if row.layer_type == MHSP_LAYER_TYPE_QSA:
@@ -5013,23 +6245,14 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                             raise MongrelKVCodecError(
                                 f"MHSP QSA layer {row.layer_id} not in KV caches"
                             )
-                        staged_attn.append(
-                            self._stage_hybrid_kv_write(
+                        qsa_kv_items.append(
+                            (
                                 binding,
                                 layer_state.k_bytes,
                                 layer_state.v_bytes,
-                                kv_type=hdr.kv_type,
-                                n_pos=n_pos,
-                                n_kv_heads=hdr.n_kv_heads,
-                                head_dim=hdr.head_dim,
-                                task=task,
-                                tp_rank=tp_rank,
-                                tp_size=tp_size,
-                                what_prefix=f"MHSP layer {row.layer_id}",
-                                slot_idx_cache=slot_idx_cache,
+                                f"MHSP layer {row.layer_id}",
                             )
                         )
-                        # Hydrate Qwen4Exp QSA raw ring & compressed pooled caches.
                         raw_idx_b, comp_idx_b, unknown_idx = (
                             self._resolve_qsa_indexer_bindings(row.layer_id)
                         )
@@ -5045,14 +6268,26 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                                     "payload"
                                 )
                             if raw_idx_b is not None:
-                                staged_block_copies.append(
-                                    self._stage_qsa_raw_indexer_write(
-                                        raw_idx_b,
-                                        layer_state.indexer.ring,
-                                        task=task,
-                                        n_pos=n_pos,
-                                        idx_hd=hdr.idx_hd,
-                                        idx_kpool=hdr.idx_kpool,
+                                raw_staged = self._stage_qsa_raw_indexer_write(
+                                    raw_idx_b,
+                                    layer_state.indexer.ring,
+                                    task=task,
+                                    n_pos=n_pos,
+                                    idx_hd=hdr.idx_hd,
+                                    idx_kpool=hdr.idx_kpool,
+                                )
+                                staged_block_copies.append(raw_staged)
+                                dst_c, _bid, buf_t = raw_staged[1][0]
+                                buf_dev = (
+                                    buf_t
+                                    if buf_t.device == dst_c.device
+                                    else buf_t.to(dst_c.device, non_blocking=True)
+                                )
+                                page_block_sources.append(
+                                    (
+                                        raw_idx_b.layer_name,
+                                        "qsa_raw_indexer",
+                                        (buf_dev,),
                                     )
                                 )
                             if comp_idx_b is not None:
@@ -5066,11 +6301,52 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                                 )
                                 if comp_stage is not None:
                                     staged_attn.append(comp_stage)
+                                    c_name, c_cache, _, _, c_t = comp_stage
+                                    c_dev = (
+                                        c_t
+                                        if c_t.device == c_cache.device
+                                        else c_t.to(c_cache.device, non_blocking=True)
+                                    )
+                                    page_attn_sources.append((c_name, c_dev, True))
+                            if verified_fast_blob is not None and (
+                                raw_idx_b is None or comp_idx_b is None
+                            ):
+                                if raw_idx_b is None and not np.all(
+                                    np.isfinite(layer_state.indexer.ring)
+                                ):
+                                    raise MongrelKVCodecError(
+                                        f"MHSP layer {row.layer_id} indexer ring "
+                                        "contains non-finite value"
+                                    )
+                                if comp_idx_b is None and not np.all(
+                                    np.isfinite(layer_state.indexer.pooled_keys)
+                                ):
+                                    raise MongrelKVCodecError(
+                                        f"MHSP layer {row.layer_id} indexer pooled "
+                                        "keys contain non-finite value"
+                                    )
+                        elif (
+                            verified_fast_blob is not None
+                            and layer_state.indexer is not None
+                            and (
+                                not np.all(np.isfinite(layer_state.indexer.ring))
+                                or not np.all(
+                                    np.isfinite(layer_state.indexer.pooled_keys)
+                                )
+                            )
+                        ):
+                            raise MongrelKVCodecError(
+                                f"MHSP layer {row.layer_id} indexer contains "
+                                "non-finite value"
+                            )
                     elif row.layer_type == MHSP_LAYER_TYPE_GDN:
                         if (
                             layer_state.gdn is None
                             or layer_state.gdn.conv_state is None
-                            or layer_state.gdn.state is None
+                            or (
+                                layer_state.gdn.state is None
+                                and layer_state.gdn.raw_state_bytes is None
+                            )
                         ):
                             raise MongrelKVCodecError(
                                 f"MHSP GDN layer {row.layer_id} missing "
@@ -5081,66 +6357,138 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                             raise MongrelKVCodecError(
                                 f"MHSP GDN layer {row.layer_id} not in KV caches"
                             )
-                        staged_block_copies.append(
-                            self._stage_mamba_write(
-                                binding,
-                                layer_state.gdn.conv_state,
-                                (hdr.gdn_dconv - 1, hdr.gdn_c),
-                                layer_state.gdn.state,
-                                (hdr.gdn_nv, hdr.gdn_dv, hdr.gdn_dk),
-                                task=task,
-                                end_token=n_pos,
-                                tp_rank=tp_rank,
-                                tp_size=tp_size,
-                                conv_component_spec=(
-                                    "gdn",
-                                    (hdr.gdn_nk, hdr.gdn_nv, hdr.gdn_dk, hdr.gdn_dv),
-                                ),
-                                allow_gdn_transpose=page_spec.gdn_state_transpose,
+                        if custom_stage_mamba:
+                            assert layer_state.gdn.state is not None
+                            staged_block_copies.append(
+                                self._stage_mamba_write(
+                                    binding,
+                                    layer_state.gdn.conv_state,
+                                    (hdr.gdn_dconv - 1, hdr.gdn_c),
+                                    layer_state.gdn.state,
+                                    (hdr.gdn_nv, hdr.gdn_dv, hdr.gdn_dk),
+                                    task=task,
+                                    end_token=n_pos,
+                                    tp_rank=tp_rank,
+                                    tp_size=tp_size,
+                                    conv_component_spec=(
+                                        "gdn",
+                                        (
+                                            hdr.gdn_nk,
+                                            hdr.gdn_nv,
+                                            hdr.gdn_dk,
+                                            hdr.gdn_dv,
+                                        ),
+                                    ),
+                                    allow_gdn_transpose=page_spec.gdn_state_transpose,
+                                )
                             )
-                        )
+                        else:
+                            gdn_batch_items.append(
+                                (
+                                    binding,
+                                    layer_state.gdn.conv_state,
+                                    layer_state.gdn.raw_state_bytes,
+                                    layer_state.gdn.state,
+                                )
+                            )
                     elif row.layer_type == MHSP_LAYER_TYPE_MTP:
                         mtp_b = self._resolve_attention_binding(row.layer_id)
                         if mtp_b is not None and (
                             layer_state.k_bytes is not None
                             and layer_state.v_bytes is not None
                         ):
-                            staged_attn.append(
-                                self._stage_hybrid_kv_write(
+                            qsa_kv_items.append(
+                                (
                                     mtp_b,
                                     layer_state.k_bytes,
                                     layer_state.v_bytes,
-                                    kv_type=hdr.kv_type,
-                                    n_pos=n_pos,
-                                    n_kv_heads=hdr.n_kv_heads,
-                                    head_dim=hdr.head_dim,
-                                    task=task,
-                                    tp_rank=tp_rank,
-                                    tp_size=tp_size,
-                                    what_prefix=f"MHSP MTP layer {row.layer_id}",
-                                    slot_idx_cache=slot_idx_cache,
+                                    f"MHSP MTP layer {row.layer_id}",
                                 )
                             )
+                        elif (
+                            verified_fast_blob is not None
+                            and layer_state.k_bytes is not None
+                            and layer_state.v_bytes is not None
+                        ):
+                            _validate_hybrid_kv_bytes_finite(
+                                layer_state.k_bytes,
+                                hdr.kv_type,
+                                f"MHSP MTP layer {row.layer_id} K",
+                            )
+                            _validate_hybrid_kv_bytes_finite(
+                                layer_state.v_bytes,
+                                hdr.kv_type,
+                                f"MHSP MTP layer {row.layer_id} V",
+                            )
+
+                if qsa_kv_items:
+                    qsa_staged = self._stage_hybrid_kv_layers_batched(
+                        qsa_kv_items,
+                        kv_type=hdr.kv_type,
+                        n_pos=n_pos,
+                        n_kv_heads=hdr.n_kv_heads,
+                        head_dim=hdr.head_dim,
+                        task=task,
+                        tp_rank=tp_rank,
+                        tp_size=tp_size,
+                        slot_idx_cache=slot_idx_cache,
+                    )
+                    staged_attn.extend(qsa_staged)
+                    for lname, kv_c, _kb, _so, kv_t in qsa_staged:
+                        src_dev = (
+                            kv_t
+                            if kv_t.device == kv_c.device
+                            else kv_t.to(kv_c.device, non_blocking=True)
+                        )
+                        page_attn_sources.append((lname, src_dev, False))
+
+                if gdn_batch_items:
+                    gdn_copies, gdn_cache_srcs = self._stage_mamba_layers_batched(
+                        gdn_batch_items,
+                        conv_shape_sd=(hdr.gdn_dconv - 1, hdr.gdn_c),
+                        ssm_shape_src=(hdr.gdn_nv, hdr.gdn_dv, hdr.gdn_dk),
+                        recurrent_quant=page.recurrent_quant,
+                        task=task,
+                        end_token=n_pos,
+                        tp_rank=tp_rank,
+                        tp_size=tp_size,
+                        conv_component_spec=(
+                            "gdn",
+                            (hdr.gdn_nk, hdr.gdn_nv, hdr.gdn_dk, hdr.gdn_dv),
+                        ),
+                        allow_gdn_transpose=page_spec.gdn_state_transpose,
+                    )
+                    staged_block_copies.extend(gdn_copies)
+                    page_block_sources.extend(gdn_cache_srcs)
 
                 ple_binding = self._resolve_ple_binding()
                 if ple_binding is not None:
                     ple_state_len = (hdr.ple_conv_k - 1) * hdr.ple_ngram
                     ple_dim = hdr.hc * hdr.hidden
-                    staged_block_copies.append(
-                        self._stage_mamba_write(
-                            ple_binding,
-                            page.ple_conv,
-                            (ple_state_len, ple_dim),
-                            None,
-                            None,
-                            task=task,
-                            end_token=n_pos,
-                            tp_rank=tp_rank,
-                            tp_size=tp_size,
-                            conv_component_spec=("replicated", ()),
-                            allow_gdn_transpose=False,
-                        )
+                    ple_staged = self._stage_mamba_write(
+                        ple_binding,
+                        page.ple_conv,
+                        (ple_state_len, ple_dim),
+                        None,
+                        None,
+                        task=task,
+                        end_token=n_pos,
+                        tp_rank=tp_rank,
+                        tp_size=tp_size,
+                        conv_component_spec=("replicated", ()),
+                        allow_gdn_transpose=False,
                     )
+                    staged_block_copies.append(ple_staged)
+                    if not custom_stage_mamba and ple_staged[1]:
+                        pv, _bid, pt = ple_staged[1][0]
+                        pt_dev = (
+                            pt
+                            if pt.device == pv.device
+                            else pt.to(pv.device, non_blocking=True)
+                        )
+                        page_block_sources.append(
+                            (ple_binding.layer_name, "mamba_state", (pt_dev, None))
+                        )
 
             elif isinstance(page, CascadeStatePage):
                 if page_spec.token_offset != 0 or page_spec.captured_token_origin != 0:
@@ -5162,53 +6510,152 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                         "CHSP recurrent-state pages"
                     )
                 hdr = page.header
+                if verified_fast_blob is not None and tp_size > 1:
+                    for m_idx, mlayer in enumerate(page.mamba_layers):
+                        if not np.all(np.isfinite(mlayer.conv_state)):
+                            raise MongrelKVCodecError(
+                                f"CHSP Mamba layer {m_idx} non-finite conv"
+                            )
+                    for a_idx, alayer in enumerate(page.attn_layers):
+                        _validate_hybrid_kv_bytes_finite(
+                            alayer.k_bytes,
+                            hdr.kv_type,
+                            f"CHSP layer {a_idx} K",
+                        )
+                        _validate_hybrid_kv_bytes_finite(
+                            alayer.v_bytes,
+                            hdr.kv_type,
+                            f"CHSP layer {a_idx} V",
+                        )
                 mamba_bindings, attn_bindings = self._resolve_cascade_bindings(page)
-                for binding, mlayer in zip(
-                    mamba_bindings, page.mamba_layers, strict=True
-                ):
-                    staged_block_copies.append(
-                        self._stage_mamba_write(
+                if custom_stage_mamba:
+                    for binding, mlayer in zip(
+                        mamba_bindings, page.mamba_layers, strict=True
+                    ):
+                        assert mlayer.ssm_state is not None
+                        staged_block_copies.append(
+                            self._stage_mamba_write(
+                                binding,
+                                mlayer.conv_state,
+                                (hdr.ssm_conv_kernel - 1, hdr.conv_dim),
+                                mlayer.ssm_state,
+                                (hdr.ssm_n_heads, hdr.ssm_head_dim, hdr.ssm_state_size),
+                                task=task,
+                                end_token=n_pos,
+                                tp_rank=tp_rank,
+                                tp_size=tp_size,
+                                conv_component_spec=(
+                                    "mamba2",
+                                    (
+                                        hdr.ssm_inner_size,
+                                        hdr.ssm_n_groups,
+                                        hdr.ssm_state_size,
+                                    ),
+                                ),
+                                allow_gdn_transpose=False,
+                            )
+                        )
+                elif mamba_bindings:
+                    chsp_mamba_items = [
+                        (
                             binding,
                             mlayer.conv_state,
-                            (hdr.ssm_conv_kernel - 1, hdr.conv_dim),
+                            mlayer.raw_state_bytes,
                             mlayer.ssm_state,
-                            (hdr.ssm_n_heads, hdr.ssm_head_dim, hdr.ssm_state_size),
-                            task=task,
-                            end_token=n_pos,
-                            tp_rank=tp_rank,
-                            tp_size=tp_size,
-                            conv_component_spec=(
-                                "mamba2",
-                                (
-                                    hdr.ssm_inner_size,
-                                    hdr.ssm_n_groups,
-                                    hdr.ssm_state_size,
-                                ),
-                            ),
-                            allow_gdn_transpose=False,
                         )
+                        for binding, mlayer in zip(
+                            mamba_bindings, page.mamba_layers, strict=True
+                        )
+                    ]
+                    m_copies, m_cache_srcs = self._stage_mamba_layers_batched(
+                        chsp_mamba_items,
+                        conv_shape_sd=(hdr.ssm_conv_kernel - 1, hdr.conv_dim),
+                        ssm_shape_src=(
+                            hdr.ssm_n_heads,
+                            hdr.ssm_head_dim,
+                            hdr.ssm_state_size,
+                        ),
+                        recurrent_quant=page.recurrent_quant,
+                        task=task,
+                        end_token=n_pos,
+                        tp_rank=tp_rank,
+                        tp_size=tp_size,
+                        conv_component_spec=(
+                            "mamba2",
+                            (
+                                hdr.ssm_inner_size,
+                                hdr.ssm_n_groups,
+                                hdr.ssm_state_size,
+                            ),
+                        ),
+                        allow_gdn_transpose=False,
                     )
-                for binding, alayer in zip(
-                    attn_bindings, page.attn_layers, strict=True
-                ):
-                    staged_attn.append(
-                        self._stage_hybrid_kv_write(
+                    staged_block_copies.extend(m_copies)
+                    page_block_sources.extend(m_cache_srcs)
+
+                if attn_bindings:
+                    chsp_kv_items = [
+                        (
                             binding,
                             alayer.k_bytes,
                             alayer.v_bytes,
-                            kv_type=hdr.kv_type,
-                            n_pos=n_pos,
-                            n_kv_heads=hdr.n_kv_heads,
-                            head_dim=hdr.head_dim,
-                            task=task,
-                            tp_rank=tp_rank,
-                            tp_size=tp_size,
-                            what_prefix=f"CHSP {binding.layer_name}",
-                            slot_idx_cache=slot_idx_cache,
+                            f"CHSP {binding.layer_name}",
                         )
+                        for binding, alayer in zip(
+                            attn_bindings, page.attn_layers, strict=True
+                        )
+                    ]
+                    chsp_staged = self._stage_hybrid_kv_layers_batched(
+                        chsp_kv_items,
+                        kv_type=hdr.kv_type,
+                        n_pos=n_pos,
+                        n_kv_heads=hdr.n_kv_heads,
+                        head_dim=hdr.head_dim,
+                        task=task,
+                        tp_rank=tp_rank,
+                        tp_size=tp_size,
+                        slot_idx_cache=slot_idx_cache,
                     )
+                    staged_attn.extend(chsp_staged)
+                    for lname, kv_c, _kb, _so, kv_t in chsp_staged:
+                        src_dev = (
+                            kv_t
+                            if kv_t.device == kv_c.device
+                            else kv_t.to(kv_c.device, non_blocking=True)
+                        )
+                        page_attn_sources.append((lname, src_dev, False))
             else:
                 raise MongrelKVCodecError(f"Unsupported page object: {type(page)}")
+
+            # Cache immutable verified hydrated source tensors (full pages only)
+            # AFTER all layers of the page passed Phase-1 validation & finiteness.
+            can_cache_page = (
+                not custom_stage_mamba
+                and not custom_read_worker
+                and (page_attn_sources or page_block_sources)
+                and page_spec.source_token_start == 0
+                and page_spec.effective_load_tokens == page_spec.n_tokens
+            )
+            if can_cache_page:
+                entry_bytes = sum(
+                    t.numel() * t.element_size() for _, t, _ in page_attn_sources
+                ) + sum(
+                    t.numel() * t.element_size()
+                    for _, _, ts in page_block_sources
+                    for t in ts
+                    if t is not None
+                )
+                entry_obj = _HydratedPageEntry(
+                    magic=page_spec.magic,
+                    n_tokens=page_spec.n_tokens,
+                    mkkv_has_local_layers=(
+                        page.has_local_layers if isinstance(page, MkkvPage) else False
+                    ),
+                    attn_sources=tuple(page_attn_sources),
+                    block_sources=tuple(page_block_sources),
+                    total_bytes=entry_bytes,
+                )
+                self._worker_hydrated_cache.put(cache_key, entry_obj, entry_bytes)
 
         if has_mkkv_page:
             populated_cache_ids = {id(kv_cache) for _, kv_cache, _, _, _ in staged_attn}
@@ -5259,26 +6706,31 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         ] = {}
         dev_zero_idx_cache: dict[tuple[int, torch.device], torch.Tensor] = {}
         try:
+            attn_scatter_groups: dict[
+                tuple[int, int, torch.device],
+                list[tuple[str, torch.Tensor, torch.Tensor]],
+            ] = {}
             for layer_name, kv_cache, kblk_ids, slot_offs, kv_tensor in staged_attn:
                 dev = kv_cache.device
-                dst_bn_hc = kv_cache.transpose(1, 2)
                 skey = (id(kblk_ids), id(slot_offs), dev)
-                dev_pair = dev_slot_cache.get(skey)
-                if dev_pair is None:
-                    kb_dev = kblk_ids.to(dev, non_blocking=True)
-                    so_dev = slot_offs.to(dev, non_blocking=True)
-                    dev_pair = (kb_dev, so_dev)
-                    dev_slot_cache[skey] = dev_pair
-                else:
-                    kb_dev, so_dev = dev_pair
-                src_dev = (
-                    kv_tensor
-                    if kv_tensor.device == dev
-                    else kv_tensor.to(dev, non_blocking=True)
+                if skey not in dev_slot_cache:
+                    dev_slot_cache[skey] = (
+                        kblk_ids.to(dev, non_blocking=True),
+                        slot_offs.to(dev, non_blocking=True),
+                    )
+                attn_scatter_groups.setdefault(skey, []).append(
+                    (layer_name, kv_cache, kv_tensor)
                 )
-                dst_bn_hc[kb_dev, so_dev] = src_dev
-                written_attn.append((dst_bn_hc, kb_dev, so_dev))
-                loaded_layers.append(layer_name)
+
+            for skey, group_items in attn_scatter_groups.items():
+                kb_dev, so_dev = dev_slot_cache[skey]
+                group_caches = [kv_c for _, kv_c, _ in group_items]
+                group_srcs = [kv_t for _, _, kv_t in group_items]
+                written_group = scatter_kv_layers_batched(
+                    group_caches, group_srcs, kb_dev, so_dev
+                )
+                written_attn.extend(written_group)
+                loaded_layers.extend(lname for lname, _, _ in group_items)
 
             for layer_name, writes in staged_block_copies:
                 for state_view, block_id, src_tensor in writes:

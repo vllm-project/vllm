@@ -3204,6 +3204,7 @@ class Qwen4IndexerState:
 class Qwen4GdnState:
     conv_state: np.ndarray | None
     state: np.ndarray | None
+    raw_state_bytes: bytes | memoryview | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -3325,7 +3326,10 @@ class Qwen4StatePage:
                 if layer.gdn is not None:
                     if bool(p & MHSP_PRESENCE_CONV) != (
                         layer.gdn.conv_state is not None
-                    ) or bool(p & MHSP_PRESENCE_GDN) != (layer.gdn.state is not None):
+                    ) or bool(p & MHSP_PRESENCE_GDN) != (
+                        layer.gdn.state is not None
+                        or layer.gdn.raw_state_bytes is not None
+                    ):
                         raise MongrelKVCodecError(
                             f"MHSP layer {row.layer_id} conv/state presence mismatch"
                         )
@@ -3572,6 +3576,7 @@ def decode_mhsp(
     *,
     validate_numeric: bool = True,
     decode_tensors: bool = True,
+    decode_recurrent_states: bool = True,
 ) -> Qwen4StatePage:
     """Decode and validate an ``MHSP`` v1 or v2 page.
 
@@ -3579,6 +3584,9 @@ def decode_mhsp(
     envelope, header, layer table, exact payload framing, 256 MiB expanded
     ceiling, and ``tok_hist`` SHA-256 without running CPU FP32/int8 tensor
     dequantization (``decode_hybrid_int8_g32``).
+    When ``decode_recurrent_states=False`` (worker GPU fast path), preserves
+    raw quantized GDN state byte slices in ``gdn.raw_state_bytes`` so the
+    worker can transfer and dequantize all layers directly on GPU.
     """
     raw = bytes(data) if not isinstance(data, bytes) else data
     if len(raw) < 4 or raw[:4] != MHSP_MAGIC:
@@ -3734,12 +3742,24 @@ def decode_mhsp(
                 if (row.presence & MHSP_PRESENCE_CONV)
                 else None
             )
-            state = (
-                r.recurrent_state_array(state_el, quant, f"MHSP layer {i} GDN state")
-                if (row.presence & MHSP_PRESENCE_GDN)
-                else None
+            if row.presence & MHSP_PRESENCE_GDN:
+                if decode_recurrent_states:
+                    state = r.recurrent_state_array(
+                        state_el, quant, f"MHSP layer {i} GDN state"
+                    )
+                    raw_state = None
+                else:
+                    state = None
+                    raw_state = r.take(
+                        quant.encoded_byte_len(state_el, f"MHSP layer {i} GDN state"),
+                        f"MHSP layer {i} GDN state",
+                    )
+            else:
+                state = None
+                raw_state = None
+            gdn_list[i] = Qwen4GdnState(
+                conv_state=conv, state=state, raw_state_bytes=raw_state
             )
-            gdn_list[i] = Qwen4GdnState(conv_state=conv, state=state)
 
     ple_conv = r.f32_array(header.ple_conv_elements(), "MHSP PLE conv")
     tok_raw = r.take(tok_hist_bytes, "MHSP tok_hist")
@@ -3964,7 +3984,8 @@ class CascadeHeader:
 @dataclass(frozen=True, slots=True)
 class CascadeMambaLayer:
     conv_state: np.ndarray
-    ssm_state: np.ndarray
+    ssm_state: np.ndarray | None
+    raw_state_bytes: bytes | memoryview | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -4015,11 +4036,19 @@ class CascadeStatePage:
                 raise MongrelKVCodecError(
                     f"CHSP mamba layer {idx} conv length mismatch"
                 )
-            if layer.ssm_state.size != ssm_el:
-                raise MongrelKVCodecError(f"CHSP mamba layer {idx} ssm length mismatch")
+            if layer.ssm_state is not None:
+                if layer.ssm_state.size != ssm_el:
+                    raise MongrelKVCodecError(
+                        f"CHSP mamba layer {idx} ssm length mismatch"
+                    )
+            elif layer.raw_state_bytes is None:
+                raise MongrelKVCodecError(f"CHSP mamba layer {idx} missing ssm state")
             if _validate_arrays_finite and (
                 not np.all(np.isfinite(layer.conv_state))
-                or not np.all(np.isfinite(layer.ssm_state))
+                or (
+                    layer.ssm_state is not None
+                    and not np.all(np.isfinite(layer.ssm_state))
+                )
             ):
                 raise MongrelKVCodecError(
                     f"CHSP mamba layer {idx} contains non-finite values"
@@ -4133,12 +4162,16 @@ def decode_chsp(
     *,
     validate_numeric: bool = True,
     decode_tensors: bool = True,
+    decode_recurrent_states: bool = True,
 ) -> CascadeStatePage:
     """Decode and validate a ``CHSP`` v1 or v2 page.
 
     When ``decode_tensors=False`` (scheduler admission fast path), validates
     envelope, header, layer pattern, exact payload framing, and 256 MiB
     expanded ceiling without running CPU FP32/int8 tensor dequantization.
+    When ``decode_recurrent_states=False`` (worker GPU fast path), preserves
+    raw quantized SSM byte slices in ``raw_state_bytes`` for batched GPU
+    dequantization.
     """
     raw = bytes(data) if not isinstance(data, bytes) else data
     if len(raw) < 4 or raw[:4] != CHSP_MAGIC:
@@ -4210,11 +4243,18 @@ def decode_chsp(
     mamba_layers: list[CascadeMambaLayer] = []
     for idx in range(header.n_mamba):
         conv_state = r.f32_array(conv_el, f"CHSP mamba layer {idx} conv")
-        ssm_state = r.recurrent_state_array(
-            ssm_el, quant, f"CHSP mamba layer {idx} ssm"
-        )
+        if decode_recurrent_states:
+            ssm_state: np.ndarray | None = r.recurrent_state_array(
+                ssm_el, quant, f"CHSP mamba layer {idx} ssm"
+            )
+            raw_ssm: bytes | memoryview | None = None
+        else:
+            ssm_state = None
+            raw_ssm = r.take(ssm_bytes, f"CHSP mamba layer {idx} ssm")
         mamba_layers.append(
-            CascadeMambaLayer(conv_state=conv_state, ssm_state=ssm_state)
+            CascadeMambaLayer(
+                conv_state=conv_state, ssm_state=ssm_state, raw_state_bytes=raw_ssm
+            )
         )
     attn_layers: list[CascadeAttnLayer] = []
     for idx in range(header.n_attn):
@@ -4270,6 +4310,7 @@ def decode_any_page(
     strict_bolt_geometry: bool = False,
     validate_numeric: bool = True,
     decode_tensors: bool = True,
+    decode_recurrent_states: bool = True,
 ) -> ParsedMongrelPage:
     """Dispatch and strictly decode an ``MKKV``, ``MHSP``, or ``CHSP`` binary page."""
     magic = detect_page_magic(data)
@@ -4281,10 +4322,16 @@ def decode_any_page(
         )
     if magic == MHSP_MAGIC:
         return decode_mhsp(
-            data, validate_numeric=validate_numeric, decode_tensors=decode_tensors
+            data,
+            validate_numeric=validate_numeric,
+            decode_tensors=decode_tensors,
+            decode_recurrent_states=decode_recurrent_states,
         )
     return decode_chsp(
-        data, validate_numeric=validate_numeric, decode_tensors=decode_tensors
+        data,
+        validate_numeric=validate_numeric,
+        decode_tensors=decode_tensors,
+        decode_recurrent_states=decode_recurrent_states,
     )
 
 
@@ -4798,7 +4845,9 @@ def _estimate_parsed_page_expanded_bytes(page: ParsedMongrelPage) -> int:
         return total
     total = int(page.last_hidden.nbytes)
     for ml in page.mamba_layers:
-        total += int(ml.conv_state.nbytes) + int(ml.ssm_state.nbytes)
+        total += int(ml.conv_state.nbytes) + (
+            int(ml.ssm_state.nbytes) if ml.ssm_state is not None else 0
+        )
     return total
 
 
