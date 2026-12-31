@@ -98,16 +98,13 @@ def save_random_weights(path):
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
-@pytest.mark.parametrize("enable_prefix_caching", [False, True], ids=["nocache", "hit"])
 def test_kimi_linear_batch_invariance(
-    tmp_path, monkeypatch: pytest.MonkeyPatch, request, enable_prefix_caching
+    tmp_path, monkeypatch: pytest.MonkeyPatch, request
 ):
-    """A request returns the same logprobs alone, next to other requests'
-    prefill chunks and decodes, and resumed from a prefix cache checkpoint."""
+    """A request returns the same logprobs alone and next to other requests'
+    prefill chunks and decodes. Prefix caching is turned off."""
     if not flash_attn_supports_mla():
         # The MLA layers use TRITON_MLA.
-        if enable_prefix_caching:
-            pytest.skip("Startup requires prefix caching off with TRITON_MLA")
         reason = "https://github.com/vllm-project/vllm/issues/60007"
         request.applymarker(
             pytest.mark.xfail(reason=reason, raises=AssertionError, strict=True)
@@ -124,7 +121,7 @@ def test_kimi_linear_batch_invariance(
         max_num_batched_tokens=512,
         max_num_seqs=16,
         gpu_memory_utilization=0.4,
-        enable_prefix_caching=enable_prefix_caching,
+        enable_prefix_caching=True,
     )
     try:
         rng = random.Random(0)
@@ -133,14 +130,15 @@ def test_kimi_linear_batch_invariance(
             ids = [rng.randrange(100, 4000) for _ in range(num_tokens)]
             return {"prompt_token_ids": ids}
 
-        probes = [prompt(n) for n in (20, 300, 1500, 2100)]
+        # 513 is one token past the step budget, which is also a block boundary.
+        probes = [prompt(n) for n in (300, 513, 1500, 2100)]
         others = [prompt(rng.randint(5, 600)) for _ in range(12)]
-        # Prompt logprobs see every prefill position, but skip the prefix cache.
+        # Prompt logprobs see every prefill position.
         sampling_params = SamplingParams(
             temperature=0.0,
             max_tokens=32,
             logprobs=1,
-            prompt_logprobs=None if enable_prefix_caching else 1,
+            prompt_logprobs=1,
             ignore_eos=True,
             detokenize=False,
         )
@@ -150,29 +148,22 @@ def test_kimi_linear_batch_invariance(
 
         def steps(output) -> list[tuple[int, float]]:
             completion = output.outputs[0]
-            positions = zip(completion.token_ids, completion.logprobs)
-            if output.prompt_logprobs:
-                prompt = zip(output.prompt_token_ids[1:], output.prompt_logprobs[1:])
-                positions = [*prompt, *positions]
+            positions = [
+                *zip(output.prompt_token_ids[1:], output.prompt_logprobs[1:]),
+                *zip(completion.token_ids, completion.logprobs),
+            ]
             return [(token, logprobs[token].logprob) for token, logprobs in positions]
 
-        alone = []
-        for p in probes:
-            if enable_prefix_caching:
-                assert llm.reset_prefix_cache()
-            alone.append(steps(generate([p])[0]))
+        # A repeated prompt reuses nothing. Prompt logprobs would skip the cache.
+        plain = SamplingParams(max_tokens=1, detokenize=False)
+        for _ in range(2):
+            [repeated] = llm.generate(probes[:1], plain, use_tqdm=False)
+        assert not repeated.num_cached_tokens
 
-        if enable_prefix_caching:
-            assert llm.reset_prefix_cache()
+        alone = [steps(generate([p])[0]) for p in probes]
         # The probes' prefills run next to the other requests' decodes.
         mixed = generate(others[:6] + probes + others[6:])[6:10]
         assert [steps(o) for o in mixed] == alone
-
-        if enable_prefix_caching:
-            # Again, now resumed from the checkpoints written in the mixed batch.
-            again = generate(probes)
-            assert any(o.num_cached_tokens for o in again)
-            assert [steps(o) for o in again] == alone
     finally:
         # Free the GPU memory before the next engine starts.
         with contextlib.suppress(Exception):

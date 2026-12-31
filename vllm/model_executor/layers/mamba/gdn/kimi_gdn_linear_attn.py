@@ -579,13 +579,13 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
         core_attn_out_non_spec = None
         if mixed_qkv_ns is not None:
             assert g1_ns is not None and beta_ns is not None
-            raw_qkv_ns = mixed_qkv_ns
             prefill_start_loc = non_spec_query_start_loc
             prefill_state_indices = non_spec_state_indices_tensor
             decode_out = None
             if m.convolve_decodes_separately:
                 # Batch invariance: decodes (the leading tokens) take the decode
                 # kernels, and the conv metadata covers the prefills only.
+                assert m.checkpoint is None  # Prefix caching is off.
                 num_decode_tokens = m.num_decode_tokens
                 assert non_spec_state_indices_tensor is not None
                 decode_in = mixed_qkv_ns[:num_decode_tokens]
@@ -659,21 +659,9 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
                     has_initial_state,
                 )
                 checkpoint = m.checkpoint
-                # Checkpoint rows cover every non-spec request; the prefill
-                # kernel runs the trailing ones when decodes were peeled off.
                 checkpoint_state, checkpoint_offsets = get_triton_kda_checkpoint_buffer(
-                    checkpoint,
-                    self._triton_checkpoint_spec,
-                    initial_state.shape[0]
-                    if checkpoint is None
-                    else checkpoint.checkpoint_offsets.shape[0],
+                    checkpoint, self._triton_checkpoint_spec, initial_state.shape[0]
                 )
-                kernel_checkpoint_state = checkpoint_state
-                if checkpoint_state is not None:
-                    assert checkpoint_offsets is not None
-                    first = checkpoint_state.shape[0] - initial_state.shape[0]
-                    kernel_checkpoint_state = checkpoint_state[first:]
-                    checkpoint_offsets = checkpoint_offsets[first:]
                 (
                     core_attn_out_non_spec,
                     last_recurrent_state,
@@ -690,13 +678,13 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
                     output_final_state=True,
                     use_qk_l2norm_in_kernel=True,
                     cu_seqlens=prefill_start_loc,
-                    checkpoint_state=kernel_checkpoint_state,
+                    checkpoint_state=checkpoint_state,
                     checkpoint_offsets=checkpoint_offsets,
                 )
                 if checkpoint is not None:
                     self._checkpoint_exporter.export(
                         checkpoint,
-                        raw_qkv=raw_qkv_ns,
+                        raw_qkv=mixed_qkv_ns,
                         conv_state=conv_state,
                         recurrent_checkpoint=checkpoint_state,
                         recurrent_state=recurrent_state,
