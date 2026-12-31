@@ -28,7 +28,6 @@ from vllm.config.parallel import ParallelConfig
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
 from vllm.distributed.utils import divide
 from vllm.logger import init_logger
-from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
@@ -65,7 +64,12 @@ from vllm.sequence import IntermediateTensors
 
 from . import resid_fast as _resid_fast
 from . import resid_quant as _resid_quant
-from .gdp import NemotronShortcutGDPMixer, gdp_state_dtype, gdp_state_shape
+from .gdp import (
+    NemotronShortcutGDPMixer,
+    ShortcutAttention,
+    gdp_state_dtype,
+    gdp_state_shape,
+)
 from .mlp import NemotronShortcutMLP
 from .moe import NemotronShortcutMoE
 from .sdsa import (
@@ -123,7 +127,7 @@ class NemotronShortcutAttention(nn.Module):
             prefix=f"{prefix}.o_proj",
         )
         # NoPE: position information only enters the model through the GDP mixers.
-        self.attn = Attention(
+        self.attn = ShortcutAttention(
             self.num_heads,
             self.head_dim,
             self.scaling,
