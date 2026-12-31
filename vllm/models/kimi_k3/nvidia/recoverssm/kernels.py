@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 
 K = 128  # KDA head dim (keys = values)
 CONV_WIDTH = 4
-MAX_WINDOW = 8
+MAX_WINDOW = 16
 
 
 def can_use_cute_recoverssm(
@@ -191,7 +191,11 @@ class CuteRecoverSSMVerify:
         arch = _architecture(self.device)
         variants = [False] + ([True] if self.conv_dim_first else [])
         for warp_specialized in variants:
-            per_sm = verify_ws.CTAS_PER_SM if warp_specialized else verify.CTAS_PER_SM
+            per_sm = (
+                verify_ws.ctas_per_sm(self.window)
+                if warp_specialized
+                else verify.ctas_per_sm(self.window)
+            )
             self._compiled[warp_specialized] = _compile_verify(
                 self.num_heads,
                 self.window,

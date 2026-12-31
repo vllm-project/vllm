@@ -41,10 +41,10 @@ from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.primitives imp
 from .commit import bulk_done, bulk_read_done, store_bulk
 from .verify import (
     A_KGROUP_BYTES,
-    B_KGROUP_BYTES,
-    PROBES,
     K,
+    b_kgroup_bytes_for_probes,
     bf16_split,
+    probes_for_window,
     proxy_fence,
     reset_counter,
     smem_desc,
@@ -58,16 +58,19 @@ from .verify import (
     tmem_relinquish,
     umma,
     umma_commit,
+    umma_n32,
 )
 
 CONSUMERS = 128  # 4 compute warps: thread c owns channel c / state row c
 PRODUCER = 4  # the producer warp
 THREADS = CONSUMERS + 32
-# Compute threads that load and activate the betas: past the Q * Q + 2 Q (at
-# most 80) threads that reduce the couplings and norms.
-BETA_TID = 96
-CTAS_PER_SM = 3  # shared memory bound (~60 KB per CTA)
+CTAS_PER_SM = 3  # shared memory bound (~60 KB per CTA for Q <= 8)
+CTAS_PER_SM_WIDE = 2  # shared memory bound (~93 KB per CTA for 9 <= Q <= 16)
 CONV_W = 4  # conv taps
+
+
+def ctas_per_sm(window: int) -> int:
+    return CTAS_PER_SM if window <= 8 else CTAS_PER_SM_WIDE
 
 
 EPS = 1e-6
@@ -139,7 +142,7 @@ class KdaTcVerify2:
     def __init__(
         self, heads: int, window: int, ctas: int, conv_weight_f32: bool, swizzle=True
     ):
-        assert 1 <= window <= 8
+        assert 1 <= window <= 16
         self.heads, self.window, self.ctas = heads, window, ctas
         self.conv_weight_f32 = conv_weight_f32
         self.swizzle = swizzle
@@ -199,6 +202,8 @@ class KdaTcVerify2:
         H: cutlass.Constexpr = self.heads
         S: cutlass.Constexpr = Q + 2  # conv state length
         W32: cutlass.Constexpr = self.conv_weight_f32
+        N_PROBES: cutlass.Constexpr = probes_for_window(self.window)
+        B_KGROUP: cutlass.Constexpr = b_kgroup_bytes_for_probes(N_PROBES)
         tid, _, _ = cute.arch.thread_idx()
         cta, _, _ = cute.arch.block_idx()
         ctas, _, _ = cute.arch.grid_dim()
@@ -207,8 +212,8 @@ class KdaTcVerify2:
 
         smem = cutlass.utils.SmemAllocator()
         a_tile = alloc(smem, cutlass.BFloat16, (K * K,), align=1024)
-        b_hi = alloc(smem, cutlass.BFloat16, (K // 8 * B_KGROUP_BYTES // 2,), align=128)
-        b_lo = alloc(smem, cutlass.BFloat16, (K // 8 * B_KGROUP_BYTES // 2,), align=128)
+        b_hi = alloc(smem, cutlass.BFloat16, (K // 8 * B_KGROUP // 2,), align=128)
+        b_lo = alloc(smem, cutlass.BFloat16, (K // 8 * B_KGROUP // 2,), align=128)
         # The activation stage (one item): raw q / k / v rows, gate rows, conv
         # state rows (dim first: channel c's S values at c * S), taps, dt_bias.
         qkv_s = alloc(smem, cutlass.BFloat16, (3, Q, K), align=128)
@@ -231,8 +236,8 @@ class KdaTcVerify2:
         partial = alloc(smem, Float32, (ROUNDS, 4, 32))
         coef = alloc(smem, Float32, (2 * Q * Q,))  # c[t * Q + i] then d[...]
         scales = alloc(smem, Float32, (2 * Q,))  # 1/|k_t|, K^-1/2 / |q_t|
-        betas = alloc(smem, Float32, (8,))
-        table = alloc(smem, Int32, (NV,))  # per coupling: slot | na << 8 | nb << 16
+        betas = alloc(smem, Float32, (Q,))
+        table = alloc(smem, Int32, (NV,))  # per coupling: slot | na << 10 | nb << 20
         bars = alloc(smem, cutlass.Int64, (4,), align=8)
         tmem_base = alloc(smem, Uint32, (1,), align=4)
         act_full = bars.iterator
@@ -252,20 +257,26 @@ class KdaTcVerify2:
             cute.arch.mbarrier_init_fence()
         if tid < CONSUMERS:
             # The zero probe columns, once.
-            b_offset = (tid // 8) * (B_KGROUP_BYTES // 2) + tid % 8
-            for n in cutlass.range_constexpr(2 * Q, PROBES):
+            b_offset = (tid // 8) * (B_KGROUP // 2) + tid % 8
+            for n in cutlass.range_constexpr(2 * Q, N_PROBES):
                 b_hi[b_offset + n * 8] = cutlass.BFloat16(0)
                 b_lo[b_offset + n * 8] = cutlass.BFloat16(0)
-            if tid < NC:
-                code = Int32(0)
-                for j in cutlass.range_constexpr(NC):
-                    kind, t, i = specs[j]
-                    na = NC + i  # |k_i|^2
-                    nb = NC + t if kind == 0 else NC + Q + t  # |k_t|^2 or |q_t|^2
-                    word = (kind * Q * Q + t * Q + i) | (na << 8) | (nb << 16)
-                    if tid == j:
-                        code = Int32(word)
-                table[tid] = code
+            for idx_base in cutlass.range_constexpr(0, NC, CONSUMERS):
+                idx = idx_base + tid
+                if idx < NC:
+                    code = Int32(0)
+                    for j in cutlass.range_constexpr(
+                        idx_base, min(NC, idx_base + CONSUMERS)
+                    ):
+                        kind, t, i = specs[j]
+                        na = NC + i  # |k_i|^2
+                        nb = NC + t if kind == 0 else NC + Q + t  # |k_t|^2 or |q_t|^2
+                        word = (
+                            (kind * Q * Q + t * Q + i) | (na << 10) | (nb << 20)
+                        )
+                        if idx == j:
+                            code = Int32(word)
+                    table[idx] = code
         proxy_fence()
         tc_fence_before()
         cute.arch.barrier()
@@ -369,20 +380,24 @@ class KdaTcVerify2:
                     else:
                         arrive(act_full)
                 cute.arch.sync_warp()
-                if loaded:  # noqa: SIM102 (traced: `and` does not combine traced values)
-                    if lane < 4 * Q:
-                        x, t = lane // Q, lane % Q
-                        src = Int64(0)
-                        dst = Uint32(0)
-                        row = bos + cutlass.min(t, cutlass.max(qlen - 1, 0))
-                        row = cutlass.min(row, T - 1)
-                        if x < 3:
-                            src = at_address(qkv, row, x * H * K + head * K)
-                            dst = shared_address(qkv_s.iterator) + (x * Q + t) * (K * 2)
-                        else:
-                            src = at_address(raw_g, row, head * K)
-                            dst = shared_address(g_s.iterator) + t * (K * 2)
-                        bulk_load(dst, src, K * 2, act_full)
+                if loaded:
+                    for idx_base in cutlass.range_constexpr(0, 4 * Q, 32):
+                        idx = idx_base + lane
+                        if idx < 4 * Q:
+                            x, t = idx // Q, idx % Q
+                            src = Int64(0)
+                            dst = Uint32(0)
+                            row = bos + cutlass.min(t, cutlass.max(qlen - 1, 0))
+                            row = cutlass.min(row, T - 1)
+                            if x < 3:
+                                src = at_address(qkv, row, x * H * K + head * K)
+                                dst = shared_address(qkv_s.iterator) + (
+                                    x * Q + t
+                                ) * (K * 2)
+                            else:
+                                src = at_address(raw_g, row, head * K)
+                                dst = shared_address(g_s.iterator) + t * (K * 2)
+                            bulk_load(dst, src, K * 2, act_full)
                 # The state, once the previous item's MMAs have read the buffer.
                 if loaded:
                     if issued > 0:
@@ -406,22 +421,26 @@ class KdaTcVerify2:
                     c_a = a_log[n_head].to(Float32)
                     if (c_slot > Int64(null_slot)) & (T > 0):
                         n_qlen = c_end - c_bos
-                        if lane < 4 * Q:
-                            x, t = lane // Q, lane % Q
-                            row = c_bos + cutlass.min(t, cutlass.max(n_qlen - 1, 0))
-                            row = cutlass.min(row, T - 1)
-                            src = Int64(0)
-                            if x < 3:
-                                src = at_address(qkv, row, x * H * K + n_head * K)
-                            else:
-                                src = at_address(raw_g, row, n_head * K)
-                            prefetch_bytes(src, K * 2)
-                        elif lane < 4 * Q + 3:
-                            channel = (lane - 4 * Q) * H * K + n_head * K
+                        for idx_base in cutlass.range_constexpr(0, 4 * Q, 32):
+                            idx = idx_base + lane
+                            if idx < 4 * Q:
+                                x, t = idx // Q, idx % Q
+                                row = c_bos + cutlass.min(
+                                    t, cutlass.max(n_qlen - 1, 0)
+                                )
+                                row = cutlass.min(row, T - 1)
+                                src = Int64(0)
+                                if x < 3:
+                                    src = at_address(qkv, row, x * H * K + n_head * K)
+                                else:
+                                    src = at_address(raw_g, row, n_head * K)
+                                prefetch_bytes(src, K * 2)
+                        if lane < 3:
+                            channel = lane * H * K + n_head * K
                             prefetch_bytes(
                                 at_address(conv_state, c_slot, channel, 0), K * S * 2
                             )
-                        elif lane == 4 * Q + 3:
+                        elif lane == 3:
                             prefetch_bytes(
                                 at_address(state, c_slot, n_head, 0, 0), K * K * 2
                             )
@@ -454,7 +473,7 @@ class KdaTcVerify2:
             mma_phase = Int32(0)
             wait_bar(act_full, 0)
             cur = meta[0, 0]
-            b_offset = (c // 8) * (B_KGROUP_BYTES // 2) + c % 8
+            b_offset = (c // 8) * (B_KGROUP // 2) + c % 8
             while cur < items:
                 mi = k_step % 2
                 bos = meta[mi, 2]
@@ -470,9 +489,9 @@ class KdaTcVerify2:
                 wv = cute.make_rmem_tensor((Q,), Float32)  # e^{-L_t} k_t
                 beta_raw = Float32(0)
                 if live:
-                    if tid >= BETA_TID and tid < BETA_TID + Q:  # noqa: SIM102 (traced: `and` does not combine traced values)
-                        if tid - BETA_TID < qlen:
-                            beta_raw = raw_beta[bos + tid - BETA_TID, head].to(Float32)
+                    if tid < Q:  # noqa: SIM102 (traced: `and` does not combine traced values)
+                        if tid < qlen:
+                            beta_raw = raw_beta[bos + tid, head].to(Float32)
                     first = meta[mi, 4]
                     a = meta_f[mi, 0]
                     bias = bias_s[c]
@@ -609,16 +628,24 @@ class KdaTcVerify2:
                                     )
                                 for h, base in enumerate((hi_base, lo_base)):
                                     b_desc = smem_desc(
-                                        base + kt * 2 * B_KGROUP_BYTES,
-                                        B_KGROUP_BYTES,
+                                        base + kt * 2 * B_KGROUP,
+                                        B_KGROUP,
                                         128,
                                     )
-                                    umma(
-                                        tmem,
-                                        a_desc,
-                                        b_desc,
-                                        0 if kt == 0 and h == 0 else 1,
-                                    )
+                                    if cutlass.const_expr(N_PROBES == 16):
+                                        umma(
+                                            tmem,
+                                            a_desc,
+                                            b_desc,
+                                            0 if kt == 0 and h == 0 else 1,
+                                        )
+                                    else:
+                                        umma_n32(
+                                            tmem,
+                                            a_desc,
+                                            b_desc,
+                                            0 if kt == 0 and h == 0 else 1,
+                                        )
                             umma_commit(mma_done)
                         else:
                             arrive(mma_done)  # the buffer is free (no tokens)
@@ -626,50 +653,60 @@ class KdaTcVerify2:
                     state_phase = state_phase ^ 1
                 if live:
                     # Coupling scalars and norm scales from the warp partials.
-                    if tid < NV:
-                        r0, j0 = tid // 32, tid % 32
-                        total = (partial[r0, 0, j0] + partial[r0, 1, j0]) + (
-                            partial[r0, 2, j0] + partial[r0, 3, j0]
-                        )
-                        if tid < NC:
-                            word = table[tid]
-                            na, nb = (word >> 8) & 0xFF, (word >> 16) & 0xFF
-                            sa = (
-                                partial[na // 32, 0, na % 32]
-                                + partial[na // 32, 1, na % 32]
-                            ) + (
-                                partial[na // 32, 2, na % 32]
-                                + partial[na // 32, 3, na % 32]
+                    for idx_base in cutlass.range_constexpr(0, NV, CONSUMERS):
+                        idx = idx_base + tid
+                        if idx < NV:
+                            r0, j0 = idx // 32, idx % 32
+                            total = (partial[r0, 0, j0] + partial[r0, 1, j0]) + (
+                                partial[r0, 2, j0] + partial[r0, 3, j0]
                             )
-                            sb = (
-                                partial[nb // 32, 0, nb % 32]
-                                + partial[nb // 32, 1, nb % 32]
-                            ) + (
-                                partial[nb // 32, 2, nb % 32]
-                                + partial[nb // 32, 3, nb % 32]
-                            )
-                            scale = cute.math.rsqrt(
-                                sa + Float32(EPS)
-                            ) * cute.math.rsqrt(sb + Float32(EPS))
-                            if word & 0xFF >= Q * Q:
-                                scale = scale * Float32(K**-0.5)
-                            coef[word & 0xFF] = total * scale
-                        else:
-                            scale = cute.math.rsqrt(total + Float32(EPS))
-                            if tid >= NC + Q:
-                                scale = scale * Float32(K**-0.5)
-                            scales[tid - NC] = scale
-                    elif tid >= BETA_TID and tid < BETA_TID + Q:
+                            if idx < NC:
+                                word = table[idx]
+                                slot_idx = word & 0x3FF
+                                na = (word >> 10) & 0x3FF
+                                nb = (word >> 20) & 0x3FF
+                                sa = (
+                                    partial[na // 32, 0, na % 32]
+                                    + partial[na // 32, 1, na % 32]
+                                ) + (
+                                    partial[na // 32, 2, na % 32]
+                                    + partial[na // 32, 3, na % 32]
+                                )
+                                sb = (
+                                    partial[nb // 32, 0, nb % 32]
+                                    + partial[nb // 32, 1, nb % 32]
+                                ) + (
+                                    partial[nb // 32, 2, nb % 32]
+                                    + partial[nb // 32, 3, nb % 32]
+                                )
+                                scale = cute.math.rsqrt(
+                                    sa + Float32(EPS)
+                                ) * cute.math.rsqrt(sb + Float32(EPS))
+                                if slot_idx >= Q * Q:
+                                    scale = scale * Float32(K**-0.5)
+                                coef[slot_idx] = total * scale
+                            else:
+                                scale = cute.math.rsqrt(total + Float32(EPS))
+                                if idx >= NC + Q:
+                                    scale = scale * Float32(K**-0.5)
+                                scales[idx - NC] = scale
+                    if tid < Q:
                         beta = Float32(0)
-                        if tid - BETA_TID < qlen:
+                        if tid < qlen:
                             beta = sigmoid(beta_raw, True)
-                        betas[tid - BETA_TID] = beta
+                        betas[tid] = beta
                 consumer_sync()
                 if live:
                     wait_bar(mma_done, mma_phase)
                     tc_fence_after()
                     cute.arch.sync_warp()
-                    proj = list(tmem_load_row(tmem + ((warp * 32) << 16)))
+                    tmem_addr = tmem + ((warp * 32) << 16)
+                    if cutlass.const_expr(N_PROBES == 16):
+                        proj = list(tmem_load_row(tmem_addr))
+                    else:
+                        proj = list(tmem_load_row(tmem_addr)) + list(
+                            tmem_load_row(tmem_addr + 16)
+                        )
                     r = tid
                     u = cute.make_rmem_tensor((Q,), Float32)
                     for t in cutlass.range_constexpr(Q):
