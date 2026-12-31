@@ -41,25 +41,10 @@ _HEAD_SIZE = 128
 # What mha_v4's launcher lets one operand span (`check_offsets_fit`).
 _V4_MAX_SPAN_BYTES = 1 << 32
 
-_logged: set[str] = set()
 
 
 def _gate_on(name: str) -> bool:
     return os.environ.get(name, "0").strip().lower() in ("1", "true")
-
-
-def _log_v4_prefix_active() -> None:
-    if "v4_prefix" not in _logged:
-        _logged.add("v4_prefix")
-        logger.warning("ARETE_ACTIVE prefill_attn_v4_split-muse-glimmer-1-5-30b-r1-C4")
-
-
-def _log_opus_window_active() -> None:
-    if "opus_window" not in _logged:
-        _logged.add("opus_window")
-        logger.warning(
-            "ARETE_ACTIVE prefill_attn_v4_split-muse-glimmer-1-5-30b-r1-C4-window"
-        )
 
 
 def _plain_bf16(
@@ -97,7 +82,6 @@ class V4PrefixAttn:
             return self.stock(**kwargs)
         result = self.launch(**kwargs)
         self.num_calls += 1
-        _log_v4_prefix_active()
         return result
 
     def serves(
@@ -188,7 +172,6 @@ class OpusWindowAttn:
             return self.stock(**kwargs)
         result = self.launch(**kwargs)
         self.num_calls += 1
-        _log_opus_window_active()
         return result
 
     def serves(
