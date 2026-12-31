@@ -101,6 +101,15 @@ Historically, metrics were collected in the engine core process and multiprocess
 
 More recently, metrics are collected in the API server process and multiprocess mode is only used when `--api-server-count > 1`. See <https://github.com/vllm-project/vllm/pull/17546> and details on [API server scale-out](../serving/data_parallel_deployment.md#internal-load-balancing).
 
+By default, `get_metrics_snapshot()` reads metrics from the current process. To aggregate metrics across API workers sharing the same `PROMETHEUS_MULTIPROC_DIR`, pass the multiprocess registry explicitly.
+
+```python
+from vllm.v1.metrics.prometheus import get_prometheus_registry
+from vllm.v1.metrics.reader import get_metrics_snapshot
+
+metrics = get_metrics_snapshot(registry=get_prometheus_registry())
+```
+
 ### Built in Python/Process Metrics
 
 The following metrics are supported by default by `prometheus_client`, but they are not exposed when multiprocess mode is used:
@@ -597,7 +606,7 @@ A common use case for our metrics is to support automated scaling of
 vLLM instances.
 
 For related discussion from the
-[Kubernetes Serving Working Group](https://github.com/kubernetes/community/tree/master/wg-serving),
+[Kubernetes Serving Working Group](https://github.com/kubernetes/community/tree/main/archive/wg-serving),
 see:
 
 - [Standardizing Large Model Server Metrics in Kubernetes](https://docs.google.com/document/d/1SpSp1E6moa4HSrJnS4x3NpLuj88sMXr2tbofKlzTZpk)

@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import contextlib
 import sys
+from dataclasses import replace
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -25,12 +28,16 @@ if not is_aiter_found_and_supported():
         allow_module_level=True,
     )
 
+from vllm.config import VllmConfig
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla import rocm_aiter_mla_sparse as sparse_mod
+from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 
 
 class _FakeAiter(ModuleType):
     get_mla_metadata_v1: Mock
+    get_mla_metadata_info_v1: Mock
+    dtypes: SimpleNamespace
 
 
 @pytest.mark.parametrize("block_size", [16, 64, 128])
@@ -128,29 +135,37 @@ def test_rocm_index_conversion_respects_packed_valid_counts():
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
-def _make_builder():
+def _cpu_token_to_req(metadata):
+    return torch.repeat_interleave(
+        torch.arange(metadata.num_reqs, dtype=torch.int32),
+        metadata.query_start_loc_cpu.diff(),
+    )
+
+
+def _make_builder(max_num_batched_tokens: int = 8):
     builder = object.__new__(sparse_mod.ROCMAiterMLASparseMetadataBuilder)
-    max_num_batched_tokens = 8
     topk_tokens = 4
 
     builder.device = torch.device("cpu")
+    builder.vllm_config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
     builder.kv_cache_spec = SimpleNamespace(block_size=1)
     builder.model_dtype = torch.bfloat16
     builder.kv_cache_dtype = "fp8"
     builder.mla_dims = SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64)
     builder.topk_tokens = topk_tokens
+    builder._seq_lens_ub_slack = 0
+
     # SparseMLACommonMetadataBuilder state consumed by its build() method.
     builder.cp_kv_cache_interleave_size = 1
     builder.use_pcp = False
+    builder.use_shardq = False
+    builder.dcp_shardq = None
     builder._prefill_backend = None
 
-    def cpu_token_to_req(metadata):
-        return torch.repeat_interleave(
-            torch.arange(metadata.num_reqs, dtype=torch.int32),
-            metadata.query_start_loc_cpu.diff(),
-        )
-
-    builder._build_req_id_per_token = cpu_token_to_req  # type: ignore[method-assign]
+    builder._build_req_id_per_token = _cpu_token_to_req  # type: ignore[method-assign]
     builder.req_id_per_token_buffer = torch.zeros(
         max_num_batched_tokens, dtype=torch.int32, device="cpu"
     )
@@ -219,7 +234,7 @@ def _make_mixed_common_metadata():
 
 
 def _patch_build_deps(monkeypatch, events=None):
-    """Stub the aiter kernel, triton helper and CUDA sync so ``build()`` runs
+    """Stub the aiter kernel, triton helper and CUDA sync so `build()` runs
     on CPU."""
 
     def fake_generate_sparse_seqlen_triton(
@@ -276,6 +291,104 @@ def test_build_populates_mixed_split_fields(monkeypatch):
     assert md.prefill is None
 
 
+def _construct_builder(monkeypatch, impl: SimpleNamespace, cache_dtype: str):
+    """Drive the real builder __init__ with a stubbed vllm_config and a fake
+    aiter module, so the production persistent-metadata selection runs."""
+    hf_text_config = SimpleNamespace(
+        index_topk=4,
+        q_lora_rank=None,
+        kv_lora_rank=512,
+        qk_nope_head_dim=448,
+        qk_rope_head_dim=64,
+        v_head_dim=512,
+    )
+    model_config = SimpleNamespace(
+        dtype=torch.bfloat16,
+        hf_text_config=hf_text_config,
+        max_model_len=64,
+        get_num_attention_heads=lambda parallel_config: 16,
+        model_arch_config=SimpleNamespace(total_num_attention_heads=16),
+    )
+    # Real default configs for everything but the model and the layer.
+    defaults = VllmConfig()
+    defaults.cache_config.cache_dtype = cache_dtype
+    defaults.cache_config.block_size = 1
+    vllm_config = SimpleNamespace(
+        model_config=model_config,
+        cache_config=defaults.cache_config,
+        parallel_config=defaults.parallel_config,
+        scheduler_config=defaults.scheduler_config,
+        attention_config=defaults.attention_config,
+        speculative_config=None,
+        compilation_config=SimpleNamespace(
+            static_forward_context={
+                "layers.0": SimpleNamespace(
+                    impl=impl,
+                    kv_cache_dtype=cache_dtype,
+                    prefill_backend=None,
+                    get_attn_backend=lambda: sparse_mod.ROCMAiterMLASparseBackend,
+                )
+            }
+        ),
+    )
+    fake_aiter = _FakeAiter("aiter")
+    fake_aiter.dtypes = SimpleNamespace(
+        bf16=torch.bfloat16,
+        fp8=current_platform.fp8_dtype(),
+        d_dtypes={"fp8": torch.uint8, "bf16": torch.bfloat16},
+    )
+    fake_aiter.get_mla_metadata_info_v1 = Mock(
+        return_value=tuple((1, torch.int32) for _ in range(6))
+    )
+    monkeypatch.setitem(sys.modules, "aiter", fake_aiter)
+    return sparse_mod.ROCMAiterMLASparseMetadataBuilder(
+        SimpleNamespace(block_size=1, dcp_sharded=True),
+        ["layers.0"],
+        vllm_config,
+        torch.device("cpu"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("impl_kwargs", "expected"),
+    [
+        ({}, True),  # ordinary fp8 consumer: persistent metadata
+        ({"kv_cache_dtype": "fp8_ds_mla"}, False),  # Triton-only reader
+    ],
+)
+def test_persistent_metadata_selection_via_constructor(
+    monkeypatch, impl_kwargs, expected
+):
+    """fp8_ds_mla reads through aiter's Triton sparse_mla_fwd, which never
+    touches the persistent work metadata."""
+    fields = dict(sinks=None, use_aiter_sparse_mla=False, kv_cache_dtype="fp8")
+    fields.update(impl_kwargs)
+    impl = SimpleNamespace(**fields)
+    builder = _construct_builder(monkeypatch, impl, impl.kv_cache_dtype)
+    assert builder._use_persistent_metadata is expected
+
+
+def test_fp8_ds_mla_build_skips_persistent_planner_and_sync(monkeypatch):
+    """Constructor-selected fp8_ds_mla (Triton) reader: build() must not run
+    the persistent planner, its GPU->CPU seq-len copy, or the stream sync."""
+    impl = SimpleNamespace(
+        sinks=None, use_aiter_sparse_mla=False, kv_cache_dtype="fp8_ds_mla"
+    )
+    builder = _construct_builder(monkeypatch, impl, "fp8_ds_mla")
+    assert not builder._use_persistent_metadata
+    events: list[str] = []
+    fake_aiter = _patch_build_deps(monkeypatch, events)
+    builder._build_req_id_per_token = _cpu_token_to_req  # type: ignore[method-assign]
+
+    md = builder.build(
+        common_prefix_len=0, common_attn_metadata=_make_common_metadata()
+    )
+
+    fake_aiter.get_mla_metadata_v1.assert_not_called()
+    assert events == []
+    assert md.work_meta_data is None
+
+
 def test_build_fills_paged_kv_indptr_tail(monkeypatch):
     """Rows past num_tokens must read as empty: the tail repeats the total."""
     builder = _make_builder()
@@ -314,7 +427,8 @@ def test_sink_build_skips_persistent_metadata(monkeypatch):
     assert builder._prev_metadata_key is None
 
 
-def test_sparse_persistent_metadata_syncs_only_after_recompute(monkeypatch):
+def test_sparse_persistent_metadata_recomputes_without_host_sync(monkeypatch):
+    """The metadata kernel and its consumers share torch's current stream."""
     builder = _make_builder()
     common_metadata = _make_common_metadata()
     events: list[str] = []
@@ -341,7 +455,7 @@ def test_sparse_persistent_metadata_syncs_only_after_recompute(monkeypatch):
 
     builder.build(common_prefix_len=0, common_attn_metadata=common_metadata)
 
-    assert events == ["metadata", "sync"]
+    assert events == ["metadata"]
     assert fake_get_mla_metadata_v1_mock.call_count == 1
     assert fake_get_mla_metadata_v1_mock.call_args.kwargs["max_split_per_batch"] == 1
     assert fake_get_mla_metadata_v1_mock.call_args.kwargs["dtype_q"] == torch.bfloat16
@@ -355,17 +469,149 @@ def test_sparse_persistent_metadata_syncs_only_after_recompute(monkeypatch):
     assert fake_get_mla_metadata_v1_mock.call_count == 1
 
 
+@pytest.mark.parametrize(
+    "slack,ub_offset,expect_sync",
+    [
+        # No spec decode: the upper bound is exact.
+        (0, 0, False),
+        # Spec decode, context upper bounds (17, 9) minus slack are >= topk (4).
+        (2, 2, False),
+        # Spec decode, context upper bound 7 minus slack 8 < topk: needs exact.
+        (8, 0, True),
+        # The lower bound reaches topk exactly, even with in-flight batches.
+        (8, 5, False),
+        (8, 4, True),
+    ],
+)
+@pytest.mark.parametrize("padded", [False, True])
+def test_persistent_metadata_key_from_upper_bound(
+    monkeypatch, slack, ub_offset, expect_sync, padded
+):
+    """The metadata key skips the seq_lens D2H copy when the host upper bound
+    provably gives the same key, and matches the exact key either way."""
+    syncs: list[str] = []
+
+    @contextlib.contextmanager
+    def fake_gpu_sync_allowed():
+        syncs.append("sync")
+        yield
+
+    _patch_build_deps(monkeypatch)
+    monkeypatch.setattr(sparse_mod, "gpu_sync_allowed", fake_gpu_sync_allowed)
+    common_metadata = _make_common_metadata()
+    if padded:
+        starts = torch.tensor([0, 1, 1], dtype=torch.int32)
+        common_metadata = replace(
+            common_metadata,
+            query_start_loc=starts,
+            query_start_loc_cpu=starts,
+            seq_lens=torch.tensor([8, 8], dtype=torch.int32),
+            num_actual_tokens=1,
+            slot_mapping=common_metadata.slot_mapping[:1],
+        )
+
+    exact = _make_builder()
+    exact.build(
+        common_prefix_len=0,
+        common_attn_metadata=replace(common_metadata, seq_lens_cpu_upper_bound=None),
+    )
+    assert syncs == ["sync"]
+    syncs.clear()
+
+    builder = _make_builder()
+    builder._seq_lens_ub_slack = slack
+    upper_bound = common_metadata.seq_lens + ub_offset
+    if padded:
+        upper_bound[-1] = 0
+    builder.build(
+        common_prefix_len=0,
+        common_attn_metadata=replace(
+            common_metadata, seq_lens_cpu_upper_bound=upper_bound
+        ),
+    )
+
+    assert syncs == (["sync"] if expect_sync else [])
+    assert builder._prev_metadata_key == exact._prev_metadata_key
+
+
+@pytest.mark.parametrize("num_reqs", [0, 2])
+def test_metadata_key_without_queries_does_not_sync(monkeypatch, num_reqs):
+    """Empty and all-padding batches need no device sequence lengths."""
+    builder = _make_builder()
+    metadata = replace(
+        _make_common_metadata(), num_reqs=num_reqs, seq_lens_cpu_upper_bound=None
+    )
+    monkeypatch.setattr(
+        sparse_mod, "gpu_sync_allowed", Mock(side_effect=AssertionError("D2H copy"))
+    )
+    seq_lens = builder._metadata_key_seq_lens(
+        metadata, np.zeros(num_reqs, dtype=np.int32)
+    )
+    np.testing.assert_array_equal(seq_lens, np.zeros(num_reqs, dtype=np.int32))
+
+
+@pytest.mark.parametrize("offset", [-1, 0])
+def test_build_skips_metadata_aiter_ignores(monkeypatch, offset):
+    """At AITER's gfx950 BF16 16-head batch gate, AITER drops persistent
+    metadata, so the builder must neither launch it nor read seq_lens."""
+    aiter_mla = pytest.importorskip("aiter.mla")
+    if not hasattr(aiter_mla, "_use_persistent_mla_decode"):
+        pytest.skip("AITER has no persistent MLA decode batch gate")
+    max_batch = aiter_mla._MLA_DECODE_PERSISTENT_MAX_BATCH_DEFAULT
+    monkeypatch.setattr(aiter_mla, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(
+        aiter_mla, "_persistent_mla_decode_max_batch", lambda: max_batch
+    )
+    num_tokens = max_batch + offset
+    builder = _make_builder(max_num_batched_tokens=num_tokens)
+    builder.kv_cache_dtype = "auto"
+    fake_aiter = _patch_build_deps(monkeypatch)
+    host_reads: list[bool] = []
+
+    @contextlib.contextmanager
+    def record_host_read():
+        host_reads.append(True)
+        yield
+
+    monkeypatch.setattr(sparse_mod, "gpu_sync_allowed", record_host_read)
+    query_start_loc = torch.arange(num_tokens + 1, dtype=torch.int32)
+    seq_lens = torch.full((num_tokens,), 16, dtype=torch.int32)
+    common_metadata = CommonAttentionMetadata(
+        query_start_loc=query_start_loc,
+        query_start_loc_cpu=query_start_loc,
+        seq_lens=seq_lens,
+        # No host upper bound, so a persistent build must read seq_lens.
+        seq_lens_cpu_upper_bound=None,
+        num_reqs=num_tokens,
+        num_actual_tokens=num_tokens,
+        max_query_len=1,
+        max_seq_len=16,
+        block_table_tensor=torch.arange(num_tokens * 8, dtype=torch.int32).view(
+            num_tokens, 8
+        ),
+        slot_mapping=torch.arange(num_tokens, dtype=torch.int64),
+    )
+
+    md = builder.build(common_prefix_len=0, common_attn_metadata=common_metadata)
+
+    uses_persistent = num_tokens < max_batch
+    assert fake_aiter.get_mla_metadata_v1.called == uses_persistent
+    assert bool(host_reads) == uses_persistent
+    assert (md.work_meta_data is not None) == uses_persistent
+
+
 def test_dense_prefill_builds_sparse_metadata_for_decode_subset(monkeypatch):
     """Dense prefill must exclude prefill tokens from AITER sparse metadata.
 
     A mixed batch is routed as sparse MQA for its leading decode requests and
     dense MHA for its trailing short prefill requests.  The AITER metadata
     buffers therefore must describe only the decode subset; including prefill
-    tokens would mismatch the query passed to ``forward_mqa``.
+    tokens would mismatch the query passed to `forward_mqa`.
     """
     builder = _make_builder()
     builder.vllm_config = SimpleNamespace(
-        attention_config=SimpleNamespace(sparse_mla_force_mqa=False)
+        attention_config=SimpleNamespace(sparse_mla_force_mqa=False),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
 
     query_start_loc = torch.tensor([0, 1, 5], dtype=torch.int32)
@@ -375,6 +621,7 @@ def test_dense_prefill_builds_sparse_metadata_for_decode_subset(monkeypatch):
         query_start_loc_cpu=query_start_loc,
         seq_lens=seq_lens,
         seq_lens_cpu=seq_lens,
+        seq_lens_cpu_upper_bound=seq_lens,
         max_query_len=4,
         max_seq_len=16,
     )
@@ -393,7 +640,7 @@ def test_dense_prefill_builds_sparse_metadata_for_decode_subset(monkeypatch):
         num_decode_tokens=1,
         seq_lens=seq_lens,
         prefill_max_seq_len=4,
-        prefill=SimpleNamespace(use_dense_mha=True),
+        prefill=SimpleNamespace(route=SparseMLAPrefillRoute.DENSE_MHA),
     )
 
     monkeypatch.setattr(
@@ -449,7 +696,8 @@ def test_long_prefill_shares_full_sparse_metadata_with_decode(monkeypatch):
     """
     builder = _make_builder()
     builder.vllm_config = SimpleNamespace(
-        attention_config=SimpleNamespace(sparse_mla_force_mqa=False)
+        attention_config=SimpleNamespace(sparse_mla_force_mqa=False),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
 
     # One decode token followed by a five-token prefill.  topk_tokens is four,
@@ -461,6 +709,7 @@ def test_long_prefill_shares_full_sparse_metadata_with_decode(monkeypatch):
         query_start_loc_cpu=query_start_loc,
         seq_lens=seq_lens,
         seq_lens_cpu=seq_lens,
+        seq_lens_cpu_upper_bound=seq_lens,
         max_query_len=5,
         max_seq_len=16,
     )
@@ -479,7 +728,7 @@ def test_long_prefill_shares_full_sparse_metadata_with_decode(monkeypatch):
         num_decode_tokens=1,
         seq_lens=seq_lens,
         prefill_max_seq_len=5,
-        prefill=SimpleNamespace(use_dense_mha=False),
+        prefill=SimpleNamespace(route=SparseMLAPrefillRoute.SPARSE_MQA),
     )
 
     monkeypatch.setattr(
@@ -533,17 +782,18 @@ def test_long_prefill_shares_full_sparse_metadata_with_decode(monkeypatch):
 def test_forward_mqa_slices_full_batch_metadata_to_query_tokens(monkeypatch):
     """The sparse kernel inputs must have the same token extent as its query.
 
-    In a mixed dense-prefill batch, ``forward_mqa`` receives only decode query
+    In a mixed dense-prefill batch, `forward_mqa` receives only decode query
     tokens while some metadata buffers may represent the full batch.  This
     guards the slicing that prevents the index conversion from writing beyond
     the decode-sized output.
     """
-    impl = object.__new__(sparse_mod.ROCMAiterMLASparseImpl)
+    impl = sparse_mod.ROCMAiterMLASparseImpl.__new__(sparse_mod.ROCMAiterMLASparseImpl)
     impl.kv_cache_dtype = "auto"
     impl.num_heads = 4
     impl.topk_indices_buffer = torch.arange(48, dtype=torch.int32).view(12, 4)
     impl.owns_indexer = True
     impl.index_epoch = 0
+    impl.dcp_world_size = 1
     expected_output = torch.zeros(2, 4, 512, dtype=torch.bfloat16)
     forward_mla = Mock(return_value=(expected_output, None))
     monkeypatch.setattr(impl, "_forward_mla", forward_mla)
@@ -555,6 +805,7 @@ def test_forward_mqa_slices_full_batch_metadata_to_query_tokens(monkeypatch):
         paged_kv_indices=torch.zeros(8, dtype=torch.int32),
         block_size=1,
         topk_tokens=4,
+        topk_start=0,
     )
     query = torch.zeros(2, 4, 576, dtype=torch.bfloat16)
     captured = {}
@@ -587,12 +838,13 @@ def test_forward_mqa_slices_full_batch_metadata_to_query_tokens(monkeypatch):
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
 def test_forward_mqa_slices_decode_subset_for_bf16_and_fp8(monkeypatch, kv_cache_dtype):
     """Both cache dtypes must slice mixed-batch metadata to decode queries."""
-    impl = object.__new__(sparse_mod.ROCMAiterMLASparseImpl)
+    impl = sparse_mod.ROCMAiterMLASparseImpl.__new__(sparse_mod.ROCMAiterMLASparseImpl)
     impl.kv_cache_dtype = kv_cache_dtype
     impl.num_heads = 4
     impl.topk_indices_buffer = torch.arange(48, dtype=torch.int32).view(12, 4)
     impl.owns_indexer = True
     impl.index_epoch = 0
+    impl.dcp_world_size = 1
     expected_output = torch.zeros(2, 4, 512, dtype=torch.bfloat16)
     forward_mla = Mock(return_value=(expected_output, None))
     monkeypatch.setattr(impl, "_forward_mla", forward_mla)
@@ -604,6 +856,7 @@ def test_forward_mqa_slices_decode_subset_for_bf16_and_fp8(monkeypatch, kv_cache
         paged_kv_indices=torch.zeros(8, dtype=torch.int32),
         block_size=1,
         topk_tokens=4,
+        topk_start=0,
     )
     query = torch.zeros(2, 4, 576, dtype=torch.bfloat16)
     kv_cache = torch.zeros(1, 1, 576, dtype=torch.uint8)
@@ -640,20 +893,27 @@ def test_forward_mqa_slices_decode_subset_for_bf16_and_fp8(monkeypatch, kv_cache
     assert captured["token_indices"].shape == (2, 4)
 
 
+@pytest.mark.parametrize(
+    ("gfx942", "num_heads"), [(True, 128), (False, 32), (False, 64), (False, 128)]
+)
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
 @pytest.mark.parametrize("length_relation", ["short", "long"])
 @pytest.mark.parametrize("workload", ["prefill", "mixed", "decode"])
 def test_sparse_metadata_workload_length_dtype_matrix(
-    monkeypatch, workload, length_relation, kv_cache_dtype
+    monkeypatch, workload, length_relation, kv_cache_dtype, gfx942, num_heads
 ):
     """Cover routing and persistent metadata across the ROCm support matrix.
 
     The matrix crosses pure prefill, mixed prefill/decode, and decode-only
     workloads with sequence lengths below/above top-k and BF16/FP8 KV cache.
+    Only gfx942 drops persistent metadata for long BF16 prefills (Triton).
     """
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx942", lambda: gfx942)
     builder = _make_builder()
+    builder._num_attention_heads = num_heads
     builder.vllm_config = SimpleNamespace(
-        attention_config=SimpleNamespace(sparse_mla_force_mqa=False)
+        attention_config=SimpleNamespace(sparse_mla_force_mqa=False),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
     if kv_cache_dtype == "fp8":
         builder._mla_q_dtype = current_platform.fp8_dtype()
@@ -685,6 +945,7 @@ def test_sparse_metadata_workload_length_dtype_matrix(
         query_start_loc_cpu=query_start_loc,
         seq_lens=seq_lens,
         seq_lens_cpu=seq_lens,
+        seq_lens_cpu_upper_bound=seq_lens,
         max_query_len=max(query_lens),
         max_seq_len=max(seq_lens_list),
     )
@@ -708,7 +969,15 @@ def test_sparse_metadata_workload_length_dtype_matrix(
         num_decode_tokens=num_decodes,
         seq_lens=seq_lens,
         prefill_max_seq_len=prefill_len if num_prefills else 0,
-        prefill=SimpleNamespace(use_dense_mha=not is_long) if num_prefills else None,
+        prefill=(
+            SimpleNamespace(
+                route=SparseMLAPrefillRoute.SPARSE_MQA
+                if is_long
+                else SparseMLAPrefillRoute.DENSE_MHA
+            )
+            if num_prefills
+            else None
+        ),
     )
     monkeypatch.setattr(
         sparse_mod.SparseMLACommonMetadataBuilder,
@@ -738,7 +1007,9 @@ def test_sparse_metadata_workload_length_dtype_matrix(
     assert result.qo_indptr.numel() == expected_sparse_tokens + 1
     assert result.paged_kv_indptr.numel() == expected_sparse_tokens + 1
 
-    uses_fallback = workload == "prefill" and is_long and kv_cache_dtype == "auto"
+    uses_fallback = (
+        gfx942 and workload == "prefill" and is_long and kv_cache_dtype == "auto"
+    )
     if expected_sparse_tokens == 0 or uses_fallback:
         get_persistent_metadata.assert_not_called()
     else:

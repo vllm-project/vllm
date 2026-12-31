@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
-import numpy as np
 import torch
 
 from vllm.platforms import current_platform
@@ -233,6 +232,32 @@ def triton_mrope(
     return q, k
 
 
+def build_glm_mrope_axis_map(mrope_section: list[int]) -> list[int]:
+    """Select one T/H/W axis per frequency pair using GLM's lane order.
+
+    Each lane starts at `lane % 3` and advances past exhausted sections.
+    The returned map covers one half of the cos/sin cache.
+    """
+    if (
+        len(mrope_section) != 3
+        or any(section < 0 for section in mrope_section)
+        or sum(mrope_section) == 0
+    ):
+        raise ValueError(
+            "GLM MRoPE requires three nonnegative T/H/W sections with a positive sum."
+        )
+
+    remaining = list(mrope_section)
+    axes = []
+    for lane in range(sum(mrope_section)):
+        axis = lane % 3
+        while remaining[axis] == 0:
+            axis = (axis + 1) % 3
+        axes.append(axis)
+        remaining[axis] -= 1
+    return axes
+
+
 def apply_interleaved_rope(x: torch.Tensor, mrope_section: list[int]) -> torch.Tensor:
     """Apply interleaved MRoPE to 3D rotary embeddings.
     Reorganizes frequency layout from chunked [TTT...HHH...WWW] to
@@ -436,38 +461,18 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
         key = torch.cat((key_rot, key_pass), dim=-1).reshape(key_shape)
         return query, key
 
-    def forward_cuda(
+    def _forward_text_rope(
         self,
         positions: torch.Tensor,
         query: torch.Tensor,
-        key: torch.Tensor | None = None,
-        offsets: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        assert positions.ndim == 1 or positions.ndim == 2
-        assert key is not None
-
+        key: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         cos_sin_cache = self._match_cos_sin_cache_dtype(query)
         num_tokens = positions.shape[-1]
         cos_sin = cos_sin_cache[positions]
         cos, sin = cos_sin.chunk(2, dim=-1)
         query_shape = query.shape
         key_shape = key.shape
-        if positions.ndim == 2:
-            assert self.mrope_section
-
-            q, k = triton_mrope(
-                query,
-                key,
-                cos,
-                sin,
-                self.mrope_section,
-                self.head_size,
-                self.rotary_dim,
-                self.mrope_interleaved,
-                self.is_neox_style,
-            )
-
-            return q.reshape(query_shape), k.reshape(key_shape)
 
         query = query.view(num_tokens, -1, self.head_size)
         query_rot = query[..., : self.rotary_dim]
@@ -489,6 +494,40 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
         )
         key = torch.cat((key_rot, key_pass), dim=-1).reshape(key_shape)
         return query, key
+
+    def forward_cuda(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor | None = None,
+        offsets: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        assert positions.ndim == 1 or positions.ndim == 2
+        assert key is not None
+
+        if positions.ndim == 2:
+            assert self.mrope_section
+            cos_sin_cache = self._match_cos_sin_cache_dtype(query)
+            cos_sin = cos_sin_cache[positions]
+            cos, sin = cos_sin.chunk(2, dim=-1)
+            query_shape = query.shape
+            key_shape = key.shape
+
+            q, k = triton_mrope(
+                query,
+                key,
+                cos,
+                sin,
+                self.mrope_section,
+                self.head_size,
+                self.rotary_dim,
+                self.mrope_interleaved,
+                self.is_neox_style,
+            )
+
+            return q.reshape(query_shape), k.reshape(key_shape)
+
+        return self._forward_text_rope(positions, query, key)
 
     def forward_hip(
         self,
@@ -535,7 +574,26 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
         key: torch.Tensor | None = None,
         offsets: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        return self.forward_cuda(positions, query, key, offsets)
+        if positions.ndim == 2:
+            assert key is not None
+            assert self.mrope_section is not None
+            import vllm._xpu_ops  # noqa: F401
+
+            cos_sin_cache = self._match_cos_sin_cache_dtype(query)
+            torch.ops.vllm.xpu_multimodal_rotary_embedding(
+                positions,
+                query,
+                key,
+                self.head_size,
+                cos_sin_cache,
+                self.is_neox_style,
+                self.mrope_section,
+                self.mrope_interleaved,
+            )
+            return query, key
+        assert positions.ndim == 1
+        assert key is not None
+        return self._forward_text_rope(positions, query, key)
 
     @staticmethod
     def get_next_input_positions(
@@ -551,18 +609,3 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
             )
             for _ in range(3)
         ]
-
-    @staticmethod
-    def get_next_input_positions_tensor(
-        out: np.ndarray,
-        out_offset: int,
-        mrope_position_delta: int,
-        context_len: int,
-        num_new_tokens: int,
-    ):
-        values = np.arange(
-            mrope_position_delta + context_len,
-            mrope_position_delta + context_len + num_new_tokens,
-            dtype=out.dtype,
-        )
-        out[:, out_offset : out_offset + num_new_tokens] = values

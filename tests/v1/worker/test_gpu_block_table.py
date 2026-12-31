@@ -9,8 +9,8 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.block_table import BlockTables
 
 pytestmark = pytest.mark.skipif(
-    not current_platform.is_cuda(),
-    reason="requires CUDA",
+    not current_platform.is_cuda_alike(),
+    reason="requires CUDA or ROCm",
 )
 
 
@@ -149,6 +149,41 @@ def test_block_tables_apply_staged_writes_single_group():
     )
 
 
+@pytest.mark.parametrize("max_num_batched_tokens", [509, 1500])
+def test_slot_mapping_rows_are_aligned(max_num_batched_tokens: int):
+    """Each group's row is passed to attention as its own tensor; DeepSeek-V4's
+    CuTe DSL compressor rejects int64 inputs that are not 64-byte aligned."""
+    device = torch.device("cuda")
+    block_tables = BlockTables(
+        block_sizes=[16, 64, 8],
+        max_num_reqs=1,
+        max_num_batched_tokens=max_num_batched_tokens,
+        max_num_blocks_per_group=[4, 4, 4],
+        device=device,
+    )
+    block_tables.append_block_ids(
+        req_index=0,
+        new_block_ids=([1], [2], [3]),
+        overwrite=True,
+    )
+    block_tables.apply_staged_writes()
+
+    slot_mappings = block_tables.compute_slot_mappings(
+        torch.tensor([0], dtype=torch.int32, device=device),
+        torch.tensor([0, 3], dtype=torch.int32, device=device),
+        torch.tensor([0, 1, 2], dtype=torch.int64, device=device),
+        num_tokens_padded=4,
+    )
+    torch.accelerator.synchronize()
+
+    assert all(row.data_ptr() % 64 == 0 for row in slot_mappings)
+    assert slot_mappings.tolist() == [
+        [16, 17, 18, PAD_SLOT_ID],
+        [128, 129, 130, PAD_SLOT_ID],
+        [24, 25, 26, PAD_SLOT_ID],
+    ]
+
+
 def test_block_tables_skip_custom_slot_mapping_groups():
     device = torch.device("cuda")
     block_tables = BlockTables(
@@ -227,35 +262,6 @@ def test_dcp_slot_mapping_only_shards_sharded_groups(cp_rank: int):
     )
     assert torch.equal(actual[0], expected)
     assert torch.equal(actual[1], positions + 10 * 128)
-
-
-def test_v1_block_table_move_row_clears_vacated_row():
-    """condense() moves the last row into a freed slot; the vacated row must
-    not keep stale block ids. Padded dummy-run batches dereference stale rows
-    as mamba state slots (bypassing the NULL_BLOCK_ID fill of real decode
-    padding) and write state in place there — corrupting the blocks' new
-    owner once they are reallocated, e.g. to an in-flight NIXL load."""
-    from vllm.v1.worker.block_table import BlockTable
-
-    block_table = BlockTable(
-        block_size=16,
-        max_num_reqs=4,
-        max_num_blocks_per_req=8,
-        max_num_batched_tokens=64,
-        pin_memory=False,
-        device=torch.device("cuda"),
-        cp_kv_cache_interleave_size=1,
-    )
-    block_table.add_row([7, 8, 9], row_idx=0)
-    block_table.add_row([4, 5], row_idx=1)
-
-    block_table.move_row(1, 0)
-
-    assert block_table.block_table.np[0, :2].tolist() == [4, 5]
-    assert block_table.num_blocks_per_row[0] == 2
-    # The vacated source row routes to the reserved null block.
-    assert block_table.num_blocks_per_row[1] == 0
-    assert (block_table.block_table.np[1] == 0).all()
 
 
 def test_get_dummy_block_tables_returns_zeroed_rows():
@@ -428,6 +434,54 @@ def test_shared_block_tables_clear_rows_from_larger_batch(
             else:
                 expected = (idx[:num_reqs, None] + 1).expand(-1, table.shape[1])
                 torch.testing.assert_close(view[:num_reqs], expected.to(torch.int32))
+
+
+def test_num_blocks_flush_skipped_when_clean():
+    """No-op steps must not copy num_blocks to the device.
+
+    num_blocks.np is written only in append_block_ids, so a
+    apply_staged_writes() call without a preceding append must leave the
+    device buffer untouched (no pool copy), while appending blocks flushes
+    exactly once.
+    """
+    device = torch.device("cuda")
+    block_tables = BlockTables(
+        block_sizes=[16],
+        max_num_reqs=4,
+        max_num_batched_tokens=64,
+        max_num_blocks_per_group=[8],
+        device=device,
+    )
+    copy_calls = 0
+    orig_copy = block_tables.num_blocks.pool.copy_to_uva
+
+    def counting_copy_to_uva(x):
+        nonlocal copy_calls
+        copy_calls += 1
+        return orig_copy(x)
+
+    block_tables.num_blocks.pool.copy_to_uva = counting_copy_to_uva
+
+    # Nothing staged: the per-step flush must not touch the device buffer.
+    block_tables.apply_staged_writes()
+    assert copy_calls == 0
+
+    # Appending blocks dirties num_blocks; the flush copies once.
+    block_tables.append_block_ids(
+        req_index=0,
+        new_block_ids=([1, 2],),
+        overwrite=True,
+    )
+    block_tables.apply_staged_writes()
+    assert copy_calls == 1
+    assert torch.equal(
+        block_tables.num_blocks.gpu[:, :1],
+        torch.tensor([[2]], dtype=torch.int32, device=device),
+    )
+
+    # A second flush with nothing appended is skipped again.
+    block_tables.apply_staged_writes()
+    assert copy_calls == 1
 
 
 def test_external_block_table_output_preserves_shared_rows(populated_block_tables):

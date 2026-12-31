@@ -10,7 +10,7 @@ import multiprocessing
 import os
 import signal
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from pathlib import Path
 
 import psutil
@@ -21,7 +21,11 @@ from vllm.platforms import current_platform
 from vllm.platforms.interface import in_wsl
 from vllm.ray.lazy_utils import is_in_ray_actor
 
-from .platform_utils import cuda_is_initialized, xpu_is_initialized
+from .platform_utils import (
+    cuda_is_in_bad_fork,
+    cuda_is_initialized,
+    xpu_is_initialized,
+)
 
 logger = init_logger(__name__)
 
@@ -42,7 +46,7 @@ def update_environment_variables(envs_dict: dict[str, str]):
 
 
 @contextlib.contextmanager
-def set_env_var(key: str, value: str) -> Iterator[None]:
+def set_env_var(key: str, value: str) -> Generator[None]:
     """Temporarily set an environment variable."""
     old = os.environ.get(key)
     os.environ[key] = value
@@ -137,13 +141,20 @@ def _maybe_force_spawn():
         os.environ["RAY_ADDRESS"] = ray.get_runtime_context().gcs_address
         reasons.append("In a Ray actor and can only be spawned")
 
-    # Force spawn if NUMA binding is enabled via --numa-bind.
-    # NUMA binding uses executable hijacking which requires spawn
-    if "--numa-bind" in sys.argv:
+    # NUMA binding uses executable hijacking, which requires spawn.
+    if any(
+        arg.split("=", 1)[0].replace("_", "-")
+        in ("--numa-bind", "--numa-bind-nodes", "--numa-bind-cpus")
+        for arg in sys.argv
+    ):
         reasons.append("NUMA binding requires spawn method")
 
     if cuda_is_initialized():
         reasons.append("CUDA is initialized")
+    elif cuda_is_in_bad_fork():
+        # Forked from a process that had initialized CUDA: a forked worker
+        # would fail with "Cannot re-initialize CUDA in forked subprocess".
+        reasons.append("Forked from a process with CUDA initialized")
     elif xpu_is_initialized():
         reasons.append("XPU is initialized")
 

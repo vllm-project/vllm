@@ -5,13 +5,15 @@
 from dataclasses import dataclass
 
 import torch
+from torch import nn
 
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
+from vllm.model_executor.utils import copy_weight_, set_weight_attrs
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PLEShardOverlap:
     """Source and destination slices for one checkpoint embedding shard."""
 
@@ -22,6 +24,16 @@ class PLEShardOverlap:
 
 class PLEVocabParallelEmbedding(VocabParallelEmbedding):
     """Vocab-parallel embedding that accepts checkpoint row shards."""
+
+    def register_embedding_weight(
+        self,
+        name: str,
+        param: nn.Parameter,
+        source: torch.Tensor,
+    ) -> None:
+        if (backing := getattr(source, "shared_host_file", None)) is not None:
+            set_weight_attrs(param, {"shared_host_file": backing})
+        self.register_parameter(name, param)
 
     def _compute_shard_overlap(
         self,
@@ -75,7 +87,7 @@ class PLEVocabParallelEmbedding(VocabParallelEmbedding):
         source = loaded_weight.narrow(0, overlap.source_start, overlap.row_count)
         target = destination.narrow(0, overlap.destination_start, overlap.row_count)
         with torch.no_grad():
-            target.copy_(source.to(device=target.device, dtype=target.dtype))
+            copy_weight_(target, source)
         return overlap.row_count
 
     def weight_loader(

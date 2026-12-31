@@ -99,6 +99,15 @@ pub enum RampUpStrategy {
     Exponential,
 }
 
+impl RampUpStrategy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Linear => "linear",
+            Self::Exponential => "exponential",
+        }
+    }
+}
+
 /// Strategy for assigning LoRA modules to requests.
 #[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoraAssignment {
@@ -144,8 +153,20 @@ impl fmt::Display for SpeedBenchConfig {
     }
 }
 
+/// Also accept underscores in a flag's long names (`--result_filename`), like
+/// Python's `FlexibleArgumentParser`.
+pub(crate) fn accept_underscores(arg: clap::Arg) -> clap::Arg {
+    let names = arg.get_long().into_iter().chain(arg.get_all_aliases().unwrap_or_default());
+    let aliases: Vec<&'static str> = names
+        .filter(|name| name.contains('-'))
+        .map(|name| &*name.replace('-', "_").leak())
+        .collect();
+    arg.aliases(aliases)
+}
+
 /// High-performance benchmark client for vLLM serving endpoints.
 #[derive(clap::Args, Debug, Clone)]
+#[command(mut_args(accept_underscores))]
 pub struct BenchServeArgs {
     /// The type of backend or endpoint to use for the benchmark.
     #[arg(long, default_value = "openai")]
@@ -200,7 +221,8 @@ pub struct BenchServeArgs {
     #[arg(long)]
     pub input_len: Option<usize>,
 
-    /// General output length for datasets.
+    /// General output length for datasets. Maps to the dataset-specific output
+    /// length flags (e.g. --random-output-len, --sharegpt-output-len, --hf-output-len).
     #[arg(long)]
     pub output_len: Option<usize>,
 
@@ -266,6 +288,7 @@ pub struct BenchServeArgs {
     /// By default, prompts are decoded to text for maximum
     /// compatibility. Enable this for pure vLLM deployments to skip server-side
     /// tokenization (faster, exact token counts).
+    /// Random and speed-bench datasets with token-ID backends only.
     #[arg(long, default_value_t = false)]
     pub prompt_token_ids: bool,
 
@@ -288,6 +311,9 @@ pub struct BenchServeArgs {
     /// num_frames=1 means image, num_frames>1 means video.
     #[arg(long, default_value = "{(256,256,1): 0.5, (720,1280,1): 0.5}")]
     pub random_mm_bucket_config: String,
+
+    #[command(flatten)]
+    pub random_mm_share: crate::datasets::random_mm::RandomMmShareArgs,
 
     /// Enable multimodal chat transformation for datasets that support it.
     /// The dataset pre-builds the OpenAI chat `messages` array (text part +
@@ -406,10 +432,11 @@ pub struct BenchServeArgs {
     #[arg(long, default_value_t = false)]
     pub profile: bool,
 
-    /// Minimum server batch size (num_requests_running) before starting the
-    /// profiler. When set, profiling is deferred until the /metrics endpoint
-    /// reports at least this many running requests, then captures for
-    /// --profile-duration seconds. Requires --profile.
+    /// Minimum total running requests across engines reported by /metrics
+    /// before starting the profiler. When set, profiling is deferred until
+    /// this threshold is reached, then captures for --profile-duration seconds.
+    /// Only engines exposed by the /metrics endpoint at --base-url are counted.
+    /// Requires --profile.
     #[arg(long)]
     pub profile_batch_threshold: Option<usize>,
 
@@ -430,7 +457,9 @@ pub struct BenchServeArgs {
     #[arg(long)]
     pub result_dir: Option<String>,
 
-    /// Filename to save benchmark JSON results.
+    /// Filename to save benchmark JSON results. Sweeps and --num-runs add a
+    /// per-point suffix (`out-concurrency8.json`, `out-run2.json`) unless
+    /// --append-result is set.
     #[arg(long)]
     pub result_filename: Option<String>,
 
@@ -545,7 +574,9 @@ pub struct BenchServeArgs {
     pub append_result: bool,
 
     // --- ShareGPT dataset ---
-    /// Path to dataset file (required for sharegpt dataset).
+    /// Path to the dataset file, or the HuggingFace dataset ID for `hf`.
+    /// Rejected with synthetic datasets (random, random-mm, random-rerank,
+    /// prefix_repetition), which generate their own prompts.
     #[arg(long)]
     pub dataset_path: Option<String>,
 
@@ -629,7 +660,8 @@ pub struct BenchServeArgs {
     pub reset_prefix_cache: bool,
 
     // --- Multi-run ---
-    /// Number of benchmark runs for statistical aggregation.
+    /// Number of benchmark runs for statistical aggregation. With
+    /// --save-result, each run is saved to its own `-run<N>` file.
     #[arg(long, default_value_t = 1)]
     pub num_runs: usize,
 

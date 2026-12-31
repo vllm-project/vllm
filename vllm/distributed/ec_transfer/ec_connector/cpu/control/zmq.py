@@ -47,7 +47,12 @@ class ZmqClientConnection(ControlConnection):
         return self._alive
 
     def send(self, msg: bytes) -> None:
-        self.dealer.send_multipart([b"", msg])
+        # A disconnect may race the scheduler between poll_dead and send.
+        # Let the next peer-down sweep retry outstanding requests.
+        try:
+            self.dealer.send_multipart([b"", msg], flags=zmq.DONTWAIT)
+        except zmq.Again:
+            self.mark_dead()
 
     def recv(self) -> list[bytes]:
         msgs: list[bytes] = []
@@ -90,7 +95,13 @@ class ZmqClientTransport:
 
     def __init__(self) -> None:
         self._ctx = zmq.Context()
+        # Context defaults reach each DEALER before make_zmq_socket connects it;
+        # libzmq ignores heartbeat options set after connect().
+        self._ctx.setsockopt(zmq.HEARTBEAT_IVL, _HEARTBEAT_IVL_MS)
+        self._ctx.setsockopt(zmq.HEARTBEAT_TIMEOUT, _HEARTBEAT_TIMEOUT_MS)
+        self._ctx.setsockopt(zmq.HEARTBEAT_TTL, _HEARTBEAT_TTL_MS)
         self._connections: dict[PeerAddr, ZmqClientConnection] = {}
+        self._monitor_sequence = 0
 
     def connect(self, addr: PeerAddr) -> ZmqClientConnection:
         """Return the existing connection for addr, or create a new one."""
@@ -99,18 +110,23 @@ class ZmqClientTransport:
             return existing
 
         host, port = addr
+        # libzmq's reaper may still hold the old endpoint when we reconnect.
+        self._monitor_sequence += 1
+        monitor_addr = f"inproc://ec-peer-mon-{self._monitor_sequence}"
+
+        def watch_peer(sock: zmq.Socket) -> None:
+            # One attempt per session bounds events even while the engine sleeps.
+            # Register before connect: a refused connection can close immediately.
+            sock.setsockopt(zmq.RECONNECT_IVL, -1)
+            sock.monitor(monitor_addr, zmq.EVENT_DISCONNECTED | zmq.EVENT_CLOSED)
+
         dealer = make_zmq_socket(
             ctx=self._ctx,
             path=make_zmq_path(scheme="tcp", host=host, port=port),
             socket_type=zmq.DEALER,
             bind=False,
+            before_connect=watch_peer,
         )
-        dealer.setsockopt(zmq.HEARTBEAT_IVL, _HEARTBEAT_IVL_MS)
-        dealer.setsockopt(zmq.HEARTBEAT_TIMEOUT, _HEARTBEAT_TIMEOUT_MS)
-        dealer.setsockopt(zmq.HEARTBEAT_TTL, _HEARTBEAT_TTL_MS)
-
-        monitor_addr = f"inproc://ec-peer-mon-{host}-{port}"
-        dealer.monitor(monitor_addr, zmq.EVENT_DISCONNECTED)
         monitor = self._ctx.socket(zmq.PAIR)
         monitor.connect(monitor_addr)
 
@@ -130,12 +146,15 @@ class ZmqClientTransport:
         """Non-blocking sweep of peer monitors; return addresses that died."""
         dead: list[PeerAddr] = []
         for addr, conn in list(self._connections.items()):
+            if not conn.alive:
+                dead.append(addr)
+                continue
             if conn.monitor is None:
                 continue
             try:
                 while True:
                     evt = recv_monitor_message(conn.monitor, flags=zmq.NOBLOCK)
-                    if evt["event"] == zmq.EVENT_DISCONNECTED:
+                    if evt["event"] in (zmq.EVENT_DISCONNECTED, zmq.EVENT_CLOSED):
                         conn.mark_dead()
                         dead.append(addr)
                         break
@@ -174,16 +193,26 @@ class ZmqServerTransport:
     routes a reply back to a specific peer by ZMQ identity.
     """
 
-    def __init__(self, host: str, port: int) -> None:
+    def __init__(self, host: str, port: int = 0) -> None:
         self._ctx = zmq.Context()
-        self._router = make_zmq_socket(
-            ctx=self._ctx,
-            path=make_zmq_path(scheme="tcp", host=host, port=port),
-            socket_type=zmq.ROUTER,
-            bind=True,
-        )
+        try:
+            self._router = make_zmq_socket(
+                ctx=self._ctx,
+                path=make_zmq_path(scheme="tcp", host=host, port=port),
+                socket_type=zmq.ROUTER,
+                bind=True,
+            )
+        except Exception:
+            self._ctx.destroy(linger=0)
+            raise
         self._poller = zmq.Poller()
         self._poller.register(self._router, zmq.POLLIN)
+
+    @property
+    def port(self) -> int:
+        """Return the actual bound port, including when port 0 was requested."""
+        endpoint = self._router.getsockopt_string(zmq.LAST_ENDPOINT)
+        return int(endpoint.rsplit(":", 1)[1])
 
     def poll(self, timeout_ms: int = 0) -> list[tuple[bytes, bytes]]:
         """Wait up to timeout_ms for incoming messages, then drain all pending.

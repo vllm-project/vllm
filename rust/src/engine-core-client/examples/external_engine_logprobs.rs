@@ -73,7 +73,7 @@ fn build_request(
 ) -> EngineCoreRequest {
     EngineCoreRequest {
         request_id,
-        prompt_token_ids: Some(prompt_token_ids),
+        prompt_token_ids: Some(prompt_token_ids.into()),
         sampling_params: Some(EngineCoreSamplingParams {
             max_tokens,
             logprobs: Some(logprobs),
@@ -103,7 +103,7 @@ async fn wait_for_final_output(
 async fn main() -> Result<()> {
     init_tracing();
     let args = Args::parse();
-    let ready_timeout = Duration::from_secs(args.ready_timeout_secs);
+    let ready_timeout = Some(Duration::from_secs(args.ready_timeout_secs));
     let output_timeout = Duration::from_secs(args.output_timeout_secs);
     let request_id = unique_request_id();
     let prompt_token_ids = build_prompt_token_ids(args.prompt_repeats);
@@ -111,7 +111,9 @@ async fn main() -> Result<()> {
         transport_mode: TransportMode::HandshakeOwner {
             handshake_address: args.handshake_address.clone(),
             advertised_host: args.host.clone(),
+            engine_start_index: 0,
             engine_count: args.engine_count,
+            data_parallel_size: args.engine_count,
             ready_timeout,
             local_input_address: None,
             local_output_address: None,
@@ -120,6 +122,7 @@ async fn main() -> Result<()> {
         model_name: args.model.clone(),
         client_index: args.client_index,
         engine_stats_enabled: true,
+        assign_kv_event_addresses: false,
     })
     .await
     .context("failed to connect to external vLLM engine")?;
