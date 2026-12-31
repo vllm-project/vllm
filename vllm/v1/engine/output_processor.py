@@ -130,11 +130,20 @@ class StreamingPoolingOutputCollector(RequestOutputCollector):
         self.input_credits = asyncio.BoundedSemaphore(1)
         self.stopped = False
 
+    def put(self, output: RequestOutput | PoolingRequestOutput | Exception) -> None:
+        super().put(output)
+        if isinstance(output, Exception):
+            self.finish()
+
     def finish(self) -> None:
-        self.stopped = True
-        task = self._input_stream_task
-        if task and task is not asyncio.current_task():
-            task.cancel()
+        if not self.stopped:
+            self.stopped = True
+            task = self._input_stream_task
+            if task and task is not asyncio.current_task():
+                task.cancel()
+        if self.error is not None:
+            # Deliver any pending prediction before raising the error.
+            return
         if isinstance(self.output, PoolingRequestOutput):
             self.output.finished = True
         elif self.output is None:
@@ -315,7 +324,6 @@ class RequestState:
             # Re-sending the dropped token leaves the decoder context intact.
             self._restart_detokenizer = update.prompt_token_ids != output_token_ids[-1:]
             self.streaming_output_start = len(output_token_ids)
-        # Prior outputs hold a reference to the previous list.
         self.prompt_token_ids = gc_untrack(
             [*(self.prompt_token_ids or ()), *kept, *(update.prompt_token_ids or ())]
         )
@@ -547,6 +555,9 @@ class RequestState:
         first_output = outputs[0]
         if isinstance(first_output, PoolingOutput):
             assert len(outputs) == 1
+            if self.streaming_input:
+                # Callers may edit the result while we still need the prefix.
+                prompt_token_ids = list(prompt_token_ids)
             return PoolingRequestOutput(
                 request_id=external_req_id,
                 outputs=first_output,
@@ -709,7 +720,6 @@ class OutputProcessor:
         """Propagate error to all generate() tasks."""
         for _, pending in self.pending_classifiers.values():
             pending.put(e)
-            pending.finish()
         self.pending_classifiers.clear()
         for _, state in self.request_states.items():
             assert state.queue is not None

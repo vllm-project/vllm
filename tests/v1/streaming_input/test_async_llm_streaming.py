@@ -405,17 +405,19 @@ async def test_streaming_classify_abort(classifier, before_input):
 
 
 @pytest.mark.asyncio(loop_scope="module")
-@pytest.mark.parametrize("abort", [False, True])
-async def test_streaming_classify_credit_limit(classifier, abort):
+@pytest.mark.parametrize("end", ["eof", "abort", "error"])
+async def test_streaming_classify_credit_limit(classifier, end):
     """A slow reader holds one credit. Reading releases it even at EOF."""
     pulled = []
     closed = asyncio.Event()
 
     async def source():
+        buf = [0]
         try:
-            for token in [10, 11]:
+            for token in [10, 11, 12]:
+                buf[0] = token
                 pulled.append(token)
-                yield StreamingInput(prompt=tokens_input([token]))
+                yield StreamingInput(prompt=tokens_input(buf))
         finally:
             closed.set()
 
@@ -424,17 +426,36 @@ async def test_streaming_classify_credit_limit(classifier, abort):
     )
     await asyncio.wait_for(queue.ready.wait(), timeout=5)
     assert pulled == [10]
-    if abort:
+    if end == "error":
+        classifier.output_processor.propagate_error(RuntimeError("shutting down"))
+        await asyncio.wait_for(closed.wait(), timeout=5)
+        first = queue.get_nowait()
+        assert isinstance(first, PoolingRequestOutput) and not first.finished
+        with pytest.raises(RuntimeError, match="shutting down"):
+            await asyncio.wait_for(queue.get(), timeout=5)
+        assert pulled == [10]
+    elif end == "abort":
         await classifier.abort("credit")
+        first = queue.get_nowait()
+        assert isinstance(first, PoolingRequestOutput) and first.finished
         await asyncio.wait_for(closed.wait(), timeout=5)
         assert pulled == [10]
     else:
         first = queue.get_nowait()
         assert isinstance(first, PoolingRequestOutput)
-        second = await asyncio.wait_for(queue.get(), timeout=5)
+        async with asyncio.timeout(5):
+            second = await queue.get()
         assert isinstance(second, PoolingRequestOutput)
         assert first.prompt_token_ids == [10]
         assert second.prompt_token_ids == [10, 11]
+        # Neither reusing the input buffer nor editing a result may change
+        # the prefix the next update sees.
+        second.prompt_token_ids.clear()
+        await asyncio.wait_for(queue.ready.wait(), timeout=5)
+        assert not closed.is_set()
+        third = queue.get_nowait()
+        assert isinstance(third, PoolingRequestOutput)
+        assert third.prompt_token_ids == [10, 11, 12]
         assert await asyncio.wait_for(queue.get(), timeout=5) is STREAM_FINISHED
         assert closed.is_set()
     assert not classifier.output_processor.has_unfinished_requests()

@@ -782,6 +782,8 @@ class AsyncLLM(EngineClient):
                         if not req.prompt_token_ids:
                             raise VLLMValidationError("Empty classification update")
                         if not any_added:
+                            # The source may reuse its input buffer on the next read.
+                            req.prompt_token_ids = list(req.prompt_token_ids)
                             self.output_processor.pending_classifiers.pop(
                                 internal_req_id, None
                             )
