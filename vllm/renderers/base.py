@@ -5,7 +5,7 @@ import copy
 import time
 import weakref
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, cast, overload
 
 from typing_extensions import TypeVar
 
-from vllm.exceptions import VLLMValidationError
+from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.inputs import (
     EmbedsInput,
     EmbedsPrompt,
@@ -69,6 +69,7 @@ from .inputs import (
 )
 from .inputs.preprocess import extract_target_prompt
 from .params import ChatParams, RawChatParams, TokenizeParams
+from .prefix_token_cache import PrefixTokenCache
 from .types import ChatTemplateConfig, MultiModalRequestPolicy
 
 if TYPE_CHECKING:
@@ -87,6 +88,7 @@ logger = init_logger(__name__)
 
 
 _T = TypeVar("_T", bound=TokenizerLike, default=TokenizerLike)
+_R = TypeVar("_R")
 
 SERVER_OWNED_CHAT_TEMPLATE_KWARGS = frozenset(
     {"tokenize", "padding", "max_length", "tokenizer_kwargs"}
@@ -109,17 +111,64 @@ class _SwappableExecutor(Executor):
         super().__init__()
         self._max_workers = max_workers
         self._inner = ThreadPoolExecutor(max_workers=max_workers)
+        self._batch_waiters: dict[
+            asyncio.Lock, tuple[Future[Any], asyncio.Future[Any]]
+        ] = {}
 
     def submit(self, fn, /, *args, **kwargs):
         return self._inner.submit(fn, *args, **kwargs)
 
+    async def run_batch(
+        self, lock: asyncio.Lock, fn: Callable[..., _R], *args: Any
+    ) -> _R:
+        """Serialize batches per serving instance for the lifetime of this pool."""
+        await lock.acquire()
+        pool = self._inner
+        try:
+            job = pool.submit(fn, *args)
+            work = asyncio.wrap_future(job)
+            self._batch_waiters[lock] = job, work
+            return await work
+        except asyncio.CancelledError:
+            # Caller cancellation takes precedence over a concurrent pool swap.
+            task = asyncio.current_task()
+            if pool is self._inner or (task and task.cancelling()):
+                raise
+            raise GenerationError(
+                "Render pool replaced after another request timed out."
+            ) from None
+        finally:
+            # A swap already released our lock. A new batch may own it now.
+            if pool is self._inner:
+                self._batch_waiters.pop(lock, None)
+                lock.release()
+
     def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
         self._inner.shutdown(wait=wait, cancel_futures=cancel_futures)
 
-    def replace_inner(self) -> None:
+    def replace_inner(self, *, queued_timeout: bool = False) -> None:
         old = self._inner
         old.shutdown(wait=False)
         self._inner = ThreadPoolExecutor(max_workers=self._max_workers)
+        aborted = 0
+        for lock, (job, waiter) in self._batch_waiters.items():
+            # A queued template never ran. Let an active batch finish without
+            # making the new pool wait for a potentially stuck worker.
+            lock.release()
+            # job.cancel() can synchronously cancel the wrapped asyncio waiter.
+            was_pending = not waiter.done()
+            if job.cancel() or not queued_timeout:
+                waiter.cancel()
+                aborted += was_pending
+        self._batch_waiters.clear()
+        if aborted:
+            logger.warning(
+                "Render pool replacement aborted %d byte batch(es).", aborted
+            )
+        elif queued_timeout:
+            logger.debug(
+                "Render pool replaced after a chat template timed out in the queue."
+            )
 
 
 class _ReadWriteGate:
@@ -165,6 +214,9 @@ class _ReadWriteGate:
 
 class BaseRenderer(ABC, Generic[_T]):
     _server_owned_chat_template_kwargs: ClassVar[frozenset[str]] = frozenset()
+    # long multi-turn prompts reuse the previous turn's ids (set by renderers
+    # that create one); a class default so stubs that skip __init__ have it too
+    _prefix_token_cache: PrefixTokenCache | None = None
 
     def __init__(self, config: "VllmConfig", tokenizer: _T | None) -> None:
         super().__init__()
@@ -928,6 +980,23 @@ class BaseRenderer(ABC, Generic[_T]):
         want_offsets = self._wants_offsets(prompt, params)
         explicit = want_offsets and params.return_token_offsets
         kwargs = params.get_encode_kwargs()
+        cache = self._prefix_token_cache
+        if (
+            cache is not None
+            and not want_offsets
+            and kwargs.get("add_special_tokens") is False
+            and cache.applies(text)
+        ):
+            ids = cache.encode(text)
+            max_length = kwargs.get("max_length")
+            if (
+                kwargs.get("truncation")
+                and max_length is not None
+                and len(ids) > max_length
+            ):
+                right = getattr(tokenizer, "truncation_side", "right") == "right"
+                ids = ids[:max_length] if right else ids[-max_length:]
+            return self._build_tokens_prompt(ids, prompt, offset_mapping=None)
         if explicit:
             kwargs["return_offsets_mapping"] = True
         encoding = tokenizer(text, **kwargs)
