@@ -153,7 +153,23 @@ def window_indices(positions: torch.Tensor, window: int, width: int) -> torch.Te
     return torch.where(live, indices, -1).int()
 
 
+def _window_rows_view(topk_indices_buffer: torch.Tensor, width: int) -> torch.Tensor:
+    """The window-sized view of the shared scratch, one object per buffer and
+    width, so that every window layer hands the backend the same tensor."""
+    views = topk_indices_buffer.__dict__.setdefault("_window_rows_views", {})
+    if width not in views:
+        rows = topk_indices_buffer.shape[0]
+        views[width] = topk_indices_buffer.view(-1)[: rows * width].view(rows, width)
+    return views[width]
+
+
 class FlashWindowIndexer(nn.Module):
+    """Causal window rows, written once per KV cache group and step.
+
+    Window layers share one view of the scratch buffer, which the ROCm sparse
+    backend remaps to KV slots for the group's first window layer only.
+    """
+
     def __init__(self, window: int, topk_indices_buffer, attention_prefix: str):
         super().__init__()
         self.window = window
@@ -162,11 +178,8 @@ class FlashWindowIndexer(nn.Module):
         width = round_up(window, 128)
         if window < 1 or topk_indices_buffer.shape[1] < width:
             raise ValueError("SWA index width must cover its causal window")
-        rows = topk_indices_buffer.shape[0]
         # Reuse the shared scratch storage with a packed, window-sized stride.
-        self.topk_indices_buffer = topk_indices_buffer.view(-1)[: rows * width].view(
-            rows, width
-        )
+        self.topk_indices_buffer = _window_rows_view(topk_indices_buffer, width)
 
     def forward(self, hidden_states, q_c, positions, rope=None):
         output = self.topk_indices_buffer[: hidden_states.shape[0]]
@@ -178,6 +191,9 @@ class FlashWindowIndexer(nn.Module):
         meta: Any = metadata[self.attention_prefix]
         if meta.num_actual_tokens == 0 or meta.seq_lens.numel() == 0:
             return output.fill_(-1)
+        if getattr(meta, "remapped_buf", None) is self.topk_indices_buffer:
+            # Written and remapped by an earlier window layer of this group.
+            return output
         rows = torch.arange(output.shape[0], device=output.device)
         starts = meta.query_start_loc
         requests = torch.searchsorted(starts[1:], rows, right=True)

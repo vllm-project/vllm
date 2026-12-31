@@ -617,6 +617,37 @@ def _mrope_reference(x, positions, theta):
     return torch.stack((x1 * cos - x2 * sin, x2 * cos + x1 * sin), -1).flatten(-2)
 
 
+@requires_rocm_indexpool
+def test_window_layers_leave_their_rows_to_the_group_remap(
+    dist_init, attention_vllm_config, workspace_init
+):
+    """Only sparse layers own their top-k rows. Window layers own none and
+    share one view of the scratch, so the ROCm backend remaps window rows once
+    per KV cache group and step rather than once per layer."""
+    from vllm.models.hy_v4.amd.model import _normalize_hyv4_config
+    from vllm.models.hy_v4_flash.amd.attention import HYV4FlashAttention
+
+    vllm_config = attention_vllm_config
+    config = _normalize_hyv4_config(vllm_config.model_config.hf_text_config)
+    kinds = list(_LAYER_THETAS)
+    window_index = kinds.index("sliding_attention")
+    sparse_index = kinds.index("indexed_attention")
+    buffer = torch.empty((4, config.index_topk), dtype=torch.int32, device=DEVICE)
+    with set_default_torch_dtype(torch.bfloat16), torch.device(DEVICE):
+        first, sparse, second = (
+            HYV4FlashAttention(
+                vllm_config, config, index, buffer, f"model.layers.{slot}.self_attn"
+            )
+            for slot, index in enumerate((window_index, sparse_index, window_index))
+        )
+    window_impls = [first.mla_attn.impl, second.mla_attn.impl]
+    assert sparse.mla_attn.impl.owns_indexer
+    assert not any(impl.owns_indexer for impl in window_impls)
+    assert window_impls[0].topk_indices_buffer is window_impls[1].topk_indices_buffer
+    assert window_impls[0].topk_indices_buffer is first.indexer.topk_indices_buffer
+    assert window_impls[0].index_epoch == window_impls[1].index_epoch
+
+
 def _prepared_qkv(layer, positions, hidden, monkeypatch):
     """What `layer` hands its indexer and MLA backend for `hidden`."""
     prepared = {}
