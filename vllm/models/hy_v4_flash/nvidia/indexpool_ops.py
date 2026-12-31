@@ -195,7 +195,9 @@ def _pool_lanes(value_row, Ape, lanes, mask, R: tl.constexpr, BM: tl.constexpr):
     return pooled
 
 
-@triton.jit
+# The slot count and the plane stride of its positions follow each prefill's
+# length; keep them runtime.
+@triton.jit(do_not_specialize=["slots", "POS_PLANE"])
 def _pool_quantize_write_kernel(
     Projection,
     Ape,
