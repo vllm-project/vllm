@@ -136,6 +136,10 @@ class InputBatch:
     # group_id -> {row_idx: (checkpoint_offset, checkpoint_block_id)}.
     mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
 
+    @property
+    def dcp_local_seq_lens_cpu_upper_bound(self) -> torch.Tensor | None:
+        return None if self.pcp is None else self.pcp.dcp_local_seq_lens_cpu_upper_bound
+
     @classmethod
     def make_dummy(
         cls,
@@ -263,6 +267,24 @@ class InputBatch:
             prompt_lens=None,
             max_query_len=max_query_len,
         )
+
+
+@dataclass(slots=True)
+class DraftBatch:
+    """A speculator's draft forward, as attention metadata sees it."""
+
+    num_reqs: int
+    num_reqs_after_padding: int
+    num_tokens: int
+    num_tokens_after_padding: int
+    query_start_loc: torch.Tensor
+    query_start_loc_np: np.ndarray
+    seq_lens: torch.Tensor
+    seq_lens_cpu_upper_bound: torch.Tensor
+    positions: torch.Tensor
+    dcp_local_seq_lens: torch.Tensor | None = None
+    dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
+    max_query_len: int | None = None
 
 
 def set_dummy_context(

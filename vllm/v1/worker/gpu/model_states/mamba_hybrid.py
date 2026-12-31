@@ -259,24 +259,10 @@ class MambaHybridModelState(DefaultModelState):
     ) -> dict[str, Any]:
         assert ubatch_idx == 0, "DBO is not supported"
         assert model_specific_attn_metadata is None
-        if cudagraph_mode == CUDAGraphMode.FULL:
-            num_reqs = input_batch.num_reqs_after_padding
-            num_tokens = input_batch.num_tokens_after_padding
-        else:
-            num_reqs = input_batch.num_reqs
-            num_tokens = input_batch.num_tokens
-        query_start_loc_cpu = torch.from_numpy(input_batch.query_start_loc_np)
-        # Prefer the promised bound: a capture dummy's measured max is its even
-        # split, not the length the graph must replay.
-        max_query_len = input_batch.max_query_len
-        if max_query_len is None:
-            max_query_len = input_batch.num_scheduled_tokens.max().item()
-        seq_lens_cpu_upper_bound = input_batch.seq_lens_cpu_upper_bound
-        if for_capture:
-            # Capture with worst-case max_seq_len so the graph is valid at any replay.
-            max_seq_len = self.max_model_len
-        else:
-            max_seq_len = seq_lens_cpu_upper_bound[:num_reqs].max().item()
+        padded = cudagraph_mode == CUDAGraphMode.FULL
+        num_reqs = (
+            input_batch.num_reqs_after_padding if padded else input_batch.num_reqs
+        )
 
         is_prefilling_np = input_batch.is_prefilling_np
         if input_batch.prefill_runs_as_decode_np is not None:
@@ -353,20 +339,14 @@ class MambaHybridModelState(DefaultModelState):
             mamba_prefill_checkpoints=input_batch.mamba_prefill_checkpoints,
         )
         attn_metadata = build_attn_metadata(
-            attn_groups=attn_groups,
-            num_reqs=num_reqs,
-            num_tokens=num_tokens,
-            query_start_loc_gpu=input_batch.query_start_loc,
-            query_start_loc_cpu=query_start_loc_cpu,
-            max_query_len=max_query_len,
-            seq_lens=input_batch.seq_lens,
-            max_seq_len=max_seq_len,
-            block_tables=block_tables,
-            slot_mappings=slot_mappings,
-            kv_cache_config=kv_cache_config,
-            seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-            dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
-            positions=input_batch.positions,
+            attn_groups,
+            input_batch,
+            block_tables,
+            slot_mappings,
+            kv_cache_config,
+            padded=padded,
+            # Capture with worst-case max_seq_len so the graph is valid at any replay.
+            max_seq_len=self.max_model_len if for_capture else None,
             model_specific_attn_metadata=mamba_attn_metadata,
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,

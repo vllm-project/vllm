@@ -19,6 +19,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import (
+    AttentionBatch,
     AttentionCGSupport,
     CommonAttentionMetadata,
 )
@@ -495,20 +496,13 @@ def build_slot_mappings_by_layer(
 
 def build_attn_metadata(
     attn_groups: list[list[AttentionGroup]],
-    num_reqs: int,
-    num_tokens: int,
-    query_start_loc_gpu: torch.Tensor,
-    query_start_loc_cpu: torch.Tensor,
-    max_query_len: int,
-    seq_lens: torch.Tensor,
-    max_seq_len: int,
+    batch: AttentionBatch,
     block_tables: Sequence[torch.Tensor],
     slot_mappings: torch.Tensor,
     kv_cache_config: KVCacheConfig,
-    seq_lens_cpu_upper_bound: torch.Tensor | None = None,
-    dcp_local_seq_lens: torch.Tensor | None = None,
-    dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None,
-    positions: torch.Tensor | None = None,
+    *,
+    padded: bool,
+    max_seq_len: int | None = None,
     is_prefilling: torch.Tensor | None = None,
     mm_req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None,
     model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
@@ -520,21 +514,13 @@ def build_attn_metadata(
     req_idx: np.ndarray | None = None,
     pcp_partitioned: bool = False,
 ) -> dict[str, Any]:
-    seq_lens = seq_lens[:num_reqs]
+    num_reqs = batch.num_reqs_after_padding if padded else batch.num_reqs
     if rswa_prefix_lens is not None and rswa_prefix_lens.shape[0] < num_reqs:
         # FULL graphs include inactive padded requests. Their prompt lengths
         # must be zero, just like the padded sequence lengths and slot mapping.
         rswa_prefix_lens = torch.nn.functional.pad(
             rswa_prefix_lens, (0, num_reqs - rswa_prefix_lens.shape[0])
         )
-    if dcp_local_seq_lens is not None:
-        dcp_local_seq_lens = dcp_local_seq_lens[:num_reqs]
-    if dcp_local_seq_lens_cpu_upper_bound is not None:
-        dcp_local_seq_lens_cpu_upper_bound = dcp_local_seq_lens_cpu_upper_bound[
-            :num_reqs
-        ]
-    if seq_lens_cpu_upper_bound is not None:
-        seq_lens_cpu_upper_bound = seq_lens_cpu_upper_bound[:num_reqs]
 
     attn_metadata: dict[str, Any] = {}
     token_to_req_indices: torch.Tensor | None = None
@@ -571,22 +557,14 @@ def build_attn_metadata(
                 num_logits_indices=fast_prefill.num_logits_indices,
                 max_logits_per_req=fast_prefill.max_logits_per_req,
             )
-        common_attn_metadata = CommonAttentionMetadata(
-            query_start_loc=query_start_loc_gpu,
-            query_start_loc_cpu=query_start_loc_cpu,
-            seq_lens=seq_lens,
-            seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+        common_attn_metadata = CommonAttentionMetadata.from_batch(
+            batch,
+            block_table,
+            slot_mapping,
+            padded=padded,
             max_seq_len=max_seq_len,
-            num_reqs=num_reqs,
-            num_actual_tokens=num_tokens,
-            max_query_len=max_query_len,
-            block_table_tensor=block_table,
-            slot_mapping=slot_mapping,
             causal=group_causal,
             pcp_partitioned=pcp_partitioned,
-            dcp_local_seq_lens=dcp_local_seq_lens,
-            dcp_local_seq_lens_cpu_upper_bound=dcp_local_seq_lens_cpu_upper_bound,
-            positions=positions,
             is_prefilling=group_is_prefilling,
             mm_req_doc_ranges=mm_req_doc_ranges,
             rswa_prefix_lens=rswa_prefix_lens,

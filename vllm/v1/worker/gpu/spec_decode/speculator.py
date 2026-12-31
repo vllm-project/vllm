@@ -36,7 +36,7 @@ from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
-from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.input_batch import DraftBatch, InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.sample.batch_shard import batch_sharded_sampling_enabled
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
@@ -523,12 +523,9 @@ class DraftModelSpeculator(BaseSpeculator):
             if batch_desc.cg_mode == CUDAGraphMode.FULL
             else int(query_start_loc_np[-1])
         )
-        query_start_loc_cpu = torch.empty(num_reqs_padded + 1, dtype=torch.int32)
-        query_start_loc_cpu[: num_reqs + 1] = torch.from_numpy(
-            query_start_loc_np[: num_reqs + 1]
-        )
-        query_start_loc_cpu[num_reqs:] = query_start_loc_cpu[num_reqs]
-        max_query_len = int((query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]).max())
+        padded_query_start_loc_np = np.empty(num_reqs_padded + 1, dtype=np.int32)
+        padded_query_start_loc_np[: num_reqs + 1] = query_start_loc_np[: num_reqs + 1]
+        padded_query_start_loc_np[num_reqs + 1 :] = query_start_loc_np[num_reqs]
         block_tables = [
             x[:num_reqs_padded] for x in self.block_tables.input_block_tables
         ]
@@ -554,35 +551,36 @@ class DraftModelSpeculator(BaseSpeculator):
                 self.block_tables.cp_rank,
                 self.block_tables.cp_interleave,
             )
-        attn_metadata = build_attn_metadata(
-            attn_groups=self.attn_groups,
+        batch = DraftBatch(
+            # Padded requests hold empty queries, so attention covers them in
+            # every mode.
             num_reqs=num_reqs_padded,
-            num_tokens=num_tokens,
-            query_start_loc_gpu=self.input_buffers.query_start_loc[
-                : num_reqs_padded + 1
-            ],
-            query_start_loc_cpu=query_start_loc_cpu,
-            max_query_len=max_query_len,
-            seq_lens=self.input_buffers.seq_lens[:num_reqs_padded],
-            dcp_local_seq_lens=(
-                None
-                if dcp_local_seq_lens is None
-                else dcp_local_seq_lens[:num_reqs_padded]
-            ),
+            num_reqs_after_padding=num_reqs_padded,
+            num_tokens=int(query_start_loc_np[-1]),
+            num_tokens_after_padding=batch_desc.num_tokens,
+            query_start_loc=self.input_buffers.query_start_loc,
+            query_start_loc_np=padded_query_start_loc_np,
+            seq_lens=self.input_buffers.seq_lens,
+            seq_lens_cpu_upper_bound=draft_seq_lens_cpu_upper_bound,
+            positions=self.input_buffers.positions[:num_tokens],
+            dcp_local_seq_lens=dcp_local_seq_lens,
+        )
+        padded = batch_desc.cg_mode == CUDAGraphMode.FULL
+        return build_attn_metadata(
+            self.attn_groups,
+            batch,
+            block_tables,
+            slot_mappings,
+            self.kv_cache_config,
+            padded=padded,
             # A FULL replay runs kernels captured with max_model_len (see
             # capture), so its metadata must be built for the same length.
             max_seq_len=self.max_model_len
-            if batch_desc.cg_mode == CUDAGraphMode.FULL
+            if padded
             else min(self.draft_max_seq_len, self.max_model_len),
-            block_tables=block_tables,
-            slot_mappings=slot_mappings,
-            kv_cache_config=self.kv_cache_config,
             causal=causal,
-            seq_lens_cpu_upper_bound=draft_seq_lens_cpu_upper_bound,
-            positions=self.input_buffers.positions[:num_tokens],
             is_prefilling=self.draft_is_prefilling[:num_reqs_padded],
         )
-        return attn_metadata
 
     def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
         """Dtype and fill for the cached proposal distribution.
