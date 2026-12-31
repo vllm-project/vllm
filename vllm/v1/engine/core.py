@@ -1848,7 +1848,6 @@ class EngineCoreProc(EngineCore):
                 and engine_core is not None
                 and engine_core.shutdown_state == EngineShutdownState.SHUTTING_DOWN
                 and not engine_core.has_work()
-                and engine_core.vllm_config.shutdown_timeout == 0
             )
             raise
         except Exception as e:
