@@ -123,7 +123,6 @@ def post_load(model, draft: bool) -> None:
     context (collectives: same order on every rank, before graph capture)."""
     from vllm.distributed import get_ep_group
     from vllm.models.deepseek_v4.amd.mega_moe import DeepseekV4AiterMegaMoEExperts
-    from vllm.models.deepseek_v41.amd.mono.common.peer_memory import tp_agree
 
     layers = []
     for experts in model.modules():
@@ -188,6 +187,8 @@ def post_load(model, draft: bool) -> None:
         return
     routed_and_shared: dict[int, Any] = {}
     if shared:
+        from vllm.models.deepseek_v41.amd.mono.common.peer_memory import tp_agree
+
         try:
             for experts in layers:
                 routed_and_shared[id(experts)] = _attach_shared(
