@@ -804,9 +804,6 @@ class VllmBackend:
     # the stiching graph module for all the piecewise graphs
     split_gm: fx.GraphModule
     piecewise_graphs: list[SplitItem]
-    returned_callable: Callable[..., Any]
-    # Inductor passes to run on the graph pre-defunctionalization
-    post_grad_passes: Sequence[Callable[..., Any]]
     compiler_manager: CompilerManager
     # Copy of CompilationConfig.inductor_compile_config +
     # an entry for PostGradPassManager

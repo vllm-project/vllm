@@ -41,12 +41,16 @@ class StopIds:
 
     def args(self, device):
         if self.width == 0:
-            z = torch.zeros(1, dtype=torch.int32, device=device)
+            # The kernels only read these, so one zero serves every call.
+            z = _ZERO.get(device)
+            if z is None:
+                z = _ZERO[device] = torch.zeros(1, dtype=torch.int32, device=device)
             return z, 0, z, z
         return self.ids, self.ids.stride(0), self.num, self.min_lens
 
 
 _NO_STOP = StopIds(None, None, None, 0)
+_ZERO: dict[torch.device | str, torch.Tensor] = {}
 
 
 def _launch(kernel, grid, warmup: bool):

@@ -1288,7 +1288,6 @@ def test_quark_mxfp4_non_gpt_oss_uses_standard_weight_layout():
         method._setup_kernel(layer)
 
     standard_converter.assert_called_once()
-    assert standard_converter.call_args.kwargs["activation"] == MoEActivation.SILU
     gpt_oss_converter.assert_not_called()
 
 

@@ -18,6 +18,7 @@ from vllm.config import CacheConfig, VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.layers.activation import get_act_fn
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
@@ -503,6 +504,7 @@ class Blip2ForConditionalGeneration(
     nn.Module, SupportsLoRA, SupportsMultiModal, SupportsPP, SupportsQuant
 ):
     supports_tower_connector_lora = True
+    supports_mm_device_do_normalize = True
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -529,6 +531,9 @@ class Blip2ForConditionalGeneration(
         )
 
         with self._mark_tower_model(vllm_config, "image"):
+            self.input_norm = build_mm_input_norm(
+                vllm_config.model_config, layout="bchw"
+            )
             self.vision_model = BlipVisionModel(vision_config, quant_config)
             self.query_tokens = nn.Parameter(
                 torch.zeros(
@@ -593,7 +598,9 @@ class Blip2ForConditionalGeneration(
         return image_features
 
     def _process_image_pixels(self, inputs: Blip2ImagePixelInputs) -> torch.Tensor:
-        pixel_values = inputs["data"]
+        pixel_values = self.input_norm(
+            inputs["data"], self.vision_model.embeddings.patch_embedding.weight.dtype
+        )
 
         return self._image_pixels_to_features(self.vision_model, pixel_values)
 

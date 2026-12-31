@@ -16,16 +16,19 @@
 // the pre-zeroed output tensor (no FP32 scratch buffer).
 
 #include <cstdint>
+#include <type_traits>
 
-#include <torch/all.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <ATen/cuda/CUDAContext.h>
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/tensor.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/headeronly/util/Exception.h>
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 
 #include "qdq_4_rdna3.cuh"
+#include "torch_utils.h"
 
 #if defined(__HIPCC__) && defined(__gfx1100__)
   #define __HIP__RDNA3__
@@ -548,10 +551,10 @@ void dispatch_moe_gemm_q4(
           expert_zeros_stride, mul_topk_weight, output_topk, stream);
       break;
     default:
-      TORCH_CHECK(false,
-                  "moe_gptq_gemm_rdna3: block_size_m must be 1, 2, 4, or 8, "
-                  "got ",
-                  block_size_m);
+      STD_TORCH_CHECK(false,
+                      "moe_gptq_gemm_rdna3: block_size_m must be 1, 2, 4, or "
+                      "8, got ",
+                      block_size_m);
   }
 }
 
@@ -576,39 +579,40 @@ void dispatch_moe_gemm_q4(
 //   block_size_m           int (1, 2, 4, or 8)
 //   mul_topk_weight        bool
 
-void moe_gptq_gemm_rdna3(torch::Tensor a, torch::Tensor c,
-                         torch::Tensor b_q_weight, torch::Tensor b_scales,
-                         torch::Tensor b_qzeros, torch::Tensor topk_weights,
-                         torch::Tensor sorted_token_ids,
-                         torch::Tensor expert_ids,
-                         torch::Tensor num_tokens_post_padded, int64_t top_k,
-                         int64_t block_size_m, bool mul_topk_weight,
-                         int64_t output_topk) {
-  TORCH_CHECK(a.is_cuda(), "a must be a CUDA/HIP tensor");
-  TORCH_CHECK(c.is_cuda(), "c must be a CUDA/HIP tensor");
-  TORCH_CHECK(b_q_weight.is_cuda(), "b_q_weight must be a CUDA/HIP tensor");
-  TORCH_CHECK(a.dim() == 2, "a must be 2D");
-  TORCH_CHECK(c.dim() == 2, "c must be 2D");
-  TORCH_CHECK(b_q_weight.dim() == 3, "b_q_weight must be 3D [E, K/8, N]");
-  TORCH_CHECK(b_scales.dim() == 3, "b_scales must be 3D [E, groups, N]");
-  TORCH_CHECK(b_qzeros.dim() == 3, "b_qzeros must be 3D [E, groups, N/8]");
-  TORCH_CHECK(
-      a.scalar_type() == torch::kHalf || a.scalar_type() == torch::kBFloat16,
+void moe_gptq_gemm_rdna3(
+    torch::stable::Tensor a, torch::stable::Tensor c,
+    torch::stable::Tensor b_q_weight, torch::stable::Tensor b_scales,
+    torch::stable::Tensor b_qzeros, torch::stable::Tensor topk_weights,
+    torch::stable::Tensor sorted_token_ids, torch::stable::Tensor expert_ids,
+    torch::stable::Tensor num_tokens_post_padded, int64_t top_k,
+    int64_t block_size_m, bool mul_topk_weight, int64_t output_topk) {
+  STD_TORCH_CHECK(a.is_cuda(), "a must be a CUDA/HIP tensor");
+  STD_TORCH_CHECK(c.is_cuda(), "c must be a CUDA/HIP tensor");
+  STD_TORCH_CHECK(b_q_weight.is_cuda(), "b_q_weight must be a CUDA/HIP tensor");
+  STD_TORCH_CHECK(a.dim() == 2, "a must be 2D");
+  STD_TORCH_CHECK(c.dim() == 2, "c must be 2D");
+  STD_TORCH_CHECK(b_q_weight.dim() == 3, "b_q_weight must be 3D [E, K/8, N]");
+  STD_TORCH_CHECK(b_scales.dim() == 3, "b_scales must be 3D [E, groups, N]");
+  STD_TORCH_CHECK(b_qzeros.dim() == 3, "b_qzeros must be 3D [E, groups, N/8]");
+  STD_TORCH_CHECK(
+      a.scalar_type() == torch::headeronly::ScalarType::Half ||
+          a.scalar_type() == torch::headeronly::ScalarType::BFloat16,
       "a must be half or bfloat16");
-  TORCH_CHECK(a.scalar_type() == b_scales.scalar_type(),
-              "b_scales dtype must match a");
+  STD_TORCH_CHECK(a.scalar_type() == b_scales.scalar_type(),
+                  "b_scales dtype must match a");
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(a));
-  auto stream = at::cuda::getCurrentCUDAStream();
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      a.get_device_index());
+  auto stream = get_current_cuda_stream(a.get_device_index());
 
   int size_m = (int)a.size(0);
   int size_k = (int)a.size(1);
   int size_n = (int)b_q_weight.size(2);
   int groups = (int)b_scales.size(1);
-  TORCH_CHECK(size_k % (groups * 32) == 0,
-              "group size (K/groups = ", size_k / groups,
-              ") must be a multiple of 32: the kernel checks group "
-              "transitions at 32-K granularity");
+  STD_TORCH_CHECK(size_k % (groups * 32) == 0,
+                  "group size (K/groups = ", size_k / groups,
+                  ") must be a multiple of 32: the kernel checks group "
+                  "transitions at 32-K granularity");
 
   // Per-expert strides
   int expert_weight_stride = (int)(b_q_weight.size(1) * b_q_weight.size(2));
@@ -617,8 +621,9 @@ void moe_gptq_gemm_rdna3(torch::Tensor a, torch::Tensor c,
 
   int num_token_blocks = (int)(sorted_token_ids.size(0) / block_size_m);
 
-  const float* topk_w_ptr =
-      (topk_weights.numel() > 0) ? topk_weights.data_ptr<float>() : nullptr;
+  const float* topk_w_ptr = (topk_weights.numel() > 0)
+                                ? topk_weights.const_data_ptr<float>()
+                                : nullptr;
 
   // Manual dtype dispatch using HIP native types (c10::Half/BFloat16 don't
   // implicitly convert to half/__hip_bfloat16 in device code).
@@ -627,20 +632,21 @@ void moe_gptq_gemm_rdna3(torch::Tensor a, torch::Tensor c,
   auto dispatch = [&](auto* a_ptr, auto* c_ptr, const auto* s_ptr) {
     using T = std::remove_const_t<std::remove_pointer_t<decltype(a_ptr)>>;
     vllm::moe_gptq_rdna3::dispatch_moe_gemm_q4<T>(
-        a_ptr, c_ptr, (const uint32_t*)b_q_weight.data_ptr<int32_t>(), s_ptr,
-        (const uint32_t*)b_qzeros.data_ptr<int32_t>(), topk_w_ptr,
-        sorted_token_ids.data_ptr<int32_t>(), expert_ids.data_ptr<int32_t>(),
-        num_tokens_post_padded.data_ptr<int32_t>(), num_token_blocks, size_m,
-        size_n, size_k, groups, (int)top_k, (int)block_size_m,
+        a_ptr, c_ptr, (const uint32_t*)b_q_weight.const_data_ptr<int32_t>(),
+        s_ptr, (const uint32_t*)b_qzeros.const_data_ptr<int32_t>(), topk_w_ptr,
+        sorted_token_ids.const_data_ptr<int32_t>(),
+        expert_ids.const_data_ptr<int32_t>(),
+        num_tokens_post_padded.const_data_ptr<int32_t>(), num_token_blocks,
+        size_m, size_n, size_k, groups, (int)top_k, (int)block_size_m,
         expert_weight_stride, expert_scales_stride, expert_zeros_stride,
         mul_topk_weight, (int)output_topk, stream);
   };
 
-  if (a.scalar_type() == torch::kHalf) {
-    dispatch((const half*)a.data_ptr(), (half*)c.data_ptr(),
-             (const half*)b_scales.data_ptr());
+  if (a.scalar_type() == torch::headeronly::ScalarType::Half) {
+    dispatch((const half*)a.const_data_ptr(), (half*)c.mutable_data_ptr(),
+             (const half*)b_scales.const_data_ptr());
   } else {
-    dispatch((const bf16_t*)a.data_ptr(), (bf16_t*)c.data_ptr(),
-             (const bf16_t*)b_scales.data_ptr());
+    dispatch((const bf16_t*)a.const_data_ptr(), (bf16_t*)c.mutable_data_ptr(),
+             (const bf16_t*)b_scales.const_data_ptr());
   }
 }
