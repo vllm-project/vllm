@@ -36,7 +36,7 @@ logger = init_logger(__name__)
 class _AnthropicRoute(APIRoute):
     """Translate request validation errors raised before the endpoint runs."""
 
-    def get_route_handler(self):
+    def get_route_handler(self):  # unref: ignore[unused-method]
         handler = super().get_route_handler()
 
         async def handle(request: Request):
