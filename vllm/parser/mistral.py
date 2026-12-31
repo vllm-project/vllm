@@ -774,7 +774,7 @@ class MistralParser(ParserEngine):
                     stop_after_closing_brackets=1,
                 )
             elif self.streaming_state == StreamingState.ALL_TOOLS_COMPLETE:
-                content = delta_text
+                content = (content or "") + delta_text
                 delta_text = ""
             else:
                 delta_to_be_parsed = delta_text
