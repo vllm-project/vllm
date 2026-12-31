@@ -95,13 +95,8 @@ class FCFSRequestQueue(deque[Request], RequestQueue):
         self.appendleft(request)
 
     def prepend_requests(self, requests: Iterable[Request]) -> None:
-        """Prepend all requests from another queue to the front of this
-        queue.
-
-        Note: The requests will be prepended in reverse order of their
-        appearance in the `requests` queue.
-        """
-        self.extendleft(requests)
+        """Prepend all requests to the front of the queue in original order."""
+        self.extendleft(reversed(list(requests)))
 
     def remove_request(self, request: Request) -> None:
         """Remove a specific request from the queue."""
