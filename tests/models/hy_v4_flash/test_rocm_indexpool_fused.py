@@ -191,6 +191,38 @@ def test_pool_quantize_write_matches_eager_chain(slots, three_axis):
 
 
 @requires_rocm_gfx950
+def test_pool_quantize_write_compiles_once():
+    """The slot count and position stride follow the prefill length: a new
+    value, 1 and multiples of 16 included, must not compile a new variant."""
+    from vllm.models.hy_v4_flash.nvidia import indexpool_ops
+
+    kernel = indexpool_ops._pool_quantize_write_kernel
+    ape = torch.randn(_RATIO, _DIM, device=DEVICE)
+    norm_weight = torch.ones(_DIM, device=DEVICE)
+    inverse = _module_inverse()
+    variants = []
+    for slots in (29, 1, 16, 255, 256):
+        state = _pool_inputs(slots, three_axis=True)
+        indexpool_ops.pool_quantize_write(
+            torch.randn(slots, _RATIO, 2 * _DIM, device=DEVICE),
+            ape,
+            norm_weight,
+            1e-5,
+            state["positions"],
+            _ROPE,
+            state["cache"],
+            state["table"],
+            state["owners"],
+            state["groups"],
+            state["active"],
+            False,
+            inverse,
+        )
+        variants.append(sum(len(cache[0]) for cache in kernel.device_caches.values()))
+    assert len(set(variants)) == 1, variants
+
+
+@requires_rocm_gfx950
 def test_pool_write_replays_under_cuda_graph():
     """The ROCm IndexPool write path (prepare, project, pool-quantize-write,
     retain tails) captured for a decode batch replays new inputs bitwise

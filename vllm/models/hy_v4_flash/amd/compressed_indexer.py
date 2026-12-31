@@ -53,7 +53,7 @@ class FlashCompressedIndexer(nn.Module):
 
         # The fused kernels write OCP FP8, rotate the last 64 lanes and are
         # validated on gfx950 only.
-        self.fused = on_gfx950() and self.rope_dim == 64
+        self.fused = on_gfx950()
         self.eps = config.rms_norm_eps
         self.topk_indices_buffer = topk_indices_buffer
         self.max_model_len = vllm_config.model_config.max_model_len
