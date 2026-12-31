@@ -1,0 +1,196 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+import pytest
+import torch
+
+from vllm.model_executor.kernels.linear.fractional_q4.amd.config import (
+    select_schedule,
+    validate_schedule,
+    weight_layout,
+)
+from vllm.model_executor.kernels.linear.fractional_q4.amd.dispatch import resolve_arch
+from vllm.model_executor.kernels.linear.fractional_q4.amd.rdna3.types import (
+    DotConfig,
+    Iu8KSplitConfig,
+    PrefetchActivationLdsConfig,
+    WmmaConfig,
+    XtxRegSplitConfig,
+)
+from vllm.model_executor.kernels.linear.fractional_q4.amd.schedule import (
+    FractionalQ4RowSplitConfig,
+    Schedule,
+)
+from vllm.model_executor.kernels.linear.fractional_q4.amd.selectors import (
+    gfx1100,
+    gfx1151,
+    rdna4,
+)
+from vllm.model_executor.kernels.linear.fractional_q4.amd.types import Layout, Operation
+
+
+def _pick(arch, m, n, k, bits, tp_size=1):
+    return select_schedule(
+        arch,
+        m,
+        n,
+        k,
+        bits,
+        num_cu=40,
+        operation=Operation.LINEAR,
+        tp_size=tp_size,
+        dtype=torch.bfloat16,
+        layout=weight_layout(arch, n, k, bits),
+        alignment=16,
+    ).config
+
+
+@pytest.mark.parametrize("arch", ["gfx1100", "gfx1151", "gfx1201"])
+@pytest.mark.parametrize("bits", [8, 16])
+def test_packed_layout_covers_decode_and_prefill(arch, bits):
+    for n, k in (
+        (6656, 4096),
+        (6656, 19968),
+        (6656, 9984),
+        (8704, 6656),
+        (39936, 6656),
+        (6144, 6656),
+    ):
+        for m in (1, 2, 3, 5, 16, 17, 32, 64, 96, 128, 257, 449, 511, 512, 2049):
+            assert _pick(arch, m, n, k, bits) is not None
+    assert _pick(arch, 1, 40, 4096, bits) is None
+    assert _pick(arch, 1, 128, 4095, bits) is None
+
+
+def test_unsupported_device_uses_checkpoint_layout():
+    assert resolve_arch("gfx900:xnack-") == ""
+    assert _pick("", 1, 8704, 6656, 8) is None
+
+
+def test_xtx_midrange_pins_are_specific_to_measured_rows():
+    for rows, family in ((32, XtxRegSplitConfig), (64, Iu8KSplitConfig)):
+        schedule = _pick("gfx1100", rows, 6656, 4096, 8)
+        assert type(schedule) is family
+        for adjacent in (rows - 1, rows + 1):
+            assert _pick("gfx1100", adjacent, 6656, 4096, 8) != schedule
+
+
+def test_strix_prefetch_residency_is_shape_specific():
+    assert _pick("gfx1151", 16, 8704, 6656, 8) == PrefetchActivationLdsConfig(
+        tiles_m=1, waves_n=4, lds_cap_kb=0
+    )
+    assert _pick("gfx1151", 16, 39936, 6656, 8).lds_cap_kb == 48
+
+
+def test_strix_prefill_uses_one_accumulation_chain():
+    for k in (4096, 19968):
+        for m in (512, 513, 1024, 2048):
+            cfg = _pick("gfx1151", m, 6656, k, 8)
+            assert isinstance(cfg, Iu8KSplitConfig)
+            assert cfg.single_segment and cfg.split_k == 1
+
+
+def test_missing_flydsl_preserves_checkpoint_layout(monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "flydsl.compiler", None)
+    assert resolve_arch("gfx1100:xnack-:sramecc-") == ""
+
+
+def test_incompatible_tail_rejected_before_launch():
+    bulk = DotConfig(rows=4, split=4)
+    tail = WmmaConfig(tiles_m=1, split=4, waves_n=1, bits=16)
+    schedule = Schedule(
+        config=FractionalQ4RowSplitConfig(split_row=4, bulk=bulk, tail=tail)
+    )
+    with pytest.raises(ValueError, match="precision"):
+        validate_schedule(schedule, "gfx1100", Layout.RDNA, 8, 5)
+
+
+def test_gfx11_selectors_share_layout_and_keep_distinct_pins():
+    a = _pick("gfx1100", 1, 6656, 4096, 8)
+    b = _pick("gfx1151", 1, 6656, 4096, 8)
+    assert type(a) is DotConfig
+    assert b.persistent_wgs == 80
+    assert weight_layout("gfx1100", 6656, 4096, 16) is Layout.CENTERED
+    assert weight_layout("gfx1151", 6656, 4096, 16) is Layout.CENTERED
+
+
+def test_unvalidated_rdna4_uses_checkpoint_layout():
+    assert weight_layout("gfx1200", 6656, 4096, 8) is Layout.CHECKPOINT
+
+
+def test_r9700_tp_tile_requires_tp2():
+    from vllm.model_executor.kernels.linear.fractional_q4.amd.rdna4.types import (
+        StagedV2Config,
+    )
+
+    def pick(tp):
+        return select_schedule(
+            "gfx1201",
+            128,
+            6656,
+            9984,
+            8,
+            num_cu=64,
+            operation=Operation.LINEAR,
+            tp_size=tp,
+            dtype=torch.bfloat16,
+            layout=Layout.RDNA,
+            alignment=16,
+        )
+
+    assert type(pick(2).config) is StagedV2Config
+    assert type(pick(1).config) is not StagedV2Config
+    assert pick(2) is pick(2)
+
+
+def test_invalid_tile_is_rejected_at_construction():
+    with pytest.raises(ValueError, match="WmmaConfig"):
+        WmmaConfig(tiles_m=1, split=4, waves_n=1, stage_k=0)
+
+
+def test_unregistered_subclass_cannot_reuse_parent_launcher():
+    class UnknownDot(DotConfig):
+        pass
+
+    schedule = Schedule(config=UnknownDot(rows=4, split=4))
+    with pytest.raises(ValueError, match="compatible kernel"):
+        validate_schedule(schedule, "gfx1100", Layout.RDNA, 8, 4)
+
+
+def test_gfx1100_pins_are_reachable():
+    # Identity matters here. An earlier rule may produce an equal tile.
+    for bits, table in (
+        (8, gfx1100._PINNED_W4),
+        (16, gfx1100._GFX1100_DRAFTER_W4A16_V3_PINS),
+    ):
+        for (n, k), entries in table.items():
+            for lo, hi, config in entries:
+                assert any(
+                    _pick("gfx1100", m, n, k, bits) is config for m in range(lo, hi + 1)
+                ), (bits, n, k, lo, hi)
+    for (n, k), config in gfx1100._LARGE_PREFILL.items():
+        assert _pick("gfx1100", 2049, n, k, 8) is config
+
+
+def test_gfx1151_pins_are_reachable():
+    for (m, n, k), config in gfx1151.DRAFTER_PINS.items():
+        assert _pick("gfx1151", m, n, k, 16) is config
+    for (n, k, m), config in gfx1151._STRIX_K2_WINNERS.items():
+        assert _pick("gfx1151", m, n, k, 8) is config
+    for (n, k), entries in gfx1151._TILES.items():
+        for bound, config in entries:
+            assert _pick("gfx1151", bound, n, k, 8) is config
+
+
+def test_gfx1201_measured_tiles_are_reachable():
+    for (n, k), tiles in rdna4._R9700_MEASURED_TILES.items():
+        for m, config in tiles.items():
+            chosen = _pick("gfx1201", m, n, k, 8)
+            if config is None:
+                assert chosen == rdna4.pick_staged_v2(m, n, k)
+            else:
+                assert chosen is config
+    for (n, k), m in rdna4._TP2_FIRST_K3_ROW.items():
+        assert _pick("gfx1201", m, n, k, 8, tp_size=2) == rdna4.pick_staged_v2(m, n, k)

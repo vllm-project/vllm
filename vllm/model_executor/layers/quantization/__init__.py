@@ -204,7 +204,9 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
     }
 
     if quantization == "fractional_q4" and current_platform.is_rocm():
-        from vllm.models.muse_glimmer.amd.int4 import RocmFractionalQ4Config
+        from vllm.model_executor.kernels.linear.fractional_q4.rocm import (
+            RocmFractionalQ4Config,
+        )
 
         method_to_config["fractional_q4"] = RocmFractionalQ4Config
 

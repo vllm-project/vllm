@@ -31,8 +31,7 @@ def _linear(config, k, n=40):
     [(None, False, 8), (None, True, 16), (8, True, 8), (16, False, 16)],
 )
 @pytest.mark.parametrize("k", [512, 4096])
-def test_fractional_q4_linear(monkeypatch, bits, draft, expected, k):
-    monkeypatch.setenv("VLLM_ROCM_GLIMMER_INT4_KERNELS", "1")
+def test_fractional_q4_linear(bits, draft, expected, k):
     config = _config(activation_bits=bits)
     arch = "DFlash2Qwen3ForCausalLM" if draft else "MuseGlimmerForCausalLM"
     config.maybe_update_config("test", PreTrainedConfig(architectures=[arch]))
@@ -82,11 +81,12 @@ def test_fractional_q4_rejects_unsupported_recipe():
         _config(format="unpacked")
 
 
+@pytest.mark.parametrize("n", [40, 4096])
 @pytest.mark.parametrize("k,m", [(4096, 1), (6656, 16), (19968, 128), (6656, 513)])
-def test_fractional_q4_kernel_and_fallback(monkeypatch, k, m):
+def test_fractional_q4_kernel_and_fallback(k, m, n):
     """Exact integer fixture for the packed and reference paths, including tails."""
     with torch.device("cuda"):
-        layer = _linear(_config(), k)
+        layer = _linear(_config(), k, n)
         x = torch.zeros((m, k), dtype=torch.bfloat16)
         x[:, 0] = 127
         x[:, -1] = -3
@@ -94,15 +94,13 @@ def test_fractional_q4_kernel_and_fallback(monkeypatch, k, m):
         layer.weight_scale.fill_(0.5)
         layer.weight_offset.fill_(-1.5)
         layer.bias.zero_()
-    for enabled in ("0", "1"):
-        monkeypatch.setenv("VLLM_ROCM_GLIMMER_INT4_KERNELS", enabled)
-        layer.quant_method.process_weights_after_loading(layer)
-        actual = layer(x)
-        # Low nibble of the first byte, high nibble of the last byte.
-        expected = (127 * (2 - 1.5) - 3 * (10 - 1.5)) * 0.5
-        torch.testing.assert_close(
-            actual, torch.full_like(actual, expected), rtol=0, atol=0
-        )
+    layer.quant_method.process_weights_after_loading(layer)
+    actual = layer(x)
+    # Low nibble of the first byte, high nibble of the last byte.
+    expected = (127 * (2 - 1.5) - 3 * (10 - 1.5)) * 0.5
+    torch.testing.assert_close(
+        actual, torch.full_like(actual, expected), rtol=0, atol=0
+    )
 
 
 def test_fractional_q4_fused_qkv():
@@ -145,3 +143,30 @@ def test_fractional_q4_draft_conv_stays_unquantized(dist_init):
     )
     assert layer.weight.shape == (32, 512)
     assert layer.weight.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("bits", [8, 16])
+def test_fractional_q4_graph_reload(bits):
+    """Exercise packed parameters twice and change inputs after capture."""
+    with torch.device("cuda"):
+        layer = _linear(_config(activation_bits=bits), 4096, 6656)
+        x = torch.zeros((1, 4096), dtype=torch.bfloat16)
+        layer.bias.zero_()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for code in (1, 3):
+            layer.weight_packed.fill_(code * 17)
+            layer.weight_scale.fill_(0.5)
+            layer.weight_offset.fill_(-0.5)
+            layer.quant_method.process_weights_after_loading(layer)
+            x.zero_()
+            layer(x)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                out = layer(x)
+            x[0, 0] = 127
+            graph.replay()
+            expected = torch.full_like(out, 127 * 0.5 * (code - 0.5))
+            torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    torch.cuda.current_stream().wait_stream(stream)
