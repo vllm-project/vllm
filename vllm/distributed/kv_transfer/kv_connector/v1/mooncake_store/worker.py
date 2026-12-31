@@ -19,7 +19,7 @@ import queue
 import socket
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
@@ -107,6 +107,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
     KVCacheSpec,
+    KVCacheViews,
     MambaSpec,
     MLAAttentionSpec,
     group_kernel_blocks,
@@ -1634,9 +1635,6 @@ def _reused_transfer_engine() -> SharedMooncakeTransferEngine:
     return shared
 
 
-KVCacheMapping = Mapping[str, torch.Tensor | Sequence[torch.Tensor]]
-
-
 def _component_views(
     components: Sequence[torch.Tensor], num_blocks: int
 ) -> list[torch.Tensor]:
@@ -2439,10 +2437,7 @@ class MooncakeStoreWorker:
                 for g_idx in range(len(self.token_dbs))
             )
 
-    def register_kv_caches(
-        self,
-        kv_caches: KVCacheMapping,
-    ) -> None:
+    def register_kv_caches(self, kv_caches: KVCacheViews) -> None:
         """Register KV cache tensors and start transfer threads."""
         if self._capacity_only:
             return
@@ -2460,8 +2455,10 @@ class MooncakeStoreWorker:
         assert self.store is not None
         # Address of each registered region -> whether it is host memory.
         regions: dict[int, bool] = {}
+        registered_pools: set[int] = set()
         for group, db in zip(self._kv_cache_groups, self.token_dbs, strict=True):
-            num_blocks = self._kv_cache_config.pool_num_blocks(int(group.host_resident))
+            pool = int(group.host_resident)
+            num_blocks = self._kv_cache_config.pool_num_blocks(pool)
             layer_names: list[str] = []
             group_tensors: list[torch.Tensor] = []
             for name in group.layer_names:
@@ -2477,14 +2474,18 @@ class MooncakeStoreWorker:
                 views = _component_views(cache, num_blocks)
                 layer_names.extend([name] * len(views))
                 group_tensors.extend(views)
-            for cache in group_tensors:
-                storage = cache.untyped_storage()
-                addr, length = storage.data_ptr(), storage.nbytes()
+            db.store_layout.register_kv_caches(
+                group_tensors, num_blocks, layer_names=layer_names
+            )
+
+            if not register_kv or not group_tensors or pool in registered_pools:
+                continue
+            registered_pools.add(pool)
+            for tensor in kv_caches.memory.registration_tensors[pool]:
+                addr, length = tensor.data_ptr(), tensor.nbytes
                 if addr in regions:
                     continue
                 regions[addr] = group.host_resident
-                if not register_kv:
-                    continue
                 if (ret := self.store.register_buffer(addr, length)) != 0:
                     raise RuntimeError(
                         f"Mooncake register_buffer failed for {addr:#x} "
@@ -2492,9 +2493,6 @@ class MooncakeStoreWorker:
                     )
                 if not group.host_resident:
                     self._device_regions[addr] = length
-            db.store_layout.register_kv_caches(
-                group_tensors, num_blocks, layer_names=layer_names
-            )
         logger.info(
             "Registered KV caches: num_groups=%d, num_regions=%d (host=%d)",
             len(self.token_dbs),
