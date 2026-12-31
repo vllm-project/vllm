@@ -78,6 +78,7 @@ from .params import (
     require_raw_mm_params,
     validate_prompt_extras,
 )
+from .prefix_token_cache import PrefixTokenCache
 from .types import ChatTemplateConfig, MultiModalRequestPolicy
 
 if TYPE_CHECKING:

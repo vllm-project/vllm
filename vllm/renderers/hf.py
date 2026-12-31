@@ -63,6 +63,7 @@ from vllm.utils.func_utils import supports_kw
 
 from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS, BaseRenderer
 from .inputs.preprocess import parse_dec_only_prompt
+from .params import EMPTY_MM_PARAMS
 from .prefix_token_cache import PrefixTokenCache
 from .types import LiteralChatTemplate
 
@@ -88,7 +89,7 @@ if TYPE_CHECKING:
     )
 
     from .inputs import DictPrompt
-    from .params import ChatParams, TokenizeParams
+    from .params import ChatParams, MMParams, TokenizeParams
 
 logger = init_logger(__name__)
 

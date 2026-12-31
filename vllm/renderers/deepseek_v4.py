@@ -15,7 +15,7 @@ from .base import SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 from .hf import BaseHfRenderer
 from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
-from .params import ChatParams
+from .params import EMPTY_MM_PARAMS, ChatParams, MMParams
 from .prefix_token_cache import PrefixTokenCache
 
 _FIM_BEGIN = "<｜fim▁begin｜>"
