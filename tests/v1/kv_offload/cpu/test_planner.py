@@ -95,3 +95,24 @@ def test_canonical_descriptors(device_to_cpu: bool) -> None:
     np.testing.assert_array_equal(src, expected_src)
     np.testing.assert_array_equal(dst, expected_dst)
     np.testing.assert_array_equal(sizes, [0x10, 0x10])
+
+
+def test_native_direct_fill_matches_python() -> None:
+    """The GIL-free fill must write the same direct-layout descriptors."""
+    pytest.importorskip("vllm.kv_offload_native")
+    rows = TensorRows(base=0x1000, stride=0x200, size=0x200, num_rows=8)
+    refs = [[CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=PAGE)]]
+    planner = CopyPlanner([rows], 2, refs, False)
+    device_ptrs = DevicePointers(
+        ptrs=np.array([0x2000, 0x3000], dtype=np.uint64),
+        sizes=np.full(2, PAGE, dtype=np.uint64),
+        group_block_counts=(2,),
+        group_data_ref_counts=(1,),
+        block_indices=(1,),
+    )
+
+    src, dst, sizes = _plan(planner, device_ptrs, CPULoadStoreSpec([0, 3]))
+
+    np.testing.assert_array_equal(src, [0x1100, 0x1600])
+    np.testing.assert_array_equal(dst, [0x2000, 0x3000])
+    np.testing.assert_array_equal(sizes, [PAGE, PAGE])
