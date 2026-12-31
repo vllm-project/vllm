@@ -402,12 +402,6 @@ class DraftModelSpeculator(BaseSpeculator):
                 self.device,
             )
 
-        drafts_trees = self.speculative_config.speculator_config.drafts_trees
-        if drafts_trees != (self.spec_tree_parents is not None):
-            raise ValueError(
-                "A speculator drafts trees if and only if its SpeculatorConfig "
-                "sets drafts_trees and it sets spec_tree_parents."
-            )
         if self.spec_tree_parents is not None:
             self.spec_tree = SpecTreeInputs(*self.spec_tree_parents.shape, self.device)
 
@@ -515,6 +509,12 @@ class DraftModelSpeculator(BaseSpeculator):
     def build_rejection_sampler(
         self, sampler: "Sampler", custom_sampling: bool
     ) -> RejectionSampler:
+        drafts_trees = self.speculative_config.speculator_config.drafts_trees
+        if drafts_trees != (self.spec_tree is not None):
+            raise ValueError(
+                "A speculator drafts trees if and only if its SpeculatorConfig "
+                "sets drafts_trees and it sets spec_tree_parents."
+            )
         if self.spec_tree is None:
             return super().build_rejection_sampler(sampler, custom_sampling)
         if custom_sampling:
@@ -525,6 +525,11 @@ class DraftModelSpeculator(BaseSpeculator):
         return TreeRejectionSampler(
             sampler, self.max_num_reqs, self.spec_tree.parents.shape[1], self.device
         )
+
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        """Overrides must call super().add_request()."""
+        if self.spec_tree is not None:
+            self.spec_tree.add_request(req_index, new_req_data.sampling_params)
 
     def update_input_batch(self, input_batch: InputBatch, dummy: bool) -> None:
         if self.spec_tree is not None:

@@ -24,8 +24,8 @@ DEVICE = current_platform.device_type
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="triton kernel")
 def test_spec_tree_inputs_move_positions_to_depth():
     """Verify rows sit at their tree depth; rows past the verify, bad parents,
-    prefills, padded rows and dummy batches (as CUDA graphs capture them) stay
-    a chain."""
+    prefills, padded rows, requests that verify as chains and dummy batches (as
+    CUDA graphs capture them) stay a chain."""
     device = torch.device(DEVICE)
     parents_by_req = torch.full((4, 4), -7, dtype=torch.int32, device=device)
     parents_by_req[2] = torch.tensor([-1, 0, 0, 1])
@@ -35,9 +35,8 @@ def test_spec_tree_inputs_move_positions_to_depth():
     buffers.spec_tree_chain = tree.chain
     # Request state 2 verifies 4 rows, then a 5-token prefill chunk (1 logit),
     # then request state 0 verifies 4 rows; one padded row.
-    positions = torch.tensor(
-        [10, 11, 12, 13, 0, 1, 2, 3, 4, 20, 21, 22, 23], device=device
-    )
+    chain_positions = [10, 11, 12, 13, 0, 1, 2, 3, 4, 20, 21, 22, 23]
+    positions = torch.tensor(chain_positions, device=device)
     batch = SimpleNamespace(
         num_reqs=3,
         num_reqs_after_padding=4,
@@ -56,6 +55,11 @@ def test_spec_tree_inputs_move_positions_to_depth():
         [-1, 0, 1, 1],
         [-1, 0, 1, 2],
     ]
+    tree.add_request(2, SamplingParams(presence_penalty=1.0))
+    positions.copy_(torch.tensor(chain_positions))
+    tree.gather_parents(parents_by_req, batch, dummy=False)
+    assert positions.tolist()[:4] == chain_positions[:4]
+    assert batch.spec_tree_parents[0].tolist() == [-1, 0, 1, 2]
     tree.gather_parents(parents_by_req, batch, dummy=True)
     assert batch.spec_tree_parents.tolist() == [[-1, 0, 1, 2]] * 4
     dummy = InputBatch.make_dummy(3, 12, buffers)
@@ -67,7 +71,7 @@ def test_tree_verify_samples_like_nonspec_decoding():
     """A tree verify accepts, from the root, the child whose draft is its
     parent's sample, and each output token is the one non-speculative decoding
     samples at that position. So seeded requests reproduce non-speculative
-    output, whatever the temperature."""
+    output and logprobs, whatever the temperature."""
     device = torch.device(DEVICE)
     vocab_size, req = 64, 1
     req_states = RequestState(
@@ -87,13 +91,13 @@ def test_tree_verify_samples_like_nonspec_decoding():
         device=device,
         req_states=req_states,
     )
-    sampler.add_request(req, SamplingParams(temperature=1.0, seed=7))
+    sampler.add_request(req, SamplingParams(temperature=1.0, seed=7, logprobs=2))
     sampler.apply_staged_writes()
     logits = torch.randn(
         4, vocab_size, device=device, generator=torch.Generator(device).manual_seed(0)
     )
 
-    def nonspec_sample(row: int, pos: int) -> int:
+    def nonspec_sample(row: int, pos: int):
         i32 = dict(dtype=torch.int32, device=device)
         batch = SimpleNamespace(
             num_reqs=1,
@@ -109,11 +113,12 @@ def test_tree_verify_samples_like_nonspec_decoding():
             seq_lens=torch.tensor([pos + 1], **i32),
             seq_lens_cpu_upper_bound=torch.tensor([pos + 1], dtype=torch.int32),
         )
-        return int(sampler(logits[row : row + 1], batch).sampled_token_ids)
+        return sampler(logits[row : row + 1], batch)
 
     # Rows 1 and 2 are children of the root, row 3 is row 2's child: depths
     # 0, 1, 1, 2 at positions 10, 11, 11, 12.
-    expected = [nonspec_sample(0, 10), nonspec_sample(2, 11), nonspec_sample(3, 12)]
+    nonspec = [nonspec_sample(0, 10), nonspec_sample(2, 11), nonspec_sample(3, 12)]
+    expected = [int(out.sampled_token_ids) for out in nonspec]
     drafts = [0, (expected[0] + 1) % vocab_size, expected[0], expected[1]]
 
     parents_by_req = torch.arange(-1, 3, dtype=torch.int32, device=device).repeat(2, 1)
@@ -144,3 +149,10 @@ def test_tree_verify_samples_like_nonspec_decoding():
     assert output.num_sampled.tolist() == [3]
     assert output.sampled_token_ids[0, :3].tolist() == expected
     assert batch.spec_tree_path[0, :3].tolist() == [0, 2, 3]
+    logprobs = output.logprobs_tensors
+    for i, out in enumerate(nonspec):
+        ref = out.logprobs_tensors
+        assert (
+            logprobs.logprob_token_ids[i].tolist() == ref.logprob_token_ids[0].tolist()
+        )
+        torch.testing.assert_close(logprobs.logprobs[i], ref.logprobs[0])

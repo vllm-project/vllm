@@ -180,13 +180,14 @@ request-state slot, each verify row's parent (`-1` for the root). vLLM then:
   row's KV and recurrent state into chain order before the target's state is
   post-processed (e.g. saved for prefix caching).
 
-Requests for logprobs, penalties, bad words, a thinking budget or structured
-outputs are rejected, since a tree's verify rows don't share the history these
-read; if `generation_config.json` sets a penalty, serve with
-`--generation-config vllm`. Startup is refused with watermarking, adaptive
-verification, a non-`standard` rejection sampling method, trace replay,
-sampling masks, batch-sharded sampling, microbatching, pipeline or prefill
-context parallelism, custom logits processors or a model-specific sampler.
+Requests with penalties, bad words, a thinking budget or structured outputs
+verify their drafts as a chain, since these read each verify row's preceding
+rows as its history; `SpecTreeInputs.chain_only` marks their request-state
+slots so `propose` can draft chains for them. Startup is refused with
+watermarking, adaptive verification, a non-`standard` rejection sampling
+method, trace replay, sampling masks, batch-sharded sampling, microbatching,
+pipeline or prefill context parallelism, custom logits processors or a
+model-specific sampler.
 
 ## `--speculative-config` schema
 

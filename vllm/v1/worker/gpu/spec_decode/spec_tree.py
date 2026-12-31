@@ -2,8 +2,22 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import torch
 
+from vllm.sampling_params import SamplingParams
 from vllm.triton_utils import tl, triton
+from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
 from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.sample.penalties import use_penalty
+
+
+def verifies_as_chain(params: SamplingParams | None) -> bool:
+    """Whether a request's drafts are verified as a chain: these features
+    read each verify row's preceding rows as its history."""
+    return params is not None and (
+        params.structured_outputs is not None
+        or use_penalty(params)
+        or bool(params.bad_words_token_ids)
+        or params.thinking_token_budget is not None
+    )
 
 
 @triton.jit
@@ -14,6 +28,7 @@ def _gather_parents_kernel(
     out_stride,
     pos_ptr,
     idx_mapping_ptr,
+    chain_only_ptr,
     query_start_loc_ptr,
     cu_num_logits_ptr,
     num_reqs,
@@ -23,9 +38,10 @@ def _gather_parents_kernel(
     """One program per request of the padded batch: gathers the request's
     parents from its request-state slot (`idx_mapping`) into batch order (row
     `batch_idx` of `out`). Only a verify row whose parent precedes it keeps
-    that parent; other rows, and padded requests, get the chain parent
-    `row - 1`. For a request with drafts, then moves each verify row's
-    position in place from `context + row` to `context + depth`.
+    that parent, unless the request is `chain_only`; other rows, and padded
+    requests, get the chain parent `row - 1`. For a request with drafts, then
+    moves each verify row's position in place from `context + row` to
+    `context + depth`.
     """
     batch_idx = tl.program_id(0)
     row_block = tl.arange(0, PADDED_TREE_SIZE)
@@ -34,6 +50,7 @@ def _gather_parents_kernel(
         cu_num_logits_ptr + batch_idx, mask=real, other=0
     )
     req_state_idx = tl.load(idx_mapping_ptr + batch_idx, mask=real, other=0)
+    chain_only = tl.load(chain_only_ptr + req_state_idx, mask=real, other=1)
     parents = tl.load(
         parents_ptr + req_state_idx * parents_stride + row_block,
         mask=real & (row_block < TREE_SIZE),
@@ -42,7 +59,8 @@ def _gather_parents_kernel(
     # Rows past the verify, and any row whose parent does not precede it,
     # are a chain.
     parents = tl.where(
-        (row_block > 0)
+        (chain_only == 0)
+        & (row_block > 0)
         & (row_block < num_rows)
         & (parents >= 0)
         & (parents < row_block),
@@ -77,6 +95,12 @@ class SpecTreeInputs:
         chain = torch.arange(-1, tree_size - 1, dtype=torch.int32, device=device)
         self.chain = chain.expand(max_num_reqs, -1).contiguous()
         self.parents = self.chain.clone()
+        # Per request-state slot: the request verifies as a chain (see
+        # `verifies_as_chain`), so `propose` should draft a chain for it.
+        self.chain_only = UvaBackedTensor(max_num_reqs, dtype=torch.bool)
+
+    def add_request(self, req_index: int, params: SamplingParams | None) -> None:
+        self.chain_only.np[req_index] = verifies_as_chain(params)
 
     def gather_parents(
         self, parents_by_req: torch.Tensor, input_batch: InputBatch, dummy: bool
@@ -86,6 +110,7 @@ class SpecTreeInputs:
         move verify rows to their depth (see `_gather_parents_kernel`). Must
         run after slot mappings are computed from the chain positions."""
         num_reqs_padded = input_batch.num_reqs_after_padding
+        chain_only = self.chain_only.copy_to_uva()
         if dummy or input_batch.num_draft_tokens == 0:
             input_batch.spec_tree_parents = self.chain[:num_reqs_padded]
             return
@@ -98,6 +123,7 @@ class SpecTreeInputs:
             self.parents.stride(0),
             input_batch.positions,
             input_batch.idx_mapping,
+            chain_only,
             input_batch.query_start_loc,
             input_batch.cu_num_logits,
             input_batch.num_reqs,

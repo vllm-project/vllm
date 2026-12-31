@@ -76,6 +76,7 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
         self.cudagraph_manager: SpeculatorCudaGraphManager | None = None
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        super().add_request(req_index, new_req_data)
         self.num_cached_tokens[req_index : req_index + 1].zero_()
 
     def load_draft_model(

@@ -2,9 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import torch
 
+from vllm.config.model import PROCESSED_LOGPROBS_MODES
 from vllm.triton_utils import tl, triton
+from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
+from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
@@ -20,6 +23,8 @@ def _tree_accept_kernel(
     # [max_num_reqs, TREE_SIZE]
     path_ptr,
     path_stride,
+    # [num_logits]
+    path_rows_ptr,
     # [num_reqs]
     num_sampled_ptr,
     # [num_reqs, TREE_SIZE]
@@ -80,6 +85,7 @@ def _tree_accept_kernel(
     tl.store(
         path_ptr + batch_idx * path_stride + row_block, path, mask=row_block < TREE_SIZE
     )
+    tl.store(path_rows_ptr + start + row_block, start + path, mask=valid)
     tl.store(
         sampled_ptr + batch_idx * sampled_stride + row_block,
         sampled,
@@ -96,8 +102,8 @@ class TreeRejectionSampler(RejectionSampler):
     and seeded requests reproduce non-speculative output.
 
     Outputs the accepted path as a chain, and leaves its rows in
-    `InputBatch.spec_tree_path` for the speculator. Draft logits are not used,
-    and logprobs are not computed."""
+    `InputBatch.spec_tree_path` for the speculator. Logprobs are computed at
+    every verify row and returned along the path. Draft logits are not used."""
 
     def __init__(
         self,
@@ -112,19 +118,25 @@ class TreeRejectionSampler(RejectionSampler):
         )
 
     def _sample_target(
-        self, logits: torch.Tensor, input_batch: InputBatch
-    ) -> torch.Tensor:
+        self,
+        logits: torch.Tensor,
+        input_batch: InputBatch,
+        logprobs_dims: tuple[int, int] | None,
+    ) -> tuple[torch.Tensor, LogprobsTensors | None]:
+        """Each verify row's sample and, if requested, its logprobs."""
         pos = input_batch.positions[input_batch.logits_indices]
         input_ids = input_batch.input_ids[input_batch.logits_indices]
         cu_num_logits_np = input_batch.cu_num_logits_np
         seq_lens_np = input_batch.seq_lens_cpu_upper_bound.numpy()
+        logprobs_mode = self.sampler.logprobs_mode
         chunks = []
+        logprobs_chunks = []
         for start, end in _iter_request_chunks(
             cu_num_logits_np, get_max_chunk_logits(logits.shape[-1])
         ):
             lo = int(cu_num_logits_np[start])
             hi = int(cu_num_logits_np[end])
-            sampled, _ = self.sampler.sample(
+            sampled, processed_logits = self.sampler.sample(
                 logits[lo:hi],
                 input_batch.expanded_idx_mapping[lo:hi],
                 input_batch.idx_mapping[start:end],
@@ -133,9 +145,32 @@ class TreeRejectionSampler(RejectionSampler):
                 input_ids[lo:hi],
                 input_batch.expanded_local_pos[lo:hi],
                 seq_lens_np[start:end],
+                return_logprobs=logprobs_dims is not None,
             )
             chunks.append(sampled)
-        return chunks[0] if len(chunks) == 1 else torch.cat(chunks)
+            if logprobs_dims is not None:
+                num_logprobs, max_token_ids = logprobs_dims
+                logprobs_chunks.append(
+                    compute_topk_scores(
+                        processed_logits
+                        if logprobs_mode in PROCESSED_LOGPROBS_MODES
+                        else logits[lo:hi],
+                        num_logprobs,
+                        sampled,
+                        (cu_num_logits_np[start : end + 1] - lo).tolist(),
+                        logprob_token_ids_state=self.sampler.logprob_token_ids_state,
+                        expanded_idx_mapping=input_batch.expanded_idx_mapping[lo:hi],
+                        max_per_req_token_ids=max_token_ids,
+                        logits_mode=logprobs_mode in ("raw_logits", "processed_logits"),
+                    )
+                )
+        target = chunks[0] if len(chunks) == 1 else torch.cat(chunks)
+        logprobs = None
+        if logprobs_chunks:
+            logprobs = LogprobsTensors.cat(
+                logprobs_chunks, cu_num_generated_tokens=cu_num_logits_np.tolist()
+            )
+        return target, logprobs
 
     def __call__(
         self,
@@ -149,15 +184,18 @@ class TreeRejectionSampler(RejectionSampler):
         parents = input_batch.spec_tree_parents
         assert parents is not None
         num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
-        target = self._sample_target(logits, input_batch)
+        logprobs_dims = self.sampler.get_logprobs_dims(input_batch.idx_mapping_np)
+        target, logprobs = self._sample_target(logits, input_batch, logprobs_dims)
 
         num_reqs = input_batch.num_reqs
         tree_size = self.path.shape[1]
         sampled = target.new_empty(num_reqs, tree_size)
         num_sampled = torch.empty(num_reqs, dtype=torch.int32, device=target.device)
+        path_rows = torch.empty_like(input_batch.logits_indices)
         _tree_accept_kernel[(num_reqs,)](
             self.path,
             self.path.stride(0),
+            path_rows,
             num_sampled,
             sampled,
             sampled.stride(0),
@@ -175,6 +213,13 @@ class TreeRejectionSampler(RejectionSampler):
             num_warps=1,
         )
         input_batch.spec_tree_path = self.path[:num_reqs]
+        if logprobs is not None:
+            # Row i of each request becomes its accepted row at depth i.
+            logprobs = logprobs._replace(
+                logprob_token_ids=logprobs.logprob_token_ids[path_rows],
+                logprobs=logprobs.logprobs[path_rows],
+                selected_token_ranks=logprobs.selected_token_ranks[path_rows],
+            )
         num_sampled, num_rejected = get_num_sampled_and_rejected(
             num_sampled,
             input_batch.seq_lens,
@@ -184,7 +229,7 @@ class TreeRejectionSampler(RejectionSampler):
         )
         return SamplerOutput(
             sampled_token_ids=sampled,
-            logprobs_tensors=None,
+            logprobs_tensors=logprobs,
             num_nans=num_nans,
             num_sampled=num_sampled,
             num_rejected=num_rejected,
