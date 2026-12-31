@@ -4,15 +4,17 @@
 
 import json
 from typing import cast, get_args
+from unittest.mock import patch
 
 import pytest
 import torch
 from PIL import Image
 from pydantic import TypeAdapter, ValidationError
-from transformers import BertConfig, BertTokenizerFast
+from transformers import AutoTokenizer, BertConfig, BertTokenizerFast
 
 from vllm import PoolingParams
 from vllm.config import DeviceConfig, ModelConfig, VllmConfig
+from vllm.entrypoints.pooling.embed import io_processor as io_processor_module
 from vllm.entrypoints.pooling.embed.io_processor import EmbedIOProcessor
 from vllm.entrypoints.pooling.embed.protocol import (
     CohereEmbedRequest,
@@ -699,9 +701,9 @@ class TestChatMediaIOOptions:
         }
 
 
-def test_cohere_truncate_start_keeps_prompt_and_normalizes_text(tmp_path):
-    """`truncate="START"` drops the start of the text, not the `input_type`
-    prompt, and both still get the model's `do_lower_case` normalization."""
+def _render_cohere_texts(
+    tmp_path, tokenizer, prompt: str, texts: list[str], **request_kwargs
+) -> list[list[str]]:
     BertConfig(
         architectures=["BertModel"],
         hidden_size=4,
@@ -713,13 +715,7 @@ def test_cohere_truncate_start_keeps_prompt_and_normalizes_text(tmp_path):
         json.dumps({"max_seq_length": 32, "do_lower_case": True})
     )
     (tmp_path / "config_sentence_transformers.json").write_text(
-        json.dumps({"prompts": {"query": "Query: "}})
-    )
-    words = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "query", ":", "alpha", "beta", "gamma"]
-    tokenizer = get_cached_tokenizer(
-        BertTokenizerFast(
-            vocab={w: i for i, w in enumerate(words)}, do_lower_case=False
-        )
+        json.dumps({"prompts": {"query": prompt}})
     )
     config = VllmConfig(
         model_config=ModelConfig(
@@ -731,11 +727,7 @@ def test_cohere_truncate_start_keeps_prompt_and_normalizes_text(tmp_path):
     try:
         processor = EmbedIOProcessor(config, renderer, ChatTemplateConfig())
         request = CohereEmbedRequest(
-            model="test",
-            texts=["Alpha Beta Gamma"],
-            input_type="query",
-            truncate="START",
-            max_tokens=5,
+            model="test", texts=texts, input_type="query", **request_kwargs
         )
         ctx = PoolingServeContext(
             request=request,
@@ -746,16 +738,90 @@ def test_cohere_truncate_start_keeps_prompt_and_normalizes_text(tmp_path):
             priorities=0,
             prompt_extras=None,
         )
-        (render_params,) = processor.get_request_factory_online(ctx)
-        prompt = processor.render(render_params)["prompts"]
+        prompts = [
+            processor.render(render_params)["prompts"]
+            for render_params in processor.get_request_factory_online(ctx)
+        ]
     finally:
         renderer.shutdown()
 
-    token_ids = cast(TokensInput, prompt)["prompt_token_ids"]
-    assert tokenizer.convert_ids_to_tokens(token_ids) == [
-        "[CLS]",
-        "query",
-        ":",
-        "gamma",
-        "[SEP]",
+    return [
+        tokenizer.convert_ids_to_tokens(cast(TokensInput, p)["prompt_token_ids"])
+        for p in prompts
     ]
+
+
+def _bert_tokenizer():
+    words = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "query", ":", "alpha", "beta", "gamma"]
+    return get_cached_tokenizer(
+        BertTokenizerFast(
+            vocab={w: i for i, w in enumerate(words)}, do_lower_case=False
+        )
+    )
+
+
+def test_cohere_truncate_start_keeps_prompt_and_normalizes_text(tmp_path):
+    """`truncate="START"` drops the start of each text, not the `input_type`
+    prompt, and both still get the model's `do_lower_case` normalization."""
+    tokens = _render_cohere_texts(
+        tmp_path,
+        _bert_tokenizer(),
+        "Query: ",
+        ["Alpha Beta Gamma", "Gamma Beta Alpha"],
+        truncate="START",
+        max_tokens=5,
+    )
+
+    assert tokens == [
+        ["[CLS]", "query", ":", "gamma", "[SEP]"],
+        ["[CLS]", "query", ":", "alpha", "[SEP]"],
+    ]
+
+
+def test_cohere_truncate_start_without_prompt_tokens_keeps_text_framed(tmp_path):
+    """A prompt with no tokens of its own leaves the text inside the special
+    tokens."""
+    tokens = _render_cohere_texts(
+        tmp_path,
+        _bert_tokenizer(),
+        " ",
+        ["Alpha Beta Gamma"],
+        truncate="START",
+        max_tokens=4,
+    )
+
+    assert tokens == [["[CLS]", "beta", "gamma", "[SEP]"]]
+
+
+def test_cohere_truncate_start_matches_end_for_bpe_when_text_fits(tmp_path):
+    """BPE merges cross the prompt/text boundary, so `START` must encode the
+    prompt and text together to match `END` when nothing is truncated."""
+    tokenizer = get_cached_tokenizer(AutoTokenizer.from_pretrained("gpt2"))
+    start, end = (
+        _render_cohere_texts(
+            tmp_path / side,
+            tokenizer,
+            "Query: ",
+            ["alpha beta gamma"],
+            truncate=side,
+            max_tokens=16,
+        )
+        for side in ("START", "END")
+    )
+
+    assert start == end == [["query", ":", "Ġalpha", "Ġbeta", "Ġgamma"]]
+
+
+def test_cohere_truncate_start_warns_when_prompt_does_not_fit(tmp_path):
+    with patch.object(io_processor_module.logger, "warning_once") as warning_once:
+        tokens = _render_cohere_texts(
+            tmp_path,
+            _bert_tokenizer(),
+            "Query: ",
+            ["Alpha Beta Gamma"],
+            truncate="START",
+            max_tokens=3,
+        )
+
+    assert tokens == [["[CLS]", "gamma", "[SEP]"]]
+    warning_once.assert_called_once()

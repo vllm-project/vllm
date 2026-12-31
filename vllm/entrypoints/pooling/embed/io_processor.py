@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Literal, cast
 
 import torch
@@ -659,9 +659,11 @@ class EmbedIOProcessor(PoolingIOProcessor):
         """Render a Cohere `truncate="START"` text with its `input_type` prompt,
         truncating only the text so the prompt and special tokens are kept.
 
-        Both parts go through the renderer's text normalization. Falls back to
-        truncating `prompt + text` when the tokenizer gives no special-tokens
-        mask or the prompt alone does not fit.
+        `prompt + text` is encoded as one string, as on every other path, and
+        the prompt's tokens are marked like special tokens so that truncation
+        spares them. Falls back to truncating `prompt + text` when the
+        tokenizer gives no special-tokens mask or offsets, or the prompt alone
+        does not fit.
         """
         render_params = render_params.copy()
         task_prefix = render_params.pop("task_prefix")
@@ -669,36 +671,57 @@ class EmbedIOProcessor(PoolingIOProcessor):
         tok_params = render_params["tok_params"]
         tokenizer = self.renderer.get_tokenizer()
 
-        prefix = tok_params.apply_pre_tokenization(
-            tokenizer, TextPrompt(prompt=task_prefix)
-        )["prompt"]
-        framed = encode_with_special_tokens_mask(
-            tokenizer, prefix, add_special_tokens=tok_params.add_special_tokens
+        prefix, text = (
+            tok_params.apply_pre_tokenization(tokenizer, TextPrompt(prompt=part))[
+                "prompt"
+            ]
+            for part in (task_prefix, prompt["prompt"])
         )
-        framed_ids = list(framed["input_ids"])
-        mask = framed.get("special_tokens_mask")
+        try:
+            encoding = encode_with_special_tokens_mask(
+                tokenizer,
+                prefix + text,
+                add_special_tokens=tok_params.add_special_tokens,
+                return_offsets_mapping=True,
+            )
+        except (TypeError, NotImplementedError):
+            encoding = {}
+        token_ids = list(encoding.get("input_ids", []))
+        mask = encoding.get("special_tokens_mask")
+        offsets = encoding.get("offset_mapping")
         max_length = tok_params.truncate_prompt_tokens
         if max_length is not None and max_length < 0:
             max_length = tok_params.max_truncation_tokens
-        room = -1 if max_length is None else max_length - len(framed_ids)
-        if mask is None or len(mask) != len(framed_ids) or room < 0:
+
+        kept_mask = None
+        if (
+            mask is not None
+            and offsets is not None
+            and len(mask) == len(offsets) == len(token_ids)
+        ):
+            kept_mask = [
+                int(bool(is_added) or start < len(prefix))
+                for is_added, (start, _) in zip(mask, offsets)
+            ]
+        if kept_mask is None or (
+            max_length is not None and sum(kept_mask) > max_length
+        ):
+            logger.warning_once(
+                "Truncating the input_type prompt together with the text because %s.",
+                "the tokenizer gives no special-tokens mask or offsets"
+                if kept_mask is None
+                else "it does not fit within max_tokens",
+            )
             prefixed_prompt = prompt.copy()
             prefixed_prompt["prompt"] = task_prefix + prompt["prompt"]
             render_params["prompts"] = prefixed_prompt
             return super().render(render_params)
 
-        text_params = replace(
-            tok_params, truncate_prompt_tokens=room, add_special_tokens=False
-        )
-        text_input = super().render(render_params | {"tok_params": text_params})
-        text_ids = cast(TokensPrompt, text_input["prompts"])["prompt_token_ids"]
-        num_tail = next((i for i, m in enumerate(reversed(mask)) if not m), 0)
-        split = len(framed_ids) - num_tail
         prompt_options = {k: v for k, v in prompt.items() if k != "prompt"}
         render_params["prompts"] = cast(
             TokensPrompt,
             prompt_options
-            | {"prompt_token_ids": framed_ids[:split] + text_ids + framed_ids[split:]},
+            | {"prompt_token_ids": token_ids, "prompt_special_tokens_mask": kept_mask},
         )
         return super().render(render_params)
 
