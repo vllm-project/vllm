@@ -165,8 +165,8 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
     def _open_direct(self) -> None:
         """Reopen the shard files with O_DIRECT for the batched span reader.
 
-        In "auto" mode, falls back to the buffered reads when the extension
-        or O_DIRECT is unavailable; an explicit reader raises instead.
+        In "auto" mode, falls back to the buffered reads when the extension,
+        io_uring or O_DIRECT is unavailable; an explicit reader raises instead.
         """
         direct: dict[int, int] = {}
         try:
@@ -177,8 +177,8 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
                 self._reader_queue_depth,
                 self._reader != "pread",
             )
-            if self._reader == "io_uring" and backend != "io_uring":
-                raise OSError("io_uring is unavailable (kernel or seccomp)")
+            if self._reader != "pread" and backend != "io_uring":
+                raise OSError("this process already reads with pread")
             for path, fd in self._fds.items():
                 direct[fd] = os.open(path, os.O_RDONLY | os.O_DIRECT)
         except (ImportError, OSError) as e:
@@ -188,7 +188,12 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
                 raise ValueError(
                     f"PLE disk_offload_reader={self._reader!r} is unavailable: {e}"
                 ) from e
-            logger.warning_once("PLE disk offload reads through the page cache: %s", e)
+            logger.warning_once(
+                "PLE disk offload reads through the page cache because io_uring "
+                "with O_DIRECT is unavailable (%s). In a container, check that "
+                "the seccomp profile allows the io_uring syscalls.",
+                e,
+            )
             return
         for name, (fds, _) in self._sources.items():
             self._direct_fds[name] = torch.tensor([direct[fd] for fd in fds.tolist()])

@@ -1556,6 +1556,36 @@ def test_disk_offload_rejects_shards_it_cannot_serve_from_files(
             embedding.quant_method.process_weights_after_loading(embedding)
 
 
+@pytest.mark.parametrize("blocked", [True, False], ids=["blocked", "pread-in-use"])
+def test_disk_offload_auto_reads_buffered_without_io_uring(
+    monkeypatch, tmp_path, blocked
+) -> None:
+    """`auto` must not end up on O_DIRECT pread, which can be slower than the
+    buffered reads; an explicit io_uring reader fails instead."""
+    fs_io_C = pytest.importorskip("vllm.fs_io_C")
+
+    def read_spans_init(threads, queue_depth, use_io_uring):
+        if blocked:
+            raise PermissionError(1, "Operation not permitted")
+        return "pread"
+
+    monkeypatch.setattr(fs_io_C, "read_spans_init", read_spans_init)
+    path = tmp_path / "model.safetensors"
+    _save_ple_checkpoint(path, "bf16")
+    module = _make_ple_from_checkpoint(
+        monkeypatch, path, "bf16", disk_offload=True, reader="auto"
+    )
+    embedding = module.ngram_embedding
+    assert embedding._fds
+    assert not embedding._direct_fds
+    embedding.copy_ids_to_host(torch.tensor([[0, 23], [5, 6]]))
+    embedding.stage_rows(2)
+    with pytest.raises(ValueError, match="'io_uring' is unavailable"):
+        _make_ple_from_checkpoint(
+            monkeypatch, path, "bf16", disk_offload=True, reader="io_uring"
+        )
+
+
 @pytest.mark.parametrize("reader", ["buffered", "auto"])
 def test_disk_offload_fails_closed_on_truncation_and_reload(
     monkeypatch, tmp_path, reader

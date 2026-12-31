@@ -22,7 +22,10 @@ def _open_direct(path):
 
 @pytest.fixture(scope="module")
 def backend():
-    return fs_io_C.read_spans_init(4, 8)
+    try:
+        return fs_io_C.read_spans_init(4, 8)
+    except OSError:  # io_uring is blocked, e.g. by Docker's seccomp profile
+        return fs_io_C.read_spans_init(4, 8, False)
 
 
 @pytest.fixture
@@ -113,7 +116,7 @@ from vllm import fs_io_C
 vm = int(open("/proc/self/statm").read().split()[0]) * os.sysconf("SC_PAGE_SIZE")
 resource.setrlimit(resource.RLIMIT_AS, (vm + (32 << 20), resource.RLIM_INFINITY))
 try:
-    fs_io_C.read_spans_init(4, 8)
+    fs_io_C.read_spans_init(4, 8, False)
 except OSError:
     print("raised")
 """
