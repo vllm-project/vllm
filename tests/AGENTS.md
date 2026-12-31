@@ -70,6 +70,9 @@
   suite then derives the float64 reference and the error bound from the
   arithmetic the model declares. A package with no such test fails the
   `Decode Numerics Coverage` step;
-  `docs/contributing/model/specialized_decode_numerics.md` is the how-to, and
+  `docs/contributing/model/specialized_decode_numerics.md` is the how-to.
   `.buildkite/decode_numerics_allowlist.txt` holds the pre-existing gaps, not
-  new ones.
+  new ones: adding a line there, or adding this package's name to
+  `KNOWN_GAPS` in `tests/tools/test_check_decode_numerics.py`, to turn a red
+  step green instead of writing the adapter is exactly what "Never buy a
+  green CI" above forbids. Both lists only ever shrink.

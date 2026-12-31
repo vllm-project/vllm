@@ -48,8 +48,10 @@ needs_the_source_tree = pytest.mark.skipif(
 )
 
 # Every AMD specialized-decode package that had no `DecodeNumerics` adapter
-# when this check was added. The allowlist may name these and nothing else, so
-# a package landing from here on brings its adapter or a reviewed edit here.
+# when this check was added. The allowlist may name these and nothing else.
+# Adding a name here to make `test_the_allowlist_only_ever_shrinks` pass is
+# the one use this set must never be put to: it is a maintainer's call in
+# review, not a change to make yourself to get a PR's CI green.
 KNOWN_GAPS = frozenset(
     {
         "vllm/models/deepseek_v4/amd/mono",
