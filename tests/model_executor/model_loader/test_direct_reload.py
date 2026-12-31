@@ -460,6 +460,48 @@ class TestUnsent:
         with pytest.raises(NotImplementedError, match="routed_experts got only some"):
             _reload(model, partial, allow_partial=True)
 
+    def test_partial_update_allows_partial_kv_cache_scales(self, monkeypatch):
+        from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
+        from vllm.platforms import current_platform
+
+        init = _ToyModel.__init__
+
+        def with_kv_cache(self):
+            init(self)
+            attn = torch.nn.Module()
+            attn.kv_cache_dtype = "fp8"
+            attn.quant_method = BaseKVCacheMethod(
+                quant_config=None  # type: ignore[arg-type]
+            )
+            attn.quant_method.create_weights(attn)
+            for buf in ("_q_scale", "_k_scale", "_v_scale", "_prob_scale"):
+                attn.register_buffer(buf, torch.tensor(1.0))
+            attn._k_scale_cpu = torch.tensor(1.0, device="cpu")
+            attn._v_scale_cpu = torch.tensor(1.0, device="cpu")
+            self.add_module("kv_attn", attn)
+
+        monkeypatch.setattr(_ToyModel, "__init__", with_kv_cache)
+        cold_weights = _checkpoint() | {
+            "kv_attn.k_scale": torch.tensor(2.0),
+            "kv_attn.v_scale": torch.tensor(4.0),
+        }
+        model = _cold_start(cold_weights)
+        cold_state = _state(model)
+        cold_v_scale_float = model.kv_attn._v_scale_float
+        fnuz = 2.0 if current_platform.is_fp8_fnuz() else 1.0
+
+        # Updating k_scale without v_scale preserves the prior v_scale value
+        # and refreshes _k_scale instead of raising NotImplementedError.
+        updated = _checkpoint(1.01) | {"kv_attn.k_scale": torch.tensor(3.0)}
+        _reload(model, updated, allow_partial=True)
+        _assert_same(
+            _state(model), cold_state, names=["kv_attn.v_scale", "kv_attn._v_scale"]
+        )
+        assert model.kv_attn.k_scale.item() == pytest.approx(3.0)
+        assert model.kv_attn._k_scale_float == pytest.approx(3.0 * fnuz)
+        assert model.kv_attn._v_scale_float == pytest.approx(cold_v_scale_float)
+        assert model.kv_attn._k_scale_cpu.item() == pytest.approx(3.0 * fnuz)
+
     def test_first_update_after_dummy_start_sets_what_is_required(self):
         with _DEVICE:
             model = _ToyModel()
