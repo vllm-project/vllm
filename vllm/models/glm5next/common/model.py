@@ -1329,19 +1329,10 @@ class Glm5NextForCausalLM(
                 return decode.run(step, input_ids, inputs_embeds)
         plan = kwargs.get("request_plan")
         if plan is not None:
-            from vllm.forward_context import DPMetadata, get_forward_context
-
-            ctx = get_forward_context()
-            original = ctx.dp_metadata
-            ctx.dp_metadata = DPMetadata(
-                torch.tensor(plan.counts, dtype=torch.int32, device="cpu")
-            )
-            try:
+            with plan.eager_context():
                 return self.model(
                     input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
                 )
-            finally:
-                ctx.dp_metadata = original
         hidden_states = self.model(
             input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
         )

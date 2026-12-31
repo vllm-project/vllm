@@ -38,7 +38,7 @@ On a single node with the NVIDIA V2 runner and an mHC GLM-5-Next checkpoint,
 add these flags to the server command.
 
 ```bash
-VLLM_MOE_SKIP_PADDING=0 vllm serve "$MODEL" --enforce-eager --data-parallel-size 2 \
+vllm serve "$MODEL" --enforce-eager --data-parallel-size 2 \
     --enable-expert-parallel --additional-config '{"request_parallel":true,"decode_backend":"stock"}'
 ```
 
@@ -52,8 +52,10 @@ For GLM-5.3 checkpoints using `GlmMoeDsaForCausalLM`, the same flags select
 a narrower split. Each decoder layer distributes the normalized attention
 output, computes the dense or expert MLP, and returns its output to the
 owner before the residual addition. This keeps attention, residuals and
-cache writes in their original layout. Disable MoE padding skipping because
-the owner padding mask does not describe the helper layout.
+cache writes in their original layout. The default MoE padding mask
+follows redistributed rows. Eager execution preserves local padding and
+marks borrowed prefill rows active. Graph replay masks the unused tail of
+the smaller capture bucket and restores the original mask afterward.
 
 GLM-5.4 (GLM Loop) uses two KV banks in later cycles and reuses the
 first cycle's sparse selection. Its configuration rejects request parallelism.
@@ -64,7 +66,7 @@ For GLM-5.3 DSA on NVIDIA with FlashInfer sparse MLA and standard FP8 KV,
 select the distributed query path explicitly.
 
 ```bash
-VLLM_MOE_SKIP_PADDING=0 vllm serve "$MODEL" --enforce-eager \
+vllm serve "$MODEL" --enforce-eager \
     --data-parallel-size 8 --enable-expert-parallel \
     --attention-config '{"sparse_mla_force_mqa":true}' \
     --additional-config '{"request_parallel":"mla","decode_backend":"stock"}'
@@ -113,7 +115,7 @@ for mixed quantization. Verify that the worker logs show
 `FlashInferNVLinkOneSidedPrepareAndFinalize` for this checkpoint.
 
 ```bash
-VLLM_USE_BREAKABLE_CUDAGRAPH=1 VLLM_MOE_SKIP_PADDING=0 vllm serve "$MODEL" \
+VLLM_USE_BREAKABLE_CUDAGRAPH=1 vllm serve "$MODEL" \
     --data-parallel-size 8 --enable-expert-parallel \
     --all2all-backend flashinfer_nvlink_one_sided --moe-backend flashinfer_trtllm \
     --max-model-len 8192 --max-num-batched-tokens 4096 --max-num-seqs 16 \

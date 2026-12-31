@@ -29,6 +29,11 @@ def _run(rank, url):
             group = dist.group.WORLD
             work = plan.exchange(x, group, restore=False)
             assert len(work) == counts[rank]
+            # A helper can have local padding between spans from two owners.
+            # Compare the locally reconstructed mask to real peer transfers.
+            mask = torch.arange(rows) >= start + length
+            expected = plan.exchange(mask, group, restore=False)
+            assert torch.equal(plan.remap_padding(mask, rank), expected)
             result = plan.exchange(work * 2 + rank, group, restore=True)
             workers = result - x * 2
             assert (workers[:start] == rank).all()
@@ -190,6 +195,7 @@ def test_plan_before_graph_padding(monkeypatch):
 def test_graph_replay_restores_owner_buffers(monkeypatch, fail):
     from types import SimpleNamespace
 
+    from vllm import envs
     from vllm.config import CUDAGraphMode
     from vllm.forward_context import (
         BatchDescriptor,
@@ -197,8 +203,12 @@ def test_graph_replay_restores_owner_buffers(monkeypatch, fail):
         get_forward_context,
         override_forward_context,
     )
+    from vllm.model_executor.layers.fused_moe.router.base_router import (
+        get_moe_padding_mask,
+    )
     from vllm.models.deepseek_v32.nvidia import request_parallel as rp
 
+    monkeypatch.setattr(envs, "VLLM_MOE_SKIP_PADDING", True)
     ids = torch.arange(8)
     positions = ids + 100
     mask = ids >= 1
@@ -235,7 +245,7 @@ def test_graph_replay_restores_owner_buffers(monkeypatch, fail):
             assert active.dp_metadata.num_tokens_across_dp_cpu.tolist() == [4, 4]
             assert staged["positions"].tolist() == [100, 8, 9, 0]
             assert staged["input_ids"].data_ptr() == ids.data_ptr()
-            assert active.is_padding.tolist() == [False, False, False, True]
+            assert get_moe_padding_mask(4).tolist() == [False, False, False, True]
             if fail:
                 raise RuntimeError("replay failed")
             return staged["input_ids"]
@@ -340,6 +350,32 @@ def test_no_exchange_if_sharding_cannot_shrink_graph():
     assert inputs["request_plan"] is plan
 
 
+@pytest.mark.parametrize("skip", [False, True])
+def test_borrowed_rows_are_routed_on_an_idle_helper(monkeypatch, skip):
+    from vllm import envs
+    from vllm.forward_context import ForwardContext, override_forward_context
+    from vllm.model_executor.layers.fused_moe.router.base_router import (
+        get_moe_padding_mask,
+    )
+
+    monkeypatch.setattr(envs, "VLLM_MOE_SKIP_PADDING", skip)
+    plan = RequestPlan.build([[7, 0, 5], [1, 0, 0], [7, 1, 6]], 1)
+    assert plan is not None
+    dummy = torch.ones(1, dtype=torch.bool)
+    plan.eager_padding = plan.remap_padding(dummy, 1)
+    ctx = ForwardContext({}, {}, {}, is_padding=dummy)
+    with override_forward_context(ctx):
+        with pytest.raises(RuntimeError, match="mlp failed"), plan.eager_context():
+            mask = get_moe_padding_mask(5)
+            if skip:
+                assert mask.tolist() == [False, False, True, False, False]
+            else:
+                assert mask is None
+            raise RuntimeError("mlp failed")
+        assert ctx.is_padding is dummy
+        assert ctx.dp_metadata is None
+
+
 def _multi_port_config(monkeypatch, nodes):
     from types import SimpleNamespace
 
@@ -347,7 +383,7 @@ def _multi_port_config(monkeypatch, nodes):
     from vllm.distributed import parallel_state
 
     monkeypatch.setattr(parallel_state, "get_node_count", lambda: nodes)
-    monkeypatch.setattr(envs, "VLLM_MOE_SKIP_PADDING", False)
+    monkeypatch.setattr(envs, "VLLM_MOE_SKIP_PADDING", True)
     parallel = SimpleNamespace(
         data_parallel_size=8,
         data_parallel_size_local=1,

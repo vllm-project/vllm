@@ -315,26 +315,15 @@ class DistributedMLA:
 
 
 def run_mla_model(model, input_ids, positions, inputs_embeds, plan):
-    import torch
-
-    from vllm.forward_context import DPMetadata, get_forward_context
-
     layout = DistributedMLA(plan, positions)
     if inputs_embeds is None:
         input_ids = layout.distribute(input_ids)
     else:
         inputs_embeds = layout.distribute(inputs_embeds)
-    ctx = get_forward_context()
-    original = ctx.dp_metadata
-    ctx.dp_metadata = DPMetadata(
-        torch.tensor(plan.counts, dtype=torch.int32, device="cpu")
-    )
-    try:
+    with plan.eager_context():
         hidden = model.forward_with_layout(
             input_ids, layout.positions, None, inputs_embeds, request_plan=layout
         )
-    finally:
-        ctx.dp_metadata = original
     return layout.restore(hidden)
 
 

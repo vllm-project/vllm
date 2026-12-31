@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Single-node prefill routing for GLM models."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -18,6 +19,35 @@ class RequestPlan:
     counts: list[int]
     mla: bool = False
     pages: tuple[tuple[int, int, int], ...] = ()
+
+    eager_padding: torch.Tensor | None = None
+
+    def remap_padding(self, mask: torch.Tensor, rank: int) -> torch.Tensor:
+        """Donated spans contain only real tokens. Keep local padding in peer order."""
+        donated = sum(self.send) - self.send[rank]
+        mask = mask[: sum(self.send)]
+        if donated:
+            return torch.cat((mask[: self.offset], mask[self.offset + donated :]))
+        # A helper can receive spans from ranks on both sides of its own.
+        start = sum(self.receive[:rank])
+        out = mask.new_zeros(sum(self.receive))
+        out[start : start + len(mask)].copy_(mask)
+        return out
+
+    @contextmanager
+    def eager_context(self):
+        from vllm.forward_context import DPMetadata, get_forward_context
+
+        ctx = get_forward_context()
+        original = ctx.dp_metadata, ctx.is_padding
+        ctx.dp_metadata = DPMetadata(
+            torch.tensor(self.counts, dtype=torch.int32, device="cpu")
+        )
+        ctx.is_padding = self.eager_padding
+        try:
+            yield
+        finally:
+            ctx.dp_metadata, ctx.is_padding = original
 
     @classmethod
     def build(cls, batches: list[list[int]], rank: int) -> "RequestPlan | None":
@@ -74,6 +104,7 @@ class RequestPlan:
 
 
 def plan_batch(batch, *, mla=False) -> RequestPlan | None:
+    from vllm import envs
     from vllm.distributed import get_dp_group
 
     # Only a cross-rank bound is safe here. An eager helper with one
@@ -114,6 +145,14 @@ def plan_batch(batch, *, mla=False) -> RequestPlan | None:
     dist.all_gather(peers, local, group=dp.cpu_group)
     batches = [p.tolist() for p in peers]
     plan = RequestPlan.build([b[:3] for b in batches], dp.rank_in_group)
+    # Build once per step, outside the layer loop. Graph replay instead
+    # writes the captured mask in place after choosing its smaller bucket.
+    if (
+        plan is not None
+        and batch.dp_graph_num_tokens is None
+        and envs.VLLM_MOE_SKIP_PADDING
+    ):
+        plan.eager_padding = plan.remap_padding(batch.is_padding, dp.rank_in_group)
     if plan is not None and mla:
         plan.mla = True
         plan.pages = tuple(
@@ -145,7 +184,6 @@ def request_parallel_mode(additional_config, *, supports_mla: bool):
 
 
 def validate_config(config, model):
-    from vllm import envs
     from vllm.config import CUDAGraphMode
     from vllm.distributed.parallel_state import get_node_count
 
@@ -162,7 +200,6 @@ def validate_config(config, model):
     spec = config.speculative_config
     if not (
         (config.model_config.enforce_eager or graphs)
-        and not envs.VLLM_MOE_SKIP_PADDING
         and p.data_parallel_size > 1
         # The multi-port supervisor sets local size to one per child even
         # when all DP ranks are on the same physical node.
@@ -183,7 +220,7 @@ def validate_config(config, model):
         and model.specialized_decode is None
     ):
         raise ValueError(
-            "Request parallelism requires VLLM_MOE_SKIP_PADDING=0, "
+            "Request parallelism requires "
             "eager mode or breakable PIECEWISE or FULL_AND_PIECEWISE graphs for MLA, "
             "single-node DP+EP, "
             "TP=PP=PCP=DCP=1 and no DBO, LoRA or specialized decode. "
@@ -194,17 +231,9 @@ def validate_config(config, model):
 
 def run_sharded_mlp(mlp, hidden_states, plan):
     from vllm.distributed import get_dp_group
-    from vllm.forward_context import DPMetadata, get_forward_context
 
     group = get_dp_group().device_group
     work = plan.exchange(hidden_states, group, restore=False)
-    ctx = get_forward_context()
-    original = ctx.dp_metadata
-    ctx.dp_metadata = DPMetadata(
-        torch.tensor(plan.counts, dtype=torch.int32, device="cpu")
-    )
-    try:
+    with plan.eager_context():
         output = mlp(work)
-    finally:
-        ctx.dp_metadata = original
     return plan.exchange(output, group, restore=True)
