@@ -9,6 +9,7 @@ back), so `allocate_slots` frees on the processed-token basis:
 `num_computed_tokens - num_in_flight_tokens`.
 """
 
+import pytest
 import torch
 
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -205,7 +206,15 @@ def test_chunked_local_admission_cap_accounts_for_overlapping_batches():
     assert overlapped == 192
 
 
-def test_connector_finish_frees_on_settled_basis():
+@pytest.mark.parametrize(
+    "num_tokens,num_freed",
+    [
+        (NUM_PROMPT_TOKENS, NUM_OUT_OF_WINDOW_BLOCKS),
+        # A P/D decode that recomputes token 94 still reads block 4.
+        (95, 4),
+    ],
+)
+def test_connector_finish_frees_on_settled_basis(num_tokens, num_freed):
     """The out-of-window prune done at request finish, before the block table
     is handed to a KV connector (simple CPU offload / NIXL store), must use the
     same processed-token basis. Otherwise the connector reads/hands off a block
@@ -223,7 +232,7 @@ def test_connector_finish_frees_on_settled_basis():
         ),
     )
     request = create_requests(
-        num_requests=1, num_tokens=NUM_PROMPT_TOKENS, block_size=BLOCK_SIZE
+        num_requests=1, num_tokens=num_tokens, block_size=BLOCK_SIZE
     )[0]
     scheduler.add_request(request)
     req_id = request.request_id
@@ -239,4 +248,4 @@ def test_connector_finish_frees_on_settled_basis():
     # Once the in-flight step settles, the same prune releases them.
     scheduler.update_from_output(out0, _make_model_runner_output(out0))
     scheduler._connector_finished(request)
-    assert _num_null_blocks(scheduler, req_id) == NUM_OUT_OF_WINDOW_BLOCKS
+    assert _num_null_blocks(scheduler, req_id) == num_freed
