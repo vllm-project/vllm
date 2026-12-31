@@ -65,10 +65,14 @@ def ep_mega_moe_enabled(vllm_config: VllmConfig) -> bool:
         return False
     parallel = vllm_config.parallel_config
     # A 128x128 block-FP8 checkpoint also reports `fp8`, and MegaMoE would read
-    # its FP32 block scales as powers of two.
+    # its FP32 block scales as powers of two. Workers keep the block size only on
+    # `quant_config`, which is not resolved yet when selection first runs.
     model_config = vllm_config.model_config
-    quant_cfg = model_config.model_arch_config.quantization_config or {}
-    weight_block_size = quant_cfg.get("weight_block_size")
+    if vllm_config.quant_config is None:
+        quant_cfg = model_config.model_arch_config.quantization_config or {}
+        weight_block_size = quant_cfg.get("weight_block_size")
+    else:
+        weight_block_size = getattr(vllm_config.quant_config, "weight_block_size", None)
     missing = [
         need
         for need, ok in {
