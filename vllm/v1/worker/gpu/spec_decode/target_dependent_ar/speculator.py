@@ -260,6 +260,42 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             )
 
         self.on_prefill_begin(num_reqs)
+        observer = self.execution_observer
+        if not dummy_run and observer is not None and observer.enabled:
+            num_tokens_dispatched = prefill_batch_desc.num_tokens
+            num_reqs_dispatched = prefill_batch_desc.num_reqs or num_reqs
+            draft_buffers: InputBatch | InputBuffers = self.input_buffers
+            draft_is_padding = (
+                input_batch.is_padding[:num_tokens_dispatched]
+                if num_tokens_dispatched <= input_batch.is_padding.shape[0]
+                else None
+            )
+            if self.pcp_manager is not None:
+                draft_buffers, draft_is_padding = (
+                    self.pcp_manager.get_draft_input_buffers(
+                        self.pcp_manager.input_buffers
+                        if prefill_batch_desc.cg_mode == CUDAGraphMode.PIECEWISE
+                        else self.input_buffers,
+                        num_tokens_dispatched,
+                    )
+                )
+            observer.emit_forward_begin(
+                model_role="draft",
+                mode=prefill_batch_desc.cg_mode,
+                phase="draft_prefill",
+                speculative_method=self.method,
+                draft_step=0,
+                num_reqs=num_reqs,
+                valid_rows=num_tokens,
+                total_rows=num_tokens_dispatched,
+                request_ids=tuple(input_batch.req_ids[:num_reqs]),
+                input_ids=draft_buffers.input_ids[:num_tokens_dispatched],
+                inputs_embeds=None,
+                positions=draft_buffers.positions[:num_tokens_dispatched],
+                seq_lens=draft_buffers.seq_lens[:num_reqs_dispatched],
+                query_offsets=draft_buffers.query_start_loc[: num_reqs_dispatched + 1],
+                is_padding=draft_is_padding,
+            )
         if prefill_batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Replay the full graph for draft prefill.
             assert self.prefill_cudagraph_manager is not None
@@ -305,6 +341,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             input_batch.seq_lens_cpu_upper_bound,
             is_profile,
             num_speculative_tokens,
+            dummy_run=dummy_run,
         )
 
         return self.draft_tokens[:num_reqs]

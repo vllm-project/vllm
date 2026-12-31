@@ -216,6 +216,10 @@ def maybe_rocm_profiling_fallback(profile_result: MemoryProfilingResult) -> int 
 if TYPE_CHECKING:
     from vllm.device_allocator.sleep_mode_backend import SleepModeBackend
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
+    from vllm.v1.worker.gpu.execution_observer import (
+        ExecutionObserver,
+        ExecutionObserverHandle,
+    )
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 
@@ -1186,7 +1190,9 @@ class Worker(WorkerBase):
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Warmup forwards record expert load like real ones.
-        with self.model_runner.eplb.suppress():
+        observer = getattr(self.model_runner, "execution_observer", None)
+        observer_ctx = observer.suppress() if observer is not None else nullcontext()
+        with self.model_runner.eplb.suppress(), observer_ctx:
             return self._compile_or_warm_up_model()
 
     def _compile_or_warm_up_model(self) -> CompilationTimes:
@@ -1477,6 +1483,33 @@ class Worker(WorkerBase):
 
     def get_draft_model(self) -> nn.Module | None:
         return self.model_runner.get_draft_model()
+
+    def register_execution_observer(
+        self, observer: "ExecutionObserver"
+    ) -> "ExecutionObserverHandle":
+        """Register an observer for target and draft execution metadata."""
+        model_runner = getattr(self, "model_runner", None)
+        if model_runner is None:
+            raise RuntimeError("Model runner is not initialized yet.")
+        register_fn = getattr(model_runner, "register_execution_observer", None)
+        if register_fn is None:
+            raise NotImplementedError(
+                f"{type(model_runner).__name__} does not support execution observers."
+            )
+        return register_fn(observer)
+
+    def unregister_execution_observer(
+        self,
+        observer_or_handle: "ExecutionObserver | ExecutionObserverHandle",
+    ) -> bool:
+        """Unregister a previously registered execution observer or handle."""
+        model_runner = getattr(self, "model_runner", None)
+        if model_runner is None:
+            return False
+        unregister_fn = getattr(model_runner, "unregister_execution_observer", None)
+        if unregister_fn is None:
+            return False
+        return unregister_fn(observer_or_handle)
 
     def has_resident_draft_config(self) -> bool:
         spec = self.speculative_config

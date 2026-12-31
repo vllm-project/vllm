@@ -109,7 +109,6 @@ class ExtractHiddenStatesSpeculator(DraftModelSpeculator):
             next_prefill_tokens,
             temperature,
             seeds,
-            dummy_run,
             mm_inputs,
             is_profile,
         )
@@ -142,6 +141,25 @@ class ExtractHiddenStatesSpeculator(DraftModelSpeculator):
             name: slot_mappings[name][:num_tokens]
             for name in self.draft_attn_layer_names
         }
+        observer = self.execution_observer
+        if not dummy_run and observer is not None and observer.enabled:
+            observer.emit_forward_begin(
+                model_role="draft",
+                mode=CUDAGraphMode.NONE,
+                phase="draft_extract_hidden_states",
+                speculative_method=self.method,
+                draft_step=0,
+                num_reqs=input_batch.num_reqs,
+                valid_rows=num_tokens,
+                total_rows=num_tokens,
+                request_ids=tuple(input_batch.req_ids),
+                input_ids=None,
+                inputs_embeds=None,
+                positions=input_batch.positions[:num_tokens],
+                seq_lens=input_batch.seq_lens[: input_batch.num_reqs],
+                query_offsets=input_batch.query_start_loc[: input_batch.num_reqs + 1],
+                is_padding=input_batch.is_padding[:num_tokens],
+            )
         with set_forward_context(
             draft_attn_metadata,
             self.vllm_config,
