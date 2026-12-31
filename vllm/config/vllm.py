@@ -4370,10 +4370,24 @@ class VllmConfig:
             # cache), so KV connectors transfer it as usual.
             and not self.cache_config.use_kda_recoverssm
         ):
-            raise ValueError(
-                "--use-replayssm is incompatible with KV connectors "
-                "(P/D disaggregation, KV cache offload)"
+            from vllm.distributed.kv_transfer.kv_connector.factory import (
+                KVConnectorFactory,
             )
+
+            connector_cls = KVConnectorFactory.get_connector_class(
+                self.kv_transfer_config
+            )
+            if not connector_cls.supports_replayssm(self.kv_transfer_config):
+                hint = (
+                    " For --kv-offloading-size with the native backend, set "
+                    "VLLM_USE_SIMPLE_KV_OFFLOAD=1."
+                    if self.kv_transfer_config.has_connector("OffloadingConnector")
+                    else ""
+                )
+                raise ValueError(
+                    "--use-replayssm is not supported by KV connector "
+                    f"{self.kv_transfer_config.kv_connector}.{hint}"
+                )
         return self
 
 
