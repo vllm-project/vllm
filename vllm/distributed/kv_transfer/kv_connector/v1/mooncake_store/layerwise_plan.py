@@ -297,7 +297,7 @@ def from_context(
         prefix = (
             registered(getattr(index, "k_cache", None)) if index is not None else None
         )
-        if prefix is not None and not _builtin(
+        if index is not None and not _builtin(
             index, "models.kimi_k3.nvidia.dsa.KimiK3DSAIndexer"
         ):
             # Registered pointers alone cannot detect two swapped owners.

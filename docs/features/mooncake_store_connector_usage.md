@@ -766,7 +766,7 @@ to compatible deployments. To enable both directions set `kv_role` to
 `kv_both` and set both direction flags to true.
 
 | Option | Default | Behavior |
-|---|---|---|
+| --- | --- | --- |
 | `use_layerwise` | `false` | Opt in to Session transfers. |
 | `layerwise_get` | `true` when enabled | Requires lookup. The connector requests same-step computation and transfers on a background reader. |
 | `layerwise_put` | `true` when enabled | Applies to prefill producers. A consumer without decode saves never writes. |

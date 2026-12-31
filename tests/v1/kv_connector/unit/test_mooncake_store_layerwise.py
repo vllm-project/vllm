@@ -13,9 +13,13 @@ import zmq
 
 from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import worker
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.connector import (
+    MooncakeStoreConnector,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
     ChunkedTokenDatabase,
     MooncakeLookupResult,
+    MooncakeStoreConnectorMetadata,
     MooncakeStoreWorkerMetadata,
     TailKeyBoundary,
 )
@@ -111,7 +115,7 @@ def test_modes_and_capabilities():
         True, False
     )
     with pytest.raises(ValueError, match="expects a boolean"):
-        LayerwiseConfig.parse({"use_layerwise": "tru"})
+        LayerwiseConfig.parse({"use_layerwise": "invalid"})
     with pytest.raises(ValueError, match="Unsupported"):
         LayerwiseConfig.parse(enabled | {"layerwise_prefetch_mode": "demand"})
     cfg = LayerwiseConfig.parse(enabled)
@@ -470,6 +474,8 @@ def test_sync_get_failure_discards_this_output_and_denies_save(monkeypatch, poli
     monkeypatch.setattr(worker, "get_zmq_rpc_path_lookup", lambda _: uri)
     engine = create_scheduler(config, num_blocks=64)
     connector = engine.connector
+    assert isinstance(connector, MooncakeStoreConnector)
+    assert connector.connector_scheduler is not None
     connector.set_xfer_handshake_metadata_pp_aware(
         {(0, 0): Capability((("layer", "layer"),), get=True, put=True)}
     )
@@ -487,6 +493,7 @@ def test_sync_get_failure_discards_this_output_and_denies_save(monkeypatch, poli
             step = task.result(5)
         assert step.has_sync_kv_loads
         meta = step.kv_connector_metadata
+        assert isinstance(meta, MooncakeStoreConnectorMetadata)
         assert meta.verify_id is not None
         load, save = meta.requests
         assert load.load_spec.can_load and not load.can_save
@@ -508,7 +515,9 @@ def test_sync_get_failure_discards_this_output_and_denies_save(monkeypatch, poli
         else:
             assert r.status == RequestStatus.PREEMPTED
         following = engine.schedule()
-        assert following.kv_connector_metadata.decisions == {meta.verify_id: False}
+        decision = following.kv_connector_metadata
+        assert isinstance(decision, MooncakeStoreConnectorMetadata)
+        assert decision.decisions == {meta.verify_id: False}
         assert not following.has_sync_kv_loads
         if policy == "recompute":
             assert following.num_scheduled_tokens[r.request_id] == 48
@@ -524,7 +533,7 @@ def test_unknown_store_outcome_is_fatal(fault):
     )
 
     class Uncertain(Store):
-        def batch_put_from_multi_buffer_ranges(self, *args):
+        def batch_put_from_multi_buffer_ranges(self, keys, addresses, sizes, offsets):
             if fault == "transport":
                 raise OSError("connection lost")
             return [3 if fault == "revoke" else 4]
@@ -822,7 +831,9 @@ def test_failed_get_cannot_requeue_finished_tail(monkeypatch, policy):
         hash_block_size=4,
         scheduler_block_size=16,
     )
+    assert isinstance(engine.connector, MooncakeStoreConnector)
     s = engine.connector.connector_scheduler
+    assert s is not None
     try:
         s.client.lookup = lambda *a, **kw: MooncakeLookupResult(32)
         engine.connector.set_xfer_handshake_metadata_pp_aware(
@@ -832,7 +843,9 @@ def test_failed_get_cannot_requeue_finished_tail(monkeypatch, policy):
         engine.add_request(r)
         first = engine.schedule()
         assert first.has_sync_kv_loads and r.num_computed_tokens == 44
+        assert isinstance(first.kv_connector_metadata, MooncakeStoreConnectorMetadata)
         tx = first.kv_connector_metadata.verify_id
+        assert tx is not None
         result = create_model_runner_output(
             [r],
             token_id=12,
@@ -847,9 +860,9 @@ def test_failed_get_cannot_requeue_finished_tail(monkeypatch, policy):
         assert not s._finished_lookahead_metas
         if policy == "fail":
             assert r.status == RequestStatus.FINISHED_ERROR
-            assert not any(
-                q.can_save for q in engine.schedule().kv_connector_metadata.requests
-            )
+            final = engine.schedule().kv_connector_metadata
+            assert isinstance(final, MooncakeStoreConnectorMetadata)
+            assert not any(q.can_save for q in final.requests)
         else:
             assert r.status == RequestStatus.PREEMPTED
             assert engine.schedule().num_scheduled_tokens[r.request_id] == 32

@@ -3507,7 +3507,8 @@ class MooncakeStoreWorker:
         the explicit shutdown path and `__del__`.
         """
         # A partially constructed worker may not have allocated its lock.
-        with getattr(self, "_close_lock", None) or threading.Lock():
+        lock = getattr(self, "_close_lock", None) or threading.Lock()
+        with lock:
             self._close_store()
 
     def _check_put_session(self) -> None:
