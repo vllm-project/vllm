@@ -2521,7 +2521,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 input_batch, FieldCaptureContext(hidden_states=aux_hidden)
             )
             del aux_hidden
-        # Release the restored PCP tensor before drafting uses the local shard.
+        # Drop both references to the restored PCP hidden states before
+        # drafting. The drafter still owns the rank-local hidden states.
         del hidden_states
 
         num_drafted_tokens_per_req, num_verified_tokens_per_req = (
