@@ -894,8 +894,15 @@ __global__ void hisparse_gather_plan_kernel(
   }
 }
 
+constexpr int kCompactBlockSize = 512;
+constexpr int kCompactWarpsPerBlock = kCompactBlockSize / kWarpSize;
+
 // Copy the compact swap rows produced by the residency resolver.
-__global__ void hisparse_gather_compact_kernel(
+// Active rows (miss_counts[row] > 0) are compacted per 512-row chunk and
+// distributed evenly across all warps in the bounded grid, avoiding idle
+// blocks on sparse MTP plans and straggler bottlenecks on skewed batches.
+__global__ __launch_bounds__(kCompactBlockSize) void
+hisparse_gather_compact_kernel(
     const char* __restrict__ host_cache, char* __restrict__ hot_cache,
     const int32_t* __restrict__ miss_global_indices,
     const int32_t* __restrict__ miss_hot_indices,
@@ -903,19 +910,147 @@ __global__ void hisparse_gather_compact_kernel(
     const int64_t hot_rows, const int64_t row_bytes,
     const int64_t hot_block_stride, const int32_t hot_block_size,
     const int32_t top_k, const int32_t num_rows) {
-  const int NUM_WARPS = blockDim.x / kWarpSize;
-  const int warp_id = threadIdx.x / kWarpSize;
-  const int lane_id = threadIdx.x % kWarpSize;
-  const int col_start = blockIdx.y * NUM_WARPS + warp_id;
-  const int col_stride = gridDim.y * NUM_WARPS;
-  for (int row = blockIdx.x; row < num_rows; row += gridDim.x) {
-    const int miss_count = min(max(miss_counts[row], 0), top_k);
-    const int64_t base = static_cast<int64_t>(row) * top_k;
-    for (int col = col_start; col < miss_count; col += col_stride) {
+  const int tid = threadIdx.x;
+  const int warp_id = tid / kWarpSize;
+  const int lane_id = tid % kWarpSize;
+  const int64_t global_warp =
+      static_cast<int64_t>(blockIdx.x) * kCompactWarpsPerBlock + warp_id;
+  const int64_t total_warps =
+      static_cast<int64_t>(gridDim.x) * kCompactWarpsPerBlock;
+
+  if (num_rows == 1) {
+    const int32_t miss_count = min(max(miss_counts[0], 0), top_k);
+    for (int64_t col = global_warp; col < miss_count; col += total_warps) {
+      load_hot_row_warp(lane_id, host_cache, hot_cache,
+                        miss_global_indices[col], miss_hot_indices[col],
+                        host_rows, hot_rows, row_bytes, hot_block_stride,
+                        hot_block_size);
+    }
+    return;
+  }
+
+  __shared__ int32_t s_active_rows[kCompactBlockSize];
+  __shared__ long long s_prefix[kCompactBlockSize];
+  __shared__ long long s_warp_sums[kCompactWarpsPerBlock];
+  __shared__ int32_t s_warp_active[kCompactWarpsPerBlock];
+  __shared__ int32_t s_num_active;
+  __shared__ long long s_total_misses;
+
+  for (int row_base = 0; row_base < num_rows; row_base += kCompactBlockSize) {
+    const int chunk_rows = min(kCompactBlockSize, num_rows - row_base);
+    if (chunk_rows <= kWarpSize) {
+      // Single-warp fast path for small batches (<= 32 rows).
+      if (warp_id == 0) {
+        const int32_t c =
+            lane_id < chunk_rows
+                ? min(max(miss_counts[row_base + lane_id], 0), top_k)
+                : 0;
+        const unsigned int active_mask = HISPARSE_BALLOT(c > 0);
+        long long pref = c;
+#pragma unroll
+        for (int off = 1; off < kWarpSize; off <<= 1) {
+          const long long n = VLLM_SHFL_UP_SYNC_WIDTH(pref, off, kWarpSize);
+          if (lane_id >= off) pref += n;
+        }
+        if (c > 0) {
+          const unsigned int before = (1u << lane_id) - 1u;
+          const int idx = __popc(active_mask & before);
+          s_active_rows[idx] = row_base + lane_id;
+          s_prefix[idx] = pref;
+        }
+        if (lane_id == kWarpSize - 1) {
+          s_num_active = __popc(active_mask);
+          s_total_misses = pref;
+        }
+      }
+      __syncthreads();
+    } else {
+      const int32_t c =
+          tid < chunk_rows ? min(max(miss_counts[row_base + tid], 0), top_k)
+                           : 0;
+      const unsigned int active_mask = HISPARSE_BALLOT(c > 0);
+      long long pref = c;
+#pragma unroll
+      for (int off = 1; off < kWarpSize; off <<= 1) {
+        const long long n = VLLM_SHFL_UP_SYNC_WIDTH(pref, off, kWarpSize);
+        if (lane_id >= off) pref += n;
+      }
+      if (lane_id == kWarpSize - 1) {
+        s_warp_sums[warp_id] = pref;
+        s_warp_active[warp_id] = __popc(active_mask);
+      }
+      __syncthreads();
+
+      if (warp_id == 0) {
+        const int32_t a0 =
+            lane_id < kCompactWarpsPerBlock ? s_warp_active[lane_id] : 0;
+        const long long m0 =
+            lane_id < kCompactWarpsPerBlock ? s_warp_sums[lane_id] : 0;
+        int32_t a = a0;
+        long long m = m0;
+#pragma unroll
+        for (int off = 1; off < kCompactWarpsPerBlock; off <<= 1) {
+          const int32_t na = VLLM_SHFL_UP_SYNC_WIDTH(a, off, kWarpSize);
+          const long long nm = VLLM_SHFL_UP_SYNC_WIDTH(m, off, kWarpSize);
+          if (lane_id >= off) {
+            a += na;
+            m += nm;
+          }
+        }
+        if (lane_id < kCompactWarpsPerBlock) {
+          s_warp_active[lane_id] = a - a0;
+          s_warp_sums[lane_id] = m - m0;
+        }
+        if (lane_id == kCompactWarpsPerBlock - 1) {
+          s_num_active = a;
+          s_total_misses = m;
+        }
+      }
+      __syncthreads();
+
+      if (s_total_misses > 0 && c > 0) {
+        const unsigned int before = (1u << lane_id) - 1u;
+        const int idx = s_warp_active[warp_id] + __popc(active_mask & before);
+        s_active_rows[idx] = row_base + tid;
+        s_prefix[idx] = s_warp_sums[warp_id] + pref;
+      }
+      __syncthreads();
+    }
+
+    const long long total_misses = s_total_misses;
+    if (total_misses == 0) {
+      if (row_base + kCompactBlockSize < num_rows) __syncthreads();
+      continue;
+    }
+
+    const int32_t num_active = s_num_active;
+    int a_idx = 0;
+    for (long long flat = global_warp; flat < total_misses;
+         flat += total_warps) {
+      if (flat >= s_prefix[a_idx]) {
+        int lo = a_idx + 1;
+        int hi = num_active - 1;
+        while (lo < hi) {
+          const int mid = (lo + hi) >> 1;
+          if (s_prefix[mid] <= flat) {
+            lo = mid + 1;
+          } else {
+            hi = mid;
+          }
+        }
+        a_idx = lo;
+      }
+      const int32_t row = s_active_rows[a_idx];
+      const long long prev = a_idx > 0 ? s_prefix[a_idx - 1] : 0;
+      const int32_t col = static_cast<int32_t>(flat - prev);
+      const int64_t base = static_cast<int64_t>(row) * top_k;
       load_hot_row_warp(lane_id, host_cache, hot_cache,
                         miss_global_indices[base + col],
                         miss_hot_indices[base + col], host_rows, hot_rows,
                         row_bytes, hot_block_stride, hot_block_size);
+    }
+    if (row_base + kCompactBlockSize < num_rows) {
+      __syncthreads();
     }
   }
 }
@@ -1460,11 +1595,14 @@ void hisparse_gather_compact(torch::stable::Tensor const& host_cache,
     return;
   }
 
-  constexpr int kBlockSize = 512;
   constexpr int kTargetBlocks = 64;
-  const int num_chunks = std::min(8, std::max(1, kTargetBlocks / num_rows));
-  // Keep copy occupancy bounded when speculative verification adds more rows.
-  const dim3 grid(std::min(num_rows, kTargetBlocks), num_chunks);
+  // Keep copy occupancy bounded when speculative verification adds more rows,
+  // while letting every launched block share work across active rows.
+  const int64_t max_blocks =
+      (static_cast<int64_t>(num_rows) * top_k + kCompactWarpsPerBlock - 1) /
+      kCompactWarpsPerBlock;
+  const int num_blocks = static_cast<int>(
+      std::min<int64_t>(kTargetBlocks, std::max<int64_t>(1, max_blocks)));
   const int32_t hot_block_size = static_cast<int32_t>(hot_cache.size(1));
   const int64_t hot_rows = hot_cache.size(0) * hot_block_size;
   const int64_t hot_block_stride =
@@ -1472,7 +1610,7 @@ void hisparse_gather_compact(torch::stable::Tensor const& host_cache,
   const torch::stable::accelerator::DeviceGuard device_guard(
       hot_cache.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream();
-  hisparse_gather_compact_kernel<<<grid, kBlockSize, 0, stream>>>(
+  hisparse_gather_compact_kernel<<<num_blocks, kCompactBlockSize, 0, stream>>>(
       host_ptr, static_cast<char*>(hot_cache.mutable_data_ptr()),
       miss_global_indices.const_data_ptr<int32_t>(),
       miss_hot_indices.const_data_ptr<int32_t>(),
