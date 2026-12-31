@@ -157,6 +157,25 @@ def test_unpinned_cpu_to_device_uses_dma() -> None:
     assert engine.config.copy_fn is ops.swap_blocks_batch
 
 
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and cuda_module.HAS_TRITON),
+    reason="Requires NVIDIA CUDA with Triton",
+)
+def test_pinned_whole_block_pages_cpu_to_device_uses_triton() -> None:
+    """Whole-block pages (32-64 KB) still take the Triton path for loads: the
+    DMA batch submit cost scales with descriptor count, while Triton pays a
+    single kernel launch."""
+    runtime = CudaRuntime()
+    for page_sizes in ((32 * 1024,), (64 * 1024,), (32 * 1024, 64 * 1024)):
+        engine = runtime.create_copy_engine(
+            device_to_cpu=False,
+            host_memory_is_pinned=True,
+            page_sizes=page_sizes,
+        )
+        assert isinstance(engine, TorchCopyEngine)
+        assert engine.config.copy_fn is not ops.swap_blocks_batch
+
+
 @pytest.mark.parametrize("confidential", [False, True])
 def test_cuda_runtime_disables_transfer_timing_under_cc(
     monkeypatch: pytest.MonkeyPatch, confidential: bool
