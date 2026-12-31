@@ -3,12 +3,12 @@
 
 from ..rdna3.types import (
     DotConfig,
+    Iu4Config,
     Iu4LdsConfig,
     Iu8KSplitConfig,
+    Iu8WeightLdsConfig,
     PersistentPanelConfig,
     PrefetchActivationLdsConfig,
-    PrefillConfig,
-    PrefillWeightLdsConfig,
     W4A16WmmaConfig,
     WmmaConfig,
 )
@@ -205,14 +205,14 @@ _TILES = {
         ),
         (
             512,
-            PrefillWeightLdsConfig(
-                tiles_m=4,
-                tiles_n=2,
+            Iu8WeightLdsConfig(
+                bm=128,
+                bn=64,
                 waves_m=2,
                 waves_n=2,
                 group_n=8,
-                w_hint=0,
                 k_stage=128,
+                single_segment=True,
             ),
         ),
         (
@@ -713,11 +713,11 @@ def select_schedule(m: int, n: int, k: int, bits: int):
                     w_hint=2,
                 )
             if m >= 512:
-                return PrefillConfig(
-                    tiles_m=4, waves_n=4, lead=1, single_segment=True, extra_smem=32768
+                return Iu4Config(
+                    packed_metadata=True, tiles_m=4, waves_n=4, lead=1, extra_smem=32768
                 )
         if m >= 512 and k >= 1024:
-            return PrefillConfig(tiles_m=3, waves_n=8, lead=2)
+            return Iu4Config(packed_metadata=True, tiles_m=3, waves_n=8, lead=2)
     tiles = 1 if m <= 16 or m == 32 else 2 if m <= 128 else 4
     waves = 1 if m in (32, 64) else (4 if m <= 16 else 8) // split
     return WmmaConfig(tiles_m=tiles, split=split, waves_n=waves, stage_k=64, bits=bits)

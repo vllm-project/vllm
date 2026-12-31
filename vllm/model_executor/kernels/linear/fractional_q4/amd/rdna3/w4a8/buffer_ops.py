@@ -12,6 +12,8 @@ from flydsl._mlir.dialects import llvm
 from ..common import (
     _at,
     _f32,
+    _gep,
+    _load,
     _raw,
     _ty,
     _vec,
@@ -239,3 +241,19 @@ def _run_compiled(key, launch, tensors, dynamic_dims, runtime_args):
     compiled = flyc.compile(launch, *wrapped, *runtime_args)
     if compiled is not None:
         _compiled[key] = compiled
+
+
+def _accumulate_segment(part, total, lds_ptr, base, cells, *, first):
+    """Fold one FP32 segment in order, keeping cold totals in LDS on large tiles."""
+    for cell in range(cells):
+        value = fx.Float32(part[cell])
+        if lds_ptr is not None:
+            ptr = _gep(lds_ptr, base + cell * 128)
+            if not first:
+                value = fx.Float32(_load(ptr, _ty("f32"), 4)) + value
+            llvm.store(_raw(value), ptr, alignment=4)
+        else:
+            if not first:
+                value = fx.Float32(total[cell]) + value
+            total[cell] = value
+        part[cell] = fx.Float32(0)

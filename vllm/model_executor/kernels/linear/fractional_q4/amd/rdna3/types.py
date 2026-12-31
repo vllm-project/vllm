@@ -47,13 +47,6 @@ class Iu8KSplitConfig(_BaseGemmConfig):
 
 
 @dataclass(frozen=True, kw_only=True)
-class PrefillWeightLdsConfig(_BaseGemmConfig):
-    group_n: int = 8
-    w_hint: int = 0
-    k_stage: int = 128
-
-
-@dataclass(frozen=True, kw_only=True)
 class PrefetchActivationLdsConfig:
     rolling: bool = False
     tiles_m: int
@@ -85,25 +78,47 @@ class RegisterSplitConfig:
 
 
 @dataclass(frozen=True, kw_only=True)
-class UnpackedLdsConfig:
+class Iu8WeightLdsConfig:
+    """Double-buffer unpacked UINT8 weights across the wave grid."""
+
     bm: int
     bn: int
     waves_m: int
     waves_n: int
     k_stage: int
     group_n: int
-    w_hint: int
+    single_segment: bool = False
+
+    def __post_init__(self):
+        if (
+            min(self.bm, self.bn, self.waves_m, self.waves_n, self.group_n) < 1
+            or self.k_stage not in (64, 128)
+            or self.bm % (16 * self.waves_m)
+            or self.bn % (16 * self.waves_n)
+            or (self.k_stage // 32 * (self.bn // 16)) % (self.waves_m * self.waves_n)
+            or 2 * self.k_stage * self.bn > 64 * 1024
+        ):
+            raise ValueError("Invalid IU8 weight LDS geometry")
 
 
 @dataclass(frozen=True, kw_only=True)
 class Iu4Config:
+    """One wave per 32 columns. Packed metadata uses activation-first WMMA."""
+
     tiles_m: int
-    waves_m: int
-    tiles_n: int
     waves_n: int
-    band_rows: int
     lead: int
-    w_hint: int
+    packed_metadata: bool = False
+    extra_smem: int = 0
+
+    def __post_init__(self):
+        if (
+            self.tiles_m not in (2, 3, 4)
+            or self.lead not in (1, 2, 3)
+            or self.waves_n not in (4, 8)
+            or (not self.packed_metadata and self.waves_n != 4)
+        ):
+            raise ValueError("Invalid register IU4 geometry")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -132,15 +147,6 @@ class Iu4LdsConfig:
     def tn(self) -> int:
         assert self.bn % (16 * self.waves_n) == 0
         return self.bn // (16 * self.waves_n)
-
-
-@dataclass(frozen=True, kw_only=True)
-class PrefillConfig:
-    tiles_m: int
-    waves_n: int
-    lead: int
-    extra_smem: int = 0
-    single_segment: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -204,14 +210,12 @@ Rdna3Config = (
     DotConfig
     | WmmaConfig
     | Iu8KSplitConfig
-    | PrefillWeightLdsConfig
     | PrefetchActivationLdsConfig
     | PersistentPanelConfig
     | RegisterSplitConfig
-    | UnpackedLdsConfig
+    | Iu8WeightLdsConfig
     | Iu4Config
     | Iu4LdsConfig
-    | PrefillConfig
     | OnePassW4A16Config
     | W4A16WmmaConfig
 )

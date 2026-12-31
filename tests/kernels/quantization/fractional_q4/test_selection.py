@@ -12,7 +12,9 @@ from vllm.model_executor.kernels.linear.fractional_q4.amd.config import (
 from vllm.model_executor.kernels.linear.fractional_q4.amd.dispatch import resolve_arch
 from vllm.model_executor.kernels.linear.fractional_q4.amd.rdna3.types import (
     DotConfig,
+    Iu4Config,
     Iu8KSplitConfig,
+    Iu8WeightLdsConfig,
     PrefetchActivationLdsConfig,
     RegisterSplitConfig,
     W4A16WmmaConfig,
@@ -237,3 +239,19 @@ def test_drafter_weight_policy():
     assert _pick("gfx1151", 64, 10240, 6656, 16) == W4A16WmmaConfig(
         waves_n=4, waves_m=2, tiles_m=2, tiles_n=2, stage_k=64, lds_cap_kb=48
     )
+
+
+def test_strix_w4a8_prefill():
+    assert _pick("gfx1151", 512, 8704, 6656, 8) == Iu8WeightLdsConfig(
+        bm=128, bn=64, waves_m=2, waves_n=2, k_stage=128, group_n=8, single_segment=True
+    )
+    assert _pick("gfx1151", 512, 10240, 6656, 8) == Iu4Config(
+        tiles_m=3, waves_n=8, lead=2, packed_metadata=True
+    )
+
+
+def test_invalid_w4a8_wave_geometry():
+    with pytest.raises(ValueError, match="IU4"):
+        Iu4Config(tiles_m=2, waves_n=8, lead=1)
+    with pytest.raises(ValueError, match="IU8"):
+        Iu8WeightLdsConfig(bm=64, bn=32, waves_m=4, waves_n=2, k_stage=64, group_n=2)

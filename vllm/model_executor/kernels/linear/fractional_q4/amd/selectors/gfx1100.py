@@ -6,11 +6,10 @@ from ..rdna3.types import (
     Iu4Config,
     Iu4LdsConfig,
     Iu8KSplitConfig,
+    Iu8WeightLdsConfig,
     PersistentPanelConfig,
     PrefetchActivationLdsConfig,
-    PrefillConfig,
     RegisterSplitConfig,
-    UnpackedLdsConfig,
     W4A16WmmaConfig,
     WmmaConfig,
 )
@@ -64,48 +63,24 @@ _PINNED_W4 = {
         (
             65,
             255,
-            UnpackedLdsConfig(
-                bm=64, bn=32, waves_m=2, waves_n=2, k_stage=64, group_n=2, w_hint=0
+            Iu8WeightLdsConfig(
+                bm=64, bn=32, waves_m=2, waves_n=2, k_stage=64, group_n=2
             ),
         ),
         (
             256,
             511,
-            Iu4Config(
-                tiles_m=2,
-                waves_m=1,
-                tiles_n=2,
-                waves_n=4,
-                band_rows=256,
-                lead=1,
-                w_hint=0,
-            ),
+            Iu4Config(tiles_m=2, waves_n=4, lead=1),
         ),
         (
             512,
             1023,
-            Iu4Config(
-                tiles_m=4,
-                waves_m=1,
-                tiles_n=2,
-                waves_n=4,
-                band_rows=256,
-                lead=1,
-                w_hint=0,
-            ),
+            Iu4Config(tiles_m=4, waves_n=4, lead=1),
         ),
         (
             1024,
             2048,
-            Iu4Config(
-                tiles_m=4,
-                waves_m=1,
-                tiles_n=2,
-                waves_n=4,
-                band_rows=256,
-                lead=2,
-                w_hint=0,
-            ),
+            Iu4Config(tiles_m=4, waves_n=4, lead=2),
         ),
     ),
     (6656, 19968): (
@@ -113,28 +88,20 @@ _PINNED_W4 = {
         (
             65,
             255,
-            UnpackedLdsConfig(
-                bm=64, bn=32, waves_m=2, waves_n=2, k_stage=64, group_n=2, w_hint=0
+            Iu8WeightLdsConfig(
+                bm=64, bn=32, waves_m=2, waves_n=2, k_stage=64, group_n=2
             ),
         ),
         (
             512,
             1023,
-            Iu4Config(
-                tiles_m=4,
-                waves_m=1,
-                tiles_n=2,
-                waves_n=4,
-                band_rows=256,
-                lead=2,
-                w_hint=0,
-            ),
+            Iu4Config(tiles_m=4, waves_n=4, lead=2),
         ),
         (
             1024,
             2048,
-            UnpackedLdsConfig(
-                bm=128, bn=128, waves_m=4, waves_n=4, k_stage=64, group_n=4, w_hint=0
+            Iu8WeightLdsConfig(
+                bm=128, bn=128, waves_m=4, waves_n=4, k_stage=64, group_n=4
             ),
         ),
     ),
@@ -143,42 +110,26 @@ _PINNED_W4 = {
         (
             33,
             64,
-            UnpackedLdsConfig(
-                bm=64, bn=64, waves_m=2, waves_n=4, k_stage=64, group_n=2, w_hint=0
+            Iu8WeightLdsConfig(
+                bm=64, bn=64, waves_m=2, waves_n=4, k_stage=64, group_n=2
             ),
         ),
         (
             65,
             255,
-            UnpackedLdsConfig(
-                bm=128, bn=64, waves_m=4, waves_n=4, k_stage=128, group_n=4, w_hint=0
+            Iu8WeightLdsConfig(
+                bm=128, bn=64, waves_m=4, waves_n=4, k_stage=128, group_n=4
             ),
         ),
         (
             256,
             1023,
-            Iu4Config(
-                tiles_m=4,
-                waves_m=1,
-                tiles_n=2,
-                waves_n=4,
-                band_rows=256,
-                lead=1,
-                w_hint=0,
-            ),
+            Iu4Config(tiles_m=4, waves_n=4, lead=1),
         ),
         (
             1024,
             2048,
-            Iu4Config(
-                tiles_m=4,
-                waves_m=1,
-                tiles_n=2,
-                waves_n=4,
-                band_rows=256,
-                lead=2,
-                w_hint=0,
-            ),
+            Iu4Config(tiles_m=4, waves_n=4, lead=2),
         ),
     ),
     (39936, 6656): (
@@ -191,35 +142,27 @@ _PINNED_W4 = {
         (
             33,
             64,
-            UnpackedLdsConfig(
-                bm=64, bn=128, waves_m=2, waves_n=4, k_stage=64, group_n=2, w_hint=0
+            Iu8WeightLdsConfig(
+                bm=64, bn=128, waves_m=2, waves_n=4, k_stage=64, group_n=2
             ),
         ),
         (
             65,
             255,
-            UnpackedLdsConfig(
-                bm=128, bn=128, waves_m=4, waves_n=4, k_stage=64, group_n=4, w_hint=0
+            Iu8WeightLdsConfig(
+                bm=128, bn=128, waves_m=4, waves_n=4, k_stage=64, group_n=4
             ),
         ),
         (
             256,
             511,
-            Iu4Config(
-                tiles_m=4,
-                waves_m=1,
-                tiles_n=2,
-                waves_n=4,
-                band_rows=256,
-                lead=1,
-                w_hint=0,
-            ),
+            Iu4Config(tiles_m=4, waves_n=4, lead=1),
         ),
         (
             512,
             2048,
-            UnpackedLdsConfig(
-                bm=128, bn=128, waves_m=4, waves_n=4, k_stage=64, group_n=4, w_hint=0
+            Iu8WeightLdsConfig(
+                bm=128, bn=128, waves_m=4, waves_n=4, k_stage=64, group_n=4
             ),
         ),
     ),
@@ -237,15 +180,15 @@ _PINNED_W4 = {
         (
             33,
             64,
-            UnpackedLdsConfig(
-                bm=64, bn=128, waves_m=2, waves_n=4, k_stage=64, group_n=2, w_hint=0
+            Iu8WeightLdsConfig(
+                bm=64, bn=128, waves_m=2, waves_n=4, k_stage=64, group_n=2
             ),
         ),
         (
             65,
             255,
-            UnpackedLdsConfig(
-                bm=128, bn=128, waves_m=4, waves_n=4, k_stage=64, group_n=4, w_hint=0
+            Iu8WeightLdsConfig(
+                bm=128, bn=128, waves_m=4, waves_n=4, k_stage=64, group_n=4
             ),
         ),
     ),
@@ -255,34 +198,18 @@ _PINNED_W4 = {
         (
             256,
             511,
-            Iu4Config(
-                tiles_m=3,
-                waves_m=1,
-                tiles_n=2,
-                waves_n=4,
-                band_rows=256,
-                lead=2,
-                w_hint=0,
-            ),
+            Iu4Config(tiles_m=3, waves_n=4, lead=2),
         ),
         (
             512,
             1023,
-            Iu4Config(
-                tiles_m=4,
-                waves_m=1,
-                tiles_n=2,
-                waves_n=4,
-                band_rows=256,
-                lead=2,
-                w_hint=0,
-            ),
+            Iu4Config(tiles_m=4, waves_n=4, lead=2),
         ),
         (
             1024,
             2048,
-            UnpackedLdsConfig(
-                bm=128, bn=128, waves_m=4, waves_n=4, k_stage=64, group_n=4, w_hint=0
+            Iu8WeightLdsConfig(
+                bm=128, bn=128, waves_m=4, waves_n=4, k_stage=64, group_n=4
             ),
         ),
     ),
@@ -292,21 +219,13 @@ _PINNED_W4 = {
         (
             256,
             1023,
-            Iu4Config(
-                tiles_m=2,
-                waves_m=1,
-                tiles_n=2,
-                waves_n=4,
-                band_rows=256,
-                lead=2,
-                w_hint=0,
-            ),
+            Iu4Config(tiles_m=2, waves_n=4, lead=2),
         ),
         (
             1024,
             2048,
-            UnpackedLdsConfig(
-                bm=128, bn=128, waves_m=4, waves_n=4, k_stage=64, group_n=4, w_hint=0
+            Iu8WeightLdsConfig(
+                bm=128, bn=128, waves_m=4, waves_n=4, k_stage=64, group_n=4
             ),
         ),
     ),
@@ -316,41 +235,17 @@ _PINNED_W4 = {
         (
             65,
             511,
-            Iu4Config(
-                tiles_m=2,
-                waves_m=1,
-                tiles_n=2,
-                waves_n=4,
-                band_rows=256,
-                lead=1,
-                w_hint=0,
-            ),
+            Iu4Config(tiles_m=2, waves_n=4, lead=1),
         ),
         (
             512,
             1023,
-            Iu4Config(
-                tiles_m=2,
-                waves_m=1,
-                tiles_n=2,
-                waves_n=4,
-                band_rows=256,
-                lead=2,
-                w_hint=0,
-            ),
+            Iu4Config(tiles_m=2, waves_n=4, lead=2),
         ),
         (
             1024,
             2048,
-            Iu4Config(
-                tiles_m=4,
-                waves_m=1,
-                tiles_n=2,
-                waves_n=4,
-                band_rows=256,
-                lead=2,
-                w_hint=0,
-            ),
+            Iu4Config(tiles_m=4, waves_n=4, lead=2),
         ),
     ),
     (6656, 2048): (
@@ -358,42 +253,26 @@ _PINNED_W4 = {
         (
             33,
             64,
-            UnpackedLdsConfig(
-                bm=64, bn=64, waves_m=2, waves_n=4, k_stage=64, group_n=2, w_hint=0
+            Iu8WeightLdsConfig(
+                bm=64, bn=64, waves_m=2, waves_n=4, k_stage=64, group_n=2
             ),
         ),
         (
             65,
             255,
-            UnpackedLdsConfig(
-                bm=64, bn=32, waves_m=2, waves_n=2, k_stage=64, group_n=2, w_hint=0
+            Iu8WeightLdsConfig(
+                bm=64, bn=32, waves_m=2, waves_n=2, k_stage=64, group_n=2
             ),
         ),
         (
             512,
             1023,
-            Iu4Config(
-                tiles_m=3,
-                waves_m=1,
-                tiles_n=2,
-                waves_n=4,
-                band_rows=256,
-                lead=2,
-                w_hint=0,
-            ),
+            Iu4Config(tiles_m=3, waves_n=4, lead=2),
         ),
         (
             1024,
             2048,
-            Iu4Config(
-                tiles_m=4,
-                waves_m=1,
-                tiles_n=2,
-                waves_n=4,
-                band_rows=256,
-                lead=2,
-                w_hint=0,
-            ),
+            Iu4Config(tiles_m=4, waves_n=4, lead=2),
         ),
     ),
     (6656, 9984): (
@@ -401,22 +280,14 @@ _PINNED_W4 = {
         (
             65,
             255,
-            UnpackedLdsConfig(
-                bm=64, bn=32, waves_m=2, waves_n=2, k_stage=64, group_n=2, w_hint=0
+            Iu8WeightLdsConfig(
+                bm=64, bn=32, waves_m=2, waves_n=2, k_stage=64, group_n=2
             ),
         ),
         (
             256,
             511,
-            Iu4Config(
-                tiles_m=2,
-                waves_m=1,
-                tiles_n=2,
-                waves_n=4,
-                band_rows=256,
-                lead=1,
-                w_hint=0,
-            ),
+            Iu4Config(tiles_m=2, waves_n=4, lead=1),
         ),
     ),
     (19968, 6656): (
@@ -429,41 +300,25 @@ _PINNED_W4 = {
         (
             33,
             64,
-            UnpackedLdsConfig(
-                bm=64, bn=128, waves_m=2, waves_n=4, k_stage=64, group_n=2, w_hint=0
+            Iu8WeightLdsConfig(
+                bm=64, bn=128, waves_m=2, waves_n=4, k_stage=64, group_n=2
             ),
         ),
         (
             65,
             255,
-            Iu4Config(
-                tiles_m=2,
-                waves_m=1,
-                tiles_n=2,
-                waves_n=4,
-                band_rows=256,
-                lead=1,
-                w_hint=0,
-            ),
+            Iu4Config(tiles_m=2, waves_n=4, lead=1),
         ),
         (
             256,
             1023,
-            Iu4Config(
-                tiles_m=4,
-                waves_m=1,
-                tiles_n=2,
-                waves_n=4,
-                band_rows=256,
-                lead=2,
-                w_hint=0,
-            ),
+            Iu4Config(tiles_m=4, waves_n=4, lead=2),
         ),
         (
             1024,
             2048,
-            UnpackedLdsConfig(
-                bm=128, bn=128, waves_m=4, waves_n=4, k_stage=64, group_n=4, w_hint=0
+            Iu8WeightLdsConfig(
+                bm=128, bn=128, waves_m=4, waves_n=4, k_stage=64, group_n=4
             ),
         ),
     ),
@@ -477,8 +332,8 @@ _PINNED_W4 = {
         (
             33,
             255,
-            UnpackedLdsConfig(
-                bm=64, bn=128, waves_m=2, waves_n=4, k_stage=64, group_n=2, w_hint=0
+            Iu8WeightLdsConfig(
+                bm=64, bn=128, waves_m=2, waves_n=4, k_stage=64, group_n=2
             ),
         ),
     ),
@@ -520,19 +375,19 @@ def _pick_w4a8(m, n, k):
     if pinned := _pick_pinned_w4a8(m, n, k):
         return pinned
     if (n, k) == (6656, 19968) and 256 <= m < 512:
-        return PrefillConfig(tiles_m=2, waves_n=4, lead=2)
+        return Iu4Config(packed_metadata=True, tiles_m=2, waves_n=4, lead=2)
     if m > 2048 and (tile := _LARGE_PREFILL.get((n, k))):
         return tile
     if m >= 512 and k >= 1024:
-        return PrefillConfig(tiles_m=3, waves_n=8, lead=2)
+        return Iu4Config(packed_metadata=True, tiles_m=3, waves_n=8, lead=2)
     return None
 
 
 _LARGE_PREFILL = {
-    (8704, 6656): PrefillConfig(tiles_m=3, waves_n=4, lead=2),
-    (6656, 4096): PrefillConfig(tiles_m=3, waves_n=4, lead=2),
-    (39936, 6656): PrefillConfig(tiles_m=3, waves_n=8, lead=3),
-    (6656, 19968): PrefillConfig(tiles_m=4, waves_n=4, lead=2),
+    (8704, 6656): Iu4Config(packed_metadata=True, tiles_m=3, waves_n=4, lead=2),
+    (6656, 4096): Iu4Config(packed_metadata=True, tiles_m=3, waves_n=4, lead=2),
+    (39936, 6656): Iu4Config(packed_metadata=True, tiles_m=3, waves_n=8, lead=3),
+    (6656, 19968): Iu4Config(packed_metadata=True, tiles_m=4, waves_n=4, lead=2),
 }
 
 

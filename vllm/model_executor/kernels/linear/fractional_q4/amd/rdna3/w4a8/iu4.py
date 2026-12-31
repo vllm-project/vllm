@@ -1,6 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Register IU4 WMMA over signed high and unsigned low INT8 planes.
+
+A wave either owns 32 columns and reads packed sums and scales alongside
+the activation planes, or swaps WMMA operands to broadcast weight factors
+and coalesce the output through LDS. Both use the same K32 prefetch queue.
+"""
+
 from __future__ import annotations
+
+import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -10,6 +19,8 @@ from flydsl._mlir.dialects import llvm
 from ..common import (
     GROUP,
     _at,
+    _base,
+    _f32,
     _fma,
     _gep,
     _lds_barrier,
@@ -21,15 +32,16 @@ from ..common import (
     _uniform,
     _vec,
 )
+from ..types import Iu4Config
 from .buffer_ops import (
     _MAGIC,
     _MAGIC_BITS,
+    _accumulate_segment,
     _buf_load_i32,
     _buf_load_v4,
     _buf_ptr,
     _buf_rsrc,
     _buf_store_v4,
-    _builders,
     _load_v4_list,
     _map8_i32,
     _pair_v2,
@@ -46,51 +58,29 @@ from .buffer_ops import (
 from .planes import planes
 
 
-def _get_w4a8_iu4_launcher(
-    k: int,
-    tiles_m: int,
-    tiles_n: int,
-    waves_m: int,
-    waves_n: int,
-    lead: int,
-    seg_parts: int,
-    w_hint: int,
-):
-    """A/B-swapped `v_wmma_i32_16x16x16_iu4` W4A8 (`0` K-loop LDS/barriers/unpack)."""
-    key = (
-        "gfx11_w4a8_iu4",
-        k,
-        tiles_m,
-        tiles_n,
-        waves_m,
-        waves_n,
-        lead,
-        seg_parts,
-        w_hint,
-    )
-    if key in _builders:
-        return _builders[key]
+def _iu4(a, b, acc, signed):
+    op = fx.rocdl.wmma_i32_16x16x16_iu4_
+    return op(_vec(8, "i32"), a, b, acc, sign_a=signed, sign_b=False, clamp=False)
 
-    assert tiles_m in (2, 3, 4)
-    assert tiles_n in (1, 2)
-    assert waves_m in (1, 2)
-    assert waves_n in (2, 4, 8)
-    assert lead in (1, 2)
-    assert seg_parts in (1, 4)
 
+@functools.cache
+def _build_iu4(k: int, cfg: Iu4Config, seg_parts: int, packed_n: int):
+    packed = cfg.packed_metadata
+    tiles_m, waves_n, lead = cfg.tiles_m, cfg.waves_n, cfg.lead
+    tiles_n = 2
     groups = k // GROUP
     ends = _segment_ends(seg_parts, groups)
-    WAVES = waves_m * waves_n
+    WAVES = waves_n
     THREADS = 32 * WAVES
-    BM_WAVE = 16 * tiles_m
-    BM = BM_WAVE * waves_m
+    BM = 16 * tiles_m
     BLOCKS = 8
-    STAGES = 16
+    STAGES = 2 * BLOCKS
     CELLS = tiles_m * tiles_n * 8
 
     EP_LDS_BYTES = WAVES * 512
     TOTAL_IN_LDS = (
-        seg_parts > 1
+        (not packed or tiles_m == 4)
+        and seg_parts > 1
         and (tiles_m * tiles_n >= 6)
         and (WAVES * CELLS * 32 * 4 <= 64 * 1024)
     )
@@ -101,8 +91,8 @@ def _get_w4a8_iu4_launcher(
     LDS_DW = LDS_BYTES // 4
 
     kname = (
-        f"gfx11_w4a8_iu4_k{k}_tm{tiles_m}_tn{tiles_n}_w{waves_m}x{waves_n}"
-        f"_l{lead}_s{seg_parts}_h{w_hint}"
+        f"gfx11_w4a8_iu4_k{k}_tm{tiles_m}_tn{tiles_n}_w{waves_n}"
+        f"_packed{packed_n}_l{lead}_s{seg_parts}"
     )
 
     @flyc.kernel(name=kname, known_block_size=[THREADS, 1, 1])
@@ -120,104 +110,167 @@ def _get_w4a8_iu4_launcher(
         grid_m: fx.Int32,
         grid_n: fx.Int32,
     ):
-        qp_rsrc = _buf_rsrc(qp)
-        xs_rsrc = _buf_rsrc(xs)
-        sx_rsrc = _buf_rsrc(sx)
-        qw_rsrc = _buf_rsrc(qw)
-        ws_ptr = _buf_ptr(ws)
-        of_ptr = _buf_ptr(off)
-        y_rsrc = _buf_rsrc(y)
+        if fx.const_expr(not packed or TOTAL_IN_LDS):
+            shared = fx.SharedAllocator()
+            lds_arr = shared.allocate(fx.Array[fx.Int32, LDS_DW, 16]).peek()
+            lds_ptr = fx.to_llvm_ptr(lds_arr.ptr)
 
-        shared = fx.SharedAllocator()
-        lds_arr = shared.allocate(fx.Array[fx.Int32, LDS_DW, 16]).peek()
-        lds_ptr = fx.to_llvm_ptr(lds_arr.ptr)
+        if fx.const_expr(packed):
+            # A=X, B=W. Each lane owns a column, so the packed FP32
+            # metadata supplies eight row sums to each half-wave.
+            R = tiles_m * 16
+            n = packed_n
+            m = fx.Uint32(_raw(m))
+            bands = fx.Uint32(_raw(bands))
+            rows = (m + (R - 1)) // R
+            cols = fx.ceildiv(n, 32 * waves_n).value
+            block = fx.Uint32(fx.block_idx.x)
+            band = block // (bands * cols)
+            first = band * bands
+            # The last band can be narrower.
+            width = _min(bands, rows - first)
+            rest = block - first * cols
+            row_block = first + rest % width
+            wave = _uniform(fx.Uint32(fx.thread_idx.x) // 32)
+            tile = rest // width * waves_n + wave
+            tile_ok = tile < n // 32
+            tile = _min(tile, fx.Uint32(n // 32 - 1))
+            lane = fx.Uint32(fx.thread_idx.x) % 32
+            line, half = lane % 16, lane // 16
 
-        m_u = fx.Uint32(_raw(m))
-        n_u = fx.Uint32(_raw(n))
-        bands_u = fx.Uint32(_raw(bands))
-        gm_u = fx.Uint32(_raw(grid_m))
-        gn_u = fx.Uint32(_raw(grid_n))
-        last_row = m_u - 1
-        last_tile16 = ((m_u + 15) >> 4) - 1
-        max_tiles16 = n_u >> 4
+            codes = [
+                _gep(_gep(_base(qw), tile * (16 * k)), line * 16 + col * 256)
+                for col in fx.range_constexpr(2)
+            ]
+            # Clamp incomplete workgroups to the last activation tile.
+            last_tile = (m + 15) // 16 - 1
+            row_tiles = [
+                _min(row_block * tiles_m + row, last_tile)
+                for row in fx.range_constexpr(tiles_m)
+            ]
+            acts = [
+                _gep(_gep(_base(qp), row * (16 * k)), line * 16) for row in row_tiles
+            ]
+            sums = [
+                _gep(_gep(_base(xs), row * ((groups + 1) * 64)), half * 32)
+                for row in row_tiles
+            ]
+            factors = [
+                _gep(_gep(_base(t), tile * (groups * 64)), line * 2 + col * 32)
+                for t in (ws, off)
+                for col in fx.range_constexpr(2)
+            ]
 
-        pid = fx.Uint32(fx.block_idx.x)
-        band_id = pid // (bands_u * gn_u)
-        first_m = band_id * bands_u
-        width_m = _min(bands_u, gm_u - first_m)
-        rest = pid - first_m * gn_u
-        blk_m = _uniform(first_m + rest % width_m)
-        blk_n = _uniform(rest // width_m)
+            def fetch_stage(group, stage):
+                """Act tiles, then weight tiles, of one K32 block and plane.
 
-        tid = fx.Uint32(fx.thread_idx.x)
-        lane = tid & 31
-        sub = lane & 15
-        half = lane >> 4
-        odd = _raw(half == 1)
-        wave = _uniform(tid >> 5)
-        wm = _uniform(wave // waves_n) if fx.const_expr(waves_m > 1) else fx.Uint32(0)
-        wn = _uniform(wave % waves_n)
+                One group is 4,096 bytes per 16-row tile and per 32-column strip.
+                """
+                plane, index = stage // BLOCKS, stage % BLOCKS
+                at = group * 4096
+                return [
+                    _load(
+                        _gep(_gep(p, at), index * 512 + plane * 256), _vec(4, "i32"), 16
+                    )
+                    for p in acts
+                ] + [
+                    _load(_gep(_gep(p, at), index * 512), _vec(4, "i32"), 16)
+                    for p in codes
+                ]
 
-        row0_wave = blk_m * BM + wm * BM_WAVE
-        row_tile_0 = blk_m * (waves_m * tiles_m) + wm * tiles_m
-        col_tile_0 = blk_n * (waves_n * tiles_n) + wn * tiles_n
+        else:
+            # A=W, B=X. Each lane owns a row and reads its INT32 sum directly.
+            qp_rsrc = _buf_rsrc(qp)
+            xs_rsrc = _buf_rsrc(xs)
+            sx_rsrc = _buf_rsrc(sx)
+            qw_rsrc = _buf_rsrc(qw)
+            ws_ptr = _buf_ptr(ws)
+            of_ptr = _buf_ptr(off)
+            y_rsrc = _buf_rsrc(y)
 
-        qp_soffs = [
-            _uniform(_min(row_tile_0 + r, last_tile16) * (16 * k))
-            for r in fx.range_constexpr(tiles_m)
-        ]
-        w_soffs = []
-        f_dws = []
-        out_tiles = []
-        tile_oks = []
-        for j in fx.range_constexpr(tiles_n):
-            raw_t = col_tile_0 + j
-            tile_oks.append(raw_t < max_tiles16)
-            safe_t = _min(raw_t, max_tiles16 - 1)
-            out_tiles.append(safe_t)
-            st32 = safe_t >> 1
-            sb16 = safe_t & 1
-            w_soffs.append(_uniform(st32 * (16 * k) + sb16 * 256))
-            f_dws.append(_uniform_i32(st32 * (groups * 16) + sb16 * 8))
+            m_u = fx.Uint32(_raw(m))
+            n_u = fx.Uint32(_raw(n))
+            bands_u = fx.Uint32(_raw(bands))
+            gm_u = fx.Uint32(_raw(grid_m))
+            gn_u = fx.Uint32(_raw(grid_n))
+            last_row = m_u - 1
+            last_tile16 = ((m_u + 15) >> 4) - 1
+            max_tiles16 = n_u >> 4
 
-        voff16 = sub * 16
-        sx_voffs = [
-            _min(row0_wave + r * 16 + sub, last_row) * (groups * 4)
-            for r in fx.range_constexpr(tiles_m)
-        ]
+            pid = fx.Uint32(fx.block_idx.x)
+            band_id = pid // (bands_u * gn_u)
+            first_m = band_id * bands_u
+            width_m = _min(bands_u, gm_u - first_m)
+            rest = pid - first_m * gn_u
+            blk_m = _uniform(first_m + rest % width_m)
+            blk_n = _uniform(rest // width_m)
 
-        def fetch_stage(g_u, stage_idx: int):
-            plane = stage_idx // BLOCKS
-            b32 = stage_idx % BLOCKS
-            x_stage = _uniform(g_u * 4096 + (b32 * 512 + plane * 256))
-            w_stage = _uniform(g_u * 4096 + b32 * 512)
-            a_vecs = [
-                _buf_load_v4(qp_rsrc, voff16, qp_soffs[r] + x_stage, 0)
+            tid = fx.Uint32(fx.thread_idx.x)
+            lane = tid & 31
+            sub = lane & 15
+            half = lane >> 4
+            odd = _raw(half == 1)
+            wave = _uniform(tid >> 5)
+            row0_wave = blk_m * BM
+            row_tile_0 = blk_m * tiles_m
+            col_tile_0 = (blk_n * waves_n + wave) * tiles_n
+
+            qp_soffs = [
+                _uniform(_min(row_tile_0 + r, last_tile16) * (16 * k))
                 for r in fx.range_constexpr(tiles_m)
             ]
-            w_vecs = [
-                _buf_load_v4(qw_rsrc, voff16, w_soffs[j] + w_stage, w_hint)
-                for j in fx.range_constexpr(tiles_n)
-            ]
-            return a_vecs + w_vecs
-
-        def fetch_f(g_u):
-            g_dw = fx.Int32(_raw(g_u)) * 16
-            ws_list, of_list = [], []
+            w_soffs = []
+            f_dws = []
+            out_tiles = []
+            tile_oks = []
             for j in fx.range_constexpr(tiles_n):
-                ws_j, of_j = _sload_f_pair(
-                    ws_ptr, of_ptr, _uniform_i32(f_dws[j] + g_dw)
-                )
-                ws_list.append(ws_j)
-                of_list.append(of_j)
-            return ws_list, of_list
+                raw_t = col_tile_0 + j
+                tile_oks.append(raw_t < max_tiles16)
+                safe_t = _min(raw_t, max_tiles16 - 1)
+                out_tiles.append(safe_t)
+                st32 = safe_t >> 1
+                sb16 = safe_t & 1
+                w_soffs.append(_uniform(st32 * (16 * k) + sb16 * 256))
+                f_dws.append(_uniform_i32(st32 * (groups * 16) + sb16 * 8))
 
-        def fetch_sx(g_u):
-            soff = g_u * 4
-            return [
-                _buf_load_i32(sx_rsrc, sx_voffs[r], soff, 0)
+            voff16 = sub * 16
+            sx_voffs = [
+                _min(row0_wave + r * 16 + sub, last_row) * (groups * 4)
                 for r in fx.range_constexpr(tiles_m)
             ]
+
+            def fetch_stage(g_u, stage_idx: int):
+                plane = stage_idx // BLOCKS
+                b32 = stage_idx % BLOCKS
+                x_stage = _uniform(g_u * 4096 + (b32 * 512 + plane * 256))
+                w_stage = _uniform(g_u * 4096 + b32 * 512)
+                a_vecs = [
+                    _buf_load_v4(qp_rsrc, voff16, qp_soffs[r] + x_stage, 0)
+                    for r in fx.range_constexpr(tiles_m)
+                ]
+                w_vecs = [
+                    _buf_load_v4(qw_rsrc, voff16, w_soffs[j] + w_stage, 0)
+                    for j in fx.range_constexpr(tiles_n)
+                ]
+                return a_vecs + w_vecs
+
+            def fetch_f(g_u):
+                g_dw = fx.Int32(_raw(g_u)) * 16
+                ws_list, of_list = [], []
+                for j in fx.range_constexpr(tiles_n):
+                    ws_j, of_j = _sload_f_pair(
+                        ws_ptr, of_ptr, _uniform_i32(f_dws[j] + g_dw)
+                    )
+                    ws_list.append(ws_j)
+                    of_list.append(of_j)
+                return ws_list, of_list
+
+            def fetch_sx(g_u):
+                soff = g_u * 4
+                return [
+                    _buf_load_i32(sx_rsrc, sx_voffs[r], soff, 0)
+                    for r in fx.range_constexpr(tiles_m)
+                ]
 
         part = fx.make_rmem_tensor(CELLS, fx.Float32)
         total = fx.make_rmem_tensor(CELLS if USE_TOTAL_RMEM else 1, fx.Float32)
@@ -242,7 +295,10 @@ def _get_w4a8_iu4_launcher(
             waiting = [
                 _load_v4_list(queue, slot * WORDS, N_VECS) for slot in range(lead)
             ]
-            ws_cur, of_cur = fetch_f(g_u)
+            if fx.const_expr(packed):
+                fs = [_f32(_load(_gep(p, g_u * 64), _ty("f16"), 2)) for p in factors]
+            else:
+                ws_cur, of_cur = fetch_f(g_u)
 
             acc = [
                 [_zeros_v8_i32() for _ in fx.range_constexpr(tiles_n)]
@@ -258,7 +314,7 @@ def _get_w4a8_iu4_launcher(
                                 acc[r][j], lambda v: (v << 4) + fx.Uint32(_MAGIC_BITS)
                             )
 
-                if fx.const_expr(stage == STAGES - 2):
+                if fx.const_expr(not packed and stage == STAGES - 2):
                     sx_cur = fetch_sx(g_u)
 
                 ahead = stage + lead
@@ -266,8 +322,17 @@ def _get_w4a8_iu4_launcher(
                     waiting.append(fetch_stage(g_u, ahead))
                 else:
                     waiting.append(fetch_stage(g_nxt, ahead - STAGES))
-                fx.rocdl.sched_barrier(0)
-
+                if fx.const_expr(packed):
+                    if fx.const_expr(stage == STAGES - 2):
+                        xsums = [
+                            [
+                                _load(_gep(p, g_u * 64 + 16 * i), _vec(4, "f32"), 16)
+                                for i in fx.range_constexpr(2)
+                            ]
+                            for p in sums
+                        ]
+                else:
+                    fx.rocdl.sched_barrier(0)
                 now = waiting.pop(0)
                 a_now = now[:tiles_m]
                 w_now = now[tiles_m:]
@@ -277,73 +342,61 @@ def _get_w4a8_iu4_launcher(
                     for r in fx.range_constexpr(tiles_m):
                         xb_p = _pair_v2(a_now[r], t)
                         for j in fx.range_constexpr(tiles_n):
-                            acc[r][j] = _wmma_iu4_wx(w_ps[j], xb_p, acc[r][j], signed_x)
+                            if fx.const_expr(packed):
+                                acc[r][j] = _iu4(xb_p, w_ps[j], acc[r][j], signed_x)
+                            else:
+                                acc[r][j] = _wmma_iu4_wx(
+                                    w_ps[j], xb_p, acc[r][j], signed_x
+                                )
                 fx.rocdl.sched_barrier(0)
 
             for slot in fx.range_constexpr(lead):
                 _save_v4_list(queue, slot * WORDS, waiting[slot])
 
-            sx_f = [
-                fx.Float32(llvm.sitofp(_ty("f32"), sx_cur[r]))
-                for r in fx.range_constexpr(tiles_m)
-            ]
-            for j in fx.range_constexpr(tiles_n):
-                for v in fx.range_constexpr(8):
-                    w_sc = _select_f16_from_word(ws_cur[j][v], odd)
-                    z_of = _select_f16_from_word(of_cur[j][v], odd)
-                    for r in fx.range_constexpr(tiles_m):
-                        cell = (r * tiles_n + j) * 8 + v
-                        dot_f = fx.Float32(
-                            llvm.bitcast(_ty("f32"), _at(acc[r][j], v))
-                        ) - fx.Float32(_MAGIC)
-                        part[cell] = _fma(
-                            w_sc, _fma(z_of, sx_f[r], dot_f), fx.Float32(part[cell])
-                        )
+            if fx.const_expr(packed):
+                for row in fx.range_constexpr(tiles_m):
+                    for col in fx.range_constexpr(2):
+                        scale, offset = fs[col], fs[2 + col]
+                        for v in fx.range_constexpr(8):
+                            word = llvm.bitcast(_ty("f32"), _at(acc[row][col], v))
+                            dot = fx.Float32(word) - fx.Float32(_MAGIC)
+                            sum_x = fx.Float32(_at(xsums[row][v // 4], v % 4))
+                            cell = (row * 2 + col) * 8 + v
+                            part[cell] = _fma(
+                                scale, _fma(offset, sum_x, dot), part[cell]
+                            )
+            else:
+                sx_f = [
+                    fx.Float32(llvm.sitofp(_ty("f32"), sx_cur[r]))
+                    for r in fx.range_constexpr(tiles_m)
+                ]
+                for j in fx.range_constexpr(tiles_n):
+                    for v in fx.range_constexpr(8):
+                        w_sc = _select_f16_from_word(ws_cur[j][v], odd)
+                        z_of = _select_f16_from_word(of_cur[j][v], odd)
+                        for r in fx.range_constexpr(tiles_m):
+                            cell = (r * tiles_n + j) * 8 + v
+                            dot_f = fx.Float32(
+                                llvm.bitcast(_ty("f32"), _at(acc[r][j], v))
+                            ) - fx.Float32(_MAGIC)
+                            part[cell] = _fma(
+                                w_sc, _fma(z_of, sx_f[r], dot_f), fx.Float32(part[cell])
+                            )
 
             if fx.const_expr(len(ends) > 1):
-                if fx.const_expr(TOTAL_IN_LDS):
-                    if g_u == ends[0]:
-                        for cell in fx.range_constexpr(CELLS):
-                            llvm.store(
-                                _raw(fx.Float32(part[cell])),
-                                _gep(lds_ptr, tot_lds_base + cell * 128),
-                                alignment=4,
-                            )
-                            part[cell] = fx.Float32(0)
-                    else:
-                        is_end = g_u == ends[1]
-                        for e_i in fx.range_constexpr(2, len(ends)):
-                            is_end = is_end | (g_u == ends[e_i])
-                        if is_end:
-                            for cell in fx.range_constexpr(CELLS):
-                                prev = fx.Float32(
-                                    _load(
-                                        _gep(lds_ptr, tot_lds_base + cell * 128),
-                                        _ty("f32"),
-                                        4,
-                                    )
-                                )
-                                llvm.store(
-                                    _raw(prev + fx.Float32(part[cell])),
-                                    _gep(lds_ptr, tot_lds_base + cell * 128),
-                                    alignment=4,
-                                )
-                                part[cell] = fx.Float32(0)
+                storage = lds_ptr if fx.const_expr(TOTAL_IN_LDS) else None
+                if g_u == ends[0]:
+                    _accumulate_segment(
+                        part, total, storage, tot_lds_base, CELLS, first=True
+                    )
                 else:
-                    if g_u == ends[0]:
-                        for cell in fx.range_constexpr(CELLS):
-                            total[cell] = fx.Float32(part[cell])
-                            part[cell] = fx.Float32(0)
-                    else:
-                        is_end = g_u == ends[1]
-                        for e_i in fx.range_constexpr(2, len(ends)):
-                            is_end = is_end | (g_u == ends[e_i])
-                        if is_end:
-                            for cell in fx.range_constexpr(CELLS):
-                                total[cell] = fx.Float32(total[cell]) + fx.Float32(
-                                    part[cell]
-                                )
-                                part[cell] = fx.Float32(0)
+                    is_end = g_u == ends[1]
+                    for e_i in fx.range_constexpr(2, len(ends)):
+                        is_end = is_end | (g_u == ends[e_i])
+                    if is_end:
+                        _accumulate_segment(
+                            part, total, storage, tot_lds_base, CELLS, first=False
+                        )
 
         if fx.const_expr(TOTAL_IN_LDS):
             for cell in fx.range_constexpr(CELLS):
@@ -355,45 +408,68 @@ def _get_w4a8_iu4_launcher(
         else:
             res_arr = total if USE_TOTAL_RMEM else part
 
-        # Coalesced `buffer_store_b128` epilogue via tiny union LDS (512 B/wave).
-        wave_ep_base = wave * 512
-        ep_row = lane >> 1
-        ep_hc = lane & 1
-        row_stride_b = n_u * 2
-        for r in fx.range_constexpr(tiles_m):
-            r_base = row0_wave + r * 16
-            xs_v = fx.Float32(
-                llvm.bitcast(
-                    _ty("f32"),
-                    _buf_load_i32(
-                        xs_rsrc, _min(r_base + sub, last_row) * 4, fx.Int32(0), 0
-                    ),
-                )
-            )
-            for j in fx.range_constexpr(tiles_n):
-                row_lds = wave_ep_base + sub * 32
+        if fx.const_expr(packed):
+            y_ptr = _gep(_base(y), (tile * 32 + line) * 2)
+            for row in fx.range_constexpr(tiles_m):
+                scales = [
+                    _load(_gep(sums[row], groups * 64 + 16 * i), _vec(4, "f32"), 16)
+                    for i in fx.range_constexpr(2)
+                ]
                 for v in fx.range_constexpr(8):
-                    cell = (r * tiles_n + j) * 8 + v
-                    val = fx.Float32(res_arr[cell]) * xs_v
-                    bf16_v = llvm.fptrunc(_ty("bf16"), _raw(val))
-                    col_in_tile = fx.Uint32(2 * v) + half
-                    llvm.store(
-                        bf16_v, _gep(lds_ptr, row_lds + col_in_tile * 2), alignment=2
+                    inside = half + 2 * v
+                    target = row_block * R + row * 16 + inside
+                    if (target < m) & tile_ok:
+                        row_ptr = _gep(y_ptr, target * (n * 2))
+                        for col in fx.range_constexpr(2):
+                            value = fx.Float32(res_arr[(row * 2 + col) * 8 + v])
+                            value = value * fx.Float32(_at(scales[v // 4], v % 4))
+                            llvm.store(
+                                llvm.fptrunc(_ty("bf16"), _raw(value)),
+                                _gep(row_ptr, col * 32),
+                                alignment=2,
+                            )
+        else:
+            # Coalesced `buffer_store_b128` epilogue via tiny union LDS (512 B/wave).
+            wave_ep_base = wave * 512
+            ep_row = lane >> 1
+            ep_hc = lane & 1
+            row_stride_b = n_u * 2
+            for r in fx.range_constexpr(tiles_m):
+                r_base = row0_wave + r * 16
+                xs_v = fx.Float32(
+                    llvm.bitcast(
+                        _ty("f32"),
+                        _buf_load_i32(
+                            xs_rsrc, _min(r_base + sub, last_row) * 4, fx.Int32(0), 0
+                        ),
                     )
-                _lds_barrier()
-                v4_bf16 = _load(
-                    _gep(lds_ptr, wave_ep_base + ep_row * 32 + ep_hc * 16),
-                    _vec(4, "i32"),
-                    16,
                 )
-                out_row = r_base + ep_row
-                if (out_row < m_u) & tile_oks[j]:
-                    col_b = (out_tiles[j] * 16 + ep_hc * 8) * 2
-                    _buf_store_v4(
-                        v4_bf16, y_rsrc, out_row * row_stride_b + col_b, fx.Int32(0)
-                    )
-                if fx.const_expr(j + 1 < tiles_n or r + 1 < tiles_m):  # noqa: SIM102
+                for j in fx.range_constexpr(tiles_n):
+                    row_lds = wave_ep_base + sub * 32
+                    for v in fx.range_constexpr(8):
+                        cell = (r * tiles_n + j) * 8 + v
+                        val = fx.Float32(res_arr[cell]) * xs_v
+                        bf16_v = llvm.fptrunc(_ty("bf16"), _raw(val))
+                        col_in_tile = fx.Uint32(2 * v) + half
+                        llvm.store(
+                            bf16_v,
+                            _gep(lds_ptr, row_lds + col_in_tile * 2),
+                            alignment=2,
+                        )
                     _lds_barrier()
+                    v4_bf16 = _load(
+                        _gep(lds_ptr, wave_ep_base + ep_row * 32 + ep_hc * 16),
+                        _vec(4, "i32"),
+                        16,
+                    )
+                    out_row = r_base + ep_row
+                    if (out_row < m_u) & tile_oks[j]:
+                        col_b = (out_tiles[j] * 16 + ep_hc * 8) * 2
+                        _buf_store_v4(
+                            v4_bf16, y_rsrc, out_row * row_stride_b + col_b, fx.Int32(0)
+                        )
+                    if fx.const_expr(j + 1 < tiles_n or r + 1 < tiles_m):  # noqa: SIM102
+                        _lds_barrier()
 
     @flyc.jit
     def _launch_w4a8_iu4(
@@ -409,13 +485,16 @@ def _get_w4a8_iu4_launcher(
         bands: fx.Int32,
         grid_m: fx.Int32,
         grid_n: fx.Int32,
+        extra_smem: fx.Int32,
         stream: fx.Stream,
     ):
         _rdna3_w4a8_iu4(qp, xs, sx, qw, ws, off, y, m, n, bands, grid_m, grid_n).launch(
-            grid=(grid_m * grid_n, 1, 1), block=(THREADS, 1, 1), stream=stream
+            grid=(grid_m * grid_n, 1, 1),
+            block=(THREADS, 1, 1),
+            smem=extra_smem,
+            stream=stream,
         )
 
-    _builders[key] = _launch_w4a8_iu4
     return _launch_w4a8_iu4
 
 
@@ -425,44 +504,16 @@ def w4a8_iu4(qx, xs, sx, qw, ws, off, cfg):
     if m == 0:
         return y
     sp = _seg_parts_for_n(n)
-    bm = 16 * cfg.tiles_m * cfg.waves_m
-    bn = 16 * cfg.tiles_n * cfg.waves_n
-    # Respect 64 KiB LDS limit if a sweep passes waves_n=8 on seg_parts=4 + tm>=3
-    eff_wn = (
-        4
-        if (sp > 1 and cfg.tiles_m * cfg.tiles_n >= 6 and cfg.waves_n > 4)
-        else cfg.waves_n
-    )
-    bn = 16 * cfg.tiles_n * eff_wn
+    bm, bn = 16 * cfg.tiles_m, 32 * cfg.waves_n
     grid_m = (m + bm - 1) // bm
     grid_n = (n + bn - 1) // bn
-    bands = max(1, cfg.band_rows // bm)
-    qp, _ = planes(qx, xs, sx, metadata=False)
-    launch = _get_w4a8_iu4_launcher(
-        k,
-        cfg.tiles_m,
-        cfg.tiles_n,
-        cfg.waves_m,
-        eff_wn,
-        cfg.lead,
-        sp,
-        cfg.w_hint,
-    )
-    ckey = (
-        "gfx11_w4a8_iu4",
-        qx.device,
-        k,
-        cfg.tiles_m,
-        cfg.tiles_n,
-        cfg.waves_m,
-        eff_wn,
-        cfg.lead,
-        sp,
-        cfg.w_hint,
-    )
+    bands = max(1, 256 // bm)
+    qp, sf = planes(qx, xs, sx, metadata=cfg.packed_metadata)
+    # Only the packed path specializes the column stride at compile time.
+    launch = _build_iu4(k, cfg, sp, n if cfg.packed_metadata else 0)
     tensors = (
         qp.view(-1).view(torch.int32),
-        xs.reshape(-1).view(torch.int32),
+        (xs if sf is None else sf).reshape(-1).view(torch.int32),
         sx.reshape(-1),
         qw.reshape(-1).view(torch.int32),
         ws.reshape(-1).view(torch.int32),
@@ -470,10 +521,10 @@ def w4a8_iu4(qx, xs, sx, qw, ws, off, cfg):
         y.view(-1).view(torch.int32),
     )
     _run_compiled(
-        ckey,
+        (launch, qx.device),
         launch,
         tensors,
         range(len(tensors)),
-        (m, n, bands, grid_m, grid_n, _stream(qx)),
+        (m, n, bands, grid_m, grid_n, cfg.extra_smem, _stream(qx)),
     )
     return y

@@ -6,13 +6,11 @@ from .types import (
     Iu4Config,
     Iu4LdsConfig,
     Iu8KSplitConfig,
+    Iu8WeightLdsConfig,
     OnePassW4A16Config,
     PersistentPanelConfig,
     PrefetchActivationLdsConfig,
-    PrefillConfig,
-    PrefillWeightLdsConfig,
     RegisterSplitConfig,
-    UnpackedLdsConfig,
     W4A16WmmaConfig,
     WmmaConfig,
 )
@@ -59,34 +57,18 @@ def run(config, x, prepared, peak, *, is_strix):
         from .w4a8.split_k import w4a8_split_k
 
         return w4a8_split_k(*acts, *prepared, config=config)
-    if type(config) is PrefillWeightLdsConfig:
-        from .w4a8.weight_lds import w4a8_weight_lds
-
-        return w4a8_weight_lds(*acts, *prepared, config=config)
     if type(config) is PersistentPanelConfig:
         from .w4a8.persistent_panel import w4a8_persistent_panel
 
         return w4a8_persistent_panel(*acts, *prepared, config=config)
-    if type(config) is PrefillConfig:
-        from .w4a8.prefill import w4a8_prefill
-
-        return w4a8_prefill(
-            *acts,
-            *prepared,
-            tiles_m=config.tiles_m,
-            waves_n=config.waves_n,
-            lead=config.lead,
-            ends=(x.shape[1] // 256 - 1,) if config.single_segment else None,
-            extra_smem=config.extra_smem,
-        )
     if type(config) is Iu4LdsConfig:
         from .w4a8.iu4_lds import w4a8_iu4_lds as launch
     elif type(config) is PrefetchActivationLdsConfig:
         from .w4a8.prefetch import w4a8_prefetch as launch
     elif type(config) is RegisterSplitConfig:
         from .w4a8.register_split import w4a8_register_split as launch
-    elif type(config) is UnpackedLdsConfig:
-        from .w4a8.unpacked_lds import w4a8_unpacked_lds as launch
+    elif type(config) is Iu8WeightLdsConfig:
+        from .w4a8.weight_lds import w4a8_weight_lds as launch
     elif type(config) is Iu4Config:
         from .w4a8.iu4 import w4a8_iu4 as launch
     else:

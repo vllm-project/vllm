@@ -117,16 +117,6 @@ def _buf_load_v4f(rsrc, voffset, soffset, hint: int = 0):
     )
 
 
-def _buf_load_v2(rsrc, voffset, soffset, hint: int = 0):
-    return llvm.call_intrinsic(
-        _vec(2, "i32"),
-        "llvm.amdgcn.raw.ptr.buffer.load.v2i32",
-        [rsrc, _raw(voffset), _raw(soffset), _raw(fx.Int32(hint))],
-        [],
-        [],
-    )
-
-
 def _buf_load_i32(rsrc, voffset, soffset, hint: int = 0):
     return llvm.call_intrinsic(
         _ty("i32"),
