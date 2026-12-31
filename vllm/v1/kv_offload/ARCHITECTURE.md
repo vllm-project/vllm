@@ -12,8 +12,8 @@ vLLM core
   Scheduler ─ KVCacheManager ─ BlockPool
         │  KVConnectorBase_V1 (scheduler hooks / worker hooks)
 Connector adapter
-  OffloadingConnector ─ scheduler, worker, state, config, events,
-                        metrics, store triggers
+  OffloadingConnector ─ scheduler, worker, load submitter, state,
+                        config, events, metrics, store triggers
         │  OffloadingSpec → OffloadingManager / OffloadingWorker
 Native offload core
   OffloadingSpec / OffloadingManager / OffloadingWorker,
@@ -35,7 +35,8 @@ Native offload core
 | `KVConnectorBase_V1` | The two-role contract: scheduler-side planning and worker-side transfer hooks. | Any concrete policy or backend. |
 | `OffloadingConnector` | The v1 facade: builds an `OffloadingSpec` and owns the scheduler/worker halves. | Policy, transfer mechanics, tiering. |
 | `OffloadingConnectorScheduler` | Per-request `RequestOffloadState`, key lookup/commit, job creation, events and stats. | GPU bytes, blocking I/O, tier internals, group semantics beyond the normalized config. |
-| `OffloadingConnectorWorker` | Executes scheduler metadata: submits loads/stores, reports completions. Common code lives in `worker.py`; platform code sits behind an abstraction. | Eviction, hit policy, request scheduling. |
+| `OffloadingConnectorWorker` | Executes scheduler metadata: submits stores, reports completions, and hands loads to `LoadSubmitter`. Common code lives in `worker.py`; platform code sits behind an abstraction. | Eviction, hit policy, request scheduling, load-thread internals. |
+| `LoadSubmitter` | Background load submit, load polling, load fence, and the load jobs owned by that thread. | Store submission, scheduler metadata, request scheduling. |
 | `OffloadingSpec` | Backend factory: creates one manager and one worker; declares capabilities. | Executing transfers or scheduling. |
 | `OffloadingManager` | Scheduler-side cache index: key lifetime, refcounts, lookup/commit/prepare lifecycle. | GPU memory, I/O, model layout. |
 | `OffloadingWorker` | Worker-side async transfer for exactly one medium. | Scheduling, eviction, hashes beyond the spec. |
