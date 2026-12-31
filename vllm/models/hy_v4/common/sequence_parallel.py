@@ -15,7 +15,6 @@ def ihc_sequence_parallel_enabled(vllm_config: VllmConfig, supported: bool) -> b
         and supported
         and parallel_config.tensor_parallel_size > 1
         and parallel_config.data_parallel_size == 1
-        and parallel_config.pipeline_parallel_size == 1
         and parallel_config.prefill_context_parallel_size == 1
         and parallel_config.decode_context_parallel_size == 1
         and parallel_config.all2all_backend != "passthrough"
