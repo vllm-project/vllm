@@ -775,10 +775,6 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     reasoning.
 
 !!! note
-    DeepSeek-VL2 and Unlimited-OCR accept decoder settings from the checkpoint's
-    `language_config` or the `text_config` written by `save_pretrained()`.
-
-!!! note
     For `Dots3NoteForCausalLM`, the vision and audio towers are only loaded when the
     corresponding modality is enabled via `--limit-mm-per-prompt`. Video inputs are
     decoded into frames and audio, so they require both towers. The checkpoint also
