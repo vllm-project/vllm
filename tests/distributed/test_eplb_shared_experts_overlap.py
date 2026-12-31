@@ -644,6 +644,7 @@ def test_profile_run_reserves_aux_stream_marlin_workspace_before_lock(monkeypatc
         runner.vllm_config = SimpleNamespace(
             aux_output_config=SimpleNamespace(enabled=False)
         )
+        runner.aux_output_connector = None
         runner.model = model
         runner.speculator = None
         runner.supports_mm_inputs = False
