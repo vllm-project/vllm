@@ -156,8 +156,9 @@ An explicit `io_uring` or `pread` fails at load time when it is unavailable.
 The `O_DIRECT` readers bypass the page cache, so they do not fill host memory
 with the table, and every step reads its rows from the disk.
 
-Keep `buffered` when free host memory can hold the rows in use. `io_uring` helps
-when it cannot, or when that memory is needed for something else.
+`io_uring` helps most when free host memory cannot hold the rows in use, or when
+that memory is needed for something else. When the rows stay in the page cache,
+which reader is faster depends on the CPU and the drive, so measure both.
 
 Costs and limits:
 
