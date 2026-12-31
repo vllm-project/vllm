@@ -267,6 +267,8 @@ sequenceDiagram
 4. Proxy forwards the request to D with P's updated `kv_transfer_params`.
 5. D reads the new KV blocks from P, generates the response, and returns updated `kv_transfer_params` which the proxy caches for the next turn.
 
+P pulls D's blocks only if the new prompt starts with exactly the tokens they were computed for: D returns a hash of those tokens (`remote_prefix_hash`), and P computes the whole prompt itself when its own tokens differ. A chat template that drops reasoning from earlier turns therefore prevents reuse. The decoder makes the same check before it pulls P's blocks. Keep the proxy forwarding `remote_prefix_hash` with the other `kv_transfer_params`: blocks that arrive without it are not checked.
+
 ### Configuration
 
 Bidirectional transfer requires `PP=1` on both P and D. A pipeline-parallel producer cannot receive KV from D on later turns, even with `kv_role="kv_producer"`. Keep `bidirectional_kv_xfer` disabled when P uses PP.

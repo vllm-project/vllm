@@ -42,7 +42,7 @@ from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     KVConnectorOutput,
 )
-from vllm.v1.request import RequestStatus
+from vllm.v1.request import Request, RequestStatus
 
 from .test_nixl_connector import FakeNixlConnectorWorker, FakeNixlWrapper
 from .utils import (
@@ -1126,3 +1126,39 @@ def test_handshake_listener_appends_perf_counter_frame():
     finally:
         stop_event.set()
         listener.join(timeout=5)
+
+
+@pytest.mark.parametrize("repeats_history", [True, False])
+def test_turn2_loads_only_kv_of_its_own_tokens(repeats_history: bool):
+    """P loads D's KV only if the next turn's prompt repeats all its tokens, which
+    a chat template that drops earlier reasoning does not."""
+    vllm_config = create_vllm_config(kv_connector_extra_config=BIDIR_KV_EXTRA_CONFIG)
+    block_size = vllm_config.cache_config.block_size
+    turn1 = create_request(
+        request_id=1, block_size=block_size, num_tokens=block_size, max_tokens=20
+    )
+    turn1.kv_transfer_params = {"do_remote_prefill": False, "do_remote_decode": False}
+    decoder = create_scheduler(vllm_config)
+    decoder.add_request(turn1)
+    while not turn1.is_finished():
+        outputs = decoder.update_from_output(
+            decoder.schedule(), create_model_runner_output([turn1], token_id=7)
+        )
+    kv_transfer_params = outputs[0].outputs[0].kv_transfer_params
+
+    turn2 = create_request(request_id=2, block_size=block_size, num_tokens=1)
+    history = list(turn1.all_token_ids)
+    if not repeats_history:
+        del history[block_size : block_size + 5]
+    turn2 = Request(
+        request_id="turn2",
+        prompt_token_ids=history + [9] * 10,
+        sampling_params=turn2.sampling_params,
+        pooling_params=None,
+    )
+    turn2.kv_transfer_params = {**kv_transfer_params, "do_remote_decode": True}
+    prefiller = create_scheduler(vllm_config)
+    connector = prefiller.connector
+    loaded = connector.get_num_new_matched_tokens(turn2, 0)
+    remote_num_tokens = kv_transfer_params["remote_num_tokens"]
+    assert loaded == ((remote_num_tokens, True) if repeats_history else (0, False))
