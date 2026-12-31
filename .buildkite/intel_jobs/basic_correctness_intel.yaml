@@ -30,7 +30,7 @@ steps:
       tests/basic_correctness/memory
       --deselect="tests/basic_correctness/memory/sleep_mode/test_sleep_mode.py::test_deep_sleep[vllm/mamba2-codestral-v0.1-tiny-random]"'
 
-- label: ":intel: (BMG) CPU Offload"
+- label: ":intel: (BMG) Basic Correctness CPU Offload"
   key: basic-correctness-cpu-offload-intel-k8s
   timeout_in_minutes: 45
   device: intel_gpu_k8s
