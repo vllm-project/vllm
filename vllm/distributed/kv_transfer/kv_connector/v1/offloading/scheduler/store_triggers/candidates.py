@@ -17,6 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state imp
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.base import (  # noqa: E501
     StoreJobSink,
 )
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_coordinator import replay_boundaries
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
@@ -54,6 +55,8 @@ def select_store_candidates(
     scheduler_output: SchedulerOutput,
     req_status: RequestOffloadState,
     start_chunk_idxs: Sequence[int],
+    *,
+    num_hit_tokens: int | None = None,
 ) -> StoreCandidates | None:
     """Select the computed chunks of a request, from the given chunk of each group.
 
@@ -63,6 +66,7 @@ def select_store_candidates(
         req_status: the request.
         start_chunk_idxs: for each group, the first chunk that the trigger did
             not store yet.
+        num_hit_tokens: select only chunks of this cache hit, if given.
 
     Returns:
         Return None only for a running request when no group can advance.
@@ -74,7 +78,10 @@ def select_store_candidates(
     req = req_status.req
     finished = req.is_finished()
 
-    if req.status is RequestStatus.FINISHED_ABORTED:
+    if num_hit_tokens is not None:
+        # A preempted request has no computed tokens, and its block ids are stale.
+        num_tokens_after_batch = min(num_hit_tokens, req.num_computed_tokens)
+    elif req.status is RequestStatus.FINISHED_ABORTED:
         num_tokens_after_batch = req.num_computed_tokens
     elif finished:
         num_tokens_after_batch = _committed_num_tokens(req)
@@ -102,6 +109,8 @@ def select_store_candidates(
     group_store_ranges: list[tuple[int, int]] = []
 
     reachable_boundaries = store_boundaries(config, req)
+    if num_hit_tokens is not None:
+        reachable_boundaries += (num_hit_tokens,)
 
     for config_group_idx, (group_config, group_state, stored_chunk_idx) in enumerate(
         zip(config.kv_group_configs, req_status.group_states, start_chunk_idxs)
@@ -116,14 +125,15 @@ def select_store_candidates(
         )
         final_swa_alignment_blocks = _final_swa_alignment_blocks(config, group_config)
         reconsider_final_swa_tail = (
-            finished
+            num_hit_tokens is None
+            and finished
             and num_chunks != prompt_horizon_chunks
             and config.retention_interval is None
             and final_swa_alignment_blocks is not None
         )
         if config.retention_interval is not None:
             store_horizon_chunks = None
-        elif finished:
+        elif num_hit_tokens is not None or finished:
             store_horizon_chunks = num_chunks
         elif num_chunks <= prompt_horizon_chunks:
             store_horizon_chunks = prompt_horizon_chunks
@@ -363,6 +373,40 @@ def store_boundaries(
     if resume_tokens > req.num_prompt_tokens:
         boundaries += (resume_tokens,)
     return boundaries
+
+
+def window_is_masked(
+    config: SchedulerOffloadConfig,
+    group_config: GroupOffloadConfig,
+    hit_tokens: int,
+    num_request_tokens: int,
+    num_chunks: int,
+    reachable_boundaries: tuple[int, ...],
+) -> bool:
+    """Whether the store mask excludes a chunk needed to load this window."""
+    start = group_config.load_start_chunk(hit_tokens, num_request_tokens)
+    end = cdiv(hit_tokens, group_config.tokens_per_chunk)
+    if start >= end:
+        return False
+    mask = _reachable_store_block_mask(
+        config,
+        group_config,
+        start_chunk_idx=start,
+        end_chunk_idx=end,
+        final_segment_end_chunk_idx=(
+            num_chunks if config.retention_interval is None else None
+        ),
+        reachable_boundaries=reachable_boundaries,
+    )
+    if mask is None:
+        return False
+    # As in iter_store_chunks, one reachable block keeps the whole chunk.
+    step = config.blocks_per_chunk
+    if step == 1:
+        return not all(mask)
+    return any(
+        not any(mask[i + b] for b in range(step)) for i in range(0, len(mask), step)
+    )
 
 
 def iter_store_chunks(
