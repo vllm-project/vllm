@@ -386,10 +386,6 @@ class OffloadingConnectorWorker:
             self._load_submit_idle.clear()
         self._load_submit_queue.put(metadata)
 
-    def submit_loads(self, metadata: OffloadingConnectorMetadata) -> None:
-        self._wait_for_load_submit()
-        self._submit_loads(metadata)
-
     def _submit_loads(self, metadata: OffloadingConnectorMetadata) -> None:
         assert self.worker is not None
         sync_job_ids: set[int] = set()

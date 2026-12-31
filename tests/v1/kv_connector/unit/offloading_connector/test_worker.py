@@ -188,6 +188,12 @@ def _empty_metadata() -> OffloadingConnectorMetadata:
     return OffloadingConnectorMetadata(load_jobs={}, store_jobs={})
 
 
+def _submit_loads(worker, metadata: OffloadingConnectorMetadata) -> None:
+    """Submit through the bind path and wait until the worker has the loads."""
+    worker.submit_loads_in_background(metadata)
+    worker._wait_for_load_submit()
+
+
 def _offloading_config(rank: int = 0) -> OffloadingConfig:
     return OffloadingConfig(
         groups=(),
@@ -306,14 +312,14 @@ def test_handle_preemptions_non_writer_acks_flushed_store():
     assert meta.completed_jobs == {10: 1}
 
 
-def test_submit_loads_non_writer_still_submits_load():
+def test_non_writer_still_submits_load():
     worker, _ = _make_worker(
         KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]),
         replicated_layout=True,
         rank=1,
     )
 
-    worker.submit_loads(_load_metadata(10))
+    _submit_loads(worker, _load_metadata(10))
 
     assert worker.worker is not None
     worker.worker.submit_load.assert_called_once()
@@ -328,7 +334,7 @@ def test_load_completion(sync: bool):
         KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
     )
 
-    worker.submit_loads(_load_metadata(11, sync=sync))
+    _submit_loads(worker, _load_metadata(11, sync=sync))
 
     assert worker.worker is not None
     worker.worker.submit_load.assert_called_once()
@@ -362,7 +368,6 @@ def test_bind_submits_loads_and_start_load_kv_does_not():
     connector.start_load_kv(MagicMock())
 
     worker.submit_loads_in_background.assert_called_once_with(metadata)
-    worker.submit_loads.assert_not_called()
     worker.submit_deferred_stores.assert_called_once_with()
 
 
@@ -726,7 +731,6 @@ def test_start_load_kv_flushes_stores_when_there_are_no_loads():
     connector.bind_connector_metadata(metadata)
     connector.start_load_kv(MagicMock())
 
-    worker.submit_loads.assert_not_called()
     worker.submit_deferred_stores.assert_called_once_with()
 
 
@@ -771,7 +775,7 @@ def test_failed_load_fails_its_request():
     which the scheduler handles for any number of KV cache groups.
     """
     worker, _ = _make_worker(_kv_cache_config(1))
-    worker.submit_loads(_load_metadata(12))
+    _submit_loads(worker, _load_metadata(12))
     worker.worker.get_finished.return_value = _failed(12)
 
     _, finished_recving = worker.get_finished(set())
@@ -789,7 +793,7 @@ def test_failed_load_fails_its_request():
 def test_failed_sync_load_raises():
     """A sync load's request already ran on the KV it was meant to load."""
     worker, _ = _make_worker(_kv_cache_config(1))
-    worker.submit_loads(_load_metadata(13, sync=True))
+    _submit_loads(worker, _load_metadata(13, sync=True))
     worker.worker.get_finished.return_value = _failed(13)
 
     with pytest.raises(RuntimeError, match="sync load job 13 failed"):
@@ -816,7 +820,7 @@ def test_rejected_load_stays_failed_if_drained_before_the_next_poll():
     worker.worker.submit_load.return_value = False
     worker.worker.get_finished.return_value = []
 
-    worker.submit_loads(_load_metadata(15))
+    _submit_loads(worker, _load_metadata(15))
     assert worker.get_block_ids_with_load_errors() == {0}
 
     _, finished_recving = worker.get_finished(set())
@@ -829,7 +833,7 @@ def test_async_load_submit_rejected_fails_its_request():
     worker.worker.submit_load.return_value = False
     worker.worker.get_finished.return_value = []
 
-    worker.submit_loads(_load_metadata(15))
+    _submit_loads(worker, _load_metadata(15))
 
     _, finished_recving = worker.get_finished(set())
     assert finished_recving == {"req"}
@@ -847,7 +851,7 @@ def test_sync_load_submit_rejected_raises():
     worker.worker.submit_load.return_value = False
 
     with pytest.raises(RuntimeError, match="sync load job 16 failed"):
-        worker.submit_loads(_load_metadata(16, sync=True))
+        _submit_loads(worker, _load_metadata(16, sync=True))
 
 
 def test_fatal_store_is_reported_as_fatal():
@@ -868,7 +872,7 @@ def test_fatal_store_is_reported_as_fatal():
 
 def test_fatal_load_is_terminal():
     worker, _ = _make_worker(_kv_cache_config(1))
-    worker.submit_loads(_load_metadata(18))
+    _submit_loads(worker, _load_metadata(18))
     worker.worker.get_finished.return_value = [
         TransferResult(job_id=18, success=False, fatal=True)
     ]
@@ -879,7 +883,7 @@ def test_fatal_load_is_terminal():
 
 def test_async_load_failure_with_multiple_groups_uses_failed_recving():
     worker, _ = _make_worker(_kv_cache_config(2))
-    worker.submit_loads(_load_metadata(20))
+    _submit_loads(worker, _load_metadata(20))
     worker.worker.get_finished.return_value = _failed(20)
 
     _, finished_recving = worker.get_finished(set())
@@ -1485,7 +1489,7 @@ def test_no_flush_submits_the_deferred_stores_without_a_wait():
 def test_a_flushed_load_job_makes_compute_wait():
     """A cache reset and a preempted sync load put load ids in jobs_to_flush."""
     worker, _ = _make_worker(_kv_cache_config(1))
-    worker.submit_loads(_load_metadata(77))
+    _submit_loads(worker, _load_metadata(77))
     metadata = _empty_metadata()
     metadata.jobs_to_flush = {77}
 
@@ -1531,8 +1535,8 @@ def test_flushed_loads_are_fenced_before_current_stores(
         ("wait", set(job_ids))
     )
 
-    worker.submit_loads(_load_metadata(58, sync=True))
-    worker.submit_loads(_load_metadata(59, sync=False))
+    _submit_loads(worker, _load_metadata(58, sync=True))
+    _submit_loads(worker, _load_metadata(59, sync=False))
     worker.prepare_store_kv(_store_metadata(60))
     worker.prepare_store_kv(_store_metadata(61))
     worker.handle_preemptions(_store_metadata(62, jobs_to_flush=jobs_to_flush))
