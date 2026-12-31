@@ -1626,6 +1626,9 @@ package_data = {
         "models/deepseek_v41/nvidia/specialized_decode/attention/*.cu",
         # Inkling2 TRT-LLM-gen expert GEMM binding (FlashInfer JIT)
         "models/inkling2/nvidia/ops/*.cu",
+        # Nemotron Shortcut GDP prefill conv + L2 norm kernels (FlashInfer JIT)
+        "models/nemotron_shortcut/nvidia/gdp_conv_l2norm_*.cu",
+        "models/nemotron_shortcut/nvidia/cake_ffi_checks.h",
         # ZAYA1 gfx950 kernels, compiled at first use
         "models/zaya/amd/*.hip",
         # Built-in multimodal chat template fallbacks (registry.py)
