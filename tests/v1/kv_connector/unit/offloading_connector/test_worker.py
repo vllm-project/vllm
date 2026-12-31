@@ -607,6 +607,7 @@ def test_load_submit_thread_uses_the_runner_device():
     worker.worker.submit_load.side_effect = _submit
     with (
         patch("torch.cuda.is_available", return_value=True),
+        patch("torch.accelerator.is_available", return_value=False),
         patch("torch.accelerator.current_device_index", side_effect=_current_device),
         patch("torch.accelerator.set_device_index", side_effect=_set_device),
     ):
@@ -615,6 +616,44 @@ def test_load_submit_thread_uses_the_runner_device():
         worker.shutdown()
 
     assert bound == [1]
+
+
+def test_load_submit_thread_uses_the_runner_stream():
+    """The submit thread must wait on the runner's stream, not its default."""
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+    runner_ident = threading.get_ident()
+    default_stream = object()
+    runner_stream = object()
+    thread_streams: dict[int, object] = {runner_ident: runner_stream}
+    submitted = threading.Event()
+    seen: list[object] = []
+
+    def _current_stream() -> object:
+        return thread_streams.get(threading.get_ident(), default_stream)
+
+    def _set_stream(stream: object) -> None:
+        thread_streams[threading.get_ident()] = stream
+
+    def _submit(*_args, **_kwargs):
+        seen.append(_current_stream())
+        submitted.set()
+        return True
+
+    assert worker.worker is not None
+    worker.worker.submit_load.side_effect = _submit
+    with (
+        patch("torch.cuda.is_available", return_value=False),
+        patch("torch.accelerator.is_available", return_value=True),
+        patch("torch.accelerator.current_stream", side_effect=_current_stream),
+        patch("torch.accelerator.set_stream", side_effect=_set_stream),
+    ):
+        worker.submit_loads_in_background(_load_metadata(11))
+        assert submitted.wait(timeout=5)
+        worker.shutdown()
+
+    assert seen == [runner_stream]
 
 
 def test_load_submit_setup_failure_does_not_block_the_next_flush():
@@ -1873,6 +1912,66 @@ def test_make_compute_wait_orders_the_compute_stream_after_a_flushed_copy():
 
     finished = worker.get_finished_stores()
     assert [(r.job_id, r.success) for r in finished] == [(1, True)]
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@torch.inference_mode()
+def test_background_load_waits_for_zeroing_on_runner_stream():
+    """A background load must wait for pending zeroing on the runner's stream."""
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+
+    connector_worker, _ = _make_worker(_kv_cache_config(1))
+    worker = _cpu_worker(connector_worker)
+    connector_worker.worker = worker
+    runner_stream = torch.cuda.Stream()
+    block_id = 1
+    sentinel = 0x5A
+
+    try:
+        cpu_tensor = worker._endpoint._cpu_tensors[0]
+        gpu_tensor = connector_worker._kv_caches.tensors[0].tensor
+        cpu_tensor.fill_(sentinel)
+        expected = torch.full_like(gpu_tensor[block_id], sentinel)
+        loaded_block_ids = torch.tensor(
+            [block_id], dtype=torch.long, device=gpu_tensor.device
+        )
+
+        for job_id in range(1, 4):
+            gpu_tensor.fill_(0x11)
+            torch.accelerator.synchronize()
+            metadata = OffloadingConnectorMetadata(
+                load_jobs={
+                    job_id: TransferJob(
+                        req_id="req",
+                        src_spec=CPULoadStoreSpec([0]),
+                        dst_spec=GPULoadStoreSpec(
+                            [block_id], group_sizes=(1,), block_indices=(0,)
+                        ),
+                    )
+                },
+                store_jobs={},
+            )
+            with torch.cuda.stream(runner_stream):
+                # Model a delayed zero of the loader's destination block on a
+                # non-default runner stream. A submit thread that waits on its
+                # own default stream lets the load finish before this zero and
+                # the zero overwrites the loaded KV.
+                torch.cuda._sleep(50_000_000)
+                gpu_tensor.index_fill_(0, loaded_block_ids, 0)
+                connector_worker.submit_loads_in_background(metadata)
+                _wait_for_load_submit(connector_worker)
+
+            torch.accelerator.synchronize()
+            deadline = threading.Event()
+            for _ in range(100):
+                if connector_worker.get_finished(set())[1] == {"req"}:
+                    break
+                deadline.wait(0.05)
+            else:
+                raise AssertionError("load did not finish")
+            assert torch.equal(gpu_tensor[block_id], expected)
+    finally:
+        connector_worker.shutdown()
 
 
 def test_block_error_recovery_requires_one_full_attention_group():

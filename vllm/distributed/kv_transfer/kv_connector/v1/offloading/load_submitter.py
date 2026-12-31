@@ -101,10 +101,17 @@ class LoadSubmitter:
             if torch.cuda.is_available()
             else None
         )
+        # The submit thread's default stream is not the runner's, where KV
+        # zeroing and the forward are queued.
+        compute_stream = (
+            torch.accelerator.current_stream()
+            if torch.accelerator.is_available()
+            else None
+        )
         self._ready.clear()
         self._thread = threading.Thread(
             target=self._loop,
-            args=(device_index,),
+            args=(device_index, compute_stream),
             name="kv-load-submit",
             daemon=True,
         )
@@ -179,11 +186,15 @@ class LoadSubmitter:
             error, self._error = self._error, None
             raise error
 
-    def _loop(self, device_index: int | None) -> None:
+    def _loop(
+        self, device_index: int | None, compute_stream: torch.Stream | None
+    ) -> None:
         setup_failed = False
         try:
             if device_index is not None:
                 torch.accelerator.set_device_index(device_index)
+            if compute_stream is not None:
+                torch.accelerator.set_stream(compute_stream)
         except BaseException as error:
             self._error = error
             setup_failed = True
