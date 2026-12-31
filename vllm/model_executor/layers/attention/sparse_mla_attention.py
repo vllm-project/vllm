@@ -39,6 +39,7 @@ from vllm.utils.flashinfer import has_flashinfer
 from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.torch_utils import (
     PIN_MEMORY,
+    async_tensor_h2d,
     np_to_pinned_tensor,
 )
 from vllm.v1.attention.backend import AttentionLayer, AttentionMetadataBuilder
@@ -58,7 +59,11 @@ from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.cp_common import direct_cp_enabled
 from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
-from vllm.v1.attention.ops.shardq import build_shardq_split, get_shardq_settings
+from vllm.v1.attention.ops.shardq import (
+    ShardQMetadata,
+    build_shardq_split,
+    get_shardq_settings,
+)
 from vllm.v1.hisparse.runtime import (
     HiSparsePrefillStagingPlan,
     build_hisparse_prefill_staging_plan,
@@ -284,6 +289,12 @@ class SparseMLACommonMetadata(MLACommonMetadata[MLACommonDecodeMetadata]):
     cp_kv_cache_interleave_size: int = 1
     # Index of the first query token's top-k in the top-k buffer.
     topk_start: int = 0
+    # Rows of the top-k buffer and per-token request ids this metadata's
+    # tokens read, when they are not the leading range (token-sharded
+    # decodes). Gathered inside the graph so FULL CUDA graph replays read
+    # persistent buffers.
+    topk_gather: torch.Tensor | None = None
+    token_gather: torch.Tensor | None = None
     # The KV cache holds every DCP rank's KV shard (a DCP ShardQ step's
     # gathered context), so the top-k converts without the DCP filter.
     kv_gathered: bool = False
@@ -412,7 +423,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         self._prefill_backend = (
             layer_prefill_backend.clone() if layer_prefill_backend is not None else None
         )
-        self.use_shardq, use_q_proj_pcp = get_shardq_settings(layers)
+        self.use_shardq, use_q_proj_pcp, use_decode_pcp = get_shardq_settings(layers)
         # Under DCP, ShardQ steps attend a gathered copy of their context.
         self.dcp_shardq: DcpShardQPlanner | None = None
         if self.use_shardq and self.dcp_world_size > 1:
@@ -428,6 +439,14 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             self.use_shardq = self.dcp_shardq is not None
         self.use_q_proj_pcp = (
             self.use_shardq and self.dcp_world_size == 1 and use_q_proj_pcp
+        )
+        # Decode tokens are token-sharded only on backends validated to run a
+        # token-sharded pure-decode step, outside DCP and HiSparse.
+        self.use_decode_pcp = (
+            self.use_shardq
+            and use_decode_pcp
+            and self.dcp_world_size == 1
+            and self.vllm_config.attention_config.hisparse_config is None
         )
 
     def _init_reorder_batch_threshold(
@@ -539,7 +558,10 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
 
         shardq_split = (
             build_shardq_split(
-                common_attn_metadata, self.vllm_config, self.use_q_proj_pcp
+                common_attn_metadata,
+                self.vllm_config,
+                self.use_q_proj_pcp,
+                self.use_decode_pcp,
             )
             if self.use_shardq
             else None
@@ -637,14 +659,8 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
         )
         if shardq_split is not None:
-            # The indexer wrote these tokens' top-k compactly after the decodes.
-            start = shardq_split.num_decode_tokens
-            shardq_split.attn_metadata = replace(
-                metadata,
-                num_decodes=0,
-                num_decode_tokens=0,
-                req_id_per_token=req_id_per_token[shardq_split.local_token_ids + start],
-                topk_start=start,
+            shardq_split.attn_metadata = self._shardq_attn_metadata(
+                shardq_split, metadata, req_id_per_token
             )
             if gathered_context is not None:
                 shardq_split.gathered_context = gathered_context
@@ -653,6 +669,51 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 shardq_split.attn_metadata.kv_gathered = True
             metadata.shardq = shardq_split
         return metadata
+
+    @staticmethod
+    def _shardq_attn_metadata(
+        shardq: ShardQMetadata,
+        metadata: T,
+        req_id_per_token: torch.Tensor,
+    ) -> T:
+        """`metadata` narrowed to this rank's ShardQ tokens."""
+        device = shardq.local_token_ids.device
+        if shardq.decode_prefix:
+            local = shardq.local_token_ids_cpu
+            decode_ids = local[local < shardq.decode_prefix]
+            n_prefill = local.shape[0] - decode_ids.shape[0]
+            if n_prefill == 0:
+                # A pure-decode step owns a contiguous range of the deal, so
+                # both lookups are slices of the buffers the whole batch's
+                # rows live in, which a FULL CUDA graph replay rereads.
+                start = int(decode_ids[0])
+                stop = start + decode_ids.shape[0]
+                return replace(
+                    metadata,
+                    num_decodes=0,
+                    num_decode_tokens=0,
+                    req_id_per_token=req_id_per_token[start:stop],
+                    topk_start=start,
+                )
+            topk_rows = np.concatenate(
+                (decode_ids, shardq.decode_prefix + np.arange(n_prefill))
+            )
+            return replace(
+                metadata,
+                num_decodes=0,
+                num_decode_tokens=0,
+                topk_start=0,
+                topk_gather=async_tensor_h2d(topk_rows, device=device),
+                token_gather=shardq.local_token_ids,
+            )
+        start = shardq.num_decode_tokens
+        return replace(
+            metadata,
+            num_decodes=0,
+            num_decode_tokens=0,
+            req_id_per_token=req_id_per_token[shardq.local_token_ids + start],
+            topk_start=start,
+        )
 
     def _prefill_route(
         self,

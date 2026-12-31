@@ -158,12 +158,14 @@ Each group inherits the settings it shares with its parent. An explicit size on 
 
 Support for group overrides depends on the model and attention backend. Startup fails if no layer uses an override, or logs a warning with pipeline parallelism. A backend that cannot split a step by token, or gains nothing from it, ignores `-pcp.attention`.
 
+`-pcp.attention` splits the tokens after a step's decodes. On FlashMLA sparse with an FP8 DeepSeek KV cache it also splits the decode tokens themselves, once a step has at least `--attention-config '{"sparse_mla_shard_q_decode_min_tokens": N}'` of them (default 80). Below that the exchanges cost more than the sparse decode kernel saves, so those steps stay head-sharded; raise or lower it to move the boundary.
+
 | Example | Effect |
 | ------- | ------ |
 | `-tp 4 -dcp.indexer 4` | Shard only the indexer's KV cache across four ranks. |
 | `-tp 4 -dcp 4 -dcp.indexer 1` | Shard the main KV cache and replicate the indexer's cache. |
 | `-tp 4 -dcp 2 -tp.q_proj 2` | Replicate query heads across each pair of DCP ranks. |
-| `-tp 4 -pcp.attention 2` | Split prefill tokens across pairs of ranks during attention. |
+| `-tp 4 -pcp.attention 2` | Split a step's tokens across pairs of ranks during attention. |
 | `-tp 8 -tp.attention 2 -pcp.attention 4` | Run attention as TP 2 × PCP 4 on the model's eight TP ranks. |
 | `-tp 4 -pcp.q_proj 4` | Split prefill tokens across four ranks starting at the query projection. |
 

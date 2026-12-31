@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention PCP batches and exchanges (vllm/v1/attention/ops/shardq.py)."""
 
+from dataclasses import dataclass
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -227,7 +228,16 @@ def test_zigzag_partition_balances_tokens(world, lens):
     assert max(positions) - min(positions) <= sum(4 * n for n in lens)
 
 
-def _pcp_config(monkeypatch, world, rank, min_tokens, index_topk, num_spec=0):
+def _pcp_config(
+    monkeypatch,
+    world,
+    rank,
+    min_tokens,
+    index_topk,
+    num_spec=0,
+    decode_min_tokens=16,
+    min_avg_context=None,
+):
     monkeypatch.setattr(
         shardq,
         "get_pcp_group",
@@ -236,6 +246,7 @@ def _pcp_config(monkeypatch, world, rank, min_tokens, index_topk, num_spec=0):
     return SimpleNamespace(
         compilation_config=CompilationConfig(),
         parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
         speculative_config=(
             SimpleNamespace(
                 num_speculative_tokens=num_spec,
@@ -247,12 +258,26 @@ def _pcp_config(monkeypatch, world, rank, min_tokens, index_topk, num_spec=0):
         attention_config=SimpleNamespace(
             hisparse_config=None,
             sparse_mla_shard_q_min_tokens=min_tokens,
-            sparse_mla_shard_q_min_avg_context=None,
+            sparse_mla_shard_q_min_avg_context=min_avg_context,
+            sparse_mla_shard_q_decode_min_tokens=decode_min_tokens,
         ),
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(index_topk=index_topk)
         ),
     )
+
+
+@dataclass
+class _ShardQStepMetadata:
+    """The fields `_shardq_attn_metadata` narrows, standing in for a backend's
+    metadata so the test needs neither a device nor a kernel."""
+
+    num_decodes: int = 6
+    num_decode_tokens: int = 6
+    topk_start: int = 0
+    topk_gather: torch.Tensor | None = None
+    token_gather: torch.Tensor | None = None
+    req_id_per_token: torch.Tensor | None = None
 
 
 def _cpu_step(query_lens, seq_lens=None):
@@ -364,6 +389,203 @@ def test_attention_pcp_batch_token_ids(monkeypatch, rank, q_proj_pcp, tokens):
     assert batch.local_token_ids.tolist() == tokens
     assert batch.local_token_ids_cpu.tolist() == tokens
     assert sorted(batch.token_ids.tolist()) == list(range(2 * len(tokens)))
+    assert batch.decode_prefix == 0
+
+
+@pytest.mark.parametrize(
+    "rank,tokens",
+    [
+        # Each rank takes half the decodes, then its zigzag chunks of both
+        # four-token prefills, shifted past all six decodes.
+        (0, [0, 1, 2, 6, 9, 10, 13]),
+        (1, [3, 4, 5, 7, 8, 11, 12]),
+    ],
+)
+def test_decode_pcp_extends_a_mixed_step(monkeypatch, rank, tokens):
+    """Decode rows join this rank's shard at their batch positions."""
+    vllm_config = _pcp_config(monkeypatch, 2, rank, 1, 64, decode_min_tokens=6)
+    spec = BatchSpec(seq_lens=[50] * 6 + [108, 20], query_lens=[1] * 6 + [4, 4])
+    step = create_common_attn_metadata(spec, 16, torch.device("cpu"))
+    batch = build_shardq_split(step, vllm_config, False, True)
+    assert batch is not None
+    # Decodes are exchanged with the prefill tokens instead of staying
+    # head-sharded, so nothing is left in front of the split.
+    assert batch.num_decode_tokens == 0
+    assert batch.decode_prefix == 6
+    assert batch.local_token_ids_cpu.tolist() == tokens
+    assert sorted(batch.token_ids.tolist()) == list(range(14))
+    # Without the decode threshold the decodes keep the head-sharded layout.
+    vllm_config.attention_config.sparse_mla_shard_q_decode_min_tokens = 7
+    plain = build_shardq_split(step, vllm_config, False, True)
+    assert plain is not None
+    assert (plain.num_decode_tokens, plain.decode_prefix) == (6, 0)
+
+
+@pytest.mark.parametrize("rank,tokens", [(0, [0, 1, 2]), (1, [3, 4, 5])])
+def test_decode_pcp_splits_a_pure_decode_step(monkeypatch, rank, tokens):
+    """A pure-decode step is dealt out contiguously from persistent buffers."""
+    vllm_config = _pcp_config(monkeypatch, 2, rank, 1, 64, decode_min_tokens=6)
+    step = _cpu_step([1] * 6)
+    batch = build_shardq_split(step, vllm_config, False, True)
+    assert batch is not None
+    assert not batch.q_proj_pcp
+    assert batch.num_decode_tokens == 0
+    assert batch.decode_prefix == 6
+    assert batch.num_tokens_per_rank == [3, 3]
+    assert batch.local_token_ids_cpu.tolist() == tokens
+    assert batch.local_token_ids.tolist() == tokens
+    assert batch.token_ids.tolist() == list(range(6))
+    # FULL CUDA graph replays read the same storage every step.
+    again = build_shardq_split(step, vllm_config, False, True)
+    assert again is not None
+    assert again.token_ids.data_ptr() == batch.token_ids.data_ptr()
+    assert again.rank_offsets.data_ptr() == batch.rank_offsets.data_ptr()
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_decode_pcp_pure_decode_covers_only_decodes(monkeypatch, rank):
+    """A pure-decode split's local ids are all decodes: no prefill rows follow
+    them, so attention gathers them straight from the persistent ids."""
+    vllm_config = _pcp_config(monkeypatch, 2, rank, 1, 64, decode_min_tokens=6)
+    step = _cpu_step([1] * 6)
+    batch = build_shardq_split(step, vllm_config, False, True)
+    assert batch is not None
+    assert batch.decode_prefix == step.num_actual_tokens
+    assert batch.num_decode_tokens == 0
+    local = batch.local_token_ids_cpu
+    assert np.all(local < batch.decode_prefix)
+    assert local.shape[0] == batch.num_tokens_per_rank[rank]
+    assert batch.local_token_ids.tolist() == local.tolist()
+
+
+def test_decode_pcp_skips_small_and_unsupported_steps(monkeypatch):
+    """Pure-decode steps split only above the threshold and when enabled."""
+    vllm_config = _pcp_config(monkeypatch, 2, 0, 1, 64, decode_min_tokens=6)
+    assert build_shardq_split(_cpu_step([1] * 6), vllm_config, False, False) is None
+    assert build_shardq_split(_cpu_step([1] * 5), vllm_config, False, True) is None
+    # A rank would own no tokens below one token per rank.
+    vllm_config.attention_config.sparse_mla_shard_q_decode_min_tokens = 1
+    assert build_shardq_split(_cpu_step([1]), vllm_config, False, True) is None
+
+
+def test_decode_pcp_requires_long_mean_context(monkeypatch):
+    """Short decode contexts leave nothing for the split to save: the kernel
+    gathers few KV rows either way, so the exchanges would be pure cost."""
+    vllm_config = _pcp_config(
+        monkeypatch, 2, 0, 1, 64, decode_min_tokens=6, min_avg_context=300
+    )
+    short = _cpu_step([1] * 6, seq_lens=[300] * 6)
+    assert build_shardq_split(short, vllm_config, False, True) is None
+    long = _cpu_step([1] * 6, seq_lens=[301] * 6)
+    assert build_shardq_split(long, vllm_config, False, True) is not None
+
+
+@pytest.mark.parametrize("rank,start", [(0, 0), (1, 3)])
+def test_decode_pcp_reads_its_rows_as_a_slice(monkeypatch, rank, start):
+    """A pure-decode step's rows are contiguous, so attention slices the
+    batch's buffers instead of gathering from them every layer."""
+    from vllm.model_executor.layers.attention.sparse_mla_attention import (
+        SparseMLACommonMetadataBuilder,
+    )
+
+    vllm_config = _pcp_config(monkeypatch, 2, rank, 1, 64, decode_min_tokens=6)
+    split = build_shardq_split(_cpu_step([1] * 6), vllm_config, False, True)
+    assert split is not None
+    req_id_per_token = torch.arange(6, dtype=torch.int32)
+    narrowed = SparseMLACommonMetadataBuilder._shardq_attn_metadata(
+        split, _ShardQStepMetadata(), req_id_per_token
+    )
+    assert (narrowed.topk_gather, narrowed.token_gather) == (None, None)
+    assert narrowed.topk_start == start
+    assert narrowed.req_id_per_token.tolist() == [start, start + 1, start + 2]
+    # A view of the batch's buffer, which a graph replay rereads in place.
+    assert narrowed.req_id_per_token.untyped_storage().data_ptr() == (
+        req_id_per_token.untyped_storage().data_ptr()
+    )
+
+
+def test_decode_pcp_default_threshold_leaves_small_steps_head_sharded():
+    """The default keeps decode PCP off until a rank holds enough tokens.
+
+    Below roughly 10 tokens per rank the sparse decode kernel gains nothing
+    from token-sharding, so the default must not opt a small step in.
+    """
+    from vllm.config.attention import AttentionConfig
+
+    default = AttentionConfig().sparse_mla_shard_q_decode_min_tokens
+    assert default == 80
+    for world in (2, 4, 8):
+        assert default // world >= 10
+
+
+@pytest.mark.parametrize(
+    "query_lens, decode_min_tokens, decode_sharded, expected_tokens",
+    [
+        ([1] * 6, 6, True, [0, 1, 2]),
+        ([1] * 6 + [4, 4], 6, True, [0, 1, 2, 6, 9, 10, 13]),
+        ([1] * 6 + [4, 4], 7, False, [6, 9, 10, 13]),
+    ],
+    ids=["pure-decode", "mixed-decode-sharded", "mixed-head-sharded-decodes"],
+)
+def test_attention_reads_the_indexers_topk_rows(
+    monkeypatch, query_lens, decode_min_tokens, decode_sharded, expected_tokens
+):
+    """Attention's top-k gather must read the rows the indexer wrote for the
+    same tokens, on rank 0.
+
+    The indexer never shards decodes: its split leaves them in place at their
+    batch rows and compacts this rank's prefill rows after them. Attention
+    reads the decode rows by id and the prefill rows after the decode prefix.
+    """
+    from vllm.v1.attention.backends.mla.indexer import upload_shardq_indices
+    from vllm.v1.attention.ops.shardq import build_shardq_split
+
+    vllm_config = _pcp_config(
+        monkeypatch, 2, 0, 1, 64, decode_min_tokens=decode_min_tokens
+    )
+    step = _cpu_step(query_lens)
+    indexer_split = build_shardq_split(step, vllm_config, False, False)
+    rows = (
+        upload_shardq_indices(
+            indexer_split,
+            step.query_start_loc_cpu[: step.num_reqs + 1],
+            torch.device("cpu"),
+        )[0].tolist()
+        if indexer_split is not None
+        else list(range(step.num_actual_tokens))
+    )
+    attn_split = build_shardq_split(step, vllm_config, False, True)
+    assert attn_split is not None
+    assert (attn_split.decode_prefix > 0) == decode_sharded
+    local = attn_split.local_token_ids_cpu
+    if decode_sharded:
+        decode_ids = local[local < attn_split.decode_prefix]
+        n_prefill = local.shape[0] - decode_ids.shape[0]
+        gather = np.concatenate(
+            (decode_ids, attn_split.decode_prefix + np.arange(n_prefill))
+        )
+        assert [rows[i] for i in gather] == expected_tokens
+    else:
+        # Decodes stay head-sharded ahead of the split; attention reads its
+        # compact prefill rows as the contiguous range after them, holding
+        # this rank's prefill tokens' batch ids.
+        start = attn_split.num_decode_tokens
+        assert [rows[i] for i in start + np.arange(local.shape[0])] == expected_tokens
+
+
+def test_get_shardq_settings_needs_every_layer_to_shard_decodes():
+    """Only layers whose backend gathers decode top-k rows enable decode PCP."""
+    from vllm.v1.attention.ops.shardq import get_shardq_settings
+
+    on = SimpleNamespace(use_shardq=True, use_q_proj_pcp=False, use_decode_pcp=True)
+    off = SimpleNamespace(use_shardq=True, use_q_proj_pcp=False, use_decode_pcp=False)
+    assert get_shardq_settings([on]) == (True, False, True)
+    assert get_shardq_settings([on, off]) == (True, False, False)
+    assert get_shardq_settings([SimpleNamespace(use_shardq=True)]) == (
+        True,
+        False,
+        False,
+    )
 
 
 def _round_trip(
@@ -429,7 +651,7 @@ def test_shard_q_round_trip(tmp_path, use_sm, q_dtype, num_decode_tokens):
     _run_round_trip(tmp_path, _round_trip, use_sm, q_dtype, num_decode_tokens)
 
 
-def _indexer_builder(monkeypatch, q_proj_pcp=False, rank=0):
+def _indexer_builder(monkeypatch, q_proj_pcp=False, rank=0, decode_pcp=False):
     from vllm.v1.attention.backends.mla.indexer import (
         DeepseekV32IndexerMetadataBuilder,
     )
@@ -439,10 +661,15 @@ def _indexer_builder(monkeypatch, q_proj_pcp=False, rank=0):
     config.model_config.hf_text_config.index_topk = 2048
     config.attention_config.sparse_mla_shard_q_min_tokens = 1024
     config.attention_config.sparse_mla_shard_q_min_avg_context = None
+    config.attention_config.sparse_mla_shard_q_decode_min_tokens = 16
     # Captured prefills keep the TP layout, up to a limit that varies by GPU.
     config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
     config.compilation_config.static_forward_context = {
-        "indexer": SimpleNamespace(use_shardq=True, use_q_proj_pcp=q_proj_pcp),
+        "indexer": SimpleNamespace(
+            use_shardq=True,
+            use_q_proj_pcp=q_proj_pcp,
+            use_decode_pcp=decode_pcp,
+        ),
     }
     config.parallel_config.prefill_context_parallel_group_sizes = {
         ParallelGroup.ATTENTION: 2
@@ -495,6 +722,52 @@ def test_indexer_scores_rank_tokens_over_their_contexts(monkeypatch, rank, q_pro
             atol=0,
         )
     assert covered == len(rows)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("prefill_lens", [[], [3000, 1201]], ids=["pure", "mixed"])
+def test_indexer_keeps_decodes_in_place(monkeypatch, rank, prefill_lens):
+    """The indexer never shards decodes: they stay at their batch rows and
+    only the prefill tokens are scored compactly for this rank.
+
+    `decode_pcp=True` reaches the attention builder, never this one, so the
+    split it builds must keep `decode_prefix` at 0 either way.
+    """
+    num_decodes = 6
+    query_lens = [1] * num_decodes + prefill_lens
+    seq_lens = [50] * num_decodes + [8192, 4096][: len(prefill_lens)]
+    step = create_common_attn_metadata(
+        BatchSpec(seq_lens=seq_lens, query_lens=query_lens),
+        64,
+        torch.device("cuda"),
+    )
+    metadata = _indexer_builder(monkeypatch, rank=rank, decode_pcp=True).build(0, step)
+    assert metadata.num_decodes == num_decodes
+    assert metadata.num_decode_tokens == num_decodes
+    assert metadata.decode is not None
+    if not prefill_lens:
+        # Pure decode: no split, every decode token scores in place.
+        assert metadata.prefill is None
+        return
+    prefill = metadata.prefill
+    assert prefill is not None
+    split = prefill.shardq_split
+    assert split is not None
+    assert split.decode_prefix == 0
+    assert split.num_decode_tokens == num_decodes
+    rows = prefill.shardq_gather_indices
+    assert rows is not None
+    expected = list(range(num_decodes)) + [
+        num_decodes + int(i) for i in split.local_token_ids_cpu
+    ]
+    assert rows.cpu().tolist() == expected
+    # Chunks cover the gathered rows after the in-place decodes.
+    covered = metadata.num_decode_tokens
+    for chunk in prefill.chunks:
+        assert chunk.token_start == covered
+        covered = chunk.token_end
+    assert covered == len(expected)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")

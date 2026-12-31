@@ -175,6 +175,18 @@ class AttentionConfig:
     to apply. Below it the all-to-all exchanges can cost more than they
     save."""
 
+    sparse_mla_shard_q_decode_min_tokens: int = Field(default=80, ge=1)
+    """Minimum number of decode tokens in a step for attention PCP
+    (`-pcp.attention`) to shard them by token on FlashMLA sparse with an FP8
+    DeepSeek KV cache.
+
+    The sparse decode kernel sizes its KV splits to fill the SMs from the token
+    count, so a rank holding few tokens runs a wide split reduction that costs
+    about what the 8x smaller KV gather saves, leaving only the per-layer
+    exchanges. Measured on H20 (78 SMs) at attention PCP 8, the kernel breaks
+    even near 10 tokens per rank; the default is that times the group size.
+    Scale it with the group size and the SM count of other hardware."""
+
     sparse_mla_shard_q_min_avg_context: int | None = Field(default=None, ge=1)
     """Threshold the mean context length of a step's tokens after its decodes
     (sequence length, weighted by query tokens) must exceed for
