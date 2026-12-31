@@ -48,6 +48,11 @@ class ChatStreamProcessor:
         # Logprobs and token IDs would leak hidden reasoning through decoded
         # logprob tokens or raw IDs, so callers drop both on every chunk.
         self.hide_metadata = parser is not None and not request.include_reasoning
+        self._recover_fn = getattr(parser, "recover_structural_truncation", None)
+        self._emitted_semantic_delta = False
+        self._text_chunks: list[str] = []
+        self._output_token_ids: list[int] = []
+        self._initial_prompt_token_ids: list[int] | None = None
 
     def step(
         self,
@@ -94,6 +99,62 @@ class ChatStreamProcessor:
 
         if delta is not None:
             delta = maybe_filter_parallel_tool_calls(delta, self.request)
+
+        if callable(self._recover_fn):
+            if self._initial_prompt_token_ids is None and prompt_token_ids:
+                self._initial_prompt_token_ids = list(prompt_token_ids)
+
+            if not self._emitted_semantic_delta and not self.tools_streamed:
+                if delta_text:
+                    self._text_chunks.append(delta_text)
+                if delta_token_ids:
+                    self._output_token_ids.extend(delta_token_ids)
+
+            if delta is not None and (
+                (delta.content is not None and delta.content != "")
+                or (delta.reasoning is not None and delta.reasoning != "")
+                or bool(delta.tool_calls)
+            ):
+                self._emitted_semantic_delta = True
+
+            if self._emitted_semantic_delta or self.tools_streamed:
+                if self._text_chunks:
+                    self._text_chunks.clear()
+                if self._output_token_ids:
+                    self._output_token_ids.clear()
+            elif finish_reason == "length" and self._text_chunks:
+                recovered = self._recover_fn(
+                    "".join(self._text_chunks),
+                    include_reasoning=self.request.include_reasoning,
+                    output_token_ids=self._output_token_ids,
+                    prompt_token_ids=(
+                        prompt_token_ids or self._initial_prompt_token_ids
+                    ),
+                )
+                if recovered is not None:
+                    if delta is None:
+                        delta = recovered
+                    else:
+                        if recovered.reasoning:
+                            delta.reasoning = (
+                                (delta.reasoning or "") + recovered.reasoning
+                            )
+                        if recovered.content:
+                            delta.content = (
+                                (delta.content or "") + recovered.content
+                            )
+                    self._emitted_semantic_delta = True
+
+            if finish_reason is not None and not self._emitted_semantic_delta:
+                if delta is None:
+                    delta = DeltaMessage(content="")
+                elif (
+                    delta.content is None
+                    and not delta.reasoning
+                    and not delta.tool_calls
+                ):
+                    delta.content = ""
+
         if finish_reason is not None:
             finish_reason = resolve_finish_reason(
                 finish_reason, self.request, self.tools_streamed
