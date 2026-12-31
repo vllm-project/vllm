@@ -10,9 +10,10 @@ from unittest.mock import MagicMock, Mock, patch
 import pytest
 import torch
 
+from tests.config_utils import create_test_vllm_config
 from tests.utils import create_new_process_for_each_test
 from vllm import LLM
-from vllm.config import ParallelConfig
+from vllm.config import CompilationConfig, ParallelConfig
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
@@ -507,7 +508,10 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
 def _plan_worker(config_hash="abc123", free_memory=78 * GiB_bytes, kv_bytes=None):
     """The minimal Worker surface the startup-plan entry points touch."""
     return SimpleNamespace(
-        vllm_config=SimpleNamespace(compile_factors=lambda: {"id": config_hash}),
+        vllm_config=SimpleNamespace(
+            compile_factors=lambda: {"id": config_hash},
+            compilation_config=CompilationConfig(),
+        ),
         rank=0,
         parallel_config=SimpleNamespace(world_size=1),
         init_snapshot=SimpleNamespace(free_memory=free_memory),
@@ -546,6 +550,22 @@ def test_startup_plan_fingerprint_sensitivity(plan_env):
         assert base != fp(_plan_worker().vllm_config, 0, 1)
     with patch("vllm.__version__", "0.0.0+plan-test"):
         assert base != fp(_plan_worker().vllm_config, 0, 1)
+
+
+def test_startup_plan_fingerprint_tracks_encoder_cudagraphs(plan_env):
+    """Encoder CUDA graphs take memory from the KV cache, so a plan recorded
+    without them must not be applied with them, or the reverse."""
+
+    def fp(**kwargs) -> str:
+        config = create_test_vllm_config(compilation_config=CompilationConfig(**kwargs))
+        return startup_plan.compute_plan_fingerprint(config, 0, 1)
+
+    fingerprints = {
+        fp(),
+        fp(cudagraph_mm_encoder=True),
+        fp(cudagraph_mm_encoder=True, encoder_cudagraph_token_budgets=[256]),
+    }
+    assert len(fingerprints) == 3
 
 
 def test_startup_plan_apply_gate(plan_env):

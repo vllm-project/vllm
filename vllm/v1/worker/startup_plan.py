@@ -27,6 +27,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.config import VllmConfig
+from vllm.config.compilation import ENCODER_CUDAGRAPH_FIELDS
 from vllm.config.utils import hash_config
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -74,6 +75,11 @@ def compute_plan_fingerprint(
         "schema": PLAN_SCHEMA_VERSION,
         "vllm": vllm_version,
         "vllm_config": hash_config(vllm_config),
+        # Not compile factors, but encoder CUDA graphs take memory from the KV cache.
+        "encoder_cudagraph": {
+            name: getattr(vllm_config.compilation_config, name)
+            for name in ENCODER_CUDAGRAPH_FIELDS
+        },
         "device_name": current_platform.get_device_name(),
         "device_total_memory": current_platform.get_device_total_memory(),
         "device_capability": str(capability) if capability else "",
