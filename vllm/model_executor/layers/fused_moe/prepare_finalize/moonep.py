@@ -16,7 +16,9 @@ integration:
 - Rows `[E, E+B)` of the weight/segment space are dynamic redundant-expert
   prefetch slots. `plan.experts_to_copy` names the source expert of each
   slot and `Buffer.prefetch_weight` must run between dispatch and expert
-  compute.
+  compute on the legacy SDK. With v0.1 the SDK returns local and
+  replica segments. Reorder their activations for the existing replicated
+  weights and restore the SDK row order before combine.
 
 PoC limitations:
 - BF16 / unquantized only, eager only.
@@ -162,6 +164,60 @@ def gather_moonep_weight_layout(
 MOONEP_MIN_DISPATCH_TOKENS = 128
 
 
+class _ReplicatedExpertBuffer:
+    """Expose v0.1 VM groups to the existing replicated [E+B] experts.
+
+    Until the sharded expert path lands, every global weight is already
+    resident. Reorder activations instead of copying entire expert weights.
+    Keep the permutation on device and restore VM order before combine.
+    """
+
+    def __init__(self, buffer: Any, rank: int, rows: int):
+        self._buffer = buffer
+        self._rank = rank
+        self._rows = rows
+        self.supports_valid_tokens = getattr(buffer, "supports_valid_tokens", False)
+
+    @property
+    def _ctx(self):
+        return self._buffer._ctx
+
+    def dispatch(self, *args, **kwargs):
+        hidden, weights, ends, plan = self._buffer.dispatch(*args, **kwargs)
+        copies = plan.experts_to_copy[self._rank]
+        n = copies.numel()
+        if ends.shape != (2 * n,) or ends.dtype != torch.int32:
+            raise ValueError("Expected local and replica MoonEP segment ends")
+        local = torch.arange(n, device=ends.device) + self._rank * n
+        # Unused replica slots have id -1 and zero length. Preserve segment
+        # padding and leave the unassigned tail [ends[-1], NvS) in place.
+        ids = torch.cat((local, copies.clamp_min(0)))
+        lengths = torch.diff(ends, prepend=ends.new_zeros(1))
+        sizes = ends.new_zeros(self._rows).scatter_add_(0, ids, lengths)
+        order = ids.argsort(stable=True)
+        sorted_ends = lengths[order].cumsum(0, dtype=torch.int32)
+        shifts = F.pad(ends[order] - sorted_ends, (0, 1))
+        rows = torch.arange(hidden.size(0), device=ends.device, dtype=torch.int32)
+        self._vm_rows = rows + shifts[torch.searchsorted(sorted_ends, rows, right=True)]
+        return (
+            hidden.index_select(0, self._vm_rows),
+            weights.index_select(0, self._vm_rows),
+            sizes.cumsum(0, dtype=torch.int32),
+            plan,
+        )
+
+    def prefetch_weight(self, **kwargs):
+        # All routed experts, including the replicas, use their global row.
+        pass
+
+    def combine(self, *, plan, hidden_nvsh, route_weights_nvs):
+        restored = torch.empty_like(hidden_nvsh)
+        restored.index_copy_(0, self._vm_rows.long(), hidden_nvsh)
+        return self._buffer.combine(
+            plan=plan, hidden_nvsh=restored, route_weights_nvs=route_weights_nvs
+        )
+
+
 class MoonEPBufferPool:
     """Select rank-symmetric capacities and lazily initialize the SDK.
 
@@ -185,6 +241,8 @@ class MoonEPBufferPool:
         self._busy = False
         self._stream: torch.Stream | None = None
         self._destroyed = False
+        self._retired = False
+        self._weight_spec: Any = None
 
     @property
     def capacities(self) -> tuple[int, ...]:
@@ -203,20 +261,48 @@ class MoonEPBufferPool:
         return min(max(cap, MOONEP_MIN_DISPATCH_TOKENS), self.max_tokens_per_rank)
 
     def get(
-        self, num_tokens: int, *, stream: torch.Stream | None = None
+        self,
+        num_tokens: int,
+        *,
+        stream: torch.Stream | None = None,
+        layout: MoonEPExpertWeightLayout | None = None,
     ) -> tuple[int, Any]:
         """Reserve one buffer until release(), including the expert computation."""
-        from moonep import Buffer  # type: ignore[import-not-found]
+        import moonep  # type: ignore[import-not-found]
+
+        Buffer = moonep.Buffer
 
         capacity = self.capacity_for(num_tokens)
         with self._lock:
             if self._destroyed:
                 raise RuntimeError("MoonEP capacity pool was destroyed")
+            if self._retired:
+                raise RuntimeError("MoonEP capacity pool retired after a failed step")
+            # v0.1 moved topology checks into the SDK and replaced B with
+            # an expert shape spec. Keep the original kwargs for older SDKs.
+            modern = hasattr(moonep, "ExpertSpec") and hasattr(moonep, "ExpertPool")
+            if modern:
+                if layout is None:
+                    raise ValueError("MoonEP v0.1 requires the expert weight layout")
+                if self._kwargs["E"] % self._kwargs["num_ep_ranks"]:
+                    raise ValueError("MoonEP replicated experts require even sharding")
+                spec = moonep.ExpertSpec.from_tensors(
+                    layout.full_gate_weight,
+                    layout.full_up_weight,
+                    layout.full_down_weight,
+                )
+                if self._buffers and self._weight_spec != spec:
+                    raise ValueError("MoonEP capacity pool expert layout changed")
+                self._weight_spec = spec
+                self._kwargs.pop("B", None)
+                self._kwargs.update(weight=spec, grad=None)
             if not self._buffers:
                 create = getattr(Buffer, "create_capacity_pool", None)
                 if callable(create):
                     tiers = self.capacities
-                    self._buffers = create(capacities=tiers, **self._kwargs)
+                    # The SDK may return a read-only mapping. We own the
+                    # lifetime of its buffers, not the mapping itself.
+                    self._buffers = dict(create(capacities=tiers, **self._kwargs))
                     if set(self._buffers) != set(tiers) or len(
                         {id(view) for view in self._buffers.values()}
                     ) != len(tiers):
@@ -229,10 +315,18 @@ class MoonEPBufferPool:
                 if self._busy:
                     raise RuntimeError("MoonEP capacity pool is already in use")
                 self.check_stream(stream)
-                self._busy = True
             elif capacity not in self._buffers:
                 self._buffers[capacity] = Buffer(S=capacity, **self._kwargs)
-            return capacity, self._buffers[capacity]
+            buffer = self._buffers[capacity]
+            if modern:
+                assert layout is not None
+                buffer = _ReplicatedExpertBuffer(
+                    buffer,
+                    self._kwargs["group"].rank(),
+                    layout.full_gate_weight.size(0),
+                )
+            self._busy = self._shared
+            return capacity, buffer
 
     def check_stream(self, stream: torch.Stream | None) -> None:
         # combine is enqueued asynchronously. Stream ordering protects the
@@ -240,22 +334,26 @@ class MoonEPBufferPool:
         if self._shared and stream != self._stream:
             raise RuntimeError("MoonEP capacity pool requires a single stream")
 
-    def release(self) -> None:
+    def release(self, *, failed: bool = False) -> None:
         if self._shared:
             with self._lock:
+                # Failed device work can leave partially enqueued collectives.
+                # Permit teardown, but never hand that storage to the next step.
+                if failed and self._stream is not None:
+                    self._retired = True
                 self._busy = False
 
     def _close(self) -> None:
+        buffers, self._buffers = self._buffers, {}
+        self._destroyed = True
         # ExitStack destroys views first, even if a view's destroy raises.
         with ExitStack() as cleanup:
             seen = set()
-            for size in sorted(self._buffers, reverse=True):
-                buffer = self._buffers[size]
+            for size in sorted(buffers, reverse=True):
+                buffer = buffers[size]
                 if id(buffer) not in seen:
                     cleanup.callback(buffer.destroy)
                     seen.add(id(buffer))
-            self._buffers.clear()
-            self._destroyed = True
 
     def destroy(self) -> None:
         with self._lock:
@@ -413,9 +511,8 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             )
             a1 = a1 * topk_weights.to(a1.dtype)
 
-        # Buffer choice must be rank-symmetric: use the max token count
-        # across DP ranks (every rank sees the same dp_metadata), falling
-        # back to the local count outside a forward context (tests).
+        # All ranks must choose the same tier, even outside a forward
+        # context. Only a single dispatcher can use its local count alone.
         num_tokens = a1.shape[0]
         try:
             dp_meta = get_forward_context().dp_metadata
@@ -423,18 +520,29 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             dp_meta = None
         if dp_meta is not None:
             num_tokens = int(dp_meta.num_tokens_across_dp_cpu.max())
+        elif self.num_dispatchers_ > 1:
+            num_tokens = self.max_tokens_per_rank
         stream = torch.cuda.current_stream(a1.device) if a1.is_cuda else None
-        capacity, self._buffer = self.buffer_pool.get(num_tokens, stream=stream)
+        capacity, self._buffer = self.buffer_pool.get(
+            num_tokens, stream=stream, layout=self._resolve_weight_layout()
+        )
         try:
             return self._dispatch(a1, topk_ids, topk_weights, capacity, num_experts)
         except BaseException:
-            self._release()
+            self._discard_step()
             raise
 
-    def _release(self) -> None:
+    def abort(self) -> None:
+        # The modular kernel can fail between prepare and finalize. Never
+        # release another layer's lease, or release twice on combine errors.
+        if self._plan is not None:
+            self._discard_step()
+
+    def _discard_step(self) -> None:
         self._plan = None
         self._cu_seqlens = None
-        self.buffer_pool.release()
+        self._buffer = None
+        self.buffer_pool.release(failed=True)
 
     def _dispatch(
         self,
@@ -492,22 +600,36 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         apply_router_weight_on_input: bool,
         weight_and_reduce_impl: mk.TopKWeightAndReduce,
     ) -> None:
-        plan = self.plan
+        if self._plan is None:
+            raise RuntimeError("MoonEP finalize requires a successful prepare")
         stream = torch.cuda.current_stream(output.device) if output.is_cuda else None
         self.buffer_pool.check_stream(stream)
         try:
-            # Route weights are applied in the expert compute and MoonEP's
-            # combine performs the K-sum, so any weight/reduce work in finalize
-            # means MoonEP was paired with the wrong kind of experts.
-            assert isinstance(weight_and_reduce_impl, TopKWeightAndReduceNoOP), (
-                "MoonEP requires TopKWeightAndReduceNoOP, got "
-                f"{type(weight_and_reduce_impl).__name__}"
-            )
-            combined, _, _ = self._buffer.combine(
-                plan=plan,
-                hidden_nvsh=fused_expert_output,
-                route_weights_nvs=None,
-            )
-            output.copy_(combined[: self._num_tokens])
-        finally:
-            self._release()
+            self._combine(output, fused_expert_output, weight_and_reduce_impl)
+        except BaseException:
+            self._discard_step()
+            raise
+        self._buffer = None
+        self.buffer_pool.release()
+
+    def _combine(
+        self,
+        output: torch.Tensor,
+        fused_expert_output: torch.Tensor,
+        weight_and_reduce_impl: mk.TopKWeightAndReduce,
+    ) -> None:
+        # Route weights are applied in the expert compute and MoonEP's
+        # combine performs the K-sum, so any weight/reduce work in finalize
+        # means MoonEP was paired with the wrong kind of experts.
+        assert isinstance(weight_and_reduce_impl, TopKWeightAndReduceNoOP), (
+            "MoonEP requires TopKWeightAndReduceNoOP, got "
+            f"{type(weight_and_reduce_impl).__name__}"
+        )
+        combined, _, _ = self._buffer.combine(
+            plan=self.plan,
+            hidden_nvsh=fused_expert_output,
+            route_weights_nvs=None,
+        )
+        output.copy_(combined[: self._num_tokens])
+        self._plan = None
+        self._cu_seqlens = None

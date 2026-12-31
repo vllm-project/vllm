@@ -133,14 +133,17 @@ def make_moonep_prepare_finalize(
     weight_layout: "MoonEPExpertWeightLayout",
     pass_layout_to_pf: bool = True,
 ):
-    from moonep._C import nvl_multicast_supported
+    import moonep
 
     from vllm.model_executor.layers.fused_moe.prepare_finalize.moonep import (
         MoonEPBufferPool,
     )
 
-    if not nvl_multicast_supported():
-        raise MulticastNotAvailableError("NVSwitch multicast not available")
+    if not (hasattr(moonep, "ExpertSpec") and hasattr(moonep, "ExpertPool")):
+        from moonep._C import nvl_multicast_supported
+
+        if not nvl_multicast_supported():
+            raise MulticastNotAvailableError("NVSwitch multicast not available")
 
     pool = MoonEPBufferPool(
         dict(
@@ -220,6 +223,7 @@ def moonep_moe_impl(
         torch.accelerator.synchronize()
         return output
     finally:
+        pf.abort()
         pool.destroy()
 
 
@@ -289,6 +293,7 @@ def moonep_modular_kernel_impl(
         torch.accelerator.synchronize()
         return out
     finally:
+        pf.abort()
         pool.destroy()
 
 
