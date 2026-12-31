@@ -100,6 +100,8 @@ def _run_round_trip(tmp_path, worker, *args):
 def _round_trip_config(model_path, world):
     config = VllmConfig(model_config=ModelConfig(model=model_path))
     config.attention_config.sparse_mla_shard_q_min_tokens = 1
+    # ROCm defaults to 4096, above the mean context of these steps.
+    config.attention_config.sparse_mla_shard_q_min_avg_context = None
     config.parallel_config.prefill_context_parallel_group_sizes[
         ParallelGroup.ATTENTION
     ] = world

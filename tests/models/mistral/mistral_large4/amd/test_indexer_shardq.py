@@ -18,8 +18,8 @@ from vllm.platforms import current_platform
 if not current_platform.is_rocm():
     pytest.skip("ROCm-only model code", allow_module_level=True)
 
-from vllm.models.mistral.amd import attention  # noqa: E402
 from vllm.models.mistral.amd.attention import _indexer_only_shardq  # noqa: E402
+from vllm.v1.attention.ops import rocm_aiter_mla_sparse  # noqa: E402
 
 _DECLINED = SimpleNamespace(use_shardq=False)
 
@@ -42,7 +42,7 @@ def _indexer_only(monkeypatch, config, attn=_DECLINED):
     """The gate, over the attention PCP group `config` gives the workers."""
     attention_pcp = config.parallel_config.for_group(ParallelGroup.ATTENTION)
     group = SimpleNamespace(world_size=attention_pcp.prefill_context_parallel_size)
-    monkeypatch.setattr(attention, "get_pcp_group", lambda _: group)
+    monkeypatch.setattr(rocm_aiter_mla_sparse, "get_pcp_group", lambda _: group)
     return _indexer_only_shardq(config, attn)
 
 

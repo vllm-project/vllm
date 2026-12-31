@@ -10,8 +10,8 @@ from transformers import PreTrainedConfig
 
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
-from vllm.config import CUDAGraphMode, ParallelGroup, VllmConfig
-from vllm.distributed import get_pcp_group, get_tensor_model_parallel_world_size
+from vllm.config import VllmConfig
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -33,6 +33,7 @@ from vllm.utils.torch_utils import aux_stream
 from vllm.v1.attention.backends.mla.index_group import (
     SparseMLAIndexGroupBuilder,
 )
+from vllm.v1.attention.ops.rocm_aiter_mla_sparse import indexer_only_shardq_enabled
 
 
 class _MistralMLA(MLAAttention):
@@ -44,16 +45,7 @@ _INDEXER_SHARDQ_MIN_AVG_CONTEXT = 13312
 
 
 def _indexer_only_shardq(vllm_config: VllmConfig, attn: MLAAttention) -> bool:
-    parallel = vllm_config.parallel_config
-    cudagraph_mode = vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
-    return (
-        not attn.use_shardq
-        and get_pcp_group(ParallelGroup.ATTENTION).world_size > 1
-        and parallel.decode_context_parallel_size == 1
-        and parallel.prefill_context_parallel_size == 1
-        and not envs.VLLM_DISABLE_PYNCCL
-        and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL
-    )
+    return not attn.use_shardq and indexer_only_shardq_enabled(vllm_config)
 
 
 class MistralMLAAttention(nn.Module):
