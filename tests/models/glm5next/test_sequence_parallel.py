@@ -17,16 +17,15 @@ import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
 
-from vllm.model_executor import parameter
-from vllm.model_executor.layers import linear
 from vllm.models.glm5next.common import model as glm_model
 
 HIDDEN, INTERMEDIATE, TP_SIZE = 8, 16, 2
 
 
 class _Attention(nn.Module):
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(self, *, vllm_config, **kwargs) -> None:
         super().__init__()
+        self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self.o_proj = SimpleNamespace(reduce_results=True)
 
 
@@ -36,13 +35,11 @@ def _fake_tensor_parallel_world(monkeypatch) -> None:
     def _forbidden_all_reduce(*args, **kwargs):
         raise AssertionError("tensor-parallel all-reduce on a sequence-parallel shard")
 
-    for module in (linear, parameter):
-        monkeypatch.setattr(
-            module, "get_tensor_model_parallel_world_size", lambda: TP_SIZE
-        )
-        monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 1)
     monkeypatch.setattr(
-        linear, "tensor_model_parallel_all_reduce", _forbidden_all_reduce
+        "vllm.distributed.parallel_state._TP",
+        SimpleNamespace(
+            world_size=TP_SIZE, rank_in_group=1, all_reduce=_forbidden_all_reduce
+        ),
     )
 
 
@@ -61,7 +58,10 @@ def _assert_runs_locally_on_shard(mlp: glm_model.Glm5NextMLP) -> None:
     for param in mlp.parameters():
         param.data.normal_()
     shard = torch.randn(3, HIDDEN, device=device)
-    torch.testing.assert_close(mlp(shard), _reference_mlp(mlp, shard))
+    expected = _reference_mlp(mlp, shard)
+    for proj in (mlp.gate_up_proj, mlp.down_proj):
+        proj.quant_method.process_weights_after_loading(proj)
+    torch.testing.assert_close(mlp(shard), expected)
 
 
 def test_dense_mlp_runs_locally_on_the_sequence_parallel_shard(
@@ -78,9 +78,16 @@ def test_dense_mlp_runs_locally_on_the_sequence_parallel_shard(
     )
 
 
-@pytest.mark.parametrize("use_sequence_parallel_moe", [True, False])
+@pytest.mark.parametrize(
+    "use_sequence_parallel_moe,pcp_size,reduce_results",
+    [(True, 1, False), (True, 2, True), (False, 1, True)],
+)
 def test_dense_layer_mlp_follows_the_sequence_parallel_layout(
-    monkeypatch, default_vllm_config, use_sequence_parallel_moe: bool
+    monkeypatch,
+    default_vllm_config,
+    use_sequence_parallel_moe,
+    pcp_size,
+    reduce_results,
 ):
     _fake_tensor_parallel_world(monkeypatch)
     monkeypatch.setattr(glm_model, "Glm5NextLinearAttention", _Attention)
@@ -99,7 +106,8 @@ def test_dense_layer_mlp_follows_the_sequence_parallel_layout(
         cache_config=None,
         quant_config=None,
         parallel_config=SimpleNamespace(
-            use_sequence_parallel_moe=use_sequence_parallel_moe
+            prefill_context_parallel_size=pcp_size,
+            use_sequence_parallel_moe=use_sequence_parallel_moe,
         ),
         kernel_config=SimpleNamespace(enable_jit_warmup=False),
     )
@@ -107,7 +115,7 @@ def test_dense_layer_mlp_follows_the_sequence_parallel_layout(
     layer = glm_model.Glm5NextDecoderLayer(vllm_config, config, layer_idx=0)
 
     assert isinstance(layer.mlp, glm_model.Glm5NextMLP)
-    assert layer.self_attn.o_proj.reduce_results is not use_sequence_parallel_moe
+    assert layer.self_attn.o_proj.reduce_results is reduce_results
     if use_sequence_parallel_moe:
         _assert_runs_locally_on_shard(layer.mlp)
     else:

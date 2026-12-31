@@ -11,11 +11,13 @@ from transformers import Glm5NextTextConfig
 
 from vllm.config import (
     CacheConfig,
+    ParallelGroup,
     VllmConfig,
 )
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
+from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -148,6 +150,9 @@ class Glm5NextTailCache(DeepseekV32IndexerCache):
     entry, which lives in `Glm5NextIndexerCache`.
     """
 
+    # Like recurrent state, the ring follows whole requests under PCP.
+    parallel_group = ParallelGroup.MAMBA
+
     def __init__(
         self,
         *,
@@ -246,6 +251,11 @@ class Indexer(nn.Module):
         self.n_head = config.index_n_heads  # 64
         self.head_dim = config.index_head_dim  # 128
         self.rope_dim = config.qk_rope_head_dim  # 64
+        pc = vllm_config.parallel_config
+        if pc.prefill_context_parallel_size > 1 and (
+            not current_platform.is_cuda() or pc.max_dcp_size > 1
+        ):
+            raise NotImplementedError("Kpool PCP requires CUDA and DCP=1.")
         self.index_kpool = config.index_kpool
         self.q_lora_rank = q_lora_rank  # 1536
 
@@ -406,6 +416,10 @@ class Indexer(nn.Module):
             index_kpool=self.index_kpool,
             positions=positions,
         )
+
+
+class Glm5NextSparseMLA(MLAAttention):
+    supports_sparse_pcp_cudagraph = True
 
 
 class Glm5NextMLAAttention(nn.Module):
@@ -590,6 +604,7 @@ class Glm5NextMLAAttention(nn.Module):
             indexer=self.indexer,
             indexer_rotary_emb=self.indexer_rope_emb,
             is_sparse=self.is_v32,
+            mla_attention_cls=Glm5NextSparseMLA if self.is_v32 else MLAAttention,
             topk_indices_buffer=topk_indices_buffer,
         )
 

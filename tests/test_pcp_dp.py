@@ -144,7 +144,8 @@ def test_decode_cache_write_ignores_dp_padding(monkeypatch, slots):
     torch.testing.assert_close(cache_slots, slots)
 
 
-def test_expanded_slot_mapping_keeps_pcp_prefill_padding(monkeypatch):
+@pytest.mark.parametrize("rope_dim", [0, 1])
+def test_expanded_slot_mapping_keeps_pcp_prefill_padding(monkeypatch, rope_dim):
     calls = []
 
     def all_gather(tensor, dim):
@@ -156,13 +157,14 @@ def test_expanded_slot_mapping_keeps_pcp_prefill_padding(monkeypatch):
         lambda: SimpleNamespace(world_size=2, all_gather=all_gather),
     )
     kv = torch.zeros(3, 2)  # Two decodes followed by one PCP padding row.
-    pe = torch.zeros(3, 1, 1)
+    pe = torch.zeros(3, 1, rope_dim)
     slots = torch.tensor([3, 4, 8, 3, 4, -1])
-    cache_kv, _, cache_slots = maybe_gather_mla_latent_cache_inputs(
+    cache_kv, cache_pe, cache_slots = maybe_gather_mla_latent_cache_inputs(
         kv, pe, slots, num_decode_tokens=2, pcp_partitioned=True
     )
-    assert calls == [1, 1]
+    assert calls == ([1, 1] if rope_dim else [1])
     assert cache_kv.shape == (4, 2)
+    assert cache_pe.shape == (4, 1, rope_dim)
     assert cache_slots is not None
     assert cache_slots.tolist() == [3, 4, 8, -1]
 

@@ -672,6 +672,17 @@ steps:
       commands:
       - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-qwen35-mi355.txt
 
+- label: ":nvidia: (4xH200) [Nightly] GSM8K GLM-5.3-Flash TP2 PCP2 EP4 MTP3"
+  key: lm-eval-glm5next-pcp-mtp-4xh200
+  automatic_shard: true
+  timeout_in_minutes: 90
+  device: h200
+  optional: true
+  num_devices: 4
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -s -v tests/evals/gsm8k/test_gsm8k_correctness.py --config-list-file=configs/models-h200-glm5next-pcp.txt
+
 - label: ":nvidia: (H200) [Nightly] LM Eval DeepSeek R1 TP"
   key: lm-eval-deepseek-r1-tp-8xh200
   automatic_shard: true

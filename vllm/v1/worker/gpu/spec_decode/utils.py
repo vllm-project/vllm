@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from vllm.config import VllmConfig
+from vllm.config import ParallelGroup, VllmConfig
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import DraftTokenIds
 from vllm.v1.worker.gpu.async_utils import async_copy_to_np, new_d2h_stream, stream
@@ -37,6 +37,11 @@ def get_draft_vllm_config(vllm_config: VllmConfig) -> VllmConfig:
     uses_dcp = parallel_config.decode_context_parallel_size > 1
     if not (uses_dcp and spec.draft_model_config.use_mla):
         parallel_config.tensor_parallel_group_sizes = {}
+    elif ParallelGroup.MAMBA in parallel_config.tensor_parallel_group_sizes:
+        # The draft's MLA layers do not own the target's recurrent state.
+        sizes = parallel_config.tensor_parallel_group_sizes.copy()
+        del sizes[ParallelGroup.MAMBA]
+        parallel_config.tensor_parallel_group_sizes = sizes
     vllm_config.parallel_config = parallel_config
     return vllm_config
 

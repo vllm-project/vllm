@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 
 from vllm.compilation.wrapper import remove_bytecode_hooks
-from vllm.config import VllmConfig, get_layers_from_vllm_config
+from vllm.config import ParallelGroup, VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.speculative import _DRAFT_VLLM_CONFIG_OVERRIDES
 from vllm.distributed.eplb.eplb_state import EplbState
@@ -317,8 +317,11 @@ class DraftModelSpeculator(BaseSpeculator):
         )
         self.draft_attn_layer_names = set(all_attn_layers) - target_attn_layer_names
         for layer_name in self.draft_attn_layer_names:
-            all_attn_layers[layer_name].is_draft_layer = True
-            all_attn_layers[layer_name].parallel_group = None
+            layer = all_attn_layers[layer_name]
+            layer.is_draft_layer = True
+            # PCP never splits the MAMBA group, in a draft or its target.
+            if layer.parallel_group is not ParallelGroup.MAMBA:
+                layer.parallel_group = None
 
         target_supports_mm = self.vllm_config.model_config.supports_multimodal_inputs
         draft_supports_mm = supports_multimodal_embeddings(self.model)
