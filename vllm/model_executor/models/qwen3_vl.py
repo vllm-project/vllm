@@ -133,6 +133,7 @@ from vllm.multimodal.video_prune.vidcom2 import (
 from vllm.multimodal.video_prune.vidcom2 import (
     compute_retention_mask as vidcom2_compute_retention_mask,
 )
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.protocol import TokenizerLike
 from vllm.tokenizers.registry import cached_tokenizer_from_config
@@ -237,6 +238,8 @@ def _vision_norm_maybe_quant(
     """Residual-add + LayerNorm fused with the consumer linear's FP8 quant."""
     if (
         vit_fused_ops_enabled()
+        # The FP8 output is hardcoded to e4m3fn; ROCm GEMMs take fnuz.
+        and current_platform.is_cuda()
         and residual is not None
         and isinstance(x, torch.Tensor)
         and x.is_cuda
@@ -296,6 +299,8 @@ class Qwen3_VisionMLP(nn.Module):
         x = self.linear_fc1(x)
         if (
             vit_fused_ops_enabled()
+            # The FP8 output is hardcoded to e4m3fn; ROCm GEMMs take fnuz.
+            and current_platform.is_cuda()
             and isinstance(self.act_fn, nn.GELU)
             and self.act_fn.approximate == "tanh"
             and x.is_cuda

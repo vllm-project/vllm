@@ -21,15 +21,17 @@ NUM_TOKENS = [1, 7]
 SEEDS = [0]
 
 
-def _fp8_magnitude_ulp_diff(a: torch.Tensor, b: torch.Tensor) -> int:
+def _fp8_ulp_diff(a: torch.Tensor, b: torch.Tensor) -> int:
     """Max ULP distance between two float8_e4m3fn tensors.
 
-    The format is sign-magnitude, so comparing magnitude bits avoids the sign
-    bit discontinuity around zero.
+    The format is sign-magnitude, so negative encodings are mapped to negated
+    magnitudes to get integers that are monotonic in value.
     """
-    a_mag = a.view(torch.uint8).to(torch.int32) & 0x7F
-    b_mag = b.view(torch.uint8).to(torch.int32) & 0x7F
-    return (a_mag - b_mag).abs().max().item()
+    a_bits = a.view(torch.uint8).to(torch.int32)
+    b_bits = b.view(torch.uint8).to(torch.int32)
+    a_ord = torch.where(a_bits >= 0x80, 0x80 - a_bits, a_bits)
+    b_ord = torch.where(b_bits >= 0x80, 0x80 - b_bits, b_bits)
+    return (a_ord - b_ord).abs().max().item()
 
 
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
@@ -65,7 +67,7 @@ def test_fused_add_layer_norm_fp8_token_quant(
     torch.testing.assert_close(scale, ref_scale, rtol=1e-5, atol=1e-8)
     # Reduction order differs from the reference kernel at a few boundaries,
     # so allow a single FP8 ULP.
-    assert _fp8_magnitude_ulp_diff(q, ref_q) <= 1
+    assert _fp8_ulp_diff(q, ref_q) <= 1
 
 
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
@@ -89,7 +91,7 @@ def test_gelu_tanh_fp8_token_quant(
     torch.testing.assert_close(scale, ref_scale, rtol=1e-5, atol=1e-8)
     # The lookup table is exact for bf16 GELU(tanh); the reciprocal multiply
     # in the quant path may differ by one FP8 ULP on rare elements.
-    assert _fp8_magnitude_ulp_diff(q, ref_q) <= 1
+    assert _fp8_ulp_diff(q, ref_q) <= 1
 
 
 @pytest.mark.parametrize(
