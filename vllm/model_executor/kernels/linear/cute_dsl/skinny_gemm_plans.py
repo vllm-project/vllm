@@ -8,6 +8,8 @@ count; other token counts use `F.linear`. Entries are kept only where the
 skinny GEMM beats cuBLAS by more than 5% under CUDA graph replay.
 """
 
+import torch
+
 from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
     SkinnyGemmConfig,
     shape_dynamic_skinny_gemm,
@@ -557,22 +559,42 @@ SM90_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
     },
 }
 
-# A10, PaddleOCR-VL-1.8 decoder at TP=1.
-_SM86_QKV_GATE_UP: SkinnyGemmPlan = {
-    1: SkinnyGemmConfig(1, 128, 1),
-    2: SkinnyGemmConfig(2, 128, 1),
-    4: SkinnyGemmConfig(4, 128, 1),
-    6: SkinnyGemmConfig(6, 64, 1, k_unroll=2),
-    8: SkinnyGemmConfig(8, 32, 1, k_unroll=2),
-}
-_SM86_OUT_DOWN: SkinnyGemmPlan = {
-    m: SkinnyGemmConfig(m, 32, 1, k_unroll=2) for m in (1, 2, 4, 6, 8)
-}
+# A10 (SM86), measured on PaddleOCR-VL-1.8 decoder at TP=1.
+# Each entry beats cuBLAS by > 5% under CUDA graph replay.
 SM86_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
-    (2560, 1024): _SM86_QKV_GATE_UP,
-    (6144, 1024): _SM86_QKV_GATE_UP,
-    (1024, 2048): _SM86_OUT_DOWN,
-    (1024, 3072): _SM86_OUT_DOWN,
+    # PaddleOCR-VL-1.8 TP=1 QKV projection.
+    (2560, 1024): {
+        1: SkinnyGemmConfig(1, 64, 2, vector_width=4, static_k=1024),
+        2: SkinnyGemmConfig(2, 32, 1, k_unroll=2, static_k=1024),
+        4: SkinnyGemmConfig(4, 64, 2, vector_width=4, static_k=1024),
+        6: SkinnyGemmConfig(6, 32, 4, static_k=1024),
+        8: SkinnyGemmConfig(8, 32, 2, static_k=1024),
+    },
+    # PaddleOCR-VL-1.8 / Qwen3-0.6B TP=1 fused gate/up projection.
+    (6144, 1024): {
+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=4, vector_width=4, static_k=1024),
+        2: SkinnyGemmConfig(2, 32, 1, k_unroll=4, vector_width=4, static_k=1024),
+        4: SkinnyGemmConfig(4, 32, 1, k_unroll=4, vector_width=4, static_k=1024),
+        6: SkinnyGemmConfig(6, 32, 1, k_unroll=2, vector_width=4, static_k=1024),
+        8: SkinnyGemmConfig(8, 32, 2, k_unroll=2, vector_width=4, static_k=1024),
+        9: SkinnyGemmConfig(9, 32, 2, k_unroll=2, vector_width=4, static_k=1024),
+        12: SkinnyGemmConfig(12, 32, 2, static_k=1024),
+    },
+    # PaddleOCR-VL-1.8 TP=1 attention output projection.
+    (1024, 2048): {
+        1: SkinnyGemmConfig(1, 128, 1, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 1, k_unroll=2, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 32, 2, k_unroll=2, static_k=2048),
+        6: SkinnyGemmConfig(6, 32, 2, k_unroll=2, static_k=2048),
+        8: SkinnyGemmConfig(8, 32, 2, k_unroll=2, static_k=2048),
+    },
+    # PaddleOCR-VL-1.8 / Qwen3-0.6B TP=1 MLP down projection.
+    (1024, 3072): {
+        1: SkinnyGemmConfig(1, 128, 1, static_k=3072),
+        2: SkinnyGemmConfig(2, 128, 1, k_unroll=2, static_k=3072),
+        4: SkinnyGemmConfig(4, 128, 2, static_k=3072),
+        6: SkinnyGemmConfig(6, 128, 2, static_k=3072),
+    },
 }
 
 SKINNY_GEMM_PLANS_BY_CAPABILITY: dict[
@@ -586,11 +608,21 @@ SKINNY_GEMM_PLANS_BY_CAPABILITY: dict[
     (12, 1): SM121_SKINNY_GEMM_PLANS,
 }
 
+_MAX_PLANNED_TOKENS: int = max(
+    m
+    for plans in SKINNY_GEMM_PLANS_BY_CAPABILITY.values()
+    for plan in plans.values()
+    for m in plan
+)
 
-def get_skinny_gemm_plan(
-    n: int, k: int, *, for_execution: bool = False
-) -> SkinnyGemmPlan | None:
-    """Return the token-count plan for an `(N, K)` weight on this device."""
+
+def get_skinny_gemm_plan(n: int, k: int) -> SkinnyGemmPlan | None:
+    """Return the token-count plan for an `(N, K)` weight on this device.
+
+    Used at layer selection and warmup time. On SM86, layers skip the skinny
+    GEMM path when CUDA graphs are disabled because only graph capture
+    amortizes SM86 launch overhead.
+    """
     plans = SKINNY_GEMM_PLANS_BY_CAPABILITY.get(
         current_platform.get_device_capability()
     )
@@ -600,18 +632,46 @@ def get_skinny_gemm_plan(
     if plan is None:
         return None
     if plans is SM86_SKINNY_GEMM_PLANS:
-        # Keep plans visible to warmup. Only capture amortizes SM86 launch costs.
-        if for_execution:
-            import torch
+        from vllm.config import CUDAGraphMode, get_current_vllm_config_or_none
 
-            if not torch.cuda.is_current_stream_capturing():
-                return None
-        else:
-            from vllm.config import CUDAGraphMode, get_current_vllm_config_or_none
-
-            config = get_current_vllm_config_or_none()
-            if config is not None and (
-                config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
-            ):
-                return None
+        config = get_current_vllm_config_or_none()
+        # A compiled graph can also run without CUDA graph replay. For
+        # partial decode coverage, keep native linear in the traced graph
+        # instead of paying one custom-op fallback per projection on misses.
+        if config is None:
+            return None
+        compilation = config.compilation_config
+        sizes = compilation.cudagraph_capture_sizes or ()
+        decode_tokens = (
+            config.scheduler_config.max_num_seqs * config.uniform_decode_query_len
+        )
+        if (
+            compilation.cudagraph_mode.decode_mode() != CUDAGraphMode.FULL
+            or max(sizes, default=0) < decode_tokens
+        ):
+            return None
     return plan if shape_dynamic_skinny_gemm.is_available() else None
+
+
+def get_skinny_gemm_config(n: int, k: int, m: int) -> SkinnyGemmConfig | None:
+    """Return the execution config for `(M, K) @ (N, K).T`, or None to fall back.
+
+    Short-circuits unplanned token counts before checking CUDA stream capture so
+    prefill and large-batch calls avoid unnecessary stream queries on SM86.
+    """
+    if m > _MAX_PLANNED_TOKENS:
+        return None
+    plans = SKINNY_GEMM_PLANS_BY_CAPABILITY.get(
+        current_platform.get_device_capability()
+    )
+    if plans is None:
+        return None
+    plan = plans.get((n, k))
+    if plan is None:
+        return None
+    config = plan.get(m)
+    if config is None:
+        return None
+    if plans is SM86_SKINNY_GEMM_PLANS and not torch.cuda.is_current_stream_capturing():
+        return None
+    return config if shape_dynamic_skinny_gemm.is_available() else None
