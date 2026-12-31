@@ -4,6 +4,7 @@
 import pytest
 import torch
 
+from tests.config_utils import create_test_vllm_config
 from vllm.model_executor.kernels.linear.nvfp4.base import NvFp4LinearLayerConfig
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
@@ -16,7 +17,8 @@ from vllm.platforms.rocm import on_gfx950
 pytestmark = pytest.mark.skipif(not on_gfx950(), reason="Requires gfx950")
 
 
-def test_glimmer_modelopt_dispatch_stays_local():
+def test_glimmer_modelopt_dispatch_stays_local(dist_init, monkeypatch):
+    from vllm._aiter_ops import rocm_aiter_ops
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.config.quantization import QuantizationConfigArgs
     from vllm.model_executor.layers.linear import LinearBase
@@ -31,6 +33,7 @@ def test_glimmer_modelopt_dispatch_stays_local():
 
     prefix = "model.layers.0."
     recipes = {"mlp.down_proj": "NVFP4", "self_attn.q_proj": "W4A16_NVFP4"}
+    others = ("lm_head", "vision_encoder.transformer.0.mlp.c_fc")
     quant = ModelOptMixedPrecisionConfig.from_config(
         {
             "quantization": {
@@ -41,7 +44,8 @@ def test_glimmer_modelopt_dispatch_stays_local():
                 "quantized_layers": {
                     prefix + name: {"quant_algo": kind}
                     for name, kind in recipes.items()
-                },
+                }
+                | {name: {"quant_algo": "W4A16_NVFP4"} for name in others},
             }
         }
     )
@@ -66,6 +70,36 @@ def test_glimmer_modelopt_dispatch_stays_local():
         for name in recipes:
             explicit = local.quant_config.get_quant_method(layer, prefix + name)
             assert type(explicit) is ModelOptLinearMethod
+
+    # "aiter" adds AITER's MXFP8 GEMM for long prefills of the target
+    local.kernel_config.linear_backend = "auto"
+    local.kernel_config.linear_backend_per_quant = {"nvfp4_w4a16": "aiter"}
+    name = "self_attn.q_proj"
+    try:
+        with monkeypatch.context() as m, set_current_vllm_config(local):
+            m.setenv("VLLM_ROCM_USE_AITER", "0")
+            rocm_aiter_ops.refresh_env_variables()
+            with pytest.raises(ValueError, match="requires setting"):
+                local.quant_config.get_quant_method(layer, prefix + name)
+            m.setenv("VLLM_ROCM_USE_AITER", "1")
+            rocm_aiter_ops.refresh_env_variables()
+            for name, kind in recipes.items():
+                method = local.quant_config.get_quant_method(layer, prefix + name)
+                assert isinstance(method, glimmer.ModelOptGlimmerLinearMethod)
+                method.create_weights(
+                    LinearBase(32, 32, disable_tp=True),
+                    *(32, [32], 32, 32, torch.bfloat16),
+                    weight_loader=None,
+                )
+                assert method.kernel.mxfp8_prefill == (kind == "W4A16_NVFP4")
+                original = quant.get_quant_method(layer, prefix + name)
+                assert not glimmer._glimmer_method(original).mxfp8_prefill
+            for name in others:
+                method = local.quant_config.get_quant_method(layer, name)
+                assert isinstance(method, glimmer.ModelOptGlimmerLinearMethod)
+                assert not method.mxfp8_prefill
+    finally:
+        rocm_aiter_ops.refresh_env_variables()
 
 
 def test_glimmer_assistant_requires_matching_recipe(tmp_path):
@@ -247,3 +281,142 @@ def test_muse_glimmer_nvfp4_tiles(m: int, n: int, k: int) -> None:
         expected = (value * scale[:, col // 16].float() * g).bfloat16()
         actual = _linear(x, packed, scale, g)
         torch.testing.assert_close(actual, expected.expand_as(actual), atol=0, rtol=0)
+
+
+def _packed_layer(n: int, k: int, seed: int, packs: bool = True, **kernel_args):
+    """A linear of random packed weights after loading, and the checkpoint's
+    weight, scales and global scale."""
+    from vllm.models.muse_glimmer.amd.nvfp4 import _GlimmerNvFp4Kernel
+
+    set_random_seed(seed)
+    layer = torch.nn.Module()
+    layer.is_w4a16_nvfp4 = True
+    w = torch.randint(256, (n, k // 2), device="cuda", dtype=torch.uint8)
+    # Every finite scale, zero and subnormal ones included
+    s = torch.randint(127, (n, k // 16), device="cuda", dtype=torch.uint8)
+    s = s.view(torch.float8_e4m3fn)
+    g = torch.tensor(0.00013, device="cuda")
+    layer.weight = torch.nn.Parameter(w.clone(), requires_grad=False)
+    layer.weight_scale = torch.nn.Parameter(s, requires_grad=False)
+    layer.weight_global_scale = g
+    config = NvFp4LinearLayerConfig(act_dtype=torch.bfloat16)
+    kernel = _GlimmerNvFp4Kernel(config, **kernel_args)
+    kernel.process_weights_after_loading(layer)
+    assert (layer.weight_scale_packed is not None) == packs
+    assert torch.equal(layer.weight, w) != packs
+    return kernel, layer, (w, s, g)
+
+
+@pytest.mark.parametrize(
+    "n,k",
+    [(39936, 6656), (6656, 19968), (8704, 6656), (6656, 4096), (202048, 6656)],
+)
+def test_muse_glimmer_packed_weight(n: int, k: int) -> None:
+    """The target's weight shapes: the HIP kernel against the FP32 product, and
+    the Triton kernels on the packed weight against the checkpoint's order."""
+    from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
+        dequantize_to_dtype,
+    )
+    from vllm.models.muse_glimmer.amd import decode_gemm
+    from vllm.models.muse_glimmer.amd.nvfp4 import _linear
+
+    kernel, layer, stock = _packed_layer(n, k, 3)
+    dense = dequantize_to_dtype(*stock, torch.float32, swizzle=False)
+    most = decode_gemm.SHAPES[n, k][2]
+    for m in (1, 2, 13, 16, 17, 32, 33, 64, 200, 385, 513):
+        # Rows of very different sizes: the kernel scales each to FP16
+        size = torch.logspace(-12, 12, m, device="cuda")[:, None]
+        x = (torch.randn(m, k, device="cuda", dtype=torch.float32) * size).bfloat16()
+        y = kernel.apply_weights(layer, x)
+        expected = _linear(x, *stock)
+        if m > most:
+            assert torch.equal(y, expected)
+            continue
+        packed = layer.weight, layer.weight_scale_packed, layer.weight_global_scale
+        assert torch.equal(y, decode_gemm.decode_gemm(x, *packed))
+        ref = x.float() @ dense.T
+        norm = ref.norm(dim=1)
+        err = (y.float() - ref).norm(dim=1) / norm
+        assert (err <= 1.02 * (expected.float() - ref).norm(dim=1) / norm).all()
+    # A counter that kept growing would lose count of the parts at 2^32
+    space = decode_gemm._workspace(n, k, x.device)
+    assert space is None or not space.arrived.any()
+
+
+@pytest.mark.parametrize(
+    "n,k", [(39936, 6656), (6656, 19968), (8704, 6656), (6656, 4096)]
+)
+def test_muse_glimmer_mxfp8_prefill(n: int, k: int) -> None:
+    """Long prefills give the bits of AITER's MXFP8 GEMM on the weight that
+    vLLM's quantizer makes, with no FP4 rounding of the activations before it."""
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        mxfp8_e4m3_quantize,
+    )
+    from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
+        dequantize_to_dtype,
+    )
+    from vllm.models.muse_glimmer.amd.nvfp4 import _MXFP8_ROWS, _linear
+
+    kernel, layer, stock = _packed_layer(n, k, 5, mxfp8_prefill=True)
+    dense = dequantize_to_dtype(*stock, torch.float32, swizzle=False)
+    wq, ws = mxfp8_e4m3_quantize(dense.bfloat16())
+    wq = rocm_aiter_ops.shuffle_weight(wq)
+    e8m0 = torch.float8_e8m0fnu
+    for m in (_MXFP8_ROWS, 7001):
+        x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        xq, xs = mxfp8_e4m3_quantize(x)
+        expected = rocm_aiter_ops.gemm_a8w8_blockscale_bpreshuffle(
+            xq, wq, xs.view(e8m0), ws.view(e8m0), torch.bfloat16
+        )
+        y = kernel.apply_weights(layer, x)
+        assert torch.equal(y, expected)
+        ref = x.float() @ dense.T
+        assert (y.float() - ref).norm() < 0.05 * ref.norm()
+        layer.is_w4a16_nvfp4 = False
+        assert torch.equal(kernel.apply_weights(layer, x), expected)
+        layer.is_w4a16_nvfp4 = True
+    kernel.mxfp8_prefill = False  # as on a server without the option
+    assert torch.equal(kernel.apply_weights(layer, x), _linear(x, *stock))
+    kernel.mxfp8_prefill = True
+    x = x[: _MXFP8_ROWS - 1]
+    assert torch.equal(kernel.apply_weights(layer, x), _linear(x, *stock))
+
+
+@pytest.mark.parametrize("update", ["none", "transfer", "sleep"])
+def test_muse_glimmer_weight_that_can_change_while_serving(update: str) -> None:
+    """An update can leave the weight out and still run post-load processing on
+    it, so the weight stays in the checkpoint's order."""
+    from vllm.config import WeightTransferConfig, set_current_vllm_config
+
+    kept = ["draft.*"] if update == "sleep" else []
+    config = create_test_vllm_config(
+        model_config_kwargs={"sleep_preserve_parameter_names": kept},
+        weight_transfer_config=WeightTransferConfig() if update == "transfer" else None,
+    )
+    packs = update == "none"
+    with set_current_vllm_config(config):
+        kernel, layer, (w, _, _) = _packed_layer(6656, 4096, 3, packs)
+    if not packs:
+        kernel.process_weights_after_loading(layer)
+        assert torch.equal(layer.weight, w)
+
+
+@pytest.mark.parametrize("checkpoint_format", [True, False])
+def test_muse_glimmer_packed_weight_reload(checkpoint_format: bool) -> None:
+    """A reload writes the checkpoint's or the kernels' order into the same
+    storage; captured graphs keep the addresses of all parameters."""
+    kernel, layer, _ = _packed_layer(6656, 4096, 3)
+    _, new, (w, s, g) = _packed_layer(6656, 4096, 4)
+    held = {name: p.data_ptr() for name, p in layer.named_parameters()}
+    if checkpoint_format:
+        layer.weight.data.copy_(w)
+        layer.weight_scale.data.copy_(s)
+        kernel.process_weights_after_loading(layer)
+    else:
+        for name, p in new.named_parameters():
+            layer.get_parameter(name).copy_(p)
+    assert held == {name: p.data_ptr() for name, p in layer.named_parameters()}
+    for m in (16, 48, 513):
+        x = torch.randn(m, 4096, device="cuda", dtype=torch.bfloat16)
+        assert torch.equal(kernel.apply_weights(layer, x), kernel.apply_weights(new, x))
