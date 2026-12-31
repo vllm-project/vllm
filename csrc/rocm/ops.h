@@ -154,3 +154,40 @@ void rdna35_gdn_chunked(torch::stable::Tensor& q, torch::stable::Tensor& k,
                         torch::stable::Tensor& cu_seqlens,
                         torch::stable::Tensor& out,
                         torch::stable::Tensor& final_state, double scale);
+
+// Qwen3 dense decode on gfx1151.
+int64_t qwen3_dense_create_v2(const torch::stable::Tensor& matrix_ptrs,
+                              const torch::stable::Tensor& row_stride_vecs,
+                              const torch::stable::Tensor& norm_ptrs,
+                              const torch::stable::Tensor& embed,
+                              const torch::stable::Tensor& out_norm,
+                              const torch::stable::Tensor& rope_cache,
+                              int64_t max_pos, bool int8_weights);
+
+int64_t qwen3_dense_bind_v2(int64_t handle,
+                            const torch::stable::Tensor& key_ptrs,
+                            const torch::stable::Tensor& value_ptrs,
+                            int64_t block_size, int64_t num_blocks,
+                            bool rdna_kv);
+
+int64_t qwen3_dense_launch(
+    int64_t handle, const torch::stable::Tensor& input_ids,
+    const torch::stable::Tensor& positions,
+    const torch::stable::Tensor& block_table,
+    const torch::stable::Tensor& slot_mapping,
+    const torch::stable::Tensor& seq_lens, torch::stable::Tensor& out_hidden,
+    const std::optional<torch::stable::Tensor>& is_padding);
+
+int64_t qwen3_dense_status(int64_t handle);
+int64_t qwen3_dense_max_ctx();
+std::vector<int64_t> qwen3_dense_shape();
+void qwen3_dense_free(int64_t handle);
+void qwen3_dense_pack_vocab(const torch::stable::Tensor& weights,
+                            torch::stable::Tensor& packed,
+                            torch::stable::Tensor& flags,
+                            torch::stable::Tensor& mismatch);
+void qwen3_dense_project_vocab(const torch::stable::Tensor& weights,
+                               const torch::stable::Tensor& packed,
+                               const torch::stable::Tensor& flags,
+                               const torch::stable::Tensor& input,
+                               torch::stable::Tensor& output);
