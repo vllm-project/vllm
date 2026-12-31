@@ -33,10 +33,12 @@ class FlashCompressedIndexer(nn.Module):
         super().__init__()
         self.ratio = config.compressed_indexer_compress_ratio
         self.group_budget = config.compressed_indexer_group_topk - 1
-        from vllm.platforms.rocm import on_gfx950
+        from vllm.platforms.rocm import on_gfx942, on_gfx950
 
-        # The Triton selection is validated on gfx950 only.
-        self.select_groups = select_groups_triton if on_gfx950() else select_groups
+        # The Triton selection is validated on gfx942 and gfx950.
+        self.select_groups = (
+            select_groups_triton if on_gfx942() or on_gfx950() else select_groups
+        )
         self.num_heads = config.compressed_indexer_num_attention_heads
         if not 1 <= self.num_heads <= 64:
             raise ValueError("IndexPool requires 1..64 scoring heads")
