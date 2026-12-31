@@ -351,6 +351,7 @@ def test_remap_device_updates_nvml_queries(
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
     monkeypatch.setattr(pynvml, "nvmlInit", lambda: None)
     monkeypatch.setattr(pynvml, "nvmlShutdown", lambda: None)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetCount", lambda: 3)
     monkeypatch.setattr(pynvml, "nvmlDeviceGetHandleByIndex", lambda idx: idx)
     monkeypatch.setattr(
         pynvml, "nvmlDeviceGetHandleByUUID", lambda uuid: indices_by_uuid[uuid]

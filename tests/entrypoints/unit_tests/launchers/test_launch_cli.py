@@ -1975,7 +1975,6 @@ def test_snapshot_restore_populates_a_fresh_work_dir(
 def test_snapshot_restore_passes_the_device_map_to_criu(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    _mark_snapshot_pids_free(monkeypatch)
     work_dir = tmp_path / "work"
     work_dir.mkdir(mode=0o700)
     (work_dir / "child.log").write_bytes(b"")
@@ -1985,22 +1984,17 @@ def test_snapshot_restore_passes_the_device_map_to_criu(
     manifest = _manifest(portable=True, work_dir=str(work_dir), gpu_uuid=_SOURCE_GPU)
     tools = LocalSnapshotTools()
     criu_args: list[list[str]] = []
-
-    def fake_criu(_action: str, _art: Path, args: list[str], _work: Path) -> None:
-        criu_args.append(list(args))
-        Path(args[args.index("--pidfile") + 1]).write_text("100\n")
-
-    monkeypatch.setattr(tools, "_criu", fake_criu)
-    monkeypatch.setattr(
-        tools,
-        "_run",
-        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, "100\n", ""),
+    ctrl_sock, peer_sock = _patch_portable_restore_work_dir_test(
+        monkeypatch, tools, criu_args
     )
-    monkeypatch.setattr(tools, "_pin_restored_tree", lambda *_args: None)
-
-    assert (
-        tools.restore(artifact, manifest, device_map=parse_device_map(_FULL_MAP)) == 100
-    )
+    try:
+        assert (
+            tools.restore(artifact, manifest, device_map=parse_device_map(_FULL_MAP))
+            == 500
+        )
+    finally:
+        ctrl_sock.close()
+        peer_sock.close()
     assert criu_args[0][criu_args[0].index("--plugin-option") + 1] == (
         f"cuda_plugin.device-map={_FULL_MAP}"
     )
