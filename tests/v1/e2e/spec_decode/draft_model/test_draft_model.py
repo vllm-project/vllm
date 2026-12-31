@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 import torch
 
+from tests.models.utils import check_logprobs_close
 from tests.utils import multi_gpu_only, single_gpu_only
 from vllm import SamplingParams
 from vllm.config import CompilationConfig, VllmConfig, replace
@@ -432,7 +433,13 @@ def test_mamba_draft_model_restores_state_across_rounds(tmp_path):
         TokensPrompt(prompt_token_ids=torch.randint(3, 1000, (40,), generator=gen).tolist())
         for _ in range(4)
     ]
-    sp = SamplingParams(temperature=0.0, max_tokens=25, ignore_eos=True, detokenize=False)
+    sp = SamplingParams(
+        temperature=0.0,
+        max_tokens=25,
+        ignore_eos=True,
+        detokenize=False,
+        logprobs=5,
+    )
     common_kwargs = dict(
         skip_tokenizer_init=True,
         dtype="float32",
@@ -446,7 +453,10 @@ def test_mamba_draft_model_restores_state_across_rounds(tmp_path):
     )
 
     ref_llm = LLM(model_dir, **common_kwargs)
-    ref_outputs = [list(out.outputs[0].token_ids) for out in ref_llm.generate(prompts, sp)]
+    ref_outputs = [
+        (list(out.outputs[0].token_ids), out.outputs[0].text, out.outputs[0].logprobs)
+        for out in ref_llm.generate(prompts, sp)
+    ]
     del ref_llm
     torch.cuda.empty_cache()
 
@@ -461,11 +471,17 @@ def test_mamba_draft_model_restores_state_across_rounds(tmp_path):
         },
     )
     spec_outputs = [
-        list(out.outputs[0].token_ids) for out in spec_llm.generate(prompts, sp)
+        (list(out.outputs[0].token_ids), out.outputs[0].text, out.outputs[0].logprobs)
+        for out in spec_llm.generate(prompts, sp)
     ]
     acceptance_rate = compute_acceptance_rate(spec_llm.get_metrics())
     del spec_llm
     torch.cuda.empty_cache()
 
-    assert spec_outputs == ref_outputs
+    check_logprobs_close(
+        outputs_0_lst=ref_outputs,
+        outputs_1_lst=spec_outputs,
+        name_0="reference",
+        name_1="speculative",
+    )
     assert acceptance_rate >= 0.95, f"Expected acceptance_rate >= 0.95, got {acceptance_rate:.3f}"
