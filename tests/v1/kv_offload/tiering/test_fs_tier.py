@@ -1609,33 +1609,27 @@ def test_canonical_fs_upgrade_isolates_legacy_files(
     tmp_path, monkeypatch, layout, family
 ):
     """Rolling-upgrade peers cannot overwrite or delete the other format's files."""
-    new_spec = _canonical_gqa_spec(2, layout)
-    old_spec = _canonical_gqa_spec(2, layout)
-    tensors = [
-        _page_aligned_zero_tensor(4, spec.kv_bytes_per_chunk, torch.uint8)
-        for spec in (old_spec, new_spec)
-    ]
-    # Files hold the payload, without the padding of rows to the host page size.
-    payloads = [
-        tensor[:, : spec.kv_payload_bytes_per_chunk]
-        for spec, tensor in zip((old_spec, new_spec), tensors)
-    ]
-    payloads[0][0].fill_(17)
-    payloads[1][0].fill_(93)
     tiers = []
+    payloads = []
     try:
         versions = (2, canonical_mapping.CANONICAL_FORMAT_VERSION)
-        for version, spec, tensor in zip(versions, (old_spec, new_spec), tensors):
+        for version, fill_value in zip(versions, (17, 93)):
             with monkeypatch.context() as patch:
                 patch.setattr(canonical_mapping, "CANONICAL_FORMAT_VERSION", version)
-                tiers.append(
-                    FileSystemTierManager(
-                        offloading_spec=spec,
-                        parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
-                        tier_type="fs",
-                        root_dir=str(tmp_path),
-                    )
+                spec = _canonical_gqa_spec(2, layout)
+            tensor = _page_aligned_zero_tensor(4, spec.kv_bytes_per_chunk, torch.uint8)
+            # Files hold the payload, without the padding of rows to the host page size.
+            payload = tensor[:, : spec.kv_payload_bytes_per_chunk]
+            payload[0].fill_(fill_value)
+            payloads.append(payload)
+            tiers.append(
+                FileSystemTierManager(
+                    offloading_spec=spec,
+                    parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+                    tier_type="fs",
+                    root_dir=str(tmp_path),
                 )
+            )
         old, new = tiers
         # Each reader misses the other version's key; both files remain intact.
         for i, tier in enumerate(tiers):

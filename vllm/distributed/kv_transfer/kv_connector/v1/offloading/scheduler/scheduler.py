@@ -292,10 +292,12 @@ class _StoreJobSink:
 
     @property
     def transfers_completed(self) -> bool:
-        return self._scheduler._retry_drains
+        return self._scheduler._transfers_since_pass
 
     @property
     def may_free_room(self) -> bool:
+        # A stalled drain cannot free its own space. Counting it here
+        # would make it wait for itself forever.
         return self._scheduler._has_pending_work()
 
     @property
@@ -464,13 +466,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._reset_fence: dict[int, _FlushedResetJob] = {}
         self._next_reset_id: int = 0
         self._job_statuses: dict[int, TransferJobStatus] = {}
-        # Whether a transfer completed while a drain was pending, so one more
-        # idle step may advance it.
-        self._retry_drains = False
-        # The finished requests a handler still offers each step, refreshed
-        # after every store pass. Zeroing reads the previous step's set, since
-        # it runs before the pass that refreshes it.
-        self._draining_req_ids: set[ReqId] = set()
+        self._transfers_since_pass = False
         # Requests whose committed load plan currently holds load_sources.
         self._reqs_with_load_sources: set[ReqId] = set()
         # Requests reported finished via request_finished() awaiting final
@@ -517,10 +513,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 StoreTrigger.ON_HIT
             )
 
-    # Read by has_pending_push_work() and the store sinks. Declared on the
-    # class so an instance built without __init__ still reads False rather
-    # than raising.
-    _retry_drains = False
+    # Zeroing reads the previous store pass's drains. The immutable default
+    # also lets has_pending_push_work() run on instances built without __init__.
+    _draining_req_ids: AbstractSet[ReqId] = frozenset()
 
     # Holds the manager lock for the current schedule(), or None between steps.
     # Read and written only by the scheduler thread, so it needs no
@@ -2715,14 +2710,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 store_jobs |= sink.jobs
 
         previous_drains = self._draining_req_ids
-        self._draining_req_ids = {
+        self._draining_req_ids = frozenset(
             req_id
             for handler in self._store_handlers.values()
             for req_id in handler.draining_req_ids()
-        }
-        # An in-flight drain job keeps the engine stepping by itself. A
-        # completion wakes a drain below, since it can free tier room.
-        self._retry_drains = False
+        )
+        self._transfers_since_pass = False
         meta = OffloadingConnectorMetadata(
             load_jobs=self._current_batch_load_jobs,
             store_jobs=store_jobs,
@@ -2795,10 +2788,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
         A cache reset fence also keeps it stepping: the flush must reach the
         workers and their reports come back before on_reset_flushed().
 
-        A drain keeps it stepping when a transfer completed while it was
-        pending, since a completion can free room for it.
+        A drain needs a final pass even if the manager goes idle without
+        a worker completion. Drains are excluded from _has_pending_work().
         """
-        return self._retry_drains or self._has_pending_work()
+        return bool(self._draining_req_ids) or self._has_pending_work()
 
     def _has_pending_work(self) -> bool:
         return (
@@ -2844,7 +2837,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             )
         self.manager.on_reset_flushed(fence.fatal_keys, reset_id=fence.reset_id)
         if self._draining_req_ids:
-            self._retry_drains = True
+            self._transfers_since_pass = True
 
     def _update_connector_output(self, connector_output: KVConnectorOutput):
         meta = connector_output.kv_connector_worker_meta
@@ -2976,7 +2969,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         if transfers and self._draining_req_ids:
             # A completion can free tier room for a drain a pass declined.
-            self._retry_drains = True
+            self._transfers_since_pass = True
         self._manager_results.add(
             self.manager.on_step_end(StepEndContext(transfers=transfers))
         )
@@ -3211,8 +3204,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             self.manager.on_reset_flushed(reset_id=reset_id)
         self._job_statuses.clear()
         self._block_id_to_pending_jobs.clear()
-        self._retry_drains = False
-        self._draining_req_ids.clear()
+        self._transfers_since_pass = False
+        self._draining_req_ids = frozenset()
         for handler in self._store_handlers.values():
             handler.reset()
 
