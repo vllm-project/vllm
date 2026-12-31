@@ -805,12 +805,14 @@ def test_missing_chunk_limit_goes_to_the_head_of_every_group(
     assert _retained(mgr) == 2
 
 
+@pytest.mark.parametrize("lease_ids", [["L1"], ["L1", "L2"]])
 def test_refreshed_lease_does_not_collect_evicted_keys(
-    clock: _FakeClock,
+    clock: _FakeClock, lease_ids: list[str]
 ) -> None:
     mgr = CPUOffloadingManager(num_chunks=2)
     for i in range(10):
-        _store(mgr, [_key(i)], retain="L1")
+        retains = [_act("cpu.retain", lease_id=lease_id) for lease_id in lease_ids]
+        _store(mgr, [_key(i)], ctx=_ctx(*retains))
     # Two chunks and at most as many missing ones.
     assert len(mgr._retention._num_leases) <= 4
     assert _store(mgr, [_key(20)]) == [_key(8)]
@@ -942,6 +944,19 @@ def test_leases_of_one_request_end_one_by_one(clock: _FakeClock, policy: str) ->
         assert _store(mgr, [new_key]) == [victim]
     clock.advance(60.0)
     assert _store(mgr, [k6]) == [k2]
+
+
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_leases_with_one_deadline_end_together(clock: _FakeClock, policy: str) -> None:
+    mgr = CPUOffloadingManager(num_chunks=3, cache_policy=policy)
+    k1, k2, k3, k4, k5 = (_key(i) for i in range(1, 6))
+    retains = [_act("cpu.retain", lease_id=f"child-{i}", ttl_s=60.0) for i in (1, 2)]
+    _store(mgr, [k1, k2], ctx=_ctx(*retains))
+    _store(mgr, [k3])
+    assert _store(mgr, [k4]) == [k3]
+    clock.advance(60.0)
+    # k1 and k2 are the oldest chunks, and no lease is left on them.
+    assert _store(mgr, [k5]) == [k2]
 
 
 def test_reset_cache_drops_leases_and_pending_retains(clock: _FakeClock) -> None:

@@ -45,8 +45,9 @@ _NO_HINT_KEY_OUTCOMES = HintKeyOutcomes()
 
 @dataclass(slots=True)
 class _Lease:
-    # Keys granted to this lease; some may have no chunk now.
-    keys: set[OffloadKey]
+    # Keys granted to this lease; some may have no chunk now. New leases of one
+    # request share the set, so a change replaces it.
+    keys: frozenset[OffloadKey]
     expires_at: float
 
 
@@ -169,10 +170,12 @@ class RetentionLeases:
             # a lease that is refreshed for long would collect them.
             kept = set(missing)
             for lease in [self._leases[id_] for id_ in ttls if id_ in self._leases]:
-                for key in [*lease.keys]:
-                    if key not in kept and self._policy.get(key) is None:
-                        lease.keys.remove(key)
-                        self._drop_leases(key, 1)
+                evicted = {
+                    key for key in lease.keys - kept if self._policy.get(key) is None
+                }
+                lease.keys -= evicted
+                for key in evicted:
+                    self._drop_leases(key, 1)
         room = self._num_chunks - self._num_missing
         admitted: list[OffloadKey] = []
         for key in missing:
@@ -181,7 +184,7 @@ class RetentionLeases:
                     continue
                 room -= 1
             admitted.append(key)
-        keys = {key for key, _ in resident}.union(admitted)
+        keys = frozenset(key for key, _ in resident).union(admitted)
 
         num_granted = num_new = 0
         added: Counter[OffloadKey] = Counter()
@@ -194,7 +197,7 @@ class RetentionLeases:
             if lease is None:
                 if not keys:
                     continue
-                lease = self._leases[lease_id] = _Lease(keys.copy(), 0.0)
+                lease = self._leases[lease_id] = _Lease(keys, 0.0)
                 num_new += 1
             else:
                 # A refresh also covers keys this turn added to the session.
