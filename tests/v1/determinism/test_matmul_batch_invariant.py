@@ -232,11 +232,10 @@ def test_ada_generic_matmul_config_fallback(monkeypatch):
             "num_stages": stages,
         }
 
+    # The generic M=1 tiles have BLOCK_N 32, so this is the tuned entry.
+    entry = _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS["ada"][(12288, 2048)]
     tuned = bi_configs._get_matmul_config(1, 12288, 2048, torch.bfloat16, default)
-    assert (
-        tuned["BLOCK_SIZE_K"]
-        == _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS["ada"][(12288, 2048)].block_k
-    )
+    assert tuned["BLOCK_SIZE_N"] == entry.m_buckets[0][1].block_n != 32
     assert (
         bi_configs._get_matmul_config(1, 12345, 6789, torch.float16, default) is default
     )
