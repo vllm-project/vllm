@@ -227,7 +227,7 @@ Use a separate `root_dir` for each weight version or give each version a distinc
 | `cache_policy_module_path` | no | — | both | Python import path for a custom `CachePolicy` not in the built-in registry. Required only when `eviction_policy` is not built-in and wasn't pre-registered via `CachePolicyFactory` (advanced). |
 | `default_retention_ttl_s` | no | `300` | both | Lease TTL in seconds of a `cpu.retain` hint without `ttl_s`. Must be > 0 and at most `3600`. See [CPU hint retention](#cpu-hint-retention). |
 | `store_threshold` | no | `0` | single-tier | Min lookups before a block is offloaded. Values ≥ 2 are rejected by `TieringOffloadingSpec`. |
-| `max_tracker_size` | no | `64000` | single-tier | Max entries in the lookup tracker. |
+| `max_tracker_size` | no | `max(64000, 4 x CPU chunks)` | single-tier | Max entries in the lookup tracker. |
 | `async_init` | no | `false` | both | Prepare the CPU tier in the background; with Tiering, register P2P and object storage memory after every worker is ready. See [Background initialization](#background-initialization). CUDA and XPU only. |
 | `async_init_pin_pace` | no | `2.0` | both | Pause after each background pin call, as a multiple of its duration. |
 | `secondary_tiers` | no | `[]` | multi-tier | List of secondary tier configs (see below). |
@@ -247,6 +247,23 @@ tier can refresh all three and restore any missing GPU-served chunks.
 Request-level tiers such as P2P can receive these hits. The filesystem tier
 only receives newly computed chunks. This behavior is automatic and requires
 no additional setting.
+
+## Extra keys in self-describing KV events
+
+`BlockStored.extra_keys` contains one entry per announced hash,
+using the GPU event format for LoRA names, multimodal identifiers and relative
+offsets, the cache salt on the first block, and prompt-embedding digests.
+With lookahead hashing enabled, multimodal offsets and prompt-embedding
+digests cover the same lookahead window as GPU events. These fields remain
+available when an asynchronous store completes after its request is released.
+Recurrent checkpoints carry only the final block's extra keys and lookahead
+tokens. If the checkpoint omits the first block, it also drops the cache salt.
+Sliding-window and chunked-local stores report extra keys only for
+the blocks after the last null page. If the connector did not capture the
+windowed store, it emits a placeholder. Placeholder events carry no tokens,
+parent hash, or namespace metadata.
+For salted namespaces, enable `self_describing_kv_events` in the vLLM deployment.
+Event consumers must ignore placeholder stores when matching salted prefixes.
 
 ## Canonical Layout
 
@@ -503,12 +520,12 @@ Implement `CachePolicy` (`vllm/v1/kv_offload/cpu/policies/base.py`) in your own 
 }
 ```
 
-Custom policies must implement `insert(self, key, chunk, position, req_context)`.
-`position` is the key's end-token position in the storing request, or `None` when
-the store has none (for example, a promotion for another instance), so a policy can
-establish prefix ordering during insertion. Policies that do not use
-request-specific insertion ordering can accept and ignore `position` and
-`req_context`.
+Custom policies must implement `insert(self, keys, chunks, positions, req_context)`.
+`positions` is a mapping from each key with a known position to its end-token
+position in the storing request (absent for stores without one, such as a
+promotion for another instance), so a policy can establish prefix ordering
+during insertion. Policies that do not use request-specific insertion ordering
+can accept and ignore `positions` and `req_context`.
 
 Policies that override `on_request_access(self, keys, positions, req_context)`
 receive a mapping from each key with a known position to its end token.
@@ -836,7 +853,7 @@ Implement `SecondaryTierManager` (`vllm/v1/kv_offload/tiering/base.py`) in your 
 
 `type` is checked against the built-in registry first; if it isn't a registered name, vLLM imports `module_path` and looks up `type` as a class name in that module.
 
-A `submit_load()` implementation receives its `TransferJob` un-materialized: promotion jobs allocate their primary-tier CPU slots lazily, so the tier must call `job_metadata.materialize()` before reading `keys` or `chunk_ids`, which raise `ValueError` until then. A `False` return means the primary tier could not fit the promotion. In that case, complete the job without transferring (the manager marks those chunks for recomputation). `job_metadata.materialize()` must be called under the `manager_lock`. It is safe to call `job_metadata.materialize()` inside `submit_load()`, without explicit lock acquisition, as `submit_load()` is called with the lock held. If materializing from a tier worker thread,
+A `submit_load()` implementation receives its `TransferJob` un-materialized: promotion jobs allocate their primary-tier CPU slots lazily, so the tier must call `job_metadata.materialize()` before reading `keys` or `chunk_ids`, which raise `ValueError` until then. A `False` return means the primary tier could not fit the promotion. In that case, complete the job without transferring. The manager lets the request promote once more, then leaves those chunks to recomputation. The extra promotion comes back once a later promotion gets its slots, when the request is preempted, and on a cache reset. `job_metadata.materialize()` must be called under the `manager_lock`. It is safe to call `job_metadata.materialize()` inside `submit_load()`, without explicit lock acquisition, as `submit_load()` is called with the lock held. If materializing from a tier worker thread,
 
 - The lock must be explicitly acquired and protected against deadlocks (see the FS tier's `_materialize_under_lock`).
 - `materialize()` can raise for fatal errors. This exception must be propagated to the Scheduler thread so the engine crashes loudly. (see the FS tier's `_job_errors`)
