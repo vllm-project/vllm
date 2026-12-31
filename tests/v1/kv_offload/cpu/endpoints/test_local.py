@@ -423,3 +423,16 @@ def test_pin_mmap_region_when_host_register_unsupported_stays_pageable(
         pin_mmap_region(region)
         assert not region.is_pinned
         assert region.pinned_addresses == []
+
+
+def test_pin_mmap_region_rejects_released_region():
+    """Released regions fail with RuntimeError via base_tensor, and row_stride
+    exposes the configured stride without touching private fields."""
+    region = _unmapped_registration_region(
+        num_chunks=2, slot_size=PAGE_SIZE, num_workers=2
+    )
+    region._registrar = MagicMock(spec=DeviceRuntime)
+    assert region.row_stride == 2 * PAGE_SIZE
+    region._base = None
+    with pytest.raises(RuntimeError, match="Shared offload region has been released"):
+        pin_mmap_region(region)

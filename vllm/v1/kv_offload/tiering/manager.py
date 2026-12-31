@@ -548,7 +548,7 @@ class TieringOffloadingManager(OffloadingManager):
             primary_chunk_size = primary_view.strides[0]
         self._metrics = TieringMetricsTracker(
             tier_types=[tier.tier_type for tier in self.secondary_tiers],
-            num_primary_chunks=self.primary_tier._num_chunks,
+            num_primary_chunks=self.primary_tier.num_chunks,
             primary_chunk_size=primary_chunk_size,
         )
 
@@ -1239,7 +1239,7 @@ class TieringOffloadingManager(OffloadingManager):
         # Deduplicate once, retaining each key's position for promotion.
         position_of = key_positions(keys, positions)
         wanted = position_of.keys()
-        if not wanted or len(wanted) > self.primary_tier._num_chunks:
+        if not wanted or len(wanted) > self.primary_tier.num_chunks:
             self._release_plan(req_id)
             return None
         for key in [k for k in state.plan_sources if k not in wanted]:
