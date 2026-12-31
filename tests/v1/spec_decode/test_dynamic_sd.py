@@ -256,16 +256,17 @@ def test_scheduler_passes_max_num_seqs_as_dsd_runtime_batch_limit():
 
 
 @pytest.mark.parametrize(
-    "drafts, expected_padding",
+    "prompt_len, drafts, expected_padding",
     [
-        ([[1, 2], [3, 4]], [-1, -1]),
-        ([[1, 2], [3]], []),
-        ([[1, 2], []], []),
-        ([[], []], []),
+        (33, [[1, 2], [3, 4]], [-1, -1]),
+        (34, [[1, 2], [3, 4]], []),
+        (33, [[1, 2], [3]], []),
+        (33, [[1, 2], []], []),
+        (33, [[], []], []),
     ],
 )
 def test_dynamic_sd_pads_new_decode_request_to_running_uniform_k(
-    drafts, expected_padding
+    prompt_len, drafts, expected_padding
 ):
     """Match the current verification width, even across a draft bucket change."""
     scheduler = create_scheduler(
@@ -274,7 +275,7 @@ def test_dynamic_sd_pads_new_decode_request_to_running_uniform_k(
         enable_prefix_caching=True,
         per_request_spec_decode_metrics="summary",
     )
-    first, second, joining = create_requests(3, num_tokens=33, same_prompt=True)
+    first, second, joining = create_requests(3, num_tokens=prompt_len, same_prompt=True)
     scheduler.add_request(first)
     scheduler.add_request(second)
     prefill = scheduler.schedule()
@@ -284,11 +285,13 @@ def test_dynamic_sd_pads_new_decode_request_to_running_uniform_k(
     )
     scheduler.update_draft_token_ids(DraftTokenIds(ids, drafts))
 
-    # The new request hits 32 cached tokens and needs one real token.
+    # The first 32 tokens hit the prefix cache. Only a one-token tail can be padded.
     scheduler.add_request(joining)
     out = scheduler.schedule()
     assert out.num_spec_tokens_to_schedule == 1
-    assert out.num_scheduled_tokens[joining.request_id] == 1 + len(expected_padding)
+    assert out.num_scheduled_tokens[joining.request_id] == (
+        prompt_len - 32 + len(expected_padding)
+    )
     assert (
         out.scheduled_spec_decode_tokens.get(joining.request_id, []) == expected_padding
     )
@@ -305,7 +308,7 @@ def test_dynamic_sd_pads_new_decode_request_to_running_uniform_k(
             num_verified_tokens_per_req=[*draft_counts, len(expected_padding)],
         ),
     )
-    assert joining.num_computed_tokens == 33
+    assert joining.num_computed_tokens == prompt_len
     assert joining.spec_decode_metrics is not None
     assert joining.spec_decode_metrics.to_dict()["acceptance_histogram"] == [0] * 4
     scheduler_stats = results[0].scheduler_stats

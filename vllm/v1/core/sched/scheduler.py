@@ -2812,11 +2812,12 @@ class Scheduler(SchedulerInterface):
             req_id: i for i, req_id in enumerate(model_runner_output.req_ids)
         }
         # Draft slots on a just-admitted request are padding for graph replay.
-        padded_req_ids = {
-            req.req_id
-            for req in scheduler_output.scheduled_new_reqs
-            if req.req_id in scheduler_output.scheduled_spec_decode_tokens
-        }
+        new_reqs = scheduler_output.scheduled_new_reqs
+        new_req_ids = (
+            {req.req_id for req in new_reqs}
+            if new_reqs and scheduler_output.scheduled_spec_decode_tokens
+            else ()
+        )
         for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
             assert num_tokens_scheduled > 0
             request = self.requests.get(req_id)
@@ -2874,7 +2875,7 @@ class Scheduler(SchedulerInterface):
                     if request.num_output_placeholders > 0:
                         request.num_output_placeholders -= num_rejected
 
-                if req_id not in padded_req_ids:
+                if req_id not in new_req_ids:
                     if num_drafted_tokens_per_req is not None:
                         assert num_verified_tokens_per_req is not None
                         num_draft_tokens = num_drafted_tokens_per_req[req_index]
