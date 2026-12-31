@@ -238,27 +238,7 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
             output = output.flatten(0, 1)
 
         if isinstance(x, QuantizedActivation):
-            flat = x.flatten()
-            src = flat.source
-            if (
-                src is not None
-                and src.dtype == output.dtype
-                and src.shape == (output.shape[0], self.input_size)
-            ):
-                x = src
-            else:
-                from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
-                    dequant_mxfp8_to_bf16,
-                )
-                from vllm.model_executor.layers.quantization.utils.quant_utils import (
-                    kMxfp8Dynamic,
-                )
-
-                if flat.quant_key != kMxfp8Dynamic or flat.scale_layout is not None:
-                    raise ValueError(
-                        f"Unsupported QuantizedActivation {flat.quant_key} for LoRA."
-                    )
-                x = dequant_mxfp8_to_bf16(flat.data, flat.scale).to(output.dtype)
+            x = x.flatten().to_unquantized(output.dtype)
         elif x.ndim == 3:
             x = x.flatten(0, 1)
 

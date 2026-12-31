@@ -75,6 +75,38 @@ class QuantizedActivation:
             source=None if self.source is None else weak_ref_tensor(self.source),
         )
 
+    def to_unquantized(self, dtype: torch.dtype | None = None) -> torch.Tensor:
+        """Return the unquantized activation, using `source` when present."""
+        target_dtype = self.orig_dtype if dtype is None else dtype
+        if self.source is not None:
+            return self.source.to(target_dtype)
+        if (
+            self.scale_layout is not None
+            or self.quant_key.scale2 is not None
+            or not isinstance(self.quant_key.dtype, torch.dtype)
+        ):
+            raise ValueError(
+                f"Cannot dequantize {self.quant_key} (layout={self.scale_layout}) "
+                "without `source`."
+            )
+        scale_desc = self.quant_key.scale
+        gs = scale_desc.group_shape
+        scale = (
+            torch.exp2(self.scale.to(torch.float32) - 127.0)
+            if scale_desc.dtype == torch.uint8
+            else self.scale.to(torch.float32)
+        )
+        x = self.data.to(torch.float32)
+        if gs.is_per_tensor() or gs.is_per_token():
+            return (x * scale).to(target_dtype)
+        if gs.row == 1 and gs.col > 0:
+            return (
+                (x.unflatten(-1, (-1, gs.col)) * scale.unsqueeze(-1))
+                .flatten(-2)
+                .to(target_dtype)
+            )
+        raise ValueError(f"Unsupported QuantizedActivation {self.quant_key}.")
+
 
 def expose_input_quant_key(layer: torch.nn.Module, kernel) -> None:
     """Store the kernel's pre-quantized input key and scale layout on the layer.
