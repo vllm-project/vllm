@@ -15,8 +15,31 @@ if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
 
 
+def _on_gfx942() -> bool:
+    return current_platform.is_rocm() and current_platform.is_device_capability((9, 4))
+
+
+def dspark_gfx942_uses_auto_moe(draft_model_config: "ModelConfig") -> bool:
+    """Whether a DeepSeek-V4.1 DSpark draft uses smaller expert geometry than
+    its target on gfx942, where `MegaMoEGfx942` supports only target geometry."""
+    hf_config = draft_model_config.hf_config
+    if getattr(hf_config, "model_type", None) != "deepseek_v41":
+        return False
+    target_geometry = (
+        getattr(hf_config, "n_routed_experts", 0),
+        getattr(hf_config, "num_experts_per_tok", 0),
+    )
+    draft_geometry = (
+        getattr(hf_config, "dspark_n_routed_experts", 0) or target_geometry[0],
+        getattr(hf_config, "dspark_num_experts_per_tok", 0) or target_geometry[1],
+    )
+    return draft_geometry != target_geometry and _on_gfx942()
+
+
 def dspark_draft_supports_eplb(draft_model_config: "ModelConfig") -> bool:
     """Return whether a DSpark draft should register with EPLB here."""
+    if dspark_gfx942_uses_auto_moe(draft_model_config):
+        return False
     return getattr(draft_model_config.hf_config, "model_type", None) in (
         "deepseek_v4",
         "deepseek_v41",
