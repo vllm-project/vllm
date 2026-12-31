@@ -333,9 +333,11 @@ def _dequant_mkkv_tensor_into(
     target_device: torch.device,
     out_slice: torch.Tensor,
     what: str,
+    token_start: int = 0,
+    token_count: int | None = None,
 ) -> None:
     """Dequantize MKKV K or V directly into ``out_slice`` of shape
-    ``(n_tokens, h1 - h0, head_dim)`` in ``target_dtype`` on ``target_device``
+    ``(out_tokens, h1 - h0, head_dim)`` in ``target_dtype`` on ``target_device``
     without materializing full-layer FP32 buffers or ``np.concatenate`` copies."""
     n_tokens, page_heads, head_dim = shape
     exp_data, exp_scales = expected_mkkv_layer_lengths(
@@ -347,15 +349,22 @@ def _dequant_mkkv_tensor_into(
             f"data={len(data)} (exp {exp_data}), "
             f"scales={len(scales_f16)} (exp {exp_scales})"
         )
+    out_tokens = n_tokens - token_start if token_count is None else token_count
+    if token_start < 0 or out_tokens <= 0 or token_start + out_tokens > n_tokens:
+        raise MongrelKVCodecError(
+            f"{what} token slice [{token_start}, {token_start + out_tokens}) "
+            f"out of bounds for n_tokens={n_tokens}"
+        )
+    t_end = token_start + out_tokens
     local_heads = h1 - h0
-    local_shape = (n_tokens, local_heads, head_dim)
+    local_shape = (out_tokens, local_heads, head_dim)
     use_cuda = target_device.type == "cuda"
 
     if quant is KvQuantKind.BF16:
         u16_full = np.frombuffer(data, dtype="<u2")
         if np.any((u16_full & np.uint16(0x7F80)) == np.uint16(0x7F80)):
             raise MongrelKVCodecError(f"{what} contains non-finite BF16 value")
-        u16_local = u16_full.reshape(shape)[:, h0:h1, :]
+        u16_local = u16_full.reshape(shape)[token_start:t_end, h0:h1, :]
         if target_dtype == torch.float16 and np.any(
             (u16_local & np.uint16(0x7FFF)) >= np.uint16(0x4780)
         ):
@@ -391,12 +400,14 @@ def _dequant_mkkv_tensor_into(
         q_full, scales_f32_full = _validate_canonical_mkkv_int8_g32(
             data, scales_f16, what
         )
-        q_local = q_full.reshape(n_tokens, page_heads, n_groups_hd, 32)[:, h0:h1, :, :]
+        q_local = q_full.reshape(n_tokens, page_heads, n_groups_hd, 32)[
+            token_start:t_end, h0:h1, :, :
+        ]
         s_u16_local = np.frombuffer(scales_f16, dtype="<u2").reshape(
             n_tokens, page_heads, n_groups_hd
-        )[:, h0:h1, :]
+        )[token_start:t_end, h0:h1, :]
         s_f32_local = scales_f32_full.reshape(n_tokens, page_heads, n_groups_hd)[
-            :, h0:h1, :
+            token_start:t_end, h0:h1, :
         ]
         need_fp16_check = (
             target_dtype == torch.float16
@@ -405,13 +416,13 @@ def _dequant_mkkv_tensor_into(
         )
         if use_cuda:
             q_pin = torch.empty(
-                (n_tokens, local_heads, n_groups_hd, 32),
+                (out_tokens, local_heads, n_groups_hd, 32),
                 dtype=torch.int8,
                 pin_memory=True,
             )
             q_pin.numpy()[...] = q_local
             s_pin = torch.empty(
-                (n_tokens, local_heads, n_groups_hd),
+                (out_tokens, local_heads, n_groups_hd),
                 dtype=torch.float16,
                 pin_memory=True,
             )
@@ -429,8 +440,8 @@ def _dequant_mkkv_tensor_into(
                 )
             out_slice.copy_(res)
             return
-        for t0 in range(0, n_tokens, _CPU_DEQUANT_CHUNK_TOKENS):
-            t1 = min(t0 + _CPU_DEQUANT_CHUNK_TOKENS, n_tokens)
+        for t0 in range(0, out_tokens, _CPU_DEQUANT_CHUNK_TOKENS):
+            t1 = min(t0 + _CPU_DEQUANT_CHUNK_TOKENS, out_tokens)
             chunk = (
                 q_local[t0:t1].astype(np.float32) * s_f32_local[t0:t1, :, :, None]
             ).reshape(t1 - t0, local_heads, head_dim)
@@ -447,10 +458,12 @@ def _dequant_mkkv_tensor_into(
         s_u16_full, scales_f32_full = _f16_scale_bytes_to_f32(scales_f16, what=what)
         packed_local = np.frombuffer(data, dtype=np.uint8).reshape(
             n_tokens, page_heads, head_dim // 2
-        )[:, h0:h1, :]
-        s_u16_local = s_u16_full.reshape(n_tokens, page_heads, n_groups_hd)[:, h0:h1, :]
+        )[token_start:t_end, h0:h1, :]
+        s_u16_local = s_u16_full.reshape(n_tokens, page_heads, n_groups_hd)[
+            token_start:t_end, h0:h1, :
+        ]
         s_f32_local = scales_f32_full.reshape(n_tokens, page_heads, n_groups_hd)[
-            :, h0:h1, :
+            token_start:t_end, h0:h1, :
         ]
         need_fp16_check = (
             target_dtype == torch.float16
@@ -459,13 +472,13 @@ def _dequant_mkkv_tensor_into(
         )
         if use_cuda:
             p_pin = torch.empty(
-                (n_tokens, local_heads, head_dim // 2),
+                (out_tokens, local_heads, head_dim // 2),
                 dtype=torch.int8,
                 pin_memory=True,
             )
             p_pin.numpy()[...] = packed_local.view(np.int8)
             s_pin = torch.empty(
-                (n_tokens, local_heads, n_groups_hd),
+                (out_tokens, local_heads, n_groups_hd),
                 dtype=torch.float16,
                 pin_memory=True,
             )
@@ -476,7 +489,7 @@ def _dequant_mkkv_tensor_into(
             hi = p_dev >> 4
             q_f32 = (
                 torch.stack((lo, hi), dim=-1)
-                .reshape(n_tokens, local_heads, n_groups_hd, 32)
+                .reshape(out_tokens, local_heads, n_groups_hd, 32)
                 .to(torch.float32)
             )
             res = (
@@ -490,8 +503,8 @@ def _dequant_mkkv_tensor_into(
                 )
             out_slice.copy_(res)
             return
-        for t0 in range(0, n_tokens, _CPU_DEQUANT_CHUNK_TOKENS):
-            t1 = min(t0 + _CPU_DEQUANT_CHUNK_TOKENS, n_tokens)
+        for t0 in range(0, out_tokens, _CPU_DEQUANT_CHUNK_TOKENS):
+            t1 = min(t0 + _CPU_DEQUANT_CHUNK_TOKENS, out_tokens)
             q_chunk = _INT4_BYTE_LUT_F32[packed_local[t0:t1]].reshape(
                 t1 - t0, local_heads, n_groups_hd, 32
             )
@@ -836,6 +849,12 @@ class MongrelKVPageLoadSpec:
     ext_factor: float = 0.0
     gdn_state_transpose: bool | None = None
     scheduler_policy_digest: str | None = None
+    source_token_start: int = 0
+    load_token_count: int | None = None
+
+    @property
+    def effective_load_tokens(self) -> int:
+        return self.n_tokens if self.load_token_count is None else self.load_token_count
 
 
 @dataclass(frozen=True, slots=True)
@@ -926,6 +945,10 @@ class _PreparedRequestPlan:
     unpopulated_swa_group_ids: tuple[int, ...]
     pages: tuple[MongrelKVPageLoadSpec, ...]
     isolation_salt: str
+    is_complete_pure_attention_mkkv: bool = False
+    matched_start_token: int = 0
+    matched_num_tokens: int = 0
+    matched_pages: tuple[MongrelKVPageLoadSpec, ...] = ()
     deferred_error: str | None = None
 
 
@@ -2189,6 +2212,13 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         seen_sys_sha: str | None = None
         seen_base_fp: str | None = None
         seen_mkkv_layer_ids: tuple[int, ...] | None = None
+        all_pages_complete_pure_attn_mkkv = bool(self._layer_bindings) and not any(
+            b.is_mamba
+            or b.is_sliding_window
+            or b.is_circular_buffer
+            or b.indexer_kind is not None
+            for b in self._layer_bindings.values()
+        )
 
         for entry in entries:
             _reject_thinking_params(entry)
@@ -2314,6 +2344,20 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                         f"({page.layer_ids} != {seen_mkkv_layer_ids})"
                     )
                 seen_mkkv_layer_ids = page.layer_ids
+                if page.has_local_layers:
+                    all_pages_complete_pure_attn_mkkv = False
+                elif all_pages_complete_pure_attn_mkkv:
+                    cov_names = {
+                        b.layer_name
+                        for layer in page.layers
+                        if (b := self._resolve_attention_binding(layer.layer_id))
+                        is not None
+                        and not b.is_sliding_window
+                    }
+                    if self._find_missing_owning_global_layers(cov_names, set()):
+                        all_pages_complete_pure_attn_mkkv = False
+            else:
+                all_pages_complete_pure_attn_mkkv = False
 
             page_groups = self._validate_page_compatibility_with_config(
                 page, pos_offset=cursor
@@ -2496,6 +2540,15 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 extra_h.update(request.cache_salt.encode("utf-8"))
             isolation_salt = MONGRELKV_SALT_PREFIX + extra_h.hexdigest()
 
+        all_group_ids = {b.group_id for b in self._layer_bindings.values()}
+        is_complete_pure_attention_mkkv = (
+            all_pages_complete_pure_attn_mkkv
+            and not unpopulated_swa
+            and bool(page_specs)
+            and loaded_groups == all_group_ids
+        )
+        pages_tuple = tuple(page_specs)
+
         return _PreparedRequestPlan(
             req_id=request.request_id,
             tenant_id=tenant_id,
@@ -2503,8 +2556,12 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             total_tokens=total_tokens,
             loaded_group_ids=tuple(sorted(loaded_groups)),
             unpopulated_swa_group_ids=unpopulated_swa,
-            pages=tuple(page_specs),
+            pages=pages_tuple,
             isolation_salt=isolation_salt,
+            is_complete_pure_attention_mkkv=is_complete_pure_attention_mkkv,
+            matched_start_token=pos_offset,
+            matched_num_tokens=total_tokens,
+            matched_pages=pages_tuple,
         )
 
     def _prepare_capture_plan(self, request: Request) -> _PreparedCapturePlan:
@@ -2927,10 +2984,62 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 }
 
         plan.deferred_error = None
+        plan.matched_start_token = plan.pos_offset
+        plan.matched_num_tokens = plan.total_tokens
+        plan.matched_pages = plan.pages
         end_token = plan.pos_offset + plan.total_tokens
         if num_computed_tokens >= end_token:
             request.sparse_kv_group_skips = None
+            plan.matched_start_token = num_computed_tokens
+            plan.matched_num_tokens = 0
+            plan.matched_pages = ()
             return 0, False
+        if (
+            plan.pos_offset < num_computed_tokens < end_token
+            and plan.is_complete_pure_attention_mkkv
+        ):
+            remaining = end_token - num_computed_tokens
+            request.sparse_kv_group_skips = None
+            if remaining < self._scheduler_block_size:
+                # HBM already holds aligned prefix blocks up to
+                # num_computed_tokens (> pos_offset); let vLLM cheaply prefill
+                # the < 1 block unaligned tail without re-injecting the page.
+                plan.matched_start_token = num_computed_tokens
+                plan.matched_num_tokens = 0
+                plan.matched_pages = ()
+                return 0, False
+            # Arbitrary partial overlap (e.g. partial LRU eviction or multi-page
+            # MKKV): slice-inject exact [num_computed_tokens, end_token) while
+            # keeping original (token_offset, captured_token_origin) so RoPE
+            # delta_pos is never double-shifted.
+            sliced_pages: list[MongrelKVPageLoadSpec] = []
+            for p in plan.pages:
+                p_start = p.token_offset
+                p_end = p.token_offset + p.n_tokens
+                if p_end <= num_computed_tokens:
+                    continue
+                if p_start < num_computed_tokens:
+                    src_start = num_computed_tokens - p_start
+                    load_cnt = p_end - num_computed_tokens
+                    sliced_pages.append(
+                        replace(
+                            p,
+                            source_token_start=src_start,
+                            load_token_count=load_cnt,
+                        )
+                    )
+                else:
+                    sliced_pages.append(
+                        replace(
+                            p,
+                            source_token_start=0,
+                            load_token_count=p.n_tokens,
+                        )
+                    )
+            plan.matched_start_token = num_computed_tokens
+            plan.matched_num_tokens = remaining
+            plan.matched_pages = tuple(sliced_pages)
+            return remaining, False
         if num_computed_tokens != plan.pos_offset:
             err_msg = (
                 f"MongrelKV pos_offset ({plan.pos_offset}) does not align with "
@@ -2988,18 +3097,18 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 forced_error=plan.deferred_error,
             )
             return
-        if num_external_tokens != plan.total_tokens:
+        if num_external_tokens != plan.matched_num_tokens:
             raise MongrelKVCodecError(
                 f"Allocated num_external_tokens ({num_external_tokens}) != "
-                f"MongrelKV plan tokens ({plan.total_tokens})"
+                f"MongrelKV plan tokens ({plan.matched_num_tokens})"
             )
         block_ids_by_group = tuple(tuple(g) for g in blocks.get_block_ids())
         self._pending_loads[request.request_id] = MongrelKVLoadTask(
             req_id=request.request_id,
-            start_token=plan.pos_offset,
+            start_token=plan.matched_start_token,
             num_tokens=num_external_tokens,
             block_ids_by_group=block_ids_by_group,
-            pages=plan.pages,
+            pages=plan.matched_pages,
             loaded_group_ids=plan.loaded_group_ids,
             tenant_id=plan.tenant_id,
             unpopulated_swa_group_ids=plan.unpopulated_swa_group_ids,
@@ -3422,6 +3531,20 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Stage one MKKV layer directly into target dtype (pinned CPU or GPU)
         avoiding full-layer FP32 expansion and ``np.concatenate`` copies."""
+        src_start = page_spec.source_token_start
+        load_tokens = page_spec.effective_load_tokens
+        if (
+            type(src_start) is not int
+            or type(load_tokens) is not int
+            or src_start < 0
+            or load_tokens <= 0
+            or src_start + load_tokens > page.n_tokens
+        ):
+            raise MongrelKVCodecError(
+                f"Invalid MKKV slice [{src_start}, {src_start + load_tokens}) "
+                f"for page n_tokens={page.n_tokens}"
+            )
+        dst_start_token = page_spec.token_offset + src_start
         kv_cache, spec, h0, h1, kblk_ids, slot_offs = (
             self._resolve_and_validate_attn_target(
                 binding,
@@ -3429,8 +3552,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 k_head_dim=layer.head_dim,
                 v_head_dim=layer.head_dim,
                 task=task,
-                start_token=page_spec.token_offset,
-                n_tokens=page.n_tokens,
+                start_token=dst_start_token,
+                n_tokens=load_tokens,
                 tp_rank=tp_rank,
                 tp_size=tp_size,
                 slot_idx_cache=slot_idx_cache,
@@ -3447,7 +3570,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         )
         stage_dev = kv_cache.device if stage_on_dev else torch.device("cpu")
         kv_tensor = torch.empty(
-            (page.n_tokens, h1 - h0, spec.head_size + spec.head_size_v),
+            (load_tokens, h1 - h0, spec.head_size + spec.head_size_v),
             dtype=kv_cache.dtype,
             device=stage_dev,
             pin_memory=(kv_cache.is_cuda and not stage_on_dev),
@@ -3460,8 +3583,9 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 shape,
                 layer_id=layer.layer_id,
             )
-            k_f32 = rebase_rope_keys_f32(
-                k_f32,
+            k_slice = k_f32[src_start : src_start + load_tokens, h0:h1, :]
+            k_slice = rebase_rope_keys_f32(
+                k_slice,
                 delta_pos=delta_pos,
                 rope_dim=page_spec.rope_dim,
                 rope_base=page_spec.rope_base,
@@ -3471,7 +3595,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 has_k_norm_after_rope=page_spec.has_k_norm_after_rope,
                 ext_factor=page_spec.ext_factor,
             )
-            k_local_t = torch.from_numpy(np.ascontiguousarray(k_f32[:, h0:h1, :])).to(
+            k_local_t = torch.from_numpy(np.ascontiguousarray(k_slice)).to(
                 dtype=kv_cache.dtype
             )
             if not torch.all(torch.isfinite(k_local_t)):
@@ -3499,6 +3623,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 target_device=stage_dev,
                 out_slice=kv_tensor[:, :, : spec.head_size],
                 what=f"MKKV layer {layer.layer_id} K",
+                token_start=src_start,
+                token_count=load_tokens,
             )
         _dequant_mkkv_tensor_into(
             layer.v_data,
@@ -3511,6 +3637,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             target_device=stage_dev,
             out_slice=kv_tensor[:, :, spec.head_size :],
             what=f"MKKV layer {layer.layer_id} V",
+            token_start=src_start,
+            token_count=load_tokens,
         )
         return (binding.layer_name, kv_cache, kblk_ids, slot_offs, kv_tensor)
 
@@ -4177,6 +4305,17 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                         f"MKKV n_tokens changed ({page.n_tokens} != "
                         f"{page_spec.n_tokens})"
                     )
+                is_partial_slice = (
+                    page_spec.source_token_start != 0
+                    or page_spec.effective_load_tokens != page.n_tokens
+                )
+                if is_partial_slice and (
+                    page.has_local_layers or task.unpopulated_swa_group_ids
+                ):
+                    raise MongrelKVCodecError(
+                        "Partial-overlap slice-injection is unsupported for "
+                        "MKKV scopes with SWA / compact-skip groups"
+                    )
                 if delta_pos != 0 and page.has_local_layers:
                     raise MongrelKVCodecError(
                         "Non-zero RoPE delta is unsupported for MKKV scopes "
@@ -4229,6 +4368,14 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 if n_pos != page_spec.n_tokens:
                     raise MongrelKVCodecError(
                         f"MHSP n_pos changed ({n_pos} != {page_spec.n_tokens})"
+                    )
+                if (
+                    page_spec.source_token_start != 0
+                    or page_spec.effective_load_tokens != n_pos
+                ):
+                    raise MongrelKVCodecError(
+                        "Partial-overlap slice-injection is unsupported for "
+                        "MHSP recurrent-state pages"
                     )
                 hdr = page.header
                 for layer_state in page.layers:
@@ -4384,6 +4531,14 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 if n_pos != page_spec.n_tokens:
                     raise MongrelKVCodecError(
                         f"CHSP n_pos changed ({n_pos} != {page_spec.n_tokens})"
+                    )
+                if (
+                    page_spec.source_token_start != 0
+                    or page_spec.effective_load_tokens != n_pos
+                ):
+                    raise MongrelKVCodecError(
+                        "Partial-overlap slice-injection is unsupported for "
+                        "CHSP recurrent-state pages"
                     )
                 hdr = page.header
                 mamba_bindings, attn_bindings = self._resolve_cascade_bindings(page)

@@ -108,6 +108,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
     decode_mhsp,
     decode_mkkv,
     dequantize_hybrid_kv_to_f32,
+    dequantize_mkkv_tensor,
     encode_hybrid_kv_tensor,
     encode_mkkv_v1,
     encode_mkkv_v2,
@@ -7981,3 +7982,370 @@ def test_build_layer_bindings_uses_resolve_kv_cache_block_sizes_for_qwen4_circul
     connector = MongrelKVConnector(vllm_cfg, KVConnectorRole.SCHEDULER, kv_cfg)
     assert connector._scheduler_block_size == 1088
     assert connector._hash_block_size == 1088
+
+
+def _make_pure_gqa_kv_cache_config(
+    vllm_cfg,
+    *,
+    num_layers: int = 2,
+    num_kv_heads: int = 2,
+    head_dim: int = 64,
+    block_size: int = 64,
+    num_blocks: int = 64,
+    dtype: torch.dtype = torch.float32,
+):
+    spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=num_kv_heads,
+        head_size=head_dim,
+        dtype=dtype,
+    )
+    layer_names = [f"model.layers.{i}.self_attn.attn" for i in range(num_layers)]
+    group = make_kv_cache_group(layer_names, spec, manager_cls=FullAttentionManager)
+    return allocate_kv_caches(vllm_cfg, [group], num_blocks=num_blocks, device="cpu")
+
+
+def test_unaligned_pure_gqa_tiny_tail_yields_to_hbm_and_sub_block_initial_loads(
+    tmp_path: Path,
+):
+    """Unaligned pure-GQA MKKV pages (398t / 464t with block_size=64) MUST:
+    1) Load normally on Req 0 (local=0 == pos_offset=0), including <1 block pages.
+    2) Yield cleanly (0, False) on Req 1 when HBM has aligned prefix (384t/448t)
+       leaving tail < block_size.
+    3) Stay fail-closed when local < pos_offset or on compact-SWA hybrid models."""
+    page_dir = tmp_path / "pages"
+    page_dir.mkdir()
+    rng = np.random.default_rng(2026)
+
+    for n_tokens, cached_local in ((398, 384), (464, 448)):
+        layers_kv = {
+            lid: (
+                rng.standard_normal((n_tokens, 2, 64)).astype(np.float32),
+                rng.standard_normal((n_tokens, 2, 64)).astype(np.float32),
+            )
+            for lid in (0, 1)
+        }
+        blob = encode_mkkv_v2(
+            scope=SCOPE_GENERIC_GLOBAL,
+            n_tokens=n_tokens,
+            layers_kv=layers_kv,
+            layer_quants={0: KvQuantKind.BF16, 1: KvQuantKind.BF16},
+            n_kv_heads=2,
+        )
+        pfile = page_dir / f"gqa_{n_tokens}.mkkv"
+        pfile.write_bytes(blob)
+
+        vllm_cfg = create_vllm_config(
+            block_size=64,
+            max_model_len=2048,
+            max_num_batched_tokens=1024,
+            kv_connector="MongrelKVConnector",
+            kv_connector_extra_config={
+                "allowed_page_dirs": [str(page_dir)],
+                "require_manifest": False,
+            },
+        )
+        kv_cfg, _ = _make_pure_gqa_kv_cache_config(vllm_cfg, block_size=64)
+        sched = MongrelKVConnector(vllm_cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+
+        req0 = _create_request_with_tokens(list(range(n_tokens + 32)), block_size=64)
+        req0.kv_transfer_params = {"mongrel_kv_page": str(pfile)}
+        sched.on_new_request(req0)
+        assert sched.get_num_new_matched_tokens(req0, 0) == (n_tokens, False)
+
+        # Req 1 hits aligned HBM prefix (384/398, tail=14 < 64) -> yield (0, False)
+        req1 = _create_request_with_tokens(
+            list(range(n_tokens)) + [9000 + i for i in range(32)], block_size=64
+        )
+        req1.kv_transfer_params = {"mongrel_kv_page": str(pfile)}
+        sched.on_new_request(req1)
+        assert sched.get_num_new_matched_tokens(req1, cached_local) == (0, False)
+        assert req1.sparse_kv_group_skips is None
+        assert sched._prepared_plans[req1.request_id].deferred_error is None
+
+    # Guard: page shorter than 1 block (32t < 64) MUST still load at local=0!
+    short_kv = {
+        lid: (
+            rng.standard_normal((32, 2, 64)).astype(np.float32),
+            rng.standard_normal((32, 2, 64)).astype(np.float32),
+        )
+        for lid in (0, 1)
+    }
+    short_blob = encode_mkkv_v2(
+        scope=SCOPE_GENERIC_GLOBAL,
+        n_tokens=32,
+        layers_kv=short_kv,
+        layer_quants={0: KvQuantKind.BF16, 1: KvQuantKind.BF16},
+        n_kv_heads=2,
+    )
+    short_file = page_dir / "gqa_32.mkkv"
+    short_file.write_bytes(short_blob)
+    vllm_cfg = create_vllm_config(
+        block_size=64,
+        max_model_len=2048,
+        max_num_batched_tokens=1024,
+        kv_connector="MongrelKVConnector",
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(page_dir)],
+            "require_manifest": False,
+        },
+    )
+    kv_cfg, _ = _make_pure_gqa_kv_cache_config(vllm_cfg, block_size=64)
+    sched = MongrelKVConnector(vllm_cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+    req_short = _create_request_with_tokens(list(range(64)), block_size=64)
+    req_short.kv_transfer_params = {"mongrel_kv_page": str(short_file)}
+    sched.on_new_request(req_short)
+    assert sched.get_num_new_matched_tokens(req_short, 0) == (32, False)
+
+    # Guard: local < pos_offset MUST stay fail-closed!
+    req_left_gap = _create_request_with_tokens(list(range(256)), block_size=64)
+    req_left_gap.kv_transfer_params = {
+        "mongrel_kv_page": str(short_file),
+        "pos_offset": 64,
+    }
+    sched.on_new_request(req_left_gap)
+    sched.get_num_new_matched_tokens(req_left_gap, 0)
+    assert sched._prepared_plans[req_left_gap.request_id].deferred_error is not None
+
+    # Guard: compact-SWA hybrid model MUST stay fail-closed on overlapping local hit!
+    bolt_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=40, seed=77)
+    bolt_blob = encode_mkkv_v1(
+        scope="fa_5_11_17_23", quant=KvQuantKind.BF16, n_tokens=40, layers_kv=bolt_kv
+    )
+    bolt_file = page_dir / "bolt_40.mkkv"
+    bolt_file.write_bytes(bolt_blob)
+    bolt_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(page_dir)],
+            "require_manifest": False,
+        },
+        block_size=16,
+    )
+    bolt_kv_cfg, _ = _make_bolt_hybrid_kv_cache_config(bolt_cfg, num_blocks=32)
+    bolt_sched = MongrelKVConnector(bolt_cfg, KVConnectorRole.SCHEDULER, bolt_kv_cfg)
+    req_bolt = _create_request_with_tokens(list(range(64)), block_size=16)
+    req_bolt.kv_transfer_params = {"mongrel_kv_page": str(bolt_file)}
+    bolt_sched.on_new_request(req_bolt)
+    bolt_sched.get_num_new_matched_tokens(req_bolt, 32)
+    assert bolt_sched._prepared_plans[req_bolt.request_id].deferred_error is not None
+
+
+def test_pure_gqa_partial_overlap_slice_injection_preserves_exact_rope_delta(
+    tmp_path: Path,
+):
+    """When HBM retains a partial prefix (e.g. LRU eviction leaving 192t of a
+    pos_offset=64..462 MKKV page, remaining=270t >= block_size=64), slice-inject
+    exact [192, 462) with RoPE delta_pos = original_token_offset - origin
+    (never double-shifted) and leave [0, 192) untouched."""
+    page_dir = tmp_path / "pages"
+    page_dir.mkdir()
+    rng = np.random.default_rng(777)
+    n_tokens = 398
+    pos_offset = 64
+    captured_origin = 0
+    local_cached = 192  # 64 (left prefix) + 128 tokens of page already in HBM
+    expected_src_start = local_cached - pos_offset  # 128
+    expected_load_tokens = (pos_offset + n_tokens) - local_cached  # 270
+    expected_delta = pos_offset - captured_origin  # +64
+
+    layers_kv = {
+        lid: (
+            rng.standard_normal((n_tokens, 2, 64)).astype(np.float32),
+            rng.standard_normal((n_tokens, 2, 64)).astype(np.float32),
+        )
+        for lid in (0, 1)
+    }
+    blob = encode_mkkv_v2(
+        scope=SCOPE_GENERIC_GLOBAL,
+        n_tokens=n_tokens,
+        layers_kv=layers_kv,
+        layer_quants={0: KvQuantKind.INT8_G32, 1: KvQuantKind.BF16},
+        n_kv_heads=2,
+    )
+    pfile = page_dir / "shifted_398.mkkv"
+    pfile.write_bytes(blob)
+
+    vllm_cfg = create_vllm_config(
+        block_size=64,
+        max_model_len=2048,
+        max_num_batched_tokens=1024,
+        kv_connector="MongrelKVConnector",
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(page_dir)],
+            "require_manifest": False,
+            "rope_style": "neox",
+            "rope_dim": 64,
+            "rope_base": 10000.0,
+        },
+    )
+    kv_cfg, kv_caches = _make_pure_gqa_kv_cache_config(
+        vllm_cfg, block_size=64, num_blocks=32, dtype=torch.float32
+    )
+    sched = MongrelKVConnector(vllm_cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+    worker = MongrelKVConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(kv_caches)
+
+    # Plant sentinel values in blocks 1..3 ([0, 192)) to verify HBM prefix untouched
+    for lid in (0, 1):
+        c = kv_caches[f"model.layers.{lid}.self_attn.attn"]
+        c[1:4].fill_(42.5)
+
+    req = _create_request_with_tokens(
+        list(range(pos_offset + n_tokens + 16)), block_size=64
+    )
+    req.kv_transfer_params = {
+        "mongrel_kv_page": str(pfile),
+        "pos_offset": pos_offset,
+    }
+    sched.on_new_request(req)
+    matched, is_async = sched.get_num_new_matched_tokens(req, local_cached)
+    assert (matched, is_async) == (expected_load_tokens, False)
+
+    plan = sched._prepared_plans[req.request_id]
+    assert len(plan.matched_pages) == 1
+    ps = plan.matched_pages[0]
+    assert ps.token_offset == pos_offset
+    assert ps.captured_token_origin == captured_origin
+    assert ps.source_token_start == expected_src_start
+    assert ps.load_token_count == expected_load_tokens
+
+    # Allocate 8 logical blocks (covering 512 tokens: blocks 1..8)
+    block_ids = (tuple(range(1, 9)),)
+    task = MongrelKVLoadTask(
+        req_id=req.request_id,
+        start_token=plan.matched_start_token,
+        num_tokens=plan.matched_num_tokens,
+        block_ids_by_group=block_ids,
+        pages=plan.matched_pages,
+        loaded_group_ids=plan.loaded_group_ids,
+        tenant_id=plan.tenant_id,
+    )
+    worker._execute_load_task(task)
+
+    # Decode reference full page + RoPE shift by +64 (NOT +192!)
+    parsed = decode_mkkv(blob)
+    for lid, layer_blob in enumerate(parsed.layers):
+        c = kv_caches[f"model.layers.{lid}.self_attn.attn"]
+        # Blocks 1..3 ([0, 192)) MUST stay untouched!
+        assert torch.all(c[1:4] == 42.5)
+
+        k_ref_full = dequantize_mkkv_tensor(
+            layer_blob.k_data,
+            layer_blob.k_scales_f16,
+            layer_blob.quant,
+            (n_tokens, 2, 64),
+            layer_id=lid,
+        )
+        v_ref_full = dequantize_mkkv_tensor(
+            layer_blob.v_data,
+            layer_blob.v_scales_f16,
+            layer_blob.quant,
+            (n_tokens, 2, 64),
+            layer_id=lid,
+        )
+        k_ref_rot = rebase_rope_keys_f32(
+            k_ref_full,
+            delta_pos=expected_delta,
+            rope_dim=64,
+            rope_base=10000.0,
+            rope_style="neox",
+        )
+        k_expected = k_ref_rot[expected_src_start:]
+        v_expected = v_ref_full[expected_src_start:]
+
+        # Gather injected positions [192, 462) from blocks 4..8
+        got_k = []
+        got_v = []
+        for pos in range(local_cached, pos_offset + n_tokens):
+            blk = block_ids[0][pos // 64]
+            slot = pos % 64
+            got_k.append(c[blk, :, slot, :64].numpy())
+            got_v.append(c[blk, :, slot, 64:].numpy())
+        np.testing.assert_allclose(np.stack(got_k, axis=0), k_expected, atol=1e-5)
+        np.testing.assert_allclose(np.stack(got_v, axis=0), v_expected, atol=1e-5)
+
+
+def test_unaligned_pure_gqa_end_to_end_scheduler_prefix_caching(tmp_path: Path):
+    """End-to-end Scheduler test with prefix caching ON for an unaligned 398t
+    pure-GQA page (block_size=64): Req 0 injects 398t, caches 384t in HBM;
+    Req 1 with different suffix hits 384t HBM and completes with zero external
+    load and zero abort."""
+    page_dir = tmp_path / "pages"
+    page_dir.mkdir()
+    rng = np.random.default_rng(398)
+    n_tokens = 398
+    layers_kv = {
+        lid: (
+            rng.standard_normal((n_tokens, 2, 64)).astype(np.float32),
+            rng.standard_normal((n_tokens, 2, 64)).astype(np.float32),
+        )
+        for lid in (0, 1)
+    }
+    blob = encode_mkkv_v2(
+        scope=SCOPE_GENERIC_GLOBAL,
+        n_tokens=n_tokens,
+        layers_kv=layers_kv,
+        layer_quants={0: KvQuantKind.BF16, 1: KvQuantKind.BF16},
+        n_kv_heads=2,
+    )
+    pfile = page_dir / "doc_398.mkkv"
+    pfile.write_bytes(blob)
+
+    vllm_cfg = create_vllm_config(
+        block_size=64,
+        max_model_len=2048,
+        max_num_batched_tokens=1024,
+        kv_connector="MongrelKVConnector",
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(page_dir)],
+            "require_manifest": False,
+        },
+    )
+    kv_cfg, kv_caches = _make_pure_gqa_kv_cache_config(
+        vllm_cfg, block_size=64, num_blocks=64, dtype=torch.float32
+    )
+    sched = create_scheduler(vllm_cfg, kv_cache_config=kv_cfg)
+    worker = MongrelKVConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(kv_caches)
+
+    shared_prefix = [100 + i for i in range(n_tokens)]
+    req0 = _create_request_with_tokens(
+        shared_prefix + [5001, 5002, 5003, 5004], block_size=64
+    )
+    req0.kv_transfer_params = {"mongrel_kv_page": str(pfile)}
+    sched.add_request(req0)
+    out0 = sched.schedule()
+    assert isinstance(out0.kv_connector_metadata, MongrelKVConnectorMetadata)
+    assert len(out0.kv_connector_metadata.loads) == 1
+    assert out0.kv_connector_metadata.loads[0].num_tokens == n_tokens
+    worker.bind_connector_metadata(out0.kv_connector_metadata)
+    worker.start_load_kv(
+        ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    )
+    xfer0 = worker.get_transfer_results(set())
+    worker.clear_connector_metadata()
+    assert not xfer0.failed_sync_recving
+    ro0 = create_model_runner_output([req0], use_eos=True)
+    ro0.kv_connector_output = KVConnectorOutput(
+        failed_sync_recving=xfer0.failed_sync_recving
+    )
+    sched.update_from_output(out0, ro0)
+    assert req0.is_finished()
+
+    # Req 1: same 398t page + different suffix -> hits 384t HBM, yields (0, False),
+    # schedules the 14t unaligned tail + 4 suffix tokens = 18 tokens cleanly!
+    req1 = _create_request_with_tokens(
+        shared_prefix + [6001, 6002, 6003, 6004], block_size=64
+    )
+    req1.kv_transfer_params = {"mongrel_kv_page": str(pfile)}
+    sched.add_request(req1)
+    out1 = sched.schedule()
+    assert isinstance(out1.kv_connector_metadata, MongrelKVConnectorMetadata)
+    assert out1.kv_connector_metadata.loads == []
+    assert out1.scheduled_new_reqs[0].num_computed_tokens == 384
+    assert out1.num_scheduled_tokens[req1.request_id] == (n_tokens - 384) + 4
+    ro1 = create_model_runner_output([req1], use_eos=True)
+    sched.update_from_output(out1, ro1)
+    assert req1.is_finished()
+    sched.schedule()
+    assert_scheduler_empty(sched)
