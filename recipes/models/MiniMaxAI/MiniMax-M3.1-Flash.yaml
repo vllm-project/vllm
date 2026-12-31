@@ -4,7 +4,7 @@ meta:
   provider: "MiniMax"
   description: "MiniMax M3.1-Flash vision-language MoE (~428B total / 23B active) with MSA sparse attention throughout and a built-in DSpark draft; quantization-aware trained, MXFP8 dense layers and NVFP4 experts. Served TP4 on NVIDIA Blackwell or AMD MI355X, prefill/decode disaggregated as TP4 + TP4 on MI355X or DEP2 + DEP4 on GB200/GB300, and TP8 on NVIDIA Hopper."
   date_added: 2026-10-23
-  date_updated: 2026-12-30
+  date_updated: 2026-12-31
   tasks:
     - text
     - multimodal
@@ -2007,7 +2007,7 @@ presets:
     variants: [mxfp4]
     workload: "Agentic (InferenceX AgentX)"
     description: "One TP4 prefill engine with a UMBP host-DRAM pool feeds one to three TP4 decode engines over MoRI-IO RDMA WRITE, behind vllm-router with consistent-hash routing. The pool can span the hosts of the prefill and the decodes. Seven-token DSpark, NVFP4 KV and indexer K caches, breakable CUDA graphs, and DBO on the prefill."
-    source: { label: "InferenceX #6089", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/6089", key: "minimaxm31flash-fp4-mi355x-vllm-agentic-dspark-disagg-moriio", revision: "95614a1baba272777d1b2b86d0c6f0843e61bd15" }
+    source: { label: "InferenceX #6089", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/6089", key: "minimaxm31flash-fp4-mi355x-vllm-agentic-dspark-disagg-moriio", revision: "8149094c074c4049c5e2d0f7955d79b4e9cff504" }
     image: "embeddedllminfo/vllm-rocm:minimax-m31-agentx@sha256:90afa843195552ec6c4eafb02b5791adb319771fe6cbfc956aa531192371dc54"
     select:
       pd_connector: moriio
@@ -2089,6 +2089,8 @@ presets:
         env:
           # Each index page on one TP rank instead of all four.
           VLLM_M31_INDEX_RANK_OWNED: "1"
+          # Receive on the network card with the same number as the prefill's.
+          MORI_IO_RAIL_AFFINITY: "1"
     points:
       c40:
         label: "40 (1P3D)"
@@ -2108,7 +2110,7 @@ presets:
               - "2"
               - "--compilation-config"
               - '{"cudagraph_capture_sizes":[8,16,24,32],"max_cudagraph_capture_size":32}'
-            env: { ROCR_VISIBLE_DEVICES: "0,1,2,3", VLLM_M31_INDEX_RANK_OWNED: "0", MORI_IO_RAIL_AFFINITY: "1" }
+            env: { ROCR_VISIBLE_DEVICES: "0,1,2,3", VLLM_M31_INDEX_RANK_OWNED: "0" }
       c64:
         label: "64 (1P3D)"
         concurrency: 64
@@ -2125,7 +2127,7 @@ presets:
               - "8192"
               - "--compilation-config"
               - '{"cudagraph_capture_sizes":[8,16,24,32],"max_cudagraph_capture_size":32}'
-            env: { ROCR_VISIBLE_DEVICES: "0,1,2,3", VLLM_M31_INDEX_RANK_OWNED: "0", MORI_IO_RAIL_AFFINITY: "1" }
+            env: { ROCR_VISIBLE_DEVICES: "0,1,2,3", VLLM_M31_INDEX_RANK_OWNED: "0" }
       c128:
         label: "128 (1P2D)"
         concurrency: 128
@@ -2211,7 +2213,7 @@ presets:
               - "2048"
               - "--compilation-config"
               - '{"cudagraph_capture_sizes":[16,32,48,64,80,96,112,128,144,160,176,192,208,224,240,256,272,288,304,320,336,352,368,384,400,416,432,448,464,480,496,512,528,544,560,576,592,608,624,640,656,672,688,704,720,736,752,768,832,896,960,1024,1088,1152,1216,1280],"max_cudagraph_capture_size":1280}'
-            env: { ROCR_VISIBLE_DEVICES: "4,5,6,7", MORI_IO_RAIL_AFFINITY: "1" }
+            env: { ROCR_VISIBLE_DEVICES: "4,5,6,7" }
       c224_1p1d:
         label: "224 (1P1D)"
         concurrency: 224
@@ -2300,7 +2302,7 @@ presets:
       export UMBP_DISTRIBUTED_DRAM_PAGE_SIZE=65536 UMBP_DISTRIBUTED_CACHE_REMOTE_RANGE_FETCHES=none
       export UMBP_DISTRIBUTED_RANGED_SCRATCH_BYTES=17179869184 UMBP_DISTRIBUTED_RANGED_SCRATCH_SHARDS=32
       # The cards on the NUMA node that the prefill's GPUs aren't on. On the measured hosts:
-      export MORI_RDMA_DEVICES=ionic_4,ionic_5,ionic_6,ionic_7
+      export MORI_RDMA_DEVICES=ionic_4,ionic_5,ionic_6,ionic_7 MORI_IO_RAIL_AFFINITY=1
       export MORI_IB_GID_INDEX=1 MORI_IO_QP_TIMEOUT=20 MORI_IO_QP_PER_TRANSFER=16 MORI_IO_QP_MAX_RD_ATOMIC=1
       mkdir -p /dev/shm/umbp
       "$MORI_DIR/umbp_standalone_server" "$UMBP_STANDALONE_ADDRESS"
@@ -2310,12 +2312,12 @@ presets:
       host's own address in `UMBP_NODE_ID`, `UMBP_NODE_ADDRESS` and `UMBP_IO_ENGINE_HOST`, with
       `UMBP_DRAM_CAPACITY` from the table and these settings in place of the ones above. It opens no
       connection of its own, so it runs without `MORI_IB_GID_INDEX` and `MORI_IO_QP_PER_TRANSFER`.
-      It keeps all of its host's cards, so it runs without `MORI_RDMA_DEVICES` as well:
+      `MORI_RDMA_DEVICES` has the same list on both hosts:
 
       ```bash
       export UMBP_DRAM_HOST_REGISTER=0 ROCR_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
       export UMBP_DISTRIBUTED_RANGED_SCRATCH_BYTES=2147483648 UMBP_DISTRIBUTED_RANGED_SCRATCH_SHARDS=16
-      unset MORI_IB_GID_INDEX MORI_IO_QP_PER_TRANSFER MORI_RDMA_DEVICES
+      unset MORI_IB_GID_INDEX MORI_IO_QP_PER_TRANSFER
       ```
 
       What the pool settings do:
@@ -2324,7 +2326,7 @@ presets:
         pool of this size on 4 KiB pages.
       - `UMBP_DISTRIBUTED_CACHE_REMOTE_RANGE_FETCHES=none` keeps no second copy of a block read
         from the other host, so the pools hold as many different blocks as possible.
-      - `MORI_RDMA_DEVICES` gives the prefill host's pool server only the cards on the NUMA node
+      - `MORI_RDMA_DEVICES` gives both pool servers only the cards on the NUMA node
         that the prefill's GPUs aren't on. The prefill sends the hand-off over the cards of its own
         GPUs, so the pool's traffic and the hand-off don't share a card. A card's node is in
         `/sys/class/infiniband/<card>/device/numa_node`.
@@ -2344,10 +2346,10 @@ presets:
       with the same command and environment, with their own GPUs, `--port`, `handshake_port` and
       `notify_port`.
 
-      The preset sets `MORI_IO_RAIL_AFFINITY=1` where the prefill shares its host with a decode, on
-      both engines of 1P1D on one host and on all three decodes of 1P3D. Both sides of a transfer
-      then use the network card with the same number. At the other points a transfer can connect
-      cards with different numbers, so the network has to route between them.
+      The preset sets `MORI_IO_RAIL_AFFINITY=1` on every decode, and the pool servers of the layouts
+      with two pools run with it too. The two ends of a connection then use the cards at the same place
+      in their `MORI_RDMA_DEVICES` lists, so no transfer needs a route between cards with different
+      numbers.
 
       **Router.** Run vllm-router with `--policy consistent_hash --prefill-policy consistent_hash
       --decode-policy consistent_hash` in place of `round_robin`, so every turn of a conversation
@@ -2386,10 +2388,10 @@ presets:
       | 128 | 1P2D | 16 | 67,767 | 261.3 | 3.86s |
       | 144 | 1P2D | 28 | 79,345 | 215.3 | 2.10s |
       | 192 | 1P2D | 28 | 101,177 | 200.2 | 4.57s |
-      | 240 | 1P2D | 28 | 109,367 | 195.9 | 14.36s |
+      | 240 | 1P2D | 28 | 110,849 | 194.5 | 12.46s |
       | 192 | 1P1D, one host | 160 | 133,491 | 114.7 | 2.85s |
       | 224 | 1P1D, two hosts | 160 | 153,323 | 104.1 | 4.05s |
-      | 256 | 1P1D, two hosts | 160 | 155,832 | 99.6 | 10.06s |
+      | 256 | 1P1D, two hosts | 160 | 153,392 | 99.6 | 11.01s |
 
   # MI355X 1P1D on the baseline pd_cluster commands, with the decode engine
   # serving the checkpoint's NVFP4 experts natively on the AITER NVFP4 MoE.
