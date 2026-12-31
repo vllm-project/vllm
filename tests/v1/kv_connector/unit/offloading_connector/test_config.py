@@ -5,7 +5,6 @@
 import ctypes
 import threading
 from dataclasses import replace
-from functools import partial
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
@@ -2225,11 +2224,24 @@ def test_fs_spec_uses_selected_backend_keys(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("tensor_parallel_size", "backend", "expected"),
-    [(4, "mp", True), (1, "mp", False), (4, "ray", False)],
+    ("tensor_parallel_size", "pipeline_parallel_size", "nnodes", "backend", "expected"),
+    [
+        (4, 1, 1, "mp", True),
+        (1, 1, 1, "mp", False),
+        (4, 1, 1, "ray", False),
+        (2, 2, 1, "mp", True),
+        (4, 2, 2, "mp", True),
+        (2, 3, 2, "mp", False),
+        (2, 4, 3, "mp", False),
+        (4, 2, 4, "mp", False),
+    ],
 )
 def test_replicated_groups_are_stored_once_when_supported(
-    tensor_parallel_size: int, backend: str, expected: bool
+    tensor_parallel_size: int,
+    pipeline_parallel_size: int,
+    nnodes: int,
+    backend: str,
+    expected: bool,
 ):
     def spec(max_tp_shards: int) -> AttentionSpec:
         return AttentionSpec(
@@ -2240,8 +2252,12 @@ def test_replicated_groups_are_stored_once_when_supported(
             max_tp_shards=max_tp_shards,
         )
 
-    config = _make_vllm_config(tensor_parallel_size=tensor_parallel_size)
+    config = _make_vllm_config(
+        tensor_parallel_size=tensor_parallel_size,
+        pipeline_parallel_size=pipeline_parallel_size,
+    )
     config.parallel_config.distributed_executor_backend = backend
+    config.parallel_config.nnodes = nnodes
     kv_cache_config = KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[],
@@ -2263,9 +2279,11 @@ def test_replicated_groups_are_stored_once_when_supported(
 
 
 @pytest.mark.parametrize("tiering", [False, True])
-def test_replicated_groups_mla_and_mamba(tiering: bool):
+@pytest.mark.parametrize("pp_size", [1, 2])
+def test_replicated_groups_mla_and_mamba(tiering: bool, pp_size: int):
     config = _make_vllm_config(
         tensor_parallel_size=4,
+        pipeline_parallel_size=pp_size,
         use_mla=True,
         extra_config={"spec_name": "TieringOffloadingSpec"} if tiering else {},
     )
@@ -2288,23 +2306,29 @@ def test_replicated_groups_mla_and_mamba(tiering: bool):
     mapper = FileMapper.from_offloading_spec(
         "/tmp/kv", MockOffloadingSpec(offload), parallel_agnostic=True
     )
-    assert mapper.fields["tp_size"] == 4
+    assert (mapper.fields["tp_size"], mapper.fields["pp_size"]) == (4, pp_size)
     assert "replicated_layout" not in mapper.fields
 
 
-def test_replicated_groups_all_mla_preserve_layout():
-    config = _make_vllm_config(tensor_parallel_size=4, use_mla=True)
+@pytest.mark.parametrize("pp_size", [1, 2])
+def test_replicated_groups_all_mla_preserve_layout(pp_size: int):
+    config = _make_vllm_config(
+        tensor_parallel_size=4, pipeline_parallel_size=pp_size, use_mla=True
+    )
     config.parallel_config.distributed_executor_backend = "mp"
     config.cache_config.kv_cache_layout = "LBHNC"
     kv_cache_config = _make_mla_kv_cache_config()
     offload = build_offloading_config(config, as_single_stage(kv_cache_config))
-    assert offload.replicated_layout
+    assert offload.replicated_layout is (pp_size == 1)
+    assert [g.replicated_layout for g in offload.groups] == [True]
     assert offload.worker_kv_bytes_per_block == 2 * _MLA_PAGE
     mapper = FileMapper.from_offloading_spec(
         "/tmp/kv", MockOffloadingSpec(offload), parallel_agnostic=True
     )
-    assert mapper.fields["tp_size"] == 1
-    assert mapper.fields["replicated_layout"] is True
+    assert (mapper.fields["tp_size"], mapper.fields["pp_size"]) == (
+        (1, 1) if pp_size == 1 else (4, 2)
+    )
+    assert mapper.fields.get("replicated_layout", False) is (pp_size == 1)
 
 
 @pytest.mark.parametrize("total_heads", [1, 4])
@@ -2400,24 +2424,27 @@ def test_replicated_groups_exclude_unsupported_layouts(case):
 
 @pytest.mark.parametrize("all_replicated", [False, True])
 @pytest.mark.parametrize("state_elements", [512, 2048])
-@pytest.mark.parametrize("blocks_per_chunk", [1, 2, 3])
+@pytest.mark.parametrize(
+    ("pp_size", "blocks_per_chunk"), [(1, 1), (1, 2), (1, 3), (2, 1)]
+)
 def test_block_outer_replicated_groups_roundtrip(
-    monkeypatch, tmp_path, all_replicated, state_elements, blocks_per_chunk
+    monkeypatch, tmp_path, all_replicated, state_elements, pp_size, blocks_per_chunk
 ):
     """Packed group pages retain rank ownership through registration and copies."""
+    import vllm.v1.kv_offload.cpu.shared_offload_region as region_mod
     import vllm.v1.kv_offload.cpu.spec as cpu_spec
 
     runtime = MagicMock(spec=DeviceRuntime)
     runtime.capabilities = RuntimeCapabilities(cpu_offload=True, shared_region=True)
     monkeypatch.setattr(cpu_spec, "get_device_runtime", lambda: runtime)
     monkeypatch.setattr(cpu_spec.CPUOffloadingSpec, "_shared_region_barrier", None)
-    monkeypatch.setattr(
-        cpu_spec,
-        "SharedOffloadRegion",
-        partial(SharedOffloadRegion, mmap_path=str(tmp_path / "cache.mmap")),
-    )
+    monkeypatch.setattr(cpu_spec, "check_shm_free_space", MagicMock())
+    monkeypatch.setattr(region_mod, "SHM_PATH", str(tmp_path))
+    monkeypatch.setattr(region_mod, "check_shm_free_space", MagicMock())
+    monkeypatch.setattr("vllm.v1.kv_offload.cpu.endpoints.local.PIN_MEMORY", False)
     config = _make_vllm_config(
         tensor_parallel_size=2,
+        pipeline_parallel_size=pp_size,
         extra_config={
             "cpu_bytes_to_use": 1 << 20,
             "blocks_per_chunk": blocks_per_chunk,
@@ -2442,71 +2469,124 @@ def test_block_outer_replicated_groups_roundtrip(
             dtype=torch.float32,
             max_tp_shards=1,
         )
+    attn_spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.float32,
+        max_tp_shards=1,
+    )
+    idx_spec = MLAAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.float32,
+        max_tp_shards=1,
+    )
+    group0_specs: dict[str, KVCacheSpec] = {"attention": attn_spec, "indexer": idx_spec}
+    if pp_size > 1:
+        group0_specs["attention2"] = attn_spec
     groups = [
-        make_kv_cache_group_from_specs(
-            {
-                "attention": AttentionSpec(
-                    block_size=16,
-                    num_kv_heads=1,
-                    head_size=64,
-                    dtype=torch.float32,
-                    max_tp_shards=1,
-                ),
-                "indexer": MLAAttentionSpec(
-                    block_size=16,
-                    num_kv_heads=1,
-                    head_size=64,
-                    dtype=torch.float32,
-                    max_tp_shards=1,
-                ),
-            }
-        ),
+        make_kv_cache_group_from_specs(group0_specs),
         make_kv_cache_group(["state0", "state1"], state),
     ]
-    kv_config = get_kv_cache_config_from_groups(config, groups, 4 * blocks_per_chunk)
-    workers: list = [None, None]
-    connectors: list = [None, None]
-    caches: list = [None, None]
+    if pp_size == 1:
+        stage_kv = [
+            as_single_stage(
+                get_kv_cache_config_from_groups(config, groups, 4 * blocks_per_chunk)
+            )
+        ]
+        sched_kv = stage_kv[0]
+    else:
+        # Uneven group 0 and empty group 1 on stage 0; stage 1 holds split group.
+        stage_layers = [["attention", "indexer"], ["attention2", "state0", "state1"]]
+        sched_kv = as_pipeline_stage(
+            KVCacheConfig(
+                num_blocks=4 * blocks_per_chunk,
+                kv_cache_tensors=[],
+                kv_cache_groups=groups,
+            ),
+            groups,
+            stage_layers,
+        )
+        stage_kv = [
+            as_pipeline_stage(
+                get_kv_cache_config_from_groups(
+                    config,
+                    [g.for_layers(layers) for g in groups],
+                    4 * blocks_per_chunk,
+                ),
+                groups,
+                stage_layers,
+            )
+            for layers in stage_layers
+        ]
+    max_group_payloads = [
+        max(s.kv_cache_groups[i].page_size_bytes for s in stage_kv) for i in range(2)
+    ]
+    sched_offload = build_offloading_config(config, sched_kv)
+    sched_spec = CPUOffloadingSpec(sched_offload)
+    world_size = 2 * pp_size
+    workers: list[Any] = [None] * world_size
+    connectors: list[Any] = [None] * world_size
+    caches: list[Any] = [None] * world_size
     try:
-        # Rank 0 removes the shared file name, so it opens the file last.
-        for rank in (1, 0):
+        # tp_rank 0 removes its stage's shared file, so it opens last per stage.
+        for rank in [2 * s + r for s in range(pp_size) for r in (1, 0)]:
             config.parallel_config.rank = rank
-            offload = build_offloading_config(config, as_single_stage(kv_config))
+            kv_config = stage_kv[rank // 2]
+            offload = build_offloading_config(config, kv_config)
+            assert offload.replicated_layout is (all_replicated and pp_size == 1)
             assert [g.replicated_layout for g in offload.groups] == [
                 True,
                 all_replicated,
             ]
+            assert (
+                [g.kv_bytes_per_block for g in offload.groups]
+                == [g.kv_bytes_per_block for g in sched_offload.groups]
+                == max_group_payloads
+            )
             spec = CPUOffloadingSpec(offload)
-            payloads = [g.page_size_bytes for g in groups]
+            assert spec.num_chunks == sched_spec.num_chunks
+            assert spec._group_slot_layouts == sched_spec._group_slot_layouts
             row_bytes = (
-                offload.worker_kv_bytes_per_block if all_replicated else max(payloads)
+                offload.worker_kv_bytes_per_block
+                if all_replicated
+                else max(max_group_payloads)
             ) * blocks_per_chunk
             assert spec.kv_bytes_per_chunk == round_up(
                 row_bytes, SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
             )
-            assert spec.num_chunks == (1 << 20) // spec.kv_bytes_per_chunk
+            assert spec.num_chunks == (1 << 20) // pp_size // spec.kv_bytes_per_chunk
             cache = allocate_kv_cache(
                 kv_config, torch.device("cpu"), KVCacheLayout.BLHNC
             )
             connector = OffloadingConnectorWorker(spec, config, kv_config)
+            assert connector._is_store_writer is (not all_replicated or rank % 2 == 0)
             connector.register_kv_caches(cache)
-            # Each group's pages sit back to back, so a block is one copy.
-            assert [len(r) for r in connector._kv_caches.group_data_refs] == [1, 1]
+            # Each non-empty group's pages sit back to back -> 1 ref (or 0 if empty).
+            assert [len(r) for r in connector._kv_caches.group_data_refs] == [
+                1 if g.layer_names else 0 for g in kv_config.kv_cache_groups
+            ]
             workers[rank] = spec.get_worker(connector._kv_caches)
             connectors[rank] = connector
             caches[rank] = cache
+        assert list(tmp_path.iterdir()) == []
 
         keys = [make_offload_key(bytes([i]), g) for g in range(2) for i in range(2)]
         positions = [
             16 * blocks_per_chunk * (i + 1) for _ in range(2) for i in range(2)
         ]
-        store = spec.get_manager(None).prepare_store(
+        store = sched_spec.get_manager(None).prepare_store(
             keys, positions, ReqContext("roundtrip"), trigger=StoreTrigger.ON_COMPUTE
         )
         assert store is not None and store.keys_to_store == keys
         cpu_spec = store.store_spec
         assert isinstance(cpu_spec, CPULoadStoreSpec)
         rank_chunk_ids = cpu_spec.rank_chunk_ids
+        if pp_size > 1 and not all_replicated and state_elements == 2048:
+            # Exercises multi-slot rank_chunk_ids[tp_rank] on stage 1 (ranks 2, 3).
+            assert rank_chunk_ids is not None
         count = blocks_per_chunk + 1
 
         def transfer(rank, group_idx, store):
@@ -2519,11 +2599,16 @@ def test_block_outer_replicated_groups_roundtrip(
                     2 * group_idx * blocks_per_chunk + count,
                 )
             )
+            stage_idx, tp_rank = divmod(rank, 2)
             cache = caches[rank]
-            for layer_idx, name in enumerate(groups[group_idx].layer_names):
+            for layer_idx, name in enumerate(
+                stage_kv[stage_idx].kv_cache_groups[group_idx].layer_names
+            ):
                 for block_id in block_ids:
                     cache[name][block_id].fill_(
-                        10 + 20 * rank + 3 * layer_idx + block_id if store else 0
+                        10 + 30 * stage_idx + 10 * tp_rank + 3 * layer_idx + block_id
+                        if store
+                        else 0
                     )
             sizes = tuple(count if i == group_idx else 0 for i in range(2))
             pointers = resolve_device_pointers(
@@ -2551,20 +2636,28 @@ def test_block_outer_replicated_groups_roundtrip(
                 ctypes.memmove(int(target), int(source), int(length))
             return ops
 
-        for rank in range(2):
+        for rank in range(world_size):
+            stage_idx, tp_rank = divmod(rank, 2)
             for group_idx in range(2):
-                ops = transfer(rank, group_idx, True)
-                assert bool(ops) == (
-                    rank == 0 or (group_idx == 1 and not all_replicated)
+                has_layers = bool(
+                    stage_kv[stage_idx].kv_cache_groups[group_idx].layer_names
                 )
-        for rank in range(2):
+                is_writer = tp_rank == 0 or (group_idx == 1 and not all_replicated)
+                assert bool(transfer(rank, group_idx, True)) == (
+                    is_writer and has_layers
+                )
+        for rank in range(world_size):
+            stage_idx, tp_rank = divmod(rank, 2)
             for group_idx in range(2):
-                assert transfer(rank, group_idx, False)
-                writer = 0 if group_idx == 0 or all_replicated else rank
-                for layer_idx, name in enumerate(groups[group_idx].layer_names):
+                names = stage_kv[stage_idx].kv_cache_groups[group_idx].layer_names
+                assert bool(transfer(rank, group_idx, False)) == bool(names)
+                writer = 0 if group_idx == 0 or all_replicated else tp_rank
+                for layer_idx, name in enumerate(names):
                     start = 2 * group_idx * blocks_per_chunk
                     for block_id in range(start, start + count):
-                        expected = 10 + 20 * writer + 3 * layer_idx + block_id
+                        expected = (
+                            10 + 30 * stage_idx + 10 * writer + 3 * layer_idx + block_id
+                        )
                         assert torch.all(caches[rank][name][block_id] == expected)
     finally:
         for worker in workers:

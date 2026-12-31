@@ -176,8 +176,9 @@ class OffloadingConfig:
     model: OffloadingModelConfig
     cache: OffloadingCacheConfig
     parallel: OffloadingParallelConfig
-    # True when every group uses a single-copy host layout. Mixed layouts
-    # use the per-group values and are not parallelism-agnostic.
+    # True when every group uses a single-copy host layout across one pipeline
+    # stage (PP=1). Mixed and PP > 1 layouts use the per-group values and are
+    # not parallelism-agnostic.
     replicated_layout: bool = False
     # True when the canonical per-layer host byte layout was requested via
     # kv_connector_extra_config; certified per-layer at worker registration.
