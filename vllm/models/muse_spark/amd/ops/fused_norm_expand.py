@@ -50,6 +50,8 @@ def fused_rmsnorm_expand(
 ) -> torch.Tensor:
     """RMSNorm of `x` written `repeats` times per row."""
     assert x.dim() == 2 and x.is_contiguous()
+    if weight is not None and not weight.is_contiguous():
+        raise ValueError("fused_rmsnorm_expand requires a contiguous weight")
     T, D = x.shape
     out = torch.empty((T, repeats, D), dtype=x.dtype, device=x.device)
     if T > 0:

@@ -47,6 +47,7 @@ steps:
   - tests/kernels/test_concat_mla_q.py
   - tests/kernels/test_fused_qk_norm_rope_gate.py
   - vllm/model_executor/layers/fused_qk_norm_rope.py
+  - vllm/models/muse_spark/amd/ops/fused_norm_expand.py
   working_dir: "/vllm-workspace/"
   commands:
     - >-
@@ -82,6 +83,7 @@ steps:
       - vllm/platforms/rocm.py
       - tests/kernels/test_fused_qk_norm_rope_gate.py
       - vllm/model_executor/layers/fused_qk_norm_rope.py
+      - vllm/models/muse_spark/amd/ops/fused_norm_expand.py
       - tests/kernels/test_hierarchical_lm_head.py
       commands:
       - >-
