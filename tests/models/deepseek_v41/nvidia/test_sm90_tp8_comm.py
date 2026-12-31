@@ -15,10 +15,11 @@ from vllm.models.deepseek_v41.nvidia.ops import mhc
     ("value", "tp", "multicast", "sleep_mode", "expected"),
     [
         (90, 8, 1, False, True),
-        (90, 8, 1, True, False),
+        (90, 8, 1, True, True),
         (90, 8, 0, False, False),
         (90, 4, 1, False, False),
         (103, 4, 1, False, True),
+        (103, 4, 1, True, True),
     ],
 )
 def test_sm90_mhc_overlap_and_all_reduce_gating(

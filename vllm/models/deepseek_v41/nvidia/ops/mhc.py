@@ -79,7 +79,6 @@ def supports_mhc_all_reduce(vllm_config: VllmConfig) -> bool:
         or parallel.enable_expert_parallel
         or config.hidden_size != 5120
         or config.hc_mult != 4
-        or getattr(vllm_config.model_config, "enable_sleep_mode", False)
     ):
         return False
     # The custom all-reduce's MNNVL buffers succeed exactly when NVLink
