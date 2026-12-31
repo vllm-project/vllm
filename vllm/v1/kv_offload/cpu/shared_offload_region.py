@@ -8,10 +8,11 @@ import math
 import mmap
 import os
 import shutil
+import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
-from ctypes import c_int, c_long, c_size_t, c_void_p
-from typing import Protocol
+from ctypes import c_int, c_long, c_longlong, c_size_t, c_ulong, c_void_p
+from typing import Any, Protocol
 
 import numpy as np
 import torch
@@ -23,6 +24,7 @@ from vllm.distributed.device_communicators.shm_broadcast import (
 from vllm.logger import init_logger
 from vllm.utils.host_memory import exclude_from_core_dump
 from vllm.utils.math_utils import cdiv, round_up
+from vllm.v1.kv_offload.cpu.memory import HUGEPAGE_2MB, CPUOffloadMemoryConfig
 
 logger = init_logger(__name__)
 
@@ -49,6 +51,9 @@ _NOOP_REGISTRAR: HostRegistrar = _NoopRegistrar()
 
 # MADV_POPULATE_WRITE was added in Linux 5.14 (value 23).
 _MADV_POPULATE_WRITE = getattr(mmap, "MADV_POPULATE_WRITE", 23)
+_MADV_HUGEPAGE = getattr(mmap, "MADV_HUGEPAGE", None)
+_THP_PMD_SIZE_PATH = "/sys/kernel/mm/transparent_hugepage/hpage_pmd_size"
+_SMAPS_PATH = "/proc/self/smaps"
 _MAP_FIXED = 0x10
 # Page-cache inserts are serialized per shm file, capping pre-faulting of one
 # file near 10 GiB/s; smaller segments are not worth a file.
@@ -56,6 +61,160 @@ _MIN_SEGMENT_BYTES = 1 << 30
 # Split the shared region into this many shm files so workers pre-fault them
 # in parallel (page-cache inserts are serialized per file).
 REGION_SEGMENTS = 32
+_PR_SET_THP_DISABLE = 41
+_PR_GET_THP_DISABLE = 42
+
+
+def parse_use_thp(extra_config: dict[str, Any]) -> bool:
+    """Return whether the CPU KV region should request transparent huge pages."""
+    return CPUOffloadMemoryConfig.from_extra_config(extra_config).use_thp
+
+
+@functools.cache
+def _libc_prctl() -> Callable[..., int]:
+    prctl_fn = ctypes.CDLL(None, use_errno=True).prctl
+    prctl_fn.argtypes = [c_int, c_ulong, c_ulong, c_ulong, c_ulong]
+    prctl_fn.restype = c_int
+    return prctl_fn
+
+
+def _is_process_thp_disabled() -> bool:
+    return _libc_prctl()(_PR_GET_THP_DISABLE, 0, 0, 0, 0) == 1
+
+
+def _clear_process_thp_disable() -> bool:
+    """Re-enable THP when the process inherited PR_SET_THP_DISABLE.
+
+    Return whether this call changed the flag.
+    """
+    if not _is_process_thp_disabled():
+        return False
+    prctl_fn = _libc_prctl()
+    if prctl_fn(_PR_SET_THP_DISABLE, 0, 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, "Failed to enable THP for the CPU offload region")
+    return True
+
+
+def _restore_process_thp_disable() -> None:
+    """Restore PR_SET_THP_DISABLE after the last concurrent THP operation."""
+    prctl_fn = _libc_prctl()
+    if prctl_fn(_PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0:
+        logger.warning("Failed to restore PR_SET_THP_DISABLE after THP pre-faulting")
+
+
+@functools.cache
+def _thp_pmd_size() -> int:
+    """Return the kernel THP PMD size, falling back to 2 MiB."""
+    try:
+        with open(_THP_PMD_SIZE_PATH, encoding="ascii") as f:
+            size = int(f.read().strip())
+    except (OSError, ValueError):
+        return HUGEPAGE_2MB
+    if size < mmap.PAGESIZE or size & (size - 1):
+        return HUGEPAGE_2MB
+    return size
+
+
+def _smaps_thp_eligible(address: int, length: int) -> bool | None:
+    """Whether any VMA overlapping the range reports THPeligible.
+
+    Returns None when smaps is unavailable or has no overlapping THPeligible
+    field, so callers can skip the warning on kernels that do not expose it.
+    """
+    if length <= 0:
+        return None
+    end = address + length
+    in_range = False
+    overlapped = False
+    saw_thpeligible = False
+    eligible = False
+    try:
+        with open(_SMAPS_PATH, encoding="ascii", errors="replace") as f:
+            for line in f:
+                if line and line[0] in "0123456789abcdefABCDEF":
+                    start_text, sep, rest = line.partition("-")
+                    if not sep:
+                        continue
+                    end_text, _, _ = rest.partition(" ")
+                    try:
+                        start = int(start_text, 16)
+                        vma_end = int(end_text, 16)
+                    except ValueError:
+                        continue
+                    in_range = start < end and vma_end > address
+                    overlapped = overlapped or in_range
+                elif in_range and line.startswith("THPeligible:"):
+                    saw_thpeligible = True
+                    value = line.partition(":")[2].strip()
+                    if value.isdigit() and int(value) != 0:
+                        eligible = True
+    except OSError:
+        return None
+    if not overlapped or not saw_thpeligible:
+        return None
+    return eligible
+
+
+_thp_lock = threading.Lock()
+_thp_users = 0
+_thp_restore = False
+
+
+@contextlib.contextmanager
+def _thp_scope() -> Iterator[None]:
+    """Share the process flag across overlapping pre-faults without serializing I/O."""
+    global _thp_users, _thp_restore
+    with _thp_lock:
+        if not _thp_users:
+            _thp_restore = _clear_process_thp_disable()
+        _thp_users += 1
+    try:
+        yield
+    finally:
+        with _thp_lock:
+            _thp_users -= 1
+            if not _thp_users and _thp_restore:
+                _restore_process_thp_disable()
+
+
+def _enable_thp(mmap_obj: mmap.mmap, total_size: int, offset: int = 0) -> None:
+    """Request THP for the PMD-aligned interior of a shared mmap."""
+    madvise_hugepage = _MADV_HUGEPAGE
+    assert madvise_hugepage is not None
+    alignment = _thp_pmd_size()
+    length = (total_size // alignment) * alignment
+    if length <= 0:
+        logger.warning(
+            "CPU KV offload region is smaller than the %d-byte THP PMD size; "
+            "THP is not applicable",
+            alignment,
+        )
+        return
+    address = ctypes.addressof(ctypes.c_char.from_buffer(mmap_obj)) + offset
+    with _thp_scope():
+        try:
+            mmap_obj.madvise(madvise_hugepage, offset, length)
+        except OSError as e:
+            raise RuntimeError(
+                "Could not request transparent huge pages for the CPU KV offload "
+                "region. Ensure the host kernel supports THP and that THP is "
+                "enabled for this process."
+            ) from e
+        if _smaps_thp_eligible(address, length) is False:
+            logger.warning(
+                "MADV_HUGEPAGE succeeded for the CPU KV offload region, but the "
+                "mapping is not THP-eligible (THPeligible: 0) and will stay on "
+                "base pages. Ensure THP is enabled and that the tmpfs mount "
+                "backing the region (usually /dev/shm) allows huge pages."
+            )
+    logger.info(
+        "Requested THP for CPU KV offload region: base=%#x range=[%d, %d) (%.2f GiB)",
+        address,
+        0,
+        length,
+        length / (1 << 30),
+    )
 
 
 def _wait_for_file_size(fd: int, expected_size: int, timeout: float = 30.0) -> None:
@@ -253,6 +412,78 @@ def _find_layer_major_pin_cut(
             return min(cut, end)
     return end
 
+def _hugetlbfs_allocation_error(length: int) -> RuntimeError:
+    return RuntimeError(
+        f"Could not allocate {length} bytes for the CPU KV offload "
+        "region from HugeTLB pages. Reserve enough hugepages on the "
+        "host and allow them in the container."
+    )
+
+
+def _raise_hugetlbfs_fault(err: int, length: int, *, operation: str = "madvise") -> None:
+    if err == errno.EINVAL:
+        if operation == "fallocate":
+            raise RuntimeError("hugetlbfs fallocate failed with EINVAL")
+        raise RuntimeError(
+            "hugetlbfs requires MADV_POPULATE_WRITE for safe pre-faulting"
+        )
+    if err in (errno.EFAULT, errno.ENOMEM, errno.ENOSPC):
+        raise _hugetlbfs_allocation_error(length)
+    if err in (errno.EOPNOTSUPP, errno.ENOSYS):
+        raise RuntimeError("hugetlbfs fallocate is not supported by this kernel")
+    raise OSError(err, os.strerror(err))
+
+
+@functools.cache
+def _libc_fallocate() -> Callable[[int, int, int, int], int]:
+    fallocate_fn = ctypes.CDLL(None, use_errno=True).fallocate
+    fallocate_fn.argtypes = [c_int, c_int, c_longlong, c_longlong]
+    fallocate_fn.restype = c_int
+    return fallocate_fn
+
+
+def _fallocate_hugetlbfs(fd: int, offset: int, length: int, hugepage_size: int) -> None:
+    """Preallocate whole hugetlb pages for a file range via fallocate()."""
+    start = offset - offset % hugepage_size
+    end = round_up(offset + length, hugepage_size)
+    alloc_length = end - start
+    if alloc_length <= 0:
+        return
+    while True:
+        if _libc_fallocate()(fd, 0, start, alloc_length) == 0:
+            return
+        err = ctypes.get_errno()
+        if err == errno.EINTR:
+            continue
+        _raise_hugetlbfs_fault(err, alloc_length, operation="fallocate")
+
+
+def _populate_hugetlbfs(
+    mapping: mmap.mmap,
+    offset: int,
+    length: int,
+    *,
+    fd: int | None = None,
+    hugepage_size: int = HUGEPAGE_2MB,
+) -> None:
+    # A per-page write can terminate the process with SIGBUS on exhaustion.
+    try:
+        mapping.madvise(_MADV_POPULATE_WRITE, offset, length)
+    except OSError as exc:
+        if exc.errno == errno.EINVAL and fd is not None:
+            _fallocate_hugetlbfs(fd, offset, length, hugepage_size)
+            return
+        _raise_hugetlbfs_fault(exc.errno, length)
+
+
+def _truncate_file(fd: int, length: int, *, use_hugetlbfs: bool) -> None:
+    try:
+        os.ftruncate(fd, length)
+    except OSError as e:
+        if use_hugetlbfs:
+            raise _hugetlbfs_allocation_error(length) from e
+        raise
+
 
 class SharedOffloadRegion:
     """Single mmap-backed memory region shared across all workers for a
@@ -304,6 +535,7 @@ class SharedOffloadRegion:
         private: bool = False,
         populate: bool = True,
         mmap_path: str | None = None,
+        memory_config: CPUOffloadMemoryConfig | None = None,
         registrar: HostRegistrar | None = None,
         layer_major: bool = False,
         tensor_page_sizes: Sequence[int] | None = None,
@@ -312,6 +544,10 @@ class SharedOffloadRegion:
             unlink_owner and barrier is None and populate_shard is None
         )
         assert not (private and join_only)
+        memory_config = memory_config or CPUOffloadMemoryConfig()
+        use_thp = memory_config.use_thp
+        use_hugetlbfs = memory_config.use_hugetlbfs
+        hugepage_size = memory_config.hugepage_size
         self.page_size = mmap.PAGESIZE
         assert kv_bytes_per_chunk % self.page_size == 0
         # The runtime that registered pinned ranges is also the one that
@@ -322,23 +558,42 @@ class SharedOffloadRegion:
         self._row_stride = kv_bytes_per_chunk
         self.total_size_bytes = self.num_chunks * self._row_stride
         self.cpu_page_size = cpu_page_size
-
-        self.mmap_path = mmap_path or os.path.join(
-            SHM_PATH, f"vllm_offload_{engine_id}.mmap"
-        )
-        num_segments = min(num_segments, self.total_size_bytes // _MIN_SEGMENT_BYTES)
-        alignment = 2 << 20 if num_chunks == 1 else self._row_stride
+        self.use_thp = use_thp
+        self.use_hugetlbfs = use_hugetlbfs
+        self.hugepage_size = hugepage_size
+        self._mmap_offset = 0
+        # HugeTLB files must be sized to whole hugepages. Keep the logical
+        # capacity unchanged and map the rounded-up backing size.
+        self.mapped_size_bytes = memory_config.mapped_size(self.total_size_bytes)
+        # Only explicit paths are caller-owned, including in relocated directories.
+        self.mmap_path = mmap_path or memory_config.mmap_path(engine_id)
+        if use_hugetlbfs:
+            # HugeTLB pages are pre-reserved and a MAP_FIXED mapping must be
+            # hugepage-aligned; keep the hugetlbfs path to one file/mapping.
+            num_segments = 1
+            alignment = hugepage_size
+        else:
+            num_segments = min(
+                num_segments, self.total_size_bytes // _MIN_SEGMENT_BYTES
+            )
+            if use_thp:
+                # Each segment file is mapped from its own offset 0. Align every
+                # segment boundary so that each file starts on a PMD boundary
+                # within the aligned reservation.
+                alignment = _thp_pmd_size()
+            else:
+                alignment = HUGEPAGE_2MB if num_chunks == 1 else self._row_stride
         segment_bytes = round_up(
-            cdiv(self.total_size_bytes, max(1, num_segments)), alignment
+            cdiv(self.mapped_size_bytes, max(1, num_segments)), alignment
         )
         # (path, offset, length) per file.
         self._segments = [
             (
                 f"{self.mmap_path}.{i}" if i else self.mmap_path,
                 offset,
-                min(segment_bytes, self.total_size_bytes - offset),
+                min(segment_bytes, self.mapped_size_bytes - offset),
             )
-            for i, offset in enumerate(range(0, self.total_size_bytes, segment_bytes))
+            for i, offset in enumerate(range(0, self.mapped_size_bytes, segment_bytes))
         ]
         self._mmap_identities: dict[str, tuple[int, int]] = {}
         self.rank = rank
@@ -430,44 +685,82 @@ class SharedOffloadRegion:
                         with contextlib.suppress(FileNotFoundError):
                             os.unlink(path)
                 if creator_memory_check is not None:
-                    creator_memory_check(self.total_size_bytes)
+                    creator_memory_check(self.mapped_size_bytes)
                 region_dir = os.path.dirname(os.path.abspath(self.mmap_path))
-                check_shm_free_space(
-                    self.total_size_bytes,
-                    shm_path=region_dir,
-                    allocation_name=f"CPU KV offload shared region in {region_dir}",
-                )
+                if not use_hugetlbfs:
+                    check_shm_free_space(
+                        self.mapped_size_bytes,
+                        shm_path=region_dir,
+                        allocation_name=(
+                            f"CPU KV offload shared region in {region_dir}"
+                        ),
+                    )
                 for path, _, length in self._segments[1:]:
                     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
                     try:
                         stat = os.fstat(fd)
                         self._mmap_identities[path] = (stat.st_dev, stat.st_ino)
-                        os.ftruncate(fd, length)
-                    finally:
+                        _truncate_file(fd, length, use_hugetlbfs=use_hugetlbfs)
+                    except Exception:
                         os.close(fd)
+                        with contextlib.suppress(FileNotFoundError):
+                            os.unlink(path)
+                        raise
+                    os.close(fd)
                 # Joiners wait for the first file, so size it last.
-                os.ftruncate(self.fd, self._segments[0][2])
+                _truncate_file(
+                    self.fd, self._segments[0][2], use_hugetlbfs=use_hugetlbfs
+                )
                 logger.info(
-                    "Created mmap file %s (%.2f GB)",
+                    "Created mmap file %s (%.2f GB logical, %.2f GB mapped)",
                     self.mmap_path,
                     self.total_size_bytes / 1e9,
+                    self.mapped_size_bytes / 1e9,
                 )
 
             single = len(self._segments) == 1
-            if single:
-                self.mmap_obj = mmap.mmap(
-                    self.fd,
-                    self.total_size_bytes,
-                    flags=mmap.MAP_SHARED,
-                    prot=mmap.PROT_READ | mmap.PROT_WRITE,
-                )
-            else:
+            if use_thp:
+                # Reserve an oversized mapping and map the segment files into
+                # its PMD-aligned interior. This aligns both the reservation
+                # base and each segment start for PMD mappings.
+                thp_alignment = _thp_pmd_size()
                 reservation = os.memfd_create("vllm_offload_reservation")
                 try:
-                    os.ftruncate(reservation, self.total_size_bytes)
+                    reservation_size = self.total_size_bytes + thp_alignment
+                    os.ftruncate(reservation, reservation_size)
                     self.mmap_obj = mmap.mmap(
                         reservation,
-                        self.total_size_bytes,
+                        reservation_size,
+                        flags=mmap.MAP_SHARED,
+                        prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                    )
+                finally:
+                    os.close(reservation)
+                base = ctypes.addressof(ctypes.c_char.from_buffer(self.mmap_obj))
+                self._mmap_offset = (-base) % thp_alignment
+                self._map_segments()
+            elif single:
+                try:
+                    self.mmap_obj = mmap.mmap(
+                        self.fd,
+                        self.mapped_size_bytes,
+                        flags=mmap.MAP_SHARED,
+                        prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                    )
+                except OSError as e:
+                    if use_hugetlbfs:
+                        raise _hugetlbfs_allocation_error(self.mapped_size_bytes) from e
+                    raise
+            else:
+                # Reserve one anonymous mapping and map the segment files into
+                # it.
+                reservation_size = self.mapped_size_bytes
+                reservation = os.memfd_create("vllm_offload_reservation")
+                try:
+                    os.ftruncate(reservation, reservation_size)
+                    self.mmap_obj = mmap.mmap(
+                        reservation,
+                        reservation_size,
                         flags=mmap.MAP_SHARED,
                         prot=mmap.PROT_READ | mmap.PROT_WRITE,
                     )
@@ -475,19 +768,24 @@ class SharedOffloadRegion:
                     os.close(reservation)
                 self._map_segments()
             exclude_from_core_dump(self.mmap_obj)
+            if use_thp:
+                _enable_thp(self.mmap_obj, self.total_size_bytes, self._mmap_offset)
             if barrier is not None:
                 barriers_remaining -= 1
                 barrier()
             if populate_shard is not None:
                 if unlink_owner:
                     self._unlink()
-                populate_write_fn = _get_populate_write_fn(self.mmap_obj)
-                index, count = populate_shard
-                share = round_up(cdiv(self.total_size_bytes, count), self.page_size)
-                start = min(index * share, self.total_size_bytes)
-                if start < self.total_size_bytes:
-                    length = min(share, self.total_size_bytes - start)
-                    populate_write_fn(self.mmap_obj, start, length)
+                with _thp_scope() if use_thp else contextlib.nullcontext():
+                    populate_write_fn = self._population_method()
+                    index, count = populate_shard
+                    share = round_up(cdiv(self.total_size_bytes, count), self.page_size)
+                    start = min(index * share, self.total_size_bytes)
+                    if start < self.total_size_bytes:
+                        length = min(share, self.total_size_bytes - start)
+                        populate_write_fn(
+                            self.mmap_obj, self._mmap_offset + start, length
+                        )
                 if barrier is not None:
                     barriers_remaining -= 1
                     barrier()
@@ -516,7 +814,9 @@ class SharedOffloadRegion:
 
         self._created_for_peers = created_path and not mmap_path and not unlink_owner
         try:
-            self._mmap_view = memoryview(self.mmap_obj)
+            self._mmap_view = memoryview(self.mmap_obj)[
+                self._mmap_offset : self._mmap_offset + self.total_size_bytes
+            ]
             self._base = torch.frombuffer(self._mmap_view, dtype=torch.int8)
             self._views = []
             self.is_pinned = False
@@ -524,7 +824,8 @@ class SharedOffloadRegion:
 
             if populate_shard is not None or not populate:
                 return
-            self._initialize_buffer(rank, cpu_page_size)
+            with _thp_scope() if use_thp else contextlib.nullcontext():
+                self._initialize_buffer(rank, cpu_page_size)
         except Exception:
             self._views.clear()
             self._base = None
@@ -534,14 +835,26 @@ class SharedOffloadRegion:
             self.abort_startup_cleanup()
             raise
 
+    def _population_method(self) -> Callable[[mmap.mmap, int, int], None]:
+        assert self.mmap_obj is not None
+        if self.use_hugetlbfs:
+            assert self.fd is not None
+            return functools.partial(
+                _populate_hugetlbfs,
+                fd=self.fd,
+                hugepage_size=self.hugepage_size,
+            )
+        return _get_populate_write_fn(self.mmap_obj)
+
     def _initialize_buffer(self, rank: int | None, cpu_page_size: int) -> None:
         assert self.mmap_obj is not None
-        populate_write_fn = _get_populate_write_fn(self.mmap_obj)
+        populate_write_fn = self._population_method()
 
+        map_offset = self._mmap_offset
         if rank is not None:
             _t0 = time.perf_counter()
             for offset, length in self.iter_worker_slot_ranges():
-                populate_write_fn(self.mmap_obj, offset, length)
+                populate_write_fn(self.mmap_obj, map_offset + offset, length)
             logger.debug(
                 "MADV_POPULATE_WRITE loop: %d chunks in %.3f s",
                 self.num_chunks,
@@ -549,7 +862,7 @@ class SharedOffloadRegion:
             )
         else:
             _t0 = time.perf_counter()
-            populate_write_fn(self.mmap_obj, 0, self.total_size_bytes)
+            populate_write_fn(self.mmap_obj, map_offset, self.total_size_bytes)
             logger.debug(
                 "MADV_POPULATE_WRITE entire region: %.3f s",
                 time.perf_counter() - _t0,
@@ -558,7 +871,10 @@ class SharedOffloadRegion:
     def _map_segments(self) -> None:
         """Replace the anonymous mapping with the segment files, back to back."""
         assert self.mmap_obj is not None and self.fd is not None
-        base = ctypes.addressof(ctypes.c_char.from_buffer(self.mmap_obj))
+        base = (
+            ctypes.addressof(ctypes.c_char.from_buffer(self.mmap_obj))
+            + self._mmap_offset
+        )
         for path, offset, length in self._segments:
             fd = self.fd if offset == 0 else os.open(path, os.O_RDWR)
             try:
@@ -612,14 +928,25 @@ class SharedOffloadRegion:
 
     def prefault(self, offset: int, length: int) -> None:
         """Pre-fault a range without holding the GIL."""
-        addr = self.base_tensor.data_ptr() + offset
-        if _libc_madvise()(addr, length, _MADV_POPULATE_WRITE) == 0:
-            return
-        err = ctypes.get_errno()
-        if err != errno.EINVAL:
-            raise OSError(err, os.strerror(err))
-        assert self.mmap_obj is not None
-        _fallback_populate_write(self.mmap_obj, offset, length)
+        with _thp_scope() if self.use_thp else contextlib.nullcontext():
+            addr = self.base_tensor.data_ptr() + offset
+            if _libc_madvise()(addr, length, _MADV_POPULATE_WRITE) == 0:
+                return
+            err = ctypes.get_errno()
+            if self.use_hugetlbfs:
+                if err == errno.EINVAL and self.fd is not None:
+                    _fallocate_hugetlbfs(
+                        self.fd,
+                        self._mmap_offset + offset,
+                        length,
+                        self.hugepage_size,
+                    )
+                    return
+                _raise_hugetlbfs_fault(err, length)
+            if err != errno.EINVAL:
+                raise OSError(err, os.strerror(err))
+            assert self.mmap_obj is not None
+            _fallback_populate_write(self.mmap_obj, self._mmap_offset + offset, length)
 
     def iter_worker_slot_ranges(self) -> Iterator[tuple[int, int]]:
         """Yield this worker's slots as page-aligned (offset, length) ranges."""
