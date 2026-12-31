@@ -2132,6 +2132,7 @@ class Scheduler(SchedulerInterface):
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
         self._inflight_prefills.discard(request)
+        self._unreserve_parked(request)
         request.num_computed_tokens = 0
         if request.spec_token_ids:
             request.spec_token_ids = []
