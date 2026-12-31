@@ -1674,7 +1674,21 @@ def rocm_aiter_sparse_attn_indexer(
     has_prefill = layer_attn_metadata.num_prefills > 0
     num_decode_tokens = layer_attn_metadata.num_decode_tokens
     pcp_partitioned = layer_attn_metadata.pcp_partitioned
-    topk_indices_buffer[: hidden_states.shape[0]] = -1
+    decode_metadata = layer_attn_metadata.decode
+    defer_topk_fill = (
+        has_decode
+        and not has_prefill
+        and not use_pcp
+        and not pcp_partitioned
+        and dcp_world_size == 1
+        and candidate_blocks is None
+        and decode_metadata is not None
+        and not decode_metadata.requires_padding
+        and topk_indices_buffer.shape[1] == topk_tokens
+        and topk_indices_buffer.stride() == (topk_tokens, 1)
+    )
+    if not defer_topk_fill:
+        topk_indices_buffer[: hidden_states.shape[0]] = -1
 
     # during speculative decoding, k may be padded to the CUDA graph batch
     # size while slot_mapping only covers actual tokens.
@@ -1971,6 +1985,9 @@ def rocm_aiter_sparse_attn_indexer(
             num_columns=logits.shape[1],
             topk_tokens=topk_tokens,
         ):
+            if defer_topk_fill:
+                # Do not depend on a particular AITER version overwriting every slot.
+                topk_indices_buffer[: hidden_states.shape[0]] = -1
             rocm_aiter_ops.indexer_top_k_decode(
                 logits,
                 1,
@@ -1979,6 +1996,11 @@ def rocm_aiter_sparse_attn_indexer(
                 topk_tokens,
             )
         else:
+            if defer_topk_fill:
+                # Native decode writes all selected rows, including -1 padding
+                # after short sequences. Clear any rows outside that launch.
+                first_clear = num_rows if num_rows == num_decode_tokens else 0
+                topk_indices_buffer[first_clear : hidden_states.shape[0]] = -1
             torch.ops._C.top_k_per_row_decode(
                 logits,
                 next_n,

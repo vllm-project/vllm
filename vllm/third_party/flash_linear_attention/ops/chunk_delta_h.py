@@ -68,7 +68,11 @@ def _prune_configs(configs, named_args, **kwargs):
 )
 @triton.jit(
     do_not_specialize=["T"],
-    do_not_specialize_on_alignment=["cu_seqlens", "chunk_offsets", "checkpoint_offsets"],
+    do_not_specialize_on_alignment=[
+        "cu_seqlens",
+        "chunk_offsets",
+        "checkpoint_offsets",
+    ],
 )
 def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     k,
@@ -345,6 +349,7 @@ def chunk_gated_delta_rule_fwd_h(
     use_exp2: bool = False,
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
+    use_gfx950_small_bv: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Run the chunk-state recurrence.
 
@@ -408,7 +413,17 @@ def chunk_gated_delta_rule_fwd_h(
         BT=BT,
         USE_EXP2=use_exp2,
     )
-    if use_cdna3_launchers:
+    use_cdna_launcher = use_cdna3_launchers
+    if (
+        not use_cdna_launcher
+        and use_gfx950_small_bv
+        and not envs.VLLM_BATCH_INVARIANT
+        and current_platform.is_rocm()
+    ):
+        from vllm.platforms.rocm import on_gfx950
+
+        use_cdna_launcher = on_gfx950()
+    if use_cdna_launcher:
         from .cdna3 import chunk_gated_delta_rule_fwd_h_cdna3
 
         chunk_gated_delta_rule_fwd_h_cdna3(grid, args, num_seq_heads=N * H)

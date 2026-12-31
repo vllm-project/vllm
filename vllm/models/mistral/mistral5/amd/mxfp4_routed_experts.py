@@ -9,12 +9,15 @@ from weakref import WeakMethod
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import select_mxfp4_moe_backend
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_BLOCK_SIZE
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+
+logger = init_logger(__name__)
 
 _PACKED_PARAMS = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
 
@@ -99,9 +102,28 @@ class MistralMxfp4Mxfp8MoEMethod(Mxfp4MoEMethod):
         super().__init__(moe, activation_key=kMxfp8Dynamic)
 
     def _select_backend(self):
-        return select_mxfp4_moe_backend(
+        backend, experts = select_mxfp4_moe_backend(
             self.moe, activation_key=kMxfp8Dynamic, require_native_activation=True
         )
+        moe = self.moe
+        # Flash latent MoE on TP4. Nano has 768 latent channels and 4096
+        # intermediate channels despite having the same expert count and top-k.
+        if (
+            moe.moe_parallel_config.tp_size == 4
+            and moe.hidden_dim == 1536
+            and moe.intermediate_size_per_partition == 1792
+            and moe.num_experts == 512
+            and moe.experts_per_token == 10
+        ):
+            from vllm.models.mistral.mistral5.amd.fused_experts import (
+                MistralFlashFusedExperts,
+                RocmTritonMxfp4Mxfp8Experts,
+            )
+
+            if experts is RocmTritonMxfp4Mxfp8Experts:
+                logger.info_once("Using Mistral Flash fused ROCm experts")
+                experts = MistralFlashFusedExperts
+        return backend, experts
 
     @property
     def supports_eplb(self) -> bool:

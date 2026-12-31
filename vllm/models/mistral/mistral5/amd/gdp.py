@@ -3,7 +3,6 @@
 """Mistral 5 Gated DeltaProduct on ROCm."""
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 from transformers import PreTrainedConfig
 
@@ -30,14 +29,13 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 )
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
-from vllm.third_party.flash_linear_attention.ops import (
-    chunk_gated_delta_rule,
-    fused_recurrent_gated_delta_rule,
-)
+from vllm.third_party.flash_linear_attention.ops import chunk_gated_delta_rule
+from vllm.third_party.flash_linear_attention.ops.op import exp
 from vllm.third_party.flash_linear_attention.ops.utils import (
     FLA_CHUNK_SIZE,
     tensor_cache,
 )
+from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
@@ -51,14 +49,79 @@ from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.kv_cache_interface import MambaSpec
 
 
-def compute_log_decay(
+@triton.jit(do_not_specialize=["logits_token_stride"])
+def _gdp_gates_kernel(
+    logits_ptr,
+    a_log_ptr,
+    dt_bias_ptr,
+    g_ptr,
+    beta_ptr,
+    logits_token_stride,
+    lower_bound,
+    heads: tl.constexpr,
+    updates: tl.constexpr,
+    block_size: tl.constexpr,
+    has_lower_bound: tl.constexpr,
+):
+    token = tl.program_id(0)
+    cols = tl.arange(0, block_size)
+    logit_mask = cols < heads * (1 + updates)
+    logits = tl.load(
+        logits_ptr + token * logits_token_stride + cols,
+        mask=logit_mask,
+        other=0.0,
+    ).to(tl.float32)
+    head_mask = cols < heads
+    a_log = tl.load(a_log_ptr + cols, mask=head_mask, other=0.0).to(tl.float32)
+    dt_bias = tl.load(dt_bias_ptr + cols, mask=head_mask, other=0.0).to(tl.float32)
+    x = logits + dt_bias
+    log1p = tl.extra.hip.libdevice.log1p(tl.exp(tl.minimum(x, 20.0)))
+    softplus = tl.where(x <= 20.0, log1p, x)
+    g = -tl.exp(a_log) * softplus
+    if has_lower_bound:
+        g = tl.maximum(g, lower_bound)
+    tl.store(g_ptr + token * heads + cols, g, mask=head_mask)
+    beta_cols = cols - heads
+    beta_mask = (cols >= heads) & logit_mask
+    tl.store(
+        beta_ptr + token * heads * updates + beta_cols,
+        tl.sigmoid(logits),
+        mask=beta_mask,
+    )
+
+
+def _fused_gate_outputs(
+    logits: torch.Tensor,
     a_log: torch.Tensor,
-    decay: torch.Tensor,
     dt_bias: torch.Tensor,
     lower_bound: float | None,
-) -> torch.Tensor:
-    g = -a_log.float().exp() * F.softplus(decay.float() + dt_bias.float())
-    return g if lower_bound is None else g.clamp_min(lower_bound)
+    updates: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    tokens = logits.shape[0]
+    heads = a_log.shape[0]
+    assert logits.ndim == 2 and logits.stride(1) == 1
+    assert logits.shape[1] == heads * (1 + updates)
+    g = torch.empty((tokens, heads), dtype=torch.float32, device=logits.device)
+    beta = torch.empty(
+        (tokens, heads * updates), dtype=torch.float32, device=logits.device
+    )
+    if not tokens:
+        return g, beta.view(tokens, heads, updates)
+    _gdp_gates_kernel[(tokens,)](
+        logits,
+        a_log,
+        dt_bias,
+        g,
+        beta,
+        logits.stride(0),
+        lower_bound if lower_bound is not None else 0.0,
+        heads=heads,
+        updates=updates,
+        block_size=triton.next_power_of_2(heads * (1 + updates)),
+        has_lower_bound=lower_bound is not None,
+        num_warps=1,
+    )
+    return g, beta.view(tokens, heads, updates)
 
 
 def _expand_householder_updates(
@@ -151,9 +214,159 @@ def gated_delta_net_prefill(
         cu_seqlens=step_starts,
         chunk_indices=chunk_indices,
         use_qk_l2norm_in_kernel=True,
+        use_gfx950_small_bv=True,
     )
     assert final_state is not None
     return output[0, updates - 1 :: updates], final_state
+
+
+@triton.heuristics(
+    {"IS_SPEC_DECODING": lambda args: args["num_accepted_tokens"] is not None}
+)
+@triton.jit(
+    do_not_specialize=[
+        "N",
+        "stride_q_tok",
+        "stride_q_head",
+        "stride_q_dim",
+        "stride_k_tok",
+        "stride_k_head",
+        "stride_k_update",
+        "stride_k_dim",
+        "stride_v_tok",
+        "stride_v_head",
+        "stride_v_update",
+        "stride_v_dim",
+        "stride_g_tok",
+        "stride_g_head",
+        "stride_beta_tok",
+        "stride_beta_head",
+        "stride_beta_update",
+        "stride_state_token",
+        "stride_indices_seq",
+        "stride_indices_tok",
+    ]
+)
+def _gdp_recurrent_decode_kernel(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    o,
+    h0,
+    cu_seqlens,
+    ssm_state_indices,
+    num_accepted_tokens,
+    scale,
+    N: tl.int64,
+    stride_q_tok: tl.int64,
+    stride_q_head: tl.int64,
+    stride_q_dim: tl.int64,
+    stride_k_tok: tl.int64,
+    stride_k_head: tl.int64,
+    stride_k_update: tl.int64,
+    stride_k_dim: tl.int64,
+    stride_v_tok: tl.int64,
+    stride_v_head: tl.int64,
+    stride_v_update: tl.int64,
+    stride_v_dim: tl.int64,
+    stride_g_tok: tl.int64,
+    stride_g_head: tl.int64,
+    stride_beta_tok: tl.int64,
+    stride_beta_head: tl.int64,
+    stride_beta_update: tl.int64,
+    stride_state_token: tl.int64,
+    stride_indices_seq: tl.int64,
+    stride_indices_tok: tl.int64,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    UPDATES: tl.constexpr,
+    IS_SPEC_DECODING: tl.constexpr,
+):
+    i_v, i_nh = tl.program_id(1), tl.program_id(2)
+    i_n, i_hv = i_nh // HV, i_nh % HV
+    i_h = i_hv // (HV // H)
+    bos = tl.load(cu_seqlens + i_n).to(tl.int64)
+    eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+    live = tl.load(cu_seqlens + N).to(tl.int64)
+    T = eos - bos
+    if T == 0:
+        return
+
+    o_k = tl.arange(0, BK)
+    o_v = i_v * BV + tl.arange(0, BV)
+    mask_k = o_k < K
+    mask_v = o_v < V
+    mask_h = mask_v[:, None] & mask_k[None, :]
+
+    i_t = tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1 if IS_SPEC_DECODING else 0
+    state_idx = tl.load(
+        ssm_state_indices + i_n * stride_indices_seq + i_t * stride_indices_tok
+    ).to(tl.int64)
+    if state_idx <= 0:
+        return
+    p_h0 = h0 + state_idx * stride_state_token
+    p_h0 += i_hv * V * K + o_v[:, None] * K + o_k[None, :]
+    b_h = tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
+
+    for i_token in range(0, T):
+        token = bos + i_token
+        p_q = q + token * stride_q_tok + i_h * stride_q_head + o_k * stride_q_dim
+        b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32)
+        b_q = b_q / tl.sqrt(tl.sum(b_q * b_q) + 1e-6) * scale
+        b_g = tl.load(g + token * stride_g_tok + i_hv * stride_g_head).to(tl.float32)
+        p_o = o + (token * HV + i_hv) * V + o_v
+        state_idx = tl.load(
+            ssm_state_indices + i_n * stride_indices_seq + i_token * stride_indices_tok
+        ).to(tl.int64)
+
+        for update in tl.static_range(UPDATES):
+            p_k = (
+                k
+                + token * stride_k_tok
+                + i_h * stride_k_head
+                + update * stride_k_update
+                + o_k * stride_k_dim
+            )
+            b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
+            b_k = b_k / tl.sqrt(tl.sum(b_k * b_k) + 1e-6)
+            p_v = (
+                v
+                + token * stride_v_tok
+                + i_hv * stride_v_head
+                + update * stride_v_update
+                + o_v * stride_v_dim
+            )
+            b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
+
+            if update == 0:
+                b_h *= exp(b_g)
+            b_v -= tl.sum(b_h * b_k[None, :], 1)
+            p_beta = (
+                beta
+                + token * stride_beta_tok
+                + i_hv * stride_beta_head
+                + update * stride_beta_update
+            )
+            b_v *= tl.load(p_beta).to(tl.float32)
+            b_h += b_v[:, None] * b_k[None, :]
+
+            if update == UPDATES - 1:
+                b_o = tl.sum(b_h * b_q[None, :], 1)
+                tl.store(
+                    p_o,
+                    b_o.to(p_o.dtype.element_ty),
+                    mask=mask_v & (token < live),
+                )
+            if state_idx > 0:
+                p_ht = h0 + state_idx * stride_state_token
+                p_ht += i_hv * V * K + o_v[:, None] * K + o_k[None, :]
+                tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
 
 def gated_delta_net_decode(
@@ -166,36 +379,95 @@ def gated_delta_net_decode(
     state_indices: torch.Tensor,
     query_start_loc: torch.Tensor,
     num_accepted_tokens: torch.Tensor | None = None,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Process ragged decode windows and store each token's state in its slot.
+    """Process ragged decode windows without expanding Householder updates.
 
-    Each window starts at slot `num_accepted_tokens - 1` (or slot zero in its
-    block table when not speculating). Rows beyond the packed offsets are zero.
+    Input strides are preserved and the output is contiguous. Each window starts
+    at slot `num_accepted_tokens - 1`, or slot zero when not speculating. Rows
+    beyond the packed offsets are zero. A provided `out` must be contiguous and
+    is zeroed before the launch.
     """
-    tokens, heads, updates, value_dim = v.shape
+    tokens, value_heads, updates, value_dim = v.shape
+    if out is not None and (
+        out.shape != (tokens, value_heads, value_dim)
+        or out.dtype != q.dtype
+        or out.device != q.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError("GDP decode output must match the dense output layout")
     if not tokens or not state_indices.size(0):
-        return q.new_zeros(tokens, heads, value_dim)
-    q, k, v, g, beta = _expand_householder_updates(q, k, v, g, beta)
-    # Reuse the token's slot for each step; the last update leaves its snapshot.
-    # The recurrent op supports padded pool strides and must update the original.
-    output, _ = fused_recurrent_gated_delta_rule(
+        if out is not None:
+            return out.zero_()
+        return q.new_zeros(tokens, value_heads, value_dim)
+
+    key_heads, key_dim = k.shape[1], k.shape[-1]
+    block_k = triton.next_power_of_2(key_dim)
+    block_v = min(triton.next_power_of_2(value_dim), 32)
+    if key_dim == 128 and value_dim == 64 and ssm_state.dtype == torch.float32:
+        block_v = 4
+    num_sequences = query_start_loc.numel() - 1
+    stride_q_tok, stride_q_head, stride_q_dim = q.stride()
+    stride_k_tok, stride_k_head, stride_k_update, stride_k_dim = k.stride()
+    stride_v_tok, stride_v_head, stride_v_update, stride_v_dim = v.stride()
+    stride_g_tok, stride_g_head = g.stride()
+    stride_beta_tok, stride_beta_head, stride_beta_update = beta.stride()
+    if out is None:
+        output = torch.zeros(
+            (tokens, value_heads, value_dim), dtype=q.dtype, device=q.device
+        )
+    else:
+        output = out.zero_()
+    if state_indices.ndim == 1:
+        stride_indices_seq, stride_indices_tok = state_indices.stride(0), 1
+    else:
+        stride_indices_seq, stride_indices_tok = state_indices.stride()
+    _gdp_recurrent_decode_kernel[
+        (1, triton.cdiv(value_dim, block_v), num_sequences * value_heads)
+    ](
         q=q,
         k=k,
         v=v,
         g=g,
         beta=beta,
-        initial_state=ssm_state,
-        inplace_final_state=True,
-        cu_seqlens=query_start_loc * updates,
-        ssm_state_indices=state_indices.repeat_interleave(updates, dim=1),
-        num_accepted_tokens=(
-            None if num_accepted_tokens is None else num_accepted_tokens * updates
-        ),
-        use_qk_l2norm_in_kernel=True,
+        o=output,
+        h0=ssm_state,
+        cu_seqlens=query_start_loc,
+        ssm_state_indices=state_indices,
+        num_accepted_tokens=num_accepted_tokens,
+        scale=key_dim**-0.5,
+        N=num_sequences,
+        stride_q_tok=stride_q_tok,
+        stride_q_head=stride_q_head,
+        stride_q_dim=stride_q_dim,
+        stride_k_tok=stride_k_tok,
+        stride_k_head=stride_k_head,
+        stride_k_update=stride_k_update,
+        stride_k_dim=stride_k_dim,
+        stride_v_tok=stride_v_tok,
+        stride_v_head=stride_v_head,
+        stride_v_update=stride_v_update,
+        stride_v_dim=stride_v_dim,
+        stride_g_tok=stride_g_tok,
+        stride_g_head=stride_g_head,
+        stride_beta_tok=stride_beta_tok,
+        stride_beta_head=stride_beta_head,
+        stride_beta_update=stride_beta_update,
+        stride_state_token=ssm_state.stride(0),
+        stride_indices_seq=stride_indices_seq,
+        stride_indices_tok=stride_indices_tok,
+        H=key_heads,
+        HV=value_heads,
+        K=key_dim,
+        V=value_dim,
+        BK=block_k,
+        BV=block_v,
+        UPDATES=updates,
+        num_warps=1,
+        num_stages=3,
     )
-    output = output[0, updates - 1 :: updates]
-    live = torch.arange(tokens, device=q.device) < query_start_loc[-1]
-    return output.masked_fill(~live[:, None, None], 0)
+    return output
 
 
 class MistralGDPAttention(GatedDeltaNetAttention):
@@ -334,13 +606,13 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         )
 
     def _gates(self, gate_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        decay, beta = gate_logits.split(
-            [self.local_v_heads, self.local_v_heads * self.num_householder], dim=-1
+        return _fused_gate_outputs(
+            gate_logits,
+            self.A_log,
+            self.dt_bias,
+            self.decay_lower_bound,
+            self.num_householder,
         )
-        g = compute_log_decay(self.A_log, decay, self.dt_bias, self.decay_lower_bound)
-        # Sigmoid on BF16 would round large update strengths up to one.
-        beta = beta.unflatten(-1, (self.local_v_heads, self.num_householder))
-        return g, beta.float().sigmoid()
 
     def _conv_state_and_weight(self) -> tuple[torch.Tensor, torch.Tensor]:
         conv_state = self.kv_cache[0]
@@ -359,6 +631,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         accepted: torch.Tensor | None = None,
         *,
         convolve: bool = True,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if convolve:
             conv_state, conv_weight = self._conv_state_and_weight()
@@ -376,7 +649,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         q, k, v = self._split_qkv(mixed_qkv)
         g, beta = self._gates(gate_logits)
         return gated_delta_net_decode(
-            q, k, v, g, beta, self.kv_cache[1], slots, starts, accepted
+            q, k, v, g, beta, self.kv_cache[1], slots, starts, accepted, out=out
         )
 
     def _forward_non_spec(
@@ -390,7 +663,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         starts = metadata.non_spec_query_start_loc
         assert slots is not None and starts is not None
         if not metadata.num_prefills:
-            output.copy_(self._decode(mixed_qkv, gate_logits, slots[:, None], starts))
+            self._decode(mixed_qkv, gate_logits, slots[:, None], starts, out=output)
             return
 
         prefill_slots = metadata.prefill_state_indices
@@ -484,7 +757,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         assert slots is not None and starts is not None and accepted is not None
         if not has_non_spec:
             # Keep full padded shapes for graph replay; offsets bound real work.
-            output.copy_(self._decode(mixed_qkv, gate_logits, slots, starts, accepted))
+            self._decode(mixed_qkv, gate_logits, slots, starts, accepted, out=output)
             return
 
         spec_rows = metadata.spec_token_indx

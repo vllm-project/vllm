@@ -24,6 +24,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
 )
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.quantization import get_quantization_config
+from vllm.models.mistral.mistral5.amd.fused_experts import MistralFlashFusedExperts
 from vllm.models.mistral.mistral5.amd.mlp import clamped_relu2
 from vllm.models.mistral.mistral5.amd.moe import sigmoid_bias_routing
 from vllm.models.mistral.mistral5.amd.mxfp4_routed_experts import (
@@ -77,6 +78,28 @@ def test_shared_config_selects_packed_gfx950_experts(mock_gfx950, backend):
 
 def test_mistral5_uses_shared_quant_registry():
     assert get_quantization_config("mistral5") is Mistral5QuantConfig
+
+
+@pytest.mark.parametrize(
+    ("hidden", "intermediate", "tp", "expected"),
+    [
+        (1536, 7168, 4, MistralFlashFusedExperts),
+        (768, 4096, 4, RocmTritonMxfp4Mxfp8Experts),
+        (1536, 7168, 2, RocmTritonMxfp4Mxfp8Experts),
+    ],
+)
+def test_flash_fusion_dispatch(mock_gfx950, hidden, intermediate, tp, expected):
+    moe = _clamped_moe_config(hidden=hidden, intermediate=intermediate)
+    moe = replace(
+        moe,
+        num_experts=512,
+        num_local_experts=512,
+        num_logical_experts=512,
+        experts_per_token=10,
+        moe_parallel_config=replace(moe.moe_parallel_config, tp_size=tp),
+    )
+    method = MistralMxfp4Mxfp8MoEMethod(moe)
+    assert (method.mxfp4_backend, method.experts_cls) == (BACKEND, expected)
 
 
 def test_oracle_auto_checks_gfx950(mock_gfx950, monkeypatch):
@@ -274,8 +297,9 @@ def test_packed_loader_keeps_e8m0_codes_and_rejects_short_scale():
 @pytest.mark.parametrize("tp", [2, 4])
 @pytest.mark.parametrize("topk", [2, 10])
 @pytest.mark.parametrize(("tokens", "invariant"), [(3, False), (73, False), (73, True)])
+@pytest.mark.parametrize("fused_quant", [False, True])
 def test_native_mxfp4_gfx950_matches_tp_sharded_reference(
-    workspace_init, monkeypatch, tp, topk, tokens, invariant
+    workspace_init, monkeypatch, tp, topk, tokens, invariant, fused_quant
 ):
     if not RocmTritonMxfp4Mxfp8Experts._supports_current_device():
         pytest.skip("native MXFP4 experts require ROCm gfx950")
@@ -324,6 +348,9 @@ def test_native_mxfp4_gfx950_matches_tp_sharded_reference(
     method = MistralMxfp4Mxfp8MoEMethod(moe)
     backend, experts = method.mxfp4_backend, method.experts_cls
     assert backend == BACKEND
+    if fused_quant:
+        # Exercise masked tile tails without allocating a full Flash layer.
+        experts = MistralFlashFusedExperts
     tp_actual, tp_expected = [], []
     for rank in range(tp):
         start, stop = rank * (full_i // tp), (rank + 1) * (full_i // tp)

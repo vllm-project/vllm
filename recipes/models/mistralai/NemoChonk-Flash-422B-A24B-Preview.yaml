@@ -56,6 +56,12 @@ features:
     args:
       - "--speculative-config"
       - '{"method":"mtp","num_speculative_tokens":3}'
+    hardware_overrides:
+      mi350x: &gfx950_mtp
+        args:
+          - "--speculative-config"
+          - '{"method":"mtp","num_speculative_tokens":3,"draft_sample_method":"probabilistic"}'
+      mi355x: *gfx950_mtp
   text_only:
     description: "Skip the vision encoder for text-only workloads."
     args:
@@ -88,6 +94,7 @@ variants:
           - "eager"
         extra_env:
           VLLM_ROCM_USE_AITER: "1"
+          VLLM_ROCM_QUICK_REDUCE_QUANTIZATION: "INT4"
       mi355x: *gfx950
 
 compatible_strategies:
@@ -137,8 +144,9 @@ guide: |
   default 1M-token context, the KV cache holds about 20.8M tokens on B300 TP4, 13.3M
   on B300 TP2 and 4.1M on H200 TP4.
 
-  MI355X validation has covered text serving only, without filling the 1M-token
-  context.
+  The gfx950 recipe enables INT4 Quick Reduce and uses probabilistic drafting
+  when MTP is enabled. MI355X validation of these settings covered text serving
+  only, without filling the 1M-token context.
 
   ## Client usage
 

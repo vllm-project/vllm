@@ -16,16 +16,27 @@ needs_rocm = pytest.mark.skipif(
 )
 
 
+@needs_rocm
 @pytest.mark.parametrize("lower_bound", [None, -20.0])
-def test_log_decay_fp32(lower_bound: float | None) -> None:
-    logits = torch.tensor([[-15.0, 100.0], [1.0, 0.1]], dtype=torch.bfloat16)
-    a_log = torch.tensor([0.3, 0.5])
-    dt_bias = torch.tensor([-1.0, -0.5])
-    expected = -a_log.exp() * F.softplus(logits.float() + dt_bias)
+def test_fused_gate_outputs_fp32(lower_bound: float | None) -> None:
+    decay = torch.tensor([[-20.0, 100.0], [1.0, 0.1]], dtype=torch.bfloat16)
+    beta_logits = torch.tensor(
+        [[-2.0, 3.0, 0.5, -0.5, 1.0, -1.0], [0.25, -0.75, 2.0, 1.0, -3.0, 0.0]],
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    logits = torch.cat((decay.to("cuda"), beta_logits), dim=1)
+    a_log = torch.tensor([12.0, 0.5], device="cuda")
+    dt_bias = torch.tensor([-1.0, -0.5], device="cuda")
+    expected = -a_log.exp() * F.softplus(decay.to("cuda").float() + dt_bias)
     if lower_bound is not None:
         expected = expected.clamp_min(lower_bound)
+    actual, beta = gdp._fused_gate_outputs(
+        logits, a_log, dt_bias, lower_bound, updates=3
+    )
+    torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(
-        gdp.compute_log_decay(a_log, logits, dt_bias, lower_bound), expected
+        beta, beta_logits.float().sigmoid().unflatten(-1, (2, 3))
     )
 
 
@@ -132,21 +143,49 @@ def test_prefill_packed_householder(updates: int, qk_heads: int) -> None:
 
 
 @needs_rocm
+def test_decode_rejects_strided_output_before_writing() -> None:
+    inputs = _inputs(2, updates=3, qk_heads=1, v_heads=2)
+    state = torch.empty((3, 2, 64, 128), device="cuda")
+    indices = torch.tensor([[1], [2]], device="cuda", dtype=torch.int32)
+    offsets = torch.tensor([0, 1, 2], device="cuda", dtype=torch.int32)
+    backing = torch.full((4, 2, 64), 7, device="cuda", dtype=inputs[0].dtype)
+    with pytest.raises(ValueError, match="dense output layout"):
+        gdp.gated_delta_net_decode(*inputs, state, indices, offsets, out=backing[::2])
+    assert (backing == 7).all()
+
+
+@needs_rocm
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("speculative", [False, True])
+@pytest.mark.parametrize("transposed", [False, True])
+@pytest.mark.parametrize("direct_out", [False, True])
 @torch.inference_mode()
 def test_decode_updates_padded_pool(
-    state_dtype: torch.dtype, speculative: bool
+    state_dtype: torch.dtype, speculative: bool, transposed: bool, direct_out: bool
 ) -> None:
     offsets = [0, 3, 5, 5] if speculative else [0, 1, 2, 2]
     rows = [[1, 4, 5], [2, 3, 6], [0, 0, 0]] if speculative else [[1], [2], [0]]
     accepted = [2, 3, 1] if speculative else None
     tokens = offsets[-1] + 2
     inputs = _inputs(tokens, updates=3, qk_heads=1, v_heads=2)
+    if transposed:
+        q, k, v, g, beta = inputs
+        inputs = (
+            q.transpose(0, 1).contiguous().transpose(0, 1),
+            k.transpose(-1, -2).contiguous().transpose(-1, -2),
+            v.transpose(-1, -2).contiguous().transpose(-1, -2),
+            g.transpose(0, 1).contiguous().transpose(0, 1),
+            beta.permute(2, 0, 1).contiguous().permute(1, 2, 0),
+        )
     # Simulate page padding: the pool rows are separated by an unused interval.
     backing = 0.05 * torch.randn(16, 2, 64, 128, device="cuda", dtype=state_dtype)
     original = backing.clone()
     pool = backing[::2]
+    caller_output = (
+        torch.empty((tokens, 2, 64), device="cuda", dtype=torch.bfloat16)
+        if direct_out
+        else None
+    )
     output = gdp.gated_delta_net_decode(
         *inputs,
         pool,
@@ -155,7 +194,10 @@ def test_decode_updates_padded_pool(
         None
         if accepted is None
         else torch.tensor(accepted, device="cuda", dtype=torch.int32),
+        out=caller_output,
     )
+    if direct_out:
+        assert output is caller_output
 
     expected = original.clone()
     expected_output = torch.zeros_like(output.float())

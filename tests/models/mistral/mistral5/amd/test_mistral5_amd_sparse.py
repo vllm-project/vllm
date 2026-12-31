@@ -2,9 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Numerics and HIP graph coverage for the NemoChonk gfx950 sparse path."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
+from vllm._aiter_ops import rocm_aiter_ops
+from vllm.config import CUDAGraphMode
 from vllm.models.mistral.mistral5.amd.indexer import (
     _bf16_indexer_logits,
     _indexer_q_quant_scale,
@@ -20,10 +24,15 @@ from vllm.models.mistral.mistral5.amd.sparse_mqa_triton import (
     triton_sparse_mqa_fwd,
 )
 from vllm.platforms import current_platform
+from vllm.v1.attention.backends.mla.indexer import (
+    DeepSeekV32IndexerDecodeMetadata,
+    DeepseekV32IndexerMetadata,
+)
 from vllm.v1.attention.backends.mla.sparse_utils import (
     flat_kv_row_view,
     triton_convert_req_index_to_global_index,
 )
+from vllm.v1.attention.ops import rocm_aiter_mla_sparse
 
 
 @pytest.fixture(autouse=True)
@@ -42,6 +51,60 @@ def _fp8_reference(x: torch.Tensor, floor: float) -> tuple[torch.Tensor, torch.T
     inv = torch.where(scale > 0, scale.reciprocal(), 0)
     fp8 = (f * inv.unsqueeze(-1)).clamp(-448, 448).to(torch.float8_e4m3fn)
     return fp8, scale
+
+
+@pytest.mark.parametrize("topk", [512, 1024])
+def test_native_indexer_decode_overwrites_short_and_padded_rows(monkeypatch, topk):
+    """Unselected rows and short-row tails must not leak the prior batch."""
+    prefix = "test.indexer"
+    seq_lens = torch.tensor([0, 3], device="cuda", dtype=torch.int32)
+    decode = DeepSeekV32IndexerDecodeMetadata(
+        block_table=torch.empty((2, 1), device="cuda", dtype=torch.int32),
+        seq_lens=seq_lens,
+        decode_lens=torch.ones_like(seq_lens),
+        requires_padding=False,
+        schedule_metadata=torch.empty(0, device="cuda"),
+    )
+    metadata = DeepseekV32IndexerMetadata(
+        seq_lens=seq_lens,
+        max_seq_len=3,
+        slot_mapping=torch.empty(2, device="cuda", dtype=torch.int64),
+        num_decodes=2,
+        num_decode_tokens=2,
+        num_prefills=0,
+        num_prefill_tokens=0,
+        decode=decode,
+    )
+    context = SimpleNamespace(
+        attn_metadata={prefix: metadata}, cudagraph_runtime_mode=CUDAGraphMode.NONE
+    )
+    monkeypatch.setattr(rocm_aiter_mla_sparse, "get_forward_context", lambda: context)
+    monkeypatch.setattr(rocm_aiter_ops, "is_indexer_top_k_supported", lambda **_: False)
+    logits = torch.zeros((2, 2048), device="cuda")
+    monkeypatch.setattr(
+        rocm_aiter_mla_sparse, "rocm_fp8_paged_mqa_logits", lambda *_, **__: logits
+    )
+    indices = torch.full((4, topk), 7, device="cuda", dtype=torch.int32)
+    rocm_aiter_mla_sparse.rocm_aiter_sparse_attn_indexer(
+        torch.empty((3, 1), device="cuda"),
+        prefix,
+        torch.empty((1, 16, 132), device="cuda", dtype=torch.uint8),
+        torch.empty((3, 1, 128), device="cuda", dtype=torch.float8_e4m3fn),
+        None,
+        torch.empty((3, 1), device="cuda"),
+        128,
+        "ue8m0",
+        topk,
+        128,
+        2048,
+        2048,
+        indices,
+        skip_k_cache_insert=True,
+    )
+    assert indices[1, :3].sort().values.tolist() == [0, 1, 2]
+    assert (indices[1, 3:] == -1).all()
+    assert (indices[[0, 2]] == -1).all()
+    assert (indices[3] == 7).all()
 
 
 @pytest.mark.parametrize("heads", [8, 16])  # 32 global heads at TP4 and TP2
