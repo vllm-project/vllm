@@ -830,7 +830,7 @@ assert SMALL_MAX <= tiled.RESIDENT_MAX
 LINE_OWNERS = ex_.COLS // TILE  # owners a line group
 DOWN_AHEAD = 4  # units a down wave loads ahead (deeper measured slower)
 MIN_KEY = -(1 << 31)
-# a descending sorting network of 8 (19 compare-exchanges)
+# descending sorting networks of 4 and of 8 (5 and 19 compare-exchanges)
 _SORT4 = ((0, 1), (2, 3), (0, 2), (1, 3), (1, 2))
 _SORT8 = (
     (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7), (0, 1),

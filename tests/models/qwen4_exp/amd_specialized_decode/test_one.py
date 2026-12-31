@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The wide decode's single launch (`wide/one.py`) at Qwen4-35B-A3B's sizes against
 the float64 references, on random weights (gfx950, 256 CUs): a GDN layer and a QSA
-layer's two launches, stage by stage; a step of three layers as `OneDecode` runs it;
-two steps across a prefix-cache block boundary; and a late workgroup."""
+layer's two launches, stage by stage; a step of three layers as `OneDecode` runs it, up
+to 8 rows on `wide/layer.py`'s launches; two steps across a prefix-cache block boundary;
+and a late workgroup."""
 
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -33,8 +34,9 @@ from tests.models.qwen4_exp.amd_specialized_decode.test_stages import (
     rel,
     row_rel_l2,
 )
+from vllm.models.qwen4_exp.amd.specialized_decode.wide import layer as K
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
-from vllm.models.qwen4_exp.amd.specialized_decode.wide import runtime
+from vllm.models.qwen4_exp.amd.specialized_decode.wide import one, runtime
 
 pytestmark = pytest.mark.skipif(
     bool(runtime.platform_reasons(1)) or L.BLOCKS != 256,
@@ -106,7 +108,7 @@ def _weights(gen, kind: str) -> dict:
 def _states(gen, rows) -> dict:
     """The GDN states, and every row's slot: another one, but none for `PADS`."""
     idx = torch.randperm(SLOTS - 1, generator=gen)[:rows] + 1
-    idx[PADS] = 0
+    idx[[r for r in PADS if r < rows]] = 0
     return {
         "st_idx": idx.to(torch.int32),
         "conv_state": _randn(gen, SLOTS, L.CONV_TAPS - 1, SH.CONV_DIM),
@@ -416,7 +418,7 @@ class Step:
         self.decode.bind_caches()
         self.seen: list = []
         launch = self.decode.launch.launch
-        self.decode.launch.launch = lambda *a: self._watch(launch(*a))
+        self.decode.launch.launch = lambda *a, **k: self._watch(launch(*a, **k), *a)
 
     @staticmethod
     def _load(gen, layer, w):
@@ -474,14 +476,16 @@ class Step:
         out.copy_(attn.view_as(out))
         gate.copy_(g.view_as(gate))
 
-    def _watch(self, seq: int) -> int:
-        """Behind every launch: its `x`, routing and state."""
-        from vllm.models.qwen4_exp.amd.specialized_decode.wide import one
-
+    def _watch(self, seq: int, *args) -> int:
+        """Behind every launch: its `x`, routing and state. `args` are the launch's."""
         la, rows = self.decode.launch, self.rows
-        at, n = one.scratch_layout(SH, rows)["route"]
+        if rows < L.ONE_MIN_TOKENS:  # `layers.Launcher`'s come with the launch
+            layout, x, state = K.scratch_layout, args[-1]["x"], args[-1]["state"]
+        else:
+            layout, x, state = one.scratch_layout, la.x[:rows], la.state[:rows]
+        at, n = layout(SH, rows)["route"]
         route = la.scratch[at : at + n].view(torch.int32).view(2, rows, SH.SLOTS)
-        self.seen.append([t.cpu() for t in (la.x[:rows], route, la.state[:rows])])
+        self.seen.append([t.cpu().clone() for t in (x, route, state)])
         return seq
 
     def run(self):
@@ -520,7 +524,7 @@ class Step:
         assert torch.equal(out.cpu(), state)
 
 
-@pytest.mark.parametrize("rows", [9, 16, 17, 128])
+@pytest.mark.parametrize("rows", [1, 2, 4, 8, 9, 16, 17, 128])
 def test_step(monkeypatch, rows):
     """Three layers: each launch reads its own layer's tensors, the state goes from
     launch to launch and through vLLM's parts, and a bf16 shared expert runs from its

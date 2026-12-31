@@ -173,7 +173,8 @@ float64 reference with the stock rounding points.
 An opt-in decode path for Qwen4-35B-A3B (Qwen4Exp) at TP1 on MI355X (gfx950). A step that is a
 pure uniform MTP verify (R requests x num_speculative_tokens + 1 rows, at most 16) or a pure
 decode step (R x 1, at most 8), eager or replayed from a FULL CUDA graph, runs its decoder layers
-as persistent FlyDSL launches. Each launch is 256 CTAs x 512 threads, one per CU.
+as persistent FlyDSL launches; without MTP, the kernels of "Steps without MTP" below replace them
+where they serve the deployment. Each launch is 256 CTAs x 512 threads, one per CU.
 Each run of consecutive GDN layers is one launch. A launch also takes the halves of the QSA
 layers around its run that touch no KV cache: it opens with the previous QSA layer's output
 gate, o_proj, combine, MLP mix, router and MoE, and closes with the next QSA layer's attention
@@ -245,10 +246,11 @@ graph that holds it.
 
 `--monokernel` is the only switch. A deployment that the launches above serve but these do not
 starts all the same: the log names every reason, and the steps the launches above do not take run
-the stock forward.
+the stock forward. Where these serve it, the launches above are dropped with their packed weights,
+and steps without a graph run the stock forward.
 The reasons are those of the wide decode above (such as speculative decoding), no decode graph of
-1 to 128 requests, `VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME=1`, bf16 routed experts and a bf16
-recurrent state.
+1 to 128 requests, `VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME=1`, `VLLM_SSM_CONV_STATE_LAYOUT=DS`,
+bf16 routed experts and a bf16 recurrent state.
 
 **Numerics:** the shared expert runs from an MXFP4 copy of its bf16 weights, with MXFP4
 activations, as a routed expert does; steps of other widths and prefills keep it in bf16. The

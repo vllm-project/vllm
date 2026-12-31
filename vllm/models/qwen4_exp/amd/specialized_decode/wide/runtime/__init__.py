@@ -8,7 +8,8 @@ The kernels also build for TP2 (`L.TPS`), which is refused (`SERVED_TPS`).
 reason from `unsupported`. What needs the loaded model is checked in
 `decode.SpecializedDecode`, what needs the GDN states in its `bind_caches`. For
 Qwen4-35B-A3B each of these logs its reasons instead, and the steps run as without
-`one`: on `specialized_decode.runtime`'s launches or vLLM's decode."""
+`one`: on `specialized_decode.runtime`'s launches, which are dropped where it runs,
+or vLLM's decode."""
 
 from dataclasses import dataclass
 
@@ -90,15 +91,21 @@ def _one_config(vllm_config) -> DecodeConfig | None:
     """The settings of `one`; None, with every reason logged, for a
     deployment it cannot serve."""
     from vllm import envs
+    from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
     model = L.QWEN4_35B
     if text_shapes(vllm_config.model_config.hf_text_config) != L.MODELS[model].SHAPES:
         return None  # `specialized_decode.runtime` refuses it
     widths = decode_widths(vllm_config, model)
     reasons = unsupported(vllm_config, model)
-    if len(widths) == 0 and full_decode_graphs(vllm_config):
+    tp = vllm_config.parallel_config.tensor_parallel_size
+    if not widths and tp in SERVED_TPS and full_decode_graphs(vllm_config):
         cap = L.shard(1, model).MAX_TOKENS
         reasons.append(f"no decode CUDA graph size in {L.MIN_TOKENS}-{cap}")
+    # known here, so that the launches of `specialized_decode.runtime`, which take
+    # this layout, are kept (`cache_reasons` runs after they are dropped)
+    if is_conv_state_dim_first():
+        reasons.append("conv states stored dim-first (VLLM_SSM_CONV_STATE_LAYOUT=DS)")
     # a launch's first run loads its code and writes its table of pointers
     if envs.VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME:
         reasons.append(

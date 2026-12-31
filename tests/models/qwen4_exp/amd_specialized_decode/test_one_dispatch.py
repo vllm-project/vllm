@@ -15,6 +15,7 @@ pytest.importorskip("aiter")
 import vllm.forward_context as fc
 from vllm.config import CompilationConfig, CUDAGraphMode, VllmConfig
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+from vllm.model_executor.layers.mamba import mamba_utils
 from vllm.models.qwen4_exp.amd.model import (
     Qwen4ExpForCausalLM,
     Qwen4ExpModel,
@@ -338,6 +339,8 @@ def test_config_takes_the_wide_decode_graphs(monkeypatch):
         ("too wide", "no decode CUDA graph size in 1-128"),
         ("piecewise", "decode without FULL CUDA graphs"),
         ("no warm-up", "without a warm-up"),
+        ("conv layout", "conv states stored dim-first"),
+        ("tp2", "TP 2 (TP1"),
     ],
 )
 def test_config_falls_back(monkeypatch, change, reason):
@@ -354,10 +357,15 @@ def test_config_falls_back(monkeypatch, change, reason):
         config.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
     elif change == "no warm-up":
         monkeypatch.setenv("VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", "1")
+    elif change == "conv layout":
+        monkeypatch.setattr(mamba_utils, "is_conv_state_dim_first", lambda: True)
+    elif change == "tp2":
+        config.parallel_config.tensor_parallel_size = 2
     lines = _log(monkeypatch, "info")
     assert runtime.specialized_decode_config(config) is None
     (line,) = lines
     assert reason in line and "steps do not run the wide kernels" in line
+    assert ("no decode CUDA graph size" in line) == (change == "too wide")
 
 
 @pytest.mark.parametrize(
@@ -384,7 +392,12 @@ def test_model_falls_back(monkeypatch, model, change, reason):
     lines = _log(monkeypatch, "warning")
     assert R.build(model, CONFIG) is None
     assert reason in lines[0]
-    assert not model.appended  # the weights are as they were
+    assert not model.appended and model.mono  # as they were
+
+
+def test_the_older_launches_are_dropped(lm):
+    """They hold the experts' tensors that `append_shared_expert` replaces, 16 GB."""
+    assert lm.model.mono is None
 
 
 def test_the_shared_expert_joins_the_routed_ones(monkeypatch):
@@ -440,7 +453,7 @@ def test_cache_falls_back(monkeypatch, lm, step):
         (2, {}, "layer"),
         (4, dict(num_decodes=3), "layer"),
         (8, {}, "layer"),
-        (5, {}, "mono"),  # no graph of this width, so no build
+        (5, {}, "stock"),  # no graph of this width, so no build
         (16, {}, "one"),
         (16, dict(num_decodes=9), "one"),
         (17, {}, "one"),
@@ -469,8 +482,8 @@ def test_which_steps(step, rows, fields, taker):
     ],
 )
 def test_requests_of_a_narrow_step(verify, moe_fmt, requests):
-    """Without MTP `MonoDecode` leaves 9 to 16 requests to `OneDecode` or vLLM's
-    decode, and one request with MXFP4 experts to vLLM's."""
+    """Without MTP `MonoDecode` leaves 9 to 16 requests to vLLM's decode, and one
+    request with MXFP4 experts too."""
     assert request_range(verify, moe_fmt) == requests
 
 
@@ -480,7 +493,7 @@ def test_requests_of_a_narrow_step(verify, moe_fmt, requests):
         ((1, 2, 4, 8), 8, "layer"),
         ((1, 2, 4, 8), 16, "stock"),
         ((16, 32), 32, "one"),
-        ((16, 32), 8, "mono"),
+        ((16, 32), 8, "stock"),
     ],
     indirect=["lm"],
 )

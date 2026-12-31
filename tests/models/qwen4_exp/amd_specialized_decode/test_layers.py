@@ -1204,14 +1204,28 @@ def test_tp1_late_workgroup():
 def _one_worker(_index: int, port: int) -> None:
     from vllm.config import set_current_vllm_config
     from vllm.forward_context import set_forward_context
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import MonoDecode
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime.one import OneDecode
 
     sh = L.shard(1, L.QWEN4_35B)
     loaded = _loaded_model(port, ONE_SIZES, L.QWEN4_35B)
     with loaded as (model, cfg, gdn_caches):
+        experts = model.model.layers[0].mlp.experts.routed_experts
+
+        def memory():
+            """The allocated bytes, and the reserved ones beyond them."""
+            torch.accelerator.empty_cache()
+            used = torch.accelerator.memory_allocated()
+            return used, torch.accelerator.memory_reserved() - used
+
+        before = memory()
         with set_current_vllm_config(cfg):
             model.build_specialized_decode()
+        grown, pinned = (now - then for now, then in zip(memory(), before))
+        print(f"the build: {grown >> 20} MiB allocated, {pinned >> 20} MiB pinned")
+        # the experts' tensors that got the shared one appended are not held twice, and
+        # the new ones pin no freed block
+        assert grown < experts.w13_weight.nbytes, grown
+        assert pinned < experts.w13_weight.nbytes // 2, pinned
         decode = model.specialized_decode
         assert isinstance(decode, OneDecode)
         assert decode.config.widths == tuple(ONE_SIZES)
@@ -1282,18 +1296,10 @@ def _one_worker(_index: int, port: int) -> None:
             assert errors["launches"].max() < T2_EXACT_RTOL, width
             assert rms["launches"] <= T2_TWO_SIDED_SLACK * rms["their formats"], width
 
-        # Steps without a wide graph: 7 rows are `MonoDecode`'s, the others vLLM's
-        narrow = []
-
-        def narrow_forward(self, step, input_ids, *args):
-            narrow.append(step.nreq)
-            return torch.zeros(len(input_ids), sh.HIDDEN, device="cuda")
-
-        with patch.object(MonoDecode, "forward", narrow_forward):
-            for rows in (7, 12, 24, 129):
-                out, launched = run(*inputs(rows))
-                assert (len(out), launched) == (rows, 0)
-        assert narrow == [7]
+        # Steps without a wide graph are vLLM's
+        for rows in (7, 12, 24, 129):
+            out, launched = run(*inputs(rows))
+            assert (len(out), launched) == (rows, 0)
 
         with pytest.raises(RuntimeError, match="does not support reloading"):
             model.load_weights([])

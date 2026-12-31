@@ -97,8 +97,8 @@ def _bf16_reasons(name: str, linear, rows: int, k: int) -> list[str]:
 
 
 def _layer_reasons(layer, sh, one: bool) -> list[str]:
-    """`one`: for `wide.one`, which reads bf16 GDN projections and takes the
-    shared expert from its own module, both MXFP4 in the other kernels."""
+    """`one`: for `runtime.one`, whose kernels read this model's bf16 GDN projections
+    and take the shared expert from its own module, both MXFP4 in Flash-Next's."""
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
     from vllm.models.qwen4_exp.amd.model import Qwen4ExpSparseMoeBlock
     from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAAttention

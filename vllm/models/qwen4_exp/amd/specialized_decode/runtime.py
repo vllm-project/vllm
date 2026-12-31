@@ -13,9 +13,10 @@ mix, router and MoE, and closes with the next QSA layer's attention mix
 (`[0] [1, 2 | 3] [3 | 4, 5, 6 | 7] ... [35 | 36, 37, 38 | 39] [39]`). vLLM's own
 modules run the embedding, the PLE block (on the input of the launch that starts
 with its layer), the QSA attention up to its output gate and the final mixer,
-eagerly (a FULL graph captures them). Every other step (prefill, mixed, PIECEWISE)
-runs the stock forward, and wider decode steps `wide.runtime.one` or, where it cannot
-serve them, the stock forward too.
+eagerly (a FULL graph captures them). Every other step (prefill, mixed, PIECEWISE,
+wider) runs the stock forward. Where `wide.runtime.one` serves the deployment, it takes
+the steps of its FULL decode graphs, of 1 to 128 rows, and drops the executor of this
+module: every other step then runs the stock forward.
 
 The full mode (whenever the loaded model fits it; else the split plan above) runs
 the QSA layers whole in the launches too (`att`: projections, QK norms, RoPE,
@@ -298,8 +299,7 @@ MAX_ROWS_FULL = 20
 def request_range(verify: int, moe_fmt: str) -> tuple[int, int]:
     """The fewest and the most requests of a step of the split plan, at `verify` rows
     a request. With one row a request the stock path measured faster at 10, 12 and
-    16 requests, and with MXFP4 experts at 1. It runs those steps, or
-    `wide.runtime.one` the wider ones."""
+    16 requests, and with MXFP4 experts at 1. It runs those steps."""
     from .wide.layout import ONE_MIN_TOKENS
 
     if verify > 1:

@@ -104,6 +104,8 @@ def append_shared_expert(mlp) -> None:
         both[:n].copy_(weight.data.view(torch.uint8))
         both[n].copy_(own.view(both[n].shape))
         weight.data = both[:n].view(weight.dtype)
+        # else a smaller tensor of the next ones lands in the freed block and pins it
+        torch.accelerator.empty_cache()
 
 
 def _shared(weight: torch.Tensor) -> int:
@@ -297,9 +299,12 @@ class OneDecode(SpecializedDecode):
 
     def __init__(self, model, config: DecodeConfig):
         dev, tp = model.embed_tokens.weight.device, get_tp_group()
+        # `runtime.MonoDecode`: no step of a deployment served here needs it, and it
+        # holds copies of weights and views of the experts' tensors replaced below
+        model.mono = None
+        torch.accelerator.empty_cache()
         for layer in model.layers:
             append_shared_expert(layer.mlp)
-        torch.accelerator.empty_cache()  # no new tensor fits the freed blocks
         few = tuple(s for s in config.widths if s < L.ONE_MIN_TOKENS)
         many = config.widths[len(few) :]
         self.few: Launcher | None = None
