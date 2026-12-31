@@ -1125,6 +1125,43 @@ async def test_finish_without_resolving_a_request_fails_it(pair):
     assert decoder.get_block_ids_with_load_errors() == {10}
 
 
+@pytest.mark.parametrize(
+    ("local_block_ids", "expected_failed_recvs"),
+    [([], 0), ([[]], 0), ([[10]], 1)],
+)
+def test_failed_pull_counts_only_transfers_with_blocks(
+    caplog, local_block_ids, expected_failed_recvs
+):
+    """A failed release-only pull must not pollute num_failed_recvs."""
+    with decoder_worker() as worker:
+        with caplog.at_level("DEBUG", logger=BASE_WORKER):
+            meta = pull_meta("d-req-1", "xfer-1", local_block_ids, "p-engine", 1234)
+            worker._fail_requests(
+                {meta.d_req_id: meta},
+                [meta.d_req_id],
+                "The prefiller released this request before handing out its blocks.",
+            )
+        assert meta.failed
+        if expected_failed_recvs:
+            stats = worker.get_kv_connector_stats()
+            assert stats is not None
+            assert stats.reduce()["Num failed recvs"] == expected_failed_recvs
+            assert any(
+                record.levelname == "ERROR"
+                and "d-req-1" in record.getMessage()
+                and "xfer-1" in record.getMessage()
+                for record in caplog.records
+            )
+        else:
+            assert worker.get_kv_connector_stats() is None
+            assert "Release-only KV pull for" in caplog.text
+            assert "d-req-1" in caplog.text
+            assert "transfer_id=xfer-1" in caplog.text
+            assert not any(
+                "pulling kv_caches" in record.getMessage() for record in caplog.records
+            )
+
+
 def test_read_leases_rejects_expired_renew_and_report():
     leases = ReadLeases()
     reader = ("d-engine", 0, 0)

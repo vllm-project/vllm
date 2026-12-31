@@ -249,22 +249,81 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
                 status=MooncakeXferResponseStatus.ERROR, err_msg=str(exc)
             )
 
+    def _claim_peer(
+        self,
+        send_meta: SendBlockMeta,
+        meta: MooncakeXferMetadata,
+        remote_tp_ranks: list[int],
+        peer: PeerKey,
+    ) -> bool:
+        if not send_meta.need_send:
+            self.resolve_need_send(
+                send_meta, remote_tp_ranks, meta.remote_pp_size, meta.remote_pcp_size
+            )
+        if (
+            peer in send_meta.claimed_peers
+            or send_meta.sent + send_meta.sending >= send_meta.need_send
+        ):
+            return False
+        send_meta.claimed_peers.add(peer)
+        return True
+
     def _register_pending_sends(
-        self, meta: MooncakeXferMetadata
-    ) -> tuple[dict[ReqId, SendBlockMeta], list[ReqId]]:
-        """Collect SendBlockMeta entries, creating bounded placeholders as needed."""
-        pending_reqs: dict[ReqId, SendBlockMeta] = {}
-        expired_reqs: list[ReqId] = []
-        for d_req_id, (transfer_id, _) in meta.req_blocks.items():
+        self, meta: MooncakeXferMetadata, remote_tp_ranks: list[int], peer: PeerKey
+    ) -> tuple[dict[ReqId, SendBlockMeta], MooncakeXferResponse | None]:
+        """Only data pulls wait for ready. P may never see a rejected request."""
+        pending: dict[ReqId, SendBlockMeta] = {}
+        expired: list[ReqId] = []
+        released: list[ReqId] = []
+        checksums: dict[ReqId, bytes] = {}
+        for d_req_id, (transfer_id, blocks) in meta.req_blocks.items():
             send_meta = self.reqs_need_send.get(transfer_id)
-            if send_meta is None:
-                if transfer_id in self._expired_transfer_ids:
-                    expired_reqs.append(d_req_id)
-                    continue
+            if send_meta is None and transfer_id not in self._expired_transfer_ids:
                 send_meta = self._make_send_placeholder(transfer_id)
                 self.reqs_need_send[transfer_id] = send_meta
-            pending_reqs[d_req_id] = send_meta
-        return pending_reqs, expired_reqs
+            if any(blocks):
+                if send_meta is None:
+                    expired.append(d_req_id)
+                else:
+                    pending[d_req_id] = send_meta
+                continue
+
+            if send_meta is not None:
+                if not send_meta.p_req_id:
+                    send_meta.expire_time = min(
+                        send_meta.expire_time,
+                        time.perf_counter() + self.worker_config.abort_request_timeout,
+                    )
+                if self._claim_peer(send_meta, meta, remote_tp_ranks, peer):
+                    send_meta.sent += 1
+                self._finish_send_if_ready(send_meta)
+                if send_meta.kv_checksums is not None:
+                    checksums[d_req_id] = send_meta.kv_checksums
+            logger.debug(
+                "Acknowledging release-only pull for %s (transfer_id=%s, p_req_id=%s).",
+                d_req_id,
+                transfer_id,
+                send_meta.p_req_id if send_meta is not None else "unregistered",
+            )
+            released.append(d_req_id)
+
+        if not released and not expired:
+            return pending, None
+        if expired:
+            logger.warning(
+                "Requests %s were pulled after their KV expired on P side.",
+                [(req_id, meta.req_blocks[req_id][0]) for req_id in expired],
+            )
+        return pending, MooncakeXferResponse(
+            status=MooncakeXferResponseStatus.CONTINUE
+            if pending
+            else MooncakeXferResponseStatus.FINISH,
+            ok_reqs=released or None,
+            err_reqs=expired or None,
+            err_msg="KV expired on P side before the pull." if expired else None,
+            layout_id=meta.layout_id,
+            kv_checksums=checksums or None,
+        )
 
     def _admit_ready_wave(
         self,
@@ -282,22 +341,10 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
             if (
                 live
                 and not send_meta.cancelled
-                and peer not in send_meta.claimed_peers
-                and not (
-                    send_meta.need_send
-                    and send_meta.sent + send_meta.sending >= send_meta.need_send
-                )
+                and self._claim_peer(send_meta, meta, remote_tp_ranks, peer)
             ):
-                send_meta.claimed_peers.add(peer)
                 send_meta.sending += 1
                 ready_reqs.append((d_req_id, send_meta))
-                if not send_meta.need_send:
-                    self.resolve_need_send(
-                        send_meta,
-                        remote_tp_ranks,
-                        meta.remote_pp_size,
-                        meta.remote_pcp_size,
-                    )
             elif send_meta.cancelled:
                 rejected_reqs.append(d_req_id)
                 rejected_msg = rejected_msg or "Request cancelled on P side."
@@ -314,7 +361,13 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
                 rejected_msg = rejected_msg or reason
                 logger.warning("Request %s rejected on P side: %s", d_req_id, reason)
             else:
-                logger.warning("Request %s expired before sending on P side.", d_req_id)
+                logger.warning(
+                    "Request %s (transfer_id=%s, p_req_id=%s) expired before "
+                    "sending on P side.",
+                    d_req_id,
+                    send_meta.transfer_id,
+                    send_meta.p_req_id or "unregistered",
+                )
         return ready_reqs, rejected_reqs, rejected_msg
 
     async def _execute_and_settle_wave(
@@ -323,16 +376,10 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
         meta: MooncakeXferMetadata,
         plan: TransferPlan,
         remote_tp_ranks: list[int],
+        peer: PeerKey,
         response_status: MooncakeXferResponseStatus,
     ) -> MooncakeXferResponse:
         """Plan, write, settle counters/claims, and build one wave response."""
-        peer: PeerKey = (
-            meta.remote_hostname,
-            meta.remote_port,
-            meta.remote_tp_rank,
-            meta.remote_pp_rank,
-            meta.remote_pcp_rank,
-        )
         async with self._sender_transfer_semaphore:
             ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
             failed: set[ReqId] | None = None
@@ -435,13 +482,8 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
                 if self.reqs_need_send.get(send_meta.transfer_id) is send_meta:
                     self._drop_transfer(send_meta.transfer_id, abort=True)
                 self.finished_sending_reqs.add(send_meta.p_req_id)
-            elif (
-                not send_meta.awaiting_commit
-                and send_meta.need_send
-                and send_meta.sent >= send_meta.need_send
-                and self._drop_transfer(send_meta.transfer_id) is not None
-            ):
-                self.finished_sending_reqs.add(send_meta.p_req_id)
+            else:
+                self._finish_send_if_ready(send_meta)
 
     async def send_kv_to_decode(
         self, identity: bytes, sock: zmq.asyncio.Socket, meta: MooncakeXferMetadata
@@ -465,20 +507,17 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
             return
         assert plan is not None
 
-        pending_reqs, expired_reqs = self._register_pending_sends(meta)
-        if expired_reqs:
-            logger.warning(
-                "Requests %s were pulled after their KV expired on P side.",
-                expired_reqs,
-            )
-            response = MooncakeXferResponse(
-                status=MooncakeXferResponseStatus.CONTINUE
-                if pending_reqs
-                else MooncakeXferResponseStatus.FINISH,
-                err_reqs=expired_reqs,
-                err_msg="KV expired on P side before the pull.",
-                layout_id=meta.layout_id,
-            )
+        peer: PeerKey = (
+            meta.remote_hostname,
+            meta.remote_port,
+            meta.remote_tp_rank,
+            meta.remote_pp_rank,
+            meta.remote_pcp_rank,
+        )
+        pending_reqs, response = self._register_pending_sends(
+            meta, remote_tp_ranks, peer
+        )
+        if response is not None:
             await sock.send_multipart((identity, self._encoder.encode(response)))
 
         # Fast path: settle already-ready requests without creating waiter tasks.
@@ -498,7 +537,7 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
                 else MooncakeXferResponseStatus.FINISH
             )
             response = await self._execute_and_settle_wave(
-                immediate_done, meta, plan, remote_tp_ranks, response_status
+                immediate_done, meta, plan, remote_tp_ranks, peer, response_status
             )
             await sock.send_multipart((identity, self._encoder.encode(response)))
 
@@ -524,7 +563,12 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
                 )
                 if not done:
                     logger.warning(
-                        "Timeout waiting for P side ready: %s", list(not_ready)
+                        "Timeout waiting for P side ready: %s",
+                        [
+                            f"{req_id} (transfer_id={send_meta.transfer_id}, "
+                            f"p_req_id={send_meta.p_req_id or 'unregistered'})"
+                            for req_id, send_meta in not_ready.items()
+                        ],
                     )
                     timeout_resp = MooncakeXferResponse(
                         status=MooncakeXferResponseStatus.FINISH,
@@ -550,7 +594,7 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
                     done_reqs.append((d_req_id, send_meta))
 
                 response = await self._execute_and_settle_wave(
-                    done_reqs, meta, plan, remote_tp_ranks, response_status
+                    done_reqs, meta, plan, remote_tp_ranks, peer, response_status
                 )
                 await sock.send_multipart((identity, self._encoder.encode(response)))
         finally:
@@ -756,17 +800,11 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
                 if expired is not None:
                     expired[transfer_id] = time.perf_counter()
                 self.finished_sending_reqs.add(send_meta.p_req_id)
-            elif (
-                send_meta.sending == 0
-                and send_meta.need_send
-                and send_meta.sent >= send_meta.need_send
-            ):
-                self._drop_transfer(transfer_id)
-                self.finished_sending_reqs.add(send_meta.p_req_id)
             elif send_meta.ready.is_set():
                 send_meta.expire_time = time.perf_counter() + (
                     self.worker_config.kv_retention_timeout
                 )
+                self._finish_send_if_ready(send_meta)
 
     async def _arm_send_reqs(
         self,
@@ -775,6 +813,17 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
     ) -> None:
         armed = []
         for p_req_id, (transfer_id, block_ids) in reqs_to_arm.items():
+            if transfer_id in self._orphan_expired_transfers:
+                # D already released this transfer; complete it on commit.
+                self.reqs_need_send[transfer_id] = SendBlockMeta(
+                    p_req_id=p_req_id,
+                    transfer_id=transfer_id,
+                    local_block_ids=block_ids,
+                    ready=asyncio.Event(),
+                    cancelled=True,
+                    awaiting_commit=True,
+                )
+                continue
             send_meta = self.reqs_need_send.get(transfer_id)
             if send_meta is None:
                 send_meta = SendBlockMeta(p_req_id, transfer_id, [], asyncio.Event())
@@ -782,6 +831,7 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
             send_meta.p_req_id = p_req_id
             send_meta.local_block_ids = block_ids
             send_meta.awaiting_commit = True
+            send_meta.expire_time = float("inf")
             armed.append(send_meta)
         try:
             await self.sender_loop.run_in_executor(
@@ -808,6 +858,7 @@ class MooncakeConnectorWorker(MooncakeBaseWorker):
                 send_meta.ready.set()
                 if not send_meta.awaiting_commit:
                     send_meta.expire_time = time.perf_counter() + lease
+                    self._finish_send_if_ready(send_meta)
 
     def _handle_producer_step(self, metadata: MooncakeConnectorMetadata) -> None:
         if self._layerwise_engine is not None:

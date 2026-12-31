@@ -963,16 +963,14 @@ class MooncakePullConnectorWorker(MooncakeBaseWorker):
         req_ids: Collection[ReqId],
         reason: str,
     ) -> None:
-        failed: list[ReqId] = []
+        failed: list[PullReqMeta] = []
         for req_id in req_ids:
             pull_meta = pull_metas.get(req_id)
             if pull_meta is None or pull_meta.failed:
                 continue
             pull_meta.failed = True
-            failed.append(req_id)
-            self.xfer_stats.record_failed_recv()
-        if failed:
-            logger.error("pulling kv_caches for %s failed: %s", failed, reason)
+            failed.append(pull_meta)
+        self._record_failed_recvs(failed, reason)
 
     def _finish_reader_task(self, pull_meta: PullReqMeta) -> None:
         pull_meta.pull_tasks_count -= 1
