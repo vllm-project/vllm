@@ -122,6 +122,28 @@ def test_minicpmo5_5_weight_mapping():
     ]
 
 
+def test_minicpmo5_5_quantized_weight_mapping():
+    """The AWQ and GPTQ checkpoints name the merger differently from BF16."""
+    mapper = MiniCPMO5_5.hf_to_vllm_mapper
+    assert mapper.apply_list(
+        [
+            "resampler.mlp.0.pre_norm.weight",
+            "resampler.mlp.0.mlp.0.weight",
+            "resampler.mlp.0.mlp.2.bias",
+            "vit_merger.linear_1.weight",
+            "vit_merger.layer_norm1.weight",
+            "vit_merger.layer_norm2.weight",
+            "vit_merger.mlp.fc1.weight",
+        ]
+    ) == [
+        "merger.mlp.0.pre_norm.weight",
+        "merger.mlp.0.linear_1.weight",
+        "merger.mlp.0.linear_2.bias",
+        "vit_merger.linear_1.weight",
+        "vit_merger.layer_norm1.weight",
+    ]
+
+
 def test_minicpmo5_5_mixed_audio_image(vllm_runner):
     """Audio before an image must not displace the visual embeddings."""
     model = _resolve_model("openbmb/MiniCPM-o-5_5")

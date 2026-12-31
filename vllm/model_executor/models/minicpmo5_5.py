@@ -113,6 +113,12 @@ class MiniCPMO5_5(
         orig_to_new_prefix={
             "llm.": "language_model.",
             "vpm.vit_merger.": "vit_merger.",
+            # The official AWQ and GPTQ checkpoints keep the legacy merger names
+            # and store two window merger modules that the model does not use.
+            "resampler.mlp.0.mlp.0.": "merger.mlp.0.linear_1.",
+            "resampler.mlp.0.mlp.2.": "merger.mlp.0.linear_2.",
+            "vit_merger.layer_norm2.": None,
+            "vit_merger.mlp.": None,
             "resampler.": "merger.",
             "tts.": None,
         }
