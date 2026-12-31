@@ -83,6 +83,16 @@ class HYV3ReasoningParser(BaseThinkingReasoningParser):
 
         return super().extract_content_ids(input_ids)
 
+    def count_reasoning_tokens(self, token_ids: Sequence[int]) -> int:
+        if self._identity_parser is not None:
+            return self._identity_parser.count_reasoning_tokens(token_ids)
+
+        start = 1 if (token_ids and token_ids[0] == self.start_token_id) else 0
+        for i in range(start, len(token_ids)):
+            if token_ids[i] == self.end_token_id:
+                return i - start
+        return len(token_ids) - start
+
     def extract_reasoning(
         self, model_output: str, request: "ChatCompletionRequest | ResponsesRequest"
     ) -> tuple[str | None, str | None]:
