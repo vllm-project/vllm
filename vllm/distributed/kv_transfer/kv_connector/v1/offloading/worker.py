@@ -54,6 +54,18 @@ class _LoadJob(NamedTuple):
     dst_spec: GPULoadStoreSpec
 
 
+class _LoadFence(NamedTuple):
+    job_ids: set[int]
+    done: threading.Event
+
+
+class _LoadReap(NamedTuple):
+    done: threading.Event
+
+
+_WAKE_LOAD_THREAD = object()
+
+
 def _supports_block_error_recovery(kv_cache_config: KVCacheConfig) -> bool:
     """Whether rewinding to failed block ids is safe for every group."""
     groups = kv_cache_config.kv_cache_groups
@@ -109,21 +121,19 @@ class OffloadingConnectorWorker:
         self._load_submit_error: BaseException | None = None
         # Job maps and completion metadata shared with the submit thread.
         self._connector_state_lock = threading.Lock()
-        # Load-direction calls into the offloading worker, including submit_load.
-        self._load_worker_lock = threading.Lock()
-        # Store-direction calls into the offloading worker, including submit_store.
-        # A call that touches both directions takes the load lock first.
+        # Store-direction calls, and worker methods that still touch store state.
         self._store_worker_lock = threading.Lock()
         self._load_submit_ready = threading.Event()
         self._load_submit_queue: queue.SimpleQueue[
-            OffloadingConnectorMetadata | None
+            OffloadingConnectorMetadata | _LoadReap | object | None
         ] = queue.SimpleQueue()
         self._load_submit_pending = 0
         self._load_submit_idle = threading.Event()
         self._load_submit_idle.set()
         # Load job ids queued for the submit thread and not yet submitted.
-        self._submitting_load_ids: set[int] = set()
-        self._load_submit_progress = threading.Condition(self._connector_state_lock)
+        self._unsubmitted_load_ids: set[int] = set()
+        self._load_submit_waiters: list[tuple[set[int], threading.Event]] = []
+        self._load_fence: _LoadFence | None = None
 
     def _init_worker(self, kv_caches: CanonicalKVCaches) -> None:
         self._kv_caches = kv_caches
@@ -275,8 +285,7 @@ class OffloadingConnectorWorker:
             with self._connector_state_lock:
                 flushed_loads = jobs_to_flush & self._load_jobs.keys()
             if flushed_loads:
-                with self._load_worker_lock:
-                    self.worker.make_compute_wait(flushed_loads)
+                self._fence_loads(flushed_loads)
             for job in flushed:
                 self._submit_store(job)
             if remaining := jobs_to_flush - flushed_loads:
@@ -342,30 +351,89 @@ class OffloadingConnectorWorker:
         if setup_failed:
             return
         while True:
-            metadata = self._load_submit_queue.get()
-            if metadata is None:
+            item = self._load_submit_queue.get()
+            if item is None:
+                self._run_load_fence()
                 return
+            if item is _WAKE_LOAD_THREAD:
+                self._notify_load_submit_waiters()
+                self._run_load_fence()
+                continue
+            if isinstance(item, _LoadReap):
+                try:
+                    self._stash_finished_loads()
+                except BaseException as error:
+                    self._load_submit_error = error
+                finally:
+                    item.done.set()
+                continue
+            assert isinstance(item, OffloadingConnectorMetadata)
             try:
-                self._submit_loads(metadata)
+                self._submit_loads(item)
             except BaseException as error:
                 self._load_submit_error = error
             finally:
                 with self._connector_state_lock:
-                    self._submitting_load_ids.difference_update(metadata.load_jobs)
-                    self._load_submit_progress.notify_all()
+                    self._unsubmitted_load_ids.difference_update(item.load_jobs)
                     self._load_submit_pending -= 1
                     if self._load_submit_pending == 0:
                         self._load_submit_idle.set()
+                self._notify_load_submit_waiters()
+                self._run_load_fence()
 
     def _wait_for_load_submit(self) -> None:
         self._load_submit_idle.wait()
         self._raise_load_submit_error()
 
     def _wait_for_flushed_load_submits(self, job_ids: set[int]) -> None:
-        with self._load_submit_progress:
-            while job_ids & self._submitting_load_ids:
-                self._load_submit_progress.wait()
+        done = threading.Event()
+        with self._connector_state_lock:
+            waiting = bool(job_ids & self._unsubmitted_load_ids)
+            if waiting:
+                self._load_submit_waiters.append((job_ids, done))
+        if waiting:
+            done.wait()
         self._raise_load_submit_error()
+
+    def _notify_load_submit_waiters(self) -> None:
+        with self._connector_state_lock:
+            pending = self._unsubmitted_load_ids
+            ready = [
+                waiter
+                for waiter in self._load_submit_waiters
+                if not (waiter[0] & pending)
+            ]
+            self._load_submit_waiters = [
+                waiter for waiter in self._load_submit_waiters if waiter[0] & pending
+            ]
+        for _, done in ready:
+            done.set()
+
+    def _fence_loads(self, job_ids: set[int]) -> None:
+        fence = _LoadFence(job_ids, threading.Event())
+        with self._connector_state_lock:
+            self._load_fence = fence
+        self._ensure_load_submit_thread()
+        self._load_submit_queue.put(_WAKE_LOAD_THREAD)
+        fence.done.wait()
+        self._raise_load_submit_error()
+
+    def _run_load_fence(self) -> None:
+        assert self.worker is not None
+        with self._connector_state_lock:
+            fence = self._load_fence
+            if fence is None or fence.job_ids & self._unsubmitted_load_ids:
+                return
+            active = fence.job_ids & self._load_jobs.keys()
+            self._load_fence = None
+        try:
+            if active:
+                # make_compute_wait still looks up store jobs on some backends.
+                with self._store_worker_lock:
+                    self.worker.make_compute_wait(active)
+                self._stash_finished_loads()
+        finally:
+            fence.done.set()
 
     def _stop_load_submit_thread(self) -> None:
         thread = self._load_submit_thread
@@ -376,18 +444,19 @@ class OffloadingConnectorWorker:
         self._load_submit_thread = None
 
     def submit_loads_in_background(self, metadata: OffloadingConnectorMetadata) -> None:
-        """Queue async loads for the submit thread. Sync loads stay inline."""
+        """Queue loads for the submit thread. Sync loads wait until submitted."""
         self._raise_load_submit_error()
-        if any(entry.sync for entry in metadata.load_jobs.values()):
+        sync = any(entry.sync for entry in metadata.load_jobs.values())
+        if sync:
             self._wait_for_load_submit()
-            self._submit_loads(metadata)
-            return
         self._ensure_load_submit_thread()
         with self._connector_state_lock:
-            self._submitting_load_ids.update(metadata.load_jobs)
+            self._unsubmitted_load_ids.update(metadata.load_jobs)
             self._load_submit_pending += 1
             self._load_submit_idle.clear()
         self._load_submit_queue.put(metadata)
+        if sync:
+            self._wait_for_load_submit()
 
     def _submit_loads(self, metadata: OffloadingConnectorMetadata) -> None:
         assert self.worker is not None
@@ -400,17 +469,17 @@ class OffloadingConnectorWorker:
                 self._load_jobs[job_id] = load
             if entry.sync:
                 sync_job_ids.add(job_id)
-            with self._load_worker_lock:
-                success = self.worker.submit_load(
-                    job_id,
-                    entry.src_spec,
-                    device_ptrs,
-                    expedited=entry.sync,
-                )
-                self._stash_finished_loads()
+            success = self.worker.submit_load(
+                job_id,
+                entry.src_spec,
+                device_ptrs,
+                expedited=entry.sync,
+            )
+            self._stash_finished_loads()
             with self._connector_state_lock:
-                self._submitting_load_ids.discard(job_id)
-                self._load_submit_progress.notify_all()
+                self._unsubmitted_load_ids.discard(job_id)
+            self._notify_load_submit_waiters()
+            self._run_load_fence()
             if success:
                 continue
             with self._connector_state_lock:
@@ -419,7 +488,8 @@ class OffloadingConnectorWorker:
                 req_id = self._finish_failed_load(job_id, load)
                 self._rejected_loads[req_id] = load
         if sync_job_ids:
-            with self._load_worker_lock, self._store_worker_lock:
+            # wait() still looks up store jobs on some backends.
+            with self._store_worker_lock:
                 self.worker.wait(sync_job_ids)
 
     def prepare_store_kv(self, metadata: OffloadingConnectorMetadata):
@@ -450,6 +520,7 @@ class OffloadingConnectorWorker:
         """
         assert self.worker is not None
         self._raise_load_submit_error()
+        self._reap_idle_loads()
         with self._connector_state_lock:
             finished_recving: set[str] = set()
             for req_id, load in self._rejected_loads.items():
@@ -462,25 +533,33 @@ class OffloadingConnectorWorker:
                     self._failed_recving.add(req_id)
                 finished_recving.add(req_id)
             self._rejected_loads.clear()
-            transfer_results = self._finished_load_results
+            load_results = self._finished_load_results
             self._finished_load_results = []
-        self._apply_transfer_results(transfer_results, finished_recving)
+        self._apply_transfer_results(load_results, finished_recving)
         if self._store_worker_lock.acquire(blocking=False):
             try:
-                transfer_results = self.worker.get_finished_stores()
+                store_results = self.worker.get_finished_stores()
             finally:
                 self._store_worker_lock.release()
-            self._apply_transfer_results(transfer_results, finished_recving)
-        if self._load_worker_lock.acquire(blocking=False):
-            try:
-                transfer_results = self.worker.get_finished_loads()
-            finally:
-                self._load_worker_lock.release()
-            self._apply_transfer_results(transfer_results, finished_recving)
+            self._apply_transfer_results(store_results, finished_recving)
         return set(), finished_recving
 
+    def _reap_idle_loads(self) -> None:
+        """Ask the submit thread to poll loads, unless a submit is in flight."""
+        thread = self._load_submit_thread
+        if thread is None or not thread.is_alive():
+            return
+        with self._connector_state_lock:
+            idle = self._load_submit_pending == 0
+        if not idle:
+            return
+        reap = _LoadReap(threading.Event())
+        self._load_submit_queue.put(reap)
+        reap.done.wait()
+        self._raise_load_submit_error()
+
     def _stash_finished_loads(self) -> None:
-        """Poll load completions while the caller holds the load lock."""
+        """Poll load completions on the submit thread."""
         assert self.worker is not None
         transfer_results = self.worker.get_finished_loads()
         if not transfer_results:

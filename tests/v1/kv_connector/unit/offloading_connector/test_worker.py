@@ -440,8 +440,8 @@ def test_async_load_submit_get_finished_does_not_join():
 def test_get_finished_reports_load_reaped_before_later_submit():
     """A finished load must be reported while the next submit_load is blocked.
 
-    The submit thread polls after each job. get_finished cannot take the load
-    lock during the next submit, so it has to return that earlier completion.
+    The submit thread polls after each job. get_finished returns that earlier
+    completion without waiting for the in-flight submit.
     """
     worker, _ = _make_worker(
         KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
