@@ -106,8 +106,6 @@ class MiniCPMO5_5(
     MiniCPMV4_7ForConditionalGeneration,
     Qwen3_5_MoeMixtureOfExperts,
 ):
-    # The omni processor uses norm_mean/norm_std, which the device path ignores.
-    supports_mm_device_do_normalize = False
     packed_modules_mapping = MiniCPMV4_7ForConditionalGeneration.packed_modules_mapping
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
