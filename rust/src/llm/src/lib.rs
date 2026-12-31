@@ -37,7 +37,7 @@ pub use error::{Error, Result};
 pub use fingerprint::LlmFingerprint;
 pub use output::{
     CollectedGenerateOutput, FinishReason, GenerateOutput, GenerateOutputStream,
-    GenerateOutputStreamExt, GeneratePromptInfo, PromptCacheUsage, TokenUsage,
+    GenerateOutputStreamExt, GeneratePromptInfo, PromptCacheUsage, SpecDecodeChunks, TokenUsage,
 };
 pub use request::{EncodedImage, GenerateRequest, MmInputFormat, MmInputs, StopStrings};
 pub use request_metrics::{RequestTimestamps, current_unix_timestamp_secs};

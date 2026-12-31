@@ -32,8 +32,8 @@ from vllm.v1.worker.utils import allocate_kv_cache
 
 DEVICE = torch.device(current_platform.device_type)
 requires_vmm_device = pytest.mark.skipif(
-    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
-    reason="requires CUDA or XPU",
+    current_platform.get_vmm_driver_cls() is None,
+    reason="requires a platform with a VMM driver",
 )
 
 
@@ -485,19 +485,18 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
     assert measure() == 0
 
 
-@requires_vmm_device
 def test_freeing_the_cache_lifts_the_torch_memory_cap(monkeypatch):
     """The process may start another engine, which must not inherit the cap."""
     fractions: list[float] = []
     monkeypatch.setattr(
         torch.accelerator, "get_memory_info", lambda *args: (0, 100 << 30)
     )
-    device_module = torch.xpu if current_platform.is_xpu() else torch.cuda
-    monkeypatch.setattr(
-        device_module,
-        "set_per_process_memory_fraction",
-        lambda fraction, device: fractions.append(fraction),
+    device_module = SimpleNamespace(
+        set_per_process_memory_fraction=lambda fraction, device: fractions.append(
+            fraction
+        )
     )
+    monkeypatch.setattr(torch, "get_device_module", {DEVICE: device_module}.__getitem__)
     kv_cache = object.__new__(ExtensibleKVCache)
     kv_cache.buffer = SimpleNamespace(device=DEVICE, free=lambda: None)
     kv_cache.num_committed_blocks = 2
