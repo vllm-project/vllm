@@ -47,6 +47,15 @@ DEFAULT_MAX_THREADS = 400
 
 
 @dataclass(slots=True)
+class FileIOResult:
+    """Start and end in time.perf_counter() seconds and bytes transferred."""
+
+    start: float
+    end: float
+    num_bytes: int
+
+
+@dataclass(slots=True)
 class _Transfer:
     job_id: int
     completions: list[IOCompletion]
@@ -119,7 +128,13 @@ class FSOffloadingWorker(OffloadingWorker):
                 backend stream. Never wait on it on the calling thread.
 
         Returns:
-            IOCompletions whose completion signals the I/O is done.
+            IOCompletions that signal when I/O is done. Each completion's
+            result() may return a FileIOResult measured after ready_event.
+            If all completions return FileIOResult, the job spans the earliest
+            start to the latest end and sums the bytes transferred. Otherwise,
+            the job uses the submitted byte count and the time from submission
+            end to completion polling. Skipped files report zero bytes.
+            Writes that lose a rename race still count.
 
         """
 
@@ -169,18 +184,29 @@ class FSOffloadingWorker(OffloadingWorker):
         for job_id, t in self._transfers.items():
             if all(c.done() for c in t.completions):
                 success = True
+                file_results: list[FileIOResult] = []
                 for c in t.completions:
                     try:
-                        c.result()
+                        result = c.result()
                     except Exception:
                         logger.exception("I/O failed for job %d", job_id)
                         success = False
-                elapsed = time.perf_counter() - t.start_time
+                        continue
+                    if isinstance(result, FileIOResult):
+                        file_results.append(result)
+                if file_results and len(file_results) == len(t.completions):
+                    start = min(r.start for r in file_results)
+                    end = max(r.end for r in file_results)
+                    elapsed = end - start
+                    num_bytes = sum(r.num_bytes for r in file_results)
+                else:
+                    elapsed = time.perf_counter() - t.start_time
+                    num_bytes = t.num_bytes
                 results.append(
                     TransferResult(
                         job_id=t.job_id,
                         success=success,
-                        transfer_size=t.num_bytes,
+                        transfer_size=num_bytes,
                         transfer_time=elapsed,
                     )
                 )
@@ -303,19 +329,20 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
         self._pool = ThreadPoolExecutor(max_workers=max_io_threads, initializer=_init)
 
     @abstractmethod
-    def write_block(self, file_path: str, ops: list[FileOp]) -> None:
-        """Write device data to a file."""
+    def write_block(self, file_path: str, ops: list[FileOp]) -> int:
+        """Return the bytes written, or zero if the file was skipped."""
 
     @abstractmethod
     def read_block(self, file_path: str, ops: list[FileOp]) -> None:
         """Read file data into device memory."""
 
-    def _load_block(self, file_path: str, ops: list[FileOp]) -> None:
+    def _load_block(self, file_path: str, ops: list[FileOp]) -> int:
         try:
             self.read_block(file_path, ops)
         except Exception:
             self._remove_if_short(file_path, ops)
             raise
+        return sum(op.size_bytes for op in ops)
 
     def _remove_if_short(self, file_path: str, ops: list[FileOp]) -> None:
         """Remove the file if it ends before the last byte ops need.
@@ -347,9 +374,11 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
             fn,
             path: str,
             ops: list[FileOp],
-        ):
+        ) -> FileIOResult:
             event.synchronize()
-            return fn(path, ops)
+            start = time.perf_counter()
+            num_bytes = fn(path, ops)
+            return FileIOResult(start, time.perf_counter(), num_bytes)
 
         return [
             self._pool.submit(_do_io, ready_event, io_fn, path, ops)
@@ -483,12 +512,12 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
                     os.remove(path)
         logger.info("%s: direct path verified (compat disabled)", self.api_name)
 
-    def write_block(self, file_path: str, ops: list[FileOp]) -> None:
+    def write_block(self, file_path: str, ops: list[FileOp]) -> int:
         """Write to a temp file, then atomically rename it into place, so
         readers never see a partially written file."""
         # File names are content hashes: an existing file holds this block.
         if os.path.exists(file_path):
-            return
+            return 0
         os.makedirs(os.path.dirname(file_path), exist_ok=True)
         tmp_path = f"{file_path}_{uuid.uuid4().hex}.tmp"
         try:
@@ -510,6 +539,7 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
                     "Failed to remove temp file %s: %s", tmp_path, cleanup_exc
                 )
             raise
+        return sum(op.size_bytes for op in ops)
 
     def read_block(self, file_path: str, ops: list[FileOp]) -> None:
         with self._open(file_path, os.O_RDONLY) as handle:

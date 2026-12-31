@@ -35,6 +35,7 @@ from vllm.multimodal.inputs import (
     MultiModalSharedField,
 )
 from vllm.renderers.hf import HfRenderer
+from vllm.tokenizers.hf import get_cached_tokenizer
 from vllm.utils.jit_monitor import numba_workqueue_threading_layer
 from vllm.utils.torch_utils import set_default_torch_num_threads
 
@@ -93,7 +94,7 @@ def renderer(request):
         num_additional_image_tokens=1,
         vision_feature_select_strategy="default",
     ).save_pretrained(config.model_config.model)
-    renderer = HfRenderer(config, tokenizer=tokenizer)
+    renderer = HfRenderer(config, tokenizer=get_cached_tokenizer(tokenizer))
     try:
         yield renderer
     finally:
