@@ -416,6 +416,7 @@ def _fused_ep8_load(draft=False, **options):
             _capacities=[1024],
             fuse_shared_expert=False,
             swiglu_limit=akr_routes.SWIGLU_LIMIT,
+            quant="a8w4",
             prefix=f"model.layers.{i}.ffn.experts",
             hidden_size=H,
             intermediate_size=2304,
