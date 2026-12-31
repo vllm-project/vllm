@@ -1506,6 +1506,7 @@ _BATCH_INVARIANT_MOE_CONFIGS: dict[
         64, 128, 128, 4, 4
     ),
     ("hopper", "fp8_w8a8", (128, 128), 128, 768, 2048): _MoEConfig(64, 128, 128, 4, 3),
+    ("sm120", "fp8_w8a8", (128, 128), 128, 768, 2048): _MoEConfig(64, 64, 128, 4, 3),
 }
 
 # Shapes without a tuned entry keep this fixed config.
