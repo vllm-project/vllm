@@ -302,6 +302,8 @@ def test_lite_pcp_owner_and_cache(vllm_runner, monkeypatch):
             # One idle decode rank, then staggered prefills and rotated owners.
             results = _generate(llm, [single])
             results.extend(_generate(llm, batch))
+            # One uncached token per request, with a different PCP owner for each.
+            results.extend(_generate(llm, [single, batch[1]], cached=256))
             results.extend(_generate(llm, batch[1:] + batch[:1]))
             results.extend(_generate(llm, [cold], cached=0))
             results.extend(_generate(llm, [hot], cached=512))
