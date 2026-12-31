@@ -2705,7 +2705,6 @@ class TieringOffloadingManager(OffloadingManager):
             state.pending_commit = None
             state.commit_pins.clear()
             state.restart_promotion_attempts()
-        self._promotion_failed_requests.clear()
         self._metrics.assert_idle()
 
         finished_req_ids = []

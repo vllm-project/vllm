@@ -2212,7 +2212,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return self._window_group_ids
         blocks_per_chunk = self.config.blocks_per_chunk
         loadable: list[int] = []
-        for group_config, _, hit_start_chunk in self._load_ranges(req_status, hit_end):
+        for group_config, _, hit_start_chunk in self._load_ranges(
+            req_status.group_states,
+            req_status.req.num_tokens,
+            hit_end,
+            req_status.num_locally_computed_tokens,
+        ):
             if not issubclass(group_config.manager_cls, SlidingWindowManager):
                 continue
             tpb = group_config.tokens_per_block
