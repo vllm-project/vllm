@@ -18,8 +18,9 @@ from tests.models.hy_v4_flash.test_rocm_modules import (
     _assert_indexer_rows,
     _assert_pool_matches_reference,
     _IndexerHarness,
-    requires_rocm_gfx950,
+    requires_rocm_indexpool,
 )
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 
 DEVICE = "cuda"
@@ -65,7 +66,7 @@ def _positions(count, three_axis):
     return torch.randint(0, 24576, shape, device=DEVICE)
 
 
-@requires_rocm_gfx950
+@requires_rocm_indexpool
 @pytest.mark.parametrize("tokens", [1, 37, 300])
 @pytest.mark.parametrize("heads", [16, 4], ids=["h16", "h4-padded"])
 @pytest.mark.parametrize("three_axis", [True, False], ids=["mrope", "1d"])
@@ -104,7 +105,8 @@ def test_quantize_query_matches_eager_chain(tokens, heads, three_axis):
     expected_quant, scale = _fwht_quantize_reference(rotated)
     expected_weights = head_weights[:tokens].float() * (heads**-0.5 * _DIM**-0.5)
     expected_weights = expected_weights * scale.reshape(tokens, heads)
-    assert quant.shape == (tokens, padded, _DIM) and quant.dtype == torch.float8_e4m3fn
+    assert quant.shape == (tokens, padded, _DIM)
+    assert quant.dtype == current_platform.fp8_dtype()
     assert torch.equal(
         quant[:, :heads].reshape(-1, _DIM).view(torch.uint8),
         expected_quant.view(torch.uint8),
@@ -139,7 +141,7 @@ def _pool_inputs(slots, three_axis):
     }
 
 
-@requires_rocm_gfx950
+@requires_rocm_indexpool
 @pytest.mark.parametrize("slots", [0, 1, 29])
 @pytest.mark.parametrize("three_axis", [True, False], ids=["mrope", "1d"])
 def test_pool_quantize_write_matches_eager_chain(slots, three_axis):
@@ -190,7 +192,7 @@ def test_pool_quantize_write_matches_eager_chain(slots, three_axis):
     torch.testing.assert_close(state["cache"], expected, rtol=0, atol=0)
 
 
-@requires_rocm_gfx950
+@requires_rocm_indexpool
 def test_pool_quantize_write_compiles_once():
     """The slot count and position stride follow the prefill length: a new
     value, 1 and multiples of 16 included, must not compile a new variant."""
@@ -222,7 +224,7 @@ def test_pool_quantize_write_compiles_once():
     assert len(set(variants)) == 1, variants
 
 
-@requires_rocm_gfx950
+@requires_rocm_indexpool
 def test_pool_write_replays_under_cuda_graph():
     """The ROCm IndexPool write path (prepare, project, pool-quantize-write,
     retain tails) captured for a decode batch replays new inputs bitwise
@@ -305,13 +307,13 @@ def test_pool_write_replays_under_cuda_graph():
         assert torch.equal(static["tail"], fresh["tail"])
 
 
-@requires_rocm_gfx950
+@requires_rocm_indexpool
 def test_compressed_indexer_eager_chain_matches_reference(
     dist_init, default_vllm_config, workspace_init
 ):
-    """With the fused kernels off, as on a GPU other than gfx950, the indexer
-    selects the reference top groups and leaves reference FP8 keys in the pool
-    over the same multi-step batches."""
+    """With the fused kernels off, as on GPUs other than gfx942 and gfx950,
+    the indexer selects the reference top groups and leaves reference FP8 keys
+    in the pool over the same multi-step batches."""
     harness = _IndexerHarness(4, group_topk=6, three_axis=True)
     assert harness.module.fused
     harness.module.fused = False

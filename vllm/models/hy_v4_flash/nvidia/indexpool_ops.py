@@ -11,6 +11,7 @@ from typing import Any
 import torch
 
 from vllm.model_executor.layers.indexer_topk import SparseIndexerTopk
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.math_utils import round_up
 
@@ -70,7 +71,9 @@ def _rope_frequency(
 
 
 @triton.jit
-def _rotate_fwht_quantize(a0, a1, even, odd, frequency, BM: tl.constexpr):
+def _rotate_fwht_quantize(
+    a0, a1, even, odd, frequency, BM: tl.constexpr, FNUZ: tl.constexpr
+):
     """RoPE the last 64 lanes, then FWHT and power-of-two FP8 quantize.
 
     Inputs are fp32 holding BF16 values: `a0`/`a1` are lanes 0..63 and
@@ -97,13 +100,16 @@ def _rotate_fwht_quantize(a0, a1, even, odd, frequency, BM: tl.constexpr):
         tl.maximum(tl.max(tl.abs(y0), 1), tl.max(tl.abs(y1), 1)),
         tl.maximum(tl.max(tl.abs(y2), 1), tl.max(tl.abs(y3), 1)),
     )
-    ratio = tl.div_rn(tl.maximum(amax, 1e-4), 448.0)
+    # gfx942 stores e4m3fnuz, whose largest finite value is 240.
+    fp8_max: tl.constexpr = 240.0 if FNUZ else 448.0
+    fp8: tl.constexpr = tl.float8e4b8 if FNUZ else tl.float8e4nv
+    ratio = tl.div_rn(tl.maximum(amax, 1e-4), fp8_max)
     scale = tldevice.exp2(tldevice.ceil(tldevice.log2(ratio)))
     inverse = (1.0 / scale)[:, None]
-    q0 = tl.clamp(y0 * inverse, -448.0, 448.0).to(tl.float8e4nv)
-    q1 = tl.clamp(y1 * inverse, -448.0, 448.0).to(tl.float8e4nv)
-    q2 = tl.clamp(y2 * inverse, -448.0, 448.0).to(tl.float8e4nv)
-    q3 = tl.clamp(y3 * inverse, -448.0, 448.0).to(tl.float8e4nv)
+    q0 = tl.clamp(y0 * inverse, -fp8_max, fp8_max).to(fp8)
+    q1 = tl.clamp(y1 * inverse, -fp8_max, fp8_max).to(fp8)
+    q2 = tl.clamp(y2 * inverse, -fp8_max, fp8_max).to(fp8)
+    q3 = tl.clamp(y3 * inverse, -fp8_max, fp8_max).to(fp8)
     return q0, q1, q2, q3, scale
 
 
@@ -148,6 +154,7 @@ def _quantize_query_kernel(
     S1: tl.constexpr,
     S2: tl.constexpr,
     BM: tl.constexpr,
+    FNUZ: tl.constexpr,
 ):
     row = tl.program_id(0) * BM + tl.arange(0, BM)
     token = row // PADDED_HEADS
@@ -165,7 +172,9 @@ def _quantize_query_kernel(
     frequency = _rope_frequency(
         Pos, Inv, token, live, POS_PLANE, POS_STRIDE, THREE, INTERLEAVED, S0, S1, S2
     )
-    q0, q1, q2, q3, scale = _rotate_fwht_quantize(a0, a1, even, odd, frequency, BM)
+    q0, q1, q2, q3, scale = _rotate_fwht_quantize(
+        a0, a1, even, odd, frequency, BM, FNUZ
+    )
     _store_quant(Quant, row.to(tl.int64) * 128, q0, q1, q2, q3, in_bounds)
     weight = tl.load(HeadWeights + token * HEAD_WEIGHT_TOKEN + head, live, 0)
     weight = weight.to(tl.float32) * WEIGHT_SCALE * scale
@@ -226,6 +235,7 @@ def _pool_quantize_write_kernel(
     S1: tl.constexpr,
     S2: tl.constexpr,
     BM: tl.constexpr,
+    FNUZ: tl.constexpr,
 ):
     slot = tl.program_id(0) * BM + tl.arange(0, BM)
     in_bounds = slot < slots
@@ -262,6 +272,7 @@ def _pool_quantize_write_kernel(
         odd.to(tl.float32),
         frequency,
         BM,
+        FNUZ,
     )
 
     group = tl.load(Groups + slot64, live, 0).to(tl.int64)
@@ -338,7 +349,9 @@ def quantize_query(
     assert dim == INDEX_DIM and query.stride(2) == 1 and query.stride(1) == dim
     assert head_weights.stride(-1) == 1
     quant = torch.empty(
-        (tokens, padded_heads, dim), dtype=torch.float8_e4m3fn, device=query.device
+        (tokens, padded_heads, dim),
+        dtype=current_platform.fp8_dtype(),
+        device=query.device,
     )
     weights = torch.empty(
         (tokens, padded_heads), dtype=torch.float32, device=query.device
@@ -359,6 +372,7 @@ def quantize_query(
             PADDED_HEADS=padded_heads,
             WEIGHT_SCALE=heads**-0.5 * INDEX_DIM**-0.5,
             BM=block,
+            FNUZ=current_platform.is_fp8_fnuz(),
             enable_fp_fusion=False,
             **_rope_arguments(positions, parameters, query.device, inverse),
         )
@@ -427,6 +441,7 @@ def pool_quantize_write(
         EPS=eps,
         MX=mx_scales,
         BM=block,
+        FNUZ=current_platform.is_fp8_fnuz(),
         enable_fp_fusion=False,
         **_rope_arguments(positions, parameters, projection.device, inverse),
     )

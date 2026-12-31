@@ -49,11 +49,11 @@ class FlashCompressedIndexer(nn.Module):
             else None,
             persistent=False,
         )
-        from vllm.platforms.rocm import on_gfx950
+        from vllm.platforms.rocm import on_gfx942, on_gfx950
 
-        # The fused kernels write OCP FP8, rotate the last 64 lanes and are
-        # validated on gfx950 only.
-        self.fused = on_gfx950()
+        # The fused kernels write the platform's FP8 (e4m3fnuz on gfx942),
+        # rotate the last 64 lanes and are validated on gfx942 and gfx950.
+        self.fused = on_gfx942() or on_gfx950()
         self.eps = config.rms_norm_eps
         self.topk_indices_buffer = topk_indices_buffer
         self.max_model_len = vllm_config.model_config.max_model_len
