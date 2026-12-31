@@ -37,9 +37,11 @@ from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
 from vllm.distributed.ec_transfer.ec_connector.utils import (
     PlaceholderMetadataResolver,
     collect_ec_item_metadata,
+    make_ec_unavailable_error,
 )
 from vllm.logger import init_logger
 from vllm.multimodal.inputs import MultiModalKwargsItem, nested_tensors_equal
+from vllm.outputs import RequestError
 from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
@@ -175,9 +177,10 @@ class ECCPUScheduler:
         self._capacity_fallbacks: dict[Request, dict[str, tuple[int, int]]] = {}
         # Per-request clocks survive retries and are cleared on completion.
         self._deferred_since: dict[str, dict[str, float]] = {}
-        # Requests needing a remote encoding that will not arrive. Drained by
-        # take_unavailable_requests(); the scheduler aborts them.
-        self._unrecoverable: set[str] = set()
+        # Requests needing a remote encoding that will not arrive, mapped to
+        # their ordered missing mm_hashes. Drained by take_unavailable_requests()
+        # / take_unavailable_request_errors(); the scheduler aborts them.
+        self._unrecoverable: dict[str, list[str]] = {}
         self._peer_host: str | None = None
         self._peer_port: int | None = None
         dtype = vllm_config.model_config.dtype
@@ -455,13 +458,23 @@ class ECCPUScheduler:
     def requires_encoder_cache_readmission(
         self, request: "Request", input_id: int
     ) -> bool:
-        identifier = request.mm_features[input_id].identifier
+        feature = request.mm_features[input_id]
+        identifier = feature.identifier
         return (
             self._nixl_enabled
             and self._is_consumer
-            and self._remote_announcement(request, identifier) is not None
+            and (
+                self._remote_announcement(request, identifier) is not None
+                or not self._metadata_resolver.has_encoder_input(feature)
+            )
             and not self.has_cache_item(identifier)
         )
+
+    def _poll_once_per_batch(self) -> None:
+        if self._first_in_batch:
+            self._first_in_batch = False
+            if self._is_consumer:
+                self._poll_step()
 
     def ensure_cache_available(
         self,
@@ -482,12 +495,9 @@ class ECCPUScheduler:
 
         if not self._nixl_enabled:
             return True  # Local saves are checked per input during scheduling.
-        first = self._first_in_batch
-        self._first_in_batch = False
+        self._poll_once_per_batch()
         if not self._is_consumer:
             return True
-        if first:
-            self._poll_step()
         return self._nixl_consumer_admit(request, num_computed_tokens)
 
     def _nixl_consumer_admit(
@@ -506,10 +516,57 @@ class ECCPUScheduler:
             item is pending or the request must be aborted.
 
         """
+        missing_unannounced: list[str] = []
+        local_unannounced_hashes: set[str] = set()
+        unannounced_pending = False
+        for input_id, feature in enumerate(request.mm_features):
+            pos = feature.mm_position
+            if pos.offset + pos.length <= num_computed_tokens:
+                continue
+            if feature.modality == "prompt_embeds":
+                continue
+            mm_hash = feature.identifier
+            if self._remote_announcement(request, mm_hash) is not None:
+                continue
+            if self._runner_has_encoding(request, input_id):
+                continue
+            entry = self._cache.get(mm_hash)
+            if entry is not None and entry.ready:
+                continue
+            if self._metadata_resolver.has_encoder_input(feature):
+                local_unannounced_hashes.add(mm_hash)
+                continue
+            if mm_hash in local_unannounced_hashes:
+                continue
+            if (entry is None or not entry.stale) and (
+                (
+                    mm_hash in self._in_flight
+                    and bool(self._in_flight_readers.get(mm_hash))
+                )
+                or (
+                    entry is not None
+                    and mm_hash not in self._in_flight
+                    and mm_hash not in self._quarantined_blocks
+                )
+            ):
+                unannounced_pending = True
+            elif mm_hash not in missing_unannounced:
+                missing_unannounced.append(mm_hash)
+        if missing_unannounced:
+            for mm_hash in missing_unannounced:
+                self._record_unavailable(request.request_id, mm_hash)
+            self._release_admission(request)
+            logger.debug(
+                "EC consumer: request %s missing unannounced layout-only encodings %s",
+                request.request_id,
+                missing_unannounced,
+            )
+            return False
+
         if not request.ec_transfer_params:
             self._capacity_fallbacks.pop(request, None)
             self._release_admission(request)
-            return True
+            return not unannounced_pending
         fallbacks = self._capacity_fallbacks.get(request)
         if fallbacks is not None:
             for mm_hash, (start, end) in tuple(fallbacks.items()):
@@ -524,7 +581,7 @@ class ECCPUScheduler:
 
         fallbacks = self._capacity_fallbacks.get(request)
         now = time.monotonic()
-        pending = False
+        pending = unannounced_pending
         for input_id, feature in enumerate(request.mm_features):
             if fallbacks is not None and feature.identifier in fallbacks:
                 continue
@@ -546,6 +603,7 @@ class ECCPUScheduler:
         now = time.monotonic()
         fallbacks = self._capacity_fallbacks.get(request)
         required: dict[str, int] = {}
+        failed = False
         for input_id, feature in enumerate(request.mm_features):
             pos = feature.mm_position
             mm_hash = feature.identifier
@@ -555,6 +613,12 @@ class ECCPUScheduler:
                 continue
             remote = self._remote_announcement(request, mm_hash)
             if remote is None:
+                if not self._metadata_resolver.has_encoder_input(
+                    feature
+                ) and not self._runner_has_encoding(request, input_id):
+                    entry = self._cache.get(mm_hash)
+                    if entry is not None and entry.ready:
+                        required[mm_hash] = len(entry.block_ids)
                 continue
             if self._runner_has_encoding(request, input_id):
                 self._clear_remote_wait(request.request_id, mm_hash)
@@ -580,8 +644,10 @@ class ECCPUScheduler:
                     required[mm_hash] = size // self._region.block_size_bytes
             except _RemoteUnavailable as error:
                 if not self._fail_or_fallback(request, feature, str(error)):
-                    self._release_admission(request)
-                    return False
+                    failed = True
+        if failed:
+            self._release_admission(request)
+            return False
 
         capacity = self._region.num_blocks
         required_blocks = sum(required.values())
@@ -950,6 +1016,15 @@ class ECCPUScheduler:
             raise _RemoteUnavailable("the announced size was wrong")
         return size, (shape[0], shape[1])
 
+    def _record_unavailable(self, request_id: str, mm_hash: str | None = None) -> None:
+        hashes = self._unrecoverable.get(request_id)
+        if hashes is None:
+            self._record_counter(ECCPUMetricName.UNAVAILABLE_REQUESTS)
+            hashes = []
+            self._unrecoverable[request_id] = hashes
+        if mm_hash is not None and mm_hash not in hashes:
+            hashes.append(mm_hash)
+
     def _fail_or_fallback(
         self, request: "Request", feature: "MultiModalFeatureSpec", why: str
     ) -> bool:
@@ -977,9 +1052,7 @@ class ECCPUScheduler:
                 why,
             )
             return True
-        if request.request_id not in self._unrecoverable:
-            self._record_counter(ECCPUMetricName.UNAVAILABLE_REQUESTS)
-        self._unrecoverable.add(request.request_id)
+        self._record_unavailable(request.request_id, mm_hash)
         logger.error(
             "EC consumer: request %s needs remote encoding mm_hash=%s but %s. "
             "No local model input is available; failing the request.",
@@ -996,11 +1069,18 @@ class ECCPUScheduler:
         Requests that can fall back to local input are not included, and each
         recorded failure is returned only once.
         """
+        return set(self.take_unavailable_request_errors())
+
+    def take_unavailable_request_errors(self) -> dict[str, RequestError]:
+        """Return and clear structured retryable errors for unavailable requests."""
         if not self._unrecoverable:
-            return set()
+            return {}
         failed = self._unrecoverable
-        self._unrecoverable = set()
-        return failed
+        self._unrecoverable = {}
+        return {
+            req_id: make_ec_unavailable_error(hashes)
+            for req_id, hashes in failed.items()
+        }
 
     def _start_xfer(
         self,
@@ -1465,6 +1545,7 @@ class ECCPUScheduler:
         self._fallback_inputs.clear()
         self._capacity_fallbacks.clear()
         self._waiting_kv_lookup_blocked.clear()
+        self._unrecoverable.clear()
         self.set_waiting_lora_blocked(None)
         self._cache.reset()
         # Publication pins have no in-flight copy to protect after invalidation.
@@ -1488,6 +1569,7 @@ class ECCPUScheduler:
         self._pending_loads.clear()
         self._load_acks.clear()
         self._deferred_since.clear()
+        self._unrecoverable.clear()
 
         self._is_producer = False
         self._is_consumer = False

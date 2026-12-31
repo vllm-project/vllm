@@ -389,19 +389,22 @@ def test_mixed_video_embeds_only_wait_for_missing_tensors(ec, metadata_only):
 
     ec.sched.on_new_request(req)
     assert not ec.sched.ensure_cache_available(req, 0)
+    if metadata_only:
+        # An omitted layout-only item has no local tensors and no scheduled push,
+        # so fail fast with ec_unavailable instead of waiting on a phantom push.
+        assert ec.sched.take_unavailable_request_errors()["r"].missing_hashes == (
+            "video",
+        )
+        assert ec.sched._transfers.get("r:0") is None
+        return
     ec.push("t", "image")
     assert not ec.sched.ensure_cache_available(req, 0)
     ec.step()
-    assert ec.sched.ensure_cache_available(req, 0) is (not metadata_only)
-    record = ec.sched._transfers.get("r:0")
-    if metadata_only:
-        assert record is not None
-        assert record.state is SchedulerTransferState.WAITING_EVENT
-    else:
-        assert record is None
-        ec.sched.update_state_after_free(req, 0)
-        ec.sched.request_finished(req)
-        assert ec.sched._unresolved_transfer_ids == 0
+    assert ec.sched.ensure_cache_available(req, 0)
+    assert ec.sched._transfers.get("r:0") is None
+    ec.sched.update_state_after_free(req, 0)
+    ec.sched.request_finished(req)
+    assert ec.sched._unresolved_transfer_ids == 0
 
 
 def test_mismatched_video_hash_keeps_wait_and_warning(ec):
@@ -422,6 +425,39 @@ def test_mismatched_video_hash_keeps_wait_and_warning(ec):
     assert ec.sched._unresolved_transfer_ids == 1
     ec.sched.request_finished(req)
     assert ec.sched._unresolved_transfer_ids == 2
+
+
+def test_partial_ec_items_duplicate_cold_occurrences_reclaim_all_slots(ec):
+    """Duplicate cold items after omitted warm items track and reclaim every push."""
+    req = _request(
+        "r-dup", ("A", "unused-a"), ("B", "unused-b"), ("C", "t0"), ("C", "t1")
+    )
+    req.ec_transfer_params = {
+        "ec_items": [
+            {"mm_hash": "C", "transfer_id": "t0"},
+            {"mm_hash": "C", "transfer_id": "t1"},
+        ]
+    }
+    ec.sched._local_cache.update({"A", "B"})
+    ec.sched.on_new_request(req)
+    assert ("t0", "C") in ec.sched._push_users
+    assert ("t1", "C") in ec.sched._push_users
+
+    # Fill the entire 2-slot receive buffer with both duplicate cold pushes.
+    ec.push("t0", "C")
+    ec.push("t1", "C")
+    assert ec.reserve("t-extra", "D") is None
+
+    # Aborting before scheduling must cancel and release BOTH t0 and t1 slots.
+    ec.sched.request_finished(req)
+    assert set(ec.sched._pending_cancels) == {"t0", "t1"}
+    for fut in list(ec.sched._pending_cancels.values()):
+        fut.result(timeout=5)
+    ec.step()
+    ec.push("t2", "D")
+    ec.push("t3", "E")
+    assert ec.sched._transfers.has_state("D", (SchedulerTransferState.AVAILABLE,))
+    assert ec.sched._transfers.has_state("E", (SchedulerTransferState.AVAILABLE,))
 
 
 def test_request_failing_before_scheduling_frees_its_slots(ec):

@@ -75,7 +75,7 @@ class SchedulerTransferTable:
         self._resident_bytes = 0
         self._hash_index: dict[str, dict[SchedulerTransferState, dict[str, None]]] = {}
         self._loads_to_dispatch: OrderedDict[str, None] = OrderedDict()
-        self._unavailable_requests: set[str] = set()
+        self._unavailable_requests: dict[str, list[str]] = {}
         # Records expired straight out of READY/RESIDENT: the consumer worker
         # still holds their push reservation, and nothing else tells it to let
         # go, so the destination buffer would sit pinned until the lease TTL.
@@ -169,7 +169,12 @@ class SchedulerTransferTable:
             )
             self._insert(record)
         elif not self._identity_matches(record, spec.mm_hash):
-            self._refuse_colliding_id(record, spec.mm_hash, record.request_id)
+            self._refuse_colliding_id(
+                record,
+                spec.mm_hash,
+                record.request_id,
+                missing_hash=record.mm_hash,
+            )
             return record, False
         if record.state is not SchedulerTransferState.WAITING_EVENT:
             return record, False
@@ -427,14 +432,19 @@ class SchedulerTransferTable:
         return expired
 
     def take_unavailable_requests(self) -> set[str]:
+        return set(self.take_unavailable_request_hashes())
+
+    def take_unavailable_request_hashes(self) -> dict[str, tuple[str, ...]]:
         unavailable = self._unavailable_requests
-        self._unavailable_requests = set()
-        return unavailable
+        self._unavailable_requests = {}
+        return {req_id: tuple(hashes) for req_id, hashes in unavailable.items()}
 
     def _notify_unavailable(self, record: SchedulerTransfer, request_id: str) -> None:
         if request_id not in record.notified_requests:
             record.notified_requests.add(request_id)
-            self._unavailable_requests.add(request_id)
+            hashes = self._unavailable_requests.setdefault(request_id, [])
+            if record.mm_hash and record.mm_hash not in hashes:
+                hashes.append(record.mm_hash)
 
     def _insert(self, record: SchedulerTransfer) -> None:
         self._records[record.transfer_id] = record
@@ -458,7 +468,12 @@ class SchedulerTransferTable:
         return not record.mm_hash or record.mm_hash == mm_hash
 
     def _refuse_colliding_id(
-        self, record: SchedulerTransfer, mm_hash: str, request_id: str
+        self,
+        record: SchedulerTransfer,
+        mm_hash: str,
+        request_id: str,
+        *,
+        missing_hash: str | None = None,
     ) -> None:
         """Report a transfer id that already names another encoding.
 
@@ -474,7 +489,10 @@ class SchedulerTransferTable:
             request_id or "<unknown>",
         )
         if request_id:
-            self._unavailable_requests.add(request_id)
+            reported_hash = mm_hash if missing_hash is None else missing_hash
+            hashes = self._unavailable_requests.setdefault(request_id, [])
+            if reported_hash and reported_hash not in hashes:
+                hashes.append(reported_hash)
 
     def _transition(
         self,

@@ -37,6 +37,7 @@ if TYPE_CHECKING:
         PromMetric,
         PromMetricT,
     )
+    from vllm.outputs import RequestError
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import ECConnectorOutput
     from vllm.v1.request import Request
@@ -96,6 +97,10 @@ class ECMooncakeConnector(ECConnectorBase):
     def take_unavailable_requests(self) -> set[str]:
         assert self._scheduler is not None
         return self._scheduler.take_unavailable_requests()
+
+    def take_unavailable_request_errors(self) -> dict[str, RequestError]:
+        assert self._scheduler is not None
+        return self._scheduler.take_unavailable_request_errors()
 
     def has_cache_item(self, identifier: str) -> bool:
         assert self._scheduler is not None

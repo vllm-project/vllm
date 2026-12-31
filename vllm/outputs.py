@@ -10,7 +10,12 @@ import numpy as np
 import torch
 from typing_extensions import TypeVar
 
-from vllm.exceptions import GenerationError, RetryableRequestError, VLLMValidationError
+from vllm.exceptions import (
+    ECUnavailableError,
+    GenerationError,
+    RetryableRequestError,
+    VLLMValidationError,
+)
 from vllm.logger import init_logger
 from vllm.logprobs import PromptLogprobs, SampleLogprobs
 from vllm.lora.request import LoRARequest
@@ -26,10 +31,15 @@ class RequestError:
     code: str
     message: str
     retryable: bool = False
+    missing_hashes: tuple[str, ...] | None = None
 
     def to_exception(self) -> GenerationError | VLLMValidationError:
         if self.code == "validation_error":
             return VLLMValidationError(self.message)
+        if self.code == "ec_unavailable":
+            return ECUnavailableError(
+                self.message, missing_hashes=self.missing_hashes or ()
+            )
         if self.retryable:
             return RetryableRequestError(self.message)
         return GenerationError(self.message)

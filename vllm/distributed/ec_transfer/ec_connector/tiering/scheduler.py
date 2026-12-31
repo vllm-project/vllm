@@ -209,37 +209,34 @@ class ECTieringScheduler(ECCPUScheduler):
                 self._tiering_manager.on_cpu_save_completed(identifier)
             self._tiering_manager.poll()
 
-    def ensure_cache_available(
+    def _ensure_secondary_entries(
         self,
         request: Request,
         num_computed_tokens: int,
-        local_cache_hashes: Collection[str] | None = None,
+        local_cache_hashes: Collection[str] | None,
+        *,
+        unannounced_only: bool,
     ) -> bool:
-        if not super().ensure_cache_available(request, num_computed_tokens):
-            return False
-        if self._tiering_manager is None or not self._is_consumer:
-            return True
-
-        needed_identifiers = {
-            feature.identifier
-            for feature in request.mm_features
-            if feature.mm_position.offset + feature.mm_position.length
-            > num_computed_tokens
-        }
+        assert self._tiering_manager is not None
         all_ready = True
-        for feature in request.mm_features:
+        for input_id, feature in enumerate(request.mm_features):
             if bypasses_encoder(self._vllm_config, feature.modality):
                 continue
             position = feature.mm_position
             if position.offset + position.length <= num_computed_tokens:
-                if feature.identifier not in needed_identifiers:
-                    self._tiering_manager.release_prefetch(
-                        request.request_id, feature.identifier
-                    )
                 continue
-            if (
-                local_cache_hashes is not None
-                and feature.identifier in local_cache_hashes
+            mm_hash = feature.identifier
+            if local_cache_hashes is not None and mm_hash in local_cache_hashes:
+                continue
+            if unannounced_only and (
+                self._remote_announcement(request, mm_hash) is not None
+                or self._metadata_resolver.has_encoder_input(feature)
+                or self._runner_has_encoding(request, input_id)
+                or (
+                    mm_hash in self._in_flight
+                    and self._in_flight_readers.get(mm_hash)
+                    and ((entry := self._cache.get(mm_hash)) is None or not entry.stale)
+                )
             ):
                 continue
             num_tokens = position.get_num_embeds()
@@ -248,7 +245,7 @@ class ECTieringScheduler(ECCPUScheduler):
                 get_encoder_output_width(self._vllm_config, feature.modality),
             )
             if not self._tiering_manager.ensure_primary_entry(
-                feature.identifier,
+                mm_hash,
                 feature.modality,
                 num_tokens,
                 shape,
@@ -257,6 +254,48 @@ class ECTieringScheduler(ECCPUScheduler):
             ):
                 all_ready = False
         return all_ready
+
+    def ensure_cache_available(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        local_cache_hashes: Collection[str] | None = None,
+    ) -> bool:
+        if self._tiering_manager is not None and self._is_consumer:
+            needed = {
+                f.identifier
+                for f in request.mm_features
+                if f.mm_position.offset + f.mm_position.length > num_computed_tokens
+            }
+            for f in request.mm_features:
+                if (
+                    not bypasses_encoder(self._vllm_config, f.modality)
+                    and f.mm_position.offset + f.mm_position.length
+                    <= num_computed_tokens
+                    and f.identifier not in needed
+                ):
+                    self._tiering_manager.release_prefetch(
+                        request.request_id, f.identifier
+                    )
+            if self._nixl_enabled:
+                self._poll_once_per_batch()
+                if not self._ensure_secondary_entries(
+                    request,
+                    num_computed_tokens,
+                    local_cache_hashes,
+                    unannounced_only=True,
+                ):
+                    return False
+        if not super().ensure_cache_available(request, num_computed_tokens):
+            return False
+        if self._tiering_manager is None or not self._is_consumer:
+            return True
+        return self._ensure_secondary_entries(
+            request,
+            num_computed_tokens,
+            local_cache_hashes,
+            unannounced_only=False,
+        )
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput

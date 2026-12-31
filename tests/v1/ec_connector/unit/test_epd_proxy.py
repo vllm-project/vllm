@@ -4,6 +4,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
@@ -28,6 +29,7 @@ from examples.disaggregated.disaggregated_encoder.disagg_epd_proxy import (
     build_app,
     extract_mm_items,
 )
+from vllm.entrypoints.scale_out.token_in_token_out.protocol import MultiModalFeatures
 
 ENCODE = InstanceRole.ENCODE
 PREFILL = InstanceRole.PREFILL
@@ -664,6 +666,12 @@ def test_extract_mm_items_finds_media_across_messages():
         (PREFILL, 429, b"rate limited", "rate limited"),
         (PREFILL, 503, b"\xff", "<unable to read upstream error body>"),
         (PD, 503, b"unavailable", "unavailable"),
+        (
+            PD,
+            503,
+            b'{"error":{"type":"ec_unavailable"}}',
+            '{"error":{"type":"ec_unavailable"}}',
+        ),
         (PD, 429, b"\xff", "<unable to read upstream error body>"),
         (PD, 500, b"\xff", "<unable to read upstream error body>"),
     ],
@@ -703,7 +711,8 @@ async def test_chat_preserves_upstream_error(
     if role == PREFILL:
         detail = detail["message"]
     assert detail == expected_detail
-    assert calls == (proxy_module.DECODE_RETRIES + 1 if status == 500 else 1)
+    retryable = status == 500 or (status == 503 and b"ec_unavailable" in body)
+    assert calls == (proxy_module.DECODE_RETRIES + 1 if retryable else 1)
 
 
 @pytest.mark.cpu_test
@@ -892,3 +901,733 @@ def test_encoder_handles_and_json_metadata_survive_rewrite(proxy, push, monkeypa
         assert prepared["messages"][0]["content"][index]["image_embeds"] == {
             "image_grid_thw": [1, 2, 3]
         }
+
+
+def test_demand_ec_layout_cache_keys_and_identities():
+    assert isinstance(proxy_module.app.state.layout_cache, proxy_module._LayoutCache)
+    inline = {"type": "image_url", "url": "data:image/png;base64,AAAA"}
+    audio = {"type": "input_audio", "input_audio": {"data": "AA==", "format": "wav"}}
+    with_uuid = {"type": "image_url", "url": "http://img/0.png", "uuid": "u0"}
+    plain_url = {"type": "image_url", "url": "http://img/0.png"}
+
+    keys = proxy_module._layout_cache_keys(
+        [inline, audio, with_uuid, plain_url],
+        {"model": "m", "mm_processor_kwargs": {"max_pixels": 64}},
+    )
+    assert keys[0] is not None and keys[0][0].startswith("sha256:")
+    assert keys[1] is not None and keys[1][0].startswith("sha256:")
+    assert keys[2] is not None and keys[2][0] == "uuid:u0"
+    assert keys[3] is None
+
+    other_salt = proxy_module._layout_cache_keys(
+        [with_uuid],
+        {"model": "m", "cache_salt": "s2", "mm_processor_kwargs": {"max_pixels": 64}},
+    )
+    other_opts = proxy_module._layout_cache_keys(
+        [with_uuid], {"model": "m", "mm_processor_kwargs": {"max_pixels": 128}}
+    )
+    assert keys[2] != other_salt[0] and keys[2] != other_opts[0]
+
+
+def _expand_mock_prompt(
+    token_ids: list[int], marker: int, widths: list[int], *, wrap: bool = False
+) -> tuple[list[int], list[dict[str, int]]]:
+    out: list[int] = []
+    spans: list[dict[str, int]] = []
+    widths_iter = iter(widths)
+    for tok in token_ids:
+        if tok == marker:
+            w = next(widths_iter)
+            if wrap:
+                out.append(99)
+            spans.append({"offset": len(out), "length": w})
+            out.extend([marker] * w)
+            if wrap:
+                out.append(100)
+        else:
+            out.append(tok)
+    return out, spans
+
+
+def _make_demand_e_response(
+    body: dict[str, Any],
+    *,
+    marker: int = 9,
+    modality: str = "image",
+    width: int = 2,
+    wrap: bool = False,
+    lora: bool = False,
+    peer_host: str = "e0",
+    hashes: list[str] | None = None,
+) -> dict[str, Any]:
+    parts = body["content_parts"]
+    if hashes is None:
+        hashes = [p.get("uuid") or f"url-{i}" for i, p in enumerate(parts)]
+    prompt_ids, spans = _expand_mock_prompt(
+        body["token_ids"], marker, [width] * len(parts), wrap=wrap
+    )
+    feats = MultiModalFeatures(
+        mm_hashes={modality: hashes},
+        mm_placeholders={modality: spans},
+        mm_metadata={modality: ["meta"] * len(hashes)},
+    ).model_dump()
+    return {
+        "media_fragment": bool(body.get("encode_media_fragment")),
+        "prompt_token_ids": prompt_ids,
+        "features": feats,
+        "ec_transfer_params": {
+            (f"lora:{h}" if lora else h): {
+                "peer_host": peer_host,
+                "peer_port": 1,
+                "size_bytes": 64,
+                "item_indices": [i],
+            }
+            for i, h in enumerate(hashes)
+        },
+    }
+
+
+def _demand_miss_response(
+    missing_hashes: list[str], *, stream: bool, leading_comment: bool = False
+) -> web.Response:
+    payload = {
+        "error": {
+            "type": "ec_unavailable",
+            "code": 503,
+            "message": "Encoder cache item unavailable",
+            "missing_hashes": missing_hashes,
+        }
+    }
+    if stream:
+        pfx = ": keep-alive\n\n" if leading_comment else ""
+        return web.Response(
+            text=f"{pfx}data: {msgspec.json.encode(payload).decode()}\n\n",
+            content_type="text/event-stream",
+        )
+    return web.json_response(payload, status=503)
+
+
+def _demand_ok_response(stream: bool) -> web.Response:
+    if stream:
+        return web.Response(
+            text='data: {"choices":[{"token_ids":[42]}]}\n\ndata: [DONE]\n\n',
+            content_type="text/event-stream",
+        )
+    return web.json_response({"choices": [{"token_ids": [42]}]})
+
+
+@asynccontextmanager
+async def _demand_proxy_env(
+    worker,
+    *,
+    mode: str = "pull",
+    markers: dict[str, int] | None = None,
+    layout_cache_size: int = 8,
+):
+    upstream = web.Application()
+    upstream.router.add_post("/{stage}/inference/v1/generate", worker)
+    app = build_app(
+        EPDProxyConfig(
+            probe_interval=0,
+            media_fanout_token_ids=markers or {"image": 9},
+            enable_demand_ec=True,
+            layout_cache_size=layout_cache_size,
+        )
+    )
+    async with (
+        TestServer(upstream) as server,
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://proxy") as c,
+    ):
+        app.state.registry.register(InstanceRecord(ENCODE, str(server.make_url("/e0"))))
+        if mode == "epd":
+            app.state.registry.register(
+                InstanceRecord(PREFILL, str(server.make_url("/p")))
+            )
+            app.state.registry.register(
+                InstanceRecord(DECODE, str(server.make_url("/d")))
+            )
+        else:
+            addrs = ["tcp://pd:1234"] if mode == "mooncake" else []
+            app.state.registry.register(
+                InstanceRecord(PD, str(server.make_url("/pd")), addrs)
+            )
+        yield app, c
+
+
+@pytest.mark.asyncio
+async def test_demand_ec_1e_cold_path_parity(monkeypatch):
+    monkeypatch.setattr(proxy_module, "NO_REWRITE", False)
+    calls: list[tuple[str, dict[str, Any]]] = []
+    e_cfg: dict[str, Any] = {"wrap": False, "status": 200, "marker": 9, "mod": "image"}
+
+    async def worker(request):
+        stage = request.match_info["stage"]
+        body = await request.json()
+        calls.append((stage, body))
+        if stage == "e0":
+            if e_cfg["status"] != 200:
+                return web.Response(status=e_cfg["status"], text="e-err")
+            return web.json_response(
+                _make_demand_e_response(
+                    body,
+                    marker=e_cfg["marker"],
+                    modality=e_cfg["mod"],
+                    wrap=e_cfg["wrap"],
+                )
+            )
+        return _demand_ok_response(False)
+
+    markers = {"image": 9, "audio": 10, "video": 11}
+    async with _demand_proxy_env(worker, markers=markers) as (app, c):
+        # 1. Cold 1E multi-image (data: URI + uuid) uses 1 full-prompt E call
+        # (no encode_media_fragment) and warms layout_cache for subsequent hit.
+        img_req = {
+            "token_ids": [1, 9, 2, 9, 3],
+            "content_parts": [
+                {"type": "image_url", "url": "data:image/png;base64,AAAA"},
+                {"type": "image_url", "uuid": "b", "url": "http://img/b"},
+            ],
+            "sampling_params": {"max_tokens": 4},
+        }
+        assert (
+            await c.post(proxy_module.GENERATE_PATH, json=img_req)
+        ).status_code == 200
+        e_calls = [b for s, b in calls if s == "e0"]
+        assert len(e_calls) == 1 and "encode_media_fragment" not in e_calls[0]
+        assert len(app.state.layout_cache) == 2
+
+        calls.clear()
+        assert (
+            await c.post(proxy_module.GENERATE_PATH, json=img_req)
+        ).status_code == 200
+        assert not [b for s, b in calls if s == "e0"]
+
+        # 2. Cold 1E multi-audio (input_audio) uses 1 full-prompt E call (not N
+        # separate fragment calls) and caches both clips.
+        calls.clear()
+        e_cfg.update(marker=10, mod="audio")
+        audio_req = {
+            "token_ids": [1, 10, 2, 10, 3],
+            "content_parts": [
+                {
+                    "type": "input_audio",
+                    "input_audio": {"data": "AA==", "format": "wav"},
+                },
+                {
+                    "type": "input_audio",
+                    "input_audio": {"data": "BB==", "format": "wav"},
+                },
+            ],
+            "sampling_params": {"max_tokens": 4},
+        }
+        assert (
+            await c.post(proxy_module.GENERATE_PATH, json=audio_req)
+        ).status_code == 200
+        e_calls = [b for s, b in calls if s == "e0"]
+        assert len(e_calls) == 1 and "encode_media_fragment" not in e_calls[0]
+        calls.clear()
+        assert (
+            await c.post(proxy_module.GENERATE_PATH, json=audio_req)
+        ).status_code == 200
+        assert not [b for s, b in calls if s == "e0"]
+
+        # 3. Multi-item wrapper-token prompt and list-valued mm_processor_kwargs
+        # stay on 1 full-prompt E call and skip layout caching without double-encode.
+        e_cfg.update(marker=9, mod="image", wrap=True)
+        app.state.layout_cache.clear()
+        calls.clear()
+        assert (
+            await c.post(proxy_module.GENERATE_PATH, json=img_req)
+        ).status_code == 200
+        assert len([b for s, b in calls if s == "e0"]) == 1
+        assert len(app.state.layout_cache) == 0
+
+        e_cfg["wrap"] = False
+        calls.clear()
+        list_kw_req = {**img_req, "mm_processor_kwargs": {"fps": [1, 2]}}
+        assert (
+            await c.post(proxy_module.GENERATE_PATH, json=list_kw_req)
+        ).status_code == 200
+        assert len([b for s, b in calls if s == "e0"]) == 1
+        assert len(app.state.layout_cache) == 0
+
+        # 4. E 400 and 502 propagate on a single E call (no hidden retry).
+        for status, expected in ((400, 400), (502, 502)):
+            calls.clear()
+            e_cfg["status"] = status
+            resp = await c.post(proxy_module.GENERATE_PATH, json=img_req)
+            assert resp.status_code == expected
+            assert len([b for s, b in calls if s == "e0"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["pull", "mooncake", "epd"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_demand_ec_warm_hit_selective_retry_and_fallback(
+    monkeypatch, mode, stream
+):
+    monkeypatch.setattr(proxy_module, "NO_REWRITE", False)
+    monkeypatch.setattr(proxy_module, "encoder_rr_idx", 0)
+    monkeypatch.setattr(proxy_module, "_cancel_mooncake_pushes", Mock())
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+    req_ids: list[tuple[str, str]] = []
+    scenario: dict[str, Any] = {"kind": "ok"}
+
+    async def worker(request):
+        stage = request.match_info["stage"]
+        body = await request.json()
+        calls.append((stage, body))
+        req_ids.append((stage, request.headers.get("X-Request-Id", "")))
+        if stage == "e0":
+            return web.json_response(_make_demand_e_response(body))
+        if stage == ("p" if mode == "epd" else "pd"):
+            ec = body["ec_transfer_params"]
+            present = {
+                *(ec.keys() - {"ec_items"}),
+                *(it["mm_hash"] for it in ec.get("ec_items") or () if "mm_hash" in it),
+            }
+            kind = scenario["kind"]
+            if kind == "miss-b" and "b" not in present:
+                return _demand_miss_response(
+                    ["b"], stream=stream and mode != "epd", leading_comment=True
+                )
+            if kind == "dup-a" and "a" not in present:
+                return _demand_miss_response(
+                    ["a", "a"], stream=stream and mode != "epd"
+                )
+            if kind == "double-miss" and not (
+                len(ec.get("ec_items") or ec) == 2 and "a" in present
+            ):
+                return _demand_miss_response(["b"], stream=stream and mode != "epd")
+            if kind == "pre-500" and not ec:
+                return web.Response(status=500)
+            if kind == "empty-eof" and not ec and stream and mode != "epd":
+                return web.Response(text="", content_type="text/event-stream")
+            if kind == "read-err" and not ec and not stream and mode != "epd":
+                resp = web.StreamResponse(status=200, headers={"Content-Length": "100"})
+                await resp.prepare(request)
+                await resp.write(b"{")
+                request.transport.close()
+                return resp
+            if stage == "p":
+                return web.json_response(
+                    {"kv_transfer_params": {"do_remote_prefill": True}}
+                )
+        if stage == "d" and scenario["kind"] == "d-err":
+            scenario["kind"] = "ok"
+            err = '{"error":{"type":"InternalServerError","code":500,"message":"kv"}}'
+            return web.Response(
+                text=f"data: {err}\n\n", content_type="text/event-stream"
+            )
+        return _demand_ok_response(stream)
+
+    req_body = {
+        "token_ids": [1, 9, 2, 9, 3],
+        "content_parts": [
+            {"type": "image_url", "uuid": "a", "url": "http://img/a"},
+            {"type": "image_url", "uuid": "b", "url": "http://img/b"},
+        ],
+        "sampling_params": {"max_tokens": 4},
+        "stream": stream,
+    }
+    async with _demand_proxy_env(worker, mode=mode) as (app, c):
+
+        async def post(kind: str, body: dict[str, Any] = req_body):
+            calls.clear()
+            req_ids.clear()
+            scenario["kind"] = kind
+            resp = await c.post(proxy_module.GENERATE_PATH, json=body)
+            assert resp.status_code == 200
+            assert (
+                ('"token_ids":[42]' in resp.text)
+                if stream
+                else (resp.json()["choices"] == [{"token_ids": [42]}])
+            )
+            return [b for s, b in calls if s == "e0"]
+
+        # Cold populates layouts; warm hit skips E with ec_transfer_params={}.
+        assert len(await post("ok")) == 1 and len(app.state.layout_cache) == 2
+        assert len(await post("ok")) == 0
+        assert calls[0][1]["token_ids"] == [1, 9, 9, 2, 9, 9, 3]
+        assert calls[0][1]["ec_transfer_params"] == {}
+
+        # Selective partial miss encodes only "b" (and Mooncake tags mm_hash).
+        e_calls = await post("miss-b")
+        assert [[p["uuid"] for p in b["content_parts"]] for b in e_calls] == [["b"]]
+        if mode == "mooncake":
+            retry_pd = [b for s, b in calls if s == "pd"][-1]
+            assert [
+                it["mm_hash"] for it in retry_pd["ec_transfer_params"]["ec_items"]
+            ] == ["b"]
+
+        # Duplicate cached item encodes once even when reported twice in missing_hashes.
+        dup_body = {**req_body, "content_parts": [req_body["content_parts"][0]] * 2}
+        e_calls = await post("dup-a", dup_body)
+        assert [[p["uuid"] for p in b["content_parts"]] for b in e_calls] == [["a"]]
+
+        # Second miss falls back to full-prompt E-first (no encode_media_fragment),
+        # using distinct X-Request-Id values across attempt 1, retry, and fallback.
+        e_calls = await post("double-miss")
+        assert [[p["uuid"] for p in b["content_parts"]] for b in e_calls] == [
+            ["b"],
+            ["a", "b"],
+        ]
+        assert "encode_media_fragment" not in e_calls[-1]
+        consumer_ids = [
+            rid for s, rid in req_ids if s == ("p" if mode == "epd" else "pd")
+        ]
+        assert len(consumer_ids) == 3 and len(set(consumer_ids)) == 3
+        assert consumer_ids[1].endswith(":r1") and consumer_ids[2].endswith(":fb0")
+
+        # Pre-token 500, truncated non-stream read, empty SSE EOF, and E+P+D
+        # D-side SSE error all degrade cleanly to full E-first.
+        assert len(await post("pre-500")) == 1
+        if not stream and mode != "epd":
+            assert len(await post("read-err")) == 1
+        if stream:
+            assert len(await post("d-err" if mode == "epd" else "empty-eof")) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["pull", "mooncake", "epd"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_demand_ec_mixed_cold_warm_cold_miss_and_lora(monkeypatch, mode, stream):
+    monkeypatch.setattr(proxy_module, "NO_REWRITE", False)
+    monkeypatch.setattr(proxy_module, "encoder_rr_idx", 0)
+    cancelled = Mock()
+    monkeypatch.setattr(proxy_module, "_cancel_mooncake_pushes", cancelled)
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+    cfg: dict[str, Any] = {"miss": None, "lora": False, "e_fail": False, "e_seq": 0}
+
+    async def worker(request):
+        stage = request.match_info["stage"]
+        body = await request.json()
+        calls.append((stage, body))
+        if stage == "e0":
+            if cfg["e_fail"]:
+                cfg["e_fail"] = False
+                return web.Response(status=502)
+            host = f"e{cfg['e_seq']}"
+            cfg["e_seq"] += 1
+            return web.json_response(
+                _make_demand_e_response(body, lora=cfg["lora"], peer_host=host)
+            )
+        if stage == ("p" if mode == "epd" else "pd"):
+            ec = body["ec_transfer_params"]
+            present = {
+                *(ec.keys() - {"ec_items"}),
+                *(it["mm_hash"] for it in ec.get("ec_items") or () if "mm_hash" in it),
+            }
+            if cfg["miss"] and not (set(cfg["miss"]) <= present):
+                return _demand_miss_response(
+                    cfg["miss"], stream=stream and mode != "epd"
+                )
+            if cfg["miss"] == ["c"] and stage in ("p", "pd"):
+                cfg["miss"] = None
+                return _demand_miss_response(["c"], stream=stream and mode != "epd")
+            if stage == "p":
+                return web.json_response(
+                    {"kv_transfer_params": {"do_remote_prefill": True}}
+                )
+        return _demand_ok_response(stream)
+
+    warm_b = {
+        "token_ids": [1, 9, 2],
+        "content_parts": [{"type": "image_url", "uuid": "b", "url": "http://img/b"}],
+        "sampling_params": {"max_tokens": 4},
+        "stream": stream,
+    }
+    mixed_cb = {
+        "token_ids": [1, 9, 2, 9, 3],
+        "content_parts": [
+            {"type": "image_url", "uuid": "c", "url": "http://img/c"},
+            {"type": "image_url", "uuid": "b", "url": "http://img/b"},
+        ],
+        "sampling_params": {"max_tokens": 4},
+        "stream": stream,
+    }
+    async with _demand_proxy_env(worker, mode=mode) as (app, c):
+        # Warm only "b".
+        assert (
+            await c.post(proxy_module.GENERATE_PATH, json=warm_b)
+        ).status_code == 200
+
+        # 1. Mixed [c (cold), b (warm)]: encodes only "c", and if "c" itself is
+        # reported missing on attempt 1, selectively re-encodes only "c" and
+        # replaces the stale producer handle on pull routes.
+        calls.clear()
+        cfg.update(miss=["c"], lora=False, e_fail=False, e_seq=0)
+        assert (
+            await c.post(proxy_module.GENERATE_PATH, json=mixed_cb)
+        ).status_code == 200
+        e_calls = [b for s, b in calls if s == "e0"]
+        assert [[p["uuid"] for p in b["content_parts"]] for b in e_calls] == [
+            ["c"],
+            ["c"],
+        ]
+        if mode != "mooncake":
+            consumer_calls = [
+                b for s, b in calls if s == ("p" if mode == "epd" else "pd")
+            ]
+            assert consumer_calls[0]["ec_transfer_params"]["c"]["peer_host"] == "e0"
+            assert consumer_calls[1]["ec_transfer_params"]["c"]["peer_host"] == "e1"
+
+        # 2. Mixed [plain URL (cold), b (warm)] where E 502 on fragment falls back
+        # cleanly to full E-first.
+        plain_mixed = {
+            **mixed_cb,
+            "content_parts": [
+                {"type": "image_url", "url": "http://img/plain"},
+                {"type": "image_url", "uuid": "b", "url": "http://img/b"},
+            ],
+        }
+        calls.clear()
+        cfg.update(miss=None, e_fail=True)
+        assert (
+            await c.post(proxy_module.GENERATE_PATH, json=plain_mixed)
+        ).status_code == 200
+        assert len([b for s, b in calls if s == "e0"]) == 2
+
+        # 3. Adapter-qualified EC identifiers (tower/connector LoRA) match both
+        # missing_hashes and Mooncake hash-addressed ec_items.
+        lora_req = {**mixed_cb, "model": "lora-adapter"}
+        calls.clear()
+        cfg.update(miss=None, lora=True, e_fail=False)
+        assert (
+            await c.post(proxy_module.GENERATE_PATH, json=lora_req)
+        ).status_code == 200
+        calls.clear()
+        cfg["miss"] = ["lora:b"]
+        assert (
+            await c.post(proxy_module.GENERATE_PATH, json=lora_req)
+        ).status_code == 200
+        e_calls = [b for s, b in calls if s == "e0"]
+        assert [[p["uuid"] for p in b["content_parts"]] for b in e_calls] == [["b"]]
+        if mode == "mooncake":
+            retry_pd = [b for s, b in calls if s == "pd"][-1]
+            assert [
+                it["mm_hash"] for it in retry_pd["ec_transfer_params"]["ec_items"]
+            ] == ["lora:b"]
+
+
+@pytest.mark.asyncio
+async def test_demand_ec_layout_drift_invalidates_and_disconnect_cancels(monkeypatch):
+    monkeypatch.setattr(proxy_module, "NO_REWRITE", False)
+    monkeypatch.setattr(proxy_module, "encoder_rr_idx", 0)
+    cancelled = Mock()
+    monkeypatch.setattr(proxy_module, "_cancel_mooncake_pushes", cancelled)
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+    state: dict[str, Any] = {"width": 2, "miss": False, "hang_sse": False}
+    sse_started = asyncio.Event()
+    sse_release = asyncio.Event()
+
+    async def worker(request):
+        stage = request.match_info["stage"]
+        body = await request.json()
+        calls.append((stage, body))
+        if stage == "e0":
+            return web.json_response(
+                _make_demand_e_response(body, width=state["width"])
+            )
+        if state["hang_sse"]:
+            resp = web.StreamResponse(
+                status=200, headers={"Content-Type": "text/event-stream"}
+            )
+            await resp.prepare(request)
+            await resp.write(b": keep-alive\n\n")
+            sse_started.set()
+            await sse_release.wait()
+            return resp
+        if state["miss"] and not body["ec_transfer_params"]:
+            return _demand_miss_response(["b"], stream=False)
+        return _demand_ok_response(False)
+
+    req_body = {
+        "token_ids": [1, 9, 2, 9, 3],
+        "content_parts": [
+            {"type": "image_url", "uuid": "a", "url": "http://img/a"},
+            {"type": "image_url", "uuid": "b", "url": "http://img/b"},
+        ],
+        "sampling_params": {"max_tokens": 4},
+        "stream": False,
+    }
+    async with _demand_proxy_env(worker, mode="mooncake") as (app, c):
+        # 1. Same-hash layout drift invalidates cache, cancels Mooncake push,
+        # skips sending drifted retry to PD, and re-caches updated layout.
+        assert (
+            await c.post(proxy_module.GENERATE_PATH, json=req_body)
+        ).status_code == 200
+        calls.clear()
+        cancelled.reset_mock()
+        state.update(width=3, miss=True)
+        assert (
+            await c.post(proxy_module.GENERATE_PATH, json=req_body)
+        ).status_code == 200
+        e_calls = [b for s, b in calls if s == "e0"]
+        assert len(e_calls) == 2
+        assert sum(s == "pd" for s, _ in calls) == 2
+        assert all(
+            len(e["prompt_token_ids"]) == 3 for e in app.state.layout_cache.values()
+        )
+        pfx = e_calls[0]["ec_transfer_params"]["transfer_id_prefix"]
+        cancelled.assert_called_once_with("tcp://pd:1234", [f"{pfx}:0"])
+
+        # 2. Client disconnect during _peek_sse_first_event closes upstream PD
+        # response and cancels pending Mooncake pushes for the mixed cold item.
+        calls.clear()
+        cancelled.reset_mock()
+        state.update(width=3, miss=False, hang_sse=True)
+        disconnect = asyncio.Event()
+
+        async def receive():
+            await disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        fake_req = SimpleNamespace(receive=receive)
+        route = proxy_module._Route(
+            app.state.registry.urls(ENCODE),
+            None,
+            InstanceRecord(PD, app.state.registry.urls(PD)[0]),
+            None,
+            "tcp://pd:1234",
+        )
+        mixed_stream = {
+            **req_body,
+            "stream": True,
+            "content_parts": [
+                {"type": "image_url", "uuid": "new-cold", "url": "http://img/c"},
+                {"type": "image_url", "uuid": "b", "url": "http://img/b"},
+            ],
+        }
+        task = asyncio.create_task(
+            proxy_module._forward_generate(
+                fake_req,
+                mixed_stream,
+                route,
+                {"image": 9},
+                "req-disc",
+                layout_cache=app.state.layout_cache,
+            )
+        )
+        await asyncio.wait_for(sse_started.wait(), timeout=2)
+        disconnect.set()
+        try:
+            resp = await asyncio.wait_for(task, timeout=2)
+        finally:
+            sse_release.set()
+        assert resp.status_code == 499
+        e_calls = [b for s, b in calls if s == "e0"]
+        assert len(e_calls) == 1
+        pfx = e_calls[0]["ec_transfer_params"]["transfer_id_prefix"]
+        cancelled.assert_called_once_with("tcp://pd:1234", [f"{pfx}:0"])
+
+
+@pytest.mark.asyncio
+async def test_encode_fragment_groups_cancels_mooncake_pushes_on_disconnect(
+    monkeypatch,
+):
+    cancelled = Mock()
+    monkeypatch.setattr(proxy_module, "_cancel_mooncake_pushes", cancelled)
+    started = asyncio.Event()
+    inflight_prefix: list[str] = []
+
+    async def fake_group(
+        body, url, indices, route, req_id, *, transfer_prefix=None, **kwargs
+    ):
+        if url == "http://e0":
+            return (
+                indices,
+                transfer_prefix,
+                {
+                    "features": {
+                        "mm_placeholders": {"image": [{"offset": 0, "length": 1}]}
+                    }
+                },
+            )
+        assert transfer_prefix is not None
+        inflight_prefix.append(transfer_prefix)
+        started.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr(proxy_module, "_encode_generate_group", fake_group)
+    route = proxy_module._Route(
+        ["http://e0", "http://e1"],
+        None,
+        InstanceRecord(PD, "http://pd"),
+        None,
+        "tcp://pd:1234",
+    )
+    body = {
+        "token_ids": [9, 9],
+        "content_parts": [
+            {"type": "image_url", "url": "http://img/0"},
+            {"type": "image_url", "url": "http://img/1"},
+        ],
+    }
+    task = asyncio.create_task(
+        proxy_module._encode_fragment_groups(
+            body, [("http://e0", [0]), ("http://e1", [1])], route, 9, "image", "req-c"
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    cancelled.assert_called_once()
+    assert cancelled.call_args.args[0] == "tcp://pd:1234"
+    cancelled_ids = cancelled.call_args.args[1]
+    assert len(cancelled_ids) == 2 and f"{inflight_prefix[0]}:0" in cancelled_ids
+
+    # Video fragment without request-level audio flag and full-prompt fallback
+    # both pre-register up to 2 transfer IDs per video before E responds.
+    e1_route = proxy_module._Route(
+        ["http://e1"], None, InstanceRecord(PD, "http://pd"), None, "tcp://pd:1234"
+    )
+    for call_coro in (
+        lambda: proxy_module._encode_fragment_groups(
+            {
+                "token_ids": [9],
+                "content_parts": [{"type": "video_url", "url": "http://v/0"}],
+            },
+            [("http://e1", [0])],
+            e1_route,
+            9,
+            "video",
+            "req-v",
+        ),
+        lambda: proxy_module._encode_generate(
+            {
+                "token_ids": [1, 9],
+                "content_parts": [{"type": "video_url", "url": "http://v/0"}],
+            },
+            e1_route,
+            {},
+            "req-full",
+        ),
+    ):
+        cancelled.reset_mock()
+        inflight_prefix.clear()
+        started.clear()
+        t = asyncio.create_task(call_coro())
+        await asyncio.wait_for(started.wait(), timeout=2)
+        t.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t
+        cancelled.assert_called_once_with(
+            "tcp://pd:1234", [f"{inflight_prefix[0]}:0", f"{inflight_prefix[0]}:1"]
+        )
+
+
+@pytest.mark.asyncio
+async def test_peek_sse_first_event_rejects_oversized_single_chunk():
+    async def iter_any():
+        yield b'data: {"text":"' + b"x" * proxy_module._MAX_SSE_PEEK_BYTES + b'"}\n\n'
+
+    _, err_payload, valid = await proxy_module._peek_sse_first_event(
+        Mock(iter_any=iter_any)
+    )
+    assert err_payload is None and not valid

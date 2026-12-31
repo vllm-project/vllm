@@ -658,7 +658,7 @@ class ServingTokens(GenerateBaseServing):
         if metadata_only:
             config = self.engine_client.vllm_config
             mm_config = self.model_config.multimodal_config
-            if request.ec_transfer_params:
+            if request.ec_transfer_params is not None:
                 ec = config.ec_transfer_config
                 is_consumer = ec is not None and ec.is_ec_consumer
                 error = (

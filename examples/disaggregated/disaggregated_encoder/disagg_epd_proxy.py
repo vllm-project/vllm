@@ -31,6 +31,7 @@ import random
 import secrets
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, closing, suppress
 from dataclasses import dataclass, field
@@ -57,6 +58,7 @@ DEFAULT_FAIL_THRESHOLD = 3
 # Stop probing an instance that has been down this long. 0 probes forever,
 # which is what a cluster that restarts instances in place wants.
 DEFAULT_EVICTED_TTL = 900.0
+DEFAULT_LAYOUT_CACHE_SIZE = 4096
 
 
 class InstanceRole(enum.StrEnum):
@@ -327,6 +329,8 @@ class EPDProxyConfig:
     # A configured marker opts that model and modality into independent expansion.
     media_fanout_token_ids: dict[str, int] = field(default_factory=dict)
     enable_per_video_kwargs_slicing: bool = False
+    enable_demand_ec: bool = False
+    layout_cache_size: int = DEFAULT_LAYOUT_CACHE_SIZE
 
 
 @dataclass
@@ -392,8 +396,29 @@ class EPDProxy:
             route.consumer_zmq = candidate.ec_zmq_addrs[rank]
 
 
+class _LayoutCache(OrderedDict[tuple[str, ...], dict[str, Any]]):
+    def __init__(self, max_size: int = DEFAULT_LAYOUT_CACHE_SIZE) -> None:
+        super().__init__()
+        self.max_size = max_size
+
+    def touch(self, key: tuple[str, ...]) -> dict[str, Any] | None:
+        if (entry := self.get(key)) is not None:
+            self.move_to_end(key)
+        return entry
+
+    def put(self, key: tuple[str, ...], entry: dict[str, Any]) -> None:
+        if self.max_size <= 0:
+            return
+        self[key] = entry
+        self.move_to_end(key)
+        while len(self) > self.max_size:
+            self.popitem(last=False)
+
+
 app = FastAPI()
 app.state.enable_per_video_kwargs_slicing = False
+app.state.enable_demand_ec = False
+app.state.layout_cache = _LayoutCache()
 encode_session: aiohttp.ClientSession | None = None
 prefill_session: aiohttp.ClientSession | None = None
 decode_session: aiohttp.ClientSession | None = None
@@ -1192,14 +1217,17 @@ async def forward_non_stream(
             ) as resp:
                 if resp.status >= 400:
                     detail = await read_upstream_error(resp)
-                    # 500 is the decoder's retryable internal error, which
-                    # includes an encoder embedding it could not obtain. Redoing
-                    # the encode publishes the item again.
-                    if resp.status == 500 and attempt < DECODE_RETRIES:
+                    # 500 and structured 503 ec_unavailable are retryable
+                    # decode errors; redoing the encode publishes the item again.
+                    if (
+                        _is_retryable_decode_error(resp.status, detail)
+                        and attempt < DECODE_RETRIES
+                    ):
                         logger.warning(
-                            "[%s] Decode returned 500, re-encoding and retrying "
+                            "[%s] Decode returned %s, re-encoding and retrying "
                             "(attempt %d/%d): %s",
                             req_id,
+                            resp.status,
                             attempt + 1,
                             DECODE_RETRIES,
                             detail[:200],
@@ -1360,11 +1388,15 @@ async def forward_stream(
             ) as resp:
                 if resp.status >= 400:
                     detail = await read_upstream_error(resp)
-                    if resp.status == 500 and attempt < DECODE_RETRIES:
+                    if (
+                        _is_retryable_decode_error(resp.status, detail)
+                        and attempt < DECODE_RETRIES
+                    ):
                         logger.warning(
-                            "[%s] Decode returned 500 before streaming, re-encoding "
+                            "[%s] Decode returned %s before streaming, re-encoding "
                             "and retrying (attempt %d/%d): %s",
                             req_id,
+                            resp.status,
                             attempt + 1,
                             DECODE_RETRIES,
                             detail[:200],
@@ -1409,6 +1441,185 @@ GENERATE_PATH = "/inference/v1/generate"
 GENERATE_MEDIA_OPTIONS = ("mm_processor_kwargs", "media_io_kwargs")
 
 
+def _layout_cache_keys(
+    parts: list[dict[str, Any]], body: dict[str, Any]
+) -> list[tuple[str, ...] | None]:
+    salt = body.get("cache_salt")
+    opts = (
+        str(body.get("model") or ""),
+        "" if salt is None else f"s:{salt}",
+        *(
+            ""
+            if (v := body.get(k)) is None
+            else msgspec.json.encode(v, order="deterministic").decode()
+            for k in GENERATE_MEDIA_OPTIONS
+        ),
+    )
+    keys: list[tuple[str, ...] | None] = []
+    for part in parts:
+        if isinstance(uid := part.get("uuid"), str) and uid:
+            ident: str | None = f"uuid:{uid}"
+        elif isinstance(url := part.get("url"), str) and url[:5].lower() == "data:":
+            raw = (
+                url.encode()
+                if len(part) == 2 and "type" in part
+                else msgspec.json.encode(part, order="deterministic")
+            )
+            ident = "sha256:" + hashlib.sha256(raw).hexdigest()
+        elif part.get("type") == "input_audio":
+            raw = msgspec.json.encode(part, order="deterministic")
+            ident = "sha256:" + hashlib.sha256(raw).hexdigest()
+        else:
+            ident = None
+        keys.append(
+            None if ident is None else (ident, MEDIA_MODALITIES[part["type"]], *opts)
+        )
+    return keys
+
+
+def _ordered_fragment_items(
+    features: dict[str, Any],
+) -> list[tuple[str, dict[str, Any], str, Any]]:
+    # Engine feature indices are sorted by offset, stably across modalities.
+    return sorted(
+        (
+            (m, span, mm_hash, meta)
+            for m, spans in features["mm_placeholders"].items()
+            for span, mm_hash, meta in zip(
+                spans, features["mm_hashes"][m], features["mm_metadata"][m], strict=True
+            )
+        ),
+        key=lambda item: item[1]["offset"],
+    )
+
+
+def _fragment_ec_identifiers(response: dict[str, Any]) -> list[str]:
+    """Resolve engine EC identifiers (`feature.identifier`) in feature order."""
+    if isinstance(cached := response.get("ec_identifiers"), list):
+        return cached
+    base_hashes = [h for _, _, h, _ in _ordered_fragment_items(response["features"])]
+    reported = response.get("ec_transfer_params")
+    if not isinstance(reported, dict):
+        return base_hashes
+    by_index: dict[int, str] = {}
+    for ec_id, info in reported.items():
+        if isinstance(info, dict) and isinstance(
+            idxs := info.get("item_indices"), list
+        ):
+            for idx in idxs:
+                if isinstance(idx, int):
+                    by_index[idx] = ec_id
+    return [by_index.get(i, h) for i, h in enumerate(base_hashes)]
+
+
+def _merge_ec_params(target: dict[str, Any], reported: dict[str, Any]) -> None:
+    for key, value in reported.items():
+        if key == "ec_items":
+            continue
+        existing = target.setdefault(key, value)
+        if (
+            isinstance(value, dict)
+            and "peer_host" in value
+            and (not isinstance(existing, dict) or "peer_host" not in existing)
+        ):
+            target[key] = value
+
+
+def _extract_ec_unavailable(payload: Any) -> list[str] | None:
+    """Return missing hashes for `ec_unavailable`, `[]` if omitted, else `None`."""
+    if isinstance(payload, (bytes, bytearray, str)):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            return None
+    err = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(err, dict) or err.get("type") != "ec_unavailable":
+        return None
+    hashes = err.get("missing_hashes")
+    if not isinstance(hashes, list) or not all(
+        isinstance(h, str) and h for h in hashes
+    ):
+        return []
+    return list(dict.fromkeys(hashes))
+
+
+def _is_retryable_decode_error(status: int, body: bytes | str) -> bool:
+    return status == 500 or (
+        status == 503 and _extract_ec_unavailable(body) is not None
+    )
+
+
+_MAX_SSE_PEEK_BYTES = 1024 * 1024
+
+
+async def _peek_sse_first_event(
+    content: aiohttp.StreamReader,
+) -> tuple[bytes, dict[str, Any] | None, bool]:
+    """Read until the first SSE `data:` event; return `(raw, err_payload, ok)`."""
+    buf, pos = bytearray(), 0
+    async for chunk in content.iter_any():
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        while True:
+            seps = [
+                (i, len(s))
+                for s in (b"\n\n", b"\r\n\r\n")
+                if (i := buf.find(s, pos)) != -1
+            ]
+            if not seps:
+                break
+            end, sep_len = min(seps)
+            if end + sep_len > _MAX_SSE_PEEK_BYTES:
+                return bytes(buf), None, False
+            event_bytes, pos = bytes(buf[pos:end]), end + sep_len
+            data = [
+                s[5:].strip()
+                for line in event_bytes.splitlines()
+                if (s := line.decode("utf-8", errors="replace").strip()).startswith(
+                    "data:"
+                )
+            ]
+            if not data:
+                continue
+            raw_data = "\n".join(data)
+            if raw_data == "[DONE]":
+                return bytes(buf), None, True
+            try:
+                parsed = json.loads(raw_data)
+            except ValueError:
+                return bytes(buf), None, False
+            is_err = isinstance(parsed, dict) and "error" in parsed
+            return bytes(buf), (parsed if is_err else None), not is_err
+        if len(buf) > _MAX_SSE_PEEK_BYTES:
+            return bytes(buf), None, False
+    return bytes(buf), None, False
+
+
+def _strip_media_fields(
+    body: dict[str, Any], token_ids: list[int], features: dict[str, Any]
+) -> dict[str, Any]:
+    prepared = {**body, "token_ids": token_ids, "features": features}
+    prepared.pop("content_parts", None)
+    for key in GENERATE_MEDIA_OPTIONS:
+        prepared.pop(key, None)
+    return prepared
+
+
+def _prefill_payload(consumer_body: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **consumer_body,
+        "stream": False,
+        "stream_options": None,
+        "output_mode": "tokens",
+        "sampling_params": {"max_tokens": 1, "detokenize": False},
+        "kv_transfer_params": {
+            "do_remote_decode": True,
+            "do_remote_prefill": False,
+        },
+    }
+
+
 async def _read_generate_body(request: Request) -> dict:
     try:
         body = await request.json()
@@ -1447,69 +1658,129 @@ async def _generate_stage(
 ) -> dict | None:
     async with session.post(url + GENERATE_PATH, json=body, headers=headers) as resp:
         if resp.status == 501 and body.get("encode_media_fragment"):
-            error = (await resp.json()).get("error", {})
-            if error.get("type") == "MediaFragmentUnsupported":
+            try:
+                error = (await resp.json()).get("error", {})
+            except (ValueError, aiohttp.ContentTypeError):
+                error = {}
+            if (
+                isinstance(error, dict)
+                and error.get("type") == "MediaFragmentUnsupported"
+            ):
                 return None
         if resp.status != 200:
             if 400 <= resp.status < 500:
                 raise HTTPException(resp.status, (await resp.text())[:512])
             raise HTTPException(502, "A Generate worker failed")
-        result = await resp.json()
+        return await resp.json()
+
+
+def _contains_list(value: Any) -> bool:
+    if isinstance(value, list):
+        return True
+    return isinstance(value, dict) and any(_contains_list(v) for v in value.values())
+
+
+def _split_layout_entries(
+    orig_ids: list[int],
+    offsets: list[int],
+    modality: str,
+    response: dict[str, Any],
+) -> list[dict[str, Any]] | None:
+    """Validate and split per-item layouts from a fragment or full-prompt response."""
+    features = response["features"]
+    prompt_ids = response["prompt_token_ids"]
+    if not isinstance(features, dict) or not isinstance(prompt_ids, list):
+        raise ValueError("Invalid encoder fragment spans")
+    spans = features["mm_placeholders"]
+    items = _ordered_fragment_items(features)
+    if not items or any(
+        meta is None
+        or not 0 <= span["offset"] < span["offset"] + span["length"] <= len(prompt_ids)
+        for _, span, _, meta in items
+    ):
+        raise ValueError("Invalid encoder fragment spans")
+    ec_ids = _fragment_ec_identifiers(response)
+    if len(offsets) == 1:
+        prefix = orig_ids[: offsets[0]]
+        suffix = orig_ids[offsets[0] + 1 :]
+        start = len(prefix)
+        end = len(prompt_ids) - len(suffix)
         if (
-            body.get("encode_media_fragment")
-            and result.get("media_fragment") is not True
+            end <= start
+            or prompt_ids[:start] != prefix
+            or (suffix and prompt_ids[end:] != suffix)
+            or any(
+                span["offset"] < start or span["offset"] + span["length"] > end
+                for _, span, _, _ in items
+            )
         ):
-            return None  # A worker without fragment support.
-        return result
+            return None
+        return [
+            {
+                "prompt_token_ids": prompt_ids[start:end],
+                "features": {
+                    "mm_placeholders": {
+                        m: [{**s, "offset": s["offset"] - start} for s in m_spans]
+                        for m, m_spans in spans.items()
+                    },
+                    "mm_hashes": features["mm_hashes"],
+                    "mm_metadata": features["mm_metadata"],
+                },
+                "ec_identifiers": ec_ids,
+            }
+        ]
+    if set(spans) != {modality} or len(items) != len(offsets):
+        return None
+    entries: list[dict[str, Any]] = []
+    orig_pos = 0
+    prompt_pos = 0
+    for i, ((_, span, mm_hash, meta), offset) in enumerate(
+        zip(items, offsets, strict=True)
+    ):
+        if (
+            span["offset"] < prompt_pos
+            or prompt_ids[prompt_pos : span["offset"]] != orig_ids[orig_pos:offset]
+        ):
+            return None
+        span_end = span["offset"] + span["length"]
+        entries.append(
+            {
+                "prompt_token_ids": prompt_ids[span["offset"] : span_end],
+                "features": {
+                    "mm_placeholders": {modality: [{**span, "offset": 0}]},
+                    "mm_hashes": {modality: [mm_hash]},
+                    "mm_metadata": {modality: [meta]},
+                },
+                "ec_identifiers": [ec_ids[i]],
+            }
+        )
+        orig_pos = offset + 1
+        prompt_pos = span_end
+    return entries if prompt_ids[prompt_pos:] == orig_ids[orig_pos:] else None
 
 
-def _splice_media_fragments(
+def _split_fragments(
+    fragments: list[tuple[list[int], str | None, dict[str, Any]]],
+) -> tuple[dict[int, dict[str, Any]], dict[int, tuple[str | None, int | None]]] | None:
+    entries_by_idx: dict[int, dict[str, Any]] = {}
+    prefixes: dict[int, tuple[str | None, int | None]] = {}
+    for indices, prefix, response in fragments:
+        n = len(indices)
+        entries = _split_layout_entries([0] * n, list(range(n)), "image", response)
+        if entries is None:
+            return None
+        for local_idx, (idx, entry) in enumerate(zip(indices, entries, strict=True)):
+            entries_by_idx[idx] = entry
+            prefixes[idx] = (prefix, None if n == 1 else local_idx)
+    return entries_by_idx, prefixes
+
+
+def _splice_entries(
     token_ids: list[int],
     offsets: list[int],
-    fragments: list[tuple[list[int], str | None, dict]],
-) -> tuple[list[int], dict, list[str]] | None:
-    # Key by source occurrence, not hash. Only image batches need partitioning.
-    patches = {}
-    for indices, prefix, response in fragments:
-        features = response["features"]
-        ids = response["prompt_token_ids"]
-        spans = features["mm_placeholders"]
-        # Engine feature indices are sorted by offset, stably across modalities.
-        items = sorted(
-            (
-                (m, span, mm_hash, metadata)
-                for m, ranges in spans.items()
-                for span, mm_hash, metadata in zip(
-                    ranges,
-                    features["mm_hashes"][m],
-                    features["mm_metadata"][m],
-                    strict=True,
-                )
-            ),
-            key=lambda item: item[1]["offset"],
-        )
-        if not items or any(
-            meta is None
-            or not 0 <= span["offset"] < span["offset"] + span["length"] <= len(ids)
-            for _, span, _, meta in items
-        ):
-            raise ValueError("Invalid encoder fragment spans")
-        if len(indices) == 1:
-            patches[indices[0]] = (ids, 0, prefix, list(enumerate(items)))
-            continue
-        if set(spans) != {"image"} or len(items) != len(indices):
-            return None
-        start = 0
-        for local_idx, (idx, item) in enumerate(zip(indices, items, strict=True)):
-            span = item[1]
-            if span["offset"] != start:
-                return None
-            end = start + span["length"]
-            patches[idx] = (ids[start:end], start, prefix, [(local_idx, item)])
-            start = end
-        if start != len(ids):
-            return None
-
+    entries_by_idx: dict[int, dict[str, Any]],
+    prefixes: dict[int, tuple[str | None, int | None]] | None = None,
+) -> tuple[list[int], dict[str, Any], list[str]]:
     result_ids: list[int] = []
     result_spans: dict[str, list[dict]] = {}
     result_hashes: dict[str, list[str]] = {}
@@ -1517,18 +1788,22 @@ def _splice_media_fragments(
     transfers: dict[str, list[tuple[int, str]]] = {}
     start = 0
     for idx, offset in enumerate(offsets):
-        ids, fragment_start, prefix, indexed_items = patches[idx]
+        entry = entries_by_idx[idx]
+        prefix, batch_idx = prefixes[idx] if prefixes is not None else (None, None)
         result_ids.extend(token_ids[start:offset])
-        for local_idx, (modality, span, mm_hash, item) in indexed_items:
-            new_offset = len(result_ids) + span["offset"] - fragment_start
+        for item_idx, (modality, span, mm_hash, meta) in enumerate(
+            _ordered_fragment_items(entry["features"])
+        ):
+            new_offset = len(result_ids) + span["offset"]
             result_spans.setdefault(modality, []).append({**span, "offset": new_offset})
             result_hashes.setdefault(modality, []).append(mm_hash)
-            result_metadata.setdefault(modality, []).append(item)
+            result_metadata.setdefault(modality, []).append(meta)
             if prefix is not None:
+                local_idx = item_idx if batch_idx is None else batch_idx
                 transfers.setdefault(modality, []).append(
                     (new_offset, f"{prefix}:{local_idx}")
                 )
-        result_ids.extend(ids)
+        result_ids.extend(entry["prompt_token_ids"])
         start = offset + 1
     result_ids.extend(token_ids[start:])
     transfer_ids = [
@@ -1547,6 +1822,18 @@ def _splice_media_fragments(
         },
         transfer_ids,
     )
+
+
+def _splice_media_fragments(
+    token_ids: list[int],
+    offsets: list[int],
+    fragments: list[tuple[list[int], str | None, dict]],
+) -> tuple[list[int], dict, list[str]] | None:
+    split = _split_fragments(fragments)
+    if split is None:
+        return None
+    entries_by_idx, prefixes = split
+    return _splice_entries(token_ids, offsets, entries_by_idx, prefixes)
 
 
 def _cancel_mooncake_pushes(consumer_zmq: str, transfer_ids: list[str]) -> None:
@@ -1575,90 +1862,253 @@ def _generate_transfer_ids(prefix: str | None, response: dict) -> list[str]:
     return [f"{prefix}:{i}" for i in range(sum(map(len, spans.values())))]
 
 
+async def _cancel_mooncake_ids(
+    consumer_zmq: str | None, transfer_ids: list[str]
+) -> None:
+    if not consumer_zmq or not transfer_ids:
+        return
+    try:
+        await asyncio.to_thread(_cancel_mooncake_pushes, consumer_zmq, transfer_ids)
+    except Exception:
+        logger.warning("Could not cancel unused EC pushes", exc_info=True)
+
+
+async def _encode_generate_group(
+    body: dict[str, Any],
+    url: str,
+    indices: list[int],
+    route: _Route,
+    request_id: str,
+    *,
+    fragment_modality: str | None = None,
+    marker: int | None = None,
+    transfer_prefix: str | None = None,
+) -> tuple[list[int], str | None, dict[str, Any] | None]:
+    parts = body["content_parts"]
+    if route.consumer_zmq and transfer_prefix is None:
+        transfer_prefix = uuid.uuid4().hex
+    encoder_body: dict[str, Any] = {
+        "model": body.get("model"),
+        "token_ids": (
+            [marker] * len(indices)
+            if fragment_modality is not None
+            else body["token_ids"]
+        ),
+        "content_parts": [parts[i] for i in indices],
+        "sampling_params": {"max_tokens": 1},
+        "return_prompt_features": True,
+    }
+    if fragment_modality is not None:
+        encoder_body["encode_media_fragment"] = fragment_modality
+    for key in ("priority", "cache_salt", *GENERATE_MEDIA_OPTIONS):
+        if key in body:
+            encoder_body[key] = body[key]
+    if route.consumer_zmq and transfer_prefix:
+        encoder_body["ec_transfer_params"] = {
+            "consumer_zmq": route.consumer_zmq,
+            "transfer_id_prefix": transfer_prefix,
+        }
+    response = await _generate_stage(
+        encode_session,
+        url,
+        encoder_body,
+        {"X-Request-Id": f"{request_id}:e:{uuid.uuid4().hex}"},
+    )
+    return indices, transfer_prefix, response
+
+
+async def _encode_fragment_groups(
+    body: dict[str, Any],
+    groups: list[tuple[str, list[int]]],
+    route: _Route,
+    marker: int,
+    modality: str,
+    request_id: str,
+) -> tuple[list[tuple[list[int], str | None, dict[str, Any]]] | None, list[str]]:
+    """Run fragment encode requests for `groups`; cancel Mooncake pushes on abort."""
+    group_tids: dict[int, list[str]] = {}
+    features_per_item = 2 if modality == "video" else 1
+
+    def all_tids() -> list[str]:
+        return [tid for tids in group_tids.values() for tid in tids]
+
+    async def run_group(slot: int, url: str, indices: list[int]):
+        prefix = uuid.uuid4().hex if route.consumer_zmq else None
+        if prefix is not None:
+            group_tids[slot] = [
+                f"{prefix}:{i}" for i in range(len(indices) * features_per_item)
+            ]
+        try:
+            result = await _encode_generate_group(
+                body,
+                url,
+                indices,
+                route,
+                request_id,
+                fragment_modality=modality,
+                marker=marker,
+                transfer_prefix=prefix,
+            )
+        except HTTPException:
+            group_tids.pop(slot, None)
+            raise
+        _, actual_prefix, data = result
+        if data is None:
+            group_tids.pop(slot, None)
+        else:
+            with suppress(AttributeError, ValueError, TypeError, LookupError):
+                group_tids[slot] = _generate_transfer_ids(actual_prefix, data)
+        return result
+
+    try:
+        results = await asyncio.gather(
+            *(
+                run_group(slot, url, indices)
+                for slot, (url, indices) in enumerate(groups)
+            ),
+            return_exceptions=True,
+        )
+        successful: list[tuple[list[int], str | None, dict[str, Any]]] = []
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+            indices, prefix, data = result
+            if data is not None and data.get("media_fragment") is True:
+                successful.append((indices, prefix, data))
+        transfer_ids = all_tids()
+        if len(successful) != len(groups):
+            await _cancel_mooncake_ids(route.consumer_zmq, transfer_ids)
+            return None, []
+        return successful, transfer_ids
+    except BaseException:
+        await _cancel_mooncake_ids(route.consumer_zmq, all_tids())
+        raise
+
+
+async def _encode_part_subset(
+    body: dict[str, Any],
+    indices_to_encode: list[int],
+    route: _Route,
+    marker: int,
+    modality: str,
+    request_id: str,
+) -> tuple[list[tuple[list[int], str | None, dict[str, Any]]] | None, list[str]]:
+    parts = body["content_parts"]
+    raw_groups = await _encoder_groups(
+        [parts[i] for i in indices_to_encode], route.encoder_urls
+    )
+    groups = [
+        (url, [indices_to_encode[local_i] for local_i in local_indices])
+        for url, local_indices in raw_groups
+    ]
+    return await _encode_fragment_groups(
+        body, groups, route, marker, modality, request_id
+    )
+
+
+def _single_modality_offsets(
+    body: dict[str, Any], markers: dict[str, int]
+) -> tuple[str, int, list[int]] | None:
+    parts = body["content_parts"]
+    modality = MEDIA_MODALITIES[parts[0]["type"]]
+    marker = markers.get(modality)
+    if marker is None or any(MEDIA_MODALITIES[p["type"]] != modality for p in parts):
+        return None
+    offsets = [i for i, token in enumerate(body["token_ids"]) if token == marker]
+    return (modality, marker, offsets) if len(offsets) == len(parts) else None
+
+
+def _validate_demand_fragments(
+    fragments: list[tuple[list[int], str | None, dict[str, Any]]],
+    route: _Route,
+) -> tuple[dict[int, dict[str, Any]], dict[str, Any], list[dict[str, str]]] | None:
+    """Validate and split demand-encoded fragments without mutating caller state."""
+    entries_by_idx: dict[int, dict[str, Any]] = {}
+    ec_params: dict[str, Any] = {}
+    ec_items: list[dict[str, str]] = []
+    for indices, prefix, response in fragments:
+        reported = response.get("ec_transfer_params") or {}
+        if not reported or any(
+            isinstance(v, dict) and v.get("unavailable") for v in reported.values()
+        ):
+            return None
+        try:
+            n = len(indices)
+            entries = _split_layout_entries([0] * n, list(range(n)), "image", response)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None
+        if entries is None:
+            return None
+        for idx, entry in zip(indices, entries, strict=True):
+            entries_by_idx[idx] = entry
+        _merge_ec_params(ec_params, reported)
+        if route.consumer_zmq and prefix is not None:
+            ec_items.extend(
+                {"mm_hash": h, "transfer_id": f"{prefix}:{i}"}
+                for i, h in enumerate(_fragment_ec_identifiers(response))
+            )
+    return entries_by_idx, ec_params, ec_items
+
+
 async def _encode_generate(
-    body: dict, route: _Route, markers: dict[str, int], request_id: str
+    body: dict,
+    route: _Route,
+    markers: dict[str, int],
+    request_id: str,
+    *,
+    layout_cache: _LayoutCache | None = None,
+    cache_keys: list[tuple[str, ...] | None] | None = None,
 ) -> dict:
     parts = body["content_parts"]
     token_ids = body["token_ids"]
-    modality = MEDIA_MODALITIES[parts[0]["type"]]
-    marker = markers.get(modality)
-    offsets = [i for i, token in enumerate(token_ids) if token == marker]
-    fan_out = (
-        len(parts) > 1
-        and len(offsets) == len(parts)
-        and all(MEDIA_MODALITIES[part["type"]] == modality for part in parts)
-    )
-
-    async def encode(url: str, indices: list[int], fragment: bool):
-        transfer_prefix = None
-        encoder_body = {
-            "model": body.get("model"),
-            "token_ids": [marker] * len(indices) if fragment else token_ids,
-            "content_parts": [parts[i] for i in indices],
-            "sampling_params": {"max_tokens": 1},
-            "return_prompt_features": True,
-        }
-        if fragment:
-            encoder_body["encode_media_fragment"] = modality
-        for key in ("priority", "cache_salt", *GENERATE_MEDIA_OPTIONS):
-            if key in body:
-                encoder_body[key] = body[key]
-        if route.consumer_zmq:
-            transfer_prefix = uuid.uuid4().hex
-            encoder_body["ec_transfer_params"] = {
-                "consumer_zmq": route.consumer_zmq,
-                "transfer_id_prefix": transfer_prefix,
-            }
-        response = await _generate_stage(
-            encode_session,
-            url,
-            encoder_body,
-            {"X-Request-Id": f"{request_id}:e:{uuid.uuid4().hex}"},
-        )
-        return indices, transfer_prefix, response
-
+    single = _single_modality_offsets(body, markers)
+    fan_out = single is not None and len(parts) > 1
     groups = await _encoder_groups(parts if fan_out else parts[:1], route.encoder_urls)
     stitched = None
+    split_entries: dict[int, dict[str, Any]] | None = None
+    successful: list[tuple[list[int], str | None, dict]] = []
     if fan_out and len({url for url, _ in groups}) > 1:
-        results = await asyncio.gather(
-            *(encode(url, indices, True) for url, indices in groups),
-            return_exceptions=True,
+        assert single is not None
+        modality, marker, offsets = single
+        encoded, frag_tids = await _encode_fragment_groups(
+            body, groups, route, marker, modality, request_id
         )
-        successful: list[tuple[list[int], str | None, dict]] = []
-        for result in results:
-            if not isinstance(result, BaseException):
-                indices, prefix, data = result
-                if data is not None:
-                    successful.append((indices, prefix, data))
-        try:
-            for result in results:
-                if isinstance(result, BaseException):
-                    raise result
-            if len(successful) == len(groups):
-                stitched = _splice_media_fragments(token_ids, offsets, successful)
-        except (AttributeError, ValueError, TypeError, LookupError) as err:
-            raise HTTPException(502, "Invalid Generate media fragments") from err
-        finally:
-            if stitched is None and route.consumer_zmq:
-                unused_ids = []
-                for _, prefix, data in successful:
-                    # A malformed reply may not identify any published features.
-                    with suppress(AttributeError, ValueError, TypeError, LookupError):
-                        unused_ids.extend(_generate_transfer_ids(prefix, data))
-                if unused_ids:
-                    try:
-                        await asyncio.to_thread(
-                            _cancel_mooncake_pushes, route.consumer_zmq, unused_ids
-                        )
-                    except Exception:
-                        logger.warning(
-                            "Could not cancel unused EC pushes", exc_info=True
-                        )
+        if encoded is not None:
+            successful = encoded
+            try:
+                split = _split_fragments(successful)
+                if split is not None:
+                    split_entries, prefixes = split
+                    stitched = _splice_entries(
+                        token_ids, offsets, split_entries, prefixes
+                    )
+            except (AttributeError, ValueError, TypeError, LookupError) as err:
+                await _cancel_mooncake_ids(route.consumer_zmq, frag_tids)
+                raise HTTPException(502, "Invalid Generate media fragments") from err
+            if stitched is None:
+                await _cancel_mooncake_ids(route.consumer_zmq, frag_tids)
     if stitched is None:
-        indices, prefix, response = await encode(
-            groups[0][0], list(range(len(parts))), False
-        )
-        assert response is not None  # The full prompt does not use fragment mode.
+        prefix = uuid.uuid4().hex if route.consumer_zmq else None
+        try:
+            indices, prefix, response = await _encode_generate_group(
+                body,
+                groups[0][0],
+                list(range(len(parts))),
+                route,
+                request_id,
+                transfer_prefix=prefix,
+            )
+        except HTTPException:
+            raise
+        except BaseException:
+            if prefix is not None:
+                max_features = sum(1 + int(p["type"] == "video_url") for p in parts)
+                await _cancel_mooncake_ids(
+                    route.consumer_zmq,
+                    [f"{prefix}:{i}" for i in range(max_features)],
+                )
+            raise
+        assert response is not None
         successful = [(indices, prefix, response)]
         token_ids, features = response["prompt_token_ids"], response["features"]
         transfer_ids = _generate_transfer_ids(prefix, response)
@@ -1667,26 +2117,186 @@ async def _encode_generate(
 
     params: dict[str, Any] = {}
     for _, _, response in successful:
-        reported = response.get("ec_transfer_params") or {}
-        if not reported:
+        if not (reported := response.get("ec_transfer_params") or {}):
+            await _cancel_mooncake_ids(route.consumer_zmq, transfer_ids)
             raise HTTPException(
                 502, "The encoder did not return EC transfer parameters"
             )
-        for mm_hash, value in reported.items():
-            existing = params.setdefault(mm_hash, value)
-            if (
-                isinstance(value, dict)
-                and "peer_host" in value
-                and (not isinstance(existing, dict) or "peer_host" not in existing)
-            ):
-                params[mm_hash] = value
+        _merge_ec_params(params, reported)
+    if (
+        layout_cache is not None
+        and cache_keys is not None
+        and not any(
+            isinstance(v, dict) and v.get("unavailable") for v in params.values()
+        )
+    ):
+        if split_entries is not None:
+            for idx, entry in split_entries.items():
+                if (key := cache_keys[idx]) is not None:
+                    layout_cache.put(key, entry)
+        elif single is not None and not any(
+            _contains_list(body.get(k)) for k in GENERATE_MEDIA_OPTIONS
+        ):
+            modality, _, offsets = single
+            with suppress(AttributeError, KeyError, TypeError, ValueError):
+                extracted = _split_layout_entries(
+                    body["token_ids"], offsets, modality, successful[0][2]
+                )
+                if extracted is not None:
+                    for key, entry in zip(cache_keys, extracted, strict=True):
+                        if key is not None:
+                            layout_cache.put(key, entry)
     if route.consumer_zmq:
         params["ec_items"] = [{"transfer_id": tid} for tid in transfer_ids]
-    prepared = {**body, "token_ids": token_ids, "features": features}
-    prepared.pop("content_parts")
-    for key in GENERATE_MEDIA_OPTIONS:
-        prepared.pop(key, None)
-    return {**prepared, "ec_transfer_params": params}
+    return {
+        **_strip_media_fields(body, token_ids, features),
+        "ec_transfer_params": params,
+    }
+
+
+@dataclass
+class _DemandPrepareResult:
+    prepared: dict[str, Any]
+    items_by_hash: dict[str, list[tuple[int, tuple[str, ...] | None]]]
+    expected_layouts: dict[int, tuple[tuple[str, ...] | None, dict[str, Any]]]
+    cold_indices: list[int]
+    modality: str
+    marker: int
+    transfer_ids: list[str]
+
+
+async def _try_prepare_demand_generate(
+    body: dict[str, Any],
+    route: _Route,
+    markers: dict[str, int],
+    request_id: str,
+    layout_cache: _LayoutCache,
+    cache_keys: list[tuple[str, ...] | None],
+) -> _DemandPrepareResult | None:
+    """Prepare a demand-EC handoff using cached layouts when any item hits."""
+    if (single := _single_modality_offsets(body, markers)) is None:
+        return None
+    modality, marker, offsets = single
+
+    entries_by_idx: dict[int, dict[str, Any]] = {}
+    expected_layouts: dict[int, tuple[tuple[str, ...] | None, dict[str, Any]]] = {}
+    cold_indices: list[int] = []
+    for idx, key in enumerate(cache_keys):
+        if key is not None and (entry := layout_cache.touch(key)) is not None:
+            entries_by_idx[idx] = entry
+            expected_layouts[idx] = (key, entry)
+        else:
+            cold_indices.append(idx)
+    if not entries_by_idx:
+        return None
+
+    ec_params: dict[str, Any] = {}
+    transfer_ids: list[str] = []
+    if cold_indices:
+        encoded, transfer_ids = await _encode_part_subset(
+            body, cold_indices, route, marker, modality, request_id
+        )
+        parsed = (
+            _validate_demand_fragments(encoded, route) if encoded is not None else None
+        )
+        if parsed is None:
+            await _cancel_mooncake_ids(route.consumer_zmq, transfer_ids)
+            return None
+        cold_entries, ec_params, ec_items = parsed
+        entries_by_idx.update(cold_entries)
+        for idx, entry in cold_entries.items():
+            expected_layouts[idx] = (cache_keys[idx], entry)
+        if ec_items:
+            ec_params["ec_items"] = ec_items
+
+    token_ids, features, _ = _splice_entries(body["token_ids"], offsets, entries_by_idx)
+    for idx in cold_indices:
+        key, entry = expected_layouts[idx]
+        if key is not None:
+            layout_cache.put(key, entry)
+
+    items_by_hash: dict[str, list[tuple[int, tuple[str, ...] | None]]] = {}
+    for idx, (key, entry) in expected_layouts.items():
+        for mm_hash in _fragment_ec_identifiers(entry):
+            items_by_hash.setdefault(mm_hash, []).append((idx, key))
+
+    prepared = _strip_media_fields(body, token_ids, features)
+    # Always include ec_transfer_params (even {}) to select the EC consumer path.
+    prepared["ec_transfer_params"] = ec_params
+    return _DemandPrepareResult(
+        prepared,
+        items_by_hash,
+        expected_layouts,
+        cold_indices,
+        modality,
+        marker,
+        transfer_ids,
+    )
+
+
+async def _encode_demand_misses(
+    body: dict[str, Any],
+    demand: _DemandPrepareResult,
+    missing_hashes: list[str],
+    route: _Route,
+    request_id: str,
+    layout_cache: _LayoutCache,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Encode missing hashes on E and return updated `ec_transfer_params`."""
+    invalidation_keys: dict[int, list[tuple[str, ...]]] = {}
+    seen_hashes: set[str] = set()
+    for mm_hash in missing_hashes:
+        if not (sources := demand.items_by_hash.get(mm_hash)):
+            return None, []
+        seen_hashes.add(mm_hash)
+        invalidation_keys.setdefault(sources[0][0], []).extend(
+            k for _, k in sources if k is not None
+        )
+    # On Mooncake push routes, a failed first attempt cancels its pushed
+    # transfer_ids on the consumer; re-push cold items with fresh transfer_ids.
+    if route.consumer_zmq:
+        for idx in demand.cold_indices:
+            if idx in invalidation_keys:
+                continue
+            cold_hashes = _fragment_ec_identifiers(demand.expected_layouts[idx][1])
+            if cold_hashes and all(h in seen_hashes for h in cold_hashes):
+                continue
+            seen_hashes.update(cold_hashes)
+            key = demand.expected_layouts[idx][0]
+            invalidation_keys[idx] = [key] if key is not None else []
+
+    encoded, new_tids = await _encode_part_subset(
+        body,
+        sorted(invalidation_keys),
+        route,
+        demand.marker,
+        demand.modality,
+        request_id,
+    )
+    parsed = _validate_demand_fragments(encoded, route) if encoded is not None else None
+    if parsed is None:
+        await _cancel_mooncake_ids(route.consumer_zmq, new_tids)
+        return None, []
+    retry_entries, retry_ec_params, retry_ec_items = parsed
+    drifted = [
+        idx
+        for idx, entry in retry_entries.items()
+        if entry != demand.expected_layouts[idx][1]
+    ]
+    if drifted:
+        for key in dict.fromkeys(k for idx in drifted for k in invalidation_keys[idx]):
+            layout_cache.pop(key, None)
+        await _cancel_mooncake_ids(route.consumer_zmq, new_tids)
+        return None, []
+    merged = (
+        {}
+        if route.consumer_zmq
+        else dict(demand.prepared.get("ec_transfer_params") or {})
+    )
+    merged.update(retry_ec_params)
+    if route.consumer_zmq and retry_ec_items:
+        merged["ec_items"] = retry_ec_items
+    return merged, new_tids
 
 
 async def _prepare_generate(
@@ -1695,12 +2305,24 @@ async def _prepare_generate(
     markers: dict[str, int],
     request_id: str,
     consumer_headers: dict[str, str],
+    *,
+    layout_cache: _LayoutCache | None = None,
+    cache_keys: list[tuple[str, ...] | None] | None = None,
 ) -> dict:
     consumer_body = body
     if body.get("content_parts"):
         if body.get("features") is not None:
             raise HTTPException(400, "EPD proxy requires raw content_parts or features")
-        handoff = await _encode_generate(body, route, markers, request_id)
+        if cache_keys is None and layout_cache is not None and not NO_REWRITE:
+            cache_keys = _layout_cache_keys(body["content_parts"], body)
+        handoff = await _encode_generate(
+            body,
+            route,
+            markers,
+            request_id,
+            layout_cache=layout_cache if cache_keys is not None else None,
+            cache_keys=cache_keys,
+        )
         ec_params = handoff["ec_transfer_params"]
         needs_raw_media = any(
             isinstance(item, dict) and item.get("unavailable")
@@ -1716,17 +2338,7 @@ async def _prepare_generate(
         response = await _generate_stage(
             prefill_session,
             route.prefill.url,
-            {
-                **consumer_body,
-                "stream": False,
-                "stream_options": None,
-                "output_mode": "tokens",
-                "sampling_params": {"max_tokens": 1, "detokenize": False},
-                "kv_transfer_params": {
-                    "do_remote_decode": True,
-                    "do_remote_prefill": False,
-                },
-            },
+            _prefill_payload(consumer_body),
             consumer_headers,
         )
         kv_params = response.get("kv_transfer_params")
@@ -1738,17 +2350,77 @@ async def _prepare_generate(
     return consumer_body
 
 
+async def _send_demand_attempt(
+    prepared: dict[str, Any],
+    route: _Route,
+    headers: dict[str, str],
+    consumer_headers: dict[str, str],
+    stack: AsyncExitStack,
+) -> tuple[str, Any]:
+    """Send one demand-EC attempt to P/PD, peeking the first SSE event if streaming."""
+    target_body, target_headers, allow_ec_retry = prepared, consumer_headers, True
+    try:
+        if route.prefill:
+            async with prefill_session.post(
+                route.prefill.url + GENERATE_PATH,
+                json=_prefill_payload(prepared),
+                headers=consumer_headers,
+            ) as resp:
+                raw = await resp.read()
+                if resp.status != 200:
+                    if missing := _extract_ec_unavailable(raw):
+                        return "ec_unavailable", missing
+                    return "error", None
+                kv_params = json.loads(raw).get("kv_transfer_params")
+            if (kv_params or {}).get("do_remote_prefill") is not True:
+                return "error", None
+            target_body = {
+                k: v for k, v in prepared.items() if k != "ec_transfer_params"
+            } | {"kv_transfer_params": kv_params}
+            target_headers, allow_ec_retry = headers, False
+
+        async with AsyncExitStack() as attempt_stack:
+            upstream = await attempt_stack.enter_async_context(
+                decode_session.post(
+                    route.decode.url + GENERATE_PATH,
+                    json=target_body,
+                    headers=target_headers,
+                )
+            )
+            if prepared.get("stream") and upstream.status == 200:
+                peeked, err, ok = await _peek_sse_first_event(upstream.content)
+                if ok:
+                    stack.push_async_exit(attempt_stack.pop_all())
+                    return "stream", (upstream, peeked)
+                if allow_ec_retry and (missing := _extract_ec_unavailable(err)):
+                    return "ec_unavailable", missing
+                return "error", None
+            content = await upstream.read()
+    except Exception:
+        return "error", None
+
+    if upstream.status == 200:
+        return "response", Response(content, 200, media_type="application/json")
+    if allow_ec_retry and (missing := _extract_ec_unavailable(content)):
+        return "ec_unavailable", missing
+    return "error", None
+
+
 async def _generate_upstream(
     body: dict,
     route: _Route,
     markers: dict[str, int],
     request_id: str,
     stack: AsyncExitStack,
-) -> Response | aiohttp.ClientResponse:
-    headers = {"X-Request-Id": request_id}
-    consumer_headers = dict(headers)
-    if route.dp_rank is not None:
-        consumer_headers["X-data-parallel-rank"] = str(route.dp_rank)
+    *,
+    layout_cache: _LayoutCache | None = None,
+) -> Response | tuple[aiohttp.ClientResponse, bytes]:
+    def attempt_headers(suffix: str = "") -> tuple[dict[str, str], dict[str, str]]:
+        hdrs = {"X-Request-Id": f"{request_id}{suffix}"}
+        c_hdrs = dict(hdrs)
+        if route.dp_rank is not None:
+            c_hdrs["X-data-parallel-rank"] = str(route.dp_rank)
+        return hdrs, c_hdrs
 
     # A retry needs fresh EC/KV handles; the original media or text prompt
     # can be replayed, but externally provided features may have expired.
@@ -1757,21 +2429,88 @@ async def _generate_upstream(
         or body.get("ec_transfer_params")
         or body.get("kv_transfer_params")
     )
+    cache_keys = (
+        _layout_cache_keys(body["content_parts"], body)
+        if layout_cache is not None
+        and not external_handoff
+        and not NO_REWRITE
+        and body.get("content_parts")
+        else None
+    )
+    demand_attempted = False
+    if layout_cache is not None and cache_keys is not None:
+        created_tids: list[str] = []
+        succeeded = False
+        try:
+            demand = await _try_prepare_demand_generate(
+                body, route, markers, request_id, layout_cache, cache_keys
+            )
+            if demand is not None:
+                demand_attempted = True
+                created_tids.extend(demand.transfer_ids)
+                hdrs, c_hdrs = attempt_headers()
+                kind, value = await _send_demand_attempt(
+                    demand.prepared, route, hdrs, c_hdrs, stack
+                )
+                if kind == "ec_unavailable":
+                    retry_params, retry_tids = await _encode_demand_misses(
+                        body, demand, value, route, request_id, layout_cache
+                    )
+                    created_tids.extend(retry_tids)
+                    if retry_params is not None:
+                        hdrs, c_hdrs = attempt_headers(":r1")
+                        kind, value = await _send_demand_attempt(
+                            {**demand.prepared, "ec_transfer_params": retry_params},
+                            route,
+                            hdrs,
+                            c_hdrs,
+                            stack,
+                        )
+                if kind in ("response", "stream"):
+                    succeeded = True
+                    return value
+                logger.warning(
+                    "[%s] Demand EC failed before first token; falling back to E-first",
+                    request_id,
+                )
+        except Exception:
+            logger.warning(
+                "[%s] Demand EC raised before first token; falling back to E-first",
+                request_id,
+                exc_info=True,
+            )
+        finally:
+            if not succeeded:
+                await _cancel_mooncake_ids(route.consumer_zmq, created_tids)
+
     retries = 0 if external_handoff else DECODE_RETRIES
     for attempt in range(retries + 1):
+        suffix = (
+            f":fb{attempt}" if demand_attempted else (f":a{attempt}" if attempt else "")
+        )
+        hdrs, c_hdrs = attempt_headers(suffix)
         prepared = await _prepare_generate(
-            body, route, markers, request_id, consumer_headers
+            body,
+            route,
+            markers,
+            request_id,
+            c_hdrs,
+            layout_cache=layout_cache,
+            cache_keys=cache_keys,
         )
         upstream = await decode_session.post(
             route.decode.url + GENERATE_PATH,
             json=prepared,
-            headers=headers if route.prefill else consumer_headers,
+            headers=hdrs if route.prefill else c_hdrs,
         )
         if body.get("stream") and upstream.status == 200:
-            return await stack.enter_async_context(upstream)
+            return await stack.enter_async_context(upstream), b""
         async with upstream:
             content = await upstream.read()
-        if upstream.status != 500 or attempt == retries:
+        if (
+            not _is_retryable_decode_error(upstream.status, content)
+            or attempt == retries
+        ):
             return Response(content, upstream.status, media_type="application/json")
         logger.warning(
             "[%s] Generate decode failed before streaming; retrying", request_id
@@ -1785,9 +2524,13 @@ async def _forward_generate(
     route: _Route,
     markers: dict[str, int],
     request_id: str,
+    *,
+    layout_cache: _LayoutCache | None = None,
 ) -> Response:
     async with AsyncExitStack() as stack:
-        work = _generate_upstream(body, route, markers, request_id, stack)
+        work = _generate_upstream(
+            body, route, markers, request_id, stack, layout_cache=layout_cache
+        )
         upstream = (
             await _wait_for_upstream(request, work)
             if body.get("stream")
@@ -1797,7 +2540,10 @@ async def _forward_generate(
             return Response(status_code=499)
         if isinstance(upstream, Response):
             return upstream
-        return DecodeStreamingResponse(upstream.content.iter_any(), stack.pop_all())
+        resp, first_chunk = upstream
+        return DecodeStreamingResponse(
+            resp.content.iter_any(), stack.pop_all(), first_chunk
+        )
 
 
 @app.post(GENERATE_PATH)
@@ -1817,7 +2563,12 @@ async def generate(request: Request):
         dp_rank=rank,
     )
     return await _forward_generate(
-        request, body, route, app.state.media_fanout_token_ids, req_id
+        request,
+        body,
+        route,
+        app.state.media_fanout_token_ids,
+        req_id,
+        layout_cache=app.state.layout_cache if app.state.enable_demand_ec else None,
     )
 
 
@@ -2062,6 +2813,7 @@ def build_app(config: EPDProxyConfig | None = None) -> FastAPI:
     app = FastAPI(lifespan=lifespan)
     app.state.proxy = proxy
     app.state.registry = registry
+    app.state.layout_cache = _LayoutCache(config.layout_cache_size)
 
     @app.get("/instances")
     async def list_instances():
@@ -2129,7 +2881,12 @@ def build_app(config: EPDProxyConfig | None = None) -> FastAPI:
         req_id = request.headers.get("x-request-id", str(uuid.uuid4()))
         route = proxy.route(len(body.get("content_parts") or ()))
         return await _forward_generate(
-            request, body, route, config.media_fanout_token_ids, req_id
+            request,
+            body,
+            route,
+            config.media_fanout_token_ids,
+            req_id,
+            layout_cache=app.state.layout_cache if config.enable_demand_ec else None,
         )
 
     @app.get("/v1/models")
@@ -2192,6 +2949,20 @@ if __name__ == "__main__":
         help="Forward images to the decoder unchanged (for stage-timing A/B).",
     )
     parser.add_argument(
+        "--enable-demand-ec",
+        action="store_true",
+        help=(
+            "Skip E on repeated media for /inference/v1/generate by caching "
+            "per-item layouts and retrying missing hashes on ec_unavailable."
+        ),
+    )
+    parser.add_argument(
+        "--layout-cache-size",
+        type=int,
+        default=DEFAULT_LAYOUT_CACHE_SIZE,
+        help="Maximum number of per-item media layouts cached for --enable-demand-ec.",
+    )
+    parser.add_argument(
         "--enable-per-video-kwargs-slicing",
         action="store_true",
         help=(
@@ -2225,9 +2996,8 @@ if __name__ == "__main__":
         type=int,
         default=1,
         help=(
-            "Re-encode and re-send when decode returns 500, which is its "
-            "retryable internal error (an undeliverable encoder embedding "
-            "among them). 0 disables."
+            "Re-encode and re-send when decode returns HTTP 500 or 503 "
+            "ec_unavailable before streaming starts. 0 disables."
         ),
     )
     parser.add_argument(
@@ -2260,6 +3030,13 @@ if __name__ == "__main__":
     app.state.media_fanout_token_ids = media_fanout_token_ids
     if args.fail_threshold < 1:
         parser.error("--fail-threshold must be at least 1")
+    if args.layout_cache_size < 1:
+        parser.error("--layout-cache-size must be at least 1")
+    if args.enable_demand_ec and not media_fanout_token_ids:
+        logger.warning(
+            "--enable-demand-ec has no effect without at least one "
+            "--<modality>-fanout-token-id"
+        )
     if args.log_requests:
         logging.getLogger().setLevel(logging.DEBUG)
         app.middleware("http")(log_requests)
@@ -2285,6 +3062,8 @@ if __name__ == "__main__":
                 evicted_ttl=args.evicted_ttl,
                 media_fanout_token_ids=media_fanout_token_ids,
                 enable_per_video_kwargs_slicing=args.enable_per_video_kwargs_slicing,
+                enable_demand_ec=args.enable_demand_ec,
+                layout_cache_size=args.layout_cache_size,
             )
         )
         if args.log_requests:
@@ -2296,6 +3075,8 @@ if __name__ == "__main__":
                 "and --decode-servers-urls"
             )
         app.state.enable_per_video_kwargs_slicing = args.enable_per_video_kwargs_slicing
+        app.state.enable_demand_ec = args.enable_demand_ec
+        app.state.layout_cache = _LayoutCache(args.layout_cache_size)
         app.state.e_urls = [
             u.strip() for u in args.encode_servers_urls.split(",") if u.strip()
         ]

@@ -329,7 +329,7 @@ class GenerateRequest(BaseModel):
         if (
             not self._metadata_only_requires_transfer
             or features is None
-            or self.ec_transfer_params
+            or self.ec_transfer_params is not None
         ):
             return self
         metadata_only = features.metadata_only_indices()

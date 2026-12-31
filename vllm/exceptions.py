@@ -148,6 +148,19 @@ class RetryableRequestError(GenerationError):
         self.status_code = HTTPStatus.SERVICE_UNAVAILABLE
 
 
+class ECUnavailableError(RetryableRequestError):
+    """Raised when required encoder cache entries are unavailable."""
+
+    def __init__(
+        self,
+        message: str = "Encoder cache item unavailable",
+        *,
+        missing_hashes: tuple[str, ...] = (),
+    ):
+        super().__init__(message)
+        self.missing_hashes = missing_hashes
+
+
 class GracefulHTTPError(VLLMError):
     """Exception that should be translated into an HTTP error response.
 
