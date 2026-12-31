@@ -52,6 +52,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import get_transfer_id
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 if TYPE_CHECKING:
@@ -126,9 +127,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         )
 
         self._chunk_wise_push_enabled = (
-            vllm_config.parallel_config.prefill_context_parallel_size == 1
-            and vllm_config.parallel_config.decode_context_parallel_size == 1
-            and vllm_config.kv_transfer_config.get_from_extra_config(
+            vllm_config.kv_transfer_config.get_from_extra_config(
                 "chunk_wise_push", False
             )
         )
@@ -224,8 +223,9 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         # This is the block-aligned local hit previously passed to
         # get_num_new_matched_tokens. Only dense groups use this offset.
         local_computed_tokens = self._prefill_stop(request) - num_external_tokens
+        dcp_size = self.vllm_config.parallel_config.decode_context_parallel_size
         local_block_offsets = [
-            local_computed_tokens // group.block_size
+            local_computed_tokens // resolve_dcp_kv_block_size(group, dcp_size)
             if group.manager_cls is FullAttentionManager
             else None  # No positional offset exists for clipped state groups.
             for group in self.kv_cache_config.transfer_groups

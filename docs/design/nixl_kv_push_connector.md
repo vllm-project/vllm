@@ -343,9 +343,13 @@ arrives after prefill has nothing left to overlap.
   pushed whole from the final table.
 * A group whose state straddles a block boundary
   (`block_size % tokens_per_state != 0`) is not pushed per chunk.
-* Chunk-wise push is disabled, with a warning, for `kv_buffer_device="cpu"`,
-  for prefill or decode context parallelism (PCP or DCP), and for models
-  without a qualifying group; the request is then pushed whole.
+* With replicated PCP, only PCP rank 0 pushes. With sharded PCP (TP=1,
+  DCP=PCP), each rank pushes its shard. As for whole-request push, PCP is
+  producer-only and P and D must have the same DCP size.
+* For DCP-sharded groups, chunk boundaries and D's cached prefix are counted
+  in logical blocks spanning `block_size * dcp_size` tokens.
+* Chunk-wise push is disabled, with a warning, for `kv_buffer_device="cpu"`
+  and for models without a qualifying group; the request is then pushed whole.
 * Each chunk carries the request's `transfer_id`, so the writer can pair the
   request with D's registration before the request finishes. A request the
   router gave no `transfer_id` is not pushed at all: P frees its blocks and D

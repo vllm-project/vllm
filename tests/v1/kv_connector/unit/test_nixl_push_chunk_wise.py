@@ -893,29 +893,56 @@ def test_scheduler_does_not_chunk_a_request_without_transfer_id():
     assert not meta.push_chunks
 
 
-@pytest.mark.parametrize("pcp,dcp", [(2, 1), (1, 2)])
-def test_context_parallelism_disables_chunk_tracking_and_uses_normal_abort(pcp, dcp):
-    sched = make_nixl_push_scheduler()
-    sched.vllm_config.parallel_config.prefill_context_parallel_size = pcp
-    sched.vllm_config.parallel_config.decode_context_parallel_size = dcp
-    sched.vllm_config.kv_transfer_config.get_from_extra_config.return_value = True
-    with patch.object(sched.__class__.__mro__[1], "__init__", return_value=None):
-        sched.__init__(sched.vllm_config, "decode-engine", sched.kv_cache_config)
-    assert not sched._chunk_wise_push_enabled
+@pytest.mark.parametrize("pcp,dcp", [(2, 1), (1, 2), (2, 2)])
+def test_context_parallel_chunk_push(pcp, dcp):
+    cfg = create_vllm_config(
+        kv_connector="NixlPushConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={"chunk_wise_push": True},
+        max_num_batched_tokens=48,
+    )
+    assert cfg.kv_transfer_config is not None
+    cfg.kv_transfer_config.kv_buffer_device = "cuda"
+    cfg.parallel_config.tensor_parallel_size = 2 // pcp
+    cfg.parallel_config.prefill_context_parallel_size = pcp
+    cfg.parallel_config.decode_context_parallel_size = dcp
+    span = 16 * dcp
+    sched = create_scheduler(cfg, scheduler_block_size=span, hash_block_size=span)
+    req = create_request(num_tokens=96, block_size=span, do_remote_decode=True)
+    assert req.kv_transfer_params is not None
+    req.kv_transfer_params["transfer_id"] = XFER
+    sched.add_request(req)
+    first = sched.schedule()
+    meta = first.kv_connector_metadata
+    assert isinstance(meta, NixlConnectorMetadata)
+    assert req.request_id in meta.push_chunks
 
-    request = _make_request(request_id="r", is_d_side=False, finished=False)
-    request.status = RequestStatus.FINISHED_ABORTED
+    # At 48 tokens DCP=2 has allocated two blocks but filled only the first.
+    sizes = _chunk_block_sizes(cfg, sched.kv_cache_manager.kv_cache_config)
+    source = sched.kv_cache_manager.get_block_ids(req.request_id)[0]
+    remote = list(range(50, 50 + 96 // span))
+    for rank in range(2):
+        p = _Pushing(block_sizes=sizes)
+        p.w.pcp_rank = rank if pcp > 1 else 0
+        p.w.pcp_dcp_sharded = pcp > 1 and dcp > 1
+        p.w.dcp_size = dcp
+        p.w._pending_d_registrations[XFER] = _registration(
+            local_block_ids=(remote,), offsets=[0]
+        )
+        p.w.start_load_kv(meta)
+        with patch.object(torch, "Event", return_value=_Event(done=True)):
+            p.w.wait_for_save(meta)
+        p.step()
+        if pcp > 1 and dcp == 1 and rank == 1:
+            assert not p.writes  # Only PCP rank zero writes replicated KV.
+        else:
+            n = 48 // span
+            assert p.writes == [([source[:n]], [remote[:n]])]
 
-    sched.update_state_after_alloc(request, _BlocksMock(([20, 21],)), 0)
-    assert "r" not in sched._chunk_push_reqs
-
-    delay, params = sched.request_finished(request, ([20, 21],))
-
-    # Without chunk pushes, abort needs no cancellation aggregate.
-    assert delay is False and params is None
-    assert "r" in sched._reqs_not_processed
-    assert not sched._newly_cancelled_push_reqs
-    assert not sched.has_pending_push_work()
+    sched.finish_requests(req.request_id, RequestStatus.FINISHED_ABORTED)
+    cancel = sched.schedule().kv_connector_metadata
+    assert isinstance(cancel, NixlConnectorMetadata)
+    assert cancel.push_cancelled_reqs == {req.request_id}
 
 
 def test_aborted_request_with_chunks_pushed_keeps_its_blocks_under_a_lease():
@@ -964,6 +991,30 @@ def test_aborted_request_without_chunks_pushed_frees_its_blocks():
     assert "r" not in sched._reqs_need_send
 
 
+def test_dcp_registration_skips_one_sharded_prefix_block():
+    cfg = create_vllm_config(kv_connector="NixlPushConnector", kv_role="kv_consumer")
+    cfg.parallel_config.tensor_parallel_size = 2
+    cfg.parallel_config.decode_context_parallel_size = 2
+    sched = create_scheduler(cfg, scheduler_block_size=32, hash_block_size=32)
+    cached = create_request(
+        num_tokens=32, common_prefix_len=32, block_size=32, max_tokens=1
+    )
+    sched.add_request(cached)
+    sched.update_from_output(sched.schedule(), create_model_runner_output([cached]))
+
+    req = create_request(
+        num_tokens=64, common_prefix_len=32, block_size=32, do_remote_prefill=True
+    )
+    assert req.kv_transfer_params is not None
+    req.kv_transfer_params.update(transfer_id=XFER, tp_size=2, dcp_size=2)
+    sched.add_request(req)
+    meta = sched.schedule().kv_connector_metadata
+    assert isinstance(meta, NixlConnectorMetadata)
+    reg = meta.push_registrations[req.request_id]
+    assert reg["local_block_offsets"] == [1]
+    assert len(reg["local_block_ids"][0]) == 1
+
+
 def test_d_registration_tells_p_how_many_blocks_d_already_holds():
     sched = make_nixl_push_scheduler()
     sched.kv_cache_config = make_kv_cache_config(16, swa_enabled=True)
@@ -992,7 +1043,7 @@ def test_d_registration_tells_p_how_many_blocks_d_already_holds():
 # ----------------------------------------------------------------- #
 
 
-def _vllm_config(enabled=True, device="cuda", pcp=1, dcp=1):
+def _vllm_config(enabled=True, device="cuda"):
     transfer = SimpleNamespace(
         kv_buffer_device=device,
         get_from_extra_config=lambda key, default: (
@@ -1001,9 +1052,7 @@ def _vllm_config(enabled=True, device="cuda", pcp=1, dcp=1):
     )
     return SimpleNamespace(
         kv_transfer_config=transfer,
-        parallel_config=SimpleNamespace(
-            prefill_context_parallel_size=pcp, decode_context_parallel_size=dcp
-        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         cache_config=SimpleNamespace(kv_cache_host_pinned=False),
     )
 
@@ -1045,6 +1094,7 @@ def _group(
         host_resident=host_resident,
         manager_cls=manager_cls,
         block_size=block_size,
+        dcp_sharded=spec.dcp_sharded,
         kv_cache_specs={"layer": spec},
     )
 
@@ -1083,11 +1133,6 @@ def test_non_default_or_host_resident_groups_are_not_pushed_chunk_by_chunk(kwarg
     assert _chunk_block_sizes(_vllm_config(), config) == {}
 
 
-@pytest.mark.parametrize(
-    "kwargs",
-    [{"device": "cpu"}, {"pcp": 2}, {"dcp": 2}],
-    ids=["cpu-buffer", "pcp", "dcp"],
-)
-def test_unsupported_setups_fall_back_to_whole_request_push(kwargs):
+def test_cpu_buffer_falls_back_to_whole_request_push():
     config = make_kv_cache_config(block_size=16)
-    assert _chunk_block_sizes(_vllm_config(**kwargs), config) == {}
+    assert _chunk_block_sizes(_vllm_config(device="cpu"), config) == {}

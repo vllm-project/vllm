@@ -56,6 +56,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroupRole
 
@@ -194,22 +195,17 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         if not kv_transfer_config.get_from_extra_config("chunk_wise_push", False):
             return {}
 
-        reason = None
         if kv_transfer_config.kv_buffer_device == "cpu":
-            reason = "kv_buffer_device='cpu' is not supported"
-        elif (
-            vllm_config.parallel_config.prefill_context_parallel_size > 1
-            or vllm_config.parallel_config.decode_context_parallel_size > 1
-        ):
-            reason = "context parallelism (PCP or DCP) is not supported"
-        if reason is not None:
-            logger.warning_once("Disabling NIXL chunk-wise push: %s.", reason)
+            logger.warning_once(
+                "Disabling NIXL chunk-wise push: unsupported kv_buffer_device='cpu'."
+            )
             return {}
 
         # Ring buffers overwrite one block in place and must be pushed whole
         # at finish. Compressed states must not straddle a block boundary.
+        dcp_size = vllm_config.parallel_config.decode_context_parallel_size
         block_sizes = {
-            group_id: group.block_size
+            group_id: resolve_dcp_kv_block_size(group, dcp_size)
             for group_id, group in enumerate(kv_cache_config.transfer_groups)
             if group.role is KVCacheGroupRole.DEFAULT
             and not group.host_resident
