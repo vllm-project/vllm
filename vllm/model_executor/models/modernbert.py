@@ -339,7 +339,7 @@ class ModernBertPooler(SequencePooler):
             config.classifier_bias,
             dtype=head_dtype,
         )
-        self.act = nn.GELU()
+        self.act = ACT2FN[config.classifier_activation]
         self.norm = nn.LayerNorm(
             config.hidden_size,
             eps=config.norm_eps,
