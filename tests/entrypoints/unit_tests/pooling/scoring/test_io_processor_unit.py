@@ -5,8 +5,10 @@
 import asyncio
 import json
 from dataclasses import dataclass
+from threading import Event
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -22,6 +24,8 @@ from transformers import (
 from vllm import PoolingParams, TokensPrompt
 from vllm.config import ModelConfig, VllmConfig
 from vllm.connections import MediaRequestDownloadSizeExceededError
+from vllm.engine.protocol import EngineClient
+from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.pooling.base.io_processor import PoolingIOProcessor
 from vllm.entrypoints.pooling.scoring.io_processor import (
     BiEncoderIOProcessor,
@@ -30,6 +34,11 @@ from vllm.entrypoints.pooling.scoring.io_processor import (
     LateInteractionIOProcessor,
     _apply_post_tokenization_to_token_type_ids,
 )
+from vllm.entrypoints.pooling.scoring.protocol import (
+    ScoreDataRequest,
+    ScoreQueriesDocumentsRequest,
+)
+from vllm.entrypoints.pooling.scoring.serving import ServingScores
 from vllm.entrypoints.pooling.scoring.types import (
     ScoreContentPartParam,
     ScoreData,
@@ -43,10 +52,12 @@ from vllm.entrypoints.pooling.types import (
     EncodeCMPLRenderParams,
     OfflineScoringInputsContext,
     PoolingEngineInput,
+    PoolingServeContext,
     ScoringRenderParams,
 )
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models.jina_vl import JinaVLForSequenceClassification
+from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import PoolingOutput, PoolingRequestOutput, RequestError
@@ -63,6 +74,7 @@ from vllm.renderers.chat_utils.item_tracker import (
 from vllm.renderers.hf import HfRenderer
 from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.hf import get_cached_tokenizer
+from vllm.v1.engine.input_processor import InputProcessor
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -122,6 +134,43 @@ def llm_reranker_processor(tmp_path, scoring_tokenizer):
         yield CrossEncoderIOProcessor(config, renderer, ChatTemplateConfig())
     finally:
         renderer.shutdown()
+
+
+def test_rerank_keeps_first_document_tied_at_cutoff(llm_reranker_processor):
+    documents = ["first tie", "best", "later tie"]
+    outputs = [
+        PoolingRequestOutput(
+            request_id=str(i),
+            outputs=PoolingOutput(data=torch.tensor(score)),
+            prompt_token_ids=[1],
+            num_cached_tokens=0,
+            finished=True,
+        )
+        for i, score in enumerate([0.5, 1.0, 0.5])
+    ]
+    processor = llm_reranker_processor
+    engine = Mock(
+        spec=EngineClient,
+        model_config=processor.model_config,
+        vllm_config=processor.vllm_config,
+        renderer=processor.renderer,
+        input_processor=InputProcessor(processor.vllm_config, processor.renderer),
+    )
+    serving = ServingScores(
+        engine,
+        OpenAIServingModels(engine, []),
+        supported_tasks=("classify",),
+        request_logger=None,
+        chat_template_config=ChatTemplateConfig(),
+    )
+    response = serving._request_output_to_rerank_response(
+        outputs, "req", "model", documents, 2, 3, return_documents=True
+    )
+    results = json.loads(response.body)["results"]
+    assert [(r["index"], r["document"]["text"]) for r in results] == [
+        (1, "best"),
+        (0, "first tie"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -187,6 +236,10 @@ async def test_pooling_workers_share_only_their_request_media_budget(
     prompt = accepted["prompts"]
     assert prompt["type"] == "token"
     assert prompt["prompt_token_ids"] == [3]
+    with pytest.raises(error_type, match=limit_env):
+        await asyncio.to_thread(
+            processor.render_batch, [params, params], MediaRequestBudgets(), Event()
+        )
     assert getattr(MultiModalItemTracker(processor.model_config), budget_attr).used == 0
 
 
@@ -243,6 +296,46 @@ def test_offline_scoring_uses_default_template_unless_overridden(
 
     assert text == expected
     assert prompt["prompt_token_ids"] == processor.tokenizer.encode(expected)
+
+
+def _online_scoring_context(**kwargs):
+    return PoolingServeContext(
+        request=ScoreQueriesDocumentsRequest(
+            queries="a", documents="bc", chat_template_kwargs=kwargs
+        ),
+        model_name="reranker",
+        request_id="score",
+        pooling_params=PoolingParams(),
+        lora_request=None,
+        priorities=None,
+        prompt_extras=None,
+    )
+
+
+def test_online_scoring_rejects_untrusted_template(llm_reranker_processor):
+    ctx = _online_scoring_context(chat_template="{{ messages }}")
+    with pytest.raises(VLLMValidationError, match="trust-request-chat-template"):
+        llm_reranker_processor.get_request_factory_online(ctx)
+
+
+def test_online_scoring_rejects_server_owned_kwargs(llm_reranker_processor):
+    processor = llm_reranker_processor
+    processor.chat_template_config.trust_request_chat_template = True
+    ctx = _online_scoring_context(chat_template="{{ messages }}", return_dict=True)
+    with pytest.raises(VLLMValidationError, match="server-owned.*return_dict"):
+        processor.get_request_factory_online(ctx)
+
+
+def test_online_scoring_uses_trusted_template(llm_reranker_processor):
+    processor = llm_reranker_processor
+    processor.chat_template_config.trust_request_chat_template = True
+    processor.chat_template_config.chat_template = "{{ messages[0].content }}"
+    ctx = _online_scoring_context(
+        chat_template="{{ messages[1].content }} {{ instruction }}", instruction="a"
+    )
+    (request,) = processor.get_request_factory_online(ctx)
+    prompt = processor.render(request)["prompts"]
+    assert prompt["prompt_token_ids"] == processor.tokenizer.encode("bc a")
 
 
 @pytest.mark.parametrize(
@@ -597,6 +690,60 @@ def test_string_scoring_templates_keep_model_placeholders(
     assert prompt == "a<|vision_start|><|image_pad|><|vision_end|>"
 
 
+@pytest.mark.parametrize("multimodal_reranker_processor", ["qwen3_vl"], indirect=True)
+def test_scoring_reuses_renderer_mm_processor(
+    multimodal_reranker_processor, monkeypatch
+):
+    """Only the renderer builds a processor; scoring requests must not build more."""
+    from vllm.entrypoints.pooling.scoring import io_processor as score_io_mod
+
+    cross_encoder = multimodal_reranker_processor
+    bi_encoder = BiEncoderIOProcessor(
+        cross_encoder.vllm_config, cross_encoder.renderer, ChatTemplateConfig()
+    )
+    create_processor = MagicMock(side_effect=AssertionError("built a new processor"))
+    monkeypatch.setattr(MULTIMODAL_REGISTRY, "create_processor", create_processor)
+    image: ScoreContentPartParam = {
+        "type": "image_url",
+        "image_url": {"url": encode_image_url(Image.new("RGB", (2, 2)))},
+    }
+    data = ScoringData(data_1=[[image]], data_2=[[image]])
+
+    bi_encoder.get_request_factory_offline(
+        OfflineScoringInputsContext(
+            pooling_task="embed",
+            tokenization_kwargs=None,
+            lora_request=None,
+            priorities=None,
+            scoring_data=data,
+            chat_template=None,
+            pooling_params=PoolingParams(task="embed"),
+        )
+    )
+    request = ScoreDataRequest(data_1={"content": [image]}, data_2={"content": [image]})
+    bi_encoder.get_request_factory_online(
+        PoolingServeContext(
+            request=request,
+            model_name="model",
+            request_id="request-0",
+            pooling_params=request.to_pooling_params("embed"),
+            lora_request=None,
+            priorities=None,
+            prompt_extras=None,
+        )
+    )
+    cross_encoder.get_score_prompt("a", [image], {}, chat_template=_BLOCK_TEMPLATE)
+
+    # Without a usable chat template, the pair is parsed a second time
+    monkeypatch.setattr(
+        score_io_mod,
+        "safe_apply_chat_template",
+        MagicMock(side_effect=score_io_mod.ChatTemplateResolutionError("no template")),
+    )
+    cross_encoder.get_score_prompt("a", [image], {}, chat_template=_BLOCK_TEMPLATE)
+    create_processor.assert_not_called()
+
+
 def test_scoring_auto_uses_configured_content_format(llm_reranker_processor):
     processor = llm_reranker_processor
     processor.chat_template_config.chat_template_content_format = "openai"
@@ -688,6 +835,7 @@ class TestCrossEncoderMediaIoKwargsFallback:
             model_config,
             content_format="string",
             media_io_kwargs=None,
+            mm_processor=None,
         ):
             seen_kwargs.append(media_io_kwargs)
             return orig_parse(
@@ -696,6 +844,7 @@ class TestCrossEncoderMediaIoKwargsFallback:
                 model_config,
                 content_format=content_format,
                 media_io_kwargs=media_io_kwargs,
+                mm_processor=mm_processor,
             )
 
         def _raise_template_error(*args, **kwargs):
