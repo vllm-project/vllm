@@ -662,6 +662,63 @@ def test_attention_writes_its_output_in_place(
     assert bool((out == 3).all())
 
 
+@requires_rocm_indexpool
+@pytest.mark.parametrize("fused_rows", [4, 2, 0], ids=["all", "leading", "none"])
+def test_attention_gates_each_output_row_once(
+    fused_rows, dist_init, attention_vllm_config, workspace_init, monkeypatch
+):
+    """Rows the fused W_UV projection already gated are not gated again, and
+    rows it did not write (another path, or the unfused projection) are."""
+    from vllm.models.hy_v4.amd.model import _normalize_hyv4_config
+    from vllm.models.hy_v4_flash.amd.attention import HYV4FlashAttention
+
+    vllm_config = attention_vllm_config
+    config = _normalize_hyv4_config(vllm_config.model_config.hf_text_config)
+    buffer = torch.empty((4, config.index_topk), dtype=torch.int32, device=DEVICE)
+    with set_default_torch_dtype(torch.bfloat16), torch.device(DEVICE):
+        layer = HYV4FlashAttention(
+            vllm_config, config, 0, buffer, "model.layers.0.self_attn"
+        )
+    mla = layer.mla_attn
+    tokens, heads = 4, layer.num_local_heads
+    lora, v_dim = layer.kv_lora_rank, layer.v_head_dim
+    w_uv = (torch.randn(heads, v_dim, lora, device=DEVICE) * lora**-0.5).bfloat16()
+    monkeypatch.setattr(mla, "W_UV", w_uv.transpose(1, 2), raising=False)
+    monkeypatch.setattr(
+        mla,
+        "W_UK_T",
+        torch.empty(heads, layer.qk_nope_head_dim, lora, device=DEVICE).bfloat16(),
+        raising=False,
+    )
+    if fused_rows == 0:
+        monkeypatch.setattr(mla, "_fused_heads", lambda num_tokens: False)
+    x = torch.randn(tokens, heads, lora, device=DEVICE).bfloat16()
+    gate = (torch.randn(tokens, heads * v_dim, device=DEVICE) * 3).bfloat16()
+    projected = torch.einsum("thl,hlv->thv", x.float(), mla.W_UV.float()).flatten(1)
+
+    def attend(hidden, q_c, positions, q, kv_c, k_pe, out):
+        rows = fused_rows or tokens
+        mla._v_up_proj(x[:rows], out[:rows])
+        # Rows past the MQA ones come from a path that does not gate.
+        out[rows:] = projected[rows:].bfloat16()
+
+    reached = []
+    monkeypatch.setattr(layer, "_indexer_and_attn", attend)
+    monkeypatch.setattr(layer.linear_gate, "forward", lambda hidden: (gate, None))
+    monkeypatch.setattr(
+        layer.o_proj, "forward", lambda out: (reached.append(out) or out, None)
+    )
+    monkeypatch.setattr(layer, "post_proj_norm", None)
+    positions = torch.arange(tokens, device=DEVICE)
+    hidden = torch.randn(tokens, config.hidden_size, device=DEVICE).bfloat16() * 0.1
+
+    layer.forward(positions, hidden)
+
+    expected = projected * torch.sigmoid(gate.float())
+    torch.testing.assert_close(reached[0].float(), expected, rtol=2e-2, atol=2e-2)
+    assert mla.output_gate is None
+
+
 def _prepared_qkv(layer, positions, hidden, monkeypatch):
     """What `layer` hands its indexer and MLA backend for `hidden`."""
     prepared = {}

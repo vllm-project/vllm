@@ -23,12 +23,65 @@ from vllm.models.hy_v4.common.mrope import fused_mrope_norm, rope_into
 from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION
 
 from .compressed_indexer import FlashCompressedIndexer
+from .mla_heads import absorb_q_cat, v_up_gate
 from .swa import FlashSparseBackend, FlashSWABackend, FlashWindowIndexer
+
+# Decode batches up to this many tokens take the fused head projections.
+_FUSED_HEADS_MAX_TOKENS = 64
 
 
 class HYV4FlashMLAAttention(MLAAttention):
     # Window rows index only live slots, which fp8_ds_mla reads paged.
     supports_fp8_ds_mla_sliding_window = True
+    # Set by HYV4FlashAttention around the attention call: the elementwise
+    # output gate, which `_v_up_proj` applies when it can fuse it.
+    output_gate: torch.Tensor | None = None
+    # Leading output rows `_v_up_proj` has gated; the caller gates the rest.
+    output_gate_rows: int = 0
+
+    def _fused_heads(self, num_tokens: int) -> bool:
+        return (
+            0 < num_tokens <= _FUSED_HEADS_MAX_TOKENS
+            and self.W_UK_T.dtype == torch.bfloat16
+            and self.W_UV.dtype == torch.bfloat16
+            and self.kv_cache_dtype in ("auto", "bfloat16", "fp8_ds_mla")
+            and not self.is_aiter_triton_fp8_bmm_enabled
+            and not self.is_aiter_triton_fp4_bmm_enabled
+            and self.q_pad_num_heads is None
+            and not self.dcp_q_replicate
+            and not hasattr(self.kv_b_proj, "apply_mla_absorbed_kv_b_lora")
+        )
+
+    def _prepare_mqa_query(self, mqa_q, qrep_decode, fused_q_heads=None):
+        # W_UK absorption and the [q_nope @ W_UK | q_pe] concat the sparse
+        # backend needs, in one launch instead of a bmm plus a concat.
+        if (
+            fused_q_heads is None
+            and not qrep_decode
+            and self._fused_heads(mqa_q.shape[0])
+        ):
+            q_nope, q_pe = mqa_q.split(
+                [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+            )
+            return absorb_q_cat(q_nope, self.W_UK_T, q_pe)
+        return super()._prepare_mqa_query(mqa_q, qrep_decode, fused_q_heads)
+
+    def _v_up_proj(self, x: torch.Tensor, out: torch.Tensor):
+        num_tokens = x.shape[0]
+        gate = self.output_gate
+        if self._fused_heads(num_tokens) and (
+            gate is None or gate.shape[0] >= num_tokens
+        ):
+            # W_UV up-projection (and the output gate) in one launch.
+            v_up_gate(
+                x.view(num_tokens, self.num_heads, self.kv_lora_rank),
+                self.W_UV,
+                out,
+                None if gate is None else gate[:num_tokens],
+            )
+            self.output_gate_rows = num_tokens if gate is not None else 0
+            return
+        super()._v_up_proj(x, out)
 
 
 class HYV4FlashAttention(HYV4MLAAttention):
@@ -231,7 +284,18 @@ class HYV4FlashAttention(HYV4MLAAttention):
             dtype=hidden_states.dtype,
             device=hidden_states.device,
         )
-        self._indexer_and_attn(hidden_states, q_c, positions, q, kv_c, k_pe, out)
-        out, _ = fused_sigmoid_gate_mul(out, self.linear_gate(hidden_states)[0])
+        gate = self.linear_gate(hidden_states)[0]
+        self.mla_attn.output_gate = gate
+        self.mla_attn.output_gate_rows = 0
+        try:
+            self._indexer_and_attn(hidden_states, q_c, positions, q, kv_c, k_pe, out)
+        finally:
+            self.mla_attn.output_gate = None
+        # The fused W_UV projection gates the leading (MQA) rows it wrote.
+        gated = self.mla_attn.output_gate_rows
+        if gated == 0:
+            out, _ = fused_sigmoid_gate_mul(out, gate)
+        elif gated < out.shape[0]:
+            out[gated:] = fused_sigmoid_gate_mul(out[gated:], gate[gated:])[0]
         out = self.o_proj(out)[0]
         return self.post_proj_norm(out) if self.post_proj_norm is not None else out
