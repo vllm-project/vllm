@@ -1702,7 +1702,10 @@ class Scheduler(SchedulerInterface):
                         self.encoder_cache_manager.free(request)
                     stopped_on_kv = True
                     if not failure.shortfall or not self._try_reclaim_streaming_kv(
-                        request, scheduled_timestamp, failure.shortfall
+                        request,
+                        scheduled_timestamp,
+                        failure.shortfall,
+                        step_skipped_kv_holding,
                     ):
                         break
                     # Retry the head. The victim now has no computed tokens.
@@ -1871,10 +1874,7 @@ class Scheduler(SchedulerInterface):
 
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_kv_holding:
-                # Reclaimed sessions were already requeued without blocks.
-                self.kv_holding_waiting.prepend_requests(
-                    r for r in step_skipped_kv_holding if self._holds_kv_blocks(r)
-                )
+                self.kv_holding_waiting.prepend_requests(step_skipped_kv_holding)
             for request in step_started_kv_loads:
                 self.kv_holding_waiting.add_request(request)
             if step_skipped_waiting:
@@ -2159,17 +2159,15 @@ class Scheduler(SchedulerInterface):
         request: Request,
         timestamp: float,
         shortfall: int,
+        skipped_holders: deque[Request],
     ) -> bool:
         """Reclaim one idle session without ending its stream."""
-        # A skipped session may already be in deferred_waiting. Visit each
-        # session once, including those skipped earlier in this step.
+        # skip_request moves holders out of the queue for this pass.
+        if not self.kv_holding_waiting and not skipped_holders:
+            return False
         candidates = [
             r
-            for r in dict.fromkeys(
-                itertools.chain(
-                    self.kv_holding_waiting, self.waiting, self.deferred_waiting
-                )
-            )
+            for r in itertools.chain(self.kv_holding_waiting, skipped_holders)
             if r is not request
             and r.resumable
             and r.status
@@ -2205,10 +2203,11 @@ class Scheduler(SchedulerInterface):
                 r.arrival_time,
             ),
         )
-        if victim in self.kv_holding_waiting:
+        # A victim can be readmitted before the skipped holders are requeued.
+        if victim in skipped_holders:
+            skipped_holders.remove(victim)
+        else:
             self.kv_holding_waiting.remove_request(victim)
-        elif victim in self.waiting:
-            self.waiting.remove_request(victim)
         self.deferred_waiting.discard(victim)
         self._release_request_state(victim, timestamp)
         self._enqueue_waiting_request(victim)

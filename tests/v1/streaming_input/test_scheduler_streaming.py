@@ -1055,6 +1055,63 @@ def test_reclaim_only_if_waiter_can_fit_this_step(tokens: int):
     assert list(parked.all_token_ids) == [1] * 192 + [4] * 64
 
 
+def test_reclaimed_stream_readmitted_in_same_step():
+    """A skipped stream can return as a partial prefill after reclaim."""
+    init_none_hash(sha256)
+    scheduler = create_async_scheduler(
+        num_blocks=6,
+        enable_prefix_caching=True,
+        max_num_batched_tokens=64,
+        max_model_len=128,
+        long_prefill_token_threshold=48,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.scheduler_reserve_full_isl = False
+    stream = Request(
+        request_id="stream",
+        prompt_token_ids=[1] * 48,
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(16, sha256),
+        resumable=True,
+    )
+    scheduler.add_request(stream)
+    scheduler.update_from_output(scheduler.schedule(), _stop_output("stream"))
+
+    # The image can't be split at the 48-token prefill limit. Reclaiming
+    # the stream lets the waiter take three of the five usable blocks.
+    scheduler.add_request(
+        Request(
+            request_id="stream",
+            prompt_token_ids=[2] * 64,
+            mm_features=[
+                MultiModalFeatureSpec(
+                    data=MultiModalKwargsItem.dummy(),
+                    modality="image",
+                    identifier="image",
+                    mm_position=PlaceholderRange(offset=0, length=64),
+                )
+            ],
+            sampling_params=SamplingParams(
+                prompt_logprobs=1,
+                prompt_logprob_start=16,
+                skip_reading_prefix_cache=False,
+            ),
+            pooling_params=None,
+            resumable=True,
+        )
+    )
+    scheduler.add_request(
+        DummyRequest("waiter", resumable=False, prompt_token_ids=[3] * 48)
+    )
+    output = scheduler.schedule()
+    # The hit covers one block. The remaining budget replays one more.
+    assert output.preempted_req_ids == {"stream"}
+    assert output.num_scheduled_tokens == {"waiter": 48, "stream": 16}
+    assert stream in scheduler.running
+    assert stream not in scheduler.kv_holding_waiting
+
+
 def test_reclaim_requires_enough_blocks_across_sessions():
     scheduler = create_scheduler(num_blocks=9)
     for i in range(3):

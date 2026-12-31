@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import random
+import time
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, call
 
@@ -9,6 +10,7 @@ import pytest
 from vllm import LLM, TokensPrompt
 from vllm.exceptions import ProfilerAlreadyActiveError
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
+from vllm.v1.engine import EngineCoreRequest, FinishReason
 from vllm.v1.engine.llm_engine import LLMEngine
 from vllm.v1.metrics.reader import Counter, Gauge, Histogram, Metric, Vector
 
@@ -280,6 +282,56 @@ def test_parallel_sampling_num_cached_tokens(vllm_runner) -> None:
     assert cold.num_cached_tokens == 0
     assert cold.num_cache_creation_tokens == warm_n1.num_cached_tokens
     assert warm.num_cached_tokens == warm_n1.num_cached_tokens
+
+
+def test_streaming_reclaim_and_resume(vllm_runner, monkeypatch):
+    # Each get_output advances one step, so a stalled waiter fails immediately.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with vllm_runner(
+        MODEL,
+        max_model_len=128,
+        max_num_batched_tokens=128,
+        max_num_seqs=4,
+        block_size=16,
+        num_gpu_blocks_override=9,
+        enable_prefix_caching=False,
+        enable_chunked_prefill=True,
+        async_scheduling=False,
+    ) as runner:
+        client = runner.llm.llm_engine.engine_core
+
+        def generate_chunk(req_id: str, tokens: list[int], resumable: bool) -> int:
+            client.add_request(
+                EngineCoreRequest(
+                    request_id=req_id,
+                    prompt_token_ids=tokens,
+                    mm_features=None,
+                    sampling_params=SamplingParams(
+                        temperature=0, max_tokens=1, ignore_eos=True
+                    ),
+                    pooling_params=None,
+                    arrival_time=time.time(),
+                    lora_request=None,
+                    cache_salt=None,
+                    data_parallel_rank=None,
+                    resumable=resumable,
+                )
+            )
+            (output,) = client.get_output().outputs
+            assert output.request_id == req_id
+            assert output.finish_reason == FinishReason.LENGTH
+            (token,) = output.new_token_ids
+            return token
+
+        # The parked stream holds four of eight usable blocks. The waiter
+        # needs six, so it can only finish if the stream gives up its KV.
+        prompt = list(range(64))
+        continuation = list(range(64, 80))
+        generate_chunk("stream", prompt, True)
+        generate_chunk("waiter", [42] * 96, False)
+        resumed = generate_chunk("stream", continuation, True)
+        client.abort_requests(["stream"])
+        assert resumed == generate_chunk("reference", prompt + continuation, False)
 
 
 def test_engine_metrics(vllm_runner, example_prompts):
