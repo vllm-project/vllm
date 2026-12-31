@@ -9523,6 +9523,98 @@ def test_triton_batched_kernels_and_long_scatter_grid_on_gpu():
         assert torch.equal(c1.transpose(1, 2)[kb, so], s1)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
+def test_cuda_kernels_fallback_when_has_triton_false(monkeypatch: pytest.MonkeyPatch):
+    """Verify CUDA dequant and batched scatter fall back cleanly to PyTorch
+    device ops instead of crashing when HAS_TRITON is False."""
+    import vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_kernels as mk
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
+        quantize_mkkv_tensor,
+    )
+
+    monkeypatch.setattr(mk, "HAS_TRITON", False)
+    dev = torch.device("cuda")
+    rng = np.random.default_rng(2027)
+    k_f32 = rng.standard_normal((8, 2, 64)).astype(np.float32)
+    v_f32 = rng.standard_normal((8, 2, 64)).astype(np.float32)
+
+    for quant, fn in (
+        (KvQuantKind.INT8_G32, mk.dequant_mkkv_int8_g32_kv_batched),
+        (KvQuantKind.INT4_G32, mk.dequant_mkkv_int4_g32_kv_batched),
+    ):
+        kd, ks = quantize_mkkv_tensor(k_f32, quant)
+        vd, vs = quantize_mkkv_tensor(v_f32, quant)
+        ref = np.concatenate(
+            [
+                dequantize_mkkv_tensor(kd, ks, quant, (8, 2, 64)),
+                dequantize_mkkv_tensor(vd, vs, quant, (8, 2, 64)),
+            ],
+            axis=-1,
+        )
+        shape_q = (1, 8, 2, 2, 32) if quant is KvQuantKind.INT8_G32 else (1, 8, 2, 32)
+        kq = (
+            torch.from_numpy(np.frombuffer(kd, dtype=np.int8).copy())
+            .reshape(shape_q)
+            .to(dev)
+        )
+        vq = (
+            torch.from_numpy(np.frombuffer(vd, dtype=np.int8).copy())
+            .reshape(shape_q)
+            .to(dev)
+        )
+        ks_t = (
+            torch.from_numpy(np.frombuffer(ks, dtype="<i2").copy())
+            .reshape(1, 8, 2, 2)
+            .to(dev)
+        )
+        vs_t = (
+            torch.from_numpy(np.frombuffer(vs, dtype="<i2").copy())
+            .reshape(1, 8, 2, 2)
+            .to(dev)
+        )
+        got = fn(kq, ks_t, vq, vs_t, torch.bfloat16)[0].float().cpu().numpy()
+        np.testing.assert_array_equal(
+            got, torch.from_numpy(ref).to(torch.bfloat16).float().numpy()
+        )
+
+    kq8 = _make_q8_0_kv_bytes(k_f32)
+    vq8 = _make_q8_0_kv_bytes(v_f32)
+    ref_q8 = np.concatenate(
+        [
+            dequantize_hybrid_kv_to_f32(kq8, HybridKvType.Q8_0, 8, 2, 64),
+            dequantize_hybrid_kv_to_f32(vq8, HybridKvType.Q8_0, 8, 2, 64),
+        ],
+        axis=-1,
+    )
+    got_q8 = (
+        mk.dequant_hybrid_q8_0_kv_batched(
+            torch.from_numpy(np.frombuffer(kq8, dtype=np.uint8).copy())
+            .reshape(1, 8, 2, 2, 34)
+            .to(dev),
+            torch.from_numpy(np.frombuffer(vq8, dtype=np.uint8).copy())
+            .reshape(1, 8, 2, 2, 34)
+            .to(dev),
+            torch.bfloat16,
+        )[0]
+        .float()
+        .cpu()
+        .numpy()
+    )
+    np.testing.assert_array_equal(
+        got_q8, torch.from_numpy(ref_q8).to(torch.bfloat16).float().numpy()
+    )
+
+    c0 = torch.zeros((2, 1, 16, 32), dtype=torch.bfloat16, device=dev)
+    c1 = torch.zeros((2, 1, 16, 32), dtype=torch.bfloat16, device=dev)
+    s0 = torch.randn((8, 1, 32), dtype=torch.bfloat16, device=dev)
+    s1 = torch.randn((8, 1, 32), dtype=torch.bfloat16, device=dev)
+    kb = torch.zeros((8,), dtype=torch.int64, device=dev)
+    so = torch.arange(8, dtype=torch.int64, device=dev)
+    mk.scatter_kv_layers_batched([c0, c1], [s0, s1], kb, so)
+    assert torch.equal(c0.transpose(1, 2)[kb, so], s0)
+    assert torch.equal(c1.transpose(1, 2)[kb, so], s1)
+
+
 def test_recurrent_int8_staging_single_host_sync_and_triton_scatter_ast(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

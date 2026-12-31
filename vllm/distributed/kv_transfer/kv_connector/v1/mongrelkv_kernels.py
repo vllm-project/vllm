@@ -451,7 +451,7 @@ def dequant_mkkv_int8_g32_kv_batched(
     k_s_f16 = k_s_i16.view(torch.float16)
     v_s_f16 = v_s_i16.view(torch.float16)
 
-    if k_q_i8.is_cuda:
+    if HAS_TRITON and k_q_i8.is_cuda:
         n_rows = n_layers * n_tokens * n_heads
         total_groups = n_rows * n_groups
         groups_per_block = 32
@@ -520,7 +520,7 @@ def dequant_mkkv_int4_g32_kv_batched(
     k_s_f16 = k_s_i16.view(torch.float16)
     v_s_f16 = v_s_i16.view(torch.float16)
 
-    if k_p_i8.is_cuda:
+    if HAS_TRITON and k_p_i8.is_cuda:
         n_rows = n_layers * n_tokens * n_heads
         total_groups = n_rows * n_groups
         groups_per_block = 32
@@ -614,7 +614,7 @@ def dequant_hybrid_q8_0_kv_batched(
     if out.numel() == 0:
         return out
 
-    if k_u8.is_cuda:
+    if HAS_TRITON and k_u8.is_cuda:
         n_rows = n_layers * n_tokens * n_heads
         total_groups = n_rows * n_groups
         groups_per_block = 32
@@ -772,7 +772,8 @@ def scatter_kv_layers_batched(
         return written
 
     can_triton = (
-        first_dst.is_cuda
+        HAS_TRITON
+        and first_dst.is_cuda
         and first_dst.element_size() == 2
         and n_layers > 1
         and all(
