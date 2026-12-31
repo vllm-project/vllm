@@ -290,7 +290,7 @@ def test_muse_glimmer_packed_weight(n: int, k: int) -> None:
     kernel, layer, stock = _packed_layer(n, k, 3)
     dense = dequantize_to_dtype(*stock, torch.float32, swizzle=False)
     most = decode_gemm.SHAPES[n, k][2]
-    for m in (1, 2, 13, 16, 17, 32, 33, 64, 200, 385, 513):
+    for m in (1, 2, 13, 16, 17, 32, 33, 64, 128, 200, 256, 385, 513):
         # Rows of very different sizes: the kernel scales each to FP16
         size = torch.logspace(-12, 12, m, device="cuda")[:, None]
         x = (torch.randn(m, k, device="cuda", dtype=torch.float32) * size).bfloat16()
