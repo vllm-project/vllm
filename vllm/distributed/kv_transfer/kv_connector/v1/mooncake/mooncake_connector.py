@@ -137,6 +137,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheViews,
     MambaSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
@@ -183,7 +184,7 @@ def _load_transfer_engine() -> type | None:
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
     from vllm.v1.request import Request
 
 
@@ -1139,6 +1140,33 @@ class MooncakeConnector(MooncakeBaseConnector):
         )
 
 
+def _supports_attention_range(group: "KVCacheGroup", has_ring: bool) -> bool:
+    specs = group.kv_cache_specs.values()
+    if all(type(s) is AttentionSpec for s in specs):
+        return True
+    # QSA stores the compressed index with the attention pages. Split only
+    # at logical page boundaries that also align to the index compression.
+    return (
+        has_ring
+        and group.manager_cls is FullAttentionManager
+        and any(
+            type(s) is AttentionSpec and s.cache_role is SparseCacheRole.SPARSE
+            for s in specs
+        )
+        and all(
+            type(s) is AttentionSpec
+            or (
+                type(s) is MLAAttentionSpec
+                and s.cache_role is SparseCacheRole.INDEXER
+                and isinstance(s.tokens_per_state, int)
+                and s.tokens_per_state > 1
+                and group.block_size % s.tokens_per_state == 0
+            )
+            for s in specs
+        )
+    )
+
+
 class MooncakeConnectorScheduler:
     """Implementation of Scheduler side methods."""
 
@@ -1202,12 +1230,17 @@ class MooncakeConnectorScheduler:
         )
         # Split attention pages only; the prefiller owns the endpoint state.
         parallel = vllm_config.parallel_config
+        has_ring = any(
+            g.manager_cls is CircularBufferManager
+            for g in kv_cache_config.transfer_groups
+        )
+        self._has_endpoint_state = self._has_mamba or has_ring
         self.supports_load_range = (
             not self._layerwise
             and parallel.decode_context_parallel_size == 1
             and parallel.prefill_context_parallel_size == 1
             and (
-                not self._has_mamba
+                not self._has_endpoint_state
                 or (
                     self._is_hma_required
                     and self.is_kv_consumer
@@ -1221,8 +1254,9 @@ class MooncakeConnectorScheduler:
             and all(
                 (
                     g.manager_cls in (FullAttentionManager, SlidingWindowManager)
-                    and all(type(s) is AttentionSpec for s in g.kv_cache_specs.values())
+                    and _supports_attention_range(g, has_ring)
                 )
+                or (g.manager_cls is CircularBufferManager and g.enable_kv_transfer)
                 or (
                     g.manager_cls is MambaManager
                     and isinstance(g.manager_config.params, MambaManager.Params)
@@ -1311,7 +1345,7 @@ class MooncakeConnectorScheduler:
         the prompt minus `_num_prefill_backoff_tokens()`, mirroring P's cut.
 
         If `remote_num_tokens` is provided in `kv_transfer_params` and
-        disagrees with the mirrored cut, follow it unless a recurrent state
+        disagrees with the mirrored cut, follow it unless an endpoint state
         sits past what this decoder must recompute."""
         num_prompt_tokens = len(request.prompt_token_ids or [])
         backoff = self._prefill_backoff()
@@ -1329,7 +1363,7 @@ class MooncakeConnectorScheduler:
         remote_num_tokens = params.get("remote_num_tokens")
         if not remote_num_tokens or remote_num_tokens == expected:
             return expected
-        if remote_num_tokens <= max_tokens or not self._has_mamba:
+        if remote_num_tokens <= max_tokens or not self._has_endpoint_state:
             logger.warning_once(
                 "Prefiller stopped at %d of %d prompt tokens, but this decoder "
                 "expected %d; outputs are correct but the transferred state may "
@@ -1342,7 +1376,7 @@ class MooncakeConnectorScheduler:
             return min(remote_num_tokens, max_tokens)
         logger.warning_once(
             "Prefiller computed %d of %d prompt tokens, more than this decoder "
-            "can load (%d) for a recurrent model; recomputing the prompt "
+            "can load (%d) with endpoint state; recomputing the prompt "
             "locally. Check that P and D agree on the speculative config.",
             remote_num_tokens,
             num_prompt_tokens,
@@ -1548,7 +1582,7 @@ class MooncakeConnectorScheduler:
             i
             for i in self.kv_cache_config.transfer_group_ids
             if self.kv_cache_config.kv_cache_groups[i].manager_cls
-            in (SlidingWindowManager, MambaManager)
+            in (SlidingWindowManager, MambaManager, CircularBufferManager)
         )
 
     def update_state_after_alloc_for_range(
@@ -1574,7 +1608,7 @@ class MooncakeConnectorScheduler:
         ):
             manager = self.kv_cache_config.kv_cache_groups[group_id].manager_cls
             group = block_ids[group_id]
-            if manager is MambaManager:
+            if manager in (MambaManager, CircularBufferManager):
                 if group_id not in load_range.window_group_ids:
                     selected.append([])
                     starts.append(None)
@@ -1583,7 +1617,10 @@ class MooncakeConnectorScheduler:
                 assert end is not None and end == self._get_remote_prefill_token_count(
                     request
                 )
-                index = cdiv(end, block_size) - 1
+                # A ring's block size is capacity, not a token stride.
+                index = (
+                    0 if manager is CircularBufferManager else cdiv(end, block_size) - 1
+                )
                 assert group[index] != NULL_BLOCK_ID
                 selected.append([group[index]])
                 starts.append(index)

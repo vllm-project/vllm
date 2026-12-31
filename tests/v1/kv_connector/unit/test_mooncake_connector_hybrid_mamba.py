@@ -15,7 +15,11 @@ import pytest
 import torch
 
 from tests.v1.core.utils import uniform_spec
-from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
+from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    circular_buffer_layer,
+    make_kv_cache_group,
+    make_kv_cache_group_from_specs,
+)
 from vllm import SamplingParams
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
     resolve_connector_config,
@@ -39,12 +43,14 @@ from vllm.utils.hashing import sha256
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     KVCacheViews,
     MambaSpec,
+    MLAAttentionSpec,
+    SparseCacheRole,
 )
 from vllm.v1.request import Request
 
@@ -143,7 +149,9 @@ def make_hybrid_gdn_scheduler(
     )
 
 
-def _hybrid_range_scheduler(store_hit, *, policy="range_aware"):
+def _hybrid_range_scheduler(
+    store_hit, *, policy="range_aware", ring=False, replay=False, indexer=False
+):
     from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
         MooncakeLookupResult,
     )
@@ -164,11 +172,128 @@ def _hybrid_range_scheduler(store_hit, *, policy="range_aware"):
     config.scheduler_config.disable_hybrid_kv_cache_manager = False
     config.cache_config.enable_prefix_caching = True
     cache = make_hybrid_gdn_kv_cache_config(16, 64, enable_prefix_caching=True)
+    if indexer:
+        cache.kv_cache_groups[0] = make_kv_cache_group_from_specs(
+            {
+                "sparse": replace(
+                    uniform_spec(cache.kv_cache_groups[0]),
+                    cache_role=SparseCacheRole.SPARSE,
+                ),
+                "indexer": MLAAttentionSpec(
+                    block_size=16,
+                    num_kv_heads=1,
+                    head_size=16,
+                    dtype=torch.uint8,
+                    tokens_per_state=4,
+                    cache_role=SparseCacheRole.INDEXER,
+                ),
+            }
+        )
+        if ring:
+            cache.kv_cache_groups.append(cache.kv_cache_groups[1])
+    if ring:
+        cache.kv_cache_groups[1] = make_kv_cache_group(
+            ["ring"],
+            circular_buffer_layer(
+                block_size=8, num_kv_heads=1, head_size=64, dtype=torch.uint8
+            ),
+        )
+    if replay:
+        cache.kv_cache_groups.append(
+            make_kv_cache_group(
+                ["window"],
+                uniform_spec(cache.kv_cache_groups[0]),
+                manager_config=SlidingWindowManager.config(
+                    sliding_window=32, bounded_replay=True
+                ),
+            )
+        )
     module = "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler"
     with patch(f"{module}.LookupKeyClient") as client:
         client.return_value.lookup.return_value = MooncakeLookupResult(store_hit)
         scheduler = create_scheduler(config, num_blocks=64, kv_cache_config=cache)
     return scheduler, client.return_value
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("store_hit", [64, 96])
+def test_hybrid_range_store_and_remote_ring(store_hit):
+    """The ring is one snapshot even when all attention comes from the Store."""
+    scheduler, _ = _hybrid_range_scheduler(store_hit, ring=True)
+    request = create_request(num_tokens=97, do_remote_prefill=True)
+    request.kv_transfer_params.update(
+        remote_bootstrap_addr="localhost:12345",
+        transfer_id="transfer",
+        remote_num_tokens=96,
+    )
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    metadata = output.kv_connector_metadata
+    assert metadata.pending_async_loads == {request.request_id: (0, 1)}
+    store, pd = metadata.metadata
+    [load] = store.requests
+    assert load.load_spec.load_group_ids == (0,)
+    assert load.load_spec.kvpool_cached_tokens == store_hit
+    [pull] = pd.reqs_to_recv["my-engine-id"].values()
+    fa, ring = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+    assert len(ring) == 1 and ring[0] != NULL_BLOCK_ID
+    assert pull.local_block_ids == [fa[store_hit // 16 :], ring]
+    assert pull.start_blocks == [store_hit // 16, 0]
+
+
+@pytest.mark.cpu_test
+def test_compressed_indexer_without_ring_still_rejects_range():
+    scheduler, _ = _hybrid_range_scheduler(64, indexer=True)
+    assert not scheduler.connector.sub_connectors[1].supports_load_range
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("store_hit", [64, 96])
+def test_range_with_sparse_indexer_ring_and_gdn(store_hit):
+    scheduler, _ = _hybrid_range_scheduler(store_hit, ring=True, indexer=True)
+    request = create_request(num_tokens=97, do_remote_prefill=True)
+    request.kv_transfer_params.update(
+        remote_bootstrap_addr="localhost:12345",
+        transfer_id="transfer",
+        remote_num_tokens=96,
+    )
+    scheduler.add_request(request)
+    metadata = scheduler.schedule().kv_connector_metadata
+    assert metadata.pending_async_loads == {request.request_id: (0, 1)}
+    store, pd = metadata.metadata
+    [load] = store.requests
+    assert load.load_spec.load_group_ids == (0,)
+    assert load.load_spec.kvpool_cached_tokens == store_hit
+    [pull] = pd.reqs_to_recv["my-engine-id"].values()
+    fa, ring, gdn = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+    assert pull.local_block_ids == [fa[store_hit // 16 :], ring, [gdn[5]]]
+    assert pull.start_blocks == [store_hit // 16, 0, 5]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("remote_end", [96, 97])
+def test_hybrid_range_replay_requires_matching_snapshot(remote_end):
+    scheduler, _ = _hybrid_range_scheduler(96, ring=True, replay=True)
+    request = create_request(num_tokens=97, do_remote_prefill=True)
+    request.kv_transfer_params.update(
+        remote_bootstrap_addr="localhost:12345",
+        transfer_id="transfer",
+        remote_num_tokens=remote_end,
+    )
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    metadata = output.kv_connector_metadata
+    assert metadata.pending_async_loads == {
+        request.request_id: (0, 1) if remote_end == 96 else (0,)
+    }
+    scheduler.update_from_output(
+        output,
+        create_model_runner_output([], finished_recving={request.request_id}),
+    )
+    step = scheduler.schedule()
+    assert step.num_scheduled_tokens[request.request_id] == (
+        1 if remote_end == 96 else 33
+    )
 
 
 @pytest.mark.cpu_test

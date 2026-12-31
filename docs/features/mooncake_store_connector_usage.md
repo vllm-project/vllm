@@ -230,6 +230,12 @@ loads attention for tokens `[0, 64)` from Store and `[64, 96)` plus state
 prefiller sends only the state. Decode waits for both loads before computing
 the last token. A state at a later endpoint cannot replace an earlier one.
 
+The same setup supports a transfer-enabled circular buffer alongside full
+attention. The prefiller sends the entire ring at the selected endpoint,
+even on a full Store hit. Each request has one ring block regardless of
+prefix length. With a compressed sparse index in the same group as the
+attention pages, the split must also align with the compression ratio.
+
 Without a valid state source, Store lookup requires a joint hit across groups.
 Pure recurrent models, speculative hybrid decoding, unsupported layouts and
 context parallelism use the single-source path. Both P/D endpoints must run
