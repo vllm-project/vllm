@@ -6,6 +6,7 @@ import pytest
 from vllm.transformers_utils.configs.ovis import OvisConfig
 
 
+@pytest.mark.core_model
 @pytest.mark.parametrize("model_type", ["qwen2", "llama", "gemma2"])
 def test_ovis_decoder_config_round_trip(model_type):
     config = OvisConfig(llm_config={"model_type": model_type, "vocab_size": 1234})
