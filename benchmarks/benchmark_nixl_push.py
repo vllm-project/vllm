@@ -21,7 +21,7 @@ def profile_writer(worker):
     """Observe a single producer in process, with one WRITE per request."""
     inbox = worker._finished_blocks_inbox
     put = inbox.put
-    take = worker._handle_finished_blocks
+    take = inbox.get_nowait
     submit = worker._xfer_blocks
     poll = worker.nixl_wrapper.check_xfer_state
     telemetry = worker._try_get_xfer_telemetry
@@ -36,9 +36,11 @@ def profile_writer(worker):
         queued[item[0]] = perf_counter_ns()
         put(item)
 
-    def dequeue(request_id, *args):
-        taken[request_id] = perf_counter_ns(), submit_ns
-        return take(request_id, *args)
+    def dequeue():
+        item = take()
+        # The writer checks the request under the transfer lock after dequeue.
+        taken[item[0]] = perf_counter_ns(), submit_ns
+        return item
 
     def write(**kwargs):
         nonlocal submit_ns
@@ -69,7 +71,7 @@ def profile_writer(worker):
 
     with (
         patch.object(inbox, "put", enqueue),
-        patch.object(worker, "_handle_finished_blocks", dequeue),
+        patch.object(inbox, "get_nowait", dequeue),
         patch.object(worker, "_xfer_blocks", write),
         patch.object(worker.nixl_wrapper, "check_xfer_state", check),
         patch.object(worker, "_try_get_xfer_telemetry", complete),

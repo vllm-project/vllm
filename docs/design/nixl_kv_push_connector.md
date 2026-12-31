@@ -171,8 +171,8 @@ is disabled. The benchmark reports producer-side p50 and p95 in microseconds.
 
 | Output | Interval |
 | --- | --- |
-| `queue` | Time finished blocks spend in the writer's inbox. |
-| `dequeue to submit` | Time between dequeue and `_xfer_blocks`, including any wait for `PUSH_REG` or a handshake. |
+| `queue` | Time from calling the inbox's `put` to the return of `get_nowait`. |
+| `dequeue to submit` | Time until `_xfer_blocks` starts, including the request check under the transfer lock and any wait for `PUSH_REG`, a handshake or the KV ready event. |
 | `submit` | Time in `_xfer_blocks` setting up descriptors, preparing and posting the WRITE. |
 | `return to first poll` | Time from the return of `_xfer_blocks` to the start of the first status check. |
 | `first poll to DONE` | Time from that check to observing `DONE`, including any waits between polls. |
