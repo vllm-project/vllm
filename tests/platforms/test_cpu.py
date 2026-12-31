@@ -232,6 +232,13 @@ def test_cpu_conv_state_layout_selection(
         pytest.param(
             ("cpu", "gdn", "ple_short_conv"), {}, None, 256, id="cpu-gdn-ple-short-conv"
         ),
+        pytest.param(
+            ("cpu", "gdn"),
+            {"mamba_page_size": 6144},
+            None,
+            128,
+            id="small-state-no-256-floor",
+        ),
         pytest.param(("cpu", "mamba2"), {}, None, None, id="cpu-mamba2"),
         pytest.param(("cpu", "gdn", "mamba2"), {}, None, None, id="cpu-gdn-mamba2"),
         pytest.param(("cpu", "amx_mla"), {}, None, None, id="cpu-amx-mla"),
@@ -249,6 +256,13 @@ def test_cpu_conv_state_layout_selection(
         ),
         pytest.param(
             ("cpu", "gdn"), {"pipeline_parallel_size": 2}, None, None, id="pp2"
+        ),
+        pytest.param(
+            ("cpu", "gdn"),
+            {"disable_hybrid_kv_cache_manager": True},
+            None,
+            None,
+            id="disable-hma",
         ),
         pytest.param(
             ("cpu", "gdn"),
@@ -305,7 +319,13 @@ def test_cpu_packed_hybrid_block_size(
         parallel_config=ParallelConfig(
             pipeline_parallel_size=extra_kwargs.get("pipeline_parallel_size", 1)
         ),
-        scheduler_config=SchedulerConfig(max_model_len=2048, is_encoder_decoder=False),
+        scheduler_config=SchedulerConfig(
+            max_model_len=2048,
+            is_encoder_decoder=False,
+            disable_hybrid_kv_cache_manager=extra_kwargs.get(
+                "disable_hybrid_kv_cache_manager", False
+            ),
+        ),
         kv_transfer_config=extra_kwargs.get("kv_transfer_config"),
     )
     config.model_config = SimpleNamespace(is_hybrid=True, use_mla=False)
@@ -313,4 +333,12 @@ def test_cpu_packed_hybrid_block_size(
         config.compilation_config.static_forward_context[f"layer.{idx}"] = (
             _BackendLayer(registry[name])
         )
-    assert CpuPlatform._packed_hybrid_block_size(config, 64) == expected
+    assert (
+        CpuPlatform._packed_hybrid_block_size(
+            config,
+            extra_kwargs.get("attn_page_size_1_token", 2048),
+            extra_kwargs.get("mamba_page_size", 1_085_440),
+            64,
+        )
+        == expected
+    )

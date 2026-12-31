@@ -584,6 +584,8 @@ class CpuPlatform(Platform):
     def _packed_hybrid_block_size(
         cls,
         vllm_config: "VllmConfig",
+        attn_page_size_1_token: int,
+        mamba_page_size: int,
         alignment: int,
     ) -> int | None:
         from vllm.config.vllm import set_current_vllm_config
@@ -596,11 +598,7 @@ class CpuPlatform(Platform):
             select_kv_cache_layout,
         )
 
-        if (
-            not vllm_config.compilation_config.static_forward_context
-            or vllm_config.parallel_config.pipeline_parallel_size > 1
-            or vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
-        ):
+        if not vllm_config.compilation_config.static_forward_context:
             return None
 
         backends = get_current_attn_backends(vllm_config)
@@ -612,13 +610,15 @@ class CpuPlatform(Platform):
             return None
 
         cache_config = vllm_config.cache_config
-        # 256 tokens lets a packed attention row fit an FP32 GDN state
-        # even under FP8 KV without re-coupling block_size to KV dtype.
-        target = (
-            cache_config.block_size
-            if cache_config.user_specified_block_size
-            else max(cache_config.block_size, 256)
-        )
+        target = cache_config.block_size
+        # Raise to 256 only when the default page would otherwise inflate, so
+        # a packed attention row fits an FP32 GDN state even under FP8 KV
+        # without coarsening small-state hybrids (e.g. LFM2).
+        if (
+            not cache_config.user_specified_block_size
+            and target * attn_page_size_1_token < mamba_page_size
+        ):
+            target = max(target, 256)
         return alignment * cdiv(target, alignment)
 
     @classmethod

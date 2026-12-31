@@ -1010,6 +1010,8 @@ class Platform:
     def _packed_hybrid_block_size(
         cls,
         vllm_config: "VllmConfig",
+        attn_page_size_1_token: int,
+        mamba_page_size: int,
         alignment: int,
     ) -> int | None:
         """Return a block size for platform-level packed (BLHNC) hybrids, or
@@ -1233,7 +1235,10 @@ class Platform:
             )
         if packed_block_size is None:
             packed_block_size = cls._packed_hybrid_block_size(
-                vllm_config, packed_alignment
+                vllm_config,
+                attn_page_size_1_token,
+                mamba_page_size,
+                packed_alignment,
             )
         if packed_block_size is not None:
             attn_block_size = packed_block_size
