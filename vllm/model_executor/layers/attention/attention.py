@@ -412,6 +412,33 @@ class Attention(nn.Module, AttentionLayerBase):
             )
         else:
             self.attn_backend = attn_backend
+        if (
+            cache_config is not None
+            and cache_config.kv_cache_preset is not None
+            and kv_cache_dtype != "auto"
+        ):
+            from vllm.model_executor.layers.quantization.kv_cache_presets import (
+                resolve_kv_cache_preset,
+            )
+
+            preset = resolve_kv_cache_preset(cache_config.kv_cache_preset)
+            if preset.center_keys:
+                from vllm.v1.attention.backends.protected_int4 import (
+                    protected_int4_backend,
+                )
+
+                if attn_type != AttentionType.DECODER or sliding_window is not None:
+                    raise ValueError(
+                        "Key centering requires full decoder attention. Skip "
+                        "sliding_window via kv_cache_dtype_skip_layers."
+                    )
+                self.attn_backend = protected_int4_backend(
+                    self.attn_backend,
+                    kv_cache_dtype,
+                    cache_config.num_sink_tokens if preset.protect_sinks else 0,
+                    dtype,
+                )
+
         parallel_config = vllm_config.parallel_config
         q_tp = parallel_config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
         self.replicates_q = q_tp < parallel_config.tensor_parallel_size

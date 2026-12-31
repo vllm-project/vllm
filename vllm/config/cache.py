@@ -319,6 +319,13 @@ class CacheConfig:
     kv_cache_dtype_skip_layers: list[str] = field(default_factory=list)
     """Layer patterns to skip KV cache quantization. Accepts layer indices
     (e.g., '0', '2', '4') or attention type names (e.g., 'sliding_window')."""
+    kv_cache_preset: str | None = None
+    """Keep layer 0 at model precision with `layer0_bf16`. The
+    `layer0_bf16_key_centered` and `layer0_bf16_sink_protected` presets also
+    center keys in full decoder layers and select `int4_per_token_head` for
+    `auto`. The latter preserves the first `num_sink_tokens` K/V pairs."""
+    num_sink_tokens: int = Field(default=4, ge=0)
+    """Number of initial full-precision K/V tokens for the sink preset."""
     sliding_window_cache_dtype: CacheDType | None = field(default=None, init=False)
     """KV cache dtype of sliding-window layers; `None` follows `cache_dtype`.
     Set only by the `KV_CACHE_DTYPE_RECIPES` recipes. Layers in
@@ -509,12 +516,18 @@ class CacheConfig:
             "enable_extensible_kv_cache",
         }
 
+        if self.kv_cache_preset is None:
+            ignored_factors.update(("kv_cache_preset", "num_sink_tokens"))
         return get_compile_factors(self, ignored_factors)
 
     def metrics_info(self):
         # convert cache_config to dict(key: str, value: str) for prometheus
         # metrics info
-        return {key: str(value) for key, value in self.__dict__.items()}
+        info = {key: str(value) for key, value in self.__dict__.items()}
+        if self.kv_cache_preset is None:
+            info.pop("kv_cache_preset", None)
+            info.pop("num_sink_tokens", None)
+        return info
 
     _block_size_resolved: bool = field(default=False, init=False)
     """Guard against pydantic re-running _apply_block_size_default."""
@@ -598,6 +611,23 @@ class CacheConfig:
         return cache_dtype
 
     def __post_init__(self) -> None:
+        if self.kv_cache_preset is not None:
+            from vllm.model_executor.layers.quantization.kv_cache_presets import (
+                resolve_kv_cache_preset,
+            )
+
+            preset = resolve_kv_cache_preset(self.kv_cache_preset)
+            if preset.center_keys:
+                if self.cache_dtype not in ("auto", "int4_per_token_head"):
+                    raise ValueError(
+                        f"{self.kv_cache_preset} requires int4_per_token_head"
+                    )
+                self.cache_dtype = "int4_per_token_head"
+            if "0" not in self.kv_cache_dtype_skip_layers:
+                self.kv_cache_dtype_skip_layers = [
+                    *self.kv_cache_dtype_skip_layers,
+                    "0",
+                ]
         for dtype, indices in self.kv_cache_dtype_per_layer.items():
             if dtype not in DS_MLA_STATE_CONTENT_BYTES:
                 raise ValueError(
