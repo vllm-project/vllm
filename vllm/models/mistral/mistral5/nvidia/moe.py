@@ -13,11 +13,6 @@ from transformers import PreTrainedConfig
 from vllm import ir
 from vllm.config import VllmConfig
 from vllm.distributed import get_tp_group
-from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
-    _AR_RESIDUAL_RMS_NORM,
-    _can_use_flashinfer,
-    flashinfer_trtllm_fused_allreduce_norm,
-)
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -192,6 +187,12 @@ def _routed_allreduce_rms_norm(
 ) -> torch.Tensor:
     """Compute `rms_norm(tp_all_reduce(hidden_states))`, fused with FlashInfer
     when supported and falling back to plain all_reduce + rms_norm otherwise."""
+    from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
+        _AR_RESIDUAL_RMS_NORM,
+        _can_use_flashinfer,
+        flashinfer_trtllm_fused_allreduce_norm,
+    )
+
     group = get_tp_group()
     ok, max_token_num = _can_use_flashinfer(hidden_states, group.world_size)
     if not ok:
