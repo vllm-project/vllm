@@ -832,10 +832,14 @@ class AttentionScheduler {
         metadata_ptr->workitem_groups_ptr;
     ReductionWorkItemGroup* reduction_items_ptr =
         metadata_ptr->reduction_items_ptr;
-    std::memcpy(workitem_groups_ptr, workitems.data(),
-                workitems.size() * sizeof(AttentionWorkItemGroup));
-    std::memcpy(reduction_items_ptr, reduce_workitems.data(),
-                reduce_workitems.size() * sizeof(ReductionWorkItemGroup));
+    if (!workitems.empty()) {
+      std::memcpy(workitem_groups_ptr, workitems.data(),
+                  workitems.size() * sizeof(AttentionWorkItemGroup));
+    }
+    if (!reduce_workitems.empty()) {
+      std::memcpy(reduction_items_ptr, reduce_workitems.data(),
+                  reduce_workitems.size() * sizeof(ReductionWorkItemGroup));
+    }
     if (!task_spans.empty()) {
       std::memcpy(metadata_ptr->task_spans_ptr, task_spans.data(),
                   task_spans.size() * sizeof(AttentionTaskSpan));
