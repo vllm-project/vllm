@@ -43,6 +43,8 @@ from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 logger = init_logger(__name__)
 
 _CHUNK_AGE_BUCKETS = (1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 14400, 86400)
+# The tracker sees about four new entries for each chunk the tier stores.
+_TRACKER_ENTRIES_PER_CHUNK = 4
 
 
 def _all_workers_barrier() -> None:
@@ -339,7 +341,12 @@ class CPUOffloadingSpec(OffloadingSpec):
         # for offloading. Values < 2 disable filtering (0 is the default).
         self.store_threshold = self._store_threshold(self.extra_config)
         # Maximum entries in the internal tracker's LRU table.
-        self.max_tracker_size = int(self.extra_config.get("max_tracker_size", 64_000))
+        self.max_tracker_size = int(
+            self.extra_config.get(
+                "max_tracker_size",
+                max(64_000, _TRACKER_ENTRIES_PER_CHUNK * self.num_chunks),
+            )
+        )
         if self.store_threshold >= 2 and self.max_tracker_size < 1:
             raise ValueError(
                 f"max_tracker_size must be >= 1 when store_threshold >= 2, "
@@ -452,6 +459,11 @@ class CPUOffloadingSpec(OffloadingSpec):
                 populate_shard=None if self.async_init else prefault_shard,
                 populate=not self.async_init,
                 registrar=runtime,
+                # Mixed groups use explicit offsets within shared chunk rows.
+                layer_major=not self._group_slot_layouts,
+                tensor_page_sizes=[
+                    t.page_size_bytes * self.blocks_per_chunk for t in kv_caches.tensors
+                ],
             )
         endpoint = LocalCPUEndpoint(
             kv_caches=kv_caches,
