@@ -309,8 +309,11 @@ def test_unscored_prompt_ids_complete_first_scored_character(flat_logprobs, pref
         )
     )
     rows = processor.pop_prompt_logprobs()
+    assert rows is not None
     assert not any(rows[: len(prefix) + 1])
-    assert rows[-2][12].decoded_token == "é"
-    assert rows[-2][5].decoded_token == "f"
-    assert rows[-2][12].logprob == -1.0
-    assert rows[-1][12].decoded_token == ""
+    first, second = rows[-2], rows[-1]
+    assert first is not None and second is not None
+    assert first[12].decoded_token == "é"
+    assert first[5].decoded_token == "f"
+    assert first[12].logprob == -1.0
+    assert second[12].decoded_token == ""
