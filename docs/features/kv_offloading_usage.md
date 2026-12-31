@@ -282,12 +282,15 @@ kv_hints = KvHintsEnvelope(
 
 ### When to send the hints
 
-A `cpu.retain` on every request gains nothing by itself. Retained chunks are evicted after all others, and in the usual order among themselves. A chunk joins its lease only when its request finishes, so the new chunks of a running request are even evicted before the leased ones. The gain comes from telling the tier which sessions are over:
+A `cpu.retain` on every request gains nothing over sending no hints, unless a `cpu.invalidate` or `cpu.release` ends the leases of finished sessions. Retained chunks are evicted after all others, and in the usual order among themselves. A chunk joins its lease only when its request finishes, so the new chunks of a running request are even evicted before the leased ones. The gain comes from telling the tier which sessions are over:
 
 - Send `cpu.retain` with every turn of a session, under the session's `lease_id`.
-- Send `cpu.invalidate` with that `lease_id` once the session has ended or has compacted its context. You often know that only from its last response, so any later request can carry it. Only the CPU copy is dropped: with secondary tiers, a session that comes back after all is loaded from there. Without them, send `cpu.release` if it may come back, and its chunks stay until a store needs the room.
+- Send `cpu.invalidate` with that `lease_id` once the session has ended or has compacted its context. You often know that only from its last response, so any later request can carry it. With data parallelism, it has to be a request to the engine that served the session, because each engine has its own leases.
+- Put the `cpu.invalidate` first in the envelope. It cancels an earlier `cpu.retain` of the same lease, which matters for the first request after a compaction.
+- The tier applies a `cpu.invalidate` when its request arrives, before it looks up the prompt of that request. A prefix that both sessions share is dropped too, unless another live lease retains it.
+- Only the CPU copies are dropped. Copies in secondary tiers are kept, so a session that comes back after all can be loaded from there. They are best effort: a store to a secondary tier can fail or be skipped. If there is no secondary tier and the session may come back, send `cpu.release`, and its chunks stay until a store needs the space.
 - If you cannot tell when a session ends, send `cpu.retain` only with follow-up turns. The gain is smaller.
-- Set `ttl_s` longer than the wait for the next turn. It also has to be longer than an unretained chunk stays in the tier, which `vllm:kv_offload_cpu_chunk_lifetime_seconds` shows for `reason="eviction"` (see [CPU chunk eviction metrics](#cpu-chunk-eviction-metrics)). A lease that ends sooner changes nothing.
+- Set `ttl_s` longer than the wait for the next turn.
 
 ### Retaining a session across a tool call
 
@@ -309,9 +312,8 @@ from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 async def turn(engine, session, request_id, messages, *, ended=None):
     actions = [KvHintAction("retain", "cpu.retain", "1.0", {})]
     if ended is not None:
-        actions.append(
-            KvHintAction("invalidate", "cpu.invalidate", "1.0", {"lease_id": ended})
-        )
+        end = KvHintAction("end", "cpu.invalidate", "1.0", {"lease_id": ended})
+        actions.insert(0, end)
     hints = KvHintsEnvelope("0.1", request_id, actions)
     params = SamplingParams(temperature=0, max_tokens=32)
     chat = ChatParams(chat_template_kwargs={"add_generation_prompt": True})
@@ -334,6 +336,7 @@ async def main():
         question = "Name one outdoor activity in Seattle in five words."
         trip = [{"role": "user", "content": question}]
         idea = await turn(engine, "trip", "trip-1", trip)
+        # The sleep stands in for the tool call.
         weather = await asyncio.sleep(2, result="Heavy rain")
         trip.append({"role": "assistant", "content": idea})
         update = f"Forecast: {weather}. Name one indoor alternative in five words."
