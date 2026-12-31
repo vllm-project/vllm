@@ -19,6 +19,7 @@ _tool_call_parser_invocations: Counter | None = None
 class ToolCallOutcome(Enum):
     TOOL_CALL = "tool_call"
     NO_TOOL_CALL = "no_tool_call"
+    ERROR = "error"
 
 
 class RequestType(Enum):
@@ -69,12 +70,11 @@ def record_tool_parser_invocation(
     request: object,
 ) -> None:
     """Increment the tool-call parser invocation counter when registered.
-    Currently parser failures are treated as no tool calls.
 
-    TODO: To accurately track parser failures, add a new ToolCallOutcome and
-    more importantly, ensure exceptions are propagated out of the ToolParsers
-    instead of being caught internally. This would require going through
-    ToolParser implementation on a case-by-case basis.
+    Exceptions that reach this layer are recorded with `outcome="error"`.
+    Exceptions caught inside individual ToolParsers still count as
+    `no_tool_call`; propagating those out of the ToolParser implementations is
+    a follow-up that requires going through them on a case-by-case basis.
     """
     if _tool_call_parser_invocations is None:
         return
@@ -98,7 +98,7 @@ def record_tool_parser_invocation(
                 else ToolCallOutcome.NO_TOOL_CALL
             )
         case _:
-            outcome = ToolCallOutcome.NO_TOOL_CALL
+            outcome = ToolCallOutcome.ERROR
 
     _tool_call_parser_invocations.labels(
         model_name=_model_name,
