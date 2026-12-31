@@ -632,11 +632,27 @@ Set `type: "obj"` to use the object-storage tier. The `client` field selects the
 | `store_config` | yes | — | Object store connection parameters (see below). |
 | `prefix` | no | `""` | Key prefix prepended to all object keys. |
 | `io_threads` | no | `4` | Number of storage backend I/O threads. |
+| `store_pacing` | no | `false` | Give reads priority by limiting concurrent store transfers. Cannot be combined with `backpressure`. |
 | `enable_kv_events` | no | `false` | Publish `BlockStored` KV events (medium `STORAGE`) for successfully stored blocks. Requires KV cache events to be enabled globally. |
 | `locality` | no | unspecified | `LOCAL` or `REMOTE` relative to the publishing vLLM instance. Included in the tier's KV events only when explicitly configured. |
 | `access_mode` | no | `readwrite` | `read`, `write`, or `readwrite` (see [Secondary Tiers](#secondary-tiers)). |
 
 Object keys follow the same run-configuration digest scheme as the filesystem tier (see [On-Disk Layout](#on-disk-layout)) and are stored under the optional `prefix`. The [Cross-Process Sharing](#cross-process-sharing) behavior applies to shared buckets as well, so instances sharing a bucket produce identical keys for identical content; set a shared `PYTHONHASHSEED` if you want a custom seed. At startup the tier probes object store connectivity and fails fast with a configuration error if the bucket is unreachable.
+
+With `store_pacing: true`, the tier splits stores into slices of up to four keys.
+It normally keeps up to two slices in flight. While loads are active or lookups
+return `RETRY`, it yields for up to four scheduler steps, then allows one slice
+at a time.
+
+Stores hold their CPU chunks until all submitted slices finish. Without reads,
+the ramp starts at about 15% of CPU chunks held, but the limit stays at two
+slices until the ramp exceeds that baseline. With reads, the ramp starts at
+30% and allows up to six slices. At 60%, the limit reaches 12 slices in both
+cases. The thresholds have minimums of 16, 32, and 64 chunks, respectively.
+
+The tier reports success only if every slice succeeds. If any slice fails,
+the whole store fails. The tier emits no KV event for the job and marks none
+of its keys present in the lookup cache.
 
 #### S3-Compatible Storage
 

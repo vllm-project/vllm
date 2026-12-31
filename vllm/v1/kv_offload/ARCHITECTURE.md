@@ -48,6 +48,7 @@ Native offload core
 | `AsyncLookupManager` | Per-tier background existence probes. | Primary tier or scheduler state. |
 | Store triggers (`on_compute`, `on_hit`, `on_handoff`, `on_preemption`) | When finished/prompt/hit/preempted chunks become store jobs. | Other triggers, transfer backends. |
 | FS thread pool | Generic priority executor for disk I/O. | Domain types such as `JobId`. |
+| Object store `StorePacer` | Store slicing, read priority, concurrency based on held primary chunks, and per-job completion. | NIXL handles, primary memory contents, scheduler state. |
 | `canonical_mapping` | Derives canonical byte mappings and format ids from vLLM KV layout. Lives in the adapter. | Policy. |
 
 ## Boundary rules
