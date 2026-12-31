@@ -71,11 +71,14 @@ class FSOffloadingWorker(OffloadingWorker):
     def __init__(self, file_mapper: FileMapper, blocks_per_file: int):
         self._file_mapper = file_mapper
         self._blocks_per_file = blocks_per_file
-        self._transfers: dict[int, _Transfer] = {}
+        self._store_transfers: dict[int, _Transfer] = {}
+        self._load_transfers: dict[int, _Transfer] = {}
 
     def _completions(self, job_ids: set[int]) -> Generator[IOCompletion]:
         for job_id in job_ids:
-            transfer = self._transfers.get(job_id)
+            transfer = self._store_transfers.get(job_id)
+            if transfer is None:
+                transfer = self._load_transfers.get(job_id)
             if transfer is not None:
                 yield from transfer.completions
 
@@ -83,7 +86,7 @@ class FSOffloadingWorker(OffloadingWorker):
         """The I/O runs on host threads, so the host waits out the copies."""
         for completion in self._completions(job_ids):
             with contextlib.suppress(Exception):
-                completion.result()  # get_finished() reports the failure.
+                completion.result()  # get_finished reports the failure.
 
     @abstractmethod
     def submit_io(
@@ -120,7 +123,7 @@ class FSOffloadingWorker(OffloadingWorker):
         completions, num_bytes = self._submit_io(
             device_ptrs, dst_spec.keys, is_store=True
         )
-        self._transfers[job_id] = _Transfer(
+        self._store_transfers[job_id] = _Transfer(
             job_id=job_id,
             completions=completions,
             num_bytes=num_bytes,
@@ -139,7 +142,7 @@ class FSOffloadingWorker(OffloadingWorker):
         completions, num_bytes = self._submit_io(
             device_ptrs, src_spec.keys, is_store=False
         )
-        self._transfers[job_id] = _Transfer(
+        self._load_transfers[job_id] = _Transfer(
             job_id=job_id,
             completions=completions,
             num_bytes=num_bytes,
@@ -147,10 +150,18 @@ class FSOffloadingWorker(OffloadingWorker):
         )
         return True
 
-    def get_finished(self) -> list[TransferResult]:
+    def get_finished_loads(self) -> list[TransferResult]:
+        return self._collect_finished(self._load_transfers)
+
+    def get_finished_stores(self) -> list[TransferResult]:
+        return self._collect_finished(self._store_transfers)
+
+    def _collect_finished(
+        self, transfers: dict[int, _Transfer]
+    ) -> list[TransferResult]:
         results: list[TransferResult] = []
         finished_ids: list[int] = []
-        for job_id, t in self._transfers.items():
+        for job_id, t in transfers.items():
             if all(c.done() for c in t.completions):
                 success = True
                 for c in t.completions:
@@ -170,7 +181,7 @@ class FSOffloadingWorker(OffloadingWorker):
                 )
                 finished_ids.append(job_id)
         for job_id in finished_ids:
-            del self._transfers[job_id]
+            del transfers[job_id]
         return results
 
     def wait(self, job_ids: set[int]) -> None:
@@ -186,18 +197,20 @@ class FSOffloadingWorker(OffloadingWorker):
 
     def shutdown(self) -> None:
         try:
-            for t in self._transfers.values():
-                for c in t.completions:
-                    try:
-                        c.result()
-                    except Exception:
-                        logger.warning(
-                            "In-flight I/O failed during shutdown for job %d",
-                            t.job_id,
-                            exc_info=True,
-                        )
+            for transfers in (self._store_transfers, self._load_transfers):
+                for t in transfers.values():
+                    for c in t.completions:
+                        try:
+                            c.result()
+                        except Exception:
+                            logger.warning(
+                                "In-flight I/O failed during shutdown for job %d",
+                                t.job_id,
+                                exc_info=True,
+                            )
         finally:
-            self._transfers.clear()
+            self._store_transfers.clear()
+            self._load_transfers.clear()
             try:
                 self.shutdown_dispatch()
             finally:

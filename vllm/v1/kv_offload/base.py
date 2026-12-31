@@ -910,7 +910,12 @@ class OffloadingWorker(ABC):
         """
 
     @abstractmethod
-    def get_finished(self) -> list[TransferResult]: ...
+    def get_finished_loads(self) -> list[TransferResult]:
+        """Return completed load jobs. Must not touch store state."""
+
+    @abstractmethod
+    def get_finished_stores(self) -> list[TransferResult]:
+        """Return completed store jobs. Must not touch load state."""
 
     @abstractmethod
     def wait(self, job_ids: set[int]) -> None: ...

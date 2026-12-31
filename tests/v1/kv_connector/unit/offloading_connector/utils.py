@@ -183,10 +183,23 @@ class MockOffloadingWorker(OffloadingWorker):
         self._failing_jobs: set[int] = set()
         self.completed_jobs: list[int] = []
         self.flushed_jobs: set[int] = set()
+        self._load_job_ids: set[int] = set()
 
-    def get_finished(self) -> list[TransferResult]:
-        finished = self.completed_transfers
-        self.completed_transfers = []
+    def get_finished_loads(self) -> list[TransferResult]:
+        return self._drain_finished(loads=True)
+
+    def get_finished_stores(self) -> list[TransferResult]:
+        return self._drain_finished(loads=False)
+
+    def _drain_finished(self, loads: bool) -> list[TransferResult]:
+        finished: list[TransferResult] = []
+        kept: list[TransferResult] = []
+        for result in self.completed_transfers:
+            if (result.job_id in self._load_job_ids) == loads:
+                finished.append(result)
+            else:
+                kept.append(result)
+        self.completed_transfers = kept
         return finished
 
     def submit_store(
@@ -207,6 +220,7 @@ class MockOffloadingWorker(OffloadingWorker):
         gpu_spec = self._gpu_spec_map.pop(id(device_ptrs))
         self.transfer_specs[job_id] = (src_spec, gpu_spec)
         self.waiting_jobs.add(job_id)
+        self._load_job_ids.add(job_id)
         if self.fail_loads:
             self._failing_jobs.add(job_id)
         return True

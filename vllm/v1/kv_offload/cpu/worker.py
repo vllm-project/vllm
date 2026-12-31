@@ -774,12 +774,14 @@ class CPUOffloadingWorker(OffloadingWorker):
         handler = self._expedited_load_handler if expedited else self._load_handler
         return handler.transfer_async(job_id, device_ptrs, src_spec)
 
-    def get_finished(self) -> list[TransferResult]:
+    def get_finished_loads(self) -> list[TransferResult]:
         return (
-            self._store_handler.get_finished()
-            + self._load_handler.get_finished()
+            self._load_handler.get_finished()
             + self._expedited_load_handler.get_finished()
         )
+
+    def get_finished_stores(self) -> list[TransferResult]:
+        return self._store_handler.get_finished()
 
     def wait(self, job_ids: set[int]) -> None:
         self._store_handler.wait(job_ids)

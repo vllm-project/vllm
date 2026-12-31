@@ -99,8 +99,8 @@ class OffloadingConnectorWorker:
         self._failed_recving: set[ReqId] = set()
         # Loads rejected at submit time, reported on the next get_finished().
         self._rejected_loads: dict[ReqId, _LoadJob] = {}
-        # Completions polled by the submit thread for the next get_finished().
-        self._finished_transfer_results: list[TransferResult] = []
+        # Load completions polled by the submit thread for the next get_finished().
+        self._finished_load_results: list[TransferResult] = []
         self._unsubmitted_store_jobs: list[_StoreJob] = []
         self._connector_worker_meta = OffloadingWorkerMetadata()
         # Under async_init, report readiness once.
@@ -407,7 +407,7 @@ class OffloadingConnectorWorker:
                     device_ptrs,
                     expedited=entry.sync,
                 )
-                self._stash_finished_transfers()
+                self._stash_finished_loads()
             with self._connector_state_lock:
                 self._submitting_load_ids.discard(job_id)
                 self._load_submit_progress.notify_all()
@@ -462,31 +462,31 @@ class OffloadingConnectorWorker:
                     self._failed_recving.add(req_id)
                 finished_recving.add(req_id)
             self._rejected_loads.clear()
-            transfer_results = self._finished_transfer_results
-            self._finished_transfer_results = []
+            transfer_results = self._finished_load_results
+            self._finished_load_results = []
         self._apply_transfer_results(transfer_results, finished_recving)
-        if not self._load_worker_lock.acquire(blocking=False):
-            return set(), finished_recving
-        if not self._store_worker_lock.acquire(blocking=False):
-            self._load_worker_lock.release()
-            return set(), finished_recving
-        try:
-            transfer_results = self.worker.get_finished()
-        finally:
-            self._store_worker_lock.release()
-            self._load_worker_lock.release()
-        self._apply_transfer_results(transfer_results, finished_recving)
+        if self._store_worker_lock.acquire(blocking=False):
+            try:
+                transfer_results = self.worker.get_finished_stores()
+            finally:
+                self._store_worker_lock.release()
+            self._apply_transfer_results(transfer_results, finished_recving)
+        if self._load_worker_lock.acquire(blocking=False):
+            try:
+                transfer_results = self.worker.get_finished_loads()
+            finally:
+                self._load_worker_lock.release()
+            self._apply_transfer_results(transfer_results, finished_recving)
         return set(), finished_recving
 
-    def _stash_finished_transfers(self) -> None:
-        """Poll completions while the caller holds the load lock."""
+    def _stash_finished_loads(self) -> None:
+        """Poll load completions while the caller holds the load lock."""
         assert self.worker is not None
-        with self._store_worker_lock:
-            transfer_results = self.worker.get_finished()
+        transfer_results = self.worker.get_finished_loads()
         if not transfer_results:
             return
         with self._connector_state_lock:
-            self._finished_transfer_results.extend(transfer_results)
+            self._finished_load_results.extend(transfer_results)
 
     def _apply_transfer_results(
         self,
@@ -580,7 +580,7 @@ class OffloadingConnectorWorker:
             finally:
                 self._unsubmitted_store_jobs.clear()
                 self._load_jobs.clear()
-                self._finished_transfer_results.clear()
+                self._finished_load_results.clear()
                 self._load_error_block_ids.clear()
                 self._failed_recving.clear()
                 self._connector_worker_meta = OffloadingWorkerMetadata()

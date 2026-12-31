@@ -940,7 +940,7 @@ def test_transfer(
     # wait for transfer to complete
     end_time = time.time() + 10
     while time.time() < end_time:
-        finished = worker.get_finished()
+        finished = worker.get_finished_stores() + worker.get_finished_loads()
         if finished:
             assert finished[0].job_id == 1
             assert finished[0].success
@@ -1167,7 +1167,7 @@ def test_transfer_multi_group(
 
     end_time = time.time() + 10
     while time.time() < end_time:
-        finished = worker.get_finished()
+        finished = worker.get_finished_stores() + worker.get_finished_loads()
         if finished:
             assert finished[0].job_id == 1
             assert finished[0].success
@@ -1275,7 +1275,7 @@ def test_load_waits_for_pending_compute_stream_writes(default_vllm_config) -> No
             deadline = time.time() + 10
             finished: list[TransferResult] = []
             while time.time() < deadline and not finished:
-                finished = worker.get_finished()
+                finished = worker.get_finished_stores() + worker.get_finished_loads()
                 if not finished:
                     time.sleep(0.001)
             assert finished and finished[0].success, f"load {trial} did not finish"
@@ -1356,7 +1356,7 @@ def test_device_fault_does_not_fail_the_next_kernel_launch(
         deadline = time.time() + 10
         finished: list[TransferResult] = []
         while time.time() < deadline and not finished:
-            finished = worker.get_finished()
+            finished = worker.get_finished_stores() + worker.get_finished_loads()
         assert [(r.job_id, r.success) for r in finished] == [(1, False)]
     finally:
         if engine.config.clear_error is not None:

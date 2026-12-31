@@ -374,7 +374,8 @@ def test_shutdown_drains_remaining_io_after_failed_transfer(monkeypatch):
         "shutdown_dispatch",
         "shutdown_backend",
     ]
-    assert worker.get_finished() == []
+    assert worker.get_finished_stores() == []
+    assert worker.get_finished_loads() == []
 
     # Second shutdown is a clean no-op.
     worker.shutdown()

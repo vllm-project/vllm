@@ -135,7 +135,8 @@ def _make_worker(
         kv_cache_config=kv_cache_config,
     )
     worker.worker = MagicMock()
-    worker.worker.get_finished.return_value = []
+    worker.worker.get_finished_loads.return_value = []
+    worker.worker.get_finished_stores.return_value = []
 
     page_size = 128
     tensor = torch.zeros(NUM_BLOCKS, page_size, dtype=torch.int8, device=DEVICE_TYPE)
@@ -343,7 +344,7 @@ def test_load_completion(sync: bool):
     else:
         worker.worker.wait.assert_not_called()
 
-    worker.worker.get_finished.return_value = [
+    worker.worker.get_finished_loads.return_value = [
         TransferResult(job_id=11, success=True, transfer_size=64, transfer_time=0.5)
     ]
     assert worker.get_finished(set()) == (set(), set() if sync else {"req"})
@@ -408,23 +409,23 @@ def test_async_load_submit_get_finished_does_not_join():
     worker.submit_loads_in_background(_load_metadata(11))
     assert started.wait(timeout=5)
     worker.worker.submit_load.assert_called_once()
-    worker.worker.get_finished.assert_not_called()
+    worker.worker.get_finished_loads.assert_not_called()
 
     assert worker.get_finished(set()) == (set(), set())
     assert worker.take_failed_recving() == set()
-    worker.worker.get_finished.assert_not_called()
+    worker.worker.get_finished_loads.assert_not_called()
 
     pending = [
         TransferResult(job_id=11, success=True, transfer_size=64, transfer_time=0.5)
     ]
 
-    def _get_finished():
+    def _get_finished_loads():
         results = list(pending)
         pending.clear()
         return results
 
     release.set()
-    worker.worker.get_finished.side_effect = _get_finished
+    worker.worker.get_finished_loads.side_effect = _get_finished_loads
     deadline = threading.Event()
     for _ in range(50):
         finished = worker.get_finished(set())
@@ -433,7 +434,7 @@ def test_async_load_submit_get_finished_does_not_join():
         deadline.wait(0.05)
     else:
         raise AssertionError("load did not finish after submit completed")
-    worker.worker.get_finished.assert_called()
+    worker.worker.get_finished_loads.assert_called()
 
 
 def test_get_finished_reports_load_reaped_before_later_submit():
@@ -457,14 +458,14 @@ def test_get_finished_reports_load_reaped_before_later_submit():
             assert release_second.wait(timeout=5)
         return True
 
-    def _get_finished():
+    def _get_finished_loads():
         results = list(pending)
         pending.clear()
         return results
 
     assert worker.worker is not None
     worker.worker.submit_load.side_effect = _submit
-    worker.worker.get_finished.side_effect = _get_finished
+    worker.worker.get_finished_loads.side_effect = _get_finished_loads
 
     worker.submit_loads_in_background(_load_metadata(11))
     assert worker._load_submit_idle.wait(timeout=5)
@@ -478,6 +479,39 @@ def test_get_finished_reports_load_reaped_before_later_submit():
     assert meta.completed_jobs == {11: 1}
 
     release_second.set()
+    assert worker._load_submit_idle.wait(timeout=5)
+
+
+def test_get_finished_reports_store_while_load_submit_is_blocked():
+    """A finished store must be reported while a background submit_load runs."""
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+    started = threading.Event()
+    release = threading.Event()
+
+    def _blocked_submit(*_args, **_kwargs):
+        started.set()
+        assert release.wait(timeout=5)
+        return True
+
+    assert worker.worker is not None
+    worker.prepare_store_kv(_store_metadata(17))
+    worker.submit_deferred_stores()
+    worker.worker.submit_load.side_effect = _blocked_submit
+    worker.submit_loads_in_background(_load_metadata(18))
+    assert started.wait(timeout=5)
+
+    worker.worker.get_finished_stores.return_value = [
+        TransferResult(job_id=17, success=True, transfer_size=64, transfer_time=0.5)
+    ]
+    worker.get_finished(set())
+    assert not release.is_set()
+    meta = worker.build_connector_worker_meta()
+    assert meta is not None
+    assert meta.completed_jobs == {17: 1}
+
+    release.set()
     assert worker._load_submit_idle.wait(timeout=5)
 
 
@@ -805,7 +839,7 @@ def test_failed_store_is_dropped_and_still_completes():
     worker, _ = _make_worker(_kv_cache_config(1))
     worker.prepare_store_kv(_store_metadata(11))
     worker.submit_deferred_stores()
-    worker.worker.get_finished.return_value = _failed(11)
+    worker.worker.get_finished_stores.return_value = _failed(11)
 
     finished_sending, finished_recving = worker.get_finished(set())
 
@@ -827,7 +861,7 @@ def test_failed_load_fails_its_request():
     worker, _ = _make_worker(_kv_cache_config(1))
     worker.submit_loads_in_background(_load_metadata(12))
     assert worker._load_submit_idle.wait(timeout=5)
-    worker.worker.get_finished.return_value = _failed(12)
+    worker.worker.get_finished_loads.return_value = _failed(12)
 
     _, finished_recving = worker.get_finished(set())
 
@@ -845,7 +879,7 @@ def test_failed_sync_load_raises():
     """A sync load's request already ran on the KV it was meant to load."""
     worker, _ = _make_worker(_kv_cache_config(1))
     worker.submit_loads_in_background(_load_metadata(13, sync=True))
-    worker.worker.get_finished.return_value = _failed(13)
+    worker.worker.get_finished_loads.return_value = _failed(13)
 
     with pytest.raises(RuntimeError, match="sync load job 13 failed"):
         worker.get_finished(set())
@@ -869,7 +903,7 @@ def test_rejected_load_stays_failed_if_drained_before_the_next_poll():
     """Draining load errors before get_finished must not hide the rejection."""
     worker, _ = _make_worker(_kv_cache_config(1))
     worker.worker.submit_load.return_value = False
-    worker.worker.get_finished.return_value = []
+    worker.worker.get_finished_loads.return_value = []
 
     worker.submit_loads_in_background(_load_metadata(15))
     assert worker._load_submit_idle.wait(timeout=5)
@@ -883,7 +917,7 @@ def test_rejected_load_stays_failed_if_drained_before_the_next_poll():
 def test_async_load_submit_rejected_fails_its_request():
     worker, _ = _make_worker(_kv_cache_config(1))
     worker.worker.submit_load.return_value = False
-    worker.worker.get_finished.return_value = []
+    worker.worker.get_finished_loads.return_value = []
 
     worker.submit_loads_in_background(_load_metadata(15))
     assert worker._load_submit_idle.wait(timeout=5)
@@ -911,7 +945,7 @@ def test_fatal_store_is_reported_as_fatal():
     worker, _ = _make_worker(_kv_cache_config(1))
     worker.prepare_store_kv(_store_metadata(17))
     worker.submit_deferred_stores()
-    worker.worker.get_finished.return_value = [
+    worker.worker.get_finished_stores.return_value = [
         TransferResult(job_id=17, success=False, fatal=True)
     ]
 
@@ -927,7 +961,7 @@ def test_fatal_load_is_terminal():
     worker, _ = _make_worker(_kv_cache_config(1))
     worker.submit_loads_in_background(_load_metadata(18))
     assert worker._load_submit_idle.wait(timeout=5)
-    worker.worker.get_finished.return_value = [
+    worker.worker.get_finished_loads.return_value = [
         TransferResult(job_id=18, success=False, fatal=True)
     ]
 
@@ -939,7 +973,7 @@ def test_async_load_failure_with_multiple_groups_uses_failed_recving():
     worker, _ = _make_worker(_kv_cache_config(2))
     worker.submit_loads_in_background(_load_metadata(20))
     assert worker._load_submit_idle.wait(timeout=5)
-    worker.worker.get_finished.return_value = _failed(20)
+    worker.worker.get_finished_loads.return_value = _failed(20)
 
     _, finished_recving = worker.get_finished(set())
 
@@ -1698,7 +1732,7 @@ def test_preemption_store_runs_async_and_fences_on_later_reuse():
         kv_tensor[2].fill_(88)
         torch.accelerator.current_stream().synchronize()
         worker.wait({1, 2})
-        finished = worker.get_finished()
+        finished = worker.get_finished_stores()
         assert {(r.job_id, r.success) for r in finished} == {(1, True), (2, True)}
 
         load_ptrs = resolve_device_pointers(
@@ -1742,7 +1776,7 @@ def test_reset_flushed_store_is_not_overwritten_by_stale_deferred_store():
         )
         torch.accelerator.current_stream().synchronize()
 
-        finished = worker.get_finished()
+        finished = worker.get_finished_stores()
         assert {(r.job_id, r.success) for r in finished} == {(1, True), (2, True)}
 
         load_ptrs = resolve_device_pointers(
@@ -1773,7 +1807,7 @@ def test_make_compute_wait_orders_the_compute_stream_after_a_flushed_copy():
     worker.make_compute_wait({1})
     torch.accelerator.current_stream().synchronize()
 
-    finished = worker.get_finished()
+    finished = worker.get_finished_stores()
     assert [(r.job_id, r.success) for r in finished] == [(1, True)]
 
 

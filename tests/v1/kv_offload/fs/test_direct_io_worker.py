@@ -394,16 +394,16 @@ def test_flush_preserves_failed_store_for_completion_poll(worker, fake, kv_cache
     finally:
         # Also drain on the unfixed implementation, so teardown cannot hide
         # the exception raised by the flush.
-        results = worker.get_finished()
+        results = worker.get_finished_stores()
     assert len(results) == 1
     assert results[0].job_id == 1
     assert not results[0].success
-    assert worker.get_finished() == []
+    assert worker.get_finished_stores() == []
 
     fake.fail = None
     assert worker.submit_store(2, device_ptrs, FSLoadStoreSpec([key]))
     worker.make_compute_wait({2})
-    results = worker.get_finished()
+    results = worker.get_finished_stores()
     assert len(results) == 1
     assert results[0].job_id == 2
     assert results[0].success
@@ -415,7 +415,7 @@ def test_flush_preserves_failed_store_for_completion_poll(worker, fake, kv_cache
         with pytest.raises(RuntimeError, match="Read failed"):
             worker.wait({3})
     finally:
-        worker.get_finished()
+        worker.get_finished_loads()
 
 
 @pytest.mark.parametrize("separate_job", [False, True])
@@ -471,8 +471,8 @@ def test_failed_store_flush_waits_for_remaining_io(
         release_pending.set()
         # Drain even an incorrect flush, so its failure is not masked by teardown.
         worker.shutdown_dispatch()
-        results = worker.get_finished()
+        results = worker.get_finished_stores()
 
     expected = {1: False, 2: True} if separate_job else {1: False}
     assert {result.job_id: result.success for result in results} == expected
-    assert worker.get_finished() == []
+    assert worker.get_finished_stores() == []
