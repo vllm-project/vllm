@@ -3250,9 +3250,13 @@ def test_finished_mamba_decode_checkpoint_reaches_cpu() -> None:
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("deferred", [False, True])
 @pytest.mark.parametrize("num_prompt_tokens", [52, 129])
-def test_abort_during_cpu_load_does_not_publish_checkpoint(num_prompt_tokens) -> None:
-    """An aborted async load does not publish its checkpoint, as it may fail."""
+def test_abort_during_cpu_load_does_not_publish_checkpoint(
+    num_prompt_tokens, deferred
+) -> None:
+    """An aborted async load does not publish its checkpoint, as it may fail or,
+    if deferred, never start."""
     engine = _make_dcp_hybrid_engine(draft_sliding_window=False)
     prompt = list(range(52))
     _run_engine_request(engine, prompt, max_tokens=77)
@@ -3269,13 +3273,18 @@ def test_abort_during_cpu_load_does_not_publish_checkpoint(num_prompt_tokens) ->
     request.status = RequestStatus.PREEMPTED
     request.num_preemptions = 1
     engine.add_request(request)
+    if deferred:
+        # As with HiSparse, a step in flight holds back the load.
+        engine.defer_block_free = engine.defer_async_loads = True
+        engine.sched_step_seq += 1
     output = engine.schedule()
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert (request.request_id in engine.deferred_loads) == deferred
     boundary_hash = request.block_hashes[128 // (BLOCK_SIZE // 4) - 1]
     pool = engine.kv_cache_manager.block_pool
     engine.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     assert pool.get_cached_block(boundary_hash, [0]) is None
-    failed = {request.request_id}
+    failed = set() if deferred else {request.request_id}
     engine.update_from_output(
         output,
         ModelRunnerOutput(

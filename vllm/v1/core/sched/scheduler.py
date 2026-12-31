@@ -3672,6 +3672,9 @@ class Scheduler(SchedulerInterface):
                     self.deferred_loads.pop(request.request_id, None) is None
                     and request.request_id not in self.finished_recving_kv_req_ids
                 )
+                if request.request_id not in self.finished_recving_kv_req_ids:
+                    # Free the blocks of an unfinished load without caching them.
+                    request.num_computed_tokens = 0
                 self.finished_recving_kv_req_ids.discard(request.request_id)
                 self.failed_recving_kv_req_ids.discard(request.request_id)
 
@@ -4320,9 +4323,7 @@ class Scheduler(SchedulerInterface):
             else:
                 assert RequestStatus.is_finished(req.status)
                 self._aborted_kv_loads.discard(req_id)
-                # The load may have failed: free the blocks without caching them.
-                req.num_computed_tokens = 0
-                self._free_blocks(req)
+                self._free_blocks(self.requests[req_id])
         for req_id in kv_connector_output.finished_sending or ():
             logger.debug("Finished sending KV transfer for request %s", req_id)
             assert req_id in self.requests
