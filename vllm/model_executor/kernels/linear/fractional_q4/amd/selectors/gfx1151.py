@@ -5,10 +5,10 @@ from ..rdna3.types import (
     DotConfig,
     Iu4Config,
     Iu4LdsConfig,
+    Iu8ActivationConfig,
     Iu8KSplitConfig,
     Iu8WeightLdsConfig,
     PersistentPanelConfig,
-    PrefetchActivationLdsConfig,
     W4A16WmmaConfig,
     WmmaConfig,
 )
@@ -59,55 +59,26 @@ DRAFTER_PINS = {
 }
 
 
+def _bulk_iu8(*, tiles_m: int, waves_n: int, w_hint: int = 0, lds_cap_kb: int = 0):
+    return Iu8ActivationConfig(
+        tiles_m=tiles_m,
+        waves_n=waves_n,
+        stage_x=True,
+        weight_load="bulk",
+        w_hint=w_hint,
+        lds_cap_kb=lds_cap_kb,
+    )
+
+
 _STRIX_K2_WINNERS = {
-    (8704, 6656, 16): PrefetchActivationLdsConfig(
-        tiles_m=1,
-        waves_n=4,
-        w_hint=0,
-        lds_cap_kb=0,
-    ),
-    (6656, 4096, 16): PrefetchActivationLdsConfig(
-        tiles_m=1,
-        waves_n=4,
-        w_hint=0,
-        lds_cap_kb=0,
-    ),
-    (39936, 6656, 1): PrefetchActivationLdsConfig(
-        tiles_m=1,
-        waves_n=4,
-        w_hint=0,
-        lds_cap_kb=48,
-    ),
-    (39936, 6656, 16): PrefetchActivationLdsConfig(
-        tiles_m=1,
-        waves_n=4,
-        w_hint=0,
-        lds_cap_kb=48,
-    ),
-    (39936, 6656, 32): PrefetchActivationLdsConfig(
-        tiles_m=2,
-        waves_n=8,
-        w_hint=0,
-        lds_cap_kb=48,
-    ),
-    (202048, 6656, 1): PrefetchActivationLdsConfig(
-        tiles_m=1,
-        waves_n=8,
-        w_hint=0,
-        lds_cap_kb=48,
-    ),
-    (202048, 6656, 16): PrefetchActivationLdsConfig(
-        tiles_m=1,
-        waves_n=8,
-        w_hint=2,
-        lds_cap_kb=48,
-    ),
-    (202048, 6656, 32): PrefetchActivationLdsConfig(
-        tiles_m=2,
-        waves_n=8,
-        w_hint=0,
-        lds_cap_kb=48,
-    ),
+    (8704, 6656, 16): _bulk_iu8(tiles_m=1, waves_n=4),
+    (6656, 4096, 16): _bulk_iu8(tiles_m=1, waves_n=4),
+    (39936, 6656, 1): _bulk_iu8(tiles_m=1, waves_n=4, lds_cap_kb=48),
+    (39936, 6656, 16): _bulk_iu8(tiles_m=1, waves_n=4, lds_cap_kb=48),
+    (39936, 6656, 32): _bulk_iu8(tiles_m=2, waves_n=8, lds_cap_kb=48),
+    (202048, 6656, 1): _bulk_iu8(tiles_m=1, waves_n=8, lds_cap_kb=48),
+    (202048, 6656, 16): _bulk_iu8(tiles_m=1, waves_n=8, w_hint=2, lds_cap_kb=48),
+    (202048, 6656, 32): _bulk_iu8(tiles_m=2, waves_n=8, lds_cap_kb=48),
 }
 
 _STRIX_LM_HEAD_M16_ROWS = (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)

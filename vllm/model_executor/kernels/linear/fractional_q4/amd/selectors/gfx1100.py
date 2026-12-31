@@ -5,11 +5,10 @@ from ..rdna3.types import (
     DotConfig,
     Iu4Config,
     Iu4LdsConfig,
+    Iu8ActivationConfig,
     Iu8KSplitConfig,
     Iu8WeightLdsConfig,
     PersistentPanelConfig,
-    PrefetchActivationLdsConfig,
-    RegisterSplitConfig,
     W4A16WmmaConfig,
     WmmaConfig,
 )
@@ -59,7 +58,7 @@ def _pick_tiled_w4a16(m, n, k):
 
 _PINNED_W4 = {
     (6656, 4096): (
-        (5, 32, RegisterSplitConfig(split=4, tiles_m=1, waves_n=2, w_hint=0)),
+        (5, 32, Iu8ActivationConfig(tiles_m=1, waves_n=2)),
         (
             65,
             255,
@@ -84,7 +83,7 @@ _PINNED_W4 = {
         ),
     ),
     (6656, 19968): (
-        (5, 32, RegisterSplitConfig(split=4, tiles_m=1, waves_n=2, w_hint=0)),
+        (5, 32, Iu8ActivationConfig(tiles_m=1, waves_n=2)),
         (
             65,
             255,
@@ -106,7 +105,7 @@ _PINNED_W4 = {
         ),
     ),
     (8704, 6656): (
-        (5, 32, RegisterSplitConfig(split=4, tiles_m=1, waves_n=2, w_hint=0)),
+        (5, 32, Iu8ActivationConfig(tiles_m=1, waves_n=2)),
         (
             33,
             64,
@@ -136,9 +135,9 @@ _PINNED_W4 = {
         (
             5,
             16,
-            PrefetchActivationLdsConfig(rolling=True, tiles_m=1, waves_n=8, w_hint=0),
+            Iu8ActivationConfig(tiles_m=1, waves_n=8, stage_x=True),
         ),
-        (17, 32, RegisterSplitConfig(split=4, tiles_m=1, waves_n=2, w_hint=0)),
+        (17, 32, Iu8ActivationConfig(tiles_m=1, waves_n=2)),
         (
             33,
             64,
@@ -170,12 +169,12 @@ _PINNED_W4 = {
         (
             5,
             16,
-            PrefetchActivationLdsConfig(rolling=True, tiles_m=1, waves_n=8, w_hint=0),
+            Iu8ActivationConfig(tiles_m=1, waves_n=8, stage_x=True),
         ),
         (
             17,
             32,
-            PrefetchActivationLdsConfig(rolling=True, tiles_m=2, waves_n=8, w_hint=0),
+            Iu8ActivationConfig(tiles_m=2, waves_n=8, stage_x=True),
         ),
         (
             33,
@@ -193,8 +192,8 @@ _PINNED_W4 = {
         ),
     ),
     (2048, 6656): (
-        (5, 16, RegisterSplitConfig(split=4, tiles_m=1, waves_n=1, w_hint=0)),
-        (17, 32, RegisterSplitConfig(split=4, tiles_m=2, waves_n=1, w_hint=0)),
+        (5, 16, Iu8ActivationConfig(tiles_m=1, waves_n=1)),
+        (17, 32, Iu8ActivationConfig(tiles_m=2, waves_n=1)),
         (
             256,
             511,
@@ -214,8 +213,8 @@ _PINNED_W4 = {
         ),
     ),
     (2304, 6656): (
-        (5, 16, RegisterSplitConfig(split=4, tiles_m=1, waves_n=1, w_hint=0)),
-        (17, 32, RegisterSplitConfig(split=4, tiles_m=2, waves_n=1, w_hint=0)),
+        (5, 16, Iu8ActivationConfig(tiles_m=1, waves_n=1)),
+        (17, 32, Iu8ActivationConfig(tiles_m=2, waves_n=1)),
         (
             256,
             1023,
@@ -230,8 +229,8 @@ _PINNED_W4 = {
         ),
     ),
     (4352, 6656): (
-        (5, 16, RegisterSplitConfig(split=4, tiles_m=1, waves_n=1, w_hint=0)),
-        (17, 32, RegisterSplitConfig(split=4, tiles_m=1, waves_n=2, w_hint=0)),
+        (5, 16, Iu8ActivationConfig(tiles_m=1, waves_n=1)),
+        (17, 32, Iu8ActivationConfig(tiles_m=1, waves_n=2)),
         (
             65,
             511,
@@ -249,7 +248,7 @@ _PINNED_W4 = {
         ),
     ),
     (6656, 2048): (
-        (5, 32, RegisterSplitConfig(split=4, tiles_m=1, waves_n=2, w_hint=0)),
+        (5, 32, Iu8ActivationConfig(tiles_m=1, waves_n=2)),
         (
             33,
             64,
@@ -276,7 +275,7 @@ _PINNED_W4 = {
         ),
     ),
     (6656, 9984): (
-        (5, 32, RegisterSplitConfig(split=4, tiles_m=1, waves_n=2, w_hint=0)),
+        (5, 32, Iu8ActivationConfig(tiles_m=1, waves_n=2)),
         (
             65,
             255,
@@ -294,9 +293,9 @@ _PINNED_W4 = {
         (
             5,
             16,
-            PrefetchActivationLdsConfig(rolling=True, tiles_m=1, waves_n=8, w_hint=0),
+            Iu8ActivationConfig(tiles_m=1, waves_n=8, stage_x=True),
         ),
-        (17, 32, RegisterSplitConfig(split=4, tiles_m=1, waves_n=2, w_hint=0)),
+        (17, 32, Iu8ActivationConfig(tiles_m=1, waves_n=2)),
         (
             33,
             64,
@@ -326,9 +325,9 @@ _PINNED_W4 = {
         (
             5,
             16,
-            PrefetchActivationLdsConfig(rolling=True, tiles_m=1, waves_n=8, w_hint=0),
+            Iu8ActivationConfig(tiles_m=1, waves_n=8, stage_x=True),
         ),
-        (17, 32, RegisterSplitConfig(split=4, tiles_m=2, waves_n=2, w_hint=0)),
+        (17, 32, Iu8ActivationConfig(tiles_m=2, waves_n=2)),
         (
             33,
             255,
@@ -409,7 +408,7 @@ def select_schedule(m: int, n: int, k: int, bits: int):
         and (n, k) in {(6656, 19968), (8704, 6656), (6656, 4096), (202048, 6656)}
     ):
         if m == 32 and (n, k) == (6656, 4096):
-            return RegisterSplitConfig(split=4, tiles_m=2, waves_n=1, w_hint=0)
+            return Iu8ActivationConfig(tiles_m=2, waves_n=1)
         return Iu8KSplitConfig(
             tiles_m=m // 16,
             tiles_n=1,

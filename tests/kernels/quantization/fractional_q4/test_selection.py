@@ -13,10 +13,9 @@ from vllm.model_executor.kernels.linear.fractional_q4.amd.dispatch import resolv
 from vllm.model_executor.kernels.linear.fractional_q4.amd.rdna3.types import (
     DotConfig,
     Iu4Config,
+    Iu8ActivationConfig,
     Iu8KSplitConfig,
     Iu8WeightLdsConfig,
-    PrefetchActivationLdsConfig,
-    RegisterSplitConfig,
     W4A16WmmaConfig,
     WmmaConfig,
 )
@@ -75,16 +74,29 @@ def test_unsupported_device_uses_checkpoint_layout():
 
 
 def test_gfx1100_midrange_pins_are_specific_to_measured_rows():
-    for rows, family in ((32, RegisterSplitConfig), (64, Iu8KSplitConfig)):
+    for rows, family in ((32, Iu8ActivationConfig), (64, Iu8KSplitConfig)):
         schedule = _pick("gfx1100", rows, 6656, 4096, 8)
         assert type(schedule) is family
         for adjacent in (rows - 1, rows + 1):
             assert _pick("gfx1100", adjacent, 6656, 4096, 8) != schedule
 
 
+def test_iu8_activation_loads():
+    assert _pick("gfx1100", 32, 6656, 4096, 8) == Iu8ActivationConfig(
+        tiles_m=2, waves_n=1
+    )
+    assert _pick("gfx1100", 15, 39936, 6656, 8) == Iu8ActivationConfig(
+        tiles_m=1, waves_n=8, stage_x=True
+    )
+    with pytest.raises(ValueError, match="IU8 activation"):
+        Iu8ActivationConfig(tiles_m=1, waves_n=2, weight_load="bulk")
+    with pytest.raises(ValueError, match="IU8 activation"):
+        Iu8ActivationConfig(tiles_m=1, waves_n=2, stage_x=True)
+
+
 def test_strix_prefetch_residency_is_shape_specific():
-    assert _pick("gfx1151", 16, 8704, 6656, 8) == PrefetchActivationLdsConfig(
-        tiles_m=1, waves_n=4, lds_cap_kb=0
+    assert _pick("gfx1151", 16, 8704, 6656, 8) == Iu8ActivationConfig(
+        tiles_m=1, waves_n=4, stage_x=True, weight_load="bulk"
     )
     assert _pick("gfx1151", 16, 39936, 6656, 8).lds_cap_kb == 48
 

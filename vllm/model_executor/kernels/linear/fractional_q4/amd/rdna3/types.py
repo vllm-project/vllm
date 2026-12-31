@@ -47,12 +47,27 @@ class Iu8KSplitConfig(_BaseGemmConfig):
 
 
 @dataclass(frozen=True, kw_only=True)
-class PrefetchActivationLdsConfig:
-    rolling: bool = False
+class Iu8ActivationConfig:
+    """One 16-column tile per wave with direct or shared activation loads.
+
+    Direct loads use one wave per FP32 segment. Staged loads reuse the
+    activations across N waves and reduce segments within each wave.
+    """
+
     tiles_m: int
     waves_n: int
+    stage_x: bool = False
+    weight_load: Literal["rolling", "bulk"] = "rolling"
     w_hint: int = 0
     lds_cap_kb: int = 0
+
+    def __post_init__(self):
+        if self.stage_x:
+            valid = self.waves_n in (4, 8) and self.weight_load in ("rolling", "bulk")
+        else:
+            valid = self.waves_n in (1, 2) and self.weight_load == "rolling"
+        if self.tiles_m not in (1, 2) or not valid:
+            raise ValueError("Invalid IU8 activation geometry")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -67,14 +82,6 @@ class PersistentPanelConfig:
     @property
     def bn(self) -> int:
         return 16 * self.waves_n
-
-
-@dataclass(frozen=True, kw_only=True)
-class RegisterSplitConfig:
-    split: int
-    tiles_m: int
-    waves_n: int
-    w_hint: int
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -210,9 +217,8 @@ Rdna3Config = (
     DotConfig
     | WmmaConfig
     | Iu8KSplitConfig
-    | PrefetchActivationLdsConfig
+    | Iu8ActivationConfig
     | PersistentPanelConfig
-    | RegisterSplitConfig
     | Iu8WeightLdsConfig
     | Iu4Config
     | Iu4LdsConfig

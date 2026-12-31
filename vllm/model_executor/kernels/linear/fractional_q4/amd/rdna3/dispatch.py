@@ -5,12 +5,11 @@ from .types import (
     DotConfig,
     Iu4Config,
     Iu4LdsConfig,
+    Iu8ActivationConfig,
     Iu8KSplitConfig,
     Iu8WeightLdsConfig,
     OnePassW4A16Config,
     PersistentPanelConfig,
-    PrefetchActivationLdsConfig,
-    RegisterSplitConfig,
     W4A16WmmaConfig,
     WmmaConfig,
 )
@@ -63,10 +62,8 @@ def run(config, x, prepared, peak, *, is_strix):
         return w4a8_persistent_panel(*acts, *prepared, config=config)
     if type(config) is Iu4LdsConfig:
         from .w4a8.iu4_lds import w4a8_iu4_lds as launch
-    elif type(config) is PrefetchActivationLdsConfig:
-        from .w4a8.prefetch import w4a8_prefetch as launch
-    elif type(config) is RegisterSplitConfig:
-        from .w4a8.register_split import w4a8_register_split as launch
+    elif type(config) is Iu8ActivationConfig:
+        from .w4a8.iu8_activation import w4a8_iu8_activation as launch
     elif type(config) is Iu8WeightLdsConfig:
         from .w4a8.weight_lds import w4a8_weight_lds as launch
     elif type(config) is Iu4Config:

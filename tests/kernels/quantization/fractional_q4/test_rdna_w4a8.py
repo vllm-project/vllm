@@ -14,6 +14,7 @@ from vllm.model_executor.kernels.linear.fractional_q4.amd.rdna3.dispatch import 
 )
 from vllm.model_executor.kernels.linear.fractional_q4.amd.rdna3.types import (
     Iu4Config,
+    Iu8ActivationConfig,
     Iu8WeightLdsConfig,
 )
 from vllm.model_executor.kernels.linear.fractional_q4.amd.rdna4.dispatch import (
@@ -32,6 +33,19 @@ from vllm.model_executor.kernels.linear.fractional_q4.amd.types import Layout
         Iu4Config(tiles_m=4, waves_n=4, lead=2),
         Iu4Config(tiles_m=3, waves_n=8, lead=2, packed_metadata=True),
         Iu4Config(tiles_m=4, waves_n=4, lead=2, packed_metadata=True),
+        Iu8ActivationConfig(tiles_m=1, waves_n=2),
+        Iu8ActivationConfig(tiles_m=2, waves_n=1),
+        Iu8ActivationConfig(tiles_m=1, waves_n=8, stage_x=True),
+        Iu8ActivationConfig(tiles_m=2, waves_n=8, stage_x=True),
+        Iu8ActivationConfig(tiles_m=1, waves_n=4, stage_x=True, weight_load="bulk"),
+        Iu8ActivationConfig(
+            tiles_m=2,
+            waves_n=8,
+            stage_x=True,
+            weight_load="bulk",
+            w_hint=2,
+            lds_cap_kb=48,
+        ),
         Iu8WeightLdsConfig(bm=64, bn=32, waves_m=2, waves_n=2, k_stage=64, group_n=2),
         Iu8WeightLdsConfig(
             bm=128,
