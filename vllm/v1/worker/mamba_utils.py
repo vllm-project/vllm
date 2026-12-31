@@ -818,7 +818,14 @@ class MambaSpecDecodeGPUContext:
     ) -> "MambaSpecDecodeGPUContext":
         """Create context with allocated buffers (metadata populated later)."""
         mamba_groups = get_mamba_groups(kv_cache_config)
-        mamba_group_ids = get_mamba_group_ids(mamba_groups)
+        mamba_group_ids = [
+            gid
+            for gid in get_mamba_group_ids(mamba_groups)
+            if any(
+                not getattr(forward_context.get(layer_name), "is_draft_layer", False)
+                for layer_name in kv_cache_config.kv_cache_groups[gid].layer_names
+            )
+        ]
         block_size, num_speculative_blocks = get_mamba_group_params(
             kv_cache_config, mamba_group_ids
         )
@@ -836,6 +843,7 @@ class MambaSpecDecodeGPUContext:
             )
             for gid in mamba_group_ids
             for layer_name in kv_cache_config.kv_cache_groups[gid].layer_names
+            if not getattr(forward_context.get(layer_name), "is_draft_layer", False)
         )
 
         return cls(
@@ -967,8 +975,10 @@ class MambaSpecDecodeGPUContext:
             mixers: list[Any] = []
             layer_names = kv_cache_group.layer_names
             for layer_name in layer_names:
-                mamba_spec = _get_mamba_spec_for_layer(kv_cache_group, layer_name)
                 attention = forward_context[layer_name]
+                if getattr(attention, "is_draft_layer", False):
+                    continue
+                mamba_spec = _get_mamba_spec_for_layer(kv_cache_group, layer_name)
                 state_copy_funcs = _get_mamba_gpu_state_copy_funcs(
                     mamba_spec, attention, mamba_state_copy_funcs
                 )
