@@ -22,6 +22,7 @@ from tests.v1.kv_connector.unit.offloading_connector.test_config import (
     _make_kv_cache_config,
     _make_mamba_hybrid_kv_cache_config,
     _make_vllm_config,
+    _mamba_group,
     _swa_group,
 )
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
@@ -12529,6 +12530,88 @@ def test_mamba_load_reuses_gpu_attention(
         adopted = cache.get_block_ids(req.request_id)[0]
         assert adopted[:gpu_blocks] == attention[:gpu_blocks]
         assert req.num_computed_tokens == 48
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("common_checkpoint", [True, False])
+def test_mamba_load_requires_a_common_checkpoint(common_checkpoint):
+    """A shorter hit must use the same boundary for all recurrent groups."""
+    config = create_vllm_config(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 20},
+    )
+    config.scheduler_config.async_scheduling = False
+    config.cache_config.prefix_cache_retention_interval = 0
+    caches = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["attn"], _full_attention_spec()),
+            *[_mamba_group([f"state{i}"]) for i in range(4)],
+        ],
+        prefix_cache_retention_interval=0,
+        cache_hit_alignment_tokens=16,
+    )
+    init_none_hash(sha256)
+    engine = create_scheduler(
+        config, num_blocks=caches.num_blocks, kv_cache_config=caches
+    )
+    try:
+        cache = engine.kv_cache_manager
+        producer = create_request(num_tokens=48, common_prefix_len=48)
+        assert cache.allocate_slots(producer, 48) is not None
+        attention, *states = cache.get_block_ids(producer.request_id)
+        cache.free(producer)
+        cache.evict_blocks({state[-1] for state in states})
+
+        assert isinstance(engine.connector, OffloadingConnector)
+        manager = engine.connector.scheduler.manager
+        assert isinstance(manager, CPUOffloadingManager)
+        ctx = ReqContext(req_id=producer.request_id)
+        # Group 4 misses at 48. If group 1 also misses at 32, every group
+        # still has a state, but there is no common checkpoint.
+        chunks = [(g, 48) for g in (1, 2, 3)]
+        chunks += [(g, 32) for g in range(1 if common_checkpoint else 2, 5)]
+        keys = [
+            make_offload_key(producer.block_hashes[end // 16 - 1], group)
+            for group, end in chunks
+        ]
+        positions = [end for _, end in chunks]
+        trigger = StoreTrigger.ON_COMPUTE
+        store = manager.prepare_store(keys, positions, ctx, trigger=trigger)
+        assert store is not None and store.keys_to_store == keys
+        assert isinstance(store.store_spec, CPULoadStoreSpec)
+        manager.complete_store(keys, positions, ctx, trigger=trigger)
+
+        req = create_request(num_tokens=49, common_prefix_len=48)
+        assert cache.get_num_cached_tokens_per_group(req) == (48, 0, 0, 0, 0)
+        engine.add_request(req)
+        output = engine.schedule()
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        if not common_checkpoint:
+            assert not meta.load_jobs
+            assert (
+                req.num_computed_tokens == output.num_scheduled_tokens[req.request_id]
+            )
+            return
+
+        [job] = meta.load_jobs.values()
+        assert isinstance(job.src_spec, CPULoadStoreSpec)
+        assert (
+            job.src_spec.block_ids.tolist() == store.store_spec.block_ids[3:].tolist()
+        )
+        assert isinstance(job.dst_spec, GPULoadStoreSpec)
+        assert job.dst_spec.group_sizes == [0, 1, 1, 1, 1]
+        assert job.dst_spec.block_indices[1:] == [1, 1, 1, 1]
+        assert req.num_computed_tokens == 32
+        adopted, *targets = cache.get_block_ids(req.request_id)
+        assert job.dst_spec.block_ids.tolist() == [group[1] for group in targets]
+        assert adopted[:2] == attention[:2]
+        assert attention[2] not in adopted
     finally:
         engine.shutdown()
 
