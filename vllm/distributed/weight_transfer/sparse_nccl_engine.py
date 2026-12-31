@@ -179,9 +179,10 @@ class SparseNCCLWeightTransferEngine(
         self._plan_metadata: list[ParamMeta] | None = None
         self._plan: SparsePlan | None = None
 
-    def receive_buffer_bytes(self, update_info: dict[str, Any]) -> int:
-        info = self.parse_update_info(update_info)
-        return max(size for _, size in info.batches())
+    def receive_buffer_bytes(
+        self, update_info: SparseNCCLWeightTransferUpdateInfo
+    ) -> int:
+        return max(size for _, size in update_info.batches())
 
     def _init_process_group(self, init_info: NCCLWeightTransferInitInfo) -> Any:
         return worker_init_process_group(init_info, self.parallel_config)

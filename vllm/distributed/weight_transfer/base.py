@@ -554,7 +554,7 @@ class WeightTransferEngine(ABC, Generic[TInitInfo, TUpdateInfo]):
         """
         raise NotImplementedError
 
-    def receive_buffer_bytes(self, update_info: dict[str, Any]) -> int:
+    def receive_buffer_bytes(self, update_info: TUpdateInfo) -> int:
         """Peak device memory reserved for incoming transfer buffers."""
         return 0
 
@@ -584,7 +584,12 @@ class WeightTransferEngine(ABC, Generic[TInitInfo, TUpdateInfo]):
             update_info: Dictionary containing backend-specific update info
 
         """
+        from vllm.v1.worker.extensible_kv_cache import ensure_weight_update_headroom
+
         typed_update_info = self.parse_update_info(update_info)
+        ensure_weight_update_headroom(
+            lambda: self.receive_buffer_bytes(typed_update_info)
+        )
         self.receive_weights(typed_update_info)
         # NCCL broadcast / IPC paths may be asynchronous. Synchronize here so the
         # next step uses the new weights.

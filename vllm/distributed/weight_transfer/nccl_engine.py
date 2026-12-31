@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, Any, ClassVar, Self
+from typing import TYPE_CHECKING, ClassVar, Self
 
 import torch
 
@@ -173,13 +173,13 @@ class NCCLWeightTransferEngine(
         self._plan_metadata: list[ParamMeta] | None = None
         self._plan: LoadPlan | None = None
 
-    def receive_buffer_bytes(self, update_info: dict[str, Any]) -> int:
+    def receive_buffer_bytes(self, update_info: NCCLWeightTransferUpdateInfo) -> int:
         if not self.packed:
             return 0
         max_bytes = self.packed_num_buffers * chunk_capacity(
             self.packed_buffer_size_bytes
         )
-        info = self.parse_update_info(update_info)
+        info = update_info
         if not info.names:
             info = self._last_update_info.get((self.model, info.src), info)
         if not info.names:

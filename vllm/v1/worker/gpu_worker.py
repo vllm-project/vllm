@@ -2025,33 +2025,12 @@ class Worker(WorkerBase):
 
         with set_current_vllm_config(self.vllm_config):
             try:
-                info = self._local_update_info(update_info)
-                self._maybe_lend_kv_cache_for_receive(info)
-                self.weight_transfer_engine.update_weights(info)
+                self.weight_transfer_engine.update_weights(
+                    self._local_update_info(update_info)
+                )
             except BaseException:
                 self._end_weight_update(refresh=False)
                 raise
-
-    def _maybe_lend_kv_cache_for_receive(self, update_info: dict) -> None:
-        kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
-        if kv_cache is None or not kv_cache.physical_bytes:
-            return
-        assert self.weight_transfer_engine is not None
-        extra = self.weight_transfer_engine.receive_buffer_bytes(update_info)
-        if not extra:
-            return
-        model = (
-            self.get_draft_model() if self._weight_update_is_draft else None
-        ) or self.model_runner.get_model()
-        self._weight_update_kv_cache_loan.enter_context(
-            kv_cache_lent_for_weight_update(
-                kv_cache,
-                model,
-                reclaimable=self._kv_cache_reclaimable,
-                fail_if_short=False,
-                extra_bytes=extra,
-            )
-        )
 
     def _local_update_info(self, update_info: dict | list[dict]) -> dict:
         """This worker's entry of a list indexed by global worker rank."""

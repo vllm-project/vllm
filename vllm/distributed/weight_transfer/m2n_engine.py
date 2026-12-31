@@ -254,7 +254,7 @@ class M2NWeightTransferEngine(
         self._source_digest = ""
         self._plan: LoadPlan | None = None
 
-    def receive_buffer_bytes(self, update_info: dict[str, Any]) -> int:
+    def receive_buffer_bytes(self, update_info: M2NWeightTransferUpdateInfo) -> int:
         def param_bytes(i: int) -> int:
             m = self._metas[i]
             return prod(m.shape) * m.dtype.itemsize
@@ -270,12 +270,11 @@ class M2NWeightTransferEngine(
         staging = sum(
             n for r, n in self._staging_bytes.items() if r not in self._staging
         )
-        # Step 3: Parse update_info; leave malformed input to receive_weights(),
-        # which fails before allocating any fallback buffers.
+        # Step 3: Resolve requested params; leave invalid names to
+        # receive_weights(), which fails before allocating any fallback buffers.
         try:
-            info = self.parse_update_info(update_info)
-            requested = self._requested_indices(info)
-        except (TypeError, ValueError, KeyError):
+            requested = self._requested_indices(update_info)
+        except (ValueError, KeyError):
             return staging
         # Step 4: Bound in-flight fallback buffers; m2n_issue_order holds at
         # most one unconsumed fallback per route.
