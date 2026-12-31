@@ -16,6 +16,8 @@ import requests
 
 from tests.utils import RemoteOpenAIServer
 
+pytestmark = pytest.mark.skip_rust_frontend("does not serve /v2/embed")
+
 MODEL_NAME = "google/siglip-so400m-patch14-384"
 DTYPE = "bfloat16"
 

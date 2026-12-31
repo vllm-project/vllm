@@ -11,7 +11,11 @@ _FAILED = pytest.StashKey[bool]()
 
 
 def pytest_itemcollected(item):
-    item.add_marker(pytest.mark.skip_rust_frontend("serves no pooling routes"))
+    # Tests next to the served `/v1/embeddings` mark their own gaps.
+    if item.path.parent.name not in ("basic", "embed"):
+        item.add_marker(
+            pytest.mark.skip_rust_frontend("serves no pooling route but /v1/embeddings")
+        )
 
 
 @pytest.hookimpl(wrapper=True)

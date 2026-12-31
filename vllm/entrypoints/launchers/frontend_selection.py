@@ -157,8 +157,6 @@ def python_only_feature(args: argparse.Namespace, facts: ModelFacts) -> str | No
     # `ServeSubcommand.cmd` starts the Python gRPC server before any frontend.
     if getattr(args, "grpc", False):
         return "grpc"
-    if facts.runner_type != "generate":
-        return f"runner-{facts.runner_type}"
     if facts.supports_transcription:
         return "transcription-model"
     if any(name.startswith("SAGEMAKER_") for name in os.environ):
@@ -180,6 +178,8 @@ def outside_rollout_scope(args: argparse.Namespace, facts: ModelFacts) -> str | 
     `VLLM_USE_RUST_FRONTEND=0`."""
     from vllm.plugins import DEFAULT_PLUGINS_GROUP
 
+    if facts.runner_type != "generate":
+        return f"runner-{facts.runner_type}"
     if (args.api_server_count or 0) > 1:
         return "api-server-count"
     if hooks := _overridden_platform_hooks():

@@ -19,6 +19,8 @@ from tests.utils import RemoteOpenAIServer
 from vllm.entrypoints.pooling.embed.protocol import EmbeddingResponse
 from vllm.entrypoints.pooling.pooling.protocol import PoolingResponse
 
+pytestmark = pytest.mark.skip_rust_frontend("does not support chunked processing")
+
 
 def _generate_random_text(word_count: int) -> str:
     """Generate deterministic text with approximately the specified word count."""

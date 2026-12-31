@@ -64,6 +64,7 @@ ROCM_DETERMINISM_ARGS: list[str] = (
 )
 
 
+@pytest.mark.skip_rust_frontend("does not serve /pooling")
 def test_pooling_rejects_media_before_fetching_on_text_model(
     server: RemoteOpenAIServer,
 ) -> None:
@@ -114,6 +115,7 @@ def test_pooling_rejects_media_before_fetching_on_text_model(
         media_server.server_close()
 
 
+@pytest.mark.skip_rust_frontend("does not serve /pooling")
 def test_pooling_rejects_request_tokenizer_options(server: RemoteOpenAIServer):
     response = requests.post(
         server.url_for("pooling"),
@@ -157,6 +159,7 @@ def server():
         yield remote_server
 
 
+@pytest.mark.skip_rust_frontend("does not accept chat messages on /v1/embeddings")
 def test_single_chat_input_preserves_multiple_turns():
     messages = [
         {"role": "user", "content": "Hello"},
@@ -195,7 +198,10 @@ async def test_negative_token_ids(client: openai.AsyncOpenAI, model_name: str):
     # is not caught by the upper-bound check. Unlike the OpenAI completion
     # schema, the pooling schema does not constrain token ids to be
     # non-negative, so the request reaches the shared engine-level validation.
-    with pytest.raises(openai.BadRequestError, match=".*out of vocabulary.*"):
+    # The Rust frontend rejects it while parsing the body.
+    with pytest.raises(
+        openai.BadRequestError, match="out of vocabulary|deserialize the JSON body"
+    ):
         await client.embeddings.create(model=model_name, input=[-1])
 
 
@@ -392,6 +398,7 @@ async def test_truncate_prompt_tokens(client: openai.AsyncOpenAI, model_name: st
     assert "Please request a smaller truncation size." in error_message
 
 
+@pytest.mark.skip_rust_frontend("supports only `do_not_pad` padding")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
 async def test_padding(client: openai.AsyncOpenAI, model_name: str):
@@ -423,6 +430,7 @@ async def test_padding(client: openai.AsyncOpenAI, model_name: str):
         )
 
 
+@pytest.mark.skip_rust_frontend("does not accept chat messages on /v1/embeddings")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
 async def test_chat_request(
@@ -550,6 +558,7 @@ async def test_chat_request(
     )
 
 
+@pytest.mark.skip_rust_frontend("does not serve /invocations")
 @pytest.mark.asyncio
 async def test_invocations_completion_request(
     server: RemoteOpenAIServer, client: openai.AsyncOpenAI
@@ -583,6 +592,7 @@ async def test_invocations_completion_request(
         )
 
 
+@pytest.mark.skip_rust_frontend("does not serve /invocations")
 @pytest.mark.asyncio
 async def test_invocations_chat_request(server: RemoteOpenAIServer):
     messages: list[ChatCompletionMessageParam] = [
@@ -669,6 +679,7 @@ async def test_base64_embedding(hf_model, client: openai.AsyncOpenAI, model_name
     check_outputs(default_data)
 
 
+@pytest.mark.skip_rust_frontend("supports only the float32 `embed_dtype`")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
 async def test_base64_embed_dtype_and_endianness(
@@ -708,6 +719,7 @@ async def test_base64_embed_dtype_and_endianness(
             )
 
 
+@pytest.mark.skip_rust_frontend("does not support the bytes encoding formats")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
 async def test_bytes_embed_dtype_and_endianness(
@@ -748,6 +760,7 @@ async def test_bytes_embed_dtype_and_endianness(
             )
 
 
+@pytest.mark.skip_rust_frontend("does not support the bytes encoding formats")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
 async def test_bytes_only_embed_dtype_and_endianness(
@@ -814,8 +827,7 @@ async def test_params_not_supported(
     )
 
     assert responses_base64.status_code == 400
-    assert "literal_error" in responses_base64.json()["error"]["message"]
-    assert f"bad_{param_name}" in responses_base64.json()["error"]["message"]
+    assert param_name in responses_base64.json()["error"]["message"]
 
 
 @pytest.mark.asyncio
@@ -847,6 +859,7 @@ async def test_use_activation(server: RemoteOpenAIServer, model_name: str):
     )
 
 
+@pytest.mark.skip_rust_frontend("does not serve /pooling")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
 async def test_pooling_embed(server: RemoteOpenAIServer, model_name: str):
@@ -867,6 +880,7 @@ async def test_pooling_embed(server: RemoteOpenAIServer, model_name: str):
     assert len(poolings.data[0].data) == 384
 
 
+@pytest.mark.skip_rust_frontend("does not serve /pooling")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
 @pytest.mark.parametrize(

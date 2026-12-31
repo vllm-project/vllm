@@ -16,6 +16,8 @@ import requests
 
 from tests.utils import RemoteOpenAIServer
 
+pytestmark = pytest.mark.skip_rust_frontend("does not serve /v2/embed")
+
 DTYPE = "bfloat16"
 
 MODELS: list[tuple[str, list[str]]] = [

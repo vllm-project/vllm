@@ -12,6 +12,8 @@ import requests
 
 from tests.utils import ROCM_EXTRA_ARGS, RemoteOpenAIServer
 
+pytestmark = pytest.mark.skip_rust_frontend("does not serve /v2/embed")
+
 MODEL_NAME = "BAAI/bge-base-en-v1.5"
 DTYPE = "bfloat16"
 

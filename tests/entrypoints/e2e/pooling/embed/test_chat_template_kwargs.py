@@ -7,6 +7,10 @@ import requests
 
 from tests.utils import RemoteOpenAIServer
 
+pytestmark = pytest.mark.skip_rust_frontend(
+    "does not accept chat messages on /v1/embeddings"
+)
+
 MODEL_NAME = "vllm/multilingual-e5-small"
 DTYPE = "bfloat16"
 DUMMY_CHAT_TEMPLATE = """{% for message in messages %}{{message['role'] + ': ' + message['content'] + '\\n'}}{% endfor %}"""  # noqa: E501
