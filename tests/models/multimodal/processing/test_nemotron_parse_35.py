@@ -125,3 +125,32 @@ def test_causal_prefix_fields_config_handles_empty_cached_hf_inputs() -> None:
     fields = processor._get_mm_fields_config(BatchFeature(), {})
 
     assert getattr(fields["pixel_values"].field, "slices") == []  # noqa: B009
+
+
+@pytest.mark.usefixtures("default_vllm_config")
+@pytest.mark.parametrize(
+    "model_id", ["nvidia/NVIDIA-Nemotron-Parse-v1.2", "nvidia/Nemotron-3.5-Parse"]
+)
+def test_generate_request_with_image_embeds_is_rejected(model_id: str) -> None:
+    """The model cannot encode `image_embeds`, so `/inference/v1/generate` has to
+    reject them before they reach the engine."""
+    ctx = build_model_context(model_id, limit_mm_per_prompt={"image": 1})
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    mm_items = processor.info.parse_mm_data({"image": [Image.new("RGB", (310, 470))]})
+    (item,) = processor([1], mm_items=mm_items)["mm_kwargs"]["image"]
+    assert item is not None
+
+    def validate():
+        processor.validate_preprocessed_item(
+            "image",
+            item,
+            placeholder_length=1,
+            metadata_only=False,
+            allow_metadata_only=False,
+        )
+
+    validate()
+
+    item["image_embeds"] = item["pixel_values"]
+    with pytest.raises(ValueError, match="image_embeds is not supported"):
+        validate()
