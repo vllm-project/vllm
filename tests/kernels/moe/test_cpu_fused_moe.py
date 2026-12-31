@@ -784,12 +784,13 @@ def test_cpu_experts_int8_unaligned_intermediate_size(
     torch.testing.assert_close(output, ref_output, atol=2e-2, rtol=2e-2)
 
 
+@pytest.mark.parametrize("num_tokens", [0, 7])
 @pytest.mark.parametrize("with_bias", [False, True])
-def test_select_experts_sigmoid_scoring(with_bias):
+def test_select_experts_sigmoid_scoring(with_bias, num_tokens):
     """Ungrouped sigmoid routing, as MiniMax2 uses. A correction bias orders
     the selection only; the weights come from the unbiased scores."""
     set_random_seed(0)
-    num_tokens, expert_num, topk = 7, 16, 4
+    expert_num, topk = 16, 4
     router_logits = torch.randn(num_tokens, expert_num)
     bias = torch.randn(expert_num) if with_bias else None
 

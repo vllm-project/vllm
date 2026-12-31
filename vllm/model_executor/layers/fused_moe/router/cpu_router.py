@@ -46,11 +46,11 @@ def _grouped_topk(
         original_scores = scores
         scores = scores + e_score_correction_bias.unsqueeze(0)
         group_scores = (
-            scores.view(num_token, num_expert_group, -1).topk(2, dim=-1)[0].sum(dim=-1)
+            scores.unflatten(-1, (num_expert_group, -1)).topk(2, dim=-1)[0].sum(dim=-1)
         )
     else:
         group_scores = (
-            scores.view(num_token, num_expert_group, -1).max(dim=-1).values
+            scores.unflatten(-1, (num_expert_group, -1)).max(dim=-1).values
         )  # [n, n_group]
     group_idx = torch.topk(group_scores, k=topk_group, dim=-1, sorted=False)[
         1
@@ -60,7 +60,7 @@ def _grouped_topk(
     score_mask = (
         group_mask.unsqueeze(-1)
         .expand(num_token, num_expert_group, scores.shape[-1] // num_expert_group)
-        .reshape(num_token, -1)
+        .reshape_as(scores)
     )  # [n, e]
     tmp_scores = scores.masked_fill(~score_mask.bool(), float("-inf"))  # [n, e]
 
