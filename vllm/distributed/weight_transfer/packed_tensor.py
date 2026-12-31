@@ -587,6 +587,8 @@ class PackedIpcConsumer:
                     ipc_handle, self._gpu_uuid, self._device_index
                 )
                 self._buf = self._rebuild_tensor(*args)
+            elif any(math.prod(shape) for shape in shapes):
+                raise ValueError("Missing IPC handle for a non-empty packed transfer")
             else:  # no bytes
                 self._buf = torch.empty(0, dtype=torch.uint8, device=self._device)
             self._unpacker = _Unpacker(chunk_capacity, views=False)

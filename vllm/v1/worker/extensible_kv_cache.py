@@ -73,14 +73,16 @@ logger = init_logger(__name__)
 # while their encoder or sampler transients are not. Measured on GB200: the
 # first prefill of an 8B model needed over 25% beyond its allocated peak before
 # the allocator could serve it, and adversarial workloads reached up to 45%.
-KV_CACHE_MARGIN_FLOOR_BYTES = 1 << 30
+# ROCr also maps kernel scratch outside the allocator when a kernel first needs
+# it, so ROCm keeps a larger floor.
+KV_CACHE_MARGIN_FLOOR_BYTES = (2 if current_platform.is_rocm() else 1) << 30
 KV_CACHE_MARGIN_FRACTION = 0.75
 # Part of the margin kept for allocations outside torch's caching allocator
 # (kernel scratch, NCCL/RCCL buffers, lazily loaded code objects); the
 # allocator is capped to leave it free. The rest absorbs torch's fragmentation,
 # which scales with the transient where these do not: serving grew them by at
 # most 0.17 GiB on MI355 and not at all on GB200.
-KV_CACHE_NON_TORCH_RESERVE_BYTES = 1 << 29
+KV_CACHE_NON_TORCH_RESERVE_BYTES = (2 if current_platform.is_rocm() else 1) << 29
 # Share of the headroom warmup leaves uncommitted, on top of the profiled
 # activation peak, for transients the profiling run does not exercise.
 KV_CACHE_WARMUP_RESERVE_FRACTION = 0.1
@@ -396,10 +398,9 @@ class ExtensibleKVCache:
         total = torch.accelerator.get_memory_info(self.buffer.device)[1]
         fraction = 1.0 if num_bytes is None else min(num_bytes / total, 1.0)
         # torch.accelerator has no per-process memory fraction.
-        if current_platform.is_xpu():
-            torch.xpu.set_per_process_memory_fraction(fraction, self.buffer.device)
-        else:
-            torch.cuda.set_per_process_memory_fraction(fraction, self.buffer.device)
+        torch.get_device_module(self.buffer.device).set_per_process_memory_fraction(
+            fraction, self.buffer.device
+        )
         if current_platform.is_rocm():
             self._set_expandable_segments(num_bytes is not None)
 
