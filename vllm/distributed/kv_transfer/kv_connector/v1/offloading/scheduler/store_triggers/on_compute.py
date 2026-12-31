@@ -35,9 +35,9 @@ from vllm.v1.kv_offload.base import OffloadPolicy, StoreTrigger
 
 logger = init_logger(__name__)
 
-# A drain declined after this many completed transfers is abandoned: the tier
-# cannot make room for it. Idle steps waiting on an in-flight transfer do not
-# count; with no completions, the drain ends when its source blocks are reused.
+# Count declined passes after transfer completions. A store resets the
+# count. If nothing can free room, abandon the drain on that pass even
+# without a completion.
 _MAX_DRAIN_DECLINES = 64
 
 

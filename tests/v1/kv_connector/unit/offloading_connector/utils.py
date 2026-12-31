@@ -665,16 +665,13 @@ class RequestRunner:
             # the next request's step drains it; in single-request tests we
             # must keep stepping until build_connector_meta has seen the
             # finished requests and the connector has no pending push work.
-            if not self.scheduler.requests:
-                if (
-                    not self.scheduler.finished_req_ids
-                    and not self.connector_scheduler.has_pending_push_work()
-                ):
-                    break
-                empty_steps += 1
-                assert empty_steps <= 100, "Offloading connector did not go idle"
-            else:
-                empty_steps = 0
+            idle = not self.scheduler.requests
+            if (
+                idle
+                and not self.scheduler.finished_req_ids
+                and not self.connector_scheduler.has_pending_push_work()
+            ):
+                break
 
             scheduler_output = self.scheduler.schedule()
             self._update_gpu_blocks()
@@ -682,6 +679,11 @@ class RequestRunner:
             kv_connector_metadata = scheduler_output.kv_connector_metadata
             assert kv_connector_metadata is not None
             assert isinstance(kv_connector_metadata, OffloadingConnectorMetadata)
+            if idle and not kv_connector_metadata.store_jobs:
+                empty_steps += 1
+                assert empty_steps <= 100, "Offloading connector did not go idle"
+            else:
+                empty_steps = 0
 
             self.worker_connector.handle_preemptions(kv_connector_metadata)
 
