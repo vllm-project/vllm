@@ -8,9 +8,8 @@ from pathlib import Path
 import pytest
 import torch
 
-from vllm.config import LoadConfig, set_current_vllm_config
+from vllm.config import set_current_vllm_config
 from vllm.engine.arg_utils import EngineArgs
-from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.models.cosmos4_vlm import Cosmos4ForConditionalGeneration
 from vllm.model_executor.models.cosmos4_weight_map import CHECKPOINT_PREFIXES
@@ -101,12 +100,20 @@ def test_weights_load_under_their_checkpoint_names(model) -> None:
 
 
 @torch.inference_mode()
-def test_audio_clips_embed_to_13_tokens_per_second(model) -> None:
-    tower = model.audio_tower
-    DummyModelLoader(LoadConfig(load_format="dummy")).load_weights(
-        tower, model.model_config
-    )
-    process_weights_after_loading(tower, model.model_config, tower.device)
+def test_audio_clips_embed_to_13_tokens_per_second(
+    model: Cosmos4ForConditionalGeneration,
+) -> None:
+    # Direct construction leaves vLLM linear weights and biases uninitialized.
+    device = model.audio_tower.device
+    weights = torch.Generator(device=device).manual_seed(0)
+    for module in (model.audio_tower, model.audio_projector):
+        for name, param in module.named_parameters():
+            if param.ndim > 1:
+                param.normal_(std=0.02, generator=weights)
+            else:
+                param.fill_(0.0 if name.endswith(".bias") else 1.0)
+    process_weights_after_loading(model.audio_tower, model.model_config, device)
+
     lengths = torch.tensor([300, 730, 57])
     generator = torch.Generator().manual_seed(0)
     features = [torch.randn(length, 128, generator=generator) for length in lengths]
@@ -115,12 +122,14 @@ def test_audio_clips_embed_to_13_tokens_per_second(model) -> None:
         audio_feature_lengths=lengths,
         audio_token_lengths=torch.tensor([39, 95, 8]),
     )
+    assert embeddings is not None
     assert [e.shape for e in embeddings] == [(n, HIDDEN_SIZE) for n in (39, 95, 8)]
     assert all(torch.isfinite(e.float()).all() for e in embeddings)
     # A clip's embedding does not depend on the clips it is batched with.
     alone = model.embed_multimodal(
         audio_features=features[1:2], audio_feature_lengths=lengths[1:2]
     )
+    assert alone is not None
     torch.testing.assert_close(
         alone[0].float(), embeddings[1].float(), atol=0.05, rtol=0
     )

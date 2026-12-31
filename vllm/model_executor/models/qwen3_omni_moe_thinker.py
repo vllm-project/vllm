@@ -403,12 +403,8 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
         # Attention window in encoder tokens: n_window_infer mel frames, i.e.
         # n_window_infer // (2 * n_window) full conv chunks.
         chunk_size = self.n_window * 2
-        # Same as `_get_cnn_output_lengths` on the integer chunk size, without
-        # building a tensor: this runs inside `no_init_weights`, where `.item()`
-        # on a meta tensor raises.
-        self.window_aftercnn = ((chunk_size + 7) // 8) * (
-            self.n_window_infer // chunk_size
-        )
+        # Three stride-2 convolutions. Keep this integer math valid on meta.
+        self.window_aftercnn = cdiv(chunk_size, 8) * (self.n_window_infer // chunk_size)
 
         # Position embedding
         self.positional_embedding = SinusoidsPositionEmbedding(
