@@ -247,14 +247,14 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
             ):
                 x = src
             else:
-                from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
+                from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
                     dequant_mxfp8_to_bf16,
                 )
                 from vllm.model_executor.layers.quantization.utils.quant_utils import (
                     kMxfp8Dynamic,
                 )
 
-                if flat.quant_key != kMxfp8Dynamic:
+                if flat.quant_key != kMxfp8Dynamic or flat.scale_layout is not None:
                     raise ValueError(
                         f"Unsupported QuantizedActivation {flat.quant_key} for LoRA."
                     )
