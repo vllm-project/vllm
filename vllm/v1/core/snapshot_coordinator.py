@@ -82,8 +82,9 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             self.snapshot_cache = self.block_pool.snapshot_cache = SnapshotCache(
                 self.hash_block_size,
                 self.hit_granularity,
-                # Windows miss more often, so check them first.
-                self.lookup_groups[::-1],
+                # Check likely misses first: windows, then HiSparse host pages,
+                # which are published last, then the GPU indexer.
+                limited[::-1] + full,
                 [weakref.proxy(m.block_pool) for m in self.single_type_managers],
             )
 
