@@ -15,6 +15,7 @@ from vllm.model_executor.model_loader.base_loader import (
     get_bound_model_loader,
 )
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+from vllm.model_executor.offloader import get_offloader
 from vllm.model_executor.utils import weights_already_processed
 
 from .lifecycle import finish_reload, start_reload
@@ -155,14 +156,17 @@ def reload_weights_from_iterator(
             "Reloading with `is_checkpoint_format=False` requires that "
             "weights be in kernel format and already sharded",
         )
+        offloader = get_offloader()
         loaded_weights = set()
         for name, loaded_weight in weights_iterator:
             param = get_parameter_for_reload(model, name)  # TODO: buffers?
-            param.copy_(loaded_weight)
+            if not offloader.copy_param_for_reload(param, loaded_weight):
+                param.copy_(loaded_weight)
             loaded_weights.add(name)
         # kernel-format weights: hooks rebuild derived state, transform nothing
         with weights_already_processed():
             finalize_model_weights(model)
+        offloader.refresh_after_reload()
 
     # logging and validation
     counter_after_reloading = time.perf_counter()
