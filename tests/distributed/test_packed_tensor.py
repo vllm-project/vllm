@@ -11,8 +11,8 @@ from contextlib import nullcontext
 
 import pytest
 import torch
+from torch.multiprocessing import reductions
 
-from vllm.distributed.weight_transfer import packed_tensor
 from vllm.distributed.weight_transfer.packed_tensor import (
     ALIGN,
     DEFAULT_PACKED_NUM_BUFFERS,
@@ -421,7 +421,6 @@ def test_packed_ipc_native_mapping_reused_across_split_chunks(
     monkeypatch, cpu_ipc_streams
 ):
     """Remap the exporter's device once and keep the mapping until close."""
-    reductions = torch.multiprocessing.reductions
     native_reduce = reductions.reduce_tensor
     exports = []
     imports = []
@@ -438,7 +437,7 @@ def test_packed_ipc_native_mapping_reused_across_split_chunks(
         imports.append(weakref.ref(tensor))
         return tensor
 
-    monkeypatch.setattr(packed_tensor, "reduce_tensor", reduce)
+    monkeypatch.setattr(reductions, "reduce_tensor", reduce)
     monkeypatch.setattr(
         torch.accelerator, "current_accelerator", lambda: torch.device("cpu")
     )
@@ -478,7 +477,7 @@ def test_packed_ipc_native_mapping_reused_across_split_chunks(
 def test_packed_ipc_empty_transfer_needs_no_rebuilder(monkeypatch, cpu_ipc_streams):
     """Only a transfer with storage requires a native rebuilder."""
     monkeypatch.setattr(
-        packed_tensor,
+        reductions,
         "reduce_tensor",
         lambda tensor: pytest.fail("an empty transfer exported storage"),
     )
@@ -518,6 +517,7 @@ def test_packed_ipc_resolves_devices_without_hardware(monkeypatch):
         lambda: pytest.fail("explicit devices must not trigger detection"),
     )
     assert _resolve_device(device, 2) is device
+    assert _resolve_device(torch.device("cuda"), 2) == device
     with pytest.raises(AssertionError, match="device_index"):
         _resolve_device(device, 3)
     monkeypatch.setattr(
