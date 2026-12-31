@@ -73,7 +73,9 @@ def test_a_new_cache_binds_from_scratch():
 
 @pytest.fixture
 def forward_context(dist_init, monkeypatch):
-    monkeypatch.setattr(gdp_module, "missing_gdp_kernels", lambda replay=False: ())
+    monkeypatch.setattr(
+        gdp_module, "missing_gdp_kernels", lambda replay=False, *, fp8=False: ()
+    )
     with torch.inference_mode(), set_forward_context(None, get_current_vllm_config()):
         yield
 

@@ -478,23 +478,21 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 )
 
         if spec_sequence_masks is None:
-            # V2 already excludes prefills from full decode graphs via
-            # has_prefill. Classify first chunks as prefills to mask recycled
-            # state; resumed one-token chunks can still use the decode kernels.
             assert m.seq_lens_cpu_upper_bound is not None
             query_lens_cpu = query_start_loc_cpu.diff()
-            no_prior_state = (query_lens_cpu > 0) & (
-                m.seq_lens_cpu_upper_bound <= query_lens_cpu
-            )
-            # Capture batches also have seq_len == query_len, but are not
-            # prefills.
-            if m.is_prefilling is not None:
-                no_prior_state &= m.is_prefilling
+            prefill_rows = query_lens_cpu > 0
+            if not self.vllm_config.use_fp8_model_managed_replayssm:
+                # Prefill initializes recycled state. A resumed one-token
+                # chunk can use the ordinary decode kernels.
+                prefill_rows &= m.seq_lens_cpu_upper_bound <= query_lens_cpu
+            # Capture batches with no prefill flags use the decode path.
+            if m.is_prefilling is None:
+                prefill_rows.zero_()
             else:
-                no_prior_state = torch.zeros_like(no_prior_state)
+                prefill_rows &= m.is_prefilling
             num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
                 split_decodes_and_prefills(
-                    m.replace(is_prefilling=no_prior_state),
+                    m.replace(is_prefilling=prefill_rows),
                     decode_threshold=1,
                     treat_short_extends_as_decodes=False,
                 )

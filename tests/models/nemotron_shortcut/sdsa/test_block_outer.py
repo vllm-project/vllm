@@ -236,7 +236,7 @@ def test_replay_checkpoint_precision_sizes_the_packed_cache():
     layout = cache.get_resolved_kv_cache_layout()
     budget = 16 << 20
     capacities = {}
-    for dtype in ("auto", "float16", "bfloat16", "float32"):
+    for dtype in ("auto", "float16", "bfloat16", "float32", "fp8"):
         cache.mamba_ssm_cache_dtype = dtype
         page = MambaSpec(
             block_size=-1,
@@ -255,15 +255,23 @@ def test_replay_checkpoint_precision_sizes_the_packed_cache():
         plan = get_kv_cache_config_from_groups(config, groups, budget // stride)
         views = allocate_kv_cache(plan, torch.device("cpu"), layout)
         raw = views["model.layers.0.mixer"]
-        checkpoint = page.split_states(raw)[1]
+        states = page.split_states(raw)
+        checkpoint = states[1]
+        expected = {"auto": torch.float16, "fp8": torch.float8_e4m3fn}
         assert checkpoint.dtype == (
-            torch.float16 if dtype == "auto" else getattr(torch, dtype)
+            expected[dtype] if dtype in expected else getattr(torch, dtype)
         )
+        if dtype == "fp8":
+            for scale in states[-2:]:
+                assert scale.dtype == torch.float32
+                assert scale.data_ptr() % 16 == 0
+                assert scale.stride(0) * scale.element_size() == stride
         assert checkpoint.stride(0) * checkpoint.element_size() == stride
         assert raw.untyped_storage().nbytes() == plan.num_blocks * stride
         capacities[dtype] = plan.num_blocks
     assert capacities["auto"] == capacities["float16"] == capacities["bfloat16"]
     assert capacities["float16"] > capacities["float32"]
+    assert capacities["fp8"] > capacities["float16"]
 
 
 def test_mtp_indexer_cache_follows_its_own_kv_cache():

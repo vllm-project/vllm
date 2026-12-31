@@ -351,12 +351,12 @@ class CacheConfig:
     still be controlled by mamba_cache_dtype). If set to 'auto', the data type
     for the ssm state normally follows mamba_cache_dtype. Nemotron Shortcut
     GDP defaults to FP16 with --use-replayssm and FP32 without it. Explicit
-    'float16' and 'bfloat16' require --use-replayssm on this model. 'int8' and 'fp8'
-    (E4M3FN) store one FP32 scale per state row; only Mamba2 decode and prefill
-    backends that declare these dtypes accept them (currently FlashInfer
-    ReplaySSM with Triton prefill). For these 8-bit dtypes, decode writes
-    honor the Mamba stochastic-rounding settings and prefill uses nearest
-    rounding."""
+    'float16', 'bfloat16', and 'fp8' require --use-replayssm on this model.
+    'fp8' also requires prefix caching to be disabled on Nemotron Shortcut.
+    'int8' and 'fp8' (E4M3FN) store one FP32 scale per state row. On Mamba2,
+    they require FlashInfer ReplaySSM with Triton prefill, and decode writes
+    honor the Mamba stochastic-rounding settings. Prefill uses nearest
+    rounding for both models."""
     enable_mamba_shared_prefix_checkpoint: bool = False
     """Also register a Mamba checkpoint at the shared-prefix junction --
     where a sibling request was observed to resume -- instead of only at the

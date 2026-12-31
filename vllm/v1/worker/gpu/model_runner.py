@@ -1556,6 +1556,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if num_draft_tokens_np is not None:
                 num_new_tokens = num_new_tokens - num_draft_tokens_np
             one_token_ext = (num_new_tokens == 1) & (num_computed_prefill_tokens_np > 0)
+            if self.vllm_config.use_fp8_model_managed_replayssm:
+                # A prompt chunk must write back its FP8 checkpoint. Rows
+                # padded with draft placeholders still need verification.
+                one_token_ext &= num_scheduled_tokens > num_new_tokens
             prefill_runs_as_decode_np = is_prefilling_np & one_token_ext
             decode_graph_eligible = bool(
                 (prefill_runs_as_decode_np | ~is_prefilling_np).all()

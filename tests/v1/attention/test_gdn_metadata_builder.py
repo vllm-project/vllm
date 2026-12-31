@@ -18,6 +18,7 @@ from tests.v1.attention.utils import (
 )
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import SpeculativeConfig
+from vllm.config.cache import MambaSSMDType
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
 from vllm.v1.attention.backend import CommonAttentionMetadata
@@ -174,6 +175,7 @@ def _create_gdn_builder(
     use_replayssm: bool = False,
     enable_prefix_caching: bool = False,
     block_size: int = BLOCK_SIZE,
+    ssm_dtype: MambaSSMDType = "auto",
 ) -> GDNAttentionMetadataBuilder:
     """Create a GDNAttentionMetadataBuilder with minimal config."""
     vllm_config = create_vllm_config(
@@ -188,6 +190,7 @@ def _create_gdn_builder(
             model_config._model_info, manages_replayssm=True
         )
     assert vllm_config.use_model_managed_replayssm == use_model_managed_replayssm
+    vllm_config.cache_config.mamba_ssm_cache_dtype = ssm_dtype
     vllm_config.compilation_config.cudagraph_mode = (
         CUDAGraphMode.FULL_AND_PIECEWISE if full_cuda_graph else CUDAGraphMode.NONE
     )
@@ -471,6 +474,20 @@ def test_one_token_chunk_classification(
         assert meta.has_initial_state.tolist() == [True, False]
     else:
         assert meta.has_initial_state is None
+
+
+def test_fp8_gdp_replay_prefills_a_resumed_single_token():
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[65], query_lens=[1]), BLOCK_SIZE, DEVICE
+    ).replace(is_prefilling=torch.tensor([True]))
+    builder = _create_gdn_builder(
+        num_speculative_tokens=3, use_model_managed_replayssm=True, ssm_dtype="fp8"
+    )
+    metadata = builder.build(0, common)
+    assert metadata.num_decodes == 0
+    assert metadata.num_prefills == metadata.num_prefill_tokens == 1
+    assert metadata.has_initial_state is not None
+    assert metadata.has_initial_state.tolist() == [True]
 
 
 def test_one_token_first_chunk_excludes_padding():

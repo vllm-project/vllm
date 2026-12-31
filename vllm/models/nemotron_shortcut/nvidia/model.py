@@ -16,8 +16,8 @@
 """Inference-only Nemotron Shortcut language model for HuggingFace weights."""
 
 from collections.abc import Iterable
+from functools import partial
 from itertools import islice
-from typing import cast
 
 import torch
 from torch import nn
@@ -1030,11 +1030,14 @@ class NemotronShortcutForCausalLM(
     ) -> MambaStateShapes:
         config = vllm_config.model_config.hf_text_config
         calculator = (
-            gdp_replay_state_shape
+            partial(
+                gdp_replay_state_shape,
+                fp8=vllm_config.cache_config.mamba_ssm_cache_dtype == "fp8",
+            )
             if vllm_config.cache_config.use_replayssm
             else gdp_state_shape
         )
-        shapes = calculator(
+        return calculator(
             vllm_config.parallel_config.tensor_parallel_size,
             config.gdp_num_groups,
             config.gdp_num_heads,
@@ -1044,8 +1047,6 @@ class NemotronShortcutForCausalLM(
             config.gdp_num_householder,
             vllm_config.num_speculative_tokens,
         )
-        # The shared alias only describes conventional Mamba state shapes.
-        return cast(MambaStateShapes, shapes)
 
     @classmethod
     def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:

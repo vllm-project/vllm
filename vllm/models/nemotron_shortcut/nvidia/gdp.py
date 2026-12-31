@@ -109,6 +109,7 @@ from .gdp_replay import (
     GdpReplayStep,
     GdpReplayTrackers,
     prefill_gates,
+    store_prefill_fp8,
 )
 
 logger = init_logger(__name__)
@@ -121,7 +122,7 @@ def gdp_state_dtype(
 ) -> tuple[torch.dtype, torch.dtype]:
     """Without replay the GDP decode kernels require FP32 state."""
     conv_state_dtype = get_kv_cache_torch_dtype(mamba_cache_dtype, model_dtype)
-    if mamba_ssm_cache_dtype in ("float16", "bfloat16"):
+    if mamba_ssm_cache_dtype in ("float16", "bfloat16", "fp8"):
         raise ValueError(
             f"GDP state dtype {mamba_ssm_cache_dtype} requires replay decode. "
             "Enable --use-replayssm or use --mamba-ssm-cache-dtype float32."
@@ -191,27 +192,33 @@ def gdp_replay_state_dtype(
     model_dtype: ModelDType | torch.dtype,
     mamba_cache_dtype: MambaDType,
     mamba_ssm_cache_dtype: MambaSSMDType = "auto",
-) -> GdpReplayPage[torch.dtype]:
+) -> tuple[torch.dtype, ...]:
     """Dtypes of the replay page, in `gdp_replay_state_shape` order: conv ring,
     checkpoint, K ring, U ring, g ring. The op is fastest with an FP16
     checkpoint, so "auto" means FP16."""
     conv_state_dtype = get_kv_cache_torch_dtype(mamba_cache_dtype, model_dtype)
+    history_dtype = torch.float16
     if mamba_ssm_cache_dtype == "auto":
         checkpoint_dtype = torch.float16
+    elif mamba_ssm_cache_dtype == "fp8":
+        checkpoint_dtype = history_dtype = torch.float8_e4m3fn
     elif mamba_ssm_cache_dtype in ("float16", "bfloat16", "float32"):
         checkpoint_dtype = STR_DTYPE_TO_TORCH_DTYPE[mamba_ssm_cache_dtype]
     else:
         raise ValueError(
-            "GDP replay checkpoint supports only auto, float16, bfloat16 and "
-            f"float32; got {mamba_ssm_cache_dtype}"
+            "GDP replay checkpoint supports only auto, float16, bfloat16, "
+            f"float32 and fp8; got {mamba_ssm_cache_dtype}"
         )
-    return GdpReplayPage(
+    page = GdpReplayPage(
         conv=conv_state_dtype,
         checkpoint=checkpoint_dtype,
-        k_ring=torch.float16,
-        u_ring=torch.float16,
+        k_ring=history_dtype,
+        u_ring=history_dtype,
         g_ring=torch.float32,
     )
+    if mamba_ssm_cache_dtype == "fp8":
+        return (*page, torch.float32, torch.float32)
+    return page
 
 
 def gdp_replay_state_shape(
@@ -223,7 +230,9 @@ def gdp_replay_state_shape(
     conv_kernel_size: int,
     num_householder: int,
     num_spec: int = 0,
-) -> GdpReplayPage[tuple[int, ...]]:
+    *,
+    fp8: bool = False,
+) -> tuple[tuple[int, ...], ...]:
     """One block per request, with token-major conv and two history banks."""
     if is_conv_state_dim_first():
         raise ValueError(
@@ -242,13 +251,16 @@ def gdp_replay_state_shape(
     tokens = 1 + num_spec
     ring = gdp_replay_ring_slots(tokens)
     heads = temporal_shape[0]
-    return GdpReplayPage(
+    page = GdpReplayPage(
         conv=(gdp_replay_conv_rows(tokens), conv_shape[1]),
         checkpoint=temporal_shape,
         k_ring=(heads, 2, ring, num_householder, head_k_dim),
         u_ring=(heads, 2, ring, num_householder, head_v_dim),
         g_ring=(heads, 2, ring),
     )
+    if fp8:
+        return (*page, page.checkpoint[:-1], page.u_ring[:-1])
+    return page
 
 
 def gdp_conv_parts(
@@ -295,12 +307,14 @@ _GDP_REPLAY_KERNELS = (
 
 
 @functools.cache
-def missing_gdp_kernels(replay: bool = False) -> tuple[str, ...]:
+def missing_gdp_kernels(replay: bool = False, *, fp8: bool = False) -> tuple[str, ...]:
     """The FlashInfer GDP kernels for the selected path that this
     FlashInfer does not have: a module it cannot import, or one without the
     function or its keywords. Any other error while a module loads raises."""
     missing = []
     for module_name, name, keywords in _GDP_REPLAY_KERNELS if replay else _GDP_KERNELS:
+        if fp8 and name == "gdp_conv_replay":
+            keywords = (*keywords, "state_scale", "u_scale")
         try:
             module = importlib.import_module(module_name)
         except ImportError:
@@ -790,12 +804,19 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         # has its own name: MambaBase.use_replayssm selects the shared ReplaySSM
         # trackers (Mamba-2, Gated DeltaNet), which GDP replay does not use.
         self.use_gdp_replayssm = cache_config is not None and cache_config.use_replayssm
-        if missing := missing_gdp_kernels(self.use_gdp_replayssm):
+        fp8 = (
+            self.use_gdp_replayssm
+            and cache_config is not None
+            and cache_config.mamba_ssm_cache_dtype == "fp8"
+        )
+        if missing := missing_gdp_kernels(self.use_gdp_replayssm, fp8=fp8):
             hint = (
                 " Install a FlashInfer build with flashinfer-ai/flashinfer#10771."
                 if self.use_gdp_replayssm
                 else ""
             )
+            if fp8:
+                hint = " Install a FlashInfer build with FP8 GDP replay support."
             raise RuntimeError(
                 f"Missing FlashInfer GDP kernels: {', '.join(missing)}.{hint}"
             )
@@ -957,7 +978,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                     vllm_config.model_config.dtype,
                     cache_config.mamba_cache_dtype,
                     cache_config.mamba_ssm_cache_dtype,
-                ).checkpoint
+                )[1]
             logger.info_once(
                 "Nemotron Shortcut GDP prefill=cuDNN decode=%s checkpoint=%s "
                 "decode_rounding=%s",
@@ -966,7 +987,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 else ("CUDA recurrence" if self._recurrence else "FlashInfer"),
                 replay_dtype or torch.float32,
                 GDP_REPLAY_ROUNDING
-                if replay_dtype in (torch.float16, torch.bfloat16)
+                if replay_dtype in (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
                 else "none",
                 scope="global",
             )
@@ -978,7 +999,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 dtype=vllm_config.model_config.dtype,
                 max_num_seqs=scheduler_config.max_num_seqs,
                 max_num_tokens=scheduler_config.max_num_batched_tokens,
-                replay_dtype=replay_dtype,
+                replay_dtype=torch.float16 if fp8 else replay_dtype,
             )
 
     def get_cache_checkpoint_alignment(self) -> int | None:
@@ -1002,8 +1023,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         super().bind_kv_cache(kv_cache)
         if self.gdp_replay_trackers is None:
             return
-        # Keep the plain tuple for eager decode. Prefill and publication
-        # share a named view of those same tensors, bound once per layer.
+        # Decode, prefill and publication share views bound once per layer.
         page = self.gdp_replay_trackers.bind_pools(self.gdp_replay_layer, self.kv_cache)
         if self.gdp_replay_layer == 0:
             self.gdp_replay_trackers.bind(page.conv)
@@ -1063,7 +1083,12 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
     def get_state_shape(self) -> tuple[tuple[int, ...], ...]:
         # The helper shards internally, so feed it the unsharded counts.
         calculator = (
-            gdp_replay_state_shape if self.use_gdp_replayssm else gdp_state_shape
+            functools.partial(
+                gdp_replay_state_shape,
+                fp8=self.cache_config.mamba_ssm_cache_dtype == "fp8",
+            )
+            if self.use_gdp_replayssm and self.cache_config is not None
+            else gdp_state_shape
         )
         return calculator(
             get_tensor_model_parallel_world_size(),
@@ -1438,7 +1463,11 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             )
         conv_start = self.value_dim
         gates_start = conv_start + self.conv_dim
-        conv_state, state, k_ring, u_ring, g_ring = self.kv_cache
+        conv_state, state, k_ring, u_ring, g_ring = self.kv_cache[:5]
+        fp8 = {}
+        if state.dtype == torch.float8_e4m3fn:
+            state_scale, u_scale = self.kv_cache[5:]
+            fp8 = {"state_scale": state_scale, "u_scale": u_scale}
         result = gdp_conv_replay(
             rows[:, conv_start:gates_start],
             rows[:, gates_start:],
@@ -1481,6 +1510,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             # trackers and seed before its PDL wait: the model writes them
             # ahead of the first in_proj (`plan_replay_step`).
             enable_pdl=True,
+            **fp8,
         )
         result = result.view(-1, self.num_heads, self.head_dim)[:live]
         if out is not None and op_out is None:
@@ -1515,12 +1545,14 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             dim=-1,
         )
         assert has_initial_state is not None and self.gdp_replay_trackers is not None
+        storage = self.gdp_replay_trackers.pools[self.gdp_replay_layer]
+        scales = storage.fp8_scales
         out = self._prefill(
             mixed_vkq,
             b,
             a,
             self.conv1d.weight.view(self.conv_dim, self.conv_kernel_size),
-            self.gdp_replay_trackers.pools[self.gdp_replay_layer].page,
+            storage.page,
             query_start_loc,
             state_indices,
             has_initial_state,
@@ -1528,6 +1560,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             out,
             g_clamp=self.g_clamp_value,
             checkpoint=checkpoint,
+            state_scale=None if scales is None else scales[0],
         )
         gdp_gated_rmsnorm(
             out, gate, self.norm.weight, self.norm.eps, out=out, enable_pdl=True
@@ -1548,6 +1581,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         out: torch.Tensor | None = None,
         g_clamp: float | None = None,
         checkpoint: MambaPrefillCheckpointMetadata | None = None,
+        state_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Conv and chunked GDP over prefill rows; writes each request's last
         three conv inputs and its post-prompt state. With `g_clamp`, the decay
@@ -1589,16 +1623,26 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 metadata=conv_metadata,
             ).transpose(0, 1)
             value, key, query = self._split_heads(mixed_vkq)
+        working_state = page.checkpoint
+        if state_scale is not None:
+            assert checkpoint is None
+            working_state = torch.empty(
+                (state_indices.numel(), *page.checkpoint.shape[1:]),
+                dtype=torch.float16,
+                device=page.checkpoint.device,
+            )
         g, beta, slots = prefill_gates(
             a,
             b,
             self.dt_bias,
             self._neg_exp_a(),
             g_clamp,
-            page.checkpoint,
+            working_state,
             state_indices,
             has_initial_state,
             gates,
+            checkpoint=None if state_scale is None else page.checkpoint,
+            state_scale=state_scale,
         )
         if out is None:
             out = query.new_empty((num_tokens, self.num_heads, self.head_dim))
@@ -1610,11 +1654,15 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 g,
                 beta,
                 self.num_householder,
-                page.checkpoint,
+                working_state,
                 query_start_loc,
                 out,
                 slots=slots,
             )
+            if state_scale is not None:
+                store_prefill_fp8(
+                    working_state, page.checkpoint, state_scale, state_indices
+                )
             return out
 
         # Both phases advance the same native cuDNN slots in place. Save

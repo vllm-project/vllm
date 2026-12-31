@@ -21,6 +21,7 @@ from vllm.models.nemotron_shortcut.nvidia.gdp import (
     NemotronShortcutGDPMixer,
     gdp_replay_state_dtype,
     gdp_replay_state_shape,
+    missing_gdp_kernels,
 )
 from vllm.models.nemotron_shortcut.nvidia.gdp_replay import (
     GdpReplayPage,
@@ -32,6 +33,7 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
+from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.worker.mamba_utils import PrefixCachePublish
 
 from .gdp_replay_reference import ReferenceTrackers
@@ -88,10 +90,18 @@ def _mixer(
 
 def _page(
     num_blocks: int, heads: int = HEADS, *, ssm_dtype="auto"
-) -> GdpReplayPage[torch.Tensor]:
-    shapes = gdp_replay_state_shape(1, heads, heads, 128, 64, 4, 3, NUM_SPEC)
+) -> tuple[torch.Tensor, ...]:
+    shapes = gdp_replay_state_shape(
+        1, heads, heads, 128, 64, 4, 3, NUM_SPEC, fp8=ssm_dtype == "fp8"
+    )
     dtypes = gdp_replay_state_dtype(torch.bfloat16, "auto", ssm_dtype)
-    return GdpReplayPage._make(
+    if ssm_dtype == "fp8":
+        spec = MambaSpec(block_size=1, shapes=shapes, dtypes=dtypes)
+        packed = torch.zeros(
+            num_blocks, 1, 1, spec.page_size_bytes, dtype=torch.uint8, device="cuda"
+        )
+        return spec.split_states(packed)
+    return tuple(
         torch.zeros(num_blocks, *shape, dtype=dtype, device="cuda")
         for shape, dtype in zip(shapes, dtypes, strict=True)
     )
@@ -216,7 +226,7 @@ def _reference(
         b.contiguous(),
         a.contiguous(),
         ref.conv1d.weight.view(ref.conv_dim, 4),
-        _page(1 + batch, heads, ssm_dtype="float32"),
+        GdpReplayPage._make(_page(1 + batch, heads, ssm_dtype="float32")),
         _loc([len(s) for s in seqs]),
         1 + torch.arange(batch, dtype=torch.int32, device="cuda"),
         torch.zeros(batch, dtype=torch.bool, device="cuda"),
@@ -1042,7 +1052,7 @@ def _prefilled(tag: str, weights, sequence: torch.Tensor) -> torch.Tensor:
         b.contiguous(),
         a.contiguous(),
         ref.conv1d.weight.view(ref.conv_dim, 4),
-        _page(2, ssm_dtype="float32"),
+        GdpReplayPage._make(_page(2, ssm_dtype="float32")),
         _loc([sequence.size(0)]),
         torch.ones(1, dtype=torch.int32, device="cuda"),
         torch.zeros(1, dtype=torch.bool, device="cuda"),
@@ -1136,6 +1146,65 @@ def test_chunked_prefill_reuses_a_recycled_page(forward_context, ssm_dtype):
     _assert_rows_match(outputs, _prefilled("recycle", weights, sequence))
     for state in mixer.kv_cache:
         assert (state[2] == 7).all()
+
+
+def test_fp8_chunked_prefill_writes_the_replay_checkpoint(forward_context):
+    if missing_gdp_kernels(replay=True, fp8=True):
+        pytest.skip("FlashInfer build lacks FP8 GDP replay")
+    torch.manual_seed(42)
+    weights = _shared_weights(HEADS)
+    mixer = _replay_mixer(HEADS, "fp8", weights, BATCH, ssm_dtype="fp8")
+    reference = _replay_mixer(HEADS, "fp8_reference", weights, BATCH)
+    checkpoint, state_scale, u_scale = (
+        mixer.kv_cache[1],
+        mixer.kv_cache[-2],
+        mixer.kv_cache[-1],
+    )
+    checkpoint.view(torch.uint8).fill_(127)  # NaN, including in recycled slots.
+    state_scale.fill_(float("nan"))
+    ref_checkpoint = reference.kv_cache[1]
+    for slot_ids, lengths, resumes in [
+        ([3, 1], [2, 5], [False, False]),
+        ([4, 3, 2, 1, 0], [33, 4, 17, 1, 0], [False, True, False, True, False]),
+    ]:
+        rows = torch.randn(
+            sum(lengths), _width(HEADS), device="cuda", dtype=torch.bfloat16
+        )
+        slots = torch.tensor(slot_ids, dtype=torch.int32, device="cuda")
+        has_state = torch.tensor(resumes, device="cuda")
+        starts = _loc(lengths)
+        actual = mixer._replay_prefill(rows.clone(), starts, slots, has_state, None)
+        expected = reference._replay_prefill(
+            rows.clone(), starts, slots, has_state, None
+        )
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+        live = [slot for slot in slot_ids if slot != 0]
+        x = ref_checkpoint[live].float()
+        amax = x.abs().amax(dim=-1).clamp_min(448.0 * 2.0**-117)
+        y = x * (torch.full_like(amax, 448.0) / amax)[..., None]
+        codes = y.clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        q2 = codes.double().square().sum(dim=-1)
+        fit = torch.where(q2 > 0, y.double().square().sum(dim=-1) / q2, 1).sqrt()
+        scales = ((amax / 448.0).double() * fit).float()
+        torch.testing.assert_close(
+            checkpoint.view(torch.uint8)[live], codes.view(torch.uint8), atol=0, rtol=0
+        )
+        torch.testing.assert_close(state_scale[live], scales, atol=0, rtol=1e-6)
+        # The next cuDNN call in the reference starts from the stored values.
+        ref_checkpoint[live] = (codes.float() * state_scale[live, ..., None]).to(
+            ref_checkpoint.dtype
+        )
+
+    assert torch.all(checkpoint.view(torch.uint8)[0] == 127)
+    assert torch.isnan(state_scale[0]).all()
+    assert not u_scale.any()
+    _, steps = _sequences(HEADS)
+    outs, flushes = _decode(mixer, steps)
+    assert all(torch.isfinite(out).all() for out in outs)
+    assert flushes >= 2
+    assert torch.isfinite(state_scale[1:]).all()
+    assert u_scale[1:].any()
 
 
 @pytest.mark.parametrize("ssm_dtype", ["float16", "bfloat16", "float32"])

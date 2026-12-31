@@ -103,6 +103,13 @@ class GdpReplayStorage:
     def tensors(self) -> tuple[torch.Tensor, ...]:
         return self.page + self.metadata
 
+    @property
+    def fp8_scales(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if self.page.checkpoint.dtype != torch.float8_e4m3fn:
+            return None
+        state_scale, u_scale = self.metadata
+        return state_scale, u_scale
+
 
 @dataclass
 class GdpReplayStep:
@@ -213,11 +220,17 @@ def _prefill_gates_kernel(
     has_state,
     has_state_stride,
     indices,
+    checkpoint,
+    checkpoint_stride,
+    state_scale,
+    scale_stride,
     H: tl.constexpr,
     NH: tl.constexpr,
     BLOCK: tl.constexpr,
     STATE: tl.constexpr,
     NULL: tl.constexpr,
+    FP8: tl.constexpr,
+    K: tl.constexpr,
 ):
     # cuDNN uses the same indices for reading and writing. Alongside the
     # gates, initialize only the recycled slots starting a new sequence.
@@ -245,16 +258,28 @@ def _prefill_gates_kernel(
         tiles = tl.cdiv(STATE, BLOCK)
         row = (pid - gate_blocks) // tiles
         tile = (pid - gate_blocks) % tiles
-        slot = tl.load(slots + row * index_stride)
-        if tile == 0:
-            tl.store(indices + row, slot)
-        if (slot != NULL) & (tl.load(has_state + row * has_state_stride) == 0):
-            offsets = tile * BLOCK + tl.arange(0, BLOCK)
-            tl.store(
-                pool + slot.to(tl.int64) * slot_stride + offsets,
-                0,
-                mask=offsets < STATE,
+        slot = tl.load(slots + row * index_stride).to(tl.int64)
+        offsets = tile * BLOCK + tl.arange(0, BLOCK)
+        has_initial_state = tl.load(has_state + row * has_state_stride)
+        if FP8:
+            # The cuDNN pool has one FP16 slot per prefill row.
+            if tile == 0:
+                tl.store(indices + row, row)
+            read = (slot != NULL) & has_initial_state & (offsets < STATE)
+            codes = tl.load(
+                checkpoint + slot * checkpoint_stride + offsets, read, other=0.0
+            ).to(tl.float32)
+            scales = tl.load(
+                state_scale + slot * scale_stride + offsets // K, read, other=1
             )
+            tl.store(
+                pool + row * slot_stride + offsets, codes * scales, offsets < STATE
+            )
+        else:
+            if tile == 0:
+                tl.store(indices + row, slot.to(tl.int32))
+            if (slot != NULL) & (has_initial_state == 0):
+                tl.store(pool + slot * slot_stride + offsets, 0, offsets < STATE)
 
 
 def prefill_gates(
@@ -267,6 +292,9 @@ def prefill_gates(
     slots: torch.Tensor,
     has_state: torch.Tensor,
     gates: tuple[torch.Tensor, torch.Tensor] | None = None,
+    *,
+    checkpoint: torch.Tensor | None = None,
+    state_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Prepare the cuDNN slots and any gates not produced by the fused conv."""
     tokens, heads = a.shape
@@ -303,15 +331,86 @@ def prefill_gates(
         has_state,
         has_state.stride(0),
         indices,
+        checkpoint,
+        0 if checkpoint is None else checkpoint.stride(0),
+        state_scale,
+        0 if state_scale is None else state_scale.stride(0),
         H=heads,
         NH=nh,
         BLOCK=block,
         STATE=state,
         NULL=NULL_BLOCK_ID,
+        FP8=state_scale is not None,
+        K=pool.size(-1),
         enable_fp_fusion=True,
         enable_reflect_ftz=False,
     )
     return g, beta, indices
+
+
+@triton.jit
+def _store_prefill_fp8_kernel(
+    state,
+    checkpoint,
+    checkpoint_stride,
+    state_scale,
+    scale_stride,
+    slots,
+    slot_stride,
+    ROWS: tl.constexpr,
+    K: tl.constexpr,
+    TILE: tl.constexpr,
+    NULL: tl.constexpr,
+):
+    batch = tl.program_id(1)
+    slot = tl.load(slots + batch * slot_stride).to(tl.int64)
+    if slot != NULL:
+        rows = tl.program_id(0) * TILE + tl.arange(0, TILE)
+        cols = tl.arange(0, K)
+        indices = rows[:, None] * K + cols[None, :]
+        x = tl.load(state + batch * ROWS * K + indices, rows[:, None] < ROWS, 0)
+        x = x.to(tl.float32)
+        # Match GDP replay's default norm-preserving E4M3 row quantizer.
+        amax = tl.maximum(tl.max(tl.abs(x), axis=1), 448.0 * 2.0**-117)
+        y = x * tl.div_rn(448.0, amax)[:, None]
+        codes = tl.clamp(y, -448.0, 448.0).to(
+            tl.float8e4nv, fp_downcast_rounding="rtne"
+        )
+        q = codes.to(tl.float32)
+        q2 = tl.sum(q * q, axis=1)
+        y2 = tl.sum(y * y, axis=1)
+        fit = tl.sqrt_rn(
+            tl.div_rn(tl.where(q2 > 0, y2, 1.0), tl.where(q2 > 0, q2, 1.0))
+        )
+        scale = tl.div_rn(amax, 448.0) * fit
+        tl.store(
+            checkpoint + slot * checkpoint_stride + indices, codes, rows[:, None] < ROWS
+        )
+        tl.store(state_scale + slot * scale_stride + rows, scale, rows < ROWS)
+
+
+def store_prefill_fp8(
+    state: torch.Tensor,
+    checkpoint: torch.Tensor,
+    state_scale: torch.Tensor,
+    slots: torch.Tensor,
+) -> None:
+    """Scatter the FP16 working state to the corresponding FP8 pages."""
+    batch, heads, dv, dk = state.shape
+    tile = 4
+    _store_prefill_fp8_kernel[(triton.cdiv(heads * dv, tile), batch)](
+        state,
+        checkpoint,
+        checkpoint.stride(0),
+        state_scale,
+        state_scale.stride(0),
+        slots,
+        slots.stride(0),
+        ROWS=heads * dv,
+        K=dk,
+        TILE=tile,
+        NULL=NULL_BLOCK_ID,
+    )
 
 
 @_jit_unspecialized
@@ -860,7 +959,9 @@ class GdpReplayTrackers:
         materialize launch) stays while every state keeps its address and
         block layout, as an extensible cache's rebind to its committed prefix
         does, so serving builds nothing warmup built; a moved pool drops it."""
-        page = GdpReplayPage._make(kv_cache)
+        page_size = len(GdpReplayPage._fields)
+        page = GdpReplayPage._make(kv_cache[:page_size])
+        checkpoint_metadata = (*kv_cache[page_size:], *checkpoint_metadata)
         for tensor in checkpoint_metadata:
             if tensor.device != page.checkpoint.device or tensor.size(
                 0
@@ -1412,15 +1513,19 @@ def validate_gdp_replay(vllm_config: VllmConfig) -> None:
             "GDP replay does not support KV connectors (P/D disaggregation, "
             "KV cache offload) yet"
         )
+    fp8 = cache_config.mamba_ssm_cache_dtype == "fp8"
+    if fp8 and cache_config.enable_prefix_caching:
+        raise ValueError("FP8 GDP replay requires --no-enable-prefix-caching")
     mamba_config = vllm_config.mamba_config
     if (
         mamba_config.enable_stochastic_rounding
         or mamba_config.stochastic_rounding_philox_rounds
     ):
         logger.warning_once(
-            "GDP replay rounds its FP16 or BF16 checkpoint with a shared seed "
+            "GDP replay rounds its %s checkpoint with a shared seed "
             "per layer per decode step. FP32 uses no stochastic rounding. "
             "--enable-mamba-cache-stochastic-rounding "
             "and --mamba-cache-philox-rounds do not affect this path.",
+            "FP8" if fp8 else "FP16 or BF16",
             scope="global",
         )

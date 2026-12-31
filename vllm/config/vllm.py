@@ -748,6 +748,13 @@ class VllmConfig:
         )
 
     @property
+    def use_fp8_model_managed_replayssm(self) -> bool:
+        return (
+            self.use_model_managed_replayssm
+            and self.cache_config.mamba_ssm_cache_dtype == "fp8"
+        )
+
+    @property
     def num_speculative_tokens(self) -> int:
         if (
             self.speculative_config is not None
@@ -4248,6 +4255,9 @@ class VllmConfig:
         """Check the SSM state dtype against what the Mamba backends declare."""
         ssm_dtype = self.cache_config.mamba_ssm_cache_dtype
         if ssm_dtype not in QUANTIZED_MAMBA_SSM_DTYPES:
+            return self
+        if self.use_fp8_model_managed_replayssm:
+            # The model validates its own FP8 kernels and cache configuration.
             return self
         use_replayssm = self.cache_config.use_replayssm
         for kind, backend, supported in (

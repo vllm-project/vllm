@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The GDP replay page (`--use-replayssm` on GDP layers) matches FlashInfer's
-`gdp_conv_replay` contract: five states per block in the op's shapes and
+`gdp_conv_replay` contract: states per block in the op's shapes and
 dtypes, each starting 16-byte aligned in the packed page."""
 
 from math import prod
@@ -30,9 +30,17 @@ from vllm.models.nemotron_shortcut.nvidia.model import check_supported
 KEY_DIM, VALUE_DIM, HOUSEHOLDER, CONV_KERNEL = 128, 64, 3, 4
 
 
-def _replay_shape(heads: int, tp_size: int, num_spec: int):
+def _replay_shape(heads: int, tp_size: int, num_spec: int, *, fp8: bool = False):
     return gdp_replay_state_shape(
-        tp_size, heads, heads, KEY_DIM, VALUE_DIM, CONV_KERNEL, HOUSEHOLDER, num_spec
+        tp_size,
+        heads,
+        heads,
+        KEY_DIM,
+        VALUE_DIM,
+        CONV_KERNEL,
+        HOUSEHOLDER,
+        num_spec,
+        fp8=fp8,
     )
 
 
@@ -61,13 +69,13 @@ def test_ring_sizes_match_flashinfer(tokens):
     assert gdp_replay_conv_rows(tokens) == replay.conv_state_rows(tokens)
 
 
-@pytest.mark.parametrize("ssm_dtype", ["auto", "float32"])
+@pytest.mark.parametrize("ssm_dtype", ["auto", "float32", "fp8"])
 @pytest.mark.parametrize("num_spec", [0, 7])
 @pytest.mark.parametrize("local_heads", [2, 10])
 def test_replay_states_are_16_byte_aligned(local_heads, num_spec, ssm_dtype):
     """`bind_kv_cache` packs the states back to back, and the op needs every
     state, and the block stride, 16-byte aligned."""
-    shapes = _replay_shape(local_heads, 1, num_spec)
+    shapes = _replay_shape(local_heads, 1, num_spec, fp8=ssm_dtype == "fp8")
     dtypes = gdp_replay_state_dtype(torch.bfloat16, "auto", ssm_dtype)
     offset = 0
     for shape, dtype in zip(shapes, dtypes, strict=True):
@@ -81,11 +89,33 @@ def test_replay_checkpoint_dtype(ssm_dtype):
     """Auto and explicit FP16 select the same native prefill and decode state."""
     page = gdp_replay_state_dtype(torch.bfloat16, "auto", ssm_dtype)
     expected = torch.float16 if ssm_dtype == "auto" else getattr(torch, ssm_dtype)
-    assert page.checkpoint == expected
+    assert page[1] == expected
 
 
-@pytest.mark.parametrize("ssm_dtype", ["float16", "bfloat16"])
-def test_16_bit_state_requires_replay(ssm_dtype):
+def test_mtp3_fp8_page_includes_both_scale_pools():
+    shapes = _replay_shape(16, 8, 3, fp8=True)
+    dtypes = gdp_replay_state_dtype(torch.bfloat16, "auto", "fp8")
+    assert shapes[-2:] == ((2, 64), (2, 2, 12, 3))
+    assert dtypes == (
+        torch.bfloat16,
+        torch.float8_e4m3fn,
+        torch.float8_e4m3fn,
+        torch.float8_e4m3fn,
+        torch.float32,
+        torch.float32,
+        torch.float32,
+    )
+    assert (
+        sum(
+            prod(shape) * dtype.itemsize
+            for shape, dtype in zip(shapes, dtypes, strict=True)
+        )
+        == 2 * 33920
+    )
+
+
+@pytest.mark.parametrize("ssm_dtype", ["float16", "bfloat16", "fp8"])
+def test_reduced_precision_state_requires_replay(ssm_dtype):
     with pytest.raises(ValueError, match="--use-replayssm"):
         gdp_state_dtype(torch.bfloat16, "auto", ssm_dtype)
 
@@ -98,11 +128,10 @@ def test_no_replay_keeps_fp32(ssm_dtype):
     )
 
 
-@pytest.mark.parametrize("ssm_dtype", ["fp8", "int8"])
 @pytest.mark.parametrize("calculator", [gdp_state_dtype, gdp_replay_state_dtype])
-def test_eight_bit_state_is_unsupported(ssm_dtype, calculator):
-    with pytest.raises(ValueError, match=ssm_dtype):
-        calculator(torch.bfloat16, "auto", ssm_dtype)
+def test_int8_state_is_unsupported(calculator):
+    with pytest.raises(ValueError, match="int8"):
+        calculator(torch.bfloat16, "auto", "int8")
 
 
 @pytest.mark.parametrize("use_replayssm,blocks", [(False, 3), (True, 0)])
@@ -128,6 +157,7 @@ def _vllm_config(
     adaptive_verification=False,
     stochastic_rounding=False,
     philox_rounds=0,
+    ssm_dtype="auto",
 ) -> SimpleNamespace:
     """The fields `validate_gdp_replay` reads."""
     text_config = SimpleNamespace(
@@ -142,6 +172,7 @@ def _vllm_config(
             use_replayssm=True,
             enable_prefix_caching=prefix_caching,
             mamba_cache_dtype=conv_cache_dtype,
+            mamba_ssm_cache_dtype=ssm_dtype,
         ),
         model_config=SimpleNamespace(
             hf_text_config=text_config,
@@ -212,6 +243,7 @@ def test_validator_accepts_a_supported_config(sm100, prefix_caching):
         ({"ubatching": True}, "microbatching"),
         ({"adaptive_verification": True}, "adaptive verification"),
         ({"kv_transfer": True}, "does not support KV connectors"),
+        ({"ssm_dtype": "fp8", "prefix_caching": True}, "--no-enable-prefix-caching"),
     ],
 )
 def test_validator_rejects_what_the_op_cannot_run(sm100, overrides, match):

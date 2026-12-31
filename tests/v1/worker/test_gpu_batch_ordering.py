@@ -12,13 +12,17 @@ batch's shape, and must not be classified as a uniform decode batch.
 """
 
 import ast
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
+import pytest
 import torch
 
+from tests.config_utils import create_test_vllm_config
+from vllm.config import VllmConfig
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner, sort_batch_req_ids
@@ -58,6 +62,7 @@ def _make_runner(
     runner.adaptive_verification = None
     runner.pcp_manager = None
     runner.use_pp = False
+    runner.vllm_config = VllmConfig()
     runner.req_states = SimpleNamespace(
         req_id_to_index={req_id: i for i, req_id in enumerate(req_states)},
         # The runner keeps this as min(num_computed_tokens, prefill_len).
@@ -130,13 +135,22 @@ def test_prompt_chunk_of_decode_query_len_is_not_uniform_decode():
     assert _uniform_token_count({"p0": (0, 8)}, 8) is None
 
 
-def test_one_new_prompt_token_over_context_runs_as_decode():
+@pytest.mark.parametrize("fp8_gdp_replay", [False, True])
+def test_one_new_prompt_token_over_context_runs_as_decode(fp8_gdp_replay):
     # A prompt tail padded with placeholder drafts and a one-token mid-prompt
     # chunk both compute like decodes. A fresh one-token prompt and a real
     # multi-token chunk don't.
     batch = {"d0": (16, 16), "tail": (128, 129), "mid": (64, 129)}
     batch.update({"fresh": (0, 1), "chunk": (120, 129)})
     runner = _make_runner(batch, decode_query_len=4)
+    if fp8_gdp_replay:
+        config = create_test_vllm_config()
+        config.model_config._model_info = replace(
+            config.model_config._model_info, manages_replayssm=True
+        )
+        config.cache_config.use_replayssm = True
+        config.cache_config.mamba_ssm_cache_dtype = "fp8"
+        runner.vllm_config = config
     scheduler_output = SimpleNamespace(
         num_scheduled_tokens={"d0": 4, "tail": 4, "mid": 1, "fresh": 1, "chunk": 4},
         total_num_scheduled_tokens=14,
@@ -148,7 +162,7 @@ def test_one_new_prompt_token_over_context_runs_as_decode():
     assert runs_as_decode == {
         "d0": False,
         "tail": True,
-        "mid": True,
+        "mid": not fp8_gdp_replay,
         "fresh": False,
         "chunk": False,
     }
@@ -248,6 +262,7 @@ def test_uniform_decode_uses_state_index_not_batch_position():
     runner.adaptive_verification = None
     runner.pcp_manager = None
     runner.use_pp = False
+    runner.vllm_config = VllmConfig()
     # State arrays in state-index order: a prefilling request, then two decodes.
     runner.req_states = SimpleNamespace(
         req_id_to_index={"prefilling": 0, "decode_a": 1, "decode_b": 2},
