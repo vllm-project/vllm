@@ -2520,6 +2520,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             pending_aux_output = self.aux_output_connector.prepare_output(
                 input_batch, FieldCaptureContext(hidden_states=aux_hidden)
             )
+            del aux_hidden
+        # Release the restored PCP tensor before drafting uses the local shard.
+        del hidden_states
 
         num_drafted_tokens_per_req, num_verified_tokens_per_req = (
             self._get_num_drafted_and_verified(input_batch, num_sampled)
