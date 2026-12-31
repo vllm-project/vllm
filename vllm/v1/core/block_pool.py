@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
+from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from operator import attrgetter
 from typing import Any
@@ -790,17 +791,22 @@ class BlockPool:
             block = self.blocks[block_id]
             self._maybe_evict_cached_block(block)
 
-    def reset_prefix_cache(self) -> bool:
-        """Reset prefix cache. This function may be used in RLHF
-        flows to invalidate prefix caching after the weights are updated,
-        or used for resetting prefix caching status for benchmarking.
-
-        Returns:
-            bool: True if the prefix cache is successfully reset,
-            False otherwise.
-
-        """
+    def can_reset_prefix_cache(
+        self, deferred_blocks: Sequence[KVCacheBlock] = ()
+    ) -> bool:
+        """Check that only deferred frees hold references to non-null blocks."""
         num_used_blocks = self.num_gpu_blocks - self.get_num_free_blocks()
+        if deferred_blocks:
+            # A shared block can still have a live owner in addition to deferred frees.
+            deferred_refs = Counter(
+                block.block_id
+                for block in deferred_blocks
+                if not block.is_null and block.pool is self._weak_self
+            )
+            num_used_blocks -= sum(
+                self.blocks[block_id].ref_cnt == count
+                for block_id, count in deferred_refs.items()
+            )
         if num_used_blocks != 1:  # The null block is always marked as used
             logger.warning(
                 "Failed to reset prefix cache because some "
@@ -808,7 +814,10 @@ class BlockPool:
                 num_used_blocks - 1,
             )
             return False
+        return True
 
+    def _clear_prefix_cache(self) -> None:
+        """Call only after can_reset_prefix_cache succeeds for every pool."""
         # Remove all hashes so that no new blocks will hit. Clear in place: a
         # new map created after the startup gc.freeze() would not be frozen.
         self.cached_block_hash_to_block.clear()
@@ -819,7 +828,8 @@ class BlockPool:
                 [self.blocks[block_id] for block_id in list(self._reuse_watchers)]
             )
 
-        # Remove all hashes from all blocks.
+        # Remove all hashes from all blocks; fenced deferred blocks drain via
+        # free_blocks() as uncached blocks and cannot be re-registered in the cache.
         for block in self.blocks:
             block.reset_hash()
         self.free_block_queue.reset_cached_head()
@@ -832,6 +842,11 @@ class BlockPool:
         if self.enable_kv_cache_events:
             self.kv_event_queue.append(AllBlocksCleared())
 
+    def reset_prefix_cache(self) -> bool:
+        """Reset this pool's prefix cache if all non-null blocks are free."""
+        if not self.can_reset_prefix_cache():
+            return False
+        self._clear_prefix_cache()
         return True
 
     def get_num_free_blocks(self) -> int:

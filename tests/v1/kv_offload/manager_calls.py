@@ -7,6 +7,7 @@ import inspect
 import sys
 import threading
 from collections.abc import Callable, Generator, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import contextmanager
 from types import GenericAlias
 from typing import Any, get_type_hints
@@ -24,8 +25,11 @@ from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 class _Encoder(MsgpackEncoder):
     @override
     def enc_hook(self, obj: Any) -> Any:
-        # A Sequence argument may be a lazy view that is valid only during the call.
-        return list(obj) if isinstance(obj, Sequence) else super().enc_hook(obj)
+        # A Collection argument (a lazy Sequence or dict_keys view) may be valid
+        # only during the call.
+        if isinstance(obj, Sequence | AbstractSet):
+            return list(obj)
+        return super().enc_hook(obj)
 
 
 def _round_trip(value: Any, value_type: Any) -> Any:

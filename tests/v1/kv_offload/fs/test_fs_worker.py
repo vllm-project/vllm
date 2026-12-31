@@ -23,8 +23,8 @@ from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs import worker as fs_worker
 from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
 from vllm.v1.kv_offload.fs.worker import (
+    FileIOResult,
     FileOp,
-    FileTiming,
     FSOffloadingWorker,
     ThreadPoolFSWorker,
 )
@@ -172,7 +172,7 @@ _SHORT = b"12345"
 
 
 class PosixFSWorker(ThreadPoolFSWorker):
-    """ThreadPoolFSWorker that reads with POSIX calls and drops the data."""
+    """ThreadPoolFSWorker that writes zeros and discards reads."""
 
     def __init__(self):
         self.mapper = MagicMock()
@@ -184,8 +184,15 @@ class PosixFSWorker(ThreadPoolFSWorker):
         )
         self.before_read: Callable[[], None] = lambda: None
 
-    def write_block(self, file_path: str, ops: list[FileOp]) -> None:
-        raise NotImplementedError
+    def write_block(self, file_path: str, ops: list[FileOp]) -> int:
+        try:
+            with open(file_path, "xb") as f:
+                return sum(
+                    os.pwrite(f.fileno(), bytes(op.size_bytes), op.file_offset)
+                    for op in ops
+                )
+        except FileExistsError:
+            return 0
 
     def read_block(self, file_path: str, ops: list[FileOp]) -> None:
         with open(file_path, "rb") as f:
@@ -204,7 +211,9 @@ def posix_worker() -> Iterator[PosixFSWorker]:
     worker.shutdown()
 
 
-@pytest.mark.parametrize("second, expected", [(FileTiming(2, 5), 7.0), (None, 90.0)])
+@pytest.mark.parametrize(
+    "second, expected", [(FileIOResult(2, 5, num_bytes=64), 7.0), (None, 90.0)]
+)
 def test_backend_transfer_time_requires_all_timings(monkeypatch, second, expected):
     clock = MagicMock()
     clock.perf_counter.side_effect = [10.0, 100.0]
@@ -212,7 +221,7 @@ def test_backend_transfer_time_requires_all_timings(monkeypatch, second, expecte
     monkeypatch.setattr(fs_worker.torch, "Event", MagicMock())
     worker = RecordingFSWorker(blocks_per_file=1)
     first, last = Future(), Future()
-    first.set_result(FileTiming(4, 9))
+    first.set_result(FileIOResult(4, 9, num_bytes=64))
     last.set_result(second)
     monkeypatch.setattr(worker, "submit_io", MagicMock(return_value=[first, last]))
 
@@ -220,6 +229,23 @@ def test_backend_transfer_time_requires_all_timings(monkeypatch, second, expecte
     [result] = worker.get_finished()
     assert result.success
     assert result.transfer_time == expected
+    assert result.transfer_size == 128
+
+
+def test_store_counts_only_written_bytes(posix_worker, tmp_path, monkeypatch):
+    monkeypatch.setattr(torch, "Event", torch.cpu.Event)
+    a, b, c = _keys(3)
+    posix_worker.mapper.get_file_name.side_effect = lambda k: str(tmp_path / k.hex())
+    ptrs = _make_device_ptrs(3, 1, 4, (0,))
+
+    for job_id, (batch, expected) in enumerate(
+        [([a, b], 12), ([a, c], 4), ([a, b], 0)]
+    ):
+        posix_worker.submit_store(job_id, ptrs, FSLoadStoreSpec(batch))
+        posix_worker.wait({job_id})
+        [result] = posix_worker.get_finished()
+        assert result.success
+        assert result.transfer_size == expected
 
 
 def test_transfer_time_ends_at_last_io_not_poll(posix_worker, tmp_path, monkeypatch):
@@ -250,6 +276,7 @@ def test_transfer_time_ends_at_last_io_not_poll(posix_worker, tmp_path, monkeypa
     [result] = posix_worker.get_finished()
     assert result.success
     assert result.transfer_time == 4.0
+    assert result.transfer_size == 16
 
 
 @pytest.mark.parametrize("is_store", [False, True], ids=["load", "store"])
@@ -275,7 +302,9 @@ def test_transfer_time_spans_overlapping_files(monkeypatch, is_store):
             else:
                 clock.perf_counter.return_value = 5.0
 
-        write_block = read_block
+        def write_block(self, file_path, ops):
+            self.read_block(file_path, ops)
+            return sum(op.size_bytes for op in ops)
 
     mapper = MagicMock()
     mapper.get_file_name.side_effect = ["first", "second"]
@@ -302,6 +331,7 @@ def test_transfer_time_spans_overlapping_files(monkeypatch, is_store):
         [result] = worker.get_finished()
         assert result.success
         assert result.transfer_time == 7.0
+        assert result.transfer_size == 8
         assert worker.get_finished() == []
     finally:
         release_first.set()
