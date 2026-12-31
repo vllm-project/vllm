@@ -41,6 +41,7 @@ from vllm.utils.import_utils import (
     has_deep_ep,
     has_deep_ep_v2,
     has_mooncake_ep,
+    has_mooncake_ep_v2,
     has_moonep,
     has_mori,
     has_nixl_ep,
@@ -141,6 +142,11 @@ if current_platform.is_cuda_alike():
             MoonEPPrepareAndFinalize,
         )
 
+if has_mooncake_ep_v2():
+    from .prepare_finalize.mooncake_ep_v2 import (
+        MooncakeEPV2PrepareAndFinalize,
+    )
+
 
 def get_ep_all2all_manager(
     ep_group: GroupCoordinator | None = None,
@@ -188,6 +194,11 @@ def maybe_roundup_layer_hidden_size(
             hidden_size, act_dtype
         )
 
+    if moe_parallel_config.use_mooncake_ep_v2_kernels:
+        hidden_size = MooncakeEPV2PrepareAndFinalize.maybe_roundup_layer_hidden_size(
+            hidden_size, act_dtype
+        )
+
     if moe_parallel_config.use_nixl_ep_kernels:
         hidden_size = NixlEPPrepareAndFinalize.maybe_roundup_layer_hidden_size(
             hidden_size
@@ -208,6 +219,7 @@ def maybe_make_prepare_finalize(
     use_monolithic: bool = False,
     all2all_manager: Any | None = None,
     input_dtype: torch.dtype | None = None,
+    expert_input_alignment: int = 1,
 ) -> FusedMoEPrepareAndFinalize | None:
     if moe.moe_parallel_config.use_passthrough_all2all:
         # The experts dispatch and combine themselves, in every EP topology.
@@ -294,7 +306,7 @@ def maybe_make_prepare_finalize(
             physical_to_global=physical_to_global,
             local_expert_global_ids=local_expert_global_ids,
         )
-    elif moe.use_deepep_v2_kernels:
+    elif moe.use_deepep_v2_kernels or moe.use_mooncake_ep_v2_kernels:
         assert moe.dp_size == all2all_manager.dp_world_size
 
         use_fp8_dispatch = (
@@ -310,7 +322,13 @@ def maybe_make_prepare_finalize(
             use_fp8_dispatch=use_fp8_dispatch,
         )
         handle = all2all_manager.get_handle(all_to_all_args)
-        prepare_finalize = DeepEPV2PrepareAndFinalize(
+        kernel_config = get_current_vllm_config().kernel_config
+        pf_cls = (
+            MooncakeEPV2PrepareAndFinalize
+            if moe.use_mooncake_ep_v2_kernels
+            else DeepEPV2PrepareAndFinalize
+        )
+        prepare_finalize = pf_cls(
             buffer=handle,
             num_dispatchers=all2all_manager.world_size,
             dp_size=all2all_manager.dp_world_size,
@@ -319,6 +337,9 @@ def maybe_make_prepare_finalize(
             num_topk=moe.experts_per_token,
             use_fp8_dispatch=use_fp8_dispatch,
             sp_size=moe.moe_parallel_config.sp_size,
+            do_expand=kernel_config.deepep_v2_do_expand,
+            do_cpu_sync=kernel_config.deepep_v2_do_cpu_sync,
+            expert_alignment=expert_input_alignment,
         )
 
     elif moe.use_moonep_kernels:

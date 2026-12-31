@@ -44,12 +44,11 @@ from vllm.parser.abstract_parser import structured_outputs_to_format
 from vllm.parser.engine.events import EventType
 from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.parser.engine.parser_engine_config import (
-    ArgValueExtender,
     ParserEngineConfig,
     ParserState,
     Transition,
 )
-from vllm.parser.utils import extract_json_member_object
+from vllm.parser.utils import extract_json_member_object, json_member_value_extender
 from vllm.renderers.inkling_encoding import (
     AUDIO_END,
     CONTENT_AUDIO_INPUT,
@@ -121,65 +120,7 @@ def _inkling_arg_converter(raw_args: str, partial: bool) -> str:
     return span
 
 
-def _inkling_arg_value_extender(raw_args: str) -> ArgValueExtender | None:
-    """Extend the open trailing value of the `args` object until it closes.
-
-    `_inkling_arg_converter` returns a verbatim span of `raw_args`, so while
-    the last member value is open every delta appends to the converted JSON
-    as is: a string streams it, other values are held by the engine without
-    re-running the converter. Returns None before the value starts, so the
-    converter decides whether a string value may stream.
-    """
-    span = extract_json_member_object(raw_args, "args")
-    if span is None:
-        return None
-    depth = 0
-    in_string = escape = in_value = False
-    for ch in span:
-        if in_string:
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_string = False
-        elif ch == '"':
-            in_string = True
-        elif ch in "{[":
-            depth += 1
-        elif ch in "}]":
-            depth -= 1
-        elif depth == 1 and ch in ":,":
-            in_value = ch == ":"
-    if depth < 1 or not in_value or span[-1] in ": \t\r\n":
-        return None
-    is_string = in_string and depth == 1
-
-    def extend(delta: str) -> str | None:
-        nonlocal depth, in_string, escape
-        for ch in delta:
-            if in_string:
-                if escape:
-                    escape = False
-                elif ch == "\\":
-                    escape = True
-                elif ch == '"':
-                    in_string = False
-                    if is_string:
-                        return None
-            elif ch == '"':
-                in_string = True
-            elif ch in "{[":
-                depth += 1
-            elif ch in "}]":
-                depth -= 1
-                if depth <= 1:
-                    return None
-            elif depth == 1 and ch in ", \t\r\n":
-                return None
-        return delta
-
-    return extend
+_inkling_arg_value_extender = functools.partial(json_member_value_extender, key="args")
 
 
 @functools.cache
@@ -307,6 +248,7 @@ def inkling_config() -> ParserEngineConfig:
         transitions=transitions,
         arg_converter=_inkling_arg_converter,
         arg_value_extender=_inkling_arg_value_extender,
+        arg_member_key="args",
         stream_arg_deltas=True,
         tool_args_json=True,
         strip_trailing_reasoning_whitespace=True,
@@ -326,6 +268,9 @@ class InklingParser(ParserEngine):
         **kwargs,
     ) -> None:
         kwargs.setdefault("parser_engine_config", inkling_config())
+        self._continue_final_message = (kwargs.get("chat_template_kwargs") or {}).get(
+            "continue_final_message"
+        )
         super().__init__(tokenizer, tools, **kwargs)
         # Inkling2 spells <|content_xml|> natively and has no audio tokens.
         # Its prompts end between messages: the model opens its own turn.
@@ -360,10 +305,12 @@ class InklingParser(ParserEngine):
             for token in (MESSAGE_MODEL, CONTENT_TEXT, CONTENT_THINKING, END_MESSAGE)
         )
         prefix = None
-        if isinstance(request, ChatCompletionRequest) and (
-            request.continue_final_message and request.messages
-        ):
-            prefix = continuation_prefix(request.messages[-1])
+        if isinstance(request, ChatCompletionRequest) and request.messages:
+            continue_final_message = self._continue_final_message
+            if continue_final_message is None:
+                continue_final_message = request.continue_final_message
+            if continue_final_message:
+                prefix = continuation_prefix(request.messages[-1])
         if prefix:
             raise ValueError(
                 "Inkling JSON response formats cannot continue a nonempty "

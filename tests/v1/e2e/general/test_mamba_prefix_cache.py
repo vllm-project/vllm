@@ -17,7 +17,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.engine.core_client import InprocClient
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -75,36 +75,8 @@ def get_fake_step_action_fn(original_step_action_fn: Callable):
 
 
 def get_fake_allocate_slots_fn(original_allocate_slots_fn: Callable):
-    def fake_allocate_slots_fn(
-        self: KVCacheManager,
-        request: Request,
-        num_new_tokens: int,
-        num_new_computed_tokens: int = 0,
-        new_computed_blocks: KVCacheBlocks | None = None,
-        num_lookahead_tokens: int = 0,
-        num_external_computed_tokens: int = 0,
-        delay_cache_blocks: bool = False,
-        num_encoder_tokens: int = 0,
-        full_sequence_must_fit: bool = False,
-        reserved_blocks: int = 0,
-        has_scheduled_reqs: bool = True,
-        skip_zeroing_group_ids: tuple[int, ...] = (),
-    ):
-        ret = original_allocate_slots_fn(
-            self,
-            request,
-            num_new_tokens,
-            num_new_computed_tokens,
-            new_computed_blocks,
-            num_lookahead_tokens,
-            num_external_computed_tokens,
-            delay_cache_blocks,
-            num_encoder_tokens,
-            full_sequence_must_fit,
-            reserved_blocks,
-            has_scheduled_reqs,
-            skip_zeroing_group_ids,
-        )
+    def fake_allocate_slots_fn(self: KVCacheManager, request: Request, *args, **kwargs):
+        ret = original_allocate_slots_fn(self, request, *args, **kwargs)
         if cur_step_action is not None:
             cur_block_ids = self.coordinator.single_type_managers[0].req_to_blocks[
                 request.request_id
@@ -923,7 +895,8 @@ def test_mamba_prefix_cache_mrv2_async_sycl(monkeypatch: pytest.MonkeyPatch):
 @pytest.mark.skipif(
     not current_platform.is_cuda()
     or not (
-        current_platform.is_device_capability(90)
+        current_platform.is_device_capability_family(80)
+        or current_platform.is_device_capability(90)
         or (
             (
                 current_platform.is_device_capability_family(100)
@@ -932,7 +905,7 @@ def test_mamba_prefix_cache_mrv2_async_sycl(monkeypatch: pytest.MonkeyPatch):
             and current_platform.get_cuda_runtime_major() >= 13
         )
     ),
-    reason="FlashInfer GDN prefill needs SM90, or SM100/SM120 with CUDA 13.",
+    reason="FlashInfer GDN prefill needs SM8.x, SM90, or SM100/SM120 with CUDA 13.",
 )
 @create_new_process_for_each_test()
 def test_mamba_prefix_cache_mrv2_async_flashinfer(monkeypatch: pytest.MonkeyPatch):
@@ -946,7 +919,8 @@ def test_mamba_prefix_cache_mrv2_async_flashinfer(monkeypatch: pytest.MonkeyPatc
 @pytest.mark.skipif(
     not current_platform.is_cuda()
     or not (
-        current_platform.is_device_capability(90)
+        current_platform.is_device_capability_family(80)
+        or current_platform.is_device_capability(90)
         or (
             (
                 current_platform.is_device_capability_family(100)
@@ -955,7 +929,7 @@ def test_mamba_prefix_cache_mrv2_async_flashinfer(monkeypatch: pytest.MonkeyPatc
             and current_platform.get_cuda_runtime_major() >= 13
         )
     ),
-    reason="FlashInfer GDN prefill needs SM90, or SM100/SM120 with CUDA 13.",
+    reason="FlashInfer GDN prefill needs SM8.x, SM90, or SM100/SM120 with CUDA 13.",
 )
 @pytest.mark.parametrize(
     "model,backend,enforce_eager",

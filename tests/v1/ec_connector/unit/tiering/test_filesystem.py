@@ -5,7 +5,9 @@ import errno
 import os
 import subprocess
 import sys
+from collections import deque
 from collections.abc import Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Event
 from time import monotonic
@@ -25,6 +27,7 @@ from vllm.distributed.ec_transfer.ec_connector.tiering.layout import (
     get_ec_namespace_path,
     get_ec_temporary_path,
 )
+from vllm.v1.kv_offload.tiering.backpressure import EMABackpressureDetector
 
 _NAMESPACE_DIGEST = "a" * 64
 _CACHE_KEY = "b" * 64
@@ -233,6 +236,37 @@ def test_manager_skips_new_writes_under_store_pressure(tmp_path: Path) -> None:
     assert executor.submissions[-1].operation == "read"
 
 
+def test_manager_skips_new_writes_after_consecutive_failures(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from vllm.distributed.ec_transfer.ec_connector.tiering import io
+
+    def fail_no_space(fd, buffers):
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    monkeypatch.setattr(io.os, "writev", fail_no_space)
+    manager = ECFileSystemTierManager(
+        tmp_path,
+        _NAMESPACE_DIGEST,
+        _CAPACITY_BYTES,
+        1,
+        1,
+        backpressure=ECFileSystemBackpressureConfig(
+            enabled=True,
+            high_water_s=0.010,
+            low_water_s=0.002,
+        ),
+    )
+    try:
+        for i in range(EMABackpressureDetector.DEFAULT_FAILURE_THRESHOLD):
+            assert manager.submit_write(f"{i:064x}", [memoryview(b"data")], 4)
+            manager.drain()
+            assert not manager.poll_completed_writes()[0].success
+        assert not manager.submit_write(_CACHE_KEY, [memoryview(b"data")], 4)
+    finally:
+        manager.shutdown()
+
+
 def test_manager_evicts_least_recently_used_entry_in_background(
     tmp_path: Path,
 ) -> None:
@@ -256,7 +290,7 @@ def test_manager_evicts_least_recently_used_entry_in_background(
 
     assert manager.used_bytes == 8
     assert manager.contains(first_key)
-    assert not manager.submit_write(third_key, [memoryview(b"data")], 4)
+    assert manager.submit_write(third_key, [memoryview(b"data")], 4)
 
     assert manager.used_bytes == 8
     assert manager.contains(first_key)
@@ -269,8 +303,9 @@ def test_manager_evicts_least_recently_used_entry_in_background(
 
     executor.finish(deletion.job_id, success=True)
     assert manager.poll_completed_reads() == []
-    assert manager.used_bytes == 4
-    assert manager.submit_write(third_key, [memoryview(b"data")], 4)
+    assert manager.used_bytes == 8
+    assert executor.submissions[3].operation == "write"
+    assert executor.submissions[3].cache_key == third_key
     executor.finish(3, success=True)
     assert manager.poll_completed_writes()[0].success
     assert manager.contains(first_key) and manager.contains(third_key)
@@ -304,12 +339,15 @@ def test_manager_does_not_evict_an_entry_with_an_active_read(
 
     executor.finish(1, success=True)
     assert len(manager.poll_completed_reads()) == 1
-    assert not manager.submit_write(second_key, [memoryview(b"data")], 4)
+    assert manager.submit_write(second_key, [memoryview(b"data")], 4)
     assert executor.submissions[2].operation == "delete"
     assert executor.submissions[2].cache_key == first_key
     executor.finish(2, success=True)
     manager.poll_completed_reads()
-    assert manager.submit_write(second_key, [memoryview(b"data")], 4)
+    assert executor.submissions[3].operation == "write"
+    assert executor.submissions[3].cache_key == second_key
+    executor.finish(3, success=True)
+    assert manager.poll_completed_writes()[0].success
 
 
 def test_pending_writes_reserve_capacity_and_failure_releases_it(tmp_path):
@@ -376,22 +414,22 @@ def test_failed_eviction_retains_capacity_and_resumes_stores_after_retry(
         manager.drain()
         assert manager.poll_completed_writes()[0].success
         for _ in range(failures):
-            assert not manager.submit_write(second, [memoryview(b"data")], 4)
+            assert manager.submit_write(second, [memoryview(b"data")], 4)
             manager.drain()
+            (completion,) = manager.poll_completed_writes()
+            assert completion.cache_key == second and not completion.success
             assert manager.used_bytes == 4
             assert manager.contains(first)
             assert not manager.contains(second)
             assert sum(path.stat().st_size for path in tmp_path.rglob("*.ec")) == 4
-        assert not manager.submit_write(second, [memoryview(b"data")], 4)
+        assert manager.submit_write(second, [memoryview(b"data")], 4)
         # The retry is in flight; another store must still be rejected.
         assert not manager.submit_write(third, [memoryview(b"data")], 4)
         manager.drain()
-        assert manager.used_bytes == 0
+        assert manager.used_bytes == 4
         assert not manager.contains(first)
-        assert manager.submit_write(second, [memoryview(b"data")], 4)
-        assert not manager.submit_write(third, [memoryview(b"data")], 4)
-        manager.drain()
         assert manager.poll_completed_writes()[0].success
+        assert manager.contains(second)
         assert sum(path.stat().st_size for path in tmp_path.rglob("*.ec")) == 4
     finally:
         manager.shutdown()
@@ -638,6 +676,62 @@ def test_external_deletion_invalidates_index_without_repeated_reads(
         manager.shutdown()
 
 
+def test_missing_reads_preserve_republished_entry(tmp_path):
+    from vllm.distributed.ec_transfer.ec_connector.tiering.executor import (
+        ECFileIOCompletion,
+        ECFileIOExecutor,
+    )
+
+    class SplitPollExecutor(ECFileIOExecutor):
+        """Deliver one real I/O completion per poll so we can re-index in between."""
+
+        def __init__(self):
+            super().__init__(1, 1)
+            self.ready: deque[ECFileIOCompletion] = deque()
+
+        def poll_completed(self) -> list[ECFileIOCompletion]:
+            self.ready.extend(super().poll_completed())
+            return [self.ready.popleft()] if self.ready else []
+
+    path = get_ec_entry_path(tmp_path, _NAMESPACE_DIGEST, _CACHE_KEY)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"data")
+    executor = SplitPollExecutor()
+    manager = ECFileSystemTierManager(
+        tmp_path, _NAMESPACE_DIGEST, 4, 1, 1, executor=executor
+    )
+    try:
+        assert manager.lookup(_CACHE_KEY, 4, "request")
+        path.unlink()
+        for _ in range(2):
+            assert manager.submit_read(_CACHE_KEY, [memoryview(bytearray(4))])
+        # A peer publishes the same key after both opens fail but before polling.
+        executor.drain()
+        path.write_bytes(b"data")
+
+        [first] = manager.poll_completed_reads()
+        assert not first.success
+        assert not manager.contains(_CACHE_KEY)
+        assert manager.used_bytes == 0
+        assert manager.lookup(_CACHE_KEY, 4, "request") is False
+        manager.release_request("request")
+
+        assert _resolved(manager, _CACHE_KEY, "fresh")
+        assert manager.contains(_CACHE_KEY)
+        assert manager.used_bytes == 4
+
+        [second] = manager.poll_completed_reads()
+        assert not second.success
+        # Check the index before another lookup could repopulate it.
+        assert manager.contains(_CACHE_KEY)
+        assert manager.used_bytes == 4
+        manager.drain()
+        assert path.read_bytes() == b"data"
+        manager.release_request("fresh")
+    finally:
+        manager.shutdown()
+
+
 @pytest.mark.parametrize("stale_size", [False, True])
 def test_index_hit_skips_probe_unless_recorded_size_is_stale(
     tmp_path, monkeypatch, stale_size
@@ -743,9 +837,11 @@ def test_invalid_entry_holds_capacity_until_cleanup_succeeds(
         assert delete_started.wait(timeout=5)
         assert not manager.contains(_CACHE_KEY)
         assert manager.lookup(_CACHE_KEY, 4, "request") is False
-        assert not manager.submit_write(other, [memoryview(b"next")], 4)
+        assert manager.submit_write(other, [memoryview(b"next")], 4)
         release_delete.set()
         manager.drain()
+        (completion,) = manager.poll_completed_writes()
+        assert completion.cache_key == other and not completion.success
         assert manager.used_bytes == 4
         assert len(list(tmp_path.rglob("*.ec"))) == 1
         # Failed cleanup must not turn the unreadable entry back into a hit.
@@ -890,6 +986,120 @@ def test_failed_temporary_cleanup_retains_capacity_and_retries(tmp_path, monkeyp
         denied = False
         manager.shutdown()
     assert not list(tmp_path.rglob("*.lock"))
+
+
+@contextmanager
+def _cache_with_stuck_temporary_file(tmp_path, monkeypatch, payload):
+    capacity = 4 + len(payload)
+    from vllm.distributed.ec_transfer.ec_connector.tiering import io
+
+    unlink = Path.unlink
+    replace = io.os.replace
+    deny_tmp_unlink = True
+    fail_publish = False
+
+    def maybe_fail_publish(*args):
+        if fail_publish:
+            raise OSError("publish failed")
+        return replace(*args)
+
+    def deny_cleanup(path, *args, **kwargs):
+        if deny_tmp_unlink and path.suffix == ".tmp":
+            raise PermissionError("temporary unlink denied")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(io.os, "replace", maybe_fail_publish)
+    monkeypatch.setattr(Path, "unlink", deny_cleanup)
+    manager = ECFileSystemTierManager(tmp_path, _NAMESPACE_DIGEST, capacity, 1, 1)
+    first, failed, second = (f"{number:064x}" for number in range(1, 4))
+    try:
+        assert manager.submit_write(first, [memoryview(b"old!")], 4)
+        manager.drain()
+        assert manager.poll_completed_writes()[0].success
+
+        fail_publish = True
+        assert manager.submit_write(failed, [memoryview(payload)], len(payload))
+        manager.drain()
+        assert not manager.poll_completed_writes()[0].success
+        assert len(list(tmp_path.rglob("*.ec.*.tmp"))) == 1
+        assert manager.used_bytes == capacity
+
+        fail_publish = False
+        yield manager, first, second
+        disk_bytes = sum(
+            path.stat().st_size
+            for pattern in ("*.ec", "*.ec.*.tmp")
+            for path in tmp_path.rglob(pattern)
+        )
+        assert disk_bytes == capacity
+    finally:
+        deny_tmp_unlink = False
+        manager.shutdown()
+    assert not list(tmp_path.rglob("*.lock"))
+
+
+def test_submit_write_evicts_entry_when_temporary_cleanup_holds_capacity(
+    tmp_path, monkeypatch
+):
+    with _cache_with_stuck_temporary_file(tmp_path, monkeypatch, b"fail") as cache:
+        manager, first, second = cache
+        assert manager.submit_write(second, [memoryview(b"new!")], 4)
+        manager.drain()
+        (completion,) = manager.poll_completed_writes()
+        assert completion.cache_key == second and completion.success
+        assert manager.used_bytes == manager.capacity_bytes
+        assert not manager.contains(first)
+        assert manager.contains(second)
+
+        destination = bytearray(4)
+        assert manager.submit_read(second, [memoryview(destination)])
+        manager.drain()
+        assert manager.poll_completed_reads()[0].success
+        assert destination == b"new!"
+
+
+def test_lookup_evicts_entry_when_temporary_cleanup_holds_capacity(
+    tmp_path, monkeypatch
+):
+    from vllm.distributed.ec_transfer.ec_connector.tiering import io
+
+    with _cache_with_stuck_temporary_file(tmp_path, monkeypatch, b"fail") as cache:
+        manager, first, peer = cache
+        peer_path = get_ec_entry_path(tmp_path, _NAMESPACE_DIGEST, peer)
+        peer_path.parent.mkdir(parents=True, exist_ok=True)
+        io.store_entry(
+            peer_path,
+            get_ec_temporary_path(peer_path, "peer", "0" * 32),
+            [memoryview(b"peer")],
+            4,
+        )
+        try:
+            assert manager.lookup(peer, 4, "request") is None
+            assert _resolved(manager, peer, "request")
+            manager.drain()
+            assert manager.used_bytes == manager.capacity_bytes
+            assert not manager.contains(first)
+            assert manager.contains(peer)
+        finally:
+            manager.release_request("request")
+
+
+def test_submit_write_keeps_valid_entry_when_unrecoverable_bytes_exceed_target(
+    tmp_path, monkeypatch
+):
+    with _cache_with_stuck_temporary_file(tmp_path, monkeypatch, b"failfail") as cache:
+        manager, first, second = cache
+        assert not manager.submit_write(second, [memoryview(b"new12345")], 8)
+        manager.drain()
+        assert manager.contains(first)
+        assert not manager.contains(second)
+        assert manager.used_bytes == manager.capacity_bytes
+
+        destination = bytearray(4)
+        assert manager.submit_read(first, [memoryview(destination)])
+        manager.drain()
+        assert manager.poll_completed_reads()[0].success
+        assert destination == b"old!"
 
 
 def test_recovery_many_dead_owners_uses_bounded_file_descriptors(tmp_path):

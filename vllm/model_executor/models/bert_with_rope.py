@@ -643,18 +643,6 @@ class GteNewModel(BertWithRope, SupportsLoRA):
         return super().load_weights(self.ignore_unnecessary_layers(weights))
 
 
-class SnowflakeGteNewModel(GteNewModel):
-    # for Snowflake/snowflake-arctic-embed-m-v2.0
-
-    hf_to_vllm_mapper = WeightsMapper(
-        orig_to_new_substr={
-            "layer": "layers",
-            "attention.qkv_proj": "attn.qkv_proj",
-            "attention.o_proj": "attn.out_proj",
-        }
-    )
-
-
 class JinaRobertaModel(BertWithRope):
     # for https://huggingface.co/jinaai/jina-embeddings-v3
 
@@ -777,12 +765,14 @@ class GteNewForSequenceClassification(nn.Module, SupportsCrossEncoding, Supports
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
+        token_type_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self.new(
             input_ids=input_ids,
             positions=positions,
             inputs_embeds=inputs_embeds,
             intermediate_tensors=intermediate_tensors,
+            token_type_ids=token_type_ids,
         )
 
 

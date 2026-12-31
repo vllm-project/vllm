@@ -17,6 +17,10 @@ else:
 
 
 def validate_create_args(args: argparse.Namespace) -> None:
+    if getattr(args, "checkpoint_prepare_on_startup", False):
+        raise ValueError("snapshot create cannot use --checkpoint-prepare-on-startup")
+    if getattr(args, "kv_transfer_config", None) is not None:
+        raise ValueError("snapshot create does not support --kv-transfer-config")
     model = str(getattr(args, "model_tag", None) or args.model)
     revision = str(getattr(args, "revision", None) or "")
     if (
@@ -37,6 +41,8 @@ def validate_create_args(args: argparse.Namespace) -> None:
     for name, size in parallel_sizes:
         if size != 1:
             raise ValueError(f"snapshot create currently requires {name} size 1")
+    if args.distributed_executor_backend not in (None, "mp", "uni"):
+        raise ValueError("snapshot create requires a local executor")
     unsupported_frontend = (
         args.api_server_count not in (None, 1)
         or args.grpc
@@ -162,6 +168,14 @@ class SnapshotSubcommand(CLISubcommand):
             action="store_true",
             default=False,
             help="Restore an artifact created with --portable.",
+        )
+        restore_parser.add_argument(
+            "--device-map",
+            metavar="auto|GPU_UUID|OLD_UUID=NEW_UUID[,OLD=NEW,...]",
+            default=None,
+            help="Restore onto another GPU of the same model (requires CRIU "
+            "4.3+): pass 'auto', a target GPU UUID, or comma-separated "
+            "OLD_UUID=NEW_UUID pairs covering every captured GPU.",
         )
         restore_parser.set_defaults(snapshot_dispatch=run_restore)
 

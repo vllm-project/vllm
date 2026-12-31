@@ -3,7 +3,7 @@
 """ROCm MoE implementation for Muse Spark checkpoints."""
 
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, fields, replace
 
@@ -91,7 +91,7 @@ _token_sharded_output = False
 
 
 @contextmanager
-def token_sharded_moe_output() -> Iterator[None]:
+def token_sharded_moe_output() -> Generator[None]:
     """Make the TP finalize write only current rank's rows of a token-sharded stream.
 
     Rank `r` keeps rows `[r * R, (r + 1) * R)` with `R = ceil(T / tp)`, the
