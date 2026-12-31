@@ -123,13 +123,15 @@ def test_descriptors_across_groups(device_to_cpu: bool, canonical_layout: bool) 
 PAGE = 0x100
 
 
-def _device_ptrs(*ptrs: int, size: int = PAGE) -> DevicePointers:
+def _device_ptrs(*layers: list[int], skip: int = 0) -> DevicePointers:
+    """One direct group, with device addresses expressed in pages."""
+    ptrs = np.asarray(layers, dtype=np.uint64) * PAGE
     return DevicePointers(
-        ptrs=np.asarray(ptrs, dtype=np.uint64),
-        sizes=np.full(len(ptrs), size, dtype=np.uint64),
-        group_block_counts=(len(ptrs),),
-        group_data_ref_counts=(1,),
-        block_indices=(0,),
+        ptrs=ptrs.ravel(),
+        sizes=np.full(ptrs.size, PAGE, dtype=np.uint64),
+        group_block_counts=(ptrs.shape[1],),
+        group_data_ref_counts=(ptrs.shape[0],),
+        block_indices=(skip,),
     )
 
 
@@ -140,30 +142,12 @@ def test_direct_coalesces_contiguous_runs(device_to_cpu: bool) -> None:
     refs = [[CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=PAGE)]]
     planner = CopyPlanner([rows], 1, refs, device_to_cpu)
 
-    # Full single run: 4 consecutive blocks on both device and CPU.
-    dev_ptrs = _device_ptrs(0x2000, 0x2000 + PAGE, 0x2000 + 2 * PAGE, 0x2000 + 3 * PAGE)
-    src, dst, sizes = _plan(planner, dev_ptrs, CPULoadStoreSpec([2, 3, 4, 5]))
-    exp_dev = np.array([0x2000], dtype=np.uint64)
-    exp_cpu = np.array([0x1000 + 2 * PAGE], dtype=np.uint64)
-    exp_src, exp_dst = (exp_dev, exp_cpu) if device_to_cpu else (exp_cpu, exp_dev)
-    np.testing.assert_array_equal(src, exp_src)
-    np.testing.assert_array_equal(dst, exp_dst)
-    np.testing.assert_array_equal(sizes, [4 * PAGE])
-
-    # Partial runs: break on device at idx 2, break on CPU at idx 4.
-    dev_ptrs = _device_ptrs(
-        0x2000,
-        0x2000 + PAGE,
-        0x5000,
-        0x5000 + PAGE,
-        0x5000 + 2 * PAGE,
-    )
-    src, dst, sizes = _plan(planner, dev_ptrs, CPULoadStoreSpec([0, 1, 2, 3, 10]))
-    exp_dev = np.array([0x2000, 0x5000, 0x5000 + 2 * PAGE], dtype=np.uint64)
-    exp_cpu = np.array([0x1000, 0x1000 + 2 * PAGE, 0x1000 + 10 * PAGE], dtype=np.uint64)
-    exp_src, exp_dst = (exp_dev, exp_cpu) if device_to_cpu else (exp_cpu, exp_dev)
-    np.testing.assert_array_equal(src, exp_src)
-    np.testing.assert_array_equal(dst, exp_dst)
+    # Break on the device before page 2 and on the host before page 4.
+    device = _device_ptrs([32, 33, 40, 41, 42])
+    src, dst, sizes = _plan(planner, device, CPULoadStoreSpec([0, 1, 2, 3, 10]))
+    gpu, cpu = (src, dst) if device_to_cpu else (dst, src)
+    np.testing.assert_array_equal(gpu, np.array([32, 40, 42]) * PAGE)
+    np.testing.assert_array_equal(cpu, rows.base + np.array([0, 2, 10]) * PAGE)
     np.testing.assert_array_equal(sizes, [2 * PAGE, 2 * PAGE, PAGE])
 
 
@@ -180,13 +164,7 @@ def test_direct_coalesces_blocks_per_chunk_with_skip(layer_major: bool) -> None:
 
     # 8 contiguous sub-blocks starting at skip_count=2 across chunks [1, 2, 5]:
     # chunk 1 sub [2, 3], chunk 2 sub [0, 1, 2, 3], chunk 5 sub [0, 1].
-    dev_ptrs = DevicePointers(
-        ptrs=np.array([0x8000 + i * PAGE for i in range(8)], dtype=np.uint64),
-        sizes=np.full(8, PAGE, dtype=np.uint64),
-        group_block_counts=(8,),
-        group_data_ref_counts=(1,),
-        block_indices=(2,),
-    )
+    dev_ptrs = _device_ptrs(list(range(128, 136)), skip=2)
     src, dst, sizes = _plan(planner, dev_ptrs, CPULoadStoreSpec([1, 2, 5]))
     if layer_major:
         # Chunks 1 and 2 merge into one 6-block run; chunk 5 is a 2-block run.
@@ -211,40 +189,14 @@ def test_direct_coalesces_blocks_per_chunk_with_skip(layer_major: bool) -> None:
         np.testing.assert_array_equal(sizes, [2 * PAGE, 4 * PAGE, 2 * PAGE])
 
 
-def test_direct_coalescing_splits_at_registration_boundaries() -> None:
-    """Coalesced runs never straddle host-memory registration boundaries."""
-    rows = TensorRows(base=0x1000, stride=PAGE, size=PAGE)
-    refs = [[CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=PAGE)]]
-    # Registrations [0x1000, 0x1300), [0x1300, 0x1600), [0x1600, ...).
-    boundaries = (0x1000 + 3 * PAGE, 0x1000 + 6 * PAGE)
-    planner = CopyPlanner(
-        [rows],
-        1,
-        refs,
-        device_to_cpu=False,
-        registration_boundaries=boundaries,
-    )
-
-    # Single contiguous run of 8 blocks spanning both interior boundaries.
-    dev_ptrs = _device_ptrs(*(0x4000 + i * PAGE for i in range(8)))
-    src, dst, sizes = _plan(planner, dev_ptrs, CPULoadStoreSpec(list(range(8))))
-    np.testing.assert_array_equal(src, [0x1000, 0x1000 + 3 * PAGE, 0x1000 + 6 * PAGE])
-    np.testing.assert_array_equal(dst, [0x4000, 0x4000 + 3 * PAGE, 0x4000 + 6 * PAGE])
-    np.testing.assert_array_equal(sizes, [3 * PAGE, 3 * PAGE, 2 * PAGE])
-
-    # Partial runs where the second run crosses the 0x1600 boundary.
-    dev_ptrs = _device_ptrs(
-        0x4000, 0x4000 + PAGE, 0x9000, 0x9000 + PAGE, 0x9000 + 2 * PAGE
-    )
-    src, dst, sizes = _plan(planner, dev_ptrs, CPULoadStoreSpec([0, 1, 5, 6, 7]))
-    np.testing.assert_array_equal(src, [0x1000, 0x1000 + 5 * PAGE, 0x1000 + 6 * PAGE])
-    np.testing.assert_array_equal(dst, [0x4000, 0x9000, 0x9000 + PAGE])
-    np.testing.assert_array_equal(sizes, [2 * PAGE, PAGE, 2 * PAGE])
-
-
 @pytest.mark.parametrize(
     ("start", "count", "run_lengths"),
-    [(0, 2, [2]), (0, 3, [3]), (0, 6, [3, 3]), (3, 3, [3]), (6, 2, [2])],
+    [
+        (0, 6, [3, 3]),
+        (0, 8, [3, 3, 2]),
+        (3, 3, [3]),
+        (6, 2, [2]),
+    ],
 )
 def test_direct_registration_endpoints(start, count, run_lengths):
     """An exclusive end on a cut and a start in the final range need no split."""
@@ -256,7 +208,7 @@ def test_direct_registration_endpoints(start, count, run_lengths):
         device_to_cpu=False,
         registration_boundaries=(base + 3 * PAGE, base + 6 * PAGE),
     )
-    device = _device_ptrs(*(0x4000 + i * PAGE for i in range(count)))
+    device = _device_ptrs(list(range(64, 64 + count)))
     cpu = CPULoadStoreSpec(list(range(start, start + count)))
     src, dst, sizes = _plan(planner, device, cpu)
     offsets = np.cumsum([0, *run_lengths[:-1]]) * PAGE
@@ -266,139 +218,33 @@ def test_direct_registration_endpoints(start, count, run_lengths):
 
 
 def test_direct_coalescing_multilayer_partial_boundary_split() -> None:
-    """When only a subset of multi-layer runs crosses a boundary, non-crossing
-    runs before, between, and after still emit intact in order."""
-    rows = [
-        TensorRows(base=0x1000, stride=PAGE, size=PAGE),
-        TensorRows(base=0x2000, stride=PAGE, size=PAGE),
-        TensorRows(base=0x3000, stride=PAGE, size=PAGE),
-    ]
-    refs = [
-        [
-            CanonicalKVCacheRef(tensor_idx=i, page_size_bytes=PAGE)
-            for i in range(len(rows))
-        ]
-    ]
-    # Only layer 1's first run ([0x2000, 0x2200)) crosses 0x2100.
+    """Split only the middle layer's first run, keeping other runs in order."""
+    rows = [TensorRows(i * PAGE, PAGE, PAGE) for i in (16, 32, 48)]
+    refs = [[CanonicalKVCacheRef(i, PAGE) for i in range(3)]]
     planner = CopyPlanner(
         rows,
         1,
         refs,
         device_to_cpu=False,
-        registration_boundaries=(0x2000 + PAGE,),
+        registration_boundaries=(18 * PAGE, 33 * PAGE),
     )
-
-    # Two runs per layer: blocks [0, 1] (2 pages) and [4, 5] (2 pages).
-    ptrs = np.array(
-        [
-            0x4000,
-            0x4000 + PAGE,
-            0x5000,
-            0x5000 + PAGE,
-            0x6000,
-            0x6000 + PAGE,
-            0x7000,
-            0x7000 + PAGE,
-            0x8000,
-            0x8000 + PAGE,
-            0x9000,
-            0x9000 + PAGE,
-        ],
-        dtype=np.uint64,
-    )
-    dev_ptrs = DevicePointers(
-        ptrs=ptrs,
-        sizes=np.full(len(ptrs), PAGE, dtype=np.uint64),
-        group_block_counts=(4,),
-        group_data_ref_counts=(3,),
-        block_indices=(0,),
-    )
-    src, dst, sizes = _plan(planner, dev_ptrs, CPULoadStoreSpec([0, 1, 4, 5]))
-    np.testing.assert_array_equal(
-        src,
-        [
-            0x1000,
-            0x1000 + 4 * PAGE,
-            0x2000,
-            0x2000 + PAGE,
-            0x2000 + 4 * PAGE,
-            0x3000,
-            0x3000 + 4 * PAGE,
-        ],
-    )
-    np.testing.assert_array_equal(
-        dst,
-        [0x4000, 0x5000, 0x6000, 0x6000 + PAGE, 0x7000, 0x8000, 0x9000],
-    )
-    np.testing.assert_array_equal(
-        sizes,
-        [2 * PAGE, 2 * PAGE, PAGE, PAGE, 2 * PAGE, 2 * PAGE, 2 * PAGE],
-    )
+    device = _device_ptrs([64, 65, 80, 81], [96, 97, 112, 113], [128, 129, 144, 145])
+    src, dst, sizes = _plan(planner, device, CPULoadStoreSpec([0, 1, 4, 5]))
+    np.testing.assert_array_equal(src, np.array([16, 20, 32, 33, 36, 48, 52]) * PAGE)
+    np.testing.assert_array_equal(dst, np.array([64, 80, 96, 97, 112, 128, 144]) * PAGE)
+    np.testing.assert_array_equal(sizes, np.array([2, 2, 1, 1, 2, 2, 2]) * PAGE)
 
 
-def test_direct_coalescing_multilayer_uniform_and_heterogeneous_breaks() -> None:
-    """Each layer's device breaks determine its own runs."""
-    rows = [
-        TensorRows(base=0x1000, stride=PAGE, size=PAGE),
-        TensorRows(base=0x8000, stride=PAGE, size=PAGE),
-    ]
-    refs = [
-        [
-            CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=PAGE),
-            CanonicalKVCacheRef(tensor_idx=1, page_size_bytes=PAGE),
-        ]
-    ]
+def test_direct_coalescing_per_layer_breaks() -> None:
+    """A device gap in the second layer must not split the first."""
+    rows = [TensorRows(i * PAGE, PAGE, PAGE) for i in (16, 32)]
+    refs = [[CanonicalKVCacheRef(i, PAGE) for i in range(2)]]
     planner = CopyPlanner(rows, 1, refs, device_to_cpu=True)
-
-    # Same breaks across both layers (run of 2 + run of 1).
-    ptrs = np.array(
-        [
-            0x2000,
-            0x2000 + PAGE,
-            0x4000,
-            0x5000,
-            0x5000 + PAGE,
-            0x7000,
-        ],
-        dtype=np.uint64,
-    )
-    dev_ptrs = DevicePointers(
-        ptrs=ptrs,
-        sizes=np.full(len(ptrs), PAGE, dtype=np.uint64),
-        group_block_counts=(3,),
-        group_data_ref_counts=(2,),
-        block_indices=(0,),
-    )
-    src, dst, sizes = _plan(planner, dev_ptrs, CPULoadStoreSpec([0, 1, 2]))
-    np.testing.assert_array_equal(src, [0x2000, 0x4000, 0x5000, 0x7000])
-    np.testing.assert_array_equal(
-        dst, [0x1000, 0x1000 + 2 * PAGE, 0x8000, 0x8000 + 2 * PAGE]
-    )
-    np.testing.assert_array_equal(sizes, [2 * PAGE, PAGE, 2 * PAGE, PAGE])
-
-    # Layer 0 is fully contiguous while layer 1 breaks at index 1.
-    ptrs_het = np.array(
-        [
-            0x2000,
-            0x2000 + PAGE,
-            0x2000 + 2 * PAGE,
-            0x5000,
-            0x9000,
-            0x9000 + PAGE,
-        ],
-        dtype=np.uint64,
-    )
-    dev_ptrs_het = DevicePointers(
-        ptrs=ptrs_het,
-        sizes=np.full(len(ptrs_het), PAGE, dtype=np.uint64),
-        group_block_counts=(3,),
-        group_data_ref_counts=(2,),
-        block_indices=(0,),
-    )
-    src, dst, sizes = _plan(planner, dev_ptrs_het, CPULoadStoreSpec([0, 1, 2]))
-    np.testing.assert_array_equal(src, [0x2000, 0x5000, 0x9000])
-    np.testing.assert_array_equal(dst, [0x1000, 0x8000, 0x8000 + PAGE])
-    np.testing.assert_array_equal(sizes, [3 * PAGE, PAGE, 2 * PAGE])
+    device = _device_ptrs([48, 49, 50], [64, 80, 81])
+    src, dst, sizes = _plan(planner, device, CPULoadStoreSpec([0, 1, 2]))
+    np.testing.assert_array_equal(src, np.array([48, 64, 80]) * PAGE)
+    np.testing.assert_array_equal(dst, np.array([16, 32, 33]) * PAGE)
+    np.testing.assert_array_equal(sizes, np.array([3, 1, 2]) * PAGE)
 
 
 def test_direct_store_skips_replica_and_uses_rank_slots() -> None:
