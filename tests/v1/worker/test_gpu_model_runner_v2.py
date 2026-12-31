@@ -1583,3 +1583,111 @@ def test_sparse_kv_skips_dispatch_allows_full_cudagraph_for_captured_swa(monkeyp
     assert len(captured_calls) == 2
     assert captured_calls[-1]["need_eager"] is True
     assert captured_calls[-1]["allow_ubatching"] is False
+
+
+def test_rocm_aiter_prefix_prefill_warmup_shapes_and_dispatch(monkeypatch):
+    """Verify generic ROCm AITER unified prefix-prefill warmup generates
+    bounded shapes covering aligned/unaligned query bands and multi-req batches,
+    respects backend/config gates, and coordinates PP ranks."""
+    import vllm.distributed.parallel_state as ps_mod
+    from vllm.model_executor.warmup.attention_warmup import (
+        build_rocm_aiter_prefix_prefill_warmup_shapes,
+    )
+    from vllm.model_executor.warmup.kernel_warmup import (
+        _warmup_rocm_aiter_unified_attention,
+    )
+
+    shapes = build_rocm_aiter_prefix_prefill_warmup_shapes(
+        block_size=64,
+        max_num_batched_tokens=2048,
+        max_model_len=8192,
+        max_num_reqs=16,
+    )
+    assert len(shapes) == 8
+    # Covers aligned & unaligned query_len across <=16, <=64, >64, >128, >=256
+    # plus multi-req, all with non-zero prefix context_len >= block_size.
+    per_req_qs = {n_tok // n_req for n_tok, _ctx, n_req in shapes}
+    assert any(q <= 16 and q % 16 == 0 for q in per_req_qs)
+    assert any(q > 64 and q % 16 != 0 for q in per_req_qs)
+    assert any(q >= 256 for q in per_req_qs)
+    assert any(n_req > 1 for _n_tok, _ctx, n_req in shapes)
+    for n_tok, ctx, n_req in shapes:
+        assert n_tok <= 2048
+        assert n_req <= 16
+        assert ctx >= 64
+        assert (n_tok // n_req) + ctx <= 8192
+
+    # Tiny bounds fall back cleanly to a single valid shape (or empty if <=1)
+    tiny = build_rocm_aiter_prefix_prefill_warmup_shapes(
+        block_size=64,
+        max_num_batched_tokens=8,
+        max_model_len=12,
+        max_num_reqs=1,
+    )
+    assert tiny == ((8, 4, 1),)
+    assert (
+        build_rocm_aiter_prefix_prefill_warmup_shapes(
+            block_size=64,
+            max_num_batched_tokens=8,
+            max_model_len=1,
+            max_num_reqs=1,
+        )
+        == ()
+    )
+
+    # Dispatch checks: invokes _dummy_run with context_len > 0 for
+    # ROCM_AITER_UNIFIED_ATTN, skips for other backends / disabled JIT warmup /
+    # pooling / encoder-decoder / 0 KV blocks.
+    dummy_calls: list[dict] = []
+
+    def _make_worker(
+        backend_name: str = "ROCM_AITER_UNIFIED_ATTN",
+        *,
+        enable_jit: bool = True,
+        is_pooling: bool = False,
+        is_enc_dec: bool = False,
+        num_blocks: int = 32,
+    ):
+        dummy_calls.clear()
+        backend = SimpleNamespace(get_name=lambda: backend_name)
+        runner = SimpleNamespace(
+            attn_groups=[[SimpleNamespace(backend=backend)]],
+            extensible_kv_cache=None,
+            kv_cache_config=SimpleNamespace(num_blocks=num_blocks),
+            is_pooling_model=is_pooling,
+            _dummy_run=lambda **kw: dummy_calls.append(dict(kw)),
+        )
+        return SimpleNamespace(
+            model_runner=runner,
+            vllm_config=SimpleNamespace(
+                kernel_config=SimpleNamespace(enable_jit_warmup=enable_jit),
+                cache_config=SimpleNamespace(block_size=64),
+            ),
+            scheduler_config=SimpleNamespace(
+                max_num_batched_tokens=512,
+                max_num_reqs=4,
+            ),
+            model_config=SimpleNamespace(
+                max_model_len=4096,
+                is_encoder_decoder=is_enc_dec,
+            ),
+        )
+
+    monkeypatch.setattr(ps_mod, "get_pp_group", lambda: SimpleNamespace(world_size=1))
+
+    _warmup_rocm_aiter_unified_attention(_make_worker())
+    assert len(dummy_calls) == 8
+    for call in dummy_calls:
+        assert call["skip_eplb"] is True
+        assert call["allow_skip_drafts"] is True
+        assert call["context_len"] > 0
+
+    for bad_kwargs in (
+        {"backend_name": "TRITON_ATTN"},
+        {"enable_jit": False},
+        {"is_pooling": True},
+        {"is_enc_dec": True},
+        {"num_blocks": 0},
+    ):
+        _warmup_rocm_aiter_unified_attention(_make_worker(**bad_kwargs))
+        assert dummy_calls == []

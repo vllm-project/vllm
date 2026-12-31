@@ -20,6 +20,7 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.model_executor.warmup.attention_warmup import (
     mixed_batch_attention_warmup,
+    rocm_aiter_unified_prefix_prefill_warmup,
 )
 from vllm.model_executor.warmup.b12x_warmup import b12x_warmup
 from vllm.model_executor.warmup.cutedsl_warmup import cutedsl_warmup
@@ -133,6 +134,52 @@ def _warmup_flashinfer_attention(worker: "Worker") -> None:
     if eligible_pp_ranks > 0:
         logger.info_once("Warming up FlashInfer attention.")
         mixed_batch_attention_warmup(worker)
+
+
+def _warmup_rocm_aiter_unified_attention(worker: "Worker") -> None:
+    from vllm.distributed.parallel_state import get_pp_group
+
+    if not worker.vllm_config.kernel_config.enable_jit_warmup:
+        return
+
+    def _is_rocm_aiter_unified_backend(backend) -> bool:
+        try:
+            return backend.get_name() == "ROCM_AITER_UNIFIED_ATTN"
+        except NotImplementedError:
+            return False
+
+    runner = worker.model_runner
+    local_has_backend = bool(runner.attn_groups) and any(
+        _is_rocm_aiter_unified_backend(group.backend)
+        for groups in runner.attn_groups
+        for group in groups
+    )
+    if runner.extensible_kv_cache is not None:
+        available_blocks = runner.extensible_kv_cache.num_committed_blocks
+    else:
+        kv_cfg = getattr(runner, "kv_cache_config", None)
+        available_blocks = kv_cfg.num_blocks if kv_cfg is not None else 0
+
+    local_ready = (
+        not runner.is_pooling_model
+        and not worker.model_config.is_encoder_decoder
+        and available_blocks > 0
+    )
+
+    # _dummy_run participates in PP collectives; every PP rank must agree.
+    pp_group = get_pp_group()
+    has_backend_ranks = int(local_has_backend)
+    ready_ranks = int(local_ready)
+    if pp_group.world_size > 1:
+        flags = torch.tensor(
+            [has_backend_ranks, ready_ranks], dtype=torch.int32, device="cpu"
+        )
+        pp_group.cpu_all_reduce_(flags)
+        has_backend_ranks = int(flags[0].item())
+        ready_ranks = int(flags[1].item())
+
+    if has_backend_ranks > 0 and ready_ranks == pp_group.world_size:
+        rocm_aiter_unified_prefix_prefill_warmup(worker)
 
 
 def _ll_bf16_router_shapes_from_model(
@@ -387,6 +434,7 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
         rocm_segmented_attn_autotune_warmup(worker)
         rocm_aiter_gemm_warmup(worker.model_runner)
+        _warmup_rocm_aiter_unified_attention(worker)
         if worker.vllm_config.model_config.hf_text_config.model_type == (
             "muse_spark_text"
         ):
