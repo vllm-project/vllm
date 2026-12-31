@@ -6,12 +6,16 @@ import os
 import tempfile
 from types import SimpleNamespace
 
+import huggingface_hub as hub
 import pytest
 import torch
 from safetensors.torch import save_file
+from transformers import Qwen3VLConfig
 
+from tests.config_utils import create_test_model_config, create_test_vllm_config
+from vllm.config import set_current_vllm_config
 from vllm.config.load import LoadConfig
-from vllm.model_executor.model_loader import DefaultModelLoader
+from vllm.model_executor.model_loader import DefaultModelLoader, weight_utils
 from vllm.model_executor.model_loader.weight_utils import (
     filter_duplicate_safetensors_files,
     filter_safetensors_files_by_weight_name,
@@ -251,3 +255,104 @@ def test_finds_shards_listed_by_the_index(tmp_path, monkeypatch, shard_names, is
     assert use_safetensors == shard_names[0].endswith(".safetensors")
     assert len(fetched) == (use_safetensors and not is_local)
     assert (hash_checkpoint(str(tmp_path)) is not None) == use_safetensors
+
+
+@pytest.mark.parametrize("case", ["mutable", "pinned", "missing", "secondary"])
+def test_encoder_hub_snapshot_completeness(tmp_path, monkeypatch, case):
+    """An online encoder cache need not be a complete local checkpoint."""
+    resolved = case != "mutable"
+    repo = "org/model"
+    sha = "c" * 40
+    snapshot = tmp_path / "snapshots" / sha
+    snapshot.mkdir(parents=True)
+    visual, lm = "vision.safetensors", "lm.safetensors"
+    mixed_keys = {"visual.weight", "language_model.shared"}
+    weight_map = dict.fromkeys(mixed_keys, visual)
+    weight_map["language_model.weight"] = lm
+    index = snapshot / "model.safetensors.index.json"
+    index.write_text(json.dumps({"weight_map": weight_map}))
+    requests = []
+
+    class Hub:
+        def ls(self, *args, **kwargs):
+            return [f"{repo}/{index.name}"]
+
+        def hf_hub_download(self, *, filename, revision, **kwargs):
+            assert getattr(revision, "resolved", revision) == (
+                sha if resolved else "main"
+            )
+            assert filename == index.name
+            return str(index)
+
+        def snapshot_download(self, *args, revision, allow_patterns, **kwargs):
+            rev = getattr(revision, "resolved", revision)
+            requests.append((rev, set(allow_patterns)))
+            for name in allow_patterns:
+                if case == "missing" and name == visual:
+                    continue
+                keys = [k for k, v in weight_map.items() if v == name]
+                save_file({k: torch.ones(1) for k in keys}, snapshot / name)
+            return str(snapshot)
+
+    monkeypatch.setattr(weight_utils, "hf_api", Hub)
+    monkeypatch.setattr(weight_utils, "hf_fs", Hub)
+    monkeypatch.setattr(hub.constants, "HF_HUB_OFFLINE", False)
+    loader = DefaultModelLoader(LoadConfig(load_format="hf"))
+
+    class Encoder(torch.nn.Module):
+        _language_model_names = ("language_model",)
+
+        def load_weights(self, weights):
+            self.keys = {name for name, _ in weights}
+
+    model = Encoder()
+    config = create_test_model_config(
+        hf_config=Qwen3VLConfig(architectures=["Qwen3VLForConditionalGeneration"]),
+        dtype="float32",
+        max_model_len=32,
+        mm_encoder_only=True,
+    )
+    config.revision = hub.ResolvedRevision(sha, repo_id=repo) if resolved else "main"
+    engine = create_test_vllm_config()
+
+    def load(encoder_only):
+        config.multimodal_config.mm_encoder_only = encoder_only
+        with set_current_vllm_config(engine):
+            loader.load_weights(model, config)
+        return model.keys
+
+    config.model = repo
+    if case == "missing":
+        with pytest.raises(FileNotFoundError, match=visual):
+            load(True)
+        return
+    if case == "secondary":
+        model.secondary_weights = [
+            DefaultModelLoader.Source(repo, config.revision, prefix="aux.")
+        ]
+        assert load(True) == mixed_keys | {"aux." + k for k in mixed_keys}
+        assert requests == [(sha, {visual}), (sha, {visual, lm})]
+        return
+    assert load(True) == mixed_keys
+    if not resolved:
+        assert requests == [("main", {visual, lm})]
+        return
+
+    assert requests == [(sha, {visual})]
+    config.model = str(snapshot)
+    monkeypatch.setattr(hub.constants, "HF_HUB_OFFLINE", True)
+    for encoder_only in (False, True):
+        with pytest.raises(FileNotFoundError, match=lm):
+            load(encoder_only)
+
+    # Explicit prefetch still needs all shards, even for this encoder.
+    config.model = repo
+    monkeypatch.setattr(hub.constants, "HF_HUB_OFFLINE", False)
+    loader.download_model(config)
+    assert requests == [(sha, {visual}), (sha, {visual, lm})]
+
+    config.model = str(snapshot)
+    monkeypatch.setattr(hub.constants, "HF_HUB_OFFLINE", True)
+    assert load(True) == mixed_keys
+    assert load(False) == set(weight_map)
+    assert len(requests) == 2

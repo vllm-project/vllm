@@ -431,6 +431,20 @@ def download_weights_from_hf(
                 e,
             )
 
+    return download_weight_files(
+        model_name_or_path, cache_dir, allow_patterns, revision, ignore_patterns
+    )
+
+
+def download_weight_files(
+    model_name_or_path: str,
+    cache_dir: str | None,
+    allow_patterns: Iterable[str | list[str]],
+    revision: str | None,
+    ignore_patterns: str | list[str] | None,
+) -> str:
+    """Try file groups in order, downloading one group per snapshot request."""
+    local_only = huggingface_hub.constants.HF_HUB_OFFLINE
     logger.debug("Using model weights format %s", allow_patterns)
     # Use file lock to prevent multiple processes from
     # downloading the same model weights at the same time.
@@ -469,8 +483,8 @@ def download_safetensors_index_file_from_hf(
     cache_dir: str | None,
     subfolder: str | None = None,
     revision: str | None = None,
-) -> None:
-    """Download hf safetensors index file from Hugging Face Hub.
+) -> str | None:
+    """Return the downloaded index path, or None when the index is absent.
 
     Args:
         model_name_or_path (str): The model name or path.
@@ -487,7 +501,7 @@ def download_safetensors_index_file_from_hf(
     with get_lock(model_name_or_path, cache_dir):
         try:
             # Download the safetensors index file.
-            hf_api().hf_hub_download(
+            return hf_api().hf_hub_download(
                 repo_id=model_name_or_path,
                 filename=index_file,
                 cache_dir=cache_dir,
@@ -501,6 +515,7 @@ def download_safetensors_index_file_from_hf(
             logger.info("No %s found in local cache.", index_file)
         except huggingface_hub.utils.EntryNotFoundError:
             logger.info("No %s found in remote.", index_file)
+    return None
 
 
 def get_safetensors_files_in_index(hf_folder: str, index_file: str) -> list[str] | None:
@@ -530,6 +545,14 @@ def get_safetensors_files_in_index(hf_folder: str, index_file: str) -> list[str]
     return sorted(files)
 
 
+def validate_safetensors_files(files: list[str]) -> None:
+    missing_files = {f for f in files if not os.path.isfile(f)}
+    if missing_files:
+        raise FileNotFoundError(
+            f"Weight files referenced in index but missing: {missing_files}"
+        )
+
+
 # For models like Mistral-7B-v0.3, there are both sharded
 # safetensors files and a consolidated safetensors file.
 # Passing both of these to the weight loader functionality breaks.
@@ -541,13 +564,7 @@ def filter_duplicate_safetensors_files(
     weight_files_in_index = get_safetensors_files_in_index(hf_folder, index_file)
     if weight_files_in_index is None:
         return hf_weights_files
-    # Check if files referenced in model.safetensors.index.json actually exist.
-    # Raise error if any file is missing.
-    missing_files = {f for f in weight_files_in_index if not os.path.isfile(f)}
-    if missing_files:
-        raise FileNotFoundError(
-            f"Weight files referenced in index but missing: {missing_files}"
-        )
+    validate_safetensors_files(weight_files_in_index)
     dropped = set(hf_weights_files) - set(weight_files_in_index)
     if any(os.path.basename(f) == SAFE_WEIGHTS_NAME for f in dropped):
         logger.warning_once(

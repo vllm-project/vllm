@@ -7,8 +7,10 @@ import glob
 import os
 import time
 from collections.abc import Callable, Generator, Iterable
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
+import huggingface_hub.constants
+import regex as re
 import torch
 from torch import nn
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
@@ -26,6 +28,7 @@ from vllm.model_executor.model_loader.ep_weight_filter import (
 )
 from vllm.model_executor.model_loader.weight_utils import (
     download_safetensors_index_file_from_hf,
+    download_weight_files,
     download_weights_from_hf,
     fastsafetensors_weights_iterator,
     filter_duplicate_safetensors_files,
@@ -43,6 +46,7 @@ from vllm.model_executor.model_loader.weight_utils import (
     record_checkpoint_files,
     resolve_mm_encoder_only_lm_prefixes,
     safetensors_weights_iterator,
+    validate_safetensors_files,
 )
 from vllm.tracing import instrument
 from vllm.transformers_utils.repo_utils import list_filtered_repo_files
@@ -151,6 +155,56 @@ class DefaultModelLoader(BaseModelLoader):
                 "loader only implements the default lazy strategy."
             )
 
+    def _prepare_encoder_shards(
+        self, model: str, revision: str | None
+    ) -> tuple[str, list[str], bool, str] | None:
+        """Use the same pinned index for selection, download and validation."""
+        prefixes = self._encoder_only_lm_prefixes
+        if not prefixes:
+            return None
+        cache_dir = self.load_config.download_dir
+        index = SAFE_WEIGHTS_INDEX_NAME
+        # ResolvedRevision can still stringify to a moving branch name.
+        commit = getattr(revision, "resolved", revision)
+        if not commit or not re.fullmatch("[a-f0-9]{40}", commit):
+            return None
+        path = download_safetensors_index_file_from_hf(
+            model, index, cache_dir, revision=commit
+        )
+        if path is None:
+            return None
+        folder = os.path.dirname(path)
+        files = get_safetensors_files_in_index(folder, index)
+        if (
+            not files
+            or len(files) < 2
+            or any(
+                os.path.dirname(f) != folder
+                or not f.endswith(".safetensors")
+                or glob.has_magic(os.path.basename(f))
+                for f in files
+            )
+        ):
+            return None
+
+        selected = filter_mm_encoder_only_safetensors_files(
+            files,
+            folder,
+            index,
+            prefixes,
+            weights_mapper=self._encoder_only_weights_mapper,
+        )
+        if not selected or len(selected) == len(files):
+            return None
+        names = [os.path.basename(f) for f in selected]
+        snapshot_dir = download_weight_files(
+            model, cache_dir, [names], commit, self.load_config.ignore_patterns
+        )
+        if not os.path.samefile(snapshot_dir, folder):
+            raise RuntimeError("Weights and index belong to different snapshots")
+        validate_safetensors_files(selected)
+        return folder, selected, True, index
+
     def _prepare_weights(
         self,
         model_name_or_path: str,
@@ -158,6 +212,8 @@ class DefaultModelLoader(BaseModelLoader):
         revision: str | None,
         fall_back_to_pt: bool,
         allow_patterns_overrides: list[str] | None,
+        *,
+        source_kind: Literal["primary", "secondary"] | None = None,
     ) -> tuple[str, list[str], bool, str]:
         """Prepare weights for the model.
 
@@ -216,6 +272,18 @@ class DefaultModelLoader(BaseModelLoader):
 
         if allow_patterns_overrides is not None:
             allow_patterns = allow_patterns_overrides
+
+        if (
+            source_kind == "primary"
+            and not is_local
+            and not huggingface_hub.constants.HF_HUB_OFFLINE
+            and load_format in ("hf", "safetensors")
+            and subfolder is None
+            and allow_patterns_overrides is None
+        ):
+            prepared = self._prepare_encoder_shards(model_name_or_path, revision)
+            if prepared is not None:
+                return prepared
 
         if not is_local:
             hf_folder = download_weights_from_hf(
@@ -297,26 +365,10 @@ class DefaultModelLoader(BaseModelLoader):
                 f"Cannot find any model weights with `{model_name_or_path}`"
             )
 
-        return hf_folder, hf_weights_files, use_safetensors, index_file
-
-    def _get_weights_iterator(
-        self, source: Source
-    ) -> Generator[tuple[str, torch.Tensor], None, None]:
-        """Get an iterator for the model weights based on the load format."""
-        extra_config = self.load_config.model_loader_extra_config
-        hf_folder, hf_weights_files, use_safetensors, index_file = (
-            self._prepare_weights(
-                source.model_or_path,
-                source.subfolder,
-                source.revision,
-                source.fall_back_to_pt,
-                source.allow_patterns_overrides,
-            )
-        )
         if (
-            self._encoder_only_lm_prefixes is not None
+            source_kind is not None
+            and self._encoder_only_lm_prefixes is not None
             and use_safetensors
-            and hf_weights_files
         ):
             hf_weights_files = filter_mm_encoder_only_safetensors_files(
                 hf_weights_files,
@@ -328,9 +380,30 @@ class DefaultModelLoader(BaseModelLoader):
             if not hf_weights_files:
                 raise RuntimeError(
                     "mm-encoder-only shard filter removed all weight files for "
-                    f"`{source.model_or_path}`; check language_model prefixes "
+                    f"`{model_name_or_path}`; check language_model prefixes "
                     f"{self._encoder_only_lm_prefixes}"
                 )
+
+        return hf_folder, hf_weights_files, use_safetensors, index_file
+
+    def _get_weights_iterator(
+        self,
+        source: Source,
+        *,
+        source_kind: Literal["primary", "secondary"] = "secondary",
+    ) -> Generator[tuple[str, torch.Tensor], None, None]:
+        """Get an iterator for the model weights based on the load format."""
+        extra_config = self.load_config.model_loader_extra_config
+        hf_folder, hf_weights_files, use_safetensors, index_file = (
+            self._prepare_weights(
+                source.model_or_path,
+                source.subfolder,
+                source.revision,
+                source.fall_back_to_pt,
+                source.allow_patterns_overrides,
+                source_kind=source_kind,
+            )
+        )
         if source.is_unused_weight is not None and use_safetensors:
             hf_weights_files = filter_safetensors_files_by_weight_name(
                 hf_weights_files, source.is_unused_weight
@@ -428,7 +501,7 @@ class DefaultModelLoader(BaseModelLoader):
             allow_patterns_overrides=getattr(model, "allow_patterns_overrides", None),
             is_unused_weight=getattr(model, "is_unused_checkpoint_weight", None),
         )
-        yield from self._get_weights_iterator(primary_weights)
+        yield from self._get_weights_iterator(primary_weights, source_kind="primary")
 
         secondary_weights = cast(
             Iterable[DefaultModelLoader.Source],
