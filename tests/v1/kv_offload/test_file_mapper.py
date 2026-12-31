@@ -397,30 +397,61 @@ def test_canonical_layout_unifies_tp_and_dcp_mla_namespaces():
     assert dcp1.fields["canonical_format"] == "v3-hnd"
 
 
+def _find_forbidden_imports(source: str, label: str, forbidden: str) -> list[str]:
+    prefix = forbidden + "."
+    violations: list[str] = []
+    tree = ast.parse(source, filename=label)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == forbidden or alias.name.startswith(prefix):
+                    violations.append(f"{label}:{node.lineno}: {alias.name}")
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            if node.module == forbidden or node.module.startswith(prefix):
+                violations.append(f"{label}:{node.lineno}: {node.module}")
+                continue
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                target = f"{node.module}.{alias.name}"
+                if target == forbidden or target.startswith(prefix):
+                    violations.append(f"{label}:{node.lineno}: {target}")
+    return violations
+
+
 def test_kv_offload_does_not_import_connector_adapter():
     """Enforce ARCHITECTURE.md: vllm/v1/kv_offload must stay adapter-independent."""
     root = Path(__file__).resolve().parents[3] / "vllm" / "v1" / "kv_offload"
     forbidden = "vllm.distributed.kv_transfer.kv_connector"
     violations: list[str] = []
     for path in sorted(root.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name == forbidden or alias.name.startswith(
-                        forbidden + "."
-                    ):
-                        violations.append(
-                            f"{path.relative_to(root)}:{node.lineno}: {alias.name}"
-                        )
-            elif (
-                isinstance(node, ast.ImportFrom)
-                and node.module is not None
-                and (
-                    node.module == forbidden or node.module.startswith(forbidden + ".")
-                )
-            ):
-                violations.append(
-                    f"{path.relative_to(root)}:{node.lineno}: {node.module}"
-                )
+        violations.extend(
+            _find_forbidden_imports(
+                path.read_text(encoding="utf-8"),
+                str(path.relative_to(root)),
+                forbidden,
+            )
+        )
     assert not violations, f"Forbidden connector adapter imports: {violations}"
+
+
+def test_connector_boundary_guard_catches_parent_package_import():
+    forbidden = "vllm.distributed.kv_transfer.kv_connector"
+    assert _find_forbidden_imports(
+        "from vllm.distributed.kv_transfer import kv_connector\n",
+        "sample.py",
+        forbidden,
+    ) == [f"sample.py:1: {forbidden}"]
+    assert _find_forbidden_imports(
+        "from vllm.distributed.kv_transfer import kv_connector as kc\n",
+        "sample.py",
+        forbidden,
+    ) == [f"sample.py:1: {forbidden}"]
+    assert (
+        _find_forbidden_imports(
+            "from vllm.v1.kv_offload.base import OffloadKey\n",
+            "sample.py",
+            forbidden,
+        )
+        == []
+    )
