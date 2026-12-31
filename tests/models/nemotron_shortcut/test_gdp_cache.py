@@ -3,21 +3,23 @@
 
 import pytest
 
+from tests.config_utils import create_test_model_config
 from tests.v1.core.test_prefix_caching import (
     _make_hybrid_kv_cache_config,
     make_kv_cache_manager,
     make_request,
 )
-from vllm.config import VllmConfig
+from vllm.config import SpeculativeConfig, VllmConfig
 from vllm.models.nemotron_shortcut.nvidia.gdp import (
     GDPStateManager,
-    ShortcutAttentionManager,
+    attention_config,
     prompt_lookback,
 )
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import init_none_hash
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 from vllm.v1.request import RequestStatus
 
 pytestmark = pytest.mark.cpu_test
@@ -33,6 +35,24 @@ def test_invalid_gdp_prompt_refresh_interval(interval):
 def test_invalid_gdp_tail_lookback(tokens):
     config = VllmConfig(additional_config={"gdp_tail_lookback_tokens": tokens})
     with pytest.raises(ValueError, match="gdp_tail_lookback_tokens"):
+        prompt_lookback(config)
+
+
+def test_gdp_tail_lookback_with_external_draft():
+    target = create_test_model_config()
+    config = VllmConfig()
+    config.speculative_config = SpeculativeConfig(
+        method="eagle3",
+        model=target.model,
+        target_model_config=target,
+        target_parallel_config=config.parallel_config,
+        num_speculative_tokens=2,
+    )
+    assert prompt_lookback(config) == 0
+    config.additional_config = {"gdp_tail_lookback_tokens": 0}
+    assert prompt_lookback(config) == 0
+    config.additional_config = {"gdp_tail_lookback_tokens": 128}
+    with pytest.raises(ValueError, match="separate draft model"):
         prompt_lookback(config)
 
 
@@ -68,12 +88,13 @@ def test_gdp_tail_edit_after_page_fills(lookback, expected):
     assert hits == expected
 
 
+@pytest.mark.parametrize("lookback", [None, 0])
 @pytest.mark.parametrize(
     "prompt_len,output_len,end", [(1500, 0, 512), (257, 260, 512), (257, 128, 384)]
 )
-def test_gdp_resume_after_copy(prompt_len, output_len, end):
+def test_gdp_resume_after_copy(prompt_len, output_len, end, lookback):
     """A resume past the prompt must keep both hits even on a partially filled page."""
-    cache = prompt_cache(GDPStateManager)
+    cache = prompt_cache(GDPStateManager, lookback=lookback)
     original_pages: set[int] = set()
     for length in (257, 321):
         req = make_request(str(length), [0] * length, 64, sha256)
@@ -123,10 +144,15 @@ def prompt_cache(manager, interval=None, lookback=None):
         policy = policy.replace_params(prompt_refresh_interval=interval)
     if lookback is not None:
         policy = policy.replace_params(tail_lookback_tokens=lookback)
-    if manager is GDPStateManager and policy.params.tail_lookback_tokens:
-        config.kv_cache_groups[0].manager_config = ShortcutAttentionManager.config(
-            tail_lookback_tokens=policy.params.tail_lookback_tokens
+    if manager is GDPStateManager:
+        group = config.kv_cache_groups[0]
+        layer = KVCacheLayerConfig(
+            group.manager_config, next(iter(group.kv_cache_specs.values()))
         )
+        extra = {} if lookback is None else {"gdp_tail_lookback_tokens": lookback}
+        group.manager_config = attention_config(
+            layer, VllmConfig(additional_config=extra)
+        ).manager_config
     config.kv_cache_groups[1].manager_config = policy
     return make_kv_cache_manager(
         config,
