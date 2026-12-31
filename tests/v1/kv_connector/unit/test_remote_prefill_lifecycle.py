@@ -393,7 +393,9 @@ def test_throttled_async_load_in_waiting_queue_does_not_starve_local(
     out = scheduler.schedule()
     assert remote_first.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     assert remote_throttled.status == RequestStatus.WAITING
-    assert list(scheduler.waiting) == [remote_throttled]
+    assert list(scheduler.waiting) == []
+    assert list(scheduler.async_kv_waiting) == [remote_throttled]
+    assert remote_throttled not in scheduler.deferred_waiting
     assert scheduler.running == [local]
 
     # Once remote_first finishes and frees the cap, remote_throttled starts
@@ -420,6 +422,95 @@ def test_throttled_async_load_in_waiting_queue_does_not_starve_local(
     )
     scheduler.finish_requests(
         [local.request_id, remote_throttled.request_id],
+        RequestStatus.FINISHED_ABORTED,
+    )
+    scheduler.schedule()
+    assert_scheduler_empty(scheduler)
+
+
+def test_throttled_waiting_backlog_avoids_repeat_lookups(monkeypatch):
+    """When the in-flight cap is full and `waiting` holds many remote requests
+    whose connector returned may_load_async=False, the first step classifies
+    them into `async_kv_waiting` so subsequent steps stop at its head (O(1)
+    lookup) instead of re-probing the entire backlog every step."""
+    vllm_config = create_vllm_config(max_num_seqs=4)
+    vllm_config.scheduler_config.max_num_inflight_kv_loads = 1
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+
+    monkeypatch.setattr(scheduler.connector, "may_load_async", lambda _req: False)
+
+    holder = create_request(
+        1, block_size=block_size, num_tokens=block_size * 3, do_remote_prefill=True
+    )
+    backlog = [
+        create_request(
+            i,
+            block_size=block_size,
+            num_tokens=block_size * 3,
+            do_remote_prefill=True,
+        )
+        for i in range(2, 12)
+    ]
+    local_1 = create_request(20, block_size=block_size, num_tokens=block_size)
+
+    for request in (holder, *backlog, local_1):
+        scheduler.add_request(request)
+    assert list(scheduler.async_kv_waiting) == []
+
+    looked_up: list[str] = []
+    orig_lookup = scheduler.connector.get_num_new_matched_tokens
+
+    def counting_lookup(req, num_local):
+        looked_up.append(req.request_id)
+        return orig_lookup(req, num_local)
+
+    monkeypatch.setattr(
+        scheduler.connector, "get_num_new_matched_tokens", counting_lookup
+    )
+
+    # Step 1: holder fills cap; backlog requests move to async_kv_waiting once
+    # in FCFS order, and local_1 behind them is admitted.
+    out = scheduler.schedule()
+    assert holder.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert scheduler.running == [local_1]
+    assert list(scheduler.waiting) == []
+    assert list(scheduler.async_kv_waiting) == backlog
+    assert len(looked_up) == 1 + len(backlog) + 1
+
+    # Step 2 (cap still full, empty waiting): only the head of async_kv_waiting
+    # is probed, matching O(1) steady-state lookup cost.
+    looked_up.clear()
+    scheduler.update_from_output(out, create_model_runner_output([local_1]))
+    out = scheduler.schedule()
+    assert looked_up == [backlog[0].request_id]
+    assert list(scheduler.async_kv_waiting) == backlog
+
+    # Step 3 (cap still full, new local request arrives): probes only
+    # async_kv_waiting's head plus the new local request, and admits local_2.
+    local_2 = create_request(21, block_size=block_size, num_tokens=block_size)
+    scheduler.add_request(local_2)
+    looked_up.clear()
+    scheduler.update_from_output(out, create_model_runner_output([local_1]))
+    out = scheduler.schedule()
+    assert looked_up == [backlog[0].request_id, local_2.request_id]
+    assert scheduler.running == [local_1, local_2]
+    assert list(scheduler.async_kv_waiting) == backlog
+
+    # Cleanup.
+    scheduler.update_from_output(
+        out,
+        create_model_runner_output(
+            [local_1, local_2], finished_recving={holder.request_id}
+        ),
+    )
+    scheduler.finish_requests(
+        [
+            holder.request_id,
+            local_1.request_id,
+            local_2.request_id,
+            *(req.request_id for req in backlog),
+        ],
         RequestStatus.FINISHED_ABORTED,
     )
     scheduler.schedule()

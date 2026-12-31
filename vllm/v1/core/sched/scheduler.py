@@ -1485,12 +1485,16 @@ class Scheduler(SchedulerInterface):
                     or not self._admits_inflight_kv_load()
                 ):
                     # Past an async KV load limit. Stop taking from
-                    # async_kv_waiting; if this request came from another queue
+                    # async_kv_waiting; if this request came from `waiting`
                     # (e.g. a connector whose may_load_async returned False),
-                    # defer it for this step so local requests behind it can
-                    # still admit.
+                    # move it to async_kv_waiting so later steps stop at its
+                    # head instead of re-probing every throttled request,
+                    # while local requests behind it can still admit.
                     take_async_kv = False
-                    if request_queue is not self.async_kv_waiting:
+                    if request_queue is self.waiting:
+                        self.deferred_waiting.discard(request)
+                        self.async_kv_waiting.add_request(request_queue.pop_request())
+                    elif request_queue is not self.async_kv_waiting:
                         skip_request(request_queue)
                     continue
 
