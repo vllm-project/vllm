@@ -525,6 +525,11 @@ def build_model_from_processed_weights(
     load_config: LoadConfig,
 ) -> nn.Module:
     """Build a model on meta and install already post-processed weights."""
+    from vllm.model_executor.model_loader.reload.direct import (
+        direct_reload_enabled,
+        record_checkpoint_layout,
+    )
+
     resolved_device = resolve_load_device(load_config, vllm_config)
     with set_default_torch_dtype(model_config.dtype), weights_already_processed():
         with torch.device("meta"), runtime_scratch_device(resolved_device):
@@ -534,6 +539,12 @@ def build_model_from_processed_weights(
                 prefix=prefix,
             )
         check_ipc_quant_support(model)
+        # Shared WeightVault VMM mappings (`ipc_cache`) must not be mutated in
+        # place; peer-copied models (`model_share`) own their storages.
+        if load_config.load_format != "ipc_cache":
+            with set_current_vllm_config(vllm_config):
+                if direct_reload_enabled():
+                    record_checkpoint_layout(model, from_meta=True)
         _register_processed_tensors(model, tensors, manifest, aliases)
         # Flags that load_weights would have set (e.g. EAGLE ownership of
         # embed_tokens / lm_head); the source ran it, this process did not.
@@ -559,6 +570,14 @@ def resolve_load_device(
     return torch.device(target_device.type, torch.accelerator.current_device_index())
 
 
+def _copy_meta_param_attrs(old_param: nn.Parameter, new_param: nn.Parameter) -> None:
+    if not isinstance(
+        old_param, (UninitializedParameter, SharedWeightParameter)
+    ) and not getattr(old_param, "requantization_source", False):
+        new_param.__class__ = old_param.__class__
+        new_param.__dict__ = old_param.__dict__.copy()
+
+
 def _register_processed_tensors(
     model: nn.Module,
     tensors: dict[str, torch.Tensor],
@@ -579,24 +598,21 @@ def _register_processed_tensors(
             raise RuntimeError(f"Cached tensor {name} has no matching module")
         persistent = leaf not in module._non_persistent_buffers_set
         old_param = module._parameters.pop(leaf, None)
-        module._buffers.pop(leaf, None)
+        old_buffer = module._buffers.pop(leaf, None)
         if is_param:
             if isinstance(tensor, nn.Parameter):
                 obj: torch.Tensor = tensor
+                if old_param is not None and not hasattr(obj, "_ckpt"):
+                    _copy_meta_param_attrs(old_param, obj)
             else:
                 obj = nn.Parameter(tensor, requires_grad=False)
-                if (
-                    old_param is not None
-                    and not isinstance(
-                        old_param, (UninitializedParameter, SharedWeightParameter)
-                    )
-                    and not getattr(old_param, "requantization_source", False)
-                ):
-                    obj.__class__ = old_param.__class__
-                    obj.__dict__ = old_param.__dict__.copy()
+                if old_param is not None:
+                    _copy_meta_param_attrs(old_param, obj)
             module.register_parameter(leaf, obj)
         else:
             obj = tensor
+            if (ckpt := getattr(old_buffer, "_ckpt", None)) is not None:
+                obj._ckpt = ckpt
             module.register_buffer(leaf, obj, persistent=persistent)
         registered[name] = obj
 
@@ -625,9 +641,14 @@ def _materialize_remaining_meta_tensors(model: nn.Module, device: torch.device) 
                     module_name,
                     leaf,
                 )
-                module._parameters[leaf] = nn.Parameter(
+                new_param = nn.Parameter(
                     torch.empty_like(param, device=device), requires_grad=False
                 )
+                _copy_meta_param_attrs(param, new_param)
+                module._parameters[leaf] = new_param
         for leaf, buffer in list(module._buffers.items()):
             if buffer is not None and buffer.device.type == "meta":
-                module._buffers[leaf] = torch.empty_like(buffer, device=device)
+                new_buffer = torch.empty_like(buffer, device=device)
+                if (ckpt := getattr(buffer, "_ckpt", None)) is not None:
+                    new_buffer._ckpt = ckpt
+                module._buffers[leaf] = new_buffer

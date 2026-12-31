@@ -2295,17 +2295,23 @@ def test_engine_model_share_sleep_reload_e2e(vllm_runner, monkeypatch, tmp_path)
             },
         ) as llm,
     ):
+        from vllm.model_executor.model_loader.reload.direct import reloads_directly
+
         before = llm.generate(prompts, sampling_params)
         orig_ptrs = llm.apply_model(_model_param_ptrs)
+        assert all(llm.apply_model(reloads_directly))
 
         # 1. Peer online: in-place reload preserves VAs and CUDA graphs.
         _sleep_and_reload(llm)
+        assert all(llm.apply_model(reloads_directly))
         assert llm.apply_model(_model_param_ptrs) == orig_ptrs
         assert llm.generate(prompts, sampling_params) == before
 
-        # 2. Peer offline: fallback reloads meta-initialized model from disk.
+        # 2. Peer offline: fallback reloads meta-initialized model from disk
+        # through direct reload.
         peer._terminate_process_tree()
         _sleep_and_reload(llm)
+        assert all(llm.apply_model(reloads_directly))
         assert llm.apply_model(_model_param_ptrs) == orig_ptrs
         assert llm.generate(prompts, sampling_params) == before
 
@@ -2315,3 +2321,4 @@ def test_engine_model_share_sleep_reload_e2e(vllm_runner, monkeypatch, tmp_path)
     assert "; loading from disk" not in logs
     assert "in place from peer (mooncake)" in logs
     assert "; reloading from disk" in logs
+    assert "Direct reload does not support" not in logs
