@@ -4543,6 +4543,55 @@ def test_evict_blocks_removes_invalid_duplicates_from_index():
     assert not index._dup_ids
 
 
+def test_can_reset_prefix_cache_counts_deferred_refs_per_pool():
+    """Blocks with the same ID in different pools have independent owners."""
+    pool_a = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
+    pool_b = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
+    (blk_a,) = pool_a.get_new_blocks(1)
+    (blk_b,) = pool_b.get_new_blocks(1)
+    assert blk_a.block_id == blk_b.block_id
+    pool_a.touch([blk_a])
+
+    assert not pool_a.can_reset_prefix_cache([blk_a, blk_b])
+    assert pool_a.can_reset_prefix_cache([blk_a, blk_a, blk_b])
+
+
+def test_hisparse_reset_prefix_cache_atomic_across_pools():
+    """KVCacheCoordinator.reset_prefix_cache must not partially clear one pool
+    or emit AllBlocksCleared when another pool still has uncovered active refs.
+    """
+    manager = make_kv_cache_manager(
+        make_hisparse_kv_cache_config(32, 16),
+        max_model_len=128,
+        enable_caching=True,
+        hash_block_size=HISPARSE_BLOCK_SIZE,
+        enable_kv_cache_events=True,
+    )
+    tokens = list(range(4 * HISPARSE_BLOCK_SIZE))
+    req = make_request("r", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    assert _allocate_scheduled(manager, req, num_new_tokens=len(tokens)) is not None
+    _publish_hisparse_pages(manager)
+    deferred = manager.pop_blocks_for_free(req)
+    coordinator = get_hisparse_coordinator(manager)
+    assert coordinator.gpu_copies
+
+    # The host pool is checked first. A busy GPU pool must leave it intact.
+    extra = manager.block_pool.get_new_blocks(1)
+    manager.take_events()
+    assert not manager.reset_prefix_cache(deferred)
+    assert manager.take_events() == []
+    assert coordinator.gpu_copies
+    probe = make_request("probe", tokens + [999], HISPARSE_BLOCK_SIZE, sha256)
+    assert manager.get_computed_blocks(probe)[1] == len(tokens)
+
+    manager.free_blocks(extra)
+    assert manager.reset_prefix_cache(deferred)
+    assert manager.get_computed_blocks(probe)[1] == 0
+    assert not coordinator.gpu_copies
+    assert any(isinstance(e, AllBlocksCleared) for e in manager.take_events())
+    manager.free_blocks(deferred)
+
+
 def test_maybe_evict_cached_block():
     pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
     block_hash0 = make_block_hash_with_group_id(BlockHash(b"10"), 1000)

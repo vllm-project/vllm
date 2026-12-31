@@ -704,6 +704,10 @@ class RocmPlatform(Platform):
         return CuMemAllocator.get_instance()
 
     @classmethod
+    def get_vmm_driver_cls(cls) -> str | None:
+        return "vllm.utils.vmm_driver.HipVmmDriver"
+
+    @classmethod
     def is_pin_memory_available(cls) -> bool:
         if in_wsl():
             version = _get_wsl_kernel_version()
