@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """FlashInfer autotune cache helpers."""
 
+import functools
 import hashlib
 import json
 import os
@@ -436,6 +437,8 @@ def merge_flashinfer_autotune_configs(
         if isinstance(cfg_records, dict):
             for namespace, ns_records in cfg_records.items():
                 if isinstance(ns_records, dict):
+                    if not ns_records:
+                        continue
                     merged_ns = records.setdefault(namespace, {})
                     if isinstance(merged_ns, dict):
                         for rk, rv in ns_records.items():
@@ -466,11 +469,47 @@ def merge_flashinfer_autotune_configs(
     return merged
 
 
+@functools.cache
+def _get_solo_flashinfer_autotune_group(_pid: int) -> Any:
+    from datetime import timedelta
+
+    from torch.distributed import HashStore, PrefixStore
+
+    from vllm.distributed.utils import init_gloo_process_group
+
+    return init_gloo_process_group(
+        PrefixStore("flashinfer_autotune_solo", HashStore()),
+        group_rank=0,
+        group_size=1,
+        timeout=timedelta(seconds=60),
+    )
+
+
+def get_solo_flashinfer_autotune_group() -> Any:
+    """Return a cached rank-local size-1 Gloo ProcessGroup for sharded tuning.
+
+    Using a singleton Gloo group instead of `None` keeps FlashInfer's
+    group-mode per-tactic OOM handling (`autotuner.py:3786`, skipping only
+    the OOMing tactic rather than early-returning from the op) and
+    `cake_group_tuning()` parity without cross-rank sync or world-wide
+    `new_group()` collectives (safe under asymmetric PP stages). Keyed by
+    PID so forked child processes never reuse a parent's Gloo group.
+    """
+    return _get_solo_flashinfer_autotune_group(os.getpid())
+
+
 def merge_sharded_flashinfer_autotune_configs(
     tuner: Any,
     tune_group: "GroupCoordinator",
-) -> bool:
-    """Gather each rank's sharded autotune results and load the merged table."""
+) -> bool | None:
+    """Gather each rank's sharded autotune results and load the merged table.
+
+    Returns:
+        `True` if merged entries were loaded unanimously across `tune_group`,
+        `None` if no rank produced any entries (nothing to merge or retry), or
+        `False` if loading the merged table failed on at least one rank.
+
+    """
     import torch
 
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -492,7 +531,7 @@ def merge_sharded_flashinfer_autotune_configs(
             merged.get("_records")
         )
         if not has_entries:
-            return False
+            return None
 
         merged_path = Path(tmp_dir) / "merged.json"
         merged_path.write_text(json.dumps(merged, indent=2))

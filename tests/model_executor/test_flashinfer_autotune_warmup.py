@@ -377,6 +377,10 @@ def test_flashinfer_autotune_lifecycle(
         out[:] = [value] * world_size
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    solo_group = object()
+    monkeypatch.setattr(
+        warmup, "get_solo_flashinfer_autotune_group", lambda: solo_group
+    )
     monkeypatch.setattr(warmup, "_run_flashinfer_autotune_dummy_runs", events.dummy)
     monkeypatch.setattr(warmup, "replayssm_autotune_warmup", events.replayssm)
     monkeypatch.setattr(warmup, "_autotune_kimi_k3_kda_qkvg", events.kimi)
@@ -419,7 +423,7 @@ def test_flashinfer_autotune_lifecycle(
         warmup_calls.insert(0, ("dummy", runner, dummy_kwargs))
     for name, arg, kwargs in warmup_calls:
         if name == "dummy" and sharded_dummy:
-            expected.append(call.set_group(None))
+            expected.append(call.set_group(solo_group))
         expected.append(getattr(call, name)(arg, **kwargs))
         if name == "dummy" and sharded_dummy:
             expected.append(call.set_group(world.cpu_group))
@@ -1535,6 +1539,10 @@ def test_flashinfer_autotune_sharded_end_to_end_merge_and_warm_reload(
     )
     monkeypatch.setattr(parallel_state, "get_node_count", lambda: 1)
     monkeypatch.setattr(torch.distributed, "all_gather_object", fake_all_gather)
+    solo_group = object()
+    monkeypatch.setattr(
+        warmup, "get_solo_flashinfer_autotune_group", lambda: solo_group
+    )
     monkeypatch.setattr(
         warmup,
         "resolve_rank_flashinfer_autotune_file",
@@ -1568,20 +1576,19 @@ def test_flashinfer_autotune_sharded_end_to_end_merge_and_warm_reload(
         runner._dummy_run.side_effect = dummy_run
         flashinfer_autotune(runner)
 
-    # Cold run: sharded tuning + merge + post-merge verification pass + save.
+    # Cold run: single sharded pass with solo group + merge + save (no 2nd pass).
     with ThreadPoolExecutor(max_workers=world_size) as pool:
         list(pool.map(run_rank, range(world_size)))
 
     expected_buckets = [1, 2, 4, 8, 16, 32, 64, 128]
     for stage in range(pp):
         stage_ranks = range(stage * tp, (stage + 1) * tp)
-        expected_group = world_sync if pp == 1 else tp_syncs[stage]
         stage_tuned = [b for r in stage_ranks for b in tuned_buckets_by_rank[r]]
-        # Each bucket in the stage was tuned by exactly one rank (0 re-profiles
-        # during the post-merge unsharded verification pass).
+        # Each bucket in the stage was tuned by exactly one rank.
         assert sorted(stage_tuned) == expected_buckets
-        # Sharded pass disables per-tactic group; post-merge pass restores it.
-        assert all(active_groups[r] == [None, expected_group] for r in stage_ranks)
+        # Sharded pass uses the rank-local solo Gloo group and runs only once.
+        assert all(active_groups[r] == [solo_group] for r in stage_ranks)
+        assert all(dummy_run_counts[r] == 1 for r in stage_ranks)
         # Every rank persisted an identical, complete merged config file.
         saved_texts = [
             (tmp_path / f"autotune_dp0_rank{r}.json").read_text() for r in stage_ranks
@@ -1678,6 +1685,7 @@ def test_merge_ignores_underscore_meta_keys(monkeypatch):
                     {
                         "_metadata": {"v": 1},
                         "_generation": "empty_sha256",
+                        "_records": {"empty_ns": {}},
                         "_schema": 2,
                     }
                 )
@@ -1697,18 +1705,43 @@ def test_merge_ignores_underscore_meta_keys(monkeypatch):
         out[:] = [obj, obj]
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", fake_gather)
-    assert merge_sharded_flashinfer_autotune_configs(tuner, group) is False
+    assert merge_sharded_flashinfer_autotune_configs(tuner, group) is None
     assert tuner.load_called is False
 
 
-def test_flashinfer_autotune_sharded_oom_recovery_and_multi_pass(monkeypatch, tmp_path):
-    """Verify two invariants on sharded multi-pass runs:
-    1. Stride sharding keeps buckets on the same rank across pass 1 and pass 2
-       so pass 2 reuses pass 1's in-memory configs without an intermediate merge.
-    2. If a rank bails out early on OOM during the sharded pass (group=None),
-       the post-merge unsharded pass (group restored) fills only the missing
-       buckets in lockstep while skipping all already-cached buckets.
-    """
+def test_get_solo_flashinfer_autotune_group_supports_flashinfer_collectives():
+    """The cached size-1 Gloo group works with FlashInfer's dist collectives."""
+    import torch.distributed as dist
+    from torch.distributed.distributed_c10d import _get_object_coll_device
+
+    from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+        get_solo_flashinfer_autotune_group,
+    )
+
+    pg = get_solo_flashinfer_autotune_group()
+    assert get_solo_flashinfer_autotune_group() is pg
+    assert _get_object_coll_device(pg) == "cpu"
+    assert dist.get_world_size(pg) == 1
+
+    agreement = torch.tensor([0, 7, -7], dtype=torch.int32)
+    dist.all_reduce(agreement, op=dist.ReduceOp.MAX, group=pg)
+    assert agreement.tolist() == [0, 7, -7]
+
+    timing = torch.tensor([1.5], dtype=torch.float64)
+    dist.all_reduce(timing, op=dist.ReduceOp.SUM, group=pg)
+    assert timing.item() / dist.get_world_size(pg) == 1.5
+
+    gathered: list[Any] = [None]
+    dist.all_gather_object(gathered, {"tactic": 1}, group=pg)
+    assert gathered == [{"tactic": 1}]
+
+
+@pytest.mark.parametrize("scenario", ["empty_model", "failed_merge"])
+def test_flashinfer_autotune_sharded_empty_vs_failed_merge_fallback(
+    monkeypatch, tmp_path, scenario
+):
+    """Empty models (nothing tuned) must not run a second forward pass, while a
+    failed merged-table load falls back to an unsharded pass with `tune_group`."""
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
@@ -1744,48 +1777,42 @@ def test_flashinfer_autotune_sharded_oom_recovery_and_multi_pass(monkeypatch, tm
             return _View()
 
     world_sync = _SyncGroup()
+    solo_group = object()
 
-    class _TwoLayerTuner:
-        def __init__(self) -> None:
-            self.file_configs: dict[str, Any] = {}
-            self.profiling_cache: dict[str, Any] = {}
+    class _Tuner:
+        def __init__(self, *, reject_first_load: bool) -> None:
+            self.data: dict[str, Any] = {}
             self._dirty = False
+            self._reject_first_load = reject_first_load
 
         def clear_cache(self) -> None:
-            self.file_configs.clear()
-            self.profiling_cache.clear()
+            self.data.clear()
             self._dirty = False
 
-        def has_entry(self, key: str) -> bool:
-            return key in self.profiling_cache or key in self.file_configs
-
-        def record(self, key: str, value: Any) -> None:
-            self.profiling_cache[key] = value
-            self._dirty = True
-
         def save_configs(self, path: str) -> None:
-            merged = {**self.file_configs, **self.profiling_cache}
             payload = {
                 "_metadata": {"gpu": "H100"},
                 "_generation": "gen_hash",
-                **merged,
+                **self.data,
             }
             Path(path).write_text(json.dumps(payload, indent=2))
 
         def load_configs(self, path: str) -> bool:
+            if self._reject_first_load:
+                self._reject_first_load = False
+                return False
             raw = json.loads(Path(path).read_text())
-            self.file_configs = {k: v for k, v in raw.items() if not k.startswith("_")}
+            self.data = {k: v for k, v in raw.items() if not k.startswith("_")}
             self._dirty = False
             return True
 
-    tuners = {r: _TwoLayerTuner() for r in range(world_size)}
+    tuners = {
+        r: _Tuner(reject_first_load=(scenario == "failed_merge" and r == 1))
+        for r in range(world_size)
+    }
+    active_groups: dict[int, list[Any]] = {r: [] for r in range(world_size)}
     current_buckets: dict[int, tuple[int, ...]] = {}
-    pass1_buckets = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192)
-    pass2_buckets = (1, 2, 4, 8, 16, 32, 64, 128)
-    pass2_base_reprofiles: list[tuple[int, int]] = []
-    pass2_deferred_profiles: list[int] = []
-    post_merge_filled: dict[int, list[int]] = {r: [] for r in range(world_size)}
-    lock = threading.Lock()
+    all_buckets = (1, 2, 4, 8, 16, 32, 64, 128)
 
     @contextmanager
     def fake_autotune(*, tune_mode: bool = True, tuning_buckets=None, **kwargs):
@@ -1821,7 +1848,7 @@ def test_flashinfer_autotune_sharded_oom_recovery_and_multi_pass(monkeypatch, tm
     monkeypatch.setattr(
         fi_utils,
         "flashinfer_get_hybrid_num_tokens_buckets",
-        lambda max_m: pass1_buckets if max_m == 8192 else pass2_buckets,
+        lambda _max_m: all_buckets,
     )
     monkeypatch.setattr(
         parallel_state, "get_world_group", lambda: world_sync.view(tls.rank)
@@ -1839,13 +1866,16 @@ def test_flashinfer_autotune_sharded_oom_recovery_and_multi_pass(monkeypatch, tm
         lambda out, obj, *, group: world_sync.view(tls.rank).gather(out, obj),
     )
     monkeypatch.setattr(
+        warmup, "get_solo_flashinfer_autotune_group", lambda: solo_group
+    )
+    monkeypatch.setattr(
         warmup,
         "resolve_rank_flashinfer_autotune_file",
         lambda _runner: tmp_path / f"autotune_dp0_rank{tls.rank}.json",
     )
     monkeypatch.setattr(warmup, "flashinfer_autotune_skip_ops", lambda _runner: None)
     monkeypatch.setattr(
-        warmup, "_flashinfer_autotune_token_counts", lambda _runner: (8192, 128)
+        warmup, "_flashinfer_autotune_token_counts", lambda _runner: (128,)
     )
     monkeypatch.setattr(warmup, "replayssm_autotune_warmup", lambda _runner: None)
     monkeypatch.setattr(warmup, "_autotune_kimi_k3_kda_qkvg", lambda _model: None)
@@ -1855,30 +1885,13 @@ def test_flashinfer_autotune_sharded_oom_recovery_and_multi_pass(monkeypatch, tm
         tls.autotune_group = None
         runner = _make_runner([])
 
-        def dummy_run(*, num_tokens, **kwargs):
-            tuner = tuners[rank]
-            in_sharded_pass = tls.autotune_group is None
+        def dummy_run(**kwargs):
+            active_groups[rank].append(tls.autotune_group)
+            if scenario == "empty_model":
+                return
             for b in current_buckets[rank]:
-                base_key = f"('base_op', 'RunnerA', (({b},),))"
-                if not tuner.has_entry(base_key):
-                    # Simulate FlashInfer's group=None early-return on OOM
-                    # for rank 1 at M=512 (leaving M=512 and M=8192 untuned).
-                    if in_sharded_pass and rank == 1 and b >= 512:
-                        break
-                    if in_sharded_pass and num_tokens == 128:
-                        with lock:
-                            pass2_base_reprofiles.append((rank, b))
-                    if not in_sharded_pass:
-                        post_merge_filled[rank].append(b)
-                    tuner.record(base_key, ["RunnerA", b])
-            if num_tokens == 128:
-                for b in current_buckets[rank]:
-                    def_key = f"('deferred_moe', 'RunnerB', (({b},),))"
-                    if not tuner.has_entry(def_key):
-                        if in_sharded_pass:
-                            with lock:
-                                pass2_deferred_profiles.append(b)
-                        tuner.record(def_key, ["RunnerB", b])
+                tuners[rank].data[f"op_m{b}"] = ["RunnerA", b]
+                tuners[rank]._dirty = True
 
         runner._dummy_run.side_effect = dummy_run
         flashinfer_autotune(runner)
@@ -1886,23 +1899,27 @@ def test_flashinfer_autotune_sharded_oom_recovery_and_multi_pass(monkeypatch, tm
     with ThreadPoolExecutor(max_workers=world_size) as pool:
         list(pool.map(run_rank, range(world_size)))
 
-    # Stride sharding kept pass-2 buckets on their pass-1 rank (0 re-profiles).
-    assert pass2_base_reprofiles == []
-    # Deferred-MoE ops in pass 2 were sharded cleanly (each bucket tuned once).
-    assert sorted(pass2_deferred_profiles) == list(pass2_buckets)
-    # Post-merge unsharded pass (group restored) filled ONLY the two buckets
-    # rank 1 bailed out on (512, 8192) across every rank in lockstep.
-    assert all(post_merge_filled[r] == [512, 8192] for r in range(world_size))
-    # Every rank persisted the complete, byte-identical union of all configs.
-    saved_texts = [
-        (tmp_path / f"autotune_dp0_rank{r}.json").read_text() for r in range(world_size)
-    ]
-    assert len(set(saved_texts)) == 1
-    saved = json.loads(saved_texts[0])
-    assert {k for k in saved if not k.startswith("_")} == (
-        {f"('base_op', 'RunnerA', (({b},),))" for b in pass1_buckets}
-        | {f"('deferred_moe', 'RunnerB', (({b},),))" for b in pass2_buckets}
-    )
+    if scenario == "empty_model":
+        # Only one forward pass; no fallback pass and no empty cache files.
+        assert all(active_groups[r] == [solo_group] for r in range(world_size))
+        assert all(
+            not (tmp_path / f"autotune_dp0_rank{r}.json").exists()
+            for r in range(world_size)
+        )
+    else:
+        # Failed merge triggers one unsharded fallback pass with `world_sync`.
+        assert all(
+            active_groups[r] == [solo_group, world_sync] for r in range(world_size)
+        )
+        saved_texts = [
+            (tmp_path / f"autotune_dp0_rank{r}.json").read_text()
+            for r in range(world_size)
+        ]
+        assert len(set(saved_texts)) == 1
+        saved = json.loads(saved_texts[0])
+        assert {k for k in saved if not k.startswith("_")} == {
+            f"op_m{b}" for b in all_buckets
+        }
 
 
 def test_can_shard_checks_draft_model_shape_digest(monkeypatch):

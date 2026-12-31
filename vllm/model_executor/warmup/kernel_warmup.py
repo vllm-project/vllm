@@ -28,6 +28,7 @@ from vllm.model_executor.warmup.flashinfer_autotune_cache import (
     can_shard_flashinfer_autotune,
     flashinfer_autotune_skip_ops,
     get_flashinfer_mm_encoder_autotune_config,
+    get_solo_flashinfer_autotune_group,
     linear_kernels,
     merge_sharded_flashinfer_autotune_configs,
     resolve_flashinfer_autotune_v2_root,
@@ -660,11 +661,12 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
     so each stage's TP group tunes separately with its own cache file;
     otherwise the world group tunes together. On FlashInfer >= 0.7.6 with
     homogeneous ranks in the tuning group, legacy-cache dummy runs stride-shard
-    token buckets across ranks (with per-tactic reduction temporarily disabled),
-    merge and reload the combined table across the tuning group, and run one
-    unsharded pass with the tuning group restored to fill any sizes skipped on
-    OOM before saving per-rank files. Otherwise, per-tactic timings are
-    averaged over the tuning group so all ranks select the same tactic.
+    token buckets across ranks using a rank-local size-1 Gloo group (keeping
+    group-mode per-tactic OOM skipping without cross-rank sync), then merge
+    and reload the combined table across the tuning group before saving
+    per-rank files (falling back to an unsharded pass only if loading the
+    merged table fails). Otherwise, per-tactic timings are averaged over the
+    tuning group so all ranks select the same tactic.
 
     Legacy results are persisted per rank: older FlashInfer keyed MoE entries
     by tp/ep rank (`MoERunner.get_cache_key_extras`), so one rank's file only
@@ -742,21 +744,22 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
                 if not use_autotune_v2 and can_shard_flashinfer_autotune(
                     runner, tune_group
                 ):
-                    set_autotune_process_group(None)
+                    set_autotune_process_group(get_solo_flashinfer_autotune_group())
                     try:
                         _run_flashinfer_autotune_dummy_runs(
                             runner, skip_attn=skip_attn, shard_group=tune_group
                         )
                     finally:
                         set_autotune_process_group(group)
-                    sharded_merged = merge_sharded_flashinfer_autotune_configs(
+                    merge_status = merge_sharded_flashinfer_autotune_configs(
                         tuner, tune_group
                     )
-                    # Run one unsharded pass with `tune_group` restored: cached
-                    # buckets are skipped, while any sizes left untuned after
-                    # an OOM early-return (when no process group was set) are
-                    # filled in lockstep.
-                    _run_flashinfer_autotune_dummy_runs(runner, skip_attn=skip_attn)
+                    if merge_status is True:
+                        sharded_merged = True
+                    elif merge_status is False:
+                        # Merged table failed to load on at least one rank;
+                        # fall back to an unsharded pass with `tune_group`.
+                        _run_flashinfer_autotune_dummy_runs(runner, skip_attn=skip_attn)
                 else:
                     _run_flashinfer_autotune_dummy_runs(runner, skip_attn=skip_attn)
                 _run_flashinfer_autotune_mm_encoder(runner)
