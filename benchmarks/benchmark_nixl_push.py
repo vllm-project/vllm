@@ -23,10 +23,12 @@ def profile_writer(worker):
     put = inbox.put
     take = worker._handle_finished_blocks
     submit = worker._xfer_blocks
+    poll = worker.nixl_wrapper.check_xfer_state
     telemetry = worker._try_get_xfer_telemetry
     queued = {}
     taken = {}
     posted = {}
+    first_poll = {}
     samples = []
     submit_ns = 0
 
@@ -51,19 +53,25 @@ def profile_writer(worker):
         submit_ns += end - start
         return handle
 
+    def check(handle):
+        if handle not in first_poll:
+            first_poll[handle] = perf_counter_ns()
+        return poll(handle)
+
     def complete(handle):
         # The engine reads telemetry immediately after observing DONE.
         done = perf_counter_ns()
         data = telemetry(handle)
         post_us = data.postDuration if data is not None else None
         times, other_ns = posted.pop(handle)
-        samples.append(((*times, done), other_ns, post_us))
+        samples.append(((*times, first_poll.pop(handle), done), other_ns, post_us))
         return data
 
     with (
         patch.object(inbox, "put", enqueue),
         patch.object(worker, "_handle_finished_blocks", dequeue),
         patch.object(worker, "_xfer_blocks", write),
+        patch.object(worker.nixl_wrapper, "check_xfer_state", check),
         patch.object(worker, "_try_get_xfer_telemetry", complete),
     ):
         yield samples
@@ -80,8 +88,17 @@ def report(n, elapsed, samples, iters):
         raise RuntimeError(f"Expected {total} WRITEs, observed {len(samples)}")
     times, other_ns, post_us = zip(*samples)
     durations_us = np.diff(times, axis=1).T / 1000
-    stages = ("queue", "dequeue to submit", "submit", "observed completion")
+    stages = (
+        "queue",
+        "dequeue to submit",
+        "submit",
+        "return to first poll",
+        "first poll to DONE",
+    )
     metrics = dict(zip(stages, durations_us))
+    metrics["observed completion"] = (
+        metrics["return to first poll"] + metrics["first poll to DONE"]
+    )
     if None not in post_us:
         metrics["NIXL post"] = post_us
     for stage, values in metrics.items():

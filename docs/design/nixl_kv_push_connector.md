@@ -174,9 +174,13 @@ is disabled. The benchmark reports producer-side p50 and p95 in microseconds.
 | `queue` | Time finished blocks spend in the writer's inbox. |
 | `dequeue to submit` | Time between dequeue and `_xfer_blocks`, including any wait for `PUSH_REG` or a handshake. |
 | `submit` | Time in `_xfer_blocks` setting up descriptors, preparing and posting the WRITE. |
-| `observed completion` | Time from the return of `_xfer_blocks` to the first engine poll that reports `DONE`. |
+| `return to first poll` | Time from the return of `_xfer_blocks` to the start of the first status check. |
+| `first poll to DONE` | Time from that check to observing `DONE`, including any waits between polls. |
+| `observed completion` | Sum of the two intervals for each WRITE, before computing percentiles. |
 | `NIXL post` | NIXL's own post time within `submit`, if telemetry is available. |
 
+The transfer may finish before the first poll. A long `observed completion`
+can therefore reflect a delay in polling, even on a fast link.
 The benchmark also reports the share of total `dequeue to submit` time spent
 submitting other WRITEs. Use `--no-profile` for a throughput-only run.
 
