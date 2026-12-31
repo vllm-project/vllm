@@ -136,6 +136,8 @@ def _sink_epilogue_kernel(
     T,
     stride_raw_0,
     stride_gamma_0,
+    stride_alpha,
+    stride_ratio,
     F: tl.constexpr,
     S: tl.constexpr,
     BLOCK_F: tl.constexpr,
@@ -150,8 +152,10 @@ def _sink_epilogue_kernel(
     base = pid_t * stride_raw_0 + s * 2 * F
     gate = tl.load(raw_ptr + base + 2 * offs_f).to(tl.float32)
     up = tl.load(raw_ptr + base + 2 * offs_f + 1).to(tl.float32)
-    alpha = tl.load(alpha_ptr + s)
-    weight = tl.load(gamma_ptr + pid_t * stride_gamma_0 + s) * tl.load(ratio_ptr + s)
+    alpha = tl.load(alpha_ptr + s * stride_alpha)
+    weight = tl.load(gamma_ptr + pid_t * stride_gamma_0 + s) * tl.load(
+        ratio_ptr + s * stride_ratio
+    )
 
     gate *= alpha
     up *= alpha
@@ -190,6 +194,8 @@ def sink_silu_mul_epilogue(
         tokens,
         raw.stride(0),
         gammas.stride(0),
+        alphas.stride(0),
+        ratios.stride(0),
         F=f,
         S=n_experts,
         BLOCK_F=block_f,

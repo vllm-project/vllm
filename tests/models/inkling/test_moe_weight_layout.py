@@ -251,3 +251,22 @@ def test_sink_packed_weight_forward_matches_expert_sum(monkeypatch) -> None:
     hidden = (hidden * raw[:, :, 1::2] * gammas[:, :, None]).to(torch.bfloat16)
     expected = torch.einsum("tef,edf->td", hidden, w2[:, :, 4:].to("cuda"))
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("backend", ["amd", "nvidia"])
+def test_sink_epilogue_strided_expert_scales(backend):
+    if backend == "amd":
+        from vllm.models.inkling.amd.ops import sink_silu_mul_epilogue
+    else:
+        from vllm.models.inkling.nvidia.ops import sink_silu_mul_epilogue
+
+    raw = torch.linspace(-2, 2, 96, device="cuda").view(2, 48)
+    gammas = torch.linspace(0.1, 0.9, 6, device="cuda").view(2, 3)
+    alphas = torch.arange(6, device="cuda", dtype=torch.float32)[1::2]
+    ratios = torch.arange(9, device="cuda", dtype=torch.float32)[2::3]
+
+    actual = sink_silu_mul_epilogue(raw, alphas, gammas, ratios, 3, raw.dtype)
+    scaled = raw.view(2, 3, 8, 2) * alphas[:, None, None]
+    gate, up = scaled.unbind(-1)
+    expected = torch.nn.functional.silu(gate) * up * (gammas * ratios).unsqueeze(-1)
+    torch.testing.assert_close(actual, expected.flatten(1))
