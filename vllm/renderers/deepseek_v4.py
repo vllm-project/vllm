@@ -15,7 +15,8 @@ from .base import SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 from .hf import BaseHfRenderer
 from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
-from .params import EMPTY_MM_PARAMS, ChatParams, MMParams
+from .params import ChatParams
+from .prefix_token_cache import PrefixTokenCache
 
 _FIM_BEGIN = "<｜fim▁begin｜>"
 _FIM_HOLE = "<｜fim▁hole｜>"
@@ -115,6 +116,18 @@ class DeepseekV4Renderer(BaseHfRenderer[DeepseekV4Tokenizer]):
 
 
 class DeepseekV41Renderer(DeepseekV4Renderer):
+    def __init__(
+        self,
+        config: VllmConfig,
+        tokenizer: DeepseekV4Tokenizer | None,
+    ) -> None:
+        super().__init__(config, tokenizer)
+        # The next turn of a long conversation reuses this turn's ids.
+        if self.tokenizer is not None:
+            self._prefix_token_cache = PrefixTokenCache.maybe_create(
+                self.tokenizer, self.model_config.renderer_prefix_token_cache_tokens
+            )
+
     def continues_chat_message(
         self, messages: list[ChatCompletionMessageParam], params: ChatParams
     ) -> bool:
@@ -128,6 +141,7 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
     def _apply_chat_template(self, *args, **kwargs):
         image_order: list[int] = []
         kwargs["image_order"] = image_order
+        kwargs["prefix_token_cache"] = self._prefix_token_cache
         # A caller's tokenize=False would return text that the engine tokenizes
         # again, making reserved tokens in client text special.
         kwargs["tokenize"] = True
