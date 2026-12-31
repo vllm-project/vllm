@@ -225,9 +225,7 @@ class Phi4MiniJsonToolParser(ToolParser):
             arguments = call.get("arguments", call.get("parameters"))
             current.append({"name": name, "arguments": arguments or {}})
             sent = self.streamed_args_for_tool[index]
-            arguments_json = json.dumps(
-                {} if arguments is None else arguments, ensure_ascii=False
-            )
+            arguments_json = _dump_arguments(arguments)
             if index < len(calls) - 1 or array_closed:
                 sendable = arguments_json
             else:
@@ -240,7 +238,10 @@ class Phi4MiniJsonToolParser(ToolParser):
                     # Equal texts only differ by the closers the partial parser
                     # added, so nothing is known to be final yet.
                     if before_json != arguments_json:
-                        sendable = find_common_prefix(before_json, arguments_json)
+                        sendable = find_common_prefix(
+                            find_common_prefix(before_json, arguments_json),
+                            self._settled_arguments_json(array_text, index),
+                        )
             if len(sendable) > len(sent) and sendable.startswith(sent):
                 diff = sendable[len(sent) :]
                 self.streamed_args_for_tool[index] += diff
@@ -254,11 +255,27 @@ class Phi4MiniJsonToolParser(ToolParser):
 
     def _complete_name(self, array_text: str, index: int) -> str | None:
         """Return the name of call `index` once its closing quote has arrived."""
+        call = self._partial_call(array_text, index, Allow.ALL & ~Allow.STR)
+        return call.get("name") if call else None
+
+    def _settled_arguments_json(self, array_text: str, index: int) -> str:
+        """Return the arguments of call `index` without a number that may still grow."""
+        call = self._partial_call(array_text, index, Allow.ALL & ~Allow.NUM)
+        if not call:
+            return ""
+        return _dump_arguments(call.get("arguments", call.get("parameters")))
+
+    @staticmethod
+    def _partial_call(array_text: str, index: int, flags: Allow) -> dict | None:
         try:
-            calls, _ = partial_json_loads(array_text, Allow.ALL & ~Allow.STR)
+            calls, _ = partial_json_loads(array_text, flags)
         except (partial_json_parser.core.exceptions.MalformedJSON, ValueError):
             return None
         if not isinstance(calls, list) or index >= len(calls):
             return None
         call = calls[index]
-        return call.get("name") if isinstance(call, dict) else None
+        return call if isinstance(call, dict) else None
+
+
+def _dump_arguments(arguments: Any) -> str:
+    return json.dumps({} if arguments is None else arguments, ensure_ascii=False)
