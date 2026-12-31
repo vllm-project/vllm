@@ -40,7 +40,11 @@ from vllm.v1.kv_offload.cpu.hints import (
 )
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
-from vllm.v1.kv_offload.cpu.retention import HintKeyOutcomes, RetentionLeases
+from vllm.v1.kv_offload.cpu.retention import (
+    _NO_HINT_KEY_OUTCOMES,
+    HintKeyOutcomes,
+    RetentionLeases,
+)
 from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
@@ -123,6 +127,10 @@ class CPUOffloadingManager(OffloadingManager):
         # Chunks a fatal store may still write to. They are out of the pool and
         # never reused; a cache reset must not recycle their ids.
         self._quarantined_chunk_ids: set[int] = set()
+        # Chunks of transfers still in flight at a cache reset, grouped by
+        # reset_id and mapped from physical chunk_id to OffloadKey so
+        # on_reset_flushed() quarantines only fatal keys from that reset.
+        self._reset_held_chunks: dict[int, dict[int, OffloadKey]] = {}
 
         self.store_threshold: int = store_threshold
         self.max_tracker_size: int = max_tracker_size
@@ -224,6 +232,21 @@ class CPUOffloadingManager(OffloadingManager):
                 num_slots -= chunk.num_slots
         return chunks
 
+    def _evict(
+        self, num_slots: int, protected: set[OffloadKey]
+    ) -> list[tuple[OffloadKey, ChunkStatus]] | None:
+        """Evict demoted chunks first, then the ones that the policy picks."""
+        demoted = self._get_demoted(num_slots, protected)
+        num_slots -= sum(chunk.num_slots for chunk in demoted.values())
+        evicted = self._policy.evict(
+            max(0, num_slots), protected.union(demoted) if demoted else protected
+        )
+        if evicted is None:
+            return None
+        for key in demoted:
+            self._policy.remove(key)
+        return [*demoted.items(), *evicted]
+
     def _free_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         self._demoted.pop(key, None)
         if self._retention.has_retained:
@@ -252,6 +275,8 @@ class CPUOffloadingManager(OffloadingManager):
             )
 
     def _count_hint_keys(self, action_type: str, outcomes: HintKeyOutcomes) -> None:
+        if outcomes is _NO_HINT_KEY_OUTCOMES:
+            return
         for outcome, count in zip(outcomes._fields, outcomes):
             if count:
                 self._chunk_stats.increase_counter(
@@ -461,10 +486,11 @@ class CPUOffloadingManager(OffloadingManager):
     @override
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
         self._finished_req_ids.pop(req_context.req_id, None)
-        state = self._get_request_cache_access(req_context)
         invalidations = self._retention.on_new_request(req_context)
-        if invalidations.invalidate_request and state.stored_chunks is None:
-            state.stored_chunks = {}
+        if invalidations.invalidate_request:
+            state = self._get_request_cache_access(req_context)
+            if state.stored_chunks is None:
+                state.stored_chunks = {}
         if invalidations.lease_keys:
             self._invalidate(
                 (key, self._policy.get(key)) for key in invalidations.lease_keys
@@ -627,6 +653,7 @@ class CPUOffloadingManager(OffloadingManager):
         allow_partial: bool = False,
         drain: bool = False,
         record_stored: bool = False,
+        extra_protected: Iterable[OffloadKey] = (),
     ) -> PrepareStoreOutput | None:
         if not isinstance(keys, list):
             keys = list(keys)
@@ -802,41 +829,44 @@ class CPUOffloadingManager(OffloadingManager):
                 return None
             # There is a still a chance for eviction failure as some of the
             # idle chunks might be in the protected list.
-            demoted = self._get_demoted(num_chunks_to_evict, protected)
-            num_demoted_slots = sum(chunk.num_slots for chunk in demoted.values())
-            evicted = self._policy.evict(
-                max(0, num_chunks_to_evict - num_demoted_slots),
-                protected.union(demoted) if demoted else protected,
-            )
+            extended = protected.union(extra_protected)
+            evicted = self._evict(num_chunks_to_evict, extended)
+            if evicted is None and len(extended) > len(protected):
+                # Evicting an extra protected chunk beats failing the write.
+                evicted = self._evict(num_chunks_to_evict, protected)
             if evicted is None:
                 return None
-            for key in demoted:
-                self._policy.remove(key)
-            evicted = [*demoted.items(), *evicted]
-
-            # cache-policy removes only idle chunks.
-            self._num_evictable_cache_chunks -= sum(c.num_slots for _, c in evicted)
-            assert self._num_evictable_cache_chunks >= 0
 
             now = monotonic()
+            lifetimes: list[float] = []
+            idle_times: list[float] = []
+            used_slots = unused_slots = 0
             for key, chunk in evicted:
-                self._chunk_stats.observe_histogram(
-                    CPUOffloadingMetrics.CPU_CHUNK_LIFETIME,
-                    now - chunk.ready_time,
-                    labelvalues=("eviction",),
-                )
+                lifetimes.append(now - chunk.ready_time)
                 if chunk.ever_used:
-                    self._chunk_stats.observe_histogram(
-                        CPUOffloadingMetrics.CPU_CHUNK_IDLE_BEFORE_EVICT,
-                        now - chunk.last_demand_time,
-                    )
-                self._chunk_stats.increase_counter(
-                    CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS,
-                    chunk.num_slots,
-                    labelvalues=("true" if chunk.ever_used else "false",),
-                )
+                    used_slots += chunk.num_slots
+                    idle_times.append(now - chunk.last_demand_time)
+                else:
+                    unused_slots += chunk.num_slots
                 self._free_chunk(key, chunk)
                 to_evict.append(key)
+
+            self._num_evictable_cache_chunks -= used_slots + unused_slots
+            assert self._num_evictable_cache_chunks >= 0
+
+            self._chunk_stats.observe_histogram_batch(
+                CPUOffloadingMetrics.CPU_CHUNK_LIFETIME,
+                lifetimes,
+                labelvalues=("eviction",),
+            )
+            evictions = CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS
+            if used_slots:
+                self._chunk_stats.observe_histogram_batch(
+                    CPUOffloadingMetrics.CPU_CHUNK_IDLE_BEFORE_EVICT, idle_times
+                )
+                self._chunk_stats.increase_counter(evictions, used_slots, ("true",))
+            if unused_slots:
+                self._chunk_stats.increase_counter(evictions, unused_slots, ("false",))
         self._add_removed_event(to_evict)
 
         chunks = self._allocate_chunks(keys_to_store)
@@ -960,7 +990,8 @@ class CPUOffloadingManager(OffloadingManager):
         self._release_commit_pins(req_context.req_id)
         state = self._finalize_request_access(req_context)
         if state is None:
-            self._retention.on_request_finished(req_context, frozenset())
+            outcomes = self._retention.on_request_finished(req_context, frozenset())
+            self._count_hint_keys(RETAIN_ACTION_TYPE, outcomes)
             return
         stored_chunks = state.stored_chunks
         # After policy finalization and all of the request's prepare_store calls.
@@ -1016,21 +1047,40 @@ class CPUOffloadingManager(OffloadingManager):
     def on_schedule_end(self, context: ScheduleEndContext) -> bool:
         # Only a live plan keeps its pins: a request waiting for device blocks
         # must not hold the cache, and its next commit re-pins what is left.
-        live = context.live_plan_req_ids
-        for req_id in [req_id for req_id in self._commit_pins if req_id not in live]:
-            self._release_commit_pins(req_id)
+        if self._commit_pins:
+            live = context.live_plan_req_ids
+            for req_id in [
+                req_id for req_id in self._commit_pins if req_id not in live
+            ]:
+                self._release_commit_pins(req_id)
         self._retention.sweep_expired()
         return False
 
     @override
-    def reset_cache(self) -> None:
+    def reset_cache(
+        self, flushed_keys: Collection[OffloadKey] = (), *, reset_id: int = 0
+    ) -> None:
         """Clear all cached chunks. Keep `counts`: it is admission history
         keyed by content, which a reset does not invalidate."""
+        # Hold chunks of transfers still in flight at the reset off the free
+        # list until on_reset_flushed(), so neither new stores nor promotions
+        # reuse them while workers may still read or write them. Keep any
+        # chunks already held from earlier unflushed resets.
+        if flushed_keys:
+            assert reset_id not in self._reset_held_chunks, (
+                f"Overlapping reset reused active reset_id {reset_id}"
+            )
+            held_for_reset: dict[int, OffloadKey] = {}
+            for key in flushed_keys:
+                chunk = self._policy.get(key)
+                assert chunk is not None, f"Flushed chunk {key!r} not found"
+                for slot_id in self._chunk_slots.get(chunk.chunk_id, (chunk.chunk_id,)):
+                    held_for_reset[slot_id] = key
+            self._reset_held_chunks[reset_id] = held_for_reset
+
         # Clear ALL chunks unconditionally. The scheduler's _stale_job_threshold
         # guarantees that complete_load / complete_store are never called for
-        # pre-reset jobs, so no lazy cleanup is needed. The scheduler also
-        # flushes in-flight load job IDs to the workers before any new stores
-        # can begin, preventing a cross-direction data race on reused offload chunk IDs.
+        # pre-reset jobs, so no lazy cleanup is needed.
         self._policy.clear()
         self._demoted.clear()
         self._request_accesses = {
@@ -1047,13 +1097,33 @@ class CPUOffloadingManager(OffloadingManager):
         self._num_evictable_cache_chunks = 0
         self._num_write_pending_chunks = 0
 
-        # Quarantined chunks stay allocated: a failed write may still touch them.
+        # Quarantined and reset-held slots stay out of the pool until safe.
         self._chunk_slots.clear()
+        held = set(self._quarantined_chunk_ids)
+        for chunks in self._reset_held_chunks.values():
+            held.update(chunks)
         self._free_list = [
             chunk_id
             for chunk_id in reversed(range(self._num_allocated_chunks))
-            if chunk_id not in self._quarantined_chunk_ids
+            if chunk_id not in held
         ]
+
+    @override
+    def on_reset_flushed(
+        self, fatal_keys: Collection[OffloadKey] = (), *, reset_id: int = 0
+    ) -> None:
+        reset_chunks = self._reset_held_chunks.pop(reset_id, None)
+        if not reset_chunks:
+            return
+        fatal = set(fatal_keys)
+        released: list[int] = []
+        for chunk_id, key in reset_chunks.items():
+            if key in fatal:
+                self._quarantined_chunk_ids.add(chunk_id)
+            else:
+                released.append(chunk_id)
+        if released:
+            self._free_list.extend(sorted(released, reverse=True))
 
     def quarantine_store(self, keys: Collection[OffloadKey]) -> None:
         """Fail pending writes without returning their chunks to the pool.
@@ -1123,10 +1193,12 @@ class CPUOffloadingManager(OffloadingManager):
     def get_stats(self) -> OffloadingStats | None:
         stats, self._chunk_stats = self._chunk_stats, OffloadingStats()
 
+        num_reset_held = sum(len(chunks) for chunks in self._reset_held_chunks.values())
         resident = (
             self._num_allocated_chunks
             - len(self._free_list)
             - len(self._quarantined_chunk_ids)
+            - num_reset_held
         )
         # Compute cache usage.
         num_used = resident - self._num_evictable_cache_chunks

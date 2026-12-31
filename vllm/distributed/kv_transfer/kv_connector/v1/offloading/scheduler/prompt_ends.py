@@ -8,7 +8,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state imp
     RequestOffloadState,
     SchedulerOffloadConfig,
 )
-from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_offload.base import (
     OffloadKey,
     get_offload_block_hash,
@@ -138,9 +137,8 @@ class PromptEnds:
         needed: dict[OffloadKey, int] = {}
         for key, position in chunks.items():
             group = self._window_groups[get_offload_group_idx(key)]
-            window = group.load_window_size_in_chunks(end)
-            assert window is not None
-            first_chunk = cdiv(end, group.tokens_per_chunk) - window
+            # The shortest request that resumes at `end` reads the most.
+            first_chunk = group.load_start_chunk(end, end)
             if position <= end and position > first_chunk * group.tokens_per_chunk:
                 needed[key] = position
         return needed
