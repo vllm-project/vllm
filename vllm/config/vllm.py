@@ -3691,8 +3691,8 @@ class VllmConfig:
             else self.kv_transfer_config.kv_cache_access()
         )
         unsupported = None
-        if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
-            unsupported = "it is only supported on CUDA, ROCm and XPU"
+        if current_platform.get_vmm_driver_cls() is None:
+            unsupported = "the current platform does not provide a VMM driver"
         elif cache_config.kv_cache_memory_bytes is not None:
             unsupported = (
                 "it sizes the KV cache from measured memory, which "
@@ -4370,10 +4370,24 @@ class VllmConfig:
             # cache), so KV connectors transfer it as usual.
             and not self.cache_config.use_kda_recoverssm
         ):
-            raise ValueError(
-                "--use-replayssm is incompatible with KV connectors "
-                "(P/D disaggregation, KV cache offload)"
+            from vllm.distributed.kv_transfer.kv_connector.factory import (
+                KVConnectorFactory,
             )
+
+            connector_cls = KVConnectorFactory.get_connector_class(
+                self.kv_transfer_config
+            )
+            if not connector_cls.supports_replayssm(self.kv_transfer_config):
+                hint = (
+                    " For --kv-offloading-size with the native backend, set "
+                    "VLLM_USE_SIMPLE_KV_OFFLOAD=1."
+                    if self.kv_transfer_config.has_connector("OffloadingConnector")
+                    else ""
+                )
+                raise ValueError(
+                    "--use-replayssm is not supported by KV connector "
+                    f"{self.kv_transfer_config.kv_connector}.{hint}"
+                )
         return self
 
 
