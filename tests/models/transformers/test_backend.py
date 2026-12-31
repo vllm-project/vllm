@@ -22,12 +22,15 @@ from transformers import (
     AutoModel,
     AutoModelForCausalLM,
     AutoModelForMultimodalLM,
+    GPTBigCodeConfig,
+    Phi3Config,
     PreTrainedConfig,
     core_model_loading,
 )
 from transformers.conversion_mapping import WeightConverter, WeightRenaming
 from transformers.utils.generic import is_flash_attention_requested
 
+from vllm import SamplingParams
 from vllm.config import (
     ModelConfig,
     ParallelConfig,
@@ -44,13 +47,17 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
 )
+from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
 from vllm.model_executor.model_loader.reload import (
     finish_reload,
     record_metadata_for_reloading,
     start_reload,
 )
 from vllm.model_executor.models.interfaces import SupportsMultiModal
-from vllm.model_executor.models.transformers import causal
+from vllm.model_executor.models.transformers import (
+    TransformersMultiModalForCausalLM,
+    causal,
+)
 from vllm.model_executor.models.transformers.base import Base
 from vllm.model_executor.models.transformers.causal import (
     _OpaqueBaseModel,
@@ -274,6 +281,194 @@ def test_output_head_lora(
     check_logprobs_close(
         outputs_0_lst=hf_outputs, outputs_1_lst=vllm_outputs, name_0="hf", name_1="vllm"
     )
+
+
+PACKED_QKV_KWARGS = dict(
+    hidden_size=128,
+    num_hidden_layers=2,
+    num_attention_heads=4,
+    vocab_size=1000,
+    pad_token_id=0,
+    bos_token_id=1,
+    eos_token_id=2,
+    # Large enough for the adapter to change the output
+    initializer_range=0.1,
+)
+
+
+PACKED_QKV_MODELS = [
+    # Sliced into q, k and v
+    pytest.param(
+        Phi3Config(
+            architectures=["Phi3ForCausalLM"],
+            num_key_value_heads=2,
+            intermediate_size=128,
+            **PACKED_QKV_KWARGS,
+        ),
+        "qkv_proj",
+        id="phi3",
+    ),
+    # Split into q, k and v
+    pytest.param(
+        GPTBigCodeConfig(
+            architectures=["GPTBigCodeForCausalLM"],
+            **PACKED_QKV_KWARGS,
+        ),
+        "c_attn",
+        id="gpt_bigcode",
+    ),
+]
+
+
+@pytest.mark.parametrize("config, target", PACKED_QKV_MODELS)
+def test_packed_qkv_lora(
+    vllm_runner: type[VllmRunner], tmp_path, config: PreTrainedConfig, target: str
+) -> None:
+    """An adapter on a projection that already packs q, k and v applies as in PEFT."""
+    from peft import LoraConfig, get_peft_model
+
+    # With this seed the top token leads by about 1 logit, so bfloat16 can't flip it
+    torch.manual_seed(352)
+    model = AutoModelForCausalLM.from_config(config, dtype=torch.float32).eval()
+    model.save_pretrained(tmp_path / "base")
+    prompt = list(range(10, 34))
+    inputs = torch.tensor([prompt])
+    with torch.no_grad():
+        base_token = model(inputs).logits[0, -1].argmax().item()
+        lora_config = LoraConfig(target_modules=[target], init_lora_weights=False)
+        peft_model = get_peft_model(model, lora_config).eval()
+        peft_token = peft_model(inputs).logits[0, -1].argmax().item()
+    assert peft_token != base_token
+    peft_model.save_pretrained(tmp_path / "lora")
+
+    with vllm_runner(
+        str(tmp_path / "base"),
+        model_impl="transformers",
+        dtype="bfloat16",
+        max_model_len=64,
+        enable_lora=True,
+        kv_cache_memory_bytes=2**26,
+        skip_tokenizer_init=True,
+    ) as vllm_model:
+        outputs = vllm_model.llm.generate(
+            {"prompt_token_ids": prompt},
+            SamplingParams(temperature=0, max_tokens=1, detokenize=False),
+            lora_request=LoRARequest(target, 1, str(tmp_path / "lora")),
+        )
+    assert list(outputs[0].outputs[0].token_ids) == [peft_token]
+
+
+@override_parallel_groups(SingleRankGroup())
+@pytest.mark.parametrize("config, target", PACKED_QKV_MODELS)
+def test_packed_qkv_quant_config(
+    tmp_path, config: PreTrainedConfig, target: str
+) -> None:
+    """Self-mapping packed qkv entries reach LoRA but not `quant_config`, so Quark
+    keeps a per-layer config for the projection."""
+    config.save_pretrained(tmp_path)
+    layer_quant = {"weight": {"dtype": "int8"}}
+    quant_config = QuarkConfig(
+        {
+            "exclude": ["re:.*"],
+            "global_quant_config": {"weight": {"dtype": "fp8_e4m3"}},
+            "layer_type_quant_config": {},
+            "layer_quant_config": {f"*{target}": layer_quant},
+        }
+    )
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            str(tmp_path),
+            model_impl="transformers",
+            dtype="bfloat16",
+            enforce_eager=True,
+            skip_tokenizer_init=True,
+        ),
+        quant_config=quant_config,
+    )
+    with set_current_vllm_config(vllm_config):
+        model = Base(vllm_config=vllm_config)
+
+    assert model.packed_modules_mapping == {target: [target]}
+    assert target not in quant_config.packed_modules_mapping
+    packed = next(
+        name
+        for name, module in model.named_modules()
+        if isinstance(module, QKVParallelLinear)
+    )
+    assert quant_config.get_layer_quant_config_from_name(packed) == layer_quant
+
+
+@override_parallel_groups(SingleRankGroup())
+def test_packed_qkv_tower_order(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A vision tower fused after the language model does not overwrite its
+    `packed_modules_mapping` entry when both share a module name."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import (
+        CLIPImageProcessor,
+        CLIPVisionConfig,
+        LlavaConfig,
+        LlavaProcessor,
+        TokenizersBackend,
+    )
+    from transformers.models.llava.modeling_llava import LlavaModel
+
+    orig_init = LlavaModel.__init__
+
+    def init_lm_first(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        self._modules["vision_tower"] = self._modules.pop("vision_tower")
+
+    monkeypatch.setattr(LlavaModel, "__init__", init_lm_first)
+
+    vocab = {"<pad>": 0, "<bos>": 1, "<eos>": 2, "<image>": 3}
+    tokenizer = TokenizersBackend(
+        tokenizer_object=Tokenizer(WordLevel(vocab, unk_token="<pad>")),
+        pad_token="<pad>",
+        bos_token="<bos>",
+        eos_token="<eos>",
+    )
+    config = LlavaConfig(
+        architectures=["LlavaForConditionalGeneration"],
+        vision_config=CLIPVisionConfig(
+            hidden_size=64,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            image_size=30,
+            patch_size=15,
+            projection_dim=64,
+        ),
+        text_config=Phi3Config(
+            num_key_value_heads=2,
+            intermediate_size=128,
+            **PACKED_QKV_KWARGS,
+        ),
+        image_token_index=vocab["<image>"],
+    )
+    config.save_pretrained(tmp_path)
+    LlavaProcessor(
+        image_processor=CLIPImageProcessor(size={"shortest_edge": 30}, crop_size=30),
+        tokenizer=tokenizer,
+        patch_size=15,
+        vision_feature_select_strategy="default",
+    ).save_pretrained(tmp_path)
+
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            str(tmp_path),
+            model_impl="transformers",
+            dtype="bfloat16",
+            enforce_eager=True,
+        ),
+    )
+    with set_current_vllm_config(vllm_config):
+        model = TransformersMultiModalForCausalLM(  # ty: ignore[abstract-class-instantiation]
+            vllm_config=vllm_config
+        )
+
+    assert count_modules(model.get_submodule("model.vision_tower"), QKVParallelLinear)
+    assert model.packed_modules_mapping["qkv_proj"] == ["qkv_proj"]
 
 
 @create_new_process_for_each_test("spawn")
