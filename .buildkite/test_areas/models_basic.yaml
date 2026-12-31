@@ -780,7 +780,6 @@ steps:
   - vllm/model_executor/models/qwen3_next.py
   - tests/models/qwen3_5/
   - vllm/v1/attention/backends/gdn_attn.py
-  - vllm/v1/worker/gpu/model_runner.py
   - tests/models/language/generation/test_hybrid.py
   working_dir: "/vllm-workspace/"
   commands:

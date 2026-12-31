@@ -595,7 +595,9 @@ def fi_chunk_gated_delta_rule(
     reads row `state_indices[i]` and writes its final state in place, to row
     `output_state_indices[i]` when given (then a read row of -1 is the zero
     state). Set `padded_varlen` when the QKV buffers span a graph bucket
-    and unused rows may be uninitialized.
+    and unused rows may be uninitialized; on SM90 this zeroes `q`, `k`, `v`
+    tail rows in place before calling FlashInfer and zeroes `output` tail
+    rows afterwards.
     """
     from flashinfer.gdn_prefill import (
         chunk_gated_delta_rule as chunk_gated_delta_rule_fi,
@@ -950,6 +952,10 @@ class QwenGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         if (
             cls is QwenGDNAttentionMetadataBuilder
             and current_platform.is_cuda()
+            and (
+                current_platform.is_device_capability(90)
+                or current_platform.is_device_capability_family(100)
+            )
             and hasattr(torch.ops._C, "gdn_prefill_conv")
             and _resolve_gdn_prefill_backend(vllm_config)[1] == "flashinfer"
             and vllm_config.model_config.dtype == torch.bfloat16
@@ -2421,11 +2427,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 attn_metadata=attn_metadata,
             )
 
-        if attn_metadata.num_prefills > 0 and not attn_metadata.unified_varlen_full_cg:
+        if attn_metadata.num_prefills > 0:
             # The prefill paths write every actual row; only padding needs zeros.
             core_attn_out[attn_metadata.num_actual_tokens :].zero_()
         else:
-            # Decode and unified varlen FULL CG kernels skip padding tokens.
+            # Decode kernels skip null-block padding requests.
             core_attn_out.zero_()
         num_tokens_all = qkvz.shape[0]
         mixed_qkv, z, b, a = self.prepare_gdn_attention_core_inputs(
@@ -2491,9 +2497,23 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             conv_weights = self.conv1d.weight.view(
                 self.conv1d.weight.size(0), self.conv1d.weight.size(2)
             )
+            assert self.conv1d.bias is None
+            assert self.activation in ("silu", "swish")
+            assert gdn_prefill_conv_supported(
+                mixed_qkv[:num_actual_tokens],
+                conv_weights,
+                conv_state,
+                self.head_k_dim,
+                self.head_v_dim,
+            )
             assert attn_metadata.prefill_query_start_loc is not None
             assert attn_metadata.prefill_state_indices is not None
             assert attn_metadata.prefill_has_initial_state is not None
+            # FlashInfer only writes rows [:cu_seqlens[-1]], leaving padded
+            # bucket tail rows unwritten; zero upfront so downstream reductions
+            # (e.g. dynamic per-tensor FP8 quantization on out_proj) never see
+            # uninitialized garbage.
+            core_attn_out[:num_actual_tokens].zero_()
             q, k, v, g, beta = gdn_prefill_conv(
                 mixed_qkv[:num_actual_tokens],
                 conv_weights,

@@ -31,6 +31,13 @@ from vllm.v1.attention.backends.gdn_attn import (  # noqa: E402
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID  # noqa: E402
 
 
+@pytest.mark.skipif(
+    not (
+        current_platform.is_device_capability(90)
+        or current_platform.is_device_capability_family(100)
+    ),
+    reason="Unified varlen GDN FULL graph path requires SM90 or SM100.",
+)
 @pytest.mark.parametrize("ssm_dtype", [torch.float32, torch.bfloat16])
 def test_varlen_conv_and_gdn_graph_replays_changed_state_slots(ssm_dtype):
     """One captured bucket must observe new QSL, slots and initial-state flags."""
@@ -55,7 +62,6 @@ def test_varlen_conv_and_gdn_graph_replays_changed_state_slots(ssm_dtype):
     conv[NULL_BLOCK_ID] = float("nan")
     recurrent[NULL_BLOCK_ID] = float("nan")
     output = torch.empty(tokens, value_heads, dim, device=device, dtype=x.dtype)
-    is_sm90 = current_platform.is_device_capability(90)
 
     def forward(conv_state, ssm_state, out):
         out.zero_()
@@ -74,11 +80,11 @@ def test_varlen_conv_and_gdn_graph_replays_changed_state_slots(ssm_dtype):
             dim,
             output_g_exp=True,
         )
-        if is_sm90:
-            # The fused conv leaves the graph bucket's unused rows unwritten.
-            padding = (torch.arange(tokens, device=device) >= qsl[-1]).view(-1, 1, 1)
-            k.masked_fill_(padding, float("nan"))
-            v.masked_fill_(padding, float("nan"))
+        # The fused conv leaves the graph bucket's unused rows unwritten;
+        # poison them on both SM90 and SM100 to verify tail isolation.
+        padding = (torch.arange(tokens, device=device) >= qsl[-1]).view(-1, 1, 1)
+        k.masked_fill_(padding, float("nan"))
+        v.masked_fill_(padding, float("nan"))
         fi_chunk_gated_delta_rule(
             q=q.unsqueeze(0),
             k=k.unsqueeze(0),

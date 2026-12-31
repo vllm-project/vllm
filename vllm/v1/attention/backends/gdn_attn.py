@@ -491,7 +491,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
 
         if (
             self._use_unified_varlen_full_cg
-            and m.mamba_prefill_checkpoints is None
+            and not m.mamba_prefill_checkpoints
             and m.num_reqs <= self.decode_cudagraph_max_bs
             and m.num_actual_tokens <= self._max_cudagraph_capture_size
         ):

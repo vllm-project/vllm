@@ -67,6 +67,16 @@ def _make_mamba_spec(dtype: torch.dtype = torch.bfloat16) -> MambaSpec:
 def _patch_supported_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(qwen_gdn_mod.current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(
+        qwen_gdn_mod.current_platform,
+        "is_device_capability",
+        lambda cap: cap == 90,
+    )
+    monkeypatch.setattr(
+        qwen_gdn_mod.current_platform,
+        "is_device_capability_family",
+        lambda _cap: False,
+    )
+    monkeypatch.setattr(
         qwen_gdn_mod,
         "_resolve_gdn_prefill_backend",
         lambda _cfg: ("auto", "flashinfer"),
@@ -103,10 +113,20 @@ class _QwenGDNBuilderSubclass(qwen_gdn_mod.QwenGDNAttentionMetadataBuilder):
     pass
 
 
+@pytest.mark.parametrize("arch", ["sm90", "sm100"])
 def test_get_cudagraph_support_returns_always_when_supported(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, arch: str
 ):
     _patch_supported_env(monkeypatch)
+    if arch == "sm100":
+        monkeypatch.setattr(
+            qwen_gdn_mod.current_platform, "is_device_capability", lambda _cap: False
+        )
+        monkeypatch.setattr(
+            qwen_gdn_mod.current_platform,
+            "is_device_capability_family",
+            lambda cap: cap == 100,
+        )
     vllm_config = _make_supported_vllm_config()
     spec = _make_mamba_spec()
 
@@ -135,6 +155,8 @@ def test_get_cudagraph_support_returns_always_when_supported(
         "bad_hidden_act",
         "non_flashinfer_backend",
         "non_cuda",
+        "unsupported_sm80",
+        "unsupported_sm120",
         "subclass",
     ],
 )
@@ -197,6 +219,24 @@ def test_get_cudagraph_support_gates_fallback_to_uniform_batch(
         )
     elif mutation == "non_cuda":
         monkeypatch.setattr(qwen_gdn_mod.current_platform, "is_cuda", lambda: False)
+    elif mutation == "unsupported_sm80":
+        monkeypatch.setattr(
+            qwen_gdn_mod.current_platform, "is_device_capability", lambda _cap: False
+        )
+        monkeypatch.setattr(
+            qwen_gdn_mod.current_platform,
+            "is_device_capability_family",
+            lambda cap: cap == 80,
+        )
+    elif mutation == "unsupported_sm120":
+        monkeypatch.setattr(
+            qwen_gdn_mod.current_platform, "is_device_capability", lambda _cap: False
+        )
+        monkeypatch.setattr(
+            qwen_gdn_mod.current_platform,
+            "is_device_capability_family",
+            lambda cap: cap == 120,
+        )
     elif mutation == "subclass":
         cls = _QwenGDNBuilderSubclass
 
@@ -302,6 +342,21 @@ def test_build_unified_varlen_fallback_conditions(
 
     meta = builder.build(0, common)
     assert meta.unified_varlen_full_cg is False
+
+
+def test_build_unified_varlen_treats_empty_checkpoints_dict_as_no_checkpoints(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    builder = _create_qwen_builder(
+        monkeypatch, max_cudagraph_capture_size=64, max_num_seqs=4
+    )
+    batch = BatchSpec(seq_lens=[32, 32], query_lens=[32, 1])
+    common = create_common_attn_metadata(batch, BLOCK_SIZE, DEVICE).replace(
+        mamba_prefill_checkpoints={}
+    )
+
+    meta = builder.build(0, common)
+    assert meta.unified_varlen_full_cg is True
 
 
 @pytest.mark.parametrize("enable_prefix_caching", [False, True])

@@ -122,7 +122,7 @@ def test_qwen_gdn_varlen_full_graph_apc_and_wake(vllm_runner):
             disable_log_stats=False,
             compilation_config={
                 "cudagraph_mode": mode,
-                "cudagraph_capture_sizes": [1, 4, 16, 64, 256, 512, 2048],
+                "prefill_cudagraph_capture_token_sizes": [1, 4, 16, 64, 256, 512, 2048],
             },
         ) as runner:
             llm = runner.llm
