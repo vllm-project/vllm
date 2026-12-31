@@ -32,6 +32,29 @@ implies that:
 * K=1 will be used when the concurrency is in range [65, 128]
 * K=0 will be used when the concurrency is in range [129, 512], i.e., no draft tokens will be produced.
 
+### Capping K by Measured First-Draft Acceptance Rate
+
+You can optionally add `num_speculative_tokens_per_draft_acceptance_rate` as ascending `[min_acceptance_rate, max_K]` pairs starting at `0.0` (with `max_K >= 1`):
+
+```bash
+--speculative-config '{
+    "method": "mtp",
+    "num_speculative_tokens": 7,
+    "num_speculative_tokens_per_batch_size": [
+      [1, 64, 7],
+      [65, 128, 3],
+      [129, 512, 0]
+    ],
+    "num_speculative_tokens_per_draft_acceptance_rate": [
+      [0.0, 3],
+      [0.75, 5],
+      [0.9, 7]
+    ]
+  }'
+```
+
+The scheduler tracks an exponentially weighted moving average of the first-draft acceptance rate (position 0, which every `K >= 1` drafts) directly from `generated_token_ids` without GPU synchronization, and uses `min(K_from_batch_size, max_K)` (or `min(num_speculative_tokens, max_K)` if `num_speculative_tokens_per_batch_size` is not set). CUDA graph capture automatically covers the reachable capped widths.
+
 ## Online Examples
 
 ### Dynamic SD Eagle Drafter
@@ -72,4 +95,4 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
 ## Limitations
 
 * Tested with Eagle, Eagle-3, and DFlash. Other SD methods may or may not work out of the box
-* Not compatible with data parallelism (`--data-parallel-size > 1`) for MoE models. Their DP ranks step together, but each schedules independently, so ranks can pick different K values, causing DP collective divergence and deadlocks. For MoE models with DP, vLLM automatically disables `num_speculative_tokens_per_batch_size` and falls back to the static `num_speculative_tokens` value. Dense models run each DP rank as an independent engine, so each rank uses its own schedule.
+* Not compatible with data parallelism (`--data-parallel-size > 1`) for MoE models. Their DP ranks step together, but each schedules independently, so ranks can pick different K values, causing DP collective divergence and deadlocks. For MoE models with DP, vLLM automatically disables dynamic speculative decoding (`num_speculative_tokens_per_batch_size` and `num_speculative_tokens_per_draft_acceptance_rate`) and falls back to the static `num_speculative_tokens` value. Dense models run each DP rank as an independent engine, so each rank uses its own schedule.

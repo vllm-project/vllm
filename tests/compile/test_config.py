@@ -707,6 +707,9 @@ def _mock_config_for_cudagraph_sizes(
     max_num_batched_tokens: int,
     compilation_config: CompilationConfig,
     num_speculative_tokens_per_batch_size: list[tuple[int, int, int]] | None = None,
+    num_speculative_tokens_per_draft_acceptance_rate: (
+        list[tuple[float, int]] | None
+    ) = None,
     method: str = "eagle3",
 ) -> MagicMock:
     """Mock VllmConfig wired up enough to run `_set_cudagraph_sizes`.
@@ -728,12 +731,16 @@ def _mock_config_for_cudagraph_sizes(
     config.performance_mode = None
     config.diffusion_config = None
     schedule = num_speculative_tokens_per_batch_size
+    acceptance_caps = num_speculative_tokens_per_draft_acceptance_rate
     config.speculative_config = (
         fake_speculative_config(
             method=method,
             num_speculative_tokens=num_speculative_tokens,
             num_speculative_tokens_per_batch_size=schedule,
-            uses_dynamic_speculative_decoding=lambda: schedule is not None,
+            num_speculative_tokens_per_draft_acceptance_rate=acceptance_caps,
+            uses_dynamic_speculative_decoding=lambda: (
+                schedule is not None or acceptance_caps is not None
+            ),
             enable_adaptive_verification=False,
             prefill_skip_draft_verification=False,
         )
@@ -1493,6 +1500,63 @@ def test_dynamic_decode_capture_covers_schedule_gap_and_tail():
     sizes = compilation_config.cudagraph_capture_sizes
     assert 20 in sizes
     assert 34 in sizes
+
+
+@pytest.mark.usefixtures("off_sm100")
+def test_dynamic_decode_capture_covers_acceptance_capped_widths():
+    compilation_config = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE
+    )
+    config = _mock_config_for_cudagraph_sizes(
+        max_num_seqs=512,
+        num_speculative_tokens=7,
+        max_num_batched_tokens=32768,
+        compilation_config=compilation_config,
+        num_speculative_tokens_per_batch_size=[
+            (1, 64, 7),
+            (65, 128, 3),
+            (129, 512, 0),
+        ],
+        num_speculative_tokens_per_draft_acceptance_rate=[
+            (0.0, 3),
+            (0.75, 5),
+            (0.9, 7),
+        ],
+    )
+
+    VllmConfig._set_cudagraph_sizes(config)
+
+    # K=5 (query len 6) is reachable only through the acceptance cap up to
+    # batch size 64, while K=3 stays reachable through batch size 128.
+    assert config.get_decode_cudagraph_query_lens(8) == {
+        8: 64,
+        6: 64,
+        4: 128,
+        1: 512,
+    }
+    assert _widest_covered_request_count(compilation_config, 6, 512) >= 64
+
+
+@pytest.mark.usefixtures("off_sm100")
+def test_dynamic_decode_capture_standalone_acceptance_caps():
+    compilation_config = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE
+    )
+    config = _mock_config_for_cudagraph_sizes(
+        max_num_seqs=32,
+        num_speculative_tokens=5,
+        max_num_batched_tokens=32768,
+        compilation_config=compilation_config,
+        num_speculative_tokens_per_draft_acceptance_rate=[
+            (0.0, 2),
+            (0.8, 7),
+        ],
+    )
+
+    VllmConfig._set_cudagraph_sizes(config)
+
+    # Cap 7 clamps to num_speculative_tokens=5 (query len 6).
+    assert config.get_decode_cudagraph_query_lens(6) == {3: 32, 6: 32}
 
 
 @pytest.mark.usefixtures("off_sm100")

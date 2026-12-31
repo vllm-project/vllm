@@ -3,6 +3,7 @@
 
 import copy
 import functools
+import math
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import field
@@ -595,6 +596,19 @@ class SpeculativeConfig:
     inclusive batch-size range.
     """
 
+    num_speculative_tokens_per_draft_acceptance_rate: list[tuple[float, int]] | None = (
+        None
+    )
+    """First-draft acceptance-rate caps for dynamic speculative decoding.
+
+    Each entry is `(min_acceptance_rate, max_num_speculative_tokens)` in
+    strictly ascending `min_acceptance_rate` order starting at `0.0`, with
+    `max_num_speculative_tokens >= 1`. The scheduler tracks the recent share of
+    draft steps whose first draft token was accepted and caps the scheduled K
+    with `min(K, max_num_speculative_tokens)` of the highest threshold
+    `<= acceptance_rate`.
+    """
+
     # params generated in the post-init stage
     draft_model_config: SkipValidation[ModelConfig] = None
     """The configuration of the draft model initialized internal."""
@@ -801,6 +815,7 @@ class SpeculativeConfig:
             "target_model_config",
             "target_parallel_config",
             "num_speculative_tokens_per_batch_size",
+            "num_speculative_tokens_per_draft_acceptance_rate",
             "draft_parallel_config",
             "suffix_decoding_max_tree_depth",
             "suffix_decoding_max_cached_requests",
@@ -1654,6 +1669,14 @@ class SpeculativeConfig:
             )
             self.enable_adaptive_verification = False
             self.num_speculative_tokens_per_batch_size = None
+            self.num_speculative_tokens_per_draft_acceptance_rate = None
+
+        if self.num_speculative_tokens_per_draft_acceptance_rate is not None:
+            self.num_speculative_tokens_per_draft_acceptance_rate = (
+                validate_and_normalize_dynamic_sd_acceptance_schedule(
+                    self.num_speculative_tokens_per_draft_acceptance_rate
+                )
+            )
 
         if (
             config_cls.adaptive_verification_uses_draft_logits
@@ -1676,8 +1699,8 @@ class SpeculativeConfig:
                 raise ValueError("draft_early_exit needs num_speculative_tokens >= 2.")
             if self.uses_dynamic_speculative_decoding():
                 raise ValueError(
-                    "draft_early_exit is not supported with "
-                    "num_speculative_tokens_per_batch_size."
+                    "draft_early_exit is not supported with dynamic "
+                    "speculative decoding."
                 )
             parallel_config = self.target_parallel_config
             if parallel_config is not None and parallel_config.data_parallel_size > 1:
@@ -2269,7 +2292,10 @@ class SpeculativeConfig:
         return self.method == "dspark"
 
     def uses_dynamic_speculative_decoding(self) -> bool:
-        return self.num_speculative_tokens_per_batch_size is not None
+        return (
+            self.num_speculative_tokens_per_batch_size is not None
+            or self.num_speculative_tokens_per_draft_acceptance_rate is not None
+        )
 
     def num_mtp_modules(self) -> int:
         """Number of MTP modules the drafter selects among by draft step."""
@@ -2448,3 +2474,137 @@ def build_dynamic_sd_schedule_lookup(
         )
 
     return dense_schedule
+
+
+DynamicSDAcceptanceSchedule = list[tuple[float, int]]
+
+
+def validate_and_normalize_dynamic_sd_acceptance_schedule(
+    num_speculative_tokens_per_draft_acceptance_rate: object,
+) -> DynamicSDAcceptanceSchedule:
+    """Validate and normalize a Dynamic SD acceptance-rate cap schedule.
+
+    Each entry is `(min_acceptance_rate, max_num_speculative_tokens)` in
+    strictly ascending `min_acceptance_rate` order starting at `0.0`.
+    """
+    if num_speculative_tokens_per_draft_acceptance_rate is None:
+        raise ValueError(
+            "num_speculative_tokens_per_draft_acceptance_rate is required."
+        )
+    if not isinstance(num_speculative_tokens_per_draft_acceptance_rate, list):
+        raise ValueError(
+            "num_speculative_tokens_per_draft_acceptance_rate must be a "
+            "non-empty list of (min_acceptance_rate, max_num_speculative_tokens) "
+            "entries."
+        )
+    if not num_speculative_tokens_per_draft_acceptance_rate:
+        raise ValueError(
+            "num_speculative_tokens_per_draft_acceptance_rate must not be empty."
+        )
+
+    parsed: DynamicSDAcceptanceSchedule = []
+    previous_rate = -1.0
+    for entry in num_speculative_tokens_per_draft_acceptance_rate:
+        if not isinstance(entry, list | tuple) or len(entry) != 2:
+            raise ValueError(
+                "Each num_speculative_tokens_per_draft_acceptance_rate entry "
+                "must be a 2-item sequence: "
+                "(min_acceptance_rate, max_num_speculative_tokens)."
+            )
+
+        raw_rate, raw_max_k = entry
+        if isinstance(raw_rate, bool) or not isinstance(raw_rate, int | float):
+            raise ValueError(
+                "Acceptance rate thresholds in "
+                "num_speculative_tokens_per_draft_acceptance_rate must be numbers."
+            )
+        rate = float(raw_rate)
+        if not math.isfinite(rate) or not (0.0 <= rate <= 1.0):
+            raise ValueError(f"Acceptance rate threshold {rate} must be in [0.0, 1.0].")
+
+        if isinstance(raw_max_k, bool) or not isinstance(raw_max_k, int):
+            raise ValueError(
+                "max_num_speculative_tokens in "
+                "num_speculative_tokens_per_draft_acceptance_rate must be an integer."
+            )
+        if raw_max_k < 1:
+            raise ValueError(
+                "num_speculative_tokens_per_draft_acceptance_rate values must "
+                "be >= 1 so the first draft position stays observable."
+            )
+
+        if rate <= previous_rate:
+            raise ValueError(
+                "num_speculative_tokens_per_draft_acceptance_rate thresholds "
+                "must be strictly ascending."
+            )
+        previous_rate = rate
+        parsed.append((rate, raw_max_k))
+
+    if parsed[0][0] != 0.0:
+        raise ValueError(
+            "The first num_speculative_tokens_per_draft_acceptance_rate "
+            "threshold must be 0.0 so every acceptance rate has a defined cap."
+        )
+
+    return parsed
+
+
+def build_dynamic_sd_acceptance_caps(
+    num_speculative_tokens_per_draft_acceptance_rate: object,
+    vllm_num_speculative_tokens: int,
+) -> DynamicSDAcceptanceSchedule:
+    """Validate an acceptance-rate schedule and clamp caps to runtime max K."""
+    if vllm_num_speculative_tokens <= 0:
+        raise ValueError("vllm_num_speculative_tokens must be > 0.")
+    parsed = validate_and_normalize_dynamic_sd_acceptance_schedule(
+        num_speculative_tokens_per_draft_acceptance_rate
+    )
+    return [(rate, min(vllm_num_speculative_tokens, max_k)) for rate, max_k in parsed]
+
+
+def get_dynamic_sd_max_batch_size_per_k(
+    num_speculative_tokens_per_batch_size: object | None,
+    num_speculative_tokens_per_draft_acceptance_rate: object | None,
+    *,
+    vllm_max_batch_size: int,
+    vllm_num_speculative_tokens: int,
+) -> dict[int, int]:
+    """Map each reachable dynamic SD K to the largest batch size that uses it."""
+    if vllm_max_batch_size <= 0:
+        raise ValueError("vllm_max_batch_size must be > 0.")
+    if vllm_num_speculative_tokens <= 0:
+        raise ValueError("vllm_num_speculative_tokens must be > 0.")
+
+    if num_speculative_tokens_per_batch_size is not None:
+        dense_schedule = build_dynamic_sd_schedule_lookup(
+            num_speculative_tokens_per_batch_size,
+            vllm_max_batch_size=vllm_max_batch_size,
+            vllm_num_speculative_tokens=vllm_num_speculative_tokens,
+        )
+        # Ascending batch size so each K keeps its widest batch.
+        base_max_bs = {
+            k: batch_size
+            for batch_size, k in enumerate(dense_schedule)
+            if batch_size > 0
+        }
+    else:
+        base_max_bs = {vllm_num_speculative_tokens: vllm_max_batch_size}
+
+    if num_speculative_tokens_per_draft_acceptance_rate is None:
+        return base_max_bs
+
+    acceptance_caps = {
+        cap_k
+        for _, cap_k in build_dynamic_sd_acceptance_caps(
+            num_speculative_tokens_per_draft_acceptance_rate,
+            vllm_num_speculative_tokens=vllm_num_speculative_tokens,
+        )
+    }
+    max_bs_per_k: dict[int, int] = {}
+    for base_k, max_bs in base_max_bs.items():
+        for cap_k in acceptance_caps:
+            k = min(base_k, cap_k)
+            if max_bs > max_bs_per_k.get(k, 0):
+                max_bs_per_k[k] = max_bs
+    return max_bs_per_k

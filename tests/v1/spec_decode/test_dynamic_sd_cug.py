@@ -28,6 +28,7 @@ def _create_vllm_config_for_dsd(
     cudagraph_mode: CUDAGraphMode = CUDAGraphMode.FULL_AND_PIECEWISE,
     use_dynamic_sd: bool = True,
     num_spec_per_batch_size: list[tuple[int, int, int]] | None = None,
+    num_spec_per_draft_acceptance_rate: list[tuple[float, int]] | None = None,
 ) -> MagicMock:
     """Create a minimal config that exercises DSD cudagraph dispatch.
 
@@ -73,15 +74,22 @@ def _create_vllm_config_for_dsd(
         # provide every query length in [1, max_decode_query_len] (i.e. K in
         # [0, max_spec_tokens]) so the manager captures a FULL decode graph for
         # each uniform shape.
-        if num_spec_per_batch_size is None:
+        if (
+            num_spec_per_batch_size is None
+            and num_spec_per_draft_acceptance_rate is None
+        ):
             num_spec_per_batch_size = [
                 (qlen, qlen, qlen - 1) for qlen in range(1, max_decode_query_len + 1)
             ]
         speculative_config.num_speculative_tokens_per_batch_size = (
             num_spec_per_batch_size
         )
+        speculative_config.num_speculative_tokens_per_draft_acceptance_rate = (
+            num_spec_per_draft_acceptance_rate
+        )
     else:
         speculative_config.num_speculative_tokens_per_batch_size = None
+        speculative_config.num_speculative_tokens_per_draft_acceptance_rate = None
     vllm_config.speculative_config = speculative_config
     # Resolve both kinds of sizes from the deprecated shared ones.
     vllm_config.uniform_decode_query_len = max_decode_query_len
@@ -193,6 +201,62 @@ def test_dynamic_sd_cudagraphs_use_clamped_query_length(monkeypatch):
         desc.uniform_token_count for desc in plan.capture_descs[CUDAGraphMode.FULL]
     }
     assert full_query_lens == {4}
+
+
+def test_dynamic_sd_cudagraphs_capture_acceptance_capped_widths(monkeypatch):
+    """Acceptance caps extend FULL decode capture to the capped query lengths."""
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.current_platform,
+        "get_global_graph_pool",
+        lambda: None,
+    )
+
+    vllm_config = _create_vllm_config_for_dsd(
+        max_num_seqs=16,
+        max_spec_tokens=7,
+        num_spec_per_batch_size=[(1, 8, 7), (9, 16, 3)],
+        num_spec_per_draft_acceptance_rate=[(0.0, 3), (0.75, 5), (0.9, 7)],
+    )
+    query_lens = VllmConfig.get_decode_cudagraph_query_lens(vllm_config, 8)
+    assert query_lens == {8: 8, 6: 8, 4: 16}
+
+    manager = gpu_cudagraph_utils.CudaGraphManager(
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        decode_query_lens=query_lens,
+    )
+    plan = manager.prepare_capture()
+
+    full_query_lens = {
+        desc.uniform_token_count for desc in plan.capture_descs[CUDAGraphMode.FULL]
+    }
+    assert full_query_lens == {4, 6, 8}
+
+    # Capped K=5 (query len 6) gets a FULL graph up to batch size 8.
+    desc = plan.match(
+        num_reqs=8,
+        num_tokens=48,
+        uniform_token_count=6,
+        effective_num_loras=0,
+    )
+    assert desc.cg_mode == CUDAGraphMode.FULL
+    assert desc.uniform_token_count == 6
+    assert desc.num_reqs == 8
+
+    # Unreachable K=4 (query len 5) falls back to PIECEWISE.
+    desc = plan.match(
+        num_reqs=4,
+        num_tokens=20,
+        uniform_token_count=5,
+        effective_num_loras=0,
+    )
+    assert desc.cg_mode == CUDAGraphMode.PIECEWISE
 
 
 def test_dynamic_sd_non_uniform_batch_falls_back_to_piecewise(monkeypatch):
