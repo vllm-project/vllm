@@ -186,6 +186,10 @@ def attn_res(
     assert norm_weight.stride(-1) == 1
     assert qk_weight.stride(-1) == 1
     assert output_norm_weight is None or output_norm_weight.stride(-1) == 1
+    if not 0 <= num_blocks <= blocks.shape[1]:
+        raise ValueError(f"{num_blocks=} does not fit {blocks.shape[1]} blocks")
+    if not -1 <= block_write_idx < blocks.shape[1]:
+        raise ValueError(f"{block_write_idx=} does not fit {blocks.shape[1]} blocks")
     # The native kernel covers every Kimi-K3 AttnRes variant on dense SM100
     # inputs. The op is only compiled under CUDA >= 13, so a device check alone
     # is not enough to know it exists.
@@ -193,9 +197,7 @@ def attn_res(
         hidden_size == 7168
         and prefix.stride(0) == hidden_size
         and (delta is None or delta.stride(0) == hidden_size)
-        and 0 <= num_blocks <= 8
-        and num_blocks <= blocks.shape[1]
-        and -1 <= block_write_idx < blocks.shape[1]
+        and num_blocks <= 8
         and current_platform.is_device_capability_family(100)
         and hasattr(torch.ops._C, "kimi_k3_attn_res")
     ):

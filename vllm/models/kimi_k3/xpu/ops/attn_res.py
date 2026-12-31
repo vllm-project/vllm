@@ -168,6 +168,10 @@ def attn_res(
     assert norm_weight.stride(-1) == 1
     assert qk_weight.stride(-1) == 1
     assert output_norm_weight is None or output_norm_weight.stride(-1) == 1
+    if not 0 <= num_blocks <= blocks.shape[1]:
+        raise ValueError(f"{num_blocks=} does not fit {blocks.shape[1]} blocks")
+    if not -1 <= block_write_idx < blocks.shape[1]:
+        raise ValueError(f"{block_write_idx=} does not fit {blocks.shape[1]} blocks")
     if quant_dtype is not None:
         assert quant_dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
     output = torch.empty_like(

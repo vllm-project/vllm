@@ -115,6 +115,37 @@ def test_amd_attn_res_matches_reference(
     assert actual.is_contiguous()
 
 
+@pytest.mark.parametrize(
+    ("num_blocks", "block_write_idx", "match"),
+    [
+        (3, -1, "num_blocks=3"),
+        (-1, -1, "num_blocks=-1"),
+        (2, 2, "block_write_idx=2"),
+        (2, -2, "block_write_idx=-2"),
+    ],
+)
+def test_amd_attn_res_rejects_out_of_range_blocks(
+    num_blocks: int, block_write_idx: int, match: str
+) -> None:
+    prefix, weight = torch.ones(1, 128), torch.ones(128)
+    # A view, so that a missing check cannot corrupt memory outside the test.
+    blocks = torch.ones(1, 4, 128)[:, :2]
+
+    with pytest.raises(ValueError, match=match):
+        attn_res(
+            prefix,
+            None,
+            blocks,
+            weight,
+            weight,
+            None,
+            num_blocks,
+            block_write_idx,
+            1e-5,
+            1e-5,
+        )
+
+
 @pytest.mark.parametrize("num_blocks", [1, 4])
 def test_amd_attn_res_batch_invariant(monkeypatch, num_blocks: int) -> None:
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
