@@ -507,6 +507,34 @@ mod tests {
     }
 
     #[test]
+    fn connector_can_supply_missing_mamba_state_but_not_attention() {
+        let mamba = ManagerConfig::Mamba {
+            block_size: BLOCK_SIZE,
+            enable_prefix_caching: true,
+            num_speculative_blocks: 0,
+            num_prefill_checkpoint_blocks: 0,
+            prefill_checkpoint_alignment: None,
+            shared_prefix_checkpoint: false,
+            max_admission_blocks: 0,
+        };
+        let mut cache = manager(8, vec![mamba, FULL]);
+        let request = Request::new(32);
+        allocate(&mut cache, &request, new_tokens(32));
+        let ids = cache.get_block_ids("r0");
+        let lookup = |cache: &KVCacheManager| {
+            cache
+                .find_connector_cache_hit(&request.hashes, 32, 33)
+                .unwrap()
+                .map(|(_, len, diverged)| (len, diverged))
+        };
+        assert_eq!(lookup(&cache), Some((32, false)));
+        cache.evict_blocks(vec![ids[1][1]]).unwrap();
+        assert_eq!(lookup(&cache), None);
+        cache.evict_blocks(ids[0].clone()).unwrap();
+        assert_eq!(lookup(&cache), Some((16, true)));
+    }
+
+    #[test]
     fn free_clears_request_bookkeeping() {
         for deferred in [false, true] {
             let window = ManagerConfig::SlidingWindow {

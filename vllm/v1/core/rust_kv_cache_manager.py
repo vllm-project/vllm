@@ -22,7 +22,7 @@ from vllm.v1.core.block_pool import build_block_stored_event
 from vllm.v1.core.kv_cache_coordinator import (
     _validate_prefix_cache_retention_interval,
 )
-from vllm.v1.core.kv_cache_manager import BlockHashInfo, _connector_prefix_hit
+from vllm.v1.core.kv_cache_manager import BlockHashInfo
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -669,10 +669,9 @@ class RustKVCacheManager:
         if not max_len:
             return (0,) * self._num_groups
         if self._num_groups > 1:
-            _, per_group_hits = self._core.match_prefix_per_group(
-                request.block_hashes, max_len
+            return tuple(
+                self._core.probe_prefix_per_group(request.block_hashes, max_len)
             )
-            return tuple(per_group_hits)
         return (self._core.probe_prefix(request.block_hashes, max_len),)
 
     def extend_cached_prefix(self, request: Request, num_tokens: int) -> int:
@@ -728,15 +727,6 @@ class RustKVCacheManager:
     def get_computed_blocks_for_connector(
         self, request: Request, max_cache_hit_length: int | None = None
     ) -> tuple[KVCacheBlockIds, int, int, bool]:
-        fa_group_id = self._core.full_attention_group_id
-        if not (
-            self.kv_cache_config.has_mamba_layers
-            and self.enable_caching
-            and self._num_groups > 1
-            and fa_group_id is not None
-        ):
-            return *self.get_computed_blocks(request, max_cache_hit_length), False
-
         if not self.prefix_cache_lookup_enabled(request):
             return self.empty_kv_cache_blocks, 0, 0, False
 
@@ -744,14 +734,13 @@ class RustKVCacheManager:
         if max_len <= 0:
             return self.empty_kv_cache_blocks, 0, 0, False
 
-        view, per_group_hits = self._core.match_prefix_per_group(
+        hit = self._core.match_prefix_for_connector(
             request.block_hashes, max_len, request.num_tokens
         )
-        hit = _connector_prefix_hit(self.kv_cache_config, per_group_hits, fa_group_id)
         if hit is None:
             return *self.get_computed_blocks(request, max_cache_hit_length), False
 
-        num_local, diverged = hit
+        view, num_local, diverged = hit
         return self._wrap_view(view), num_local, 0, diverged
 
     def allocate_slots(

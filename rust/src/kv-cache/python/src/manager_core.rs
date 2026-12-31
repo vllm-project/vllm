@@ -534,20 +534,31 @@ impl KVCacheManagerCore {
         Ok((NativeBlockView::new(groups), hit_len, num_uncached))
     }
 
-    #[pyo3(signature = (block_hashes, max_cache_hit_length, num_request_tokens=None))]
-    fn match_prefix_per_group(
+    fn match_prefix_for_connector(
         &self,
         block_hashes: &Bound<'_, PyAny>,
         max_cache_hit_length: usize,
-        num_request_tokens: Option<usize>,
-    ) -> Result<(NativeBlockView, Vec<usize>)> {
-        let hashes = PyBlockHashes::new(block_hashes);
-        let (groups, hit_lengths) = self.inner.find_longest_cache_hit_per_group(
-            &hashes,
+        num_request_tokens: usize,
+    ) -> Result<Option<(NativeBlockView, usize, bool)>> {
+        let hit = self.inner.find_connector_cache_hit(
+            &PyBlockHashes::new(block_hashes),
             max_cache_hit_length,
             num_request_tokens,
         )?;
-        Ok((NativeBlockView::new(groups), hit_lengths))
+        Ok(hit.map(|(groups, len, diverged)| (NativeBlockView::new(groups), len, diverged)))
+    }
+
+    fn probe_prefix_per_group(
+        &self,
+        block_hashes: &Bound<'_, PyAny>,
+        max_cache_hit_length: usize,
+    ) -> Result<Vec<usize>> {
+        let (_, hit_lengths) = self.inner.find_longest_cache_hit_per_group(
+            &PyBlockHashes::new(block_hashes),
+            max_cache_hit_length,
+            None,
+        )?;
+        Ok(hit_lengths)
     }
 
     #[pyo3(signature = (block_hashes, max_cache_hit_length, num_request_tokens=None))]
@@ -963,11 +974,6 @@ impl KVCacheManagerCore {
 
     fn record_blocks_for_zeroing(&mut self, request_id: &str, start_token: usize) -> Result<()> {
         Ok(self.inner.record_blocks_for_zeroing(request_id, start_token)?)
-    }
-
-    #[getter]
-    fn full_attention_group_id(&self) -> Option<usize> {
-        self.inner.full_attention_group_id()
     }
 
     #[getter]

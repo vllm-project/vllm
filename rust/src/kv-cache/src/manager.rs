@@ -8,7 +8,9 @@ use crate::block_pool::{CacheKey, RawKVCacheEvent};
 use crate::block_table::{BlockHashSource, BlockTable};
 use crate::coordinator::KVCacheCoordinator;
 use crate::error::{KVCacheError, Result};
-use crate::managers::{AllocCheckContext, ManagerConfig, PendingCheckpointGroup, StepOutputs};
+use crate::managers::{
+    AllocCheckContext, LookupKey, ManagerConfig, PendingCheckpointGroup, StepOutputs,
+};
 
 pub struct KVCacheConfig {
     pub num_blocks: usize,
@@ -69,10 +71,6 @@ impl KVCacheManager {
             .get_num_blocks_to_allocate(&context, &self.coordinator.empty_groups)
     }
 
-    pub fn full_attention_group_id(&self) -> Option<usize> {
-        self.coordinator.full_attention_group_id
-    }
-
     pub fn state_checkpoint_alignment(&self) -> Option<usize> {
         let coord = &self.coordinator;
         coord.has_mamba_prefix_cached.then_some(coord.config.cache_hit_alignment_tokens)
@@ -102,6 +100,45 @@ impl KVCacheManager {
             max_cache_hit_length,
             num_request_tokens,
         )
+    }
+
+    /// None requests a reconciled lookup, including its normal cache events.
+    pub fn find_connector_cache_hit(
+        &self,
+        block_hashes: &dyn BlockHashSource,
+        max_cache_hit_length: usize,
+        num_request_tokens: usize,
+    ) -> Result<Option<(Vec<BlockTable>, usize, bool)>> {
+        let coord = &self.coordinator;
+        let Some(fa_group_id) = coord.full_attention_group_id else {
+            return Ok(None);
+        };
+        if !coord.has_mamba_prefix_cached {
+            return Ok(None);
+        }
+        let (groups, hits) = self.find_longest_cache_hit_per_group(
+            block_hashes,
+            max_cache_hit_length,
+            Some(num_request_tokens),
+        )?;
+        let fa_hit = hits[fa_group_id];
+        let mut diverged = false;
+        for (hit, manager) in hits.into_iter().zip(&coord.managers) {
+            if hit == fa_hit {
+                continue;
+            }
+            // Only Mamba state can be supplied by the connector at the local boundary.
+            let can_lag = match manager.lookup_key() {
+                Some(LookupKey::Mamba(_)) => true,
+                None => !manager.is_cross_attention(),
+                _ => false,
+            };
+            if hit > fa_hit || !can_lag {
+                return Ok(None);
+            }
+            diverged = true;
+        }
+        Ok(Some((groups, fa_hit, diverged)))
     }
 
     pub fn extend_cached_prefix(
