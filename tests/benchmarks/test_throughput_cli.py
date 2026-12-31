@@ -102,14 +102,21 @@ def tiny_hf_throughput_model():
     return model, backend
 
 
+class RecordingTokenizer(TokenizersBackend):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.generated: list[list[int]] = []
+        self.batch_sizes: list[int] = []
+
+    def batch_decode(self, sequences, **kwargs):
+        self.generated.extend(sequences)
+        self.batch_sizes.append(len(sequences))
+        return super().batch_decode(sequences, **kwargs)
+
+
 def test_hf_throughput_mixed_length_generation(tiny_hf_throughput_model):
     # The shorter prompt generates from its real last token and position.
     model, backend = tiny_hf_throughput_model
-
-    class RecordingTokenizer(TokenizersBackend):
-        def batch_decode(self, sequences, **kwargs):
-            self.generated = torch.as_tensor(sequences)[:, -1].tolist()
-            return super().batch_decode(sequences, **kwargs)
 
     tokenizer = RecordingTokenizer(
         tokenizer_object=backend,
@@ -126,8 +133,77 @@ def test_hf_throughput_mixed_length_generation(tiny_hf_throughput_model):
         max_batch_size=2,
         disable_detokenize=False,
     )
-    assert tokenizer.generated == [1, 3]
+    assert [row[-1] for row in tokenizer.generated] == [1, 3]
     assert tokenizer.padding_side == "right"
+
+
+@pytest.mark.parametrize("n", [1, 2])
+@pytest.mark.parametrize("pad_mode", ["distinct", "eos", "no_eos"])
+@pytest.mark.parametrize("disable_detokenize", [False, True])
+def test_hf_throughput_per_request_output_len(
+    tiny_hf_throughput_model, n, pad_mode, disable_detokenize
+):
+    model, backend = tiny_hf_throughput_model
+    has_eos = pad_mode != "no_eos"
+    if not has_eos:
+        model.config.eos_token_id = None
+        model.generation_config.eos_token_id = None
+
+    tokenizer = RecordingTokenizer(
+        tokenizer_object=backend,
+        eos_token="<eos>",
+        pad_token="<eos>" if pad_mode == "eos" else "<unk>",
+        unk_token="<unk>",
+    )
+    requests = [SampleRequest("a", 1, 1), SampleRequest("a b", 2, 3)]
+    if has_eos:
+        requests.append(SampleRequest("<eos>", 1, 3))
+    requests.append(SampleRequest("b", 1, 1))
+    _, output_tokens = _run_hf_requests(
+        model.to(current_platform.device_type),
+        tokenizer,
+        requests,
+        n=n,
+        max_batch_size=3 if has_eos else 2,
+        disable_detokenize=disable_detokenize,
+    )
+    assert output_tokens == (6 if has_eos else 5) * n
+    if not disable_detokenize:
+        # Finished rows are padded to the longest request, but not counted.
+        pad = tokenizer.pad_token_id
+        short = [pad, 1, 1, pad, pad] if has_eos else [1, 1]
+        long = [1, 2, 2, 3, 3]
+        expected = [short] * n + [long] * n
+        if has_eos:
+            expected += [[pad, 0, 0, pad, pad]] * n
+        assert tokenizer.generated == expected + [[2, 2]] * n
+
+
+def test_hf_throughput_batches_equal_lengths_without_eos(tiny_hf_throughput_model):
+    model, backend = tiny_hf_throughput_model
+    model.config.eos_token_id = None
+    model.generation_config.eos_token_id = None
+    tokenizer = RecordingTokenizer(
+        tokenizer_object=backend,
+        eos_token="<eos>",
+        pad_token="<unk>",
+        unk_token="<unk>",
+    )
+    requests = [
+        SampleRequest("a", 1, 1),
+        SampleRequest("b", 1, 1),
+        SampleRequest("a b", 2, 3),
+    ]
+    _, output_tokens = _run_hf_requests(
+        model.to(current_platform.device_type),
+        tokenizer,
+        requests,
+        n=1,
+        max_batch_size=2,
+        disable_detokenize=False,
+    )
+    assert output_tokens == 5
+    assert tokenizer.batch_sizes == [2, 1]
 
 
 def test_hf_throughput_cli_tokenizer_without_pad_token(

@@ -1118,6 +1118,30 @@ def test_cpu_manager_reports_chunk_eviction_metrics(monkeypatch):
     }
 
 
+@pytest.mark.parametrize("num_slots", [1, 2])
+def test_eviction_batch_counts_used_and_unused_slots(monkeypatch, num_slots):
+    clock = 10.0
+    monkeypatch.setattr(manager_module, "monotonic", lambda: clock)
+    manager = CPUOffloadingManager(
+        5 * num_slots, group_slot_layouts=slot_layouts({0: num_slots})
+    )
+    _store_ready(manager, to_keys([1, 2, 3, 4, 5]))
+    clock = 20.0
+    reuse_keys(manager, to_keys([2, 4]))
+    clock = 50.0
+    _store_ready(manager, to_keys([6, 7, 8, 9, 10]))
+
+    stats = manager.get_stats()
+    assert stats is not None
+    values = stats.data["data"]
+    assert values[CPUOffloadingMetrics.CPU_CHUNK_LIFETIME][("eviction",)] == [40] * 5
+    assert values[CPUOffloadingMetrics.CPU_CHUNK_IDLE_BEFORE_EVICT][()] == [30] * 2
+    assert values[CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS] == {
+        ("false",): 3 * num_slots,
+        ("true",): 2 * num_slots,
+    }
+
+
 def test_mixed_cpu_eviction_metric_counts_physical_slots():
     manager = CPUOffloadingManager(5, group_slot_layouts=slot_layouts({0: 1, 1: 4}))
     trigger = StoreTrigger.ON_COMPUTE
@@ -4496,3 +4520,40 @@ def test_arc_partition_target_counts_physical_slots():
     evicted = policy.evict(1, set())
 
     assert evicted == [(split, split_chunk)]
+
+
+def test_on_new_request_lazily_allocates_request_access_state(monkeypatch):
+    """Miss-only requests avoid allocating _RequestCacheAccess on arrival."""
+    manager = CPUOffloadingManager(num_chunks=4)
+    policy_finishes: list[str] = []
+    orig_finish = manager._policy.on_request_finished
+
+    def spy_finish(keys, reused_keys, req_context):
+        policy_finishes.append(req_context.req_id)
+        return orig_finish(keys, reused_keys, req_context)
+
+    monkeypatch.setattr(manager._policy, "on_request_finished", spy_finish)
+
+    miss_ctx = make_req_context("miss-only")
+    manager.on_new_request(miss_ctx)
+    assert "miss-only" not in manager._request_accesses
+    assert manager.lookup(to_keys([1]), miss_ctx) == [LookupResult.MISS]
+    manager.on_request_finished(miss_ctx)
+    assert "miss-only" not in manager._request_accesses
+    assert policy_finishes == []
+
+    # A request that stores still allocates lazily and finalizes via the policy.
+    store_ctx = make_req_context("writer")
+    manager.on_new_request(store_ctx)
+    assert "writer" not in manager._request_accesses
+    output = manager.prepare_store(
+        to_keys([1]), [16], store_ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert output is not None
+    assert "writer" in manager._request_accesses
+    manager.complete_store(
+        to_keys([1]), [16], store_ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
+    manager.on_request_finished(store_ctx)
+    assert "writer" not in manager._request_accesses
+    assert policy_finishes == ["writer"]
