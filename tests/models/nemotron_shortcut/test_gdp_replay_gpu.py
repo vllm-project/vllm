@@ -8,7 +8,6 @@ that prefills from a published block. Needs FlashInfer with
 `gdp_conv_replay_decode`.
 """
 
-import math
 from types import SimpleNamespace
 
 import pytest
@@ -24,18 +23,21 @@ from vllm.models.nemotron_shortcut.nvidia.gdp import (
 )
 from vllm.models.nemotron_shortcut.nvidia.gdp_replay import (
     GdpReplayPage,
-    GdpReplayTrackers,
-    _commit_sampled_kernel,
+    GdpReplayPlanner,
     _plan_step_kernel,
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
-from vllm.v1.worker.mamba_utils import PrefixCachePublish
+from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.worker.replayssm_utils import (
+    ReplaySSMModelContext,
+    _postprocess_replayssm_kernel,
+)
 
-from .gdp_replay_reference import ReferenceTrackers
-from .utils import make_config, make_kv_cache_config, run_replay, triton_compiles
+from .gdp_replay_reference import ReferencePlanner
+from .utils import make_config, run_replay, triton_compiles
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda()
@@ -251,12 +253,38 @@ def _replay_mixer(
     name = f"model.layers.0.{prefix}"
     mixer = _mixer(True, name, heads, g_clamp, ssm_dtype)
     _load(mixer, weights)
-    mixer.kv_cache = tuple(_page(1 + batch, heads, ssm_dtype=ssm_dtype))
-    trackers = mixer.gdp_replay_trackers
-    assert trackers is not None
-    page = trackers.bind_pools(mixer.gdp_replay_layer, mixer.kv_cache)
-    trackers.bind(page.conv)
+    mixer.kv_cache = _page(1 + batch, heads, ssm_dtype=ssm_dtype)
+    assert mixer.gdp_replay_planner is not None
+    mixer.gdp_replay_planner.bind(mixer.kv_cache.trackers)
     return mixer
+
+
+def _worker(mixer, table, block_size=16, publish=False):
+    page = mixer.kv_cache
+    spec = MambaSpec(
+        block_size=block_size,
+        shapes=tuple(t.shape[1:] for t in page),
+        dtypes=tuple(t.dtype for t in page),
+    )
+    return ReplaySSMModelContext.create(
+        [([mixer], spec, table)], table.size(0), materialize_prefixes=publish
+    )
+
+
+def _commit(worker, accepted, *, query=None, computed=None, prefill=None, live=None):
+    worker.postprocess(
+        idx_mapping=None,
+        query_metadata=accepted.clone() if query is None else query,
+        query_metadata_is_cumulative=False,
+        num_computed_tokens=accepted.clone() if computed is None else computed,
+        num_computed_is_post_step=True,
+        num_accepted_tokens=accepted,
+        is_prefilling=torch.zeros_like(accepted, dtype=torch.bool)
+        if prefill is None
+        else prefill,
+        live_cols=live,
+        num_reqs=accepted.numel(),
+    )
 
 
 def _decode(mixer: NemotronShortcutGDPMixer, steps) -> tuple[list[torch.Tensor], int]:
@@ -267,17 +295,16 @@ def _decode(mixer: NemotronShortcutGDPMixer, steps) -> tuple[list[torch.Tensor],
     blocks = blocks.unsqueeze(1).repeat(1, TOKENS)
     accepted = torch.full((batch,), TOKENS, dtype=torch.int32, device="cuda")
     outs, flushes, bank = [], 0, 0
-    trackers = mixer.gdp_replay_trackers
-    assert trackers is not None
+    worker = _worker(mixer, blocks)
     for rows in steps:
         out = torch.zeros(batch * TOKENS, mixer.num_heads, 64, dtype=torch.bfloat16)
         out = out.cuda()
         mixer._gdn_metadata = _returning(_metadata(blocks, accepted))
         run_replay(mixer, rows.clone(), out)
-        trackers.commit_sampled(accepted, batch)
+        _commit(worker, accepted)
         outs.append(out)
-        flushes += int(trackers.ring_bank[1]) != bank
-        bank = int(trackers.ring_bank[1])
+        flushes += int(mixer.kv_cache.trackers[1, 2]) != bank
+        bank = int(mixer.kv_cache.trackers[1, 2])
     return outs, flushes
 
 
@@ -312,8 +339,6 @@ def test_replay_continues_a_real_prefill(forward_context, g_clamp, ssm_dtype):
         torch.zeros(batch, dtype=torch.bool, device="cuda"),
         None,
     )
-    trackers = replay.gdp_replay_trackers
-    assert trackers is not None
 
     outs, flushes = _decode(replay, steps)
     _assert_windows_match(outs, windows)
@@ -466,8 +491,7 @@ def test_replay_prompt_checkpoint(forward_context, dtype, lengths, offsets, fuse
     torch.manual_seed(27)
     weights = _shared_weights(HEADS)
     mixer = _replay_mixer(HEADS, "export", weights, 9, g_clamp=CLAMP, ssm_dtype=dtype)
-    assert mixer.gdp_replay_trackers is not None
-    page = mixer.gdp_replay_trackers.pools[0].page
+    page = mixer.kv_cache
     rows = torch.randn(sum(lengths), _width(HEADS), device="cuda", dtype=torch.bfloat16)
 
     def ids(xs):
@@ -503,6 +527,7 @@ def test_replay_prompt_checkpoint(forward_context, dtype, lengths, offsets, fuse
     checkpoint = MambaPrefillCheckpointMetadata(
         ids(offsets), ids(dest), offsets, lengths
     )
+    page.trackers[4:7].fill_(7)
     page.checkpoint[4:7].fill_(float("nan"))
     actual = prefill(rows, lengths, slots, checkpoint=checkpoint)
     expected = []
@@ -511,6 +536,7 @@ def test_replay_prompt_checkpoint(forward_context, dtype, lengths, offsets, fuse
         prefix = offset or len(x)
         expected.append(prefill(x[:prefix], [prefix], [ref]))
         if offset:
+            assert not page.trackers[dest[i]].any()
             assert torch.equal(page.checkpoint[dest[i]], page.checkpoint[ref])
             assert torch.equal(page.conv[dest[i], :3], page.conv[ref, :3])
             expected.append(prefill(x[offset:], [len(x) - offset], [ref], True))
@@ -518,6 +544,7 @@ def test_replay_prompt_checkpoint(forward_context, dtype, lengths, offsets, fuse
         assert torch.equal(page.conv[slot, :3], page.conv[ref, :3])
     assert torch.equal(actual, torch.cat(expected))
     assert torch.isnan(page.checkpoint[4]).all()
+    assert (page.trackers[4] == 7).all()
 
 
 def _ragged_dst(loc: torch.Tensor, tokens: int) -> list[int]:
@@ -531,7 +558,9 @@ def _ragged_dst(loc: torch.Tensor, tokens: int) -> list[int]:
 
 @pytest.mark.parametrize("num_groups", [1, 11])
 @pytest.mark.parametrize("tokens,padded", [(4, 5), (1, 7)])
-def test_plan_and_commit_kernels_match_the_reference(num_groups, tokens, padded):
+def test_plan_and_commit_kernels_match_the_reference(
+    forward_context, num_groups, tokens, padded
+):
     """The plan kernel and the commit after sampling against the CPU
     reference over many steps with flushes, ragged windows and padding rows:
     the cursors at the first group's blocks, every group's slots read as a
@@ -540,14 +569,19 @@ def test_plan_and_commit_kernels_match_the_reference(num_groups, tokens, padded)
     stand for prefill rows: trailing, or on some steps among the plan's rows,
     as when a decode that drafted nothing sorts after a prefill chunk."""
     generator = torch.Generator().manual_seed(tokens)
-    num_layers, conv_rows, batch = 6, 12, min(padded, 3)
+    num_layers, batch = 6, min(padded, 3)
     num_blocks = 1 + num_groups * batch
-    kernel, reference = GdpReplayTrackers(), ReferenceTrackers()
+    kernel, reference = GdpReplayPlanner(), ReferencePlanner()
     for layer in range(num_layers):
         kernel.register(f"layer{layer}")
         reference.register(f"layer{layer}")
-    kernel.bind(torch.zeros(num_blocks, conv_rows, 1, device="cuda"))
-    reference.bind(torch.zeros(num_blocks, conv_rows, 1))
+    mixer = _replay_mixer(2, "plan", _shared_weights(2), num_blocks - 1)
+    conv_rows = mixer.kv_cache.conv.size(1)
+    table = torch.zeros((batch + 2, 1), device="cuda", dtype=torch.int32)
+    worker = _worker(mixer, table)
+    kernel.bind(mixer.kv_cache.trackers)
+    reference.bind(torch.zeros(num_blocks, 4, dtype=torch.int32))
+    assert reference.trackers is not None
     # Group g holds blocks 1 + g * batch + r; the cursors live at group 0's.
     slots = [
         torch.arange(1 + g * batch, 1 + (g + 1) * batch, dtype=torch.int32)
@@ -587,13 +621,8 @@ def test_plan_and_commit_kernels_match_the_reference(num_groups, tokens, padded)
             tokens,
             padded,
             num_rows,
-            None if batch_rows is None else batch_rows.cuda(),
         )
-        expected = reference.plan_step(
-            groups, slots, loc, tokens, padded, num_rows, batch_rows
-        )
-        assert steps[0].rows_lead == (batch_rows is None)
-        assert torch.equal(kernel.step_rows[:batch].cpu(), reference.step_rows[:batch])
+        expected = reference.plan_step(groups, slots, loc, tokens, padded, num_rows)
         for step, want in zip(steps, expected):
             for name in ("slots", "valid_len", "base", "hist_len", "ring_bank"):
                 assert torch.equal(getattr(step, name).cpu(), getattr(want, name))
@@ -611,10 +640,22 @@ def test_plan_and_commit_kernels_match_the_reference(num_groups, tokens, padded)
         offset = step_index % 2
         buffer = torch.zeros(batch + 2 + offset, dtype=torch.int32, device="cuda")
         buffer[offset:] = sampled
-        kernel.commit_sampled(buffer[offset:], batch + 2)
-        reference.commit_sampled(sampled, batch + 2)
+        at = torch.arange(batch) if batch_rows is None else batch_rows.long()
+        table.zero_()
+        table[at, 0] = columns[0]
+        _commit(worker, buffer[offset:], prefill=table[:, 0] == 0)
+        for slot, count in zip(slots[0], kept):
+            cursor = reference.trackers[slot]
+            if cursor[1] >= 9:
+                cursor[0] = (cursor[0] + cursor[1]) % conv_rows
+                cursor[1] = 0
+                cursor[2] ^= 1
+            cursor[1] += count
         torch.testing.assert_close(kernel.trackers.cpu(), reference.trackers)
-        now = [triton_compiles(k) for k in (_plan_step_kernel, _commit_sampled_kernel)]
+        now = [
+            triton_compiles(k)
+            for k in (_plan_step_kernel, _postprocess_replayssm_kernel)
+        ]
         if step_index == 0:
             compiles = now
         assert now == compiles, "an unaligned view compiled a kernel again"
@@ -699,9 +740,14 @@ def test_a_mixed_step_in_place_matches_the_gathered_one(forward_context, ssm_dty
         blocks = 1 + torch.arange(BATCH, device="cuda")
         mixer.kv_cache[1][blocks] = checkpoint.to(mixer.kv_cache[1].dtype)
         mixer.kv_cache[0][blocks, :3] = taps
+        table = torch.arange(1, BATCH + 2, dtype=torch.int32, device="cuda")
+        if not in_place:
+            table = table.roll(1)
+        worker = _worker(mixer, table[:, None])
         outs = []
         for step in range(steps):
             md = _mixed_metadata(BATCH, prompt, accepted[step])
+            md.is_spec_prefix_contiguous = in_place
             if not in_place:
                 # As if a prefill chunk sorted first: the replay rows no longer lead.
                 md.spec_sequence_masks_cpu = md.spec_sequence_masks_cpu.roll(1)
@@ -717,13 +763,12 @@ def test_a_mixed_step_in_place_matches_the_gathered_one(forward_context, ssm_dty
                 run_replay(mixer, projected, out)
             finally:
                 torch.cuda.set_sync_debug_mode(0)
-            assert mixer.gdp_replay_trackers is not None
             # The prefill row samples its prompt's next token.
             prefill = torch.ones(1, dtype=torch.int32, device="cuda")
             sampled = (
                 (accepted[step], prefill) if in_place else (prefill, accepted[step])
             )
-            mixer.gdp_replay_trackers.commit_sampled(torch.cat(sampled), BATCH + 1)
+            _commit(worker, torch.cat(sampled), prefill=table == BATCH + 1)
             outs.append(out)
         runs.append((outs, [t.clone() for t in mixer.kv_cache]))
     (in_place_outs, in_place_cache), (gathered_outs, gathered_cache) = runs
@@ -738,297 +783,136 @@ def test_a_mixed_step_in_place_matches_the_gathered_one(forward_context, ssm_dty
 # Prefix caching: the publish after sampling.
 
 
-def _six_layers_in_three_groups():
-    """Layers 0 to 5, two per GDP group, after an attention group."""
-    return make_kv_cache_config(
-        ["attn"], ["layer0", "layer1"], ["layer2", "layer3"], ["layer4", "layer5"]
-    )
-
-
-def _with_an_attention_table(tables: list[torch.Tensor]) -> list[torch.Tensor]:
-    """The step's tables of every group: the attention group's, of another
-    width, then the GDP groups'."""
-    attention = torch.zeros_like(tables[0][:, :3])
-    return [attention, *tables]
-
-
-def _publish_case(seed: int, device: str, shuffled: bool = False):
-    """A planned step of 300 decode rows (three 128-row chunks of the one
-    program), the last 20 past the plan and some uncommitted, six GDP layers
-    in three KV-cache groups, 8-token windows over blocks of 16 tokens.
-    Cursors are random at every block, so zeroed ones show; a fifth of the
-    boundary blocks are unallocated; a quarter of the rows land exactly on a
-    boundary in their live block (an in-place publish). `shuffled` puts plan
-    row r at a random batch row, with its sampled count, request and block
-    table row there; the step is otherwise the same."""
-    generator = torch.Generator().manual_seed(seed)
-
-    def ints(low, high, size):
-        return torch.randint(low, high, size, generator=generator)
-
-    batch, cols, block_size, tokens, conv_rows = 300, 8, 16, 8, 12
-    num_blocks = 1 + 3 * batch * cols
-    valid = ints(1, tokens + 1, (batch,))
-    accepted = torch.minimum(ints(1, tokens + 1, (batch,)), valid)
-    # Most rows end the step just past a boundary.
-    before = block_size * ints(1, cols - 1, (batch,)) - ints(1, tokens + 1, (batch,))
-    exact = torch.rand(batch, generator=generator) < 0.25
-    accepted = torch.where(exact, valid, accepted)
-    before = torch.where(
-        exact, block_size * ints(1, cols - 1, (batch,)) - valid, before
-    )
-    live_col = (before + valid + block_size - 1) // block_size - 1
-    rows = torch.arange(batch)
-    full = 1 + torch.randperm(3 * batch * cols, generator=generator)
-    full = full.view(3, batch, cols).to(torch.int32)
-    ids = torch.where(torch.rand(3, batch, cols, generator=generator) < 0.2, 0, full)
-    ids[:, rows, live_col] = full[:, rows, live_col]
-
-    trackers = ReferenceTrackers() if device == "cpu" else GdpReplayTrackers()
-    for layer in range(6):
-        trackers.register(f"layer{layer}")
-    trackers.bind(torch.zeros(num_blocks, conv_rows, 1, device=device))
-    trackers.initialize_kv_cache(_six_layers_in_three_groups())
-    trackers.trackers.copy_(
-        torch.stack(
-            [
-                ints(0, conv_rows, (num_blocks,)),
-                ints(0, 17, (num_blocks,)),
-                ints(0, 2, (num_blocks,)),
-                ints(0, 9, (num_blocks,)),
-            ],
-            dim=1,
-        )
-    )
-    slots = ids[0, rows, live_col]
-    committed = torch.rand(batch, generator=generator) < 0.9
-    trackers.prev_query_len[slots.long()] = (
-        torch.where(committed, valid, 0).to(torch.int32).to(device)
-    )
-    trackers.step_slots[:batch] = slots.to(device)
-    trackers.step_batch[0] = batch - 20
-    idx_mapping = torch.randperm(batch, generator=generator).to(torch.int32)
-    # Batch row of each plan row.
-    at = torch.randperm(batch, generator=torch.Generator().manual_seed(seed + 1))
-    at = at if shuffled else rows
-    trackers.step_rows[:batch] = at.to(torch.int32).to(device)
-    in_batch_order = torch.empty_like(ids)
-    in_batch_order[:, at] = ids
-    batch_idx_mapping = torch.empty_like(idx_mapping)
-    batch_idx_mapping[at] = idx_mapping
-    batch_accepted = torch.empty_like(accepted)
-    batch_accepted[at] = accepted
-    computed = torch.zeros(batch, dtype=torch.int32)
-    live_cols = torch.zeros(batch, dtype=torch.int32)
-    computed[idx_mapping.long()] = (before + accepted).to(torch.int32)
-    live_cols[idx_mapping.long()] = live_col.to(torch.int32)
-    idx_mapping = batch_idx_mapping
-    if device == "cuda" and seed % 2:
-        # A view one element in: an unaligned pointer.
-        buffer = torch.zeros(batch + 1, dtype=torch.int32)
-        buffer[1:] = idx_mapping
-        idx_mapping = buffer.to(device)[1:]
-    tables = [in_batch_order[g].to(device) for g in range(3)]
-    publish = PrefixCachePublish(
-        idx_mapping=idx_mapping.to(device),
-        num_computed_tokens=computed.to(device),
-        live_cols=live_cols.to(device),
-        block_tables=_with_an_attention_table(tables),
-        block_size=block_size,
-    )
-    return trackers, publish, batch_accepted.to(torch.int32).to(device), batch
-
-
 @pytest.mark.parametrize("seed", range(2))
 @pytest.mark.parametrize("shuffled", [False, True])
-def test_the_publish_kernel_matches_the_reference(seed, shuffled, monkeypatch):
-    """The commit kernel's publish plan against the CPU reference: the
-    trackers (commits, and the zeroed boundary blocks), the rows to publish in
-    plan order and their count, cursors, prefix lengths, and each layer's
-    block ids. With the plan's rows at shuffled batch rows, each row still
-    commits and publishes its own request: the result is the in-order step's.
-    FlashInfer's materialize is not run here."""
-    kernel, publish, num_sampled, batch = _publish_case(seed, "cuda", shuffled)
-    reference, cpu_publish, cpu_sampled, _ = _publish_case(seed, "cpu")
-    monkeypatch.setattr(kernel, "_materialize", lambda: None)
-
-    kernel.commit_sampled(num_sampled, batch, publish)
-    reference.commit_sampled(cpu_sampled, batch, cpu_publish)
-
-    torch.testing.assert_close(kernel.trackers.cpu(), reference.trackers)
-    ours, theirs = kernel._publish_metadata(), reference._publish_metadata()
-    count = int(theirs["num_active"][0])
-    assert int(ours["num_active"][0]) == count
-    active = theirs["active"][:count]
-    assert ours["active"][:count].cpu().tolist() == active.tolist()
-    rows = active.long()
-    for name in ("ring_start", "prefix", "ring_bank"):
-        assert ours[name].cpu()[rows].tolist() == theirs[name][rows].tolist()
-    for name in ("src", "dst"):
-        assert ours[name].cpu()[:, rows].tolist() == theirs[name][:, rows].tolist()
-    # The case covers what it claims: many publishes, in-place ones among them,
-    # flushes among them, and prefix lengths within materialize's bound.
-    in_place = (theirs["src"][0, rows] == theirs["dst"][0, rows]).sum()
-    assert count > 40 and 0 < in_place < count
-    prefix = theirs["prefix"][rows]
-    assert bool((prefix >= 1).all()) and bool((prefix <= 16).all())
-
-
-# ---------------------------------------------------------------------------
-# Prefix caching: the migration before the forward.
-
-_PAGE_BYTES = 640
-# A replay page's five states, of the op's dtypes and odd natural sizes,
-# packed 8-byte aligned into a block stride longer than they need, as the
-# cache packs a layer's states.
-_PAGE_LAYOUT = [
-    ((5, 7), torch.bfloat16),
-    ((2, 3, 4), torch.float32),
-    ((2, 4, 3, 2), torch.bfloat16),
-    ((2, 4, 3, 1), torch.bfloat16),
-    ((2, 4), torch.float32),
-]
-
-
-def _packed_page(num_blocks: int, generator: torch.Generator, device: str, layout):
-    """A layer's packed page of random bytes, finite values in its states,
-    and the states as views into it."""
-    starts, offset = [], 0
-    for shape, dtype in layout:
-        starts.append(offset // dtype.itemsize)
-        offset = -(-(offset + math.prod(shape) * dtype.itemsize) // 8) * 8
-
-    def states(raw: torch.Tensor) -> list[torch.Tensor]:
-        return [
-            torch.as_strided(
-                raw.view(-1).view(dtype),
-                (num_blocks, *shape),
-                (_PAGE_BYTES // dtype.itemsize, *torch.empty(shape).stride()),
-                start,
-            )
-            for (shape, dtype), start in zip(layout, starts)
+def test_worker_publishes_banked_prefixes(forward_context, seed, shuffled):
+    """Independent group slots, shared logical cursors, and shuffled requests."""
+    generator = torch.Generator().manual_seed(seed)
+    batch, block, groups = 300, 16, 3
+    rows = torch.arange(batch)
+    mapping = torch.randperm(batch, generator=generator) if shuffled else rows
+    valid = torch.randint(1, 9, (batch,), generator=generator)
+    kept = torch.randint(1, 9, (batch,), generator=generator).minimum(valid)
+    # Include exact in-place folds, crossings, unallocated destinations,
+    # inactive requests, partial in-place folds and rows that stay in a block.
+    distance = torch.randint(1, 10, (batch,), generator=generator)
+    exact = rows % 4 == 0
+    distance[exact] = kept[exact]
+    live = (valid > distance).long()
+    live[exact | (rows % 7 == 1)] = 0
+    computed = block - distance + kept
+    publish = (computed >= block) & ((live == 1) | (computed == block))
+    inactive = rows % 17 == 0
+    publish &= ~inactive
+    cursors = torch.stack(
+        [
+            torch.randint(0, 12, (batch,), generator=generator),
+            torch.randint(0, 13, (batch,), generator=generator),
+            torch.randint(0, 2, (batch,), generator=generator),
+            torch.zeros(batch, dtype=torch.int32),
+        ],
+        dim=1,
+    ).int()
+    grouped = []
+    for group in range(groups):
+        table = 1 + torch.randperm(2 * batch, generator=generator).view(batch, 2).int()
+        table[(rows % 5 == group) & (live == 1), 0] = 0
+        layers = [
+            _replay_mixer(2, f"publish_{group}_{i}", _shared_weights(2), 2 * batch)
+            for i in range(2)
         ]
+        for mixer in layers:
+            mixer.kv_cache.trackers.fill_(-7)
+            mixer.kv_cache.trackers[table[rows, live].long()] = cursors.cuda()
+        page = layers[0].kv_cache
+        spec = MambaSpec(
+            block_size=block,
+            shapes=tuple(t.shape[1:] for t in page),
+            dtypes=tuple(t.dtype for t in page),
+        )
+        grouped.append((layers, spec, table.cuda()))
+    worker = ReplaySSMModelContext.create(grouped, batch + 4, True)
+    # Check the launch inputs before materialization. A separate test runs
+    # the actual FlashInfer fold and consumes its checkpoint.
+    worker.materialize = lambda _: None
 
-    raw = torch.randint(
-        0, 256, (num_blocks, _PAGE_BYTES), dtype=torch.uint8, generator=generator
+    def request_order(x):
+        result = torch.empty(batch, dtype=torch.int32)
+        result[mapping] = x.int()
+        return result.cuda()
+
+    idx = mapping.int()
+    idx[inactive] = -1
+    worker.postprocess(
+        idx_mapping=idx.cuda(),
+        query_metadata=valid.int().cuda(),
+        query_metadata_is_cumulative=False,
+        num_computed_tokens=request_order(computed),
+        num_computed_is_post_step=True,
+        num_accepted_tokens=request_order(kept),
+        is_prefilling=torch.zeros(batch, dtype=torch.bool, device="cuda"),
+        live_cols=request_order(live),
+        num_reqs=batch,
     )
-    for state in states(raw):
-        state.copy_(torch.randn(state.shape, generator=generator))
-    raw = raw.to(device)
-    return raw, states(raw)
+    active = rows[publish]
+    assert 40 < active.numel() < batch
+    assert worker.active_request_indices.tolist() == active.tolist() + [-1] * (
+        batch + 4 - len(active)
+    )
+    folded = cursors[:, 1] >= 9
+    updated = cursors.clone()
+    conv_rows = page.conv.size(1)
+    updated[folded, 0] = cursors[folded, :2].sum(1).int() % conv_rows
+    updated[folded, 1] = 0
+    updated[folded, 2] ^= 1
+    updated[:, 1] += kept.int()
+    assert worker.plan_ring_start.cpu()[active].tolist() == updated[active, 0].tolist()
+    assert worker.ring_bank.cpu()[active].tolist() == updated[active, 2].tolist()
+    assert (
+        worker.plan_flush_count.cpu()[active].tolist()
+        == (updated[:, 1] - kept + distance)[active].tolist()
+    )
+    for group, (layers, _, table_gpu) in enumerate(grouped):
+        table = table_gpu.cpu()
+        src = table[rows, live]
+        dst = table[:, 0]
+        materialize = publish & (dst != 0)
+        expected = torch.full_like(layers[0].kv_cache.trackers.cpu(), -7)
+        expected[src.long()] = cursors
+        expected[src[~inactive].long()] = updated[~inactive]
+        expected[dst[materialize].long()] = 0
+        for i, mixer in enumerate(layers):
+            torch.testing.assert_close(mixer.kv_cache.trackers.cpu(), expected)
+            layer = group * 2 + i
+            assert (
+                worker.src_slots[layer, :batch].tolist()
+                == torch.where(materialize, src, 0).tolist()
+            )
+            assert (
+                worker.dst_slots[layer, :batch].tolist()
+                == torch.where(materialize, dst, 0).tolist()
+            )
 
 
-def test_partial_hit_copies_cursors_with_the_page():
-    """A private copy inherits all four cursors, including after a cache shrink."""
+def test_partial_hit_copies_cursors_with_the_page(forward_context):
+    """The generic block copy includes the cursor, even after a cache shrink."""
     from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
     from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
 
-    trackers = GdpReplayTrackers()
-    pages = torch.arange(8 * 32, device="cuda").view(8, 8, 4)
-    trackers.bind(pages)
-    trackers.bind(pages[:6])
-    trackers.trackers.fill_(-1)
-    trackers.trackers[1] = torch.arange(4, device="cuda", dtype=torch.int32)
-    before = trackers.trackers.clone()
-    copy_kv_cache_blocks_inplace(
-        [pages[:6], *trackers.block_copy_tensors()], 6, [KVCacheBlockCopy(1, 4)]
-    )
+    mixer = _mixer(True, "model.layers.0.hit", heads=2)
+    mixer.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    page_size = sum(t[0].nbytes for t in _page(1, 2))
+    pages = torch.zeros((8, 1, 1, page_size + 16), device="cuda", dtype=torch.int8)
+    mixer.bind_kv_cache(pages)
+    mixer.bind_kv_cache(pages[:6])
+    trackers = mixer.kv_cache.trackers
+    trackers.fill_(-1)
+    trackers[1] = torch.arange(4, device="cuda", dtype=torch.int32)
+    before = trackers.clone()
+    copy_kv_cache_blocks_inplace([pages[:6]], 6, [KVCacheBlockCopy(1, 4)])
     before[4].copy_(before[1])
-    assert torch.equal(trackers.trackers, before)
+    assert torch.equal(trackers, before)
     assert torch.equal(pages[4], pages[1])
-
-
-def _migrate_case(seed: int, device: str, *, scaled: bool = False):
-    """A step of 300 batch rows (three 128-row chunks of the select kernel's
-    one program), the last 12 padding, over 8 columns of six GDP layers in
-    three KV-cache groups after an attention group. A request moves a column
-    forward or back, stays, or is new; some blocks are not allocated; a tenth
-    of the requests come from a prefix-cache hit, one block per group that
-    they share. Trackers and pages are random. Also returns how many rows
-    carry a page."""
-    generator = torch.Generator().manual_seed(seed)
-
-    def ints(low, high, size):
-        return torch.randint(low, high, size, generator=generator)
-
-    batch, padding, cols, groups = 300, 12, 8, 3
-    owned = groups * batch * cols
-    num_blocks = 1 + owned + groups
-    ids = 1 + torch.randperm(owned, generator=generator).view(groups, batch, cols)
-    unallocated = torch.rand(groups, batch, cols, generator=generator) < 0.15
-    ids = torch.where(unallocated, 0, ids).to(torch.int32)
-    src_col = ints(-1, cols, (batch,))
-    dst_col = (src_col.clamp_min(0) + ints(-1, 2, (batch,))).clamp(0, cols - 1)
-    hit = (torch.rand(batch, generator=generator) < 0.1) & (src_col >= 0)
-    rows = torch.arange(batch)
-    for group in range(groups):
-        ids[group, rows[hit], src_col[hit]] = 1 + owned + group
-    request = torch.randperm(batch, generator=generator)
-    idx_mapping = request.to(torch.int32)
-    idx_mapping[-padding:] = -1
-    src_cols = torch.zeros(batch, dtype=torch.int32)
-    dst_cols = torch.zeros(batch, dtype=torch.int32)
-    src_cols[request] = src_col.to(torch.int32)
-    dst_cols[request] = dst_col.to(torch.int32)
-
-    trackers = ReferenceTrackers() if device == "cpu" else GdpReplayTrackers()
-    for layer in range(6):
-        trackers.register(f"layer{layer}")
-    trackers.bind(torch.zeros(num_blocks, 12, 1, device=device))
-    trackers.initialize_kv_cache(_six_layers_in_three_groups())
-    trackers.trackers.copy_(ints(0, 50, (num_blocks, 4)))
-    layout = _PAGE_LAYOUT.copy()
-    if scaled:
-        # One-byte payload and separate per-row scales. No FP8 arithmetic.
-        layout[1] = ((2, 3, 5), torch.uint8)
-        layout.append(((2, 3), torch.float32))
-    pages = []
-    for layer in range(6):
-        raw, states = _packed_page(num_blocks, generator, device, layout)
-        trackers.bind_pools(layer, states[:5], checkpoint_metadata=tuple(states[5:]))
-        pages.append(raw)
-    if device == "cuda" and seed % 2:
-        # A view one element in: an unaligned pointer.
-        buffer = torch.zeros(batch + 1, dtype=torch.int32)
-        buffer[1:] = idx_mapping
-        idx_mapping = buffer.to(device)[1:]
-    step = (
-        idx_mapping.to(device),
-        src_cols.to(device),
-        dst_cols.to(device),
-        _with_an_attention_table([ids[g].to(device) for g in range(groups)]),
-        batch,
-    )
-    src = torch.where(src_col >= 0, ids[0, rows, src_col.clamp_min(0)], 0)
-    dst = ids[0, rows, dst_col]
-    live = rows < batch - padding
-    carried = int((live & (src != 0) & (dst != 0) & (src != dst)).sum())
-    return trackers, pages, step, carried
-
-
-@pytest.mark.parametrize("seed", range(2))
-@pytest.mark.parametrize("scaled", [False, True])
-def test_the_migration_kernels_match_the_reference(seed, scaled):
-    """The migration's kernels against the CPU reference: the cursors (moved,
-    or zeroed for new requests) and every byte of every layer's packed page,
-    padding included; and the rows listed to carry a page."""
-    kernel, pages, step, carried = _migrate_case(seed, "cuda", scaled=scaled)
-    reference, reference_pages, reference_step, _ = _migrate_case(
-        seed, "cpu", scaled=scaled
-    )
-
-    kernel.migrate(*step)
-    reference.migrate(*reference_step)
-
-    assert int(kernel._migrate_metadata()["count"][0]) == carried
-    assert carried > 50
-    torch.testing.assert_close(kernel.trackers.cpu(), reference.trackers)
-    for layer, (ours, theirs) in enumerate(zip(pages, reference_pages)):
-        assert torch.equal(ours.cpu(), theirs), f"layer {layer}"
-
-
-# ---------------------------------------------------------------------------
-# Prefix caching: a request that hits a published block.
 
 
 def _prefilled(tag: str, weights, sequence: torch.Tensor) -> torch.Tensor:
@@ -1067,16 +951,18 @@ def test_rejected_drafts_and_zero_draft_steps(forward_context, ssm_dtype):
     torch.manual_seed(14)
     weights = _shared_weights(HEADS)
     mixer = _replay_mixer(HEADS, "accept", weights, 2, ssm_dtype=ssm_dtype)
-    trackers = mixer.gdp_replay_trackers
-    assert trackers is not None
     slot = torch.ones(1, dtype=torch.int32, device="cuda")
     blocks = slot[:, None].repeat(1, TOKENS)
     accepted = torch.ones_like(slot)
     # A fresh prompt reuses the slot of a cancelled request.
     for state in mixer.kv_cache:
         state[2].fill_(7)
-    trackers.trackers[1].fill_(3)
-    trackers.reset(slot)
+    worker = _worker(mixer, blocks)
+    mixer.kv_cache.trackers[1].fill_(3)
+    worker.reset_new_slots(
+        idx_mapping=None, src_cols=-slot, dst_cols=slot - 1, num_reqs=1
+    )
+    assert not mixer.kv_cache.trackers[1].any()
 
     def rows(n):
         return torch.randn(n, _width(HEADS), device="cuda", dtype=torch.bfloat16)
@@ -1102,7 +988,7 @@ def test_rejected_drafts_and_zero_draft_steps(forward_context, ssm_dtype):
         out = window.new_empty((width, HEADS, 64))
         run_replay(mixer, window, out)
         accepted.fill_(keep)
-        trackers.commit_sampled(accepted, 1)
+        _commit(worker, accepted, query=torch.full_like(slot, width))
         inputs.append(window[:keep])
         outputs.append(out[:keep])
     ref = _prefilled("accept", weights, torch.cat([prompt, *inputs]))
@@ -1120,7 +1006,8 @@ def test_chunked_prefill_reuses_a_recycled_page(forward_context, ssm_dtype):
     sequence = torch.randn(135, _width(HEADS), device="cuda", dtype=torch.bfloat16)
     slot = torch.ones(1, dtype=torch.int32, device="cuda")
     for state in mixer.kv_cache:
-        state[1].fill_(float("nan"))
+        if state.is_floating_point():
+            state[1].fill_(float("nan"))
         state[2].fill_(7)
     outputs = []
     for start, end in [(0, 2), (2, 67), (67, 134), (134, 135)]:
@@ -1145,21 +1032,19 @@ def test_prefill_boundary_after_dummy_decode(forward_context, ssm_dtype):
     mixer = _replay_mixer(
         HEADS, "dummy_then_prefill", _shared_weights(HEADS), 1, ssm_dtype=ssm_dtype
     )
-    trackers = mixer.gdp_replay_trackers
-    assert trackers is not None
-    trackers.initialize_kv_cache(make_kv_cache_config([mixer.prefix]))
+    page = mixer.kv_cache
 
     def ints(*values):
         return torch.tensor(values, device="cuda", dtype=torch.int32)
 
-    # The dummy request owns no block and never reaches commit_sampled.
+    # The dummy request owns no block and never reaches postprocess.
     dummy = _metadata(ints(0).expand(1, TOKENS), ints(1))
     mixer._gdn_metadata = _returning(dummy)
     mixer.plan_replay_step()
 
     # Finish a page of a resumed prompt. Only the checkpoint and conv taps
     # are initialized. Publishing replay history here would corrupt the page.
-    page = trackers.pools[0].page
+    page.trackers[1].fill_(3)
     for ring in (page.k_ring, page.u_ring, page.g_ring):
         ring[1].fill_(float("nan"))
     md = _mixed_metadata(0, 16, ints(1))
@@ -1171,17 +1056,19 @@ def test_prefill_boundary_after_dummy_decode(forward_context, ssm_dtype):
     state = page.checkpoint[1].clone()
     taps = page.conv[1, :3].clone()
     assert torch.isfinite(state).all()
-    publish = PrefixCachePublish(
-        idx_mapping=ints(0),
-        num_computed_tokens=ints(32),
-        live_cols=ints(0),
-        block_tables=[ints(1).view(1, 1)],
-        block_size=32,
+    worker = _worker(mixer, ints(1).view(1, 1), block_size=32, publish=True)
+    _commit(
+        worker,
+        ints(0),
+        query=ints(16),
+        computed=ints(32),
+        prefill=ints(1).bool(),
+        live=ints(0),
     )
-    trackers.commit_sampled(ints(0), 1, publish)
+    assert not page.trackers[1].any()
     torch.testing.assert_close(page.checkpoint[1], state, rtol=0, atol=0)
     torch.testing.assert_close(page.conv[1, :3], taps, rtol=0, atol=0)
-    assert trackers._publish_metadata()["num_active"].item() == 0
+    assert worker.active_request_indices.tolist() == [-1]
 
 
 @pytest.mark.parametrize("ssm_dtype", ["float16", "bfloat16", "float32"])
@@ -1199,9 +1086,7 @@ def test_a_hit_prefills_from_the_published_block(forward_context, ssm_dtype):
     torch.manual_seed(9)
     weights = _shared_weights(HEADS)
     mixer = _replay_mixer(HEADS, "gdp_hit", weights, 3, ssm_dtype=ssm_dtype)
-    trackers = mixer.gdp_replay_trackers
-    assert trackers is not None
-    trackers.initialize_kv_cache(make_kv_cache_config([mixer.prefix]))
+    page = mixer.kv_cache
     width = _width(HEADS)
 
     def rows(n: int) -> torch.Tensor:
@@ -1220,31 +1105,37 @@ def test_a_hit_prefills_from_the_published_block(forward_context, ssm_dtype):
     prompt = rows(5)
     no_state = torch.zeros(1, dtype=torch.bool, device="cuda")
     mixer._replay_prefill(prompt.clone(), _loc([5]), ints(1), no_state, None)
+    table = ints(1, 0).view(1, 2)
+    worker = _worker(mixer, table, publish=True)
     kept, position = [], 5
     for keep in (4, 4, 2, 4):
         window = rows(TOKENS)
-        bank = int(trackers.ring_bank[1])
+        bank = int(mixer.kv_cache.trackers[1, 2])
         decode(1, window)
-        crossing = (position + keep) // 16 > position // 16
-        publish = PrefixCachePublish(
-            idx_mapping=ints(0),
-            num_computed_tokens=ints(position + keep),
-            live_cols=ints((position + TOKENS + 15) // 16 - 1),
-            # Only the crossing window's boundary block is allocated.
-            block_tables=[ints(*([2, 1] if crossing else [0, 0])).unsqueeze(0)],
-            block_size=16,
+        col = (position + TOKENS - 1) // 16
+        if col == 1:
+            table[0] = ints(2, 1)
+        _commit(
+            worker,
+            ints(keep),
+            query=ints(TOKENS),
+            computed=ints(position + keep),
+            live=ints(col),
         )
-        trackers.commit_sampled(ints(keep), 1, publish)
         kept.append(window[:keep])
         position += keep
-    assert int(trackers.ring_bank[1]) != bank, "the crossing window flushed"
-    assert trackers.trackers[2].tolist() == [0, 0, 0, 0]
-    assert int(trackers.hist_len[1]) > 0
+    assert int(mixer.kv_cache.trackers[1, 2]) != bank, "the crossing window flushed"
+    assert page.trackers[2].tolist() == [0, 0, 0, 0]
+    assert int(page.trackers[1, 1]) > 0
     published = [state[2].clone() for state in mixer.kv_cache]
 
     # The hit was new, so its last block column is that of its 16th token.
-    trackers.migrate(ints(0), ints(0), ints(1), [ints(2, 3).unsqueeze(0)], 1)
-    assert trackers.trackers[3].tolist() == [0, 0, 0, 0]
+    from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+    from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
+
+    copy_kv_cache_blocks_inplace(list(page), 4, [KVCacheBlockCopy(2, 3)])
+    worker = _worker(mixer, ints(3).view(1, 1))
+    assert page.trackers[3].tolist() == [0, 0, 0, 0]
     suffix = rows(11)
     has_state = torch.ones(1, dtype=torch.bool, device="cuda")
     out = mixer._replay_prefill(suffix.clone(), _loc([11]), ints(3), has_state, None)
@@ -1252,7 +1143,7 @@ def test_a_hit_prefills_from_the_published_block(forward_context, ssm_dtype):
     windows = [rows(TOKENS) for _ in range(2)]
     for window in windows:
         outputs.append(decode(3, window))
-        trackers.commit_sampled(ints(TOKENS), 1)
+        _commit(worker, ints(TOKENS))
     torch.accelerator.synchronize()
 
     history = torch.cat([prompt, *kept])

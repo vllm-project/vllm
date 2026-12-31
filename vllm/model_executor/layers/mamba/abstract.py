@@ -3,7 +3,7 @@
 from abc import abstractmethod
 from collections.abc import Callable, Iterable, Sequence
 from math import lcm
-from typing import TYPE_CHECKING, NamedTuple, Protocol, Self
+from typing import NamedTuple, Self
 
 import torch
 
@@ -14,54 +14,32 @@ from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.selector import get_mamba_attn_backend
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig, MambaSpec
-
-if TYPE_CHECKING:
-    from vllm.v1.worker.mamba_utils import PrefixCachePublish
-
-
-class MambaStateManager(Protocol):
-    """Model-owned bookkeeping of Mamba layers' recurrent states (GDP replay's
-    trackers), shared by the model's layers, which the model state calls."""
-
-    def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
-        """Record the layers' KV-cache groups."""
-
-    def block_copy_tensors(self) -> Sequence[torch.Tensor]:
-        """Per-block tensors that the scheduler's block copies also move."""
-
-    def migrate(
-        self,
-        idx_mapping: torch.Tensor,
-        src_cols: torch.Tensor,
-        dst_cols: torch.Tensor,
-        block_tables: Sequence[torch.Tensor],
-        num_rows: int,
-    ) -> None:
-        """Before the forward, with prefix caching: move the states of
-        requests whose step runs in another block."""
-
-    def commit_sampled(
-        self,
-        num_sampled: torch.Tensor,
-        num_rows: int,
-        publish: "PrefixCachePublish | None" = None,
-    ) -> None:
-        """After sampling: commit each row's kept tokens and, with `publish`,
-        save states at the block boundaries they reached."""
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MambaSpec
 
 
 class ReplaySSMPlan(NamedTuple):
     """The canonical prefix states a ReplaySSM step publishes, as the runner
     plans them: `[layers, max_num_reqs]` source and destination slots, and
     per request the ring start, the ring rows to fold (-1: none) and the
-    compacted indices of the requests that publish one."""
+    compacted indices of the requests that publish one. Banked histories
+    also identify the bank holding the committed rows."""
 
     src_slots: torch.Tensor
     dst_slots: torch.Tensor
     ring_start: torch.Tensor
     replay_prefix_len: torch.Tensor
     active_request_indices: torch.Tensor
+    ring_bank: torch.Tensor | None = None
+
+    @property
+    def common_args(self) -> tuple[torch.Tensor, ...]:
+        return (
+            self.src_slots,
+            self.dst_slots,
+            self.ring_start,
+            self.replay_prefix_len,
+            self.active_request_indices,
+        )
 
 
 class MambaBase(AttentionLayerBase):
@@ -77,9 +55,13 @@ class MambaBase(AttentionLayerBase):
     use_replayssm: bool = False
     use_flashinfer_replayssm: bool = False
     use_replayssm_trackers: bool = False
+    # A banked mixer rolls its convolution ring when it folds the history.
+    replayssm_banked: bool = False
+    # Some prefill kernels export canonical checkpoints directly, including
+    # the convolution state. The worker only needs to publish decode prefixes.
+    replayssm_prefill_writes_prefixes: bool = False
     replayssm_buffer_len: int | None = None
     requires_grid_checkpoint_alignment: bool = False
-    state_manager: MambaStateManager | None = None
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         """View a raw `[B, 1, 1, C]` int8 page view as the layer's states
@@ -94,6 +76,7 @@ class MambaBase(AttentionLayerBase):
     # ReplaySSM keeps each slot's ring trackers (ring_start, num_committed) in
     # the last page state, after the conv and SSM states and the three rings. These
     # are page-strided views, and every layer's page holds its own copy.
+    # Banked histories append (active_bank, padding) to keep 16-byte alignment.
     @property
     def _replayssm_ring_start(self) -> torch.Tensor:
         return self.kv_cache[-1][:, 0]

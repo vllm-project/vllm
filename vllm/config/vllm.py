@@ -723,28 +723,26 @@ class VllmConfig:
         return (
             self.cache_config.use_replayssm
             and self.mamba_config.backend == MambaBackendEnum.FLASHINFER
-            # A model-managed ReplaySSM runs its own kernels, not Mamba-2's.
-            and not self.use_model_managed_replayssm
+            # Only Mamba-2 uses the standard FlashInfer warmup and layout.
+            and not self.use_custom_replayssm_kernels
         )
 
     @property
     def use_replayssm_trackers(self) -> bool:
-        """Mamba2 ReplaySSM whose rings follow the runner-committed trackers."""
+        """ReplaySSM layers with worker-committed ring trackers."""
         return (
             self.cache_config.use_replayssm
             and not self.cache_config.use_kda_recoverssm
-            and not self.use_model_managed_replayssm
             and (self.use_flashinfer_replayssm or self.num_speculative_tokens > 0)
         )
 
     @property
-    def use_model_managed_replayssm(self) -> bool:
-        """`--use-replayssm` on a model that manages its own ReplaySSM
-        (`SupportsReplaySSM.manages_replayssm`)."""
+    def use_custom_replayssm_kernels(self) -> bool:
+        """Whether this model supplies a custom ReplaySSM decode kernel."""
         return (
             self.cache_config.use_replayssm
             and self.model_config is not None
-            and self.model_config.manages_replayssm
+            and self.model_config.has_custom_replayssm_kernels
         )
 
     @property
@@ -4312,7 +4310,7 @@ class VllmConfig:
             )
         # A model-owned backend validates its own kernels and ring geometry.
         # Connector checks below apply to every replay backend.
-        builtin = not self.use_model_managed_replayssm
+        builtin = not self.use_custom_replayssm_kernels
         if (
             builtin
             and self.mamba_config.backend == MambaBackendEnum.FLASHINFER

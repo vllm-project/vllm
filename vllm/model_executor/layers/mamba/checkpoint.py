@@ -139,7 +139,7 @@ class MambaPrefillCheckpointExporter:
         else:
             assert (
                 trackers.ndim == 2
-                and trackers.shape[1] == 2
+                and trackers.shape[1] in (2, 4)
                 and trackers.stride(1) == 1
                 and trackers.dtype == torch.int32
             )
@@ -179,7 +179,7 @@ class MambaPrefillCheckpointExporter:
             NULL_BLOCK_ID,
             has_recurrent,
             recurrent_rows is not None,
-            has_trackers,
+            trackers.size(1) if has_trackers else 0,
             int(token_indices is not None),
             block_size,
         )
@@ -219,7 +219,7 @@ def store_cache_checkpoints_kernel(
     NULL_STATE_IDX: tl.constexpr,
     HAS_RECURRENT: tl.constexpr,
     HAS_RECURRENT_ROWS: tl.constexpr,
-    HAS_TRACKERS: tl.constexpr,
+    TRACKER_WIDTH: tl.constexpr,
     has_token_map,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -230,11 +230,11 @@ def store_cache_checkpoints_kernel(
         checkpoint_offsets_ptr + seq_idx * checkpoint_offset_stride
     )
     valid_checkpoint = (state_idx != NULL_STATE_IDX) & (checkpoint_offset > 0)
-    if HAS_TRACKERS and tl.program_id(1) == 0:
+    if TRACKER_WIDTH > 0 and tl.program_id(1) == 0:
         # Detached checkpoints are canonical, so clear any recycled slot's ring tracker.
         tracker_row = trackers_ptr + state_idx.to(tl.int64) * tracker_stride_0
-        tl.store(tracker_row, 0, mask=valid_checkpoint)
-        tl.store(tracker_row + 1, 0, mask=valid_checkpoint)
+        for field in tl.static_range(TRACKER_WIDTH):
+            tl.store(tracker_row + field, 0, mask=valid_checkpoint)
     # Only the leading programs cover conv columns; the rest skip the window.
     if tl.program_id(1) * BLOCK_SIZE < WIDTH * STATE_LEN:
         valid_conv = (

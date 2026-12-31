@@ -1178,7 +1178,7 @@ class NemotronShortcutForConditionalGeneration(
     is_non_gated_moe = True
     # Adapters apply to the language model only.
     lora_skip_prefixes = ["mtp.", "vision_tower.", "multi_modal_projector."]
-    manages_replayssm = True  # See NemotronShortcutForCausalLM.
+    has_custom_replayssm_kernels = True  # See NemotronShortcutForCausalLM.
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],

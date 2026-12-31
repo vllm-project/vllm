@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The GDP replay page (`--use-replayssm` on GDP layers) matches FlashInfer's
-`gdp_conv_replay` contract: five states per block in the op's shapes and
+`gdp_conv_replay` contract: five payloads and a tracker per block in the op's shapes and
 dtypes, each starting 16-byte aligned in the packed page."""
 
 from math import prod
@@ -50,6 +50,7 @@ def test_replay_page_has_the_op_shapes(heads, tp_size, num_spec):
         (local, 2, ring, HOUSEHOLDER, KEY_DIM),
         (local, 2, ring, HOUSEHOLDER, VALUE_DIM),
         (local, 2, ring),
+        (4,),
     )
     assert conv_channels == 704 * local
 
@@ -147,7 +148,7 @@ def _vllm_config(
             hf_text_config=text_config,
             architecture="X",
             dtype=dtype,
-            manages_replayssm=heads is not None,
+            has_custom_replayssm_kernels=heads is not None,
         ),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=tp_size,
@@ -238,14 +239,13 @@ def test_validator_warns_about_the_rounding_options_replay_ignores(
     "use_replayssm,heads,expected",
     [(True, 16, True), (True, None, False), (False, 16, False)],
 )
-def test_replayssm_is_model_managed_only_on_models_that_declare_it(
+def test_replayssm_uses_custom_kernels_only_on_models_that_declare_them(
     use_replayssm, heads, expected
 ):
-    """`--use-replayssm` leaves ReplaySSM to the model only when the model class
-    declares `manages_replayssm`, not for any model with GDP layers."""
+    """Select the custom input plan only when the model declares it."""
     config = _vllm_config(heads=heads)
     config.cache_config.use_replayssm = use_replayssm
-    assert VllmConfig.use_model_managed_replayssm.fget(config) is expected
+    assert VllmConfig.use_custom_replayssm_kernels.fget(config) is expected
 
 
 @pytest.mark.parametrize("heads,expected", [(16, False), (None, True)])
@@ -254,7 +254,7 @@ def test_gdp_replay_stays_off_the_mamba2_flashinfer_replay(heads, expected):
     (its page alignment and autotune runs) only on models without GDP layers."""
     config = _vllm_config(heads=heads)
     config.mamba_config = SimpleNamespace(backend=MambaBackendEnum.FLASHINFER)
-    config.use_model_managed_replayssm = VllmConfig.use_model_managed_replayssm.fget(
+    config.use_custom_replayssm_kernels = VllmConfig.use_custom_replayssm_kernels.fget(
         config
     )
     assert VllmConfig.use_flashinfer_replayssm.fget(config) is expected

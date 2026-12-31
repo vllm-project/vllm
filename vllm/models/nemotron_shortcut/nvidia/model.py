@@ -75,7 +75,7 @@ from .gdp import (
     gdp_state_dtype,
     gdp_state_shape,
 )
-from .gdp_replay import GdpReplayTrackers, validate_gdp_replay
+from .gdp_replay import GdpReplayPlanner, validate_gdp_replay
 from .mlp import NemotronShortcutMLP
 from .moe import NemotronShortcutMoE
 from .sdsa import (
@@ -363,7 +363,7 @@ class NemotronShortcutGDPLayer(nn.Module):
         quant_config: QuantizationConfig | None = None,
         parallel_config: ParallelConfig | None = None,
         prefix: str = "",
-        gdp_replay_trackers: GdpReplayTrackers | None = None,
+        gdp_replay_planner: GdpReplayPlanner | None = None,
     ) -> None:
         super().__init__()
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -373,7 +373,7 @@ class NemotronShortcutGDPLayer(nn.Module):
             cache_config,
             quant_config,
             prefix=f"{prefix}.mixer",
-            gdp_replay_trackers=gdp_replay_trackers,
+            gdp_replay_planner=gdp_replay_planner,
         )
         self.residual_connection = NemotronShortcutWideResidualConnection(config)
 
@@ -647,7 +647,7 @@ class ShortcutMoEGDPLayer(ShortcutMoELayer):
         quant_config: QuantizationConfig | None = None,
         parallel_config: ParallelConfig | None = None,
         prefix: str = "",
-        gdp_replay_trackers: GdpReplayTrackers | None = None,
+        gdp_replay_planner: GdpReplayPlanner | None = None,
     ) -> None:
         super().__init__(
             config,
@@ -664,7 +664,7 @@ class ShortcutMoEGDPLayer(ShortcutMoELayer):
             cache_config,
             quant_config,
             prefix=f"{prefix}.mixer",
-            gdp_replay_trackers=gdp_replay_trackers,
+            gdp_replay_planner=gdp_replay_planner,
         )
         self.moe.runner.early_experts = _supports_expert_overlap(parallel_config)
 
@@ -792,10 +792,8 @@ class NemotronShortcutTextModel(nn.Module, EagleModelMixin):
         if config.index_topk is not None:
             self.sdsa_buffers = allocate_sdsa_buffers(vllm_config, config.index_topk)
 
-        # Under --use-replayssm every GDP layer shares one set of replay trackers.
-        self.gdp_replay_trackers = (
-            GdpReplayTrackers() if vllm_config.cache_config.use_replayssm else None
-        )
+        # One packed input plan serves all GDP layers.
+        planner = GdpReplayPlanner() if vllm_config.cache_config.use_replayssm else None
 
         def get_layer(prefix: str):
             layer_idx = extract_layer_index(prefix)
@@ -814,23 +812,16 @@ class NemotronShortcutTextModel(nn.Module, EagleModelMixin):
                 )
             if layer_type in GDP_LAYERS:
                 return GDP_LAYERS[layer_type](
-                    *args, prefix=prefix, gdp_replay_trackers=self.gdp_replay_trackers
+                    *args, prefix=prefix, gdp_replay_planner=planner
                 )
             return ALL_LAYER_TYPES[layer_type](*args, prefix=prefix)
 
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers, get_layer, prefix=f"{prefix}.layers"
         )
-        # The first GDP layer on this rank plans each replay step for all of
-        # them, at the start of the forward.
-        self.gdp_replay_planner = next(
-            (
-                layer.mixer.prefix
-                for layer in islice(self.layers, self.start_layer, self.end_layer)
-                if isinstance(getattr(layer, "mixer", None), NemotronShortcutGDPMixer)
-                and layer.mixer.use_gdp_replayssm
-            ),
-            None,
+        # Plan once, before the first projection on this rank.
+        self.gdp_planning_layer = (
+            planner.layers[0] if planner is not None and planner.layers else None
         )
         self.residual_readout = NemotronShortcutWideResidualRead(config)
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -904,10 +895,10 @@ class NemotronShortcutTextModel(nn.Module, EagleModelMixin):
             assert intermediate_tensors is not None
             streams = intermediate_tensors["hidden_states"]
 
-        if self.gdp_replay_planner is not None:
+        if self.gdp_planning_layer is not None:
             # The step's GDP replay bookkeeping, ahead of every in_proj, so
             # each layer's in_proj GEMM is its replay op's PDL predecessor.
-            torch.ops.vllm.nemotron_shortcut_gdp_plan(streams, self.gdp_replay_planner)
+            torch.ops.vllm.nemotron_shortcut_gdp_plan(streams, self.gdp_planning_layer)
         if self.resid_quant:
             hidden_states = _resid_quant.forward_backbone(
                 self, streams, aux_hidden_states
@@ -941,9 +932,8 @@ class NemotronShortcutTextModel(nn.Module, EagleModelMixin):
 class NemotronShortcutForCausalLM(
     nn.Module, SupportsPP, IsHybrid, SupportsEagle3, SupportsReplaySSM
 ):
-    # Under --use-replayssm the GDP layers decode with GDP replay, which keeps
-    # its own cursors and rings.
-    manages_replayssm = True
+    # FlashInfer GDP consumes banked history and a packed verification window.
+    has_custom_replayssm_kernels = True
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={

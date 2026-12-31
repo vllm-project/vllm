@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GDP replay (`--use-replayssm` on GDP layers) wiring, on CPU with the
 FlashInfer op faked: the start-up API check, one plan per step for every
-KV-cache group and layer, the planner's resets, and how eager steps pad the
+KV-cache group and layer, row classification, and how eager steps pad the
 op's batch. The op's arithmetic is FlashInfer's; the GPU tests run it."""
 
 import inspect
@@ -23,49 +23,48 @@ from vllm.models.nemotron_shortcut.nvidia.gdp import (
     gdp_replay_state_shape,
 )
 from vllm.models.nemotron_shortcut.nvidia.gdp_replay import (
-    GdpReplayTrackers,
+    GdpReplayPage,
+    GdpReplayPlanner,
 )
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.worker.replayssm_utils import assign_replayssm_decode_planners
 
-from .gdp_replay_reference import ReferenceTrackers
-from .utils import make_config, run_replay
+from .gdp_replay_reference import ReferencePlanner
+from .utils import make_config, make_kv_cache_config, run_replay
 
 HEADS, NUM_BLOCKS = 2, 12
-
-
-def _bound_trackers(num_blocks: int, conv_rows: int) -> GdpReplayTrackers:
-    trackers = ReferenceTrackers()
-    trackers.bind(torch.zeros(num_blocks, conv_rows, 4))
-    return trackers
 
 
 def test_each_step_starts_without_the_last_steps_plans():
     """A runner may hand a later step the same metadata object; it must not
     find the last step's plan on it."""
-    trackers = _bound_trackers(NUM_BLOCKS, 8)
+    planner = ReferencePlanner()
+    planner.register("mixer")
+    planner.bind(torch.zeros(NUM_BLOCKS, 4, dtype=torch.int32))
     group = SimpleNamespace()
     loc = torch.tensor([0, 1], dtype=torch.int32)
     slots = [torch.tensor([5], dtype=torch.int32)]
-    trackers.plan_step([group], slots, loc, tokens=1, padded=1, num_rows=1)
-    assert trackers.step_of(group) is not None
-    trackers.begin_step()
-    assert trackers.step_of(group) is None
+    planner.plan_step([group], slots, loc, tokens=1, padded=1, num_rows=1)
+    assert planner.step_of(group) is not None
+    planner.begin_step()
+    assert planner.step_of(group) is None
 
 
 def test_a_new_cache_binds_from_scratch():
-    """The memory profiler binds a small cache before the real one: a bind
-    that does not fit sizes the trackers for the new cache, and a rebind that
-    fits (an extensible cache's remap) keeps the buffers captured graphs hold
-    and spans its blocks in the block copies."""
-    trackers = _bound_trackers(4, 8)
-    trackers.bind(torch.zeros(NUM_BLOCKS, 8, 4))
-    assert trackers.base.numel() == trackers.step_slots.numel() == NUM_BLOCKS
-    step_slots = trackers.step_slots
-    trackers.bind(torch.zeros(NUM_BLOCKS - 2, 8, 4))
-    assert trackers.step_slots is step_slots
-    (cursors,) = trackers.block_copy_tensors()
-    assert cursors.shape == (NUM_BLOCKS - 2, 4)
-    assert cursors.is_contiguous()
+    """Remapping a cache changes the cursor view and preserves captured seeds."""
+    planner = ReferencePlanner()
+    planner.register("mixer")
+    planner.bind(torch.zeros(4, 4, dtype=torch.int32))
+    seeds = planner.seeds
+    for blocks in (NUM_BLOCKS, NUM_BLOCKS - 2):
+        page = torch.zeros(blocks, 128, dtype=torch.int32)
+        page[1, -4] = blocks
+        planner.bind(page[:, -4:])
+        assert planner.seeds is seeds
+        (step,) = planner.plan_step(
+            [object()], [torch.tensor([1])], torch.tensor([0, 1]), 1, 1, 1
+        )
+        assert step.base.item() == blocks
 
 
 # --- The mixer -----------------------------------------------------------
@@ -210,12 +209,12 @@ def test_start_up_needs_flashinfers_gdp_conv_replay_api(
 def _mixer(
     num_spec: int,
     prefix: str,
-    trackers: GdpReplayTrackers | None = None,
+    planner: GdpReplayPlanner | None = None,
     bind: bool = True,
     g_clamp: float | None = None,
     ssm_dtype="auto",
 ) -> NemotronShortcutGDPMixer:
-    """A GDP layer with its state pages. Layers sharing `trackers` bind after
+    """A GDP layer with its state pages. Layers sharing `planner` bind after
     the last one is built (`bind=False`, then `_bind`), as the model binds its
     cache after building every layer."""
     config = make_config(
@@ -234,19 +233,19 @@ def _mixer(
         config,
         cache_config=CacheConfig(use_replayssm=True, mamba_ssm_cache_dtype=ssm_dtype),
         prefix=prefix,
-        gdp_replay_trackers=ReferenceTrackers() if trackers is None else trackers,
+        gdp_replay_planner=ReferencePlanner() if planner is None else planner,
     )
     mixer.num_spec = num_spec
     mixer.replay_capture_sizes = []
     shapes = gdp_replay_state_shape(1, HEADS, HEADS, 128, 64, 4, 3, num_spec)
     dtypes = gdp_replay_state_dtype(torch.bfloat16, "auto", ssm_dtype)
-    mixer.kv_cache = tuple(
+    mixer.kv_cache = GdpReplayPage._make(
         torch.zeros(NUM_BLOCKS, *shape, dtype=dtype)
         for shape, dtype in zip(shapes, dtypes, strict=True)
     )
-    assert mixer.gdp_replay_trackers is not None
+    assert mixer.gdp_replay_planner is not None
     if bind:
-        mixer.gdp_replay_trackers.bind(mixer.kv_cache[0])
+        mixer.gdp_replay_planner.bind(mixer.kv_cache[-1])
     return mixer
 
 
@@ -268,57 +267,33 @@ def test_replay_uses_the_gdp_prefill_checkpoint_grid(forward_context, unit):
 def test_replay_binds_the_same_tensors_for_decode_and_prefill(forward_context):
     mixer = _mixer(3, "model.layers.0.mixer", bind=False)
     mixer.model_config = SimpleNamespace(dtype=torch.bfloat16)
-    trackers = mixer.gdp_replay_trackers
-    assert trackers is not None
+    planner = mixer.gdp_replay_planner
+    assert planner is not None
     size = sum(t[0].numel() * t.element_size() for t in mixer.kv_cache)
     for blocks in (3, 5):
         raw = torch.zeros(blocks, 1, 1, size + 16, dtype=torch.int8)
         mixer.bind_kv_cache(raw)
-        page = trackers.pools[mixer.gdp_replay_layer].page
-        assert type(mixer.kv_cache) is tuple
-        assert all(a is b for a, b in zip(page, mixer.kv_cache, strict=True))
+        page = mixer.kv_cache
+        assert isinstance(page, GdpReplayPage)
         assert page.conv.data_ptr() == raw.data_ptr()
-        assert trackers.num_blocks == blocks
-
-
-def test_checkpoint_metadata_follows_the_bound_page(forward_context):
-    mixer = _mixer(3, "model.layers.0.rebind")
-    trackers = mixer.gdp_replay_trackers
-    assert trackers is not None
-    layer = mixer.gdp_replay_layer
-    states = list(mixer.kv_cache)
-    states[1] = torch.zeros_like(states[1], dtype=torch.uint8)
-    scale = torch.ones(states[1].shape[:-1])
-    trackers.bind_pools(layer, states, checkpoint_metadata=(scale,))
-    assert trackers.pools[layer].tensors[-1] is scale
-    with pytest.raises(ValueError, match="device and block count"):
-        trackers.bind_pools(layer, states, checkpoint_metadata=(scale[:-1],))
-    pages = trackers._page_metadata()
-    assert pages[1, -1].item() == scale.data_ptr()
-    trackers.bind_pools(layer, states, checkpoint_metadata=(scale,))
-    assert trackers._page_metadata() is pages
-    replacement = scale.clone()
-    trackers.bind_pools(layer, states, checkpoint_metadata=(replacement,))
-    updated = trackers._page_metadata()
-    assert updated is not pages
-    assert updated[1, -1].item() == replacement.data_ptr()
-    # Reuse the address with different row widths and block strides.
-    narrow = replacement.flatten(1)[:, :1]
-    trackers.bind_pools(layer, states, checkpoint_metadata=(narrow,))
-    assert trackers._page_metadata()[3, -1].item() == narrow.element_size()
+        assert planner.trackers is page.trackers
+        assert page.trackers.shape == (blocks, 4)
+        assert page.trackers.stride(0) * page.trackers.element_size() == size + 16
+        page.trackers[-1].fill_(7)
+        assert (raw.view(torch.int32)[-1, 0, 0, -8:-4] == 7).all()
 
 
 def _bind(mixers: list[NemotronShortcutGDPMixer]) -> None:
-    for mixer in mixers:
-        assert mixer.gdp_replay_trackers is not None
-        mixer.gdp_replay_trackers.bind(mixer.kv_cache[0])
+    first = mixers[0]
+    assert first.gdp_replay_planner is not None
+    first.gdp_replay_planner.bind(first.kv_cache[-1])
 
 
 def _replay_group(num_spec: int):
-    """Two GDP layers sharing the model's trackers."""
-    trackers = ReferenceTrackers()
+    """Two GDP layers sharing the model's planner."""
+    planner = ReferencePlanner()
     first, second = (
-        _mixer(num_spec, f"model.layers.{i}.gdp_replay_{num_spec}", trackers, False)
+        _mixer(num_spec, f"model.layers.{i}.gdp_replay_{num_spec}", planner, False)
         for i in (0, 1)
     )
     _bind([first, second])
@@ -341,7 +316,9 @@ def _spec_metadata(slots, query_lens, num_accepted, num_spec):
     loc = torch.zeros(len(query_lens) + 1, dtype=torch.int32)
     loc[1:] = torch.tensor(query_lens).cumsum(0)
     tokens = int(loc[-1])
-    return SimpleNamespace(
+    return GDNAttentionMetadata(
+        num_prefill_tokens=0,
+        num_decode_tokens=0,
         num_actual_tokens=tokens,
         spec_sequence_masks=torch.ones(len(slots), dtype=torch.bool),
         spec_sequence_masks_cpu=torch.ones(len(slots), dtype=torch.bool),
@@ -399,41 +376,21 @@ def test_indexed_prefill_excludes_padded_null_slots(decode_first):
     assert conv is (None if decode_first else md)
 
 
-def test_the_planner_resets_the_blocks_a_step_prefills(forward_context):
-    """A mixed step: the spec rows' blocks keep their cursors for the op, the
-    prefilled block's start over from its new checkpoint."""
+@pytest.mark.parametrize("num_decodes", [0, 1, 3])
+def test_non_spec_rows_follow_the_forward_path(forward_context, num_decodes):
     first, _ = _replay_group(num_spec=3)
-    trackers = first.gdp_replay_trackers
-    trackers.trackers[5] = torch.tensor([1, 3, 1, 0], dtype=torch.int32)
-    trackers.trackers[9] = torch.tensor([2, 6, 1, 0], dtype=torch.int32)
     metadata = _spec_metadata([5, 7], [4, 4], [1, 1], num_spec=3)
-    trackers.trackers[11].fill_(3)
-    metadata.checkpoint = MambaPrefillCheckpointMetadata(
-        torch.tensor([16]), torch.tensor([11])
-    )
-    metadata.num_actual_tokens += 19
-    metadata.num_prefills = 1
-    metadata.non_spec_query_start_loc = torch.tensor([0, 19], dtype=torch.int32)
-    metadata.non_spec_state_indices_tensor = torch.tensor([9], dtype=torch.int32)
-    metadata.has_initial_state = torch.zeros(1, dtype=torch.bool)
-    first._gdn_metadata = lambda: metadata
-
-    first.plan_replay_step()
-
-    assert trackers.trackers[11].tolist() == [0, 0, 0, 0]
-    assert trackers.trackers[9].tolist() == [0, 0, 0, 0]
-    assert trackers.trackers[5].tolist()[:3] == [1, 3, 1]
-    step = trackers.step_of(metadata)
-    assert step is not None and step.base.tolist()[:2] == [1, 0]
+    metadata.spec_sequence_masks_cpu = None
+    metadata.num_decodes = num_decodes
+    assert first.replayssm_prefilling_rows(metadata, 3).tolist() == [
+        i >= num_decodes for i in range(3)
+    ]
 
 
 def test_spec_rows_behind_a_prefill_chunk_keep_their_batch_rows(forward_context):
-    """A decode that drafted nothing sorts after a prefill chunk as long as a
-    verify window (batch rows: spec, prefill, spec). The plan records each
-    spec row's batch row, so the commit after sampling and the publish read
-    that row's request, not the prefill's."""
+    """Worker and layer agree on interleaved prefill and verification rows."""
     first, _ = _replay_group(num_spec=3)
-    trackers = first.gdp_replay_trackers
+    planner = first.gdp_replay_planner
     metadata = _spec_metadata([5, 7], [4, 1], [1, 1], num_spec=3)
     masks = torch.tensor([True, False, True])
     metadata.spec_sequence_masks = metadata.spec_sequence_masks_cpu = masks
@@ -446,11 +403,9 @@ def test_spec_rows_behind_a_prefill_chunk_keep_their_batch_rows(forward_context)
 
     first.plan_replay_step()
 
-    step = trackers.step_of(metadata)
-    assert step is not None and not step.rows_lead
-    assert trackers.step_rows[:2].tolist() == [0, 2]
-    trackers.commit_sampled(torch.tensor([3, 0, 1], dtype=torch.int32), 3)
-    assert trackers.hist_len[[5, 7]].tolist() == [3, 1]
+    step = planner.step_of(metadata)
+    assert step is not None and step.slots[:2].tolist() == [5, 7]
+    assert first.replayssm_prefilling_rows(metadata, 3).tolist() == [False, True, False]
 
 
 def test_ragged_windows_are_padded_for_the_op(forward_context, fake_op):
@@ -549,26 +504,31 @@ def test_one_plan_per_step_serves_every_group_and_layer(
     _install(monkeypatch, op, op.gdp_gated_rmsnorm)
     num_groups, num_layers, num_spec = 4, 10, 3
     tokens = num_spec + 1
-    trackers = ReferenceTrackers()
+    planner = ReferencePlanner()
     mixers = [
         _mixer(
             num_spec,
             f"model.layers.{i}.gdp_replay_stack",
-            trackers,
+            planner,
             False,
             ssm_dtype="float16",
         )
         for i in range(num_layers)
     ]
     _bind(mixers)
+    names = [m.prefix for m in mixers]
+    assign_replayssm_decode_planners(
+        make_kv_cache_config(*(names[g::num_groups] for g in range(num_groups))),
+        dict(zip(names, mixers)),
+    )
     plans = []
-    real_plan_step = trackers.plan_step
+    real_plan_step = planner.plan_step
 
     def counted(*args, **kwargs):
         plans.append(1)
         return real_plan_step(*args, **kwargs)
 
-    monkeypatch.setattr(trackers, "plan_step", counted)
+    monkeypatch.setattr(planner, "plan_step", counted)
     previous_seeds: set[int] = set()
     for step in range(6):
         metadatas = [

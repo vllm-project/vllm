@@ -14,7 +14,6 @@ from tests.v1.core.utils import new_kv_cache_group
 from tests.v1.worker.test_utils import _TestReplaySSMMixer
 from vllm.config import CacheConfig
 from vllm.config.mamba import MambaConfig
-from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
     MambaStateCopyFuncsByType,
@@ -654,7 +653,9 @@ def test_flashinfer_replayssm_rejects_misaligned_page_layout():
         "fresh_slot",
     ],
 )
+@pytest.mark.parametrize("banked", [False, True])
 def test_replayssm_precopy_moves_packed_state_and_trackers(
+    banked,
     layout,
     previous_column,
     computed,
@@ -665,7 +666,14 @@ def test_replayssm_precopy_moves_packed_state_and_trackers(
     conv_shape = (8, 6) if is_conv_state_dim_first() else (6, 8)
     spec = MambaSpec(
         block_size=16,
-        shapes=(conv_shape, (1, 4, 4), (1, 20, 4), (1, 20, 4), (1, 20), (2,)),
+        shapes=(
+            conv_shape,
+            (1, 4, 4),
+            (1, 20, 4),
+            (1, 20, 4),
+            (1, 20),
+            (4 if banked else 2,),
+        ),
         dtypes=(
             torch.bfloat16,
             torch.float32,
@@ -705,6 +713,7 @@ def test_replayssm_precopy_moves_packed_state_and_trackers(
     forward_context = {}
     for name in layer_names:
         mixer = PackedReplaySSMMixer()
+        mixer.replayssm_banked = banked
         mixer.replayssm_buffer_len = 16
         mixer.A = -torch.ones(1, device=device)
         forward_context[name] = mixer
@@ -760,14 +769,16 @@ def test_replayssm_precopy_moves_packed_state_and_trackers(
                 torch.testing.assert_close(actual, before, rtol=0, atol=0)
             # A fresh slot restarts with an empty ring; the same column keeps it.
             expected_trackers = (
-                [0, 0]
+                [0] * spec.shapes[-1][0]
                 if previous_column < 0
                 else source[idx][destination_slot].tolist()
             )
             assert mixer.kv_cache[idx][destination_slot].tolist() == expected_trackers
             continue
         conv = mixer.kv_cache[0][destination_slot]
-        if is_conv_state_dim_first():
+        if banked:
+            torch.testing.assert_close(conv, source[0][source_slot], rtol=0, atol=0)
+        elif is_conv_state_dim_first():
             torch.testing.assert_close(
                 conv[:, :4], source[0][source_slot, :, 2:], rtol=0, atol=0
             )
@@ -860,59 +871,6 @@ def test_mamba_groups_support_different_state_specs():
     assert ctx.is_initialized
     assert ctx.state_group_indices.tolist() == [0, 0, 0, 0, 1]
     assert ctx.state_conv_widths.tolist() == [4, 0, 4, 0, 12]
-
-
-def test_layers_with_a_state_manager_leave_their_states_to_it():
-    """A layer whose model moves its states itself (a state manager: GDP
-    replay's) adds no states to the generic copies, which keep the other
-    layers' in their groups."""
-    spec = MambaSpec(
-        block_size=16,
-        shapes=((4, 4), (2, 4, 4)),
-        dtypes=(torch.float16, torch.float32),
-        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-    )
-    config = MambaManager.config(enable_prefix_caching=True)
-    kv_cache_config = KVCacheConfig(
-        num_blocks=8,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            new_kv_cache_group(["gdn.0", "gdn.1"], spec, config),
-            new_kv_cache_group(["gdn.2", "gdn.3"], spec, config),
-        ],
-    )
-    manager = SimpleNamespace()
-    forward_context: dict[str, Any] = {}
-    for name in ("gdn.0", "gdn.1", "gdn.2", "gdn.3"):
-        if name in ("gdn.1", "gdn.3"):
-            attention = MagicMock(
-                spec=MambaBase, use_replayssm_trackers=False, state_manager=manager
-            )
-        else:
-            attention = MagicMock(use_flashinfer_replayssm=False)
-        attention.kv_cache = (
-            torch.empty(8, 4, 4, dtype=torch.float16),
-            torch.empty(8, 2, 4, 4, dtype=torch.float32),
-        )
-        forward_context[name] = attention
-
-    ctx = _make_gpu_ctx(
-        _TestConfig(), kv_cache_config, torch.device("cpu"), forward_context
-    )
-    ctx.initialize_from_forward_context(
-        kv_cache_config,
-        forward_context,
-        _COPY_FUNCS,
-        [torch.zeros(4, 8, dtype=torch.int32)] * 2,
-    )
-
-    assert ctx.num_states == 4
-    assert ctx.state_group_indices.tolist() == [0, 0, 1, 1]
-    assert ctx.state_base_addrs.tolist() == [
-        state.data_ptr()
-        for name in ("gdn.0", "gdn.2")
-        for state in forward_context[name].kv_cache
-    ]
 
 
 def test_mamba_groups_support_mixed_specs_in_uniform_group():

@@ -245,7 +245,7 @@ def test_flashinfer_replayssm_validates_config(
     enable_prefix_caching, input_dtype, use_ubatching, pp_size, error
 ):
     config = SimpleNamespace(
-        use_model_managed_replayssm=False,
+        use_custom_replayssm_kernels=False,
         cache_config=SimpleNamespace(
             use_replayssm=True,
             enable_prefix_caching=enable_prefix_caching,
@@ -285,7 +285,7 @@ def test_triton_replayssm_spec_decode_validates_config(
     buffer_len, stochastic_rounding, pp_size, error
 ):
     config = SimpleNamespace(
-        use_model_managed_replayssm=False,
+        use_custom_replayssm_kernels=False,
         cache_config=SimpleNamespace(
             use_replayssm=True,
             enable_prefix_caching=True,
@@ -611,7 +611,7 @@ def test_replayssm_validates_kv_connectors(connector, error, managed):
     """ReplaySSM accepts only KV connectors whose class declares
     `supports_replayssm`."""
     config = SimpleNamespace(
-        use_model_managed_replayssm=managed,
+        use_custom_replayssm_kernels=managed,
         cache_config=SimpleNamespace(
             use_replayssm=True,
             enable_prefix_caching=True,
@@ -638,7 +638,7 @@ def test_replayssm_validates_kv_connectors(connector, error, managed):
 
 def test_kda_recoverssm_derivation_is_revalidated():
     config = SimpleNamespace(
-        use_model_managed_replayssm=False,
+        use_custom_replayssm_kernels=False,
         cache_config=SimpleNamespace(
             use_replayssm=True,
             use_kda_recoverssm=False,

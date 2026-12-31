@@ -1386,7 +1386,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
             def materialize(num_reqs: int) -> None:
                 replayssm_materialize(
                     *tables,
-                    *plan,
+                    *plan.common_args,
                     num_reqs=num_reqs,
                     state_dtype=state_dtype,
                     input_dtype=input_dtype,
@@ -1422,7 +1422,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 philox_rounds = mamba_config.stochastic_rounding_philox_rounds or 10
             _load_flashinfer_replayssm_materialize()(
                 *tables,
-                *plan,
+                *plan.common_args,
                 state_dtype=state_dtype,
                 input_dtype=input_dtype,
                 matrixA_dtype=A_dtype,

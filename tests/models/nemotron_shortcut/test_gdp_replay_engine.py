@@ -58,35 +58,25 @@ def _mamba_block_size(worker) -> int:
     return sizes.pop()
 
 
-# GDP replay's kernels, by the name the assertions use.
-_KERNELS = {
-    "plan": "_plan_step_kernel",
-    "commit": "_commit_sampled_kernel",
-    "publish": "_commit_publish_kernel",
-    "migrate": "_migrate_select_kernel",
-    "copy": "_migrate_copy_kernel",
-}
-
-
 def _launches(worker) -> tuple[dict[str, int], bool, torch.dtype]:
-    """The binaries Triton built for each GDP replay kernel that ran, and
-    whether capturing the publish's materialize launch failed."""
-    from vllm.models.nemotron_shortcut.nvidia import gdp_replay
+    """Verify graph capture and that serving reuses the warmup binaries."""
+    from vllm.models.nemotron_shortcut.nvidia.gdp_replay import _plan_step_kernel
+    from vllm.v1.worker.mamba_utils import precopy_mamba_align_fused_kernel
+    from vllm.v1.worker.replayssm_utils import (
+        _compact_replayssm_requests_kernel,
+        _postprocess_replayssm_kernel,
+    )
 
-    context = worker.model_runner.compilation_config.static_forward_context
-    managers = {
-        id(layer.state_manager): layer.state_manager
-        for layer in context.values()
-        if getattr(layer, "state_manager", None) is not None
+    replay = worker.model_runner.model_state._mamba_ctx.replayssm
+    kernels = {
+        "plan": _plan_step_kernel,
+        "commit": _postprocess_replayssm_kernel,
+        "copy": precopy_mamba_align_fused_kernel,
+        "publish": _compact_replayssm_requests_kernel,
     }
-    (trackers,) = managers.values()
-    compiles = {
-        name: triton_compiles(getattr(gdp_replay, kernel))
-        for name, kernel in _KERNELS.items()
-    }
-    ran = {name: count for name, count in compiles.items() if count}
-    (dtype,) = {storage.page.checkpoint.dtype for storage in trackers.pools.values()}
-    return ran, trackers._materialize_graph is False, dtype
+    ran = {name: n for name, k in kernels.items() if (n := triton_compiles(k))}
+    (dtype,) = {layer.kv_cache[1].dtype for layer in replay.mixers}
+    return ran, replay.materialize.capture_failed, dtype
 
 
 def _check_preemption(llm, prompts, params, uninterrupted):
@@ -255,7 +245,7 @@ def test_later_requests_prefill_from_the_states_the_first_saved(
     # captured the materialize launch; serving compiled nothing more.
     (names, capture_failed, dtype), served = launches
     assert dtype == expected_dtype
-    assert {"copy", "migrate", "plan", "publish"} <= set(names), names
+    assert {"copy", "commit", "plan", "publish"} <= set(names), names
     assert not capture_failed
     assert served == launches[0], launches
     # The same prompts: a greedy flip in the first turn must not change what

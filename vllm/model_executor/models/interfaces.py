@@ -1278,9 +1278,9 @@ class SupportsReplaySSM(Protocol):
 
     supports_replayssm: ClassVar[Literal[True]] = True
 
-    manages_replayssm: ClassVar[bool] = False
-    """Whether the model's layers manage their own ReplaySSM bookkeeping and
-    kernels, in place of vLLM's generic ReplaySSM trackers and state copies."""
+    has_custom_replayssm_kernels: ClassVar[bool] = False
+    """The model supplies its own decode kernels and input plan. The worker
+    still manages the replay pages, accepted tokens and prefix publication."""
 
 
 @overload
