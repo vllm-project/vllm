@@ -1380,6 +1380,23 @@ def _decode_instrumented_opencv(loader, data, target, *, frame_recovery=False):
     return frames, loader.create_hf_metadata(source, valid, "opencv")
 
 
+@pytest.mark.parametrize(
+    ("options", "indices"),
+    [
+        ({}, [0, 4, 8, 11, 15]),
+        ({"num_frames": -1}, list(range(16))),
+        ({"num_frames": -1, "fps": 2}, [0, 4, 8, 11, 15]),
+        ({"num_frames": -1, "max_frames": 4}, [0, 5, 10, 15]),
+    ],
+)
+def test_qwen3_vl_explicit_all_frames(options, indices):
+    """An explicit all-frames request must not inherit the default 2 FPS."""
+    data = create_long_gop_video(num_frames=16, fps=6)
+    frames, metadata = Qwen3VLVideoBackend.load_bytes(data, **options)
+    assert metadata["frames_indices"] == indices
+    assert len(frames) == len(indices)
+
+
 def test_qwen3_vl_unknown_source_fps_matches_hf(
     dummy_video_path, monkeypatch: pytest.MonkeyPatch
 ):
