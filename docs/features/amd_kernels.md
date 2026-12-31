@@ -65,7 +65,7 @@ route and amd-kernels entry.
 | `router` | backbone router (384 experts, top 6) | 1-1024 | |
 | `shared_expert` | shared expert `gate_up` + clamped SiLU-mul for `mhc_ffn` | 1-192 | |
 | `fused_ep8` | MegaMoE's routed experts (backbone and DSpark draft layers): dispatch, both GEMMs, combine in one launch | 1-1024 per rank | |
-| `mhc_seam` | AITER mHC seam (post-mix, pre-mix, Sinkhorn, RMSNorm), MXFP8 output | 1-288, 513-720 | |
+| `mhc_seam` | AITER mHC seam (post-mix, pre-mix, Sinkhorn, RMSNorm), MXFP8 output | 1-288 | |
 | `mhc_tail` | last post-mix, collapse and final RMSNorm | 1-1024 | |
 | `mhc_wo_b` | `wo_b` with the attention post-mix as epilogue | 1-64 | `mhc_seam`, `wo_a` |
 | `mhc_ffn` | shared-expert down + routed add with the FFN post-mix as epilogue | 1-192 | `mhc_seam`, `shared_expert` |
