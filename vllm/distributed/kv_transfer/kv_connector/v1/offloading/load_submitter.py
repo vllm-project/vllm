@@ -133,8 +133,6 @@ class LoadSubmitter:
         """Queue loads. Sync loads wait until they are submitted."""
         self.raise_error()
         sync = any(entry.sync for entry in metadata.load_jobs.values())
-        if sync:
-            self.wait_idle()
         self.start()
         self._outstanding_job_ids.update(metadata.load_jobs)
         with self._idle_lock:

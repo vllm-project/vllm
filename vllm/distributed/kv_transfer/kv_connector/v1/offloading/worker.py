@@ -414,18 +414,15 @@ class OffloadingConnectorWorker:
         submitter = self._load_submitter
         try:
             if submitter is not None:
-                submitter.wait_idle()
+                submitter.stop()
+                submitter.raise_error()
         finally:
-            try:
-                if submitter is not None:
-                    submitter.stop()
-            finally:
-                self._load_submitter = None
-                self._unsubmitted_store_jobs.clear()
-                self._finished_recving.clear()
-                self._failed_loads.clear()
-                self._load_error_block_ids.clear()
-                self._failed_recving.clear()
-                self._connector_worker_meta = OffloadingWorkerMetadata()
-                if self.worker is not None:
-                    self.worker.shutdown()
+            self._load_submitter = None
+            self._unsubmitted_store_jobs.clear()
+            self._finished_recving.clear()
+            self._failed_loads.clear()
+            self._load_error_block_ids.clear()
+            self._failed_recving.clear()
+            self._connector_worker_meta = OffloadingWorkerMetadata()
+            if self.worker is not None:
+                self.worker.shutdown()

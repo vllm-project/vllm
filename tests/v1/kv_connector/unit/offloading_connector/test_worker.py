@@ -823,7 +823,7 @@ def test_load_flush_waits_until_that_load_is_submitted():
 
 
 def test_shutdown_stops_the_submit_thread_if_the_submit_wait_fails():
-    """Shutdown must stop the submit thread even when the submit wait rethrows."""
+    """Shutdown must stop the submit thread and rethrow a submit failure."""
     worker, _ = _make_worker(
         KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
     )
