@@ -4797,6 +4797,30 @@ def test_evict_blocks_removes_invalid_duplicates_from_index():
     assert not index._dup_ids
 
 
+@pytest.mark.parametrize("deferred_free", [False, True])
+@pytest.mark.parametrize("second", ["mamba", "sliding_window"])
+def test_reset_clears_snapshots(second, deferred_free):
+    """No hit survives a reset, and every block can be allocated again."""
+    manager = _make_hybrid_manager(["full", second])
+    assert manager.uses_snapshots
+    tokens = list(range(64))
+    request = make_request("0", tokens, 16, sha256)
+    assert manager.allocate_slots(request, 64) is not None
+    deferred = manager.pop_blocks_for_free(request)
+    if not deferred_free:
+        manager.free_blocks(deferred)
+        deferred = []
+    probe = make_request("1", tokens + [999], 16, sha256)
+    assert manager.get_computed_blocks(probe)[1] == 64
+
+    assert manager.reset_prefix_cache(deferred)
+    assert manager.get_computed_blocks(probe)[1] == 0
+
+    manager.free_blocks(deferred)
+    pool = manager.block_pool
+    pool.get_new_blocks(pool.num_gpu_blocks - 1)
+
+
 def test_can_reset_prefix_cache_counts_deferred_refs_per_pool():
     """Blocks with the same ID in different pools have independent owners."""
     pool_a = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)

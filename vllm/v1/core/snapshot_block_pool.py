@@ -100,13 +100,11 @@ class SnapshotBlockPool(BlockPool):
         self.free_block_queue.prepend_n(free)
         self.free_block_queue.append_n(cached)
 
-    def reset_prefix_cache(self) -> bool:
-        if (
-            self.snapshot_cache is not None
-            and self.get_num_free_blocks() == self.num_gpu_blocks - 1
-        ):
+    def _clear_prefix_cache(self) -> None:
+        # Only blocks that still have a hash return to the free queue.
+        if self.snapshot_cache is not None:
             self.snapshot_cache.clear()
-        return super().reset_prefix_cache()
+        super()._clear_prefix_cache()
 
     def get_blocks_near_eviction(self, limit: int) -> list[KVCacheBlock]:
         """Continue with an estimate of the blocks that eviction will release."""
