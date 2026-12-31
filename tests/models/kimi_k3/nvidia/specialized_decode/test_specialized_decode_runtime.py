@@ -4,11 +4,11 @@
 import pytest
 import torch
 
+from tests.config_utils import create_test_model_config
 from vllm.config import (
     CacheConfig,
     CompilationConfig,
     CUDAGraphMode,
-    ModelConfig,
     ParallelConfig,
     SpeculativeConfig,
     VllmConfig,
@@ -17,7 +17,10 @@ from vllm.config.quantization import (
     QuantizationConfigArgs,
     resolve_quantization_config,
 )
-from vllm.models.kimi_k3.nvidia.specialized_decode.runtime import unsupported
+from vllm.models.kimi_k3.nvidia.specialized_decode.runtime import (
+    online_weight_quantization,
+    unsupported,
+)
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.k3_dspark import K3DSparkConfig
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
@@ -38,16 +41,12 @@ def _dspark_config(
     quantization=None,
     quantization_config: dict | QuantizationConfigArgs | None = None,
     speculative: bool = True,
-    checkpoint_quantization: dict | None = None,
+    native_mxfp4: bool = True,
 ) -> VllmConfig:
-    """A DSpark deployment's config; `quantization_config` takes the CLI form
-    (a dict) and is resolved the way `EngineArgs` resolves it. `speculative`
-    drops the DSpark draft for the checks that do not read it.
-    `checkpoint_quantization` saves a checkpoint quantization config, so an
-    online `quantization_config` composes into its overlay."""
-    target_path = tmp_path / "target"
+    """A DSpark deployment's native checkpoint config; `quantization_config`
+    takes the CLI form and composes into the checkpoint's online overlay.
+    `speculative` drops the DSpark draft for checks that do not read it."""
     draft_path = tmp_path / "draft"
-    target_path.mkdir()
     draft_path.mkdir()
     target_config = KimiLinearConfig(
         architectures=["KimiLinearForCausalLM"],
@@ -68,9 +67,8 @@ def _dspark_config(
         v_head_dim=128,
         linear_attn_config={"kda_layers": [1], "full_attn_layers": [2]},
     )
-    if checkpoint_quantization is not None:
-        target_config.quantization_config = checkpoint_quantization
-    target_config.save_pretrained(target_path)
+    if native_mxfp4:
+        target_config.quantization_config = {"quant_method": "mxfp4"}
     K3DSparkConfig(
         architectures=["K3DSparkModel"],
         vocab_size=163840,
@@ -78,8 +76,8 @@ def _dspark_config(
         target_layer_ids=[0],
     ).save_pretrained(draft_path)
 
-    model_config = ModelConfig(
-        model=str(target_path),
+    model_config = create_test_model_config(
+        target_config,
         tokenizer_mode="skip",
         dtype=torch.bfloat16,
         max_model_len=1024,
@@ -140,43 +138,49 @@ def test_dspark_dcp_requires_eager_warmup_before_every_capture(
 
 
 @pytest.mark.parametrize(
-    ("quantization", "quantization_config", "checkpoint", "expected"),
+    ("overlay", "expected"),
     [
-        (None, None, None, None),
-        ("online", {"targets": {"re:.*shared_experts.*": "mxfp4"}}, None, QUANT_REASON),
-        ("online", {"targets": {"*.o_proj": "mxfp8"}}, None, QUANT_REASON),
-        ("online", {"linear": "mxfp4"}, None, QUANT_REASON),
-        ("online", {"moe": "mxfp8"}, None, QUANT_REASON),
+        (None, None),
+        (QuantizationConfigArgs(moe="fp8_per_tensor"), QUANT_REASON),
+        ({"linear": "mxfp4"}, QUANT_REASON),
+        ({"targets": {"re:.*shared_experts.*": "mxfp4"}}, QUANT_REASON),
+        ({"targets": {"*.o_proj": "mxfp8"}}, QUANT_REASON),
         # An lm_head-only config quantizes no weight the executor reads.
-        ("online", {"lm_head": "mxfp4"}, None, None),
-        # The deferred shorthand resolves to an online weight spec of its own.
-        ("mxfp4", None, None, QUANT_REASON),
-        # A checkpoint quant config keeps its weights; the online overlay on
-        # top of it must still be refused (the overlay channel of the check).
-        (
-            None,
-            {"targets": {"re:.*shared_experts.*": "mxfp4"}},
-            {"quant_method": "compressed-tensors", "config_groups": {}},
-            QUANT_REASON,
-        ),
+        ({"lm_head": "mxfp4"}, None),
+    ],
+    ids=[
+        "native-mxfp4",
+        "fp8-moe-overlay",
+        "linear-overlay",
+        "targets-regex-overlay",
+        "targets-glob-overlay",
+        "lm-head-only-overlay",
     ],
 )
-def test_online_weight_quantization_is_refused(
-    tmp_path, monkeypatch, quantization, quantization_config, checkpoint, expected
+def test_native_mxfp4_online_weight_overlay_is_refused(
+    tmp_path, monkeypatch, overlay, expected
 ):
-    """The decode kernels read the target's weights in place, so a deployment
-    that quantizes them online must be refused instead of feeding the kernels
-    quantized rows — whether the online config stands alone or overlays a
-    checkpoint quantization config."""
+    """A native checkpoint remains eligible, but requantizing its weights
+    online replaces them with layouts the specialized kernels do not read."""
     monkeypatch.setattr(
         current_platform, "is_device_capability_family", lambda family: family == 100
     )
     config = _dspark_config(
         tmp_path,
         1,
-        quantization=quantization,
-        quantization_config=quantization_config,
+        quantization_config=overlay,
         speculative=False,
-        checkpoint_quantization=checkpoint,
     )
     assert unsupported(config) == expected
+
+
+def test_online_mxfp4_shorthand_is_weight_quantization(tmp_path, monkeypatch):
+    """An unquantized checkpoint's MXFP4 shorthand declares online weights."""
+    monkeypatch.setattr(
+        current_platform, "is_device_capability_family", lambda family: family == 100
+    )
+    config = _dspark_config(
+        tmp_path, 1, quantization="mxfp4", speculative=False, native_mxfp4=False
+    )
+    assert online_weight_quantization(config)
+    assert unsupported(config) == QUANT_REASON
