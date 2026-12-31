@@ -4,7 +4,7 @@
 
 import math
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 
@@ -588,7 +588,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     handles.append(
                         self._make_prepped_xfer(
                             "READ",
-                            local_handle,
+                            cast(int, local_handle),
                             desc_pos[local_ids[mask]],
                             remote_xfer_side_handle,
                             remote_ids[mask],

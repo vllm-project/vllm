@@ -4604,6 +4604,10 @@ def test_transfer_setup_failure_returns_finished(
     reports_blocks = not is_hma and not multiple_kv_cache_groups
     assert invalid_blocks == ({7, 8, 9} if reports_blocks else set())
 
+    stats = connector.get_kv_connector_stats()
+    assert isinstance(stats, NixlKVConnectorStats)
+    assert stats.data["prepare_duration"] == []
+
 
 class _ScriptedXferWrapper(FakeNixlWrapper):
     """Scripts per-handle xfer states; forbids releasing in-flight handles."""

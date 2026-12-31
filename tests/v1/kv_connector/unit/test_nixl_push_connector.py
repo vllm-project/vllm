@@ -1317,6 +1317,7 @@ class TestPushWriterNotifs:
     ):
         """A submission error remains a failure even if later polls succeed."""
         w = self._pollable_worker()
+        w.xfer_stats = NixlKVConnectorStats()
         request_id = self._make_sending_req(w)
         assert isinstance(w.transfer_topo, MagicMock)
         w.transfer_topo.block_size_ratio.return_value = 1
@@ -1346,6 +1347,7 @@ class TestPushWriterNotifs:
             stage=stage,
         )
         assert handle == (101 if release_fails else None)
+        assert len(w.xfer_stats.data["prepare_duration"]) == 1
         w._sending_transfers[request_id] = [102]
         if handle is not None:
             w._sending_transfers[request_id].append(handle)
