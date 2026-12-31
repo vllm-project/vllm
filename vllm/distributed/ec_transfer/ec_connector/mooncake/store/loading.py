@@ -29,6 +29,8 @@ if TYPE_CHECKING:
     from vllm.distributed.ec_transfer.ec_connector.base import EncoderCacheReservation
     from vllm.v1.request import Request
 
+_HEADER_SIZE = _MOONCAKE_TENSOR_HEADER.size
+
 
 class StoreLoadScheduler(ECAsyncLoadScheduler):
     """Fit admitted Store reads into the registered CPU staging buffer."""
@@ -80,7 +82,7 @@ class StoreLoadScheduler(ECAsyncLoadScheduler):
         return {
             key
             for key in self._lookup(expected)
-            if _MOONCAKE_TENSOR_HEADER.size + expected[key].nbytes <= self._buffer_bytes
+            if _HEADER_SIZE + expected[key].nbytes <= self._buffer_bytes
         }
 
     def discard_load(self, load: ECAsyncLoad) -> None:
@@ -88,27 +90,38 @@ class StoreLoadScheduler(ECAsyncLoadScheduler):
         self._specs.pop(load.identifier, None)
 
     def metadata(self) -> dict[str, StoreLoadSpec]:
-        active = sorted(self._ranges.values(), key=lambda spec: spec.offset)
+        if len(self._ranges) == len(self._entries):
+            return {}
+
+        gaps = []
+        cursor = 0
+        for spec in sorted(self._ranges.values(), key=lambda spec: spec.offset):
+            if cursor < spec.offset:
+                gaps.append((cursor, spec.offset))
+            cursor = spec.offset + _HEADER_SIZE + spec.output.nbytes
+        if cursor < self._buffer_bytes:
+            gaps.append((cursor, self._buffer_bytes))
+
         starts = {}
         for entry in self._entries.values():
             if entry.dispatched:
                 continue
             output = self._specs[entry.identifier]
-            size = _MOONCAKE_TENSOR_HEADER.size + output.nbytes
-            offset = 0
-            for other in active:
-                if offset + size <= other.offset:
-                    break
-                offset = (
-                    other.offset + _MOONCAKE_TENSOR_HEADER.size + other.output.nbytes
-                )
-            if offset + size > self._buffer_bytes:
+            size = _HEADER_SIZE + output.nbytes
+            for i, (offset, end) in enumerate(gaps):
+                next_offset = offset + size
+                if next_offset > end:
+                    continue
+                if next_offset == end:
+                    del gaps[i]
+                else:
+                    gaps[i] = (next_offset, end)
+                break
+            else:
                 break
             spec = StoreLoadSpec(entry.identifier, output, offset, entry.request_id)
             self._ranges[entry.load_id] = starts[entry.load_id] = spec
             entry.dispatched = True
-            active.append(spec)
-            active.sort(key=lambda item: item.offset)
         return starts
 
     def reset(self) -> None:
@@ -138,14 +151,13 @@ class StoreLoadWorker(ECAsyncLoadWorker):
     def prepare_load(
         self, spec: StoreLoadSpec, device: torch.device | str
     ) -> _StoreLoad | None:
-        size = _MOONCAKE_TENSOR_HEADER.size + spec.output.nbytes
+        size = _HEADER_SIZE + spec.output.nbytes
         for load, future in self._loads.values():
             if load is None:
                 continue
             other = load.spec
             if (not future.done() or future.result()) and (
-                spec.offset
-                < other.offset + _MOONCAKE_TENSOR_HEADER.size + other.output.nbytes
+                spec.offset < other.offset + _HEADER_SIZE + other.output.nbytes
                 and other.offset < spec.offset + size
             ):
                 raise ValueError("Overlapping Store receive ranges")
