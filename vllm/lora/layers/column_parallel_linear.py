@@ -538,6 +538,8 @@ class ColumnParallelLinearWithShardedLoRA(ColumnParallelLinearWithLoRA):
     Based on S-LoRA, slicing happens along the rank dim.
     """
 
+    supports_direct_lora_apply = False
+
     # For all LoRA layers where the `base_layer` is `ColumnParallelLinear`,
     # their `lora_a` and `lora_b` have different sharding patterns. After
     # completing the `lora_a` GEMM , a gather operation is performed.
@@ -578,6 +580,8 @@ class MergedColumnParallelLinearWithShardedLoRA(MergedColumnParallelLinearWithLo
 
     Based on S-LoRA, slicing happens along the rank dim.
     """
+
+    supports_direct_lora_apply = False
 
     def slice_lora_a(
         self, lora_a: list[torch.Tensor | None]
@@ -621,6 +625,8 @@ class QKVParallelLinearWithShardedLoRA(QKVParallelLinearWithLoRA):
     Based on S-LoRA, slicing happens along the rank dim.
     """
 
+    supports_direct_lora_apply = False
+
     def slice_lora_a(self, lora_a: torch.Tensor) -> torch.Tensor:
         shard_size = self.lora_a_stacked[0].shape[2]
         start_idx = self.tp_rank * shard_size
@@ -655,6 +661,8 @@ class MergedQKVParallelLinearWithShardedLoRA(MergedQKVParallelLinearWithLoRA):
 
     Based on S-LoRA, slicing happens along the rank dim.
     """
+
+    supports_direct_lora_apply = False
 
     def slice_lora_a(
         self, lora_a: list[torch.Tensor | None]
