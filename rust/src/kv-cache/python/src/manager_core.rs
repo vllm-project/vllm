@@ -881,8 +881,8 @@ impl KVCacheManagerCore {
         self.inner.evict_uncomputed_blocks(request_id, num_computed_tokens);
     }
 
-    fn reset_prefix_cache(&mut self) -> bool {
-        self.inner.reset_prefix_cache()
+    fn reset_prefix_cache(&mut self, py: Python<'_>, deferred_blocks: Vec<u32>) -> bool {
+        py.detach(|| self.inner.reset_prefix_cache(&deferred_blocks))
     }
 
     fn new_step_starts(&mut self) -> Result<()> {

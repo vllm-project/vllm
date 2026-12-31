@@ -258,8 +258,8 @@ impl KVCacheManager {
         self.coordinator.evict_uncomputed_blocks(request_id, num_computed_tokens)
     }
 
-    pub fn reset_prefix_cache(&mut self) -> bool {
-        self.coordinator.reset_prefix_cache()
+    pub fn reset_prefix_cache(&mut self, deferred_blocks: &[u32]) -> bool {
+        self.coordinator.reset_prefix_cache(deferred_blocks)
     }
 
     pub fn new_step_starts(&mut self) -> Result<()> {

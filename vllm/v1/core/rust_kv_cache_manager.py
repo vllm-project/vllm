@@ -934,8 +934,8 @@ class RustKVCacheManager:
         if self._has_post_hooks:
             self._flush_post_hooks()
 
-    def reset_prefix_cache(self) -> bool:
-        reset = self._core.reset_prefix_cache()
+    def reset_prefix_cache(self, deferred_blocks: Sequence[int] = ()) -> bool:
+        reset = self._core.reset_prefix_cache(deferred_blocks)
         if reset:
             if self.metrics_collector is not None:
                 self.metrics_collector.reset()

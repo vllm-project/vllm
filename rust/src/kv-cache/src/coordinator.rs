@@ -1008,8 +1008,8 @@ impl KVCacheCoordinator {
         }
     }
 
-    pub fn reset_prefix_cache(&mut self) -> bool {
-        let reset = self.pool.reset_prefix_cache();
+    pub fn reset_prefix_cache(&mut self, deferred_blocks: &[u32]) -> bool {
+        let reset = self.pool.reset_prefix_cache(deferred_blocks);
         if reset {
             for mgr in &mut self.managers {
                 mgr.on_prefix_cache_reset();

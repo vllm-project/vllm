@@ -671,8 +671,19 @@ impl BlockPool {
         blocks.iter().filter(|&&bid| bid != 0 && self.cache_key(bid).is_some()).count()
     }
 
-    pub(crate) fn reset_prefix_cache(&mut self) -> bool {
-        if self.num_free_blocks != self.blocks.len() - 1 {
+    pub(crate) fn reset_prefix_cache(&mut self, deferred_blocks: &[u32]) -> bool {
+        // A shared block may still have live owners in addition to deferred frees.
+        let mut deferred_refs = FxHashMap::default();
+        for &id in deferred_blocks {
+            if id != 0 {
+                *deferred_refs.entry(id).or_insert(0usize) += 1;
+            }
+        }
+        let covered = deferred_refs
+            .into_iter()
+            .filter(|&(id, count)| self.ref_count(id) as usize == count)
+            .count();
+        if self.num_free_blocks + covered != self.blocks.len() - 1 {
             return false;
         }
         for group_map in &mut self.cached_blocks {
@@ -790,6 +801,18 @@ mod tests {
             ]
         "#]]
         .assert_debug_eq(&[out_of_range, exhausted, double_free].map(|e| e.into_inner()));
+    }
+
+    #[test]
+    fn reset_requires_all_shared_references_to_be_deferred() {
+        let mut pool = pool(2);
+        let id = pool.allocate().unwrap();
+        pool.touch(&[id]).unwrap();
+        assert!(!pool.reset_prefix_cache(&[id]));
+        assert!(pool.reset_prefix_cache(&[id, id]));
+        assert_eq!(pool.num_free_blocks(), 0);
+        pool.release([id, id].into_iter()).unwrap();
+        assert_eq!(pool.num_free_blocks(), 1);
     }
 
     #[test]
