@@ -577,6 +577,13 @@ def test_collective_rpc_poll_early_raise_vs_ft_drain(
         assert "in get_output" in tb
         assert "ValueError: async device error" in tb
 
+        # A timeout on rank 1 must preserve rank 0's already received failure.
+        fut = executor.collective_rpc("rpc_fn", args=("timeout",), non_block=True)
+        assert not fut.poll()
+        with pytest.raises(TimeoutError, match="rpc_fn timed out") as timeout:
+            fut.result()
+        assert "Worker 0 traceback:" in _format_fault_traceback(timeout.value)
+
 
 class _DeadDeathPipe:
     """A death pipe whose peer already exited."""

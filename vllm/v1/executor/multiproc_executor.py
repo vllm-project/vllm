@@ -572,9 +572,14 @@ class MultiprocExecutor(Executor):
                                 timeout=dequeue_timeout
                             )
                         except TimeoutError as e:
+                            cause: Exception = e
+                            if failures:
+                                cause = WorkerRPCError(
+                                    "; ".join(failures), worker_tracebacks
+                                )
                             raise TimeoutError(
                                 f"RPC call to {method} timed out."
-                            ) from e
+                            ) from cause
                         if resp_call_id < call_id:
                             continue
                         received[i] = (status, result)

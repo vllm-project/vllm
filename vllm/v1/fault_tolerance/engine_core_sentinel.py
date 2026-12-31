@@ -59,10 +59,14 @@ _MAX_FAULT_INFO_MSG_LEN = 256
 _MAX_FAULT_TRACEBACK_LEN = 16384
 
 
+def _utf8_exception_message(exc: Exception) -> str:
+    return str(exc).encode(errors="backslashreplace").decode()
+
+
 def _format_fault_info(exc: Exception) -> str:
     """Return a concise single-line summary '<ExcType>: <first-line msg>'."""
     exc_type = type(exc).__name__
-    raw_msg = str(exc).strip()
+    raw_msg = _utf8_exception_message(exc).strip()
     if not raw_msg:
         return exc_type
     first_line = next(
@@ -76,13 +80,22 @@ def _format_fault_info(exc: Exception) -> str:
 
 
 def _format_fault_traceback(exc: Exception) -> str:
-    """Format an exception traceback, truncating if it exceeds the size cap."""
-    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-    if isinstance(exc, WorkerRPCError) and exc.worker_tracebacks:
-        tb += "\n" + "\n".join(exc.worker_tracebacks)
-    if len(tb) > _MAX_FAULT_TRACEBACK_LEN:
-        tb = tb[: _MAX_FAULT_TRACEBACK_LEN - 15] + "\n... [truncated]"
-    return tb
+    """Format the engine and worker tracebacks for the fault status API."""
+    tb = "".join(traceback.format_exception(exc))
+    # If one worker fails and another times out, the timeout's __cause__
+    # contains the error reported by the first worker.
+    error = exc.__cause__ if isinstance(exc, TimeoutError) else exc
+    if isinstance(error, WorkerRPCError):
+        # The worker stack shows where the error originated. Keep it visible
+        # even if the engine stack gets truncated.
+        tb = "\n".join([*error.worker_tracebacks, tb])
+
+    encoded = tb.encode(errors="backslashreplace")
+    if len(encoded) > _MAX_FAULT_TRACEBACK_LEN:
+        marker = b"\n... [truncated]"
+        encoded = encoded[: _MAX_FAULT_TRACEBACK_LEN - len(marker)] + marker
+    # Drop any incomplete UTF-8 character at the cutoff.
+    return encoded.decode(errors="ignore")
 
 
 class FaultTolerancePause(Exception):
@@ -172,7 +185,9 @@ class EngineCoreSentinel:
                 logger.exception("%s failed", context)
                 logged_exc = True
                 result = FaultToleranceResult(
-                    request_id=ft_request.request_id, success=False, reason=str(e)
+                    request_id=ft_request.request_id,
+                    success=False,
+                    reason=_utf8_exception_message(e) or type(e).__name__,
                 )
 
         if result.success:
@@ -603,12 +618,6 @@ class EngineCoreSentinel:
         if terminal:
             with self._status_lock:
                 self.status_type = EngineStatusType.DEAD
-                self.fault_info = "Recovery failed; full restart required"
-                self.fault_traceback = (
-                    _format_fault_traceback(local_error)
-                    if local_error is not None
-                    else None
-                )
                 logger.error(
                     "[FT] request_id=%s status -> DEAD; "
                     "scale_down recovery failed; full restart required",

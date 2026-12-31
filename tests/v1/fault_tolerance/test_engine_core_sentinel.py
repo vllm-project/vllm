@@ -23,6 +23,7 @@ from vllm.entrypoints.serve.fault_tolerance.api_router import (
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.engine import EngineStatusType
 from vllm.v1.engine.core_client import AsyncMPClient
+from vllm.v1.executor.abstract import WorkerRPCError
 from vllm.v1.fault_tolerance.engine_core_sentinel import (
     _MAX_FAULT_INFO_MSG_LEN,
     EngineCoreSentinel,
@@ -157,6 +158,7 @@ def test_recovery_cannot_resurrect_dead_executor(executor_failed):
         (RuntimeError("worker failed"), TimeoutError("vote timed out"), False),
         (None, TimeoutError("vote timed out"), False),
         (None, None, True),
+        (RuntimeError("worker failed"), None, True),
     ],
 )
 def test_recovery_vote_preserves_failure_context(
@@ -164,6 +166,8 @@ def test_recovery_vote_preserves_failure_context(
 ):
     sentinel, _ = _make_sentinel(deque())
     sentinel.status_type = EngineStatusType.UNHEALTHY
+    sentinel.fault_info = "RuntimeError: device error"
+    sentinel.fault_traceback = "original traceback"
     sentinel.resumed.clear()
     monkeypatch.setattr(sentinel, "_reinit_groups", lambda _: None)
     executor = cast(MagicMock, sentinel.engine.model_executor)
@@ -186,8 +190,10 @@ def test_recovery_vote_preserves_failure_context(
         assert exc_info.value is error
     if terminal:
         _, outputs = sentinel.engine.output_queue.get_nowait()
-        assert outputs.utility_output.result.result["status"] == "dead"
-        assert sentinel.fault_info == "Recovery failed; full restart required"
+        payload = outputs.utility_output.result.result
+        assert payload["status"] == "dead"
+        assert payload["fault_info"] == "RuntimeError: device error"
+        assert payload["fault_traceback"] == "original traceback"
     else:
         assert sentinel.status_type == EngineStatusType.UNHEALTHY
     assert not sentinel.resumed.is_set()
@@ -195,6 +201,7 @@ def test_recovery_vote_preserves_failure_context(
 
 def test_format_fault_info_concise_and_truncated():
     assert _format_fault_info(RuntimeError()) == "RuntimeError"
+    assert _format_fault_info(RuntimeError("\udcff")) == r"RuntimeError: \udcff"
     assert (
         _format_fault_info(RuntimeError("NCCL communicator aborted"))
         == "RuntimeError: NCCL communicator aborted"
@@ -209,6 +216,14 @@ def test_format_fault_info_concise_and_truncated():
     msg_part = formatted.removeprefix("RuntimeError: ")
     assert len(msg_part) == _MAX_FAULT_INFO_MSG_LEN
     assert msg_part.endswith("...")
+
+
+def test_fault_traceback_prioritizes_workers_when_truncated():
+    workers = ["Worker 0 traceback:\nerror 0", "Worker 1 traceback:\nerror 1"]
+    tb = _format_fault_traceback(WorkerRPCError("长" * 6000, workers))
+    assert tb.startswith("\n".join(workers))
+    assert tb.endswith("[truncated]")
+    assert len(tb.encode()) <= 16 * 1024
 
 
 def test_format_fault_traceback_captures_stack():
