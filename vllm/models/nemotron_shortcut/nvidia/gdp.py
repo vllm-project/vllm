@@ -607,9 +607,7 @@ class GDPStateManager(MambaManager):
             if blocks is None:
                 continue
             (block,) = blocks
-            if block.ref_cnt == 0:
-                pool.free_block_queue.remove(block)
-                pool.free_block_queue.append(block)
+            pool.refresh_cached_block(request.block_hashes[idx], block)
 
 
 class NemotronShortcutGDPMixer(nn.Module, MambaBase):
