@@ -16,8 +16,8 @@ from vllm.utils.vmm_driver import vmm_unavailable_reason
 # the device in the pytest parent and break later fork-based tests in the shard.
 DEVICE = current_platform.device_type
 pytestmark = pytest.mark.skipif(
-    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
-    reason="requires CUDA or XPU",
+    current_platform.get_vmm_driver_cls() is None,
+    reason="requires a platform with a VMM driver",
 )
 
 

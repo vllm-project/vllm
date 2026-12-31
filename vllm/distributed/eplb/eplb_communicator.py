@@ -31,7 +31,7 @@ from vllm.distributed.parallel_state import (
     is_local_first_rank,
 )
 from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
-from vllm.distributed.utils import is_weak_contiguous
+from vllm.distributed.utils import cpu_all_reduce_, is_weak_contiguous
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
@@ -682,19 +682,9 @@ class NixlEplbCommunicator(EplbCommunicator):
         return (local_handle, remote_handle, xfer_handle)
 
     def _post_read_barrier(self) -> None:
-        """Correctness fence: prevents overwrite-while-remote-read race.
-
-        We avoid `torch.distributed.monitored_barrier` because it
-        calls `get_backend(group)` which fails for stateless groups
-        (elastic EP).  An async `all_reduce` + `wait(timeout)`
-        works with both regular and stateless groups and provides
-        equivalent timeout detection.
-        """
-        _dummy = torch.zeros(1, dtype=torch.int32)
-        work = torch.distributed.all_reduce(
-            _dummy, group=self._cpu_group, async_op=True
-        )
-        work.wait(timeout=timedelta(minutes=5))
+        """Wait for all peers to finish reading before overwriting expert weights."""
+        dummy = torch.zeros(1, dtype=torch.int32, device="cpu")
+        cpu_all_reduce_(dummy, self._cpu_group, timeout=timedelta(minutes=5))
 
     def execute(self) -> None:
         assert self._layer_idx is not None or not self._xfer_entries, (
