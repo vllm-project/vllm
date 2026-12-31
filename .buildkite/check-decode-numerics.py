@@ -4,23 +4,10 @@
 
 A specialized decode replaces a whole decoder layer with one hand-written
 kernel, so "is it right?" cannot be answered by the surrounding code. The
-shared `DecodeNumerics` suite derives both a float64 reference and an error
-bound from one declaration of the arithmetic, instead of a hand-picked
-tolerance. Nothing made a package join it, which is how a package reached five
-figures of kernel code with its math checked by nothing.
-
-A non-zero exit fails the CI step, so a package that lands with no adapter and
-no allowlist line turns the PR adding it red.
-
-The reading below is nonetheless deliberately trusting, and each place it
-trusts says so. That is not a contradiction. The mistake a blocking check must
-not make is rejecting code that is fine, and a trusting reader cannot make it:
-it errs by accepting a declaration that was never going to run, never by
-refusing one that was. Someone set on getting a kernel past this can do it
-either way, and they are not who it is for. It is for the package that simply
-never got a test, which is all nine in the allowlist today. Catching that needs
-no adversarial reading, and the attempt at one (#75707) reached 2482 lines and
-still rejected legitimate code.
+shared `DecodeNumerics` suite derives a float64 reference and an error bound
+from one declaration of the arithmetic, instead of a hand-picked tolerance. A
+package with no adapter and no allowlist line fails the CI step with a
+non-zero exit, so the PR adding it goes red.
 
 A package is enforced when it is a directory named `specialized_decode` or
 `mono` under `vllm/models/`, with an `__init__.py`, an `/amd/` path segment,
@@ -35,11 +22,15 @@ The declaration is read statically, so nothing here imports torch or the
 contract. A module-level `PACKAGE = "..."` constant is resolved; anything that
 does not resolve to a string, `None` included, declares nothing.
 
+The reading is deliberately trusting rather than adversarial: it can credit a
+declaration that never actually runs, but it never rejects legitimate code,
+which is the side a blocking check must err on (the opposite choice cost
+#75707 2482 lines and still produced false rejections).
+
 Packages that predate the contract are listed in
 `.buildkite/decode_numerics_allowlist.txt` so the check starts clean, and
-`tests/tools/test_check_decode_numerics.py` holds that list to shrinking only.
-That ratchet is what stops the allowlist being the easy way out: deleting a
-line needs no edit there, adding one is a reviewed test change.
+`tests/tools/test_check_decode_numerics.py` holds that list to shrinking only:
+deleting a line needs no edit there, adding one is a reviewed test change.
 
 Usage:
     python3 .buildkite/check-decode-numerics.py
