@@ -128,6 +128,9 @@ class ReqContext:
     max_hit_tokens: int | None = field(default=None, kw_only=True)
     # Contiguous primary-tier prefix tokens already resolved before this lookup.
     primary_hit_tokens: int = field(default=0, kw_only=True)
+    # Total primary-tier tokens already resolved (including hits past an eviction
+    # gap), used to estimate how many tokens a secondary tier would actually load.
+    primary_total_hit_tokens: int = field(default=0, kw_only=True)
 
 
 class LookupResult(Enum):

@@ -726,11 +726,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
         results: dict[OffloadKey, LookupResult],
         *,
         probe: _LookupProbe,
-    ) -> int:
+    ) -> tuple[int, int]:
         """Resolve the contiguous primary-tier prefix in RAM before sampling
         secondary tiers so primary hits are deducted from the secondary gate
-        prior to any secondary RPC. Leaves misses and post-hole keys unresolved
-        so primary eviction holes can still be filled from secondary."""
+        prior to any secondary RPC.
+
+        Returns `(contiguous_hits, total_hits)` where `contiguous_hits` stops
+        at the first miss (leaving post-hole keys unresolved so eviction holes
+        are still filled from secondary) and `total_hits` also counts primary
+        hits past a gap so secondary promotion cost only charges tokens the
+        secondary tier would actually load.
+        """
         pri_ctx = replace(req_context, load_tier_filter=_PRIMARY_ONLY)
         pri_results: dict[OffloadKey, LookupResult] = {}
         _ensure_results(
@@ -741,7 +747,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             record_sync=probe.scheduling,
         )
         if pri_results[first_keys[0]] is LookupResult.MISS:
-            return 0
+            return 0, 0
         samples = _probe_samples(len(first_keys))
         _ensure_results(
             self.manager,
@@ -754,22 +760,44 @@ class OffloadingConnectorScheduler(OffloadingParent):
             (i for i in samples if pri_results[first_keys[i]] is LookupResult.MISS),
             len(first_keys),
         )
+        # If a later geometric sample hit primary (an eviction hole landed on a
+        # power-of-2 sample), scan through the last hitting sample in RAM so
+        # total_hits reflects downstream primary chunks too.
+        scan_end = pri_stop
+        last_hit_sample = max(
+            (
+                i
+                for i in samples
+                if i > pri_stop and pri_results[first_keys[i]] is not LookupResult.MISS
+            ),
+            default=-1,
+        )
+        if last_hit_sample >= 0:
+            scan_end = (
+                len(first_keys)
+                if last_hit_sample == len(first_keys) - 1
+                else last_hit_sample + 1
+            )
         _ensure_results(
             self.manager,
             pri_results,
-            first_keys[:pri_stop],
+            first_keys[:scan_end],
             pri_ctx,
             record_sync=probe.scheduling,
         )
         pri_hits = 0
-        for key in first_keys[:pri_stop]:
+        pri_total_hits = 0
+        gapped = False
+        for key in first_keys[:scan_end]:
             res = pri_results[key]
             if res is LookupResult.HIT or res is LookupResult.HIT_PENDING:
-                results[key] = res
-                pri_hits += 1
+                pri_total_hits += 1
+                if not gapped:
+                    results[key] = res
+                    pri_hits += 1
             else:
-                break
-        return pri_hits
+                gapped = True
+        return pri_hits, pri_total_hits
 
     def _prefetch_lookup(
         self,
@@ -816,18 +844,24 @@ class OffloadingConnectorScheduler(OffloadingParent):
             first_config = self.config.kv_group_configs[self._lookup_groups[0]]
             first_scan = scans[self._lookup_groups[0]]
             pri_prefix_len = 0
+            pri_total_len = 0
             if (
                 req_context.load_tier_filter is not _PRIMARY_ONLY
                 and self.manager.has_secondary_lookup_gate is True
             ):
-                pri_prefix_len = self._prefetch_primary_prefix(
+                pri_prefix_len, pri_total_len = self._prefetch_primary_prefix(
                     first_keys, req_context, results, probe=probe
                 )
             pri_prefix_tokens = pri_prefix_len * first_config.tokens_per_chunk
+            pri_total_tokens = pri_total_len * first_config.tokens_per_chunk
             tail_keys = first_keys[pri_prefix_len:]
             tail_ctx = (
-                replace(req_context, primary_hit_tokens=pri_prefix_tokens)
-                if pri_prefix_tokens > 0
+                replace(
+                    req_context,
+                    primary_hit_tokens=pri_prefix_tokens,
+                    primary_total_hit_tokens=pri_total_tokens,
+                )
+                if pri_prefix_tokens > 0 or pri_total_tokens > 0
                 else req_context
             )
             if tail_keys:

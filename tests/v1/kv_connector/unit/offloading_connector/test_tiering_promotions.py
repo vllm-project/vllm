@@ -691,6 +691,17 @@ def test_secondary_gating_fills_primary_eviction_hole():
             sec0.chunks = {
                 req_keys[100]: bytes(SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT)
             }
+            # Seed a slow promotion EMA (125 ms/1K, ~3x slower than 43 ms/1K
+            # recompute) so this test exercises the cost-crossover branch: only
+            # the missing chunks are charged to promotion cost while the full
+            # downstream 9.4K prefix is credited to recompute savings.
+            import time as _time
+
+            now = _time.monotonic()
+            mgr._tier_lookup_ema_s[0] = 0.0
+            mgr._tier_lookup_updated_at[0] = now
+            mgr._tier_promo_s_per_1k_ema[0] = 0.125
+            mgr._tier_promo_updated_at[0] = now
             promo_chunks = []
             orig_s = sec0.submit_load
 
@@ -755,6 +766,8 @@ def test_secondary_gating_fills_multitier_gap_and_double_gap():
         t1_indices: list[int] | None,
         *,
         lookup_ema_s: float = 0.0,
+        promo_ema_s: float = 0.010,
+        slow_last_tier_only: bool = False,
     ) -> tuple[int, list[int]]:
         n_sec = 2 if t1_indices is not None else 1
         vllm_config = create_vllm_config(
@@ -847,14 +860,19 @@ def test_secondary_gating_fills_multitier_gap_and_double_gap():
                         for i in t1_indices
                     }
 
-                if lookup_ema_s > 0.0:
+                if lookup_ema_s > 0.0 or promo_ema_s != 0.010:
                     import time as _time
 
                     now = _time.monotonic()
-                    for idx in range(len(mgr.secondary_tiers)):
+                    targets = (
+                        [len(mgr.secondary_tiers) - 1]
+                        if slow_last_tier_only
+                        else list(range(len(mgr.secondary_tiers)))
+                    )
+                    for idx in targets:
                         mgr._tier_lookup_ema_s[idx] = lookup_ema_s
                         mgr._tier_lookup_updated_at[idx] = now
-                        mgr._tier_promo_s_per_1k_ema[idx] = 0.010
+                        mgr._tier_promo_s_per_1k_ema[idx] = promo_ema_s
                         mgr._tier_promo_updated_at[idx] = now
 
                 promo_counts = [0] * n_sec
@@ -916,6 +934,32 @@ def test_secondary_gating_fills_multitier_gap_and_double_gap():
     hit, promos = run_layout([], t0_gap100, [100], lookup_ema_s=0.200)
     assert hit == prompt_chunks * bs
     assert promos == [749, 1]
+
+    # Case 1b: same multi-tier gap when tier 1 also has a slow 125 ms/1K promo
+    # EMA (3x slower than recompute). Charging only tier 1's actual load still
+    # unlocks all 12K tokens.
+    hit, promos = run_layout(
+        [],
+        t0_gap100,
+        [100],
+        lookup_ema_s=0.200,
+        promo_ema_s=0.125,
+        slow_last_tier_only=True,
+    )
+    assert hit == prompt_chunks * bs
+    assert promos == [749, 1]
+
+    # Case 1c: power-of-2 primary eviction hole (chunk 128) at 125 ms/1K promo.
+    pri_hole128 = [i for i in range(prompt_chunks) if i != 128]
+    hit, promos = run_layout(pri_hole128, [128], None, promo_ema_s=0.125)
+    assert hit == prompt_chunks * bs
+    assert promos == [1]
+
+    # Case 1d (control): no hole, 0 primary, 12K in slow 125 ms/1K secondary
+    # must still be skipped since loading all 12K is slower than recomputing.
+    hit, promos = run_layout([], list(range(prompt_chunks)), None, promo_ema_s=0.125)
+    assert hit == 0
+    assert promos == [0]
 
     # Case 2 (double gap): primary holds 0..99 and 101..699, tier 0 holds hole
     # chunk 100 plus an 800-token tail (700..749 < 2K). Skipping the tail lookup

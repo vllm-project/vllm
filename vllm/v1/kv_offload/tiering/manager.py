@@ -152,8 +152,10 @@ class RequestState:
     # Secondary tiers whose matched promotion passed the crossover this step,
     # keeping _plan_largest_load bisection monotonic across capacity/tier splits.
     admitted_promo_tiers_this_step: set[int] | None = None
-    # Per-tier keys already resolved by primary or earlier tiers for this request.
+    # Per-tier contiguous prefix keys resolved by primary or earlier tiers.
     resolved_keys_before_tier: dict[int, set[OffloadKey]] | None = None
+    # Per-tier total keys resolved by primary or earlier tiers (including past gaps).
+    all_resolved_keys_before_tier: dict[int, set[OffloadKey]] | None = None
     # Per-tier first RETRY timestamp for live async lookup latency EMA.
     lookup_retry_since: dict[int, float] | None = None
 
@@ -1545,26 +1547,34 @@ class TieringOffloadingManager(OffloadingManager):
         ):
             return True
 
-        # Exclude only the contiguous resolved prefix per group (stopping at the
-        # first unresolved key in each group) from primary or earlier secondary
-        # tiers, so hits past a gap do not shrink `rem` and hide a gap-filling
-        # key in this tier.
+        # Track two earlier-tier hit sets per group:
+        # 1. `resolved_in_call`: contiguous prefix before the first gap -> sets
+        #    `rem` (tokens at risk of recompute if this tier is skipped).
+        # 2. `all_resolved_in_call`: all hits including past a gap -> sets
+        #    `load_tokens` (tokens this tier would actually need to promote).
         resolved_in_call: list[OffloadKey] = []
+        all_resolved_in_call: list[OffloadKey] = []
         gapped_groups: set[int] = set()
         for idx, res in enumerate(results):
             key = keys[idx]
             gidx = get_offload_group_idx(key)
-            if gidx in gapped_groups:
-                continue
-            if (res is LookupResult.HIT or res is LookupResult.HIT_PENDING) and (
-                sources is None or sources[idx] is None or sources[idx] < tier_idx
-            ):
-                resolved_in_call.append(key)
+            is_earlier_hit = (
+                res is LookupResult.HIT or res is LookupResult.HIT_PENDING
+            ) and (sources is None or sources[idx] is None or sources[idx] < tier_idx)
+            if is_earlier_hit:
+                all_resolved_in_call.append(key)
+                if gidx not in gapped_groups:
+                    resolved_in_call.append(key)
             else:
                 gapped_groups.add(gidx)
         known = (
             state.resolved_keys_before_tier.get(tier_idx)
             if state is not None and state.resolved_keys_before_tier
+            else None
+        )
+        all_known = (
+            state.all_resolved_keys_before_tier.get(tier_idx)
+            if state is not None and state.all_resolved_keys_before_tier
             else None
         )
         known_grew = False
@@ -1575,8 +1585,19 @@ class TieringOffloadingManager(OffloadingManager):
             prev_len = len(known)
             known.update(resolved_in_call)
             known_grew = len(known) > prev_len
+        if state is not None and all_resolved_in_call:
+            if state.all_resolved_keys_before_tier is None:
+                state.all_resolved_keys_before_tier = {}
+            all_known = state.all_resolved_keys_before_tier.setdefault(tier_idx, set())
+            prev_all_len = len(all_known)
+            all_known.update(all_resolved_in_call)
+            if len(all_known) > prev_all_len:
+                known_grew = True
         resolved_keys: Collection[OffloadKey] = (
             known if known is not None else resolved_in_call
+        )
+        all_resolved_keys: Collection[OffloadKey] = (
+            all_known if all_known is not None else all_resolved_in_call
         )
 
         num_prompt = req_context.num_prompt_tokens
@@ -1619,12 +1640,41 @@ class TieringOffloadingManager(OffloadingManager):
         if req_context.primary_hit_tokens > resolved_tokens:
             resolved_tokens = req_context.primary_hit_tokens
 
+        total_resolved_tokens = (
+            self._estimate_keys_tokens(all_resolved_keys, target_groups)
+            if self._group_tokens_per_chunk
+            else 0
+        )
+        if req_context.primary_total_hit_tokens > total_resolved_tokens:
+            total_resolved_tokens = req_context.primary_total_hit_tokens
+        if resolved_tokens > total_resolved_tokens:
+            total_resolved_tokens = resolved_tokens
+
         if self._group_tokens_per_chunk or resolved_tokens > 0:
             rem = max(0, prompt_rem - resolved_tokens)
         elif resolved_in_call and keys:
             rem = int(prompt_rem * ((len(keys) - len(resolved_in_call)) / len(keys)))
         else:
             rem = prompt_rem
+
+        if self._group_tokens_per_chunk or total_resolved_tokens > 0:
+            unresolved_tokens = (
+                self._estimate_keys_tokens(
+                    [keys[idx] for idx in unresolved], target_groups
+                )
+                if unresolved and self._group_tokens_per_chunk
+                else 0
+            )
+            load_tokens = min(
+                rem, max(0, prompt_rem - total_resolved_tokens, unresolved_tokens)
+            )
+        elif all_resolved_in_call and keys:
+            load_tokens = min(
+                rem,
+                int(prompt_rem * ((len(keys) - len(all_resolved_in_call)) / len(keys))),
+            )
+        else:
+            load_tokens = rem
 
         skip = False
         if (
@@ -1644,7 +1694,9 @@ class TieringOffloadingManager(OffloadingManager):
                 self._tier_promo_updated_at[tier_idx],
                 now,
             )
-            est_load_overhead_s = est_lookup + (rem / 1000.0) * est_promo_s_per_1k
+            est_load_overhead_s = (
+                est_lookup + (load_tokens / 1000.0) * est_promo_s_per_1k
+            )
             net_recomp_s = (
                 (rem / 1000.0)
                 * (self._recompute_ms_per_1k_tokens - self._h2d_ms_per_1k_tokens)
@@ -3138,6 +3190,7 @@ class TieringOffloadingManager(OffloadingManager):
             state.skip_lookup_tiers = None
             state.skip_promo_tiers = None
             state.resolved_keys_before_tier = None
+            state.all_resolved_keys_before_tier = None
             state.admitted_promo_tiers_this_step = None
             state.restart_promotion_attempts()
         self._promotion_failed_requests.clear()
