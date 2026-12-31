@@ -3,17 +3,25 @@
 
 """Tests for MiniCPMV's multimodal preprocessing."""
 
+import json
+
 import numpy as np
 import pytest
 import torch
 from PIL import Image
 
 from vllm.config import SchedulerConfig, VllmConfig
+from vllm.distributed.ec_transfer.ec_connector.utils import (
+    PlaceholderMetadataResolver,
+    collect_ec_item_metadata,
+)
 from vllm.model_executor.models.minicpmv import MiniCPMVProcessingInfo
 from vllm.model_executor.models.minicpmv4_6 import MiniCPMV4_6ProcessingInfo
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.encoder_budget import MultiModalBudget
+from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.multimodal.parse import ImageSize
+from vllm.renderers.chat_utils import parse_chat_messages
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 
@@ -171,6 +179,46 @@ def _video_item(num_frames: int, width: int, height: int) -> tuple:
             "do_sample_frames": False,
         },
     )
+
+
+@pytest.mark.parametrize("model_id", ["openbmb/MiniCPM-V-4_6", "openbmb/MiniCPM-o-5_5"])
+def test_epd_proxy_video_metadata_rebuilds_raw_prompt(model_id: str):
+    """The per-frame sizes E reports survive the proxy and the chat parser."""
+    from examples.disaggregated.disaggregated_encoder import disagg_epd_proxy
+
+    ctx = build_model_context(model_id, limit_mm_per_prompt={"video": 2})
+    mm_config = ctx.model_config.multimodal_config
+    mm_config.enable_mm_embeds = True
+    mm_config.allow_missing_mm_embeddings = True
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    parse = processor.info.parse_mm_data
+    prompt = processor.dummy_inputs.get_dummy_text({"video": 2})
+    videos = [_video_item(4, 640, 480), _video_item(1, 320, 640)]
+    raw = processor(prompt, mm_items=parse({"video": videos}))
+    features = [
+        MultiModalFeatureSpec(
+            data=item, modality="video", identifier=str(i), mm_position=position
+        )
+        for i, (item, position) in enumerate(
+            zip(raw["mm_kwargs"]["video"], raw["mm_placeholders"]["video"])
+        )
+    ]
+    published = collect_ec_item_metadata(
+        features, PlaceholderMetadataResolver(ctx.model_config)
+    )
+    content = [{"type": "video_url", "video_url": {"url": str(i)}} for i in range(2)]
+    request = disagg_epd_proxy.rewrite_for_decode(
+        {"messages": [{"role": "user", "content": content}]},
+        {i: [published[str(i)]] for i in range(2)},
+    )
+    messages = json.loads(json.dumps(request["messages"]))
+    _, metadata, _ = parse_chat_messages(
+        messages, ctx.model_config, "string", mm_processor=processor
+    )
+    remote = processor(prompt, mm_items=parse(metadata))
+
+    assert remote["prompt_token_ids"] == raw["prompt_token_ids"]
+    assert remote["mm_placeholders"] == raw["mm_placeholders"]
 
 
 def _process_video(processor, video: tuple):

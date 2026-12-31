@@ -8,7 +8,9 @@ from vllm.renderers.chat_utils.content_parser import _load_embeds_dict
 from vllm.renderers.chat_utils.item_tracker import _parse_metadata_array
 
 
-@pytest.mark.parametrize("values", [[1, 32, 48], [0.0, 0.12345678912345678]])
+@pytest.mark.parametrize(
+    "values", [[1, 32, 48], [0.0, 0.12345678912345678], [[640, 480], [320, 640]]]
+)
 def test_json_metadata_preserves_numeric_precision(values):
     tensor = _parse_metadata_array("grid", values, {"grid"})
     assert tensor.tolist() == values
@@ -24,7 +26,9 @@ def test_json_metadata_preserves_numeric_precision(values):
         ("grid", [True]),
         ("grid", [float("nan")]),
         ("grid", [float("inf")]),
-        ("grid", [[1, 2]]),
+        ("grid", [[1, 2], [3]]),
+        ("grid", [[1, 2], 3]),
+        ("grid", [[[1, 2]]]),
         ("grid", [2**64]),
     ],
 )

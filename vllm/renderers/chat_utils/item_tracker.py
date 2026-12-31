@@ -198,9 +198,11 @@ def _merge_embeds(
 def _parse_metadata_array(key: str, value: list, metadata_fields: set[str]):
     if key not in metadata_fields:
         raise VLLMValidationError(f"JSON arrays are only supported for metadata: {key}")
-    if not is_list_of_numbers(value):
+    # An item holds one vector, or one row per video frame.
+    flat = [v for row in value for v in (row if isinstance(row, list) else [row])]
+    if not is_list_of_numbers(flat):
         raise VLLMValidationError(f"Metadata {key} must be a finite numeric array.")
-    dtype = torch.float64 if any(isinstance(v, float) for v in value) else torch.int64
+    dtype = torch.float64 if any(isinstance(v, float) for v in flat) else torch.int64
     try:
         return torch.tensor(value, dtype=dtype)
     except (ValueError, TypeError, OverflowError, RuntimeError) as error:
