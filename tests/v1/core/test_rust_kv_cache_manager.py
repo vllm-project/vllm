@@ -2425,6 +2425,7 @@ def test_failed_retained_cache_preserves_blocks_and_discards_events(on_free):
             mgr.free(req)
         else:
             mgr.cache_retained_blocks(req)
+    assert not mgr.has_cached_block(hashes[1], 1)
     assert mgr.get_block_ids(req.request_id) == blocks
 
     other = make_request("other", list(range(100, 132)), 16, sha256)
@@ -2436,6 +2437,64 @@ def test_failed_retained_cache_preserves_blocks_and_discards_events(on_free):
     mgr.free(other)
     assert mgr.get_num_free_blocks() == initial_free
     assert mgr.reset_prefix_cache()
+
+
+def test_failed_prefill_does_not_publish_checkpoint():
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    cfg = _make_hybrid_kv_cache_config(32, 16, ["full", "mamba"])
+    cfg.prefix_cache_retention_interval = 0
+    _replace_group(
+        cfg, 1, num_prefill_checkpoint_blocks=1, prefill_checkpoint_alignment=16
+    )
+    mgr = RustKVCacheManager(
+        cfg, max_model_len=256, scheduler_block_size=32, hash_block_size=16
+    )
+    initial_free = mgr.get_num_free_blocks()
+    req = make_request("req", list(range(64)), 16, sha256)
+    hashes = req.block_hashes
+    req.block_hashes = _FailingHashList(hashes)  # type: ignore[assignment]
+    with pytest.raises(RuntimeError, match="forced hash read failure"):
+        mgr.allocate_slots(req, 64)
+    assert not mgr.has_cached_block(hashes[2], 1)
+    req.block_hashes = hashes
+    assert mgr.allocate_slots(req, 64) is not None
+    assert mgr.has_cached_block(hashes[2], 1)
+    _, checkpoints = mgr.take_mamba_prefill_checkpoints()
+    mgr.free_blocks(checkpoints)
+    mgr.free(req)
+    assert mgr.get_num_free_blocks() == initial_free
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_failed_cache_does_not_publish_partial_prefix(retry):
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    mgr = RustKVCacheManager(
+        make_kv_cache_config(16, 32),
+        max_model_len=256,
+        scheduler_block_size=16,
+        hash_block_size=16,
+        enable_kv_cache_events=True,
+    )
+    req = make_request("req", list(range(49)), 16, sha256)
+    assert mgr.allocate_slots(req, 16) is not None
+    req.num_computed_tokens = 16
+    mgr.new_step_starts()
+    mgr.take_events()
+    hashes = req.block_hashes
+    req.block_hashes = _FailingHashList(hashes)  # type: ignore[assignment]
+    with pytest.raises(RuntimeError, match="forced hash read failure"):
+        mgr.allocate_slots(req, 32)
+    req.block_hashes = hashes
+    assert mgr.take_events() == []
+    if retry:
+        assert mgr.allocate_slots(req, 32) is not None
+        req.num_computed_tokens = 48
+    mgr.free(req)
+    mgr.new_step_starts()
+    probe = make_request("probe", list(range(49)), 16, sha256)
+    assert mgr.get_computed_blocks(probe)[1] == (48 if retry else 16)
 
 
 def test_rust_failed_cache_does_not_misattribute_events_to_next_request():
@@ -2470,6 +2529,7 @@ def test_rust_failed_cache_does_not_misattribute_events_to_next_request():
     with pytest.raises(RuntimeError, match="forced hash read failure"):
         mgr.allocate_slots(req_a, 16)
 
+    assert not mgr.has_cached_block(req_a.block_hashes[0], 0)
     req_b = make_request("req_b", list(range(100, 116)), 16, sha256)
     assert mgr.allocate_slots(req_b, 16) is not None
     events = [ev for ev in mgr.take_events() if isinstance(ev, BlockStored)]

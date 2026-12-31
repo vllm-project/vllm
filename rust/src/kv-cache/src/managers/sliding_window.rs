@@ -11,9 +11,9 @@ use crate::block_pool::BlockPool;
 use crate::block_table::{BlockHashSource, BlockTable, ReqId};
 use crate::error::{Result, bail_invalid_config, bail_invariant};
 use crate::managers::{
-    AllocCheckContext, CacheContext, CachedBlockState, CoordConfig, LookupKey, SingleTypeManager,
-    StepOutputs, adopt_local_blocks, allocate_external_blocks_in_table, apply_consumer_cow,
-    cache_full_blocks_in_table, capped_required_blocks, estimate_table_cached_tokens,
+    AllocCheckContext, CacheContext, CachePlan, CachedBlockState, CoordConfig, LookupKey,
+    SingleTypeManager, StepOutputs, adopt_local_blocks, allocate_external_blocks_in_table,
+    apply_consumer_cow, capped_required_blocks, estimate_table_cached_tokens,
     record_table_blocks_for_zeroing, scan_groups_forward, standard_blocks_to_allocate,
 };
 
@@ -455,10 +455,10 @@ impl SingleTypeManager for SlidingWindowManager {
         cached < max_cacheable / self.block_size
     }
 
-    fn cache_blocks(
+    fn prepare_cache(
         &mut self,
-        pool: &mut BlockPool,
-        _outputs: &mut StepOutputs,
+        _pool: &BlockPool,
+        plan: &mut CachePlan,
         coord: &CoordConfig,
         ctx: &CacheContext<'_>,
     ) -> Result<()> {
@@ -467,22 +467,16 @@ impl SingleTypeManager for SlidingWindowManager {
         }
         let sliding_window_reach = self.sliding_window_reach();
         let block_size = self.block_size;
-        let group_id = self.group_id;
         let retention_interval = coord.retention_interval;
         let boundaries = ctx.reachable_boundaries;
         let alignment_tokens = coord.cache_hit_alignment_tokens;
         let state = self.requests.entry(ctx.req_id).or_default();
-        let (before, after) = cache_full_blocks_in_table(
-            pool,
+        plan.prepare_full(
             coord,
-            group_id,
-            block_size,
-            ctx.request_id,
+            ctx,
+            self.block_size,
             &state.table,
-            &mut state.cached_blocks,
-            &mut state.has_cached_entry,
-            ctx.block_hashes,
-            ctx.effective_tokens,
+            state.cached_blocks,
             |block_index| {
                 is_sliding_window_block_reachable(
                     block_size,
@@ -493,6 +487,27 @@ impl SingleTypeManager for SlidingWindowManager {
                     boundaries,
                 )
             },
+        )
+    }
+
+    fn cache_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        _outputs: &mut StepOutputs,
+        plan: &mut CachePlan,
+        ctx: &CacheContext<'_>,
+    ) -> Result<()> {
+        if !self.prefix_cacheable {
+            return Ok(());
+        }
+        let state = self.requests.entry(ctx.req_id).or_default();
+        let (before, after) = plan.store_full(
+            pool,
+            ctx,
+            self.group_id,
+            self.block_size,
+            &mut state.cached_blocks,
+            &mut state.has_cached_entry,
         )?;
         self.record_same_step_cached(pool, ctx.req_id, before, after);
         Ok(())
@@ -849,34 +864,28 @@ impl SingleTypeManager for DFlashSlidingWindowManager {
         )
     }
 
-    fn cache_blocks(
+    fn prepare_cache(
         &mut self,
-        pool: &mut BlockPool,
-        _outputs: &mut StepOutputs,
+        _pool: &BlockPool,
+        plan: &mut CachePlan,
         coord: &CoordConfig,
         ctx: &CacheContext<'_>,
     ) -> Result<()> {
         if !self.tb.inner.prefix_cacheable {
             return Ok(());
         }
-        let group_id = self.tb.inner.group_id;
         let block_size = self.tb.inner.block_size;
         let num_retained = self.tb.inner.sliding_window_reach();
         let alignment_tokens = coord.cache_hit_alignment_tokens;
         let retention_interval = coord.retention_interval;
         let boundaries = ctx.reachable_boundaries;
         let state = self.tb.inner.requests.entry(ctx.req_id).or_default();
-        let (before, after) = cache_full_blocks_in_table(
-            pool,
+        plan.prepare_full(
             coord,
-            group_id,
-            block_size,
-            ctx.request_id,
+            ctx,
+            self.tb.inner.block_size,
             &state.table,
-            &mut state.cached_blocks,
-            &mut state.has_cached_entry,
-            ctx.block_hashes,
-            ctx.effective_tokens,
+            state.cached_blocks,
             |block_index| {
                 if retention_interval.is_none() {
                     return true;
@@ -892,9 +901,17 @@ impl SingleTypeManager for DFlashSlidingWindowManager {
                 }
                 false
             },
-        )?;
-        self.tb.inner.record_same_step_cached(pool, ctx.req_id, before, after);
-        Ok(())
+        )
+    }
+
+    fn cache_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        outputs: &mut StepOutputs,
+        plan: &mut CachePlan,
+        ctx: &CacheContext<'_>,
+    ) -> Result<()> {
+        self.tb.inner.cache_blocks(pool, outputs, plan, ctx)
     }
 
     fn estimate_cached_tokens(&self, pool: &BlockPool, req_id: ReqId) -> Option<usize> {
@@ -1174,14 +1191,24 @@ impl SingleTypeManager for SparseSlidingWindowManager {
         )
     }
 
+    fn prepare_cache(
+        &mut self,
+        pool: &BlockPool,
+        plan: &mut CachePlan,
+        coord: &CoordConfig,
+        ctx: &CacheContext<'_>,
+    ) -> Result<()> {
+        self.tb.inner.prepare_cache(pool, plan, coord, ctx)
+    }
+
     fn cache_blocks(
         &mut self,
         pool: &mut BlockPool,
         outputs: &mut StepOutputs,
-        coord: &CoordConfig,
+        plan: &mut CachePlan,
         ctx: &CacheContext<'_>,
     ) -> Result<()> {
-        self.tb.inner.cache_blocks(pool, outputs, coord, ctx)
+        self.tb.inner.cache_blocks(pool, outputs, plan, ctx)
     }
 
     fn estimate_cached_tokens(&self, pool: &BlockPool, req_id: ReqId) -> Option<usize> {

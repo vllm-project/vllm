@@ -193,7 +193,7 @@ impl KVCacheManager {
             .req_ids
             .get(request_id)
             .ok_or_else(|| KVCacheError::unknown_request(request_id))?;
-        coord.with_stored_events(|coord| {
+        coord.with_cache_writes(|coord| {
             coord.cache_blocks_by_id(
                 &mut self.outputs,
                 req_id,

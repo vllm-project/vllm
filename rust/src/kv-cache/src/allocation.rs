@@ -206,18 +206,14 @@ impl KVCacheManager {
             return Ok(outcome);
         }
 
-        coord.with_stored_events(|coord| {
-            if coord.has_mamba_prefix_cached && num_tokens_main_model > unclamped_total + 1 {
-                let block_hashes = if coord.config.enable_caching {
-                    Some(request.block_hashes()?)
-                } else {
-                    None
-                };
+        coord.with_cache_writes(|coord| {
+            let prefill = coord.has_mamba_prefix_cached
+                && coord.config.enable_caching
+                && num_tokens_main_model > unclamped_total + 1;
+            if prefill {
                 coord.prepare_prefill_checkpoints(
-                    outputs,
                     req_id,
-                    request_id,
-                    block_hashes,
+                    request.block_hashes()?,
                     unclamped_total,
                     num_tokens_main_model,
                     prefill_end,
@@ -245,7 +241,7 @@ impl KVCacheManager {
                         0
                     };
                     let block_hashes = request.block_hashes()?;
-                    coord.cache_blocks_by_id(
+                    return coord.cache_blocks_by_id(
                         outputs,
                         req_id,
                         request_id,
@@ -254,8 +250,11 @@ impl KVCacheManager {
                         num_prompt_tokens,
                         shared_prefix_boundary,
                         num_computed_tokens,
-                    )?;
+                    );
                 }
+            }
+            if prefill {
+                coord.store_prefill_checkpoints(outputs, req_id, request_id)?;
             }
             Ok(())
         })?;

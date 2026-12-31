@@ -11,9 +11,9 @@ use crate::block_pool::{BlockPool, CacheKey};
 use crate::block_table::{BlockHashSource, BlockTable, ReqId, reusable_prefix_length};
 use crate::error::{Result, bail_invalid_config};
 use crate::managers::{
-    AllocCheckContext, CacheContext, CachedBlockState, CoordConfig, LookupKey, SingleTypeManager,
-    StepOutputs, adopt_local_blocks, allocate_external_blocks_in_table, apply_consumer_cow,
-    cache_full_blocks_in_table, estimate_table_cached_tokens, record_table_blocks_for_zeroing,
+    AllocCheckContext, CacheContext, CachePlan, CachedBlockState, CoordConfig, LookupKey,
+    SingleTypeManager, StepOutputs, adopt_local_blocks, allocate_external_blocks_in_table,
+    apply_consumer_cow, estimate_table_cached_tokens, record_table_blocks_for_zeroing,
     remove_blocks_in_range, scan_groups_forward, standard_blocks_to_allocate,
 };
 
@@ -344,28 +344,22 @@ impl SingleTypeManager for FullAttentionManager {
         false
     }
 
-    fn cache_blocks(
+    fn prepare_cache(
         &mut self,
-        pool: &mut BlockPool,
-        _outputs: &mut StepOutputs,
+        _pool: &BlockPool,
+        plan: &mut CachePlan,
         coord: &CoordConfig,
         ctx: &CacheContext<'_>,
     ) -> Result<()> {
         let state = self.requests.entry(ctx.req_id).or_default();
-        cache_full_blocks_in_table(
-            pool,
+        plan.prepare_full(
             coord,
-            self.group_id,
+            ctx,
             self.block_size,
-            ctx.request_id,
             &state.table,
-            &mut state.cached_blocks,
-            &mut state.has_cached_entry,
-            ctx.block_hashes,
-            ctx.effective_tokens,
+            state.cached_blocks,
             |_| true,
         )?;
-
         if self.block_size != coord.hash_block_size
             && let Some(prompt_tokens) = ctx.num_prompt_tokens
         {
@@ -381,14 +375,36 @@ impl SingleTypeManager for FullAttentionManager {
                 if let Some(block_id) = state.table.get(block_idx).filter(|&bid| bid != 0) {
                     let hash_idx = coord.token_hash_index(boundary_tokens);
                     let block_hash = ctx.block_hashes.extract_boxed(hash_idx)?;
-                    pool.cache_partial(
-                        block_id,
-                        CacheKey::new(self.group_id, block_hash),
-                        boundary_tokens,
-                    )?;
-                    state.partial_tail_cached = Some((block_id, pool.hash_clear_epoch(block_id)));
+                    plan.partial = Some((block_id, boundary_tokens, block_hash));
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn cache_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        _outputs: &mut StepOutputs,
+        plan: &mut CachePlan,
+        ctx: &CacheContext<'_>,
+    ) -> Result<()> {
+        let state = self.requests.entry(ctx.req_id).or_default();
+        plan.store_full(
+            pool,
+            ctx,
+            self.group_id,
+            self.block_size,
+            &mut state.cached_blocks,
+            &mut state.has_cached_entry,
+        )?;
+        if let Some((block_id, boundary_tokens, block_hash)) = plan.partial.take() {
+            pool.cache_partial(
+                block_id,
+                CacheKey::new(self.group_id, block_hash),
+                boundary_tokens,
+            )?;
+            state.partial_tail_cached = Some((block_id, pool.hash_clear_epoch(block_id)));
         }
         Ok(())
     }

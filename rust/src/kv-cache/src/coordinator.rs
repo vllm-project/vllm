@@ -19,7 +19,7 @@ use crate::error::{
 use crate::manager::KVCacheConfig;
 use crate::managers::mamba::PendingCheckpointGroup;
 use crate::managers::{
-    AllocCheckContext, CacheContext, CoordConfig, FreeContext, LookupKey, ManagerConfig,
+    AllocCheckContext, CacheContext, CachePlan, CoordConfig, FreeContext, LookupKey, ManagerConfig,
     SingleTypeManager, StepOutputs, create_manager, num_recyclable_blocks,
 };
 
@@ -43,6 +43,7 @@ pub(crate) struct KVCacheCoordinator {
     pub(crate) full_attention_group_id: Option<usize>,
     pub(crate) empty_groups: Vec<BlockTable>,
     lookup_groups: Vec<LookupGroup>,
+    cache_plans: Vec<CachePlan>,
     prefix_probe_group_ids: Vec<usize>,
 }
 
@@ -218,6 +219,7 @@ impl KVCacheCoordinator {
             full_attention_group_id,
             empty_groups,
             lookup_groups,
+            cache_plans: (0..group_count).map(|_| CachePlan::default()).collect(),
             prefix_probe_group_ids,
         })
     }
@@ -632,28 +634,44 @@ impl KVCacheCoordinator {
 
     pub(crate) fn prepare_prefill_checkpoints(
         &mut self,
-        outputs: &mut StepOutputs,
         req_id: ReqId,
-        request_id: &str,
-        block_hashes: Option<&dyn BlockHashSource>,
+        block_hashes: &dyn BlockHashSource,
         total_computed_tokens: usize,
         num_tokens_main_model: usize,
         prefill_end: usize,
         num_prompt_tokens: Option<usize>,
     ) -> Result<()> {
-        for mgr in &mut self.managers {
+        for (mgr, plan) in self.managers.iter_mut().zip(&mut self.cache_plans) {
             if let Some(mamba) = mgr.as_mamba_mut() {
                 mamba.prepare_prefill_checkpoints(
-                    &mut self.pool,
-                    outputs,
+                    plan,
                     &self.config,
                     req_id,
-                    request_id,
                     block_hashes,
                     total_computed_tokens,
                     num_tokens_main_model,
                     prefill_end,
                     num_prompt_tokens,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn store_prefill_checkpoints(
+        &mut self,
+        outputs: &mut StepOutputs,
+        req_id: ReqId,
+        request_id: &str,
+    ) -> Result<()> {
+        for (mgr, plan) in self.managers.iter_mut().zip(&mut self.cache_plans) {
+            if let Some(mamba) = mgr.as_mamba_mut() {
+                mamba.store_prefill_checkpoint(
+                    &mut self.pool,
+                    plan,
+                    outputs,
+                    req_id,
+                    request_id,
                 )?;
             }
         }
@@ -686,12 +704,17 @@ impl KVCacheCoordinator {
     }
 
     // Stored events borrow their request context from the caller at drain time.
-    pub(crate) fn with_stored_events<T>(
+    pub(crate) fn with_cache_writes<T>(
         &mut self,
         operation: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
         let checkpoint = self.pool.raw_events_len();
-        operation(self).inspect_err(|_| self.pool.drop_stored_events_since(checkpoint))
+        operation(self).inspect_err(|_| {
+            self.pool.drop_stored_events_since(checkpoint);
+            for plan in &mut self.cache_plans {
+                *plan = CachePlan::default();
+            }
+        })
     }
 
     pub(crate) fn cache_blocks_by_id(
@@ -729,8 +752,14 @@ impl KVCacheCoordinator {
             req_num_computed_tokens,
             reachable_boundaries: &boundaries_buf[..boundaries_len],
         };
-        for mgr in &mut self.managers {
-            mgr.cache_blocks(&mut self.pool, outputs, &self.config, &ctx)?;
+        for (mgr, plan) in self.managers.iter_mut().zip(&mut self.cache_plans) {
+            mgr.prepare_cache(&self.pool, plan, &self.config, &ctx)?;
+        }
+        if self.has_mamba_prefix_cached {
+            self.store_prefill_checkpoints(outputs, req_id, request_id)?;
+        }
+        for (mgr, plan) in self.managers.iter_mut().zip(&mut self.cache_plans) {
+            mgr.cache_blocks(&mut self.pool, outputs, plan, &ctx)?;
         }
         Ok(())
     }
@@ -753,6 +782,18 @@ impl KVCacheCoordinator {
         } else {
             0
         };
+        let align = self.config.cache_hit_alignment_tokens;
+        let junction = shared_prefix_boundary / align * align;
+        let junction_hash = if is_finished_normally
+            && hash_len > 0
+            && junction >= self.config.hash_block_size
+            && let Some(hashes) = block_hashes
+        {
+            let idx = self.config.token_hash_index(junction);
+            (idx < hash_len).then(|| hashes.extract_boxed(idx)).transpose()?
+        } else {
+            None
+        };
         Ok(FreeContext {
             req_id,
             request_id,
@@ -760,7 +801,7 @@ impl KVCacheCoordinator {
             hash_len,
             processed_computed_tokens,
             num_prompt_tokens,
-            shared_prefix_boundary,
+            junction_hash,
             is_finished_normally,
         })
     }
@@ -817,6 +858,30 @@ impl KVCacheCoordinator {
         ordered
     }
 
+    fn cache_retained(
+        &mut self,
+        ctx: &FreeContext<'_>,
+        mut on_free: Option<&mut StepOutputs>,
+    ) -> Result<()> {
+        if !self.has_mamba_prefix_cached {
+            return Ok(());
+        }
+        for (mgr, plan) in self.managers.iter_mut().zip(&mut self.cache_plans) {
+            if let Some(mamba) = mgr.as_mamba_mut() {
+                mamba.prepare_retained_block(&self.pool, plan, &self.config, ctx)?;
+            }
+        }
+        for (mgr, plan) in self.managers.iter_mut().zip(&mut self.cache_plans) {
+            if let Some(mamba) = mgr.as_mamba_mut() {
+                mamba.store_retained_block(&mut self.pool, plan, ctx)?;
+                if let Some(outputs) = on_free.as_deref_mut() {
+                    mamba.cache_blocks_on_free(&mut self.pool, outputs, &self.config, ctx)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn cache_retained_blocks(
         &mut self,
         request_id: &str,
@@ -839,12 +904,7 @@ impl KVCacheCoordinator {
             0,
             false,
         )?;
-        self.with_stored_events(|coord| {
-            for mgr in &mut coord.managers {
-                mgr.cache_retained_blocks(&mut coord.pool, &coord.config, &ctx)?;
-            }
-            Ok(())
-        })
+        self.with_cache_writes(|coord| coord.cache_retained(&ctx, None))
     }
 
     pub fn pop_blocks_for_free(
@@ -870,12 +930,7 @@ impl KVCacheCoordinator {
             is_finished_normally,
         )?;
         // Keep every table attached until all fallible cache operations succeed.
-        self.with_stored_events(|coord| {
-            for mgr in &mut coord.managers {
-                mgr.cache_blocks_on_free(&mut coord.pool, outputs, &coord.config, &ctx)?;
-            }
-            Ok(())
-        })?;
+        self.with_cache_writes(|coord| coord.cache_retained(&ctx, Some(outputs)))?;
         let tables: Vec<_> =
             self.managers.iter_mut().map(|mgr| mgr.pop_blocks_for_free(req_id)).collect();
         self.req_ids.remove(request_id);

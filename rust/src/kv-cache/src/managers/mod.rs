@@ -182,7 +182,7 @@ pub(crate) struct FreeContext<'a> {
     pub(crate) hash_len: usize,
     pub(crate) processed_computed_tokens: usize,
     pub(crate) num_prompt_tokens: Option<usize>,
-    pub(crate) shared_prefix_boundary: usize,
+    pub(crate) junction_hash: Option<Box<[u8]>>,
     pub(crate) is_finished_normally: bool,
 }
 
@@ -491,64 +491,71 @@ pub(crate) fn allocate_external_blocks_in_table(
     Ok(())
 }
 
-/// Standard full-block prefix caching loop shared across cacheable managers.
-pub(crate) fn cache_full_blocks_in_table<F>(
-    pool: &mut BlockPool,
-    coord: &CoordConfig,
-    group_id: usize,
-    block_size: usize,
-    request_id: &str,
-    table: &BlockTable,
-    cached_blocks: &mut usize,
-    has_cached_entry: &mut bool,
-    block_hashes: &dyn BlockHashSource,
-    effective_tokens: usize,
-    should_cache: F,
-) -> Result<(usize, usize)>
-where
-    F: Fn(usize) -> bool,
-{
-    let num_full_blocks = effective_tokens / block_size;
-    if table.total_len() < num_full_blocks {
-        bail_invariant!(
-            "request {request_id:?} group {group_id} does not have {num_full_blocks} cacheable blocks"
-        );
-    }
-    let before = *cached_blocks;
-    if before < num_full_blocks {
-        let track_events = pool.tracks_events();
-        let mut stored_indices = Vec::new();
-        let range_start = before.max(table.first_live);
-        for index in range_start..num_full_blocks {
-            let block_id = table.get(index).unwrap_or(0);
-            if block_id == 0 || !should_cache(index) {
-                continue;
-            }
-            let hash_idx = coord.group_hash_index(block_size, index);
-            let block_hash = block_hashes.extract_boxed(hash_idx)?;
-            pool.cache(
-                block_id,
-                CacheKey::new(group_id, block_hash),
-                (index + 1) * block_size,
-                false,
-            )?;
-            if track_events {
-                stored_indices.push(index);
-            }
-        }
-        if track_events {
-            pool.record_full_blocks_stored(
-                group_id,
-                block_size,
-                before,
-                num_full_blocks,
-                stored_indices,
+/// Resolve fallible request hashes for all groups before publishing any hits.
+#[derive(Default)]
+pub(crate) struct CachePlan {
+    full: Vec<(usize, u32, Box<[u8]>)>,
+    partial: Option<(u32, usize, Box<[u8]>)>,
+    checkpoint: Option<(usize, usize, Box<[u8]>)>,
+}
+
+impl CachePlan {
+    pub(crate) fn prepare_full(
+        &mut self,
+        coord: &CoordConfig,
+        ctx: &CacheContext<'_>,
+        block_size: usize,
+        table: &BlockTable,
+        before: usize,
+        should_cache: impl Fn(usize) -> bool,
+    ) -> Result<()> {
+        let end = ctx.effective_tokens / block_size;
+        if table.total_len() < end {
+            bail_invariant!(
+                "request {:?} does not have {end} cacheable blocks",
+                ctx.request_id
             );
         }
-        *cached_blocks = num_full_blocks;
-        *has_cached_entry = true;
+        for index in before.max(table.first_live)..end {
+            let block_id = table.get(index).unwrap_or(0);
+            if block_id != 0 && should_cache(index) {
+                let hash_idx = coord.group_hash_index(block_size, index);
+                self.full.push((index, block_id, ctx.block_hashes.extract_boxed(hash_idx)?));
+            }
+        }
+        Ok(())
     }
-    Ok((before, *cached_blocks))
+
+    pub(crate) fn store_full(
+        &mut self,
+        pool: &mut BlockPool,
+        ctx: &CacheContext<'_>,
+        group_id: usize,
+        block_size: usize,
+        cached_blocks: &mut usize,
+        has_cached_entry: &mut bool,
+    ) -> Result<(usize, usize)> {
+        let before = *cached_blocks;
+        let end = ctx.effective_tokens / block_size;
+        if before < end {
+            let mut stored_indices = Vec::new();
+            for (index, block_id, block_hash) in self.full.drain(..) {
+                pool.cache(
+                    block_id,
+                    CacheKey::new(group_id, block_hash),
+                    (index + 1) * block_size,
+                    false,
+                )?;
+                if pool.tracks_events() {
+                    stored_indices.push(index);
+                }
+            }
+            pool.record_full_blocks_stored(group_id, block_size, before, end, stored_indices);
+            *cached_blocks = end;
+            *has_cached_entry = true;
+        }
+        Ok((before, *cached_blocks))
+    }
 }
 
 pub(crate) fn truncate_computed_table(
@@ -722,25 +729,6 @@ pub(crate) trait SingleTypeManager: Send + Sync {
         reachable_boundaries: &[usize],
     ) -> Result<Option<BlockTable>>;
 
-    fn cache_retained_blocks(
-        &mut self,
-        _pool: &mut BlockPool,
-        _coord: &CoordConfig,
-        _ctx: &FreeContext<'_>,
-    ) -> Result<()> {
-        Ok(())
-    }
-
-    fn cache_blocks_on_free(
-        &mut self,
-        _pool: &mut BlockPool,
-        _outputs: &mut StepOutputs,
-        _coord: &CoordConfig,
-        _ctx: &FreeContext<'_>,
-    ) -> Result<()> {
-        Ok(())
-    }
-
     fn pop_blocks_for_free(&mut self, req_id: ReqId) -> BlockTable;
 
     fn request_block_slice(&self, req_id: ReqId) -> &[u32];
@@ -809,11 +797,21 @@ pub(crate) trait SingleTypeManager: Send + Sync {
         false
     }
 
+    fn prepare_cache(
+        &mut self,
+        _pool: &BlockPool,
+        _plan: &mut CachePlan,
+        _coord: &CoordConfig,
+        _ctx: &CacheContext<'_>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn cache_blocks(
         &mut self,
         _pool: &mut BlockPool,
         _outputs: &mut StepOutputs,
-        _coord: &CoordConfig,
+        _plan: &mut CachePlan,
         _ctx: &CacheContext<'_>,
     ) -> Result<()> {
         Ok(())

@@ -13,9 +13,9 @@ use crate::block_pool::{BlockPool, CacheKey};
 use crate::block_table::{BlockHashSource, BlockTable, ReqId, reusable_prefix_length};
 use crate::error::{Result, bail_invalid_config, bail_invariant};
 use crate::managers::{
-    AllocCheckContext, CacheContext, CoordConfig, FreeContext, LookupKey, SingleTypeManager,
-    StepOutputs, adopt_local_blocks, allocate_external_blocks_in_table, apply_consumer_cow,
-    cache_full_blocks_in_table, estimate_table_cached_tokens, remove_blocks_in_range,
+    AllocCheckContext, CacheContext, CachePlan, CoordConfig, FreeContext, LookupKey,
+    SingleTypeManager, StepOutputs, adopt_local_blocks, allocate_external_blocks_in_table,
+    apply_consumer_cow, estimate_table_cached_tokens, remove_blocks_in_range,
     standard_blocks_to_allocate, truncate_computed_table,
 };
 
@@ -192,12 +192,13 @@ impl MambaManager {
         }
     }
 
-    fn cache_partial_tail(
-        &mut self,
-        pool: &mut BlockPool,
+    fn prepare_partial_tail(
+        &self,
+        pool: &BlockPool,
         coord: &CoordConfig,
         ctx: &CacheContext<'_>,
         num_prompt_tokens: usize,
+        plan: &mut CachePlan,
     ) -> Result<()> {
         let hash_bs = coord.hash_block_size;
         let num_cacheable_tokens = ctx.num_cacheable_tokens;
@@ -225,25 +226,18 @@ impl MambaManager {
         else {
             return Ok(());
         };
+        if plan.full.last().is_some_and(|&(_, id, _)| id == source_bid) {
+            return Ok(());
+        }
         let hash_idx = coord.token_hash_index(num_cacheable_tokens);
         let block_hash = ctx.block_hashes.extract_boxed(hash_idx)?;
-        let cache_key = CacheKey::new(self.group_id, block_hash.clone());
-        pool.cache_partial(source_bid, cache_key, num_cacheable_tokens)?;
-        let state = self.requests.get_mut(&ctx.req_id).expect("request exists");
-        Self::record_tip(state, num_cacheable_tokens, block_hash);
-        if !num_cacheable_tokens.is_multiple_of(self.block_size) {
-            state.partial_hit = Some((block_idx, source_bid));
-            state.cached_blocks = block_idx;
-            state.has_cached_entry = true;
-            state.producer_partial_tail = Some((source_bid, num_cacheable_tokens));
-        }
+        plan.partial = Some((source_bid, num_cacheable_tokens, block_hash));
         Ok(())
     }
 
     fn deprioritize_superseded_state(
         &mut self,
         pool: &mut BlockPool,
-        coord: &CoordConfig,
         ctx: &FreeContext<'_>,
     ) -> Result<()> {
         let Some(state) = self.requests.get_mut(&ctx.req_id) else {
@@ -252,26 +246,16 @@ impl MambaManager {
         if !ctx.is_finished_normally {
             return Ok(());
         }
-        let hash_bs = coord.hash_block_size;
-        let align = coord.cache_hit_alignment_tokens;
-        let j_tokens = ctx.shared_prefix_boundary / align * align;
-        let junction_hash = if j_tokens >= hash_bs
-            && let Some(bh) = ctx.block_hashes
-        {
-            let j_idx = j_tokens / hash_bs - 1;
-            (j_idx < ctx.hash_len).then(|| bh.extract_boxed(j_idx)).transpose()?
-        } else {
-            None
-        };
+        let junction_hash = ctx.junction_hash.as_ref();
         let hit_hash = state.req_hit.take();
         let tip = state.req_tip.take();
-        if let Some(jh) = &junction_hash {
+        if let Some(jh) = junction_hash {
             self.tips.remove(jh);
         }
         let Some((_, tip_hash)) = tip else {
             return Ok(());
         };
-        if hit_hash.as_ref() == Some(&tip_hash) || junction_hash.as_ref() == Some(&tip_hash) {
+        if hit_hash.as_ref() == Some(&tip_hash) || junction_hash == Some(&tip_hash) {
             return Ok(());
         }
 
@@ -630,87 +614,6 @@ impl SingleTypeManager for MambaManager {
         Ok((!returned.is_empty()).then_some(returned))
     }
 
-    fn cache_retained_blocks(
-        &mut self,
-        pool: &mut BlockPool,
-        coord: &CoordConfig,
-        ctx: &FreeContext<'_>,
-    ) -> Result<()> {
-        if !self.enable_prefix_caching
-            || !coord.enable_caching
-            || !self.requests.contains_key(&ctx.req_id)
-        {
-            return Ok(());
-        }
-        let hash_bs = coord.hash_block_size;
-        let num_hashed_tokens = ctx.hash_len * hash_bs;
-        if self.keep_decode_resume_state(coord)
-            && let (Some(bh), Some(prompt_tokens)) = (ctx.block_hashes, ctx.num_prompt_tokens)
-            && let Some(idx) = self.decode_resume_block_idx(
-                coord,
-                ctx.req_id,
-                ctx.processed_computed_tokens,
-                prompt_tokens,
-            )
-        {
-            let block_id = self.requests[&ctx.req_id].table.get(idx).unwrap_or(0);
-            if block_id != 0
-                && pool.cache_key(block_id).is_none()
-                && num_hashed_tokens >= (idx + 1) * self.block_size
-            {
-                let hash_idx = coord.group_hash_index(self.block_size, idx);
-                let block_hash = bh.extract_boxed(hash_idx)?;
-                pool.cache(
-                    block_id,
-                    CacheKey::new(self.group_id, block_hash.clone()),
-                    (idx + 1) * self.block_size,
-                    true,
-                )?;
-                if pool.tracks_events() {
-                    pool.record_full_blocks_stored(
-                        self.group_id,
-                        self.block_size,
-                        idx,
-                        idx + 1,
-                        vec![idx],
-                    );
-                }
-                if let Some(state) = self.requests.get_mut(&ctx.req_id) {
-                    Self::record_tip(state, (idx + 1) * self.block_size, block_hash);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn cache_blocks_on_free(
-        &mut self,
-        pool: &mut BlockPool,
-        outputs: &mut StepOutputs,
-        coord: &CoordConfig,
-        ctx: &FreeContext<'_>,
-    ) -> Result<()> {
-        if !self.enable_prefix_caching {
-            return Ok(());
-        }
-        self.cache_retained_blocks(pool, coord, ctx)?;
-        if coord.enable_caching && self.requests.contains_key(&ctx.req_id) {
-            self.deprioritize_superseded_state(pool, coord, ctx)?;
-        }
-
-        outputs.drop_boundary_offloads_for_request(self.group_id, ctx.request_id);
-        if let Some(pos) = self
-            .pending_prefill_checkpoints
-            .iter()
-            .position(|(id, _, _)| id == ctx.request_id)
-        {
-            let (_, _, ckpt_bid) = self.pending_prefill_checkpoints.remove(pos);
-            pool.maybe_evict_cached_block(ckpt_bid);
-            pool.release_one(ckpt_bid)?;
-        }
-        Ok(())
-    }
-
     fn pop_blocks_for_free(&mut self, req_id: ReqId) -> BlockTable {
         self.requests.remove(&req_id).map_or_else(BlockTable::default, |s| s.table)
     }
@@ -892,64 +795,89 @@ impl SingleTypeManager for MambaManager {
         false
     }
 
-    fn cache_blocks(
+    fn prepare_cache(
         &mut self,
-        pool: &mut BlockPool,
-        outputs: &mut StepOutputs,
+        pool: &BlockPool,
+        plan: &mut CachePlan,
         coord: &CoordConfig,
         ctx: &CacheContext<'_>,
     ) -> Result<()> {
         if !self.enable_prefix_caching {
             return Ok(());
         }
-        let group_id = self.group_id;
         let block_size = self.block_size;
         let alignment_tokens = coord.cache_hit_alignment_tokens;
         let retention_interval = coord.retention_interval;
         let boundaries = ctx.reachable_boundaries;
 
-        let (num_cached_before, num_cached_after) = {
-            let state = self.requests.entry(ctx.req_id).or_default();
-            cache_full_blocks_in_table(
-                pool,
-                coord,
-                group_id,
-                block_size,
-                ctx.request_id,
-                &state.table,
-                &mut state.cached_blocks,
-                &mut state.has_cached_entry,
-                ctx.block_hashes,
-                ctx.effective_tokens,
-                |block_index| {
-                    if retention_interval.is_none() {
+        let state = self.requests.entry(ctx.req_id).or_default();
+        plan.prepare_full(
+            coord,
+            ctx,
+            self.block_size,
+            &state.table,
+            state.cached_blocks,
+            |block_index| {
+                if retention_interval.is_none() {
+                    return true;
+                }
+                for &boundary_tokens in boundaries {
+                    let aligned = boundary_tokens / alignment_tokens * alignment_tokens;
+                    if aligned / block_size == block_index + 1 {
                         return true;
                     }
-                    for &boundary_tokens in boundaries {
-                        let aligned = boundary_tokens / alignment_tokens * alignment_tokens;
-                        if aligned / block_size == block_index + 1 {
-                            return true;
-                        }
-                    }
-                    false
-                },
-            )?
-        };
-
+                }
+                false
+            },
+        )?;
         if let Some(prompt_tokens) = ctx.num_prompt_tokens {
-            self.cache_partial_tail(pool, coord, ctx, prompt_tokens)?;
+            self.prepare_partial_tail(pool, coord, ctx, prompt_tokens, plan)?;
         }
+        Ok(())
+    }
 
+    fn cache_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        outputs: &mut StepOutputs,
+        plan: &mut CachePlan,
+        ctx: &CacheContext<'_>,
+    ) -> Result<()> {
+        if !self.enable_prefix_caching {
+            return Ok(());
+        }
+        let group_id = self.group_id;
+        let state = self.requests.entry(ctx.req_id).or_default();
+        let (num_cached_before, num_cached_after) = plan.store_full(
+            pool,
+            ctx,
+            self.group_id,
+            self.block_size,
+            &mut state.cached_blocks,
+            &mut state.has_cached_entry,
+        )?;
+        if let Some((source_bid, num_cacheable_tokens, block_hash)) = plan.partial.take() {
+            pool.cache_partial(
+                source_bid,
+                CacheKey::new(group_id, block_hash.clone()),
+                num_cacheable_tokens,
+            )?;
+            Self::record_tip(state, num_cacheable_tokens, block_hash);
+            if !num_cacheable_tokens.is_multiple_of(self.block_size) {
+                let block_idx = num_cacheable_tokens / self.block_size;
+                state.partial_hit = Some((block_idx, source_bid));
+                state.cached_blocks = block_idx;
+                state.has_cached_entry = true;
+                state.producer_partial_tail = Some((source_bid, num_cacheable_tokens));
+            }
+        }
         for idx in num_cached_before..num_cached_after {
-            let bid = self.requests[&ctx.req_id].table.get(idx).unwrap_or(0);
+            let bid = state.table.get(idx).unwrap_or(0);
             if bid != 0
                 && let Some(cache_key) = pool.cache_key(bid)
             {
                 let hash_tokens = pool.hash_num_tokens(bid);
-                let hash_clone = cache_key.block_hash.clone();
-                if let Some(state) = self.requests.get_mut(&ctx.req_id) {
-                    Self::record_tip(state, hash_tokens, hash_clone);
-                }
+                Self::record_tip(state, hash_tokens, cache_key.block_hash.clone());
                 outputs.push_boundary_state_offload(
                     ctx.request_id.to_owned(),
                     group_id,
@@ -979,14 +907,99 @@ impl SingleTypeManager for MambaManager {
 }
 
 impl MambaManager {
-    pub(crate) fn prepare_prefill_checkpoints(
+    pub(crate) fn prepare_retained_block(
+        &self,
+        pool: &BlockPool,
+        plan: &mut CachePlan,
+        coord: &CoordConfig,
+        ctx: &FreeContext<'_>,
+    ) -> Result<()> {
+        let hash_bs = coord.hash_block_size;
+        let num_hashed_tokens = ctx.hash_len * hash_bs;
+        if self.keep_decode_resume_state(coord)
+            && let (Some(bh), Some(prompt_tokens)) = (ctx.block_hashes, ctx.num_prompt_tokens)
+            && let Some(idx) = self.decode_resume_block_idx(
+                coord,
+                ctx.req_id,
+                ctx.processed_computed_tokens,
+                prompt_tokens,
+            )
+        {
+            let block_id = self.requests[&ctx.req_id].table.get(idx).unwrap_or(0);
+            if block_id != 0
+                && pool.cache_key(block_id).is_none()
+                && num_hashed_tokens >= (idx + 1) * self.block_size
+            {
+                let hash_idx = coord.group_hash_index(self.block_size, idx);
+                let block_hash = bh.extract_boxed(hash_idx)?;
+                plan.full.push((idx, block_id, block_hash));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn store_retained_block(
+        &mut self,
+        pool: &mut BlockPool,
+        plan: &mut CachePlan,
+        ctx: &FreeContext<'_>,
+    ) -> Result<()> {
+        if let Some((idx, block_id, block_hash)) = plan.full.pop() {
+            pool.cache(
+                block_id,
+                CacheKey::new(self.group_id, block_hash.clone()),
+                (idx + 1) * self.block_size,
+                true,
+            )?;
+            if pool.tracks_events() {
+                pool.record_full_blocks_stored(
+                    self.group_id,
+                    self.block_size,
+                    idx,
+                    idx + 1,
+                    vec![idx],
+                );
+            }
+            if let Some(state) = self.requests.get_mut(&ctx.req_id) {
+                Self::record_tip(state, (idx + 1) * self.block_size, block_hash);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cache_blocks_on_free(
         &mut self,
         pool: &mut BlockPool,
         outputs: &mut StepOutputs,
         coord: &CoordConfig,
+        ctx: &FreeContext<'_>,
+    ) -> Result<()> {
+        if !self.enable_prefix_caching {
+            return Ok(());
+        }
+        if coord.enable_caching && self.requests.contains_key(&ctx.req_id) {
+            self.deprioritize_superseded_state(pool, ctx)?;
+        }
+
+        outputs.drop_boundary_offloads_for_request(self.group_id, ctx.request_id);
+        if let Some(pos) = self
+            .pending_prefill_checkpoints
+            .iter()
+            .position(|(id, _, _)| id == ctx.request_id)
+        {
+            let (_, _, ckpt_bid) = self.pending_prefill_checkpoints.remove(pos);
+            pool.maybe_evict_cached_block(ckpt_bid);
+            pool.release_one(ckpt_bid)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare_prefill_checkpoints(
+        &mut self,
+        plan: &mut CachePlan,
+        coord: &CoordConfig,
         req_id: ReqId,
-        request_id: &str,
-        block_hashes: Option<&dyn BlockHashSource>,
+        block_hashes: &dyn BlockHashSource,
         total_computed_tokens: usize,
         num_tokens_main_model: usize,
         prefill_end: usize,
@@ -1023,23 +1036,34 @@ impl MambaManager {
         if ckpt_pos == 0 {
             return Ok(());
         }
+        let hash = block_hashes.extract_boxed(coord.token_hash_index(ckpt_pos))?;
+        plan.checkpoint = Some((ckpt_pos - total_computed_tokens, ckpt_pos, hash));
+        Ok(())
+    }
+
+    pub(crate) fn store_prefill_checkpoint(
+        &mut self,
+        pool: &mut BlockPool,
+        plan: &mut CachePlan,
+        outputs: &mut StepOutputs,
+        req_id: ReqId,
+        request_id: &str,
+    ) -> Result<()> {
+        let Some((offset, ckpt_pos, block_hash)) = plan.checkpoint.take() else {
+            return Ok(());
+        };
         let block_id = pool.allocate()?;
-        let offset = ckpt_pos - total_computed_tokens;
-        if let Some(block_hashes) = block_hashes {
-            let hash_idx = coord.token_hash_index(ckpt_pos);
-            let block_hash = block_hashes.extract_boxed(hash_idx)?;
-            let cache_key = CacheKey::new(self.group_id, block_hash.clone());
-            pool.cache_partial(block_id, cache_key, ckpt_pos)?;
-            if let Some(state) = self.requests.get_mut(&req_id) {
-                Self::record_tip(state, ckpt_pos, block_hash);
-            }
-            outputs.push_boundary_state_offload(
-                request_id.to_owned(),
-                self.group_id,
-                block_id,
-                ckpt_pos,
-            );
+        let cache_key = CacheKey::new(self.group_id, block_hash.clone());
+        pool.cache_partial(block_id, cache_key, ckpt_pos)?;
+        if let Some(state) = self.requests.get_mut(&req_id) {
+            Self::record_tip(state, ckpt_pos, block_hash);
         }
+        outputs.push_boundary_state_offload(
+            request_id.to_owned(),
+            self.group_id,
+            block_id,
+            ckpt_pos,
+        );
         if let Some(entry) =
             self.pending_prefill_checkpoints.iter_mut().find(|(id, _, _)| id == request_id)
         {
