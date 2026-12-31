@@ -18,6 +18,10 @@ def __getattr__(name: str):
             from .amd.model import ErgoForCausalLM as AmdErgoForCausalLM
 
             return AmdErgoForCausalLM
+        if current_platform.is_xpu():
+            from .xpu.model import ErgoForCausalLM as XpuErgoForCausalLM
+
+            return XpuErgoForCausalLM
         from .nvidia.model import ErgoForCausalLM as NvidiaErgoForCausalLM
 
         return NvidiaErgoForCausalLM
