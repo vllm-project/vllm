@@ -136,7 +136,7 @@ scheduler with chunked prefill enabled.
 
 ```bash
 vllm serve "$MODEL" --enable-chunked-prefill --async-scheduling \
-    --scheduler-cls vllm.v1.core.sched.interleaved.InterleavedScheduler
+    --scheduler-cls interleaved
 ```
 
 While a decode is eligible, long text requests share one third of the scheduled

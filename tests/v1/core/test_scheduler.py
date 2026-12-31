@@ -6246,6 +6246,14 @@ def test_scheduler_no_ec_connector_by_default():
     assert scheduler.ec_connector is None
 
 
+@pytest.mark.parametrize(
+    "name", ["interleaved", "vllm.v1.core.sched.interleaved.InterleavedScheduler"]
+)
+def test_interleaved_scheduler_selection(name):
+    config = SchedulerConfig.default_factory(scheduler_cls=name, async_scheduling=True)
+    assert config.get_scheduler_cls() is InterleavedScheduler
+
+
 @pytest.fixture(params=["hybrid", "attention", "uncached"])
 def interleaved_scheduler(request):
     caching = request.param != "uncached"

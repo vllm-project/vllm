@@ -220,12 +220,10 @@ class SchedulerConfig:
     some image tokens can be scheduled (like TTTTIIIII, leaving IIIII),
     it will be scheduled as TTTT in one step and IIIIIIIIII in the next."""
 
-    # scheduler class or path. "vllm.v1.core.sched.scheduler.Scheduler"
-    # (default) or "mod.custom_class".
     scheduler_cls: str | type[object] | None = None
-    """The scheduler class to use. "vllm.v1.core.sched.scheduler.Scheduler" is
-    the default scheduler. Can be a class directly or the path to a class of
-    form "mod.custom_class"."""
+    """Use `interleaved` to limit long prefills during decode with async
+    scheduling. Also accepts a scheduler class or its fully qualified name.
+    By default, vLLM selects the scheduler automatically."""
 
     disable_hybrid_kv_cache_manager: bool | None = None
     """If set to True, KV cache manager will allocate the same size of KV cache
@@ -342,6 +340,11 @@ class SchedulerConfig:
             from vllm.v1.core.sched.scheduler import Scheduler
 
             return Scheduler
+
+        if self.scheduler_cls == "interleaved":
+            from vllm.v1.core.sched.interleaved import InterleavedScheduler
+
+            return InterleavedScheduler
 
         # The first half of this warning can be removed once the Scheduler interface is
         # finalized and we can maintain support for scheduler classes that implement it
