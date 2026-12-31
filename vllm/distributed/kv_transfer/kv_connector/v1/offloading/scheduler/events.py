@@ -39,8 +39,11 @@ from vllm.distributed.kv_events import (
     KVCacheEvent,
 )
 from vllm.logger import init_logger
+from vllm.multimodal.utils import get_mm_features_in_window
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    generate_lookahead_block_hash_extra_keys,
     maybe_convert_block_hash,
     resolve_block_hashes,
     to_event_extra_keys,
@@ -84,6 +87,9 @@ class OffloadingEventGroupSpec(NamedTuple):
     kv_cache_spec_sliding_window: int | None
 
 
+_EMPTY_GROUP_SPEC = OffloadingEventGroupSpec(None, None)
+
+
 def get_offloading_event_group_spec(
     kv_cache_group: KVCacheGroup,
 ) -> OffloadingEventGroupSpec:
@@ -95,6 +101,9 @@ def get_offloading_event_group_spec(
             kv_cache_group.manager_config.params, "sliding_window", None
         ),
     )
+
+
+_BlockExtraKeys = tuple[tuple[Any, ...] | None, ...]
 
 
 class _OffloadEventMetadata(
@@ -115,8 +124,7 @@ class _OffloadEventMetadata(
     block_size: int
     lora_id: int | None
     lora_name: str | None
-    # Deferred: needs the same incremental curr_mm_idx handling as GPU events.
-    extra_keys: tuple[tuple[Any, ...] | None, ...] | None
+    extra_keys: _BlockExtraKeys
     group_idx: int
     kv_cache_spec: OffloadingEventGroupSpec
     active_residencies: int
@@ -130,13 +138,20 @@ class _RequestEventContext:
     block_hashes: list[BlockHash]
     all_token_ids: Sequence[int]
     lora_request: "LoRARequest | None"
-    resumable: bool
+    extra_keys_by_block_size: dict[int, _BlockExtraKeys]
     kv_transfer_params: dict[str, Any] | None
     group_configs: dict[int, "GroupOffloadConfig"]
     # Captured stores that wait for their stored event.
     pending_stores: dict[OffloadKey, _OffloadEventMetadata] = field(
         default_factory=dict
     )
+
+    def extra_keys_for(self, start: int, end: int, block_size: int) -> _BlockExtraKeys:
+        """Slice the snapshot; repeat its final entry for later blocks."""
+        keys = self.extra_keys_by_block_size[block_size]
+        count = (end - start) // block_size
+        prefix = keys[start // block_size : end // block_size]
+        return prefix + (keys[-1],) * (count - len(prefix))
 
 
 def describes_group(group_config: "GroupOffloadConfig") -> bool:
@@ -156,6 +171,17 @@ def _is_recurrent_group(group_config: "GroupOffloadConfig") -> bool:
     return issubclass(group_config.manager_cls, MambaManager)
 
 
+def _has_meta_prompt_embeds(request: Request) -> bool:
+    # Meta tensors have a shape but no data to hash for event extra keys.
+    return request.prompt_embeds is not None and request.prompt_embeds.is_meta
+
+
+def _is_p_side_truncated(kv_transfer_params: dict[str, Any] | None) -> bool:
+    return kv_transfer_params is not None and bool(
+        kv_transfer_params.get("_p_side_truncated")
+    )
+
+
 def _as_state_checkpoint(meta: _OffloadEventMetadata) -> _OffloadEventMetadata:
     """Reduce a chunk payload to the recurrent state checkpoint it holds.
 
@@ -169,6 +195,9 @@ def _as_state_checkpoint(meta: _OffloadEventMetadata) -> _OffloadEventMetadata:
     if len(meta.block_hashes) > 1:
         meta.parent_block_hash = meta.block_hashes[-2]
     meta.block_hashes = meta.block_hashes[-1:]
+    meta.extra_keys = meta.extra_keys[-1:]
+    if meta.lookahead_token_ids is not None:
+        meta.lookahead_token_ids = meta.lookahead_token_ids[-1:]
     meta.token_ids = ()
     return meta
 
@@ -188,7 +217,51 @@ def _as_window_blocks(
     if live_suffix_start:
         meta.parent_block_hash = meta.block_hashes[live_suffix_start - 1]
         meta.block_hashes = meta.block_hashes[live_suffix_start:]
+        meta.extra_keys = meta.extra_keys[live_suffix_start:]
+        if meta.lookahead_token_ids is not None:
+            meta.lookahead_token_ids = meta.lookahead_token_ids[live_suffix_start:]
     return meta
+
+
+def _block_extra_keys(
+    req: Request,
+    start: int,
+    end: int,
+    block_size: int,
+    num_hash_lookahead_tokens: int,
+) -> _BlockExtraKeys:
+    """Each block's finished extra keys, as the GPU block pool publishes them."""
+    assert (end - start) % block_size == 0
+    keys: list[tuple[Any, ...] | None] = []
+    mm_idx = 0
+    if start > 0 and req.mm_features:
+        mm_idx, _ = get_mm_features_in_window(req.mm_features, start, end)
+    for block_start in range(start, end, block_size):
+        block_end = block_start + block_size
+        block_keys, mm_idx = generate_lookahead_block_hash_extra_keys(
+            req, block_start, block_end, block_end + num_hash_lookahead_tokens, mm_idx
+        )
+        keys.append(block_keys)
+    return tuple(to_event_extra_keys(keys) or ())
+
+
+def _snapshot_extra_keys(
+    request: Request, block_size: int, num_hash_lookahead_tokens: int
+) -> _BlockExtraKeys:
+    # Only the first block can include the salt. MM placeholders and prompt
+    # embeddings can also affect a partial block that decode completes later.
+    end = 1 if request.cache_salt else 0
+    if request.mm_features:
+        last = request.mm_features[-1].mm_position
+        end = max(end, last.offset + last.length)
+    if request.prompt_embeds is not None:
+        end = max(end, len(request.prompt_embeds))
+    # One more entry covers every later block, including any LoRA name
+    # and the digest of an empty prompt-embedding slice.
+    tail_end = (cdiv(end, block_size) + 1) * block_size
+    return _block_extra_keys(
+        request, 0, tail_end, block_size, num_hash_lookahead_tokens
+    )
 
 
 class OffloadingEventsTracker:
@@ -235,14 +308,29 @@ class OffloadingEventsTracker:
         """Retain only the request fields needed for complete-chunk stores."""
         if not self.self_describing_enabled:
             return
+        # Captured stores still need a context even when no group can be
+        # described from the request alone.
+        groups = {}
+        if (
+            not request.resumable
+            and not _is_p_side_truncated(request.kv_transfer_params)
+            and not _has_meta_prompt_embeds(request)
+        ):
+            groups = {g.group_idx: g for g in group_configs if describes_group(g)}
+        sizes = {g.tokens_per_block for g in groups.values()}
         self._retired_request_contexts.pop(request.request_id, None)
         self._request_contexts[request.request_id] = _RequestEventContext(
             block_hashes=request.block_hashes,
             all_token_ids=request.all_token_ids,
             lora_request=request.lora_request,
-            resumable=request.resumable,
+            extra_keys_by_block_size={
+                size: _snapshot_extra_keys(
+                    request, size, self.num_hash_lookahead_tokens
+                )
+                for size in sizes
+            },
             kv_transfer_params=request.kv_transfer_params,
-            group_configs={config.group_idx: config for config in group_configs},
+            group_configs=groups,
         )
 
     def on_request_removed(self, req_id: str) -> None:
@@ -267,13 +355,13 @@ class OffloadingEventsTracker:
         group_config = state.group_configs.get(get_offload_group_idx(key))
         if (
             group_config is None
-            or not describes_group(group_config)
             or boundary is None
             or boundary <= 0
             or boundary % group_config.tokens_per_chunk != 0
         ):
             return None
-        if state.resumable or (state.kv_transfer_params or {}).get("_p_side_truncated"):
+        # A connector may truncate the request after registration.
+        if _is_p_side_truncated(state.kv_transfer_params):
             return None
         chunk_idx = boundary // group_config.tokens_per_chunk - 1
         last_hash_idx = (chunk_idx + 1) * group_config.hashes_per_chunk
@@ -281,7 +369,40 @@ class OffloadingEventsTracker:
             return None
         if state.block_hashes[last_hash_idx - 1] != get_offload_block_hash(key):
             return None
-        return self._build_event_metadata(state, group_config, chunk_idx)
+        return self._build_event_metadata(
+            state,
+            group_config,
+            chunk_idx,
+            state.extra_keys_for(
+                boundary - group_config.tokens_per_chunk,
+                boundary,
+                group_config.tokens_per_block,
+            ),
+        )
+
+    def _capture_event_metadata(
+        self, req: Request, group_config: "GroupOffloadConfig", chunk_idx: int
+    ) -> _OffloadEventMetadata:
+        start = chunk_idx * group_config.tokens_per_chunk
+        extra_keys = self._capture_extra_keys(
+            req,
+            start,
+            start + group_config.tokens_per_chunk,
+            group_config.tokens_per_block,
+        )
+        return self._build_event_metadata(req, group_config, chunk_idx, extra_keys)
+
+    def _capture_extra_keys(
+        self, req: Request, start: int, end: int, block_size: int
+    ) -> _BlockExtraKeys:
+        state = self._request_contexts.get(req.request_id)
+        if state is not None and block_size in state.extra_keys_by_block_size:
+            return state.extra_keys_for(start, end, block_size)
+        # Windowed-only requests and partial tails at a different hash
+        # granularity may have no snapshot for this block size.
+        return _block_extra_keys(
+            req, start, end, block_size, self.num_hash_lookahead_tokens
+        )
 
     def record_store(
         self,
@@ -297,9 +418,9 @@ class OffloadingEventsTracker:
         `live_suffix_start` on, the position after the chunk's last null page.
         No-op when self-describing event capture is disabled.
         """
-        if not self.self_describing_enabled:
+        if not self.self_describing_enabled or _has_meta_prompt_embeds(req):
             return
-        meta = self._build_event_metadata(req, group_config, chunk_idx)
+        meta = self._capture_event_metadata(req, group_config, chunk_idx)
         if describes_group(group_config):
             self._record_store_metadata(req.request_id, offload_key, meta)
             return
@@ -332,7 +453,9 @@ class OffloadingEventsTracker:
             return
         meta = self._pending_event_metadata.get(offload_key)
         if meta is None:
-            meta = self._build_event_metadata(req, group_config, chunk_idx)
+            if _has_meta_prompt_embeds(req):
+                return
+            meta = self._capture_event_metadata(req, group_config, chunk_idx)
             self._pending_event_metadata[offload_key] = meta
         # Primary residency is registered here rather than by the manager's
         # prepare_write(): the payload needs the Request, which only the
@@ -383,7 +506,7 @@ class OffloadingEventsTracker:
         physical cache block is full. The event describes only the valid
         hashes and tokens, not the unused remainder of that physical block.
         """
-        if not self.self_describing_enabled:
+        if not self.self_describing_enabled or _has_meta_prompt_embeds(req):
             return
 
         tokens_per_hash = group_config.tokens_per_chunk // group_config.hashes_per_chunk
@@ -422,7 +545,9 @@ class OffloadingEventsTracker:
             block_size=tokens_per_hash,
             lora_id=lora_id,
             lora_name=lora_name,
-            extra_keys=None,
+            extra_keys=self._capture_extra_keys(
+                req, chunk_start, boundary_tokens, tokens_per_hash
+            ),
             group_idx=group_config.group_idx,
             kv_cache_spec=group_config.kv_event_group_spec,
             active_residencies=_PRIMARY_RESIDENCY_BIT,
@@ -490,6 +615,7 @@ class OffloadingEventsTracker:
         req: Request | _RequestEventContext,
         group_config: "GroupOffloadConfig",
         chunk_idx: int,
+        extra_keys: _BlockExtraKeys,
     ) -> _OffloadEventMetadata:
         """Build the payload snapshot for one offloaded chunk: its
         constituent per-block hashes, the whole chunk's tokens, and the
@@ -505,12 +631,17 @@ class OffloadingEventsTracker:
         last_hash_idx = first_hash_idx + hashes_per_chunk
         assert first_hash_idx >= 0
         assert last_hash_idx <= len(req.block_hashes)
-        raw_chunk_hashes = req.block_hashes[first_hash_idx:last_hash_idx]
-        chunk_hashes = resolve_block_hashes(
-            raw_chunk_hashes,
-            tokens_per_hash,
-            group_config.tokens_per_block,
-        )
+        chunk_hashes: tuple[BlockHash, ...]
+        if hashes_per_chunk == 1 and tokens_per_hash == group_config.tokens_per_block:
+            chunk_hashes = (req.block_hashes[first_hash_idx],)
+        else:
+            chunk_hashes = tuple(
+                resolve_block_hashes(
+                    req.block_hashes[first_hash_idx:last_hash_idx],
+                    tokens_per_hash,
+                    group_config.tokens_per_block,
+                )
+            )
         for block_hash in chunk_hashes:
             assert block_hash is not None
         assert len(chunk_hashes) == (
@@ -537,7 +668,7 @@ class OffloadingEventsTracker:
             self._lookahead_tokens(
                 req.all_token_ids, tok_start, tok_end, group_config.tokens_per_block
             )
-            if describes_group(group_config)
+            if self.num_hash_lookahead_tokens and describes_group(group_config)
             else None
         )
 
@@ -548,14 +679,14 @@ class OffloadingEventsTracker:
             lora_name = req.lora_request.name
 
         meta = _OffloadEventMetadata(
-            block_hashes=tuple(chunk_hashes),
+            block_hashes=chunk_hashes,
             parent_block_hash=parent_block_hash,
             token_ids=token_ids,
             lookahead_token_ids=lookahead_token_ids,
             block_size=group_config.tokens_per_block,
             lora_id=lora_id,
             lora_name=lora_name,
-            extra_keys=None,
+            extra_keys=extra_keys,
             group_idx=group_config.group_idx,
             kv_cache_spec=group_config.kv_event_group_spec,
             active_residencies=_PRIMARY_RESIDENCY_BIT,
@@ -575,9 +706,9 @@ class OffloadingEventsTracker:
         # Static classification is part of the self-describing contract only;
         # legacy placeholders keep carrying just group_idx and the hash.
         spec = (
-            self._group_specs.get(group_idx, OffloadingEventGroupSpec(None, None))
+            self._group_specs.get(group_idx, _EMPTY_GROUP_SPEC)
             if self.self_describing_enabled
-            else OffloadingEventGroupSpec(None, None)
+            else _EMPTY_GROUP_SPEC
         )
         return BlockStored(
             block_hashes=[
@@ -653,9 +784,7 @@ class OffloadingEventsTracker:
                 continue
 
             yield BlockStored(
-                block_hashes=list(
-                    maybe_convert_block_hash(h) for h in meta.block_hashes
-                ),
+                block_hashes=[maybe_convert_block_hash(h) for h in meta.block_hashes],
                 parent_block_hash=(
                     maybe_convert_block_hash(meta.parent_block_hash)
                     if meta.parent_block_hash is not None
@@ -671,7 +800,7 @@ class OffloadingEventsTracker:
                 lora_id=meta.lora_id,
                 medium=_MEDIUM_TO_EVENT_STR[event.medium],
                 lora_name=meta.lora_name,
-                extra_keys=to_event_extra_keys(meta.extra_keys),
+                extra_keys=list(meta.extra_keys),
                 group_idx=meta.group_idx,
                 kv_cache_spec_kind=meta.kv_cache_spec.kv_cache_spec_kind,
                 kv_cache_spec_sliding_window=(
