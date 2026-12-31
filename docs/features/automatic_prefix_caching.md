@@ -35,6 +35,8 @@ Choose a value that divides the block size of every prefix-cacheable KV cache gr
 
 Under sparse retention, a finished request retains its latest decode checkpoint on the common block grid of all KV cache groups. With DCP, attention blocks are larger than Mamba blocks, so a follow-up turn resumes from that boundary and reprocesses at most one common block of old tokens.
 
+A request that is aborted or preempted during prefill also retains its latest state on this grid, so a retry of the same prompt resumes there.
+
 ### Superseded Mamba state eviction
 
 With prefix caching enabled, vLLM automatically deprioritizes superseded Mamba checkpoints in multi-turn workloads with no extra configuration:
