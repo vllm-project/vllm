@@ -10,6 +10,8 @@ import numpy as np
 import prometheus_client
 import pytest
 import torch
+from tokenizers import Tokenizer, decoders, models
+from transformers import AutoTokenizer, TokenizersBackend
 
 from tests.v1.engine.utils import (
     NUM_PROMPT_LOGPROBS_UNDER_TEST,
@@ -50,6 +52,7 @@ from vllm.v1.engine.output_processor import (
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.metrics.loggers import PrometheusStatLogger
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
+from vllm.v1.metrics.spec_decode import SpecDecodeOutputStats
 from vllm.v1.metrics.stats import (
     IterationStats,
     PrefillStats,
@@ -1792,7 +1795,7 @@ async def test_streaming_input_collector_preserves_chunk_boundary():
 
 
 def _make_streaming_input_request(
-    request_id: str, prompt_token_ids: list[int]
+    request_id: str, prompt_token_ids: list[int], detokenize: bool = False
 ) -> EngineCoreRequest:
     """One chunk of a streaming-input (resumable) request."""
     return EngineCoreRequest(
@@ -1800,7 +1803,7 @@ def _make_streaming_input_request(
         prompt_token_ids=prompt_token_ids,
         mm_features=None,
         sampling_params=SamplingParams(
-            detokenize=False, output_kind=RequestOutputKind.DELTA
+            detokenize=detokenize, output_kind=RequestOutputKind.DELTA
         ),
         pooling_params=None,
         arrival_time=0,
@@ -1929,6 +1932,66 @@ def test_streaming_input_abort_error_is_terminal(finish_reason: FinishReason):
     assert output.outputs[0].finish_reason == str(finish_reason)
 
 
+@pytest.mark.parametrize("fast", [True, False])
+@pytest.mark.parametrize("dropped_chunk", [False, True])
+@pytest.mark.parametrize("next_prompt", ["text", "special", "resend"])
+def test_streaming_input_chunk_text_follows_its_prompt(
+    next_prompt: str,
+    dropped_chunk: bool,
+    fast: bool,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """After a chunk that ends partway through a character, the next chunk's
+    text must not start with U+FFFD, unless its prompt re-sends the dropped token
+    (as Voxtral realtime does), which completes the character. A chunk dropped by
+    the scheduler in between has no effect."""
+    if not fast:
+        monkeypatch.setattr(
+            "vllm.v1.engine.detokenizer.uses_fast_detokenizer", lambda _: False
+        )
+    tokenizer = AutoTokenizer.from_pretrained("facebook/opt-125m")
+
+    def encode(text: str) -> list[int]:
+        return tokenizer.encode(text, add_special_tokens=False)
+
+    emoji_ids = encode("😀")
+    assert len(emoji_ids) == 2  # one character, two byte-level tokens
+
+    processor = OutputProcessor(tokenizer, collect_stats=False)
+    queue = RequestOutputCollector(RequestOutputKind.DELTA, request_id="stream-req")
+
+    def run_chunk(prompt_ids: list[int], new_token_ids: list[int]) -> str:
+        processor.add_request(
+            _make_streaming_input_request("stream-req", prompt_ids, detokenize=True),
+            None,
+            queue=queue,
+        )
+        processor.process_outputs(
+            [
+                EngineCoreOutput(
+                    request_id="stream-req",
+                    new_token_ids=new_token_ids,
+                    finish_reason=FinishReason.LENGTH,
+                )
+            ]
+        )
+        output = queue.get_nowait()
+        assert isinstance(output, RequestOutput)
+        return output.outputs[0].text
+
+    assert run_chunk(encode("Hi"), encode(" a") + emoji_ids[:1]) == " a"
+    if dropped_chunk:
+        assert run_chunk(encode(" dropped"), []) == ""
+
+    if next_prompt == "resend":
+        assert run_chunk(emoji_ids[:1], emoji_ids[1:]) == "😀"
+    else:
+        prompt_ids = (
+            encode(" there") if next_prompt == "text" else [tokenizer.eos_token_id] * 4
+        )
+        assert run_chunk(prompt_ids, encode(" ok")) == " ok"
+
+
 @pytest.mark.parametrize("runner", ["generate", "pooling"])
 @pytest.mark.parametrize("abort_by", ["internal", "external"])
 def test_abort_requests(runner: str, abort_by: str, dummy_test_vectors):
@@ -2021,6 +2084,134 @@ def test_request_rejected_by_engine(runner: str, error, exception_type):
     assert not iteration_stats.time_to_first_tokens_iter
     with pytest.raises(exception_type, match=error.message):
         queue.get_nowait()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_interval", [1, 10])
+async def test_engine_error_follows_unread_output(stream_interval: int):
+    """A stream the engine fails, e.g. at the shutdown deadline, first delivers
+    the tokens not yet read or held back by the stream interval, and is counted
+    in the stats."""
+    processor = OutputProcessor(
+        None, collect_stats=True, stream_interval=stream_interval
+    )
+    iteration_stats = IterationStats()
+    queue = StreamingInputOutputCollector(RequestOutputKind.DELTA, "stream-req")
+    request = _make_streaming_input_request("stream-req", [1, 2, 3])
+    processor.add_request(request, None, queue=queue)
+    error = RequestError(code="engine_shutting_down", message="down", retryable=True)
+
+    for output in (
+        EngineCoreOutput("stream-req", [4]),
+        EngineCoreOutput("stream-req", [5]),
+        EngineCoreOutput("stream-req", [6]),
+        EngineCoreOutput(
+            "stream-req", [], finish_reason=FinishReason.ERROR, error=error
+        ),
+    ):
+        processor.process_outputs(
+            [output], engine_core_timestamp=1.0, iteration_stats=iteration_stats
+        )
+
+    [finished] = iteration_stats.finished_requests
+    assert finished.finish_reason == FinishReason.ERROR
+    assert finished.num_generation_tokens == 3
+    output = await queue.get()
+    assert isinstance(output, RequestOutput)
+    assert not output.finished
+    assert output.outputs[0].token_ids == [4, 5, 6]
+    with pytest.raises(RetryableRequestError, match="down"):
+        await queue.get()
+    assert not queue.ready.is_set()
+
+
+@pytest.mark.asyncio
+async def test_collector_blocks_after_raising_error():
+    """A get() after the error was raised waits for the next put(), rather than
+    spinning on a stale ready event."""
+    queue = RequestOutputCollector(RequestOutputKind.DELTA, "request-0")
+    queue.put(RuntimeError("failed"))
+    with pytest.raises(RuntimeError, match="failed"):
+        await queue.get()
+    assert not queue.ready.is_set()
+
+
+def _add_parallel_request(
+    processor: OutputProcessor, output_kind: RequestOutputKind
+) -> tuple[RequestOutputCollector, list[str]]:
+    """Add an n=2 request, returning its queue and child request IDs."""
+    queue = RequestOutputCollector(output_kind, "parent")
+    request = _make_streaming_input_request("parent", [1, 2, 3])
+    request.resumable = False
+    request.sampling_params = SamplingParams(
+        n=2, output_kind=output_kind, detokenize=False
+    )
+    parent = ParentRequest(request)
+    child_ids = []
+    for index in range(2):
+        child_id, params = parent.get_child_info(index)
+        child = _make_streaming_input_request(child_id, [1, 2, 3])
+        child.resumable = False
+        child.external_req_id = request.external_req_id
+        child.sampling_params = params
+        processor.add_request(child, None, parent, index, queue)
+        child_ids.append(child_id)
+    return queue, child_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "output_kind", [RequestOutputKind.DELTA, RequestOutputKind.FINAL_ONLY]
+)
+async def test_sibling_finish_does_not_hide_error(output_kind: RequestOutputKind):
+    """With n>1, a child's error is raised even if its sibling finishes before
+    the caller reads, which marks the parent request as finished."""
+    processor = OutputProcessor(None, collect_stats=False)
+    queue, child_ids = _add_parallel_request(processor, output_kind)
+    error = RequestError(code="engine_paused", message="paused", retryable=True)
+
+    for output in (
+        EngineCoreOutput(
+            child_ids[1], [], finish_reason=FinishReason.ERROR, error=error
+        ),
+        EngineCoreOutput(child_ids[0], [4], finish_reason=FinishReason.LENGTH),
+    ):
+        processor.process_outputs([output])
+
+    with pytest.raises(RetryableRequestError, match="paused"):
+        await queue.get()
+
+
+@pytest.mark.asyncio
+async def test_engine_error_follows_unread_output_of_all_siblings():
+    """With n>1, tokens held back for every child are delivered when the engine
+    fails them all, e.g. at the shutdown deadline."""
+    processor = OutputProcessor(None, collect_stats=False, stream_interval=10)
+    queue, child_ids = _add_parallel_request(processor, RequestOutputKind.DELTA)
+    error = RequestError(code="engine_shutting_down", message="down", retryable=True)
+
+    for tokens in ([4], [5, 6]):
+        processor.process_outputs(
+            [EngineCoreOutput(child_id, tokens) for child_id in child_ids]
+        )
+    for child_id in child_ids:
+        processor.process_outputs(
+            [
+                EngineCoreOutput(
+                    child_id, [], finish_reason=FinishReason.ERROR, error=error
+                )
+            ]
+        )
+
+    output = await queue.get()
+    assert isinstance(output, RequestOutput)
+    assert not output.finished
+    assert {c.index: list(c.token_ids) for c in output.outputs} == {
+        0: [4, 5, 6],
+        1: [4, 5, 6],
+    }
+    with pytest.raises(RetryableRequestError, match="down"):
+        await queue.get()
 
 
 @pytest.mark.parametrize("output_kind", list(RequestOutputKind))
@@ -2259,3 +2450,61 @@ def test_aux_objects_reach_the_final_output(output_kind: RequestOutputKind):
     assert isinstance(final.outputs, list)
     assert final.outputs[0].token_ids == [10, 11]
     assert final.outputs[0].aux_objects == listing
+
+
+@pytest.mark.parametrize("detailed", [False, True])
+@pytest.mark.parametrize("stop, reason", [("xxx", "stop"), ("!", "length")])
+def test_spec_decode_metrics_accumulate_until_finish(stop, reason, detailed):
+    params = SamplingParams(stop=stop, max_tokens=4)
+    tokenizer = Tokenizer(models.WordLevel({"prompt": 0, "x": 1}))
+    tokenizer.decoder = decoders.Fuse()
+    frontend = OutputProcessor(
+        TokenizersBackend(tokenizer_object=tokenizer), collect_stats=False
+    )
+    frontend.add_request(
+        EngineCoreRequest(
+            request_id="r",
+            external_req_id="r",
+            prompt_token_ids=[0],
+            mm_features=None,
+            sampling_params=params,
+            pooling_params=None,
+            arrival_time=0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+        ),
+        prompt=None,
+    )
+
+    for i, (ids, drafted, verified, accepted) in enumerate(
+        [([1], 0, 0, 0), ([1, 1], 3, 2, 1), ([1], 2, 1, 0)]
+    ):
+        steps = [(drafted, accepted, verified)] if i else []
+        step = EngineCoreOutput(
+            request_id="r",
+            new_token_ids=ids,
+            spec_decode_stats=SpecDecodeOutputStats(3, detailed, steps),
+            finish_reason=FinishReason.LENGTH if i == 2 else None,
+        )
+        (out,) = frontend.process_outputs([step]).request_outputs
+        assert isinstance(out, RequestOutput)
+        (completion,) = out.outputs
+        if out.finished:
+            break
+        assert completion.spec_decode_metrics is None
+
+    assert completion.finish_reason == reason
+    assert completion.spec_decode_metrics is not None
+    stats = completion.spec_decode_metrics.to_dict()
+    assert stats["acceptance_histogram"] == (
+        [0, 1, 0, 0] if reason == "stop" else [1, 1, 0, 0]
+    )
+    assert stats["num_draft_tokens"] == (3 if reason == "stop" else 5)
+    assert stats["num_verified_draft_tokens"] == (2 if reason == "stop" else 3)
+    if detailed:
+        assert stats["per_step_accepted"] == ([1] if reason == "stop" else [1, 0])
+        assert stats["per_step_drafted"] == ([3] if reason == "stop" else [3, 2])
+        assert stats["per_step_verified"] == ([2] if reason == "stop" else [2, 1])
+    else:
+        assert "per_step_accepted" not in stats
