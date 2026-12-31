@@ -380,3 +380,56 @@ async def test_beam_search_chat_completion(client: openai.AsyncOpenAI):
     beams = [tuple(choice["token_ids"]) for choice in choices]
     assert len(set(beams)) == 3
     assert completion.usage.completion_tokens == sum(map(len, beams))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "max_pattern_size, min_tokens, expected_tokens",
+    [(1, 0, 3), (1, 5, 5), (0, 0, 8)],
+)
+async def test_chat_repetition_detection(
+    client: openai.AsyncOpenAI,
+    stream: bool,
+    max_pattern_size: int,
+    min_tokens: int,
+    expected_tokens: int,
+):
+    """Force a cycle and check the stop boundary and usage on both API paths."""
+    (token_id,) = get_tokenizer(MODEL_NAME).encode("X", add_special_tokens=False)
+    response = await client.chat.completions.create(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "Repeat X."}],
+        temperature=0,
+        max_completion_tokens=8,
+        stream=stream,
+        stream_options={"include_usage": True} if stream else None,
+        extra_body={
+            "allowed_token_ids": [token_id],
+            "min_tokens": min_tokens,
+            "repetition_detection": {
+                "max_pattern_size": max_pattern_size,
+                "min_count": 3,
+            },
+        },
+    )
+
+    if stream:
+        assert isinstance(response, openai.AsyncStream)
+        chunks = [chunk async for chunk in response]
+        choices = [choice for chunk in chunks for choice in chunk.choices]
+        content = "".join(choice.delta.content or "" for choice in choices)
+        (final,) = [choice for choice in choices if choice.finish_reason is not None]
+        usage = chunks[-1].usage
+    else:
+        assert not isinstance(response, openai.AsyncStream)
+        final = response.choices[0]
+        content = final.message.content
+        usage = response.usage
+
+    assert content == "X" * expected_tokens
+    assert usage is not None and usage.completion_tokens == expected_tokens
+    assert final.finish_reason == ("repetition" if max_pattern_size else "length")
+    assert (final.model_extra or {}).get("stop_reason") == (
+        "repetition_detected" if max_pattern_size else None
+    )
