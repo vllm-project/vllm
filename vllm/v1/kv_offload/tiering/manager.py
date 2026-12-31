@@ -145,6 +145,10 @@ class RequestState:
 
     # Per-request latched skip decisions for cost-aware recompute-vs-load gating.
     skip_lookup_tiers: set[int] | None = None
+    # Secondary tiers whose promotion was rejected by commit_hits (blocks both
+    # further lookups and _locate during _plan_largest_load bisection without
+    # discarding earlier gap-filling hits when a later tail skips lookup).
+    skip_promo_tiers: set[int] | None = None
     # Secondary tiers whose matched promotion passed the crossover this step,
     # keeping _plan_largest_load bisection monotonic across capacity/tier splits.
     admitted_promo_tiers_this_step: set[int] | None = None
@@ -1536,19 +1540,28 @@ class TieringOffloadingManager(OffloadingManager):
             return False
         state = self._req_state.get(req_context.req_id)
         if state is not None and (
-            state.skip_lookup_tiers and tier_idx in state.skip_lookup_tiers
+            (state.skip_lookup_tiers and tier_idx in state.skip_lookup_tiers)
+            or (state.skip_promo_tiers and tier_idx in state.skip_promo_tiers)
         ):
             return True
 
-        # Exclude tokens already satisfied by primary or earlier secondary tiers
-        # (never this tier's own hits from an incremental _locate loop) so the
-        # gate weighs this tier's cost against what it can still supply.
-        resolved_in_call = [
-            keys[idx]
-            for idx, res in enumerate(results)
-            if (res is LookupResult.HIT or res is LookupResult.HIT_PENDING)
-            and (sources is None or sources[idx] is None or sources[idx] < tier_idx)
-        ]
+        # Exclude only the contiguous resolved prefix per group (stopping at the
+        # first unresolved key in each group) from primary or earlier secondary
+        # tiers, so hits past a gap do not shrink `rem` and hide a gap-filling
+        # key in this tier.
+        resolved_in_call: list[OffloadKey] = []
+        gapped_groups: set[int] = set()
+        for idx, res in enumerate(results):
+            key = keys[idx]
+            gidx = get_offload_group_idx(key)
+            if gidx in gapped_groups:
+                continue
+            if (res is LookupResult.HIT or res is LookupResult.HIT_PENDING) and (
+                sources is None or sources[idx] is None or sources[idx] < tier_idx
+            ):
+                resolved_in_call.append(key)
+            else:
+                gapped_groups.add(gidx)
         known = (
             state.resolved_keys_before_tier.get(tier_idx)
             if state is not None and state.resolved_keys_before_tier
@@ -1668,14 +1681,14 @@ class TieringOffloadingManager(OffloadingManager):
             if not req_context.load_tier_filter.allows(tier.medium, tier.locality):
                 continue
             if sources is not None:
-                # Inside _locate (commit_hits / _claim), honor any tier already
-                # skipped for this request and let commit_hits' promotion gate
-                # evaluate the exact promoted & unlocked prefix (so primary hits
-                # after an eviction hole do not mask the hole's promotion).
+                # Inside _locate (commit_hits / _claim), honor tiers whose
+                # promotion was rejected (skip_promo_tiers) rather than
+                # skip_lookup_tiers, so an earlier gap-filling hit stays
+                # committable even if a later tail skipped lookup.
                 if (
                     req_state is not None
-                    and req_state.skip_lookup_tiers
-                    and i in req_state.skip_lookup_tiers
+                    and req_state.skip_promo_tiers
+                    and i in req_state.skip_promo_tiers
                 ):
                     continue
             elif self._should_skip_secondary_lookup(
@@ -1799,9 +1812,9 @@ class TieringOffloadingManager(OffloadingManager):
                         if self._should_skip_secondary_promotion(
                             tier_idx, max_fit_tokens
                         ):
-                            if state.skip_lookup_tiers is None:
-                                state.skip_lookup_tiers = set()
-                            state.skip_lookup_tiers.add(tier_idx)
+                            if state.skip_promo_tiers is None:
+                                state.skip_promo_tiers = set()
+                            state.skip_promo_tiers.add(tier_idx)
                         else:
                             if state.admitted_promo_tiers_this_step is None:
                                 state.admitted_promo_tiers_this_step = set()
@@ -1880,9 +1893,9 @@ class TieringOffloadingManager(OffloadingManager):
                 else:
                     passed_tiers.append(tier_idx)
             if rejected_tiers:
-                if state.skip_lookup_tiers is None:
-                    state.skip_lookup_tiers = set()
-                state.skip_lookup_tiers.update(rejected_tiers)
+                if state.skip_promo_tiers is None:
+                    state.skip_promo_tiers = set()
+                state.skip_promo_tiers.update(rejected_tiers)
                 if passed_tiers:
                     if state.admitted_promo_tiers_this_step is None:
                         state.admitted_promo_tiers_this_step = set()
@@ -1922,9 +1935,9 @@ class TieringOffloadingManager(OffloadingManager):
                         if self._should_skip_secondary_promotion(
                             tier_idx, max_fit_tokens
                         ):
-                            if state.skip_lookup_tiers is None:
-                                state.skip_lookup_tiers = set()
-                            state.skip_lookup_tiers.add(tier_idx)
+                            if state.skip_promo_tiers is None:
+                                state.skip_promo_tiers = set()
+                            state.skip_promo_tiers.add(tier_idx)
                         else:
                             if state.admitted_promo_tiers_this_step is None:
                                 state.admitted_promo_tiers_this_step = set()
@@ -3122,6 +3135,8 @@ class TieringOffloadingManager(OffloadingManager):
             state.plan_sources.clear()
             state.pending_commit = None
             state.commit_pins.clear()
+            state.skip_lookup_tiers = None
+            state.skip_promo_tiers = None
             state.resolved_keys_before_tier = None
             state.admitted_promo_tiers_this_step = None
             state.restart_promotion_attempts()

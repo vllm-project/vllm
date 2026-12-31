@@ -740,3 +740,188 @@ def test_secondary_gating_fills_primary_eviction_hole():
             scheduler.shutdown()
     finally:
         worker_region.cleanup()
+
+
+def test_secondary_gating_fills_multitier_gap_and_double_gap():
+    """Earlier-tier hits past a gap must not shrink rem and skip the tier
+    holding the gap, and skipping a short tail lookup must not block
+    committing an earlier gap-filling hit from the same tier."""
+    bs = 16
+    prompt_chunks = 750
+
+    def run_layout(
+        pri_indices: list[int],
+        t0_indices: list[int],
+        t1_indices: list[int] | None,
+        *,
+        lookup_ema_s: float = 0.0,
+    ) -> tuple[int, list[int]]:
+        n_sec = 2 if t1_indices is not None else 1
+        vllm_config = create_vllm_config(
+            block_size=bs,
+            max_num_batched_tokens=16384,
+            disable_hybrid_kv_cache_manager=False,
+        )
+        vllm_config.scheduler_config.async_scheduling = False
+        vllm_config.kv_transfer_config = KVTransferConfig(
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "spec_name": "TieringOffloadingSpec",
+                "cpu_bytes_to_use": 800 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+                "secondary_tiers": [{"type": "example"} for _ in range(n_sec)],
+                "secondary_min_load_tokens": 2048,
+                "recompute_ms_per_1k_tokens": 43.0,
+                "h2d_ms_per_1k_tokens": 1.2,
+            },
+        )
+        kw = dict(block_size=bs, num_kv_heads=1, head_size=1, dtype=torch.float32)
+        kv_cache_config = KVCacheConfig(
+            num_blocks=2048,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                new_kv_cache_group(["layer0"], full_layer(AttentionSpec(**kw)))
+            ],
+        )
+        worker_region = create_worker_offload_region(vllm_config, kv_cache_config)
+        try:
+            scheduler = create_scheduler(vllm_config, kv_cache_config=kv_cache_config)
+            try:
+                connector = scheduler.connector
+                assert isinstance(connector, OffloadingConnector)
+                sched = connector.connector_scheduler
+                assert sched is not None
+                mgr = sched.manager
+                assert isinstance(mgr, TieringOffloadingManager)
+
+                num_tokens = prompt_chunks * bs + 1
+                seed_req = create_request(
+                    num_tokens=num_tokens,
+                    common_prefix_len=num_tokens,
+                    block_size=bs,
+                    max_tokens=1,
+                    request_id="seed-gap-keys",
+                )
+                scheduler.kv_cache_manager.get_computed_blocks(seed_req)
+                orig_l = mgr.lookup
+                mgr.lookup = lambda ks, rc, **kwargs: [LookupResult.MISS] * len(ks)
+                sched.on_new_request(seed_req)
+                sched.get_num_new_matched_tokens(seed_req, 0)
+                req_keys = list(
+                    sched._req_status[seed_req.request_id].group_states[0].offload_keys
+                )
+                mgr.on_request_finished(
+                    sched._req_status[seed_req.request_id].make_req_context()
+                )
+                del sched._req_status[seed_req.request_id]
+                mgr.lookup = orig_l
+
+                mgr.reset_cache()
+                if pri_indices:
+                    seed_ctx = ReqContext(req_id="seed_pri_gap")
+                    pri_keys = [req_keys[i] for i in pri_indices]
+                    pri_pos = [(i + 1) * bs for i in pri_indices]
+                    out = mgr.primary_tier.prepare_store(
+                        pri_keys, pri_pos, seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+                    )
+                    assert out is not None
+                    mgr.primary_tier.complete_store(
+                        out.keys_to_store,
+                        pri_pos,
+                        seed_ctx,
+                        trigger=StoreTrigger.ON_COMPUTE,
+                    )
+                    mgr.primary_tier.on_request_finished(seed_ctx)
+
+                sec0 = mgr.secondary_tiers[0]
+                assert isinstance(sec0, ExampleSecondaryTierManager)
+                sec0.chunks = {
+                    req_keys[i]: bytes(SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT)
+                    for i in t0_indices
+                }
+                if t1_indices is not None:
+                    sec1 = mgr.secondary_tiers[1]
+                    assert isinstance(sec1, ExampleSecondaryTierManager)
+                    sec1.chunks = {
+                        req_keys[i]: bytes(SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT)
+                        for i in t1_indices
+                    }
+
+                if lookup_ema_s > 0.0:
+                    import time as _time
+
+                    now = _time.monotonic()
+                    for idx in range(len(mgr.secondary_tiers)):
+                        mgr._tier_lookup_ema_s[idx] = lookup_ema_s
+                        mgr._tier_lookup_updated_at[idx] = now
+                        mgr._tier_promo_s_per_1k_ema[idx] = 0.010
+                        mgr._tier_promo_updated_at[idx] = now
+
+                promo_counts = [0] * n_sec
+                for ti, tier in enumerate(mgr.secondary_tiers):
+                    orig_s = tier.submit_load
+
+                    def make_s(fn, idx):
+                        def wrapped(job):
+                            promo_counts[idx] += len(job.requested_keys)
+                            return fn(job)
+
+                        return wrapped
+
+                    tier.submit_load = make_s(orig_s, ti)
+
+                request = create_request(
+                    num_tokens=num_tokens,
+                    common_prefix_len=num_tokens,
+                    block_size=bs,
+                    max_tokens=1,
+                )
+                scheduler.add_request(request)
+                hit = None
+                steps = 0
+                while scheduler.has_requests() and steps < MAX_STEPS:
+                    steps += 1
+                    output = scheduler.schedule()
+                    is_scheduled = False
+                    if output.scheduled_new_reqs:
+                        is_scheduled = True
+                        hit = output.scheduled_new_reqs[0].num_computed_tokens
+                    step_reqs = [request] if is_scheduled else []
+                    meta = output.kv_connector_metadata
+                    assert isinstance(meta, OffloadingConnectorMetadata)
+                    jobs = set(meta.load_jobs) | set(meta.store_jobs)
+                    finished_recving = {
+                        e.req_id for e in meta.load_jobs.values() if not e.sync
+                    }
+                    scheduler.update_from_output(
+                        output,
+                        create_model_runner_output(
+                            step_reqs,
+                            finished_recving=finished_recving or None,
+                            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                                completed_jobs=dict.fromkeys(jobs, 1)
+                            ),
+                        ),
+                    )
+                assert request.is_finished() and hit is not None
+                return hit, promo_counts
+            finally:
+                scheduler.shutdown()
+        finally:
+            worker_region.cleanup()
+
+    # Case 1 (Etelis): tier 0 holds 12K except chunk 100, which sits in tier 1.
+    # Tier 1 must not be skipped; promoting chunk 100 unlocks all 12K tokens.
+    t0_gap100 = [i for i in range(prompt_chunks) if i != 100]
+    hit, promos = run_layout([], t0_gap100, [100], lookup_ema_s=0.200)
+    assert hit == prompt_chunks * bs
+    assert promos == [749, 1]
+
+    # Case 2 (double gap): primary holds 0..99 and 101..699, tier 0 holds hole
+    # chunk 100 plus an 800-token tail (700..749 < 2K). Skipping the tail lookup
+    # must not block committing chunk 100 to unlock 11,200 tokens.
+    pri_double = [i for i in range(700) if i != 100]
+    t0_double = [100] + list(range(700, prompt_chunks))
+    hit, promos = run_layout(pri_double, t0_double, None, lookup_ema_s=0.200)
+    assert hit == 700 * bs
+    assert promos == [1]

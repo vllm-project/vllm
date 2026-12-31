@@ -7171,3 +7171,61 @@ def test_flush_pending_and_paused_cascades_same_request(manager_lock):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_secondary_lookup_gate_subtracts_only_contiguous_prefix(manager_lock):
+    """Earlier-tier hits past a gap must not be subtracted from rem when
+    gating a subsequent secondary tier."""
+    primary = CPUPrimaryTierOffloadingManager(num_chunks=16, mmap_region=None)
+    spec = TieringOffloadingSpec(
+        make_offloading_config(
+            extra_config={
+                "cpu_bytes_to_use": 1 << 20,
+                "secondary_min_load_tokens": 2000,
+            }
+        )
+    )
+    parent_ctx = _parent_ctx(primary.get_kv_memoryview(), manager_lock)
+
+    class SetSecondary(MetricsSecondaryTierManager):
+        def __init__(self, tier_type: str):
+            super().__init__(spec, parent_ctx, tier_type)
+            self.stored_keys: set[OffloadKey] = set()
+            self.lookup_calls = 0
+
+        def lookup(self, keys, req_context):
+            self.lookup_calls += 1
+            return [
+                LookupResult.HIT if k in self.stored_keys else LookupResult.MISS
+                for k in keys
+            ]
+
+    t0 = SetSecondary("tier0")
+    t1 = SetSecondary("tier1")
+    mgr = TieringOffloadingManager(
+        lock=manager_lock,
+        primary_tier=primary,
+        secondary_tiers=[t0, t1],
+        secondary_min_load_tokens=2000,
+        group_tokens_per_chunk=(1000,),
+    )
+    keys = [make_offload_key(f"gap-k-{i}".encode(), 0) for i in range(12)]
+    # Tier 0 holds 0 (1K) and 2..11 (10K), leaving a gap at chunk 1.
+    # Tier 1 holds chunk 1.
+    for i in range(12):
+        if i != 1:
+            t0.stored_keys.add(keys[i])
+    t1.stored_keys.add(keys[1])
+
+    ctx = ReqContext(
+        req_id="req-gap",
+        num_prompt_tokens=12000,
+        num_computed_tokens=0,
+    )
+    mgr.on_new_request(ctx)
+    res = mgr.lookup(keys, ctx)
+    # Contiguous resolved prefix before tier 1 is only chunk 0 (1K), so
+    # rem = 11K >= 2K and tier 1 is queried for chunk 1.
+    assert res[1] is LookupResult.HIT_PENDING
+    assert all(r is LookupResult.HIT_PENDING for r in res)
+    assert t1.lookup_calls == 1
