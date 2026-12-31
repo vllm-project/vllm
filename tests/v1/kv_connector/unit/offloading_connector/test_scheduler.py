@@ -9293,7 +9293,7 @@ def test_stale_block_scan_skips_queued_requests():
             self.lookups += 1
             return super().__hash__()
 
-    scheduler, _, job_id = _pending_swa_store()
+    scheduler, active, job_id = _pending_swa_store()
     queued = CountingRequestId("queued")
     _make_real_partial_tail_request(scheduler, queued)
     queued.lookups = 0
@@ -9303,6 +9303,33 @@ def test_stale_block_scan_skips_queued_requests():
     assert isinstance(meta, OffloadingConnectorMetadata)
     assert meta.jobs_to_flush == {job_id}
     assert queued.lookups == 0
+    swa = scheduler._req_status[active.request_id].group_states[1]
+    assert swa.block_ids == [*range(2, 10), 0]
+
+
+def test_failed_request_id_reuse_preserves_pending_store():
+    scheduler, request, job_id = _pending_swa_store()
+    request.num_computed_tokens = request.num_tokens
+    request.status = RequestStatus.FINISHED_STOPPED
+    scheduler.request_finished(request, ([], []))
+    output = SchedulerOutput.make_empty()
+    output.finished_req_ids.add(request.request_id)
+    scheduler.build_connector_meta(output)
+
+    _as_mock(scheduler.manager.on_new_request).side_effect = ValueError("rejected")
+    with pytest.raises(ValueError, match="rejected"):
+        _make_real_partial_tail_request(scheduler, request.request_id)
+
+    output = SchedulerOutput.make_empty()
+    output.new_block_ids_to_zero = [10]
+    meta = scheduler.build_connector_meta(output)
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    assert meta.jobs_to_flush == {job_id}
+    worker_meta = OffloadingWorkerMetadata(completed_jobs={job_id: 1})
+    scheduler.update_connector_output(
+        KVConnectorOutput(kv_connector_worker_meta=worker_meta)
+    )
+    assert not scheduler.has_pending_push_work()
 
 
 class _IndexCountingList(list):
