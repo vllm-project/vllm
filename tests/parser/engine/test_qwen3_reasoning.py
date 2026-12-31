@@ -2,11 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for the engine-based Qwen3 reasoning parser.
 
-Validates that ``Qwen3Parser`` correctly handles
-``<think>``/``</think>`` reasoning with Qwen3-specific extensions:
-- ``<tool_call>`` as implicit reasoning end (terminal + token ID)
-- Stripping ``<think>`` from generated output (old template compat)
-- No terminal text (``</think>``, ``<tool_call>``) leaks into output
+Validates that `Qwen3Parser` correctly handles
+`<think>`/`</think>` reasoning with Qwen3-specific extensions:
+- `<tool_call>` as implicit reasoning end (terminal + token ID)
+- Stripping `<think>` from generated output (old template compat)
+- No terminal text (`</think>`, `<tool_call>`) leaks into output
 """
 
 import dataclasses
@@ -213,6 +213,7 @@ class TestIsReasoningEndDerivedFromGrammar:
             # a <think> the template left behind is inert, and a silent tail
             # is ended because no block is expected.
             ([_THINK_START_ID, 1], False, True),
+            ([_THINK_START_ID, 1], None, True),
             ([_THINK_END_ID, _THINK_START_ID, 1], False, True),
             ([_IM_END_ID, _IM_START_ID, 1], False, True),
             ([], False, True),
@@ -734,8 +735,8 @@ class TestWhitespaceStrippingDisabled:
 
 
 class TestThinkingDisabled:
-    """When ``enable_thinking=False``, the chat template pre-fills a closed
-    ``<think>\\n\\n</think>\\n\\n`` block.  The model output starts in content
+    """When `enable_thinking=False`, the chat template pre-fills a closed
+    `<think>\\n\\n</think>\\n\\n` block.  The model output starts in content
     state, so the parser's initial state must be CONTENT — not REASONING.
     """
 
@@ -776,10 +777,11 @@ class TestThinkingDisabled:
         assert content == "The answer is 42."
         assert reasoning == ""
 
-    def test_thinking_disabled_non_streaming(self, mock_tokenizer):
+    @pytest.mark.parametrize("enable_thinking", [False, None])
+    def test_thinking_disabled_non_streaming(self, mock_tokenizer, enable_thinking):
         p = Qwen3Parser(
             mock_tokenizer,
-            chat_template_kwargs={"enable_thinking": False},
+            chat_template_kwargs={"enable_thinking": enable_thinking},
         )
         reasoning, content = p.extract_reasoning("The answer is 42.", None)
         assert reasoning is None

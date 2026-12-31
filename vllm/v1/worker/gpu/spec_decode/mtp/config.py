@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import copy
 from typing import TYPE_CHECKING, Any, get_args
 
 from vllm.config.speculative import MTPModelTypes
@@ -55,6 +56,15 @@ class MTPSpeculatorConfig(EagleSpeculatorConfig):
         return target.model_weights or target.model
 
     @classmethod
+    def draft_quantization_config(cls, spec: "SpeculativeConfig") -> Any:
+        # The draft layers come from the target checkpoint: with the target's
+        # quantization they also take its --quantization-config overrides.
+        target = spec.target_model_config
+        if target is None or spec.quantization != target.quantization:
+            return None
+        return copy.deepcopy(target.quantization_config)
+
+    @classmethod
     def transformers_backend_hf_overrides(
         cls, spec: "SpeculativeConfig"
     ) -> dict[str, Any] | None:
@@ -65,11 +75,6 @@ class MTPSpeculatorConfig(EagleSpeculatorConfig):
             or getattr(target.hf_text_config, "num_mtp_layers", None) is None
         ):
             return None
-        if target.hf_config is not target.hf_text_config:
-            raise NotImplementedError(
-                "The Transformers modeling backend does not support MTP for "
-                "multimodal models yet."
-            )
         moe = "MoE" if target.is_moe else ""
         return {
             "architectures": [f"Transformers{moe}ForMTP"],
@@ -86,6 +91,19 @@ class MTPSpeculatorConfig(EagleSpeculatorConfig):
                 "and carry no e_proj/h_proj/enorm/hnorm/hc_head weights. Use "
                 "speculative method 'dspark' instead of 'mtp'."
             )
+
+        draft = spec.draft_model_config
+        hf = draft.hf_config
+        if hf.model_type == "qwen3_5_mtp" and draft.hf_text_config is hf:
+            # Flat checkpoints need the same 1D RoPE as Qwen3_5ForCausalLM.
+            rope = getattr(hf, "rope_parameters", None)
+            if isinstance(rope, dict):
+                rope.pop("mrope_section", None)
+                rope.pop("mrope_interleaved", None)
+            # MTP dispatch overrides the instance type, not the HF class default.
+            draft.hf_text_config = copy.copy(hf)
+            draft.hf_text_config.model_type = type(hf).model_type
+
         if (
             spec.num_speculative_tokens > 1
             and spec.draft_model_config.hf_config.model_type

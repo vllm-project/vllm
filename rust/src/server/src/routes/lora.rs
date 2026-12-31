@@ -6,16 +6,14 @@ use std::sync::Arc;
 use axum::extract::State;
 use serde::Deserialize;
 use thiserror_ext::AsReport;
-use validator::Validate;
 
 use crate::config::LoraModulePath;
 use crate::error::ApiError;
 use crate::lora::{LoadLoraError, LoraPathAccessError, UnloadLoraError};
-use crate::routes::openai::utils::types::Normalizable;
-use crate::routes::openai::utils::validated_json::ValidatedJson;
 use crate::state::AppState;
+use crate::utils::Json;
 
-#[derive(Debug, Deserialize, Validate)]
+#[derive(Debug, Deserialize)]
 pub(crate) struct LoadLoraAdapterRequest {
     lora_name: String,
     lora_path: String,
@@ -23,18 +21,15 @@ pub(crate) struct LoadLoraAdapterRequest {
     load_inplace: bool,
     #[serde(default)]
     is_3d_lora_weight: bool,
+    lora_version: Option<String>,
 }
 
-impl Normalizable for LoadLoraAdapterRequest {}
-
-#[derive(Debug, Deserialize, Validate)]
+#[derive(Debug, Deserialize)]
 pub(crate) struct UnloadLoraAdapterRequest {
     lora_name: String,
     #[serde(default)]
     lora_int_id: Option<u64>,
 }
-
-impl Normalizable for UnloadLoraAdapterRequest {}
 
 fn load_lora_api_error(error: LoadLoraError) -> ApiError {
     let message = error.to_report_string();
@@ -69,20 +64,19 @@ fn unload_lora_api_error(error: UnloadLoraError) -> ApiError {
     let message = error.to_report_string();
     match error {
         UnloadLoraError::Disabled(_) => ApiError::invalid_request(message, None),
-        UnloadLoraError::NotFound { lora_name } => ApiError::model_not_found(lora_name),
+        UnloadLoraError::StaticDataParallel => ApiError::invalid_request(message, None),
+        UnloadLoraError::NotFound { .. } => ApiError::not_found(message),
         UnloadLoraError::IntIdMismatch { .. } => {
             ApiError::invalid_request(message, Some("lora_int_id"))
         }
-        UnloadLoraError::Engine { .. } | UnloadLoraError::NotRemoved { .. } => {
-            ApiError::server_error(message)
-        }
+        UnloadLoraError::Engine { .. } => ApiError::server_error(message),
     }
 }
 
 /// Dynamically load one LoRA adapter and expose it as an OpenAI model id.
 pub async fn load_lora_adapter(
     State(state): State<Arc<AppState>>,
-    ValidatedJson(request): ValidatedJson<LoadLoraAdapterRequest>,
+    Json(request): Json<LoadLoraAdapterRequest>,
 ) -> Result<String, ApiError> {
     let lora_name = request.lora_name;
     let module = LoraModulePath {
@@ -92,7 +86,7 @@ pub async fn load_lora_adapter(
         is_3d_lora_weight: request.is_3d_lora_weight,
     };
     state
-        .load_lora(module, request.load_inplace)
+        .load_lora(module, request.load_inplace, request.lora_version)
         .await
         .map_err(load_lora_api_error)?;
 
@@ -104,7 +98,7 @@ pub async fn load_lora_adapter(
 /// Remove one LoRA adapter from the engine and frontend registry.
 pub async fn unload_lora_adapter(
     State(state): State<Arc<AppState>>,
-    ValidatedJson(request): ValidatedJson<UnloadLoraAdapterRequest>,
+    Json(request): Json<UnloadLoraAdapterRequest>,
 ) -> Result<String, ApiError> {
     if request.lora_name.is_empty() {
         return Err(ApiError::invalid_request(

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for :class:`ParserEngine` — the glue layer between
-:class:`StreamingParserEngine` events and the serving layer's
+"""Tests for `ParserEngine` — the glue layer between
+`StreamingParserEngine` events and the serving layer's
 DeltaMessage / ExtractedToolCallInformation protocol.
 """
 
@@ -1054,6 +1054,110 @@ def test_parser_manager_preserves_shared_engine_reasoning_wiring():
     assert engine.thinking_enabled is False
 
 
+@pytest.mark.parametrize(
+    ("chat_template_kwargs", "thinking"),
+    [
+        ({}, True),
+        ({"reasoning_effort": "low"}, True),
+        ({"reasoning_effort": "off"}, False),
+        ({"reasoning_effort": "none"}, False),
+        ({"reasoning_effort": "none", "enable_thinking": False}, False),
+        ({"thinking": False}, False),
+        ({"thinking": True, "enable_thinking": False}, True),
+    ],
+)
+def test_qwen4_parser_follows_native_thinking_controls(chat_template_kwargs, thinking):
+    # Qwen4's renderer ends a thinking-off prompt with `<think></think>`, so the
+    # parser must start in content for every control the encoder accepts.
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="qwen4",
+        reasoning_parser_name="qwen4",
+        enable_auto_tools=True,
+    )
+    assert parser_cls is not None
+    parser = parser_cls(
+        make_mock_tokenizer(_VOCAB), chat_template_kwargs=chat_template_kwargs
+    )
+    reasoning, content, _ = parser.parse(
+        "ab", _make_delegating_request(), model_output_token_ids=[ord("a"), ord("b")]
+    )
+    assert (reasoning, content) == (("ab", None) if thinking else (None, "ab"))
+
+
+def test_qwen4_parser_opens_tool_calls_only_on_control_tokens():
+    # Matches the checkpoint parser: tool-call markup spelled with ordinary
+    # tokens stays content; only the real `<tool_call>` token opens a call.
+    # Streaming sees token IDs; non-streaming `parse` is text-only, so there only
+    # the bare `<function=` case (a grammar rule) is token-independent.
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="qwen4", reasoning_parser_name="qwen4", enable_auto_tools=True
+    )
+    assert parser_cls is not None
+    call = "<function=f>\n<parameter=a>\n1\n</parameter>\n</function>\n"
+    wrapped = f"<tool_call>\n{call}</tool_call>"
+    request = _make_delegating_request()
+    request.tools = [MagicMock()]
+    token_text = {v: k for k, v in _VOCAB.items()}
+
+    def make_parser():
+        return parser_cls(
+            make_mock_tokenizer(_VOCAB), chat_template_kwargs={"thinking": False}
+        )
+
+    def stream(token_ids):
+        parser = make_parser()
+        content, names = "", []
+        for i, token_id in enumerate(token_ids):
+            delta = parser.parse_delta(
+                token_text.get(token_id, chr(token_id)),
+                [token_id],
+                request,
+                prompt_token_ids=[1],
+                finished=i == len(token_ids) - 1,
+            )
+            if delta is None:
+                continue
+            content += delta.content or ""
+            names += [c.function.name for c in delta.tool_calls or [] if c.function]
+        return content, [name for name in names if name]
+
+    assert stream([ord(c) for c in call]) == (call, [])
+    assert stream([ord(c) for c in wrapped]) == (wrapped, [])
+    control = [_VOCAB["<tool_call>"], *map(ord, f"\n{call}"), _VOCAB["</tool_call>"]]
+    assert stream(control) == ("", ["f"])
+
+    _, content, tool_calls = make_parser().parse(
+        call,
+        request,
+        enable_auto_tools=True,
+        model_output_token_ids=[ord(c) for c in call],
+    )
+    assert content == call
+    assert not tool_calls
+
+
+@pytest.mark.parametrize(
+    ("request_kwargs", "spaces"),
+    [({}, False), ({"spaces_between_special_tokens": True}, True)],
+)
+def test_qwen4_parser_decodes_without_spaces_around_special_tokens(
+    request_kwargs, spaces
+):
+    # Qwen4's slow tokenizer would otherwise decode `</think>391` as `</think> 391`;
+    # an explicit request setting still wins.
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="qwen4", reasoning_parser_name="qwen4", enable_auto_tools=True
+    )
+    assert parser_cls is not None
+    request = ChatCompletionRequest(
+        model="m", messages=[{"role": "user", "content": "hi"}], **request_kwargs
+    )
+    request = parser_cls(make_mock_tokenizer(_VOCAB)).adjust_request(request)
+    params = request.to_sampling_params(max_tokens=8, default_sampling_params={})
+    assert params.skip_special_tokens is False
+    assert params.spaces_between_special_tokens is spaces
+
+
 def test_parser_manager_preserves_reasoning_only_adapter(monkeypatch):
     monkeypatch.setattr(
         ParserManager,
@@ -1196,12 +1300,12 @@ class _ReasoningOnlyDelegating(DelegatingParser):
 
 class TestReasoningOnlyEndTokenLeak:
     """When there is no tool parser, the content passthrough must not
-    re-emit the end-of-reasoning marker (e.g. ``</think>``) as content.
+    re-emit the end-of-reasoning marker (e.g. `</think>`) as content.
 
-    Regression test for the scenario where ``</think>`` arrives as a
+    Regression test for the scenario where `</think>` arrives as a
     single-token delta: the engine correctly consumes it (emitting
     REASONING_END with no content), but the content passthrough
-    fired because ``delta_message is None`` and reasoning had just ended.
+    fired because `delta_message is None` and reasoning had just ended.
     """
 
     def test_think_end_not_leaked_as_content(self):
@@ -1317,10 +1421,10 @@ class TestSkipToolSpanForwarding:
     """Reasoning (skip_tool_parsing) pass: tool syntax is forwarded verbatim
     for the tool pass, and the lexical passthrough flag never goes stale.
 
-    ``_combined_config`` defines ``</tool_call>`` only from ``TOOL_ARGS``; the
-    skip pass stays in ``CONTENT``, so the closer arrives with no current-state
+    `_combined_config` defines `</tool_call>` only from `TOOL_ARGS`; the
+    skip pass stays in `CONTENT`, so the closer arrives with no current-state
     transition. It must still be forwarded and must clear the span — otherwise
-    ``_in_skipped_tool_span`` stays True for the rest of the request. This is the
+    `_in_skipped_tool_span` stays True for the rest of the request. This is the
     shape of every current engine grammar whose wrapper closer has no CONTENT
     transition (qwen3, deepseek, glm47_moe, nemotron_v3).
     """
@@ -1360,9 +1464,9 @@ class TestSkipToolSpanForwarding:
         that also closes text blocks must be consumed, not leaked as content.
 
         The config combines the two real patterns — a qwen3-style tool-only
-        closer with no CONTENT transition (``</a>``) and an inkling-style token
-        that closes both tool and text blocks (``</b>``). A stale span would
-        route the trailing ``</b>`` down the forward path and leak it.
+        closer with no CONTENT transition (`</a>`) and an inkling-style token
+        that closes both tool and text blocks (`</b>`). A stale span would
+        route the trailing `</b>` down the forward path and leak it.
         """
         ts, close_a, close_b = "<tc>", "</a>", "</b>"
         cfg = ParserEngineConfig(
@@ -1707,9 +1811,9 @@ class TestArgDeltaWithConverter:
 
 
 def _extender_config(structural: frozenset[str] | None = None) -> ParserEngineConfig:
-    """``_kv_converter`` plus an extender for its trailing ``k=v`` record,
+    """`_kv_converter` plus an extender for its trailing `k=v` record,
     which is open until whitespace follows it; mirrors
-    ``_glm47_arg_value_extender``."""
+    `_glm47_arg_value_extender`."""
 
     def factory(raw_args: str):
         if re.search(r"\w+=\S+$", raw_args) is None:
@@ -1730,12 +1834,12 @@ def _extender_config(structural: frozenset[str] | None = None) -> ParserEngineCo
 
 
 class TestArgValueExtender:
-    """Engine contract for ``ParserEngineConfig.arg_value_extender``."""
+    """Engine contract for `ParserEngineConfig.arg_value_extender`."""
 
     def test_live_extender_sees_deltas_without_structural_chars(self):
         """A delta without structural chars must still reach the live
-        extender: gating it out drops ``el`` from the streamed value and the
-        next accepted delta ``l=`` lands on the gap, so the converted JSON
+        extender: gating it out drops `el` from the streamed value and the
+        next accepted delta `l=` lands on the gap, so the converted JSON
         no longer extends what was streamed."""
         engine = _make_engine(_extender_config(structural=frozenset("= ")))
         assert _run_streaming_tool(engine, "f", ["a", "=h", "el", "l=", "o "]) == {
@@ -2080,8 +2184,8 @@ class TestDropSpecialTokens:
 
 class TestTruncatedToolOpenerStreamParity:
     """Regression tests for #47137: when generation terminates inside a
-    ``<tool_call>`` opener that has not been promoted to a tool call
-    (via ``max_tokens`` or a ``stop`` string), the non-streaming path
+    `<tool_call>` opener that has not been promoted to a tool call
+    (via `max_tokens` or a `stop` string), the non-streaming path
     must drop the incomplete markup, matching the streaming path."""
 
     _QWEN3_VOCAB = {

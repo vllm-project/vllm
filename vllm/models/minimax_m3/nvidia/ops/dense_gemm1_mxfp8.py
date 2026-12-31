@@ -4,8 +4,8 @@
 
 One persistent SM100 tcgen05 MXFP8 GEMM tuned for prefill shapes (BM=128,
 BN=128 per gate/up half, BK=128, cta_group=2; 6-warp CTA: warps 0-3
-epilogue, warp 4 MMA, warp 5 TMA) computes ``gate = X @ Wg^T`` and
-``up = X @ Wu^T`` and applies clamped SwiGLU and MXFP8 quantization. No
+epilogue, warp 4 MMA, warp 5 TMA) computes `gate = X @ Wg^T` and
+`up = X @ Wu^T` and applies clamped SwiGLU and MXFP8 quantization. No
 BF16 intermediate.
 
 The tmem accumulator is double-buffered with a 32-col overlap (even tiles
@@ -288,9 +288,18 @@ class Sm100DenseGemm1Mxfp8:
             if cutlass.const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_launch_dependents()
 
+            # Drain async multicast tcgen05.commit arrivals targeting
+            # tma_empty_mbar before any CTA exits the cluster.
+            for _ in cutlass.range_constexpr(num_stages):
+                cute.arch.mbarrier_wait(tma_empty_mbar + tma_stage, parity)
+                tma_stage = (tma_stage + 1) % num_stages
+                if tma_stage == 0:
+                    parity ^= 1
+
         elif warp_id == 4:
             # MMA warp (2-CTA collective alloc; only cta_rank 0 issues)
-            cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=2 * 32)
+            cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=5 * 32)
+            tmem_base = taddr[0]
 
             tma_stage = 0
             tma_full_parity = 0
@@ -302,7 +311,7 @@ class Sm100DenseGemm1Mxfp8:
             multicast_mask = Uint16(3)
 
             # each [128,128] MXFP8 tile needs 4 tmem columns for SF
-            sfa_tmem = 500
+            sfa_tmem = tmem_base + 500
             sfbg_tmem = sfa_tmem + 4
             sfbu_tmem = sfbg_tmem + 4
 
@@ -310,7 +319,7 @@ class Sm100DenseGemm1Mxfp8:
                 tmem_stage = 0
                 tmem_parity = 1
                 for _ in range(raw_bid, total_tiles, num_bids):
-                    acc_base = 224 * tmem_stage
+                    acc_base = tmem_base + 224 * tmem_stage
                     cute.arch.mbarrier_wait(tmem_empty_mbar + tmem_stage, tmem_parity)
                     # wait for the previous tile's overlap-region read; the
                     # single partial barrier phases once per tile
@@ -371,11 +380,22 @@ class Sm100DenseGemm1Mxfp8:
                     if tmem_stage == 0:
                         tmem_parity ^= 1
 
+                # Drain peer epilogue cluster-scope arrives on CTA0's empty and
+                # partial mbarriers before CTA0 exits.
+                for _ in cutlass.range_constexpr(2):
+                    cute.arch.mbarrier_wait(tmem_empty_mbar + tmem_stage, tmem_parity)
+                    tmem_stage ^= 1
+                    if tmem_stage == 0:
+                        tmem_parity ^= 1
+                cute.arch.mbarrier_wait(tmem_partial_mbar, tmem_stage ^ 1)
+
         else:
             # epilogue warps (one warpgroup; tid < 128 indexes the tmem lane)
             if warp_id == 0:
-                _tcgen05.alloc(taddr, cta_group=2)
-                cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=2 * 32)
+                _tcgen05.alloc(taddr, 512, cta_group=2)
+                cute.arch.relinquish_tmem_alloc_permit(is_two_cta=True)
+            cute.arch.barrier(barrier_id=BAR_TMEM_ALLOC, number_of_threads=5 * 32)
+            tmem_base = taddr[0]
 
             exp_scale = -1.4426950216293334961 * alpha
 
@@ -384,7 +404,7 @@ class Sm100DenseGemm1Mxfp8:
             Q_ = Q_[(0, None), None]
 
             f8x32_atom = cute.make_copy_atom(
-                cute.nvgpu.CopyUniversalOp(),
+                cute.nvgpu.CopyR2GOp(),
                 Float8E4M3FN,
                 num_bits_per_copy=256,
                 l1c_evict_priority=cute.nvgpu.CacheEvictionPriority.NO_ALLOCATE,
@@ -398,7 +418,7 @@ class Sm100DenseGemm1Mxfp8:
             for work_id in range(raw_bid, total_tiles, num_bids):
                 bid_m, bid_n = compute_bid(work_id, GROUP_M, grid_m, grid_n)
                 m = bid_m * BM + tid
-                acc_base = 224 * tmem_stage
+                acc_base = tmem_base + 224 * tmem_stage
 
                 if warp_id == 0:
                     cute.arch.mbarrier_wait(tmem_full_mbar + tmem_stage, tmem_parity)
@@ -415,8 +435,8 @@ class Sm100DenseGemm1Mxfp8:
                 for cc in cutlass.range_constexpr(4):
                     if cutlass.const_expr(cc == 0):
                         c = 3 - 3 * tmem_stage  # even tiles: 3; odd: 0
-                        gate_col = 96 + 128 * tmem_stage
-                        up_col = 224 + 128 * tmem_stage
+                        gate_col = tmem_base + 96 + 128 * tmem_stage
+                        up_col = tmem_base + 224 + 128 * tmem_stage
                     else:
                         c = cc - 1 + tmem_stage  # even: 0,1,2; odd: 1,2,3
                         gate_col = acc_base + c * 32
@@ -487,7 +507,7 @@ class Sm100DenseGemm1Mxfp8:
             cute.arch.cluster_arrive_relaxed()
             cute.arch.cluster_wait()
             if warp_id == 0:
-                _tcgen05.dealloc(cta_group=2)
+                _tcgen05.dealloc(tmem_base, 512, cta_group=2)
 
     @cache
     @staticmethod

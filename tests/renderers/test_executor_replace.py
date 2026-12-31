@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import logging
 from dataclasses import dataclass
+from threading import Event
 from typing import Any
 
 import pytest
 import torch
 
+from vllm.exceptions import GenerationError
 from vllm.renderers.base import _SwappableExecutor
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.params import TokenizeParams
@@ -15,12 +18,12 @@ from vllm.utils.async_utils import make_async
 MODEL_NAME = "openai-community/gpt2"
 
 
-@dataclass
+@dataclass(slots=True)
 class MockHFConfig:
     model_type: str = "any"
 
 
-@dataclass
+@dataclass(slots=True)
 class MockModelConfig:
     runner_type = "generate"
     model: str = MODEL_NAME
@@ -36,6 +39,7 @@ class MockModelConfig:
     is_multimodal_model: bool = False
     supports_multimodal_inputs: bool = False
     renderer_num_workers: int = 1
+    renderer_prefix_token_cache_tokens: int = 0
     hidden_size: int = 768
     dtype: torch.dtype = torch.float32
 
@@ -43,18 +47,18 @@ class MockModelConfig:
         return self.hidden_size
 
 
-@dataclass
+@dataclass(slots=True)
 class MockParallelConfig:
     _api_process_rank: int = 0
 
 
-@dataclass
+@dataclass(slots=True)
 class MockVllmConfig:
     model_config: MockModelConfig
     parallel_config: MockParallelConfig
 
 
-@dataclass
+@dataclass(slots=True)
 class DummyTokenizer:
     truncation_side: str = "left"
     max_chars_per_token: int = 1
@@ -97,16 +101,49 @@ def test_swappable_executor_keeps_make_async_wrappers_alive():
         pool.shutdown(wait=False)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_cancelled", [False, True])
+async def test_queued_timeout_logs_only_interrupted_batches(
+    caller_cancelled, caplog_vllm
+):
+    release = Event()
+    lock = asyncio.Lock()
+    with _SwappableExecutor(max_workers=1) as pool:
+        pool.submit(release.wait, 15)  # Keep the batch queued.
+        try:
+            batch = asyncio.create_task(pool.run_batch(lock, lambda: None))
+            await asyncio.sleep(0)  # Give the batch one turn to submit.
+            assert lock.locked()
+            if caller_cancelled:
+                batch.cancel()
+            with caplog_vllm.at_level(logging.DEBUG, logger="vllm.renderers.base"):
+                pool.replace_inner(queued_timeout=True)
+            with pytest.raises(
+                asyncio.CancelledError if caller_cancelled else GenerationError
+            ):
+                await batch
+            if caller_cancelled:
+                assert "Render pool replacement aborted" not in caplog_vllm.text
+                assert "Render pool replaced" in caplog_vllm.text
+            else:
+                assert (
+                    "Render pool replacement aborted 1 byte batch" in caplog_vllm.text
+                )
+        finally:
+            release.set()
+
+
 def test_replace_executor_does_not_break_tokenize_or_decode():
     renderer = _build_renderer()
     executor = renderer._executor
     old_inner = executor._inner
 
     async def _run():
-        assert await renderer._tokenize_prompt_async(
+        tokenized, _ = await renderer._tokenize_text_prompt_async(
             {"prompt": "ab"},
             TokenizeParams(max_total_tokens=100),
         )
+        assert tokenized["prompt_token_ids"] == [0, 1]
         renderer._replace_executor()
         assert renderer._executor is executor
         assert executor._inner is not old_inner
@@ -114,7 +151,7 @@ def test_replace_executor_does_not_break_tokenize_or_decode():
         with pytest.raises(RuntimeError, match="cannot schedule new futures"):
             old_inner.submit(lambda: None)
 
-        tokenized = await renderer._tokenize_prompt_async(
+        tokenized, _ = await renderer._tokenize_text_prompt_async(
             {"prompt": "abc"},
             TokenizeParams(max_total_tokens=100),
         )

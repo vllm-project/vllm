@@ -59,7 +59,7 @@ For further details on metrics, please refer to [this page](../design/metrics.md
 
 ## Weight Transfer APIs (RL Training)
 
-For further details on Weight Transfer, please refer to [this page](../training/weight_transfer/README.md).
+For further details on Weight Transfer, please refer to [this page](../training/weight_updates/README.md).
 
 - `LLM.init_weight_transfer_engine` - Initializes the weight transfer engine for RL training.
 - `LLM.start_weight_update` - Starts a new weight update cycle.
@@ -67,11 +67,16 @@ For further details on Weight Transfer, please refer to [this page](../training/
 - `LLM.finish_weight_update` - Finishes the current weight update cycle.
 - `LLM.update_weight_version` - Sets the weight version without updating model weights.
 - `LLM.get_weight_version` - Returns the latest committed weight version.
+- `LLM.get_weight_update_state` - Returns the weight update state (`committed`, `incomplete`, or `poisoned`).
 
 ## Additional APIs
 
 - `LLM.collective_rpc` - Executes a method or callable collectively across all workers.
 - `LLM.apply_model` - Applies a function directly to the model inside each worker.
+
+## Model Inspection APIs
+
+- `LLM.get_model_inspection` - Returns a hierarchical view of the model, querying workers on the first call and caching the result.
 
 ## API Reference
 

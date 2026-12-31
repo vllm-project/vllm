@@ -19,7 +19,6 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
 )
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
-from vllm.logger import init_logger
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.abstract_tool_parser import (
     Tool,
@@ -30,8 +29,6 @@ from vllm.tool_parsers.utils import (
     extract_types_from_schema,
 )
 from vllm.utils import random_uuid
-
-logger = init_logger(__name__)
 
 
 class Step3ToolParser(ToolParser):
@@ -222,7 +219,7 @@ class Step3ToolParser(ToolParser):
 
                     final_args = self._cast_arguments(
                         function_name,
-                        tool_call_arr.get("parameters", {}),  # type: ignore
+                        tool_call_arr.get("parameters", {}),
                     )
                     if final_args:
                         final_args_json = json.dumps(final_args, ensure_ascii=False)

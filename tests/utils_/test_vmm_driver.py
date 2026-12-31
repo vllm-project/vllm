@@ -7,7 +7,13 @@ import sys
 import pytest
 import torch
 
-from vllm.utils.vmm_driver import _find_loaded_library
+from vllm.utils.vmm_driver import (
+    MEM_HANDLE_TYPE_FABRIC,
+    MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+    CudaVmmDriver,
+    _find_loaded_library,
+    imex_channel_available,
+)
 
 _CUDART = "/usr/lib/python3.12/site-packages/nvidia/cuda_runtime/lib/libcudart.so.12"
 _MAPS = [
@@ -139,3 +145,144 @@ def test_driver_prefers_the_library_already_loaded(monkeypatch):
     opened.clear()
     assert vmm_driver.VmmDriver._load_library(driver) == "libamdhip64.so.7"
     assert opened == ["libamdhip64.so.7"]
+
+
+_FD = MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+_FABRIC = MEM_HANDLE_TYPE_FABRIC
+
+
+@pytest.mark.parametrize(
+    "device_support, imex_channel, export_handle_types, requested",
+    [
+        (True, True, 0, _FABRIC),
+        (True, False, 0, 0),
+        (False, True, 0, 0),
+        # POSIX fds are only requested alone: with FABRIC, FABRIC wins.
+        (True, True, _FD, _FD),
+        (True, True, _FD | _FABRIC, _FABRIC),
+        (True, False, _FD | _FABRIC, _FD),
+    ],
+)
+def test_fabric_handle_needs_device_support_and_an_imex_channel(
+    monkeypatch, device_support, imex_channel, export_handle_types, requested
+):
+    driver = CudaVmmDriver.__new__(CudaVmmDriver)
+    driver._rdma_capable = {}
+    driver._fabric_capable = {}
+    monkeypatch.setattr(driver, "_device_attribute", lambda *args: device_support)
+    monkeypatch.setattr(
+        "vllm.utils.vmm_driver.imex_channel_available", lambda: imex_channel
+    )
+
+    prop = driver._make_alloc_prop(0, export_handle_types)
+    assert prop.requestedHandleTypes == requested
+
+
+@pytest.mark.parametrize(
+    "first_result, retries",
+    [(800, True), (801, True), (2, False)],  # NOT_PERMITTED, NOT_SUPPORTED, OOM
+)
+@pytest.mark.parametrize(
+    "export_handle_types, fallback", [(0, 0), (_FD | _FABRIC, _FD)]
+)
+def test_create_retries_without_fabric_only_if_fabric_was_the_problem(
+    monkeypatch, first_result, retries, export_handle_types, fallback
+):
+    driver = CudaVmmDriver.__new__(CudaVmmDriver)
+    driver._rdma_capable = {}
+    driver._fabric_capable = {}
+    monkeypatch.setattr(driver, "_device_attribute", lambda *args: True)
+    monkeypatch.setattr("vllm.utils.vmm_driver.imex_channel_available", lambda: True)
+    monkeypatch.setattr(driver, "error_string", str)
+    requested = []
+
+    def fake_create(handle, size, prop, flags):
+        requested.append(prop._obj.requestedHandleTypes)
+        if requested[-1] == MEM_HANDLE_TYPE_FABRIC:
+            return first_result
+        handle._obj.value = 7
+        return 0
+
+    driver._fns = {"create": fake_create}
+
+    if not retries:
+        with pytest.raises(RuntimeError):
+            driver.create(4096, 0, export_handle_types)
+        assert requested == [_FABRIC]
+        return
+
+    assert driver.create(4096, 0, export_handle_types) == 7
+    assert requested == [_FABRIC, fallback]
+    # Later allocations skip the rejected request.
+    assert driver.create(4096, 0, export_handle_types) == 7
+    assert requested == [_FABRIC, fallback, fallback]
+
+
+def test_imex_channel_available_needs_a_channel_that_opens(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        "vllm.utils.vmm_driver._IMEX_CHANNELS", str(tmp_path / "channel*")
+    )
+    assert not imex_channel_available()
+
+    # A dangling symlink stands in for a file the process cannot open.
+    (tmp_path / "channel0").symlink_to(tmp_path / "missing")
+    assert not imex_channel_available()
+
+    (tmp_path / "channel1").touch()
+    assert imex_channel_available()
+
+
+class _FakeVmmDriver:
+    pass
+
+
+def test_get_vmm_driver_uses_platform_hook(monkeypatch):
+    """`get_vmm_driver` instantiates and caches the class returned by
+    `Platform.get_vmm_driver_cls()`, and fails when the platform returns None."""
+    import vllm.platforms
+    from vllm.platforms.interface import Platform, PlatformEnum
+    from vllm.utils.vmm_driver import get_vmm_driver
+
+    class _CustomVmmPlatform(Platform):
+        _enum = PlatformEnum.OOT
+        device_name = "custom"
+        device_type = "custom"
+
+        @classmethod
+        def get_vmm_driver_cls(cls) -> str | None:
+            return f"{__name__}._FakeVmmDriver"
+
+    class _NoVmmPlatform(Platform):
+        _enum = PlatformEnum.OOT
+        device_name = "novmm"
+        device_type = "novmm"
+
+    monkeypatch.setattr(vllm.platforms, "current_platform", _CustomVmmPlatform())
+    driver = get_vmm_driver()
+    assert isinstance(driver, _FakeVmmDriver)
+    assert get_vmm_driver() is driver
+
+    monkeypatch.setattr(vllm.platforms, "current_platform", _NoVmmPlatform())
+    with pytest.raises(RuntimeError, match="VMM driver"):
+        get_vmm_driver()
+
+
+def test_extensible_tensor_accelerator_device(monkeypatch):
+    """`ExtensibleTensor` accepts the active accelerator (by None, int, str, or
+    `torch.device`) and rejects mismatched or non-accelerator devices."""
+    from vllm.utils.extensible_tensor import ExtensibleTensor
+
+    monkeypatch.setattr(
+        torch.accelerator, "current_accelerator", lambda: torch.device("hpu")
+    )
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 2)
+    monkeypatch.setattr("vllm.utils.extensible_tensor._VirtualBuffer", lambda *a: None)
+    for dev in (None, 2, "hpu", "hpu:2", torch.device("hpu:2")):
+        assert ExtensibleTensor(4096, device=dev).device == torch.device("hpu:2")
+    for bad in ("cpu", "meta", "cuda:0"):
+        with pytest.raises(ValueError, match="hpu"):
+            ExtensibleTensor(4096, device=bad)
+
+    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: None)
+    with pytest.raises(ValueError, match="accelerator"):
+        ExtensibleTensor(4096, device="cpu")

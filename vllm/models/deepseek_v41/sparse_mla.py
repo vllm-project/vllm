@@ -84,11 +84,11 @@ class DeepseekV41SparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
         replay_start: torch.Tensor | None = None,
     ) -> DeepseekSparseSWAMetadata:
         cm = common_attn_metadata
-        if self.pcp_size > 1:
+        if cm.pcp_partitioned:
             local_slots = cm.slot_mapping.chunk(self.pcp_size)[self.pcp_rank]
             cm = cm.replace(slot_mapping=local_slots)
         metadata = super().build(common_prefix_len, cm, fast_build, replay_start)
-        if self.pcp_size > 1:
+        if cm.pcp_partitioned:
             metadata.cache_slot_mapping = common_attn_metadata.slot_mapping
             assert cm.positions is not None
             metadata.cache_positions = get_pcp_group().all_gather(cm.positions, dim=0)
@@ -98,9 +98,9 @@ class DeepseekV41SparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
 class DeepseekV4SparseMLABackend(AttentionBackend):
     """DeepSeek-V4.1 sparse-MLA backend base.
 
-    Subclasses ``AttentionBackend`` directly (not the V3.2
-    ``FlashMLASparseBackend``): DeepSeek-V4.1 runs its own attention layer
-    (``DeepseekV4Attention``), so it does not reuse the V3.2 builder or impl, and
+    Subclasses `AttentionBackend` directly (not the V3.2
+    `FlashMLASparseBackend`): DeepSeek-V4.1 runs its own attention layer
+    (`DeepseekV4Attention`), so it does not reuse the V3.2 builder or impl, and
     only needs to declare its own metadata builder, KV-cache layout, and the
     sparse-MLA capability flags.
     """
@@ -166,6 +166,8 @@ class DeepseekV4FlashMLAMetadata(AttentionMetadata):
     req_id_per_token: torch.Tensor
     block_size: int
     topk_tokens: int
+    # See CommonAttentionMetadata.pcp_partitioned.
+    pcp_partitioned: bool = False
 
 
 class DeepseekV4SparseMLAMetadataBuilder(
@@ -223,7 +225,7 @@ class DeepseekV4SparseMLAMetadataBuilder(
         slot_mapping = cm.slot_mapping
         if self.compress_ratio > 1:
             local_slots = slot_mapping
-            if self.pcp_size > 1:
+            if cm.pcp_partitioned:
                 local_slots = slot_mapping.chunk(self.pcp_size)[self.pcp_rank]
             slot_mapping = get_compressed_slot_mapping(
                 cm.num_actual_tokens,
@@ -235,7 +237,7 @@ class DeepseekV4SparseMLAMetadataBuilder(
                 self.compress_ratio,
                 out=self.compressed_slot_mapping_buffer,
             )
-            if self.pcp_size > 1:
+            if cm.pcp_partitioned:
                 slot_mapping = get_pcp_group().all_gather(
                     self.compressed_slot_mapping_buffer[: local_slots.numel()], dim=0
                 )
@@ -251,6 +253,7 @@ class DeepseekV4SparseMLAMetadataBuilder(
             req_id_per_token=req_id_per_token,
             block_size=self.kv_cache_spec.block_size,
             topk_tokens=self.topk_tokens,
+            pcp_partitioned=cm.pcp_partitioned,
         )
 
 
@@ -286,10 +289,10 @@ class FlashMLAMegaAttnBackend(DeepseekV4FlashMLABackend):
     """FlashMLA's mega-attention kernel: Q RoPE + sparse attention + inverse
     RoPE + FP8 cast of the output, in one launch.
 
-    Same metadata and KV-cache geometry as ``FLASHMLA_SPARSE_DSV41`` -- what
+    Same metadata and KV-cache geometry as `FLASHMLA_SPARSE_DSV41` -- what
     differs is the attention layer's interface contract (it takes an unnormed,
     unroped Q and returns an already-inverse-RoPE'd, quantized output) and the
-    extra ``nvfp4_ds_mla`` compressed-cache record only this kernel can read.
+    extra `nvfp4_ds_mla` compressed-cache record only this kernel can read.
     SM100 only; the kernel has no SM90 instantiation.
     """
 

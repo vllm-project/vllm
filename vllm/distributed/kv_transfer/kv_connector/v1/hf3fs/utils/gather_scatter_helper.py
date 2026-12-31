@@ -2,9 +2,239 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import torch
 
-from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
+
+_CUDA_GRID_YZ_LIMIT = 65535
+
+
+@triton.jit
+def kv_cache_scatter_batch_kernel(
+    kv_cache_ptrs_ptr,
+    source_ptrs_ptr,
+    block_ids_ptr,
+    source_type_anchor,
+    num_layers,
+    tokens_per_block,
+    total_token_in_kvcache,
+    block_stride,
+    head_stride,
+    token_stride,
+    content_stride,
+    num_heads: tl.constexpr,
+    content_size: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    SPLIT_GRID: tl.constexpr,
+):
+    layer_idx = tl.program_id(0)
+    if SPLIT_GRID:
+        source_block = tl.program_id(1)
+        token_pos = tl.program_id(2)
+    else:
+        flat_token = tl.program_id(1)
+        source_block = flat_token // tokens_per_block
+        token_pos = flat_token % tokens_per_block
+    block_idx = tl.load(block_ids_ptr + source_block).to(tl.int64)
+    if block_idx * tokens_per_block + token_pos >= total_token_in_kvcache:
+        return
+    source_ptr = tl.cast(
+        tl.load(source_ptrs_ptr + source_block), source_type_anchor.dtype
+    )
+    target_ptr = tl.cast(
+        tl.load(kv_cache_ptrs_ptr + layer_idx), source_type_anchor.dtype
+    )
+    hidden_size = num_heads * content_size
+    for i in range(0, hidden_size, BLOCK_SIZE):
+        offset = i + tl.arange(0, BLOCK_SIZE)
+        mask = offset < hidden_size
+        head_idx = offset // content_size
+        content_idx = offset % content_size
+        source_offset = (
+            (layer_idx * num_heads + head_idx) * tokens_per_block + token_pos
+        ) * content_size + content_idx
+        target_offset = (
+            block_idx * block_stride
+            + head_idx * head_stride
+            + token_pos * token_stride
+            + content_idx * content_stride
+        )
+        value = tl.load(source_ptr + source_offset, mask=mask)
+        tl.store(target_ptr + target_offset, value, mask=mask)
+
+
+def scatter_kv_caches_batch(
+    kv_caches_ptrs: torch.Tensor,
+    src_tensors: list[torch.Tensor],
+    block_ids: list[int],
+    total_token_in_kvcache: int,
+    tokens_per_block: int,
+    num_heads: int,
+    content_size: int,
+    kv_cache_strides: tuple[int, ...],
+) -> None:
+    """Scatter contiguous per-block [L, H, N, C] buffers into KV layer views."""
+    if not block_ids:
+        return
+    assert len(block_ids) == len(src_tensors)
+    if len(set(block_ids)) != len(block_ids):
+        # Preserve sequential overwrite order for duplicate destinations.
+        for block_id, src_tensor in zip(block_ids, src_tensors, strict=True):
+            start = block_id * tokens_per_block
+            scatter_kv_caches(
+                kv_caches_ptrs,
+                total_token_in_kvcache,
+                src_tensor,
+                list(range(start, start + tokens_per_block)),
+                tokens_per_block,
+                num_heads,
+                content_size,
+                kv_cache_strides,
+            )
+        return
+    anchor = src_tensors[0]
+    expected_shape = (len(kv_caches_ptrs), num_heads, tokens_per_block, content_size)
+    assert all(
+        t.is_contiguous() and t.dtype == anchor.dtype and t.shape == expected_shape
+        for t in src_tensors
+    )
+    source_ptrs = async_tensor_h2d(
+        [p if p < 2**63 else p - 2**64 for p in (t.data_ptr() for t in src_tensors)],
+        device=anchor.device,
+        dtype=torch.int64,
+    )
+    dest_blocks = async_tensor_h2d(block_ids, device=anchor.device, dtype=torch.int64)
+    split_grid = len(block_ids) * tokens_per_block > _CUDA_GRID_YZ_LIMIT
+    grid = (
+        (len(kv_caches_ptrs), len(block_ids), tokens_per_block)
+        if split_grid
+        else (len(kv_caches_ptrs), len(block_ids) * tokens_per_block)
+    )
+    kv_cache_scatter_batch_kernel[grid](
+        kv_caches_ptrs,
+        source_ptrs,
+        dest_blocks,
+        anchor,
+        len(kv_caches_ptrs),
+        tokens_per_block,
+        total_token_in_kvcache,
+        *kv_cache_strides,
+        num_heads=num_heads,
+        content_size=content_size,
+        BLOCK_SIZE=128,
+        SPLIT_GRID=split_grid,
+    )
+
+
+@triton.jit
+def kv_cache_gather_batch_kernel(
+    kv_cache_ptrs_ptr,
+    dest_ptrs_ptr,
+    block_ids_ptr,
+    dest_type_anchor,
+    num_layers,
+    tokens_per_block,
+    total_token_in_kvcache,
+    block_stride,
+    head_stride,
+    token_stride,
+    content_stride,
+    num_heads: tl.constexpr,
+    content_size: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    SPLIT_GRID: tl.constexpr,
+):
+    layer_idx = tl.program_id(0)
+    if SPLIT_GRID:
+        dest_block = tl.program_id(1)
+        token_pos = tl.program_id(2)
+    else:
+        flat_token = tl.program_id(1)
+        dest_block = flat_token // tokens_per_block
+        token_pos = flat_token % tokens_per_block
+    block_idx = tl.load(block_ids_ptr + dest_block).to(tl.int64)
+    if block_idx * tokens_per_block + token_pos >= total_token_in_kvcache:
+        return
+    source_ptr = tl.cast(tl.load(kv_cache_ptrs_ptr + layer_idx), dest_type_anchor.dtype)
+    dest_ptr = tl.cast(tl.load(dest_ptrs_ptr + dest_block), dest_type_anchor.dtype)
+    hidden_size = num_heads * content_size
+    for i in range(0, hidden_size, BLOCK_SIZE):
+        offset = i + tl.arange(0, BLOCK_SIZE)
+        mask = offset < hidden_size
+        head_idx = offset // content_size
+        content_idx = offset % content_size
+        source_offset = (
+            block_idx * block_stride
+            + head_idx * head_stride
+            + token_pos * token_stride
+            + content_idx * content_stride
+        )
+        dest_offset = (
+            (layer_idx * num_heads + head_idx) * tokens_per_block + token_pos
+        ) * content_size + content_idx
+        value = tl.load(source_ptr + source_offset, mask=mask)
+        tl.store(dest_ptr + dest_offset, value, mask=mask)
+
+
+def gather_kv_caches_batch(
+    kv_caches_ptrs: torch.Tensor,
+    dst_tensors: list[torch.Tensor],
+    block_ids: list[int],
+    total_token_in_kvcache: int,
+    tokens_per_block: int,
+    num_heads: int,
+    content_size: int,
+    kv_cache_strides: tuple[int, ...],
+) -> None:
+    """Gather multiple KV blocks into contiguous per-block buffers."""
+    if not block_ids:
+        return
+    assert len(block_ids) == len(dst_tensors)
+    if len(set(block_ids)) != len(block_ids):
+        for block_id, dst_tensor in zip(block_ids, dst_tensors, strict=True):
+            start = block_id * tokens_per_block
+            gather_kv_caches(
+                kv_caches_ptrs,
+                total_token_in_kvcache,
+                dst_tensor,
+                list(range(start, start + tokens_per_block)),
+                tokens_per_block,
+                num_heads,
+                content_size,
+                kv_cache_strides,
+            )
+        return
+    anchor = dst_tensors[0]
+    expected_shape = (len(kv_caches_ptrs), num_heads, tokens_per_block, content_size)
+    assert all(
+        t.is_contiguous() and t.dtype == anchor.dtype and t.shape == expected_shape
+        for t in dst_tensors
+    )
+    dest_ptrs = async_tensor_h2d(
+        [p if p < 2**63 else p - 2**64 for p in (t.data_ptr() for t in dst_tensors)],
+        device=anchor.device,
+        dtype=torch.int64,
+    )
+    source_blocks = async_tensor_h2d(block_ids, device=anchor.device, dtype=torch.int64)
+    split_grid = len(block_ids) * tokens_per_block > _CUDA_GRID_YZ_LIMIT
+    grid = (
+        (len(kv_caches_ptrs), len(block_ids), tokens_per_block)
+        if split_grid
+        else (len(kv_caches_ptrs), len(block_ids) * tokens_per_block)
+    )
+    kv_cache_gather_batch_kernel[grid](
+        kv_caches_ptrs,
+        dest_ptrs,
+        source_blocks,
+        anchor,
+        len(kv_caches_ptrs),
+        tokens_per_block,
+        total_token_in_kvcache,
+        *kv_cache_strides,
+        num_heads=num_heads,
+        content_size=content_size,
+        BLOCK_SIZE=128,
+        SPLIT_GRID=split_grid,
+    )
 
 
 @triton.jit
@@ -122,12 +352,12 @@ def scatter_kv_caches(
     Args:
         kv_caches_ptrs: Tensor of KV cache pointers (one per layer)
         total_token_in_kvcache: Total number of tokens in KV cache
-        src_tensor: Source ``[L, H, N, C]`` tensor containing data to scatter
+        src_tensor: Source `[L, H, N, C]` tensor containing data to scatter
         token_indices: List of token positions to update
         tokens_per_block: Number of stored states in each cache block
         num_heads: Size of the H axis
         content_size: Size of the C axis
-        kv_cache_strides: Element strides of each ``[B, H, N, C]`` layer view
+        kv_cache_strides: Element strides of each `[B, H, N, C]` layer view
 
     """
     num_layers = len(kv_caches_ptrs)
@@ -179,12 +409,12 @@ def gather_kv_caches(
     Args:
         kv_caches_ptrs: Tensor of KV cache pointers (one per layer)
         total_token_in_kvcache: Total number of tokens in KV cache
-        dst_tensor: Destination ``[L, H, N, C]`` tensor
+        dst_tensor: Destination `[L, H, N, C]` tensor
         token_indices: List of token positions to gather
         tokens_per_block: Number of stored states in each cache block
         num_heads: Size of the H axis
         content_size: Size of the C axis
-        kv_cache_strides: Element strides of each ``[B, H, N, C]`` layer view
+        kv_cache_strides: Element strides of each `[B, H, N, C]` layer view
 
     """
     num_layers = kv_caches_ptrs.shape[0]
@@ -257,6 +487,3 @@ class CopyBufferAllocator:
             self._free_buffers.extend(buffers)
         else:
             raise RuntimeError("Attempted to free more buffers than allocated")
-
-
-logger = init_logger(__name__)

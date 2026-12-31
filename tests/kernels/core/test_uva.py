@@ -8,7 +8,6 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.utils.platform_utils import is_uva_available
-from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 from vllm.v1.token_buffer import TokenBuffer
 from vllm.v1.worker.gpu import buffer_utils
 from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor
@@ -28,7 +27,7 @@ def test_cpu_write(device):
     # as the UVA view's ops never trigger lazy init.
     torch.accelerator.set_device_index(device)
     cpu_tensor = torch.zeros(10, 10, device="cpu", pin_memory=True, dtype=torch.int32)
-    gpu_view = get_accelerator_view_from_cpu_tensor(cpu_tensor)
+    gpu_view = current_platform.get_accelerator_view_from_cpu_tensor(cpu_tensor)
     assert gpu_view.device.type == DEVICE_TYPE
 
     assert gpu_view[0, 0] == 0
@@ -54,7 +53,7 @@ def test_gpu_write(device):
     # as the UVA view's ops never trigger lazy init.
     torch.accelerator.set_device_index(device)
     cpu_tensor = torch.zeros(10, 10, device="cpu", pin_memory=True, dtype=torch.int32)
-    gpu_view = get_accelerator_view_from_cpu_tensor(cpu_tensor)
+    gpu_view = current_platform.get_accelerator_view_from_cpu_tensor(cpu_tensor)
     assert gpu_view.device.type == DEVICE_TYPE
 
     assert gpu_view[0, 0] == 0
@@ -328,7 +327,7 @@ def test_non_pinned_cpu_tensor(device):
     torch.set_default_device(device)
     cpu_tensor = torch.arange(100, dtype=torch.int32, device="cpu").view(10, 10)
     assert not cpu_tensor.is_pinned()
-    gpu_view = get_accelerator_view_from_cpu_tensor(cpu_tensor)
+    gpu_view = current_platform.get_accelerator_view_from_cpu_tensor(cpu_tensor)
     assert gpu_view.device.type == DEVICE_TYPE
 
     assert gpu_view[0, 0] == 0
@@ -346,7 +345,9 @@ def test_non_pinned_cpu_tensor(device):
     assert gpu_view[9, 9] == 198
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA-only sync check.")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="CUDA/ROCm-only sync check."
+)
 def test_non_uva_buffer_copies_without_stream_sync():
     buffer = buffer_utils.NonUvaBuffer(8, torch.int32)
     buffer.np[:] = np.arange(8)
@@ -383,7 +384,7 @@ def test_non_contiguous_strided_view(device, pinned):
     assert cpu_view.stride() == (1, 16)
     assert not cpu_view.is_contiguous()
 
-    gpu_view = get_accelerator_view_from_cpu_tensor(cpu_view)
+    gpu_view = current_platform.get_accelerator_view_from_cpu_tensor(cpu_view)
     assert gpu_view.device.type == DEVICE_TYPE
     assert gpu_view.shape == (16, 32)
     assert gpu_view.stride() == (1, 16)
@@ -396,3 +397,55 @@ def test_non_contiguous_strided_view(device, pinned):
 
     # Correctness check: values match original transposed CPU tensor
     assert torch.equal(gpu_view.cpu(), cpu_view)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only.")
+@pytest.mark.parametrize("device", DEVICES)
+def test_alloc_registered_host_tensor(device):
+    # KV cache backing for CacheConfig.kv_cache_host_pinned: zeroed, on the
+    # current device, and outside PyTorch's caching allocator.
+    from vllm.v1.worker.gpu.host_pinned_kv import alloc_registered_host_tensor
+
+    torch.accelerator.set_device_index(torch.device(device).index)
+    nbytes = (1 << 20) + 3
+    before = torch.accelerator.memory_allocated(device)
+    buf = alloc_registered_host_tensor(nbytes)
+    assert buf.device == torch.device(device)
+    assert buf.dtype == torch.int8 and buf.shape == (nbytes,)
+    assert torch.accelerator.memory_allocated(device) == before
+    assert int(buf.abs().sum()) == 0
+
+    buf.fill_(3)
+    torch.accelerator.synchronize(buf.device)
+    assert int(buf.sum(dtype=torch.int64)) == 3 * nbytes
+    del buf
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only.")
+def test_registered_host_tensor_is_unregistered_on_free(monkeypatch):
+    # A freed KV cache (e.g. the one used to profile CUDA graph memory) must not
+    # stay registered: a later mapping at the same address could not register.
+    import gc
+
+    from vllm.v1.worker.gpu.host_pinned_kv import alloc_registered_host_tensor
+
+    cudart = torch.cuda.cudart()
+    real_unregister = cudart.cudaHostUnregister
+    unregistered: list[tuple[int, int]] = []
+
+    def record_unregister(address):
+        err = real_unregister(address)
+        unregistered.append((address, err.value))
+        return err
+
+    monkeypatch.setattr(cudart, "cudaHostUnregister", record_unregister)
+    buf = alloc_registered_host_tensor(4 << 20)
+    view = buf[:16]
+    address = buf.data_ptr()
+    del buf
+    gc.collect()
+    assert int(view.sum()) == 0  # views keep the registered mapping alive
+    assert unregistered == []
+    del view
+    gc.collect()
+    assert unregistered == [(address, 0)]

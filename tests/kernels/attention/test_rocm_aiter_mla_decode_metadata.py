@@ -4,7 +4,7 @@
 
 For the gfx950 fp8/fp8 nhead=32 qlen=1 fold path, the split/reduce metadata
 layout depends on the q/kv element size. The builder must forward dtype_q/dtype_kv
-to ``get_mla_metadata_v1``; omitting them lays out the work for the wrong dtype
+to `get_mla_metadata_v1`; omitting them lays out the work for the wrong dtype
 and corrupts decode output. The test pins the builder's metadata to a golden
 recomputed at runtime with the explicit correct dtypes.
 """
@@ -72,8 +72,8 @@ _OUTPUT_ARG_FIELDS = (
 def _build_decode_metadata():
     """Build AITER MLA decode metadata for the fp8/fp8 nhead=32 fold path.
 
-    Returns ``(metadata, captured)`` where ``captured`` records the positional
-    args/kwargs the builder passed to ``get_mla_metadata_v1``, so the golden can
+    Returns `(metadata, captured)` where `captured` records the positional
+    args/kwargs the builder passed to `get_mla_metadata_v1`, so the golden can
     be recomputed from the identical inputs.
     """
     from tests.v1.attention.utils import (
@@ -83,6 +83,7 @@ def _build_decode_metadata():
     )
     from vllm.config.vllm import set_current_vllm_config
     from vllm.model_executor.layers.attention.mla_attention import get_mla_dims
+    from vllm.v1.attention.backends.mla.prefill import get_mla_prefill_backend
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
     from vllm.v1.worker.workspace import init_workspace_manager
@@ -111,19 +112,25 @@ def _build_decode_metadata():
 
     builder_cls = AttentionBackendEnum.ROCM_AITER_MLA.get_class().get_builder_cls()
 
-    # The builder reads prefill_backend and the MLA latent dims off the layer,
-    # so the stub carries both; the dims come from the model config to stay in
-    # step with the checkpoint.
     mla_dims = get_mla_dims(vllm_config.model_config)
+    dims = dict(
+        kv_lora_rank=mla_dims.kv_lora_rank,
+        qk_nope_head_dim=mla_dims.qk_nope_head_dim,
+        qk_rope_head_dim=mla_dims.qk_rope_head_dim,
+        v_head_dim=mla_dims.v_head_dim,
+    )
     layer_name = "placeholder"
     vllm_config.compilation_config.static_forward_context[layer_name] = (
         types.SimpleNamespace(
-            prefill_backend=torch.empty((1,)),
+            prefill_backend=get_mla_prefill_backend(vllm_config)(
+                num_heads=NUM_QUERY_HEADS,
+                scale=(mla_dims.qk_nope_head_dim + mla_dims.qk_rope_head_dim) ** -0.5,
+                vllm_config=vllm_config,
+                **dims,
+            ),
+            kv_cache_dtype=spec.cache_dtype_str,
             q_lora_rank=mla_dims.q_lora_rank,
-            kv_lora_rank=mla_dims.kv_lora_rank,
-            qk_nope_head_dim=mla_dims.qk_nope_head_dim,
-            qk_rope_head_dim=mla_dims.qk_rope_head_dim,
-            v_head_dim=mla_dims.v_head_dim,
+            **dims,
         )
     )
 
@@ -163,7 +170,7 @@ def _build_decode_metadata():
 def _compute_golden_metadata(captured: dict) -> dict[str, torch.Tensor]:
     """Recompute the persistent metadata with explicit fp8/bf16 dtypes.
 
-    Replays ``get_mla_metadata_v1`` on the builder's exact input tensors with
+    Replays `get_mla_metadata_v1` on the builder's exact input tensors with
     fresh output buffers and the explicitly-correct dtypes. This reference must
     match the builder's output when the fix is in place.
     """

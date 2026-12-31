@@ -12,10 +12,10 @@ from torch.func import functional_call
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.model_executor.offloader.base import BaseOffloader, should_pin_memory
+from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.mem_utils import format_gib
 from vllm.utils.platform_utils import is_uva_available
-from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
 logger = init_logger(__name__)
 
@@ -61,9 +61,16 @@ class UVAOffloader(BaseOffloader):
         """Wrap modules with UVA offloading."""
         if prefix:
             prefix = f"{prefix}."
-        modules = [
-            self._maybe_offload_to_cpu(module, prefix) for module in modules_generator
-        ]
+        modules = []
+        fallback_devices: dict[nn.Parameter, torch.device] = {}
+        for module in modules_generator:
+            modules.append(module)
+            self._maybe_offload_to_cpu(module, prefix, fallback_devices)
+
+        # A parameter selected in one layer may also be used by another.
+        if fallback_devices:
+            for module in modules:
+                self._wrap_fallback(module, fallback_devices)
         if self.cpu_offload_bytes > 0:
             logger.info(
                 "Total CPU offloaded parameters: %s",
@@ -71,26 +78,23 @@ class UVAOffloader(BaseOffloader):
             )
         return modules
 
-    def _maybe_offload_to_cpu(self, module: nn.Module, prefix: str = "") -> nn.Module:
+    def targets(self, param_name: str) -> bool:
+        """Whether `cpu_offload_params` selects the parameter `param_name`."""
+        # Dots match full segments only: "experts.w2_weight" matches
+        # "mlp.experts.w2_weight" but not "mlp.experts.w2_weight_scale".
+        return not self.cpu_offload_params or any(
+            f".{param}." in f".{param_name}." for param in self.cpu_offload_params
+        )
+
+    def _maybe_offload_to_cpu(
+        self,
+        module: nn.Module,
+        prefix: str,
+        fallback_devices: dict[nn.Parameter, torch.device],
+    ) -> None:
         """Offload module parameters to CPU using UVA if budget allows."""
-        if (params := next(module.parameters(), None)) is None:
-            return module
-
-        device = params.device
-
-        if device == torch.device("cpu"):
-            return module
-
-        if self.cpu_offload_bytes >= self.cpu_offload_max_bytes:
-            return module
-
-        # offload parameters to CPU
-        # use pin_memory if possible, which helps cudagraph capture speed
-        offloaded_parameters = False
         for name, p in module.named_parameters():
             if self.cpu_offload_bytes >= self.cpu_offload_max_bytes:
-                # we use per-parameter offloading
-                # one module might have some parameters offloaded and some not
                 break
 
             # Skip parameters an earlier wrap_modules call already offloaded.
@@ -98,58 +102,73 @@ class UVAOffloader(BaseOffloader):
             # memory), so the marker is the only way to recognize those.
             if p.device.type == "cpu" or getattr(p, "_vllm_is_uva_offloaded", False):
                 continue
-
-            if self.cpu_offload_params:
-                # Check if parameter belongs to the offloading set
-                # Add dots here to ensure we match full segments only
-                # e.g., "experts.w2_weight" matches "mlp.experts.w2_weight"
-                # but not "mlp.experts.w2_weight_scale"
-                should_offload = any(
-                    f".{param}." in f".{prefix}{name}."
-                    for param in self.cpu_offload_params
+            if not self.targets(f"{prefix}{name}"):
+                continue
+            # Online quantization creates meta weights and replaces them after
+            # loading; they have no data to offload.
+            # TODO: offload the quantized weights once they exist.
+            if p.is_meta:
+                logger.warning_once(
+                    "CPU offloading skips weights that online quantization "
+                    "creates at load time: they stay in GPU memory."
                 )
-                if not should_offload:
-                    continue
+                continue
 
             cpu_data = p.data.to(device="cpu")
             if self.pin_memory:
                 cpu_data = cpu_data.pin_memory()
 
             if not self.uva_offloading:
+                fallback_devices[p] = p.device
                 p.data = cpu_data
             else:
-                p.data = get_accelerator_view_from_cpu_tensor(cpu_data)
+                p.data = current_platform.get_accelerator_view_from_cpu_tensor(cpu_data)
                 p._vllm_is_uva_offloaded = True
 
             self.cpu_offload_bytes += p.data.numel() * p.data.element_size()
-            offloaded_parameters = True
 
-        if offloaded_parameters and not self.uva_offloading:
-            original_forward = module.forward
+    def _wrap_fallback(
+        self, module: nn.Module, fallback_devices: dict[nn.Parameter, torch.device]
+    ) -> None:
+        offloaded = {
+            name: fallback_devices[p]
+            for name, p in module.named_parameters(remove_duplicate=False)
+            if p in fallback_devices
+        }
+        if not offloaded:
+            return
+        buffer_device = next(iter(offloaded.values()))
+        original_forward = module.forward
 
-            def forward(*args, **kwargs):
-                module.forward = original_forward
-                with nullcontext() if self.pin_memory else gpu_sync_allowed():
-                    device_state = {
-                        # here we blindly call `to(device)`
-                        # if the parameter is already on the device,
-                        # it will be a no-op
-                        k: v.to(device, non_blocking=True)
-                        for k, v in module.state_dict().items()
-                    }
+        def forward(*args, **kwargs):
+            with nullcontext() if self.pin_memory else gpu_sync_allowed():
+                # Weight processing can replace parameters. Resolve current
+                # objects by name, preserving aliases and persistent buffers.
+                state = module.state_dict(keep_vars=True)
+                staged = {}
+                for name, value in state.items():
+                    if (
+                        not isinstance(value, torch.Tensor)
+                        or value.device.type != "cpu"
+                    ):
+                        continue
+                    if isinstance(value, nn.Parameter) and name not in offloaded:
+                        continue
+                    if id(value) not in staged:
+                        device = offloaded.get(name, buffer_device)
+                        staged[id(value)] = value.to(device, non_blocking=True)
+                device_state = {
+                    name: staged[id(value)]
+                    for name, value in state.items()
+                    if id(value) in staged
+                }
 
-                # set `tie_weights=False` as tied weights in original model
-                # become untied when calling .to(device) individually
-                output = functional_call(
-                    module,
-                    device_state,
-                    args=args,
-                    kwargs=kwargs,
-                    tie_weights=False,
+            module.forward = original_forward
+            try:
+                return functional_call(
+                    module, device_state, args=args, kwargs=kwargs, tie_weights=False
                 )
+            finally:
                 module.forward = forward
-                return output
 
-            module.forward = forward
-
-        return module
+        module.forward = forward

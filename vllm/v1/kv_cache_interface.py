@@ -3,33 +3,39 @@
 
 from __future__ import annotations
 
-import copy
 import math
-from collections import Counter
-from collections.abc import Collection, Sequence
-from dataclasses import dataclass, field, fields, replace
-from enum import Enum, IntEnum
+from collections.abc import Container, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from enum import IntEnum, StrEnum, unique
 from fractions import Fraction
 from functools import cached_property
+from itertools import product
 from math import prod
-from typing import TYPE_CHECKING, Self, TypeVar
+from typing import TYPE_CHECKING, NamedTuple, Self
 
 import torch
 
-from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.kv_cache_layout import _DIM_B, _DIM_L, KVCacheLayout
-from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+from vllm.v1.kv_cache_layout import (
+    _DIM_B,
+    _DIM_L,
+    _LAYER_DIM_C,
+    _LAYER_DIM_H,
+    _LAYER_DIM_N,
+    KVCacheLayout,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.attention.backend import MultipleOf
+    from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
 
-logger = init_logger(__name__)
 
-_SpecT = TypeVar("_SpecT", bound="KVCacheSpec")
+# ds_mla layouts pack NoPE + RoPE + scales into one opaque per-token blob,
+# so the page size is not derivable from head_size.
+DS_MLA_STATE_CONTENT_BYTES = {"fp8_ds_mla": 656, "nvfp4_ds_mla": 352}
 
 
 # ---------------------------------------------------------------------------
@@ -37,11 +43,12 @@ _SpecT = TypeVar("_SpecT", bound="KVCacheSpec")
 # ---------------------------------------------------------------------------
 
 
+@unique
 class KVQuantMode(IntEnum):
     """KV cache quantization mode.
 
     Used by attention backends and kernels to dispatch quantization logic
-    without string matching on ``kv_cache_dtype``.
+    without string matching on `kv_cache_dtype`.
     """
 
     NONE = 0
@@ -66,7 +73,7 @@ class KVQuantMode(IntEnum):
     # generic kernel mode (is_per_token_head / is_nvfp4 / is_turboquant all
     # False). Registered handlers return this when they own kernel selection
     # rather than reusing an upstream kernel path. See KVCacheDTypeHandler.
-    CUSTOM = 12
+    CUSTOM = 15
 
     @property
     def is_per_token_head(self) -> bool:
@@ -108,7 +115,7 @@ class KVQuantMode(IntEnum):
 
 
 def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
-    """Map a ``kv_cache_dtype`` string to a :class:`KVQuantMode`."""
+    """Map a `kv_cache_dtype` string to a `KVQuantMode`."""
     from vllm.config.cache import get_kv_cache_dtype_handler
 
     handler = get_kv_cache_dtype_handler(kv_cache_dtype)
@@ -142,34 +149,12 @@ def is_quantized_kv_cache(kv_cache_dtype: str) -> bool:
     return get_kv_quant_mode(kv_cache_dtype) != KVQuantMode.NONE
 
 
-def replace_as(
-    spec: KVCacheSpec,
-    target_cls: type[_SpecT],
-    *,
-    drop: Collection[str] = (),
-    **changes,
-) -> _SpecT:
-    """``dataclasses.replace``, but rebuilding *spec* as *target_cls*
-      e.g. ``SlidingWindowSpec`` -> ``FullAttentionSpec``
-
-    Every field of *spec* must exist on *target_cls* unless named in *drop*;
-    fields only *target_cls* has keep their default values.
-    """
-    kwargs = {
-        f.name: getattr(spec, f.name)
-        for f in fields(spec)
-        if f.init and f.name not in drop
-    }
-    kwargs.update(changes)
-    return target_cls(**kwargs)
-
-
 def kv_cache_uses_per_token_head_scales(kv_cache_dtype: str) -> bool:
     """Return True if *kv_cache_dtype* needs per-token-head scales."""
     return get_kv_quant_mode(kv_cache_dtype).is_per_token_head
 
 
-class KVCacheSpecKind(str, Enum):
+class KVCacheSpecKind(StrEnum):
     FULL_ATTENTION = "full_attention"
     MLA_ATTENTION = "mla_attention"
     SLIDING_WINDOW = "sliding_window"
@@ -182,9 +167,37 @@ class KVCacheSpecKind(str, Enum):
     UNKNOWN = "unknown"
 
 
-class SparseCacheRole(str, Enum):
+class KVHeadSlotLayout(StrEnum):
+    """How a backend packs KV heads into custom head slots."""
+
+    OPAQUE = "opaque"  # The slots transfer together.
+    HEAD_MAJOR = "head_major"  # [head, slot, N, C]
+    SLOT_MAJOR = "slot_major"  # [slot, head, N, C]
+
+
+class SparseCacheRole(StrEnum):
     SPARSE = "sparse"
     INDEXER = "indexer"
+
+
+@dataclass(frozen=True, slots=True)
+class ManagerConfig:
+    """Allocation policy of a layer: the `SingleTypeKVCacheManager` that
+    enforces it and that manager's `Params`. Layers whose configs compare
+    equal may share a block table."""
+
+    manager_cls: type[SingleTypeKVCacheManager]
+    params: SingleTypeKVCacheManager.Params
+
+    def __post_init__(self):
+        assert isinstance(self.params, self.manager_cls.Params), (
+            f"{self.manager_cls.__name__} takes {self.manager_cls.Params.__name__}, "
+            f"got {type(self.params).__name__}"
+        )
+        hash(self.params)  # Params must be hashable (a frozen dataclass)
+
+    def replace_params(self, **changes) -> ManagerConfig:
+        return replace(self, params=replace(self.params, **changes))
 
 
 @dataclass(frozen=True)
@@ -198,12 +211,17 @@ class KVCacheSpec:
 
     block_stride_alignment: int | MultipleOf | None = field(default=None, kw_only=True)
     """Required byte alignment between physical blocks, including packed layers.
-    ``MultipleOf(n)``: whole kernel blocks, when blocks are split into kernel
-    blocks of up to ``n`` tokens."""
+    `MultipleOf(n)`: whole kernel blocks, when blocks are split into kernel
+    blocks of up to `n` tokens."""
 
-    is_draft: bool = field(default=False, kw_only=True, compare=False)
-    """Whether a draft model owns this layer; excluded from equality so it never
-    affects grouping."""
+    tokens_per_state: int | Fraction = field(default=-1, kw_only=True)
+    """Tokens covered by one stored state. Ints > 1 compress multiple tokens
+    into one state (DSv4 sparse MLA); fractions < 1 store multiple states per
+    token (Whisper block pooling: `Fraction(1, block_pool_size)`). Not
+    positive: the states do not follow the tokens of a block."""
+
+    page_size_padded: int | None = field(default=None, kw_only=True)
+    """The page size in bytes, if larger than its content."""
 
     def __post_init__(self):
         alignment = self.block_stride_alignment
@@ -223,21 +241,7 @@ class KVCacheSpec:
         return self.copy_with_new_block_size(kernel_block_size).page_size_bytes
 
     @property
-    def prefix_cacheable(self) -> bool:
-        """Whether this spec's group participates in prefix caching."""
-        return True
-
-    @property
-    def prefix_replay_tokens(self) -> int:
-        """DeepSeek-V4.1 only: bounded replay. Currently only for DSV41 SWA."""
-        return 0
-
-    @property
     def num_heads(self) -> int:
-        raise NotImplementedError
-
-    @property
-    def tokens_per_state(self) -> int | Fraction:
         raise NotImplementedError
 
     @property
@@ -245,14 +249,23 @@ class KVCacheSpec:
         raise NotImplementedError
 
     @property
+    def unpadded_page_size_bytes(self) -> int:
+        return self.num_heads * self.num_states * self.state_content_size_bytes
+
+    @property
     def page_size_bytes(self) -> int:
-        """The size of a page with `block_size` tokens in bytes.
+        """The size of a page with `block_size` tokens in bytes."""
+        if self.page_size_padded is not None:
+            assert self.page_size_padded >= self.unpadded_page_size_bytes
+            return self.page_size_padded
+        return self.unpadded_page_size_bytes
 
-        Returns:
-            The page size
-
+    @property
+    def real_page_size_bytes(self) -> int:
+        """Alias of `unpadded_page_size_bytes`
+        TODO(lucas): follow up with TPU backend to see if we can remove this property.
         """
-        raise NotImplementedError
+        return self.unpadded_page_size_bytes
 
     @property
     def num_states(self) -> int:
@@ -263,56 +276,15 @@ class KVCacheSpec:
             return kernel_block_size // self.tokens_per_state
         return 1
 
-    @property
-    def block_table_token_alignment(self) -> int | None:
-        return 128
-
-    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
-        """The maximum possible memory usage of this KV cache in bytes.
-
-        Returns:
-            The KV cache size in bytes
-
-        """
-        raise NotImplementedError
-
-    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
-        """The number of block table entries needed per request, i.e. the row
-        length of the worker-side block table for this cache group.
-
-        Args:
-            vllm_config: The vllm config.
-            max_len: The maximum sequence length to size for, including the
-                encoder length for encoder-decoder models.
-
-        """
-        return cdiv(max_len, self.block_size)
-
     def copy_with_new_block_size(self, block_size: int) -> Self:
         """Create a new KVCacheSpec from self but replacing the block size."""
         return replace(self, block_size=block_size)
 
-    @classmethod
-    def merge(cls, specs: list[Self]) -> Self:
-        """Merge a list of KVCacheSpec objects into a single KVCacheSpec object."""
-        if not all(spec == specs[0] for spec in specs[1:]):
-            raise AssertionError(
-                "All layers in the same KV cache group must be the same."
-            )
-        return copy.deepcopy(specs[0])
-
-    def is_uniform_with_collection(
-        self, kv_cache_specs: dict[str, KVCacheSpec]
-    ) -> bool:
-        """Whether this KVCacheSpec is uniform with all specs of all layers."""
-        uniform_type_base_spec = KVCacheSpecRegistry.get_uniform_type_base_spec(self)
-        assert uniform_type_base_spec is not None, (
-            f"Unsupported KV cache spec type: {type(self)}. "
-            "Please register it using @register_kv_cache_spec decorator."
-        )
-        return all(
-            isinstance(spec, uniform_type_base_spec) for spec in kv_cache_specs.values()
-        )
+    @property
+    def uses_slot_mapping(self) -> bool:
+        """Whether the worker computes a per-token slot mapping for this cache.
+        A cache written at slots that already address its pages takes none."""
+        return True
 
     @property
     def has_layer_views(self) -> bool:
@@ -324,21 +296,144 @@ class KVCacheSpec:
         """
         return True
 
-    @property
-    def uses_slot_mapping(self) -> bool:
-        """Whether the worker computes a per-token slot mapping for this spec.
+    def slice_for_tp_transfer(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
+        """The parts of `cache` that are sharded across TP, by component name
+        (`""` for a spec without components).
 
-        Specs that address their pages themselves (raw storage, ring buffers)
-        take no slot mapping row.
+        `cache` is a rank's `[B, H, N, C]` page view of one layer, real or on
+        the meta device. Dim 1 of each returned view is what TP shards: a rank
+        holds a contiguous run of it, or a copy of all of it. Two ranks of
+        different TP sizes each cut their own views into shards and pair them
+        with `pair_shards`.
         """
-        return True
+        return {"": cache}
+
+
+@dataclass(frozen=True, kw_only=True)
+class ComponentSpec(KVCacheSpec):
+    """A `[H, N, C]` block of bytes, sharded across TP by head: a rank holds a
+    contiguous run of the heads of all ranks, or a copy of the one head."""
+
+    num_heads: int = 1
+    num_kernel_states: int = 1
+    state_content_bytes: int
+    max_tp_shards: int | None = None
+    """Distinct shards this component splits into across TP; consecutive TP
+    ranks hold replicas when TP exceeds this. None: not replicated."""
+
+    def get_num_kernel_states(self, kernel_block_size: int) -> int:
+        return self.num_kernel_states
+
+    @property
+    def state_content_size_bytes(self) -> int:
+        return self.state_content_bytes
+
+
+@dataclass(frozen=True)
+class MultiComponentSpec(KVCacheSpec):
+    """A page made of named components, each with its own spec.
+
+    Planning and allocation see one page. `split` views its components, and
+    TP transfers slice each component with its own spec. The components are
+    back to back in the page: each is its own `[H, N, C]`, stored as the page
+    stores its heads and states and aligned to `component_alignment`. For
+    components K and V of a page with two states:
+
+        | K state 0 | K state 1 | V state 0 | V state 1 |
+
+    A subclass that packs its components another way overrides `split`.
+    """
+
+    component_specs: tuple[tuple[str, KVCacheSpec], ...] = field(
+        default=(), kw_only=True
+    )
+    """The named components, unless a subclass derives `components`."""
+
+    @property
+    def components(self) -> dict[str, KVCacheSpec]:
+        return dict(self.component_specs)
+
+    @property
+    def component_alignment(self) -> int:
+        """Byte alignment of each component within the page."""
+        return 1
+
+    @property
+    def num_heads(self) -> int:
+        return 1
+
+    @property
+    def state_content_size_bytes(self) -> int:
+        return sum(
+            round_up(
+                spec.num_heads * spec.num_states * spec.state_content_size_bytes,
+                self.component_alignment,
+            )
+            for spec in self.components.values()
+        )
+
+    def split(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Byte `[B, H, N, C]` views of the components of `cache`, a byte
+        `[B, H, N, C]` page view of this spec."""
+        assert cache.element_size() == 1, "split takes a byte page view"
+        num_blocks, _, page_states, _ = cache.shape
+        block_stride, head_stride, state_stride, _ = cache.stride()
+        tokens = (
+            page_states * self.tokens_per_state
+            if self.tokens_per_state > 0
+            else self.block_size
+        )
+        # Each component is a dense `[H, N, C]` at its offset in every block,
+        # with its heads and states in the order the page stores its own.
+        layout = (
+            KVCacheLayout.LBHNC if head_stride >= state_stride else KVCacheLayout.LBNHC
+        )
+        views = {}
+        offset = cache.storage_offset()
+        for name, spec in self.components.items():
+            _, heads, states, content = compute_layer_kv_cache_shape_bytes(
+                spec, 1, tokens
+            )
+            _, *strides = compute_layout_strides(
+                spec, 1, 1, layout, tokens, (None, block_stride, None, None, None)
+            )
+            views[name] = view = cache.as_strided(
+                (num_blocks, heads, states, content), strides, offset
+            )
+            offset += round_up(view[0].numel(), self.component_alignment)
+        return views
+
+    def slice_for_tp_transfer(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Each component's views, sliced by its own spec."""
+        return {
+            f"{name}/{sub}".rstrip("/"): view
+            for (name, spec), part in zip(
+                self.components.items(), self.split(cache).values(), strict=True
+            )
+            for sub, view in spec.slice_for_tp_transfer(part).items()
+        }
+
+
+def get_block_table_width(
+    max_num_blocks: int,
+    block_size: int,
+    *,
+    token_alignment: int | None = 128,
+) -> int:
+    """Return the width after optional alignment."""
+    if token_alignment is not None:
+        if token_alignment <= 0:
+            raise ValueError("token_alignment must be positive")
+        block_alignment = token_alignment // math.gcd(token_alignment, block_size)
+        max_num_blocks = cdiv(max_num_blocks, block_alignment) * block_alignment
+    return max_num_blocks
 
 
 def group_kernel_blocks(cache: torch.Tensor, num_blocks: int) -> torch.Tensor:
     """View a kernel-block-granular layer cache with manager blocks as dim 0.
 
     Kernel block splitting subdivides each manager block into uniformly strided
-    kernel blocks, so grouping is a pure view: ``(num_blocks * ratio, ...)``
+    kernel blocks, so grouping is a pure view: `(num_blocks * ratio, ...)`
     """
     if cache.shape[0] == num_blocks:
         return cache
@@ -351,7 +446,7 @@ def compute_layer_kv_cache_shape_bytes(
     num_blocks: int,
     kernel_block_size: int | None = None,
 ) -> tuple[int, ...]:
-    """Return the 4D logical shape ``(B, H, N, C)`` where C is in bytes."""
+    """Return the 4D logical shape `(B, H, N, C)` where C is in bytes."""
     bs = kernel_block_size if kernel_block_size is not None else spec.block_size
     assert spec.block_size % bs == 0, (
         f"Kernel block size {bs} must divide KV cache block size {spec.block_size}."
@@ -373,7 +468,7 @@ def compute_layout_strides(
     kernel_block_size: int | None = None,
     fixed_strides: tuple[int | None, ...] = (None,) * 5,
 ) -> tuple[int, ...]:
-    """Byte strides in logical ``[L, B, H, N, C]`` axis order."""
+    """Byte strides in logical `[L, B, H, N, C]` axis order."""
     assert len(fixed_strides) == 5
     assert all(stride is None or stride > 0 for stride in fixed_strides)
     shape = (
@@ -383,12 +478,14 @@ def compute_layout_strides(
     order = layout.stride_order
     padded_page_size = getattr(spec, "page_size_padded", None)
     if padded_page_size is not None:
-        assert kernel_block_size is None or kernel_block_size == spec.block_size, (
-            "Padded KV pages do not support kernel block splitting."
+        blocks_per_page = shape[_DIM_B] // num_blocks
+        assert padded_page_size % blocks_per_page == 0, (
+            "Padded page size must divide into equal kernel pages."
         )
+        padded_page_size //= blocks_per_page
         page_grid_end = max(order.index(_DIM_L), order.index(_DIM_B)) + 1
         page_grid_shape = tuple(shape[dim] for dim in order[:page_grid_end])
-        assert prod(page_grid_shape) == num_layers * num_blocks, (
+        assert prod(page_grid_shape) == num_layers * shape[_DIM_B], (
             "Page padding requires dimensions outside the page tail to be L, B, "
             f"or singleton; got {layout.name} with shape {shape}."
         )
@@ -412,9 +509,9 @@ def create_kv_cache_views(
     kv_cache_tensor: KVCacheTensor,
     kernel_block_size: int | None = None,
 ) -> list[torch.Tensor]:
-    """View a flat int8 buffer as one 4D ``[B, H, N, C]`` view per layer.
+    """View a flat int8 buffer as one 4D `[B, H, N, C]` view per layer.
 
-    Block ``b`` of layer ``l`` starts at the tensor offset plus its layer and
+    Block `b` of layer `l` starts at the tensor offset plus its layer and
     block stride contributions.
     """
     num_layers = len(kv_cache_tensor.layers)
@@ -425,15 +522,16 @@ def create_kv_cache_views(
     )
     ratio = shape_bytes[0] // num_blocks
     if ratio > 1:
-        # Kernel blocks subdivide a manager block into `ratio` equal pieces, so
-        # they sit a constant stride apart only if a block is one dense page: no
-        # padding at its end, and no other layer's page before the next block.
-        dense_page_size = prod(compute_layer_kv_cache_shape_bytes(spec, 1)[1:])
-        if block_stride != dense_page_size:
+        # Distribute page padding evenly among the kernel blocks. Other
+        # layers must not sit between consecutive pages of this layer.
+        page_size = getattr(spec, "page_size_padded", None) or prod(
+            compute_layer_kv_cache_shape_bytes(spec, 1)[1:]
+        )
+        if block_stride != page_size:
             raise ValueError(
                 f"The resolved KV cache layout ({layout.name}) does not store "
-                "blocks as dense, unpadded pages (block stride "
-                f"{block_stride} != page {dense_page_size}), so a manager "
+                "blocks as contiguous pages (block stride "
+                f"{block_stride} != page {page_size}), so a manager "
                 f"block cannot be split into {ratio} kernel blocks of "
                 f"{kernel_block_size} tokens. Reduce --block-size to "
                 f"{kernel_block_size} or set VLLM_KV_CACHE_LAYOUT to a "
@@ -472,72 +570,32 @@ def create_kv_cache_views(
 
 
 @dataclass(frozen=True, kw_only=True)
-class HiSparseHotSpec(KVCacheSpec):
-    """Ephemeral per-request HiSparse hot-cache allocation."""
+class HiSparsePageSpec(KVCacheSpec):
+    """Raw pages HiSparse lays out itself (hot and device caches)."""
 
     page_size: int
-    blocks_per_request: int
-
-    @property
-    def prefix_cacheable(self) -> bool:
-        return False
 
     @property
     def page_size_bytes(self) -> int:
         return self.page_size
 
-    def get_block_stride_alignment(self) -> int:
-        return math.lcm(self.page_size, super().get_block_stride_alignment())
-
-    @property
-    def block_table_token_alignment(self) -> int | None:
-        return None
-
-    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
-        return self.blocks_per_request * self.page_size
-
-    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
-        return self.blocks_per_request
-
     @property
     def has_layer_views(self) -> bool:
-        return False
-
-    @property
-    def uses_slot_mapping(self) -> bool:
         return False
 
 
 @dataclass(frozen=True, kw_only=True)
-class HiSparseResidentSpec(KVCacheSpec):
-    """Reclaimable GPU-resident pages for host-backed HiSparse KV."""
+class HiSparseHotPageSpec(HiSparsePageSpec):
+    """Hot-cache pages, which kernels read as flat rows."""
 
-    page_size: int
+    def get_block_stride_alignment(self) -> int:
+        from vllm.v1.attention.backend import MultipleOf
 
-    @property
-    def prefix_cacheable(self) -> bool:
-        return False
-
-    @property
-    def page_size_bytes(self) -> int:
-        return self.page_size
-
-    def max_admission_blocks_per_request(
-        self, max_in_flight_tokens: int, max_model_len: int
-    ) -> int:
-        num_tokens = min(max_in_flight_tokens, max_model_len)
-        return cdiv(num_tokens, self.block_size)
-
-    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
-        max_blocks = self.max_admission_blocks_per_request(
-            max_in_flight_tokens=vllm_config.max_in_flight_tokens,
-            max_model_len=vllm_config.model_config.max_model_len,
-        )
-        return max_blocks * self.page_size
-
-    @property
-    def has_layer_views(self) -> bool:
-        return False
+        row_bytes = self.page_size // self.block_size
+        alignment = self.block_stride_alignment
+        if isinstance(alignment, MultipleOf):
+            return math.gcd(alignment.base, self.block_size) * row_bytes
+        return math.lcm(row_bytes, alignment or 1)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -551,21 +609,19 @@ class AttentionSpec(KVCacheSpec):
     dtype: torch.dtype
     head_size_v: int = None  # type: ignore[assignment]
     kv_quant_mode: KVQuantMode = KVQuantMode.NONE
-    page_size_padded: int | None = None
     num_head_slots: int | None = None
-    """H of the logical ``[B, H, N, C]`` page when packing diverges from one
+    """H of the logical `[B, H, N, C]` page when packing diverges from one
     slot per KV head. None means one slot per KV head. Published by the backend.
     """
     state_content_bytes: int | None = None
     """C in bytes when packed; None means dense K/V content."""
-    kv_head_major_slots: bool = False
-    """Whether ``num_head_slots`` slots are grouped by KV head (``H2ND``: head
-    ``h``'s K and V slots are adjacent), so every KV head is one contiguous run
-    of the page and the page re-shards across TP by byte offset."""
+    head_slot_layout: KVHeadSlotLayout = KVHeadSlotLayout.OPAQUE
     tokens_per_state: int | Fraction = 1
-    """Tokens covered by one stored state. Ints > 1 compress multiple tokens
-    into one state (DSv4 sparse MLA); fractions < 1 store multiple states per
-    token (Whisper block pooling: ``Fraction(1, block_pool_size)``)."""
+    cache_role: SparseCacheRole | None = None
+    """Role in a sparse-attention index group; None for dense attention."""
+    topk_buffer_width: int | None = None
+    """Width of the model's sparse top-k indices buffer, including padding."""
+    is_index_group_leader: bool = False
 
     def __post_init__(self):
         super().__post_init__()
@@ -578,6 +634,24 @@ class AttentionSpec(KVCacheSpec):
             return self.num_head_slots
         return self.num_kv_heads
 
+    # NOTE: KV-head placement across TP belongs to a GQA spec subclass; it
+    # moves there (or goes away) with the spec split of RFC #42449 (#61452).
+    def slice_for_tp_transfer(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Expose KV heads on dim 1. Custom slots become [B, H, N, slots, C]."""
+        if self.num_head_slots is None:
+            return {"": cache}
+
+        if self.head_slot_layout == KVHeadSlotLayout.SLOT_MAJOR:
+            blocks, slots, states, _ = cache.shape
+            cache = cache.view(blocks, slots, self.num_kv_heads, states, -1)
+            cache = cache.movedim(_LAYER_DIM_H, _LAYER_DIM_C)
+        else:
+            by_head = self.head_slot_layout == KVHeadSlotLayout.HEAD_MAJOR
+            heads = self.num_kv_heads if by_head else 1
+            cache = cache.unflatten(_LAYER_DIM_H, (heads, -1))
+            cache = cache.movedim(_LAYER_DIM_N, _LAYER_DIM_C)
+        return {"": cache}
+
     @property
     def state_content_size_bytes(self) -> int:
         """Bytes per (head slot, stored state) cell of the page."""
@@ -585,222 +659,23 @@ class AttentionSpec(KVCacheSpec):
             return self.state_content_bytes
         return (self.head_size + self.head_size_v) * get_dtype_size(self.dtype)
 
-    @property
-    def unpadded_page_size_bytes(self) -> int:
-        return self.num_heads * self.num_states * self.state_content_size_bytes
-
-    @property
-    def page_size_bytes(self) -> int:
-        if self.page_size_padded is not None:
-            assert self.page_size_padded >= self.unpadded_page_size_bytes
-            return self.page_size_padded
-        return self.unpadded_page_size_bytes
-
-    @property
-    def real_page_size_bytes(self) -> int:
-        """Alias of ``unpadded_page_size_bytes``
-        TODO(lucas): follow up with TPU backend to see if we can remove this property.
-        """
-        return self.unpadded_page_size_bytes
-
-    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
-        parallel_config = vllm_config.parallel_config
-        kv_shard_count = (
-            parallel_config.decode_context_parallel_size if self.dcp_sharded else 1
-        )
-        return cdiv(max_len, self.block_size * kv_shard_count)
-
 
 @dataclass(frozen=True, kw_only=True)
-class FullAttentionSpec(AttentionSpec):
-    """When hybrid allocator is disabled and the model contains both full
-    attention layers and sliding window attention layers, sliding
-    window attention are regarded as full attention in KV cache manager
-    (blocks are allocated for all tokens), while computed as sliding window
-    attention in model runner.
-    In this case, we use FullAttentionSpec and record the sliding window size.
-    """
-
-    sliding_window: int | None = None
-    """
-    Default to None for not using sliding window attention.
-    """
-    attention_chunk_size: int | None = None
-
-    non_causal: bool = False
-    """
-    Whether the layer attends non-causally (e.g. Prefix LM). Carried on the
-    spec so the engine core, which collects specs from all workers before the
-    scheduler is built, can adjust scheduling policy (chunked prefill / prefix
-    caching) regardless of tensor-parallel layout. It does not affect the KV
-    cache layout itself.
-    """
-
-    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
-        max_model_len = vllm_config.model_config.max_model_len
-        dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
-        if self.dcp_sharded and dcp_world_size > 1:
-            max_model_len = cdiv(max_model_len, dcp_world_size)
-        return cdiv(max_model_len, self.block_size) * self.page_size_bytes
-
-    @classmethod
-    def merge_window_sizes(cls, window_sizes: set[int]) -> int | None:
-        if len(window_sizes) == 0:
-            return None
-        elif len(window_sizes) == 1:
-            return window_sizes.pop()
-        else:
-            raise ValueError(
-                "All attention layers in the same KV cache group must have the "
-                "same window size."
-            )
-
-    @classmethod
-    def merge(cls, specs: list[Self]) -> Self:
-        """Merge a list of FullAttentionSpec objects into a single
-        FullAttentionSpec object.
-        """
-        assert all(isinstance(spec, FullAttentionSpec) for spec in specs), (
-            "All attention layers in the same KV cache group must be FullAttentionSpec."
-        )
-
-        sliding_window = set(
-            spec.sliding_window for spec in specs if spec.sliding_window is not None
-        )
-        attention_chunk_size = set(
-            spec.attention_chunk_size
-            for spec in specs
-            if spec.attention_chunk_size is not None
-        )
-        assert not any(isinstance(spec, MLAAttentionSpec) for spec in specs), (
-            "MLAAttentionSpec should be merged in MLAAttentionSpec.merge"
-        )
-        merged_spec = cls(
-            block_size=specs[0].block_size,
-            block_stride_alignment=specs[0].block_stride_alignment,
-            num_kv_heads=specs[0].num_kv_heads,
-            head_size=specs[0].head_size,
-            head_size_v=specs[0].head_size_v,
-            dtype=specs[0].dtype,
-            kv_quant_mode=specs[0].kv_quant_mode,
-            dcp_sharded=specs[0].dcp_sharded,
-            max_tp_shards=specs[0].max_tp_shards,
-            page_size_padded=specs[0].page_size_padded,
-            num_head_slots=specs[0].num_head_slots,
-            state_content_bytes=specs[0].state_content_bytes,
-            kv_head_major_slots=specs[0].kv_head_major_slots,
-            tokens_per_state=specs[0].tokens_per_state,
-            sliding_window=cls.merge_window_sizes(sliding_window),
-            attention_chunk_size=cls.merge_window_sizes(attention_chunk_size),
-            # If any layer in the group is non-causal, treat the group as
-            # non-causal so the engine core disables incompatible scheduling.
-            non_causal=any(spec.non_causal for spec in specs),
-        )
-        for spec in specs:
-            for f in fields(AttentionSpec):
-                if not f.compare:
-                    continue
-                assert getattr(spec, f.name) == getattr(merged_spec, f.name), (
-                    "All attention layers in the same KV cache group must have "
-                    "the same attention spec."
-                )
-        assert (merged_spec.sliding_window is not None) + (
-            merged_spec.attention_chunk_size is not None
-        ) <= 1, (
-            "Model with both sliding window layers and chunked local attention "
-            "layers is not supported."
-        )
-        return merged_spec
-
-
-def _apply_alignment_padding(spec: MLAAttentionSpec | SlidingWindowMLASpec):
-    if spec.alignment is None:
-        return
-    actual_page_size = spec.real_page_size_bytes
-    padded_page_size = round_up(actual_page_size, spec.alignment)
-    if padded_page_size != actual_page_size:
-        object.__setattr__(spec, "page_size_padded", padded_page_size)
-
-
-@dataclass(frozen=True, kw_only=True)
-class MLAAttentionSpec(FullAttentionSpec):
+class MLAAttentionSpec(AttentionSpec):
     # TODO(Lucas/Chen): less hacky way to do this
     cache_dtype_str: str | None = None
-    topk_buffer_width: int | None = None
-    """Width of the model's sparse top-k indices buffer, including padding."""
     # DeepseekV4 only fields. Non-DeepseekV4 MLA models leave these at defaults.
     alignment: int | None = None  # Default to None for no padding.
     model_version: str | None = None
-    cache_role: SparseCacheRole = SparseCacheRole.SPARSE
-    is_index_group_leader: bool = False
-    # Group capability enabled when any member flattens a non-causal query block
-    # into decode rows. Runtime metadata still selects causal vs. non-causal mode.
-    non_causal_multi_token_decode: bool = False
     # MLA stores a single latent vector per state; there is no separate V.
     head_size_v: int = 0
 
     def __post_init__(self):
         super().__post_init__()
-        _apply_alignment_padding(self)
-
-    @classmethod
-    def merge(cls, specs: list[Self]) -> Self:
-        assert all(isinstance(spec, MLAAttentionSpec) for spec in specs), (
-            "All attention layers in the same KV cache group must be MLAAttentionSpec."
-        )
-        cache_dtype_str_set = set(spec.cache_dtype_str for spec in specs)
-        topk_buffer_width_set = {spec.topk_buffer_width for spec in specs}
-        tokens_per_state_set = set(spec.tokens_per_state for spec in specs)
-        model_version_set = set(spec.model_version for spec in specs)
-        cache_role_set = {spec.cache_role for spec in specs}
-        index_group_leader_set = {spec.is_index_group_leader for spec in specs}
-        block_stride_alignment_set = {spec.block_stride_alignment for spec in specs}
-        assert (
-            len(cache_dtype_str_set) == 1
-            and len(topk_buffer_width_set) == 1
-            and len(tokens_per_state_set) == 1
-            and len(model_version_set) == 1
-            and len(cache_role_set) == 1
-            and len(index_group_leader_set) == 1
-            and len(block_stride_alignment_set) == 1
-        ), (
-            "All attention layers in the same KV cache group must use the same "
-            "quantization method, top-k buffer width, tokens per state, "
-            "model version, cache role, "
-            "index-sharing role, and block stride alignment."
-        )
-        merged_spec = cls(
-            block_size=specs[0].block_size,
-            num_kv_heads=specs[0].num_kv_heads,
-            head_size=specs[0].head_size,
-            dtype=specs[0].dtype,
-            kv_quant_mode=specs[0].kv_quant_mode,
-            dcp_sharded=specs[0].dcp_sharded,
-            max_tp_shards=specs[0].max_tp_shards,
-            page_size_padded=specs[0].page_size_padded,
-            num_head_slots=specs[0].num_head_slots,
-            state_content_bytes=specs[0].state_content_bytes,
-            kv_head_major_slots=specs[0].kv_head_major_slots,
-            cache_dtype_str=cache_dtype_str_set.pop(),
-            topk_buffer_width=topk_buffer_width_set.pop(),
-            tokens_per_state=tokens_per_state_set.pop(),
-            model_version=model_version_set.pop(),
-            cache_role=cache_role_set.pop(),
-            is_index_group_leader=index_group_leader_set.pop(),
-            block_stride_alignment=block_stride_alignment_set.pop(),
-            non_causal_multi_token_decode=any(
-                spec.non_causal_multi_token_decode for spec in specs
-            ),
-        )
-        for spec in specs:
-            for f in fields(AttentionSpec):
-                if not f.compare:
-                    continue
-                assert getattr(spec, f.name) == getattr(merged_spec, f.name), (
-                    "All attention layers in the same KV cache group must have "
-                    "the same attention spec."
-                )
-        return merged_spec
+        if self.alignment is not None:
+            padded = round_up(self.real_page_size_bytes, self.alignment)
+            if padded != self.real_page_size_bytes:
+                object.__setattr__(self, "page_size_padded", padded)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -810,388 +685,49 @@ class HiddenStateCacheSpec(MLAAttentionSpec):
     pass
 
 
-@dataclass(frozen=True, kw_only=True)
-class RSWASpec(FullAttentionSpec):
-    """KV cache spec for Reference Sliding Window Attention (R-SWA).
-
-    Prefill (image + text prompt) tokens are always globally visible.
-    Only the last ``rswa_window`` generated tokens are kept in the KV cache;
-    gap blocks (between the prefill tail and the current decode window) are
-    evicted during each decode step to bound memory at
-    O(prefix_blocks + window_blocks).
-    """
-
-    rswa_window: int
-
-    @classmethod
-    def merge(cls, specs: list[RSWASpec]) -> RSWASpec:
-        assert all(isinstance(spec, RSWASpec) for spec in specs), (
-            "All attention layers in the same KV cache group must be RSWASpec."
-        )
-        rswa_windows = {spec.rswa_window for spec in specs}
-        assert len(rswa_windows) == 1, (
-            f"All R-SWA layers must share the same rswa_window, got {rswa_windows}"
-        )
-        # Delegate common field merging to the parent, then reattach rswa_window.
-        base = FullAttentionSpec.merge(specs)  # type: ignore[arg-type]
-        return cls(
-            block_size=base.block_size,
-            block_stride_alignment=base.block_stride_alignment,
-            num_kv_heads=base.num_kv_heads,
-            head_size=base.head_size,
-            head_size_v=base.head_size_v,
-            dtype=base.dtype,
-            kv_quant_mode=base.kv_quant_mode,
-            dcp_sharded=base.dcp_sharded,
-            max_tp_shards=base.max_tp_shards,
-            page_size_padded=base.page_size_padded,
-            num_head_slots=base.num_head_slots,
-            state_content_bytes=base.state_content_bytes,
-            kv_head_major_slots=base.kv_head_major_slots,
-            tokens_per_state=base.tokens_per_state,
-            sliding_window=base.sliding_window,
-            attention_chunk_size=base.attention_chunk_size,
-            non_causal=base.non_causal,
-            rswa_window=rswa_windows.pop(),
-        )
-
-
-@dataclass(frozen=True, kw_only=True)
-class ChunkedLocalAttentionSpec(AttentionSpec):
-    attention_chunk_size: int
-
-    def max_admission_blocks_per_request(
-        self, max_in_flight_tokens: int, max_model_len: int
-    ) -> int:
-        """Per-request admission cap, in blocks.
-
-        Single source of truth for both startup pool sizing
-        (`max_memory_usage_bytes`) and the runtime admission gate, so requests
-        admitted by startup can also be admitted at runtime.
-
-        `max_in_flight_tokens` is the max tokens scheduled but not yet settled
-        (one batch per concurrent step); see `VllmConfig.max_in_flight_tokens`.
-        """
-        # During chunked prefill, we hold KV for at most one chunk window plus
-        # the in-flight tokens, since frees happen on the processed-token basis.
-        num_tokens = min(
-            self.attention_chunk_size + max_in_flight_tokens, max_model_len
-        )
-        return cdiv(num_tokens, self.block_size)
-
-    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
-        max_blocks = self.max_admission_blocks_per_request(
-            max_in_flight_tokens=vllm_config.max_in_flight_tokens,
-            max_model_len=vllm_config.model_config.max_model_len,
-        )
-        return max_blocks * self.page_size_bytes
-
-    def is_uniform_with_collection(
-        self, kv_cache_specs: dict[str, KVCacheSpec]
-    ) -> bool:
-        return all(
-            isinstance(spec, ChunkedLocalAttentionSpec)
-            and spec.attention_chunk_size == self.attention_chunk_size
-            for spec in kv_cache_specs.values()
-        )
-
-
-@dataclass(frozen=True, kw_only=True)
-class SlidingWindowSpec(AttentionSpec):
-    sliding_window: int
-    # The trailing edge of the window is extended by ``extra_retained_tokens``
-    # so that those extra trailing tokens' blocks are retained (but not
-    # attended). This is needed for multi-module spec decoding which can
-    # re-prefill the last num_spec_prefill_tokens - 1 tokens from the end
-    # of the sequence, and thus needs to delay freeing/caching of blocks.
-    extra_retained_tokens: int = 0
-
-    @property
-    def num_retained_tokens(self) -> int:
-        """Tokens below a request's first scheduled position that must stay
-        readable. The worker nulls a step's block-table entries wholly below
-        that many tokens.
-        """
-        return self.sliding_window - 1 + self.extra_retained_tokens
-
-    def max_admission_blocks_per_request(
-        self, max_in_flight_tokens: int, max_model_len: int
-    ) -> int:
-        """Per-request admission cap, in blocks.
-
-        Single source of truth for both startup pool sizing
-        (`max_memory_usage_bytes`) and the runtime admission gate. Per-request
-        real-held blocks plateau at this bound because
-        `SlidingWindowManager.remove_skipped_blocks` runs from `allocate_slots`
-        before each chunk's `get_num_blocks_to_allocate`.
-
-        `max_in_flight_tokens` is the max tokens scheduled but not yet settled
-        (one batch per concurrent step); see `VllmConfig.max_in_flight_tokens`.
-        """
-        # During chunked prefill, we hold KV for the last `sliding_window-1`
-        # computed tokens plus the in-flight tokens (frees happen on the
-        # processed-token basis); never more than `max_model_len`. An additional
-        # `extra_retained_tokens` trailing tokens are kept alive below the
-        # window for multi-module spec decoding, and must be accounted here too.
-        num_tokens = min(
-            self.sliding_window - 1 + self.extra_retained_tokens + max_in_flight_tokens,
-            max_model_len,
-        )
-        # +1 because the sliding window may not start from the beginning of
-        # the block. E.g. block size 4 and num_token 4 needs two blocks
-        # [XXCD][EF] to store the 6-token window [CDEF].
-        return cdiv(num_tokens, self.block_size) + 1
-
-    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
-        assert (
-            not self.dcp_sharded
-            or vllm_config.parallel_config.decode_context_parallel_size == 1
-        ), "DCP not support sliding window."
-        max_blocks = self.max_admission_blocks_per_request(
-            max_in_flight_tokens=vllm_config.max_in_flight_tokens,
-            max_model_len=vllm_config.model_config.max_model_len,
-        )
-        return max_blocks * self.page_size_bytes
-
-    def is_uniform_with_collection(
-        self, kv_cache_specs: dict[str, KVCacheSpec]
-    ) -> bool:
-        return all(
-            isinstance(spec, SlidingWindowSpec)
-            and spec.sliding_window == self.sliding_window
-            for spec in kv_cache_specs.values()
-        )
-
-
-@dataclass(frozen=True, kw_only=True)
-class CircularBufferSpec(AttentionSpec):
-    """One block per request holding the raw keys of the token group that
-    is still being compressed.
-
-    ``block_size`` is the ring capacity. It must exceed the compression ratio
-    by the speculative lookahead: a speculative step stores all of its rows,
-    drafts included, before acceptance is known, while the next step still
-    reads the open group's committed keys from the ring.
-    """
-
-    @property
-    def block_table_token_alignment(self) -> int | None:
-        return None
-
-    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
-        # The ring occupies one block per request for its whole lifetime.
-        del vllm_config
-        return self.page_size_bytes
-
-    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
-        del vllm_config, max_len
-        return 1
-
-    def is_uniform_with_collection(
-        self, kv_cache_specs: dict[str, KVCacheSpec]
-    ) -> bool:
-        return all(
-            isinstance(spec, CircularBufferSpec) for spec in kv_cache_specs.values()
-        )
-
-    @property
-    def prefix_cacheable(self) -> bool:
-        return False
-
-    @property
-    def uses_slot_mapping(self) -> bool:
-        return False
-
-
-@dataclass(frozen=True, kw_only=True)
-class SlidingWindowMLASpec(SlidingWindowSpec):
-    """Sliding window attention with MLA cache format."""
-
-    cache_dtype_str: str | None = None
-    # DeepseekV4-only: see MLAAttentionSpec.model_version.
-    alignment: int | None = None  # Default to None for no padding.
-    model_version: str | None = None
-    bounded_replay: bool = False
-
-    # MLA stores a single latent vector per state; there is no separate V.
-    head_size_v: int = 0
-
-    def __post_init__(self):
-        assert self.model_version in (None, "deepseek_v4"), (
-            f"Unsupported model version: {self.model_version}"
-        )
-        super().__post_init__()
-        _apply_alignment_padding(self)
-
-    @property
-    def prefix_cacheable(self) -> bool:
-        return not self.bounded_replay
-
-    @property
-    def prefix_replay_tokens(self) -> int:
-        return self.sliding_window if self.bounded_replay else 0
-
-    @classmethod
-    def merge(cls, specs: list[Self]) -> Self:
-        assert all(isinstance(spec, SlidingWindowMLASpec) for spec in specs), (
-            "All attention layers in the same KV cache group must be "
-            "SlidingWindowMLASpec."
-        )
-        cache_dtype_str_set = set(spec.cache_dtype_str for spec in specs)
-        tokens_per_state_set = set(spec.tokens_per_state for spec in specs)
-        model_version_set = set(spec.model_version for spec in specs)
-        sliding_window_set = set(spec.sliding_window for spec in specs)
-        extra_retained_set = set(spec.extra_retained_tokens for spec in specs)
-        bounded_replay_set = set(spec.bounded_replay for spec in specs)
-        block_stride_alignment_set = {spec.block_stride_alignment for spec in specs}
-        assert len({spec.dcp_sharded for spec in specs}) == 1
-        assert len({spec.max_tp_shards for spec in specs}) == 1
-        assert (
-            len(cache_dtype_str_set) == 1
-            and len(tokens_per_state_set) == 1
-            and len(model_version_set) == 1
-            and len(sliding_window_set) == 1
-            and len(extra_retained_set) == 1
-            and len(bounded_replay_set) == 1
-            and len(block_stride_alignment_set) == 1
-        ), (
-            "All attention layers in the same KV cache group must use the same "
-            "quantization method, tokens per state, model version, sliding "
-            "window size, retained token count, and replay policy."
-        )
-        return cls(
-            block_size=specs[0].block_size,
-            block_stride_alignment=block_stride_alignment_set.pop(),
-            num_kv_heads=specs[0].num_kv_heads,
-            head_size=specs[0].head_size,
-            dtype=specs[0].dtype,
-            dcp_sharded=specs[0].dcp_sharded,
-            max_tp_shards=specs[0].max_tp_shards,
-            kv_quant_mode=specs[0].kv_quant_mode,
-            page_size_padded=specs[0].page_size_padded,
-            num_head_slots=specs[0].num_head_slots,
-            state_content_bytes=specs[0].state_content_bytes,
-            kv_head_major_slots=specs[0].kv_head_major_slots,
-            sliding_window=sliding_window_set.pop(),
-            extra_retained_tokens=extra_retained_set.pop(),
-            cache_dtype_str=cache_dtype_str_set.pop(),
-            tokens_per_state=tokens_per_state_set.pop(),
-            model_version=model_version_set.pop(),
-            bounded_replay=bounded_replay_set.pop(),
-        )
-
-    def is_uniform_with_collection(
-        self, kv_cache_specs: dict[str, KVCacheSpec]
-    ) -> bool:
-        return all(
-            isinstance(spec, SlidingWindowMLASpec)
-            and spec.sliding_window == self.sliding_window
-            and spec.bounded_replay == self.bounded_replay
-            for spec in kv_cache_specs.values()
-        )
-
-
 @dataclass(frozen=True)
-class MambaSpec(KVCacheSpec):
+class MambaSpec(MultiComponentSpec):
     shapes: tuple[tuple[int, ...], ...]
     dtypes: tuple[torch.dtype, ...]
-    state_alignment: int = 1
-    """Byte alignment of each state within a page."""
-    page_size_padded: int | None = None
     mamba_type: MambaAttentionBackendEnum = MambaAttentionBackendEnum.MAMBA2
-    mamba_cache_mode: str = "none"
-    num_speculative_blocks: int = 0
-    num_prefill_checkpoint_blocks: int = 0
-    prefill_checkpoint_alignment: int | None = None
-    num_heads: int = 1
-    tokens_per_state: int = -1
     # False: the state is sharded across TP ranks (e.g. GDN). True: every TP
     # rank holds the full state (e.g. the replicated PLE conv state).
     tp_replicated: bool = False
 
-    def __post_init__(self):
-        super().__post_init__()
-        if self.page_size_padded is not None:
-            assert self.page_size_padded % self.state_alignment == 0, (
-                "page_size_padded must be aligned to state_alignment"
+    @property
+    def components(self) -> dict[str, KVCacheSpec]:
+        """The states (e.g. conv, temporal) as the layer declared them, or
+        else each whole, by index: sharded across TP in a way unknown here."""
+        return super().components or {
+            str(i): ComponentSpec(
+                block_size=self.block_size,
+                state_content_bytes=prod(shape) * get_dtype_size(dtype),
             )
+            for i, (shape, dtype) in enumerate(zip(self.shapes, self.dtypes))
+        }
 
-    @property
-    def state_content_size_bytes(self) -> int:
-        return sum(
-            round_up(prod(shape) * get_dtype_size(dtype), self.state_alignment)
-            for (shape, dtype) in zip(self.shapes, self.dtypes)
-        )
-
-    @property
-    def real_page_size_bytes(self) -> int:
-        return self.state_content_size_bytes
-
-    @property
-    def page_size_bytes(self) -> int:
-        page_size = self.state_content_size_bytes
-        if self.page_size_padded is not None:
-            assert self.page_size_padded >= page_size
-            return self.page_size_padded
-        return page_size
-
-    @property
-    def block_table_token_alignment(self) -> int | None:
-        return None
-
-    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
-        if vllm_config.cache_config.mamba_cache_mode == "align":
-            return self.page_size_bytes * (
-                2 + self.num_speculative_blocks + self.num_prefill_checkpoint_blocks
+    def split_states(self, cache: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """`[B, *shape]` views of the states (e.g. conv, temporal) of `cache`,
+        a byte `[B, 1, 1, C]` page view of this spec."""
+        return tuple(
+            view.view(len(view), -1).view(dtype).view(-1, *shape)
+            for view, shape, dtype in zip(
+                self.split(cache).values(), self.shapes, self.dtypes, strict=True
             )
-        else:
-            return self.page_size_bytes * (1 + self.num_speculative_blocks)
-
-    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
-        # Mamba state is replicated across DCP/PCP ranks, never sharded, so
-        # no CP scaling applies.
-        if vllm_config.cache_config.mamba_cache_mode == "align":
-            # Block table rows are position-indexed over the full sequence
-            # even though only 2 + num_speculative_blocks state blocks are
-            # resident at a time (earlier states are nulled out by
-            # remove_skipped_blocks), so the row length must cover max_len
-            # rather than max_memory_usage_bytes.
-            return cdiv(max_len, self.block_size) + self.num_speculative_blocks
-        return cdiv(self.max_memory_usage_bytes(vllm_config), self.page_size_bytes)
-
-    def is_uniform_with_collection(
-        self, kv_cache_specs: dict[str, KVCacheSpec]
-    ) -> bool:
-        return all(
-            isinstance(spec, MambaSpec)
-            and spec.num_speculative_blocks == self.num_speculative_blocks
-            and spec.num_prefill_checkpoint_blocks == self.num_prefill_checkpoint_blocks
-            and spec.prefill_checkpoint_alignment == self.prefill_checkpoint_alignment
-            and spec.page_size_bytes == self.page_size_bytes
-            and spec.state_alignment == self.state_alignment
-            and spec.tp_replicated == self.tp_replicated
-            for spec in kv_cache_specs.values()
         )
 
 
-def get_mamba_prefill_checkpoint_position(
+def get_reusable_prefix_length(
     num_tokens: int,
-    hash_block_size: int,
-    drop_eagle_block: bool,
-    num_hash_lookahead_tokens: int = 0,
+    num_hash_lookahead_tokens: int,
+    alignment_tokens: int = 1,
 ) -> int:
-    """Return the reusable Mamba checkpoint boundary for a prefill."""
-    # Leave tokens for logits recomputation and the checkpoint's hash.
-    # EAGLE's block drop already leaves tokens to recompute.
-    proof_limit = (
-        num_tokens
-        if drop_eagle_block
-        else num_tokens - max(1, num_hash_lookahead_tokens)
-    )
-    checkpoint_position = proof_limit // hash_block_size * hash_block_size
-    if drop_eagle_block:
-        checkpoint_position -= hash_block_size
-    return max(checkpoint_position, 0)
+    """Bound prefix reuse by known tokens, reserving logits and hash lookahead.
+
+    This does not establish that the corresponding KV has been computed or cached.
+    """
+    token_limit = max(0, num_tokens - max(1, num_hash_lookahead_tokens))
+    return token_limit // alignment_tokens * alignment_tokens
 
 
 def is_mamba_prefill_checkpoint_valid(
@@ -1199,7 +735,6 @@ def is_mamba_prefill_checkpoint_valid(
     query_end: int,
     checkpoint_position: int,
     hash_block_size: int,
-    mamba_block_size: int,
     checkpoint_alignment: int | None,
 ) -> bool:
     """Whether a backend can export the checkpoint in this query."""
@@ -1207,290 +742,25 @@ def is_mamba_prefill_checkpoint_valid(
         return False
     assert checkpoint_alignment > 0
 
-    initial_state_col = (query_start - 1) // mamba_block_size
-    checkpoint_col = cdiv(query_end, mamba_block_size) - 2
     return (
         query_start % hash_block_size == 0
-        and checkpoint_col > initial_state_col
         and query_start + hash_block_size <= checkpoint_position
-        and query_start < checkpoint_position < query_end
+        and checkpoint_position < query_end
         and (checkpoint_position - query_start) % checkpoint_alignment == 0
     )
 
 
-@dataclass(frozen=True)
-class EncoderOnlyAttentionSpec(AttentionSpec):
-    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
-        # Encoder-only layers do not need KV cache
-        return 0
-
-
-@dataclass(frozen=True)
-class CrossAttentionSpec(AttentionSpec):
-    """KV cache spec for cross-attention layers in encoder-decoder models."""
-
-    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
-        # For cross-attention, we need to cache encoder states
-        # Get encoder length (e.g., 1500 for Whisper).
-        max_encoder_len = vllm_config.scheduler_config.max_num_encoder_input_tokens
-        return cdiv(max_encoder_len, self.block_size) * self.page_size_bytes
-
-
-@dataclass(frozen=True)
-class SinkFullAttentionSpec(FullAttentionSpec):
-    sink_len: int | None = None
-
-    @classmethod
-    def merge(cls, specs: list[Self]) -> Self:
-        """Merge a list of FullAttentionSpec objects into a single
-        FullAttentionSpec object.
-        """
-        assert all(isinstance(spec, FullAttentionSpec) for spec in specs), (
-            "All attention layers in the same KV cache group must be FullAttentionSpec."
-        )
-
-        sliding_window = set(
-            spec.sliding_window for spec in specs if spec.sliding_window is not None
-        )
-        attention_chunk_size = set(
-            spec.attention_chunk_size
-            for spec in specs
-            if spec.attention_chunk_size is not None
-        )
-        assert not any(isinstance(spec, MLAAttentionSpec) for spec in specs), (
-            "MLAAttentionSpec should be merged in MLAAttentionSpec.merge"
-        )
-        merged_spec = cls(
-            block_size=specs[0].block_size,
-            num_kv_heads=specs[0].num_kv_heads,
-            head_size=specs[0].head_size,
-            head_size_v=specs[0].head_size_v,
-            sink_len=specs[0].sink_len,
-            block_stride_alignment=specs[0].block_stride_alignment,
-            dtype=specs[0].dtype,
-            kv_quant_mode=specs[0].kv_quant_mode,
-            dcp_sharded=specs[0].dcp_sharded,
-            max_tp_shards=specs[0].max_tp_shards,
-            page_size_padded=specs[0].page_size_padded,
-            num_head_slots=specs[0].num_head_slots,
-            state_content_bytes=specs[0].state_content_bytes,
-            kv_head_major_slots=specs[0].kv_head_major_slots,
-            sliding_window=cls.merge_window_sizes(sliding_window),
-            attention_chunk_size=cls.merge_window_sizes(attention_chunk_size),
-            non_causal=any(spec.non_causal for spec in specs),
-        )
-        for spec in specs:
-            for f in fields(AttentionSpec):
-                if not f.compare:
-                    continue
-                assert getattr(spec, f.name) == getattr(merged_spec, f.name), (
-                    "All attention layers in the same KV cache group must have "
-                    "the same attention spec."
-                )
-        assert (merged_spec.sliding_window is not None) + (
-            merged_spec.attention_chunk_size is not None
-        ) <= 1, (
-            "Model with both sliding window layers and chunked local attention "
-            "layers is not supported."
-        )
-        return merged_spec
-
-
-@dataclass(frozen=True)
-class UniformTypeKVCacheSpecs(KVCacheSpec):
-    """A KV cache spec for multiple layers with the same type of attention. Here,
-    same types means always need the same number of token slots. For example,
-    sliding window attentions with different window sizes are not the same type
-    and should not be merged into one UniformTypeKVCacheSpecs.
-    """
-
-    kv_cache_specs: dict[str, KVCacheSpec]
-
-    def __post_init__(self):
-        super().__post_init__()
-        if self.kv_cache_specs:
-            object.__setattr__(self, "dcp_sharded", self.first_spec.dcp_sharded)
-
-    @property
-    def prefix_cacheable(self) -> bool:
-        return all(spec.prefix_cacheable for spec in self.kv_cache_specs.values())
-
-    @property
-    def prefix_replay_tokens(self) -> int:
-        return max(spec.prefix_replay_tokens for spec in self.kv_cache_specs.values())
-
-    @property
-    def first_spec(self) -> KVCacheSpec:
-        """Return the first spec in the group."""
-        return next(iter(self.kv_cache_specs.values()))
-
-    @property
-    def page_size_bytes(self) -> int:
-        return sum(spec.page_size_bytes for spec in self.kv_cache_specs.values())
-
-    @property
-    def block_table_token_alignment(self) -> int | None:
-        return self.first_spec.block_table_token_alignment
-
-    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
-        max_num_pages = max(
-            cdiv(spec.max_memory_usage_bytes(vllm_config), spec.page_size_bytes)
-            for spec in self.kv_cache_specs.values()
-        )
-        return max_num_pages * self.page_size_bytes
-
-    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
-        # Metadata builders are constructed from the per-layer spec, so the base
-        # cdiv(max_len, block_size) would drop its DCP sharding and size the
-        # block table wider than those builders expect.
-        widths = {
-            spec.max_num_blocks_per_req(vllm_config, max_len)
-            for spec in self.kv_cache_specs.values()
-        }
-        assert len(widths) == 1, (
-            "All layers in the same KV cache group must need the same number "
-            f"of block table entries, got {sorted(widths)}."
-        )
-        return next(iter(widths))
-
-    @classmethod
-    def is_uniform_type(cls, kv_cache_specs: dict[str, KVCacheSpec]) -> bool:
-        """Whether all layers have the same type of KV cache spec.
-
-        Uses the registry to determine grouping base classes, so custom specs
-        that inherit from FullAttentionSpec are treated as full attention.
-        """
-        block_sizes = set(spec.block_size for spec in kv_cache_specs.values())
-        if len(block_sizes) > 1:
-            # Different block sizes, not uniform.
-            return False
-        if len({spec.dcp_sharded for spec in kv_cache_specs.values()}) > 1:
-            return False
-        first_spec = next(iter(kv_cache_specs.values()))
-        return first_spec.is_uniform_with_collection(kv_cache_specs)
-
-    @classmethod
-    def from_specs(cls, kv_cache_specs: dict[str, KVCacheSpec]) -> Self | None:
-        """Return a SameTypeKVCacheSpecs object if all layers have the same type
-        of KV cache spec. Return None if not.
-        """
-        if cls.is_uniform_type(kv_cache_specs):
-            block_size = next(iter(kv_cache_specs.values())).block_size
-            return cls(block_size=block_size, kv_cache_specs=kv_cache_specs)
-        else:
-            return None
-
-    def get_max_layers_per_page_size(self) -> int:
-        """Max number of layers sharing a page size. For a balanced bucket
-        this equals the number of repetitions of the layer pattern."""
-        return Counter(
-            spec.page_size_bytes for spec in self.kv_cache_specs.values()
-        ).most_common(1)[0][1]
-
-    def max_memory_usage_pages(self, vllm_config: VllmConfig) -> int:
-        return max(
-            cdiv(spec.max_memory_usage_bytes(vllm_config), spec.page_size_bytes)
-            for spec in self.kv_cache_specs.values()
-        )
-
-    @property
-    def uses_slot_mapping(self) -> bool:
-        return self.first_spec.uses_slot_mapping
-
-
-def iter_layer_specs(kv_cache_spec: KVCacheSpec) -> Collection[KVCacheSpec]:
-    """The per-layer specs a KV cache group spec covers.
-
-    ``UniformTypeKVCacheSpecs`` groups keep one spec per layer; every other
-    spec describes its group on its own. Returns the layer specs either way so
-    callers do not have to special-case the wrapper.
-    """
-    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
-        return kv_cache_spec.kv_cache_specs.values()
-    return (kv_cache_spec,)
-
-
-def is_full_attention_spec(kv_cache_spec: KVCacheSpec) -> bool:
-    """Whether a KV cache group spec is (or wraps) full attention.
-
-    ``UniformTypeKVCacheSpecs`` is not itself a ``FullAttentionSpec``, so a bare
-    isinstance check misses groups that carry the wrapper -- DeepSeek-V4's MLA
-    layers, or any model taking the ``UniformTypeKVCacheSpecs.from_specs`` path.
-
-    Every layer must be full attention: a group holding a recycling
-    (sliding-window) layer has no stable slot layout, so callers that key data
-    by slot cannot use it.
-    """
-    layer_specs = iter_layer_specs(kv_cache_spec)
-    return len(layer_specs) > 0 and all(
-        isinstance(spec, FullAttentionSpec) for spec in layer_specs
-    )
-
-
-def get_kv_cache_spec_kind(kv_cache_spec: KVCacheSpec) -> KVCacheSpecKind:
-    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
-        inner_kinds = {
-            get_kv_cache_spec_kind(spec)
-            for spec in kv_cache_spec.kv_cache_specs.values()
-        }
-        if len(inner_kinds) == 1:
-            return next(iter(inner_kinds))
-        # A group is only formed when all members share one registered
-        # uniform_type_base_spec, so UNKNOWN would discard what the merge
-        # already established.
-        base_specs = {
-            KVCacheSpecRegistry.get_uniform_type_base_spec(spec)
-            for spec in kv_cache_spec.kv_cache_specs.values()
-        }
-        if len(base_specs) == 1 and next(iter(base_specs)) is FullAttentionSpec:
-            return KVCacheSpecKind.FULL_ATTENTION
-        return KVCacheSpecKind.UNKNOWN
-    # Keep subclass checks before base classes so specialized specs keep their
-    # more precise kind.
-    if isinstance(kv_cache_spec, SlidingWindowMLASpec):
-        return KVCacheSpecKind.SLIDING_WINDOW_MLA
-    if isinstance(kv_cache_spec, MLAAttentionSpec):
-        return KVCacheSpecKind.MLA_ATTENTION
-    if isinstance(kv_cache_spec, SinkFullAttentionSpec):
-        return KVCacheSpecKind.SINK_FULL_ATTENTION
-    if isinstance(kv_cache_spec, FullAttentionSpec):
-        return KVCacheSpecKind.FULL_ATTENTION
-    if isinstance(kv_cache_spec, ChunkedLocalAttentionSpec):
-        return KVCacheSpecKind.CHUNKED_LOCAL_ATTENTION
-    if isinstance(kv_cache_spec, SlidingWindowSpec):
-        return KVCacheSpecKind.SLIDING_WINDOW
-    if isinstance(kv_cache_spec, MambaSpec):
-        return KVCacheSpecKind.MAMBA
-    if isinstance(kv_cache_spec, EncoderOnlyAttentionSpec):
-        return KVCacheSpecKind.ENCODER_ONLY_ATTENTION
-    if isinstance(kv_cache_spec, CrossAttentionSpec):
-        return KVCacheSpecKind.CROSS_ATTENTION
-    return KVCacheSpecKind.UNKNOWN
-
-
-def get_kv_cache_spec_sliding_window(kv_cache_spec: KVCacheSpec) -> int | None:
-    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
-        inner_windows = {
-            get_kv_cache_spec_sliding_window(spec)
-            for spec in kv_cache_spec.kv_cache_specs.values()
-        }
-        return next(iter(inner_windows)) if len(inner_windows) == 1 else None
-    if isinstance(kv_cache_spec, SlidingWindowSpec):
-        return kv_cache_spec.sliding_window
-    return None
-
-
-@dataclass
+@dataclass(slots=True)
 class KVCacheTensor:
     """A class for specifying how the workers should initialize the KV cache.
 
     Placement of a set of same-shaped layers in the KV cache allocation.
-    Layer ``layers[l]``'s page for block ``b`` starts at
-    ``offset + l * layer_stride + b * block_stride`` bytes into the backing
-    allocation of ``size`` bytes. Layer-outermost layouts give each layer a
-    contiguous region (``layer_stride = page * num_blocks``,
-    ``block_stride = page``); block-outermost layouts make each block a
-    block of all layers' pages (``layer_stride = page``, ``block_stride`` =
+    Layer `layers[l]`'s page for block `b` starts at
+    `offset + l * layer_stride + b * block_stride` bytes into the backing
+    allocation of `size` bytes. Layer-outermost layouts give each layer a
+    contiguous region (`layer_stride = page * num_blocks`,
+    `block_stride = page`); block-outermost layouts make each block a
+    block of all layers' pages (`layer_stride = page`, `block_stride` =
     the packed block). Tensors whose address ranges overlap
     alias the same bytes: cache groups overlay each other, which is sound
     because a block ID is owned by one group at a time.
@@ -1504,24 +774,50 @@ class KVCacheTensor:
     host_resident: bool = False
 
 
-class KVCacheGroupRole(str, Enum):
+class KVCacheGroupRole(StrEnum):
     DEFAULT = "default"
-    HISPARSE_SOURCE = "hisparse_source"
     HISPARSE_INDEXER = "hisparse_indexer"
 
 
-@dataclass
-class KVCacheGroupSpec:
+@dataclass(frozen=True, slots=True)
+class KVCacheLayerConfig:
+    """What one layer needs from the KV cache: the manager that allocates its
+    blocks, that manager's policy, and the layer's tensor layout."""
+
+    manager_config: ManagerConfig
+    spec: KVCacheSpec
+    is_draft: bool = field(default=False, kw_only=True, compare=False)
+    """Whether a draft model owns this layer; excluded from equality so it never
+    affects grouping."""
+
+    @property
+    def manager_cls(self) -> type[SingleTypeKVCacheManager]:
+        return self.manager_config.manager_cls
+
+    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
+        blocks = self.manager_cls.max_allocated_blocks_per_request(
+            self.manager_config,
+            self.spec.block_size,
+            self.spec.dcp_sharded,
+            vllm_config,
+        )
+        return blocks * self.spec.page_size_bytes
+
+
+@dataclass(slots=True)
+class KVCacheGroup:
     """Represents a group of model layers that share the same KV cache block table.
     These layers are regarded as one layer in the KV cache manager.
     """
 
-    # The names of model layers in this group
-    layer_names: list[str]
-    # The KV cache spec of this manager layer
-    kv_cache_spec: KVCacheSpec
-    # Whether this group holds draft layers and takes the EAGLE last-block drop.
-    is_eagle_group: bool = False
+    # The cache layout of each model layer in the group
+    kv_cache_specs: dict[str, KVCacheSpec]
+    # The allocation policy, which names the manager allocating the blocks
+    manager_config: ManagerConfig
+    # Tokens per block of the group's block table
+    block_size: int
+    # Whether DCP shards the group's token positions across ranks
+    dcp_sharded: bool = False
     # Host groups use the dedicated HiSparse pool; others share the device pool.
     host_resident: bool = False
     # Whether this group is part of the externally transferable KV state.
@@ -1529,6 +825,137 @@ class KVCacheGroupSpec:
     # source group after a connector load.
     enable_kv_transfer: bool = True
     role: KVCacheGroupRole = KVCacheGroupRole.DEFAULT
+
+    @classmethod
+    def from_layers(
+        cls,
+        layer_configs: Mapping[str, KVCacheLayerConfig],
+        **kwargs,
+    ) -> KVCacheGroup:
+        """A group of layers sharing a manager policy and block size."""
+        first = next(iter(layer_configs.values()))
+        assert all(
+            lc.manager_config == first.manager_config
+            and lc.spec.block_size == first.spec.block_size
+            and lc.spec.dcp_sharded == first.spec.dcp_sharded
+            for lc in layer_configs.values()
+        ), "Layers in a KV cache group must share a manager policy and block size."
+        return cls(
+            {name: lc.spec for name, lc in layer_configs.items()},
+            first.manager_config,
+            first.spec.block_size,
+            first.spec.dcp_sharded,
+            **kwargs,
+        )
+
+    @property
+    def layer_names(self) -> list[str]:
+        return list(self.kv_cache_specs)
+
+    def for_layers(self, layers: Container[str]) -> KVCacheGroup:
+        """The group holding only those of its layers in `layers`."""
+        return replace(
+            self,
+            kv_cache_specs={
+                name: spec
+                for name, spec in self.kv_cache_specs.items()
+                if name in layers
+            },
+        )
+
+    @property
+    def page_size_bytes(self) -> int:
+        """Bytes one block of the group occupies across all its layers."""
+        return sum(spec.page_size_bytes for spec in self.kv_cache_specs.values())
+
+    @property
+    def manager_cls(self) -> type[SingleTypeKVCacheManager]:
+        return self.manager_config.manager_cls
+
+    @property
+    def prefix_cacheable(self) -> bool:
+        return self.manager_cls.prefix_cacheable(self.manager_config)
+
+    @property
+    def prefix_replay_tokens(self) -> int:
+        return self.manager_cls.prefix_replay_tokens(self.manager_config)
+
+    @property
+    def sliding_window_reach(self) -> int:
+        return self.manager_cls.sliding_window_reach(self.manager_config)
+
+    @property
+    def uses_slot_mapping(self) -> bool:
+        return self.manager_cls.uses_slot_mapping and any(
+            spec.uses_slot_mapping for spec in self.kv_cache_specs.values()
+        )
+
+    def max_allocated_blocks_per_request(self, vllm_config: VllmConfig) -> int:
+        """Blocks one request at `max_model_len` holds in this group."""
+        return self.manager_cls.max_allocated_blocks_per_request(
+            self.manager_config, self.block_size, self.dcp_sharded, vllm_config
+        )
+
+    def max_num_blocks_per_req(
+        self, vllm_config: VllmConfig, max_len: int | None = None
+    ) -> int:
+        """The row length of the worker-side block table for this group, sized
+        for `max_len` tokens (default: `max_model_len`)."""
+        if max_len is None:
+            max_len = vllm_config.model_config.max_model_len
+        return self.manager_cls.max_num_blocks_per_req(
+            self.manager_config, self.block_size, self.dcp_sharded, vllm_config, max_len
+        )
+
+    def block_table_width(self, vllm_config: VllmConfig, max_len: int) -> int:
+        """`max_num_blocks_per_req` (which accounts for DCP sharding: attention
+        KV is sharded, recurrent state replicated) padded to the manager's
+        block-table token alignment."""
+        return get_block_table_width(
+            self.max_num_blocks_per_req(vllm_config, max_len),
+            self.block_size,
+            token_alignment=self.manager_cls.block_table_token_alignment,
+        )
+
+
+class PrefixLookupGroup(NamedTuple):
+    """KV cache groups looked up jointly for cache hits: they share a manager
+    policy, block size and DCP sharding."""
+
+    manager_config: ManagerConfig
+    block_size: int
+    group_ids: list[int]
+
+    @property
+    def manager_cls(self) -> type[SingleTypeKVCacheManager]:
+        return self.manager_config.manager_cls
+
+
+def prefix_lookup_groups(
+    groups: Sequence[KVCacheGroup],
+) -> list[PrefixLookupGroup]:
+    """Partition the prefix-cacheable groups into joint cache-hit lookups."""
+    lookups: dict[tuple, PrefixLookupGroup] = {}
+    for i, g in enumerate(groups):
+        if not g.prefix_cacheable:
+            continue
+        key = (g.manager_config, g.block_size, g.dcp_sharded)
+        lookup = lookups.setdefault(
+            key, PrefixLookupGroup(g.manager_config, g.block_size, [])
+        )
+        lookup.group_ids.append(i)
+    return list(lookups.values())
+
+
+@dataclass(frozen=True, slots=True)
+class KVCacheStage:
+    """The KV cache of one pipeline stage."""
+
+    bytes_per_block: int
+    """Bytes one block takes in the device KV cache of each worker of the
+    stage: the size the engine core plans that worker's `num_blocks` with."""
+    layers: frozenset[str]
+    """The stage's layers."""
 
 
 @dataclass
@@ -1538,14 +965,15 @@ class KVCacheConfig:
     num_blocks: int
     """The number of KV cache blocks"""
     kv_cache_tensors: list[KVCacheTensor]
-    """How should model runner initialize the KV cache tensors for each layer"""
-    kv_cache_groups: list[KVCacheGroupSpec]
+    """How should model runner initialize the KV cache tensors for each layer;
+    empty on the scheduler"""
+    kv_cache_groups: list[KVCacheGroup]
     """
     The kv cache groups of the model.
     For models with only one type of attention, there is only one group that
     contains all layers.
     For models with multiple types of attention, there will be multiple groups,
-    see `_get_kv_cache_config_uniform_page_size` for more details.
+    see `_get_kv_cache_groups_uniform_page_size` for more details.
     """
     prefix_cache_retention_interval: int | None = None
     """Resolved retention policy for local prefix-cache checkpoints."""
@@ -1567,16 +995,27 @@ class KVCacheConfig:
     kv_tp_replicas: int = 1
     """Consecutive TP ranks holding identical KV for every layer (1: none)."""
 
-    needs_kv_cache_zeroing: bool = field(init=False)
-    """Whether newly allocated attention blocks must be zeroed before use.
+    global_kv_cache_groups: tuple[KVCacheGroup, ...] = field(default=(), repr=False)
+    """The kv cache groups of the whole model, holding the layers of every
+    pipeline stage; set by planning."""
 
-    Resolved across workers before scheduler projection and worker initialization.
-    """
+    pipeline_stages: tuple[KVCacheStage, ...] = ()
+    """The KV cache of every pipeline stage, by PP rank, set by planning so that
+    both halves of a KV connector see every stage."""
 
-    def __post_init__(self) -> None:
-        self.needs_kv_cache_zeroing = (
-            self.has_mamba_layers or self.has_mixed_precision_kv_cache
-        )
+    needs_kv_cache_zeroing: bool = False
+    """Whether newly allocated attention blocks must be zeroed before use,
+    resolved by planning across every pipeline stage."""
+
+    def stage_groups(self, layers: Container[str]) -> list[KVCacheGroup]:
+        """The whole model's kv cache groups, each holding only those of its
+        layers in `layers` (a pipeline stage's)."""
+        return [group.for_layers(layers) for group in self.global_kv_cache_groups]
+
+    @property
+    def max_stage_bytes_per_block(self) -> int:
+        """Bytes per block of the pipeline stage with the largest blocks."""
+        return max(stage.bytes_per_block for stage in self.pipeline_stages)
 
     @cached_property
     def transfer_group_ids(self) -> tuple[int, ...]:
@@ -1593,11 +1032,11 @@ class KVCacheConfig:
         return tuple(
             group_id
             for group_id in self.transfer_group_ids
-            if self.kv_cache_groups[group_id].kv_cache_spec.prefix_cacheable
+            if self.kv_cache_groups[group_id].prefix_cacheable
         )
 
     @cached_property
-    def prefix_cacheable_groups(self) -> tuple[KVCacheGroupSpec, ...]:
+    def prefix_cacheable_groups(self) -> tuple[KVCacheGroup, ...]:
         """Transferable groups eligible for hash-addressed stores."""
         return tuple(
             self.kv_cache_groups[group_id]
@@ -1605,7 +1044,7 @@ class KVCacheConfig:
         )
 
     @cached_property
-    def transfer_groups(self) -> tuple[KVCacheGroupSpec, ...]:
+    def transfer_groups(self) -> tuple[KVCacheGroup, ...]:
         """Cache groups that participate in external KV transfer."""
         return tuple(
             self.kv_cache_groups[group_id] for group_id in self.transfer_group_ids
@@ -1639,19 +1078,107 @@ class KVCacheConfig:
             if group.host_resident
         )
 
-    def num_blocks_of(self, tensor: KVCacheTensor) -> int:
-        """Number of blocks addressable by the pool backing ``tensor``."""
-        if not tensor.host_resident:
+    @cached_property
+    def block_pool_ids(self) -> tuple[int, ...]:
+        """Block pool each cache group indexes; pool 0 holds `num_blocks`.
+
+        Block IDs are unique within a pool, not across pools.
+        """
+        return tuple(int(group.host_resident) for group in self.kv_cache_groups)
+
+    def pool_num_blocks(self, pool_id: int) -> int:
+        """Number of blocks in pool `pool_id`, null block included."""
+        if pool_id == 0:
             return self.num_blocks
         assert self.hisparse_host_num_blocks is not None
         return self.hisparse_host_num_blocks
+
+    def num_blocks_per_group(self, pool0_num_blocks: int) -> tuple[int, ...]:
+        """Blocks addressable by each cache group: its pool's size, with pool 0
+        limited to `pool0_num_blocks`."""
+        return tuple(
+            pool0_num_blocks if pool_id == 0 else self.pool_num_blocks(pool_id)
+            for pool_id in self.block_pool_ids
+        )
+
+    def num_blocks_of(self, tensor: KVCacheTensor) -> int:
+        """Number of blocks addressable by the pool backing `tensor`."""
+        return self.pool_num_blocks(int(tensor.host_resident))
+
+    @cached_property
+    def group_id_by_layer(self) -> dict[str, int]:
+        """Cache group index for each layer in `kv_cache_groups`."""
+        return {
+            layer_name: group_id
+            for group_id, group in enumerate(self.kv_cache_groups)
+            for layer_name in group.kv_cache_specs
+        }
+
+    def layer_spans(
+        self, layout: KVCacheLayout
+    ) -> dict[str, tuple[KVCacheBlockSpan, ...]]:
+        """Per-layer `KVCacheMemory.layer_spans` for memory allocated with this
+        config's block counts, using the same strides as `create_kv_cache_views`.
+
+        Connectors should read `kv_caches.memory.layer_spans` rather than
+        calling this on their `KVCacheConfig`, which `ExtensibleKVCache` may
+        have rewritten for committed storages.
+        """
+        spans: dict[str, tuple[KVCacheBlockSpan, ...]] = {}
+        for tensor in self.kv_cache_tensors:
+            first_layer = tensor.layers[0]
+            group_id = self.group_id_by_layer[first_layer]
+            spec = self.kv_cache_groups[group_id].kv_cache_specs[first_layer]
+            pool = self.block_pool_ids[group_id]
+            page_spans = _page_byte_spans(
+                spec, self.num_blocks_of(tensor), layout, tensor
+            )
+            stride = tensor.block_stride
+            for layer_idx, layer_name in enumerate(tensor.layers):
+                start = tensor.offset + layer_idx * tensor.layer_stride
+                spans[layer_name] = tuple(
+                    KVCacheBlockSpan(pool, start + offset, stride, length)
+                    for offset, length in page_spans
+                )
+        return spans
+
+    def segments(self, layout: KVCacheLayout) -> tuple[KVCacheBlockSpan, ...]:
+        """Disjoint whole-slot segments (`length == block_stride`) tiling each
+        pool's allocation, ordered by `(pool, offset)`.
+
+        Each segment is one contiguous `[num_blocks, block_stride]` array of
+        whole block slots (the unit of VMM growth and whole-pool block copies):
+
+        - Block-outermost (`BLHNC`, `BLNHC`, `BHLNC`): 1 segment at offset 0
+          holding all layers packed inside each block slot.
+        - Layer-outermost (`LBNHC`, `LBHNC`): 1 segment per layer (shared by
+          overlaid cache groups).
+        - Head-split (`LHBNC`): 1 segment per `(layer, head)`.
+
+        Connectors should read `kv_caches.memory.segments` rather than calling
+        this on their `KVCacheConfig`.
+        """
+        spans_by_layer = self.layer_spans(layout)
+        segs: set[KVCacheBlockSpan] = set()
+        for tensor in self.kv_cache_tensors:
+            stride = tensor.block_stride
+            # Block-outermost tensors (including HiSparse's device pool, while
+            # its host pool is layer-outermost) pack layers inside one segment
+            # starting at offset 0; otherwise each layer span starts its own.
+            in_block = stride > tensor.layer_stride
+            for layer_name in tensor.layers:
+                segs.update(
+                    span._replace(offset=0 if in_block else span.offset, length=stride)
+                    for span in spans_by_layer[layer_name]
+                )
+        return tuple(sorted(segs))
 
     @property
     def has_mamba_layers(self) -> bool:
         return any(
             isinstance(spec, MambaSpec)
             for group in self.kv_cache_groups
-            for spec in iter_layer_specs(group.kv_cache_spec)
+            for spec in group.kv_cache_specs.values()
         )
 
     @property
@@ -1663,7 +1190,136 @@ class KVCacheConfig:
                 continue
             kv_cache_precisions.update(
                 (spec.dtype, spec.kv_quant_mode)
-                for spec in iter_layer_specs(group.kv_cache_spec)
+                for spec in group.kv_cache_specs.values()
                 if isinstance(spec, AttentionSpec)
             )
         return len(kv_cache_precisions) > 1
+
+
+class KVCacheBlockSpan(NamedTuple):
+    """Per-block byte span in block pool `pool`: for each block `b`, `length`
+    bytes starting at `offset + b * block_stride` from the pool's base tensor.
+    All offsets, strides and lengths are in bytes, with `length <= block_stride`.
+    """
+
+    pool: int
+    offset: int
+    block_stride: int
+    length: int
+
+
+def _page_byte_spans(
+    spec: KVCacheSpec, num_blocks: int, layout: KVCacheLayout, tensor: KVCacheTensor
+) -> list[tuple[int, int]]:
+    """`(offset, length)` in bytes of each contiguous byte span making up one
+    layer's page for block 0, relative to the start of that layer's block 0.
+
+    Examples:
+    - `LBNHC`, `LBHNC`, `BLHNC`, `BLNHC`: `(H, N, C)` are adjacent, so a page
+      is one span `[(0, spec.page_size_bytes)]` (page padding included).
+    - `LHBNC` (e.g. `H=4`, `num_blocks=16`, 2 KiB per head-block): `H` sits
+      outside `B`, so heads are `16 * 2 KiB = 32 KiB` apart ->
+      `[(0, 2048), (32768, 2048), (65536, 2048), (98304, 2048)]`.
+    - `BHLNC` (`H > 1`, `L > 1`): `H` sits outside `L`, so heads are separated
+      by other layers' pages -> `H` spans, one per head.
+
+    """
+    if not spec.has_layer_views:
+        return [(0, spec.page_size_bytes)]
+    _, _, *page_strides = compute_layout_strides(
+        spec,
+        num_blocks,
+        len(tensor.layers),
+        layout,
+        fixed_strides=(tensor.layer_stride, tensor.block_stride, None, None, None),
+    )
+    page_shape = compute_layer_kv_cache_shape_bytes(spec, num_blocks)[1:]
+    span_length, outer_offsets = 1, []
+    for stride, size in sorted(zip(page_strides, page_shape)):
+        if size == 1:
+            continue
+        # Bound by `block_stride` so LHBNC with `num_blocks == 1` does not
+        # merge separate head segments into one span exceeding its block slot.
+        if stride == span_length and span_length * size <= tensor.block_stride:
+            span_length *= size
+        else:
+            outer_offsets.append(range(0, size * stride, stride))
+    if not outer_offsets:
+        return [(0, spec.page_size_bytes)]
+    return sorted((sum(offsets), span_length) for offsets in product(*outer_offsets))
+
+
+@dataclass(frozen=True, eq=False)
+class KVCacheMemory:
+    """The backing memory of a worker's KV cache and where each layer's pages
+    live in it. Addresses stay fixed until shutdown, across sleep and wake-up."""
+
+    base_tensors: tuple[torch.Tensor, ...]
+    """Each block pool's byte-addressable base tensor, by pool ID: span offsets
+    count from byte 0 of this tensor. May span uncommitted virtual addresses
+    (under `ExtensibleKVCache`) or be a sub-slice of a larger pinned allocation
+    (under HiSparse); use `registration_tensors` for transport registration."""
+
+    registration_tensors: tuple[tuple[torch.Tensor, ...], ...]
+    """Each block pool's contiguous, physically backed tensors, by pool ID: what
+    a transport registers (one memory region each). Together they cover every
+    live block of the pool."""
+
+    segments: tuple[KVCacheBlockSpan, ...]
+    """Whole block slots (`length == block_stride`) partitioning each pool into
+    disjoint contiguous `[num_blocks, block_stride]` arrays, ordered by
+    `(pool, offset)`:
+
+    - `BLHNC` / `BLNHC` / `BHLNC`: 1 segment covering all packed layers.
+    - `LBNHC` / `LBHNC`: 1 segment per layer (shared across overlaid groups).
+    - `LHBNC`: 1 segment per `(layer, head)`.
+
+    This is the unit of VMM growth (`ExtensibleKVCache`) and whole-pool block
+    copies (`SimpleCPUOffload`, packed `OffloadingConnector`)."""
+
+    layer_spans: dict[str, tuple[KVCacheBlockSpan, ...]]
+    """Each layer's page as one `KVCacheBlockSpan` per contiguous byte span:
+    one unless the layout separates heads (`LHBNC`, `BHLNC`). A padded page is
+    one span, padding included. Layers sharing another layer's KV are absent."""
+
+    def address(self, span: KVCacheBlockSpan) -> int:
+        """Byte address of block 0 of `span`."""
+        return self.base_tensors[span.pool].data_ptr() + span.offset
+
+    def span_view(self, span: KVCacheBlockSpan, num_blocks: int) -> torch.Tensor:
+        """The first `num_blocks` blocks of `span` as a `[num_blocks, length]`
+        int8 tensor (`num_blocks` at most the pool's block count). Its storage
+        is `base_tensors[span.pool]`, which under `ExtensibleKVCache` includes
+        uncommitted virtual addresses: access only these blocks, and register
+        `registration_tensors` rather than this storage."""
+        base = self.base_tensors[span.pool].view(torch.int8)
+        return base.as_strided(
+            (num_blocks, span.length),
+            (span.block_stride, 1),
+            base.storage_offset() + span.offset,
+        )
+
+
+class KVCacheViews(dict[str, torch.Tensor]):
+    """A worker's per-layer `[B, H, N, C]` KV cache views by layer name, the
+    memory they view, and the kernel block sizes they are viewed with. Core
+    builds and changes it; connectors only read it. `dict(kv_caches)`, `copy()`
+    and `|` return plain dicts without `memory` and `kernel_block_sizes`."""
+
+    def __init__(
+        self,
+        views: Mapping[str, torch.Tensor],
+        memory: KVCacheMemory,
+        kernel_block_sizes: tuple[int, ...],
+    ):
+        super().__init__(views)
+        self.memory = memory
+        self.kernel_block_sizes = kernel_block_sizes
+        """Tokens per kernel block of each cache group: a page of the group
+        splits into `block_size // kernel_block_size` equal kernel pages."""
+
+    def clear(self) -> None:
+        """Drop this mapping's references to the views and to the memory's
+        tensors; references held elsewhere keep them alive."""
+        super().clear()
+        self.memory = replace(self.memory, base_tensors=(), registration_tensors=())
