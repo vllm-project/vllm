@@ -49,7 +49,7 @@ from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 from vllm.sequence import IntermediateTensors
 
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled
-from .hyperconnection import GatedResidual, HyperConnectionConfig
+from .hyperconnection import GatedResidual, HyperConnectionConfig, hc_sp_min_tokens
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
 from .model import (
     _EXTRA_WEIGHTS_MAPPER,
@@ -193,6 +193,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         self._vllm_config = vllm_config
         # MoE SP also enables HC SP, while HC SP can be enabled independently.
         self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
+        self.hc_sp_min_tokens = hc_sp_min_tokens(vllm_config)
         self.vocab_size = config.vocab_size
 
         self.mtp_start_layer_idx = config.num_hidden_layers
@@ -335,7 +336,10 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
 
         current_step_idx = spec_step_idx % self.num_mtp_layers
         full_num_tokens = positions.shape[-1]
-        if self.use_hc_sequence_parallel:
+        use_hc_sp = (
+            self.use_hc_sequence_parallel and full_num_tokens >= self.hc_sp_min_tokens
+        )
+        if use_hc_sp:
             hidden_states = sp_shard(hidden_states)
         layer = self.layers[current_step_idx]
         hidden_states, block_output, injection = layer(
@@ -346,6 +350,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             input_ids=None,
             query_start_loc=None,
             ngram_context=None,
+            use_hc_sp=use_hc_sp,
         )
 
         # Finalize. Keep both:
@@ -357,7 +362,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                 hidden_states, block_output, injection
             )
         )
-        if self.use_hc_sequence_parallel:
+        if use_hc_sp:
             # Gather both outputs together, then restore their contiguous layouts.
             packed_hidden_states = torch.cat(
                 [sample_hidden_states, multi_hidden], dim=-1

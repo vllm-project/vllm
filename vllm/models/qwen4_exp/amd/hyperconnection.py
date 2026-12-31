@@ -27,7 +27,7 @@ from torch import nn
 
 import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import get_current_vllm_config
+from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -49,6 +49,20 @@ from .ops.hc import (
 )
 
 logger = init_logger(__name__)
+
+# From this many tokens, a step sharded by token is faster than a replicated one
+# (Qwen3.8-Flash-Next at TP2 on MI350X).
+_HC_SP_MIN_TOKENS = 4096
+
+
+def hc_sp_min_tokens(vllm_config: VllmConfig) -> int:
+    """Steps with fewer tokens keep GR/PLE replicated. Sequence-parallel MoE takes
+    token shards at every step."""
+    if vllm_config.parallel_config.use_sequence_parallel_moe:
+        return 0
+    if envs.is_set("VLLM_RESIDUAL_SP_MIN_TOKENS"):
+        return envs.VLLM_RESIDUAL_SP_MIN_TOKENS
+    return _HC_SP_MIN_TOKENS
 
 
 def _hc_two_stage_combine_and_mix(

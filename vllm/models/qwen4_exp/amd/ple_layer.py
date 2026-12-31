@@ -195,7 +195,6 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         use_sequence_parallel: bool = False,
     ) -> None:
         super().__init__()
-        self.use_sequence_parallel = use_sequence_parallel
         self.embedding_dim = embedding_dim
         self.ngram_size = int(config.ngram_size)
         self.heads_per_ngram = int(config.heads_per_ngram)
@@ -266,7 +265,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         )
         # A TP reduce-scatter covers all vocabulary owners only when ETP=TP.
         self.use_reduce_scatter = (
-            self.use_sequence_parallel
+            use_sequence_parallel
             and get_etp_group().world_size == get_tp_group().world_size
         )
         self.ngram_embedding = embedding_cls(
@@ -310,6 +309,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         input_ids: torch.Tensor,
         query_start_loc: torch.Tensor,
         ngram_context: torch.Tensor,
+        use_hc_sp: bool = False,
     ) -> torch.Tensor:
         """Return full embeddings or a token shard after combining vocabulary owners."""
         ngram_ids = ple_ngram_ids(
@@ -327,9 +327,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             output = embedding.sync_lookup(ngram_ids).flatten(-2)
         else:
             output = embedding(ngram_ids).flatten(-2)
-        if not self.use_sequence_parallel:
-            return output
-        return self._sp_shard_embeddings(output)
+        if use_hc_sp:
+            return self._sp_shard_embeddings(output)
+        if self.use_reduce_scatter:
+            output = embedding._reduce_etp_embeddings(output)
+        return output
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load hash buffers and checkpoint-split embedding rows."""
@@ -728,18 +730,18 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         input_ids: torch.Tensor,
         query_start_loc: torch.Tensor,
         ngram_context: torch.Tensor,
+        use_hc_sp: bool = False,
     ) -> torch.Tensor:
         input_ids = input_ids.reshape(-1)
-        if (
-            not self.use_sequence_parallel
-            and input_ids.shape[0] != hidden_states.shape[0]
-        ):
+        if not use_hc_sp and input_ids.shape[0] != hidden_states.shape[0]:
             raise ValueError(
                 "PLE expects input_ids and hidden_states to have the same "
                 f"token length, got {input_ids.shape[0]} and "
                 f"{hidden_states.shape[0]}"
             )
-        embeddings = self.ple_embedding(input_ids, query_start_loc, ngram_context)
+        embeddings = self.ple_embedding(
+            input_ids, query_start_loc, ngram_context, use_hc_sp
+        )
         embeddings = self.ple_embedding.ngram_embedding.dequantize(
             embeddings, hidden_states.dtype
         )
@@ -757,7 +759,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         # Short conv breaks the captured graph: state routing reads runtime
         # request metadata. It accumulates the convolution and the outer
         # residual into gated_output.
-        if self.use_sequence_parallel:
+        if use_hc_sp:
             # Only convolution needs full tokens. Add residuals on local shards.
             conv_input = sp_all_gather(conv_input)[: input_ids.shape[0]]
             # Metadata may omit padding tokens or all tokens during profiling.

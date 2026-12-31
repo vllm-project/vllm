@@ -132,6 +132,11 @@ def _make_decoder(config: VllmConfig, rank: int) -> Qwen4ExpDecoderLayer:
     return layer
 
 
+def _layout_args(use_hc_sp: bool) -> dict[str, bool]:
+    """The ROCm layer takes the step's layout; the CUDA one shards every step."""
+    return {"use_hc_sp": use_hc_sp} if current_platform.is_rocm() else {}
+
+
 def _check_decoder_ple(rank: int) -> None:
     """Compare HC SP with full tokens across a PLE prefill and cached decode."""
     configs = [_make_config(rank, hc_sp=enabled) for enabled in (False, True)]
@@ -147,10 +152,14 @@ def _check_decoder_ple(rank: int) -> None:
         states.append(state)
 
     # Three prefill tokens straddle the TP=2 boundary and require SP padding.
-    for case in (
-        _ConvBatchCase(prefill_query_lens=(3,)),
-        _ConvBatchCase(num_decodes=1),
-    ):
+    prefill = _ConvBatchCase(prefill_query_lens=(3,))
+    decode = _ConvBatchCase(num_decodes=1)
+    steps = [(prefill, True), (decode, True)]
+    if current_platform.is_rocm():
+        # Steps below the token limit stay replicated and still reduce the
+        # rank-partial outputs.
+        steps += [(decode, False), (prefill, False), (decode, True)]
+    for case, sharded in steps:
         layout, num_tokens = _make_conv_metadata(case, torch.device("cuda", rank))
         metadata_args = {
             f.name: None
@@ -169,7 +178,8 @@ def _check_decoder_ple(rank: int) -> None:
         for config, layer in zip(configs, layers):
             assert layer.ple is not None
             inputs = (hidden, block, injection)
-            if config.parallel_config.enable_hc_sp:
+            use_sp = config.parallel_config.enable_hc_sp and sharded
+            if use_sp:
                 inputs = tuple(sp_shard(x) for x in inputs)
             with (
                 set_current_vllm_config(config),
@@ -183,8 +193,9 @@ def _check_decoder_ple(rank: int) -> None:
                     input_ids=ids,
                     query_start_loc=qsl,
                     ngram_context=context,
+                    **_layout_args(use_sp),
                 )
-                if config.parallel_config.enable_hc_sp:
+                if use_sp:
                     # ROCm all-gather requires contiguous inputs.
                     output = tuple(
                         sp_all_gather(x.contiguous())[:num_tokens] for x in output
@@ -234,6 +245,7 @@ def _check_moe_sp(rank: int, config: VllmConfig) -> None:
             input_ids=None,
             query_start_loc=None,
             ngram_context=None,
+            **_layout_args(True),
         )
         actual = tuple(sp_all_gather(x.contiguous())[:num_tokens] for x in output)
     torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.02)

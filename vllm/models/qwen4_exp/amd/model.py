@@ -10,7 +10,7 @@ from torch import nn
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
 from vllm.config import VllmConfig
-from vllm.distributed import get_pp_group
+from vllm.distributed import get_pp_group, tensor_model_parallel_all_reduce
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
@@ -87,7 +87,7 @@ from ..common.hyperconnection import (
     is_hc_sequence_parallel_enabled,
     resolve_aux_hidden_state_source,
 )
-from .hyperconnection import GatedResidual, HyperConnectionConfig
+from .hyperconnection import GatedResidual, HyperConnectionConfig, hc_sp_min_tokens
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention
@@ -186,6 +186,13 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             self.experts.moe_config.skip_final_all_reduce = False
         config = vllm_config.model_config.hf_text_config
         self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
+
+
+def _reduce_partial(output: torch.Tensor, use_hc_sp: bool) -> torch.Tensor:
+    """Sum rank-partial outputs into the local token shard, or into all tokens."""
+    if use_hc_sp:
+        return sp_reduce_scatter(output)
+    return tensor_model_parallel_all_reduce(output)
 
 
 class Qwen4ExpDecoderLayer(nn.Module):
@@ -288,6 +295,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         input_ids: torch.Tensor | None,
         query_start_loc: torch.Tensor | None,
         ngram_context: torch.Tensor | None,
+        use_hc_sp: bool = False,
         return_aux_hidden_state: bool = False,
     ) -> (
         tuple[torch.Tensor, torch.Tensor, torch.Tensor]
@@ -310,6 +318,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 input_ids,
                 query_start_loc,
                 ngram_context,
+                use_hc_sp,
             )
 
         # Fuse a pending combine with this HC module's mix when possible.
@@ -321,7 +330,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             hidden_states, block_input, injection = attn_hc.mix(hidden_states)
 
         captured_aux = block_input if return_aux_hidden_state else None
-        if self.use_hc_sequence_parallel:
+        if use_hc_sp:
             # Positions retain the full token axis for both text and MRoPE inputs.
             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
         if self.layer_type == "linear_attention":
@@ -336,7 +345,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
 
         mlp_hc = self.mlp_hyper_connection
         if self.use_hc_sequence_parallel:
-            attn_out = sp_reduce_scatter(attn_out)
+            attn_out = _reduce_partial(attn_out, use_hc_sp)
         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
             hidden_states, attn_out, injection
         )
@@ -344,16 +353,17 @@ class Qwen4ExpDecoderLayer(nn.Module):
             # MoE consumes local tokens and returns complete local outputs.
             mlp_out = self.mlp(block_input, already_sequence_parallel=True)
         else:
-            if self.use_hc_sequence_parallel:
+            if use_hc_sp:
                 block_input = sp_all_gather(block_input)[: positions.shape[-1]]
             mlp_out = self.mlp(block_input)
             if self.use_hc_sequence_parallel:
                 assert isinstance(self.mlp, Qwen4ExpSparseMoeBlock)
                 reduce_output = self.mlp.experts.moe_config.skip_final_all_reduce
                 # Only sum partial outputs. Reduced outputs already include all ranks.
-                mlp_out = (
-                    sp_reduce_scatter(mlp_out) if reduce_output else sp_shard(mlp_out)
-                )
+                if reduce_output:
+                    mlp_out = _reduce_partial(mlp_out, use_hc_sp)
+                elif use_hc_sp:
+                    mlp_out = sp_shard(mlp_out)
         if captured_aux is not None:
             return hidden_states, mlp_out, injection, captured_aux
         return hidden_states, mlp_out, injection
@@ -423,6 +433,7 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
         )
         # MoE SP also enables HC SP, while HC SP can be enabled independently.
         self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
+        self.hc_sp_min_tokens = hc_sp_min_tokens(vllm_config)
         self.vocab_size = config.vocab_size
         self._qsa_layer_ids = frozenset(
             layer_idx
@@ -561,6 +572,10 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        full_num_tokens = positions.shape[-1]
+        use_hc_sp = (
+            self.use_hc_sequence_parallel and full_num_tokens >= self.hc_sp_min_tokens
+        )
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
@@ -568,7 +583,7 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
                 if input_ids is None:
                     raise ValueError("input_ids or inputs_embeds is required")
                 hidden_states = self.embed_input_ids(input_ids)
-            if self.use_hc_sequence_parallel:
+            if use_hc_sp:
                 # The MoE padding mask stays unsharded: under torch.compile its
                 # update would land only after the graph has run.
                 hidden_states = sp_shard(hidden_states)
@@ -579,7 +594,6 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
                 raise ValueError("pipeline stage requires intermediate tensors")
             hidden_states = intermediate_tensors["hidden_states"]
 
-        full_num_tokens = positions.shape[-1]
         use_hc_mix = self._aux_hidden_state_source == "hc_mix"
         aux_hidden_states: list[torch.Tensor] = []
         if not use_hc_mix and 0 in self.aux_hidden_state_layers:
@@ -600,6 +614,7 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
                 input_ids=input_ids,
                 query_start_loc=query_start_loc,
                 ngram_context=ngram_context,
+                use_hc_sp=use_hc_sp,
                 return_aux_hidden_state=capture_here,
             )
             if capture_here:
@@ -613,7 +628,7 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
                 deepstack_embed = deepstack_input_embeds[
                     f"deepstack_input_embeds_{layer_idx}"
                 ]
-                if self.use_hc_sequence_parallel:
+                if use_hc_sp:
                     deepstack_embed = sp_shard(deepstack_embed)
                 deepstack_embed = (
                     deepstack_embed.unsqueeze(-2)
@@ -662,7 +677,7 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
             multi_hidden, sample_hidden_states, _ = final_mixer.mix(hidden_states)
         if use_hc_mix and self.config.num_hidden_layers in self.aux_hidden_state_layers:
             aux_hidden_states.append(sample_hidden_states)
-        if self.use_hc_sequence_parallel:
+        if use_hc_sp:
             mtp = [multi_hidden] if self._mtp_hidden_buffer is not None else []
             gathered = sp_all_gather_packed(
                 [sample_hidden_states, *mtp, *aux_hidden_states], full_num_tokens
