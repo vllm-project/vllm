@@ -5,6 +5,12 @@ The Hidden State Extraction feature allows vLLM to save intermediate layer activ
 !!! note
     It is possible to save the last-layer's output hidden states by passing `num_hidden_layers` as a layer id. Note that these are _not_ normalized using the output norm.
 
+For Qwen4Exp, set `aux_hidden_state` alongside `eagle_aux_hidden_state_layer_ids`
+in `speculative_config.draft_model_config.hf_config`. Use `"hc_mean"` for the
+mean across Hyper-Connection streams or `"hc_mix"` for the mixed block input.
+At the last layer boundary, `"hc_mix"` uses the final mixer output. Use the
+same setting when serving the trained draft.
+
 ## Offline Example
 
 ```python
@@ -67,7 +73,7 @@ Both offline and online modes support per-request options via `kv_transfer_param
 
 | Parameter | Default | Description |
 | --- | --- | --- |
-| `hidden_states_path` | Auto-generated | Custom file path for saving hidden states. If not set, files are saved to `<shared_storage_path>/<request_id>.safetensors`. Requires `allow_custom_save_path` to be enabled in the server config. |
+| `hidden_states_path` | Auto-generated | Custom file path for saving hidden states. Requires `allow_custom_save_path` to be enabled in the server config. By default, files have an opaque name under `shared_storage_path`. Use the path returned in the response to read the file. |
 | `include_output_tokens` | `False` | When `True`, save hidden states for both prompt and generated output tokens. When `False`, only prompt token hidden states are saved. |
 
 ### Offline usage

@@ -11,17 +11,27 @@ def test_watchdog_config_defaults():
     """Verify WatchdogConfig defaults stay in sync with the WatchDog module
     defaults."""
     config = WatchdogConfig()
+    assert config.enable is False
     assert config.timeout == 300
     assert config.check_interval == 10
     assert config.dump_dir == ""
+    assert config.dump_on_termination is False
 
 
 def test_watchdog_config_custom_values():
     """Verify non-default watchdog parameters are honored."""
-    config = WatchdogConfig(timeout=60, check_interval=5, dump_dir="/tmp/dumps")
+    config = WatchdogConfig(
+        enable=True,
+        timeout=60,
+        check_interval=5,
+        dump_dir="/tmp/dumps",
+        dump_on_termination=True,
+    )
+    assert config.enable is True
     assert config.timeout == 60
     assert config.check_interval == 5
     assert config.dump_dir == "/tmp/dumps"
+    assert config.dump_on_termination is True
 
 
 @pytest.mark.parametrize(

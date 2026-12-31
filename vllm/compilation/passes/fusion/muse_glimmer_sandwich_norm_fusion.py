@@ -85,7 +85,7 @@ class MuseSandwichNormFusionPass(VllmFusionPatternMatcherPass):
     def __init__(self, config: VllmConfig) -> None:
         super().__init__(config, "muse_sandwich_norm_fusion_pass")
 
-        from vllm.model_executor.models.muse_glimmer import _text_config
+        from vllm.models.muse_glimmer.common.model import _text_config
 
         text_config = _text_config(config.model_config.hf_config)
         for fused_add in (True, False):

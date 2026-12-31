@@ -578,6 +578,7 @@ endif()
 if (ENABLE_X86_ISA)
     set(VLLM_EXT_SRC_SGL
         "csrc/cpu/sgl-kernels/conv.cpp"
+        "csrc/cpu/sgl-kernels/mamba_ssd.cpp"
         "csrc/cpu/sgl-kernels/gemm.cpp"
         "csrc/cpu/sgl-kernels/gemm_int8.cpp"
         "csrc/cpu/sgl-kernels/gemm_fp8.cpp"
@@ -597,6 +598,10 @@ if (ENABLE_X86_ISA)
         "csrc/cpu/sgl-kernels/flash_mla.cpp"
         "csrc/cpu/sgl-kernels/compressor.cpp"
         "csrc/cpu/sgl-kernels/paged_mqa_logits.cpp"
+        "csrc/cpu/sgl-kernels/qsa.cpp"
+        "csrc/cpu/sgl-kernels/hyperconnection.cpp"
+        "csrc/cpu/sgl-kernels/gdn.cpp"
+        "csrc/cpu/sgl-kernels/qwen_moe.cpp"
         "csrc/cpu/sgl-kernels/topk.cpp"
         "csrc/cpu/sgl-kernels/indexer.cpp")
 
@@ -612,6 +617,7 @@ if (ENABLE_X86_ISA)
         "csrc/cpu/dnnl_kernels.cpp"
         "csrc/cpu/mamba_cpu.cpp"
         "csrc/cpu/sampling_kernels.cpp"
+        "csrc/cpu/topk_topp_exact.cpp"
         "csrc/cpu/fp8_quant.cpp"
         "csrc/cpu/torch_bindings.cpp"
         # TODO: Remove these files
@@ -631,6 +637,7 @@ if (ENABLE_X86_ISA)
         "csrc/cpu/mamba_cpu.cpp"
         "csrc/cpu/dnnl_kernels.cpp"
         "csrc/cpu/sampling_kernels.cpp"
+        "csrc/cpu/topk_topp_exact.cpp"
         "csrc/cpu/fp8_quant.cpp"
         "csrc/cpu/torch_bindings.cpp"
         # TODO: Remove these files

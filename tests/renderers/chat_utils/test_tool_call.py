@@ -1,10 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import warnings
+from types import SimpleNamespace
+from typing import Any, cast
+
 import pytest
 
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.renderers.chat_utils import ConversationMessage
-from vllm.renderers.chat_utils.chat_message import _postprocess_messages
+from vllm.renderers.chat_utils.chat_message import (
+    _postprocess_messages,
+    parse_chat_messages,
+)
 
 
 def _assistant_tool_call(arguments, name="write"):
@@ -146,3 +154,84 @@ def test_postprocess_messages_null_arguments_string():
     tool_calls = messages[0]["tool_calls"]
     assert tool_calls is not None
     assert tool_calls[0]["function"]["arguments"] == {}
+
+
+@pytest.mark.parametrize("container_type", [list, tuple, iter])
+def test_parse_chat_messages_does_not_mutate_caller_tool_calls(container_type):
+    raw_calls = [
+        {
+            "id": "call_0",
+            "type": "function",
+            "function": {"name": "good", "arguments": '{"a": 1}'},
+        },
+        {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "bad", "arguments": '{"cmd": "'},
+        },
+        {
+            "id": "call_2",
+            "type": "function",
+            "function": {"name": "arr", "arguments": "[1, 2]"},
+        },
+    ]
+    messages: list[Any] = [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": container_type(raw_calls),
+        }
+    ]
+    model_config = cast(Any, SimpleNamespace(multimodal_config=None))
+
+    conversation, _, _ = parse_chat_messages(
+        messages,
+        model_config,
+        content_format="string",
+    )
+
+    caller_args = [call["function"]["arguments"] for call in raw_calls]
+    assert caller_args == ['{"a": 1}', '{"cmd": "', "[1, 2]"]
+    assert all(isinstance(arg, str) for arg in caller_args)
+
+    conv_tool_calls = conversation[0]["tool_calls"]
+    assert isinstance(conv_tool_calls, list)
+    assert [call["function"]["arguments"] for call in conv_tool_calls] == [
+        {"a": 1},
+        {},
+        {},
+    ]
+
+
+def test_parse_chat_messages_keeps_chat_request_model_dump_warning_free():
+    req = ChatCompletionRequest(
+        model="test",
+        messages=[
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_0",
+                        "type": "function",
+                        "function": {"name": "f", "arguments": '{"a": 1}'},
+                    }
+                ],
+            }
+        ],
+    )
+    model_config = cast(Any, SimpleNamespace(multimodal_config=None))
+
+    parse_chat_messages(req.messages, model_config, content_format="string")
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        req.model_dump_json(exclude_unset=True)
+
+    pydantic_warnings = [
+        w
+        for w in caught
+        if "Pydantic serializer warnings" in str(w.message)
+        or "PydanticSerializationUnexpectedValue" in str(w.message)
+    ]
+    assert pydantic_warnings == []

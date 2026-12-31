@@ -61,6 +61,7 @@ from vllm.models.deepseek_v41.common.engram import (
 )
 from vllm.models.qwen4_exp.common import ngram_embedding as ple_ops
 from vllm.platforms import current_platform
+from vllm.utils import host_memory
 from vllm.utils.network_utils import get_open_port
 from vllm.utils.system_utils import update_environment_variables
 from vllm.utils.vmm_driver import imex_channel_available
@@ -568,7 +569,7 @@ def _check_shared_storage_lifetime_and_failures(failure):
 
     group = get_engram_dp_group()
     assert group is not None
-    runtime = torch.cuda.cudart()
+    runtime = host_memory._cudart()
     make_file = engram_ops.tempfile.NamedTemporaryFile
     map_file = engram_ops.mmap.mmap
     paths, mappings, registrations, unregistrations = [], [], [], []
@@ -598,16 +599,16 @@ def _check_shared_storage_lifetime_and_failures(failure):
 
     def register(pointer, size, flags):
         if failure == "register" and group.rank_in_group == failed_rank:
-            return SimpleNamespace(value=1)
+            return 1
         result = runtime.cudaHostRegister(pointer, size, flags)
-        assert result.value == 0
+        assert result == 0
         registrations.append(pointer)
         return result
 
     def unregister(pointer):
         unregistrations.append(pointer)
         result = runtime.cudaHostUnregister(pointer)
-        assert result.value == 0
+        assert result == 0
         return result
 
     engram_host_table = _engram_host_table()
@@ -627,11 +628,13 @@ def _check_shared_storage_lifetime_and_failures(failure):
             SimpleNamespace(mmap=mapping, MAP_SHARED=engram_ops.mmap.MAP_SHARED),
         )
         patch.setattr(
-            torch.cuda,
-            "cudart",
+            host_memory,
+            "_cudart",
             lambda: SimpleNamespace(
                 cudaHostRegister=register,
                 cudaHostUnregister=unregister,
+                cudaGetLastError=runtime.cudaGetLastError,
+                cudaGetErrorString=runtime.cudaGetErrorString,
             ),
         )
         if failure == "pinned" and group.rank_in_group == failed_rank:
@@ -1166,6 +1169,24 @@ def test_engram_hip_host_table_failure_clears_hip_error():
     with pytest.raises(RuntimeError, match="hipMemCreate failed"):
         engram_host_table._create_chunk(2 << 20, numa_node=1 << 20)
     assert torch.ones(4, device="cuda").sum().item() == 4
+
+
+@pytest.mark.skipif(
+    not current_platform.is_rocm() or torch.accelerator.device_count() < 2,
+    reason="needs 2 ROCm GPUs",
+)
+def test_engram_hip_host_table_numa_node_with_assigned_device(monkeypatch):
+    """A DP rank assigned one of several visible devices (`--device-ids`):
+    the platform cannot list every device's NUMA node, and the host table
+    still places its memory on the current device's node."""
+    from vllm.models.deepseek_v41.amd.ops import engram_host_table
+    from vllm.platforms import interface
+
+    device = torch.accelerator.current_device_index()
+    expected = current_platform.get_all_device_numa_nodes()[device]
+    monkeypatch.setattr(interface, "_assigned_physical_gpu_ids", [device])
+    assert current_platform.get_all_device_numa_nodes() is None
+    assert engram_host_table._gpu_numa_node() == expected
 
 
 @pytest.mark.parametrize(
