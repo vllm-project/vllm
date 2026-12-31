@@ -37,13 +37,7 @@ def test_invalid_gdp_prompt_refresh_interval(interval):
         (RequestStatus.RUNNING, 16, 1265, None, (1024, 1024)),
     ],
 )
-@pytest.mark.parametrize("enable_snapshot_cache", [False, True])
-def test_gdp_prompt_reuse_under_pressure(
-    enable_snapshot_cache, status, steps, length, interval, expected
-):
-    if enable_snapshot_cache and status != RequestStatus.FINISHED_STOPPED:
-        # Snapshots refresh the prompt when a block fills or the request is freed.
-        expected = (704, 0) if status == RequestStatus.FINISHED_ABORTED else (0, 0)
+def test_gdp_prompt_reuse_under_pressure(status, steps, length, interval, expected):
     init_none_hash(sha256)
     config = _make_hybrid_kv_cache_config(512, 96, ["full", "mamba"])
     policy = GDPStateManager.config(
@@ -60,7 +54,7 @@ def test_gdp_prompt_reuse_under_pressure(
         enable_caching=True,
         hash_block_size=64,
         retention_interval=0,
-        enable_snapshot_cache=enable_snapshot_cache,
+        enable_snapshot_cache=False,
     )
     pool = cache.block_pool
 

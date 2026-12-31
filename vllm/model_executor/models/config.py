@@ -1749,6 +1749,8 @@ class NemotronShortcutConfig(VerifyAndUpdateConfig):
 
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        # GDPStateManager refreshes prompt states in the block-based cache.
+        vllm_config.cache_config.enable_snapshot_cache = False
         parallel_config = vllm_config.parallel_config
         if (
             parallel_config._all2all_backend_auto_one_sided

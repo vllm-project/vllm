@@ -660,10 +660,6 @@ class BlockPool:
                     released.append(block)
         self.free_block_queue.append_n(released)
 
-    def refresh_cached_block(self, block_hash: BlockHash, block: KVCacheBlock) -> None:
-        """Evict this cached block after the other idle blocks."""
-        self.free_block_queue.move_to_end(block)
-
     def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
         """Deprioritize free blocks belonging to this pool so they are evicted
         after uncached blocks but before normal LRU-cached blocks, in FIFO
