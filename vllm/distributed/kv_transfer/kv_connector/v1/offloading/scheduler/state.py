@@ -68,6 +68,8 @@ class GroupOffloadConfig(NamedTuple):
     requires_cow_source: bool = False
     # Blocks at the end of each stored chunk that must be readable by a hit.
     required_suffix_blocks: int = 0
+    # Tokens a sliding-window group attends back to; 0 for other groups.
+    sliding_window_reach: int = 0
     # Tokens before the end of a hit that it reads. A recurrent state is one.
     load_reach: int = 1
     # Whether that reach is before the end of the request instead (DFlash).
@@ -213,12 +215,14 @@ class SchedulerOffloadConfig(NamedTuple):
             manager_cls = kv_cache_group.manager_cls
             manager_params = kv_cache_group.manager_config.params
             required_suffix_blocks = 0
+            sliding_window_reach = 0
             if issubclass(manager_cls, SlidingWindowManager):
                 # A shorter hit can end in any chunk, one token early for
                 # logits or at another group's chunk boundary.
                 max_hit_shift = max(1, tokens_per_chunk - chunk_size_gcd)
+                sliding_window_reach = kv_cache_group.sliding_window_reach
                 required_suffix_blocks = cdiv(
-                    kv_cache_group.sliding_window_reach + max_hit_shift,
+                    sliding_window_reach + max_hit_shift,
                     tokens_per_block,
                 )
             kv_group_configs_list.append(
@@ -228,6 +232,7 @@ class SchedulerOffloadConfig(NamedTuple):
                     tokens_per_chunk=tokens_per_chunk,
                     hashes_per_chunk=tokens_per_chunk // spec.tokens_per_hash,
                     required_suffix_blocks=required_suffix_blocks,
+                    sliding_window_reach=sliding_window_reach,
                     load_reach=max(kv_cache_group.sliding_window_reach, 1),
                     reaches_from_request_end=issubclass(
                         manager_cls, DFlashSlidingWindowManager

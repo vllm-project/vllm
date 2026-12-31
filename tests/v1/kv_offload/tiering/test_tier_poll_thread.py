@@ -566,6 +566,92 @@ def test_shutdown_tears_down_under_the_lock_when_the_thread_is_stuck(
     manager.lock.release()
 
 
+class _PollAcquireLock:
+    """Lock wrapper that gates the tier-poll thread once before acquire()."""
+
+    def __init__(self, *, armed: bool = True) -> None:
+        self._lock = threading.Lock()
+        self.armed = threading.Event()
+        self.entered = threading.Event()
+        self.allow = threading.Event()
+        if armed:
+            self.armed.set()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if (
+            threading.current_thread().name == "vllm_offload_tier_poll"
+            and self.armed.is_set()
+            and not self.entered.is_set()
+        ):
+            self.entered.set()
+            self.allow.wait(timeout=5.0)
+        if timeout < 0:
+            return self._lock.acquire(blocking)
+        return self._lock.acquire(blocking, timeout)
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __enter__(self) -> bool:
+        return self._lock.acquire()
+
+    def __exit__(self, *args) -> None:
+        self._lock.release()
+
+
+def test_shutdown_timeout_stops_resumed_poll_thread_before_polling_tiers(monkeypatch):
+    """A poll thread stalled before acquire() must not poll closed tiers."""
+    lock = _PollAcquireLock()
+    monkeypatch.setattr(tiering_manager, "_TIER_POLL_JOIN_TIMEOUT_S", 0.05)
+    manager, tier = _make_manager(lock)
+    poll_thread = manager._tier_poll_thread
+    assert poll_thread is not None
+    try:
+        assert lock.entered.wait(timeout=5.0)
+        manager.shutdown()
+        assert tier.shutdown_saw_live_thread is True
+        polls_at_shutdown, serves_at_shutdown = tier.polls, tier.serves
+    finally:
+        lock.allow.set()
+
+    poll_thread.join(timeout=5.0)
+    assert not poll_thread.is_alive()
+    assert (tier.polls, tier.serves) == (polls_at_shutdown, serves_at_shutdown)
+    assert manager.lock.acquire(timeout=0.5), "lock leaked by exited poll thread"
+    manager.lock.release()
+    manager.shutdown()
+
+
+def test_shutdown_while_poll_thread_waits_for_lock_skips_extra_round():
+    """A poll thread blocked in acquire() when stop is set skips poll_tiers()."""
+    lock = _PollAcquireLock(armed=False)
+    manager, tier = _make_manager(lock)
+    assert tier.served.wait(_SETTLE_S)
+    shutdown_done = threading.Event()
+
+    def run_shutdown() -> None:
+        manager.shutdown()
+        shutdown_done.set()
+
+    shutdown_thread = threading.Thread(target=run_shutdown, daemon=True)
+    try:
+        lock.armed.set()
+        assert lock.entered.wait(timeout=5.0)
+        shutdown_thread.start()
+        deadline = time.monotonic() + 5.0
+        while not manager._tier_poll_stop.is_set() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert manager._tier_poll_stop.is_set()
+        polls_before, serves_before = tier.polls, tier.serves
+    finally:
+        lock.allow.set()
+
+    shutdown_thread.join(timeout=5.0)
+    assert shutdown_done.is_set()
+    assert tier.shutdown_saw_live_thread is False
+    assert (tier.polls, tier.serves) == (polls_before, serves_before)
+
+
 def test_shutdown_raises_when_the_caller_holds_the_lock(manager_and_tier, monkeypatch):
     """Skipping tier teardown must not be silent.
 
