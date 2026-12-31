@@ -28,6 +28,7 @@ import time
 from collections import deque
 from collections.abc import Generator, Iterator, Mapping
 from concurrent.futures import Future
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import msgspec
@@ -98,6 +99,25 @@ _PushItem = PushChunkMeta | PushFinishedMeta
 # One push: takes each round's ready items and yields whether it must be polled
 # again. The writer stops a submission by throwing `_PushAborted`.
 _PushGenerator = Generator[bool, list[_PushItem], None]
+
+
+@dataclass(slots=True)
+class _PushState:
+    """Progress owned by a single request's push generator."""
+
+    rid: ReqId
+    written_blocks: list[int]
+    # None for a whole-table WRITE, including the preemption fallback.
+    chunk_block_ids: list[list[int]] | None = None
+    finished: PushFinishedMeta | None = None
+    computed_tokens: int = 0
+    prompt_tokens: int = 0
+
+    registration: dict[str, Any] | None = None
+    handshake_future: Future[Any] | None = None
+    write_handles: list[TransferHandle] = field(default_factory=list)
+    terminal_notif_sent: bool = False
+    succeeded: bool = True
 
 
 class NixlPushConnectorWorker(NixlBaseConnectorWorker):
@@ -535,223 +555,48 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
     def _run_push_for_request(
         self, rid: ReqId, transfer_id: TransferId | None
     ) -> _PushGenerator:
-        """Push one request: one writer round per resume, state in this frame.
-
-        Each `send()` carries the round's ready items, and the value yielded
-        back says whether the request has to be polled again. The writer stops
-        a submission by throwing `_PushAborted`. A drained push parks until the
-        scheduler has finished or released the request; both then report and end.
-        """
-        # Source tables and per-group chunk progress. `chunk_block_ids` becomes
-        # None for a whole-table WRITE (the community path or preemption fallback).
-        written_blocks = [0] * len(self._group_spec_types)
-        chunk_block_ids: list[list[int]] | None = None
-        final_block_table: BlockIds | None = None  # the scheduler's finished table
-        checksums: bytes | None = None
-        computed_tokens = prompt_tokens = 0  # prompt tokens P has computed, in total
-
-        # D's registration and the handshake needed to WRITE to it.
-        d_registration: dict[str, Any] | None = None
-        handshake_future: Future[Any] | None = None
-
-        # WRITE lifetime and terminal result.
-        write_handles: list[TransferHandle] = []
-        terminal_notif_sent = False  # riding the request's last WRITE
-        succeeded = True  # unless submission or any WRITE fails
-
-        # --- Steps, one writer round each -------------------------------- #
-        def format_notif() -> bytes:
-            assert d_registration is not None
-            remote_request_id = d_registration["request_id"]
-            notif = f"{remote_request_id}:{self.world_size}".encode()
-            if not succeeded:
-                return PUSH_FAIL_NOTIF_PREFIX + notif
-            if checksums is not None:
-                return KV_CHECKSUM_NOTIF_PREFIX + msgspec.msgpack.encode(
-                    (remote_request_id, self.world_size, checksums)
-                )
-            return notif
-
-        def next_blocks_to_write(
-            registration: dict[str, Any],
-        ) -> tuple[BlockIds, BlockIds]:
-            """Blocks to WRITE next: P's local IDs and D's, as registered."""
-            remote_groups = self._as_grouped_block_ids(registration["local_block_ids"])
-            if chunk_block_ids is None:
-                # D's registration already covers the whole table.
-                assert final_block_table is not None
-                return final_block_table, remote_groups
-            if final_block_table is None:
-                source_table: BlockIds = chunk_block_ids
-                local_ids: list[list[int]] = [[] for _ in remote_groups]
-                remote_ids = [[] for _ in remote_groups]
-            else:
-                # At finish the scheduler's table is authoritative, including
-                # for the groups that are not pushed chunk by chunk.
-                source_table = final_block_table
-                local_ids, remote_ids = list(final_block_table), list(remote_groups)
-            for group, block_size in self._chunk_group_block_sizes.items():
-                offset = registration["local_block_offsets"][group]
-                begin = max(written_blocks[group], offset)
-                source_ids = source_table[group]
-                end = min(
-                    offset + len(remote_groups[group]),
-                    cdiv(prompt_tokens, block_size),
-                )
-                if final_block_table is None and computed_tokens < prompt_tokens:
-                    # A chunk only covers the blocks P has fully computed.
-                    end = min(end, computed_tokens // block_size)
-                assert end <= begin or end <= len(source_ids)
-                end = max(begin, end)
-                local_ids[group] = source_ids[begin:end]
-                # D registered only the uncached suffix; its zero is P's offset.
-                remote_ids[group] = remote_groups[group][begin - offset : end - offset]
-                written_blocks[group] = end
-            return local_ids, remote_ids
-
-        def reap_finished_writes() -> None:
-            """Release the finished WRITEs; a failed one ends the push."""
-            pending = {rid: write_handles}
-            _, failed = self._pop_done_transfers(pending)
-            write_handles[:] = pending.get(rid, [])
-            if not write_handles:
-                with self._sending_transfers_lock:
-                    if (
-                        self._inflight_pushes.pop(rid, None)
-                        and rid in self._preempted_chunk_reqs
-                    ):
-                        self._sending_transfers_lock.notify_all()
-            if failed:
-                raise _PushAborted
-
-        def check_handshake_ready(registration: dict[str, Any]) -> bool:
-            nonlocal handshake_future
-            if handshake_future is not None:
-                if not handshake_future.done():
-                    return False
-                try:
-                    handshake_future.result()
-                except Exception as error:
-                    self._log_failure(
-                        failure_type="push_handshake_failed",
-                        req_id=rid,
-                        error=error,
-                    )
-                    raise _PushAborted from error
-            handshake_future = self._ensure_handshake(
-                registration["decode_engine_id"],
-                registration["decode_host"],
-                registration["decode_port"],
-                registration["decode_tp_size"],
-                # A push needs the remote's DCP size to be ours.
-                dcp_size=self.dcp_size,
-            )
-            if handshake_future is None:
-                return True
-            handshake_future.add_done_callback(lambda _: self._push_writer_wake.set())
-            return False
-
-        def submit_ready_items(items: list[_PushItem]) -> bool:
-            """Submit what this round unlocked.
-
-            Returns:
-                Whether the final block table has been processed.
-
-            Raises:
-                _PushAborted: the push cannot be submitted any further.
-
-            """
-            nonlocal chunk_block_ids, final_block_table, prompt_tokens
-            nonlocal computed_tokens, checksums
-            nonlocal terminal_notif_sent
-            # Reap during submission so preemption-era WRITEs can drain and a
-            # failed WRITE stops later chunks.
-            reap_finished_writes()
-            # A released request may still be waiting for registration or a
-            # handshake; _submit_blocks_for_req only guards actual WRITEs.
-            if rid not in self._reqs_to_process and rid not in self._reqs_to_send:
-                raise _PushAborted
-            for item in items:
-                if isinstance(item, PushFinishedMeta):
-                    final_block_table = item.block_id
-                    checksums = item.checksums
-                    continue
-                if rid in self._preempted_chunk_reqs:
-                    continue
-                if chunk_block_ids is None:
-                    chunk_block_ids = [[] for _ in written_blocks]
-                if item.new_block_ids is not None:
-                    for group in self._chunk_group_block_sizes:
-                        chunk_block_ids[group].extend(item.new_block_ids[group])
-                computed_tokens = item.num_computed_tokens
-                prompt_tokens = item.num_prompt_tokens
-
-            if rid in self._preempted_chunk_reqs:
-                chunk_block_ids, computed_tokens = None, 0
-            if d_registration is None:
-                return False
-            if final_block_table is None and not computed_tokens:
-                return False  # nothing WRITE-able yet
-            if not check_handshake_ready(d_registration):
-                return False
-
-            local_blocks, remote_blocks = next_blocks_to_write(d_registration)
-            computed_tokens = 0  # Idle until the next chunk arrives.
-            terminal_notif_sent = any(local_blocks) and chunk_block_ids is None
-            if not any(local_blocks):
-                return final_block_table is not None
-            notif = format_notif() if terminal_notif_sent else b""
-            self._submit_blocks_for_req(
-                rid,
-                d_registration,
-                local_blocks,
-                remote_blocks,
-                write_handles,
-                notif,
-            )
-            return final_block_table is not None
-
+        """Receive ready items each round and yield whether the writer must poll."""
+        state = _PushState(rid=rid, written_blocks=[0] * len(self._group_spec_types))
         try:
             try:
                 while True:
-                    new_items = yield d_registration is None or bool(write_handles)
-                    if d_registration is None and transfer_id is not None:
-                        # D may have registered since last round.
-                        d_registration = self._pending_d_registrations.pop(
+                    items = yield (
+                        state.registration is None or bool(state.write_handles)
+                    )
+                    if state.registration is None and transfer_id is not None:
+                        state.registration = self._pending_d_registrations.pop(
                             transfer_id, None
                         )
-                    if submit_ready_items(new_items):
+                    if self._submit_ready_items(state, items):
                         break
             except Exception as error:
-                succeeded = False
-                # E.g., refused by the transfer setup
+                state.succeeded = False
                 if not isinstance(error, _PushAborted):
                     self._log_failure(
                         failure_type="push_write_failed", req_id=rid, error=error
                     )
 
-            # D may reuse its blocks once told, so no WRITE may be in flight by then.
-            while write_handles:
+            # D may reuse its blocks once told, so even an aborted push must drain.
+            while state.write_handles:
                 try:
                     yield True
-                    reap_finished_writes()
+                    self._reap_finished_writes(state)
                 except _PushAborted:
-                    succeeded = False
+                    state.succeeded = False
         finally:
-            for handle in write_handles:
+            for handle in state.write_handles:
                 self.nixl_wrapper.release_xfer_handle(handle)
-        with self._sending_transfers_lock:
-            if (
-                self._inflight_pushes.pop(rid, None)
-                and rid in self._preempted_chunk_reqs
-            ):
-                self._sending_transfers_lock.notify_all()
 
-        if d_registration is not None and not terminal_notif_sent:
+        # Submission can fail after reserving the blocks but before adding a handle.
+        self._mark_push_drained(rid)
+        if state.registration is not None and not state.terminal_notif_sent:
             with contextlib.suppress(_PushAborted):
                 self._send_notif(
-                    rid, d_registration["decode_engine_id"], format_notif()
+                    rid,
+                    state.registration["decode_engine_id"],
+                    self._format_notif(state),
                 )
+
         # D may already have its KV. P may release the source only after the
         # scheduler commits or cancels the request, even on a successful push.
         while rid in self._reqs_to_process and rid not in self._reqs_to_send:
@@ -760,6 +605,143 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         with self._sending_transfers_lock:
             if rid in self._reqs_to_send:  # not already reported by the lease reaper
                 self._finished_pushes.add(rid)
+
+    def _submit_ready_items(self, state: _PushState, items: list[_PushItem]) -> bool:
+        """Submit ready blocks and return whether the final table was processed."""
+        # Reap during submission so preempted WRITEs can drain and a failed
+        # WRITE stops later chunks.
+        self._reap_finished_writes(state)
+        rid = state.rid
+        if rid not in self._reqs_to_process and rid not in self._reqs_to_send:
+            raise _PushAborted
+        for item in items:
+            if isinstance(item, PushFinishedMeta):
+                state.finished = item
+                continue
+            if rid in self._preempted_chunk_reqs:
+                continue
+            if state.chunk_block_ids is None:
+                state.chunk_block_ids = [[] for _ in state.written_blocks]
+            if item.new_block_ids is not None:
+                for group in self._chunk_group_block_sizes:
+                    state.chunk_block_ids[group].extend(item.new_block_ids[group])
+            state.computed_tokens = item.num_computed_tokens
+            state.prompt_tokens = item.num_prompt_tokens
+
+        if rid in self._preempted_chunk_reqs:
+            state.chunk_block_ids = None
+            state.computed_tokens = 0
+        if state.registration is None:
+            return False
+        if state.finished is None and not state.computed_tokens:
+            return False  # Nothing WRITE-able yet.
+        if not self._check_handshake_ready(state):
+            return False
+
+        local_blocks, remote_blocks = self._next_blocks_to_write(state)
+        state.computed_tokens = 0  # Idle until the next chunk arrives.
+        if any(local_blocks):
+            state.terminal_notif_sent = state.chunk_block_ids is None
+            self._submit_blocks_for_req(
+                rid,
+                state.registration,
+                local_blocks,
+                remote_blocks,
+                state.write_handles,
+                self._format_notif(state) if state.terminal_notif_sent else b"",
+            )
+        return state.finished is not None
+
+    def _next_blocks_to_write(self, state: _PushState) -> tuple[BlockIds, BlockIds]:
+        """Select P and D block ranges and advance each chunk group's cursor."""
+        registration = state.registration
+        assert registration is not None
+        remote_groups = self._as_grouped_block_ids(registration["local_block_ids"])
+        if state.chunk_block_ids is None:
+            assert state.finished is not None
+            return state.finished.block_id, remote_groups
+        if state.finished is None:
+            source_table: BlockIds = state.chunk_block_ids
+            local_ids: list[list[int]] = [[] for _ in remote_groups]
+            remote_ids = [[] for _ in remote_groups]
+        else:
+            # At finish the scheduler's table is authoritative, including
+            # for the groups that are not pushed chunk by chunk.
+            source_table = state.finished.block_id
+            local_ids, remote_ids = list(source_table), list(remote_groups)
+        for group, block_size in self._chunk_group_block_sizes.items():
+            offset = registration["local_block_offsets"][group]
+            begin = max(state.written_blocks[group], offset)
+            source_ids = source_table[group]
+            end = min(
+                offset + len(remote_groups[group]),
+                cdiv(state.prompt_tokens, block_size),
+            )
+            if state.finished is None and state.computed_tokens < state.prompt_tokens:
+                # A chunk only covers the blocks P has fully computed.
+                end = min(end, state.computed_tokens // block_size)
+            assert end <= begin or end <= len(source_ids)
+            end = max(begin, end)
+            local_ids[group] = source_ids[begin:end]
+            # D registered only the uncached suffix; its zero is P's offset.
+            remote_ids[group] = remote_groups[group][begin - offset : end - offset]
+            state.written_blocks[group] = end
+        return local_ids, remote_ids
+
+    def _check_handshake_ready(self, state: _PushState) -> bool:
+        if state.handshake_future is not None:
+            if not state.handshake_future.done():
+                return False
+            try:
+                state.handshake_future.result()
+            except Exception as error:
+                self._log_failure(
+                    failure_type="push_handshake_failed", req_id=state.rid, error=error
+                )
+                raise _PushAborted from error
+        registration = state.registration
+        assert registration is not None
+        state.handshake_future = self._ensure_handshake(
+            registration["decode_engine_id"],
+            registration["decode_host"],
+            registration["decode_port"],
+            registration["decode_tp_size"],
+            # A push needs the remote's DCP size to be ours.
+            dcp_size=self.dcp_size,
+        )
+        if state.handshake_future is None:
+            return True
+        state.handshake_future.add_done_callback(lambda _: self._push_writer_wake.set())
+        return False
+
+    def _reap_finished_writes(self, state: _PushState) -> None:
+        pending = {state.rid: state.write_handles}
+        _, failed = self._pop_done_transfers(pending)
+        state.write_handles = pending.get(state.rid, [])
+        if not state.write_handles:
+            self._mark_push_drained(state.rid)
+        if failed:
+            raise _PushAborted
+
+    def _mark_push_drained(self, rid: ReqId) -> None:
+        with self._sending_transfers_lock:
+            if (
+                self._inflight_pushes.pop(rid, None)
+                and rid in self._preempted_chunk_reqs
+            ):
+                self._sending_transfers_lock.notify_all()
+
+    def _format_notif(self, state: _PushState) -> bytes:
+        assert state.registration is not None
+        remote_request_id = state.registration["request_id"]
+        notif = f"{remote_request_id}:{self.world_size}".encode()
+        if not state.succeeded:
+            return PUSH_FAIL_NOTIF_PREFIX + notif
+        if state.finished is not None and state.finished.checksums is not None:
+            return KV_CHECKSUM_NOTIF_PREFIX + msgspec.msgpack.encode(
+                (remote_request_id, self.world_size, state.finished.checksums)
+            )
+        return notif
 
     def _send_notif(self, req_id: str, engine_id: EngineId, notif: bytes):
         """Send D's completion notif to every rank that expects it."""

@@ -309,6 +309,30 @@ def test_forward_anchored_send_settles_once(chunk_wise, cancel, commit_first):
         assert p.notifs == ([b"r-d:1"] * 2 if chunk_wise else [])
 
 
+def test_chunk_cursors_advance_independently_after_prefix_hit():
+    p = _Pushing(block_sizes={0: 4, 1: 8}, groups=2, registration=False)
+    # D cached eight tokens: two blocks in group 0, one in group 1.
+    reg = _registration(local_block_ids=([50, 51, 52], [60, 61]), offsets=[2, 1])
+    notif = PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(reg)
+    p.w.nixl_wrapper.get_new_notifs.return_value = {"peer": [notif]}
+
+    p.put(PushChunkMeta(XFER, ([10, 11, 12, 13], [20, 21]), 13, 18))
+    p.step()
+    p.w.nixl_wrapper.get_new_notifs.return_value = {}
+    assert p.writes == [([[12], []], [[50], []])]
+
+    # Both open blocks fill without allocating any new ones.
+    p.put(PushChunkMeta(XFER, None, 16, 18))
+    p.step()
+    assert p.writes[1:] == [([[13], [21]], [[51], [60]])]
+
+    p.put(([10, 11, 12, 13, 14], [20, 21, 22]))
+    p.step()
+    assert p.writes[2:] == [([[14], [22]], [[52], [61]])]
+    p.land()
+    assert p.notifs == [b"r-d:1"] * 2
+
+
 def test_registration_arriving_after_the_chunks():
     p = _Pushing(registration=False)
     p.put(FIRST)
@@ -760,6 +784,28 @@ def test_abort_discards_queued_chunks_but_drains_submitted_writes(ready_at):
         assert not p.w.get_transfer_results().finished_sending
     p.step()
     assert not p.w._push_generators
+
+
+def test_repeated_cancel_during_drain_waits_for_every_write():
+    p = _Pushing()
+    p.put(FIRST)
+    p.step()
+    p.put(LAST)
+    p.step()
+
+    meta = NixlConnectorMetadata()
+    meta.push_cancelled_reqs.add("r")
+    for _ in range(2):
+        p.w.start_load_kv(meta)
+        assert p.step()  # Keep polling even when cancelled again during drain.
+
+    p.land(101)
+    p.w.start_load_kv(NixlConnectorMetadata())  # Run the lease reaper.
+    assert not p.w._expired_send_reqs and not p.w._finished_pushes
+    assert not p.notifs
+    p.land(100)
+    assert p.notifs == [PUSH_FAIL_NOTIF_PREFIX + b"r-d:1"] * 2
+    assert p.w._finished_pushes == {"r"}
 
 
 def test_request_finished_without_chunks_is_pushed_whole():
