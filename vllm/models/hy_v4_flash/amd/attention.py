@@ -8,6 +8,7 @@ import torch
 from torch import nn
 
 from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.forward_context import get_forward_context
 from vllm.kernels.triton.fused_sigmoid_gate_mul import fused_sigmoid_gate_mul
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -82,6 +83,38 @@ class HYV4FlashMLAAttention(MLAAttention):
             self.output_gate_rows = num_tokens if gate is not None else 0
             return
         super()._v_up_proj(x, out)
+
+    # Set when the Q/KV prep already wrote this step's latent cache rows.
+    _kv_cache_written: bool = False
+
+    def take_kv_cache_write(
+        self, num_tokens: int
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[None, None]:
+        """The BF16 cache and slot mapping for the Q/KV prep to write this
+        step's latent rows into, after which `update_kv_cache` skips them;
+        (None, None) when the layer must write them itself."""
+        self._kv_cache_written = False
+        if (
+            self.kv_cache_dtype not in ("auto", "bfloat16")
+            or not self.writes_kv_cache
+            or self.hisparse_cache is not None
+            or self.use_pcp
+        ):
+            return None, None
+        slot_mapping = get_forward_context().slot_mapping
+        if not isinstance(slot_mapping, dict):
+            return None, None
+        slots = slot_mapping.get(self.layer_name)
+        if slots is None or slots.shape[0] < num_tokens or self.kv_cache.ndim != 3:
+            return None, None
+        self._kv_cache_written = True
+        return self.kv_cache, slots[:num_tokens]
+
+    def update_kv_cache(self, *args, **kwargs) -> None:
+        if self._kv_cache_written:
+            self._kv_cache_written = False
+            return
+        super().update_kv_cache(*args, **kwargs)
 
 
 class HYV4FlashAttention(HYV4MLAAttention):
@@ -256,6 +289,7 @@ class HYV4FlashAttention(HYV4MLAAttention):
         kv = self.kv_a_proj_with_mqa(hidden_states)[0]
         q_shape = (-1, self.num_local_heads, self.qk_head_dim)
         if positions.ndim == 2:
+            kv_cache, slots = self.mla_attn.take_kv_cache_write(q_c.shape[0])
             q_c, kv_c, k_pe, rope_pos, cos_sin = fused_mrope_norm(
                 self.rotary_emb,
                 positions,
@@ -263,6 +297,9 @@ class HYV4FlashAttention(HYV4MLAAttention):
                 kv,
                 self.q_a_layernorm,
                 self.kv_a_layernorm,
+                kv_cache=kv_cache,
+                slot_mapping=slots,
+                k_scale=self.mla_attn._k_scale,
             )
             q = self.q_b_proj(q_c)[0].reshape(q_shape)
             q_pe = q[..., self.qk_nope_head_dim :]

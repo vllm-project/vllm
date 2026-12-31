@@ -618,6 +618,69 @@ def _mrope_reference(x, positions, theta):
 
 
 @requires_rocm_indexpool
+@pytest.mark.parametrize("num_tokens", [1, 37])
+def test_mrope_prep_writes_the_latent_cache(
+    num_tokens, dist_init, attention_vllm_config, workspace_init, monkeypatch
+):
+    """With M-RoPE positions the Q/KV prep writes `[kv_c | k_pe]` into the
+    BF16 MLA cache at each token's slot (skipping slot -1), and the MLA layer
+    then skips its own write for that step only."""
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.attention import MLAAttention
+    from vllm.models.hy_v4.amd.model import _normalize_hyv4_config
+    from vllm.models.hy_v4.common.mrope import set_token_rope
+    from vllm.models.hy_v4_flash.amd.attention import HYV4FlashAttention
+
+    vllm_config = attention_vllm_config
+    config = _normalize_hyv4_config(vllm_config.model_config.hf_text_config)
+    buffer = torch.empty(
+        (num_tokens, config.index_topk), dtype=torch.int32, device=DEVICE
+    )
+    with set_default_torch_dtype(torch.bfloat16), torch.device(DEVICE):
+        layer = HYV4FlashAttention(
+            vllm_config, config, 0, buffer, "model.layers.0.self_attn"
+        )
+    for name in ("q_a_proj", "kv_a_proj_with_mqa", "q_b_proj"):
+        weight = getattr(layer, name).weight
+        weight.data.copy_(torch.randn_like(weight) * 0.5 * weight.shape[1] ** -0.5)
+    mla = layer.mla_attn
+    positions = _coordinates(torch.arange(num_tokens, device=DEVICE) * 7 + 5, True)
+    hidden = torch.randn(num_tokens, config.hidden_size, device=DEVICE).bfloat16()
+    set_token_rope(layer.rotary_emb, positions, hidden)
+    width = layer.kv_lora_rank + layer.qk_rope_head_dim
+    cache = torch.full((8, 16, width), 9.0, device=DEVICE).bfloat16()
+    monkeypatch.setattr(mla, "kv_cache", cache)
+    slots = torch.randperm(8 * 16, device=DEVICE)[:num_tokens]
+    slots[0] = -1
+    written = []
+    monkeypatch.setattr(
+        MLAAttention, "update_kv_cache", lambda self, *a, **k: written.append(a)
+    )
+    prepared = {}
+
+    def capture(hidden_states, q_c, positions, q, kv_c, k_pe, out):
+        prepared.update(kv_c=kv_c.clone(), k_pe=k_pe.clone())
+        mla.update_kv_cache(kv_c, k_pe, cache, slots, None, "auto", None)
+        out.zero_()
+
+    monkeypatch.setattr(layer, "_indexer_and_attn", capture)
+    with set_forward_context(None, vllm_config, slot_mapping={mla.layer_name: slots}):
+        layer(positions, hidden)
+
+    assert written == []
+    rows = torch.cat([prepared["kv_c"], prepared["k_pe"].flatten(1)], -1)
+    flat = cache.view(-1, width)
+    live = slots >= 0
+    torch.testing.assert_close(flat[slots[live]], rows[live])
+    untouched = torch.ones(flat.shape[0], dtype=torch.bool, device=DEVICE)
+    untouched[slots[live]] = False
+    assert bool((flat[untouched] == 9).all())
+    # The next step that did not prep the cache writes it through the layer.
+    mla.update_kv_cache(prepared["kv_c"], prepared["k_pe"], cache, slots, None)
+    assert len(written) == 1
+
+
+@requires_rocm_indexpool
 @pytest.mark.parametrize("kind", list(_LAYER_THETAS))
 def test_attention_writes_its_output_in_place(
     kind, dist_init, attention_vllm_config, workspace_init, monkeypatch
