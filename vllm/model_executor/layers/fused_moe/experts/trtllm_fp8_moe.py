@@ -140,10 +140,15 @@ class TrtLlmFp8ExpertsBase:
                 "parameters only for block-scaled weights with a SwiGLU "
                 f"activation, but got {weight_key} and {moe_config.activation}"
             )
-        if moe_config.num_experts > 2048:
+        num_experts = (
+            moe_config.num_logical_experts
+            if cls.is_monolithic()
+            else moe_config.num_experts
+        )
+        if num_experts > 2048:
             return False, (
                 "FlashInfer TRTLLM routing supports at most 2048 experts, "
-                f"but got {moe_config.num_experts}"
+                f"but got {num_experts}"
             )
         return True, None
 
@@ -236,7 +241,7 @@ class TrtLlmFp8ExpertsModular(TrtLlmFp8ExpertsBase, mk.FusedMoEExpertsModular):
     """Fp8 TRTLLM-Gen MoE kernels. Supports modular interface.
 
     The TRTLLM-Gen kernel skips padding rows at tile granularity, so it can
-    consume the padded contiguous layout produced by DeepEP v2.
+    consume the padded contiguous layout produced by DeepEP V2 or Mooncake EP V2.
     """
 
     @staticmethod
@@ -249,6 +254,7 @@ class TrtLlmFp8ExpertsModular(TrtLlmFp8ExpertsBase, mk.FusedMoEExpertsModular):
             not moe_parallel_config.use_all2all_kernels
             or moe_parallel_config.use_ag_rs_all2all_kernels
             or moe_parallel_config.use_deepep_v2_kernels
+            or moe_parallel_config.use_mooncake_ep_v2_kernels
             or moe_parallel_config.use_fi_nvl_one_sided_kernels
             or moe_parallel_config.use_fi_nvl_two_sided_kernels
         )
@@ -390,7 +396,12 @@ class TrtLlmFp8ExpertsModular(TrtLlmFp8ExpertsBase, mk.FusedMoEExpertsModular):
 class TrtLlmFp8ExpertsMonolithic(TrtLlmFp8ExpertsBase, mk.FusedMoEExpertsMonolithic):
     """Fp8 TRTLLM-Gen MoE kernels. Supports monolithic interface."""
 
-    def supports_routing_replay_capture(self) -> bool:
+    @staticmethod
+    def supports_partial_expert_execution(moe_config: FusedMoEConfig) -> bool:
+        return True
+
+    @staticmethod
+    def supports_routing_replay_capture() -> bool:
         return True
 
     def __init__(

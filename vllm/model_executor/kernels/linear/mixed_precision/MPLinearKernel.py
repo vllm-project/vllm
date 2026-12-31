@@ -63,7 +63,7 @@ class MPLinearKernel(LinearKernel[MPLinearLayerConfig]):
         w_s_param_name: str,
         w_zp_param_name: str | None = None,
     ) -> None:
-        assert self.can_implement(c)
+        assert self.can_implement(c)[0]
         self.config = c
         self.w_q_name = w_q_param_name
         self.w_s_name = w_s_param_name

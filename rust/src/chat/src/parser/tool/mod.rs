@@ -3,10 +3,11 @@
 
 //! Tool parser registration and selection boundary for `vllm-chat`.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use vllm_tokenizer::DynTokenizer;
 
+use vllm_parser::tool::ToolParserContext;
 pub use vllm_parser::tool::{
     DeepSeekV3ToolParser, DeepSeekV4ToolParser, DeepSeekV31ToolParser, DeepSeekV32ToolParser,
     DeepSeekV41ToolParser, Glm45MoeToolParser, Glm47MoeToolParser, Granite4ToolParser,
@@ -15,7 +16,8 @@ pub use vllm_parser::tool::{
     Qwen3JsonToolParser, SeedOssToolParser, Step5ToolParser, ToolParser, ToolParserError,
 };
 
-use crate::parser::ParserFactory;
+use crate::parser::registered;
+use crate::registry::Registry;
 use crate::request::ChatTool;
 
 /// Canonical public names for registered tool parsers.
@@ -50,106 +52,99 @@ pub mod names {
     pub const STEP5: &str = "step5";
 }
 
-/// Constructor signature for one registered tool parser implementation.
-type ToolParserCreator = Arc<
-    dyn Fn(&[ChatTool], DynTokenizer) -> vllm_parser::tool::Result<Box<dyn ToolParser>>
-        + Send
-        + Sync,
+/// Constructor of one registered tool parser implementation, as a registry
+/// stores it.
+pub type ToolParserCreator = Arc<
+    dyn Fn(ToolParserContext<'_>) -> vllm_parser::tool::Result<Box<dyn ToolParser>> + Send + Sync,
 >;
 
 /// Registry and model matcher for tool parsers.
-pub type ToolParserFactory = ParserFactory<ToolParserCreator>;
+pub type ToolParserRegistry = Registry<ToolParserCreator>;
 
-impl ToolParserFactory {
-    /// Get the global tool parser factory with built-in registrations and model
-    /// mappings.
-    pub fn global() -> &'static Self {
-        static INSTANCE: LazyLock<ToolParserFactory> = LazyLock::new(ToolParserFactory::new);
-        &INSTANCE
-    }
+/// Register the built-in tool parsers and their model-ID mappings.
+pub(crate) fn register_builtin(registry: &mut ToolParserRegistry) {
+    registry
+        .register(names::DEEPSEEK_V3, DeepSeekV3ToolParser::create)
+        .register(names::DEEPSEEK_V31, DeepSeekV31ToolParser::create)
+        .register(names::DEEPSEEK_V32, DeepSeekV32ToolParser::create)
+        .register(names::DEEPSEEK_V4, DeepSeekV4ToolParser::create)
+        .register(names::DEEPSEEK_V41, DeepSeekV41ToolParser::create)
+        .register(names::GLM45, Glm45MoeToolParser::create)
+        .register(names::GLM47, Glm47MoeToolParser::create)
+        .register(names::GRANITE4, Granite4ToolParser::create)
+        .register(names::HERMES, HermesToolParser::create)
+        .register(names::INTERNLM, Internlm2ToolParser::create)
+        .register(names::KIMI_K2, KimiK2ToolParser::create)
+        .register(names::LLAMA3_JSON, Llama3JsonToolParser::create)
+        .register(names::LLAMA4_JSON, Llama3JsonToolParser::create)
+        .register(names::MIMO, MiMoToolParser::create)
+        .register(names::MINIMAX_M2, MinimaxM2ToolParser::create)
+        .register(names::MINIMAX_M3, MinimaxM3ToolParser::create)
+        .register(names::MISTRAL, MistralToolParser::create)
+        .register(names::QWEN3_CODER, Qwen3CoderToolParser::create)
+        .register(names::QWEN3_XML, Qwen3CoderToolParser::create)
+        .register(names::QWEN4, Qwen3CoderToolParser::create)
+        .register(names::QWEN3_JSON, Qwen3JsonToolParser::create)
+        .register(names::STEP5, Step5ToolParser::create)
+        .register(names::SEED_OSS, SeedOssToolParser::create);
 
-    /// Create the default registry with built-in parser names and model
-    /// mappings.
-    pub fn new() -> Self {
-        let mut factory = Self::default();
+    registry
+        .auto_by_model_id("mistral-", names::MISTRAL)
+        .auto_by_model_id("mixtral-", names::MISTRAL)
+        .auto_by_model_id("mimo-v2", names::MIMO)
+        // Qwen4 MoE checkpoints are `Qwen4-*`; Qwen4Exp ones are `Qwen3.x-*`.
+        .auto_by_model_id("qwen4", names::QWEN4)
+        .auto_by_model_id("qwen3-coder", names::QWEN3_CODER)
+        .auto_by_model_id("qwen3.5", names::QWEN3_CODER)
+        .auto_by_model_id("qwq", names::QWEN3_JSON)
+        .auto_by_model_id("qwen2.5", names::QWEN3_JSON)
+        .auto_by_model_id("qwen3", names::QWEN3_JSON)
+        .auto_by_model_id("hermes", names::HERMES)
+        // Narrow to `internlm2` substring so it matches `internlm2-chat-7b`
+        // and `internlm2_5-7b-chat` but NOT `internlm-chat-7b` (InternLM v1,
+        // routes to Llama), `internlm3-*` (also Llama-architecture per
+        // vllm/model_executor/models/registry.py:146), or `Intern-S1` /
+        // `Intern-S1-Pro` (separate intern-s1 parser, see PR #40115).
+        .auto_by_model_id("internlm2", names::INTERNLM)
+        .auto_by_model_id("llama-4", names::LLAMA4_JSON)
+        .auto_by_model_id("llama-3.2", names::LLAMA3_JSON)
+        .auto_by_model_id("llama-3.1", names::LLAMA3_JSON)
+        .auto_by_model_id("deepseek-r1", names::DEEPSEEK_V3)
+        .auto_by_model_id("deepseek-v4.1", names::DEEPSEEK_V41)
+        .auto_by_model_id("deepseek-v4", names::DEEPSEEK_V4)
+        .auto_by_model_id("deepseek_v4", names::DEEPSEEK_V4)
+        .auto_by_model_id("deepseek-v3.2", names::DEEPSEEK_V32)
+        .auto_by_model_id("deepseek-v3.1", names::DEEPSEEK_V31)
+        .auto_by_model_id("deepseek-v3", names::DEEPSEEK_V3)
+        .auto_by_model_id("glm-5", names::GLM47)
+        .auto_by_model_id("glm-4.7", names::GLM47)
+        .auto_by_model_id("glm-4.6", names::GLM45)
+        .auto_by_model_id("glm-4.5", names::GLM45)
+        .auto_by_model_id("granite-4", names::GRANITE4)
+        .auto_by_model_id("kimi-k2", names::KIMI_K2)
+        .auto_by_model_id("minimax-m3", names::MINIMAX_M3)
+        .auto_by_model_id("mm-m3", names::MINIMAX_M3)
+        .auto_by_model_id("minimax", names::MINIMAX_M2)
+        .auto_by_model_id("mm-m2", names::MINIMAX_M2)
+        .auto_by_model_id("step-5", names::STEP5)
+        .auto_by_model_id("step5", names::STEP5)
+        .auto_by_model_id("seed-oss", names::SEED_OSS)
+        .auto_by_model_id("seedoss", names::SEED_OSS);
+}
 
-        factory
-            .register_parser::<DeepSeekV3ToolParser>(names::DEEPSEEK_V3)
-            .register_parser::<DeepSeekV31ToolParser>(names::DEEPSEEK_V31)
-            .register_parser::<DeepSeekV32ToolParser>(names::DEEPSEEK_V32)
-            .register_parser::<DeepSeekV4ToolParser>(names::DEEPSEEK_V4)
-            .register_parser::<DeepSeekV41ToolParser>(names::DEEPSEEK_V41)
-            .register_parser::<Glm45MoeToolParser>(names::GLM45)
-            .register_parser::<Glm47MoeToolParser>(names::GLM47)
-            .register_parser::<Granite4ToolParser>(names::GRANITE4)
-            .register_parser::<HermesToolParser>(names::HERMES)
-            .register_parser::<Internlm2ToolParser>(names::INTERNLM)
-            .register_parser::<KimiK2ToolParser>(names::KIMI_K2)
-            .register_parser::<Llama3JsonToolParser>(names::LLAMA3_JSON)
-            .register_parser::<Llama3JsonToolParser>(names::LLAMA4_JSON)
-            .register_parser::<MiMoToolParser>(names::MIMO)
-            .register_parser::<MinimaxM2ToolParser>(names::MINIMAX_M2)
-            .register_parser::<MinimaxM3ToolParser>(names::MINIMAX_M3)
-            .register_parser::<MistralToolParser>(names::MISTRAL)
-            .register_parser::<Qwen3CoderToolParser>(names::QWEN3_CODER)
-            .register_parser::<Qwen3CoderToolParser>(names::QWEN3_XML)
-            .register_parser::<Qwen3CoderToolParser>(names::QWEN4)
-            .register_parser::<Qwen3JsonToolParser>(names::QWEN3_JSON)
-            .register_parser::<Step5ToolParser>(names::STEP5)
-            .register_parser::<SeedOssToolParser>(names::SEED_OSS);
-
-        factory
-            .register_pattern("mistral-", names::MISTRAL)
-            .register_pattern("mixtral-", names::MISTRAL)
-            .register_pattern("mimo-v2", names::MIMO)
-            // Qwen4 MoE checkpoints are `Qwen4-*`; Qwen4Exp ones are `Qwen3.x-*`.
-            .register_pattern("qwen4", names::QWEN4)
-            .register_pattern("qwen3-coder", names::QWEN3_CODER)
-            .register_pattern("qwen3.5", names::QWEN3_CODER)
-            .register_pattern("qwq", names::QWEN3_JSON)
-            .register_pattern("qwen2.5", names::QWEN3_JSON)
-            .register_pattern("qwen3", names::QWEN3_JSON)
-            .register_pattern("hermes", names::HERMES)
-            // Narrow to `internlm2` substring so it matches `internlm2-chat-7b`
-            // and `internlm2_5-7b-chat` but NOT `internlm-chat-7b` (InternLM v1,
-            // routes to Llama), `internlm3-*` (also Llama-architecture per
-            // vllm/model_executor/models/registry.py:146), or `Intern-S1` /
-            // `Intern-S1-Pro` (separate intern-s1 parser, see PR #40115).
-            .register_pattern("internlm2", names::INTERNLM)
-            .register_pattern("llama-4", names::LLAMA4_JSON)
-            .register_pattern("llama-3.2", names::LLAMA3_JSON)
-            .register_pattern("llama-3.1", names::LLAMA3_JSON)
-            .register_pattern("deepseek-r1", names::DEEPSEEK_V3)
-            .register_pattern("deepseek-v4.1", names::DEEPSEEK_V41)
-            .register_pattern("deepseek-v4", names::DEEPSEEK_V4)
-            .register_pattern("deepseek_v4", names::DEEPSEEK_V4)
-            .register_pattern("deepseek-v3.2", names::DEEPSEEK_V32)
-            .register_pattern("deepseek-v3.1", names::DEEPSEEK_V31)
-            .register_pattern("deepseek-v3", names::DEEPSEEK_V3)
-            .register_pattern("glm-5", names::GLM47)
-            .register_pattern("glm-4.7", names::GLM47)
-            .register_pattern("glm-4.6", names::GLM45)
-            .register_pattern("glm-4.5", names::GLM45)
-            .register_pattern("granite-4", names::GRANITE4)
-            .register_pattern("kimi-k2", names::KIMI_K2)
-            .register_pattern("minimax-m3", names::MINIMAX_M3)
-            .register_pattern("mm-m3", names::MINIMAX_M3)
-            .register_pattern("minimax", names::MINIMAX_M2)
-            .register_pattern("mm-m2", names::MINIMAX_M2)
-            .register_pattern("step-5", names::STEP5)
-            .register_pattern("step5", names::STEP5)
-            .register_pattern("seed-oss", names::SEED_OSS)
-            .register_pattern("seedoss", names::SEED_OSS);
-
-        factory
-    }
-
-    /// Register one parser type that exposes a static `create()` constructor.
-    pub fn register_parser<T>(&mut self, name: &str) -> &mut Self
-    where
-        T: ToolParser + 'static,
-    {
-        self.register_creator(name, Arc::new(T::create))
+impl ToolParserRegistry {
+    /// Register `create` under `name`: a parser type's `create` function, or a
+    /// closure for a parser built with captured configuration or of a type
+    /// chosen at construction.
+    pub fn register(
+        &mut self,
+        name: &str,
+        create: impl Fn(ToolParserContext<'_>) -> vllm_parser::tool::Result<Box<dyn ToolParser>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> &mut Self {
+        self.insert(name, Arc::new(create))
     }
 
     /// Construct a parser from an exact name.
@@ -159,34 +154,24 @@ impl ToolParserFactory {
         tools: &[ChatTool],
         tokenizer: DynTokenizer,
     ) -> crate::Result<Box<dyn ToolParser>> {
-        let creator = self.creator(name).ok_or_else(|| crate::Error::ParserUnavailableByName {
-            kind: "tool",
-            name: name.to_string(),
-            available_names: self.list(),
-        })?;
+        create(name, registered(self, "tool", name)?, tools, tokenizer)
+    }
+}
 
-        creator.as_ref()(tools, tokenizer).map_err(|error| crate::Error::ParserInitialization {
+/// Build a tool parser with the creator resolved for `name`.
+pub(crate) fn create(
+    name: &str,
+    creator: &ToolParserCreator,
+    tools: &[ChatTool],
+    tokenizer: DynTokenizer,
+) -> crate::Result<Box<dyn ToolParser>> {
+    creator.as_ref()(ToolParserContext { tools, tokenizer }).map_err(|error| {
+        crate::Error::ParserInitialization {
             kind: "tool",
             name: name.to_string(),
             error: error.into(),
-        })
-    }
-
-    /// Resolve a parser from model ID and then construct it.
-    pub fn create_for_model(
-        &self,
-        model_id: &str,
-        tools: &[ChatTool],
-        tokenizer: DynTokenizer,
-    ) -> crate::Result<Box<dyn ToolParser>> {
-        let name = self.resolve_name_for_model(model_id).ok_or_else(|| {
-            crate::Error::ParserUnavailableForModel {
-                kind: "tool",
-                model_id: model_id.to_string(),
-            }
-        })?;
-        self.create(name, tools, tokenizer)
-    }
+        }
+    })
 }
 
 #[cfg(test)]

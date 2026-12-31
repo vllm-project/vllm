@@ -4,8 +4,13 @@
 vllm/v1/attention/ops/rocm_octave.py."""
 
 import math
+import struct
+import sys
+from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
+import regex as re
 import torch
 
 from tests.v1.attention.utils import dense_kv_cache_views
@@ -20,9 +25,13 @@ def _arch() -> str | None:
         return None
     from vllm.platforms.rocm import get_cdna_version, get_rdna_version
 
+    # get_rdna_version() is a float (3.5 for RDNA3.5): compare ranges and map
+    # to a fixed name, never f"rdna{version}" ("rdna4.0" would skip RDNA4).
     rdna = get_rdna_version()
-    if rdna in (3, 4):
-        return f"rdna{rdna}"
+    if 4 <= rdna < 5:
+        return "rdna4"
+    if 3 <= rdna < 4:  # RDNA3 and RDNA3.5 share the WMMA tier
+        return "rdna3"
     return "cdna3" if get_cdna_version() == 3 else None
 
 
@@ -127,6 +136,93 @@ def test_slot_bytes_match_kernel_layout(cache_dtype, slot_bytes):
     """The cache is sized from the Python format; the kernels index it with
     octave::Format in csrc/attention/octave_format.cuh."""
     assert _format(cache_dtype).slot_bytes == slot_bytes
+
+
+def _kernel_scratch(elf: bytes, target: str, keep: str) -> dict[str, int]:
+    """private_segment_fixed_size of each kernel descriptor (.kd) whose name
+    contains `keep`."""
+    shoff = struct.unpack_from("<Q", elf, 0x28)[0]
+    shentsize, shnum = struct.unpack_from("<HH", elf, 0x3A)
+    secs = [
+        struct.unpack_from("<IIQQQQIIQQ", elf, shoff + i * shentsize)
+        for i in range(shnum)
+    ]
+    out = {}
+    for _, sh_type, _, _, off, size, link, *_ in secs:
+        if sh_type not in (2, 11):  # SHT_SYMTAB, SHT_DYNSYM
+            continue
+        strtab = secs[link][4]
+        for i in range(size // 24):
+            st_name, _, _, shndx, value, _ = struct.unpack_from(
+                "<IBBHQQ", elf, off + 24 * i
+            )
+            start = strtab + st_name
+            name = elf[start : elf.index(b"\0", start)].decode()
+            if name.endswith(".kd") and keep in name:
+                addr, sec_off = secs[shndx][3], secs[shndx][4]
+                kd = sec_off + value - addr
+                out[f"{target} {name}"] = struct.unpack_from("<I", elf, kd + 4)[0]
+    return out
+
+
+def _offload_bundles(data: bytes) -> Iterator[tuple[str, bytes]]:
+    """(target, code object) of each clang offload bundle in `data`. A bundle
+    compressed by --offload-compress is one zstd frame after a header: "CCOB",
+    version, method (1: zstd), total size (4 bytes in v2, 8 in v3), uncompressed
+    size and hash."""
+    magic = re.compile(rb"__CLANG_OFFLOAD_BUNDLE__|CCOB")
+    pos = 0
+    while m := magic.search(data, pos):
+        pos = m.start()
+        if m[0] == b"CCOB":
+            version, method = struct.unpack_from("<HH", data, pos + 4)
+            if version not in (2, 3) or method != 1:
+                pos += 1
+                continue
+            if sys.version_info < (3, 14):
+                pytest.skip("compressed offload bundles need compression.zstd")
+            from compression import zstd
+
+            size_fmt, header = ("<I", 24) if version == 2 else ("<Q", 32)
+            (total,) = struct.unpack_from(size_fmt, data, pos + 8)
+            yield from _offload_bundles(
+                zstd.decompress(data[pos + header : pos + total])
+            )
+            pos += total
+            continue
+        num = struct.unpack_from("<Q", data, pos + len(m[0]))[0]
+        p = pos + len(m[0]) + 8
+        for _ in range(num if num < 64 else 0):
+            off, size, id_len = struct.unpack_from("<QQQ", data, p)
+            target = data[p + 24 : p + 24 + id_len].decode()
+            yield target, data[pos + off : pos + off + size]
+            p += 24 + id_len
+        pos += 1
+
+
+def test_kernels_have_no_scratch():
+    """A spill to scratch has produced NaN output on gfx11, and it only shows
+    up per target and compiler, so check the Octave kernels of every built
+    target that ROCM_OCTAVE runs on. Other targets of a multi-arch build carry
+    them unused."""
+    import vllm._C
+
+    data = Path(vllm._C.__file__).read_bytes()
+    scratch: dict[str, int] = {}
+    for target, elf in _offload_bundles(data):
+        if not target.startswith("hip"):
+            continue
+        arch = target.split("--")[-1].split(":")[0]
+        if arch.startswith("gfx11") or arch == "gfx942":
+            keep = "octave"
+        elif arch.startswith("gfx12"):
+            keep = "octave_rdna4"
+        else:
+            continue
+        scratch.update(_kernel_scratch(elf, target, keep))
+    assert scratch, "no Octave kernels found in vllm/_C"
+    spills = {k: v for k, v in scratch.items() if v}
+    assert not spills, f"Octave kernels with scratch (bytes/lane): {spills}"
 
 
 @pytest.mark.parametrize("cache_dtype", CACHE_DTYPES)
@@ -1056,6 +1152,41 @@ def _prefill(
     )
     torch.ops._C.octave_rotate(out, signs, False, True)
     return out
+
+
+@pytest.mark.skipif(ARCH != "rdna3", reason="WMMA tier is RDNA3 or RDNA3.5 only")
+@pytest.mark.parametrize("cache_dtype", CACHE_DTYPES)
+def test_decode_runs_wmma_tier(cache_dtype):
+    """use_wmma=True runs the WMMA decode on the chips that have it, instead of
+    falling back to the portable kernel, which test_decode_matches_reference
+    would also accept. The tiers round the query differently (fp16 against
+    int8), so both match the reference but not each other."""
+    torch.manual_seed(5)
+    dev, fmt = "cuda", _format(cache_dtype)
+    signs = sq.sign_bits(HEAD).to(dev)
+    hkv, group, lens = 1, 6, [700, 1500]
+    max_blocks = max(math.ceil(n / BLOCK) for n in lens)
+    nblk = len(lens) * max_blocks
+    cache = torch.zeros(nblk, hkv, BLOCK, fmt.slot_bytes, dtype=torch.uint8, device=dev)
+    block_table = torch.randperm(nblk, device=dev).view(len(lens), max_blocks).int()
+    for i, n in enumerate(lens):
+        k = torch.randn(n, hkv, HEAD, device=dev).half()
+        v = torch.randn(n, hkv, HEAD, device=dev).half()
+        _fill(cache, block_table[i], k, v, signs, signs, fmt)
+
+    q_to_req = torch.arange(len(lens), dtype=torch.int32, device=dev)
+    q_to_klen = torch.tensor(lens, dtype=torch.int32, device=dev)
+    q = (torch.randn(len(lens), hkv * group, HEAD, device=dev) * 2).half()
+    wmma, portable = (
+        _decode(cache, q, block_table, q_to_req, q_to_klen, signs, fmt, use_wmma)
+        for use_wmma in (True, False)
+    )
+    ref = sq.reference_attention(
+        q.float(), cache, block_table, q_to_req, q_to_klen, fmt, 1 / 16
+    )
+    assert _rel(wmma, ref) < 2e-2
+    assert _rel(portable, ref) < 2e-2
+    assert not torch.equal(wmma, portable)
 
 
 @pytest.mark.skipif(ARCH != "rdna4", reason="concurrent test targets RDNA4 runtime")

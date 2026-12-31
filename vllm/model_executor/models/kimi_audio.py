@@ -322,8 +322,6 @@ class KimiAudioMultiModalProjector(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
-        self.whisper_dim = whisper_dim
-        self.llm_dim = llm_dim
 
         # VQ-Adaptor layers (exact checkpoint structure)
         # layers.0: Linear[5120 → 3584]

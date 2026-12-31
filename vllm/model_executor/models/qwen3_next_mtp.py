@@ -35,8 +35,6 @@ from .utils import (
     maybe_prefix,
 )
 
-KVCache = tuple[torch.Tensor, torch.Tensor]
-
 
 def should_torch_compile_mtp_drafter(vllm_config: VllmConfig) -> bool:
     """`enable_if` for MTP drafters that pick their module by `spec_step_idx`.
