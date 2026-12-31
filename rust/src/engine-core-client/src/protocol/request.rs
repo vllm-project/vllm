@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use bytes::Bytes;
+use half::{bf16, f16};
 use serde::{Deserialize, Serialize};
 use serde_default::DefaultFromSerde;
 use serde_tuple::{Deserialize_tuple, Serialize_tuple};
@@ -11,7 +12,7 @@ use serde_with::serde_as;
 use uuid::Uuid;
 
 use crate::prompt_block_hasher::{HashRequest, LoraKey};
-use crate::protocol::dtype::TensorDtype;
+use crate::protocol::dtype::{ModelDtype, TensorDtype};
 use crate::protocol::handshake::EngineCoreReadyResponse;
 use crate::protocol::kv_hints::KvHintsEnvelope;
 use crate::protocol::multimodal::MmFeatures;
@@ -96,8 +97,8 @@ pub struct EngineCoreRequest {
     pub cache_salt: Option<String>,
     #[serde(default)]
     pub data_parallel_rank: Option<u32>,
-    /// Row-major BF16 `[num_tokens, hidden_size]` prompt embeddings, sent as a
-    /// tensor (possibly in an auxiliary frame).
+    /// Row-major `[num_tokens, hidden_size]` prompt embeddings, converted to
+    /// the model dtype before submission (possibly in an auxiliary frame).
     #[serde(default)]
     pub prompt_embeds: Option<WireTensor>,
     /// Per-position mask for mixed-mode inputs (e.g. chat completion with
@@ -191,8 +192,13 @@ impl EngineCoreRequest {
         if rows == 0 || width == 0 {
             return Err(invalid(format!("shape {rows}x{width} is empty")));
         }
-        if embeds.dtype != TensorDtype::Bf16 {
-            return Err(invalid("embeddings must be BF16".to_string()));
+        if !matches!(
+            embeds.dtype,
+            TensorDtype::Bf16 | TensorDtype::F16 | TensorDtype::F32
+        ) {
+            return Err(invalid(
+                "embeddings must be bfloat16, float16 or float32".to_string(),
+            ));
         }
         embeds.validate_inline().map_err(invalid)?;
         match (&self.prompt_is_token_ids, &self.prompt_token_ids) {
@@ -220,13 +226,40 @@ impl EngineCoreRequest {
         engines: impl Iterator<Item = &'a EngineCoreReadyResponse>,
     ) -> Result<()> {
         self.validate()?;
-        let Some(embeds) = &self.prompt_embeds else {
+        let Some(embeds) = &mut self.prompt_embeds else {
             return Ok(());
         };
+        let invalid = |message: String| Error::InvalidPromptEmbeds { message };
+        let mut target = None;
         for engine in engines {
             engine
                 .validate_prompt_embeds(embeds.shape[0], embeds.shape[1])
-                .map_err(|message| Error::InvalidPromptEmbeds { message })?;
+                .map_err(invalid)?;
+            if target.replace(engine.dtype).is_some_and(|dtype| dtype != engine.dtype) {
+                return Err(invalid("engines disagree on model dtype".to_string()));
+            }
+        }
+        let dtype = target.ok_or_else(|| invalid("no engine is ready".to_string()))?;
+        // EngineCore hashes raw embedding bytes without their dtype. Normalize before hashing.
+        if !matches!(
+            (embeds.dtype, dtype),
+            (TensorDtype::F32, ModelDtype::Float32)
+                | (TensorDtype::F16, ModelDtype::Float16)
+                | (TensorDtype::Bf16, ModelDtype::BFloat16)
+        ) {
+            let values = embeds.to_f32_vec().map_err(invalid)?;
+            let shape = embeds.shape.clone();
+            *embeds = match dtype {
+                ModelDtype::Float32 => WireTensor::from_f32(shape, values),
+                ModelDtype::Float16 => {
+                    WireTensor::from_f16(shape, values.into_iter().map(f16::from_f32).collect())
+                }
+                ModelDtype::BFloat16 => {
+                    WireTensor::from_bf16(shape, values.into_iter().map(bf16::from_f32).collect())
+                }
+            }
+            .map_err(invalid)?;
+            self.block_hashes = None;
         }
         // Python hashes embedding bytes but not the lookup mask. Isolate mixed
         // requests, including direct client calls, until the key includes it.
@@ -574,7 +607,7 @@ mod tests {
         wrong_dtype.prompt_embeds = Some(WireTensor::from_raw(
             TensorDtype::U8,
             vec![2, 4],
-            vec![0; 16],
+            vec![0; 8],
         ));
         let short_mask = prompt_embeds_request(2, 4, Some(vec![true]));
         let mut pure_with_ids = prompt_embeds_request(2, 4, None);
@@ -613,7 +646,7 @@ mod tests {
     #[test]
     fn prompt_embeds_submission_checks_every_engine_and_isolates_mixed_inputs() {
         let ready = EngineCoreReadyResponse {
-            dtype: crate::protocol::dtype::ModelDtype::BFloat16,
+            dtype: ModelDtype::BFloat16,
             prompt_embeds_size: Some(4),
             ..crate::mock_engine::default_ready_response()
         };
@@ -635,5 +668,75 @@ mod tests {
         assert!(req.block_hashes.is_none());
         assert!(req.cache_salt.is_some());
         assert_ne!(req.cache_salt, second.cache_salt);
+    }
+
+    #[test]
+    fn prompt_embeds_submission_normalizes_different_dtypes_before_hashing() {
+        let ready = EngineCoreReadyResponse {
+            dtype: ModelDtype::Float32,
+            prompt_embeds_size: Some(1),
+            ..crate::mock_engine::default_ready_response()
+        };
+        for (dtype, expected) in [(TensorDtype::F16, 1.0), (TensorDtype::Bf16, 0.0078125)] {
+            let mut req = EngineCoreRequest {
+                prompt_embeds: Some(WireTensor::from_raw(
+                    dtype,
+                    vec![1, 1],
+                    0x3c00_u16.to_ne_bytes().to_vec(),
+                )),
+                cache_salt: Some("tenant".to_string()),
+                block_hashes: Some(vec![BlockHash(vec![1])]),
+                ..EngineCoreRequest::default()
+            };
+            req.prepare_for_submit([&ready].into_iter()).unwrap();
+
+            let embeds = req.prompt_embeds.unwrap();
+            assert_eq!(embeds.dtype, TensorDtype::F32);
+            assert_eq!(embeds.to_f32_vec().unwrap(), vec![expected]);
+            assert_eq!(req.cache_salt.as_deref(), Some("tenant"));
+            assert!(req.block_hashes.is_none());
+        }
+    }
+
+    #[test]
+    fn prompt_embeds_submission_converts_float32_to_model_dtype() {
+        let values = vec![1.5, -2.0];
+        for (model_dtype, tensor_dtype) in [
+            (ModelDtype::Float16, TensorDtype::F16),
+            (ModelDtype::BFloat16, TensorDtype::Bf16),
+        ] {
+            let ready = EngineCoreReadyResponse {
+                dtype: model_dtype,
+                prompt_embeds_size: Some(2),
+                ..crate::mock_engine::default_ready_response()
+            };
+            let mut req = EngineCoreRequest {
+                prompt_embeds: Some(WireTensor::from_f32(vec![1, 2], values.clone()).unwrap()),
+                ..EngineCoreRequest::default()
+            };
+            req.prepare_for_submit([&ready].into_iter()).unwrap();
+
+            let embeds = req.prompt_embeds.unwrap();
+            assert_eq!(embeds.dtype, tensor_dtype);
+            assert_eq!(embeds.to_f32_vec().unwrap(), values);
+        }
+    }
+
+    #[test]
+    fn prompt_embeds_submission_rejects_disagreeing_engine_dtypes() {
+        let ready = EngineCoreReadyResponse {
+            dtype: ModelDtype::BFloat16,
+            prompt_embeds_size: Some(4),
+            ..crate::mock_engine::default_ready_response()
+        };
+        let other = EngineCoreReadyResponse {
+            dtype: ModelDtype::Float16,
+            ..ready.clone()
+        };
+        let mut req = prompt_embeds_request(2, 4, None);
+        assert_matches!(
+            req.prepare_for_submit([&ready, &other].into_iter()),
+            Err(Error::InvalidPromptEmbeds { message }) if message == "engines disagree on model dtype"
+        );
     }
 }
