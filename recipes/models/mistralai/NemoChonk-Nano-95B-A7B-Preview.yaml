@@ -90,6 +90,8 @@ variants:
           - "mistral"
           - "--safetensors-load-strategy"
           - "eager"
+          - "--moe-backend"
+          - "triton"
         extra_env:
           VLLM_ROCM_USE_AITER: "1"
       mi355x: *gfx950

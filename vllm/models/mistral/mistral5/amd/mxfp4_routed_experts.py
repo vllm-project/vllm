@@ -11,7 +11,10 @@ import torch
 
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
-from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import select_mxfp4_moe_backend
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+    Mxfp4MoeBackend,
+    select_mxfp4_moe_backend,
+)
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_BLOCK_SIZE
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
@@ -99,9 +102,15 @@ class MistralMxfp4Mxfp8MoEMethod(Mxfp4MoEMethod):
         super().__init__(moe, activation_key=kMxfp8Dynamic)
 
     def _select_backend(self):
-        return select_mxfp4_moe_backend(
-            self.moe, activation_key=kMxfp8Dynamic, require_native_activation=True
+        backend, experts = select_mxfp4_moe_backend(
+            self.moe, activation_key=kMxfp8Dynamic
         )
+        # The shared MXFP4 emulation method doesn't execute MXFP8 activations.
+        if backend == Mxfp4MoeBackend.EMULATION:
+            raise ValueError(
+                "MXFP4 MoE backend 'EMULATION' is unsupported on Mistral 5 ROCm"
+            )
+        return backend, experts
 
     @property
     def supports_eplb(self) -> bool:

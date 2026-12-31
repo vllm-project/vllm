@@ -871,7 +871,6 @@ def select_mxfp4_moe_backend(
     activation_key: QuantKey | None = None,
     *,
     prefer_native_bf16: bool = False,
-    require_native_activation: bool = False,
 ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts]]:
     """Select the primary MXFP4 MoE backend.
 
@@ -883,8 +882,6 @@ def select_mxfp4_moe_backend(
             Use kFp8StaticTensorSym for W4A8 scheme.
         prefer_native_bf16: Try native BF16 kernels before emulation for
             checkpoint-default MXFP4 activations in non-strict auto selection.
-        require_native_activation: Require a native backend for the declared
-            activation key. Reject incompatible overrides and emulation.
 
     Note: Shape-specific fallbacks may still occur at runtime.
     Returns `NONE` and a placeholder experts class for requantization sources.
@@ -897,31 +894,13 @@ def select_mxfp4_moe_backend(
 
     runner_backend = config.moe_backend
     requested_activation_key = _resolve_activation_key(activation_key)
+
     activation_format = config.activation_format
 
-    if require_native_activation and requested_activation_key != activation_key:
-        raise ValueError(
-            f"MXFP4 MoE requires native activation quantization {activation_key}; "
-            f"got override {requested_activation_key}."
-        )
-
-    available_backends = (
-        _filter_by_activation(
-            _get_priority_backends_for_gpt_oss(), requested_activation_key
-        )
-        if runner_backend == "auto"
-        else _get_requested_backends(runner_backend, requested_activation_key)
-    )
-    if require_native_activation:
-        available_backends = [
-            backend
-            for backend in available_backends
-            if backend != Mxfp4MoeBackend.EMULATION
-            and _backend_activation_key(backend) == activation_key
-        ]
-
     if runner_backend != "auto":
-        requested_backends = available_backends
+        requested_backends = _get_requested_backends(
+            runner_backend, requested_activation_key
+        )
         if activation_format.is_batched:
             requested_backends = [
                 Mxfp4MoeBackend.BATCHED_MARLIN if b == Mxfp4MoeBackend.MARLIN else b
@@ -959,19 +938,23 @@ def select_mxfp4_moe_backend(
         assert last_error is not None
         raise last_error
 
+    # Select kernels in order of backend.
+    AVAILABLE_BACKENDS = _filter_by_activation(
+        _get_priority_backends_for_gpt_oss(), requested_activation_key
+    )
     if (
         prefer_native_bf16
         and requested_activation_key == kMxfp4Dynamic
         and not envs.VLLM_STRICT_QUANT_SCHEME
         and not _user_moe_activation_override_is_set()
     ):
-        available_backends.sort(
+        AVAILABLE_BACKENDS.sort(
             key=lambda backend: backend == Mxfp4MoeBackend.EMULATION
         )
 
     unsupported_reasons: list[tuple[Mxfp4MoeBackend, str | None]] = []
     oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, requested_activation_key)
-    for backend in available_backends:
+    for backend in AVAILABLE_BACKENDS:
         # EMULATION takes the requested key, other backends use their own
         act_key = (
             requested_activation_key
@@ -995,7 +978,7 @@ def select_mxfp4_moe_backend(
         "No MXFP4 MoE backend supports the deployment configuration. "
         f"weight_key=kMxfp4Static, activation_key={activation_key}. "
         f"Candidate backends were: "
-        f"{[backend.value for backend in available_backends]}. "
+        f"{[backend.value for backend in AVAILABLE_BACKENDS]}. "
         f"Unsupported reasons: {unsupported_log}. "
     )
 

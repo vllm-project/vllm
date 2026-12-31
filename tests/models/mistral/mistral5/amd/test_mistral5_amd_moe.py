@@ -24,6 +24,10 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
 )
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.quantization import get_quantization_config
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kMxfp4Static,
+    kMxfp8Dynamic,
+)
 from vllm.models.mistral.mistral5.amd.mlp import clamped_relu2
 from vllm.models.mistral.mistral5.amd.moe import sigmoid_bias_routing
 from vllm.models.mistral.mistral5.amd.mxfp4_routed_experts import (
@@ -85,14 +89,18 @@ def test_oracle_auto_checks_gfx950(mock_gfx950, monkeypatch):
         "_supports_current_device",
         staticmethod(lambda: False),
     )
-    with pytest.raises(NotImplementedError, match="current device"):
+    with pytest.raises(
+        (NotImplementedError, ValueError), match="current device|EMULATION"
+    ):
         MistralMxfp4Mxfp8MoEMethod(_clamped_moe_config())
 
 
 def test_oracle_auto_does_not_fall_back_for_expert_parallelism(mock_gfx950):
     moe = _clamped_moe_config()
     moe.moe_parallel_config = replace(moe.moe_parallel_config, use_ep=True)
-    with pytest.raises(NotImplementedError, match="parallel config"):
+    with pytest.raises(
+        (NotImplementedError, ValueError), match="parallel config|EMULATION"
+    ):
         MistralMxfp4Mxfp8MoEMethod(moe)
 
 
@@ -100,25 +108,41 @@ def test_oracle_auto_does_not_fall_back_for_expert_parallelism(mock_gfx950):
 def test_oracle_rejects_bf16_activation_override(mock_gfx950, backend):
     with (
         layer_target_spec_scope(QuantSpec(activation=None)),
-        pytest.raises(ValueError, match="requires native activation"),
+        pytest.raises(
+            (NotImplementedError, ValueError),
+            match="does not support|No MXFP4 MoE backend|EMULATION",
+        ),
     ):
         MistralMxfp4Mxfp8MoEMethod(replace(_clamped_moe_config(), moe_backend=backend))
+
+
+def test_oracle_rejects_emulation_for_clamped_relu2(mock_gfx950):
+    moe = replace(_clamped_moe_config(), moe_backend="emulation")
+    with pytest.raises(ValueError, match="backend 'EMULATION'"):
+        MistralMxfp4Mxfp8MoEMethod(moe)
 
 
 @pytest.mark.parametrize(
     ("changes", "reason"),
     [
-        ({"moe_backend": "emulation"}, "moe_backend='emulation'"),
-        ({"moe_backend": "triton", "has_bias": True}, "expert bias"),
-        ({"moe_backend": "triton", "is_lora_enabled": True}, "LoRA"),
-        ({"moe_backend": "triton", "in_dtype": torch.float16}, "requires BF16"),
-        ({"moe_backend": "triton", "intermediate_size": 80}, "32-element MX blocks"),
-        ({"moe_backend": "triton", "activation_clamped_relu2_limit": None}, "limit"),
+        ({"has_bias": True}, "expert bias"),
+        ({"is_lora_enabled": True}, "LoRA"),
+        ({"in_dtype": torch.float16}, "requires BF16"),
+        ({"intermediate_size": 80}, "32-element MX blocks"),
+        ({"activation_clamped_relu2_limit": None}, "limit"),
     ],
 )
-def test_oracle_rejects_unsupported_packed_config(mock_gfx950, changes, reason):
-    with pytest.raises(ValueError, match=reason):
-        MistralMxfp4Mxfp8MoEMethod(replace(_clamped_moe_config(), **changes))
+def test_packed_expert_rejects_unsupported_config(mock_gfx950, changes, reason):
+    moe = replace(_clamped_moe_config(), **changes)
+    supported, rejection = RocmTritonMxfp4Mxfp8Experts.is_supported_config(
+        RocmTritonMxfp4Mxfp8Experts,
+        moe,
+        kMxfp4Static,
+        kMxfp8Dynamic,
+        moe.activation_format,
+    )
+    assert not supported
+    assert rejection is not None and reason in rejection
 
 
 def test_mxfp4_kernel_creation_runs_standard_validation(mock_gfx950):
