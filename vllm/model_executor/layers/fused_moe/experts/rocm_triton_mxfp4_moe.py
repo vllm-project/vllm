@@ -149,6 +149,26 @@ def _validate_pair(
         )
 
 
+def _expert_gemm_config(
+    tokens: int, num_experts: int, topk: int, hidden: int, intermediate: int
+) -> tuple[int, int, int, int]:
+    """Return the M, N, K tiles and number of warps for both projections."""
+    if envs.VLLM_BATCH_INVARIANT:
+        return 16, 64, 128, 4
+
+    # Both Nano TP1 reductions are multiples of 256. Use half as many K
+    # iterations and expose more thread blocks at small token counts.
+    if (num_experts, topk, hidden, intermediate) == (
+        512,
+        10,
+        768,
+        4096,
+    ) and tokens <= 8192:
+        return (16, 32, 256, 2) if tokens <= 64 else (32, 128, 256, 4)
+
+    return (16 if tokens <= 64 else 32), 64, 128, 4
+
+
 def fused_mxfp4_experts(
     output: torch.Tensor,
     x: torch.Tensor,
@@ -171,8 +191,9 @@ def fused_mxfp4_experts(
     routes = tokens * topk
     topk_ids = topk_ids.contiguous()
     topk_weights = topk_weights.contiguous()
-    # Keep the MFMA tile independent of batch size in batch-invariant mode.
-    block_m = 16 if envs.VLLM_BATCH_INVARIANT or tokens <= 64 else 32
+    block_m, block_n, block_k, num_warps = _expert_gemm_config(
+        tokens, num_experts, topk, hidden, intermediate
+    )
     # The aligner expects valid expert IDs. Send masked routes to expert zero,
     # but emit an explicit zero for them in GEMM2, even if its accumulator is NaN.
     sorted_ids, expert_ids, num_padded = moe_align_block_size(
@@ -182,7 +203,6 @@ def fused_mxfp4_experts(
     def gemm(a, w, scale, out, a_div, apply_weights):
         q, a_scale = mxfp8_e4m3_quantize(a.contiguous())
         n, k = out.size(1), a.size(1)
-        block_n, block_k = 64, 128
         _expert_gemm[(expert_ids.numel(), triton.cdiv(n, block_n))](
             q.view(torch.uint8),
             a_scale.view(torch.uint8),
@@ -204,7 +224,7 @@ def fused_mxfp4_experts(
             block_m,
             block_n,
             block_k,
-            num_warps=4,
+            num_warps=num_warps,
         )
 
     act = workspace13.view(routes, intermediate)

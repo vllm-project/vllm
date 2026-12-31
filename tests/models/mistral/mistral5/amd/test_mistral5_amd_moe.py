@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+import vllm.envs as envs
 from tests.kernels.moe.modular_kernel_tools import common as moe_tools
 from tests.kernels.moe.utils import make_dummy_moe_config
 from vllm.config import VllmConfig
@@ -14,7 +15,9 @@ from vllm.config.quantization import QuantSpec, layer_target_spec_scope
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts.rocm_triton_mxfp4_moe import (
     RocmTritonMxfp4Mxfp8Experts,
+    _expert_gemm_config,
     _validate_pair,
+    fused_mxfp4_experts,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
@@ -391,3 +394,55 @@ def test_native_mxfp4_gfx950_matches_tp_sharded_reference(
         tp_actual.append(actual)
         tp_expected.append(expected)
     torch.testing.assert_close(sum(tp_actual), sum(tp_expected), rtol=0.03, atol=0.01)
+
+
+def test_nano_mxfp4_tile_selection(monkeypatch):
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    shape = (512, 10, 768, 4096)
+    assert _expert_gemm_config(64, *shape) == (16, 32, 256, 2)
+    assert _expert_gemm_config(65, *shape) == (32, 128, 256, 4)
+    assert _expert_gemm_config(8193, *shape) == (32, 64, 128, 4)
+    assert _expert_gemm_config(64, 512, 10, 768, 2048) == (16, 64, 128, 4)
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    assert _expert_gemm_config(65, *shape) == (16, 64, 128, 4)
+
+
+@pytest.mark.parametrize("tokens", [1, 64, 65])
+def test_nano_mxfp4_tiles_match_default(workspace_init, monkeypatch, tokens):
+    if not RocmTritonMxfp4Mxfp8Experts._supports_current_device():
+        pytest.skip("native MXFP4 experts require ROCm gfx950")
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    torch.manual_seed(42)
+    hidden, intermediate, topk = 768, 4096, 10
+    # Route only to the first 11 experts. Slicing off unused experts selects
+    # the default tiles without duplicating weights or changing the problem.
+    live = topk + 1
+
+    def packed(n, k):
+        w = torch.empty((512, n, k // 2), dtype=torch.uint8, device="cuda")
+        s = torch.empty((512, n, k // 32), dtype=torch.uint8, device="cuda")
+        w[:live].random_(0, 256)
+        s[:live].random_(119, 124)
+        return w, s
+
+    w1, s1 = packed(intermediate, hidden)
+    w2, s2 = packed(hidden, intermediate)
+    x = torch.randn((tokens, hidden), device="cuda", dtype=torch.bfloat16)
+    scores = torch.randn((tokens, live), device="cuda")
+    weights, ids = scores.topk(topk)
+    ids = ids.int()
+    ids[0, -1] = -1
+    weights = weights.softmax(-1)
+
+    def run(e):
+        out = torch.empty_like(x)
+        up = x.new_empty((tokens * topk, intermediate))
+        down = x.new_empty((tokens * topk, 2 * hidden))
+        fused_mxfp4_experts(
+            out, x, w1[:e], s1[:e], w2[:e], s2[:e], ids, weights, up, down, 16.0
+        )
+        return up, down.view(torch.float32), out
+
+    for actual, expected in zip(run(512), run(live)):
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
