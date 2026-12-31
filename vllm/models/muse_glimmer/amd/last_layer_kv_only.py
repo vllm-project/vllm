@@ -62,16 +62,6 @@ logger = init_logger(__name__)
 
 ENV_GATE = "VLLM_ROCM_MUSE_GLIMMER_LAST_LAYER_KV_ONLY"
 
-_marker_logged = False
-
-
-def _log_active_once() -> None:
-    global _marker_logged
-    if not _marker_logged:
-        _marker_logged = True
-        logger.warning("ARETE_ACTIVE last_layer_kv_only-muse-glimmer-1-5-30b-r1-C6")
-
-
 @dataclass(slots=True)
 class LastLayerStep:
     """One step's kept rows, valid only under the step's own attention metadata."""
@@ -146,7 +136,6 @@ class LastLayerKVOnly:
         output = kept.new_zeros((hidden_states.shape[0], *kept.shape[1:]))
         output.index_copy_(0, rows, kept)
         self.num_steps += 1
-        _log_active_once()
         # The last layer's second output has no reader on the last pipeline stage.
         return output, output
 
