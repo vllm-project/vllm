@@ -1164,7 +1164,7 @@ def test_mixed_cpu_eviction_metric_counts_physical_slots():
 def test_cpu_manager_reports_allocation_size_on_allocation_failure(monkeypatch):
     manager = make_cpu_manager(num_chunks=4, cache_policy="lru")
 
-    def fail_allocate_chunks(keys):
+    def fail_allocate_chunks(keys, make_chunk):
         raise RuntimeError("allocation failed")
 
     monkeypatch.setattr(manager, "_allocate_chunks", fail_allocate_chunks)

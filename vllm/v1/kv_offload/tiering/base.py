@@ -56,6 +56,7 @@ class TieringOffloadingMetrics:
     LOOKUP_KEYS_QUERIED = "vllm:kv_offload_tiering_lookup_keys_queried"
     LOOKUP_ASYNC_DELAY = "vllm:kv_offload_tiering_lookup_async_delay_seconds"
     READ_BYTES = "vllm:kv_offload_tiering_read_bytes"
+    PROMOTED_CHUNK_EVICTIONS = "vllm:kv_offload_tiering_promoted_chunk_evictions"
     READ_TIME = "vllm:kv_offload_tiering_read_time"
     WRITE_BYTES = "vllm:kv_offload_tiering_write_bytes"
     WRITE_TIME = "vllm:kv_offload_tiering_write_time"
