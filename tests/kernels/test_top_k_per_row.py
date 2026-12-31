@@ -672,7 +672,7 @@ def test_top_k_per_row_decode_gfx950_k512_masked_graph_replay() -> None:
     _assert_exact_topk(logits, indices, lengths)
 
 
-@pytest.mark.parametrize("top_k", [512, 1024, 2048])
+@pytest.mark.parametrize("top_k", [512, 1024, 2048, 4096])
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="This test requires CUDA or ROCm"
 )
@@ -706,6 +706,46 @@ def test_top_k_per_row_decode_split_work_short_rows(top_k: int) -> None:
         row_ends = (lengths[:, None] - next_n + offsets + 1).clamp_min(0)
         _assert_exact_topk(logits, indices, row_ends)
         _assert_leading_topk(indices, row_ends)
+
+
+@requires_gfx950
+@torch.inference_mode()
+def test_top_k_per_row_decode_gfx950_k512_few_rows_one_block() -> None:
+    next_n, width, narrow_width, top_k = 7, 524_288, 36_864, 512
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    lengths = torch.tensor([20_000, 36_864], dtype=torch.int32, device="cuda")
+    offsets = torch.arange(next_n, dtype=torch.int32, device="cuda")
+    rows = lengths.numel() * next_n
+    logits = torch.randn(rows, width, generator=gen, dtype=torch.float32, device="cuda")
+    indices = torch.full((rows, top_k), -777, dtype=torch.int32, device="cuda")
+
+    narrow = logits[:, :narrow_width]
+    torch.accelerator.reset_peak_memory_stats()
+    allocated = torch.accelerator.memory_allocated()
+    _run_topk_backend(
+        "top_k_per_row_decode", narrow, lengths, indices, top_k, narrow_width, next_n
+    )
+    assert torch.accelerator.max_memory_allocated() == allocated
+    row_ends = (lengths[:, None] - next_n + offsets + 1).flatten()
+    _assert_exact_topk(narrow, indices, row_ends)
+
+    def run() -> None:
+        _run_topk_backend(
+            "top_k_per_row_decode", logits, lengths, indices, top_k, width, next_n
+        )
+
+    run()
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+
+    for step_lengths in ([20_000, 36_865], [16_391, 70_000], [20_000, 36_864]):
+        lengths.copy_(torch.tensor(step_lengths, dtype=torch.int32))
+        indices.fill_(-777)
+        graph.replay()
+        row_ends = (lengths[:, None] - next_n + offsets + 1).flatten()
+        _assert_exact_topk(logits, indices, row_ends)
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="This test requires ROCm")
@@ -3470,3 +3510,77 @@ def test_sparse_indexer_candidate_topk_remap_gfx950(width: int) -> None:
         remap(logits, ends[:4], out, positions, block)
     with pytest.raises(RuntimeError, match="block start"):
         remap(logits, ends, out, positions[:, :1], 2**31)
+
+
+def _canonical_topk_reference(logits, row_starts, row_ends, topk):
+    """Every key above a row's k-th score plus its lowest-index keys tied at
+    it, ascending with `-1` fill (rows shorter than `topk` keep all keys)."""
+    out = torch.full((logits.shape[0], topk), -1, dtype=torch.int32)
+    for r in range(logits.shape[0]):
+        start, end = int(row_starts[r]), int(row_ends[r])
+        scores = logits[r, start:end].double().cpu()
+        if end - start <= topk:
+            out[r, : end - start] = torch.arange(end - start)
+            continue
+        kth = scores.topk(topk).values[-1]
+        above = scores > kth
+        ties = (scores == kth).nonzero().squeeze(1)[: topk - int(above.sum())]
+        chosen = above.clone()
+        chosen[ties] = True
+        out[r] = chosen.nonzero().squeeze(1).to(torch.int32)
+    return out
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA top-k kernels")
+def test_prefill_topk_canonicalization_drops_out_of_range_indices() -> None:
+    """An index outside its row (stale shared memory from top-k on NaN scores)
+    must not be read: the canonical pass drops it and, as the key it replaced
+    lies above the k-th score, still returns the exact top-k."""
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.indexer_topk import _canonicalize_topk_rows
+
+    set_random_seed(0)
+    topk, rows, width = 512, 2, 4096
+    logits = torch.randn(rows, width, device="cuda")
+    row_starts = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    row_ends = torch.full((rows,), width, dtype=torch.int32, device="cuda")
+    indices = torch.empty(rows, topk, dtype=torch.int32, device="cuda")
+    ops.top_k_per_row_prefill(
+        logits, row_starts, row_ends, indices, rows, width, 1, topk
+    )
+    for row, bad_index in enumerate([width, 2**30]):
+        best = logits[row].argmax().to(torch.int32)
+        indices[row, (indices[row] == best).nonzero()[0]] = bad_index
+
+    _canonicalize_topk_rows(logits, None, row_ends, indices, topk)
+
+    expected = _canonical_topk_reference(logits, row_starts, row_ends, topk)
+    torch.testing.assert_close(indices.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA top-k kernels")
+def test_prefill_topk_is_deterministic_and_sorted() -> None:
+    """Prefill top-k rows hold the same keys in ascending order on every run,
+    tied keys at the k-th score lowest index first: a tied row would
+    otherwise pick its keys, and sparse MLA sum them, in atomic order."""
+    from vllm.model_executor.layers.indexer_topk import get_indexer_topk
+
+    set_random_seed(0)
+    topk, rows, width = 2048, 12, 9000
+    # Few distinct values, so most rows tie at the k-th score.
+    logits = torch.randint(0, 64, (rows, width), device="cuda").float()
+    logits[1] = torch.randn(width, device="cuda")
+    row_starts = torch.tensor(
+        [0, 0, 5, 100, 0, 7, 0, 0, 3000, 0, 1, 0], dtype=torch.int32, device="cuda"
+    )
+    row_ends = torch.tensor(
+        [9000, 9000, 4000, 2148, 2047, 9000, 0, 2048, 8999, 6000, 2050, 1],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    expected = _canonical_topk_reference(logits, row_starts, row_ends, topk)
+    topk_op = get_indexer_topk("auto")
+    for _ in range(3):
+        out = torch.full((rows, topk), 7, dtype=torch.int32, device="cuda")
+        topk_op.forward_prefill(logits, row_starts, row_ends, out, topk)
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)

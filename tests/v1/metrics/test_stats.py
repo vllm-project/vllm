@@ -10,6 +10,11 @@ from vllm.v1.metrics.iteration_workload import (
     QueuedWorkload,
     ScheduledWorkload,
 )
+from vllm.v1.metrics.spec_decode import (
+    SpecDecodingLogging,
+    SpecDecodingProm,
+    SpecDecodingStats,
+)
 from vllm.v1.metrics.stats import (
     IterationStats,
     LoRARequestStates,
@@ -21,11 +26,6 @@ from vllm.v1.metrics.stats import (
     SchedulerStats,
 )
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
-from vllm.v1.spec_decode.metrics import (
-    SpecDecodingLogging,
-    SpecDecodingProm,
-    SpecDecodingStats,
-)
 
 
 @pytest.mark.parametrize(
@@ -74,16 +74,18 @@ def test_verified_counters_differ_from_proposals(
 
 
 @pytest.mark.parametrize(
-    "drafts, expected_rates",
+    "drafts, expected_rates, expected_draft_length",
     [
         # (num_draft_tokens, num_accepted_tokens) per request. Under dynamic SD
         # drafts can be shorter than num_speculative_tokens, so later
         # positions are drafted less often.
-        ([(3, 2), (1, 1)], "1.000, 1.000, 0.000"),
-        ([(1, 1), (1, 0)], "0.500, nan, nan"),
+        ([(3, 2), (1, 1)], "1.000, 1.000, 0.000", "2.00"),
+        ([(1, 1), (1, 0)], "0.500, nan, nan", "1.00"),
     ],
 )
-def test_per_position_acceptance_rate_counts_drafted_positions(drafts, expected_rates):
+def test_per_position_acceptance_rate_counts_drafted_positions(
+    drafts, expected_rates, expected_draft_length
+):
     registry = CollectorRegistry()
     prom = SpecDecodingProm(
         speculative_config=SpeculativeConfig(method="ngram", num_speculative_tokens=3),
@@ -105,6 +107,7 @@ def test_per_position_acceptance_rate_counts_drafted_positions(drafts, expected_
     spec_logging.log(log_fn=lambda fmt, *args: messages.append(fmt % args))
 
     assert f"Per-position acceptance rate: {expected_rates}," in messages[0]
+    assert f"Mean draft length: {expected_draft_length}," in messages[0]
     per_pos_name = "vllm:spec_decode_num_draft_tokens_per_pos_total"
     for pos in range(3):
         labels = {"engine": "0", "position": str(pos)}

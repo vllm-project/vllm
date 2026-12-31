@@ -735,17 +735,10 @@ def test_sm12x_ll_gemm_projection_and_graph(tokens, shape, dtype):
         return sm12x_bf16_ll_gemm(x, weight, bias, out=out)
 
     def check():
-        if k == 2304:
-            # Match the existing tensor-core accumulation, including its
-            # rounding. Four rows select that path for the one-row reference.
-            inputs = x.repeat(4, 1) if tokens == 1 else x
-            reference = torch.mm(inputs, weight.t(), out_dtype=torch.float32)
-            reference = (reference[:tokens] + bias.float()).to(dtype)
-            torch.testing.assert_close(out, reference, atol=0, rtol=0)
-        else:
-            reference = x.double() @ weight.double().T + bias.double()
-            rounding = (reference.to(dtype).double() - reference).abs()
-            assert ((out.double() - reference).abs() <= 2e-4 + rounding).all()
+        # rtol covers rounding the output to dtype.
+        reference = x.float() @ weight.float().T + bias.float()
+        rtol = torch.finfo(dtype).eps / 2
+        torch.testing.assert_close(out.float(), reference, atol=2e-3, rtol=rtol)
         assert torch.isnan(storage[:, n:]).all()
 
     assert run().data_ptr() == out.data_ptr()

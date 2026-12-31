@@ -3,6 +3,9 @@
 """Begin and complete a checkpoint-format weight update in the reload mode
 the model's cold start fixed."""
 
+from collections.abc import Generator
+from contextlib import contextmanager
+
 import torch
 
 from vllm.config import ModelConfig
@@ -16,6 +19,7 @@ __all__ = [
     "maybe_rewrap_lora",
     "maybe_unwrap_lora",
     "start_reload",
+    "unwrapped_lora",
     "weight_update_active",
 ]
 
@@ -53,6 +57,15 @@ def maybe_rewrap_lora(model: torch.nn.Module) -> None:
         parent._modules[name] = wrapper
 
 
+@contextmanager
+def unwrapped_lora(model: torch.nn.Module) -> Generator[None, None, None]:
+    maybe_unwrap_lora(model)
+    try:
+        yield
+    finally:
+        maybe_rewrap_lora(model)
+
+
 def start_reload(model: torch.nn.Module) -> None:
     """Begin a weight update in the configured mode."""
     global _weight_update_active
@@ -66,13 +79,16 @@ def start_reload(model: torch.nn.Module) -> None:
 
 
 def finish_reload(
-    model: torch.nn.Module, model_config: ModelConfig, device: torch.device
+    model: torch.nn.Module,
+    model_config: ModelConfig,
+    device: torch.device,
+    allow_partial: bool = False,
 ) -> None:
     """Complete the weight update `start_reload` began."""
     global _weight_update_active
     _weight_update_active = False
     if reloads_directly(model):
-        finish_direct_reload(model, model_config, device)
+        finish_direct_reload(model, model_config, device, allow_partial)
     else:
         finalize_layerwise_reload(model, model_config)
     maybe_rewrap_lora(model)

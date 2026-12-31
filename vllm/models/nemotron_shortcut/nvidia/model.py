@@ -46,7 +46,12 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.reload import weight_update_active
-from vllm.model_executor.models.interfaces import IsHybrid, SupportsPP
+from vllm.model_executor.models.interfaces import (
+    EagleModelMixin,
+    IsHybrid,
+    SupportsEagle3,
+    SupportsPP,
+)
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
@@ -55,6 +60,7 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
 )
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 from . import resid_fast as _resid_fast
@@ -192,7 +198,9 @@ class NemotronShortcutSparseAttention(nn.Module):
         )
         self.attn = SdsaAttention(
             num_heads=self.num_heads,
-            sdsa_config=get_sdsa_config(config, self.indexer["k_proj"]),
+            sdsa_config=get_sdsa_config(
+                config, cache_config.cache_dtype, self.indexer["k_proj"]
+            ),
             buffers=sdsa_buffers,
             cache_config=cache_config,
             quant_config=quant_config,
@@ -516,6 +524,26 @@ class ShortcutMoELayer(nn.Module):
         return self.moe_residual_connection.write(streams, moe_output)
 
 
+def _supports_expert_overlap(
+    parallel: ParallelConfig | None, *, draft_mask: bool = False
+) -> bool:
+    if parallel is None or not parallel.enable_expert_parallel:
+        return False
+    dp = parallel.data_parallel_size
+    # The larger GB200 runs tested overlap with draft masking disabled.
+    sm100_dp = (2,) if draft_mask else (2, 4, 8)
+    return (
+        parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 1
+        and parallel.decode_context_parallel_size == 1
+        and not (parallel.use_ubatching or parallel.enable_eplb)
+        and (
+            (dp in sm100_dp and current_platform.is_device_capability(100))
+            or (dp == 4 and current_platform.is_device_capability(103))
+        )
+    )
+
+
 class ShortcutMoEAttentionLayer(ShortcutMoELayer):
     def __init__(
         self,
@@ -541,6 +569,12 @@ class ShortcutMoEAttentionLayer(ShortcutMoELayer):
         )
         self.self_attn = NemotronShortcutAttentionLayer.attention(
             config, cache_config, quant_config, f"{prefix}.self_attn", sdsa_buffers
+        )
+        # Converted SDSA can fault in KV compaction when experts run beside it.
+        self.moe.runner.early_experts = (
+            _supports_expert_overlap(parallel_config)
+            and isinstance(self.self_attn, NemotronShortcutSparseAttention)
+            and getattr(self.self_attn.attn.core.impl, "nvfp4_native", False)
         )
 
     def mixer_projections(
@@ -614,6 +648,7 @@ class ShortcutMoEGDPLayer(ShortcutMoELayer):
         self.mixer = NemotronShortcutGDPMixer(
             config, model_config, cache_config, quant_config, prefix=f"{prefix}.mixer"
         )
+        self.moe.runner.early_experts = _supports_expert_overlap(parallel_config)
 
     def mixer_projections(
         self, hidden_states: torch.Tensor
@@ -680,7 +715,7 @@ def load_nemotron_shortcut_weights(
 
 
 def check_supported(vllm_config: VllmConfig) -> None:
-    """Refuse deployments the GDP mixers cannot serve, with every reason."""
+    """Refuse unsupported Nemotron Shortcut deployments, with every reason."""
     reasons = []
     if vllm_config.cache_config.use_replayssm:
         reasons.append(
@@ -693,6 +728,11 @@ def check_supported(vllm_config: VllmConfig) -> None:
         # `packed_sdsa_block_size` sizes the block for the whole model's row;
         # a stage's row holds only its own layers.
         reasons.append("Pipeline parallelism is not supported yet")
+    if (
+        vllm_config.cache_config.kv_cache_dtype_skip_layers
+        and vllm_config.model_config.hf_text_config.index_topk is not None
+    ):
+        reasons.append("SDSA does not support --kv-cache-dtype-skip-layers")
     if reasons:
         raise ValueError(
             "Nemotron Shortcut cannot run this configuration: " + "; ".join(reasons)
@@ -709,7 +749,7 @@ ALL_LAYER_TYPES = {
 
 
 @support_torch_compile
-class NemotronShortcutTextModel(nn.Module):
+class NemotronShortcutTextModel(nn.Module, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         check_supported(vllm_config)
@@ -804,34 +844,52 @@ class NemotronShortcutTextModel(nn.Module):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        aux_hidden_states: list[torch.Tensor] = []
         if get_pp_group().is_first_rank:
             if inputs_embeds is None:
                 inputs_embeds = self.embed_tokens(input_ids)
+            if 0 in self.aux_hidden_state_layers:
+                aux_hidden_states.append(inputs_embeds)
             # Every block reads and writes the replicated full-width stream.
             streams = inputs_embeds.repeat(1, self.config.wide_residual_num_streams)
             if self.config.residual_in_fp32:
                 streams = streams.float()
-            # Single-stage only: all blocks plus the final readout norm.
-            if self.resid_quant:
-                return _resid_quant.forward_backbone(self, streams)
-            if self.resid_fast:
-                return _resid_fast.forward_backbone(self, streams)
         else:
             assert intermediate_tensors is not None
             streams = intermediate_tensors["hidden_states"]
 
-        for layer in islice(self.layers, self.start_layer, self.end_layer):
-            streams = layer(streams)
+        if self.resid_quant:
+            hidden_states = _resid_quant.forward_backbone(
+                self, streams, aux_hidden_states
+            )
+        elif self.resid_fast:
+            hidden_states = _resid_fast.forward_backbone(
+                self, streams, aux_hidden_states
+            )
+        else:
+            layers = islice(self.layers, self.start_layer, self.end_layer)
+            for i, layer in enumerate(layers, start=self.start_layer):
+                streams = layer(streams)
+                if i + 1 in self.aux_hidden_state_layers:
+                    aux_hidden_states.append(self._read_aux_hidden(streams))
 
-        if not get_pp_group().is_last_rank:
-            return IntermediateTensors({"hidden_states": streams})
+            if not get_pp_group().is_last_rank:
+                return IntermediateTensors({"hidden_states": streams})
 
-        hidden_states = self.residual_readout(streams).to(self.norm.weight.dtype)
-        return self.norm(hidden_states)
+            hidden_states = self.residual_readout(streams).to(self.norm.weight.dtype)
+            hidden_states = self.norm(hidden_states)
+
+        if aux_hidden_states:
+            return hidden_states, aux_hidden_states
+        return hidden_states
+
+    def _read_aux_hidden(self, streams: torch.Tensor) -> torch.Tensor:
+        streams = streams.unflatten(-1, (self.config.wide_residual_num_streams, -1))
+        return streams.mean(dim=-2).to(self.norm.weight.dtype)
 
 
-class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid):
+class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SupportsEagle3):
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "model.language_model.mtp.": None,  # consumed by NemotronShortcutMTP
@@ -882,7 +940,7 @@ class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         return self.model(
             input_ids=input_ids,
             positions=positions,

@@ -5,12 +5,13 @@ import os
 from copy import deepcopy
 from functools import partial
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from vllm.config import ParallelConfig
 from vllm.config.utils import hash_config
+from vllm.platforms import current_platform
 from vllm.utils import numa_utils
 
 
@@ -73,7 +74,7 @@ def _make_config(**parallel_kwargs):
         * parallel_config.pipeline_parallel_size
     )
     parallel_config.get_local_gpu_index = partial(
-        ParallelConfig.get_local_gpu_index, parallel_config
+        ParallelConfig.get_local_gpu_index, cast(ParallelConfig, parallel_config)
     )
     return SimpleNamespace(parallel_config=parallel_config)
 
@@ -649,6 +650,57 @@ def _patch_auto_numa(
         return real_read_text(path, *args, **kwargs)
 
     monkeypatch.setattr(numa_utils.Path, "read_text", read_text)
+
+
+@pytest.mark.skipif(
+    current_platform.is_xpu(),
+    reason="XPU forces shutdown_timeout > 0, so direct launch is not used",
+)
+def test_direct_launch_leaves_automatic_binding_to_manager(monkeypatch, tmp_path):
+    from transformers import GPT2Config
+
+    from vllm.config import VllmConfig
+    from vllm.entrypoints.cli import serve
+    from vllm.entrypoints.common.cli_args import make_arg_parser
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    class ManagedLaunch(Exception):
+        pass
+
+    _patch_auto_numa(monkeypatch, "spawn", lambda: [0])
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "1")
+    monkeypatch.setattr(numa_utils.subprocess, "run", _fake_numactl_run([]))
+    config = VllmConfig(
+        parallel_config=ParallelConfig(distributed_executor_backend="uni")
+    )
+    GPT2Config(
+        n_layer=1,
+        n_head=1,
+        n_embd=8,
+        vocab_size=16,
+        bos_token_id=1,
+        eos_token_id=2,
+    ).save_pretrained(tmp_path)
+    args = make_arg_parser(FlexibleArgumentParser()).parse_args(
+        ["--model", str(tmp_path), "--skip-tokenizer-init"]
+    )
+    args.api_server_count = 0
+    engine_args = serve.vllm.AsyncEngineArgs.from_cli_args(args)
+    monkeypatch.setattr(
+        serve.vllm.AsyncEngineArgs, "from_cli_args", lambda args: engine_args
+    )
+    monkeypatch.setattr(engine_args, "create_engine_config", lambda **kwargs: config)
+    monkeypatch.setattr(serve.signal, "signal", lambda *args: None)
+
+    def select_manager(**kwargs):
+        raise ManagedLaunch
+
+    monkeypatch.setattr(serve, "CoreEngineProcManager", select_manager)
+    with pytest.raises(ManagedLaunch):
+        serve.run_headless(args)
+
+    assert config.parallel_config.numa_bind is True
+    assert config.parallel_config.numa_bind_nodes == [0]
 
 
 @pytest.mark.parametrize("nodes", [[0], [0, 1]])

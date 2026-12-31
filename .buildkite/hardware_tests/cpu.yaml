@@ -31,6 +31,7 @@ steps:
   - tests/kernels/test_awq_int4_to_int8.py
   - tests/kernels/quantization/test_cpu_fp8_scaled_mm.py
   - tests/kernels/quantization/test_cpu_fp8_quant.py
+  - tests/kernels/quantization/test_cpu_int8_quant.py
   - vllm/model_executor/kernels/linear/fp8/cpu.py
   - vllm/model_executor/kernels/linear/int8/cpu.py
   - tests/kernels/quantization/test_zen_da8w4.py
@@ -48,8 +49,9 @@ steps:
   - tests/kernels/mamba/cpu/test_cpu_mamba2_ops.py
   - vllm/model_executor/layers/mamba/ops/cpu/
   - vllm/model_executor/layers/mamba/checkpoint.py
-  - vllm/v1/sample/ops/topk_topp_triton.py
-  - vllm/v1/sample/ops/topk_topp_sampler.py
+  - vllm/v1/worker/gpu/sample/topk_topp_triton.py
+  - vllm/v1/worker/gpu/sample/topk_topp_sampler.py
+  - vllm/v1/worker/cpu/topk_topp_sampler.py
   - tests/v1/sample/test_topk_topp_sampler.py
   - vllm/model_executor/warmup/kernel_warmup.py
   - vllm/v1/worker/cpu_worker.py
@@ -74,6 +76,7 @@ steps:
       tests/kernels/test_awq_int4_to_int8.py \
       tests/kernels/quantization/test_cpu_fp8_scaled_mm.py \
       tests/kernels/quantization/test_cpu_fp8_quant.py \
+      tests/kernels/quantization/test_cpu_int8_quant.py \
       tests/kernels/quantization/test_zen_da8w4.py \
       tests/kernels/quantization/test_zen_mxfp4.py \
       tests/kernels/mamba/cpu/test_cpu_gdn_ops.py \
@@ -97,7 +100,7 @@ steps:
   no_plugin: true
   source_file_dependencies:
   - vllm/_cpu_ops.py
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
   - vllm/v1/worker/cpu/
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/v1/attention/backends/cpu_attn.py

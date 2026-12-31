@@ -183,7 +183,11 @@ class TreeRejectionSampler(RejectionSampler):
         assert num_drafts is None
         parents = input_batch.spec_tree_parents
         assert parents is not None
-        num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
+        num_nans = (
+            get_num_nans(logits, input_batch.cu_num_logits)
+            if self.sampler.compute_nans
+            else None
+        )
         logprobs_dims = self.sampler.get_logprobs_dims(input_batch.idx_mapping_np)
         target, logprobs = self._sample_target(logits, input_batch, logprobs_dims)
 
