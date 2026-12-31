@@ -1188,8 +1188,9 @@ def test_fp8_chunked_prefill_writes_the_replay_checkpoint(forward_context):
         amax = x.abs().amax(dim=-1).clamp_min(448.0 * 2.0**-117)
         y = x * (torch.full_like(amax, 448.0) / amax)[..., None]
         codes = y.clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-        q2 = codes.double().square().sum(dim=-1)
-        fit = torch.where(q2 > 0, y.double().square().sum(dim=-1) / q2, 1).sqrt()
+        q = codes.double()
+        q2 = q.square().sum(dim=-1)
+        fit = torch.where(q2 > 0, (y.double() * q).sum(dim=-1) / q2, 1)
         scales = ((amax / 448.0).double() * fit).float()
         torch.testing.assert_close(
             checkpoint.view(torch.uint8)[live], codes.view(torch.uint8), atol=0, rtol=0

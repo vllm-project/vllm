@@ -370,7 +370,7 @@ def _store_prefill_fp8_kernel(
         indices = rows[:, None] * K + cols[None, :]
         x = tl.load(state + batch * ROWS * K + indices, rows[:, None] < ROWS, 0)
         x = x.to(tl.float32)
-        # Match GDP replay's default norm-preserving E4M3 row quantizer.
+        # Match the least-squares scale used for decode checkpoint folds.
         amax = tl.maximum(tl.max(tl.abs(x), axis=1), 448.0 * 2.0**-117)
         y = x * tl.div_rn(448.0, amax)[:, None]
         codes = tl.clamp(y, -448.0, 448.0).to(
@@ -378,10 +378,8 @@ def _store_prefill_fp8_kernel(
         )
         q = codes.to(tl.float32)
         q2 = tl.sum(q * q, axis=1)
-        y2 = tl.sum(y * y, axis=1)
-        fit = tl.sqrt_rn(
-            tl.div_rn(tl.where(q2 > 0, y2, 1.0), tl.where(q2 > 0, q2, 1.0))
-        )
+        yq = tl.sum(y * q, axis=1)
+        fit = tl.div_rn(tl.where(q2 > 0, yq, 1.0), tl.where(q2 > 0, q2, 1.0))
         scale = tl.div_rn(amax, 448.0) * fit
         tl.store(
             checkpoint + slot * checkpoint_stride + indices, codes, rows[:, None] < ROWS

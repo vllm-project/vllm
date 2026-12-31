@@ -314,7 +314,7 @@ def missing_gdp_kernels(replay: bool = False, *, fp8: bool = False) -> tuple[str
     missing = []
     for module_name, name, keywords in _GDP_REPLAY_KERNELS if replay else _GDP_KERNELS:
         if fp8 and name == "gdp_conv_replay":
-            keywords = (*keywords, "state_scale", "u_scale")
+            keywords = (*keywords, "state_scale", "u_scale", "fp8_scale_fit")
         try:
             module = importlib.import_module(module_name)
         except ImportError:
@@ -1467,7 +1467,11 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         fp8 = {}
         if state.dtype == torch.float8_e4m3fn:
             state_scale, u_scale = self.kv_cache[5:]
-            fp8 = {"state_scale": state_scale, "u_scale": u_scale}
+            fp8 = {
+                "state_scale": state_scale,
+                "u_scale": u_scale,
+                "fp8_scale_fit": "lsq",  # Match the prefill checkpoint quantizer.
+            }
         result = gdp_conv_replay(
             rows[:, conv_start:gates_start],
             rows[:, gates_start:],
