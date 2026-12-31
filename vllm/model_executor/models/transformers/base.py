@@ -928,19 +928,11 @@ class Base(
 
                 # Handle interleaved sliding window attention
                 if layer_type == "sliding_attention":
-                    sliding_window = getattr(text_config, "sliding_window", None)
-                    # HuggingFace bidirectional attention stores an inclusive
-                    # radius, while vLLM EncoderOnlyAttention backends subtract
-                    # 1 to form (window - 1, window - 1).
-                    if (
-                        attn_cls is EncoderOnlyAttention
-                        and sliding_window is not None
-                        and not getattr(
-                            text_config, "_sliding_window_includes_query", False
-                        )
-                    ):
-                        sliding_window += 1
-                    kwargs["per_layer_sliding_window"] = sliding_window
+                    # The module's window counts the query token, the config's may not.
+                    kwargs["per_layer_sliding_window"] = (
+                        getattr(attn_module, "sliding_window", None)
+                        or text_config.sliding_window
+                    )
                 # Handle attention sinks
                 if (sinks := attn_fuser.sinks(attn_module)) is not None:
                     kwargs["sinks"] = sinks

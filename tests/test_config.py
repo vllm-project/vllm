@@ -22,6 +22,7 @@ from huggingface_hub import ResolvedRevision, constants
 from pydantic import ValidationError
 
 import vllm.config.vllm as vllm_config_module
+from tests.config_utils import create_test_model_config
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm import LLM
 from vllm.compilation.backends import VllmBackend
@@ -4218,6 +4219,21 @@ def test_disable_sliding_window(model_id_expected):
     model_id, expected = model_id_expected
     model_config = ModelConfig(model_id, disable_sliding_window=True)
     assert model_config.max_model_len == expected
+
+
+def test_disable_sliding_window_for_embedding_gemma():
+    config = create_test_model_config(
+        {
+            "model_type": "gemma3_text",
+            "architectures": ["Gemma3TextModel"],
+            "use_bidirectional_attention": True,
+            "sliding_window": 4096,
+            "max_position_embeddings": 2048,
+        },
+        disable_sliding_window=True,
+    )
+    assert config.hf_config.sliding_window is None
+    assert config.max_model_len == 2048
 
 
 def test_get_pooling_config():

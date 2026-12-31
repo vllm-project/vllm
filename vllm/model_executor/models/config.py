@@ -265,11 +265,10 @@ class Gemma3TextModelConfig(VerifyAndUpdateConfig):
         # Transformers 5.27+ stores the inclusive radius, vLLM uses an exclusive bound
         if (
             hf_config.use_bidirectional_attention
-            and getattr(hf_config, "sliding_window", None) is not None
+            and hf_config.sliding_window is not None
+            and Version(transformers.__version__).release >= (5, 27)
         ):
-            if Version(transformers.__version__).release >= (5, 27):
-                hf_config.sliding_window += 1
-            hf_config._sliding_window_includes_query = True
+            hf_config.sliding_window += 1
 
 
 class MuseGlimmerAttentionConfig(VerifyAndUpdateConfig):
