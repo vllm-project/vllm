@@ -3,6 +3,7 @@
 """Tests for translating vLLM cache metadata to native offloading config."""
 
 import ctypes
+import threading
 from dataclasses import replace
 from functools import partial
 from typing import Any, cast
@@ -1901,9 +1902,124 @@ def test_fs_spec_boolean_option_rejects_a_string(tmp_path):
         )
 
 
-def test_cpu_bytes_to_use_must_not_be_negative():
-    with pytest.raises(ValueError, match="cpu_bytes_to_use must be >= 0, got -1"):
-        _create_connector_spec(cpu_bytes_to_use=-1)
+@pytest.mark.parametrize("fs_index_size", [0, -1])
+def test_fs_index_size_must_be_positive(tmp_path, fs_index_size):
+    with pytest.raises(
+        ValueError, match=f"fs_index_size must be > 0, got {fs_index_size}"
+    ):
+        _create_connector_spec(
+            spec_name="FSOffloadingSpec",
+            root_dir=str(tmp_path),
+            fs_index_size=fs_index_size,
+        )
+
+
+@pytest.mark.parametrize("fs_index_size", [True, 0.5, 2.5, float("inf"), "4", None])
+def test_fs_index_size_must_be_an_integer(tmp_path, fs_index_size):
+    with pytest.raises(
+        ValueError, match=f"fs_index_size must be an integer, got {fs_index_size!r}"
+    ):
+        _create_connector_spec(
+            spec_name="FSOffloadingSpec",
+            root_dir=str(tmp_path),
+            fs_index_size=fs_index_size,
+        )
+
+
+@pytest.mark.parametrize(
+    "tier_poll_interval_s",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        "1.0",
+        True,
+        False,
+        threading.TIMEOUT_MAX * 2,
+        10**400,
+        None,
+        [],
+    ],
+)
+def test_tier_poll_interval_rejects_unwaitable_values(tier_poll_interval_s):
+    with pytest.raises(
+        ValueError, match="tier_poll_interval_s must be a finite number"
+    ) as exc_info:
+        _create_connector_spec(
+            spec_name="TieringOffloadingSpec",
+            cpu_bytes_to_use=1 << 20,
+            tier_poll_interval_s=tier_poll_interval_s,
+        )
+    assert str(exc_info.value).endswith(f"got {tier_poll_interval_s!r}")
+
+
+@pytest.mark.parametrize(
+    ("tier_poll_interval_s", "expected"),
+    [(-1, -1.0), (threading.TIMEOUT_MAX, threading.TIMEOUT_MAX)],
+)
+def test_tier_poll_interval_accepts_waitable_values(tier_poll_interval_s, expected):
+    spec = _create_connector_spec(
+        spec_name="TieringOffloadingSpec",
+        cpu_bytes_to_use=1 << 20,
+        tier_poll_interval_s=tier_poll_interval_s,
+    )
+    assert isinstance(spec, TieringOffloadingSpec)
+    assert spec.tier_poll_interval_s == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "65536",
+        "10GB",
+        float("nan"),
+        float("inf"),
+        [1],
+        True,
+        False,
+        "",
+        [],
+        {},
+        0.5,
+    ],
+)
+def test_cpu_bytes_to_use_must_be_a_whole_number(value):
+    with pytest.raises(
+        ValueError,
+        match=r"must be a whole number of bytes \(fractions >= 1 byte are floored\)",
+    ) as exc_info:
+        _create_connector_spec(cpu_bytes_to_use=value)
+    assert str(exc_info.value).endswith(f"got {value!r}")
+
+
+@pytest.mark.parametrize("value", [-1, -0.5, -1.5, float("-inf")])
+def test_cpu_bytes_to_use_must_not_be_negative(value):
+    with pytest.raises(ValueError, match=f"cpu_bytes_to_use must be >= 0, got {value}"):
+        _create_connector_spec(cpu_bytes_to_use=value)
+
+
+@pytest.mark.parametrize("too_small", [CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT - 1, 5.9])
+def test_cpu_bytes_to_use_must_fit_one_chunk(too_small):
+    chunk_bytes = CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT
+    with pytest.raises(
+        ValueError,
+        match=rf"at least one chunk \({chunk_bytes} bytes\), got {too_small!r}",
+    ):
+        _create_connector_spec(cpu_bytes_to_use=too_small)
+
+
+# --kv-offloading-size is in GiB, so it can yield a fractional byte count.
+@pytest.mark.parametrize(
+    "cpu_bytes_to_use",
+    [
+        CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT,
+        CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT + 0.5,
+    ],
+)
+def test_cpu_bytes_to_use_floors_fractional_bytes(cpu_bytes_to_use):
+    spec = _create_connector_spec(cpu_bytes_to_use=cpu_bytes_to_use)
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.num_chunks == 1
 
 
 def test_store_threshold_needs_a_tracker():
@@ -2454,3 +2570,32 @@ def test_block_outer_replicated_groups_roundtrip(
         for worker in workers:
             if worker is not None:
                 worker.shutdown()
+
+
+@pytest.mark.parametrize(
+    "layout,expected",
+    [
+        ("LBNHC", "v3-nhd"),
+        ("LBHNC", "v3-hnd"),
+        ("BLHNC", "v3-blhnc"),
+        ("BLNHC", "v3-blnhc"),
+    ],
+)
+def test_build_offloading_config_resolves_canonical_format(layout, expected):
+    spec = _full_attention_spec()
+    groups = [make_kv_cache_group(["layer.0"], spec)]
+    kv_cfg = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups)
+
+    canonical_cfg = _make_vllm_config(extra_config={"canonical_layout": True})
+    canonical_cfg.cache_config.kv_cache_layout = layout
+    assert (
+        build_offloading_config(canonical_cfg, as_single_stage(kv_cfg)).canonical_format
+        == expected
+    )
+
+    direct_cfg = _make_vllm_config(extra_config={"canonical_layout": False})
+    direct_cfg.cache_config.kv_cache_layout = layout
+    assert (
+        build_offloading_config(direct_cfg, as_single_stage(kv_cfg)).canonical_format
+        is None
+    )

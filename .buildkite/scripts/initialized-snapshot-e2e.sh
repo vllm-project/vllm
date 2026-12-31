@@ -143,12 +143,20 @@ expected = {
     "boundary": "post-engine-init-reloadable-state-released",
     "portable": portable == "true",
     "model": model, "model_revision": revision,
-    "gpu_uuid": gpu_uuid, "oracle_token_ids": [int(token_id)],
+    "gpu_uuid": gpu_uuid,
+    "oracle_token_ids": [int(token_id)],
     "oracle_text": text,
 }
 bad = next((field for field, value in expected.items() if data.get(field) != value), None)
 if bad:
     raise SystemExit(f"inspect field {bad} mismatch: {data.get(bad)!r}")
+inventory = data.get("gpu_inventory")
+if (
+    not isinstance(inventory, list)
+    or gpu_uuid not in inventory
+    or len(set(inventory)) != len(inventory)
+):
+    raise SystemExit(f"inspect gpu_inventory invalid: {inventory!r}")
 logprob = data.get("oracle_sampled_token_logprob")
 if type(logprob) is not float or not math.isfinite(logprob):
     raise SystemExit("inspect logprob is not finite")
@@ -313,7 +321,7 @@ restart_container() {
 
 verify_restore 1 "$PORT_ONE" /e2e/artifact
 restart_container "restore 1"
-verify_restore 2 "$PORT_TWO" /e2e/artifact
+verify_restore 2 "$PORT_TWO" /e2e/artifact --device-map "$GPU_UUID"
 restart_container "restore 2"
 
 run "remove in-place artifact before portable pass" 60 docker exec "$CONTAINER_NAME" \
