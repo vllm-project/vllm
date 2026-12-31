@@ -1266,22 +1266,51 @@ def test_hugetlbfs_rejects_unverified_backing(
     assert not os.path.exists(config.mmap_path(iid))
 
 
-def test_hugetlbfs_rejects_mount_page_size_mismatch(monkeypatch, tmp_path, iid):
+@pytest.mark.parametrize(
+    ("mount_page_size", "configured_size"),
+    [("2M", HUGEPAGE_1GB), ("1024M", HUGEPAGE_2MB)],
+)
+def test_hugetlbfs_rejects_mount_page_size_mismatch(
+    monkeypatch, tmp_path, iid, mount_page_size, configured_size
+):
     config = CPUOffloadMemoryConfig(
         backend=CPUOffloadMemoryBackend.HUGETLBFS,
         path=str(tmp_path),
-        hugepage_block_size=HUGEPAGE_1GB,
+        hugepage_block_size=configured_size,
     )
     monkeypatch.setattr(
         memory_module,
         "_get_mount_info",
         lambda _: MountInfo(
-            mount_point=str(tmp_path), fs_type="hugetlbfs", options=("pagesize=2M",)
+            mount_point=str(tmp_path),
+            fs_type="hugetlbfs",
+            options=(f"pagesize={mount_page_size}",),
         ),
     )
 
-    with pytest.raises(ValueError, match="does not match hugetlbfs mount"):
-        _make_region(iid, memory_config=config)
+    with (
+        pytest.raises(ValueError, match="does not match hugetlbfs mount"),
+        _region(iid, memory_config=config),
+    ):
+        pass
+
+
+def test_hugetlbfs_accepts_kernel_1gb_page_size(monkeypatch, tmp_path):
+    config = CPUOffloadMemoryConfig.from_extra_config(
+        {
+            "cpu_memory_backend": "hugetlbfs",
+            "cpu_memory_path": str(tmp_path),
+            "cpu_hugepage_block_size": "1024M",
+        }
+    )
+    monkeypatch.setattr(
+        memory_module,
+        "_get_mount_info",
+        lambda _: MountInfo(str(tmp_path), "hugetlbfs", ("pagesize=1024M",)),
+    )
+
+    config.validate()
+    assert config.hugepage_block_size == HUGEPAGE_1GB
 
 
 def test_hugetlbfs_maps_aligned_size_but_exposes_logical_view(

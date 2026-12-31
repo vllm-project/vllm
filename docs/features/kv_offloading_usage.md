@@ -279,7 +279,7 @@ Use a separate `root_dir` for each weight version or give each version a distinc
 | `hipfile_max_io_threads` | no | `32` | direct storage | Thread pool size for the `hipfile` backend's hipFile calls. |
 | `cpu_memory_backend` | no | `default` | both | `default`, `shm`, or `hugetlbfs`. `default` preserves current behavior. Explicit `shm` and `hugetlbfs` are supported only by `TieringOffloadingSpec`. |
 | `cpu_memory_path` | no | `/dev/shm` for shared mmap | multi-tier | Directory for shared mmap files. Required for `cpu_memory_backend="hugetlbfs"`; optional for `shm`. |
-| `cpu_hugepage_block_size` | no | `2MB` | multi-tier | Expected hugetlbfs page size, either `2MB` or `1GB`. vLLM aligns the mapped file size to this value and validates the mount page size when it can detect it. |
+| `cpu_hugepage_block_size` | no | `2MB` | multi-tier | Expected hugetlbfs page size, either `2MB` or `1GB` (`1024M`). vLLM aligns the mapped file size to this value and validates the mount page size when it can detect it. |
 | `block_size` | no | GPU block size | both | Offloaded block size in tokens; must be a multiple of the GPU block size. Mutually exclusive with `blocks_per_chunk`. |
 | `blocks_per_chunk` | no | `1` | both | Offloaded chunk size in GPU blocks; must be > 0. Alternative to `block_size` for models whose KV cache groups have different block sizes. |
 | `eviction_policy` | no | `lru` | both | Primary tier policy: built-in `lru`/`arc`, or a custom `CachePolicy` name (see [Custom Eviction Policies](#custom-eviction-policies)). |
