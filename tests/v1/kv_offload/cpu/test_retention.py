@@ -927,17 +927,21 @@ def test_retain_covers_reused_keys_and_max_leases(
 @pytest.mark.parametrize("policy", ["lru", "arc"])
 def test_leases_of_one_request_end_one_by_one(clock: _FakeClock, policy: str) -> None:
     """A request that starts sub-agents retains its chunks once for each of them,
-    so the chunks stay retained until the last of these leases ends."""
-    mgr = CPUOffloadingManager(num_chunks=4, cache_policy=policy)
+    so the chunks stay cached until the last of these leases ends."""
+    mgr = CPUOffloadingManager(num_chunks=3, cache_policy=policy)
+    k1, k2, k3, k4, k5, k6 = (_key(i) for i in range(1, 7))
     retains = [
         _act("cpu.retain", lease_id=f"child-{i}", ttl_s=60.0 * i) for i in (1, 2, 3, 4)
     ]
-    _store(mgr, [_key(1), _key(2)], ctx=_ctx(*retains))
+    _store(mgr, [k1, k2], ctx=_ctx(*retains))
+    _store(mgr, [k3])
     _send(mgr, _act("cpu.release", lease_id="child-4"))
-    for num_retained in (2, 2, 0):
+    # Each store needs one chunk, and k1 and k2 are the oldest ones.
+    for new_key, victim in ((k4, k3), (k5, k4)):
         clock.advance(60.0)
-        mgr.on_schedule_end(_STEP)
-        assert _retained(mgr) == num_retained
+        assert _store(mgr, [new_key]) == [victim]
+    clock.advance(60.0)
+    assert _store(mgr, [k6]) == [k2]
 
 
 def test_reset_cache_drops_leases_and_pending_retains(clock: _FakeClock) -> None:
