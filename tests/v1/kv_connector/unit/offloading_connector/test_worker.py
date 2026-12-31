@@ -135,6 +135,7 @@ def _make_worker(
         kv_cache_config=kv_cache_config,
     )
     worker.worker = MagicMock()
+    worker.worker.get_finished.return_value = []
 
     page_size = 128
     tensor = torch.zeros(NUM_BLOCKS, page_size, dtype=torch.int8, device=DEVICE_TYPE)
@@ -413,10 +414,17 @@ def test_async_load_submit_get_finished_does_not_join():
     assert worker.take_failed_recving() == set()
     worker.worker.get_finished.assert_not_called()
 
-    release.set()
-    worker.worker.get_finished.return_value = [
+    pending = [
         TransferResult(job_id=11, success=True, transfer_size=64, transfer_time=0.5)
     ]
+
+    def _get_finished():
+        results = list(pending)
+        pending.clear()
+        return results
+
+    release.set()
+    worker.worker.get_finished.side_effect = _get_finished
     deadline = threading.Event()
     for _ in range(50):
         finished = worker.get_finished(set())
@@ -426,6 +434,51 @@ def test_async_load_submit_get_finished_does_not_join():
     else:
         raise AssertionError("load did not finish after submit completed")
     worker.worker.get_finished.assert_called()
+
+
+def test_get_finished_reports_load_reaped_before_later_submit():
+    """A finished load must be reported while the next submit_load is blocked.
+
+    The submit thread polls after each job. get_finished cannot take the load
+    lock during the next submit, so it has to return that earlier completion.
+    """
+    worker, _ = _make_worker(
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    )
+    second_started = threading.Event()
+    release_second = threading.Event()
+    pending = [
+        TransferResult(job_id=11, success=True, transfer_size=64, transfer_time=0.5)
+    ]
+
+    def _submit(job_id, *_args, **_kwargs):
+        if job_id == 12:
+            second_started.set()
+            assert release_second.wait(timeout=5)
+        return True
+
+    def _get_finished():
+        results = list(pending)
+        pending.clear()
+        return results
+
+    assert worker.worker is not None
+    worker.worker.submit_load.side_effect = _submit
+    worker.worker.get_finished.side_effect = _get_finished
+
+    worker.submit_loads_in_background(_load_metadata(11))
+    assert worker._load_submit_idle.wait(timeout=5)
+
+    worker.submit_loads_in_background(_load_metadata(12))
+    assert second_started.wait(timeout=5)
+    assert worker.get_finished(set()) == (set(), {"req"})
+    assert not release_second.is_set()
+    meta = worker.build_connector_worker_meta()
+    assert meta is not None
+    assert meta.completed_jobs == {11: 1}
+
+    release_second.set()
+    assert worker._load_submit_idle.wait(timeout=5)
 
 
 def test_background_submit_does_not_block_the_next_enqueue():

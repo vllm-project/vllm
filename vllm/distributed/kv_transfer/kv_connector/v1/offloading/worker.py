@@ -37,6 +37,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadingWorker,
     StoreTrigger,
+    TransferResult,
 )
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
@@ -98,6 +99,8 @@ class OffloadingConnectorWorker:
         self._failed_recving: set[ReqId] = set()
         # Loads rejected at submit time, reported on the next get_finished().
         self._rejected_loads: dict[ReqId, _LoadJob] = {}
+        # Completions polled by the submit thread for the next get_finished().
+        self._finished_transfer_results: list[TransferResult] = []
         self._unsubmitted_store_jobs: list[_StoreJob] = []
         self._connector_worker_meta = OffloadingWorkerMetadata()
         # Under async_init, report readiness once.
@@ -404,6 +407,7 @@ class OffloadingConnectorWorker:
                     device_ptrs,
                     expedited=entry.sync,
                 )
+                self._stash_finished_transfers()
             with self._connector_state_lock:
                 self._submitting_load_ids.discard(job_id)
                 self._load_submit_progress.notify_all()
@@ -458,6 +462,9 @@ class OffloadingConnectorWorker:
                     self._failed_recving.add(req_id)
                 finished_recving.add(req_id)
             self._rejected_loads.clear()
+            transfer_results = self._finished_transfer_results
+            self._finished_transfer_results = []
+        self._apply_transfer_results(transfer_results, finished_recving)
         if not self._load_worker_lock.acquire(blocking=False):
             return set(), finished_recving
         if not self._store_worker_lock.acquire(blocking=False):
@@ -468,6 +475,24 @@ class OffloadingConnectorWorker:
         finally:
             self._store_worker_lock.release()
             self._load_worker_lock.release()
+        self._apply_transfer_results(transfer_results, finished_recving)
+        return set(), finished_recving
+
+    def _stash_finished_transfers(self) -> None:
+        """Poll completions while the caller holds the load lock."""
+        assert self.worker is not None
+        with self._store_worker_lock:
+            transfer_results = self.worker.get_finished()
+        if not transfer_results:
+            return
+        with self._connector_state_lock:
+            self._finished_transfer_results.extend(transfer_results)
+
+    def _apply_transfer_results(
+        self,
+        transfer_results: list[TransferResult],
+        finished_recving: set[str],
+    ) -> None:
         for transfer_result in transfer_results:
             job_id = transfer_result.job_id
             with self._connector_state_lock:
@@ -500,8 +525,6 @@ class OffloadingConnectorWorker:
                 load = self._load_jobs.pop(job_id, None)
                 if load is not None and load.req_id is not None:
                     finished_recving.add(load.req_id)
-
-        return set(), finished_recving
 
     def _finish_failed_load(self, job_id: int, load: _LoadJob) -> ReqId:
         """Record a failed load; return the request to report finished."""
@@ -557,6 +580,7 @@ class OffloadingConnectorWorker:
             finally:
                 self._unsubmitted_store_jobs.clear()
                 self._load_jobs.clear()
+                self._finished_transfer_results.clear()
                 self._load_error_block_ids.clear()
                 self._failed_recving.clear()
                 self._connector_worker_meta = OffloadingWorkerMetadata()
