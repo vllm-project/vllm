@@ -32,7 +32,8 @@ class AsyncOutputFuture(Future):
 
         if not super().done():
             try:
-                output = self.async_output.get_output()
+                with current_platform.worker_call_context():
+                    output = self.async_output.get_output()
                 self.set_result(output if self.single_value else [output])
             except Exception as e:
                 self.set_exception(e)
@@ -57,12 +58,13 @@ class UniProcExecutor(Executor):
         set_worker_net_device(local_rank, self.vllm_config)
 
         self.driver_worker.init_worker(all_kwargs=[kwargs])
-        self.driver_worker.init_device()
+        with current_platform.worker_call_context():
+            self.driver_worker.init_device()
 
-        if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
-            self.driver_worker.elastic_ep_execute("load_model")
-        else:
-            self.driver_worker.load_model()
+            if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
+                self.driver_worker.elastic_ep_execute("load_model")
+            else:
+                self.driver_worker.load_model()
         current_platform.update_block_size_for_backend(self.vllm_config)
 
     def _distributed_args(self) -> tuple[str, int, int]:
@@ -85,22 +87,23 @@ class UniProcExecutor(Executor):
         if kwargs is None:
             kwargs = {}
 
-        if not non_block:
-            result = run_method(self.driver_worker, method, args, kwargs)
-            if isinstance(result, AsyncModelRunnerOutput):
-                result = result.get_output()
-            return result if single_value else [result]
+        with current_platform.worker_call_context():
+            if not non_block:
+                result = run_method(self.driver_worker, method, args, kwargs)
+                if isinstance(result, AsyncModelRunnerOutput):
+                    result = result.get_output()
+                return result if single_value else [result]
 
-        try:
-            result = run_method(self.driver_worker, method, args, kwargs)
-            if isinstance(result, AsyncModelRunnerOutput):
-                return AsyncOutputFuture(result, single_value)
-            future = Future[Any]()
-            future.set_result(result if single_value else [result])
-        except Exception as e:
-            future = Future[Any]()
-            future.set_exception(e)
-        return future
+            try:
+                result = run_method(self.driver_worker, method, args, kwargs)
+                if isinstance(result, AsyncModelRunnerOutput):
+                    return AsyncOutputFuture(result, single_value)
+                future = Future[Any]()
+                future.set_result(result if single_value else [result])
+            except Exception as e:
+                future = Future[Any]()
+                future.set_exception(e)
+            return future
 
     def execute_model(  # type: ignore[override]
         self, scheduler_output: SchedulerOutput, non_block: bool = False

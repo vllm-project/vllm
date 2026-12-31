@@ -856,16 +856,17 @@ class WorkerProc:
             enable_ep=vllm_config.parallel_config.enable_expert_parallel
         )
 
-        # Load model
-        self.worker.init_device()
-        # Update process title now that parallel groups are initialized
-        self.setup_proc_title_and_log_prefix(
-            enable_ep=vllm_config.parallel_config.enable_expert_parallel
-        )
-        if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
-            self.worker.elastic_ep_execute("load_model")
-        else:
-            self.worker.load_model()
+        # Load model (inside the worker-call context: vLLM attention runs here)
+        with current_platform.worker_call_context():
+            self.worker.init_device()
+            # Update process title now that parallel groups are initialized
+            self.setup_proc_title_and_log_prefix(
+                enable_ep=vllm_config.parallel_config.enable_expert_parallel
+            )
+            if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
+                self.worker.elastic_ep_execute("load_model")
+            else:
+                self.worker.load_model()
 
         scheduler_config = vllm_config.scheduler_config
         self.use_async_scheduling = scheduler_config.async_scheduling
@@ -1281,7 +1282,8 @@ class WorkerProc:
 
             watchdog = get_watch_dog()
             watchdog.feed()
-            output = func(*args, **kwargs)
+            with current_platform.worker_call_context():
+                output = func(*args, **kwargs)
             # Feed again: the RPC itself may run close to the watchdog
             # timeout, so the pre-call feed can go stale while the result
             # is serialized/enqueued in handle_output().
