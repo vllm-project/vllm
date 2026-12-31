@@ -6,13 +6,15 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from transformers import PreTrainedConfig
+from transformers import PreTrainedConfig, Qwen2_5_VLConfig
 
+from tests.config_utils import create_test_model_config, create_test_vllm_config
 from tests.models.utils import build_model_context
 from vllm.config.ec_transfer import ECRole, ECTransferConfig
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.config.model import ModelConfig
 from vllm.config.multimodal import MultiModalConfig
+from vllm.config.parallel import ParallelConfig
 from vllm.config.utils import hash_config
 from vllm.config.vllm import VllmConfig
 from vllm.transformers_utils.model_arch_config_convertor import (
@@ -672,6 +674,74 @@ def test_ec_producer_only_enables_mm_encoder_only(
     VllmConfig._resolve_mm_encoder_only(vllm_config)
 
     assert mm_config.mm_encoder_only is expected
+
+
+def _make_offline_mm_hf_config() -> Qwen2_5_VLConfig:
+    return Qwen2_5_VLConfig(
+        architectures=["Qwen2_5_VLForConditionalGeneration"],
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        vocab_size=1024,
+        max_position_embeddings=2048,
+        bos_token_id=1,
+        eos_token_id=2,
+    )
+
+
+@pytest.mark.parametrize("pipeline_parallel_size", [2, 4])
+def test_mm_encoder_only_rejects_pipeline_parallelism(
+    pipeline_parallel_size: int,
+):
+    """Encoder-only instances must reject PP > 1 during config validation."""
+    model_config = create_test_model_config(
+        _make_offline_mm_hf_config(), mm_encoder_only=True
+    )
+    parallel_config = ParallelConfig(
+        pipeline_parallel_size=pipeline_parallel_size,
+        distributed_executor_backend="mp",
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=r"--mm-encoder-only.*--pipeline-parallel-size",
+    ):
+        model_config.verify_with_parallel_config(parallel_config)
+
+
+def test_mm_encoder_only_allows_pp_size_one_and_normal_mm_allows_pp():
+    """PP=1 remains valid for encoder-only, and PP>1 remains valid otherwise."""
+    hf_config = _make_offline_mm_hf_config()
+    encoder_only_model = create_test_model_config(hf_config, mm_encoder_only=True)
+    encoder_only_model.verify_with_parallel_config(
+        ParallelConfig(pipeline_parallel_size=1, distributed_executor_backend="mp")
+    )
+
+    normal_mm_model = create_test_model_config(hf_config, mm_encoder_only=False)
+    normal_mm_model.verify_with_parallel_config(
+        ParallelConfig(pipeline_parallel_size=2, distributed_executor_backend="mp")
+    )
+
+
+def test_ec_producer_only_rejects_pipeline_parallelism():
+    """EC producer-only enables mm_encoder_only and must reject PP > 1."""
+    with pytest.raises(
+        ValueError,
+        match=r"--mm-encoder-only.*--pipeline-parallel-size",
+    ):
+        create_test_vllm_config(
+            _make_offline_mm_hf_config(),
+            parallel_config=ParallelConfig(
+                pipeline_parallel_size=2,
+                distributed_executor_backend="mp",
+            ),
+            ec_transfer_config=ECTransferConfig(
+                ec_connector="ECExampleConnector",
+                ec_role="ec_producer",
+            ),
+        )
 
 
 @pytest.mark.parametrize(

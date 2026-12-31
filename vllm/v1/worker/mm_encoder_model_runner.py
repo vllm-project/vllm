@@ -44,6 +44,7 @@ class MMEncoderModelRunner(GPUModelRunner):
             "An encoder-only instance must serve a multi-modal model."
         )
         assert self.dp_size == 1, "An encoder-only instance does not support DP."
+        assert not self.use_pp, "An encoder-only instance does not support PP."
 
         depth = vllm_config.max_concurrent_batches
         # Blocking (sleep) events: busy-polling the driver lock can make this
