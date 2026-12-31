@@ -103,11 +103,15 @@ def init_otel_worker_tracer(
     instrumenting_module_name: str,
     process_kind: str,
     process_name: str,
+    otlp_traces_endpoint: str | None = None,
 ) -> Tracer:
     """Backend-specific initialization for OpenTelemetry in a worker process."""
-    # Initialize the tracer if an OTLP endpoint is configured.
-    # The endpoint is propagated via environment variable from the main process.
-    otlp_endpoint = os.environ.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+    # Initialize the tracer if an OTLP endpoint is configured. Only a parent with a
+    # tracer of its own passes it on in the environment. The launcher of headless
+    # engines, or of several API servers, has none.
+    otlp_endpoint = otlp_traces_endpoint or os.environ.get(
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
+    )
     if not otlp_endpoint:
         return None
 

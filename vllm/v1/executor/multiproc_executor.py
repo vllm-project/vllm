@@ -1105,10 +1105,12 @@ class WorkerProc:
         try:
             # Initialize tracer
             rank = kwargs.get("rank", 0)
+            observability_config = kwargs["vllm_config"].observability_config
             maybe_init_worker_tracer(
                 instrumenting_module_name="vllm.worker",
                 process_kind="worker",
                 process_name=f"Worker_{rank}",
+                otlp_traces_endpoint=observability_config.otlp_traces_endpoint,
             )
 
             worker = WorkerProc(*args, **kwargs)
