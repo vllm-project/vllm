@@ -43,7 +43,6 @@ import errno
 import hashlib
 import hmac
 import json
-import math
 import os
 import secrets
 import stat
@@ -126,7 +125,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
     encode_mkkv_v2,
     escape_standard_cache_salt,
     expected_mkkv_layer_lengths,
+    format_crc32_hex,
     normalize_fingerprint_32,
+    parse_crc32,
     read_base_fingerprint_file,
     read_confined_page_blob,
     read_confined_page_bundle,
@@ -143,7 +144,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.core.kv_cache_utils import BlockHash
+from vllm.v1.core.kv_cache_utils import BlockHash, resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -1303,12 +1304,10 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             for lname in tensor.layers
         )
         if kv_cache_config.kv_cache_groups:
-            self._hash_block_size = math.gcd(
-                *(g.block_size for g in kv_cache_config.kv_cache_groups)
-            )
-            self._scheduler_block_size = math.lcm(
-                *(g.block_size for g in kv_cache_config.kv_cache_groups)
-            )
+            (
+                self._scheduler_block_size,
+                self._hash_block_size,
+            ) = resolve_kv_cache_block_sizes(kv_cache_config, self._vllm_config)
         for gid, group in enumerate(kv_cache_config.kv_cache_groups):
             is_swa = issubclass(group.manager_cls, SlidingWindowManager)
             is_mamba = issubclass(group.manager_cls, MambaManager)
@@ -3130,8 +3129,17 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             want_sha = spec.expected_sha256.strip().lower()
             if not hmac.compare_digest(got_sha, want_sha):
                 raise MongrelKVSecurityError("MongrelKV request SHA-256 mismatch")
-            # Exact 256-bit SHA-256 match guarantees byte-identity with the
-            # scheduler-verified page (including manifest/HMAC/numeric checks);
+            got_crc = compute_crc32(blob)
+            want_crc = parse_crc32(spec.expected_crc32)
+            if not hmac.compare_digest(
+                format_crc32_hex(got_crc), format_crc32_hex(want_crc)
+            ):
+                raise MongrelKVSecurityError(
+                    f"MongrelKV CRC32 mismatch: got 0x{got_crc:08x}, "
+                    f"expected 0x{want_crc:08x}"
+                )
+            # Exact 256-bit SHA-256 + IEEE CRC32 match guarantees byte-identity
+            # with the scheduler-verified page (spec/SECURITY.md §3.5);
             # hydration still verifies finiteness on every layer it stages.
             return decode_any_page(
                 blob,

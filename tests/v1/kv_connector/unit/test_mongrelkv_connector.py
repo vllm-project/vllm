@@ -7865,3 +7865,119 @@ def test_sync_capture_get_transfer_results_omits_finished_sending_for_scheduler(
     else:
         assert not req_cap.is_finished()
         assert req_cap.request_id in sched.requests
+
+
+def test_worker_fast_path_verifies_crc32_alongside_sha256(tmp_path: Path):
+    """Worker policy_matched fast path MUST verify BOTH pinned SHA-256 and
+    IEEE CRC32 (spec/SECURITY.md §3.5) and fail closed on CRC32 mismatch."""
+    page_dir = tmp_path / "pages"
+    page_dir.mkdir()
+    syn_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=16, seed=101)
+    blob = encode_mkkv_v1(
+        scope="fa_5_11_17_23", quant=KvQuantKind.BF16, n_tokens=16, layers_kv=syn_kv
+    )
+    page_path = page_dir / "doc.mkkv"
+    page_path.write_bytes(blob)
+
+    vllm_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(page_dir)],
+            "require_manifest": False,
+        },
+        block_size=16,
+    )
+    kv_cfg, kv_caches = _make_bolt_hybrid_kv_cache_config(vllm_cfg, num_blocks=32)
+    worker = MongrelKVConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(kv_caches)
+
+    good_sha = compute_sha256_hex(blob)
+    good_crc = compute_crc32(blob)
+    bad_crc = (good_crc ^ 0x1) & 0xFFFFFFFF
+
+    # Matching policy digest + matching SHA-256 + matching CRC32 succeeds
+    good_spec = MongrelKVPageLoadSpec(
+        source_kind="file",
+        token_offset=0,
+        n_tokens=16,
+        expected_sha256=good_sha,
+        expected_crc32=good_crc,
+        magic=MONGREL_KV_MAGIC,
+        path=str(page_path),
+        scheduler_policy_digest=worker._policy_digest,
+    )
+    parsed = worker._read_and_verify_page_on_worker(good_spec)
+    assert isinstance(parsed, MkkvPage) and parsed.n_tokens == 16
+
+    # Matching policy digest + matching SHA-256 + mismatched CRC32 MUST fail closed
+    bad_crc_spec = replace(good_spec, expected_crc32=bad_crc)
+    with pytest.raises(MongrelKVSecurityError, match="CRC32 mismatch"):
+        worker._read_and_verify_page_on_worker(bad_crc_spec)
+
+    # Inline bytes source on fast path also enforces CRC32
+    bad_bytes_spec = MongrelKVPageLoadSpec(
+        source_kind="bytes",
+        token_offset=0,
+        n_tokens=16,
+        expected_sha256=good_sha,
+        expected_crc32=bad_crc,
+        magic=MONGREL_KV_MAGIC,
+        inline_blob=blob,
+        scheduler_policy_digest=worker._policy_digest,
+    )
+    with pytest.raises(MongrelKVSecurityError, match="CRC32 mismatch"):
+        worker._read_and_verify_page_on_worker(bad_bytes_spec)
+
+
+def test_build_layer_bindings_uses_resolve_kv_cache_block_sizes_for_qwen4_circular():
+    """Connector _hash_block_size MUST use resolve_kv_cache_block_sizes() so
+    non-prefix-cacheable CircularBufferManager groups (e.g. Qwen4 4-token raw
+    indexer ring) do not shrink _hash_block_size from 1088 to 4."""
+    vllm_cfg = create_vllm_config(
+        block_size=1088,
+        kv_connector="MongrelKVConnector",
+        kv_connector_extra_config={"require_manifest": False},
+    )
+    full_spec = AttentionSpec(
+        block_size=1088,
+        num_kv_heads=2,
+        head_size=128,
+        dtype=torch.bfloat16,
+    )
+    circ_spec = AttentionSpec(
+        block_size=4,
+        num_kv_heads=1,
+        head_size=64,
+        head_size_v=0,
+        dtype=torch.bfloat16,
+    )
+    mamba_spec = MambaSpec(
+        shapes=((3, 128), (4, 16, 16)),
+        dtypes=(torch.bfloat16, torch.float32),
+        block_size=1088,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    groups = [
+        make_kv_cache_group(
+            ["model.layers.3.self_attn.attn"],
+            full_spec,
+            manager_cls=FullAttentionManager,
+        ),
+        make_kv_cache_group(
+            ["model.layers.3.self_attn.raw_indexer"],
+            circ_spec,
+            manager_cls=CircularBufferManager,
+        ),
+        make_kv_cache_group(
+            ["model.layers.0.linear_attn"],
+            mamba_spec,
+            manager_config=MambaManager.config(enable_prefix_caching=True),
+        ),
+    ]
+    kv_cfg = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=groups,
+    )
+    connector = MongrelKVConnector(vllm_cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+    assert connector._scheduler_block_size == 1088
+    assert connector._hash_block_size == 1088
