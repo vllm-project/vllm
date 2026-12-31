@@ -5,7 +5,10 @@
 import time
 from typing import TYPE_CHECKING, Any
 
-from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    BlockIds,
+    sliding_window_transfer_blocks,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (
     NixlBaseConnectorScheduler,
 )
@@ -13,10 +16,15 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
     kv_lease_extension,
 )
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
+from vllm.v1.core.single_type_kv_cache_manager import (
+    SlidingWindowManager,
+    SparseSlidingWindowManager,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -33,6 +41,20 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, engine_id, kv_cache_config)
+        self._sparse_handoff: dict[int, SparseSlidingWindowManager] = {}
+
+    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
+        super().bind_kv_cache_manager(kv_cache_manager)
+        managers = kv_cache_manager.coordinator.single_type_managers
+        for i, group_id in enumerate(self.kv_cache_config.transfer_group_ids):
+            manager = managers[group_id]
+            if isinstance(manager, SlidingWindowManager) and manager.nixl_handoff:
+                group = self.kv_cache_config.kv_cache_groups[group_id]
+                self.blocks_per_sw[i] = sliding_window_transfer_blocks(group) + cdiv(
+                    manager.cache_hit_alignment_tokens, manager.block_size
+                )
+                if isinstance(manager, SparseSlidingWindowManager):
+                    self._sparse_handoff[group_id] = manager
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
@@ -257,17 +279,29 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                 request.request_id,
                 request_kv_blocks_ttl,
             )
+            remote_num_tokens = request.num_computed_tokens
+            if self._sparse_handoff:
+                # Select by logical position before clipping removes null blocks.
+                # Other connectors still need the original block tables.
+                block_ids = list(block_ids)
+                for group_id, manager in self._sparse_handoff.items():
+                    ids = block_ids[group_id]
+                    needed = manager.handoff_blocks(remote_num_tokens)
+                    if needed and needed[-1] >= len(ids):
+                        raise ValueError(
+                            "Truncated Inkling convolution history at handoff"
+                        )
+                    selected = [ids[j] for j in needed]
+                    if any(block <= 0 for block in selected):
+                        raise ValueError(
+                            "Missing Inkling convolution history at handoff"
+                        )
+                    block_ids[group_id] = selected
+            block_ids = self.get_exchange_clipped_blocks(block_ids)
             # Lets the consumer decline reads of recycled blocks. P blocks: the
             # initial lease, extended by heartbeats; D blocks: the turn-2 TTL.
             blocks_expiry_time = time.perf_counter() + request_kv_blocks_ttl
             self._reqs_need_send[request.request_id] = blocks_expiry_time
-            # NOTE HMA will "mark" empty/null blocks in groups with 0s (eg SWA ones),
-            # trimming down after allocating for the whole sequence length. Empty
-            # blocks are always at the start of the list.
-            # Here we "unpad" blocks to send the actual remote blocks to be read.
-            block_ids = self.get_exchange_clipped_blocks(block_ids)
-
-            remote_num_tokens = request.num_computed_tokens
 
         return delay_free_blocks, dict(
             do_remote_prefill=is_p_node,
