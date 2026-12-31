@@ -86,6 +86,6 @@ def kv_lease_extension(kv_lease_duration: int) -> int:
 def get_transfer_id(kv_transfer_params: dict[str, Any]) -> TransferId | None:
     """Id the router sets on the prefill and decode request of one dispatch."""
     transfer_id = kv_transfer_params.get("transfer_id")
-    if isinstance(transfer_id, str) and transfer_id:
+    if isinstance(transfer_id, str) and transfer_id.strip():
         return transfer_id
     return None
