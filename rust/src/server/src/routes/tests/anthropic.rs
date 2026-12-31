@@ -129,6 +129,39 @@ async fn invalid_requests_use_the_messages_error_envelope() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn messages_reject_chat_template_overrides() {
+    let (mut app, _engine_task) = test_app().await;
+    for template in ["{{ messages }}", ""] {
+        let mut top = messages_request();
+        top["chat_template"] = json!(template);
+        let mut nested = messages_request();
+        nested["chat_template_kwargs"] = json!({"chat_template": template});
+        for body in [top, nested] {
+            for endpoint in [
+                "/v1/messages",
+                "/v1/messages/count_tokens",
+                "/v1/messages/render",
+            ] {
+                let (status, error) = post_json(&mut app, endpoint, body.clone()).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{endpoint}: {error}");
+                let message = error["error"]["message"].as_str().unwrap();
+                assert!(
+                    message.contains("chat_template overrides"),
+                    "{endpoint}: {error}"
+                );
+            }
+        }
+    }
+
+    let mut body = messages_request();
+    body["chat_template"] = json!(null);
+    body["chat_template_kwargs"] = json!({"chat_template": null, "enable_thinking": false});
+    let (status, response) = post_json(&mut app, "/v1/messages/count_tokens", body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn count_tokens_validates_input_and_ignores_generation_options() {
     let (mut app, _engine_task) = test_app().await;
     for overrides in [
