@@ -131,6 +131,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     DFlashSlidingWindowManager,
     HiSparseHostManager,
+    MambaManager,
     RSWAManager,
     SlidingWindowManager,
     SparseSlidingWindowManager,
@@ -142,6 +143,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheGroupRole,
     MambaAttentionBackendEnum,
+    MambaSpec,
 )
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
@@ -871,7 +873,10 @@ FINAL_SWA_TAIL_WINDOW = 16
 
 
 def _make_final_swa_tail_scheduler(
-    blocks_per_chunk: int = 1, **parallel_kwargs: int
+    blocks_per_chunk: int = 1,
+    retention_interval: int | None = None,
+    swa_dcp_sharded: bool = True,
+    **parallel_kwargs: int,
 ) -> OffloadingConnectorScheduler:
     """Full attention with 36-token blocks next to a 4-token SWA group with a
     16-token window: the final SWA tail is aligned to 9-block segments."""
@@ -882,6 +887,7 @@ def _make_final_swa_tail_scheduler(
         },
         **parallel_kwargs,
     )
+    vllm_config.cache_config.prefix_cache_retention_interval = retention_interval
     vllm_config.speculative_config = None
     vllm_config.kv_events_config = KVEventsConfig(
         enable_kv_cache_events=True, publisher="null"
@@ -907,6 +913,7 @@ def _make_final_swa_tail_scheduler(
                     head_size=1,
                     dtype=torch.float32,
                     sliding_window=FINAL_SWA_TAIL_WINDOW,
+                    dcp_sharded=swa_dcp_sharded,
                 ),
             ),
         ],
@@ -950,6 +957,8 @@ def _final_swa_tail_store_block_ids(
     num_computed_tokens: int,
     reuse_while_running: bool,
     reuse: bool,
+    retention_interval: int | None = None,
+    swa_dcp_sharded: bool = True,
 ) -> tuple[list[int], list[int]]:
     """Run a 1200-token request until it computed num_computed_tokens, and
     finish it.
@@ -965,9 +974,12 @@ def _final_swa_tail_store_block_ids(
 
     """
     prompt_tokens = 1200
-    scheduler = _make_final_swa_tail_scheduler(blocks_per_chunk, **parallel_kwargs)
+    scheduler = _make_final_swa_tail_scheduler(
+        blocks_per_chunk, retention_interval, swa_dcp_sharded, **parallel_kwargs
+    )
     full_config, swa_config = scheduler.config.kv_group_configs
     request = _make_real_partial_tail_request(scheduler, "req", prompt_tokens)
+    request.status = RequestStatus.RUNNING
     num_tokens = max(prompt_tokens, num_computed_tokens + 1)
     full_block_ids = list(range(1, cdiv(num_tokens, full_config.tokens_per_block) + 1))
     swa_block_ids = list(
@@ -5172,8 +5184,7 @@ def test_handoff_partial_tail_skips_a_zeroed_source():
 
 
 def test_store_completion_retries_a_stalled_drain():
-    """A completion can free tier room, so it wakes a drain that just
-    declined rather than letting the engine quiesce."""
+    """A transfer completion can free room for a previously declined drain."""
     scheduler = _make_dense_drain_scheduler()
     _finish_drain_request(scheduler, num_chunks=2)
     # A running request whose store job completes after the drain declines.
@@ -5195,8 +5206,7 @@ def test_store_completion_retries_a_stalled_drain():
     meta = scheduler.build_connector_meta(output)
     assert isinstance(meta, OffloadingConnectorMetadata)
     [job_id] = meta.store_jobs
-    # The declined drain alone would not keep the engine stepping.
-    assert not scheduler._retry_drains
+    assert not scheduler._transfers_since_pass
 
     scheduler.update_connector_output(
         KVConnectorOutput(
@@ -5205,7 +5215,7 @@ def test_store_completion_retries_a_stalled_drain():
             )
         )
     )
-    assert scheduler.has_pending_push_work()
+    assert scheduler._transfers_since_pass
 
     _as_mock(scheduler.manager.prepare_store).side_effect = (
         lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
@@ -5357,6 +5367,23 @@ def test_drain_declined_with_no_pending_work_is_abandoned(async_scheduling):
     )
     config.scheduler_config.async_scheduling = async_scheduling
     scheduler = create_scheduler(config, num_blocks=16)
+    _check_drain_invalidation(scheduler, max_steps=2)
+
+
+@pytest.mark.cpu_test
+def test_drain_finishes_when_last_cascade_completes():
+    """A write-only cascade cannot free the request's three CPU chunks.
+    The declined fourth chunk needs a final pass without a worker completion.
+    """
+    scheduler, _ = _make_tiering_engine_scheduler(
+        [{"type": "example", "access_mode": "write"}],
+        num_blocks=16,
+        cpu_bytes_to_use=3 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+    )
+    _check_drain_invalidation(scheduler, max_steps=3)
+
+
+def _check_drain_invalidation(scheduler, max_steps: int):
     try:
         connector = scheduler.connector
         assert isinstance(connector, OffloadingConnector)
@@ -5368,10 +5395,14 @@ def test_drain_declined_with_no_pending_work_is_abandoned(async_scheduling):
         request.kv_hints = KvHintsEnvelope("0.1", "m", [action])
         scheduler.add_request(request)
 
-        for _ in range(2):
+        for step in range(max_steps):
+            if not scheduler.has_requests():
+                break
             output = scheduler.schedule()
             meta = output.kv_connector_metadata
             assert isinstance(meta, OffloadingConnectorMetadata)
+            if step == 0:  # Prefill
+                assert meta.store_jobs
             scheduler.update_from_output(
                 output,
                 create_model_runner_output(
@@ -5383,6 +5414,7 @@ def test_drain_declined_with_no_pending_work_is_abandoned(async_scheduling):
             )
 
         assert request.is_finished()
+        assert not scheduler.has_requests()
         ctx = ReqContext(req_id="lookup")
         assert all(
             manager.lookup([make_offload_key(h, 0)], ctx)[0] is LookupResult.MISS
@@ -6049,10 +6081,13 @@ def test_scheduler_keeps_event_context_until_pending_work_drains(request_runner)
 
     runner.new_request(token_ids=[10, 11, 12, 13, 14, 15, 16, 17])
     req_id = str(runner.req_id)
-    # The CPU store completes and removes the request while a secondary-tier
-    # store is still pending.
-    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=(0, 1))
+    # Complete only the CPU store so the runner returns with the secondary
+    # store still pending.
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=False)
+    runner.offloading_spec.complete_transfers()
+    runner.run(decoded_tokens=[], complete_transfers=False, expected_stored=(0, 1))
     assert req_id not in runner.connector_scheduler._req_status
+    assert runner.connector_scheduler.has_pending_push_work()
 
     key0 = runner.manager.complete_store.call_args.args[0][0]
     # A cache reset drops the per-key snapshots, so only the request context
@@ -9862,6 +9897,150 @@ def test_swa_lookup_matches_stored_replay_tail(
     assert swa_config.sliding_window_size_in_chunks == expected_window_chunks
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("lookahead", [0, 6])
+def test_offload_swa_decode_window_reuse_before_store(lookahead: int):
+    """The first window can lose a page before its store or its last hash."""
+    scheduler = _make_final_swa_tail_scheduler(retention_interval=0)
+    scheduler.num_hash_lookahead_tokens = lookahead
+    scheduler.config = scheduler.config._replace(num_hash_lookahead_tokens=lookahead)
+    request = _make_real_partial_tail_request(scheduler, "req", 32)
+    request.status = RequestStatus.RUNNING
+    output = SchedulerOutput.make_empty()
+    _schedule_new_request(output, request, ([1, 2], list(range(10, 21))), 32)
+    scheduler.build_connector_meta(output)
+
+    prepare = _as_mock(scheduler.manager.prepare_store)
+    accept = prepare.side_effect
+    prepare.side_effect = lambda *args, **kwargs: None
+    request.append_output_token_ids([1] * 5)
+    request.num_computed_tokens = 36
+    decode = SchedulerOutput.make_empty()
+    decode.num_scheduled_tokens["req"] = 1
+    scheduler.build_connector_meta(decode)
+    if lookahead:
+        prepare.assert_not_called()
+    else:
+        prepare.assert_called_once()
+
+    # At 40 tokens Core can reuse block 15, the first page of [20, 36).
+    request.append_output_token_ids([2] * 4)
+    request.num_computed_tokens = 40
+    reuse = SchedulerOutput.make_empty()
+    reuse.new_block_ids_to_zero = [15]
+    scheduler.build_connector_meta(reuse)
+
+    # Six-token lookahead only produces the key at 36 after token 42.
+    request.append_output_token_ids(3)
+    request.num_computed_tokens = 41
+    prepare.side_effect = accept
+    request.status = RequestStatus.FINISHED_STOPPED
+    scheduler.request_finished(request, ([],))
+    finish = SchedulerOutput.make_empty()
+    finish.finished_req_ids = {"req"}
+    meta = scheduler.build_connector_meta(finish)
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    (job,) = meta.store_jobs.values()
+    assert isinstance(job.src_spec, GPULoadStoreSpec)
+    assert job.src_spec.block_ids.tolist() == [1]
+
+
+@pytest.mark.cpu_test
+def test_offload_swa_decode_window_replicated_under_dcp():
+    _, stored = _final_swa_tail_store_block_ids(
+        1,
+        {"tensor_parallel_size": 2, "decode_context_parallel_size": 2},
+        RequestStatus.FINISHED_STOPPED,
+        1240,
+        reuse_while_running=False,
+        reuse=False,
+        retention_interval=0,
+        swa_dcp_sharded=False,
+    )
+    # The full-attention group aligns to 72 tokens, SWA still uses four.
+    end = FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE + 1224 // FINAL_SWA_TAIL_SWA_BLOCK
+    assert stored == list(range(end - 4, end))
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("reuse_while_running", [False, True])
+def test_offload_swa_decode_window_skips_reused_pages(reuse_while_running: bool):
+    # Decode stops at 1240. A hit at 1224 needs the four preceding blocks.
+    args = (1, {}, RequestStatus.FINISHED_STOPPED, 1240, reuse_while_running)
+    _, stored = _final_swa_tail_store_block_ids(
+        *args, reuse=False, retention_interval=0
+    )
+    end = FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE + 1224 // FINAL_SWA_TAIL_SWA_BLOCK
+    assert stored == list(range(end - 4, end))
+    _, stored = _final_swa_tail_store_block_ids(*args, reuse=True, retention_interval=0)
+    assert not stored
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("stop_string", [False, True])
+@pytest.mark.parametrize(
+    "sparse,preempt", [(False, False), (True, False), (False, True), (True, True)]
+)
+def test_offload_swa_decode_window_on_stop(
+    request_runner,
+    async_scheduling: bool,
+    sparse: bool,
+    preempt: bool,
+    stop_string: bool,
+):
+    """A short prompt crosses the first reusable boundary during decode."""
+    groups = _full_and_swa_groups(16, 4, sliding_window=8)
+    if sparse:
+        groups[1] = make_kv_cache_group(
+            ["conv"],
+            SparseSlidingWindowManager.layer_config(
+                AttentionSpec(
+                    block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32
+                ),
+                sliding_window=8,
+                max_in_flight_steps=2,
+            ),
+        )
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=32,
+        async_scheduling=async_scheduling,
+        kv_cache_groups=groups,
+        retention_interval=0,
+    )
+    runner.manager.prepare_store.side_effect = store_missing()
+    prompt = list(range(10))
+    output = list(range(100, 108))
+    runner.new_request(token_ids=prompt)
+    # Both endings let the reader resume at 16. It needs [8, 16).
+    blocks = ((0, 0), (1, 2), (1, 3))
+    remaining = output
+    if preempt:
+        runner.run(decoded_tokens=output[:2])
+        assert runner.scheduler.reset_prefix_cache(reset_running_requests=True)
+        assert runner.scheduler.requests["0"].num_preemptions == 1
+        remaining = output[2:]
+    if stop_string:
+        # The output processor aborts after seeing the stop string. Its token
+        # is absent from the next prompt.
+        stop_token = 108
+        runner.run(decoded_tokens=remaining + [stop_token], expected_stored=blocks[:1])
+        runner.scheduler.finish_requests(
+            (str(runner.req_id),), RequestStatus.FINISHED_ABORTED
+        )
+        runner.run(decoded_tokens=[], expected_stored=blocks[1:])
+    else:
+        runner.run(decoded_tokens=remaining + [EOS_TOKEN_ID], expected_stored=blocks)
+
+    runner.scheduler.reset_prefix_cache()
+    runner.manager.lookup.side_effect = lambda keys, ctx: [
+        LookupResult.HIT if (key, 0) in runner.offloaded else LookupResult.MISS
+        for key in keys
+    ]
+    runner.new_request(token_ids=prompt + output + [123])
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_loaded=blocks)
+
+
 def _full_and_swa_groups(
     full_attn_block_size: int, swa_block_size: int, sliding_window: int
 ) -> list[KVCacheGroup]:
@@ -10028,6 +10207,36 @@ def _anchored_groups() -> list[KVCacheGroup]:
             ),
         ),
     ]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "groups",
+    [_full_and_swa_groups(16, 4, sliding_window=16), _anchored_groups()],
+    ids=["swa", "dflash"],
+)
+def test_mamba_state_is_loaded_only_at_the_hit_boundary(groups):
+    """A hit that ends inside a Mamba block must not load the state from the
+    end of that block."""
+    mamba_group = make_kv_cache_group(
+        ["mamba"],
+        MambaSpec(block_size=16, shapes=((1,),), dtypes=(torch.float32,)),
+        manager_config=MambaManager.config(enable_prefix_caching=True),
+    )
+    manager, new_scheduler = _chunked_local_tier(groups=[*groups, mamba_group])
+    scheduler = new_scheduler()
+    request = create_request(num_tokens=100, block_size=4)
+    scheduler.on_new_request(request)
+    hashes = request.block_hashes
+    full, mamba = ([make_offload_key(h, g) for h in hashes[3::4]] for g in (0, 2))
+    _store_chunks(manager, (full, 0), (mamba, 0))
+    # The draft's block that ends at 96 is missing, so its hit ends at 92.
+    draft_keys = [make_offload_key(h, 1) for h in hashes[:23]]
+    _store_chunks(manager, (draft_keys, 0), tokens_per_chunk=4)
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (80, True)
+    committed = scheduler._req_status[request.request_id].load_sources
+    assert committed.keys() & set(mamba) == {mamba[4]}
 
 
 def _captured_request_state(runner, num_tokens: int = 32):
@@ -13078,3 +13287,209 @@ def test_cache_reset_clears_the_recorded_offload_hit(request_runner):
     [(_, job)] = jobs.items()
     assert isinstance(job.src_spec, GPULoadStoreSpec)
     assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
+
+
+def test_chunk_keys_matches_make_offload_key_for_nonzero_group():
+    """_ChunkKeys matches make_offload_key for non-zero groups, direct and sliced."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state import (  # noqa: E501
+        _ChunkKeys,
+    )
+
+    hashes = [bytes([i]) * 32 for i in range(10)]
+    keys = _ChunkKeys(hashes, group_idx=3, stride=2)
+    expected = [make_offload_key(hashes[i], 3) for i in (1, 3, 5, 7, 9)]
+    # Check sliced views before indexing the full sequence because slices share
+    # _built; otherwise cached keys would mask a wrong group_idx_bytes on slices.
+    assert keys[1:4][1] == expected[2]
+    assert list(keys[1:5][1:3]) == expected[2:4]
+    assert list(keys[1:4]) == expected[1:4]
+    assert [keys[i] for i in range(len(keys))] == expected
+    assert list(keys) == expected
+
+
+def test_scheduler_misses_cpu_fast_paths():
+    """Verify lock region, write-candidate guards, and live plan set fast paths."""
+    from contextlib import ExitStack, contextmanager, nullcontext
+    from types import SimpleNamespace
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.scheduler import (  # noqa: E501
+        OffloadingConnectorScheduler,
+        _ManagerResults,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state import (  # noqa: E501
+        GroupOffloadConfig,
+        RequestOffloadState,
+        SchedulerOffloadConfig,
+    )
+    from vllm.v1.kv_offload.config import OffloadAccessMode
+    from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+
+    class _CountingLockManager(CPUOffloadingManager):
+        def __init__(self):
+            super().__init__(num_chunks=4)
+            self.enters = 0
+            self.exits = 0
+
+        @property
+        def lock(self):
+            @contextmanager
+            def _cm():
+                self.enters += 1
+                try:
+                    yield
+                finally:
+                    self.exits += 1
+
+            return _cm()
+
+    scheduler = OffloadingConnectorScheduler.__new__(OffloadingConnectorScheduler)
+    cpu_manager = CPUOffloadingManager(num_chunks=4)
+    scheduler.manager = cpu_manager
+    scheduler.access_mode = OffloadAccessMode.READ
+    scheduler._offloading_enabled = True
+    scheduler._block_id_to_pending_jobs = {}
+    scheduler._current_batch_write_candidate_block_ids = set()
+    scheduler._reqs_with_load_sources = set()
+    scheduler._finished_unfinalized_req_ids = set()
+    scheduler._draining_req_ids = set()
+    scheduler._req_status = {}
+    scheduler._manager_results = _ManagerResults()
+
+    # 1. Step region enters manager.lock directly without ExitStack allocation.
+    scheduler._acquire_step()
+    assert scheduler._step_region is not None
+    assert not isinstance(scheduler._step_region, ExitStack)
+    assert isinstance(scheduler._step_region, nullcontext)
+    scheduler._release_step()
+    assert scheduler._step_region is None
+    assert isinstance(scheduler._manager_locked(), nullcontext)
+
+    # 2. Custom lock is entered and exited on both step and hook paths.
+    locked_manager = _CountingLockManager()
+    scheduler.manager = locked_manager
+    scheduler._acquire_step()
+    assert scheduler._step_region is not None
+    assert locked_manager.enters == 1 and locked_manager.exits == 0
+    scheduler._release_step()
+    assert scheduler._step_region is None
+    assert locked_manager.exits == 1
+    with scheduler._manager_locked():
+        assert locked_manager.enters == 2 and locked_manager.exits == 1
+    assert locked_manager.exits == 2
+
+    # 3. _update_connector_output with worker_meta=None still calls on_step_end.
+    scheduler.manager = cpu_manager
+    scheduler._update_connector_output(KVConnectorOutput())
+    assert scheduler._manager_results.stats_stale is False
+
+    # 4. _live_plan_req_ids uses _reqs_with_load_sources without scanning all reqs.
+    group_cfg = GroupOffloadConfig(
+        group_idx=0,
+        tokens_per_block=4,
+        tokens_per_chunk=4,
+        hashes_per_chunk=1,
+        kv_event_group_spec=SimpleNamespace(
+            kv_cache_spec_kind="full_attention",
+            kv_cache_spec_sliding_window=None,
+        ),  # type: ignore[arg-type]
+        sliding_window_size_in_chunks=None,
+        block_size=4,
+        manager_config=SimpleNamespace(manager_cls=object, params=None),  # type: ignore[arg-type]
+    )
+    sched_cfg = SchedulerOffloadConfig(
+        kv_group_configs=(group_cfg,),
+        blocks_per_chunk=1,
+        tokens_per_hash=4,
+        num_workers=1,
+        offload_prompt_only=False,
+        supports_partial_tail=False,
+        scheduler_block_size=4,
+    )
+    fake_req = SimpleNamespace(
+        request_id="req-1",
+        block_hashes=[b"\x01" * 32, b"\x02" * 32],
+        kv_transfer_params=None,
+        kv_hints=None,
+        session_id=None,
+        num_computed_tokens=8,
+        num_in_flight_tokens=0,
+        num_prompt_tokens=8,
+        num_tokens=8,
+        status=RequestStatus.WAITING_FOR_REMOTE_KVS,
+    )
+    req_status = RequestOffloadState(
+        config=sched_cfg,
+        req=fake_req,  # type: ignore[arg-type]
+        offloading_context=RequestOffloadingContext(),
+    )
+    scheduler.config = sched_cfg
+    scheduler._req_status["req-1"] = req_status
+
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens["req-sched"] = 4
+    assert set(scheduler._live_plan_req_ids(output)) == {"req-sched"}
+    scheduler._set_load_sources(
+        req_status, {make_offload_key(b"\x01" * 32, 0): CacheHitSource.HOST}
+    )
+    assert set(scheduler._live_plan_req_ids(output)) == {"req-sched", "req-1"}
+    scheduler._set_load_sources(req_status, {})
+    assert set(scheduler._live_plan_req_ids(output)) == {"req-sched"}
+
+    # 5. Read-only mode skips write-candidate recording and _update_req_states,
+    #    while writable mode records write candidates even before async_init
+    #    enables offloading.
+    scheduler._running_freed_groups = ()
+    scheduler._groups_sharing_offload_pool = (0,)
+    scheduler._group_configs_by_id = {0: group_cfg}
+    fake_blocks = SimpleNamespace(get_block_ids=lambda group_ids=None: ([10, 11],))
+
+    scheduler._update_state_after_alloc(
+        fake_req,  # type: ignore[arg-type]
+        fake_blocks,  # type: ignore[arg-type]
+        0,
+        None,
+    )
+    assert scheduler._current_batch_write_candidate_block_ids == set()
+
+    output.scheduled_cached_reqs.req_ids = ["req-1"]
+    output.scheduled_cached_reqs.new_block_ids = [([1, 2],)]
+    scheduler._update_req_states(output)
+    assert req_status.group_states[0].block_ids == []
+    assert scheduler._current_batch_write_candidate_block_ids == set()
+
+    scheduler.access_mode = OffloadAccessMode.READWRITE
+    scheduler._offloading_enabled = False
+    scheduler._update_state_after_alloc(
+        fake_req,  # type: ignore[arg-type]
+        fake_blocks,  # type: ignore[arg-type]
+        0,
+        None,
+    )
+    assert scheduler._current_batch_write_candidate_block_ids == {10, 11}
+
+    scheduler._update_req_states(output)
+    assert req_status.group_states[0].block_ids == [1, 2]
+
+
+def test_same_step_finished_requests_preserve_insertion_order():
+    """Same-step finalization calls on_request_finished in _req_status order."""
+    finished_order: list[str] = []
+
+    class _RecordingManager(CPUOffloadingManager):
+        def on_request_finished(self, req_context):
+            finished_order.append(req_context.req_id)
+            super().on_request_finished(req_context)
+
+    scheduler = _make_partial_tail_scheduler(manager=_RecordingManager(num_chunks=8))
+    req_ids = [f"req-{i}" for i in (3, 1, 4, 0, 2)]
+    reqs = [_make_real_partial_tail_request(scheduler, rid) for rid in req_ids]
+    for req in reqs:
+        req.status = RequestStatus.FINISHED_STOPPED
+
+    # Split candidates across finished_req_ids and _finished_unfinalized_req_ids.
+    scheduler._finished_unfinalized_req_ids.update({"req-4", "req-0"})
+    output = SchedulerOutput.make_empty()
+    output.finished_req_ids = {"req-2", "req-1", "req-3"}
+    scheduler.build_connector_meta(output)
+
+    assert finished_order == req_ids
