@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import uuid
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -100,6 +101,7 @@ def _make_scheduler(
             tensor_parallel_size=tensor_parallel_size,
             prefill_context_parallel_size=1,
             distributed_executor_backend=executor_backend,
+            use_ray=executor_backend == "ray",
             data_parallel_index=0,
         )
     return ECCPUScheduler(vllm_config)
@@ -725,6 +727,33 @@ def test_reset_save_in_flight_reports_no_store(monkeypatch):
 
 
 # ── shutdown ────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(("backend", "keeps_name"), [("ray", False), ("mp", True)])
+def test_scheduler_unlinks_the_region_at_startup_only_with_ray(
+    monkeypatch, backend, keeps_name
+):
+    """Ray kills workers without running their cleanup, so the name must be gone
+    while both sides still share the memory. A snapshot of a local engine needs
+    the name."""
+    engine_id = str(uuid.uuid4())
+    worker_region, scheduler_region = (
+        ECSharedRegion(engine_id=engine_id, num_blocks=2, block_size_bytes=_BS)
+        for _ in range(2)
+    )
+    monkeypatch.setattr(
+        sched_mod, "create_ec_shared_region", lambda cfg: scheduler_region
+    )
+    config = create_ec_vllm_config()
+    config.parallel_config.distributed_executor_backend = backend
+    s = ECCPUScheduler(config)
+    try:
+        assert os.path.exists(worker_region._mmap_path) == keeps_name
+        worker_region.blocks[1].fill_(7)
+        assert (scheduler_region.blocks[1] == 7).all()
+    finally:
+        s.shutdown()
+        worker_region.cleanup()
 
 
 def test_shutdown_disables_roles_and_cleans_region(monkeypatch):
