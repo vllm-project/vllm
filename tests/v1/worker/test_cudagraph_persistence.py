@@ -53,11 +53,9 @@ class _Unsupported(Exception):
         self.step, self.reason, self.quiet = step, reason, quiet
 
 
-def _stub_foundry(monkeypatch, version=(1, 3), active=True, refuse_at=None):
+def _stub_foundry(monkeypatch, active=True, refuse_at=None):
     """foundry.integration.vllm.api, recording its calls."""
     api = SimpleNamespace(
-        INTEGRATION_API_VERSION=version,
-        MODES=("auto", "save", "load"),
         Unsupported=_Unsupported,
         calls=[],
     )
@@ -144,6 +142,13 @@ def test_config_pins(mode):
     )
 
 
+@requires_cuda
+def test_an_explicit_fork_start_method_is_refused(monkeypatch):
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "fork")
+    with pytest.raises(ValueError, match="VLLM_WORKER_MULTIPROC_METHOD=spawn"):
+        _config("auto")
+
+
 def test_non_cuda_platform_turns_the_flag_off(monkeypatch, caplog_vllm):
     monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
     config = _config("save")
@@ -171,30 +176,12 @@ def test_flag_off_imports_nothing(monkeypatch):
     assert _start(backend, config) == (5, None)
 
 
-@pytest.mark.parametrize(
-    "version, message",
-    [(None, "vllm[foundry]"), ((1, 2), "incompatible"), ((2, 0), "incompatible")],
-)
-def test_missing_or_incompatible_foundry_starts_natively(
-    monkeypatch, caplog_vllm, version, message
-):
-    if version is None:
-        monkeypatch.setitem(sys.modules, cgp.FOUNDRY_API, None)
-    else:
-        _stub_foundry(monkeypatch, version=version)
+def test_missing_foundry_starts_natively(monkeypatch, caplog_vllm):
+    monkeypatch.setitem(sys.modules, cgp.FOUNDRY_API, None)
     config = _worker_config("save")
     backend = cgp.init_cuda_graph_persistence(config)
     assert _start(backend, config) == (5, None)
-    assert message in caplog_vllm.text and "natively" in caplog_vllm.text
-
-
-def test_auto_with_older_foundry_starts_natively(monkeypatch):
-    api = _stub_foundry(monkeypatch)
-    api.MODES = ("save", "load")
-    config = _worker_config("auto")
-    backend = cgp.init_cuda_graph_persistence(config)
-    assert _start(backend, config) == (5, None)
-    assert not api.calls
+    assert "vllm[foundry]" in caplog_vllm.text and "natively" in caplog_vllm.text
 
 
 @pytest.mark.parametrize("mode", ["auto", "save", "load"])

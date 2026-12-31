@@ -23,8 +23,6 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 FOUNDRY_API = "foundry.integration.vllm.api"
-# Foundry API versions this adapter calls: same major, at least this minor.
-FOUNDRY_API_VERSION = (1, 3)
 
 
 def _foundry_api() -> Any:
@@ -50,7 +48,8 @@ class CudaGraphPersistence:
             return
         api = _foundry_api()
         try:
-            version = tuple(getattr(api, "INTEGRATION_API_VERSION", (0, 0)))
+            # The `foundry` extra pins the Foundry release this adapter calls.
+            unsupported = api.Unsupported
         except ImportError as e:
             logger.warning(
                 "Foundry unavailable (%s). Run uv pip install 'vllm[foundry]'. "
@@ -58,27 +57,11 @@ class CudaGraphPersistence:
                 e,
             )
             return
-        if (
-            version < FOUNDRY_API_VERSION
-            or version[0] != FOUNDRY_API_VERSION[0]
-            or mode not in getattr(api, "MODES", ("save", "load"))
-        ):
-            logger.warning(
-                "Foundry integration API %s is incompatible with mode %s "
-                "(needs %d.x >= %d.%d with support for that mode). "
-                "Install with uv pip install 'vllm[foundry]'. "
-                "Capturing CUDA graphs natively.",
-                version,
-                mode,
-                FOUNDRY_API_VERSION[0],
-                *FOUNDRY_API_VERSION,
-            )
-            return
         try:
             self.active = api.activate(
                 mode=mode, config_path=cc.cuda_graph_persistence_config
             )
-        except api.Unsupported as e:
+        except unsupported as e:
             api.deactivate(step=e.step, reason=e.reason, quiet=e.quiet)
             return
         if self.active:

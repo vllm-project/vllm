@@ -4,9 +4,8 @@ CUDA graph persistence is off by default. To enable it, use the same command
 on each start. The first start saves the graphs. Later starts with the same
 configuration restore them without running capture forwards.
 
-Automatic mode requires [Foundry](https://github.com/foundry-org/foundry)
-integration API 1.3 or later with `auto` support. The `foundry` extra targets
-`foundry-core==0.2.0` (unreleased). Until that release, build Foundry from
+Persistence requires [Foundry](https://github.com/foundry-org/foundry), pinned
+by the `foundry` extra (`foundry-core==0.2.0`, unreleased). Until that release, build Foundry from
 source with the [vLLM integration](https://github.com/foundry-org/foundry/pull/73).
 
 ```bash
@@ -35,8 +34,8 @@ and custom all-reduce. FlashInfer is not tuned: SAVE and LOAD serve the tactics
 an earlier start without the flag tuned and stored in vLLM's FlashInfer autotune
 cache (start once without the flag before SAVE), so all three pick the same
 kernels. Foundry preloads its driver hook (`LD_PRELOAD`) into the engine
-processes, which vLLM starts with `spawn` on CUDA; a process started without
-the hook starts natively.
+processes, which vLLM therefore starts with `spawn`; setting
+`VLLM_WORKER_MULTIPROC_METHOD` to `fork` with the flag is an error.
 
 Persistence covers FULL decode CUDA graphs (`cudagraph_mode` `FULL` or
 `FULL_DECODE_ONLY`; other graphs are captured as usual) on CUDA; on other
