@@ -765,6 +765,47 @@ def test_preemption_never_spills_a_reused_swa_block(
         assert not bid or allocated_for[bid] == (int(i >= num_swa_blocks), position)
 
 
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_preemption_spills_a_freed_block_that_another_request_gets(
+    request_runner, async_scheduling: bool
+):
+    """A block that the window freed keeps its KV until the forward pass of the
+    step that allocates it again. The spill of that step may read it before."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=13,
+        blocks_per_chunk=2,
+        async_scheduling=async_scheduling,
+        kv_cache_groups=_hybrid_swa_full_groups(),
+        extra_config_overrides={"store_trigger": "on_preemption"},
+    )
+    manager = _attach_cpu_manager(runner)
+    scheduler = runner.scheduler
+    kv_cache_manager = scheduler.kv_cache_manager
+    runner.new_request([5] * 5, req_id="other")
+    runner.new_request([7] * 5, req_id="victim")
+    out = scheduler.schedule()
+    first_block = kv_cache_manager.get_block_ids("victim")[0][0]
+    while not out.preempted_req_ids:
+        # The window has freed the block before the last of these steps.
+        first_block_is_free = not kv_cache_manager.get_block_ids("victim")[0][0]
+        _complete_step(scheduler, out, token_id=8)
+        out = scheduler.schedule()
+
+    assert out.preempted_req_ids == {"victim"} and first_block_is_free
+    assert any(first_block in ids for ids in kv_cache_manager.get_block_ids("other"))
+    meta = out.kv_connector_metadata
+    (job_id,) = (
+        job_id
+        for job_id, job in meta.store_jobs.items()
+        if first_block in job.src_spec.block_ids
+    )
+    # The worker copies a flushed job first, and the forward pass waits for it.
+    assert job_id in meta.jobs_to_flush
+    assert meta.store_jobs[job_id].src_spec.block_ids[0] == first_block
+    assert manager.store_positions[0] == 8
+
+
 def test_preemption_spills_the_attention_chunk_of_the_last_stored_chunk(
     request_runner,
 ):
