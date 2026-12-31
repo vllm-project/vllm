@@ -2215,3 +2215,110 @@ def test_mooncake_store_cross_process_e2e(tmp_path, monkeypatch):
         target = CompileArtifactWarmupCache(store_names=["mooncake"])
         target.install(None, target.validate_payload(payload))
         assert (target_dir / "kernel.cubin").read_bytes() == b"compiled-kernel"
+
+
+def _model_param_ptrs(model: torch.nn.Module) -> dict[str, int]:
+    return {name: param.data_ptr() for name, param in model.named_parameters()}
+
+
+@pytest.mark.distributed(num_gpus=2)
+@pytest.mark.skipif(not has_mooncake(), reason="Requires Mooncake TransferEngine")
+@create_new_process_for_each_test()
+def test_engine_model_share_sleep_reload_e2e(vllm_runner, monkeypatch, tmp_path):
+    """Sleep(level=2) -> wake_up -> reload_weights via ModelShare & disk fallback.
+
+    Preserves parameter VAs and captured CUDA graphs across both live peer
+    reload and peer-unavailable disk fallback on a meta-initialized model.
+    """
+    monkeypatch.setenv("MC_FORCE_TCP", "1")
+    monkeypatch.setenv("VLLM_HOST_IP", "127.0.0.1")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    _wait_for_previous_engines()
+    _set_visible_devices(monkeypatch, "1")
+
+    model = "vllm/tiny-random-LlamaForCausalLM"
+    prompts = ["Hello, my name is", "The capital of France is"]
+    token_file = tmp_path / "seed.token"
+    token_file.write_text("e2e-sleep-reload-token\n", encoding="utf-8")
+    port = get_open_port()
+    serve_args = [
+        "--max-model-len",
+        "256",
+        "--max-num-batched-tokens",
+        "256",
+        "--max-num-seqs",
+        "2",
+        "--compilation-config",
+        '{"cudagraph_capture_sizes": [4]}',
+        "--gpu-memory-utilization",
+        "0.2",
+        "--disable-flashinfer-autotune",
+        "--model-share-config.port",
+        str(port),
+        "--model-share-config.token_file",
+        str(token_file),
+    ]
+    sampling_params = SamplingParams(temperature=0, max_tokens=16, ignore_eos=True)
+    env = {
+        **_visibility_env("0"),
+        "MC_FORCE_TCP": "1",
+        "VLLM_HOST_IP": "127.0.0.1",
+    }
+    log_path = tmp_path / "reload.log"
+
+    def _sleep_and_reload(llm) -> None:
+        llm.llm.sleep(level=2)
+        llm.llm.wake_up(tags=["weights"])
+        llm.collective_rpc("reload_weights")
+        llm.llm.wake_up(tags=["kv_cache"])
+
+    with (
+        _capture_fds(log_path),
+        RemoteOpenAIServer(
+            model, serve_args, env_dict=env, max_wait_seconds=240
+        ) as peer,
+        vllm_runner(
+            model,
+            enforce_eager=False,
+            compilation_config={"cudagraph_capture_sizes": [4]},
+            gpu_memory_utilization=0.2,
+            max_model_len=256,
+            max_num_batched_tokens=256,
+            max_num_seqs=2,
+            enable_flashinfer_autotune=False,
+            enable_sleep_mode=True,
+            model_share_config={
+                "peers": f"127.0.0.1:{port}",
+                "token_file": str(token_file),
+                "export": False,
+                "fallback": True,
+            },
+        ) as llm,
+    ):
+        from vllm.model_executor.model_loader.reload.direct import reloads_directly
+
+        before = llm.generate(prompts, sampling_params)
+        orig_ptrs = llm.apply_model(_model_param_ptrs)
+        assert all(llm.apply_model(reloads_directly))
+
+        # 1. Peer online: in-place reload preserves VAs and CUDA graphs.
+        _sleep_and_reload(llm)
+        assert all(llm.apply_model(reloads_directly))
+        assert llm.apply_model(_model_param_ptrs) == orig_ptrs
+        assert llm.generate(prompts, sampling_params) == before
+
+        # 2. Peer offline: fallback reloads meta-initialized model from disk
+        # through direct reload.
+        peer._terminate_process_tree()
+        _sleep_and_reload(llm)
+        assert all(llm.apply_model(reloads_directly))
+        assert llm.apply_model(_model_param_ptrs) == orig_ptrs
+        assert llm.generate(prompts, sampling_params) == before
+
+    assert all(token_ids for token_ids, _ in before)
+    logs = log_path.read_text(errors="replace")
+    assert "tensors from peer (mooncake)" in logs
+    assert "; loading from disk" not in logs
+    assert "in place from peer (mooncake)" in logs
+    assert "; reloading from disk" in logs
+    assert "Direct reload does not support" not in logs
