@@ -40,7 +40,11 @@ from vllm.v1.kv_offload.cpu.hints import (
 )
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
-from vllm.v1.kv_offload.cpu.retention import HintKeyOutcomes, RetentionLeases
+from vllm.v1.kv_offload.cpu.retention import (
+    _NO_HINT_KEY_OUTCOMES,
+    HintKeyOutcomes,
+    RetentionLeases,
+)
 from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
@@ -234,6 +238,8 @@ class CPUOffloadingManager(OffloadingManager):
             )
 
     def _count_hint_keys(self, action_type: str, outcomes: HintKeyOutcomes) -> None:
+        if outcomes is _NO_HINT_KEY_OUTCOMES:
+            return
         for outcome, count in zip(outcomes._fields, outcomes):
             if count:
                 self._chunk_stats.increase_counter(
@@ -440,10 +446,11 @@ class CPUOffloadingManager(OffloadingManager):
     @override
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
         self._finished_req_ids.pop(req_context.req_id, None)
-        state = self._get_request_cache_access(req_context)
         invalidations = self._retention.on_new_request(req_context)
-        if invalidations.invalidate_request and state.stored_chunks is None:
-            state.stored_chunks = {}
+        if invalidations.invalidate_request:
+            state = self._get_request_cache_access(req_context)
+            if state.stored_chunks is None:
+                state.stored_chunks = {}
         if invalidations.lease_keys:
             self._invalidate(
                 (key, self._policy.get(key)) for key in invalidations.lease_keys
@@ -606,6 +613,7 @@ class CPUOffloadingManager(OffloadingManager):
         allow_partial: bool = False,
         drain: bool = False,
         record_stored: bool = False,
+        extra_protected: Iterable[OffloadKey] = (),
     ) -> PrepareStoreOutput | None:
         if not isinstance(keys, list):
             keys = list(keys)
@@ -781,7 +789,11 @@ class CPUOffloadingManager(OffloadingManager):
                 return None
             # There is a still a chance for eviction failure as some of the
             # idle chunks might be in the protected list.
-            evicted = self._policy.evict(num_chunks_to_evict, protected)
+            extended = protected.union(extra_protected)
+            evicted = self._policy.evict(num_chunks_to_evict, extended)
+            if evicted is None and len(extended) > len(protected):
+                # Evicting an extra protected chunk beats failing the write.
+                evicted = self._policy.evict(num_chunks_to_evict, protected)
             if evicted is None:
                 return None
 
@@ -938,7 +950,8 @@ class CPUOffloadingManager(OffloadingManager):
         self._release_commit_pins(req_context.req_id)
         state = self._finalize_request_access(req_context)
         if state is None:
-            self._retention.on_request_finished(req_context, frozenset())
+            outcomes = self._retention.on_request_finished(req_context, frozenset())
+            self._count_hint_keys(RETAIN_ACTION_TYPE, outcomes)
             return
         stored_chunks = state.stored_chunks
         # After policy finalization and all of the request's prepare_store calls.
@@ -987,9 +1000,12 @@ class CPUOffloadingManager(OffloadingManager):
     def on_schedule_end(self, context: ScheduleEndContext) -> bool:
         # Only a live plan keeps its pins: a request waiting for device blocks
         # must not hold the cache, and its next commit re-pins what is left.
-        live = context.live_plan_req_ids
-        for req_id in [req_id for req_id in self._commit_pins if req_id not in live]:
-            self._release_commit_pins(req_id)
+        if self._commit_pins:
+            live = context.live_plan_req_ids
+            for req_id in [
+                req_id for req_id in self._commit_pins if req_id not in live
+            ]:
+                self._release_commit_pins(req_id)
         self._retention.sweep_expired()
         return False
 

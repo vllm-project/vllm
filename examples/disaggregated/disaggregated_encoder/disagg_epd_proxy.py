@@ -136,10 +136,14 @@ class InstanceRegistry:
         logger.info("Registered instance %s: %s", record.role.value, record.url)
         return True
 
+    def is_registered(self, url: str) -> bool:
+        """Temporarily evicted instances are still registered."""
+        return url in self._live or url in self._evicted
+
     def unregister(self, url: str) -> bool:
         """Drop an instance for good, so a probe cannot bring it back."""
         key = url
-        if key not in self._live and key not in self._evicted:
+        if not self.is_registered(key):
             return False
         self._live.pop(key, None)
         self._evicted.pop(key, None)
@@ -1914,96 +1918,125 @@ async def health_check():
 
 
 ###############################################################################
-# Simple profiler fan-out (unchanged except for sessions)
+# Profiler fan-out
 ###############################################################################
 
 
-async def _post_if_available(
-    session: aiohttp.ClientSession,
-    url: str,
-    payload: dict,
-    headers: dict,
-) -> dict | None:
-    """POST `payload` to `url`.
-
-    Returns:
-        The decoded JSON body on success (2xx), or None if the endpoint does
-        not exist (404).
-
-    Raises:
-        aiohttp.ClientResponseError: For any other status.
-
-    """
-    try:
-        resp = await session.post(url, json=payload, headers=headers)
-        if resp.status == 404:  # profiling disabled on that server
-            logger.warning("Profiling endpoint missing on %s", url)
+async def _post_if_available(target: InstanceRecord, cmd: str, payload: dict):
+    session = {
+        InstanceRole.ENCODE: encode_session,
+        InstanceRole.PREFILL: prefill_session,
+    }.get(target.role, decode_session)
+    assert session is not None
+    headers = {"Authorization": f"Bearer {os.getenv('OPENAI_API_KEY', '')}"}
+    url = f"{target.url}/{cmd}_profile"
+    async with session.post(url, json=payload, headers=headers) as resp:
+        if resp.status == 404:
             return None
         resp.raise_for_status()
-        return await resp.json(content_type=None)
-    except aiohttp.ClientResponseError as exc:
-        # Pass 404 through the branch above, re-raise everything else
-        if exc.status == 404:
-            logger.warning("Profiling endpoint missing on %s", url)
-            return None
-        raise
-    except Exception:
-        # Network errors etc.: propagate
-        raise
+        if not 200 <= resp.status < 300:
+            raise aiohttp.ClientError(f"Unexpected profiling status {resp.status}")
+        # vLLM returns an empty 200. Reserve None for disabled endpoints.
+        body = await resp.read()
+        if not body.strip():
+            return {}
+        try:
+            data = msgspec.json.decode(body)
+        except msgspec.DecodeError:
+            logger.warning("Non-JSON profiling response from %s", url)
+            return {}
+        return {} if data is None else data
 
 
-async def _profile_cmd(cmd: str, payload: dict, e_url: str, p_url: str, d_url: str):
-    """Fire & forget to both clusters, tolerate 404."""
-    headers = {"Authorization": f"Bearer {os.getenv('OPENAI_API_KEY', '')}"}
+def _register_profile_routes(app: FastAPI, registry: InstanceRegistry | None = None):
+    lock = asyncio.Lock()
+    # Remember successful starts even when another worker fails.
+    active: dict[InstanceRole, InstanceRecord] = {}
+    unreachable: set[str] = set()
 
-    encode_task = _post_if_available(
-        encode_session, f"{e_url}/{cmd}_profile", payload, headers
-    )
-    prefill_task = (
-        _post_if_available(prefill_session, f"{p_url}/{cmd}_profile", payload, headers)
-        if p_url is not None
-        else asyncio.sleep(0)
-    )
-    decode_task = _post_if_available(
-        decode_session, f"{d_url}/{cmd}_profile", payload, headers
-    )
+    def select_targets() -> list[InstanceRecord]:
+        if registry is not None:
+            return [
+                random.choice(records)
+                for role in InstanceRole
+                if (records := registry.instances(role))
+            ]
+        pools = {
+            InstanceRole.ENCODE: app.state.e_urls,
+            InstanceRole.PREFILL: app.state.p_urls,
+            InstanceRole.DECODE: app.state.d_urls,
+        }
+        return [
+            InstanceRecord(role, random.choice(urls))
+            for role, urls in pools.items()
+            if urls
+        ]
 
-    encode_res, prefill_res, decode_res = await asyncio.gather(
-        encode_task, prefill_task, decode_task
-    )
-
-    # If *all* clusters said “I don’t have that route”, surface an error
-    if encode_res is prefill_res is decode_res is None:
-        raise HTTPException(
-            status_code=503,
-            detail="Profiling endpoints are disabled on all clusters",
+    async def fan_out(cmd: str, targets: list[InstanceRecord], payload: dict):
+        results = await asyncio.gather(
+            *(_post_if_available(target, cmd, payload) for target in targets),
+            return_exceptions=True,
         )
+        response: dict[str, Any] = {}
+        if registry is None:
+            response = {"encode": None, "prefill": None, "decode": None}
+        unreachable.clear()
+        failed = []
+        for target, result in zip(targets, results, strict=True):
+            role = target.role
+            if isinstance(result, BaseException):
+                logger.warning(
+                    "Failed to %s profiling on %s: %s", cmd, target.url, result
+                )
+                if cmd == "stop" and isinstance(
+                    result,
+                    (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError),
+                ):
+                    unreachable.add(target.url)
+                failed.append(role.value)
+                continue
+            if cmd == "start":
+                if result is not None:
+                    active[role] = target
+            else:
+                del active[role]
+                if result is None:
+                    failed.append(role.value)
+            response[role.value] = result
+        if failed:
+            raise HTTPException(
+                502, f"Failed to {cmd} profiling on {', '.join(failed)}"
+            )
+        return response
 
-    return {
-        "encode": encode_res,  # may be None
-        "prefill": prefill_res,  # may be None
-        "decode": decode_res,  # may be None
-    }
+    @app.post("/start_profile")
+    async def start_profile(payload: dict | None = None):
+        async with lock:
+            # A worker may be unregistered after the last failed stop.
+            if registry is not None and unreachable:
+                for role, target in list(active.items()):
+                    url = target.url
+                    if url in unreachable and not registry.is_registered(url):
+                        del active[role]
+            if active:
+                raise HTTPException(409, "Stop the previous profiling session first")
+            targets = select_targets()
+            if not targets:
+                raise HTTPException(503, "No profiling targets available")
+            response = await fan_out("start", targets, payload or {})
+            if not active:
+                raise HTTPException(
+                    503, "Profiling endpoints are disabled on all targets"
+                )
+            return response
+
+    @app.post("/stop_profile")
+    async def stop_profile(payload: dict | None = None):
+        async with lock:
+            return await fan_out("stop", list(active.values()), payload or {})
 
 
-@app.post("/start_profile")
-async def start_profile(request: Request):
-    body = await request.json()
-    # TODO: handle multi urls properly
-    e_url = random.choice(app.state.e_urls)
-    p_url = random.choice(app.state.p_urls) if app.state.p_urls else None
-    d_url = random.choice(app.state.d_urls)
-    return await _profile_cmd("start", body, e_url, p_url, d_url)
-
-
-@app.post("/stop_profile")
-async def stop_profile(request: Request):
-    body = await request.json()
-    # TODO: handle multi urls properly
-    e_url = random.choice(app.state.e_urls)
-    p_url = random.choice(app.state.p_urls) if app.state.p_urls else None
-    d_url = random.choice(app.state.d_urls)
-    return await _profile_cmd("stop", body, e_url, p_url, d_url)
+_register_profile_routes(app)
 
 
 def build_app(config: EPDProxyConfig | None = None) -> FastAPI:
@@ -2119,37 +2152,8 @@ def build_app(config: EPDProxyConfig | None = None) -> FastAPI:
         # before anything registers with it.
         return JSONResponse({"proxy": "healthy", "instances": status})
 
-    @app.post("/start_profile")
-    async def start_profile(request: Request):
-        return await _profile(registry, "start", await request.json())
-
-    @app.post("/stop_profile")
-    async def stop_profile(request: Request):
-        return await _profile(registry, "stop", await request.json())
-
+    _register_profile_routes(app, registry)
     return app
-
-
-async def _profile(registry: InstanceRegistry, cmd: str, payload: dict) -> dict:
-    headers = {"Authorization": f"Bearer {os.getenv('OPENAI_API_KEY', '')}"}
-    targets = {role.value: registry.pick(role) for role in InstanceRole}
-    results = await asyncio.gather(
-        *(
-            _post_if_available(
-                decode_session, f"{record.url}/{cmd}_profile", payload, headers
-            )
-            for record in targets.values()
-            if record is not None
-        )
-    )
-    reachable = [result for result in results if result is not None]
-    if not reachable:
-        raise HTTPException(
-            status_code=503,
-            detail="Profiling endpoints are disabled on every instance",
-        )
-    live = [name for name, record in targets.items() if record is not None]
-    return dict(zip(live, results))
 
 
 if __name__ == "__main__":
