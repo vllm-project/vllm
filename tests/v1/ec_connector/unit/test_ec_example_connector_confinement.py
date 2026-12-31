@@ -8,7 +8,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.config.ec_transfer import ECTransferConfig
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
-from vllm.distributed.ec_transfer.ec_connector.example_connector import (
+from vllm.distributed.ec_transfer.ec_connector.example.connector import (
     ECExampleConnector,
     ECExampleConnectorMetadata,
     MMMeta,

@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import dataclasses
-
 import torch
 
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.humming import (
     humming_executed_input_quant_key,
     prepare_humming_linear,
@@ -28,7 +27,10 @@ from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
 class HummingNvFp4LinearKernel(NvFp4LinearKernel):
     """Humming GEMM Kernel for NVFP4."""
 
+    backend = "humming"
+
     allow_input_schema_fallback = True
+    hadamard_block_size: int | None = None
     # Reuse the CT loader for packed FP4 weights and tensor scales.
     weight_quant_config = {
         "quant_method": "compressed-tensors",
@@ -77,7 +79,10 @@ class HummingNvFp4LinearKernel(NvFp4LinearKernel):
         # marlin/cutlass; humming wants the original.
         replace_parameter(layer, "weight_global_scale", 1.0 / layer.weight_global_scale)
         input_quant_key = None
-        if hasattr(layer, "input_global_scale"):
+        if (
+            hasattr(layer, "input_global_scale")
+            and self.config.activation_quant_key is not None
+        ):
             # Quark keeps its loaded (retired) `input_scale_2`: revive that one.
             if "input_scale_2" not in layer._parameters:
                 move_parameter(layer, "input_global_scale", "input_scale_2")
@@ -91,12 +96,13 @@ class HummingNvFp4LinearKernel(NvFp4LinearKernel):
             quant_config,
             input_schema=input_schema,
             allow_input_schema_fallback=self.allow_input_schema_fallback,
+            hadamard_block_size=self.hadamard_block_size,
         )
 
     def apply_weights(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: torch.Tensor | QuantizedActivation,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self.humming(x, skip_bias_add=bias is None)
@@ -123,12 +129,3 @@ class HummingHadamardNvFp4LinearKernel(HummingNvFp4LinearKernel):
         if not current_platform.has_device_capability(100):
             return False, "Humming FP4 activations require SM100+"
         return super().is_supported(compute_capability)
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        super().process_weights_after_loading(layer)
-        layer.weight_schema = dataclasses.replace(
-            layer.weight_schema, hadamard_block_size=self.hadamard_block_size
-        )
-        self.humming = dataclasses.replace(
-            self.humming, hadamard_block_size=self.hadamard_block_size
-        )

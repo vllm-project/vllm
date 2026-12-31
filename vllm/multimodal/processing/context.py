@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, get_type_hints, overload
 
+import numpy as np
 import torch
 from huggingface_hub.errors import StrictDataclassError
 from PIL import Image as PILImage
@@ -20,8 +21,10 @@ from vllm.logger import init_logger
 from vllm.multimodal.parse import (
     DictEmbeddingItems,
     EmbeddingItems,
+    ImageProcessorItems,
     MultiModalDataItems,
     MultiModalDataParser,
+    VideoProcessorItems,
 )
 from vllm.tokenizers import TokenizerLike
 from vllm.transformers_utils.processor import cached_processor_from_config
@@ -536,6 +539,16 @@ class InputProcessingContext:
         return self._postprocess_output(output)
 
 
+def _has_non_uint8_pixels(item: object) -> bool:
+    if isinstance(item, (list, tuple)):
+        return any(map(_has_non_uint8_pixels, item))
+    if isinstance(item, np.ndarray):
+        return item.dtype != np.uint8
+    if isinstance(item, torch.Tensor):
+        return item.dtype != torch.uint8
+    return False
+
+
 class BaseProcessingInfo:
     """Base class to provide the information necessary for data processing."""
 
@@ -731,6 +744,14 @@ class BaseProcessingInfo:
         """The maximum supported number of items for each modality."""
         return self.get_supported_mm_limits()
 
+    def get_placeholder_str(self, modality: str, i: int) -> str | None:
+        """The placeholder text for the `i`th `modality` item in the prompt, used
+        when the model class returns `None` from
+        [`SupportsMultiModal.get_placeholder_str`][vllm.model_executor.models.interfaces.SupportsMultiModal.get_placeholder_str].
+        Model classes which serve several models, such as the Transformers modeling
+        backend, cannot know it, but the processing info of each model can."""
+        return None
+
     @cached_property
     def allowed_mm_limits(self) -> Mapping[str, int]:
         """The maximum allowed number of items for each modality."""
@@ -814,6 +835,16 @@ class BaseProcessingInfo:
                             modality,
                         )
                         continue
+                if (
+                    isinstance(items, (ImageProcessorItems, VideoProcessorItems))
+                    and mm_config.mm_device_do_normalize
+                    and _has_non_uint8_pixels(items.get_all())
+                ):
+                    raise VLLMValidationError(
+                        "You must set `--no-mm-device-do-normalize` to input "
+                        f"non-uint8 {modality} arrays or tensors",
+                        parameter=modality,
+                    )
                 self.validate_num_input_items(
                     modality,
                     len(items),

@@ -67,12 +67,12 @@ def test_worker_reports_the_encoder_output_width_per_modality(patched):
 def test_ranks_without_an_encoder_report_nothing(patched, first_pp_rank, supports_mm):
     worker, group = _worker(first_pp_rank, supports_mm)
     patched(group)
-    assert eow._measure_on_worker(worker) == {}
+    assert eow._measure_on_worker(worker) is None
 
 
 def test_producer_records_the_widths_its_encoder_ranks_agree_on():
     config = create_ec_vllm_config(ec_role="ec_producer", encoder_output_widths={})
-    reports = [{"image": 64}, {}, {"image": 64}]
+    reports = [{"image": 64}, None, {"image": 64}]
     eow.measure_encoder_output_widths(config, lambda fn: reports)
     assert config.ec_transfer_config.mm_encoder_output_widths == {"image": 64}
     assert eow.get_encoder_output_width(config, "image") == 64
@@ -81,7 +81,7 @@ def test_producer_records_the_widths_its_encoder_ranks_agree_on():
 @pytest.mark.parametrize(
     "reports, match",
     [
-        ([{}, {}], "could not measure"),
+        ([None, None], "could not measure"),
         ([{"image": 64}, {"image": 16}], "disagree"),
     ],
     ids=["no-encoder", "disagree"],
