@@ -236,6 +236,7 @@ def _continues_run(last: _OffloadEventMetadata, meta: _OffloadEventMetadata) -> 
         and bool(last.token_ids and meta.token_ids)
         and meta.block_size == last.block_size
         and meta.group_idx == last.group_idx
+        and meta.lora_id == last.lora_id
         and meta.lora_name == last.lora_name
     )
 

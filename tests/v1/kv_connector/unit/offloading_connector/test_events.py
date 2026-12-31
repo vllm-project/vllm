@@ -1069,6 +1069,26 @@ def test_stored_event_covers_chunks_that_follow_each_other(
     ]
 
 
+def test_stored_event_ends_where_the_adapter_id_changes():
+    """An adapter that is loaded again gets a new id, but keeps its block hashes."""
+    tracker = _tracker()
+    group_config = _group_config()
+    hashes = [_hash(i) for i in range(4)]
+    keys = [make_offload_key(block_hash, 0) for block_hash in hashes]
+    for adapter_id, chunks in ((7, (0, 1)), (8, (2, 3))):
+        req = _request(block_hashes=hashes, token_count=16, req_id=str(adapter_id))
+        req.lora_request = LoRARequest("adapter", adapter_id, "/adapter")
+        for chunk_idx in chunks:
+            tracker.record_store(req, group_config, chunk_idx, keys[chunk_idx])
+
+    events = tracker.take_events([_stored_event(keys)])
+
+    assert [(event.lora_id, event.block_hashes) for event in events] == [
+        (7, [_wire_hash(_hash(0)), _wire_hash(_hash(1))]),
+        (8, [_wire_hash(_hash(2)), _wire_hash(_hash(3))]),
+    ]
+
+
 def test_stored_event_has_the_extra_keys_of_each_block():
     tracker = _tracker()
     req = _request(block_hashes=[_hash(i) for i in range(3)], token_count=12)
