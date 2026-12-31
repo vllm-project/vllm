@@ -178,10 +178,7 @@ class LoRAConfig:
         if self.target_modules is None:
             return True
         routed = {"experts", "routed_experts", "w1", "w2", "w3", "w13"}
-        return any(
-            t in routed or t.endswith((".experts", ".routed_experts"))
-            for t in self.target_modules
-        )
+        return any(t.rsplit(".", 1)[-1] in routed for t in self.target_modules)
 
     def verify_with_parallel_config(self, parallel_config: ParallelConfig) -> None:
         from vllm.lora.dp_manager import resolve_dp_lora_mode
