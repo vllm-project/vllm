@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 use serde_default::DefaultFromSerde;
 use serde_tuple::{Deserialize_tuple, Serialize_tuple};
 use serde_with::serde_as;
-use uuid::Uuid;
 
 use crate::prompt_block_hasher::{HashRequest, LoraKey};
 use crate::protocol::dtype::{ModelDtype, TensorDtype};
@@ -261,10 +260,9 @@ impl EngineCoreRequest {
             .map_err(invalid)?;
             self.block_hashes = None;
         }
-        // Python hashes embedding bytes but not the lookup mask. Isolate mixed
-        // requests, including direct client calls, until the key includes it.
+        // Let EngineCore hash mixed prompts. Engines affected by #56655 omit the
+        // lookup mask from prefix-cache keys; disable prefix caching until #56656.
         if self.prompt_is_token_ids.is_some() {
-            self.cache_salt = Some(Uuid::new_v4().to_string());
             self.block_hashes = None;
         }
         Ok(())
@@ -644,7 +642,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_embeds_submission_checks_every_engine_and_isolates_mixed_inputs() {
+    fn prompt_embeds_submission_checks_every_engine_and_preserves_cache_salt() {
         let ready = EngineCoreReadyResponse {
             dtype: ModelDtype::BFloat16,
             prompt_embeds_size: Some(4),
@@ -661,13 +659,13 @@ mod tests {
                 Err(Error::InvalidPromptEmbeds { .. })
             );
         }
-        req.block_hashes = Some(vec![BlockHash(vec![1])]);
-        let mut second = req.clone();
-        req.prepare_for_submit(std::iter::once(&ready)).unwrap();
-        second.prepare_for_submit(std::iter::once(&ready)).unwrap();
-        assert!(req.block_hashes.is_none());
-        assert!(req.cache_salt.is_some());
-        assert_ne!(req.cache_salt, second.cache_salt);
+        for salt in [None, Some("tenant")] {
+            req.cache_salt = salt.map(str::to_owned);
+            req.block_hashes = Some(vec![BlockHash(vec![1])]);
+            req.prepare_for_submit(std::iter::once(&ready)).unwrap();
+            assert!(req.block_hashes.is_none());
+            assert_eq!(req.cache_salt.as_deref(), salt);
+        }
     }
 
     #[test]

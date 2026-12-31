@@ -103,11 +103,11 @@ Limits:
   hints are rejected.
 - Prompt token echo, prompt logprobs, `truncate_prompt_tokens`, and media are
   rejected with embeddings.
-- Prefix caching: Python hashes the embedding bytes but not the token/embedding
-  mask, so mixed prompts (`is_token_ids` set) get a unique cache salt per
-  request and never share cache entries. Pure embeddings keep the supplied
-  `cache_salt`. Disable prefix caching with `--no-enable-prefix-caching` if
-  strict isolation is needed for all embeddings requests.
+- The frontend preserves the caller's `cache_salt`. For mixed prompts on engines
+  affected by [#56655](https://github.com/vllm-project/vllm/issues/56655), use
+  `--no-enable-prefix-caching` and avoid KV connectors that reuse prefixes.
+  Different lookup masks can incorrectly share a cached prefix. See the proposed
+  fix in [#56656](https://github.com/vllm-project/vllm/pull/56656).
 
 ## KV cache events
 
