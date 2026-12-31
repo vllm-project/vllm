@@ -352,18 +352,31 @@ def is_in_target_modules(
     )
 
 
-def get_adapter_absolute_path(lora_path: str) -> str:
+# The files that LoRAModel.from_local_checkpoint and PEFTHelper.from_local_dir read.
+# The repo may also hold merged weights, GGUF files, or training checkpoints.
+LORA_ADAPTER_FILES = [
+    "adapter_config.json",
+    "adapter_model.safetensors",
+    "adapter_model.bin",
+    "adapter_model.pt",
+]
+
+
+def get_adapter_absolute_path(
+    lora_path: str, allow_patterns: list[str] | None = None
+) -> str:
     """Resolves the given lora_path to an absolute local path.
 
     If the lora_path is identified as a Hugging Face model identifier,
-    it will download the adapter config and weights and return the local
-    snapshot path.
+    it will download the model and return the local snapshot path.
     Otherwise, it treats the lora_path as a local file path and
     converts it to an absolute path.
 
     Args:
         lora_path (str): The path to the lora model, which can be an absolute
             path, a relative path, or a Hugging Face model identifier.
+        allow_patterns (list[str], optional): The files to download. All files
+            of the repo if not set.
 
     Returns:
         str: The resolved absolute local path to the lora model.
@@ -382,14 +395,6 @@ def get_adapter_absolute_path(lora_path: str) -> str:
         return os.path.abspath(lora_path)
 
     # If the path does not exist locally.
-    # The repo may also hold merged weights, GGUF files, or training checkpoints,
-    # so only download the files that the LoRA loader reads.
-    allow_patterns = [
-        "adapter_config.json",
-        "adapter_model.safetensors",
-        "adapter_model.bin",
-        "adapter_model.pt",
-    ]
     if envs.VLLM_USE_MODELSCOPE:
         # If using ModelScope, we assume the path is a ModelScope repo.
         from modelscope.hub.snapshot_download import InvalidParameter, snapshot_download
