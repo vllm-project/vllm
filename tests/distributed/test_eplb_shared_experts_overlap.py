@@ -894,3 +894,59 @@ def test_elastic_ep_scale_up_and_dbo_lanes_reserve_locally(monkeypatch):
         torch.accelerator.synchronize()
     finally:
         reset_workspace_manager()
+
+
+def test_stream_context_keeps_current_stream_in_sync(monkeypatch):
+    """stream_context updates current_stream() for both CUDA and generic streams."""
+    import vllm.envs as envs
+    from vllm.platforms import current_platform
+    from vllm.utils.torch_utils import current_stream, stream_context
+
+    class _FakeStream:
+        def __init__(self) -> None:
+            self.entered = False
+            self.exited = False
+
+        def __enter__(self) -> "_FakeStream":
+            self.entered = True
+            return self
+
+        def __exit__(self, *args) -> None:
+            self.exited = True
+
+    before = current_stream()
+    fake = _FakeStream()
+    with stream_context(fake):  # type: ignore[arg-type]
+        assert fake.entered
+        assert current_stream() is fake
+    assert fake.exited
+    assert current_stream() is before
+
+    if torch.cuda.is_available() and current_platform.is_cuda_alike():
+        monkeypatch.setattr(envs, "VLLM_DISABLE_SHARED_EXPERTS_STREAM", False)
+        monkeypatch.setattr(envs, "VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD", 256)
+
+        main = current_stream()
+        cuda_stream = torch.cuda.Stream()
+        ext_stream = torch.cuda.ExternalStream(
+            cuda_stream.cuda_stream, device=cuda_stream.device
+        )
+        for aux in (cuda_stream, ext_stream):
+            with stream_context(aux):
+                assert current_stream() == aux
+            assert current_stream() == main
+
+        observed: list[object] = []
+
+        class _RecordStream(nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                observed.append(current_stream())
+                return x
+
+        _, se = _build_shared_experts(layer=_RecordStream())
+        se._stream = cuda_stream
+        x = torch.zeros((4, 8), device=cuda_stream.device, dtype=torch.bfloat16)
+        assert se.maybe_forward_async(x)
+        se.wait()
+        assert observed == [cuda_stream]
+        assert current_stream() == main

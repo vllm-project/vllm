@@ -14,6 +14,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.utils.torch_utils import (
     aux_stream,
     current_stream,
+    stream_context,
 )
 from vllm.v1.worker.ubatching import (
     dbo_current_ubatch_id,
@@ -148,7 +149,7 @@ class SharedExperts(torch.nn.Module):
         idx = self._output_idx
         assert self._output[idx] is None
         self._input_ready_event[idx].record(current_stream())
-        with self._stream:
+        with stream_context(self._stream):
             self._input_ready_event[idx].wait(self._stream)
             self._output[idx] = self._layer(shared_experts_input)
             self._output_ready_event[idx].record(self._stream)

@@ -7,7 +7,7 @@ import os
 import random
 import sys
 import threading
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import numpy as np
@@ -896,6 +896,26 @@ def current_stream() -> torch.cuda.Stream:
                     "may not support current_stream with torch API"
                 )
     return _current_stream_tls.value
+
+
+@contextlib.contextmanager
+def stream_context(stream: torch.Stream) -> Iterator[None]:
+    """Enter `stream` while keeping `current_stream()` in sync.
+
+    `with torch.Stream:` enters the stream in C++ without invoking Python's
+    `torch.cuda.set_stream`, which leaves `_current_stream_tls` stale.
+    """
+    if isinstance(stream, torch.cuda.Stream):
+        with torch.cuda.stream(stream):
+            yield
+    else:
+        prev = getattr(_current_stream_tls, "value", None)
+        _current_stream_tls.value = stream
+        try:
+            with stream:
+                yield
+        finally:
+            _current_stream_tls.value = prev
 
 
 _CUDA_STREAM_NON_BLOCKING = 0x01
