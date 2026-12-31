@@ -1618,23 +1618,15 @@ class BaseRenderer(ABC, Generic[_T]):
         prompts: Sequence[DictPrompt],
     ):
         for prompt in prompts:
-            targets: tuple[SingletonDictPrompt | None, ...]
             if "encoder_prompt" in prompt:
                 enc_dec_prompt = cast(EncoderDecoderDictPrompt, prompt)
-                targets = (
-                    enc_dec_prompt["encoder_prompt"],
-                    enc_dec_prompt["decoder_prompt"],
-                )
+                yield enc_dec_prompt["encoder_prompt"]
+                if (decoder_prompt := enc_dec_prompt["decoder_prompt"]) is not None:
+                    yield decoder_prompt
             elif "prompt_embeds" in prompt:
                 continue
             else:
-                targets = (prompt,)
-
-            for target in targets:
-                if target is not None and (
-                    "multi_modal_data" in target or "multi_modal_uuids" in target
-                ):
-                    yield target
+                yield prompt
 
     def _apply_prompt_media_io_kwargs(
         self,
@@ -1644,6 +1636,9 @@ class BaseRenderer(ABC, Generic[_T]):
     ) -> None:
         """Merge per-prompt media options over defaults, then apply overrides."""
         for target in self._iter_media_io_targets(prompts):
+            if "multi_modal_data" not in target and "multi_modal_uuids" not in target:
+                continue
+
             kwargs = merge_media_io_kwargs(defaults, target.get("media_io_kwargs"))
             if overrides:
                 kwargs = merge_media_io_kwargs(kwargs, overrides)

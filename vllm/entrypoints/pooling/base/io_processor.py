@@ -19,6 +19,8 @@ from vllm.renderers.chat_utils.item_tracker import (
 )
 from vllm.renderers.hf import resolve_chat_template
 from vllm.renderers.inputs.preprocess import (
+    DictPrompt,
+    EncoderDecoderDictPrompt,
     lora_request_to_seq,
     parse_model_prompt,
     prompt_to_seq,
@@ -256,8 +258,13 @@ class PoolingIOProcessor:
             )
         elif "prompts" in render_params:
             render_params = cast(EncodeCMPLRenderParams, render_params)
+            prompt = render_params["prompts"]
+            if isinstance(prompt, dict):
+                prompts = [self._copy_prompt_for_render(prompt)]
+            else:
+                prompts = [prompt]
             engine_input = self.renderer.render_cmpl(
-                prompts=[render_params["prompts"]],
+                prompts=prompts,
                 tok_params=render_params["tok_params"],
                 mm_params=render_params["mm_params"],
                 prompt_extras=render_params["prompt_extras"],
@@ -323,6 +330,20 @@ class PoolingIOProcessor:
         )
         renderer.validate_request_chat_template_kwargs(chat_params.chat_template_kwargs)
         return renderer.resolve_chat_params(chat_params, template_config=config)
+
+    @staticmethod
+    def _copy_prompt_for_render(prompt: DictPrompt) -> DictPrompt:
+        # Copy top-level and nested dicts to avoid mutating caller arguments.
+        if "encoder_prompt" in prompt:
+            enc_dec_prompt = cast(EncoderDecoderDictPrompt, prompt)
+            copied = dict(enc_dec_prompt)
+            copied["encoder_prompt"] = dict(enc_dec_prompt["encoder_prompt"])
+            decoder_prompt = enc_dec_prompt["decoder_prompt"]
+            if decoder_prompt is not None:
+                copied["decoder_prompt"] = dict(decoder_prompt)
+            return copied  # type: ignore[return-value]
+
+        return dict(prompt)  # type: ignore[return-value]
 
     def _params_to_seq(
         self,

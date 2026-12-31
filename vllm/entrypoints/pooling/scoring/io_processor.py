@@ -613,15 +613,15 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         seq_lora_requests = self._lora_request_to_seq(ctx.lora_request, num_requests)
         seq_priority = self._priority_to_seq(ctx.priorities, num_requests)
 
-        kwargs = request.chat_template_kwargs
+        base_prompt_extras = dict(ctx.prompt_extras) if ctx.prompt_extras else {}
+        if request.chat_template_kwargs is not None:
+            base_prompt_extras["chat_template_kwargs"] = request.chat_template_kwargs
+        kwargs = base_prompt_extras.get("chat_template_kwargs")
         self.renderer.validate_chat_template(
             None, kwargs, template_config=self.chat_template_config
         )
         self.renderer.validate_request_chat_template_kwargs(kwargs)
-
-        prompt_extras = ctx.prompt_extras or None
-        if kwargs is not None:
-            prompt_extras = {**(prompt_extras or {}), "chat_template_kwargs": kwargs}
+        prompt_extras = base_prompt_extras or None
         mm_params = self.renderer.resolve_mm_params(ctx.raw_mm_params)
 
         requests = [
@@ -670,10 +670,19 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         cmpl_tok_params = ctx.build_tok_params(self.renderer.default_cmpl_tok_params)
         chat_tok_params = ctx.build_tok_params(self.renderer.default_chat_tok_params)
 
-        prompt_extras = ctx.build_prompt_extras(ctx.pooling_params)
-        extra_kwargs = ctx.pooling_params.extra_kwargs or {}
-        if (kwargs := extra_kwargs.get("chat_template_kwargs")) is not None:
-            prompt_extras["chat_template_kwargs"] = kwargs
+        # Priority for `chat_template_kwargs`:
+        # explicit `prompt_extras` > `pooling_params.extra_kwargs` fallback.
+        prompt_extras = dict(ctx.build_prompt_extras(ctx.pooling_params))
+        fallback_chat_template_kwargs = (
+            ctx.pooling_params.extra_kwargs.get("chat_template_kwargs")
+            if ctx.pooling_params.extra_kwargs
+            else None
+        )
+        if (
+            fallback_chat_template_kwargs is not None
+            and prompt_extras.get("chat_template_kwargs") is None
+        ):
+            prompt_extras["chat_template_kwargs"] = fallback_chat_template_kwargs
 
         mm_params = self.renderer.resolve_mm_params(
             ctx.build_mm_params(ctx.pooling_params)
