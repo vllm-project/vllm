@@ -19,6 +19,7 @@ from vllm.entrypoints.rl.offline import RLOfflineMixin
 from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.model_loader.reload import start_reload
 from vllm.model_executor.model_loader.reload.inplace import get_parameter_for_reload
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.v1.worker import gpu_worker
 from vllm.v1.worker.gpu_worker import Worker
 
@@ -66,21 +67,32 @@ class _RecordingEngine:
 
 
 class _RecordingModelRunner:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        model: nn.Module | None = None,
+        draft_model: nn.Module | None = None,
+    ) -> None:
         self.seen_config: VllmConfig | None = None
         self.target_hook_calls = 0
+        self._model = model if model is not None else nn.Module()
+        self._draft_model = draft_model
 
     def reload_weights(self, *args) -> None:
         self.seen_config = get_current_vllm_config()
 
     def get_model(self) -> nn.Module:
-        return nn.Module()
+        return self._model
 
     def on_target_weights_replaced(self) -> None:
         self.target_hook_calls += 1
 
     def get_draft_model(self) -> nn.Module | None:
-        return None
+        return self._draft_model
+
+
+class _RejectingModule(nn.Module, WeightReloadValidator):
+    def validate_weight_reload(self) -> None:
+        raise RuntimeError("reload unsupported")
 
 
 def _make_worker(engine: _RecordingEngine | None) -> Worker:
@@ -476,3 +488,42 @@ def test_failed_target_refresh_poisons_the_worker(monkeypatch):
         Worker.finish_weight_update(worker)
 
     assert Worker.get_weight_update_state(worker) == "poisoned"
+
+
+@pytest.mark.parametrize("is_draft", [False, True])
+def test_start_weight_update_rejects_unsupported_model(monkeypatch, is_draft):
+    engine = _RecordingEngine()
+    engine.supports_draft_weight_update = True
+    worker = _make_worker(engine)
+    model = nn.Sequential(_RejectingModule())
+    if is_draft:
+        worker.model_runner = _RecordingModelRunner(draft_model=model)
+        monkeypatch.setattr(
+            worker,
+            "_set_draft_weight_update_target",
+            lambda: pytest.fail("must not retarget before validation"),
+        )
+    else:
+        worker.model_runner = _RecordingModelRunner(model=model)
+
+    start = Worker.start_draft_weight_update if is_draft else Worker.start_weight_update
+    with pytest.raises(RuntimeError, match="reload unsupported"):
+        start(worker)
+
+    assert not engine.started
+    assert engine.reset_count == 0
+    assert not worker._weight_update_active
+    assert not Worker.has_incomplete_weight_update(worker)
+
+
+def test_draft_weight_update_ignores_target_reload_validator(monkeypatch):
+    engine = _RecordingEngine()
+    engine.supports_draft_weight_update = True
+    worker = _make_worker(engine)
+    worker.model_runner = _RecordingModelRunner(
+        model=nn.Sequential(_RejectingModule()), draft_model=nn.Module()
+    )
+    monkeypatch.setattr(worker, "_set_draft_weight_update_target", lambda: None)
+
+    Worker.start_draft_weight_update(worker)
+    assert engine.started
