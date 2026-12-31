@@ -203,6 +203,11 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
         "mxfp8": ModelOptMxFp8Config,
     }
 
+    if quantization == "fractional_q4" and current_platform.is_rocm():
+        from vllm.models.muse_glimmer.amd.int4 import RocmFractionalQ4Config
+
+        method_to_config["fractional_q4"] = RocmFractionalQ4Config
+
     # Register online shorthands (e.g. "fp8_per_tensor") as quant methods.
     # setdefault so a shorthand that is also a checkpoint method (e.g. "mxfp8")
     # keeps its checkpoint config; the shorthand still works via the

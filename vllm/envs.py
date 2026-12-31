@@ -148,6 +148,7 @@ if TYPE_CHECKING:
     VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD: bool = False
     VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD: bool = True
     VLLM_RESIDUAL_SP_MIN_TOKENS: int = 1024
+    VLLM_ROCM_GLIMMER_INT4_KERNELS: bool = False
     VLLM_ROCM_USE_AITER: bool = False
     VLLM_ROCM_USE_AITER_CUSTOM_AR: bool = True
     VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE: str = "fp32"
@@ -1380,6 +1381,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # models Default: 1024;
     "VLLM_RESIDUAL_SP_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_RESIDUAL_SP_MIN_TOKENS", "1024")
+    ),
+    # Enable packed INT4 kernels for supported Muse Glimmer projections.
+    "VLLM_ROCM_GLIMMER_INT4_KERNELS": lambda: (
+        os.getenv("VLLM_ROCM_GLIMMER_INT4_KERNELS", "False").lower() in ("true", "1")
     ),
     # Disable aiter ops unless specifically enabled.
     # Acts as a parent switch to enable the rest of the other operations.
