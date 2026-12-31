@@ -3222,8 +3222,12 @@ steps:
   - vllm/platforms/rocm.py
   - tests/distributed/test_mnnvl_alltoall.py
   - tests/utils.py
+  - vllm/model_executor/layers/fused_moe/prepare_finalize/naive_dp_ep.py
+  - vllm/model_executor/layers/fused_moe/experts/rocm_aiter_moe.py
+  - tests/kernels/moe/test_naive_dp_ep_mxfp4_dispatch.py
   commands:
   - pytest -v -s tests/distributed/test_mnnvl_alltoall.py::test_args_dispatch_combine
+  - pytest -v -s tests/kernels/moe/test_naive_dp_ep_mxfp4_dispatch.py::test_mxfp4_dispatch_across_two_ranks
 
 - label: ":amd: (MI355) Fusion E2E TP2 Quick" # TBD
   timeout_in_minutes: 60
