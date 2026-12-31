@@ -246,7 +246,6 @@ class LoadSubmitter:
                 device_ptrs,
                 expedited=entry.sync,
             )
-            self._poll()
             # Fence as soon as its loads are out, not after the whole batch.
             self._answer_request()
             if success:
@@ -257,6 +256,8 @@ class LoadSubmitter:
             self._reports.put(LoadReport(job_id, load, False, False, True, None, None))
         if sync_job_ids:
             self._worker.wait_loads(sync_job_ids)
+        # One poll per batch; the step's get_finished polls again when idle.
+        self._poll()
 
     def _poll(self) -> None:
         for transfer_result in self._worker.get_finished_loads():
