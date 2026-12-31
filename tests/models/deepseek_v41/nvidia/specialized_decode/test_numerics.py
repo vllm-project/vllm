@@ -444,10 +444,10 @@ CANDIDATE_BLOCKS, CANDIDATE_BLOCK_SIZE = 2048, 8
 MAX_MODEL_LEN = 655_360
 PAGE_TOKENS = 128
 ROPE_POSITIONS = 2048
-# (requests, of which trailing padding requests): one request (replicated),
-# requests split across ranks (the last rank idles), a short last slice, whole
-# requests.
-INDEX_BATCHES = ((1, 0), (2, 0), (5, 0), (8, 0), (32, 10))
+# (requests, of which trailing padding requests, rows the last request lacks): one
+# request (replicated), requests split across ranks (the last rank idles), requests
+# of different lengths and a short last slice, whole requests.
+INDEX_BATCHES = ((1, 0, 0), (2, 0, 0), (5, 0, 4), (8, 0, 0), (32, 10, 0))
 # A dense index source (ratio 2) and the candidate source (ratio 1).
 INDEX_LAYERS = ((2, False), (1, True))
 
@@ -481,9 +481,10 @@ def _index_keys(ratio: int, generator):
     )
 
 
-def _decode_step(requests, padding, ratio, keys, generator):
+def _decode_step(requests, padding, short, ratio, keys, generator):
     """The indexer metadata and queries of a pure-decode step of `NEXT_N`
-    rows per request; padding requests have rows of length 0."""
+    rows per request, the last with `short` fewer; padding requests have rows
+    of length 0."""
     from vllm.models.deepseek_v41.common.ops import fused_indexer_q_rope_quant
     from vllm.utils.deep_gemm import get_paged_mqa_logits_metadata
     from vllm.utils.platform_utils import num_compute_units
@@ -492,7 +493,7 @@ def _decode_step(requests, padding, ratio, keys, generator):
         DeepseekV32IndexerMetadata,
     )
 
-    rows = requests * NEXT_N
+    rows = requests * NEXT_N - short
     real = requests - padding
     lens, tables, indices = [], [], []
     for request in range(real):
@@ -501,11 +502,11 @@ def _decode_step(requests, padding, ratio, keys, generator):
         table[: keys.pages[i]] = torch.arange(
             keys.starts[i], keys.starts[i] + keys.pages[i]
         )
-        for j in range(NEXT_N):
+        for j in range(NEXT_N - (short if request == real - 1 else 0)):
             lens.append((CONTEXTS[i] - NEXT_N + j + 1) // ratio)
             tables.append(table)
             indices.append(request)
-    for row in range(real * NEXT_N, rows):
+    for row in range(len(lens), rows):
         # Padding rows: no context, each its own index.
         lens.append(0)
         tables.append(torch.zeros(max(keys.pages), dtype=torch.int32))
@@ -552,7 +553,7 @@ def _indexer(keys, ratio, candidates):
     """The decode indexer of a layer, writing `topk` (and `candidates`)."""
     from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
 
-    rows = max(r for r, _ in INDEX_BATCHES) * NEXT_N
+    rows = max(r for r, *_ in INDEX_BATCHES) * NEXT_N
     return SparseAttnIndexer(
         SimpleNamespace(prefix="indexer", kv_cache=keys.cache),
         quant_block_size=128,
@@ -583,7 +584,9 @@ def _run_indexer(indexer, step, stock=False, all_gather=None):
     wrote."""
     from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.models.deepseek_v41.nvidia.specialized_decode.attention.indexer import (
+        ROW_SHARD_MIN_ROWS,
         decode_rows,
+        plan_decode_rows,
     )
 
     hidden = torch.empty(step.rows, 1, device="cuda")
@@ -591,6 +594,9 @@ def _run_indexer(indexer, step, stock=False, all_gather=None):
         if stock:
             indexer.forward_cuda(hidden, step.q, None, step.weights)
         else:
+            plan = plan_decode_rows(indexer, step.rows)
+            sharded = plan is not None and plan.shard is not None
+            assert sharded == (step.rows >= ROW_SHARD_MIN_ROWS), step.rows
             decode_rows(indexer, hidden, step.q, step.weights, all_gather)
     candidates = indexer.candidate_blocks
     return (
@@ -661,11 +667,13 @@ def _assert_same_sets(got, want, scores, limits, k, what):
 def _check_row_sharded_indexer(rank, all_gather):
     generator = torch.Generator(device="cuda").manual_seed(0)  # equal on all ranks
     keys = {ratio: _index_keys(ratio, generator) for ratio, _ in INDEX_LAYERS}
-    for requests, padding in INDEX_BATCHES:
+    for requests, padding, short in INDEX_BATCHES:
         for ratio, candidates in INDEX_LAYERS:
-            what = f"{requests} requests ({padding} padding), ratio {ratio}"
+            what = (
+                f"{requests} requests ({padding} padding, {short} short), ratio {ratio}"
+            )
             generator.manual_seed(1000 * requests + ratio)
-            step = _decode_step(requests, padding, ratio, keys[ratio], generator)
+            step = _decode_step(requests, padding, short, ratio, keys[ratio], generator)
             indexer = _indexer(keys[ratio], ratio, candidates)
             want = [
                 t if t is None else t.clone()
@@ -706,7 +714,9 @@ def _check_replays(arm, publisher, keys, rank, replays, all_gather):
     quantized = empty_quantized_layer_input(6, HIDDEN, qa.data.device)
     mixes = {rows: _mix(rows) for rows in (6, 48, CAPACITY)}
     partials = {rows: _partial(rows, rank, seed=rows) for rows in (48, CAPACITY)}
-    step = _decode_step(8, 0, 2, keys[2], torch.Generator(device="cuda").manual_seed(1))
+    step = _decode_step(
+        8, 0, 0, 2, keys[2], torch.Generator(device="cuda").manual_seed(1)
+    )
     indexer = _indexer(keys[2], 2, candidates=False)
     generator = torch.Generator(device="cuda").manual_seed(rank)
     vocab_shards = [_randn(generator, rows, VOCAB // TP) for rows in (1, 6)]
