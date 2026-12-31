@@ -2508,3 +2508,69 @@ def test_spec_decode_metrics_accumulate_until_finish(stop, reason, detailed):
         assert stats["per_step_verified"] == ([2] if reason == "stop" else [2, 1])
     else:
         assert "per_step_accepted" not in stats
+
+
+@pytest.mark.parametrize("internal", [True, False])
+def test_abort_pooling_request_sets_request_error(internal: bool):
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    pooling_req = EngineCoreRequest(
+        request_id="pooling-int",
+        external_req_id="pooling",
+        prompt_token_ids=[1, 2],
+        mm_features=None,
+        arrival_time=0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+        sampling_params=None,
+        pooling_params=PoolingParams(task="embed"),
+    )
+    gen_req = EngineCoreRequest(
+        request_id="gen-int",
+        external_req_id="gen",
+        prompt_token_ids=[1, 2],
+        mm_features=None,
+        arrival_time=0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+        sampling_params=SamplingParams(detokenize=False),
+        pooling_params=None,
+    )
+    pooling_queue = RequestOutputCollector(
+        output_kind=RequestOutputKind.FINAL_ONLY,
+        request_id=pooling_req.request_id,
+    )
+    gen_queue = RequestOutputCollector(
+        output_kind=RequestOutputKind.FINAL_ONLY,
+        request_id=gen_req.request_id,
+    )
+    output_processor.add_request(pooling_req, prompt=None, queue=pooling_queue)
+    output_processor.add_request(gen_req, prompt=None, queue=gen_queue)
+
+    pooling_abort_id = (
+        pooling_req.request_id if internal else pooling_req.external_req_id
+    )
+    gen_abort_id = gen_req.request_id if internal else gen_req.external_req_id
+    assert pooling_abort_id is not None
+    assert gen_abort_id is not None
+    aborted = output_processor.abort_requests(
+        [pooling_abort_id, gen_abort_id], internal=internal
+    )
+
+    assert aborted == [pooling_req.request_id, gen_req.request_id]
+    assert not output_processor.has_unfinished_requests()
+
+    pooling_output = pooling_queue.get_nowait()
+    assert isinstance(pooling_output, PoolingRequestOutput)
+    assert pooling_output.finished is True
+    assert pooling_output.error == RequestError(
+        code="request_aborted",
+        message="The request was aborted.",
+        retryable=True,
+    )
+
+    gen_output = gen_queue.get_nowait()
+    assert isinstance(gen_output, RequestOutput)
+    assert gen_output.finished is True
+    assert gen_output.outputs[0].finish_reason == "abort"
