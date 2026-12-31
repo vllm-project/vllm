@@ -276,6 +276,10 @@ class CudaPlatformBase(Platform):
         return "vllm.v1.hisparse.backend.CUDAHiSparseBackend"
 
     @classmethod
+    def get_vmm_driver_cls(cls) -> str | None:
+        return "vllm.utils.vmm_driver.CudaVmmDriver"
+
+    @classmethod
     def is_confidential_compute(cls) -> bool:
         return _detect_confidential_compute()
 

@@ -936,11 +936,14 @@ Total num output tokens:  1500
 
 With `--backend hf`, variable-length prompts are left-padded and the tokenizer's
 attention mask is passed to the model. If the tokenizer has no padding token,
-the benchmark uses its end-of-sequence token for padding.
+the benchmark uses its end-of-sequence token for padding. Each sequence stops at its
+request's output length or at EOS, whichever comes first; finished sequences
+remain padded in the static batch. Models without an EOS stopping condition
+are batched only with requests of the same output length.
 
 With `--backend hf`, output token counts include every sequence generated for
 each prompt with `--n`. The count includes the end-of-sequence token and excludes
-batch padding after it.
+batch padding after EOS or the request's output length.
 
 #### VisionArena Benchmark for Vision Language Models
 

@@ -3039,10 +3039,10 @@ class NixlBaseConnectorWorker:
         # not per-token data, so trimming would corrupt the transfer.
         if not self._has_mamba:
             for i, prefill_group in enumerate(prefill_block_ids):
-                num_decode_blocks = len(decode_block_ids[i])
-                assert num_decode_blocks <= len(prefill_group)
-                if num_decode_blocks < len(prefill_group):
-                    prefill_block_ids[i] = prefill_group[-num_decode_blocks:]
+                num_skipped = len(prefill_group) - len(decode_block_ids[i])
+                assert num_skipped >= 0
+                if num_skipped:
+                    prefill_block_ids[i] = prefill_group[num_skipped:]
         else:
             # (NOTE: ZhanqiuHu) HeteroTP can cause different kernel block counts
             # due to logical block rounding.
