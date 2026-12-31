@@ -937,16 +937,13 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             # a CUDA graph capture. A build error raises.
             device = torch.device("cuda", torch.accelerator.current_device_index())
             gdp_recur.precompile(self.num_spec + 1, device)
-        # Split the recurrence inside a single forward. Replay keeps physical
-        # page stops and exports partial prompts with a full conv window.
-        cache = vllm_config.cache_config
-        unit = cache.prefix_match_unit
-        self._single_pass = cache.enable_prefix_caching and (
-            not self.use_gdp_replayssm
-            or (unit is not None and unit >= self.conv_kernel_size - 1)
-        )
+        # With prefix caching, the prefill checkpoint is exported from inside
+        # the chunk that reaches it by running the recurrence in two calls cut
+        # there (GdpCheckpointSplit), so the scheduler need not stop the
+        # prefill at the block boundary.
+        self._single_pass = vllm_config.cache_config.enable_prefix_caching
         if self._single_pass:
-            # Use the prefix-match grid for checkpoint offsets.
+            # Checkpoint offsets on the prefix-cache grid: whole blocks.
             self.requires_grid_checkpoint_alignment = True
         self._checkpoint_exporter = MambaPrefillCheckpointExporter(
             state_len=self.conv_kernel_size - 1
@@ -1025,13 +1022,6 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
     @override
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
         config = super().get_kv_cache_config(vllm_config)
-        if config is not None and self.use_gdp_replayssm and self._exports_checkpoints:
-            config = replace(
-                config,
-                manager_config=config.manager_config.replace_params(
-                    prefill_checkpoint_within_block=True
-                ),
-            )
         cache = vllm_config.cache_config
         if (
             config is None

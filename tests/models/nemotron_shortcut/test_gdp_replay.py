@@ -248,6 +248,21 @@ def _mixer(
     return mixer
 
 
+@pytest.mark.parametrize("unit", [None, 16])
+def test_replay_uses_the_gdp_prefill_checkpoint_grid(forward_context, unit):
+    """One prefill can export the checkpoint and continue across a page."""
+    from vllm.model_executor.layers.mamba.abstract import (
+        get_kv_cache_checkpoint_alignment,
+    )
+
+    config = get_current_vllm_config()
+    config.cache_config.enable_prefix_caching = True
+    config.cache_config.mamba_block_size = 1600
+    config.cache_config.prefix_match_unit = unit
+    _mixer(3, "model.layers.0.mixer", bind=False)
+    assert get_kv_cache_checkpoint_alignment(config) == (unit or 1600)
+
+
 def test_replay_binds_the_same_tensors_for_decode_and_prefill(forward_context):
     mixer = _mixer(3, "model.layers.0.mixer", bind=False)
     mixer.model_config = SimpleNamespace(dtype=torch.bfloat16)

@@ -156,7 +156,7 @@ PYTHONPATH="$GDP_DEPS${PYTHONPATH:+:$PYTHONPATH}" vllm serve "$MODEL" \
 
 With GDP replay, `--mamba-ssm-cache-dtype auto` selects FP16. You can also select `float32` or `bfloat16` for both phases. Without replay, GDP uses FP32 and rejects both `float16` and `bfloat16`.
 
-With prefix caching enabled, `--prefix-match-unit 16` lets GDP reuse a prompt prefix aligned to 16 tokens. For example, a 2,010-token prompt with one token of lookahead can reuse up to 2,000 tokens. When the final chunk fits within one cache page, GDP can save the eligible prefix state and its convolution history before processing the last 10 tokens in the same forward. The scheduler keeps physical page boundaries available for reuse if the suffix changes.
+With prefix caching enabled, `--prefix-match-unit 16` lets GDP reuse a prompt prefix aligned to 16 tokens. For example, a 2,010-token prompt with one token of lookahead can reuse up to 2,000 tokens. GDP can save the eligible prefix state and its convolution history before processing the last 10 tokens in the same forward. ReplaySSM uses the same prefill checkpoint selection and chunking rules as ordinary GDP, including when a resumed prompt crosses a page boundary.
 
 FP16 and BF16 replay use shared-seed stochastic rounding when folding decode history into the checkpoint and publishing decode prefixes. FP32 uses no stochastic rounding. Prefill uses the native cuDNN store for each dtype. The Mamba rounding flags and `--replayssm-buffer-len` have no effect on GDP replay. KV connectors, microbatching and adaptive verification are unsupported.
 
