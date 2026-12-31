@@ -197,6 +197,11 @@ def _indexer_k_cache_head_dim(index_head_dim: int, use_fp4_kv: bool) -> int:
 # scales). Hopper keeps FlashMLA's 584-byte V4 layout (448 FP8 NoPE, 64 BF16
 # RoPE, 7 UE8M0 scales and a pad byte).
 def _use_v41_mxfp8_kv_record() -> bool:
+    if current_platform.is_xpu():
+        from vllm.utils.import_utils import mayiuse_deepklox
+
+        # deepklox's Xe3P sparse decode reads the V4.1 record.
+        return mayiuse_deepklox()
     return current_platform.is_device_capability_family(100)
 
 
@@ -563,7 +568,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # [0]: GEMM start / post-GEMM event0. [1..3]: GEMM done events;
         # [1] doubles as post-GEMM event1. Reuse is safe: GEMM fully joins
         # before post-GEMM starts.
-        self.ln_events = [torch.cuda.Event() for _ in range(4)]
+        self.ln_events = [torch.Event() for _ in range(4)]
 
         assert cache_config is not None, "DeepseekV4 attention requires cache_config"
         # ---- Attention / KV-cache setup ----
@@ -738,6 +743,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 "FLASHMLA_SPARSE_DSV41",
                 "FLASHMLA_MEGA_ATTN_DSV41",
                 "ROCM_FLASHMLA_SPARSE_DSV41",
+                "XPU_MLA_SPARSE_DSV41",
             ):
                 from vllm.models.deepseek_v41.common.ops.cache_utils import (
                     _COMBINE_TOPK_SWA_INDICES_KERNEL,
@@ -784,9 +790,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         cache_positions = positions
         pcp_partitioned = False
         if isinstance(attn_metadata, dict):
-            # The KV half of _fused_qnorm_rope_kv_insert, bit for bit, without
-            # the unused query; same as dspark's _insert_context_kv.
-            cache = self.swa_cache_layer.kv_cache
             swa_metadata = cast(
                 "DeepseekSparseSWAMetadata", attn_metadata[self.swa_cache_layer.prefix]
             )
@@ -798,18 +801,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 assert swa_metadata.cache_positions is not None
                 slot_mapping = swa_metadata.cache_slot_mapping
                 cache_positions = swa_metadata.cache_positions
-            torch.ops._C.fused_deepseek_v4_kv_rope_insert(
-                cache_kv,
-                cache,
-                slot_mapping,
-                cache_positions,
-                self.rotary_emb.cos_sin_cache,
-                self.swa_cache_layer.block_size,
-                self._flashinfer_fp8_kv_scale
-                if cache.dtype == torch.float8_e4m3fn
-                else None,
-                self.kv_mxfp8,
-            )
+            self._kv_rope_insert(cache_kv, slot_mapping, cache_positions)
         if self.compressor is not None:
             latent = self.compressor(kv_score, positions)
             if pcp_partitioned and latent is not None:
@@ -819,6 +811,25 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 self.indexer._produce_k(
                     latent, cache_positions, self.indexer_rotary_emb
                 )
+
+    def _kv_rope_insert(
+        self, kv: torch.Tensor, slot_mapping: torch.Tensor, positions: torch.Tensor
+    ) -> None:
+        """The KV half of _fused_qnorm_rope_kv_insert, bit for bit, without
+        the unused query; same as dspark's _insert_context_kv."""
+        cache = self.swa_cache_layer.kv_cache
+        torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+            kv,
+            cache,
+            slot_mapping,
+            positions,
+            self.rotary_emb.cos_sin_cache,
+            self.swa_cache_layer.block_size,
+            self._flashinfer_fp8_kv_scale
+            if cache.dtype == torch.float8_e4m3fn
+            else None,
+            self.kv_mxfp8,
+        )
 
     def bind_gemm_rs(self) -> None:
         """Fuse `wo_b` with the sequence-parallel TP reduce-scatter.
@@ -1369,19 +1380,25 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
             # else 512B for FlashInfer sparse (#44577).
             alignment=page_alignment,
             # DeepGEMM's paged sparse logits need a 256B-aligned block stride;
-            # V4 records keep their TMA stride (V4.1's is on the SWA spec).
+            # DeepKLOX's fp8_fp4_paged_sparse_mqa_logits requires a 512B page
+            # stride on XPU; V4 records keep their TMA stride (V4.1's is on
+            # the SWA spec).
             block_stride_alignment=(
-                math.lcm(
+                math.lcm(512, page_alignment)
+                if current_platform.is_xpu()
+                else math.lcm(
                     256,
                     1
                     if uses_fp8_ds_mla_layout and _use_v41_mxfp8_kv_record()
                     else page_alignment,
                 )
-                if self.sparse_logits
+            )
+            if (
+                self.sparse_logits
                 and not self.rocm_mxfp4
                 and not current_platform.is_device_capability_family(90)
-                else None
-            ),
+            )
+            else None,
         )
         return FullAttentionManager.layer_config(spec)
 
