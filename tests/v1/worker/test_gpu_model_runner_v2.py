@@ -1635,27 +1635,45 @@ def test_rocm_aiter_prefix_prefill_warmup_shapes_and_dispatch(monkeypatch):
         == ()
     )
 
-    # Dispatch checks: invokes _dummy_run with context_len > 0 for
-    # ROCM_AITER_UNIFIED_ATTN, skips for other backends / disabled JIT warmup /
-    # pooling / encoder-decoder / 0 KV blocks.
+    # Dispatch checks: uses real SchedulerConfig (max_num_seqs), invokes
+    # _dummy_run with context_len > 0 for ROCM_AITER_UNIFIED_ATTN, skips for
+    # other backends / disabled JIT warmup / pooling / encoder-decoder /
+    # 0 KV blocks, and verifies 2-rank PP collective consensus.
     dummy_calls: list[dict] = []
 
     def _make_worker(
-        backend_name: str = "ROCM_AITER_UNIFIED_ATTN",
+        backend_name: str | None = "ROCM_AITER_UNIFIED_ATTN",
         *,
         enable_jit: bool = True,
         is_pooling: bool = False,
         is_enc_dec: bool = False,
         num_blocks: int = 32,
+        extensible_committed: int | None = None,
     ):
         dummy_calls.clear()
-        backend = SimpleNamespace(get_name=lambda: backend_name)
+        attn_groups = (
+            [[SimpleNamespace(backend=SimpleNamespace(get_name=lambda: backend_name))]]
+            if backend_name is not None
+            else []
+        )
+        ext_kv = (
+            SimpleNamespace(num_committed_blocks=extensible_committed)
+            if extensible_committed is not None
+            else None
+        )
         runner = SimpleNamespace(
-            attn_groups=[[SimpleNamespace(backend=backend)]],
-            extensible_kv_cache=None,
+            attn_groups=attn_groups,
+            extensible_kv_cache=ext_kv,
             kv_cache_config=SimpleNamespace(num_blocks=num_blocks),
             is_pooling_model=is_pooling,
+            max_num_reqs=4,
             _dummy_run=lambda **kw: dummy_calls.append(dict(kw)),
+        )
+        sched_cfg = SchedulerConfig(
+            max_num_seqs=4,
+            max_num_batched_tokens=4096,
+            max_model_len=4096,
+            is_encoder_decoder=is_enc_dec,
         )
         return SimpleNamespace(
             model_runner=runner,
@@ -1663,10 +1681,7 @@ def test_rocm_aiter_prefix_prefill_warmup_shapes_and_dispatch(monkeypatch):
                 kernel_config=SimpleNamespace(enable_jit_warmup=enable_jit),
                 cache_config=SimpleNamespace(block_size=64),
             ),
-            scheduler_config=SimpleNamespace(
-                max_num_batched_tokens=512,
-                max_num_reqs=4,
-            ),
+            scheduler_config=sched_cfg,
             model_config=SimpleNamespace(
                 max_model_len=4096,
                 is_encoder_decoder=is_enc_dec,
@@ -1688,6 +1703,82 @@ def test_rocm_aiter_prefix_prefill_warmup_shapes_and_dispatch(monkeypatch):
         {"is_pooling": True},
         {"is_enc_dec": True},
         {"num_blocks": 0},
+        {"extensible_committed": 0},
     ):
         _warmup_rocm_aiter_unified_attention(_make_worker(**bad_kwargs))
         assert dummy_calls == []
+
+    # 2-rank PP consensus: rank 0 has ROCM_AITER_UNIFIED_ATTN, rank 1 has no
+    # attention groups (asymmetric layers), both have KV blocks -> BOTH run!
+    def _run_two_rank_pp(w0, w1):
+        # Collect per-rank flags from first pass, then supply summed reduction.
+        rank_flags: list[torch.Tensor] = []
+
+        class _MockPPGroup:
+            world_size = 2
+
+            def __init__(self, sum_vec: torch.Tensor | None):
+                self._sum = sum_vec
+
+            def cpu_all_reduce_(self, tensor: torch.Tensor):
+                if self._sum is None:
+                    rank_flags.append(tensor.clone())
+                    # Prevent execution during probe pass.
+                    tensor.zero_()
+                else:
+                    tensor.copy_(self._sum)
+
+        # Probe each rank's local flags
+        for w in (w0, w1):
+            monkeypatch.setattr(ps_mod, "get_pp_group", lambda: _MockPPGroup(None))
+            _warmup_rocm_aiter_unified_attention(w)
+        total = rank_flags[0] + rank_flags[1]
+
+        ran: list[int] = []
+        for w in (w0, w1):
+            calls: list[dict] = []
+            w.model_runner._dummy_run = lambda c=calls, **kw: c.append(dict(kw))
+            monkeypatch.setattr(ps_mod, "get_pp_group", lambda t=total: _MockPPGroup(t))
+            _warmup_rocm_aiter_unified_attention(w)
+            ran.append(len(calls))
+        return ran
+
+    w0_ok = _make_worker(backend_name="ROCM_AITER_UNIFIED_ATTN", num_blocks=32)
+    w1_no_attn = _make_worker(backend_name=None, num_blocks=32)
+    assert _run_two_rank_pp(w0_ok, w1_no_attn) == [8, 8]
+
+    # If rank 1 has 0 committed extensible KV blocks, NEITHER rank runs (no hang).
+    w0_ok2 = _make_worker(
+        backend_name="ROCM_AITER_UNIFIED_ATTN", extensible_committed=16
+    )
+    w1_empty = _make_worker(backend_name=None, extensible_committed=0)
+    assert _run_two_rank_pp(w0_ok2, w1_empty) == [0, 0]
+
+
+def test_sparse_kv_uncaptured_group_ids_tensor_reused_across_steps():
+    """Repeated eager sparse batches with unchanged uncaptured group membership
+    reuse the cached group-ID tensor instead of allocating a new one every step."""
+    bt = _make_cpu_block_tables(
+        num_groups=3,
+        max_num_reqs=4,
+        max_num_tokens=16,
+        max_num_blocks=8,
+        persistent_group_seq_lens_groups=(1,),
+    )
+    dev = torch.device("cpu")
+    # Persistent-only uses preallocated persistent tensor
+    t_pers = bt._get_group_ids_tensor((1,), (1,), dev)
+    assert t_pers is bt._persistent_group_ids_tensor
+
+    # Uncaptured superset caches tensor across repeated calls
+    t1 = bt._get_group_ids_tensor((0, 1), (1,), dev)
+    t2 = bt._get_group_ids_tensor((0, 1), (1,), dev)
+    assert t1 is t2
+    assert t1.data_ptr() == t2.data_ptr()
+    assert t1.tolist() == [0, 1]
+
+    # Changing group membership refreshes the cached tensor cleanly
+    t3 = bt._get_group_ids_tensor((0, 1, 2), (1,), dev)
+    assert t3 is not t1
+    assert t3.tolist() == [0, 1, 2]
+    assert bt._get_group_ids_tensor((0, 1, 2), (1,), dev) is t3

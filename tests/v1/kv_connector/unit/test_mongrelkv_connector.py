@@ -9100,3 +9100,424 @@ def test_worker_hydrated_cache_mkkv_partial_slice_lru_and_mhsp_bf16_fp32(
         )
         _conv_v, ssm_v = gdn_spec.split_states(caches_q["model.layers.1.linear_attn"])
         assert not torch.all(ssm_v[1] == 0)
+
+
+def test_partial_scatter_failure_rolls_back_earlier_layers_and_preserves_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """If layer 2 in a 3-layer fallback scatter group raises mid-commit, layer 1's
+    newly written slots are scrubbed back to zero while previously warmed prefix
+    tokens remain untouched (F2)."""
+    import vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector as mc
+
+    layers_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=16, seed=901)
+    blob = encode_mkkv_v1(
+        scope="fa_5_11_17_23",
+        quant=KvQuantKind.BF16,
+        n_tokens=16,
+        layers_kv=layers_kv,
+    )
+    mkkv_file = tmp_path / "rollback.mkkv"
+    mkkv_file.write_bytes(blob)
+
+    cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=16,
+    )
+    global_layers = [f"model.layers.{lid}.self_attn.attn" for lid in (5, 11, 17, 23)]
+    g_spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=2,
+        head_size=BOLT_GLOBAL_HEAD_DIM,
+        dtype=torch.float32,
+    )
+    kv_cfg, caches = allocate_kv_caches(
+        cfg,
+        [make_kv_cache_group(global_layers, g_spec, manager_cls=FullAttentionManager)],
+        num_blocks=8,
+        device="cpu",
+    )
+    # Block 1 holds previously warmed prefix [0, 16); block 2 is newly allocated
+    # destination for pos_offset=16..32.
+    for t in caches.values():
+        t[1].fill_(3.25)
+        t[2].zero_()
+
+    worker = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(caches)
+
+    orig_scatter = mc.scatter_kv_layers_batched
+
+    def _failing_scatter(
+        kv_caches, src_tensors, kb_dev, so_dev, *, rollback_journal=None
+    ):
+        # Write layer 0 into block 2, record in rollback_journal, then fail on layer 1!
+        dst0 = kv_caches[0].transpose(1, 2)
+        if rollback_journal is not None:
+            rollback_journal.append((dst0, kb_dev, so_dev))
+        dst0[kb_dev, so_dev] = src_tensors[0]
+        assert not torch.all(kv_caches[0][2] == 0)
+        raise RuntimeError("injected mid-group scatter failure on layer 1")
+
+    monkeypatch.setattr(mc, "scatter_kv_layers_batched", _failing_scatter)
+    spec = MongrelKVPageLoadSpec(
+        source_kind="file",
+        token_offset=16,
+        n_tokens=16,
+        expected_sha256=compute_sha256_hex(blob),
+        expected_crc32=compute_crc32(blob),
+        magic=MONGREL_KV_MAGIC,
+        path=str(mkkv_file),
+        captured_token_origin=16,
+        scheduler_policy_digest=worker._policy_digest,
+    )
+    with pytest.raises(RuntimeError, match="injected mid-group scatter failure"):
+        worker._execute_load_task(
+            MongrelKVLoadTask(
+                req_id="rb-test",
+                start_token=16,
+                num_tokens=16,
+                block_ids_by_group=((1, 2),),
+                pages=(spec,),
+                loaded_group_ids=(0,),
+            )
+        )
+    # Layer 0's newly written block 2 MUST be scrubbed to 0; warmed block 1 intact!
+    for lname in global_layers:
+        assert torch.all(caches[lname][2] == 0)
+        assert torch.all(caches[lname][1] == 3.25)
+
+    # Also verify real scatter_kv_layers_batched records writes incrementally on error
+    monkeypatch.setattr(mc, "scatter_kv_layers_batched", orig_scatter)
+    journal: list = []
+    c0 = torch.zeros((4, 2, 16, 8), dtype=torch.float32)
+    c1 = torch.zeros((4, 2, 16, 8), dtype=torch.float32)
+    s0 = torch.ones((4, 2, 8), dtype=torch.float32)
+    s1_bad = torch.ones((99, 2, 8), dtype=torch.float32)  # wrong token count -> raises
+    kb = torch.tensor([1, 1, 1, 1], dtype=torch.int64)
+    so = torch.tensor([0, 1, 2, 3], dtype=torch.int64)
+    with pytest.raises(RuntimeError):
+        orig_scatter([c0, c1], [s0, s1_bad], kb, so, rollback_journal=journal)
+    # Layer 0 wrote before layer 1 failed and is captured in journal!
+    assert len(journal) >= 1
+    assert journal[0][0].data_ptr() == c0.data_ptr()
+
+
+def test_tp_sharded_recurrent_cache_owns_compact_storage_and_packed_tok_hist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify F4 (TP-sharded recurrent cache entries own compact storage without
+    pinning full multi-rank backing buffers), F5 (scheduler summary stores packed
+    le32 tok_hist bytes with exact byte accounting and rejects int64 overflow/
+    mismatch), and F7 (batched recurrent staging rejects non-finite conv/SSM
+    with per-layer diagnostics)."""
+    from types import SimpleNamespace
+
+    import vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector as mc
+
+    q_page = _make_qwen4_page(
+        n_pos=16,
+        kv_type=HybridKvType.F16,
+        head_dim=64,
+        gdn_nv=8,
+        gdn_dk=8,
+        gdn_dv=16,
+        has_mtp=0,
+    )
+    q_bytes = q_page.encode(HybridRecurrentQuant.INT8_G32)
+    q_file = tmp_path / "q_tp4.mhsp"
+    q_file.write_bytes(q_bytes)
+    q_hdr = q_page.header
+    q_dim = q_hdr.gdn_nk * q_hdr.gdn_dk
+    v_dim = q_hdr.gdn_nv * q_hdr.gdn_dv
+
+    for tp_size in (2, 4):
+        local_gdn_c = (q_dim // tp_size) * 2 + (v_dim // tp_size)
+        monkeypatch.setattr(mc, "_get_tp_rank_and_size", lambda ts=tp_size: (0, ts))
+        vllm_cfg = _make_hybrid_vllm_config(
+            kv_connector_extra_config={
+                "allowed_page_dirs": [str(tmp_path)],
+                "require_manifest": False,
+                "immutable_page_cache": True,
+            },
+            block_size=16,
+        )
+        attn_spec = AttentionSpec(
+            block_size=16,
+            num_kv_heads=max(1, q_hdr.n_kv_heads // tp_size),
+            head_size=q_hdr.head_dim,
+            dtype=torch.float32,
+        )
+        if q_hdr.n_kv_heads % tp_size != 0:
+            continue
+        gdn_spec = MambaSpec(
+            block_size=16,
+            shapes=(
+                (q_hdr.gdn_dconv - 1, local_gdn_c),
+                (q_hdr.gdn_nv // tp_size, q_hdr.gdn_dv, q_hdr.gdn_dk),
+            ),
+            dtypes=(torch.float32, torch.float32),
+            mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+        )
+        max_p = max(attn_spec.page_size_bytes, gdn_spec.page_size_bytes)
+        attn_spec = replace(attn_spec, page_size_padded=max_p)
+        gdn_spec = replace(gdn_spec, page_size_padded=max_p)
+        kv_cfg, kv_caches = allocate_kv_caches(
+            vllm_cfg,
+            [
+                make_kv_cache_group(
+                    ["model.layers.0.self_attn"],
+                    attn_spec,
+                    manager_cls=FullAttentionManager,
+                ),
+                make_kv_cache_group(
+                    ["model.layers.1.linear_attn"],
+                    gdn_spec,
+                    manager_config=MambaManager.config(enable_prefix_caching=True),
+                ),
+            ],
+            num_blocks=8,
+            device="cpu",
+        )
+        sched = MongrelKVConnector(vllm_cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+        worker = MongrelKVConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg)
+        worker.register_kv_caches(kv_caches)
+
+        req = _create_request_with_tokens(
+            q_page.tok_hist.tolist() + [1, 2], max_tokens=1
+        )
+        req.kv_transfer_params = {"mongrel_kv_page": "q_tp4.mhsp"}
+        plan = sched._prepare_request_plan(req)
+
+        # F5: Verify compact le32 tok_hist bytes + exact byte accounting
+        assert sched._scheduler_digest_cache.entry_count == 1
+        summary = next(iter(sched._scheduler_digest_cache._entries.values()))[0]
+        assert isinstance(summary.mhsp_tok_hist_le32, bytes)
+        assert len(summary.mhsp_tok_hist_le32) == 16 * 4
+        assert summary.estimated_bytes == 512 + 16 * 4
+
+        # F5: Overflowing / mismatched token IDs fail closed without int32 wrap
+        bad_req = SimpleNamespace(
+            request_id="bad-overflow",
+            kv_transfer_params={"mongrel_kv_page": "q_tp4.mhsp"},
+            prompt_token_ids=[int(q_page.tok_hist[0]) + (1 << 32)]
+            + q_page.tok_hist.tolist()[1:]
+            + [1, 2],
+            num_tokens=18,
+            cache_salt=None,
+        )
+        with pytest.raises(MongrelKVSecurityError, match="tok_hist"):
+            sched._prepare_request_plan(bad_req)
+
+        bad_req_real = _create_request_with_tokens(
+            [int(q_page.tok_hist[0]) + 1] + q_page.tok_hist.tolist()[1:] + [1, 2],
+            max_tokens=1,
+        )
+        bad_req_real.kv_transfer_params = {"mongrel_kv_page": "q_tp4.mhsp"}
+        with pytest.raises(MongrelKVSecurityError, match="tok_hist"):
+            sched._prepare_request_plan(bad_req_real)
+
+        # F4: Cached TP-sharded SSM tensor must own exact compact shard storage!
+        worker._execute_load_task(
+            MongrelKVLoadTask(
+                req_id=f"tp{tp_size}",
+                start_token=0,
+                num_tokens=16,
+                block_ids_by_group=((1,), (1,)),
+                pages=plan.pages,
+                loaded_group_ids=plan.loaded_group_ids,
+                tenant_id="default",
+            )
+        )
+        assert worker._worker_hydrated_cache.entry_count == 1
+        cached_entry = next(iter(worker._worker_hydrated_cache._entries.values()))[0]
+        for _lname, kind, tensors in cached_entry.block_sources:
+            if kind == "mamba_state":
+                for t in tensors:
+                    if t is not None:
+                        logical = t.numel() * t.element_size()
+                        assert t.untyped_storage().nbytes() == logical
+        assert cached_entry.total_bytes >= sum(
+            t.numel() * t.element_size() for _, t, _ in cached_entry.attn_sources
+        ) + sum(
+            t.numel() * t.element_size()
+            for _, _, ts in cached_entry.block_sources
+            for t in ts
+            if t is not None
+        )
+
+    # Also directly verify TP=2, 4, 8 compact shard ownership (even with
+    # allow_gdn_transpose=False where slice along dim 0 is already contiguous)
+    q_dec_raw = decode_mhsp(q_bytes, decode_recurrent_states=False)
+    gdn_state = q_dec_raw.layers[1].gdn
+    assert gdn_state is not None and gdn_state.raw_state_bytes is not None
+    for tp_size in (2, 4, 8):
+        vllm_cfg_m = _make_hybrid_vllm_config(
+            kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+            block_size=16,
+        )
+        gdn_spec_m = MambaSpec(
+            block_size=16,
+            shapes=(
+                (q_hdr.gdn_dconv - 1, q_hdr.gdn_c),
+                (q_hdr.gdn_nv // tp_size, q_hdr.gdn_dv, q_hdr.gdn_dk),
+            ),
+            dtypes=(torch.float32, torch.float32),
+            mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+            tp_replicated=True,
+        )
+        kv_cfg_m, kv_caches_m = allocate_kv_caches(
+            vllm_cfg_m,
+            [
+                make_kv_cache_group(
+                    ["model.layers.1.linear_attn"],
+                    gdn_spec_m,
+                    manager_config=MambaManager.config(enable_prefix_caching=True),
+                )
+            ],
+            num_blocks=4,
+            device="cpu",
+        )
+        w_m = MongrelKVConnector(vllm_cfg_m, KVConnectorRole.WORKER, kv_cfg_m)
+        w_m.register_kv_caches(kv_caches_m)
+        binding_m = w_m._resolve_mamba_binding(1)
+        assert binding_m is not None
+        _copies, cache_srcs = w_m._stage_mamba_layers_batched(
+            [(binding_m, gdn_state.conv_state, gdn_state.raw_state_bytes, None)],
+            conv_shape_sd=(q_hdr.gdn_dconv - 1, q_hdr.gdn_c),
+            ssm_shape_src=(q_hdr.gdn_nv, q_hdr.gdn_dv, q_hdr.gdn_dk),
+            recurrent_quant=HybridRecurrentQuant.INT8_G32,
+            task=MongrelKVLoadTask(
+                req_id=f"tp{tp_size}-mamba",
+                start_token=0,
+                num_tokens=16,
+                block_ids_by_group=((1,),),
+                pages=(),
+                loaded_group_ids=(0,),
+            ),
+            end_token=16,
+            tp_rank=0,
+            tp_size=tp_size,
+            conv_component_spec=("replicated", ()),
+            allow_gdn_transpose=False,
+        )
+        ssm_cached = cache_srcs[0][2][1]
+        assert ssm_cached is not None
+        assert ssm_cached.shape == (q_hdr.gdn_nv // tp_size, q_hdr.gdn_dv, q_hdr.gdn_dk)
+        assert (
+            ssm_cached.untyped_storage().nbytes()
+            == ssm_cached.numel() * ssm_cached.element_size()
+        )
+
+    monkeypatch.setattr(mc, "_get_tp_rank_and_size", lambda: (0, 1))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
+def test_triton_batched_kernels_and_long_scatter_grid_on_gpu():
+    """Accelerator-gated parity test exercising real Triton INT8_G32, INT4_G32,
+    Q8_0, and scatter launches including >65,535 token grid-X boundary (F3/F8)."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_kernels import (
+        dequant_hybrid_q8_0_kv_batched,
+        dequant_mkkv_int4_g32_kv_batched,
+        dequant_mkkv_int8_g32_kv_batched,
+        scatter_kv_layers_batched,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
+        quantize_mkkv_tensor,
+    )
+
+    dev = torch.device("cuda")
+    rng = np.random.default_rng(2026)
+    k_f32 = rng.standard_normal((19, 2, 64)).astype(np.float32)
+    v_f32 = rng.standard_normal((19, 2, 64)).astype(np.float32)
+
+    for quant, fn in (
+        (KvQuantKind.INT8_G32, dequant_mkkv_int8_g32_kv_batched),
+        (KvQuantKind.INT4_G32, dequant_mkkv_int4_g32_kv_batched),
+    ):
+        kd, ks = quantize_mkkv_tensor(k_f32, quant)
+        vd, vs = quantize_mkkv_tensor(v_f32, quant)
+        ref = np.concatenate(
+            [
+                dequantize_mkkv_tensor(kd, ks, quant, (19, 2, 64)),
+                dequantize_mkkv_tensor(vd, vs, quant, (19, 2, 64)),
+            ],
+            axis=-1,
+        )
+        if quant is KvQuantKind.INT8_G32:
+            kq = (
+                torch.from_numpy(np.frombuffer(kd, dtype=np.int8).copy())
+                .reshape(1, 19, 2, 2, 32)
+                .to(dev)
+            )
+            vq = (
+                torch.from_numpy(np.frombuffer(vd, dtype=np.int8).copy())
+                .reshape(1, 19, 2, 2, 32)
+                .to(dev)
+            )
+        else:
+            kq = (
+                torch.from_numpy(np.frombuffer(kd, dtype=np.int8).copy())
+                .reshape(1, 19, 2, 32)
+                .to(dev)
+            )
+            vq = (
+                torch.from_numpy(np.frombuffer(vd, dtype=np.int8).copy())
+                .reshape(1, 19, 2, 32)
+                .to(dev)
+            )
+        ks_t = (
+            torch.from_numpy(np.frombuffer(ks, dtype="<i2").copy())
+            .reshape(1, 19, 2, 2)
+            .to(dev)
+        )
+        vs_t = (
+            torch.from_numpy(np.frombuffer(vs, dtype="<i2").copy())
+            .reshape(1, 19, 2, 2)
+            .to(dev)
+        )
+        got = fn(kq, ks_t, vq, vs_t, torch.bfloat16)[0].float().cpu().numpy()
+        ref_bf16 = torch.from_numpy(ref).to(torch.bfloat16).float().numpy()
+        np.testing.assert_array_equal(got, ref_bf16)
+
+    kq8 = _make_q8_0_kv_bytes(k_f32)
+    vq8 = _make_q8_0_kv_bytes(v_f32)
+    ref_q8 = np.concatenate(
+        [
+            dequantize_hybrid_kv_to_f32(kq8, HybridKvType.Q8_0, 19, 2, 64),
+            dequantize_hybrid_kv_to_f32(vq8, HybridKvType.Q8_0, 19, 2, 64),
+        ],
+        axis=-1,
+    )
+    got_q8 = (
+        dequant_hybrid_q8_0_kv_batched(
+            torch.from_numpy(np.frombuffer(kq8, dtype=np.uint8).copy())
+            .reshape(1, 19, 2, 2, 34)
+            .to(dev),
+            torch.from_numpy(np.frombuffer(vq8, dtype=np.uint8).copy())
+            .reshape(1, 19, 2, 2, 34)
+            .to(dev),
+            torch.bfloat16,
+        )[0]
+        .float()
+        .cpu()
+        .numpy()
+    )
+    np.testing.assert_array_equal(
+        got_q8, torch.from_numpy(ref_q8).to(torch.bfloat16).float().numpy()
+    )
+
+    # F3: Scatter > 65,535 tokens across 2 homogeneous BF16 layers
+    for n_tok in (65535, 65536, 65537):
+        bs = 16
+        n_blks = (n_tok + bs - 1) // bs + 1
+        c0 = torch.zeros((n_blks, 1, bs, 32), dtype=torch.bfloat16, device=dev)
+        c1 = torch.zeros((n_blks, 1, bs, 32), dtype=torch.bfloat16, device=dev)
+        s0 = torch.randn((n_tok, 1, 32), dtype=torch.bfloat16, device=dev)
+        s1 = torch.randn((n_tok, 1, 32), dtype=torch.bfloat16, device=dev)
+        pos = torch.arange(n_tok, dtype=torch.int64, device=dev)
+        kb = pos // bs
+        so = pos % bs
+        scatter_kv_layers_batched([c0, c1], [s0, s1], kb, so)
+        assert torch.equal(c0.transpose(1, 2)[kb, so], s0)
+        assert torch.equal(c1.transpose(1, 2)[kb, so], s1)

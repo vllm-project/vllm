@@ -94,7 +94,7 @@ def rocm_aiter_unified_prefix_prefill_warmup(worker: "Worker") -> None:
         block_size=block_size,
         max_num_batched_tokens=worker.scheduler_config.max_num_batched_tokens,
         max_model_len=worker.model_config.max_model_len,
-        max_num_reqs=worker.scheduler_config.max_num_reqs,
+        max_num_reqs=worker.scheduler_config.max_num_seqs,
     )
     if not shapes:
         logger.info_once(

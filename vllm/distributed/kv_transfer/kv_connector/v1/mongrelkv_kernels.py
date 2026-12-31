@@ -326,8 +326,11 @@ def _scatter_kv_layers_batched_kernel(
     DTYPE_ELEM_PTR: tl.constexpr,
 ):
     del DTYPE_ELEM_PTR
-    layer_idx = tl.program_id(0)
-    tok_idx = tl.program_id(1)
+    # Map tokens onto grid X (up to 2^31-1 blocks) and layers onto grid Y
+    # (<= MAX_MONGREL_KV_LAYERS << 65,535) so long pages (>65,535 tokens) never
+    # exceed CUDA/HIP grid-Y launch limits.
+    tok_idx = tl.program_id(0)
+    layer_idx = tl.program_id(1)
     if tok_idx >= num_tokens:
         return
 
@@ -711,6 +714,9 @@ def scatter_kv_layers_batched(
     src_tensors: Sequence[torch.Tensor],
     kb_dev: torch.Tensor,
     so_dev: torch.Tensor,
+    *,
+    rollback_journal: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+    | None = None,
 ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     """Scatter ``src_tensors[i]`` ``[T, H, C]`` into ``kv_caches[i]``
     ``[B, H, N, C]`` at ``(kb_dev, so_dev)``.
@@ -718,6 +724,9 @@ def scatter_kv_layers_batched(
     Uses a single batched Triton kernel launch on CUDA/ROCm when layers share
     compatible 2-byte floating dtype (BF16/FP16) and identical tensor strides;
     falls back cleanly to per-layer ``index_put_`` otherwise.
+    Appends touched ``(dst_bn_hc, kb_dev, so_dev)`` entries to
+    ``rollback_journal`` immediately before mutating each target so partial
+    failures still scrub every already-written layer cleanly.
     Returns ``[(dst_bn_hc, kb_dev, so_dev), ...]`` for Phase-2 rollback tracking.
     """
     n_layers = len(kv_caches)
@@ -760,7 +769,9 @@ def scatter_kv_layers_batched(
         num_heads = int(first_dst.shape[1])
         content_dim = int(first_dst.shape[3])
         block_c = min(1024, triton.next_power_of_2(content_dim))
-        _scatter_kv_layers_batched_kernel[(n_layers, num_tokens)](
+        if rollback_journal is not None:
+            rollback_journal.extend(written)
+        _scatter_kv_layers_batched_kernel[(num_tokens, n_layers)](
             dst_ptrs,
             src_ptrs,
             kb_dev,
@@ -780,11 +791,14 @@ def scatter_kv_layers_batched(
         )
         return written
 
-    for (dst_bn_hc, _, _), src_t in zip(written, src_tensors, strict=True):
+    for entry, src_t in zip(written, src_tensors, strict=True):
+        dst_bn_hc, _, _ = entry
         src_dev = (
             src_t
             if src_t.device == dst_bn_hc.device
             else src_t.to(dst_bn_hc.device, non_blocking=True)
         )
+        if rollback_journal is not None:
+            rollback_journal.append(entry)
         dst_bn_hc[kb_dev, so_dev] = src_dev
     return written

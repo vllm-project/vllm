@@ -115,6 +115,8 @@ class BlockTables:
         )
         self._group_seq_lens_buf: torch.Tensor | None = None
         self._persistent_group_ids_tensor: torch.Tensor | None = None
+        self._cached_group_ids_key: tuple[int, ...] | None = None
+        self._cached_group_ids_dev: torch.Tensor | None = None
         if persistent_groups:
             # Pre-allocate persistent device buffer before CUDA/HIP graph
             # capture so FULL & PIECEWISE graphs bind stable addresses.
@@ -171,6 +173,33 @@ class BlockTables:
             self._sliding_window_reach, dtype=torch.int32, device=self.device
         )
         self.input_block_table_ptrs = self._make_ptr_tensor(self.input_block_tables)
+
+    def _get_group_ids_tensor(
+        self,
+        target_groups: tuple[int, ...],
+        persistent_groups: tuple[int, ...],
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Return a cached int32 device tensor for ``target_groups`` so steady-
+        state sparse batches never trigger per-step host-to-device transfers."""
+        persistent_tensor = getattr(self, "_persistent_group_ids_tensor", None)
+        if (
+            target_groups == persistent_groups
+            and persistent_tensor is not None
+            and persistent_tensor.device == device
+        ):
+            return persistent_tensor
+        cached_dev = getattr(self, "_cached_group_ids_dev", None)
+        if (
+            getattr(self, "_cached_group_ids_key", None) == target_groups
+            and cached_dev is not None
+            and cached_dev.device == device
+        ):
+            return cached_dev
+        group_ids_dev = torch.tensor(target_groups, dtype=torch.int32, device=device)
+        self._cached_group_ids_key = target_groups
+        self._cached_group_ids_dev = group_ids_dev
+        return group_ids_dev
 
     @property
     def has_persistent_group_seq_lens(self) -> bool:
@@ -322,16 +351,9 @@ class BlockTables:
             assert idx_mapping is not None, (
                 "GPU prepare_group_seq_lens requires device idx_mapping tensor"
             )
-            if (
-                target_groups == persistent_groups
-                and getattr(self, "_persistent_group_ids_tensor", None) is not None
-            ):
-                group_ids_dev = self._persistent_group_ids_tensor
-            else:
-                group_ids_dev = torch.tensor(
-                    target_groups, dtype=torch.int32, device=seq_lens.device
-                )
-            assert group_ids_dev is not None
+            group_ids_dev = self._get_group_ids_tensor(
+                target_groups, persistent_groups, seq_lens.device
+            )
             _prepare_group_seq_lens_kernel[(len(target_groups),)](
                 group_ids_dev,
                 idx_mapping,

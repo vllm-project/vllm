@@ -1054,7 +1054,7 @@ class _VerifiedPageSummary:
     manifest_transaction_generation: int | None
     manifest_valid_from_ts: int | None
     manifest_valid_to_ts: int | None
-    mhsp_tok_hist: tuple[int, ...] | None
+    mhsp_tok_hist_le32: bytes | None
     estimated_bytes: int
 
 
@@ -2343,21 +2343,21 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             complete_global = not self._find_missing_owning_global_layers(
                 cov_names, set()
             )
-            tok_hist_tuple: tuple[int, ...] | None = None
+            tok_hist_le32: bytes | None = None
         elif isinstance(page, Qwen4StatePage):
             magic = page.envelope.magic
             n_tokens = page.envelope.n_pos
             mkkv_layer_ids = None
             mkkv_has_local = False
             complete_global = False
-            tok_hist_tuple = tuple(int(t) for t in page.tok_hist.tolist())
+            tok_hist_le32 = np.ascontiguousarray(page.tok_hist, dtype="<i4").tobytes()
         else:
             magic = page.envelope.magic
             n_tokens = page.envelope.n_pos
             mkkv_layer_ids = None
             mkkv_has_local = False
             complete_global = False
-            tok_hist_tuple = None
+            tok_hist_le32 = None
 
         m_origin = 0
         m_sys: str | None = None
@@ -2400,7 +2400,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             chk = manifest.get("checksum", "")
             m_has_chk = isinstance(chk, str) and bool(chk.strip())
 
-        est_bytes = 512 + (len(tok_hist_tuple) * 8 if tok_hist_tuple else 0)
+        est_bytes = 512 + (len(tok_hist_le32) if tok_hist_le32 else 0)
         return _VerifiedPageSummary(
             magic=magic,
             n_tokens=n_tokens,
@@ -2418,7 +2418,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             manifest_transaction_generation=m_tg,
             manifest_valid_from_ts=m_vf,
             manifest_valid_to_ts=m_vt,
-            mhsp_tok_hist=tok_hist_tuple,
+            mhsp_tok_hist_le32=tok_hist_le32,
             estimated_bytes=est_bytes,
         )
 
@@ -3066,7 +3066,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             # For MHSP, verify request.prompt_token_ids[:n_pos] matches tok_hist so
             # Qwen4ExpModelState PLE n-gram hashing always sees the exact prefix.
             if summary.magic == MHSP_MAGIC:
-                assert summary.mhsp_tok_hist is not None
+                assert summary.mhsp_tok_hist_le32 is not None
                 prompt_ids = getattr(request, "prompt_token_ids", None)
                 if prompt_ids is not None:
                     if len(prompt_ids) < n_tokens:
@@ -3074,7 +3074,19 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                             f"MHSP n_pos ({n_tokens}) exceeds request "
                             f"prompt_token_ids length ({len(prompt_ids)})"
                         )
-                    if tuple(prompt_ids[:n_tokens]) != summary.mhsp_tok_hist:
+                    expected_toks = np.frombuffer(
+                        summary.mhsp_tok_hist_le32, dtype="<i4"
+                    )
+                    try:
+                        prompt_prefix = np.asarray(
+                            prompt_ids[:n_tokens], dtype=np.int64
+                        )
+                    except (OverflowError, TypeError, ValueError) as exc:
+                        raise MongrelKVSecurityError(
+                            "MHSP tok_hist does not match request "
+                            "prompt_token_ids prefix (fail closed)"
+                        ) from exc
+                    if not np.array_equal(prompt_prefix, expected_toks):
                         raise MongrelKVSecurityError(
                             "MHSP tok_hist does not match request prompt_token_ids "
                             "prefix (fail closed)"
@@ -5692,6 +5704,9 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             tuple[str, list[tuple[torch.Tensor, int, torch.Tensor]]]
         ] = []
         cache_sources: list[tuple[str, str, tuple[torch.Tensor | None, ...]]] = []
+        # Aggregate per-layer device finiteness checks so the entire recurrent
+        # batch performs at most ONE host synchronization on the happy path.
+        nonfinite_checks: list[tuple[str, torch.Tensor]] = []
 
         for i, (
             binding,
@@ -5711,20 +5726,28 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 c_f32 = (
                     dev_u8[off : off + ln].view(torch.float32).reshape(conv_ready.shape)
                 )
-                if not bool(torch.all(torch.isfinite(c_f32))):
-                    raise MongrelKVCodecError(
-                        f"Layer {binding.layer_name} conv state contains "
-                        "non-finite value"
+                nonfinite_checks.append(
+                    (
+                        (
+                            f"Layer {binding.layer_name} conv state contains "
+                            "non-finite value"
+                        ),
+                        ~torch.all(torch.isfinite(c_f32)),
                     )
+                )
                 if conv_view.dtype == torch.float32:
                     conv_t_owned = c_f32.clone()
                 else:
                     conv_t_owned = c_f32.to(dtype=conv_view.dtype)
-                    if not bool(torch.all(torch.isfinite(conv_t_owned))):
-                        raise MongrelKVCodecError(
-                            f"Layer {binding.layer_name} conv cast to "
-                            f"{conv_view.dtype} produced non-finite value"
+                    nonfinite_checks.append(
+                        (
+                            (
+                                f"Layer {binding.layer_name} conv cast to "
+                                f"{conv_view.dtype} produced non-finite value"
+                            ),
+                            ~torch.all(torch.isfinite(conv_t_owned)),
                         )
+                    )
                 if conv_t_owned.device != conv_view.device:
                     conv_t_owned = conv_t_owned.to(conv_view.device)
                 writes.append((conv_view, block_id, conv_t_owned))
@@ -5749,21 +5772,29 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                         .view(torch.int16)
                         .reshape(n_heads, d1, d2)
                     )
-                    if bool(torch.any((u16.to(torch.int32) & 0x7F80) == 0x7F80)):
-                        raise MongrelKVCodecError(
-                            f"Layer {binding.layer_name} BF16 SSM contains "
-                            "non-finite value"
+                    nonfinite_checks.append(
+                        (
+                            (
+                                f"Layer {binding.layer_name} BF16 SSM contains "
+                                "non-finite value"
+                            ),
+                            torch.any((u16.to(torch.int32) & 0x7F80) == 0x7F80),
                         )
+                    )
                     s_bf16 = u16.view(torch.bfloat16)
                     if ssm_view.dtype == torch.bfloat16:
                         ssm_3d = s_bf16.clone()
                     else:
                         ssm_3d = s_bf16.to(dtype=ssm_view.dtype)
-                        if not bool(torch.all(torch.isfinite(ssm_3d))):
-                            raise MongrelKVCodecError(
-                                f"Layer {binding.layer_name} SSM cast to "
-                                f"{ssm_view.dtype} produced non-finite value"
+                        nonfinite_checks.append(
+                            (
+                                (
+                                    f"Layer {binding.layer_name} SSM cast to "
+                                    f"{ssm_view.dtype} produced non-finite value"
+                                ),
+                                ~torch.all(torch.isfinite(ssm_3d)),
                             )
+                        )
                 else:
                     # "raw_fp32" or "dec_f32": little-endian float32 payload
                     s_f32 = (
@@ -5771,19 +5802,25 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                         .view(torch.float32)
                         .reshape(n_heads, d1, d2)
                     )
-                    if not bool(torch.all(torch.isfinite(s_f32))):
-                        raise MongrelKVCodecError(
-                            f"Layer {binding.layer_name} SSM contains non-finite value"
+                    nonfinite_checks.append(
+                        (
+                            f"Layer {binding.layer_name} SSM contains non-finite value",
+                            ~torch.all(torch.isfinite(s_f32)),
                         )
+                    )
                     if ssm_view.dtype == torch.float32:
                         ssm_3d = s_f32.clone()
                     else:
                         ssm_3d = s_f32.to(dtype=ssm_view.dtype)
-                        if not bool(torch.all(torch.isfinite(ssm_3d))):
-                            raise MongrelKVCodecError(
-                                f"Layer {binding.layer_name} SSM cast to "
-                                f"{ssm_view.dtype} produced non-finite value"
+                        nonfinite_checks.append(
+                            (
+                                (
+                                    f"Layer {binding.layer_name} SSM cast to "
+                                    f"{ssm_view.dtype} produced non-finite value"
+                                ),
+                                ~torch.all(torch.isfinite(ssm_3d)),
                             )
+                        )
 
             dst_shape = tuple(ssm_view.shape[1:])
             if tp_size > 1:
@@ -5808,7 +5845,13 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                     f"Recurrent state shape {tuple(ssm_3d.shape)} incompatible "
                     f"with {binding.layer_name} dst_shape={dst_shape}"
                 )
-            ssm_t_owned = ssm_3d.contiguous()
+            # Materialize an independently owned compact shard when TP-sliced
+            # (or viewing a larger multi-head buffer) so cached TP shards never
+            # retain full multi-rank allocations outside budget accounting.
+            if tp_size > 1:
+                ssm_t_owned = ssm_3d.clone(memory_format=torch.contiguous_format)
+            else:
+                ssm_t_owned = ssm_3d.contiguous()
             if ssm_t_owned.device != ssm_view.device:
                 ssm_t_owned = ssm_t_owned.to(ssm_view.device)
             writes.append((ssm_view, block_id, ssm_t_owned))
@@ -5827,6 +5870,15 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             cache_sources.append(
                 (binding.layer_name, "mamba_state", (conv_t_owned, ssm_t_owned))
             )
+
+        if nonfinite_checks:
+            any_bad = torch.stack(
+                [flag.to(device=dev, dtype=torch.bool) for _, flag in nonfinite_checks]
+            ).any()
+            if bool(any_bad):
+                for err_msg, flag in nonfinite_checks:
+                    if bool(flag):
+                        raise MongrelKVCodecError(err_msg)
 
         return staged_copies, cache_sources
 
@@ -6637,14 +6689,21 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 and page_spec.effective_load_tokens == page_spec.n_tokens
             )
             if can_cache_page:
-                entry_bytes = sum(
-                    t.numel() * t.element_size() for _, t, _ in page_attn_sources
-                ) + sum(
-                    t.numel() * t.element_size()
-                    for _, _, ts in page_block_sources
-                    for t in ts
-                    if t is not None
+                all_cached_tensors = [t for _, t, _ in page_attn_sources] + [
+                    t for _, _, ts in page_block_sources for t in ts if t is not None
+                ]
+                logical_bytes = sum(
+                    t.numel() * t.element_size() for t in all_cached_tensors
                 )
+                seen_storages: set[tuple[str, int]] = set()
+                storage_bytes = 0
+                for t in all_cached_tensors:
+                    st = t.untyped_storage()
+                    skey_st = (str(t.device), int(st.data_ptr()))
+                    if skey_st not in seen_storages:
+                        seen_storages.add(skey_st)
+                        storage_bytes += int(st.nbytes())
+                entry_bytes = max(logical_bytes, storage_bytes)
                 entry_obj = _HydratedPageEntry(
                     magic=page_spec.magic,
                     n_tokens=page_spec.n_tokens,
@@ -6726,10 +6785,13 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 kb_dev, so_dev = dev_slot_cache[skey]
                 group_caches = [kv_c for _, kv_c, _ in group_items]
                 group_srcs = [kv_t for _, _, kv_t in group_items]
-                written_group = scatter_kv_layers_batched(
-                    group_caches, group_srcs, kb_dev, so_dev
+                scatter_kv_layers_batched(
+                    group_caches,
+                    group_srcs,
+                    kb_dev,
+                    so_dev,
+                    rollback_journal=written_attn,
                 )
-                written_attn.extend(written_group)
                 loaded_layers.extend(lname for lname, _, _ in group_items)
 
             for layer_name, writes in staged_block_copies:
@@ -6779,9 +6841,20 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             # Fail-safe zero-scrub of newly written request blocks without
             # allocating GPU undo clones (warmed prefix slots are untouched).
             for state_view, block_id in reversed(written_blocks):
-                state_view[block_id].zero_()
+                try:
+                    state_view[block_id].zero_()
+                except Exception:
+                    logger.exception(
+                        "Failed to scrub MongrelKV state block %d during rollback",
+                        block_id,
+                    )
             for dst_bn_hc, kb_dev, so_dev in reversed(written_attn):
-                dst_bn_hc[kb_dev, so_dev] = 0
+                try:
+                    dst_bn_hc[kb_dev, so_dev] = 0
+                except Exception:
+                    logger.exception(
+                        "Failed to scrub MongrelKV attention slots during rollback"
+                    )
             raise
 
         self._loaded_layers_this_step.update(loaded_layers)
