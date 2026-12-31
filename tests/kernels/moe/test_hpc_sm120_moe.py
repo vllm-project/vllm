@@ -66,6 +66,7 @@ def _moe_config(**overrides):
         swiglu_beta=None,
         activation_situ_beta=None,
         activation_situ_linear_beta=None,
+        activation_clamped_relu2_limit=None,
         moe_parallel_config=SimpleNamespace(
             ep_rank=0,
             ep_size=1,
