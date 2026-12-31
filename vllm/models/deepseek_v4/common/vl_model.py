@@ -18,6 +18,7 @@ Thin multimodal wrapper around the text-only `DeepseekV4ForCausalLM`:
 """
 
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -38,6 +39,11 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalKwargsItem
+from vllm.utils.math_utils import round_down
+from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import NewRequestData
 
 from .mm_preprocess import (
     COMPRESS_PAD_TO,
@@ -79,6 +85,23 @@ def _make_deepseek_v4_vl_weights_mapper(
     )
 
 
+class DeepseekV4VLModelState(DefaultModelState):
+    """Shifts image spans past the leading compressor pad and preserves spans
+    wider than the sliding window (widened in-kernel by sparse-SWA)."""
+
+    def get_mm_prefix_ranges(
+        self, new_req_data: "NewRequestData"
+    ) -> list[tuple[int, int]]:
+        ranges: list[tuple[int, int]] = []
+        for mm_feature in new_req_data.mm_features:
+            if mm_feature.modality not in ("image", "video"):
+                continue
+            pos = mm_feature.mm_position
+            start = round_down(pos.offset, COMPRESS_PAD_TO) + COMPRESS_PAD_TO - 1
+            ranges.append((start, pos.offset + pos.length - 1))
+        return ranges
+
+
 @MULTIMODAL_REGISTRY.register_processor(
     DeepseekV4VLMultiModalProcessor,
     info=DeepseekV4VLProcessingInfo,
@@ -107,10 +130,10 @@ class DeepseekV4ForConditionalGeneration(
     requires_raw_input_tokens = True
     supports_tower_connector_lora = True
     supports_mm_device_do_normalize = True
-    # Image spans widen the sparse-SWA window in-kernel and the placeholder
-    # starts with a compressor-alignment pad
-    mm_prefix_clamp_sliding_window = True
-    mm_prefix_span_leading_pad_modulus = COMPRESS_PAD_TO
+
+    @staticmethod
+    def get_model_state_cls() -> type[DeepseekV4VLModelState]:
+        return DeepseekV4VLModelState
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
