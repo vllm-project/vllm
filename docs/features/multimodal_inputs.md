@@ -234,8 +234,6 @@ When loading images with transparency (including RGBA images and PNGs with a tRN
 
 #### Moondream3 Prompt Recipes { #moondream3-prompt-recipes }
 
-To reuse a Moondream3 configuration saved with `save_pretrained()`, pass its directory as `hf_config_path` and keep `model` pointed at the weights.
-
 `Moondream3ForCausalLM` supports two task-specific prompt formats:
 
 - `query`: ask a question about the image.

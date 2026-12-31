@@ -15,6 +15,7 @@ from vllm.config.model import ModelConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.config.utils import hash_config
 from vllm.config.vllm import VllmConfig
+from vllm.transformers_utils.configs.moondream3 import Moondream3Config
 from vllm.transformers_utils.model_arch_config_convertor import (
     ModelArchConfigConvertorBase,
 )
@@ -840,3 +841,16 @@ def test_video_pruning_requires_model_support():
         "Qwen/Qwen2.5-VL-3B-Instruct", video_pruning_rate=0.5
     ).multimodal_config
     assert mm_config is not None and mm_config.is_multimodal_pruning_enabled()
+
+
+def test_moondream3_saved_config_preserves_text_and_vision(tmp_path):
+    config = Moondream3Config(
+        config={"text": {"dim": 1024, "moe": {"n_experts": 16}}},
+    )
+    config.vision_config.max_crops = 4
+    config.save_pretrained(tmp_path)
+
+    restored = Moondream3Config.from_pretrained(tmp_path)
+    assert restored.hidden_size == restored.get_text_config().dim == 1024
+    assert restored.text_config.moe_num_experts == 16
+    assert restored.vision_config.max_crops == 4
