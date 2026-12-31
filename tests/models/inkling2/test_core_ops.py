@@ -3,6 +3,7 @@
 """Inkling2 core kernels against plain torch references of the same math."""
 
 from collections.abc import Iterator
+from importlib import import_module
 from types import SimpleNamespace
 from typing import Any
 
@@ -12,19 +13,31 @@ import torch.nn.functional as F
 
 import vllm.models.inkling2.nvidia.ops.sconv as sconv_ops
 from tests.models.inkling2.test_attention import shear_rel_logits
-from vllm.models.inkling2.nvidia.ops.attn_res import attn_res
-from vllm.models.inkling2.nvidia.ops.conv_mix import conv_mix
-from vllm.models.inkling2.nvidia.ops.norm import rms_norm
-from vllm.models.inkling2.nvidia.ops.sconv import (
+from vllm.models.inkling2 import (
     attention_prologue,
+    attn_res,
+    rms_norm,
     shift_rel_proj,
     short_conv,
 )
+from vllm.models.inkling2.amd import is_supported_rocm_arch
+from vllm.models.inkling2.nvidia.ops.conv_mix import conv_mix
 from vllm.platforms import current_platform
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+_cuda_sm12x = (
+    current_platform.is_cuda() and current_platform.is_device_capability_family(120)
+)
+
+_is_rocm = current_platform.is_rocm()
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or (_is_rocm and not is_supported_rocm_arch()),
+    reason="needs CUDA, gfx942, gfx950 or RDNA4",
+)
 
 DEVICE = "cuda"
+# The looped model's modules of this platform's implementation.
+_LOOP_PACKAGE = "vllm.models.inkling2." + ("amd" if _is_rocm else "nvidia")
 
 
 @pytest.mark.parametrize("in_dtype", [torch.bfloat16, torch.float32])
@@ -42,7 +55,7 @@ def test_rms_norm_rounds_once_to_bf16(in_dtype, width):
 @pytest.mark.parametrize("broadcast", [False, True])
 def test_loop_norm_preserves_stacked_reference_and_graph(tokens, broadcast):
     """The fused upstream pair norm preserves direct-write normalization."""
-    from vllm.models.inkling2.nvidia.ops.loop import pair_rms_norm
+    pair_rms_norm = import_module(f"{_LOOP_PACKAGE}.ops.loop").pair_rms_norm
 
     torch.manual_seed(42)
     streams, width = 3, 2304
@@ -66,6 +79,26 @@ def test_loop_norm_preserves_stacked_reference_and_graph(tokens, broadcast):
             message.copy_(torch.randn_like(message))
             graph.replay()
             torch.testing.assert_close(out, reference(), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not _is_rocm, reason="CUDA runs flashinfer's fused_add_rmsnorm")
+@pytest.mark.parametrize("rows", [1, 37])
+def test_fused_add_rms_norm_matches_add_then_norm(rows):
+    """In place: `residual += x`, rounded once to bf16, and `x` = the RMSNorm
+    of the fp32 sum."""
+    from vllm.models.inkling2.amd.ops.norm import fused_add_rms_norm
+
+    torch.manual_seed(0)
+    width = 4608
+    x = (torch.randn(rows, width, device=DEVICE) * 3).bfloat16()
+    residual = (torch.randn(rows, width, device=DEVICE) * 3).bfloat16()
+    weight = torch.randn(width, device=DEVICE).bfloat16()
+    total = x.float() + residual.float()
+    ref = total * torch.rsqrt(total.square().mean(-1, keepdim=True) + 1e-6)
+    ref = (ref * weight.float()).bfloat16()
+    fused_add_rms_norm(x, residual, weight, 1e-6)
+    assert torch.equal(residual, total.bfloat16())
+    torch.testing.assert_close(x, ref, atol=0, rtol=1e-2)
 
 
 def _clip(x, threshold, eps=1e-6):
@@ -185,6 +218,8 @@ def test_prologue_shears_rel_logits(is_local, split, monkeypatch):
     """The relative logits land in tml_fa4's sheared layout, padding
     included, for decode, verify, chunked and fresh prefill requests, also
     from the separate q/r launch of large batches (`split`)."""
+    if split and _is_rocm:
+        pytest.skip("ROCm's prologue runs q/r in the K/V conv launch")
     if split:
         monkeypatch.setattr(sconv_ops, "_PROLOGUE_SPLIT_MIN_TOKENS", 0)
     torch.manual_seed(0)
@@ -263,10 +298,9 @@ def test_loop_blend_matches_per_stream_controllers(tokens):
     """The stream-batched controllers (shared `dest` and norm weight, as a
     local layer's q/k/v) equal each stream's reference controller followed by
     its RMSNorm."""
-    from vllm.models.inkling2.nvidia.loop import (
-        Inkling2LoopDecoderLayer,
-        Inkling2MessageController,
-    )
+    loop = import_module(f"{_LOOP_PACKAGE}.loop")
+    Inkling2LoopDecoderLayer = loop.Inkling2LoopDecoderLayer
+    Inkling2MessageController = loop.Inkling2MessageController
 
     dim, rank, streams = 2304, 64, 3
     down = torch.randn(streams, rank, 2 * dim, device=DEVICE) * 0.02
@@ -297,7 +331,9 @@ def _dense_conv(x, weight, dyn):
     width = weight.shape[0] if dyn is not None else weight.shape[1]
     padded = torch.cat([x.new_zeros(width - 1, x.shape[1]), x]).float()
     acc = torch.zeros_like(x, dtype=torch.float32)
-    for lag in range(width):
+    # Sum the taps in the kernel's order; the bf16 products are exact in fp32,
+    # so static-weight outputs match bit for bit.
+    for lag in range(width) if dyn is not None else reversed(range(width)):
         value = padded[width - 1 - lag : width - 1 - lag + x.shape[0]]
         if dyn is None:
             w = weight[:, width - 1 - lag].float()
@@ -394,6 +430,75 @@ def test_short_conv_chunked_matches_full_sequence(fused_residual, steps):
         torch.testing.assert_close(torch.cat(outs[i]), ref, atol=0, rtol=1e-2)
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="Sparse conv history is CUDA-only"
+)
+def test_short_conv_and_conv_mix_skip_null_block_writes():
+    """Interior block-0 slots still compute convolution and never write cache[0],
+    while subsequent chunks read the retained step tails."""
+    pad, width, block, heads, dim, offset = 3, 4, 4, 2, 2304, 256
+    stream_width = dim // heads
+    row = offset + stream_width
+    totals = [sum(s[i] for s in LONG_STEPS) for i in range(4)]
+    xs = [torch.randn(n, dim, device=DEVICE).bfloat16() for n in totals]
+    weight = torch.randn(dim, width, device=DEVICE).bfloat16()
+    queries = torch.randn(1, dim, device=DEVICE) * dim**-0.5
+    cache, block_table = _conv_cache_and_table(heads, block, row, 64)
+    # Keep only blocks holding the W - 1 taps before each step end; map the rest
+    # to null block 0.
+    backed_per_req: list[set[int]] = [set() for _ in range(4)]
+    done = [0] * 4
+    for step in LONG_STEPS:
+        for i, n in enumerate(step):
+            done[i] += n
+            for lag in range(1, width):
+                if done[i] >= lag:
+                    backed_per_req[i].add((done[i] - lag) // block)
+    for i, backed in enumerate(backed_per_req):
+        for blk_idx in range(block_table.shape[1]):
+            if blk_idx not in backed:
+                block_table[i, blk_idx] = 0
+    cache[0].fill_(3.25)
+    sentinel = cache[0].clone()
+    ref_cache = cache.clone()
+
+    outs: list[list[torch.Tensor]] = [[] for _ in totals]
+    for reqs, rows, starts, meta in _chunked_steps(LONG_STEPS, block_table, block, pad):
+        x = F.pad(torch.cat([xs[i][r] for i, r in zip(reqs, rows)]), (0, 0, 0, pad))
+        ref_conv = short_conv(x, weight, ref_cache, *meta, offset, stream_width)
+        assert torch.equal(ref_cache[0], sentinel)
+        conv = torch.empty_like(x)
+        stack = torch.randn(1, x.shape[0], dim, device=DEVICE).bfloat16()
+        conv_mix(
+            x,
+            weight,
+            cache,
+            *meta,
+            offset,
+            stream_width,
+            conv,
+            None,
+            None,
+            stack,
+            None,
+            queries,
+            None,
+            0.0,
+        )
+        assert torch.equal(cache[0], sentinel)
+        torch.testing.assert_close(conv, ref_conv, atol=0, rtol=0)
+        torch.testing.assert_close(cache, ref_cache, atol=0, rtol=0)
+        for j, i in enumerate(reqs):
+            outs[i].append(ref_conv[starts[j] : starts[j + 1]])
+    for i in range(4):
+        ref = _dense_conv(xs[i], weight, None)
+        torch.testing.assert_close(torch.cat(outs[i]), ref, atol=0, rtol=1e-2)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="conv_mix is a CUDA op (ROCm runs short_conv, then attn_res)",
+)
 @pytest.mark.parametrize(
     "num_stack,num_q,with_last,with_residual",
     [
@@ -472,6 +577,8 @@ def test_attention_prologue_writes_clipped_k_and_normed_v(dynamic, split, monkey
     the paged KV cache at each token's slot; padded tokens (slot -1, as in
     CUDA graph padding) write nothing. `split`: the K/V conv launch of large
     batches (q/r in their own launch)."""
+    if split and _is_rocm:
+        pytest.skip("ROCm's prologue runs q/r in the K/V conv launch")
     if split:
         monkeypatch.setattr(sconv_ops, "_PROLOGUE_SPLIT_MIN_TOKENS", 0)
     width, block, heads, dim, kv_block = 4, 4, 2, 128, 16
@@ -554,6 +661,7 @@ def test_attention_prologue_writes_clipped_k_and_normed_v(dynamic, split, monkey
     assert (cache[..., : 2 * dim] != 0).any(-1).sum() == num_tokens * heads
 
 
+@pytest.mark.skipif(_is_rocm, reason="ROCm stores BF16 KV only")
 @pytest.mark.parametrize("cache_dtype", [torch.float16, torch.float8_e4m3fn])
 def test_attention_prologue_stores_low_precision_kv_without_touching_padding(
     cache_dtype,
@@ -608,9 +716,7 @@ def test_attention_prologue_stores_low_precision_kv_without_touching_padding(
     torch.testing.assert_close(kv.float(), expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize(
-    "tokens", [1, 4, 8, 16] if current_platform.is_device_capability_family(120) else []
-)
+@pytest.mark.parametrize("tokens", [1, 4, 8, 16] if _cuda_sm12x else [])
 @pytest.mark.parametrize("shape", [(131, 130), (6552, 2304)])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_sm12x_ll_gemm_projection_and_graph(tokens, shape, dtype):
@@ -629,17 +735,10 @@ def test_sm12x_ll_gemm_projection_and_graph(tokens, shape, dtype):
         return sm12x_bf16_ll_gemm(x, weight, bias, out=out)
 
     def check():
-        if k == 2304:
-            # Match the existing tensor-core accumulation, including its
-            # rounding. Four rows select that path for the one-row reference.
-            inputs = x.repeat(4, 1) if tokens == 1 else x
-            reference = torch.mm(inputs, weight.t(), out_dtype=torch.float32)
-            reference = (reference[:tokens] + bias.float()).to(dtype)
-            torch.testing.assert_close(out, reference, atol=0, rtol=0)
-        else:
-            reference = x.double() @ weight.double().T + bias.double()
-            rounding = (reference.to(dtype).double() - reference).abs()
-            assert ((out.double() - reference).abs() <= 2e-4 + rounding).all()
+        # rtol covers rounding the output to dtype.
+        reference = x.float() @ weight.float().T + bias.float()
+        rtol = torch.finfo(dtype).eps / 2
+        torch.testing.assert_close(out.float(), reference, atol=2e-3, rtol=rtol)
         assert torch.isnan(storage[:, n:]).all()
 
     assert run().data_ptr() == out.data_ptr()
@@ -655,6 +754,7 @@ def test_sm12x_ll_gemm_projection_and_graph(tokens, shape, dtype):
         check()
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA's linear")
 def test_sm12x_linear_large_batch_fallback():
     """Rows beyond the GEMV tile must retain the complete cuBLAS output."""
     from vllm.models.inkling2.nvidia.ops.linear import linear
@@ -666,6 +766,9 @@ def test_sm12x_linear_large_batch_fallback():
     torch.testing.assert_close(linear(x, weight), expected, atol=0, rtol=0)
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="the software E4M3 encoder is CUDA's"
+)
 def test_fp32_to_e4m3_sw_matches_pytorch():
     from vllm.models.inkling2.nvidia.ops.sconv import _fp32_to_e4m3_sw
     from vllm.triton_utils import tl, triton

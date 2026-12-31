@@ -25,6 +25,9 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+from vllm.model_executor.model_loader.checkpoint_weight_patch import (
+    CheckpointWeightPatch,
+)
 from vllm.model_executor.model_loader.reload import (
     finish_reload,
     lifecycle,
@@ -144,9 +147,9 @@ def _registrations(model):
 def _plan(model, shapes, mirrors=()) -> LoadPlan:
     """`plan_loads` (after `start_reload`), checking that planning changed
     no registration, module attribute, address or layout, and no bytes but
-    those of checkpoint tensors (the bake runs loaders' constant writes and
-    reads of their destination for real) and of `mirrors`: other tensors a
-    fallback's loader writes from its destination."""
+    those of checkpoint tensors (the bake runs loaders' reads of their
+    destination for real) and of `mirrors`: other tensors a fallback's
+    loader writes from its destination."""
     state, registrations = _state(model), _registrations(model)
     plan = plan_loads(model, _metadata(shapes))
     assert _registrations(model) == registrations
@@ -509,8 +512,8 @@ def test_setitem_with_a_traced_index_falls_back():
 
 def test_noop_to_and_constant_fill_stay_direct():
     """A constant write into a checkpoint tensor (padding, as
-    `VocabParallelEmbedding` fills) runs while planning and stays out of
-    the plan: replays don't redo it."""
+    `VocabParallelEmbedding` fills) is skipped while planning and stays out
+    of the plan."""
 
     def loader(param, loaded):
         param[4:].fill_(1)
@@ -522,8 +525,7 @@ def test_noop_to_and_constant_fill_stay_direct():
     model.layer.weight.zero_()
     plan = _plan(model, shapes)
     assert plan.get_dest("layer.weight") is not None
-    assert model.layer.weight[4:].tolist() == [1, 1]  # ran for real
-    assert model.layer.weight[:4].tolist() == [0] * 4  # the trace wrote nothing
+    assert model.layer.weight.tolist() == [0] * 6  # nothing was written
 
 
 @pytest.mark.parametrize(
@@ -930,3 +932,141 @@ def test_eplb_is_refused():
     start_reload(model)
     with pytest.raises(RuntimeError, match="EPLB"):
         plan_loads(model, _metadata(shapes))
+
+
+@pytest.mark.parametrize(
+    ("shape", "box", "indices", "expected"),
+    [
+        # Box bounds, not indices, pass the int32 range.
+        ((2**29, 4), ((2**29 - 2, 2**29), (0, 4)), [2**31 - 8, 2**31 - 1], [0, 7]),
+        ((2**30, 8), ((2**29, 2**29 + 1), (0, 8)), [0, 3], []),
+        ((2, 2**31), ((0, 2), (0, 4)), [1, 3], [1, 3]),
+    ],
+)
+def test_sparse_plan_in_tensors_past_the_int32_range(shape, box, indices, expected):
+    # A hand-made plan, since planning would allocate the whole tensor.
+    dst = torch.zeros([b - a for a, b in box])
+    entry = plan_module.Entry("w", shape, torch.float32, (box,), ())
+    plan = plan_module.SparsePlan(LoadPlan({"w": entry}, {"w": ((box, dst),)}))
+    values = torch.arange(1.0, len(indices) + 1)
+    patch = CheckpointWeightPatch(
+        "w", shape, torch.float32, values, torch.tensor(indices, dtype=torch.int32)
+    )
+    plan.apply(torch.nn.Module(), [patch])
+    assert dst.flatten().nonzero().flatten().tolist() == expected
+
+
+@pytest.mark.parametrize(
+    ("case", "refusal"),
+    [
+        ("layout_changed", "changed the layout"),
+        ("moe_oot", "repacks weights"),
+        ("moe_tpu", None),
+        ("quantized", "quant method"),
+    ],
+)
+def test_check_sparse_plannable(case, refusal):
+    from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
+        UnquantizedMoeBackend,
+    )
+    from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
+        UnquantizedFusedMoEMethod,
+    )
+    from vllm.model_executor.model_loader.reload import check_sparse_plannable
+    from vllm.model_executor.model_loader.reload.direct import (
+        record_checkpoint_layout,
+    )
+
+    model = torch.nn.Module()
+    model.w = torch.nn.Parameter(torch.zeros(2, 3), requires_grad=False)
+    record_checkpoint_layout(model)
+    if case == "layout_changed":
+        model.w.data = model.w.data.t()
+    elif case.startswith("moe_"):
+        method = object.__new__(UnquantizedFusedMoEMethod)
+        torch.nn.Module.__init__(method)
+        method.unquantized_backend = UnquantizedMoeBackend[case[4:].upper()]
+        model.quant_method = method
+    else:
+        model.quant_method = _PwalMethod(lambda layer: None)
+    if refusal is None:
+        check_sparse_plannable(model)
+    else:
+        with pytest.raises(RuntimeError, match=refusal):
+            check_sparse_plannable(model)
+
+
+@pytest.mark.parametrize("in_place", [False, True])
+@pytest.mark.parametrize(
+    "loader,direct",
+    [
+        (lambda p, w: (p.copy_(w), p.copy_(-torch.exp(p.float()))), False),
+        (lambda p, w: (p.zero_(), p[:2].copy_(w[:2])), True),  # as InklingGate
+    ],
+    ids=["transform", "zero-then-copy"],
+)
+def test_planning_preserves_unpatched_parameter(loader, direct, in_place):
+    """Planning writes nothing into a checkpoint tensor: a loader that
+    transforms its destination falls back, and a constant fill is skipped."""
+    make, shapes = _single(loader)
+    model = _cold_start(make, {"layer.weight": torch.ones(4, dtype=BF16)})
+    if not in_place:
+        start_reload(model)
+    before = model.layer.weight.clone()
+    plan = plan_loads(model, _metadata(shapes), in_place=in_place)
+    assert (plan.get_dest("layer.weight") is not None) == direct
+    assert torch.equal(model.layer.weight, before)
+
+
+def _sparse_toy():
+    model = _toy_model()
+    del model.proj.quant_method  # sparse plans refuse post-load relayouts
+    model.scalar = _Layer()
+    model.scalar.weight = _param(dtype=torch.float32)
+    return model
+
+
+@pytest.mark.parametrize("chunk", [1, 3, plan_module._SCATTER_CHUNK])
+@pytest.mark.parametrize("tp_rank", [0, 1])
+def test_sparse_plan_equals_cold_start(
+    default_vllm_config, monkeypatch, tp_rank, chunk
+):
+    """Two rounds of random sparse patches (every name twice, unsorted, some
+    empty) through one in-place plan leave every tensor as a cold start on
+    the patched checkpoint."""
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers import linear
+
+    for module in (linear, parameter):
+        monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: tp_rank)
+        monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(plan_module, "_SCATTER_CHUNK", chunk)
+    gen = torch.Generator().manual_seed(tp_rank)
+    toy_shapes = {**_TOY_SHAPES, "scalar.weight": ((), torch.float32)}
+    for make, shapes in [
+        (_linear_model(), _LINEAR_SHAPES),
+        (_linear_model(padding_size=3), _LINEAR_SHAPES),  # fill_on_reload padding
+        (_experts_model(tp_rank, 2, 0, 1), _EXPERT_SHAPES),  # unneeded experts
+        (_experts_model(0, 1, tp_rank, 2), _EXPERT_SHAPES),
+        (_sparse_toy, toy_shapes),  # transpose, cast, tied, 0-D, a fallback
+    ]:
+        weights = _checkpoint(shapes, seed=0)
+        model = _cold_start(make, weights)
+        load_plan = plan_loads(model, _metadata(shapes), in_place=True)
+        assert load_plan.get_dest(next(iter(shapes)))  # patched directly
+        plan = plan_module.SparsePlan(load_plan)
+        for _ in range(2):  # the second round reuses the plan
+            patches = []
+            for i, name in enumerate([*shapes, *shapes]):
+                (shape, dtype), flat = shapes[name], weights[name].view(-1)
+                n = int(torch.randint(flat.numel() + 1, (), generator=gen)) if i else 0
+                idx = torch.randperm(flat.numel(), generator=gen)[:n].int()
+                values = torch.randn(n, generator=gen).to(dtype)
+                flat[idx.long()] = values
+                patches.append(CheckpointWeightPatch(name, shape, dtype, values, idx))
+            plan.apply(model, patches)
+            expected = _state(_cold_start(make, weights))
+            for name, (*_, data, _) in _state(model).items():
+                assert torch.equal(
+                    data.reshape(-1).view(U8), expected[name][3].reshape(-1).view(U8)
+                ), name

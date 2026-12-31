@@ -30,12 +30,7 @@ FetchContent_MakeAvailable(deepselect)
 message(STATUS "DeepSelect is available at ${deepselect_SOURCE_DIR}")
 
 # DeepSelect kernels require CUDA 12.9+; 10.0f (family) covers SM100 and SM103.
-set(DEEPSELECT_SUPPORT_ARCHS)
-if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.9)
-    list(APPEND DEEPSELECT_SUPPORT_ARCHS "10.0f")
-endif()
-
-cuda_archs_loose_intersection(DEEPSELECT_ARCHS "${DEEPSELECT_SUPPORT_ARCHS}" "${CUDA_ARCHS}")
+cuda_archs_for_compiler(DEEPSELECT_ARCHS "${CUDA_ARCHS}" 12.9: 10.0f)
 if(DEEPSELECT_ARCHS)
     message(STATUS "DeepSelect CUDA architectures: ${DEEPSELECT_ARCHS}")
 
