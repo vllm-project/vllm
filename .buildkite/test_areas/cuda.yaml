@@ -98,7 +98,7 @@ steps:
     - pytest -v -s tests/v1/cudagraph/test_breakable_cudagraph.py
     - pytest -v -s tests/v1/cudagraph/test_encoder_cudagraph.py
     - pytest -v -s tests/v1/cudagraph/test_encoder_only_full_cudagraph.py
-    # Skips unless foundry-core (integration API >= 1.3) is installed.
+    # Without foundry-core only the native fallback runs.
     - pytest -v -s tests/v1/cudagraph/test_cudagraph_persistence.py
   mirror:
     amd:

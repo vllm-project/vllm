@@ -835,14 +835,8 @@ class Worker(WorkerBase):
         # the microbatch runner, so its lane only needs microbatch 0.
         current_workspace_manager().reserve_ubatch_workspaces(lane=0)
 
-    def determine_available_memory(self) -> int:
-        """The KV cache budget in bytes; see `_profile_available_memory`."""
-        budget = self._profile_available_memory()
-        # Persisted CUDA graphs: SAVE records the budget, LOAD returns SAVE's.
-        return get_cuda_graph_persistence().record_kv_budget(budget)
-
     @torch.inference_mode()
-    def _profile_available_memory(self) -> int:
+    def determine_available_memory(self) -> int:
         """Profiles the peak memory usage of the model to determine how much
         memory can be used for KV cache without OOMs.
 
@@ -879,10 +873,13 @@ class Worker(WorkerBase):
                 "correspondingly."
             )
             logger.info(msg)
-            return reserve_mm_ipc_gpu_memory(
-                kv_cache_memory_bytes,
-                self.model_config.multimodal_config,
-                getattr(self.parallel_config, "_api_process_count", 1),
+            # Persisted CUDA graphs: SAVE records the budget, LOAD returns SAVE's.
+            return get_cuda_graph_persistence().record_kv_budget(
+                reserve_mm_ipc_gpu_memory(
+                    kv_cache_memory_bytes,
+                    self.model_config.multimodal_config,
+                    getattr(self.parallel_config, "_api_process_count", 1),
+                )
             )
 
         # Execute a forward pass with dummy inputs to profile the memory usage
@@ -1022,10 +1019,13 @@ class Worker(WorkerBase):
                 "re-enabling it (the default as of v0.21.0)."
             )
 
-        return reserve_mm_ipc_gpu_memory(
-            int(self.available_kv_cache_memory_bytes),
-            self.model_config.multimodal_config,
-            getattr(self.parallel_config, "_api_process_count", 1),
+        # Persisted CUDA graphs: SAVE records the budget, LOAD returns SAVE's.
+        return get_cuda_graph_persistence().record_kv_budget(
+            reserve_mm_ipc_gpu_memory(
+                int(self.available_kv_cache_memory_bytes),
+                self.model_config.multimodal_config,
+                getattr(self.parallel_config, "_api_process_count", 1),
+            )
         )
 
     def get_kv_connector_handshake_metadata(

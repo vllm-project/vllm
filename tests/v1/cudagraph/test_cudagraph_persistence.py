@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""--enable-cuda-graph-persistence through Foundry on one
-GPU: SAVE and LOAD generate like a native start with FULL decode graphs, LOAD
-restores instead of capturing, and an archive of another configuration starts
-natively. Builds on the round-trip test of #66472.
+"""--enable-cuda-graph-persistence on one GPU. Without Foundry the engine
+starts natively. With Foundry, SAVE and LOAD generate like a native start with
+FULL decode graphs, LOAD restores instead of capturing, and an archive of
+another configuration starts natively. Builds on the round-trip test of #66472.
 """
 
+import importlib.util
 import logging
 
 import pytest
@@ -13,8 +14,6 @@ import regex as re
 
 from tests.models.utils import check_logprobs_close
 from vllm.platforms import current_platform
-
-pytest.importorskip("foundry.integration.vllm.api", reason="needs foundry-core")
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda(), reason="Foundry needs CUDA"
@@ -29,9 +28,32 @@ PROMPTS = [
 ]
 
 
+def _has_foundry() -> bool:
+    return importlib.util.find_spec("foundry") is not None
+
+
+@pytest.mark.skipif(_has_foundry(), reason="Foundry is installed")
+def test_without_foundry_the_flag_starts_natively(vllm_runner, caplog_mp_spawn):
+    with (
+        caplog_mp_spawn(logging.INFO) as log,
+        vllm_runner(
+            MODEL,
+            max_model_len=512,
+            max_num_seqs=4,
+            gpu_memory_utilization=0.5,
+            compilation_config={"cudagraph_capture_sizes": [1, 2, 4]},
+            cuda_graph_persistence="auto",
+        ) as llm,
+    ):
+        outputs = llm.generate_greedy(PROMPTS, max_tokens=8)
+    assert "vllm[foundry]" in log.text and "natively" in log.text
+    assert all(text for _, text in outputs)
+
+
 def test_save_and_load_match_native(
     vllm_runner, caplog_mp_spawn, tmp_path, monkeypatch
 ):
+    pytest.importorskip("foundry.integration.vllm.api", reason="needs foundry-core")
     # The native start tunes FlashInfer and stores the tactics here; SAVE and
     # LOAD serve them without tuning.
     monkeypatch.setenv("VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", str(tmp_path / "tactics"))
