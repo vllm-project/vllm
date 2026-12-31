@@ -198,7 +198,7 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             )
             params = request.kv_transfer_params or {}
             if (
-                self.accepts_kv_only_hits
+                self.cache_kv_only_after_remote_prefill
                 and self.retention_interval is not None
                 and self.snapshot_cache.full_context_ids
                 and self.kv_cache_config.has_mamba_layers

@@ -395,7 +395,7 @@ class Scheduler(SchedulerInterface):
         self.hash_block_size = hash_block_size
         self.kv_cache_manager = KVCacheManager(
             enable_snapshot_cache=self.cache_config.enable_snapshot_cache,
-            accepts_kv_only_hits=(
+            cache_kv_only_after_remote_prefill=(
                 self.connector is not None
                 and self.connector.supports_divergent_local_hybrid_hits
             ),

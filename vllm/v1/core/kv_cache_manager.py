@@ -200,7 +200,7 @@ class KVCacheManager:
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
         enable_snapshot_cache: bool = True,
-        accepts_kv_only_hits: bool = False,
+        cache_kv_only_after_remote_prefill: bool = False,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
@@ -231,7 +231,9 @@ class KVCacheManager:
             metrics_collector=self.metrics_collector,
             enable_snapshot_cache=enable_snapshot_cache,
         )
-        self.coordinator.accepts_kv_only_hits = accepts_kv_only_hits
+        self.coordinator.cache_kv_only_after_remote_prefill = (
+            cache_kv_only_after_remote_prefill
+        )
         # Evicting one cached prefix can free many blocks in the same step.
         self.evicts_whole_prefixes = self.coordinator.snapshot_cache is not None
         # One predicate, read by both sides of the feature, so the scheduler
