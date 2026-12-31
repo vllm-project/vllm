@@ -15,6 +15,7 @@ from vllm.tokenizers.registry import cached_tokenizer_from_config
 
 pytestmark = pytest.mark.cpu_test
 
+
 # =========================================================================
 # Video rendering helpers
 # =========================================================================

@@ -31,6 +31,7 @@ from vllm.entrypoints.generate.beam_search.utils import (
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EngineInput, TokensInput
 from vllm.logprobs import Logprob, SampleLogprobs
+from vllm.renderers import RawMMParams
 from vllm.sampling_params import (
     MAX_LOGPROB_TOKEN_IDS,
     BeamSearchParams,
@@ -186,7 +187,8 @@ class _OfflineServing(BeamSearchOfflineMixin):
         self,
         prompts: Sequence[PromptType],
         tokenization_kwargs: dict[str, Any] | None = None,
-        mm_processor_kwargs: dict[str, Any] | None = None,
+        *,
+        mm_params: RawMMParams | None = None,
     ) -> Sequence[EngineInput]:
         return cast(Sequence[EngineInput], prompts)
 

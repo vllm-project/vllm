@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from threading import Event
 from types import SimpleNamespace
@@ -814,6 +815,15 @@ def _make_rgba_image_part() -> ScoreContentPartParam:
     }
 
 
+def _decoded_image_mode(prompt: Mapping[str, object]) -> str:
+    mm_data = prompt["multi_modal_data"]
+    assert isinstance(mm_data, Mapping)
+    images = mm_data["image"]
+    assert isinstance(images, list)
+    (image,) = images
+    return image.mode
+
+
 def _call_bi_encoder(
     cross: CrossEncoderIOProcessor, role: str, part: ScoreContentPartParam, **kwargs
 ) -> EncodeCMPLRenderParams:
@@ -862,8 +872,7 @@ class TestBiEncoderImageMode:
         for item in (query, document):
             assert item["mm_params"] == expected
             prompt = cast(EncodeCMPLRenderParams, item)["prompts"]
-            (image,) = prompt["multi_modal_data"]["image"]
-            assert image.mode == "RGBA"
+            assert _decoded_image_mode(prompt) == "RGBA"
 
     @pytest.mark.parametrize("role", ["query", "document"])
     @pytest.mark.parametrize(
@@ -887,8 +896,7 @@ class TestBiEncoderImageMode:
             media_io_kwargs=overrides,
             mm_processor_kwargs={"do_resize": False},
         )
-        (image,) = request["prompts"]["multi_modal_data"]["image"]
-        assert image.mode == expected
+        assert _decoded_image_mode(request["prompts"]) == expected
         assert request["mm_params"] == RawMMParams(
             media_io_kwargs=overrides, mm_processor_kwargs={"do_resize": False}
         )

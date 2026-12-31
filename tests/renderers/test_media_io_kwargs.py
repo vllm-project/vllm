@@ -152,7 +152,9 @@ class TestPreparedPrompts:
         (result,) = await _StubRenderer().render_prepared_prompts_async(
             [prompt], TokenizeParams(max_total_tokens=None), arrival_time=1.0
         )
-        assert result["media_io_kwargs"]["video"] == {"device": "cuda", "num_frames": 8}
+        options = result["media_io_kwargs"]
+        assert options is not None
+        assert options["video"] == {"device": "cuda", "num_frames": 8}
 
 
 # =========================================================================
