@@ -130,9 +130,8 @@ class LLM(
             kv_cache_memory_bytes (when not-None) ignores
             gpu_memory_utilization
         enable_extensible_kv_cache: Reserve the KV cache address range with
-            device virtual memory and commit physical pages after warmup, so
-            the cache is sized from the memory actually free after CUDA graph
-            capture. Defaults to on for CUDA and ROCm (off on XPU).
+            device virtual memory up to device capacity and commit physical
+            pages after warmup. Defaults to on for CUDA and ROCm (off on XPU).
         cpu_offload_gb: The size (GiB) of CPU memory to use for offloading
             the model weights. This virtually increases the GPU memory space
             you can use to hold the model weights, at the cost of CPU-GPU data

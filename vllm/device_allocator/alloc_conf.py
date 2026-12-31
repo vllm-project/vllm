@@ -133,3 +133,16 @@ def non_expandable_allocations() -> Generator[None, None, None]:
         yield
     finally:
         set_alloc_conf(conf)
+
+
+def set_expandable_segments_unless_env_set(enabled: bool) -> None:
+    """Toggle `expandable_segments` at runtime unless pinned by environment."""
+    if EXPANDABLE_SEGMENTS in alloc_conf_from_env():
+        return
+    if expandable_segments_enabled() is (not enabled):
+        if not enabled:
+            # Torch does not reuse cached expandable blocks once it is off.
+            torch.accelerator.empty_cache()
+        set_alloc_conf(
+            with_conf_flag(current_alloc_conf(), EXPANDABLE_SEGMENTS, enabled)
+        )

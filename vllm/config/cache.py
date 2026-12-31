@@ -429,11 +429,14 @@ class CacheConfig:
     (when not-None) ignores gpu_memory_utilization"""
 
     enable_extensible_kv_cache: bool = Field(default=None)  # type: ignore[assignment]
-    """Reserve the KV cache address range with device virtual memory and commit
-    physical pages after warmup, so the cache is sized from the memory actually
-    free after CUDA graph capture rather than from a profiling estimate. If
-    unspecified, enabled on CUDA and ROCm (off on XPU) unless kv_cache_memory_bytes is
-    set, or NIXL on device memory has no IMEX channel; falls back to
+    """Reserve the KV cache address range with device virtual memory up to
+    device capacity and commit physical pages on demand. Without a manual KV
+    cache size (`kv_cache_memory_bytes` or `num_gpu_blocks_override`), the
+    committed prefix is sized from the memory actually free after CUDA graph
+    capture rather than from a profiling estimate; with a manual size, that
+    exact size is committed while keeping the larger virtual-address
+    reservation. If unspecified, enabled on CUDA and ROCm (off by default on
+    XPU) unless NIXL on device memory has no IMEX channel; falls back to
     estimate-based sizing where the driver lacks VMM support. Explicitly
     requesting it where unsupported is an error. On unpartitioned discrete ROCm
     GPUs, the sizing adds back free memory that HIP hides by counting each
@@ -564,11 +567,20 @@ class CacheConfig:
         return self
 
     @property
+    def uses_measured_kv_cache_sizing(self) -> bool:
+        """Whether startup sizes the KV cache from post-warmup free memory."""
+        return bool(
+            self.enable_extensible_kv_cache
+            and self.kv_cache_memory_bytes is None
+            and self.num_gpu_blocks_override is None
+        )
+
+    @property
     def resolved_gpu_memory_utilization(self) -> float:
         """`gpu_memory_utilization`, or its default given the sizing mode."""
         if self.gpu_memory_utilization is not None:
             return self.gpu_memory_utilization
-        if self.enable_extensible_kv_cache:
+        if self.uses_measured_kv_cache_sizing:
             return 1.0
         return self.DEFAULT_GPU_MEMORY_UTILIZATION
 

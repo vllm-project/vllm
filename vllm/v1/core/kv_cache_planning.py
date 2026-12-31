@@ -69,7 +69,17 @@ def _more_kv_cache_memory_hint(
     """How the user can make room for the KV cache, for error messages.
     after_warmup: the KV cache was sized after CUDA graph capture and warmup."""
     cache_config = vllm_config.cache_config
-    if cache_config.enable_extensible_kv_cache:
+    if cache_config.kv_cache_memory_bytes is not None:
+        return (
+            "Try increasing `kv_cache_memory_bytes` when initializing the "
+            "engine, or decrease `max_model_len` or `max_num_seqs`."
+        )
+    if cache_config.num_gpu_blocks_override is not None:
+        return (
+            "Try increasing `num_gpu_blocks_override` when initializing the "
+            "engine, or decrease `max_model_len` or `max_num_seqs`."
+        )
+    if cache_config.uses_measured_kv_cache_sizing:
         used_by = "the model and its activations"
         graphs_hint = ""
         if after_warmup:
@@ -1207,9 +1217,11 @@ def _auto_fit_max_model_len(
         host_pool_gib = format_gib(get_hisparse_host_pool_bytes(vllm_config))
         kv_cache_memory += f" + {host_pool_gib} GiB host"
 
-    # Under the extensible KV cache the length is fitted again once CUDA graphs
-    # and warmup have taken their memory; say so, and log the final length then.
-    tentative = vllm_config.cache_config.enable_extensible_kv_cache and not after_warmup
+    # Under post-warmup measured sizing the length is fitted again once CUDA
+    # graphs and warmup have taken their memory; say so, and log the final
+    # length then.
+    cache_config = vllm_config.cache_config
+    tentative = cache_config.uses_measured_kv_cache_sizing and not after_warmup
     tentative_note = (
         "; the final length is set after CUDA graph capture and warmup"
         if tentative
@@ -1260,11 +1272,14 @@ def _auto_fit_max_model_len(
             left,
         )
         return
-    hint = (
-        "Increase `gpu_memory_utilization` or set --max-model-len explicitly."
-        if vllm_config.cache_config.resolved_gpu_memory_utilization < 1.0
-        else "Use more GPUs or set --max-model-len explicitly."
-    )
+    if cache_config.kv_cache_memory_bytes is not None:
+        hint = "Increase `kv_cache_memory_bytes` or set --max-model-len explicitly."
+    elif cache_config.num_gpu_blocks_override is not None:
+        hint = "Increase `num_gpu_blocks_override` or set --max-model-len explicitly."
+    elif cache_config.resolved_gpu_memory_utilization < 1.0:
+        hint = "Increase `gpu_memory_utilization` or set --max-model-len explicitly."
+    else:
+        hint = "Use more GPUs or set --max-model-len explicitly."
     logger.warning(
         "--max-model-len auto reduced max_model_len from %d to %d (%s). "
         "Requests longer than %d tokens will be rejected. %s",
@@ -1628,24 +1643,33 @@ def finalize_extensible_kv_cache(
     # No measurements: the elastic-EP scale-up path skips warmup. Elastic EP
     # leaves the extensible KV cache off, so this branch is not reached; it
     # keeps the capacity.
-    block_counts = (
+    measured_counts = [
         times.num_kv_blocks
         for times in compilation_times
         if times.num_kv_blocks is not None
-    )
-    num_blocks = min(block_counts, default=kv_cache_config.num_blocks)
-    num_blocks = min(num_blocks, kv_cache_config.num_blocks)
-    builder = get_kv_cache_config_builder(vllm_config)
-    stages = kv_cache_config.pipeline_stages
-    groups_per_stage = [kv_cache_config.stage_groups(stage.layers) for stage in stages]
-    # The null block is held back by the BlockPool, as in the capacity check of
-    # `plan_kv_cache`.
-    available_memory = [(num_blocks - 1) * stage.bytes_per_block for stage in stages]
-    # A context length auto-fitted to the reserved capacity, before CUDA graphs
-    # and warmup took their share, is fitted again to the measured one.
-    _fit_and_check_kv_cache_memory(
-        builder, vllm_config, groups_per_stage, available_memory, after_warmup=True
-    )
+    ]
+    if measured_counts:
+        # Workers already cap `num_kv_blocks` to their own VA reservation ceiling.
+        num_blocks = min(measured_counts)
+        builder = get_kv_cache_config_builder(vllm_config)
+        stages = kv_cache_config.pipeline_stages
+        groups_per_stage = [
+            kv_cache_config.stage_groups(stage.layers) for stage in stages
+        ]
+        # The null block is held back by the BlockPool, as in the capacity check
+        # of `plan_kv_cache`.
+        available_memory = [
+            (num_blocks - 1) * stage.bytes_per_block for stage in stages
+        ]
+        # A context length auto-fitted before CUDA graphs and warmup took their
+        # share is fitted again to the measured capacity.
+        _fit_and_check_kv_cache_memory(
+            builder, vllm_config, groups_per_stage, available_memory, after_warmup=True
+        )
+    else:
+        # Manual sizing (`kv_cache_memory_bytes` / `num_gpu_blocks_override`) was
+        # already auto-fitted and validated in `plan_kv_cache()`.
+        num_blocks = kv_cache_config.num_blocks
     kv_cache_config.num_blocks = num_blocks
     vllm_config.cache_config.num_gpu_blocks = num_blocks
     if kv_cache_config.kv_cache_groups:

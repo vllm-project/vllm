@@ -604,6 +604,210 @@ def test_pad_kv_cache_segments():
         )
 
 
+def test_pad_kv_cache_segments_decouples_va_ceiling_from_commit():
+    """`max_kv_bytes` expands the device pool's VA reservation beyond the
+    initial planned block count across all layout families without touching
+    host-resident pools or shrinking below `num_blocks`."""
+    granule = 2 << 20
+    config_lb, spec = _make_config(KVCacheLayout.LBNHC, num_blocks=4)
+    bytes_per_block = NUM_LAYERS * spec.page_size_bytes
+    target_capacity = 300
+    max_kv_bytes = target_capacity * bytes_per_block
+
+    padded_lb = pad_kv_cache_segments(
+        config_lb, KVCacheLayout.LBNHC, granule, max_kv_bytes=max_kv_bytes
+    )
+    assert padded_lb.num_blocks == target_capacity
+    (tensor_lb,) = padded_lb.kv_cache_tensors
+    expected_stride = (
+        (target_capacity * spec.page_size_bytes + granule - 1) // granule
+    ) * granule
+    assert tensor_lb.layer_stride == expected_stride
+    assert tensor_lb.size == NUM_LAYERS * expected_stride
+    # A byte ceiling smaller than the planned blocks never shrinks `num_blocks`.
+    clamped = pad_kv_cache_segments(
+        config_lb, KVCacheLayout.LBNHC, granule, max_kv_bytes=bytes_per_block
+    )
+    assert clamped.num_blocks == config_lb.num_blocks
+
+    # Block-outermost layouts expand `size` and `num_blocks` while preserving
+    # intra-block strides and host-resident tensors.
+    config_bl, _ = _make_config(KVCacheLayout.BLNHC, num_blocks=4)
+    host_tensor = KVCacheTensor(
+        size=123456,
+        layers=["host.0"],
+        layer_stride=123456,
+        block_stride=1024,
+        offset=0,
+        host_resident=True,
+    )
+    config_bl.kv_cache_tensors = [host_tensor, *config_bl.kv_cache_tensors]
+    padded_bl = pad_kv_cache_segments(
+        config_bl, KVCacheLayout.BLNHC, granule, max_kv_bytes=max_kv_bytes
+    )
+    assert padded_bl.num_blocks == target_capacity
+    assert padded_bl.kv_cache_tensors[0] is host_tensor
+    assert padded_bl.kv_cache_tensors[1].size == target_capacity * bytes_per_block
+    assert (
+        padded_bl.kv_cache_tensors[1].block_stride
+        == config_bl.kv_cache_tensors[1].block_stride
+    )
+
+    # Non-block-compact `LHBNC` scales head/layer strides proportionally, and
+    # `BHLNC` expands `size` and `num_blocks` as a block-outermost layout.
+    config_lh, _ = _make_config(KVCacheLayout.LHBNC, num_blocks=4)
+    padded_lh = pad_kv_cache_segments(
+        config_lh, KVCacheLayout.LHBNC, granule, max_kv_bytes=max_kv_bytes
+    )
+    assert padded_lh.num_blocks == target_capacity
+    assert (
+        padded_lh.kv_cache_tensors[0].layer_stride
+        == (config_lh.kv_cache_tensors[0].layer_stride // 4) * target_capacity
+    )
+    assert padded_lh.kv_cache_tensors[0].size == target_capacity * bytes_per_block
+
+    config_bh, _ = _make_config(KVCacheLayout.BHLNC, num_blocks=4)
+    padded_bh = pad_kv_cache_segments(
+        config_bh, KVCacheLayout.BHLNC, granule, max_kv_bytes=max_kv_bytes
+    )
+    assert padded_bh.num_blocks == target_capacity
+    assert padded_bh.kv_cache_tensors[0].size == target_capacity * bytes_per_block
+    assert (
+        padded_bh.kv_cache_tensors[0].block_stride
+        == config_bh.kv_cache_tensors[0].block_stride
+    )
+
+    # Capacity never exceeds the int32 block-table index limit.
+    capped = pad_kv_cache_segments(
+        config_bl,
+        KVCacheLayout.BLNHC,
+        granule,
+        max_kv_bytes=((1 << 32) * bytes_per_block),
+    )
+    assert capped.num_blocks == (1 << 31) - 1
+
+
+@pytest.mark.parametrize("layout", [KVCacheLayout.LHBNC, KVCacheLayout.BHLNC])
+def test_non_compact_extend_slices_views_for_block_copies(monkeypatch, layout):
+    """When non-block-compact layouts (`LHBNC`, `BHLNC`) reserve more VA blocks
+    than startup commits, `extend_kv_cache` slices per-layer views to the
+    committed block count while preserving inner strides so
+    `copy_kv_cache_blocks_inplace` divides cleanly and copies every segment."""
+    from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+    from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
+
+    capacity_blocks = 13
+    committed_blocks = 5
+    config, spec = _make_config(layout, num_blocks=4)
+    bytes_per_block = NUM_LAYERS * spec.page_size_bytes
+    padded = pad_kv_cache_segments(
+        config,
+        layout,
+        2 << 20,
+        max_kv_bytes=capacity_blocks * bytes_per_block,
+    )
+    assert padded.num_blocks == capacity_blocks
+    device = torch.device("cpu")
+    views = allocate_kv_cache(padded, device, layout)
+    monkeypatch.setattr(
+        extensible_kv_cache,
+        "ensure_kv_transfer_initialized",
+        lambda vllm_config, kv_cache_config: None,
+    )
+    monkeypatch.setattr(extensible_kv_cache, "has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(
+        extensible_kv_cache, "get_kv_connector", lambda *args, **kwargs: None
+    )
+    bound: dict[str, torch.Tensor] = {}
+    forward_context = {
+        name: SimpleNamespace(bind_kv_cache=lambda kv, n=name: bound.__setitem__(n, kv))
+        for name in views
+    }
+    aux_num_blocks: list[int] = []
+    runner = SimpleNamespace(
+        extensible_kv_cache=SimpleNamespace(
+            bytes_per_block=bytes_per_block,
+            committed_kv_cache_tensors=lambda cfg, lay, n: [],
+            commit=lambda n, **kwargs: None,
+            num_committed_blocks=committed_blocks,
+            warmup_committable_blocks=capacity_blocks,
+            physical_bytes=0,
+            committed_memory=lambda mem: mem,
+            committed_views=lambda cfg, lay, sizes: None,
+        ),
+        kv_cache_config=copy.copy(padded),
+        cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: layout),
+        vllm_config=SimpleNamespace(
+            kv_transfer_config=None,
+            attention_config=SimpleNamespace(hisparse_config=None),
+            model_config=SimpleNamespace(),
+        ),
+        compilation_config=SimpleNamespace(
+            static_forward_context=forward_context,
+            cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: False),
+        ),
+        kernel_block_sizes=None,
+        attn_groups=[],
+        speculator=None,
+        device=device,
+        output_copy_stream=None,
+        kv_caches_by_layer=views,
+        kv_caches=list(views.values()),
+        aux_output_connector=SimpleNamespace(
+            initialize_output_storage=lambda cfg: aux_num_blocks.append(cfg.num_blocks)
+        ),
+    )
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.attn_utils.get_shared_kv_cache_layers", lambda cfg: {}
+    )
+    extensible_kv_cache.extend_kv_cache(runner, padded, committed_blocks)
+    assert runner.extensible_kv_cache.warmup_committable_blocks == committed_blocks
+    assert aux_num_blocks == [committed_blocks]
+    assert all(v.shape[0] == committed_blocks for v in runner.kv_caches)
+    assert set(bound) == set(views)
+    for i, view in enumerate(runner.kv_caches):
+        view[1].fill_(float(i + 1))
+    copy_kv_cache_blocks_inplace(
+        runner.kv_caches,
+        runner.kv_cache_config.num_blocks,
+        [KVCacheBlockCopy(1, 3)],
+    )
+    for i, view in enumerate(runner.kv_caches):
+        assert torch.all(view[3] == float(i + 1))
+
+
+def test_extend_kv_cache_rejects_mamba_shortfall_with_full_cudagraphs(monkeypatch):
+    """When post-warmup committed blocks fall below `max_num_reqs`, hybrid Mamba
+    models with full CUDA graphs fail cleanly instead of indexing unmapped
+    pages (#34094)."""
+    monkeypatch.setattr(
+        extensible_kv_cache,
+        "ensure_kv_transfer_initialized",
+        lambda vllm_config, kv_cache_config: None,
+    )
+    monkeypatch.setattr(extensible_kv_cache, "has_kv_transfer_group", lambda: False)
+    runner = SimpleNamespace(
+        extensible_kv_cache=SimpleNamespace(
+            committed_kv_cache_tensors=lambda cfg, lay, n: [],
+            commit=lambda n, **kwargs: None,
+            num_committed_blocks=8,
+        ),
+        kv_cache_config=SimpleNamespace(num_blocks=64, has_mamba_layers=True),
+        cache_config=SimpleNamespace(
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC
+        ),
+        vllm_config=SimpleNamespace(kv_transfer_config=None),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: True)
+        ),
+        max_num_reqs=16,
+    )
+    with pytest.raises(ValueError, match="exceeds available Mamba cache blocks"):
+        extensible_kv_cache.extend_kv_cache(
+            runner, SimpleNamespace(num_blocks=64, kv_cache_tensors=[]), 8
+        )
+
+
 def _layout_of_segments(worker):
     kv_cache = worker.model_runner.extensible_kv_cache
     granule = kv_cache.buffer.granularity
@@ -1148,3 +1352,156 @@ def test_drafter_capture_writes_kv_only_to_the_null_block(
         speculative_config={"method": "mtp", "num_speculative_tokens": 3},
     ) as runner:
         runner.generate_greedy(["The capital of France is"], max_tokens=16)
+
+
+@requires_vmm_device
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.BLNHC])
+def test_va_ceiling_allows_commit_past_startup_size(vmm, layout):
+    """Decoupling `max_kv_bytes` from the startup planned `num_blocks` reserves
+    larger VA segments so commits can grow past startup capacity in place."""
+    granule = _granule(layout)
+    initial_blocks = 4
+    grown_blocks = 16
+    config, spec = _make_config(layout, num_blocks=initial_blocks)
+    bytes_per_block = NUM_LAYERS * spec.page_size_bytes
+    reserved_config = pad_kv_cache_segments(
+        config,
+        layout,
+        granule,
+        max_kv_bytes=grown_blocks * bytes_per_block,
+    )
+    kv_cache = ExtensibleKVCache(reserved_config, DEVICE, layout)
+    try:
+        assert kv_cache.capacity_blocks == grown_blocks
+        assert kv_cache.max_kv_bytes == grown_blocks * bytes_per_block
+        base_ptr = kv_cache.buffer.base_ptr
+        views = allocate_kv_cache(
+            reserved_config, DEVICE, layout, allocate=kv_cache.allocate
+        )
+        kv_cache.commit(initial_blocks)
+        assert kv_cache.num_committed_blocks == initial_blocks
+        for idx, view in enumerate(views.values()):
+            view[:initial_blocks].fill_(float(idx + 1))
+        torch.accelerator.synchronize()
+
+        kv_cache.commit(grown_blocks)
+        assert kv_cache.num_committed_blocks == grown_blocks
+        assert kv_cache.buffer.base_ptr == base_ptr
+        for idx, view in enumerate(views.values()):
+            assert torch.all(view[:initial_blocks] == float(idx + 1))
+            assert torch.count_nonzero(view[initial_blocks:grown_blocks]) == 0
+    finally:
+        kv_cache.free()
+
+
+def _inspect_and_grow_extensible_kv_cache(worker):
+    kv_cache = worker.model_runner.extensible_kv_cache
+    assert kv_cache is not None
+    base_ptr = kv_cache.buffer.base_ptr
+    committed_before = kv_cache.num_committed_blocks
+    capacity_blocks = kv_cache.capacity_blocks
+    bytes_per_block = kv_cache.bytes_per_block
+    max_kv_bytes = kv_cache.max_kv_bytes
+    reserved_headroom_bytes = kv_cache.reserved_headroom_bytes
+    grown_target = min(committed_before + 32, capacity_blocks)
+    kv_cache.commit(grown_target)
+    stride = kv_cache.segment_strides[0]
+    tail = kv_cache.buffer.segment_view(0)[
+        committed_before * stride : grown_target * stride
+    ]
+    tail_zeroed = int(torch.count_nonzero(tail).item()) == 0
+    tail.fill_(7)
+    tail_writable = bool(torch.all(tail == 7).item())
+    tail.zero_()
+    return (
+        committed_before,
+        kv_cache.num_committed_blocks,
+        capacity_blocks,
+        bytes_per_block,
+        max_kv_bytes,
+        reserved_headroom_bytes,
+        base_ptr == kv_cache.buffer.base_ptr,
+        tail_zeroed and tail_writable,
+    )
+
+
+@requires_vmm_device
+@pytest.mark.parametrize(
+    "sizing_kwargs",
+    [
+        dict(num_gpu_blocks_override=64),
+        dict(kv_cache_memory_bytes=256 << 20),
+        dict(gpu_memory_utilization=0.30),
+    ],
+    ids=["blocks_override", "memory_bytes", "low_gmu"],
+)
+def test_engine_decouples_va_ceiling_from_startup_commit(
+    vmm, vllm_runner, enable_pickle, monkeypatch, sizing_kwargs
+):
+    """Manual KV sizes (`num_gpu_blocks_override`, `kv_cache_memory_bytes`) and
+    low `gpu_memory_utilization` keep `ExtensibleKVCache` enabled by default,
+    bound warmup commits to the startup budget, reserve device-wide VA capacity,
+    and allow growing past the startup watermark with a stable base pointer and
+    no CUDA graph recapture."""
+    from vllm.v1.worker import gpu_worker
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    warmup_observations: list[tuple[int, int]] = []
+    orig_warmup_kernels = gpu_worker.warmup_kernels
+
+    def recording_warmup_kernels(model_runner, *args):
+        orig_warmup_kernels(model_runner, *args)
+        kv_cache = model_runner.extensible_kv_cache
+        assert kv_cache is not None
+        warmup_observations.append(
+            (kv_cache.warmup_committable_blocks, kv_cache.num_committed_blocks)
+        )
+
+    monkeypatch.setattr(gpu_worker, "warmup_kernels", recording_warmup_kernels)
+    prompts = ["The capital of France is", "One, two, three,"]
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        max_model_len=256,
+        max_num_seqs=8,
+        # Exercise warmup_kernels across manual and measured sizing alike
+        # (VllmRunner disables JIT warmup by default).
+        kernel_config={"enable_jit_warmup": True},
+        **sizing_kwargs,
+    ) as runner:
+        cache_config = runner.llm.llm_engine.vllm_config.cache_config
+        assert cache_config.enable_extensible_kv_cache is True
+        expected_blocks = cache_config.num_gpu_blocks
+        assert expected_blocks is not None
+        if "num_gpu_blocks_override" in sizing_kwargs:
+            assert expected_blocks == sizing_kwargs["num_gpu_blocks_override"]
+        baseline = runner.generate_greedy(prompts, max_tokens=16)
+        (
+            (
+                committed_before,
+                committed_after,
+                capacity_blocks,
+                bytes_per_block,
+                max_kv_bytes,
+                reserved_headroom_bytes,
+                base_ptr_stable,
+                tail_ok,
+            ),
+        ) = runner.llm.collective_rpc(_inspect_and_grow_extensible_kv_cache)
+        after_grow = runner.generate_greedy(prompts, max_tokens=16)
+
+    assert len(warmup_observations) == 1
+    warmup_cap_during_warmup, committed_during_warmup = warmup_observations[0]
+    if "gpu_memory_utilization" in sizing_kwargs:
+        assert warmup_cap_during_warmup < capacity_blocks
+    else:
+        assert warmup_cap_during_warmup <= expected_blocks
+    assert committed_during_warmup <= warmup_cap_during_warmup
+    assert committed_before == expected_blocks
+    assert capacity_blocks > committed_before
+    assert committed_after == committed_before + 32
+    assert max_kv_bytes == capacity_blocks * bytes_per_block
+    assert max_kv_bytes > committed_before * bytes_per_block
+    assert reserved_headroom_bytes > 0
+    assert base_ptr_stable
+    assert tail_ok
+    assert after_grow == baseline

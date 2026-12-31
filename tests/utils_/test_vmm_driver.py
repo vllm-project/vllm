@@ -286,3 +286,88 @@ def test_extensible_tensor_accelerator_device(monkeypatch):
     monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: None)
     with pytest.raises(ValueError, match="accelerator"):
         ExtensibleTensor(4096, device="cpu")
+
+
+def test_set_device_memory_fraction_uses_platform_hook(monkeypatch):
+    """`ExtensibleKVCache.set_torch_memory_limit` delegates through
+    `Platform.set_device_memory_fraction()`, allowing out-of-tree platforms to
+    override allocator capping without exposing `set_per_process_memory_fraction`
+    on a torch device module."""
+    from types import SimpleNamespace
+
+    from vllm.platforms.interface import Platform, PlatformEnum
+    from vllm.v1.worker import extensible_kv_cache
+    from vllm.v1.worker.extensible_kv_cache import ExtensibleKVCache
+
+    calls: list[tuple[float, torch.device | None]] = []
+
+    class _CustomFractionPlatform(Platform):
+        _enum = PlatformEnum.OOT
+        device_name = "custom"
+        device_type = "custom"
+
+        @classmethod
+        def set_device_memory_fraction(
+            cls, fraction: float, device: torch.device | None = None
+        ) -> None:
+            calls.append((fraction, device))
+
+    dev = torch.device("cpu")
+    monkeypatch.setattr(
+        extensible_kv_cache, "current_platform", _CustomFractionPlatform()
+    )
+    monkeypatch.setattr(
+        torch.accelerator, "get_memory_info", lambda *args: (0, 100 << 30)
+    )
+    kv_cache = object.__new__(ExtensibleKVCache)
+    kv_cache.buffer = SimpleNamespace(device=dev, free=lambda: None)
+    kv_cache.num_committed_blocks = 2
+    kv_cache.set_torch_memory_limit(40 << 30)
+    kv_cache.free()
+    assert calls == [(0.4, dev), (1.0, dev)]
+    assert kv_cache.torch_memory_limit is None
+
+
+def test_set_expandable_segments_unless_env_set(monkeypatch):
+    """Runtime allocator toggling flips `expandable_segments`, empties the
+    cache before turning it off, and leaves user env pins untouched."""
+    from vllm.device_allocator import alloc_conf
+
+    for name in alloc_conf.ALLOC_CONF_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+
+    events: list[str] = []
+    state = {"expandable": False, "conf": "max_split_size_mb:64"}
+    monkeypatch.setattr(
+        alloc_conf, "expandable_segments_enabled", lambda: state["expandable"]
+    )
+    monkeypatch.setattr(alloc_conf, "current_alloc_conf", lambda: state["conf"])
+    monkeypatch.setattr(
+        alloc_conf.torch.accelerator,
+        "empty_cache",
+        lambda: events.append("empty_cache"),
+    )
+
+    def fake_set_alloc_conf(conf: str) -> None:
+        state["conf"] = conf
+        state["expandable"] = alloc_conf.conf_flag_enabled(
+            conf, alloc_conf.EXPANDABLE_SEGMENTS
+        )
+        events.append(f"set:{conf}")
+
+    monkeypatch.setattr(alloc_conf, "set_alloc_conf", fake_set_alloc_conf)
+
+    alloc_conf.set_expandable_segments_unless_env_set(True)
+    assert events == ["set:max_split_size_mb:64,expandable_segments:True"]
+
+    events.clear()
+    alloc_conf.set_expandable_segments_unless_env_set(False)
+    assert events == [
+        "empty_cache",
+        "set:max_split_size_mb:64,expandable_segments:False",
+    ]
+
+    events.clear()
+    monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:False")
+    alloc_conf.set_expandable_segments_unless_env_set(True)
+    assert events == []
