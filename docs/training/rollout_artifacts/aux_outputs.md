@@ -182,7 +182,7 @@ MoE models whose routers the capture binds run with the default configuration; D
 | A span cached but never computed | A request preempted in the same schedule that allocated and cached blocks for it (base vLLM keeps them cached with no KV) | A later request that hits them lists keys nobody wrote and is masked. | Avoid preemption, as above. |
 | Rows computed over KV that failed to load | Under `recompute`, or under `fail` for a request preempted or aborted with a step in flight before the failure was reported (asynchronous scheduling) | Objects of those positions can be written and listed, or a listing can name a key nobody writes (masked). | Keep the default `fail` policy. |
 
-Not supported: prefix replay and pipeline parallelism (refused at startup); prefill/decode disaggregation, LMCache, LMCache-MP and HF3FS (not checked at startup); and, with `object_key_prefix` set, listings on the OpenAI routes, which return none (the Rust frontend does not reject `n > 1`).
+Not supported: prefix replay, pipeline parallelism, and with `PCP > 1`, `hidden_states`/`topk_logprobs` fields or `external_launcher` (refused at startup; `routed_experts` alone supports `PCP > 1`); prefill/decode disaggregation, LMCache, LMCache-MP and HF3FS (not checked at startup); and, with `object_key_prefix` set, listings on the OpenAI routes, which return none (the Rust frontend does not reject `n > 1`).
 
 Collection windows are configured through Python `SamplingParams`; this change
 does not add OpenAI HTTP window parameters.

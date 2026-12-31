@@ -128,7 +128,11 @@ def _swa_metadata(attn):
 
 def has_prefills(attn) -> bool:
     metadata = _swa_metadata(attn)
-    return metadata is not None and metadata.num_prefills > 0
+    if metadata is None or metadata.num_prefills <= 0:
+        return False
+    num_tokens = metadata.num_decode_tokens + metadata.num_prefill_tokens
+    world = get_tensor_model_parallel_world_size()
+    return cdiv(num_tokens, world) * (world - 1) < num_tokens
 
 
 def _token_shard(
@@ -264,7 +268,7 @@ def _indexer_prefill_metadata(attn, attn_metadata=None):
 def _has_indexer_sp_split(attn) -> bool:
     prefill = _indexer_prefill_metadata(attn)
     split = getattr(prefill, "shardq_split", None)
-    return split is not None and split.sequence_parallel
+    return split is not None and split.q_proj_pcp
 
 
 def _gather_shardq_topk(attn, attn_metadata, num_tokens: int) -> None:
@@ -275,7 +279,7 @@ def _gather_shardq_topk(attn, attn_metadata, num_tokens: int) -> None:
     topk_buffer = attn.topk_indices_buffer
     topk_tokens = attn.indexer.topk_tokens
     group = get_tp_group()
-    if split.sequence_parallel:
+    if split.q_proj_pcp:
         rows_per_rank = cdiv(num_tokens, group.world_size)
         own_len = int(split.num_tokens_per_rank[group.rank_in_group])
         own = topk_buffer.new_full((rows_per_rank, topk_tokens), -1)
@@ -285,7 +289,7 @@ def _gather_shardq_topk(attn, attn_metadata, num_tokens: int) -> None:
         topk_buffer[:num_tokens, :topk_tokens] = gathered[:num_tokens]
         return
     start = split.num_decode_tokens
-    sizes = split.num_tokens_per_rank.tolist()
+    sizes = list(split.num_tokens_per_rank)
     local = topk_buffer[start : start + sizes[group.rank_in_group], :topk_tokens]
     gathered = group.all_gatherv(local.contiguous(), dim=0, sizes=sizes)
     if (rows := prefill.shardq_rows) is None:
