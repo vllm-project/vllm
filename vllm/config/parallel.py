@@ -1003,20 +1003,18 @@ class ParallelConfig:
         group_sizes = self.decode_context_parallel_group_sizes.values()
         return max(self.decode_context_parallel_size, max(group_sizes, default=1))
 
+    def _vocab_dp_size(self, group: ParallelGroup) -> int:
+        shards = self.tensor_parallel_group_sizes.get(group, self.tensor_parallel_size)
+        replica_size = self.tensor_parallel_size * self.prefill_context_parallel_size
+        return max(1, shards // replica_size)
+
     @property
     def embedding_dp_size(self) -> int:
-        """Number of DP ranks exchanging token IDs for an embedding."""
-        size = self.tensor_parallel_group_sizes.get(ParallelGroup.EMBED_TOKENS, 1)
-        return max(
-            1, size // (self.tensor_parallel_size * self.prefill_context_parallel_size)
-        )
+        return self._vocab_dp_size(ParallelGroup.EMBED_TOKENS)
 
     @property
     def lm_head_dp_size(self) -> int:
-        """Number of DP ranks sharing each LM head vocabulary shard block."""
-        lm_head_tp = self.tensor_parallel_group_sizes.get(ParallelGroup.LM_HEAD, 1)
-        pcp_tp = self.tensor_parallel_size * self.prefill_context_parallel_size
-        return max(1, lm_head_tp // pcp_tp)
+        return self._vocab_dp_size(ParallelGroup.LM_HEAD)
 
     @property
     def has_cross_dp_tp(self) -> bool:

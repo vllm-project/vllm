@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import weakref
 from collections.abc import Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from itertools import count
 from math import lcm
+from weakref import WeakValueDictionary
 
 import torch
 import torch.nn.functional as F
@@ -24,12 +25,12 @@ from vllm.distributed import (
     GroupCoordinator,
     divide,
     get_dp_group,
-    get_dp_subgroup,
-    get_pcp_tp_group,
+    get_embedding_token_group,
+    get_lm_head_groups,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
-    get_token_group,
     get_tp_group,
+    get_tp_group_override,
     peek_tp_group_for_parallel_group,
     tensor_model_parallel_all_reduce,
 )
@@ -62,8 +63,8 @@ _EMBED_NAMES = frozenset(
     {"embed_tokens", "wte", "word_embeddings", "embedding", "tok_embeddings"}
 )
 _LMHEAD_NAMES = frozenset({"lm_head", "output", "embed_out", "head"})
-_EMBED_LAYER_COUNTER = 0
-_EMBED_LAYERS: dict[str, weakref.ReferenceType["VocabParallelEmbedding"]] = {}
+_EMBED_LAYER_COUNTER = count()
+_EMBED_LAYERS = WeakValueDictionary[str, "VocabParallelEmbedding"]()
 _step_embedding_capacity: ContextVar[int | None] = ContextVar(
     "step_embedding_capacity", default=None
 )
@@ -81,14 +82,20 @@ def embedding_step_capacity_context(capacity: int | None):
 
 def _resolve_vocab_parallel_group(
     *,
-    is_lm_head: bool,
+    group: ParallelGroup,
     org_vocab_size: int,
     prefix: str,
     config: VllmConfig,
-) -> ParallelGroup | None:
+) -> GroupCoordinator | None:
+    if group not in config.parallel_config.tensor_parallel_group_sizes:
+        return None
+
     from vllm.compilation.backends import model_tag
 
-    parts = prefix.split(".") if prefix else []
+    parts = prefix.split(".")
+    names = _LMHEAD_NAMES if group is ParallelGroup.LM_HEAD else _EMBED_NAMES
+    if parts[-1] and parts[-1] not in names:
+        return None
     # Draft constructors can see the target config and use the same prefixes.
     # They keep their native shards. Drafters sharing the target install the
     # target modules (and their groups) after loading.
@@ -99,17 +106,13 @@ def _resolve_vocab_parallel_group(
         "dspark_head",
     ):
         return None
-    if config.model_config is not None:
-        hf_vocab = getattr(config.model_config.hf_text_config, "vocab_size", None)
-        valid_vocabs = {config.model_config.get_vocab_size()}
-        if hf_vocab is not None:
-            valid_vocabs.add(hf_vocab)
-        if org_vocab_size not in valid_vocabs:
-            return None
-    leaf = parts[-1] if parts else ""
-    if is_lm_head:
-        return ParallelGroup.LM_HEAD if (not leaf or leaf in _LMHEAD_NAMES) else None
-    return ParallelGroup.EMBED_TOKENS if (not leaf or leaf in _EMBED_NAMES) else None
+    model = config.model_config
+    if model is not None and org_vocab_size not in (
+        model.get_vocab_size(),
+        getattr(model.hf_text_config, "vocab_size", None),
+    ):
+        return None
+    return get_tp_group_override(group)
 
 
 class UnquantizedEmbeddingMethod(QuantizeMethodBase):
@@ -354,87 +357,61 @@ class VocabParallelEmbedding(PluggableLayer):
         self.lmhead_max_rows: int = 1
         self._embed_op_key: str | None = None
 
-        vllm_config = get_current_vllm_config_or_none()
-        pc = getattr(vllm_config, "parallel_config", None)
-        group_sizes = getattr(pc, "tensor_parallel_group_sizes", None)
-        resolved_org_vocab = org_num_embeddings or num_embeddings
-        if (
-            parallel_group is None
-            and not disable_tp
-            and vllm_config is not None
-            and pc is not None
-            and group_sizes
-        ):
-            vocab_group = _resolve_vocab_parallel_group(
-                is_lm_head=isinstance(self, ParallelLMHead),
-                org_vocab_size=resolved_org_vocab,
+        config = get_current_vllm_config_or_none()
+        if parallel_group is None and not disable_tp and config is not None:
+            is_head = isinstance(self, ParallelLMHead)
+            group = ParallelGroup.LM_HEAD if is_head else ParallelGroup.EMBED_TOKENS
+            parallel_group = _resolve_vocab_parallel_group(
+                group=group,
+                org_vocab_size=org_num_embeddings or num_embeddings,
                 prefix=prefix,
-                config=vllm_config,
+                config=config,
             )
-            if (
-                vocab_group is not None
-                and vocab_group in group_sizes
-                and peek_tp_group_for_parallel_group(vocab_group) is not None
-            ):
+            if parallel_group is not None:
                 self.use_vocab_group = True
-                parallel_group = get_tp_group(vocab_group)
-                padding_size = lcm(padding_size, parallel_group.world_size)
-                if quant_config is not None or vllm_config.quant_config is not None:
+                size = parallel_group.world_size
+                padding_size = lcm(padding_size, size)
+                if quant_config is not None or config.quant_config is not None:
                     from vllm.model_executor.layers.quantization.online.lm_head import (
                         lm_head_padding_size,
                     )
 
-                    padding_size = lcm(
-                        padding_size, lm_head_padding_size(parallel_group.world_size)
-                    )
-                pcp_tp = pc.tensor_parallel_size * pc.prefill_context_parallel_size
-                # Upper bound for calls outside a synchronized step.
-                decode_q = 1 + vllm_config.num_speculative_tokens
+                    padding_size = lcm(padding_size, lm_head_padding_size(size))
+                # Upper bounds for calls outside a synchronized step.
+                scheduler = config.scheduler_config
                 self.lmhead_max_rows = max(
-                    1, vllm_config.scheduler_config.max_num_seqs * decode_q
+                    1, scheduler.max_num_seqs * (1 + config.num_speculative_tokens)
                 )
-                if vocab_group is ParallelGroup.EMBED_TOKENS:
+                if not is_head:
                     if not reduce_results:
                         raise ValueError(
                             "tp.embed_tokens above tp_size requires "
                             "reduce_results=True."
                         )
-                    self.token_group = get_token_group(vocab_group)
-                    self.embed_dp_size = (
-                        parallel_group.world_size // pcp_tp
-                        if parallel_group.world_size > pcp_tp
-                        else 1
-                    )
-                    cg_max = (
-                        vllm_config.compilation_config.max_cudagraph_capture_size or 0
-                    )
-                    cg_sizes = vllm_config.compilation_config.cudagraph_capture_sizes
+                    self.token_group = get_embedding_token_group()
+                    self.embed_dp_size = config.parallel_config.embedding_dp_size
+                    cg = config.compilation_config
                     self.embed_max_tokens = max(
                         1,
-                        vllm_config.scheduler_config.max_num_batched_tokens,
-                        cg_max,
-                        max(cg_sizes) if cg_sizes else 0,
+                        scheduler.max_num_batched_tokens,
+                        cg.max_cudagraph_capture_size or 0,
+                        max(cg.cudagraph_capture_sizes or (0,)),
                     )
-                    global _EMBED_LAYER_COUNTER
-                    self._embed_op_key = f"vocab_embed:{_EMBED_LAYER_COUNTER}"
-                    _EMBED_LAYER_COUNTER += 1
-                    _EMBED_LAYERS[self._embed_op_key] = weakref.ref(self)
-                    lm_pg = peek_tp_group_for_parallel_group(ParallelGroup.LM_HEAD)
+                    self._embed_op_key = f"vocab_embed:{next(_EMBED_LAYER_COUNTER)}"
+                    _EMBED_LAYERS[self._embed_op_key] = self
+
+                # Matching layouts share a group. Only a tied embedding counts
+                # as a user of the head when no separate head was constructed.
+                head_group = peek_tp_group_for_parallel_group(ParallelGroup.LM_HEAD)
+                if head_group is parallel_group:
+                    self.dp_group, self.pcp_tp_group = get_lm_head_groups()
+                    model = config.model_config
                     if (
-                        lm_pg is not None
-                        and lm_pg.world_size == parallel_group.world_size
+                        not is_head
+                        and model is not None
+                        and getattr(model.hf_text_config, "tie_word_embeddings", False)
                     ):
-                        model = vllm_config.model_config
-                        if model is not None and getattr(
-                            model.hf_text_config, "tie_word_embeddings", False
-                        ):
-                            # Tied models can use this embedding directly for logits.
-                            get_tp_group(ParallelGroup.LM_HEAD)
-                        self.dp_group = get_dp_subgroup(ParallelGroup.LM_HEAD)
-                        self.pcp_tp_group = get_pcp_tp_group()
-                else:
-                    self.dp_group = get_dp_subgroup(vocab_group)
-                    self.pcp_tp_group = get_pcp_tp_group()
+                        get_tp_group_override(ParallelGroup.LM_HEAD)
 
         # Keep the input dimensions.
         self.disable_tp = disable_tp
@@ -775,12 +752,16 @@ class VocabParallelEmbedding(PluggableLayer):
         return s
 
 
-def _embed_across_ranks(flat_input: torch.Tensor, layer_key: str) -> torch.Tensor:
-    """Embed `flat_input` with vocabulary sharded over `PCP` and `FG_DP` peers."""
-    layer_ref = _EMBED_LAYERS.get(layer_key)
-    layer = layer_ref() if layer_ref is not None else None
+def _get_embed_layer(layer_key: str) -> VocabParallelEmbedding:
+    layer = _EMBED_LAYERS.get(layer_key)
     if layer is None:
         raise RuntimeError(f"Embedding layer {layer_key} is no longer live.")
+    return layer
+
+
+def _embed_across_ranks(flat_input: torch.Tensor, layer_key: str) -> torch.Tensor:
+    """Embed `flat_input` with vocabulary sharded over `PCP` and `FG_DP` peers."""
+    layer = _get_embed_layer(layer_key)
     assert layer.token_group is not None
     assert layer.parallel_group is not None
 
@@ -823,10 +804,7 @@ def _embed_across_ranks(flat_input: torch.Tensor, layer_key: str) -> torch.Tenso
 
 
 def _embed_across_ranks_fake(flat_input: torch.Tensor, layer_key: str) -> torch.Tensor:
-    layer_ref = _EMBED_LAYERS.get(layer_key)
-    layer = layer_ref() if layer_ref is not None else None
-    if layer is None:
-        raise RuntimeError(f"Embedding layer {layer_key} is no longer live.")
+    layer = _get_embed_layer(layer_key)
     return torch.empty(
         (flat_input.shape[0], layer.embedding_dim),
         dtype=layer.params_dtype,

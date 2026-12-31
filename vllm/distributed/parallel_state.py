@@ -264,7 +264,7 @@ def all_to_all_single(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
     group = _groups[group_name]()
     if group is None:
         raise ValueError(f"Group {group_name} is destroyed.")
-    return group._all_to_all_single_out_place(tensor, None, None)
+    return group._all_to_all_single_out_place(tensor)
 
 
 def all_to_all_single_fake(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
@@ -873,35 +873,18 @@ class GroupCoordinator:
             raise ValueError("No device communicator found")
         return self.device_communicator.reduce_scatter(input_, dim)
 
-    def all_to_all_single(
-        self,
-        input_: torch.Tensor,
-        output_split_sizes: list[int] | None = None,
-        input_split_sizes: list[int] | None = None,
-    ) -> torch.Tensor:
+    def all_to_all_single(self, input_: torch.Tensor) -> torch.Tensor:
+        """Exchange equal-sized blocks along the first dimension."""
         if self.world_size == 1:
             return input_
-        if (
-            self.use_custom_op_call
-            and output_split_sizes is None
-            and input_split_sizes is None
-        ):
+        if self.use_custom_op_call:
             return torch.ops.vllm.all_to_all_single(input_, group_name=self.unique_name)
-        return self._all_to_all_single_out_place(
-            input_, output_split_sizes, input_split_sizes
-        )
+        return self._all_to_all_single_out_place(input_)
 
-    def _all_to_all_single_out_place(
-        self,
-        input_: torch.Tensor,
-        output_split_sizes: list[int] | None = None,
-        input_split_sizes: list[int] | None = None,
-    ) -> torch.Tensor:
+    def _all_to_all_single_out_place(self, input_: torch.Tensor) -> torch.Tensor:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.all_to_all_single(
-            input_, output_split_sizes, input_split_sizes
-        )
+        return self.device_communicator.all_to_all_single(input_)
 
     def gather(
         self, input_: torch.Tensor, dst: int = 0, dim: int = -1
@@ -1691,8 +1674,8 @@ _TP: GroupCoordinator | None = None
 # The TP and PCP groups of the parallelism groups sized unlike the model.
 _TP_BY_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
 _PCP_BY_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
-_TOKEN_GROUP_BY_PARALLEL_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
-_DP_BY_PARALLEL_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
+_EMBED_TOKEN_GROUP: GroupCoordinator | None = None
+_LM_HEAD_DP_GROUP: GroupCoordinator | None = None
 _PCP_TP_GROUP: GroupCoordinator | None = None
 # The (axis, group) pairs of the TP and PCP ones that a layer has asked for.
 _QUERIED_GROUPS: set[tuple[str, "ParallelGroup | None"]] = set()
@@ -1737,23 +1720,14 @@ def peek_tp_group_for_parallel_group(
     return _TP_BY_GROUP.get(parallel_group)
 
 
-def get_token_group(
-    parallel_group: "ParallelGroup | None",
-) -> GroupCoordinator | None:
-    """Return the token-sharded peer group (`PCP` x `FG_DP`) for `parallel_group`."""
-    return _TOKEN_GROUP_BY_PARALLEL_GROUP.get(parallel_group)
+def get_embedding_token_group() -> GroupCoordinator | None:
+    """Peers exchanging token IDs across PCP and the embedding's DP subgroup."""
+    return _EMBED_TOKEN_GROUP
 
 
-def get_dp_subgroup(
-    parallel_group: "ParallelGroup | None",
-) -> GroupCoordinator | None:
-    """Return the `FG_DP` subgroup for `parallel_group`, if it spans DP ranks."""
-    return _DP_BY_PARALLEL_GROUP.get(parallel_group)
-
-
-def get_pcp_tp_group() -> GroupCoordinator | None:
-    """Return the intra-DP `PCP x TP` group when cross-DP LM head sharding is active."""
-    return _PCP_TP_GROUP
+def get_lm_head_groups() -> tuple[GroupCoordinator | None, GroupCoordinator | None]:
+    """DP and PCP × TP peers returning logits to their owning replicas."""
+    return _LM_HEAD_DP_GROUP, _PCP_TP_GROUP
 
 
 def check_vocab_parallel_groups_used() -> None:
@@ -2672,52 +2646,41 @@ def initialize_model_parallel(
     # If no EP group needed, _EP remains None
     # If no EPLB group needed, _EPLB remains None
 
-    global _PCP_TP_GROUP
-    assert not _TOKEN_GROUP_BY_PARALLEL_GROUP
-    assert not _DP_BY_PARALLEL_GROUP
+    global _EMBED_TOKEN_GROUP, _LM_HEAD_DP_GROUP, _PCP_TP_GROUP
+    assert _EMBED_TOKEN_GROUP is None
+    assert _LM_HEAD_DP_GROUP is None
     assert _PCP_TP_GROUP is None
     if not enable_elastic_ep and parallel_config.tensor_parallel_group_sizes:
         from vllm.config.parallel import VOCAB_PARALLEL_GROUPS, ParallelGroup
 
         # ExternalDP x PP x DP x PCP x TP (strictly ascending global ranks).
         ordered_ranks = all_ranks.transpose(1, 2)
-        pcp_tp = prefill_context_model_parallel_size * tensor_model_parallel_size
-        # For a fixed PP stage, (stride, size) identifies the whole partition.
-        # Do not merge same-sized groups with different TP/PCP columns.
+        pcp_tp = prefill_context_model_parallel_size * tp
+        # Within a PP stage, equal sizes can still span different TP/PCP columns.
         groups: dict[tuple[int, int], GroupCoordinator] = {
-            (1, tensor_model_parallel_size): _TP,
-            (tensor_model_parallel_size, prefill_context_model_parallel_size): _PCP,
+            (1, tp): _TP,
+            (tp, prefill_context_model_parallel_size): _PCP,
             (pcp_tp, data_parallel_size): _DP,
         }
 
         def layer_group(stride: int, size: int, name: str) -> GroupCoordinator:
             key = stride, size
             if key not in groups:
-                ranks = (
-                    ordered_ranks.reshape(-1, size, stride)
-                    .transpose(1, 2)
-                    .reshape(-1, size)
-                )
+                ranks = ordered_ranks.reshape(-1, size, stride).transpose(1, 2)
                 groups[key] = init_group(name, ranks, size)
             return groups[key]
 
         # Process groups must be created in the same order on all ranks.
         for group in VOCAB_PARALLEL_GROUPS:
-            size = parallel_config.tensor_parallel_group_sizes.get(group, 1)
-            if size <= tensor_model_parallel_size:
+            size = parallel_config.tensor_parallel_group_sizes.get(group, tp)
+            if size <= tp:
                 continue
             _TP_BY_GROUP[group] = layer_group(1, size, f"tp.{group}")
             if group is ParallelGroup.EMBED_TOKENS:
-                _TOKEN_GROUP_BY_PARALLEL_GROUP[group] = layer_group(
-                    tensor_model_parallel_size,
-                    size // tensor_model_parallel_size,
-                    f"token.{group}",
-                )
-            if size > pcp_tp:
-                _DP_BY_PARALLEL_GROUP[group] = layer_group(
-                    pcp_tp, size // pcp_tp, f"dp.{group}"
-                )
-                if group is ParallelGroup.LM_HEAD and pcp_tp > 1:
+                _EMBED_TOKEN_GROUP = layer_group(tp, size // tp, "token.embed_tokens")
+            elif group is ParallelGroup.LM_HEAD and size > pcp_tp:
+                _LM_HEAD_DP_GROUP = layer_group(pcp_tp, size // pcp_tp, "dp.lm_head")
+                if pcp_tp > 1:
                     _PCP_TP_GROUP = layer_group(1, pcp_tp, "pcp_tp")
 
     logger.info_once(
@@ -2836,21 +2799,21 @@ def destroy_model_parallel():
         _ETP.destroy()
     _ETP = None
 
-    global _PCP_TP_GROUP, _PCP, _DP
-    # Token and DP subgroups may alias each other or a model-wide group.
-    extra_groups = {_PCP_TP_GROUP}
-    for groups in (
-        _TP_BY_GROUP,
-        _PCP_BY_GROUP,
-        _TOKEN_GROUP_BY_PARALLEL_GROUP,
-        _DP_BY_PARALLEL_GROUP,
-    ):
-        extra_groups.update(groups.values())
-        groups.clear()
+    global _PCP, _DP, _EMBED_TOKEN_GROUP, _LM_HEAD_DP_GROUP, _PCP_TP_GROUP
+    # Vocabulary groups can share a communicator with each other or the model.
+    extra_groups = {
+        *_TP_BY_GROUP.values(),
+        *_PCP_BY_GROUP.values(),
+        _EMBED_TOKEN_GROUP,
+        _LM_HEAD_DP_GROUP,
+        _PCP_TP_GROUP,
+    }
     for group in extra_groups:
         if group is not None and group not in (_TP, _PCP, _DP):
             group.destroy()
-    _PCP_TP_GROUP = None
+    _TP_BY_GROUP.clear()
+    _PCP_BY_GROUP.clear()
+    _EMBED_TOKEN_GROUP = _LM_HEAD_DP_GROUP = _PCP_TP_GROUP = None
     _QUERIED_GROUPS.clear()
 
     if _TP:

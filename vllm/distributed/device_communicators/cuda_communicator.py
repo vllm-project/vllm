@@ -907,37 +907,28 @@ class CudaCommunicator(DeviceCommunicatorBase):
     ) -> torch.Tensor:
         if self.world_size == 1:
             return input_
-        pynccl_comm = self.pynccl_comm
-        if pynccl_comm is None or pynccl_comm.disabled:
+        comm = self.pynccl_comm
+        if (
+            comm is None
+            or comm.disabled
+            or output_split_sizes is not None
+            or input_split_sizes is not None
+            or input_.shape[0] == 0
+        ):
             return super().all_to_all_single(
                 input_, output_split_sizes, input_split_sizes
             )
-        input_ = input_.contiguous()
-        if input_split_sizes is None:
-            if input_.shape[0] % self.world_size != 0:
-                raise ValueError(
-                    f"Input dim 0 ({input_.shape[0]}) must be divisible by "
-                    f"world_size ({self.world_size}) when input_split_sizes is None."
-                )
-            in_splits = [input_.shape[0] // self.world_size] * self.world_size
-        else:
-            in_splits = input_split_sizes
-        if output_split_sizes is None:
-            if input_.shape[0] % self.world_size != 0:
-                raise ValueError(
-                    f"Input dim 0 ({input_.shape[0]}) must be divisible by "
-                    f"world_size ({self.world_size}) when output_split_sizes is None."
-                )
-            out_splits = [input_.shape[0] // self.world_size] * self.world_size
-            output = torch.empty_like(input_)
-        else:
-            out_splits = output_split_sizes
-            output = torch.empty(
-                (sum(out_splits), *input_.shape[1:]),
-                dtype=input_.dtype,
-                device=input_.device,
+
+        rows, remainder = divmod(input_.shape[0], self.world_size)
+        if remainder:
+            raise ValueError(
+                f"Input dim 0 ({input_.shape[0]}) must be divisible by "
+                f"world_size ({self.world_size})."
             )
-        pynccl_comm.all_to_all_single(output, input_, out_splits, in_splits)
+        splits = [rows] * self.world_size
+        input_ = input_.contiguous()
+        output = torch.empty_like(input_)
+        comm.all_to_all_single(output, input_, splits, splits)
         return output
 
     def send(self, tensor: torch.Tensor, dst: int | None = None) -> None:
