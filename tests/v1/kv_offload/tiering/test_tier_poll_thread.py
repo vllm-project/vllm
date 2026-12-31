@@ -829,40 +829,6 @@ class _SubmitTier(_FakeTier):
         self.submitted.append(job_metadata)
 
 
-class _RefreshTier(_HitTier, _SubmitTier):
-    supports_lookup_refresh: ClassVar[bool] = True
-
-
-def test_lookup_refresh_skips_busy_steps_and_submits_without_polling():
-    key = OffloadKey(b"k")
-
-    class Parent(OffloadingParent):
-        def refresh_request(self, req_id):
-            assert req_id == _CTX.req_id
-            assert manager.lock.locked()
-            assert manager.lookup([key], _CTX)[0] is LookupResult.HIT_PENDING
-            assert manager.commit_hits([key], [16], _CTX) is not None
-
-    manager, tier = _make_manager(
-        threading.Lock(), tier_cls=_RefreshTier, offloading_parent=Parent()
-    )
-    refresh = tier.lookup_refresh
-    assert refresh is not None
-
-    try:
-        manager.on_new_request(_CTX)
-        with manager.lock:
-            refresh(lambda _: pytest.fail("drained during a step"))
-        polls_before_refresh = tier.polls
-        refresh(lambda ready: ready.add(_CTX.req_id))
-        assert [job.requested_keys for job in tier.submitted] == [[key]]
-        assert not manager._processed_jobs_this_step
-        assert tier.polls == polls_before_refresh
-    finally:
-        manager.shutdown()
-    refresh(lambda _: pytest.fail("drained after shutdown"))
-
-
 def test_scheduler_drain_defers_flush_to_step_end():
     """Scheduler-side retries queue promotions but leave submission to the
     step-end flush, which runs after unscheduled pins are released."""

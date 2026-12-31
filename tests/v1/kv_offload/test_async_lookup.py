@@ -55,26 +55,6 @@ class InMemoryLookupManager(AsyncLookupManager):
 
 
 class TestAsyncLookupManager:
-    def test_batch_refresh_only_collects_live_hits(self):
-        mgr = InMemoryLookupManager({_key(1), _key(2)})
-        callbacks = queue.SimpleQueue()
-        try:
-            mgr.lookup([_key(1)], _ctx("first"))
-            mgr.lookup([_key(1)], _ctx("shared"))
-            mgr.lookup([_key(2)], _ctx("stored"))
-            mgr.lookup([_key(3)], _ctx("miss"))
-            mgr.flush(callbacks.put)
-            drain = callbacks.get(timeout=5)
-            assert mgr.batch_lookup_calls == 3
-            mgr.cleanup("first")
-            mgr.mark_present([_key(2)])
-            ready: set[str] = set()
-            drain(ready)
-            assert ready == {"shared"}
-            assert mgr.lookup([_key(3)], _ctx("miss")) == [False]
-        finally:
-            mgr.shutdown()
-
     @pytest.mark.parametrize("fail_after", [0, 1])
     def test_iterator_failure_returns_misses_and_preserves_progress(self, fail_after):
         failing_key = _key(1 + fail_after)
@@ -511,8 +491,8 @@ class TestAsyncLookupManager:
                     released.wait(timeout=5)
                 return super().batch_lookup(keys)
 
-            def _cancel_pending(self):
-                super()._cancel_pending()
+            def reset(self):
+                super().reset()
                 released.set()
 
         mgr = PausedLookup()

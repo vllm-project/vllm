@@ -18,8 +18,6 @@ and boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
   not a budget to accept.
 - Hot path: no I/O, allocation, or blocking work on the scheduler thread or
   under the manager lock (ARCHITECTURE **Threads**).
-- Lookup completion is a hint, not a second owner of request state. Validate
-  generations and live waiters under the manager lock before refreshing.
 - No per-operation allocation on lookup paths; avoid redundant lookups, and
   build static tables at init. A later group can lower an earlier hit, so
   re-checking at the new length is not redundant.

@@ -13,19 +13,16 @@ There is no explicit lock.  During normal operation, the following ownership
 rules apply.  Once other manager callers have stopped, shutdown() can call
 reset() without holding the manager lock.
 
-* _lookup_state, _req_keys, and _lookup_batch are owned by whichever thread
-  holds the OffloadingManager lock.  lookup(), flush(), cleanup(), and reset()
-  access them directly.  That is usually the scheduler thread, but a tier reached
-  through ParentManager -- a peer lookup fanning out from another tier, say --
-  can arrive on the tiering manager's tier-poll thread instead.  Both hold
-  the manager lock, so the accesses stay serialized.
+* The OffloadingManager lock serializes access to _lookup_state, _req_keys,
+  _ready_requests, and _lookup_batch. Both the scheduler and the tier-poll
+  thread can look up keys, including through ParentManager fan-out.
 
 * _lookup_queue is written by the scheduler (flush → put_nowait, one item
   per step) and read by the background thread (get).  reset() also empties
   it under the manager lock.  queue.SimpleQueue is thread-safe.
 
-* _pending_results is written by the background thread (put) and drained
-  under the manager lock, including by an optional batch completion callback.
+* _pending_results is written by the background thread and drained under
+  the manager lock by the scheduler or the tier-poll thread.
 
 * _first_live_generation is written by reset() under the manager lock and
   read by the background thread without it.  A stale read only costs an
@@ -35,9 +32,10 @@ lookup() accumulates new keys in _lookup_batch without touching the queue.
 flush() is called once per step from the tier's on_schedule_end(), posting
 the entire batch as a single queue item so the background thread sees one
 batch per step.
-Results are drained at lookup or flush, or on a successful completion refresh.
-Shutdown cancels pending probes and joins the worker before clearing state
-that a refresh may still be using.
+Results are drained on the first lookup after each flush, at flush(), or
+by a tier serving completed probes between scheduler steps.
+Shutdown clears cached verdicts and pending probes before joining the worker,
+then drains and discards any remaining results.
 In-flight lookups with no remaining request references
 are retained until drained or reset, allowing new requests to share
 the same probe; a successful store drops such an orphan instead (see
@@ -48,7 +46,7 @@ import queue
 import threading
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, auto
 
@@ -56,9 +54,6 @@ from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 
 logger = init_logger(__name__)
-
-# The parent decides whether it can drain now, under its own lock.
-LookupRefresh = Callable[[Callable[[set[str]], None]], None]
 
 
 class LookupPhase(Enum):
@@ -103,6 +98,10 @@ class AsyncLookupManager(ABC):
         tier_type: str,
     ) -> None:
         self._tier_type = tier_type
+        # A tier may install a wakeup before submitting its first probe.
+        self.hits_ready: threading.Event | None = None
+        # A lookup or flush can drain another request's hit between polls.
+        self._ready_requests: set[str] = set()
 
         # key → LookupState; protected by the manager lock.
         self._lookup_state: dict[OffloadKey, LookupState] = {}
@@ -121,14 +120,13 @@ class AsyncLookupManager(ABC):
         # Scheduler → worker: one full step's batch per item.
         # None is used as a shutdown sentinel.
         self._lookup_queue: queue.SimpleQueue[
-            tuple[list[tuple[OffloadKey, str, int]], LookupRefresh | None] | None
+            list[tuple[OffloadKey, str, int]] | None
         ] = queue.SimpleQueue()
 
-        # Worker → scheduler: completed request-group result batches.
-        # Each item holds (key, generation) pairs and their hits, or a refresh
-        # error that must be raised on the scheduler thread.
+        # Worker → manager: completed request-group result batches.
+        # Each item is a list of (key, generation) pairs and the parallel hits.
         self._pending_results: queue.SimpleQueue[
-            tuple[list[tuple[OffloadKey, int]], list[bool]] | Exception
+            tuple[list[tuple[OffloadKey, int]], list[bool]]
         ] = queue.SimpleQueue()
         self._need_to_drain: bool = False
 
@@ -152,13 +150,13 @@ class AsyncLookupManager(ABC):
         ...
 
     # ------------------------------------------------------------------
-    # Scheduler-thread API
+    # Manager API
     # ------------------------------------------------------------------
 
     def lookup(
         self, keys: Sequence[OffloadKey], req_context: ReqContext
     ) -> list[bool | None]:
-        """Non-blocking lookup called from the scheduler thread.
+        """Non-blocking lookup under the manager lock.
 
         New keys join this step's probe batch; known keys return their
         cached verdict. The worker groups new keys by request ID without
@@ -188,15 +186,14 @@ class AsyncLookupManager(ABC):
             results.append(state.result)
         return results
 
-    def flush(self, refresh: LookupRefresh | None = None) -> None:
+    def flush(self) -> None:
         """Post this step's accumulated keys to the worker thread.
 
         Called once per step from on_schedule_end() after all lookup() calls
         are done. The worker receives the full batch and processes it during
         the model-execution window, maximising time available before the next
         step's drain_results(). Also drains completed lookups when there
-        are no new keys to submit. If provided, refresh runs once on the
-        worker after a batch with hits and may drain under the manager lock.
+        are no new keys to submit.
         """
         self.drain_results()
         self._need_to_drain = True
@@ -212,21 +209,24 @@ class AsyncLookupManager(ABC):
             state.phase = LookupPhase.IN_FLIGHT
             in_flight_batch.append(entry)
         if in_flight_batch:
-            self._lookup_queue.put((in_flight_batch, refresh))
+            self._lookup_queue.put(in_flight_batch)
 
-    def drain_results(self, ready: set[str] | None = None) -> None:
-        """Apply pending worker results to _lookup_state.
+    def take_ready_requests(self) -> Collection[str]:
+        """Return live requests with new hits since the previous poll."""
+        self.drain_results()
+        if not self._ready_requests:
+            return ()
+        ready = self._ready_requests
+        self._ready_requests = set()
+        return ready
 
-        Optionally collect live requests with newly resolved hits.
-        """
+    def drain_results(self) -> None:
+        """Apply pending worker results to _lookup_state."""
         while True:
             try:
-                item = self._pending_results.get_nowait()
+                entries, hits = self._pending_results.get_nowait()
             except queue.Empty:
                 break
-            if isinstance(item, Exception):
-                raise item
-            entries, hits = item
             # Checked here because an assertion in the worker thread would only
             # kill that thread and leave its lookups in flight forever.
             assert len(hits) == len(entries), (
@@ -251,8 +251,8 @@ class AsyncLookupManager(ABC):
                 )
                 state.result = result
                 state.phase = LookupPhase.RESOLVED
-                if result and ready is not None:
-                    ready.update(state.request_ids)
+                if result and self.hits_ready is not None:
+                    self._ready_requests.update(state.request_ids)
 
     def mark_miss(self, keys: Collection[OffloadKey]) -> None:
         """Force the cached verdict for `keys` to False after a failed load, so
@@ -260,7 +260,7 @@ class AsyncLookupManager(ABC):
         Keys with no cached entry are skipped, and so are keys whose entry is
         a newer probe still PENDING or IN_FLIGHT: its own result will land,
         and forcing it to RESOLVED here would trip the phase asserts in
-        flush() / drain_results() on the scheduler thread."""
+        flush() / drain_results()."""
         for key in keys:
             state = self._lookup_state.get(key)
             if state is not None and state.phase is LookupPhase.RESOLVED:
@@ -300,6 +300,7 @@ class AsyncLookupManager(ABC):
         Called from the tier's on_request_finished(). Uses the reverse
         index to visit only keys associated with this request.
         """
+        self._ready_requests.discard(req_id)
         for key in self._req_keys.pop(req_id, ()):
             state = self._lookup_state[key]
             state.request_ids.discard(req_id)
@@ -308,16 +309,11 @@ class AsyncLookupManager(ABC):
 
     def reset(self) -> None:
         """Discard cached and outstanding probes without waiting for the worker."""
-        self._cancel_pending()
-        self._clear_state()
-
-    def _clear_state(self) -> None:
+        # Keep generations increasing so late results cannot match new probes.
         self._lookup_state.clear()
         self._req_keys.clear()
+        self._ready_requests.clear()
         self._lookup_batch.clear()
-
-    def _cancel_pending(self) -> None:
-        # Keep generations increasing so late results cannot match new probes.
         self._first_live_generation = self._next_generation
         while True:
             try:
@@ -327,20 +323,10 @@ class AsyncLookupManager(ABC):
 
     def shutdown(self) -> None:
         """Discard pending probes and wait for the active lookup to finish."""
-        self._cancel_pending()
+        self.reset()
         self._lookup_queue.put(None)  # unblock _worker from _lookup_queue.get()
         self._thread.join()
-        # An active refresh may still have needed the request state until join.
-        self._clear_state()
-        while not self._pending_results.empty():
-            item = self._pending_results.get_nowait()
-            if isinstance(item, Exception):
-                # No scheduler remains to receive it. Finish tier teardown.
-                logger.error(
-                    "Unconsumed lookup refresh failure on %s",
-                    self._tier_type,
-                    exc_info=item,
-                )
+        self.drain_results()
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -351,18 +337,15 @@ class AsyncLookupManager(ABC):
             pending = self._lookup_queue.get()
             if pending is None:
                 break
-            self._process_batch(*pending)
+            self._process_batch(pending)
             # Drop the batch before blocking on the next queue read.
             del pending
 
-    def _process_batch(
-        self, pending: list[tuple[OffloadKey, str, int]], refresh: LookupRefresh | None
-    ) -> None:
+    def _process_batch(self, pending: list[tuple[OffloadKey, str, int]]) -> None:
         batches: dict[str, list[tuple[OffloadKey, int]]] = defaultdict(list)
         for key, req_id, generation in pending:
             batches[req_id].append((key, generation))
 
-        has_hit = False
         for entries in batches.values():
             # reset() clears _lookup_batch, so a batch never mixes generations
             # from before and after a reset. One entry represents the group.
@@ -383,13 +366,5 @@ class AsyncLookupManager(ABC):
             # Post each completed request group before processing the next
             # group. The lists are not modified after they are enqueued.
             self._pending_results.put((entries, hits))
-            if refresh is not None and not has_hit:
-                has_hit = any(hits)
-
-        # Never interrupt probes within a step to run a connector lookup.
-        if refresh is not None and has_hit:
-            try:
-                refresh(self.drain_results)
-            except Exception as exc:
-                # Surface invariant failures to the scheduler, not just the worker.
-                self._pending_results.put(exc)
+            if self.hits_ready is not None and any(hits):
+                self.hits_ready.set()
