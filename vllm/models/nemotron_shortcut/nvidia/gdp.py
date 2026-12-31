@@ -714,6 +714,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         self.g_clamp_value = getattr(config, "gdp_g_clamp_value", None)
         # -exp(A_log) for the prefill gates, set after every load.
         self.neg_exp_a: torch.Tensor | None = None
+        self.decay_limit: torch.Tensor | None = None
         self.norm = RMSNormGated(
             self.value_dim,
             eps=config.gdp_norm_eps,
@@ -915,15 +916,21 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         the dtype of `a`. Example: c = 5, A_log = 0, dt_bias = 0 gives
         `a <= 4.993` and `g = -softplus(4.993) = -5`.
         """
+        limit = self._decay_limit() if self.decay_limit is None else self.decay_limit
+        return torch.minimum(a.float(), limit).to(a.dtype)
+
+    def _decay_limit(self) -> torch.Tensor:
         assert self.g_clamp_value is not None
         softplus_bound = torch.expm1(self.g_clamp_value * torch.exp(-self.A_log))
         upper = torch.log(softplus_bound.clamp_min(torch.finfo(torch.float32).tiny))
-        return torch.minimum(a.float(), upper - self.dt_bias).to(a.dtype)
+        return upper - self.dt_bias
 
     def process_weights_after_loading(self) -> None:
         # Every load path ends here, kernel-format reloads included. The refill
         # keeps the tensor's address, so CUDA graphs read the new values.
         refill_derived(self, "neg_exp_a", -self.A_log.float().exp())
+        if self.g_clamp_value is not None:
+            refill_derived(self, "decay_limit", self._decay_limit())
 
     def _neg_exp_a(self) -> torch.Tensor:
         """-exp(A_log), computed once per load instead of once per step; a mixer
@@ -1794,9 +1801,11 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             )
             out.index_copy_(0, split.tokens_1, core_1)
         last_1 = last_1.contiguous()
-        # Final states of the rows without a checkpoint; the checkpointed rows'
-        # running slots are overwritten by phase 2.
-        if not (pdl and gdp_pdl.scatter_rows(ssm_state, state_indices, last_1)):
+        # If all rows continue in order, phase 2 can consume phase 1 directly.
+        all_rows = split.rows_2.numel() == state_indices.numel()
+        if not all_rows and not (
+            pdl and gdp_pdl.scatter_rows(ssm_state, state_indices, last_1)
+        ):
             ssm_state[state_indices] = last_1.to(ssm_state.dtype)
         # Publish each checkpoint: phase 1's state there and the conv window
         # before it. Skips rows without one and null slots.
@@ -1810,11 +1819,11 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         )
         # Pass B would read the checkpoint back from the cache, i.e. in the
         # cache dtype.
-        init_2 = (
-            gdp_pdl.gather_rows(last_1, split.rows_2)
-            if pdl and last_1.dtype == ssm_state.dtype
-            else None
-        )
+        init_2 = None
+        if all_rows:
+            init_2 = last_1.to(ssm_state.dtype)
+        elif pdl and last_1.dtype == ssm_state.dtype:
+            init_2 = gdp_pdl.gather_rows(last_1, split.rows_2)
         if init_2 is None:
             init_2 = last_1.index_select(0, split.rows_2).to(ssm_state.dtype)
         if fused is not None:
@@ -1854,7 +1863,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 None,
             )
             out.index_copy_(0, split.tokens_2, core_2)
-        if attn_metadata is not None:
+        if all_rows:
+            rows_2_slots = state_indices
+        elif attn_metadata is not None:
             # The checkpointed rows' slots: a step constant of the layer group.
             rows_2_slots = metadata_cached(
                 attn_metadata,
