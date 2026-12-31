@@ -628,7 +628,7 @@ def test_trust_request_mm_kwargs_opt_in_allows_overrides(mm_policy_renderer):
         mm_processor_kwargs={"use_audio_in_video": True},
         media_io_kwargs={"video": {"num_frames": 4}},
     )
-    assert mm_policy_renderer.validated_mm_params(request) == RawMMParams(
+    assert mm_policy_renderer.build_mm_params(request) == RawMMParams(
         mm_processor_kwargs={"use_audio_in_video": True},
         media_io_kwargs={"video": {"num_frames": 4}},
     )

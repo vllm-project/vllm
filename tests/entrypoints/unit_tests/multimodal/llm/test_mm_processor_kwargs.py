@@ -158,45 +158,41 @@ def test_run_completion_forwards_mm_processor_kwargs(
     )
 
 
-def test_add_completion_requests_forwards_mm_processor_kwargs(
+def test_add_completion_requests_reuses_batch_mm_params(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     llm = _make_mock_llm()
     mm_processor_kwargs = {"max_dynamic_patch": 4}
     sampling_params = SamplingParams(max_tokens=1)
 
-    _params_to_seq = Mock(return_value=[sampling_params])
-    monkeypatch.setattr(llm, "_params_to_seq", _params_to_seq)
-    _lora_request_to_seq = Mock(return_value=[None])
-    monkeypatch.setattr(llm, "_lora_request_to_seq", _lora_request_to_seq)
-    _priority_to_seq = Mock(return_value=[0])
-    monkeypatch.setattr(llm, "_priority_to_seq", _priority_to_seq)
-    _preprocess_cmpl_one = Mock(return_value={"prompt_token_ids": [1]})
-    monkeypatch.setattr(llm, "_preprocess_cmpl_one", _preprocess_cmpl_one)
+    preprocess = Mock(
+        side_effect=[[{"prompt_token_ids": [1]}], [{"prompt_token_ids": [2]}]]
+    )
+    monkeypatch.setattr(llm, "_preprocess_cmpl", preprocess)
 
     captured_prompts = []
 
     def fake_render_and_add_requests(*, prompts, **_kwargs):
         captured_prompts.extend(prompts)
-        return ["req-0"]
+        return ["req-0", "req-1"]
 
     _render_and_add_requests = Mock(side_effect=fake_render_and_add_requests)
     monkeypatch.setattr(llm, "_render_and_add_requests", _render_and_add_requests)
 
     request_ids = llm._add_completion_requests(
-        prompts=["prompt"],
+        prompts=["first", "second"],
         params=sampling_params,
         use_tqdm=False,
         mm_processor_kwargs=mm_processor_kwargs,
     )
 
-    assert request_ids == ["req-0"]
-    _preprocess_cmpl_one.assert_called_once_with(
-        "prompt",
-        None,
-        mm_processor_kwargs=mm_processor_kwargs,
+    assert request_ids == ["req-0", "req-1"]
+    first, second = preprocess.call_args_list
+    assert first.kwargs["mm_params"] == RawMMParams(
+        mm_processor_kwargs=mm_processor_kwargs
     )
-    assert captured_prompts == [{"prompt_token_ids": [1]}]
+    assert first.kwargs["mm_params"] is second.kwargs["mm_params"]
+    assert captured_prompts == [{"prompt_token_ids": [1]}, {"prompt_token_ids": [2]}]
 
 
 def test_preprocess_cmpl_applies_mm_processor_kwargs_to_renderer(
@@ -219,7 +215,7 @@ def test_preprocess_cmpl_applies_mm_processor_kwargs_to_renderer(
 
     outputs = llm._preprocess_cmpl(
         [prompt],
-        mm_processor_kwargs=mm_processor_kwargs,
+        mm_params=RawMMParams(mm_processor_kwargs=mm_processor_kwargs),
     )
 
     assert outputs == ["engine-input"]
@@ -257,7 +253,7 @@ def test_preprocess_cmpl_keeps_prompt_mm_processor_kwargs_when_no_override(
     renderer.render_cmpl.assert_called_once_with(
         [prompt],
         "tok-params",
-        mm_params=RawMMParams(),
+        mm_params=None,
     )
 
 

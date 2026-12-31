@@ -9,6 +9,7 @@ import vllm.envs as envs
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EmbedsPrompt, TextPrompt, TokensPrompt
 from vllm.logger import init_logger
+from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.import_utils import LazyLoader
 
@@ -129,6 +130,17 @@ class RawMMParams(_BaseMMParams):
         return cls(
             media_io_kwargs=getattr(request, "media_io_kwargs", None),
             mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
+        )
+
+    def resolve(
+        self,
+        default_media_io_kwargs: dict[str, dict[str, Any]] | None,
+    ) -> "MMParams":
+        return MMParams(
+            media_io_kwargs=merge_media_io_kwargs(
+                default_media_io_kwargs, self.media_io_kwargs
+            ),
+            mm_processor_kwargs=self.mm_processor_kwargs,
         )
 
 

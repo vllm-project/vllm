@@ -809,30 +809,42 @@ def _make_render_params_with_extras(
     )
 
 
-def _call_get_score_prompt_with_media_io(
-    processor: CrossEncoderIOProcessor,
-    media_io_kwargs: dict[str, dict[str, object]] | None,
-    *,
-    chat_template: str | None = None,
+@pytest.mark.parametrize("multimodal_reranker_processor", ["qwen3_vl"], indirect=True)
+@pytest.mark.parametrize("role", ["query", "document"])
+def test_bi_encoder_validates_video_audio_before_loading(
+    multimodal_reranker_processor, role
 ):
-    return processor.get_score_prompt(
-        "a",
-        "bc",
-        {},
-        chat_template=chat_template,
-        media_io_kwargs=media_io_kwargs,  # type: ignore[arg-type]
+    cross = multimodal_reranker_processor
+    processor = BiEncoderIOProcessor(
+        cross.vllm_config, cross.renderer, ChatTemplateConfig()
     )
+    video: ScoreContentPartParam = {
+        "type": "video_url",
+        "video_url": {"url": "data:video/mp4;base64,AA=="},
+    }
+    ctx = OfflineScoringInputsContext(
+        pooling_task="embed",
+        scoring_data=ScoringData(
+            data_1=[[video]] if role == "query" else ["query"],
+            data_2=[[video]] if role == "document" else ["document"],
+        ),
+        chat_template=None,
+        pooling_params=PoolingParams(task="embed"),
+        mm_processor_kwargs={"load_audio_from_video": True},
+    )
+    # Qwen3-VL accepts video but rejects audio before decoding the video.
+    with pytest.raises(VLLMValidationError) as exc:
+        processor.get_request_factory_offline(ctx)
+    assert exc.value.parameter == "audio"
 
 
-class TestCrossEncoderMediaIoKwargsFallback:
-    """`media_io_kwargs` reaches `parse_score_messages` on normal and fallback paths."""
-
-    def test_get_score_prompt_forwards_media_io_kwargs_on_template_fallback(
+class TestCrossEncoderMMParamsFallback:
+    def test_get_score_prompt_preserves_mm_params_on_template_fallback(
         self, llm_reranker_processor: CrossEncoderIOProcessor, monkeypatch
     ):
         from vllm.entrypoints.pooling.scoring import io_processor as score_io_mod
 
-        seen_kwargs: list[object] = []
+        seen_params: list[MMParams] = []
         orig_parse = score_io_mod.parse_score_messages
 
         def _spy_parse(
@@ -840,16 +852,16 @@ class TestCrossEncoderMediaIoKwargsFallback:
             data_2,
             model_config,
             content_format="string",
-            media_io_kwargs=None,
+            mm_params=None,
             mm_processor=None,
         ):
-            seen_kwargs.append(media_io_kwargs)
+            seen_params.append(mm_params)
             return orig_parse(
                 data_1,
                 data_2,
                 model_config,
                 content_format=content_format,
-                media_io_kwargs=media_io_kwargs,
+                mm_params=mm_params,
                 mm_processor=mm_processor,
             )
 
@@ -861,16 +873,15 @@ class TestCrossEncoderMediaIoKwargsFallback:
             score_io_mod, "safe_apply_chat_template", _raise_template_error
         )
 
-        media_kwargs = {"image": {"resize": [32, 32]}}
-        _call_get_score_prompt_with_media_io(
-            llm_reranker_processor,
-            media_kwargs,
-            chat_template="{{ messages }}",
+        params = MMParams(
+            media_io_kwargs={"image": {"resize": [32, 32]}},
+            mm_processor_kwargs={"load_audio_from_video": True},
+        )
+        llm_reranker_processor.get_score_prompt(
+            "a", "bc", {}, chat_template="{{ messages }}", mm_params=params
         )
 
-        assert len(seen_kwargs) == 2
-        assert seen_kwargs[0] == media_kwargs
-        assert seen_kwargs[1] == media_kwargs
+        assert seen_params == [params, params]
 
 
 class TestCrossEncoderRenderExtrasAndCacheFlags:
@@ -978,7 +989,7 @@ def _call_score_data_to_prompts(
         [data],
         role,
         processor.model_config,
-        media_io_kwargs=merged_media_io_kwargs,
+        mm_params=MMParams(media_io_kwargs=merged_media_io_kwargs),
     )
 
 

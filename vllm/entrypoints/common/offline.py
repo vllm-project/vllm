@@ -129,7 +129,8 @@ class OfflineInferenceMixin:
         self,
         prompts: Sequence[PromptType],
         tokenization_kwargs: dict[str, Any] | None = None,
-        mm_processor_kwargs: dict[str, Any] | None = None,
+        *,
+        mm_params: RawMMParams | None = None,
     ) -> Sequence[EngineInput]:
         """Convert prompt inputs from LLM APIs (other than [LLM.chat][]) into
         a format that can be passed to `_add_request`.
@@ -149,24 +150,7 @@ class OfflineInferenceMixin:
         tok_params = renderer.default_cmpl_tok_params.with_kwargs(
             **(tokenization_kwargs or {})
         )
-        return renderer.render_cmpl(
-            parsed_prompts,
-            tok_params,
-            mm_params=RawMMParams(mm_processor_kwargs=mm_processor_kwargs),
-        )
-
-    def _preprocess_cmpl_one(
-        self,
-        prompt: PromptType,
-        tokenization_kwargs: dict[str, Any] | None = None,
-        mm_processor_kwargs: dict[str, Any] | None = None,
-    ) -> EngineInput:
-        (engine_input,) = self._preprocess_cmpl(
-            [prompt],
-            tokenization_kwargs,
-            mm_processor_kwargs=mm_processor_kwargs,
-        )
-        return engine_input
+        return renderer.render_cmpl(parsed_prompts, tok_params, mm_params=mm_params)
 
     def _resolve_chat_params(
         self,
@@ -284,14 +268,13 @@ class OfflineInferenceMixin:
         seq_params = self._params_to_seq(params, len(seq_prompts))
         seq_lora_requests = self._lora_request_to_seq(lora_request, len(seq_prompts))
         seq_priority = self._priority_to_seq(priority, len(seq_prompts))
+        mm_params = RawMMParams(mm_processor_kwargs=mm_processor_kwargs)
 
         return self._render_and_add_requests(
             prompts=(
-                self._preprocess_cmpl_one(
-                    prompt,
-                    tokenization_kwargs,
-                    mm_processor_kwargs=mm_processor_kwargs,
-                )
+                self._preprocess_cmpl(
+                    [prompt], tokenization_kwargs, mm_params=mm_params
+                )[0]
                 for prompt in maybe_tqdm(
                     seq_prompts,
                     use_tqdm=use_tqdm,

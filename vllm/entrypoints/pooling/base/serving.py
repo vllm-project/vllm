@@ -185,7 +185,7 @@ class PoolingBaseServing(ABC, BaseServing):
         request: AnyPoolingRequest,
         raw_request: Request | None = None,
     ):
-        raw_mm_params = self.renderer.validated_mm_params(request)
+        mm_params = self.renderer.build_mm_params(request)
         base_request_id = self._base_request_id(
             raw_request, getattr(request, "request_id", None)
         )
@@ -200,7 +200,7 @@ class PoolingBaseServing(ABC, BaseServing):
 
         ctx = PoolingServeContext(
             request=request,
-            raw_mm_params=raw_mm_params,
+            raw_mm_params=mm_params,
             raw_request=raw_request,
             model_name=model_name,
             pooling_params=pooling_params,

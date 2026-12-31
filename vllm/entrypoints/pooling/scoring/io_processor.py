@@ -25,6 +25,7 @@ from vllm.renderers.inputs.preprocess import (
     parse_model_prompt,
     prompt_to_seq,
 )
+from vllm.renderers.params import EMPTY_MM_PARAMS, MMParams
 from vllm.tasks import PoolingTask
 from vllm.transformers_utils.config import (
     get_sentence_transformers_chat_template_kwargs,
@@ -370,15 +371,15 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
     # helpers
 
     def _build_score_prompts(
-        self, data: ScoringData, mm_params: RawMMParams
+        self, data: ScoringData, raw_mm_params: RawMMParams
     ) -> tuple[list[PromptType], int]:
-        media_io_kwargs = self.renderer.resolve_mm_params(mm_params).media_io_kwargs
+        mm_params = self.renderer.resolve_mm_params(raw_mm_params)
         mm_processor = self.renderer.mm_processor
         queries = score_data_to_prompts(
-            data.data_1, "query", self.model_config, media_io_kwargs, mm_processor
+            data.data_1, "query", self.model_config, mm_params, mm_processor
         )
         documents = score_data_to_prompts(
-            data.data_2, "document", self.model_config, media_io_kwargs, mm_processor
+            data.data_2, "document", self.model_config, mm_params, mm_processor
         )
         return queries + documents, len(queries)
 
@@ -612,15 +613,15 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         seq_lora_requests = self._lora_request_to_seq(ctx.lora_request, num_requests)
         seq_priority = self._priority_to_seq(ctx.priorities, num_requests)
 
-        base_prompt_extras = dict(ctx.prompt_extras) if ctx.prompt_extras else {}
-        if request.chat_template_kwargs is not None:
-            base_prompt_extras["chat_template_kwargs"] = request.chat_template_kwargs
-        kwargs = base_prompt_extras.get("chat_template_kwargs")
+        kwargs = request.chat_template_kwargs
         self.renderer.validate_chat_template(
             None, kwargs, template_config=self.chat_template_config
         )
         self.renderer.validate_request_chat_template_kwargs(kwargs)
-        prompt_extras = base_prompt_extras or None
+
+        prompt_extras = ctx.prompt_extras or None
+        if kwargs is not None:
+            prompt_extras = {**(prompt_extras or {}), "chat_template_kwargs": kwargs}
         mm_params = self.renderer.resolve_mm_params(ctx.raw_mm_params)
 
         requests = [
@@ -746,7 +747,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
             max_tokens_per_query=render_params["max_tokens_per_query"],
             max_tokens_per_doc=render_params["max_tokens_per_doc"],
             chat_template_kwargs=prompt_extras.get("chat_template_kwargs"),
-            media_io_kwargs=mm_params.media_io_kwargs,
+            mm_params=mm_params,
         )
 
         tok_params.apply_post_tokenization(self.tokenizer, engine_prompt)
@@ -797,7 +798,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         max_tokens_per_doc: int = 0,
         chat_template_kwargs: dict[str, Any] | None = None,
         chat_template_content_format: ChatTemplateContentFormatOption | None = None,
-        media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+        mm_params: MMParams = EMPTY_MM_PARAMS,
     ):
         model_config = self.model_config
         tokenizer = self.tokenizer
@@ -838,7 +839,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
             data_2,
             model_config,
             content_format,
-            media_io_kwargs,
+            mm_params,
             self.renderer.mm_processor,
         )
 
@@ -937,7 +938,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                     data_1,
                     data_2,
                     model_config,
-                    media_io_kwargs=media_io_kwargs,
+                    mm_params=mm_params,
                     mm_processor=self.renderer.mm_processor,
                 )
                 prompt_1, prompt_2 = (message["content"] for message in conversation)

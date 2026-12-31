@@ -3,7 +3,6 @@
 
 import pytest
 
-from vllm.config.multimodal import MultiModalConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
@@ -16,33 +15,21 @@ from vllm.renderers.params import MMParams, RawMMParams
 from vllm.renderers.types import MultiModalRequestPolicy
 
 
-class TestValidateRequestMMParamsUntrusted:
-    """Without trust, either override must be rejected (fail closed)."""
-
-    def test_mm_processor_kwargs_raises(self) -> None:
-        with pytest.raises(VLLMValidationError, match="mm_processor_kwargs"):
-            MultiModalRequestPolicy().validate(
-                RawMMParams(mm_processor_kwargs={"x": 1})
-            )
-
-    def test_media_io_kwargs_raises(self) -> None:
-        with pytest.raises(VLLMValidationError, match="media_io_kwargs"):
-            MultiModalRequestPolicy().validate(
-                RawMMParams(media_io_kwargs={"image": {"x": 1}})
-            )
-
-    def test_mm_processor_kwargs_checked_first(self) -> None:
-        with pytest.raises(VLLMValidationError, match="mm_processor_kwargs"):
-            MultiModalRequestPolicy().validate(
-                RawMMParams(
-                    mm_processor_kwargs={"a": 1},
-                    media_io_kwargs={"image": {"b": 2}},
-                )
-            )
-
-
-class TestValidateRequestMMParamsEmpty:
-    """`None` / empty payloads are not overrides and skip the trust gate."""
+class TestMultiModalRequestPolicy:
+    @pytest.mark.parametrize(
+        ("processor", "media", "expected"),
+        [
+            ({"x": 1}, None, "mm_processor_kwargs"),
+            (None, {"image": {"x": 1}}, "media_io_kwargs"),
+            ({"x": 1}, {"image": {"x": 1}}, "mm_processor_kwargs"),
+        ],
+        ids=["processor", "media", "processor-first"],
+    )
+    def test_untrusted_overrides_rejected(self, processor, media, expected) -> None:
+        params = RawMMParams(mm_processor_kwargs=processor, media_io_kwargs=media)
+        with pytest.raises(VLLMValidationError, match=expected) as exc:
+            MultiModalRequestPolicy().validate(params)
+        assert exc.value.parameter == expected
 
     def test_empty_payload_accepted_without_trust(self) -> None:
         policy = MultiModalRequestPolicy()
@@ -52,48 +39,65 @@ class TestValidateRequestMMParamsEmpty:
             policy.validate(RawMMParams(mm_processor_kwargs={"x": 1}))
 
 
+# =========================================================================
+# Media defaults and request overrides
+# =========================================================================
 class TestResolveMMParams:
-    def test_preserves_mm_processor_kwargs(self, make_renderer) -> None:
-        expected = {"fps": None, "num_frames": 16, "detail": "auto"}
-        request = RawMMParams(mm_processor_kwargs=expected.copy())
-        resolved = make_renderer().resolve_mm_params(request)
-        assert resolved.mm_processor_kwargs == expected
+    """Request options override media defaults except for startup-only settings."""
 
-    def test_configured_gpu_backend_survives_request(self, make_renderer) -> None:
-        renderer = make_renderer()
-        renderer.model_config.multimodal_config = MultiModalConfig(
-            media_io_kwargs={"video": {"backend": "deepstream", "pool_size": 2}}
-        )
-        mm_params = RawMMParams(
+    @pytest.mark.parametrize(
+        "processor",
+        [
+            None,
+            {},
+            {"fps": None, "num_frames": 16, "detail": "auto"},
+            {"image": {"crop": None}, "do_resize": False},
+        ],
+    )
+    def test_processor_overrides_are_preserved(self, processor) -> None:
+        raw = RawMMParams(mm_processor_kwargs=processor)
+        assert raw.resolve(None).mm_processor_kwargs == processor
+
+    @pytest.mark.parametrize("media", [None, {}])
+    def test_empty_overrides_keep_media_defaults(self, media) -> None:
+        raw = RawMMParams(media_io_kwargs=media)
+        defaults = {"image": {"image_mode": "RGB"}}
+        assert raw.resolve(None) == MMParams()
+        assert raw.resolve(defaults) == MMParams(media_io_kwargs=defaults)
+
+    def test_explicit_none_overrides_only_the_requested_option(self) -> None:
+        defaults = {"image": {"image_mode": "RGB", "max_filesize_mb": 10}}
+        raw = RawMMParams(media_io_kwargs={"image": {"image_mode": None}})
+        assert raw.resolve(defaults).media_io_kwargs == {
+            "image": {"image_mode": None, "max_filesize_mb": 10}
+        }
+        assert defaults["image"]["image_mode"] == "RGB"
+        assert raw.media_io_kwargs == {"image": {"image_mode": None}}
+
+    def test_configured_gpu_backend_keeps_startup_pool_size(self) -> None:
+        defaults = {"video": {"backend": "deepstream", "pool_size": 2}}
+        raw = RawMMParams(
             media_io_kwargs={"video": {"backend": "deepstream", "pool_size": 4}}
         )
-        resolved = renderer.resolve_mm_params(mm_params)
-        assert resolved.media_io_kwargs == {
+        assert raw.resolve(defaults).media_io_kwargs == {
             "video": {"backend": "deepstream", "pool_size": 2}
         }
 
-    @pytest.mark.parametrize("media_io_kwargs", [None, {}])
-    def test_empty_media_io_kwargs_resolve_to_none(
-        self, make_renderer, media_io_kwargs
-    ) -> None:
-        request = RawMMParams(media_io_kwargs=media_io_kwargs)
-        assert make_renderer().resolve_mm_params(request) == MMParams()
-
-    @pytest.mark.parametrize(
-        "processor", [None, {}, {"image": {"crop": None}, "detail": "auto"}]
-    )
-    def test_video_request_drops_only_startup_options(
-        self, make_renderer, processor
-    ) -> None:
-        media = {"video": {"num_frames": 8, "max_width": 512}}
-        raw = RawMMParams(media_io_kwargs=media, mm_processor_kwargs=processor)
-        resolved = make_renderer().resolve_mm_params(raw)
-        assert resolved == MMParams(
-            media_io_kwargs={"video": {"num_frames": 8}}, mm_processor_kwargs=processor
+    def test_video_request_drops_only_startup_options(self) -> None:
+        raw = RawMMParams(
+            media_io_kwargs={"video": {"num_frames": 8, "max_width": 512}},
+            mm_processor_kwargs={"do_resize": False},
+        )
+        assert raw.resolve(None) == MMParams(
+            media_io_kwargs={"video": {"num_frames": 8}},
+            mm_processor_kwargs={"do_resize": False},
         )
         assert raw.media_io_kwargs == {"video": {"num_frames": 8, "max_width": 512}}
 
 
+# =========================================================================
+# Request extraction
+# =========================================================================
 @pytest.mark.parametrize(
     ("request_cls", "payload"),
     [

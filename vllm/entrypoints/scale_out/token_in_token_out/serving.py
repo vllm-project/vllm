@@ -367,7 +367,7 @@ class ServingTokens(GenerateBaseServing):
         mm_params = None
         if request.content_parts:
             try:
-                raw_mm_params = self.renderer.validated_mm_params(request)
+                raw_mm_params = self.renderer.build_mm_params(request)
             except VLLMValidationError as exc:
                 return self.create_error_response(exc)
             mm_params = self.online_renderer.renderer.resolve_mm_params(raw_mm_params)

@@ -861,7 +861,7 @@ class OnlineRenderer:
         """Copied from GenerateBaseServing._preprocess_cmpl."""
         renderer = self.renderer
         model_config = self.model_config
-        mm_params = renderer.validated_mm_params(request)
+        mm_params = renderer.build_mm_params(request)
 
         parsed_prompts = [
             (
@@ -891,7 +891,7 @@ class OnlineRenderer:
         self.renderer.validate_request_chat_template_kwargs(
             getattr(request, "chat_template_kwargs", None)
         )
-        mm_params = self.renderer.validated_mm_params(request)
+        mm_params = self.renderer.build_mm_params(request)
         return self.effective_chat_params(request, tool_dicts), mm_params
 
     async def preprocess_chat(
