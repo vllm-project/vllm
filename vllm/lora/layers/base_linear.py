@@ -234,38 +234,18 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
         self, x: torch.Tensor | QuantizedActivation, output: torch.Tensor
     ) -> torch.Tensor:
         original_shape = output.shape if output.ndim == 3 else None
+        if original_shape is not None:
+            output = output.flatten(0, 1)
 
         if isinstance(x, QuantizedActivation):
-            out_2d = output.flatten(0, 1) if output.ndim == 3 else output
-            src = x.source
-            supports_quant = getattr(
-                self.punica_wrapper, "supports_quantized_input", None
-            )
-            use_fused_quant = (
-                supports_quant(x, self.lora_a_stacked, self.lora_b_stacked)
-                if callable(supports_quant)
-                else bool(supports_quant)
-            )
+            flat = x.flatten()
+            src = flat.source
             if (
                 src is not None
-                and src.dtype == out_2d.dtype
-                and src.shape[-1] == self.input_size
-                and (src.shape[0] if src.ndim == 2 else src.numel() // src.shape[-1])
-                == out_2d.shape[0]
+                and src.dtype == output.dtype
+                and src.shape == (output.shape[0], self.input_size)
             ):
                 x = src
-            elif use_fused_quant:
-                lora_output = self.punica_wrapper.add_lora_linear(
-                    out_2d,
-                    x.flatten(),
-                    self.lora_a_stacked,
-                    self.lora_b_stacked,
-                    1.0,
-                    self.output_slices,
-                )
-                if not current_platform.can_update_inplace():
-                    out_2d = lora_output
-                return out_2d.reshape(original_shape) if original_shape else out_2d
             else:
                 from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
                     dequant_mxfp8_to_bf16,
@@ -274,21 +254,13 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
                     kMxfp8Dynamic,
                 )
 
-                if x.quant_key != kMxfp8Dynamic:
+                if flat.quant_key != kMxfp8Dynamic:
                     raise ValueError(
-                        f"Unsupported QuantizedActivation key {x.quant_key} for LoRA."
+                        f"Unsupported QuantizedActivation key {flat.quant_key} for LoRA."
                     )
-                flat = x.flatten()
-                x = dequant_mxfp8_to_bf16(flat.data, flat.scale).to(out_2d.dtype)
-
-        # In transformers backend, x and output have extra batch dimension like
-        # (1, seq_len, hidden_dim), while punica expects (seq_len, hidden_dim),
-        # therefore we need to flatten the batch dimensions.
-        if x.ndim == 3 and output.ndim == 3:
-            output = output.flatten(0, 1)
+                x = dequant_mxfp8_to_bf16(flat.data, flat.scale).to(output.dtype)
+        elif x.ndim == 3:
             x = x.flatten(0, 1)
-        elif output.ndim == 3 and x.ndim == 2:
-            output = output.flatten(0, 1)
 
         lora_output: torch.Tensor | None = self.punica_wrapper.add_lora_linear(
             output, x, self.lora_a_stacked, self.lora_b_stacked, 1.0, self.output_slices
