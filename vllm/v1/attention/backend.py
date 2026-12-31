@@ -1039,6 +1039,8 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
     """MLA attention implementation with forward_mqa and forward_mha methods."""
 
     supports_pcp: bool = True
+    # Whether forward_mqa runs ShardQ metadata and is validated.
+    supports_shardq: ClassVar[bool] = False
     use_shardq: bool = False
 
     def get_fp8_ds_mla_row_bytes(self) -> int:
