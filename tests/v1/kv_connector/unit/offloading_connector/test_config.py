@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.config_utils import create_test_vllm_config
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     MockOffloadingSpec,
     make_kv_cache_group,
@@ -26,6 +27,7 @@ from tests.v1.kv_connector.unit.utils import (
 )
 from vllm.config import (
     AuxOutputConfig,
+    CacheConfig,
     KVTransferConfig,
     ParallelConfig,
     ParallelGroup,
@@ -469,6 +471,81 @@ def _make_dsv3_2_kv_cache_config(num_blocks: int = 4) -> KVCacheConfig:
         ],
         kv_cache_groups=[group],
     )
+
+
+def _hybrid_offloading_config(
+    state: MambaSpec,
+    *,
+    canonical_layout: bool = False,
+):
+    extra_config: dict[str, Any] = (
+        {
+            "spec_name": "TieringOffloadingSpec",
+            "canonical_layout": True,
+            "cpu_bytes_to_use": 1 << 30,
+        }
+        if canonical_layout
+        else {"spec_name": "FSOffloadingSpec", "root_dir": "/cache"}
+    )
+    config = create_test_vllm_config(
+        cache_config=CacheConfig(block_size=16),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config=extra_config,
+        ),
+    )
+    config.cache_config.kv_cache_layout = "LBNHC"
+    groups = [
+        make_kv_cache_group(["attention"], _full_attention_spec()),
+        make_kv_cache_group(["state"], state, manager_config=_MAMBA_ALIGN),
+    ]
+    cache = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups)
+    return build_offloading_config(config, as_single_stage(cache))
+
+
+def test_direct_mamba_files_follow_conv_layout_across_restarts():
+    """Direct-layout Mamba cache files must isolate transposed conv state axes."""
+    sd = MambaSpec(
+        block_size=16,
+        shapes=((3, 1024), (8, 64, 128)),
+        dtypes=(torch.float16, torch.float32),
+    )
+    ds = replace(sd, shapes=((1024, 3), sd.shapes[1]))
+    assert sd.page_size_bytes == ds.page_size_bytes
+
+    def path(spec: MambaSpec) -> str:
+        off_cfg = _hybrid_offloading_config(spec)
+        return FSOffloadingSpec(off_cfg).file_mapper.get_file_name(
+            make_offload_key(b"prefix", 1)
+        )
+
+    sd_path = path(sd)
+    assert sd_path != path(ds)
+    assert sd_path == path(replace(sd))
+
+
+def test_nonportable_canonical_mamba_files_follow_conv_layout():
+    """Hybrid models under canonical_layout keep raw Mamba bytes and must
+    still isolate transposed conv state axes."""
+    sd = MambaSpec(
+        block_size=16,
+        shapes=((3, 1024), (8, 64, 128)),
+        dtypes=(torch.float16, torch.float32),
+    )
+    ds = replace(sd, shapes=((1024, 3), sd.shapes[1]))
+
+    def path(spec: MambaSpec) -> str:
+        off_cfg = _hybrid_offloading_config(spec, canonical_layout=True)
+        assert not off_cfg.parallel.is_parallelism_agnostic
+        mapper = FileMapper.from_offloading_spec(
+            "/cache", TieringOffloadingSpec(off_cfg), parallel_agnostic=True
+        )
+        return mapper.get_file_name(make_offload_key(b"prefix", 1))
+
+    sd_path = path(sd)
+    assert sd_path != path(ds)
+    assert sd_path == path(replace(sd))
 
 
 def test_pipeline_stages_agree_on_cpu_chunks_and_file_names():

@@ -105,6 +105,9 @@ class OffloadingGroupConfig:
     # This group's layer names on each pipeline stage, by PP rank. Empty with
     # one stage.
     stage_layer_names: tuple[tuple[str, ...], ...] = ()
+    # Opaque per-layer identifiers of the stored byte layout, or None if
+    # kv_cache_layout already describes it.
+    storage_layout: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -142,6 +142,10 @@ def use_per_group_offload_layout(
     )
 
 
+def _state_layout(spec: MambaSpec) -> str:
+    return ",".join("x".join(map(str, shape)) for shape in spec.shapes)
+
+
 def build_offloading_config(
     vllm_config: "VllmConfig",
     kv_cache_config: "KVCacheConfig",
@@ -248,6 +252,12 @@ def build_offloading_config(
             stage_layer_names=tuple(
                 tuple(stage[group_id].layer_names) for stage in stage_groups
             ),
+            storage_layout=tuple(
+                _state_layout(spec)
+                for spec in global_groups[group_id].kv_cache_specs.values()
+                if isinstance(spec, MambaSpec)
+            )
+            or None,
         )
         for (group_id, group), tokens_per_block in zip(
             selected_groups, group_tokens_per_block
