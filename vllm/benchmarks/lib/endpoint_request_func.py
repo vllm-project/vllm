@@ -9,7 +9,7 @@ import os
 import sys
 import time
 import traceback
-from collections.abc import Awaitable
+from collections.abc import AsyncIterator, Awaitable
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, Literal, Protocol
@@ -34,10 +34,19 @@ class StreamedResponseHandler:
             codecs.getincrementaldecoder("utf-8")(), translate=True
         )
 
-    def add_chunk(self, chunk_bytes: bytes) -> list[str]:
+    async def iter_batches(
+        self, content: aiohttp.StreamReader
+    ) -> AsyncIterator[list[str]]:
+        async for chunk in content.iter_any():
+            yield self.add_chunk(chunk)
+        # A trailing CR is held until the decoder knows no LF follows.
+        if messages := self.add_chunk(b"", final=True):
+            yield messages
+
+    def add_chunk(self, chunk_bytes: bytes, *, final: bool = False) -> list[str]:
         """Add a chunk of bytes to the buffer and return any complete
         messages."""
-        chunk_str = self._decoder.decode(chunk_bytes)
+        chunk_str = self._decoder.decode(chunk_bytes, final=final)
         self.buffer += chunk_str
 
         messages = []
@@ -266,11 +275,7 @@ async def async_request_openai_completions(
                 stream_error: str | None = None
                 handler = StreamedResponseHandler()
 
-                async for chunk_bytes in response.content.iter_any():
-                    if not chunk_bytes:
-                        continue
-
-                    messages = handler.add_chunk(chunk_bytes)
+                async for messages in handler.iter_batches(response.content):
                     for message in messages:
                         # NOTE: SSE comments (often used as pings) start with
                         # a colon. These are not JSON data payload and should
@@ -468,12 +473,8 @@ async def async_request_openai_chat_completions(
                 first_chunk_received = False
                 stream_error: str | None = None
                 handler = StreamedResponseHandler()
-                async for chunk_bytes in response.content.iter_any():
-                    if not chunk_bytes:
-                        continue
-
-                    message_strings = handler.add_chunk(chunk_bytes)
-                    for message in message_strings:
+                async for messages in handler.iter_batches(response.content):
+                    for message in messages:
                         # NOTE: SSE comments (often used as pings) start with
                         # a colon. These are not JSON data payload and should
                         # be skipped.
@@ -643,8 +644,8 @@ async def async_request_openai_responses(
             if response.status == 200:
                 handler = StreamedResponseHandler()
 
-                async for chunk_bytes in response.content.iter_any():
-                    for message in handler.add_chunk(chunk_bytes):
+                async for messages in handler.iter_batches(response.content):
+                    for message in messages:
                         # NOTE: `_extract_sse_data` returns None for SSE
                         # comments, which servers may send as keep-alives.
                         chunk = _extract_sse_data(message)
@@ -785,11 +786,7 @@ async def async_request_openai_audio(
                     stream_error: str | None = None
                     handler = StreamedResponseHandler()
 
-                    async for chunk_bytes in response.content.iter_any():
-                        if not chunk_bytes:
-                            continue
-
-                        messages = handler.add_chunk(chunk_bytes)
+                    async for messages in handler.iter_batches(response.content):
                         for message in messages:
                             if type(message) is bytes:
                                 message = message.decode("utf-8")
