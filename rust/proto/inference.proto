@@ -28,10 +28,7 @@ message GenerateRequest {
   oneof prompt {
     string text = 3;
     TokenIds token_ids = 4;
-    // Row-major BF16 little-endian embeddings of shape
-    // [num_tokens, hidden_size] (full rows, including rows the engine does not
-    // use). Rows at positions where is_token_ids is true are looked up from
-    // token_ids instead of taken from bf16_le.
+    // Floating-point embeddings for some or all prompt positions.
     PromptEmbeds prompt_embeds = 22;
   }
 
@@ -384,17 +381,29 @@ message TokenIds {
   repeated uint32 ids = 1;
 }
 
-// Prompt given as embeddings. bf16_le holds all num_tokens rows, row-major and
-// BF16 little-endian, including rows the engine does not use.
-// token_ids and is_token_ids are either both empty (every row is an embedding)
-// or both have num_tokens entries, where a true is_token_ids[i] means row i is
-// looked up from token_ids[i] instead of taken from bf16_le.
+enum TensorDtype {
+  TENSOR_DTYPE_UNSPECIFIED = 0;
+  TENSOR_DTYPE_FLOAT32 = 1;
+  TENSOR_DTYPE_FLOAT16 = 2;
+  TENSOR_DTYPE_BFLOAT16 = 3;
+}
+
+// Dense tensor with little-endian elements in row-major order, without padding.
+message Tensor {
+  TensorDtype dtype = 1;
+  repeated uint64 shape = 2;
+  bytes data = 3;
+}
+
 message PromptEmbeds {
-  uint32 num_tokens = 1;
-  uint32 hidden_size = 2;
-  bytes bf16_le = 3;
-  repeated uint32 token_ids = 4;
-  repeated bool is_token_ids = 5;
+  // Rank-2 [num_tokens, hidden_size] tensor, including unused rows.
+  Tensor embeddings = 1;
+  // Both arrays are empty for pure embeddings or have num_tokens entries
+  // for mixed prompts. token_ids[i] is ignored when is_token_ids[i] is false.
+  repeated uint32 token_ids = 2;
+  // True selects a token lookup and false selects the corresponding tensor row.
+  // A mixed prompt must include at least one false entry.
+  repeated bool is_token_ids = 3;
 }
 
 // ======================================================================================

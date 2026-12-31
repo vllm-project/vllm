@@ -4634,9 +4634,9 @@ fn assert_prompt_embeds_tensor(request: &EngineCoreRequest, rows: usize, bytes: 
 }
 
 #[tokio::test]
-async fn prompt_embeds_reach_engine_as_tensor_without_token_ids() {
-    let payload = prompt_embeds_payload(2);
-    let expected = payload.clone();
+async fn prompt_embeds_reach_engine_in_model_dtype_without_token_ids() {
+    let payload = 1.0_f32.to_le_bytes().repeat(2 * PROMPT_EMBEDS_WIDTH);
+    let expected = 0x3f80_u16.to_ne_bytes().repeat(2 * PROMPT_EMBEDS_WIDTH);
     let (inference_service, control_service, engine_health, engine_task) =
         setup_grpc_service_with_ready(
             b"engine-grpc-prompt-embeds-pure",
@@ -4661,9 +4661,11 @@ async fn prompt_embeds_reach_engine_as_tensor_without_token_ids() {
     let request = pb::GenerateRequest {
         prompt: Some(pb::generate_request::Prompt::PromptEmbeds(
             pb::PromptEmbeds {
-                num_tokens: 2,
-                hidden_size: PROMPT_EMBEDS_WIDTH as u32,
-                bf16_le: payload,
+                embeddings: Some(pb::Tensor {
+                    dtype: pb::TensorDtype::Float32 as i32,
+                    shape: vec![2, PROMPT_EMBEDS_WIDTH as u64],
+                    data: payload,
+                }),
                 token_ids: Vec::new(),
                 is_token_ids: Vec::new(),
             },
@@ -4680,7 +4682,12 @@ async fn prompt_embeds_reach_engine_as_tensor_without_token_ids() {
 #[tokio::test]
 async fn prompt_embeds_mixed_prompt_sends_zeroed_ids_and_mask() {
     let payload = prompt_embeds_payload(2);
-    let expected = payload.clone();
+    let mut expected = payload.clone();
+    if cfg!(target_endian = "big") {
+        for element in expected.as_chunks_mut::<2>().0 {
+            element.reverse();
+        }
+    }
     let (inference_service, control_service, engine_health, engine_task) =
         setup_grpc_service_with_ready(
             b"engine-grpc-prompt-embeds-mixed",
@@ -4705,9 +4712,11 @@ async fn prompt_embeds_mixed_prompt_sends_zeroed_ids_and_mask() {
     let request = pb::GenerateRequest {
         prompt: Some(pb::generate_request::Prompt::PromptEmbeds(
             pb::PromptEmbeds {
-                num_tokens: 2,
-                hidden_size: PROMPT_EMBEDS_WIDTH as u32,
-                bf16_le: payload,
+                embeddings: Some(pb::Tensor {
+                    dtype: pb::TensorDtype::Bfloat16 as i32,
+                    shape: vec![2, PROMPT_EMBEDS_WIDTH as u64],
+                    data: payload,
+                }),
                 token_ids: vec![11, u32::MAX],
                 is_token_ids: vec![true, false],
             },
@@ -4743,9 +4752,11 @@ async fn prompt_embeds_reject_truncation_and_kv_transfer_before_engine() {
     let request = pb::GenerateRequest {
         prompt: Some(pb::generate_request::Prompt::PromptEmbeds(
             pb::PromptEmbeds {
-                num_tokens: 2,
-                hidden_size: PROMPT_EMBEDS_WIDTH as u32,
-                bf16_le: prompt_embeds_payload(2),
+                embeddings: Some(pb::Tensor {
+                    dtype: pb::TensorDtype::Bfloat16 as i32,
+                    shape: vec![2, PROMPT_EMBEDS_WIDTH as u64],
+                    data: prompt_embeds_payload(2),
+                }),
                 token_ids: Vec::new(),
                 is_token_ids: Vec::new(),
             },

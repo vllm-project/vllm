@@ -28,9 +28,11 @@ You can pass prompt embeddings from Hugging Face Transformers models to the  `'p
 
 ## Rust gRPC generation
 
-For trusted clients, start `vllm-rs serve <model> --grpc-port 50051 -- --enable-prompt-embeds --dtype bfloat16`. Prompt embeddings are disabled by default. This enables `Generate` and `GenerateStream` with a local EngineCore, not the Rust frontend's OpenAI HTTP routes.
+For trusted clients, start `vllm-rs serve <model> --grpc-port 50051 -- --enable-prompt-embeds`. Prompt embeddings are disabled by default. This enables `Generate` and `GenerateStream` with a local EngineCore, not the Rust frontend's OpenAI HTTP routes.
 
-Set `GenerateRequest.prompt_embeds` instead of `text` or `token_ids`. Supply `num_tokens`, `hidden_size` and `bf16_le` (the full row-major, little-endian BF16 matrix, at most 16 MiB). Leave both inner arrays empty for pure embeddings. For a mixed prompt, supply one `token_ids` and one `is_token_ids` entry per position. A `true` entry selects the token lookup and `false` selects the corresponding supplied row. Mixed requests do not share prefix-cache entries. Media, prompt truncation, prompt token echo, prompt logprobs and KV or EC transfer are not supported with this input.
+Set `GenerateRequest.prompt_embeds` instead of `text` or `token_ids`. Supply an `embeddings` tensor with shape `[num_tokens, hidden_size]` and dtype `TENSOR_DTYPE_FLOAT32`, `TENSOR_DTYPE_FLOAT16`, or `TENSOR_DTYPE_BFLOAT16`. Both dimensions must be positive: `hidden_size` must match the model's embedding width, and `num_tokens` must fit the engine's context length. Provide `data` for every row in dense, little-endian, row-major order without padding (4 bytes per float32 element or 2 bytes per float16 or bfloat16 element, at most 16 MiB total). The frontend converts the tensor to the model dtype before submission.
+
+Leave `token_ids` and `is_token_ids` empty for pure embeddings. For a mixed prompt, both arrays must contain one entry per position. A `true` mask entry selects the token lookup; `false` selects the corresponding tensor row and ignores the token ID. A mixed prompt must contain at least one `false` entry. Mixed requests do not share prefix-cache entries. Media, prompt truncation, prompt token echo, prompt logprobs, KV hints, and KV or EC transfer are not supported with this input.
 
 ## Online Serving
 

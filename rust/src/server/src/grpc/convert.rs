@@ -197,14 +197,22 @@ pub(super) fn prompt_embeds_from_proto(
         ));
     }
     let pb::PromptEmbeds {
-        num_tokens,
-        hidden_size,
-        bf16_le,
+        embeddings,
         token_ids,
         is_token_ids,
     } = embeds;
-    let rows = num_tokens as usize;
-    let hidden = hidden_size as usize;
+    let tensor = embeddings.ok_or_else(|| invalid("embeddings is required"))?;
+    let dtype = match tensor.dtype() {
+        pb::TensorDtype::Float32 => TensorDtype::F32,
+        pb::TensorDtype::Float16 => TensorDtype::F16,
+        pb::TensorDtype::Bfloat16 => TensorDtype::Bf16,
+        pb::TensorDtype::Unspecified => return Err(invalid("unknown or unspecified tensor dtype")),
+    };
+    let [rows, hidden] = tensor.shape[..] else {
+        return Err(invalid("expected a rank-2 tensor"));
+    };
+    let rows = usize::try_from(rows).map_err(|_| invalid("num_tokens out of range"))?;
+    let hidden = usize::try_from(hidden).map_err(|_| invalid("hidden_size out of range"))?;
     if rows == 0 || hidden == 0 {
         return Err(invalid("num_tokens and hidden_size must be nonzero"));
     }
@@ -216,16 +224,17 @@ pub(super) fn prompt_embeds_from_proto(
             .validate_prompt_embeds(rows, hidden)
             .map_err(|message| invalid(&message))?;
     }
-    let expected_bytes = rows.checked_mul(hidden).and_then(|n| n.checked_mul(2));
-    if expected_bytes != Some(bf16_le.len()) {
-        return Err(invalid(&format!(
-            "bf16_le has {} bytes, expected {num_tokens} x {hidden} x 2",
-            bf16_le.len()
-        )));
+    if tensor.data.len() > MAX_PROMPT_EMBEDS_BYTES {
+        return Err(invalid("tensor data exceeds 16 MiB"));
     }
-    if bf16_le.len() > MAX_PROMPT_EMBEDS_BYTES {
-        return Err(invalid("bf16_le exceeds 16 MiB"));
+    let mut data = tensor.data;
+    if cfg!(target_endian = "big") {
+        for element in data.chunks_exact_mut(dtype.element_size()) {
+            element.reverse();
+        }
     }
+    let tensor = WireTensor::from_raw(dtype, vec![rows, hidden], data);
+    tensor.validate_inline().map_err(|message| invalid(&message))?;
 
     let (token_ids, is_token_ids) = match (token_ids.is_empty(), is_token_ids.is_empty()) {
         (true, true) => (vec![0; rows], None),
@@ -249,7 +258,6 @@ pub(super) fn prompt_embeds_from_proto(
             )));
         }
     };
-    let tensor = WireTensor::from_raw(TensorDtype::Bf16, vec![rows, hidden], bf16_le);
     Ok((
         token_ids,
         PromptEmbeds {
@@ -761,8 +769,8 @@ mod tests {
 
     use super::pb::finish_info::{FinishReason as PbFinishReason, StopReason as PbStopReason};
     use super::{
-        ResponseOpts, json_to_proto_struct, pb, prompt_embeds_from_proto, to_finish_info,
-        to_sequence_output, to_text_request,
+        MAX_PROMPT_EMBEDS_BYTES, ResponseOpts, json_to_proto_struct, pb, prompt_embeds_from_proto,
+        to_finish_info, to_sequence_output, to_text_request,
     };
     use crate::model_names::ServedModelNames;
 
@@ -1622,11 +1630,13 @@ mod tests {
         }
     }
 
-    fn embeds_proto(rows: u32, hidden: u32, bf16_le: Vec<u8>) -> pb::PromptEmbeds {
+    fn embeds_proto(rows: u64, hidden: u64, data: Vec<u8>) -> pb::PromptEmbeds {
         pb::PromptEmbeds {
-            num_tokens: rows,
-            hidden_size: hidden,
-            bf16_le,
+            embeddings: Some(pb::Tensor {
+                dtype: pb::TensorDtype::Bfloat16 as i32,
+                shape: vec![rows, hidden],
+                data,
+            }),
             token_ids: Vec::new(),
             is_token_ids: Vec::new(),
         }
@@ -1645,24 +1655,48 @@ mod tests {
     }
 
     #[test]
-    fn prompt_embeds_pure_keeps_row_major_bytes_and_zero_ids() {
-        let payload: Vec<u8> = (0..16).collect();
-        let (ids, embeds) = prompt_embeds_from_proto(
-            embeds_proto(2, 4, payload.clone()),
-            &[&prompt_embeds_ready(Some(4))],
-            None,
-            false,
-        )
-        .unwrap();
+    fn prompt_embeds_pure_keeps_input_dtype_and_row_major_values() {
+        for (proto_dtype, dtype, model_dtype) in [
+            (
+                pb::TensorDtype::Float32,
+                TensorDtype::F32,
+                ModelDtype::BFloat16,
+            ),
+            (
+                pb::TensorDtype::Float16,
+                TensorDtype::F16,
+                ModelDtype::BFloat16,
+            ),
+            (
+                pb::TensorDtype::Bfloat16,
+                TensorDtype::Bf16,
+                ModelDtype::Float32,
+            ),
+        ] {
+            let ready = EngineCoreReadyResponse {
+                dtype: model_dtype,
+                ..prompt_embeds_ready(Some(4))
+            };
+            let size = dtype.element_size();
+            let payload: Vec<u8> = (0..8 * size as u8).collect();
+            let mut proto = embeds_proto(2, 4, payload.clone());
+            proto.embeddings.as_mut().unwrap().dtype = proto_dtype as i32;
 
-        assert_eq!(ids, vec![0, 0]);
-        assert_eq!(embeds.is_token_ids, None);
-        assert_eq!(embeds.tensor.shape, vec![2, 4]);
-        assert!(matches!(embeds.tensor.dtype, TensorDtype::Bf16));
-        let WireArrayData::RawView(bytes) = &embeds.tensor.data else {
-            panic!("expected inline raw bytes");
-        };
-        assert_eq!(bytes.as_ref(), payload.as_slice());
+            let (ids, embeds) = prompt_embeds_from_proto(proto, &[&ready], None, false).unwrap();
+
+            assert_eq!(ids, vec![0, 0]);
+            assert_eq!(embeds.is_token_ids, None);
+            assert_eq!(embeds.tensor.shape, [2, 4]);
+            assert_eq!(embeds.tensor.dtype, dtype);
+            let WireArrayData::RawView(bytes) = &embeds.tensor.data else {
+                panic!("expected inline raw bytes");
+            };
+            let mut expected = payload;
+            if cfg!(target_endian = "big") {
+                expected.chunks_exact_mut(size).for_each(|element| element.reverse());
+            }
+            assert_eq!(bytes.as_ref(), expected.as_slice());
+        }
     }
 
     #[test]
@@ -1703,28 +1737,12 @@ mod tests {
                 "--enable-prompt-embeds",
             ),
             (
-                embeds_error(
-                    &EngineCoreReadyResponse {
-                        dtype: ModelDtype::Float32,
-                        ..prompt_embeds_ready(Some(4))
-                    },
-                    embeds_proto(2, 4, vec![0; 16]),
-                    None,
-                    false,
-                ),
-                "bfloat16",
-            ),
-            (
                 embeds_error(&ready, embeds_proto(2, 8, vec![0; 32]), None, false),
                 "does not match",
             ),
             (
                 embeds_error(&ready, embeds_proto(0, 4, Vec::new()), None, false),
                 "nonzero",
-            ),
-            (
-                embeds_error(&ready, embeds_proto(2, 4, vec![0; 15]), None, false),
-                "bytes",
             ),
             (
                 embeds_error(
@@ -1760,5 +1778,60 @@ mod tests {
         for (message, expected) in cases {
             assert!(message.contains(expected), "{message:?} lacks {expected:?}");
         }
+    }
+
+    #[test]
+    fn prompt_embeds_rejects_missing_tensor_invalid_dtype_and_rank() {
+        let ready = prompt_embeds_ready(Some(4));
+        let missing = embeds_error(&ready, pb::PromptEmbeds::default(), None, false);
+        assert!(missing.contains("embeddings is required"), "{missing}");
+
+        for dtype in [pb::TensorDtype::Unspecified as i32, i32::MAX] {
+            let mut proto = embeds_proto(2, 4, vec![0; 16]);
+            proto.embeddings.as_mut().unwrap().dtype = dtype;
+            let message = embeds_error(&ready, proto, None, false);
+            assert!(
+                message.contains("unknown or unspecified tensor dtype"),
+                "{message}"
+            );
+        }
+
+        let mut proto = embeds_proto(2, 4, vec![0; 16]);
+        proto.embeddings.as_mut().unwrap().shape.push(1);
+        let message = embeds_error(&ready, proto, None, false);
+        assert!(message.contains("rank-2"), "{message}");
+    }
+
+    #[test]
+    fn prompt_embeds_rejects_short_data_for_each_dtype() {
+        let ready = prompt_embeds_ready(Some(4));
+        for (dtype, bytes) in [
+            (pb::TensorDtype::Float32, 32),
+            (pb::TensorDtype::Float16, 16),
+            (pb::TensorDtype::Bfloat16, 16),
+        ] {
+            let mut proto = embeds_proto(2, 4, vec![0; bytes - 1]);
+            proto.embeddings.as_mut().unwrap().dtype = dtype as i32;
+            let message = embeds_error(&ready, proto, None, false);
+            assert!(message.contains("byte length"), "{message}");
+            assert!(message.contains(&format!("expected {bytes}")), "{message}");
+        }
+    }
+
+    #[test]
+    fn prompt_embeds_rejects_overflow_and_enforces_data_cap() {
+        let ready = EngineCoreReadyResponse {
+            max_model_len: u64::MAX,
+            ..prompt_embeds_ready(Some(4))
+        };
+        let overflow = embeds_proto(usize::MAX as u64, 4, Vec::new());
+        let message = embeds_error(&ready, overflow, None, false);
+        assert!(message.contains("overflows"), "{message}");
+
+        let width = MAX_PROMPT_EMBEDS_BYTES / 2 + 1;
+        let ready = prompt_embeds_ready(Some(width));
+        let oversized = embeds_proto(1, width as u64, vec![0; width * 2]);
+        let message = embeds_error(&ready, oversized, None, false);
+        assert!(message.contains("tensor data exceeds 16 MiB"), "{message}");
     }
 }

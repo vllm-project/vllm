@@ -71,24 +71,34 @@ publishing credentials.
 ## Prompt embeddings
 
 `GenerateRequest.prompt_embeds` (oneof member 22) carries a `PromptEmbeds`
-message: `bf16_le` holds `num_tokens` rows of `hidden_size` BF16 values,
-row-major and little-endian, including rows the engine does not use. Pure
-embeddings leave `token_ids` and `is_token_ids` empty. Mixed prompts set both
-to `num_tokens` entries, where `is_token_ids[i]` true means row `i` is a token
-lookup of `token_ids[i]`.
+message. Its `embeddings` field is a `Tensor` with shape
+`[num_tokens, hidden_size]` and dtype `TENSOR_DTYPE_FLOAT32`,
+`TENSOR_DTYPE_FLOAT16`, or `TENSOR_DTYPE_BFLOAT16`. Its `data` field holds all
+rows, including unused rows, in dense, little-endian, row-major order without
+padding.
 
-Enable prompt embeddings on a BF16 engine with a gRPC listener, for example
-`vllm-rs serve <model> --grpc-port 50051 -- --enable-prompt-embeds --dtype bfloat16`. The frontend
-reads the embedding width from the engine's ready response and rejects the
-request with `INVALID_ARGUMENT` when the feature is off, the widths disagree,
-or the request is malformed. Older servers do not know oneof member 22 and
-reject the request, rather than silently ignoring the embeddings.
+Pure embeddings leave `token_ids` and `is_token_ids` empty. Mixed prompts set
+both to `num_tokens` entries, with at least one `false` in `is_token_ids`.
+At position `i`, `true` selects a token lookup of `token_ids[i]`; `false`
+selects tensor row `i` and ignores `token_ids[i]`.
+
+Enable prompt embeddings on an engine with a gRPC listener, for example
+`vllm-rs serve <model> --grpc-port 50051 -- --enable-prompt-embeds`. The frontend
+reads the embedding width and model dtype from the engine's ready response.
+It converts input embeddings to the common model dtype before submission and
+prefix hashing. The frontend returns `INVALID_ARGUMENT` when the feature is
+off, the model widths or dtypes disagree, or the request is malformed. Older
+servers do not know oneof member 22 and reject the request rather than ignoring
+the embeddings.
 
 Limits:
 
-- Rows are BF16 only. `bf16_le` must be exactly `num_tokens * hidden_size * 2`
-  bytes and at most 16 MiB, which is subject to the gRPC message limits too.
-- `num_tokens` must not exceed the smallest context length of the engine ranks.
+- `data` must be exactly `num_tokens * hidden_size * element_size` bytes,
+  where `element_size` is 4 for float32 and 2 for float16 and bfloat16. It must
+  be at most 16 MiB and fit within gRPC message limits.
+- Both dimensions must be positive. `hidden_size` must match the model's
+  embedding width, and `num_tokens` must not exceed the smallest context length
+  of the engine ranks.
 - Aggregated generation only. Requests with KV or EC transfer parameters or KV
   hints are rejected.
 - Prompt token echo, prompt logprobs, `truncate_prompt_tokens`, and media are

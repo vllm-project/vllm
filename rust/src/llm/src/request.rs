@@ -81,8 +81,9 @@ pub struct GenerateRequest {
 /// Prompt embeddings for a request, one row per prompt position.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PromptEmbeds {
-    /// BF16 tensor of shape `[num_tokens, hidden_size]`, including rows that
-    /// `is_token_ids` replaces with a token lookup.
+    /// Floating-point tensor of shape `[num_tokens, hidden_size]`, including
+    /// rows that `is_token_ids` replaces with a token lookup. Accepts float32,
+    /// float16 or bfloat16 and is converted to the model dtype on submission.
     pub tensor: WireTensor,
     /// Per-position mask: `true` takes the row from the token ID at that
     /// position. `None` means every row is an embedding.
@@ -456,7 +457,7 @@ mod tests {
         GenerateRequest {
             prompt_token_ids: vec![5, 6],
             prompt_embeds: Some(PromptEmbeds {
-                tensor: WireTensor::from_raw(TensorDtype::Bf16, vec![2, 4], vec![0; 16]),
+                tensor: WireTensor::from_raw(TensorDtype::F32, vec![2, 4], vec![0; 32]),
                 is_token_ids,
             }),
             cache_salt: Some("tenant".to_string()),
@@ -472,6 +473,7 @@ mod tests {
         assert_eq!(request.prompt_is_token_ids, None);
         let embeds = request.prompt_embeds.unwrap();
         assert_eq!(embeds.shape, vec![2, 4]);
+        assert_eq!(embeds.dtype, TensorDtype::F32);
         assert_eq!(request.cache_salt.as_deref(), Some("tenant"));
     }
 
@@ -486,7 +488,7 @@ mod tests {
             Some(&[5, 6][..])
         );
         assert_eq!(request.prompt_is_token_ids, Some(vec![true, false]));
-        assert!(request.prompt_embeds.is_some());
+        assert_eq!(request.prompt_embeds.unwrap().dtype, TensorDtype::F32);
     }
 
     #[test]
