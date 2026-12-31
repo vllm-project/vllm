@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 import torch
 import torch.nn.functional as F
+from safetensors.torch import save_file
 
 from tests.config_utils import create_test_model_config
 from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
@@ -15,6 +16,7 @@ from vllm.engine.arg_utils import EngineArgs
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.reload.layerwise import (
     get_layerwise_info,
     initialize_layerwise_reload,
@@ -74,7 +76,7 @@ def _cosmos4_config(
 
 
 @contextmanager
-def _model(config: VllmConfig) -> Iterator[Cosmos4ForCausalLM]:
+def _model(config: VllmConfig) -> Generator[Cosmos4ForCausalLM]:
     with (
         set_current_vllm_config(config),
         set_default_torch_dtype(config.model_config.dtype),
@@ -117,6 +119,43 @@ def test_cosmos4_buffers_all_experts_for_online_quantization(
             shard = args.arguments["shard_id"]
             expert = args.arguments["expert_id"]
             assert torch.equal(args.arguments["loaded_weight"], expected[shard][expert])
+
+
+@pytest.mark.parametrize("layout", ["split", "fused", "indexed", "short_row"])
+@torch.no_grad()
+def test_cosmos4_rejects_incomplete_experts(tmp_path, dist_init, layout):
+    config = _cosmos4_config(tmp_path, moe=True)
+    prefix = "model.layers.0.mlp.experts"
+    with _model(config) as model:
+        weights = {
+            name: torch.ones_like(param, device="cpu")
+            for name, param in model.named_parameters()
+            if not name.startswith(prefix)
+        }
+        if layout in ("indexed", "short_row"):
+            weights.update(
+                {
+                    f"{prefix}.{expert}.{proj}_proj.weight": torch.ones(128, 128)
+                    for expert in range(4)
+                    for proj in ("gate", "up", "down")
+                }
+            )
+            last_up = f"{prefix}.3.up_proj.weight"
+            if layout == "indexed":
+                del weights[last_up]
+            else:
+                weights[last_up] = weights[last_up][:-1]
+        else:
+            weights[f"{prefix}.down_proj"] = torch.ones(4, 128, 128)
+            if layout == "fused":
+                weights[f"{prefix}.gate_up_proj"] = torch.ones(3, 256, 128)
+            else:
+                weights[f"{prefix}.gate_proj"] = torch.ones(4, 128, 128)
+                weights[f"{prefix}.up_proj"] = torch.ones(3, 128, 128)
+        save_file(weights, tmp_path / "model.safetensors")
+        loader = DefaultModelLoader(config.load_config)
+        with pytest.raises(ValueError, match="experts"):
+            loader.load_weights(model, config.model_config)
 
 
 @pytest.mark.parametrize("packed", [False, True])

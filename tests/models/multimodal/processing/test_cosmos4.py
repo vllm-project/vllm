@@ -9,12 +9,15 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from vllm.config import ModelConfig
+from vllm import envs
+from vllm.config import ModelConfig, ParallelConfig
+from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models import cosmos4_media_policy as media_policy
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 
 from ...cosmos4_utils import AUDIO_TOKENS, make_cosmos4_vlm_checkpoint
+from .test_common import _assert_inputs_equal
 
 IMAGE_PROMPT = "<|vision_start|><|image_pad|><|vision_end|>"
 VIDEO_PROMPT = "<|vision_start|><|video_pad|><|vision_end|>"
@@ -71,6 +74,25 @@ def test_supported_modalities_follow_the_audio_section(
     assert set(with_audio.info.get_supported_mm_limits()) == {"image", "video", "audio"}
     without = _processor(make_cosmos4_vlm_checkpoint(tmp_path, audio=False))
     assert set(without.info.get_supported_mm_limits()) == {"image", "video"}
+
+
+def test_pipeline_parallelism_is_rejected(checkpoint: Path) -> None:
+    config = ModelConfig(str(checkpoint))
+    assert not config.is_pp_supported
+    with pytest.raises(NotImplementedError, match="Pipeline parallelism"):
+        config.verify_with_parallel_config(
+            ParallelConfig(pipeline_parallel_size=2, distributed_executor_backend="mp")
+        )
+
+
+@pytest.mark.parametrize("method", ["evs", "vidcom2"])
+def test_pruning_is_rejected_before_serving(
+    checkpoint: Path, vllm_runner, method: str
+) -> None:
+    with pytest.raises(ValueError, match=f"Video pruning method '{method}'"):
+        vllm_runner(
+            str(checkpoint), video_pruning_method=method, video_pruning_rate=0.5
+        )
 
 
 def test_image_is_one_block_of_pads_between_vision_markers(checkpoint: Path) -> None:
@@ -189,6 +211,56 @@ def test_audio_has_13_tokens_per_second(
     assert data["audio_features"].is_meta
     assert data["audio_feature_lengths"].tolist() == [mel_frames]
     assert data["audio_token_lengths"].tolist() == [expected]
+
+
+@pytest.mark.parametrize("samples", [16000, 16001])
+@pytest.mark.parametrize("cached_index", [0, 1])
+def test_audio_features_and_prompt_are_cache_independent(
+    checkpoint: Path, samples: int, cached_index: int
+) -> None:
+    processor = _processor(checkpoint, audio=2)
+    cache = MultiModalProcessorOnlyCache(processor.info.ctx.model_config)
+    clips = [np.ones(samples, dtype=np.float32), np.zeros(32000, dtype=np.float32)]
+    items = processor.info.parse_mm_data({"audio": clips})
+    expected = processor(AUDIO_PROMPT * 2, mm_items=items)
+    _process(processor, AUDIO_PROMPT, {"audio": [clips[cached_index]]}, cache=cache)
+    actual = processor(AUDIO_PROMPT * 2, mm_items=items, cache=cache)
+    _assert_inputs_equal(expected, actual)
+
+
+def test_audio_budget_includes_cached_clips(checkpoint: Path, monkeypatch) -> None:
+    budget = "VLLM_MAX_MEDIA_PREPROCESSING_BYTES"
+    monkeypatch.delitem(vars(envs), budget, raising=False)
+    processor = _processor(checkpoint, audio=2)
+    cache = MultiModalProcessorOnlyCache(processor.info.ctx.model_config)
+    clip = np.zeros(16000, dtype=np.float32)
+    items = processor.info.parse_mm_data({"audio": [clip]})
+    uuids = {"audio": ["clip"]}
+    monkeypatch.setenv(budget, "850000")
+    first = processor(AUDIO_PROMPT, items, mm_uuid_items=uuids, cache=cache)
+    cached = processor.info.parse_mm_data({"audio": [None]})
+    pair = processor.info.parse_mm_data({"audio": [None, clip]})
+    with pytest.raises(VLLMValidationError, match=budget):
+        processor(
+            AUDIO_PROMPT * 2,
+            pair,
+            mm_uuid_items={"audio": ["clip", "new"]},
+            cache=cache,
+        )
+    monkeypatch.setenv(budget, "500000")
+    for data, active_cache in ((items, None), (cached, cache)):
+        with pytest.raises(VLLMValidationError, match=budget):
+            processor(AUDIO_PROMPT, data, mm_uuid_items=uuids, cache=active_cache)
+    monkeypatch.setenv(budget, "0")
+    reused = processor(AUDIO_PROMPT, cached, mm_uuid_items=uuids, cache=cache)
+    _assert_inputs_equal(first, reused)
+
+
+def test_audio_clip_too_short_for_stft(checkpoint: Path) -> None:
+    processor = _processor(checkpoint, audio=1)
+    clip = np.zeros(media_policy.AUDIO_FFT_SIZE // 2, dtype=np.float32)
+    with pytest.raises(VLLMValidationError, match="too short"):
+        _process(processor, AUDIO_PROMPT, {"audio": [clip]})
 
 
 def test_image_video_and_audio_keep_their_order(checkpoint: Path) -> None:

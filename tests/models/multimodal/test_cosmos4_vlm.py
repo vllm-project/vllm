@@ -91,8 +91,14 @@ def test_weights_load_under_their_checkpoint_names(model) -> None:
         name: torch.randn(param.shape, generator=generator).to(param.dtype)
         for name, param in picked.items()
     }
+    # The vision and audio weights can separate groups of language weights.
+    prefix = "model.language_model.layers.1.mlp.experts"
     loaded = model.load_weights(
-        (_to_checkpoint_name(name), tensor) for name, tensor in weights.items()
+        [
+            (f"{prefix}.gate_up_proj", torch.ones(8, 128, 64)),
+            *((_to_checkpoint_name(name), tensor) for name, tensor in weights.items()),
+            (f"{prefix}.down_proj", torch.ones(8, 64, 64)),
+        ]
     )
     assert set(picked) <= set(loaded)
     for name, param in picked.items():

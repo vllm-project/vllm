@@ -30,7 +30,7 @@ a scalar fps sets the timeline for a single complete clip. Multiple videos
 keep their individual rates.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -45,9 +45,9 @@ from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
 from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
-from vllm.inputs import MultiModalDataDict
+from vllm.exceptions import VLLMValidationError
+from vllm.inputs import MultiModalDataDict, MultiModalHashes
 from vllm.logger import init_logger
-from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.models import cosmos4_media_policy as media_policy
 from vllm.model_executor.models.cosmos4 import Cosmos4ForCausalLM
 from vllm.model_executor.models.cosmos4_audio_in_video import add_video_audio_blocks
@@ -55,32 +55,38 @@ from vllm.model_executor.models.cosmos4_positions import mrope_positions
 from vllm.model_executor.models.cosmos4_weight_map import CHECKPOINT_PREFIXES
 from vllm.model_executor.models.interfaces import MultiModalEmbeddings
 from vllm.model_executor.models.module_mapping import MultiModelKeys
+from vllm.model_executor.models.qwen2_audio import audio_lengths, audio_prompt_update
 from vllm.model_executor.models.qwen3_omni_moe_thinker import Qwen3OmniMoeAudioEncoder
 from vllm.model_executor.models.qwen3_vl import (
-    Qwen3_VisionTransformer,
+    Qwen3VLBase,
     Qwen3VLDummyInputsBuilder,
-    Qwen3VLForConditionalGeneration,
     Qwen3VLMultiModalDataParser,
     Qwen3VLMultiModalProcessor,
     Qwen3VLProcessingInfo,
 )
 from vllm.model_executor.models.utils import WeightsMapper, maybe_prefix
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.cache import BaseMultiModalProcessorCache
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
     MultiModalFieldConfig,
     MultiModalKwargsItems,
 )
 from vllm.multimodal.parse import AudioProcessorItems, MultiModalDataItems
-from vllm.multimodal.processing import PromptReplacement, PromptUpdate, TimingContext
+from vllm.multimodal.processing import (
+    PromptReplacement,
+    PromptUpdate,
+    PromptUpdateDetails,
+    TimingContext,
+)
 from vllm.multimodal.processing.inputs import ProcessorInputs
 from vllm.multimodal.processing.processor import (
     HFMultiModalInputs,
+    MultiModalIsCached,
     MultiModalProcessingResult,
     PlaceholderFeaturesInfo,
 )
 from vllm.sequence import IntermediateTensors
-from vllm.tokenizers import cached_tokenizer_from_config
 from vllm.transformers_utils.configs.cosmos4 import Cosmos4Config
 
 logger = init_logger(__name__)
@@ -116,10 +122,11 @@ class Cosmos4ProcessingInfo(Qwen3VLProcessingInfo):
     ) -> Mapping[str, int]:
         tokens = dict(super().get_mm_max_tokens_per_item(seq_len, mm_counts))
         if self.has_audio():
-            # The longest clip the server decodes. Items over the budget get a 400.
-            tokens["audio"] = min(
-                seq_len,
-                media_policy.audio_token_ceiling(envs.VLLM_MAX_AUDIO_DECODE_DURATION_S),
+            seconds = envs.VLLM_MAX_AUDIO_DECODE_DURATION_S
+            tokens["audio"] = (
+                min(seq_len, media_policy.audio_token_ceiling(seconds))
+                if seconds > 0
+                else seq_len
             )
         return tokens
 
@@ -133,8 +140,6 @@ class Cosmos4ProcessingInfo(Qwen3VLProcessingInfo):
             n_fft=media_policy.AUDIO_FFT_SIZE,
             padding_value=0.0,
             dither=0.0,
-            return_attention_mask=True,
-            padding_side="right",
         )
 
 
@@ -190,6 +195,20 @@ class Cosmos4MultiModalProcessor(Qwen3VLMultiModalProcessor):
                 )
         return super()._cached_apply_hf_processor(inputs, timing_ctx)
 
+    def _get_cache_missing_items(
+        self,
+        cache: BaseMultiModalProcessorCache,
+        mm_data_items: MultiModalDataItems,
+        mm_hashes: MultiModalHashes,
+    ) -> tuple[MultiModalIsCached, MultiModalDataItems]:
+        # Count the whole prompt before the cache removes hits, including UUIDs.
+        audio = mm_data_items.get("audio")
+        if isinstance(audio, AudioProcessorItems):
+            media_policy.validate_audio_budget(
+                audio_lengths(audio.get_all(), cache, mm_hashes["audio"])
+            )
+        return super()._get_cache_missing_items(cache, mm_data_items, mm_hashes)
+
     def _get_hf_mm_inputs(
         self, mm_items: MultiModalDataItems, hf_kwargs: Mapping[str, object]
     ) -> HFMultiModalInputs:
@@ -219,23 +238,28 @@ class Cosmos4MultiModalProcessor(Qwen3VLMultiModalProcessor):
         )
         result = super()._apply_hf_processor_main(vision_items, hf_kwargs)
         if mm_items.get_count("audio", strict=False):
-            audios = mm_items.get_items(
-                "audio", AudioProcessorItems
-            ).get_all()  # mono 16 kHz waveforms
-            extracted = self.info.get_audio_feature_extractor()(
-                audios,
-                sampling_rate=media_policy.AUDIO_SAMPLING_RATE,
-                return_tensors="pt",
-                return_attention_mask=True,
-                padding=True,
-                truncation=False,
-            )
-            features = extracted["input_features"].to(torch.float32)  # [A,128,T]
-            lengths = extracted["attention_mask"].sum(dim=1, dtype=torch.long)  # [A]
-            result["audio_features"] = [
-                clip[:, : int(length)].transpose(0, 1).contiguous()  # [T,128]
-                for clip, length in zip(features, lengths, strict=True)
-            ]
+            audios = mm_items.get_items("audio", AudioProcessorItems).get_all()
+            samples = audio_lengths(audios)
+            media_policy.validate_audio_budget(samples)
+            if min(samples) <= media_policy.AUDIO_FFT_SIZE // 2:
+                raise VLLMValidationError(
+                    "Audio clip too short for Whisper reflection padding.",
+                    parameter="audio",
+                )
+            # Batch padding changes the final frames of shorter clips.
+            extractor = self.info.get_audio_feature_extractor()
+            features = []
+            for audio in audios:
+                extracted = extractor(
+                    np.asarray(audio),
+                    sampling_rate=media_policy.AUDIO_SAMPLING_RATE,
+                    return_tensors="pt",
+                    padding="do_not_pad",
+                    truncation=False,
+                )
+                features.append(extracted["input_features"][0].T.contiguous())
+            lengths = torch.tensor([len(clip) for clip in features], device="cpu")
+            result["audio_features"] = features
             result["audio_feature_lengths"] = lengths
             result["audio_token_lengths"] = media_policy.audio_token_length(lengths)
         return result
@@ -267,10 +291,12 @@ class Cosmos4MultiModalProcessor(Qwen3VLMultiModalProcessor):
         if audio is not None:
             audio_pad = int(audio["token_ids"][1])
 
-            def audio_replacement(item_idx: int) -> list[int]:
+            def audio_replacement(item_idx: int) -> PromptUpdateDetails:
                 length = out_mm_kwargs["audio"][item_idx]["audio_token_lengths"].data
                 assert isinstance(length, torch.Tensor)
-                return [audio_pad] * int(length)
+                return audio_prompt_update(
+                    mm_items, item_idx, [audio_pad] * int(length)
+                )
 
             updates.append(
                 PromptReplacement(
@@ -332,7 +358,7 @@ class Cosmos4AudioProjector(nn.Module):
     info=Cosmos4ProcessingInfo,
     dummy_inputs=Cosmos4DummyInputsBuilder,
 )
-class Cosmos4ForConditionalGeneration(Qwen3VLForConditionalGeneration):
+class Cosmos4ForConditionalGeneration(Qwen3VLBase):
     hf_to_vllm_mapper: WeightsMapper = WeightsMapper(
         orig_to_new_prefix=dict(CHECKPOINT_PREFIXES)
     )
@@ -344,31 +370,13 @@ class Cosmos4ForConditionalGeneration(Qwen3VLForConditionalGeneration):
         return super().get_placeholder_str(modality, i)
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
-        nn.Module.__init__(self)
-        self.model_config = vllm_config.model_config
-        config: Cosmos4Config = self.model_config.hf_config
-        self.config = config
-        self.multimodal_config = self.model_config.get_multimodal_config()
-        self._tokenizer = cached_tokenizer_from_config(self.model_config)
-        self.use_data_parallel = self.multimodal_config.mm_encoder_tp_mode == "data"
-        self._init_video_pruning(self.multimodal_config)
+        super().__init__()
+        config: Cosmos4Config = vllm_config.model_config.hf_config
         if config.vision_config.deepstack_visual_indexes:
             raise ValueError(
                 "Cosmos4 has no DeepStack; deepstack_visual_indexes must be empty"
             )
-        self.use_deepstack = False
-        self.deepstack_num_level = 0
-        self.visual_dim = config.vision_config.out_hidden_size
-        self.multiscale_dim = 0
-
-        with self._mark_tower_model(vllm_config, {"image", "video"}):
-            self.visual = Qwen3_VisionTransformer(
-                config.vision_config,
-                norm_eps=getattr(config, "rms_norm_eps", 1e-6),
-                quant_config=vllm_config.quant_config,
-                input_norm=build_mm_input_norm(self.model_config),
-                prefix=maybe_prefix(prefix, "visual"),
-            )
+        self._init_vision(vllm_config, prefix)
         self.audio_token_id: int | None = None
         if config.cosmos_audio is not None:
             audio = config.cosmos_audio["config"]
@@ -484,3 +492,10 @@ class Cosmos4ForConditionalGeneration(Qwen3VLForConditionalGeneration):
             connector=["visual.merger", "audio_projector"],
             tower_model=["visual.", "audio_tower."],
         )
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if isinstance(self.language_model, Cosmos4ForCausalLM):
+            # AutoWeightsLoader calls the language model once per contiguous group.
+            with self.language_model.track_expert_weights():
+                return super().load_weights(weights)
+        return super().load_weights(weights)

@@ -25,7 +25,8 @@ With `--enable-expert-parallel` whole experts are placed on ranks instead.
 No pipeline parallelism.
 """
 
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable
+from contextlib import contextmanager
 
 import regex as re
 import torch
@@ -35,7 +36,7 @@ from torch import nn
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.attention import Attention
-from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+from vllm.model_executor.layers.fused_moe import FusedMoEFactory, RoutedExperts
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
@@ -45,6 +46,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+from vllm.model_executor.model_loader.reload import weight_update_active
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     make_attention_sink,
@@ -415,10 +417,8 @@ class Cosmos4TextModel(nn.Module, EagleModelMixin):
         return self.norm(x)
 
 
-_EXPERT_TENSOR = re.compile(
-    r"(.*\.mlp\.experts)\.(gate_proj|up_proj|down_proj|gate_up_proj)$"
-)
-_EXPERT_QUANTIZED = re.compile(
+_EXPERT_TENSOR = re.compile(r"(.*\.mlp\.experts)\.(gate|up|down|gate_up)_proj$")
+_INDEXED_EXPERT = re.compile(
     r"(.*\.mlp\.experts)\.(\d+)\.(gate|up|down)_proj\."
     r"(weight|weight_scale|weight_scale_2|input_scale)"
 )
@@ -431,6 +431,7 @@ _SPLIT_GATE_UP = re.compile(r"(.*)\.(gate_proj|up_proj)\.(\w+)$")
 
 class Cosmos4ForCausalLM(nn.Module, SupportsEagle3):
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    _expert_shards: dict[tuple[str, str], set[int]] | None = None
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -458,7 +459,53 @@ class Cosmos4ForCausalLM(nn.Module, SupportsEagle3):
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
+    @contextmanager
+    def track_expert_weights(self) -> Generator[None]:
+        """Check all language-model groups in a checkpoint together."""
+        if self._expert_shards is not None or weight_update_active():
+            yield
+            return
+
+        # Snapshot local counts before online quantization repacks the weights.
+        expected = {}
+        for prefix, experts in self.named_modules():
+            if not isinstance(experts, RoutedExperts):
+                continue
+            method = experts.quant_method
+            for field, param in experts.named_parameters(recurse=False):
+                if not field.startswith(("w13_", "w2_")):
+                    continue
+                if field.endswith("_input_scale") and (
+                    getattr(method, "per_token_activation", False)
+                    or getattr(method, "use_a16", False)
+                ):
+                    continue
+                expected[f"{prefix}.{field}"] = param.shape
+        self._expert_shards = {}
+        try:
+            yield
+            for name, shape in expected.items():
+                shards = ("w1", "w3") if ".w13_" in name else ("w2",)
+                if name.endswith("w13_input_scale") and len(shape) == 1:
+                    # Either projection can supply the shared activation scale.
+                    gate = self._expert_shards.setdefault((name, "w1"), set())
+                    gate.update(self._expert_shards.get((name, "w3"), ()))
+                    shards = ("w1",)
+                for shard in shards:
+                    count = len(self._expert_shards.get((name, shard), ()))
+                    if count != shape[0]:
+                        raise ValueError(
+                            f"Incomplete {name} ({shard}): loaded {count} of "
+                            f"{shape[0]} experts"
+                        )
+        finally:
+            self._expert_shards = None
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        with self.track_expert_weights():
+            return self._load_weights(weights)
+
+    def _load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())
         loaded: set[str] = set()
         loaded_parts: dict[str, set[str]] = {}
@@ -468,44 +515,66 @@ class Cosmos4ForCausalLM(nn.Module, SupportsEagle3):
             getattr(param, "weight_loader", default_weight_loader)(param, tensor, *args)
             loaded.add(target)
 
+        def load_experts(
+            base: str,
+            projection: str,
+            tensor: torch.Tensor,
+            kind: str = "weight",
+            expert_id: int | None = None,
+        ) -> None:
+            shard = {"gate": "w1", "up": "w3", "down": "w2"}[projection]
+            fused = "w2" if shard == "w2" else "w13"
+            target = f"{base}.routed_experts.{fused}_{kind}"
+            param = params[target]
+            if expert_id is not None and expert_id >= self.config.num_experts:
+                raise ValueError(f"Invalid expert ID {expert_id} for {base}")
+            if kind == "weight":
+                rows, cols = (
+                    self.config.moe_intermediate_size,
+                    self.config.moe_latent_size,
+                )
+                if projection == "down":
+                    rows, cols = cols, rows
+                if param.dtype == torch.uint8:  # Two NVFP4 values per byte.
+                    cols //= 2
+                shape = (
+                    (rows, cols)
+                    if expert_id is not None
+                    else (self.config.num_experts, rows, cols)
+                )
+                if tensor.shape != shape:
+                    raise ValueError(
+                        f"Expected {target} ({shard}) shape {shape}, "
+                        f"got {tuple(tensor.shape)}"
+                    )
+
+            # Use the parameter loader so online quantization can buffer shards.
+            loader = getattr(param, "weight_loader", None)
+            if loader is None:
+                raise ValueError(f"Missing expert weight loader for {target}")
+            items = enumerate(tensor) if expert_id is None else [(expert_id, tensor)]
+            for index, part in items:
+                if not loader(param, part, target, shard, index, return_success=True):
+                    continue
+                if self._expert_shards is not None:
+                    self._expert_shards.setdefault((target, shard), set()).add(index)
+                loaded.add(target)
+
         for name, tensor in weights:
-            if (match := _EXPERT_QUANTIZED.fullmatch(name)) is not None:
+            if (match := _INDEXED_EXPERT.fullmatch(name)) is not None:
                 base, expert_id, projection, kind = match.groups()
-                shard = {"gate": "w1", "up": "w3", "down": "w2"}[projection]
-                fused = "w2" if shard == "w2" else "w13"
-                target = f"{base}.routed_experts.{fused}_{kind}"
-                load(target, tensor, target, shard, int(expert_id))
+                load_experts(base, projection, tensor, kind, int(expert_id))
                 continue
             if (match := _EXPERT_TENSOR.fullmatch(name)) is not None:
-                base, kind = match.groups()
-                # FusedMoE loads this rank's width slice (TP) or skips experts on
-                # other ranks (EP). gate/up are [E,I,L], down is [E,L,I].
-                parts = (
-                    dict(zip(("w1", "w3"), tensor.chunk(2, dim=1), strict=True))
-                    if kind == "gate_up_proj"
-                    else {
-                        {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}[
-                            kind
-                        ]: tensor
-                    }
-                )
-                for shard_id, part in parts.items():
-                    target = (
-                        f"{base}.routed_experts."
-                        f"{'w2_weight' if shard_id == 'w2' else 'w13_weight'}"
-                    )
-                    # Online quantization wraps the parameter loader to buffer
-                    # shards while the expert weights are still on meta.
-                    param = params[target]
-                    loader = getattr(param, "weight_loader", None)
-                    if loader is None:
-                        raise ValueError(f"Missing expert weight loader for {target}")
-                    for expert_id in range(part.shape[0]):
-                        loader(param, part[expert_id], target, shard_id, expert_id)
-                    done = loaded_parts.setdefault(target, set())
-                    done.add(shard_id)
-                    if done >= ({"w2"} if shard_id == "w2" else {"w1", "w3"}):
-                        loaded.add(target)
+                base, projection = match.groups()
+                if projection == "gate_up":
+                    if tensor.ndim != 3 or tensor.shape[1] % 2:
+                        raise ValueError(f"Invalid {name} shape {tuple(tensor.shape)}")
+                    gate, up = tensor.chunk(2, dim=1)
+                    load_experts(base, "gate", gate)
+                    load_experts(base, "up", up)
+                else:
+                    load_experts(base, projection, tensor)
                 continue
             if (match := _QKV.fullmatch(name)) is not None:
                 base, proj, kind = match.groups()
