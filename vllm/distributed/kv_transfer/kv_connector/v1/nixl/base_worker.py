@@ -16,7 +16,7 @@ from collections.abc import Collection, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from time import perf_counter_ns
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
 import numpy as np
@@ -2700,25 +2700,10 @@ class NixlBaseConnectorWorker:
                     new_expiry,
                 )
 
-    def _make_prepped_xfer(
-        self,
-        operation: Literal["READ", "WRITE"],
-        local_xfer_side: int,
-        local_indices: list[int] | np.ndarray,
-        remote_xfer_side: int,
-        remote_indices: list[int] | np.ndarray,
-        notif_msg: bytes = b"",
-    ) -> TransferHandle:
+    def _make_prepped_xfer(self, *args: Any, **kwargs: Any) -> TransferHandle:
         """Time a successful preparation independently of transfer completion."""
         start_ns = perf_counter_ns()
-        handle = self.nixl_wrapper.make_prepped_xfer(
-            operation,
-            local_xfer_side,
-            local_indices,
-            remote_xfer_side,
-            remote_indices,
-            notif_msg=notif_msg,
-        )
+        handle = self.nixl_wrapper.make_prepped_xfer(*args, **kwargs)
         duration_s = (perf_counter_ns() - start_ns) / 1e9
         with self._xfer_stats_lock:
             self.xfer_stats.record_prepare(duration_s)
