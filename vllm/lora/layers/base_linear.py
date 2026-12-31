@@ -76,8 +76,6 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
     # The adapter branch consumes the original activation, independently of
     # whether the wrapped base layer can consume a pre-quantized activation.
     requires_unquantized_input = True
-    # Subclasses overriding apply() for TP sharding (*WithShardedLoRA) set False.
-    supports_direct_lora_apply = True
 
     def __init__(self, base_layer: LinearBase):
         super().__init__()

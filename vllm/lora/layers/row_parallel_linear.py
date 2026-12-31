@@ -133,8 +133,6 @@ class RowParallelLinearWithShardedLoRA(RowParallelLinearWithLoRA):
     layer and column partitioned output from the LoRA.
     """
 
-    supports_direct_lora_apply = False
-
     def slice_lora_b(self, lora_b: torch.Tensor) -> torch.Tensor:
         shard_size = self.lora_b_stacked[0].shape[2]
         start_idx = self.tp_rank * shard_size
