@@ -42,7 +42,6 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 import torch
 
-from vllm.distributed import nixl_utils
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
@@ -62,6 +61,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     TransferHandle,
     TransferId,
 )
+from vllm.distributed.nixl_utils import nixlBackendError
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
@@ -798,16 +798,21 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                     )
                     break
                 except Exception as e:
-                    backend_error = nixl_utils.nixlBackendError
                     if (
                         retry
-                        or backend_error is None
-                        or not isinstance(e, backend_error)
+                        or nixlBackendError is None
+                        or not isinstance(e, nixlBackendError)
                         or not self._can_retry_write(request_id)
                     ):
                         raise
             if retry and not self._can_retry_write(request_id):
-                raise RuntimeError("Request is no longer eligible for a WRITE retry")
+                # No WRITE was posted. Release the prepared handle even if
+                # shutdown is draining other, potentially active WRITEs.
+                with self._sending_transfers_lock:
+                    self._send_failures.add(request_id)
+                if self._handle_failed_transfer(request_id, handle):
+                    return None
+                return handle
             self.nixl_wrapper.transfer(handle)
             # Caller tracks the handle (atomically with the request's other
             # writes) so P can free blocks once all of them are done.

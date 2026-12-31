@@ -359,7 +359,8 @@ Two per-request timers are armed on the scheduler:
 * **P-side WRITE preparation failure** — P retries `make_prepped_xfer` once
   if it raises `nixlBackendError` and the request still owns its blocks.
   An armed send is eligible before lease commit. After commit, the lease
-  must still be live. P checks again before posting.
+  must still be live. P checks again before posting and releases the
+  prepared handle if the lease expired or shutdown started during the retry.
 * **P-side WRITE submission failure** — `transfer` can raise after posting
   data, so P records the failure without retrying the submission. P retains
   the blocks while any WRITE handles are outstanding.

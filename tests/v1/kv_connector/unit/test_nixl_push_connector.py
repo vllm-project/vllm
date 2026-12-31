@@ -33,9 +33,7 @@ from unittest.mock import MagicMock, patch
 import msgspec
 import numpy as np
 import pytest
-import torch
 
-from vllm.distributed import nixl_utils
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     KVOutputAggregator,
     TransferTopology,
@@ -1325,7 +1323,7 @@ class TestPushWriterNotifs:
         stage.local_descs = MagicMock(handle=1)
         stage.xfer_side_handles = {0: 2}
         w.nixl_wrapper.make_prepped_xfer.return_value = 101
-        monkeypatch.setattr(nixl_utils, "nixlBackendError", OSError, raising=False)
+        monkeypatch.setattr(push_worker, "nixlBackendError", OSError, raising=False)
         w.nixl_wrapper.transfer.side_effect = OSError("submit")
         if release_fails:
             w.nixl_wrapper.release_xfer_handle.side_effect = [
@@ -1726,7 +1724,7 @@ class TestPushWriterNegative:
 
 @pytest.fixture
 def push_producer(monkeypatch):
-    monkeypatch.setattr(nixl_utils, "nixlBackendError", OSError, raising=False)
+    monkeypatch.setattr(push_worker, "nixlBackendError", OSError, raising=False)
     w, _ = TestPushPrefixCaching._worker_driving_xfer(monkeypatch)
     meta = NixlConnectorMetadata()
     meta.reqs_in_batch.add("p")
@@ -1758,36 +1756,42 @@ def test_push_write_preparation(push_producer, preparation, posts, failures):
     assert len(w.xfer_stats.data["num_failed_transfers"]) == failures
 
 
-@pytest.mark.parametrize("expire_on", [1, 2])
-def test_push_write_retry_respects_lease(push_producer, monkeypatch, expire_on):
-    """Check the lease both before retrying and before posting the new handle."""
+@pytest.mark.parametrize("cancel_on, shutdown", [(1, False), (2, False), (2, True)])
+def test_push_write_retry_respects_lease_or_shutdown(
+    push_producer, monkeypatch, cancel_on, shutdown
+):
+    """Cancellation after preparation releases the unposted handle exactly once."""
     w = push_producer
     prepare = w.nixl_wrapper.make_prepped_xfer
 
-    def expire_lease(*args, **kwargs):
-        if prepare.call_count == expire_on:
-            deadline = w._reqs_to_send["p"]
-            monkeypatch.setattr(time, "perf_counter", lambda: deadline)
+    def cancel_write(*args, **kwargs):
+        if prepare.call_count == cancel_on:
+            if shutdown:
+                w._push_writer_stop.set()
+            else:
+                deadline = w._reqs_to_send["p"]
+                monkeypatch.setattr(time, "perf_counter", lambda: deadline)
         if prepare.call_count == 1:
             raise OSError()
         return 7
 
-    prepare.side_effect = expire_lease
+    prepare.side_effect = cancel_write
     NixlPushConnectorWorker._do_start_push_kv(
         w, "p", ([10],), _registration_data("d", local_block_ids=([500],))
     )
 
-    assert prepare.call_count == expire_on
+    assert prepare.call_count == cancel_on
     w.nixl_wrapper.transfer.assert_not_called()
-    if expire_on == 2:
+    if cancel_on == 2:
         w.nixl_wrapper.release_xfer_handle.assert_called_once_with(7)
+    assert len(w.xfer_stats.data["num_failed_transfers"]) == 1
     assert "p" not in w._sending_transfers
 
 
 @pytest.mark.parametrize("cancel", [False, True])
 def test_push_write_retry_before_lease_commit(monkeypatch, cancel):
-    monkeypatch.setattr(nixl_utils, "nixlBackendError", OSError, raising=False)
-    monkeypatch.setattr(torch.cuda, "Event", lambda **kwargs: MagicMock())
+    monkeypatch.setattr(push_worker, "nixlBackendError", OSError, raising=False)
+    monkeypatch.setattr(push_worker.torch.cuda, "Event", lambda **kwargs: MagicMock())
     w, _ = TestPushPrefixCaching._worker_driving_xfer(monkeypatch)
     w._writer_device_bound = True
     meta = NixlConnectorMetadata()
