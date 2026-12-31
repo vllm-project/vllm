@@ -1404,3 +1404,60 @@ def test_scheduler_close_does_not_wait_for_an_unresponsive_shard(
         t0 = time.monotonic()
         sched.close()
         assert time.monotonic() - t0 < timeout_s / 2
+
+
+def _dispatch_partial_tp2_after_reset(
+    tp2, transfer_id: str, mm_hash: str
+) -> ECMooncakeConnectorMetadata:
+    sched = tp2.sched
+    _reserve_and_complete(tp2.client, tp2.shard0_addr, transfer_id, mm_hash)
+    deadline = time.monotonic() + 5.0
+    while sched._event_ready_shards.get(transfer_id) != {tp2.cfg.control_port}:
+        sched._drain_pending = True
+        sched._drain_push_notifications()
+        assert not sched.has_cache_item(mm_hash)
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
+
+    sched.reset()
+    tp2.shard0.reset()
+    tp2.shard1.reset()
+
+    _reserve_and_complete(tp2.client, tp2.shard1_addr, transfer_id, mm_hash)
+    _wait_for_transfer_state(sched, transfer_id, SchedulerTransferState.AVAILABLE)
+    assert not sched.ensure_cache_available(_request("r1", (mm_hash, transfer_id)), 0)
+    meta = sched.build_connector_meta(SchedulerOutput.make_empty())
+    assert isinstance(meta, ECMooncakeConnectorMetadata)
+    assert [spec.transfer_id for spec in meta.loads] == [transfer_id]
+    return meta
+
+
+def test_reset_preserves_partial_tp2_shard_readiness(live_tp2_consumer) -> None:
+    """Shard 0's readiness drained before reset survives so shard 1's event
+    after reset still makes the transfer loadable."""
+    tp2 = live_tp2_consumer
+    meta = _dispatch_partial_tp2_after_reset(tp2, "xfer-reset", "hash-reset")
+    for worker in (tp2.shard0, tp2.shard1):
+        cache: dict[str, torch.Tensor] = {}
+        worker.start_load_caches(meta, cache)
+        result = worker.build_connector_worker_meta()
+        assert result.loaded == {"xfer-reset"}
+        assert not result.failed_loads
+        assert "hash-reset" in cache
+
+
+def test_reset_partial_readiness_cannot_revive_invalidated_lease(
+    live_tp2_consumer,
+) -> None:
+    """Preserving partial readiness does not bypass worker-side lease
+    invalidation when shard 0 reused a resident entry that reset invalidated."""
+    tp2 = live_tp2_consumer
+    _seed_evictable_resident(tp2, "seed", "hash-reset")
+    meta = _dispatch_partial_tp2_after_reset(tp2, "xfer-reset", "hash-reset")
+
+    cache: dict[str, torch.Tensor] = {}
+    tp2.shard0.start_load_caches(meta, cache)
+    result = tp2.shard0.build_connector_worker_meta()
+    assert result.failed_loads == {"xfer-reset"}
+    assert not result.loaded
+    assert "hash-reset" not in cache
