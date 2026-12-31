@@ -1070,7 +1070,12 @@ def fast_hadamard_transform(x: torch.Tensor) -> torch.Tensor:
     assert d & (d - 1) == 0, f"Requires power-of-2 dim, got {d}"
 
     # Tier 1 — hadacore on CUDA.
-    if _hadacore_available() and 0 < d <= (1 << 15):
+    # Hadacore packs 256 / d rows into each 256-element (16x16) MMA tile when
+    # d < 256, so a NaN in an uninitialized CUDA-graph padded row poisons
+    # neighboring real rows (0.0 * NaN == NaN). Restrict hadacore to d >= 256
+    # where every row owns whole chunk(s), and let d <= 128 fall through to
+    # the row-isolated Triton MMA kernel (16 <= d <= 128) or PyTorch butterfly.
+    if _hadacore_available() and 256 <= d <= (1 << 15):
         from vllm import _custom_ops as ops
 
         # hadacore returns x @ (H/√d); rescale to the unnormalized H × x
