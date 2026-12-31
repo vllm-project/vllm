@@ -4,7 +4,7 @@
 import asyncio
 import copy
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -204,6 +204,7 @@ class RequestState:
         temperature: float | None = None,
         stream_input: bool = False,
         remote_prefill_cached_tokens: int | None = None,
+        trace_headers: Mapping[str, str] | None = None,
     ):
         self.request_id = request_id
         self.external_req_id = external_req_id
@@ -231,6 +232,7 @@ class RequestState:
         self.num_cached_tokens = 0
         self.num_cache_creation_tokens = 0
         self.remote_prefill_cached_tokens = remote_prefill_cached_tokens
+        self.trace_headers = trace_headers
         # Per-sequence spec-decode accumulator; arrives once (on finish) via
         # EngineCoreOutput, then attached to this sequence's CompletionOutput.
         self.spec_decode_metrics: RequestSpecDecodeMetrics | None = None
@@ -397,6 +399,7 @@ class RequestState:
             stream_interval=stream_interval,
             stream_input=request.resumable,
             remote_prefill_cached_tokens=remote_prefill_cached_tokens,
+            trace_headers=request.trace_headers,
         )
         if state.stats is not None and sampling_params is not None:
             state.stats.is_watermarked = bool(sampling_params.watermarking)
@@ -857,7 +860,6 @@ class OutputProcessor:
                 if not req_state.is_prefilling:
                     self._record_finished(
                         req_state,
-                        engine_core_output,
                         FinishReason.ERROR,
                         iteration_stats,
                     )
@@ -973,9 +975,7 @@ class OutputProcessor:
                         # chunk may re-create the session.
                         reqs_to_abort.append(req_id)
 
-                    self._record_finished(
-                        req_state, engine_core_output, finish_reason, iteration_stats
-                    )
+                    self._record_finished(req_state, finish_reason, iteration_stats)
 
         return OutputProcessorOutput(
             request_outputs=request_outputs,
@@ -1021,14 +1021,13 @@ class OutputProcessor:
     def _record_finished(
         self,
         req_state: RequestState,
-        engine_core_output: EngineCoreOutput,
         finish_reason: FinishReason,
         iteration_stats: IterationStats | None,
     ) -> None:
         """Record the per-request stats and trace of a finished request."""
         self._update_stats_from_finished(req_state, finish_reason, iteration_stats)
         if self.tracing_enabled:
-            self.do_tracing(engine_core_output, req_state, iteration_stats)
+            self.do_tracing(req_state, iteration_stats)
 
     def _update_admission_stats(self) -> None:
         if self.admission_stats is not None:
@@ -1039,7 +1038,6 @@ class OutputProcessor:
 
     def do_tracing(
         self,
-        engine_core_output: EngineCoreOutput,
         req_state: RequestState,
         iteration_stats: IterationStats | None,
     ) -> None:
@@ -1048,7 +1046,7 @@ class OutputProcessor:
 
         metrics = req_state.stats
         arrival_time_ns = int(metrics.arrival_time * 1e9)
-        trace_context = extract_trace_context(engine_core_output.trace_headers)
+        trace_context = extract_trace_context(req_state.trace_headers)
         prompt_length = length_from_prompt_token_ids_or_embeds(
             req_state.prompt_token_ids, req_state.prompt_embeds
         )
