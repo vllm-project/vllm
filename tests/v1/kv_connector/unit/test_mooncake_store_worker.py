@@ -3015,7 +3015,8 @@ def test_worker_is_hma_required_from_kv_cache_groups(
     assert store_worker._is_hma_required is expected_is_hma_required
 
 
-def test_requester_worker_init_uses_positional_setup(tmp_path, monkeypatch):
+@pytest.mark.parametrize("compressed", [False, True])
+def test_requester_worker_init_uses_positional_setup(tmp_path, monkeypatch, compressed):
     store = MagicMock()
     store.setup.return_value = 0
     _install_fake_mooncake(monkeypatch, store)
@@ -3031,11 +3032,14 @@ def test_requester_worker_init_uses_positional_setup(tmp_path, monkeypatch):
                 "protocol": "rdma",
                 "device_name": "mlx5_0",
                 "master_server_address": "10.0.0.7:50051",
-                "enable_offload": True,
+                "enable_offload": not compressed,
             },
         ),
     )
-    w = worker.MooncakeStoreWorker(_make_vllm_config(), _make_kv_cache_config())
+    config = _make_vllm_config(
+        extra_config={"compression": {"enable-compression-pipeline": compressed}},
+    )
+    w = worker.MooncakeStoreWorker(config, _make_kv_cache_config())
 
     assert not hasattr(w, "_isolate_offload_resources")
     assert store.setup.call_args.args == (
@@ -3048,6 +3052,12 @@ def test_requester_worker_init_uses_positional_setup(tmp_path, monkeypatch):
         "10.0.0.7:50051",
     )
     assert w.coord.retention_interval == 0
+    if compressed:
+        assert isinstance(w.store, worker.CompressedStore)
+        assert w.store.store is store
+    else:
+        assert w.store is store
+    assert w.store_service.store is w.store
 
 
 def _p2p_store_config(**overrides: object) -> dict[str, object]:
@@ -3772,6 +3782,48 @@ def test_pp_stage_keys_name_their_layers(pp_stage_layouts):
     assert [_layout_keys(layout) for layout in shared] == [
         _layout_keys(layout) for layout in default
     ]
+
+
+@pytest.mark.cpu_test
+def test_compressed_store_retains_slot_and_buffers_after_failed_gpu_drain(monkeypatch):
+    """An unsuccessful CUDA drain must not permit page or staging reuse."""
+    from contextlib import nullcontext
+
+    raw_store = MagicMock()
+    raw_store.batch_get_into_multi_buffers.return_value = [-1]
+    raw_store.unregister_buffer.return_value = 0
+    store = worker.CompressedStore(raw_store, 16)
+    store._device = torch.device("cpu")
+    store._registered = [4096]
+    store.codec = MagicMock()
+    store.codec.acquire_slot.return_value = 0
+    store.codec.header_read_target.return_value = SimpleNamespace(
+        address=4096, nbytes=64
+    )
+    store.codec.runtime.streams = [
+        SimpleNamespace(
+            synchronize=MagicMock(side_effect=RuntimeError("cuda drain failed"))
+        )
+    ]
+    monkeypatch.setattr(torch.accelerator, "device_index", lambda _: nullcontext())
+
+    with pytest.raises(RuntimeError, match="cuda drain failed"):
+        store.get(["key"], [1])
+    store.codec.release_slot.assert_not_called()
+    with pytest.raises(RuntimeError, match="unsettled"):
+        store.close()
+    raw_store.unregister_buffer.assert_not_called()
+    store.codec.close.assert_not_called()
+
+
+@pytest.mark.cpu_test
+def test_store_compression_requires_one_object_per_local_block(pp_stage_layouts):
+    config = {"compression": {"enable-compression-pipeline": True}}
+    layout = pp_stage_layouts(1, 0, config)[0]
+    assert len(layout.local_shard_ids) == 1
+
+    with pytest.raises(ValueError, match="whole-block attention objects"):
+        pp_stage_layouts(1, 0, {**config, "store_pp_size": 2})
 
 
 @pytest.mark.cpu_test

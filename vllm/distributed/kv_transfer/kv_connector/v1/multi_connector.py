@@ -20,6 +20,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorRole,
     KVConnectorTransferResults,
+    KVConnectorWorkerMemoryPlan,
     KVConnectorWorkerMetadata,
     KVLoadRange,
     SupportsHMA,
@@ -192,6 +193,33 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     """
 
     @classmethod
+    def build_worker_memory_plan(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_specs: dict[str, Any],
+    ) -> KVConnectorWorkerMemoryPlan:
+        """Plan and retain each child's connector-owned allocation.
+
+        The outer worker sees one memory-plan hook, while the children own
+        different pools.  Keep the plans in configuration order so identical
+        connector classes remain distinguishable during initialization.
+        """
+        child_plans: list[KVConnectorWorkerMemoryPlan | None] = []
+        reserved_bytes = 0
+        for connector_cls, child_config in cls._get_connector_classes_and_configs(
+            vllm_config
+        ):
+            child_plan = connector_cls.build_worker_memory_plan(
+                child_config, kv_cache_specs
+            )
+            child_plans.append(child_plan)
+            reserved_bytes += child_plan.reserved_bytes
+        return KVConnectorWorkerMemoryPlan(
+            reserved_bytes=reserved_bytes,
+            connector_data=tuple(child_plans),
+        )
+
+    @classmethod
     def requires_piecewise_for_cudagraph(cls, extra_config: dict[str, Any]) -> bool:
         """MultiConnector requires PIECEWISE CUDA graph mode if any of its
         child connectors require it.
@@ -310,13 +338,18 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         parent: "KVTransferConfig", child: dict[str, Any]
     ) -> "KVTransferConfig":
         cfg: dict[str, Any] = {"engine_id": parent.engine_id, **child}
-        if parent.kv_connector_extra_config.get("load_policy") == "range_aware":
-            # Another child's range may complete this child's prefix hit,
-            # including the windows at its end.
-            cfg["kv_connector_extra_config"] = {
-                **child.get("kv_connector_extra_config", {}),
-                "range_aware_load": True,
-            }
+        parent_extra = parent.kv_connector_extra_config
+        extra = dict(child.get("kv_connector_extra_config") or {})
+        common = parent_extra.get("compression")
+        if common is not None and child["kv_connector"] in (
+            "MooncakeConnector",
+            "MooncakeStoreConnector",
+        ):
+            extra.setdefault("compression", common)
+        if parent_extra.get("load_policy") == "range_aware":
+            # Another child's range may complete this child's prefix hit.
+            extra["range_aware_load"] = True
+        cfg["kv_connector_extra_config"] = extra
         return KVTransferConfig(**cfg)
 
     @classmethod
@@ -419,6 +452,20 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def restore_kv_caches(self) -> None:
         for c in self._connectors:
             c.restore_kv_caches()
+
+    def initialize_worker_memory(
+        self, memory_plan: KVConnectorWorkerMemoryPlan | None
+    ) -> None:
+        if memory_plan is None or memory_plan.connector_data is None:
+            return
+        child_plans = memory_plan.connector_data
+        if not isinstance(child_plans, tuple) or len(child_plans) != len(
+            self._connectors
+        ):
+            raise RuntimeError("MultiConnector child memory plans are inconsistent.")
+        for connector, child_plan in zip(self._connectors, child_plans):
+            if child_plan is not None:
+                connector.initialize_worker_memory(child_plan)
 
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
         for connector in self._connectors:
