@@ -370,7 +370,6 @@ class MuseSparkOmniMixin:
         input_features: torch.Tensor | list[torch.Tensor],
         sample_counts: torch.Tensor | None = None,
     ) -> list[torch.Tensor]:
-        audio_params = next(self.audio_encoder.parameters(), None)
         # reduce_data may stack same-length waveforms into [N, T].
         if isinstance(input_features, torch.Tensor):
             if input_features.dim() >= 2:
@@ -388,19 +387,13 @@ class MuseSparkOmniMixin:
                 input_features = list(input_features.split(counts))
             else:
                 input_features = [input_features]
-        results: list[torch.Tensor] = []
-        for wav in input_features:
-            if audio_params is not None:
-                wav = wav.to(device=audio_params.device, dtype=audio_params.dtype)
-            audio_embeds = self.audio_encoder([wav])
-            if isinstance(audio_embeds, list) and len(audio_embeds) > 0:
-                audio_embed = audio_embeds[0]
-            else:
-                audio_embed = audio_embeds
-            # Audio takes tok_embeddings_norm, not perception_emb_norm.
-            audio_embed = self.model.tok_embeddings_norm(audio_embed)
-            results.append(audio_embed)
-        return results
+        if not input_features:
+            return []
+        audio_embeds = self.audio_encoder(input_features)
+        token_counts = [embed.shape[0] for embed in audio_embeds]
+        # Audio takes tok_embeddings_norm, not perception_emb_norm.
+        audio_embeds = self.model.tok_embeddings_norm(torch.cat(audio_embeds, dim=0))
+        return list(audio_embeds.split(token_counts))
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
         """Encode all modalities in the order they appear in the kwargs."""

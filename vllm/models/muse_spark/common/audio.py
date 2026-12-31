@@ -16,6 +16,8 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.models.utils import maybe_prefix
 
+from .varlen_causal_conv import varlen_depthwise_causal_conv
+
 
 def patchify(x: torch.Tensor, patch_size: int) -> torch.Tensor:
     """Group consecutive timesteps: [B, T, D] -> [B, T // p, p * D]."""
@@ -50,6 +52,13 @@ class Patchifier(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = patchify(x, self.patch_size)
+        x, _ = self.linear(x)
+        return self.norm(x)
+
+    def forward_varlen(self, x: torch.Tensor) -> torch.Tensor:
+        """Patchify packed sequences: [total_tokens, d_input] -> patches."""
+        p = self.patch_size
+        x = x.reshape(x.shape[0] // p, p * x.shape[1])
         x, _ = self.linear(x)
         return self.norm(x)
 
@@ -95,6 +104,21 @@ class DepthwiseCausalConv(nn.Module):
         # The downstream fused RMSNorm kernel requires a contiguous buffer.
         x = x.permute(0, 2, 1).contiguous()  # [B, T, D]
         return x, new_cache
+
+    def forward_varlen(
+        self,
+        x: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+    ) -> torch.Tensor:
+        """[total_tokens, D] -> [total_tokens, D] for packed sequences."""
+        return varlen_depthwise_causal_conv(
+            x,
+            self.conv.weight.squeeze(1),
+            self.conv.bias,
+            cu_seqlens,
+            max_seqlen,
+        )
 
 
 class Block(nn.Module):
@@ -142,9 +166,15 @@ class Block(nn.Module):
         self,
         inputs: torch.Tensor,
         cache: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
+        max_seqlen: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         x = inputs
-        x, cache = self.conv(x, cache)
+        if cu_seqlens is None:
+            x, cache = self.conv(x, cache)
+        else:
+            x = self.conv.forward_varlen(x, cu_seqlens, max_seqlen)
+            cache = None
         x = self.norm(x)
         x, _ = self.linear1(x)
         x = self.activation(x)
@@ -236,32 +266,64 @@ class AutoEncoder(nn.Module):
             )
         return nn.Sequential(*layers)
 
-    def _encode_prefill(self, x: torch.Tensor) -> torch.Tensor:
-        """Prefill encoding: [B, T, data_channels] -> [B, T', latent_channels]."""
+    def _encode_prefill_varlen(
+        self, x: torch.Tensor, lengths: list[int]
+    ) -> torch.Tensor:
+        """Prefill encoding for packed variable-length waveforms."""
+        stage_lengths = list(lengths)
+        all_cu: list[int] = []
+        cu_ranges: list[tuple[int, int]] = []
+        max_lens: list[int] = []
         for stage in self.stages:
+            patchifier = stage[0]
+            assert isinstance(patchifier, Patchifier)
+            p = patchifier.patch_size
+            stage_lengths = [length // p for length in stage_lengths]
+            start = len(all_cu)
+            all_cu.append(0)
+            total = 0
+            for length in stage_lengths:
+                total += length
+                all_cu.append(total)
+            cu_ranges.append((start, len(all_cu)))
+            max_lens.append(max(stage_lengths))
+        cu_all = torch.tensor(all_cu, dtype=torch.int32, device=x.device)
+        plans = [
+            (cu_all[start:end], max_len)
+            for (start, end), max_len in zip(cu_ranges, max_lens)
+        ]
+        for stage, (cu_seqlens, max_seqlen) in zip(self.stages, plans):
             for block in stage:
                 if isinstance(block, Patchifier):
-                    x = block(x)
+                    x = block.forward_varlen(x)
                 elif isinstance(block, Block):
-                    x, _ = block(x, None)
+                    x, _ = block(
+                        x,
+                        None,
+                        cu_seqlens=cu_seqlens,
+                        max_seqlen=max_seqlen,
+                    )
         x = self.norm(x)
         x, _ = self.o_proj(x)
-        x = self.dual_norm(x)
-        return x
+        return self.dual_norm(x)
 
     def forward(self, wavs: list[torch.Tensor]) -> list[torch.Tensor]:
         """Encode raw waveforms into [num_tokens, latent_channels] embeddings."""
         if not wavs:
             return []
 
-        def _pad(wav: torch.Tensor) -> torch.Tensor:
-            wav = wav.reshape(-1, self.data_channels)
-            pad_size = (self.patch_size - wav.shape[0]) % self.patch_size
-            return F.pad(wav, (0, 0, 0, pad_size))
-
-        embeds: list[torch.Tensor] = []
+        flat_wavs = []
+        lengths = []
         for wav in wavs:
-            wav_batch = _pad(wav).unsqueeze(0)  # [1, T, C]
-            embed = self._encode_prefill(wav_batch)
-            embeds.append(embed.squeeze(0))  # [num_tokens, latent_channels]
-        return embeds
+            wav = wav.reshape(-1, self.data_channels)
+            pad = (-wav.shape[0]) % self.patch_size
+            if pad:
+                wav = F.pad(wav, (0, 0, 0, pad))
+            flat_wavs.append(wav)
+            lengths.append(wav.shape[0])
+        token_counts = [length // self.patch_size for length in lengths]
+        flat = torch.cat(flat_wavs, dim=0)
+        params = next(self.parameters())
+        flat = flat.to(device=params.device, dtype=params.dtype)
+        embed = self._encode_prefill_varlen(flat, lengths)
+        return list(embed.split(token_counts))
