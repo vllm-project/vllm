@@ -59,6 +59,7 @@ from .interfaces import (
     supports_multimodal_raw_input_only,
     supports_pp,
     supports_replayssm,
+    supports_request_local_replay_ring,
     supports_transcription,
 )
 from .interfaces_base import (
@@ -1116,9 +1117,8 @@ class _ModelInfo:
             is_attention_free=is_attention_free(model),
             is_hybrid=is_hybrid(model),
             supports_replayssm=supports_replayssm(model),
-            # Derived architectures must opt in independently.
-            supports_request_local_replay_ring=vars(model).get(
-                "supports_request_local_replay_ring", False
+            supports_request_local_replay_ring=supports_request_local_replay_ring(
+                model
             ),
             supports_transcription=supports_transcription(model),
             supports_transcription_only=(

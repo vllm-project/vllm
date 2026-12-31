@@ -9,6 +9,7 @@ block dim (a contiguous region per layer) or inside it (all layers' pages within
 block); the allocation is the same either way.
 """
 
+import weakref
 from dataclasses import replace
 from math import lcm, prod
 from unittest.mock import MagicMock
@@ -1006,6 +1007,8 @@ def test_replay_groups_preserve_placement_and_own_one_block_per_request(layout):
         get_global_kv_cache_groups,
     )
     from vllm.v1.kv_cache_interface import ReplayPageSpec
+    from vllm.v1.worker.gpu.attn_utils import bind_kv_caches
+    from vllm.v1.worker.utils import clear_layer_kv_caches
 
     config = create_test_vllm_config(device_config=DeviceConfig(device="cpu"))
     config.cache_config.kv_cache_layout = layout
@@ -1040,19 +1043,25 @@ def test_replay_groups_preserve_placement_and_own_one_block_per_request(layout):
     for group in groups[1:]:
         for name, spec in group.kv_cache_specs.items():
             assert all(worker[name].spec == spec for worker in workers)
-            ring = context[name]
-            ring.bind_kv_cache(pages[name])
             if isinstance(spec, ReplayPageSpec):
-                ring.bind_page(spec, context)
                 members.extend(spec.components)
             else:
                 members.append(name)
     assert members == [ring.prefix for ring in rings]
+    bind_kv_caches(pages, context, after, config)
+    old_storage = weakref.ref(pages[rings[0].prefix].untyped_storage())
+    del pages
+    clear_layer_kv_caches(context.values())
+    assert old_storage() is None
+    pages = _bind(after, layout)
+    bind_kv_caches(pages, context, after, config)
+    storage = pages[rings[0].prefix].untyped_storage()
     # Three rings fit per physical block. Groups share the pool, not block IDs.
     for i, ring in enumerate(rings):
         for tensor in ring.kv_cache:
             assert tensor.stride(0) * tensor.element_size() == _full().page_size_bytes
             assert tensor.data_ptr() % 16 == 0
+            assert tensor.untyped_storage() is storage
             tensor[i // 3 + 1].fill_(i + 1)
     for i, ring in enumerate(rings):
         assert all(torch.all(t[i // 3 + 1] == i + 1) for t in ring.kv_cache)

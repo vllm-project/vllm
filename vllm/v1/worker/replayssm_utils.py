@@ -10,6 +10,7 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.abstract import MambaBase, ReplaySSMPlan
+from vllm.model_executor.layers.mamba.replay_ring import ReplayRingBuffer
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -26,18 +27,10 @@ logger = init_logger(__name__)
 def assign_replayssm_decode_planners(
     kv_cache_config: KVCacheConfig,
     forward_context: Mapping[str, Any],
-    request_trackers: torch.Tensor | None = None,
-    ring_indices: torch.Tensor | None = None,
-    max_num_reqs: int | None = None,
-) -> tuple[tuple[str, ...], torch.Tensor | None, torch.Tensor | None]:
-    """Bind each group's decode planner and request trackers."""
-    ring_names: set[str] = set()
+) -> list[dict[str, MambaBase]]:
+    """Select the first executing layer in each replay group."""
     groups = []
-    ring_groups = []
-    for gid, group in enumerate(kv_cache_config.kv_cache_groups):
-        if any(isinstance(s, ReplayRingSpec) for s in group.kv_cache_specs.values()):
-            ring_groups.append((gid, group))
-            continue
+    for group in kv_cache_config.kv_cache_groups:
         layers = {
             name: layer
             for name in group.layer_names
@@ -45,61 +38,67 @@ def assign_replayssm_decode_planners(
             and layer.use_replayssm
         }
         if layers:
+            planner = min(layers, key=extract_layer_index)
+            for name, layer in layers.items():
+                layer._plans_replayssm_decode = name == planner
             groups.append(layers)
-    if max_num_reqs is not None and request_trackers is None:
-        if not groups or not ring_groups:
-            raise ValueError("Request replay requires both state and ring groups")
-        device = next(iter(groups[0].values())).kv_cache[1].device
-        request_trackers = torch.zeros(
-            (max_num_reqs, len(groups), 2), dtype=torch.int32, device=device
-        )
-        ring_indices = torch.zeros(
-            (len(ring_groups), 3, max_num_reqs), dtype=torch.int32, device=device
-        )
-    for index, layers in enumerate(groups):
-        planner = min(layers, key=extract_layer_index)
-        tracker = request_trackers[:, index] if request_trackers is not None else None
-        for name, layer in layers.items():
-            layer._plans_replayssm_decode = name == planner
-            if tracker is not None:
-                ring = layer.replay_ring
-                assert ring.prefix == f"{name}.replay_ring"
-                assert forward_context[ring.prefix] is ring
-                ring_names.add(ring.prefix)
-                layer.request_replay_tracker = tracker
-    if request_trackers is not None:
-        assert ring_indices is not None
-        from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+    return groups
 
-        leaders = []
-        for gid, group in ring_groups:
-            if (
-                group.manager_cls is not CircularBufferManager
-                or group.enable_kv_transfer
-                or not ring_names.issuperset(group.layer_names)
-            ):
-                raise ValueError(f"Invalid ReplaySSM ring group {gid}")
-            indices = ring_indices[len(leaders)]
-            for name, spec in group.kv_cache_specs.items():
-                ring = forward_context[name]
-                names = [name]
-                if isinstance(spec, ReplayPageSpec):
-                    names = list(spec.components)
-                    ring.bind_page(spec, forward_context)
-                for member in names:
-                    forward_context[member].indices = indices
-                    ring_names.remove(member)
-            leaders.append(group.layer_names[0])
-        if ring_names or not leaders:
-            raise ValueError(f"Incomplete ReplaySSM ring groups: {ring_names}")
-        logger.info(
-            "ReplaySSM: %d ring groups, %d state groups, %d tracker bytes",
-            len(leaders),
-            len(groups),
-            request_trackers.nbytes,
-        )
-        return tuple(leaders), request_trackers, ring_indices
-    return (), None, None
+
+def initialize_replay_rings(
+    kv_cache_config: KVCacheConfig,
+    forward_context: Mapping[str, Any],
+    groups: list[dict[str, MambaBase]],
+    max_num_reqs: int,
+) -> tuple[tuple[ReplayRingBuffer, ...], torch.Tensor]:
+    from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+
+    ring_groups = [
+        group
+        for group in kv_cache_config.kv_cache_groups
+        if any(isinstance(s, ReplayRingSpec) for s in group.kv_cache_specs.values())
+    ]
+    if not groups or not ring_groups:
+        raise ValueError("Request replay requires both state and ring groups")
+    device = next(iter(groups[0].values())).kv_cache[1].device
+    trackers = torch.zeros(
+        (max_num_reqs, len(groups), 2), dtype=torch.int32, device=device
+    )
+    indices = torch.zeros(
+        (len(ring_groups), 3, max_num_reqs), dtype=torch.int32, device=device
+    )
+    ring_names: set[str] = set()
+    for layers, tracker in zip(groups, trackers.unbind(1), strict=True):
+        for name, layer in layers.items():
+            ring = layer.replay_ring
+            assert forward_context[ring.prefix] is ring
+            assert ring.owner == name
+            ring_names.add(ring.prefix)
+            layer.request_replay_tracker = tracker
+
+    leaders = []
+    for group, views in zip(ring_groups, indices, strict=True):
+        if (
+            group.manager_cls is not CircularBufferManager
+            or group.enable_kv_transfer
+            or not ring_names.issuperset(group.layer_names)
+        ):
+            raise ValueError(f"Invalid ReplaySSM ring group {group.layer_names}")
+        leaders.append(forward_context[group.layer_names[0]])
+        for name, spec in group.kv_cache_specs.items():
+            members = spec.components if isinstance(spec, ReplayPageSpec) else (name,)
+            for member in members:
+                forward_context[member].indices = views
+                ring_names.remove(member)
+    if ring_names:
+        raise ValueError(f"Incomplete ReplaySSM ring groups: {ring_names}")
+    logger.info(
+        "ReplaySSM: %d ring groups, %d state groups, %d tracker bytes",
+        len(leaders),
+        len(groups),
+        trackers.nbytes,
+    )
+    return tuple(leaders), trackers
 
 
 def _reinterpret_u64_as_i64(value: int) -> int:
@@ -726,28 +725,27 @@ def _stage_replay_indices(
 
 
 def prepare_replay_indices(
-    leaders: tuple[str, ...],
+    leaders: tuple[ReplayRingBuffer, ...],
     metadata: Mapping[str, Any],
     idx_mapping: torch.Tensor,
-    indices: torch.Tensor,
     num_rows: int,
 ) -> None:
     """Decode and materialization use batch order. Only mixed verify compacts."""
-    assert len(idx_mapping) <= num_rows <= indices.size(2)
-    for name, views in zip(leaders, indices, strict=True):
-        state = metadata.get(name.removesuffix(".replay_ring"))
+    for ring in leaders:
+        state = metadata.get(ring.owner)
         if state is None:  # Profiling or draft-only capture.
             continue
-        ring_blocks = metadata[name]
+        capacity = ring.indices.size(1)
+        assert len(idx_mapping) <= num_rows <= capacity
+        ring_blocks = metadata[ring.prefix]
         assert ring_blocks.is_contiguous() and len(ring_blocks) >= len(idx_mapping)
-        spec_mask = state.spec_sequence_masks if state.num_prefills else None
         _stage_replay_indices[(1,)](
             idx_mapping,
             ring_blocks,
-            spec_mask,
-            *views.unbind(),
+            state.replayssm_verify_mask,
+            *ring.indices.unbind(),
             len(idx_mapping),
             num_rows,
-            indices.size(2),
-            triton.next_power_of_2(indices.size(2)),
+            capacity,
+            triton.next_power_of_2(capacity),
         )

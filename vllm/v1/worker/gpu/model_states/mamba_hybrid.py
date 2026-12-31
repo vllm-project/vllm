@@ -11,6 +11,7 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
+from vllm.model_executor.layers.mamba.replay_ring import ReplayRingBuffer
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
@@ -37,6 +38,7 @@ from vllm.v1.worker.mamba_utils import (
 )
 from vllm.v1.worker.replayssm_utils import (
     assign_replayssm_decode_planners,
+    initialize_replay_rings,
     prepare_replay_indices,
 )
 from vllm.v1.worker.utils import AttentionGroup
@@ -88,8 +90,7 @@ class MambaHybridModelState(DefaultModelState):
     """Model state for hybrid attention + Mamba / linear-attention models."""
 
     _request_replay_trackers: torch.Tensor | None = None
-    _ring_leaders: tuple[str, ...] = ()
-    _replay_indices: torch.Tensor | None = None
+    _ring_leaders: tuple[ReplayRingBuffer, ...] = ()
 
     def __init__(
         self,
@@ -187,19 +188,17 @@ class MambaHybridModelState(DefaultModelState):
     ) -> None:
         self._block_tables = block_tables
         if self.cache_config.use_replayssm:
-            (
-                self._ring_leaders,
-                self._request_replay_trackers,
-                self._replay_indices,
-            ) = assign_replayssm_decode_planners(
-                kv_cache_config,
-                self.vllm_config.compilation_config.static_forward_context,
-                self._request_replay_trackers,
-                self._replay_indices,
-                self.max_num_reqs
-                if self.vllm_config.use_request_local_replay_ring
-                else None,
-            )
+            context = self.vllm_config.compilation_config.static_forward_context
+            groups = assign_replayssm_decode_planners(kv_cache_config, context)
+            if (
+                not self._ring_leaders
+                and self.vllm_config.use_request_local_replay_ring
+            ):
+                self._ring_leaders, self._request_replay_trackers = (
+                    initialize_replay_rings(
+                        kv_cache_config, context, groups, self.max_num_reqs
+                    )
+                )
         if not (self.prefix_caching or self._use_replayssm_trackers):
             return
         if self._mamba_state_copy_funcs is None:
@@ -416,12 +415,10 @@ class MambaHybridModelState(DefaultModelState):
             pcp_partitioned=input_batch.pcp is not None,
         )
         if self._ring_leaders:
-            assert self._replay_indices is not None
             prepare_replay_indices(
                 self._ring_leaders,
                 attn_metadata,
                 input_batch.idx_mapping,
-                self._replay_indices,
                 num_reqs,
             )
         if self._use_replayssm_trackers:

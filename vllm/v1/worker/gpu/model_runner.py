@@ -1567,6 +1567,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 (prefill_runs_as_decode_np | ~is_prefilling_np).all()
             )
 
+            if self.use_request_local_replay_ring and self.decode_query_len == 1:
+                # Break one-token ties before gathering any block tables. GDN
+                # treats every row after the first prefill as a prefill.
+                prefill = is_prefilling_np & ~prefill_runs_as_decode_np
+                if (prefill[:-1] & ~prefill[1:]).any():
+                    order = np.argsort(prefill, kind="stable")
+                    req_ids = [req_ids[i] for i in order]
+                    idx_mapping_np = idx_mapping_np[order]
+                    num_scheduled_tokens = num_scheduled_tokens[order]
+                    prefill_len_np = prefill_len_np[order]
+                    num_computed_prefill_tokens_np = num_computed_prefill_tokens_np[
+                        order
+                    ]
+                    is_prefilling_np = is_prefilling_np[order]
+                    prefill_runs_as_decode_np = prefill_runs_as_decode_np[order]
+
         batch_state = BatchReqState(
             req_ids=req_ids,
             num_scheduled_tokens=num_scheduled_tokens,

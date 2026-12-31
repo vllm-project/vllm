@@ -262,6 +262,8 @@ def test_request_replay_mtp3_matches_recurrence(state_dtype):
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA graphs")
 def test_replay_indices_follow_batch_order_on_graph_replay():
+    from tests.config_utils import create_test_vllm_config
+    from vllm.model_executor.layers.mamba.replay_ring import ReplayRingBuffer
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
     from vllm.v1.worker.replayssm_utils import prepare_replay_indices
 
@@ -279,12 +281,19 @@ def test_replay_indices_follow_batch_order_on_graph_replay():
         num_actual_tokens=24,
         spec_sequence_masks=mask,
     )
-    leaders = ("a.replay_ring", "b.replay_ring")
+    cfg = create_test_vllm_config()
+    leaders = tuple(
+        ReplayRingBuffer(cfg, name, "d", ((1, 1),), (torch.float32,))
+        for name in ("a", "b")
+    )
     blocks = torch.tensor([[13, 9, 4, 1], [3, 8, 2, 6]], **opts)
-    metadata = {"a": state, "b": state, leaders[0]: blocks[0], leaders[1]: blocks[1]}
+    metadata = {"a": state, "b": state}
+    for ring, views, table in zip(leaders, indices, blocks, strict=True):
+        ring.indices = views
+        metadata[ring.prefix] = table
 
     def stage():
-        prepare_replay_indices(leaders, metadata, mapping, indices, 4)
+        prepare_replay_indices(leaders, metadata, mapping, 4)
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -308,3 +317,51 @@ def test_replay_indices_follow_batch_order_on_graph_replay():
     assert indices[:, 0, :2].tolist() == [[-1, 0], [-1, 0]]
     assert indices[:, 1, :2].tolist() == [[0, 4], [0, 2]]
     assert indices[:, 2, 1].tolist() == [0, 0]
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA is required")
+@torch.inference_mode()
+def test_request_replay_mtp3_publish(dist_init):
+    from tests.kernels.mamba.test_gdn_forward_core_split import _request_ring_stack
+
+    _, layers, _, state, spec = _request_ring_stack(True, drafts=3)
+    ctx = state._mamba_ctx.replayssm
+    tracker = layers[0].request_replay_tracker
+    ids = tracker.new_tensor
+    # Both rows cross the block after two accepted tokens. Only the second
+    # continues in another block, with a third accepted row still live.
+    ctx.block_tables[0][:2, :2] = ids([[3, 4], [5, 6]])
+    layers[0].replay_ring.indices[2, :2] = ids([7, 9])
+    tracker[:2] = ids([[0, 4], [0, 4]])
+    expected = []
+    for layer in layers:
+        s = layer.kv_cache[1]
+        d, k, g = layer.replay_ring.kv_cache
+        for slot, ring in ((3, 7), (6, 9)):
+            s[slot].normal_(0, 0.1)
+            for buf in (d, k, g):
+                buf[ring].normal_(0, 0.1)
+        expected.append(
+            (
+                _ring_state(s, d, k, g, 3, 7, 0, 6),
+                _ring_state(s, d, k, g, 6, 9, 0, 6),
+                s[6].clone(),
+            )
+        )
+    ctx.postprocess(
+        idx_mapping=ids([1, 0]),
+        query_metadata=ids([0, 4, 8]),
+        query_metadata_is_cumulative=True,
+        num_computed_tokens=ids([spec.block_size + 1, spec.block_size]),
+        num_computed_is_post_step=True,
+        num_accepted_tokens=ids([3, 2]),
+        is_prefilling=torch.zeros(2, dtype=torch.bool, device="cuda"),
+        live_cols=ids([1, 0]),
+        num_reqs=2,
+    )
+    assert tracker[:2].tolist() == [[0, 7], [0, 0]]
+    for layer, (in_place, snapshot, live) in zip(layers, expected, strict=True):
+        s = layer.kv_cache[1]
+        assert _rel(s[3], in_place) < TOL[s.dtype][0]
+        assert _rel(s[5], snapshot) < TOL[s.dtype][0]
+        assert s[6].equal(live)

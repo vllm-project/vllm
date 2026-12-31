@@ -159,6 +159,23 @@ def test_one_new_prompt_token_over_context_runs_as_decode():
     assert dict(zip(state.req_ids, state.prefill_runs_as_decode_np)) == runs_as_decode
 
 
+def test_request_ring_orders_single_token_chunks_after_decodes():
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    runner = _make_runner({"mid": (3, 10), "decode": (8, 8), "tail": (9, 10)}, 1)
+    runner.use_request_local_replay_ring = True
+    output = SchedulerOutput.make_empty()
+    output.total_num_scheduled_tokens = 3
+    for order in (["mid", "decode", "tail"], ["decode", "mid", "tail"]):
+        output.num_scheduled_tokens = dict.fromkeys(order, 1)
+        batch, uniform = runner.gather_batch_req_state(output, False)
+        assert uniform is None
+        assert batch.req_ids == ["decode", "tail", "mid"]
+        assert batch.idx_mapping_np.tolist() == [1, 2, 0]
+        assert batch.num_computed_prefill_tokens_np.tolist() == [8, 9, 3]
+        assert batch.prefill_runs_as_decode_np.tolist() == [False, True, False]
+
+
 def test_one_token_prompt_tail_with_prior_context_is_uniform_decode():
     # Replaying the last prompt token over existing context (full prefix-cache
     # hit or P/D KV import) computes exactly like a decode.

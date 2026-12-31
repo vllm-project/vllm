@@ -432,6 +432,13 @@ def _check_qwen35_spec(cfg, layer):
 
 @torch.inference_mode()
 def test_qwen35_moe_replay_layout_with_mtp(dist_init):
+    from vllm.model_executor.models.interfaces import supports_request_local_replay_ring
+    from vllm.models.qwen3_5 import Qwen3_5MoeForCausalLM
+
+    class Derived(Qwen3_5MoeForCausalLM):
+        pass
+
+    assert not supports_request_local_replay_ring(Derived)
     cfg = _qwen35_config(multimodal=True, drafts=3)
     assert cfg.use_request_local_replay_ring and cfg.use_replayssm_trackers
     layer = _new_layer(cfg)
@@ -447,34 +454,30 @@ def test_qwen35_moe_replay_layout_with_mtp(dist_init):
     assert not hasattr(_new_layer(cfg), "replay_ring")
 
 
-@pytest.mark.parametrize("prefix", [False, True])
-@torch.inference_mode()
-def test_qwen35_request_replay_decode(dist_init, prefix):
-    from array import array
-
+def _request_ring_stack(prefix, window=16, drafts=0):
     from vllm.models.qwen3_5 import Qwen3_5MoeForCausalLM
     from vllm.v1.core.kv_cache_planning import (
         get_global_kv_cache_groups,
         get_kv_cache_config_from_groups,
     )
-    from vllm.v1.core.sched.output import NewRequestData
     from vllm.v1.kv_cache_interface import KVCacheLayout
+    from vllm.v1.worker.gpu.attn_utils import bind_kv_caches
     from vllm.v1.worker.gpu.block_table import BlockTables
     from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
-    from vllm.v1.worker.replayssm_utils import prepare_replay_indices
-    from vllm.v1.worker.utils import allocate_kv_cache, bind_kv_cache_to_layers
+    from vllm.v1.worker.utils import allocate_kv_cache
 
     class GDNStack(torch.nn.ModuleList):
         get_mamba_state_copy_funcs = Qwen3_5MoeForCausalLM.get_mamba_state_copy_funcs
 
     torch.manual_seed(0)
     device = torch.device("cuda")
-    cfg = _qwen35_config(prefix=prefix, window=3)
+    cfg = _qwen35_config(prefix=prefix, window=window, drafts=drafts)
     cfg.cache_config.kv_cache_layout = "LBNHC"
     if prefix:
         cfg.cache_config.cache_hit_alignment_tokens = BLOCK_SIZE
         cfg.cache_config.prefix_match_unit = 4
-    assert cfg.use_request_local_replay_ring and not cfg.use_replayssm_trackers
+    assert cfg.use_request_local_replay_ring
+    assert cfg.use_replayssm_trackers == bool(drafts)
     layers = GDNStack([_new_layer(cfg) for _ in range(2)])
     spec = _check_qwen35_spec(cfg, layers[0])
     ctx = cfg.compilation_config.static_forward_context
@@ -483,12 +486,46 @@ def test_qwen35_request_replay_decode(dist_init, prefix):
     )
     kv = get_kv_cache_config_from_groups(cfg, groups, 60)
     pages = allocate_kv_cache(kv, device, KVCacheLayout.LBNHC)
-    bind_kv_cache_to_layers(pages, ctx)
+    bind_kv_caches(pages, ctx, kv, cfg)
     state = MambaHybridModelState(cfg, layers, None, device)
     tables = BlockTables(
         [g.block_size for g in groups], state.max_num_reqs, 16, [2, 1], device
     )
     state.initialize_kv_cache(kv, tables)
+    return cfg, layers, kv, state, spec
+
+
+def _ring_metadata(builder, state, batch, slots, blocks, rings, prefilling):
+    from vllm.v1.worker.replayssm_utils import prepare_replay_indices
+
+    common = create_common_attn_metadata(batch, BLOCK_SIZE, torch.device("cuda"))
+    ids = common.seq_lens.new_tensor
+    meta = builder.build(
+        0,
+        common.replace(
+            block_table_tensor=ids(blocks)[:, None].repeat(1, 2),
+            is_prefilling=torch.as_tensor(prefilling, device="cpu"),
+        ),
+    )
+    (leader,) = state._ring_leaders
+    prepare_replay_indices(
+        state._ring_leaders,
+        {leader.prefix: ids(rings), leader.owner: meta},
+        ids(slots),
+        len(blocks),
+    )
+    return meta
+
+
+@pytest.mark.parametrize("prefix", [False, True])
+@torch.inference_mode()
+def test_qwen35_request_replay_decode(dist_init, prefix):
+    from array import array
+
+    from vllm.v1.core.sched.output import NewRequestData
+
+    device = torch.device("cuda")
+    cfg, layers, _, state, spec = _request_ring_stack(prefix, window=3)
     tracker = layers[0].request_replay_tracker
     assert tracker is layers[1].request_replay_tracker
     tracker[:3, 0] = 2
@@ -537,24 +574,10 @@ def test_qwen35_request_replay_decode(dist_init, prefix):
             slots, blocks, rings = [2, 0], [9, 56, 0], [7, 13, 0]
             seq = [1 + step, 17 + step, 0]
         batch = BatchSpec(seq_lens=seq, query_lens=[1] * len(seq))
-        common = create_common_attn_metadata(batch, BLOCK_SIZE, device)
-        ids = common.seq_lens.new_tensor
-        meta = builder.build(
-            0,
-            common.replace(
-                block_table_tensor=ids(blocks)[:, None].repeat(1, 2),
-                is_prefilling=torch.tensor([s == 1 for s in seq]),
-            ),
+        meta = _ring_metadata(
+            builder, state, batch, slots, blocks, rings, [s == 1 for s in seq]
         )
         assert meta.num_prefills == int(step == 0)
-        (leader,) = state._ring_leaders
-        prepare_replay_indices(
-            (leader,),
-            {leader: ids(rings), layers[0].prefix: meta},
-            ids(slots),
-            state._replay_indices,
-            len(seq),
-        )
         x = torch.randn(len(seq), ref.conv_dim, device=device, dtype=torch.bfloat16)
         a = torch.randn(len(seq), 4, device=device, dtype=x.dtype)
         b = torch.randn_like(a)
@@ -568,3 +591,134 @@ def test_qwen35_request_replay_decode(dist_init, prefix):
             assert tracker[0, 0] == 1 and tracker[2, 0] == 0
         if step == 3:
             assert tracker[0, 0] == (0 if prefix else 1)
+
+
+def _ring_inputs(cfg, layer, spec, size):
+    device = torch.device("cuda")
+    builder = GDNAttentionMetadataBuilder(spec, [layer.prefix], cfg, device)
+    layer.conv1d.weight.normal_(0, 0.1)
+    layer.A_log.zero_()
+    layer.dt_bias.zero_()
+    x = torch.randn(size, layer.conv_dim, device=device, dtype=torch.bfloat16)
+    a = torch.randn(size, 4, device=device, dtype=x.dtype)
+    return builder, x, torch.randn_like(a), a
+
+
+@torch.inference_mode()
+def test_request_ring_single_token_chunk(dist_init):
+    from tests.v1.worker.test_gpu_batch_ordering import _make_runner
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    cfg, layers, _, state, spec = _request_ring_stack(False)
+    layer = layers[0]
+    builder, x, b, a = _ring_inputs(cfg, layer, spec, 2)
+    runner = _make_runner({"A": (3, 10), "B": (8, 8)}, 1)
+    runner.use_request_local_replay_ring = True
+    tracker = layer.request_replay_tracker
+
+    def run(order):
+        for buf in (*layer.kv_cache, *layer.replay_ring.kv_cache):
+            buf.zero_()
+        layer.replay_ring.kv_cache[0][7, :, :4].fill_(0.1)
+        layer.replay_ring.kv_cache[1][7, :, :4].fill_(0.2)
+        tracker[1, 0] = 4
+        output = SchedulerOutput.make_empty()
+        output.num_scheduled_tokens = dict.fromkeys(order, 1)
+        output.total_num_scheduled_tokens = len(order)
+        batch, _ = runner.gather_batch_req_state(output, False)
+        rows = batch.idx_mapping_np.tolist()
+        seq, blocks, rings = zip(*[(4, 3, 5) if i == 0 else (13, 9, 7) for i in rows])
+        meta = _ring_metadata(
+            builder,
+            state,
+            BatchSpec(list(seq), [1] * len(rows)),
+            rows,
+            blocks,
+            rings,
+            batch.is_prefilling_np,
+        )
+        out = _run_forward_core(layer, cfg, meta, x[rows], b[rows], a[rows])
+        assert (meta.num_decodes, meta.num_prefills) == (1, len(rows) - 1)
+        assert tracker[1, 0] == 5
+        return out[rows.index(1)]
+
+    expected = run("B")
+    assert run("BA").equal(expected)
+    assert run("AB").equal(expected)
+
+
+@pytest.mark.parametrize("prefix", [False, True])
+@pytest.mark.parametrize("generated", [1, 5])
+@torch.inference_mode()
+def test_request_ring_streaming(dist_init, prefix, generated):
+    from tests.v1.core.utils import create_requests
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.outputs import ModelRunnerOutput
+    from vllm.v1.request import RequestStatus
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    cfg, layers, kv, state, spec = _request_ring_stack(prefix)
+    cfg.cache_config.num_gpu_blocks = kv.num_blocks
+    scheduler = Scheduler(
+        cfg, kv, StructuredOutputManager(cfg), kv.kv_cache_groups[0].block_size
+    )
+    session, update = create_requests(
+        2, num_tokens=6, max_tokens=generated, req_ids=["r", "r"]
+    )
+    session.resumable = update.resumable = True
+    tokens = (
+        list(session.prompt_token_ids)
+        + list(range(1, generated))
+        + list(update.prompt_token_ids)
+    )
+    layer = layers[0]
+    tracker = layer.request_replay_tracker
+    builder, x, b, a = _ring_inputs(cfg, layer, spec, len(tokens))
+
+    def run(block, ring, start, end):
+        meta = _ring_metadata(
+            builder,
+            state,
+            BatchSpec([end], [end - start]),
+            [0],
+            [block],
+            [ring],
+            [start == 0],
+        )
+        rows = slice(start, end)
+        return _run_forward_core(layer, cfg, meta, x[rows], b[rows], a[rows])
+
+    scheduler.add_request(session)
+    start = 0
+    for i in range(generated):
+        output = scheduler.schedule()
+        if i == 0:
+            first = output.scheduled_new_reqs[0]
+            state.add_request(0, first)
+            (block,), (ring,) = first.block_ids
+        end = start + output.num_scheduled_tokens["r"]
+        run(block, ring, start, end)
+        start = end
+        scheduler.update_from_output(
+            output, ModelRunnerOutput(req_ids=["r"], sampled_token_ids=[[i + 1]])
+        )
+    # Prefix matching flushes at token 8.
+    assert tracker[0, 0] == (2 if prefix and generated == 5 else generated - 1)
+    scheduler.add_request(update)
+    output = scheduler.schedule()
+    (new,) = output.scheduled_new_reqs
+    state.add_request(0, new)
+    assert new.prefill_token_ids == tokens
+    assert output.num_scheduled_tokens["r"] == len(tokens)
+    assert tracker[0].count_nonzero() == 0
+    (block,), (ring,) = new.block_ids
+    actual = run(block, ring, new.num_computed_tokens, len(tokens))
+    expected = run(40, 41, 0, len(tokens))
+    assert actual.equal(expected)
+    assert all(buf[block].equal(buf[40]) for buf in layer.kv_cache)
+
+    scheduler.finish_requests("r", RequestStatus.FINISHED_ABORTED)
+    tracker[0].fill_(4)
+    scheduler.add_request(create_requests(1)[0])
+    state.add_request(0, scheduler.schedule().scheduled_new_reqs[0])
+    assert tracker[0].count_nonzero() == 0

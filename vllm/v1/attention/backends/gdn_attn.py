@@ -206,6 +206,11 @@ class GDNAttentionMetadata:
     non_spec_query_lens_cpu: list[int] | None = None
     token_chunk_offset_ptr: torch.Tensor | None = None
 
+    @property
+    def replayssm_verify_mask(self) -> torch.Tensor | None:
+        """Only mixed verify batches compact the request and ring indices."""
+        return self.spec_sequence_masks if self.num_prefills else None
+
 
 class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]):
     kv_cache_spec: MambaSpec

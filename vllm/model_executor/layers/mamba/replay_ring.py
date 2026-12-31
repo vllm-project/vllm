@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Request-local ReplaySSM rings backed by the shared block pool."""
 
-from collections.abc import Mapping
 from math import prod
 
 import torch
@@ -19,7 +18,6 @@ from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import (
     ComponentSpec,
     KVCacheLayerConfig,
-    ReplayPageSpec,
     ReplayRingSpec,
 )
 
@@ -66,8 +64,6 @@ class ReplayRingBuffer(AttentionLayerBase):
     """
 
     indices: torch.Tensor
-    page_spec: ReplayPageSpec | None = None
-    siblings: tuple["ReplayRingBuffer", ...] = ()
 
     def __init__(
         self,
@@ -97,6 +93,7 @@ class ReplayRingBuffer(AttentionLayerBase):
                 )
             ),
         )
+        self.owner = prefix
         self.prefix = f"{prefix}.replay_ring"
         context = config.compilation_config.static_forward_context
         if self.prefix in context:
@@ -109,26 +106,7 @@ class ReplayRingBuffer(AttentionLayerBase):
     def get_attn_backend(self) -> type[AttentionBackend]:
         return _RingBackend
 
-    def bind_page(
-        self, spec: ReplayPageSpec, context: Mapping[str, "ReplayRingBuffer"]
-    ) -> None:
-        leader, *others = spec.components
-        assert leader == self.prefix
-        self.page_spec = spec
-        self.siblings = tuple(context[n] for n in others)
-        self.bind_kv_cache(self.page)
-
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
-        self.page = kv_cache
-        if self.page_spec is None:
-            self._bind_components(kv_cache)
-            return
-        for ring, view in zip(
-            (self, *self.siblings), self.page_spec.split(kv_cache).values(), strict=True
-        ):
-            ring._bind_components(view)
-
-    def _bind_components(self, kv_cache: torch.Tensor) -> None:
         self.kv_cache = tuple(
             view.view(dtype).view(len(view), *shape)
             for view, dtype, shape in zip(
