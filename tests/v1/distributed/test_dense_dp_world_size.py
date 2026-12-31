@@ -8,7 +8,7 @@ import pytest
 import requests
 
 from tests.utils import VLLM_PATH, RemoteOpenAIServer
-from tests.v1.utils import get_prometheus_metrics
+from tests.v1.utils import get_prometheus_metrics, server_device_env
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
@@ -95,10 +95,7 @@ def test_dense_dp_world_size():
     ]
     env_dict = {
         "VLLM_SERVER_DEV_MODE": "1",
-        current_platform.device_control_env_var: ",".join(
-            str(current_platform.device_id_to_physical_device_id(i))
-            for i in range(DP_SIZE * TP_SIZE)
-        ),
+        **server_device_env(range(DP_SIZE * TP_SIZE)),
     }
 
     with RemoteOpenAIServer(

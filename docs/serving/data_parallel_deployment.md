@@ -80,6 +80,9 @@ There are several notable differences when using Ray:
 - There is no need to specify `--data-parallel-rpc-port`
 - When a single DP group requires multiple nodes, *e.g.* in case a single model replica needs to run on at least two nodes, make sure to set `VLLM_RAY_DP_PACK_STRATEGY="span"` in which case `--data-parallel-size-local` is ignored and will be automatically determined
 - Remote DP ranks will be allocated based on node resources of the Ray cluster
+- On ROCm, Ray 2.56.1 requires `HIP_VISIBLE_DEVICES` when `ROCR_VISIBLE_DEVICES` is set.
+  For example, use `ROCR_VISIBLE_DEVICES=2,3 HIP_VISIBLE_DEVICES=0,1` to expose both GPUs.
+  Setting only the CUDA alias alongside the ROCr mask fails during Ray initialization.
 
 Currently, the internal DP load balancing is done within the API server process(es) and is based on the running and waiting queues in each of the engines. This could be made more sophisticated in future by incorporating KV cache aware logic.
 
@@ -138,6 +141,12 @@ is rejected and `--data-parallel-rank` must be set explicitly. When multiple
 external-LB ranks are co-located on a node, assign each process a disjoint
 device set with `CUDA_VISIBLE_DEVICES` or `--device-ids`; devices are not
 partitioned automatically between processes.
+
+On ROCm, integer `--device-ids` index the devices visible after applying
+`ROCR_VISIBLE_DEVICES` and then `HIP_VISIBLE_DEVICES` (or its alias
+`CUDA_VISIBLE_DEVICES`). For example, with `ROCR_VISIBLE_DEVICES=2,3` and
+`HIP_VISIBLE_DEVICES=1,0`, `--device-ids 0` selects physical GPU 3.
+An empty `ROCR_VISIBLE_DEVICES` hides all GPUs. Unset it to remove the ROCr filter.
 
 The coordinator process also runs in this scenario, co-located with the DP rank 0 engine.
 

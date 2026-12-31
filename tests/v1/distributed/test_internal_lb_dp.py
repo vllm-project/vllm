@@ -13,8 +13,7 @@ import pytest_asyncio
 import requests
 
 from tests.utils import RemoteOpenAIServer
-from tests.v1.utils import check_request_balancing
-from vllm.platforms import current_platform
+from tests.v1.utils import check_request_balancing, server_device_env
 
 MODEL_NAME = "ibm-research/PowerMoE-3b"
 
@@ -177,7 +176,8 @@ class MultinodeInternalLBServerManager:
 
             # Use a thread to start each server to allow parallel initialization
             def start_server(sidx: int, r: int, sargs: list[str]):
-                gpus_per_node = self.tp_size * self.dp_per_node
+                gpu_start = r * self.tp_size
+                gpu_end = gpu_start + self.tp_size * self.dp_per_node
                 try:
                     # Start the server
                     server = RemoteOpenAIServer(
@@ -189,10 +189,7 @@ class MultinodeInternalLBServerManager:
                         ),
                         env_dict={
                             "VLLM_SERVER_DEV_MODE": "1",
-                            current_platform.device_control_env_var: ",".join(
-                                str(current_platform.device_id_to_physical_device_id(i))
-                                for i in range(r, r + gpus_per_node)
-                            ),
+                            **server_device_env(range(gpu_start, gpu_end)),
                         },
                     )
                     server.__enter__()
@@ -328,12 +325,7 @@ class APIOnlyServerManager:
                     self.model_name,
                     engines_server_args,
                     auto_port=False,
-                    env_dict={
-                        current_platform.device_control_env_var: ",".join(
-                            str(current_platform.device_id_to_physical_device_id(i))
-                            for i in range(self.dp_size * self.tp_size)
-                        ),
-                    },
+                    env_dict=server_device_env(range(self.dp_size * self.tp_size)),
                 )
                 server.__enter__()
                 print(

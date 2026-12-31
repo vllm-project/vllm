@@ -16,6 +16,7 @@ import pytest_asyncio
 import requests
 
 from tests.utils import RemoteOpenAIServer
+from tests.v1.utils import server_device_env
 from vllm.distributed.elastic_ep.external_elastic_ep import (
     ExternalElasticEPScaleCoordinator,
 )
@@ -188,10 +189,8 @@ class ExternalLBServerManager:
             "VLLM_SERVER_DEV_MODE": "1",
         }
         if not current_platform.is_xpu():
-            env_dict[current_platform.device_control_env_var] = ",".join(
-                str(current_platform.device_id_to_physical_device_id(i))
-                for i in range(rank * self.tp_size, (rank + 1) * self.tp_size)
-            )
+            start = rank * self.tp_size
+            env_dict.update(server_device_env(range(start, start + self.tp_size)))
         if elastic_ep_scale_up_launch:
             env_dict["VLLM_ELASTIC_EP_SCALE_UP_LAUNCH"] = "1"
 
