@@ -261,7 +261,7 @@ void fused_moe_int8_impl(
         if (task_id >= task_num) {
           break;
         }
-        const int32_t curr_expert_id = task_id / task_num_per_expert;
+        const int64_t curr_expert_id = task_id / task_num_per_expert;
         const int32_t curr_output_group_id = task_id % task_num_per_expert;
         const int32_t curr_token_num =
             token_num_per_group_buffer[curr_expert_id];
@@ -441,7 +441,7 @@ void fused_moe_int8_impl(
         if (task_id >= task_num) {
           break;
         }
-        const int32_t curr_expert_id = task_id / task_num_per_expert;
+        const int64_t curr_expert_id = task_id / task_num_per_expert;
         const int32_t curr_output_group_id = task_id % task_num_per_expert;
         const int32_t curr_token_num =
             token_num_per_group_buffer[curr_expert_id];

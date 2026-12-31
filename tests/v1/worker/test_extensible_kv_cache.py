@@ -32,8 +32,8 @@ from vllm.v1.worker.utils import allocate_kv_cache
 
 DEVICE = torch.device(current_platform.device_type)
 requires_vmm_device = pytest.mark.skipif(
-    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
-    reason="requires CUDA or XPU",
+    current_platform.get_vmm_driver_cls() is None,
+    reason="requires a platform with a VMM driver",
 )
 
 
@@ -485,19 +485,18 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
     assert measure() == 0
 
 
-@requires_vmm_device
 def test_freeing_the_cache_lifts_the_torch_memory_cap(monkeypatch):
     """The process may start another engine, which must not inherit the cap."""
     fractions: list[float] = []
     monkeypatch.setattr(
         torch.accelerator, "get_memory_info", lambda *args: (0, 100 << 30)
     )
-    device_module = torch.xpu if current_platform.is_xpu() else torch.cuda
-    monkeypatch.setattr(
-        device_module,
-        "set_per_process_memory_fraction",
-        lambda fraction, device: fractions.append(fraction),
+    device_module = SimpleNamespace(
+        set_per_process_memory_fraction=lambda fraction, device: fractions.append(
+            fraction
+        )
     )
+    monkeypatch.setattr(torch, "get_device_module", {DEVICE: device_module}.__getitem__)
     kv_cache = object.__new__(ExtensibleKVCache)
     kv_cache.buffer = SimpleNamespace(device=DEVICE, free=lambda: None)
     kv_cache.num_committed_blocks = 2
@@ -1031,13 +1030,25 @@ def test_sizing_warmup_gets_the_memory_kernel_warmup_committed(
     """warmup_kernels can commit nearly all the blocks warmup may commit (e.g.
     hybrid models' speculative Mamba blocks for max_num_seqs requests). They
     are released before the sizing steps, whose transients would otherwise not
-    fit beside them; the steps commit only the blocks they address."""
+    fit beside them; the steps write their KV to the null block, which is
+    zeroed again for serving, and commit none."""
     from vllm.v1.worker import gpu_worker
 
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     committed = {}
+    null_block_has_kv = []
+
+    def record_null_block(kv_cache):
+        null_block_has_kv.append(
+            any(
+                kv_cache.buffer.segment_view(i)[:stride].any().item()
+                for i, stride in enumerate(kv_cache.segment_strides)
+            )
+        )
+
     warmup_kernels = gpu_worker.warmup_kernels
     run_kv_cache_sizing_warmup = gpu_worker.run_kv_cache_sizing_warmup
+    extend_kv_cache = gpu_worker.extend_kv_cache
 
     def recording_warmup_kernels(model_runner, *args):
         warmup_kernels(model_runner, *args)
@@ -1048,8 +1059,15 @@ def test_sizing_warmup_gets_the_memory_kernel_warmup_committed(
         kv_cache = model_runner.extensible_kv_cache
         committed["sizing warmup"] = kv_cache.num_committed_blocks
         run_kv_cache_sizing_warmup(model_runner, *args)
+        committed["after sizing warmup"] = kv_cache.num_committed_blocks
+        record_null_block(kv_cache)
+
+    def recording_extend_kv_cache(model_runner, *args):
+        extend_kv_cache(model_runner, *args)
+        record_null_block(model_runner.extensible_kv_cache)
 
     monkeypatch.setattr(gpu_worker, "warmup_kernels", recording_warmup_kernels)
+    monkeypatch.setattr(gpu_worker, "extend_kv_cache", recording_extend_kv_cache)
     monkeypatch.setattr(
         gpu_worker, "run_kv_cache_sizing_warmup", recording_sizing_warmup
     )
@@ -1062,7 +1080,8 @@ def test_sizing_warmup_gets_the_memory_kernel_warmup_committed(
     ):
         pass
     assert committed["kernel warmup"] > 1
-    assert committed["sizing warmup"] == 1
+    assert committed["sizing warmup"] == committed["after sizing warmup"] == 1
+    assert null_block_has_kv == [True, False]
 
 
 @requires_vmm_device

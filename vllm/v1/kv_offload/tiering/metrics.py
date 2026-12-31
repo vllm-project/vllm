@@ -8,10 +8,8 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
-    OffloadingConnectorStats,
-)
 from vllm.v1.kv_offload.base import LookupResult, OffloadKey, ReqContext
+from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     SecondaryTierManager,
@@ -61,7 +59,7 @@ class TieringMetricsTracker:
         self._primary_chunk_size = primary_chunk_size
         self._request_states: dict[str, _RequestMetricsState] = {}
         self._tier_states = [_TierState() for _ in tier_types]
-        self._stats = OffloadingConnectorStats()
+        self._stats = OffloadingStats()
 
     @functools.cache  # noqa: B019
     def tier_label(self, tier_idx: int) -> TierLabel:
@@ -240,8 +238,25 @@ class TieringMetricsTracker:
                     labelvalues=label,
                 )
 
-    def take_stats(self) -> OffloadingConnectorStats | None:
-        active_transfer_stats = OffloadingConnectorStats()
+    def add_tier_label(self, tier_idx: int, tier_stats: OffloadingStats) -> None:
+        tier_label = self.tier_label(tier_idx)
+        _, values = tier_stats.metric_sections()
+        for name, label_values in values.items():
+            values[name] = {
+                tier_label + labelvalues: value
+                for labelvalues, value in label_values.items()
+            }
+
+    def record_tier_ready(self, tiers: list[SecondaryTierManager]) -> None:
+        for i, tier in enumerate(tiers):
+            self._stats.set_gauge(
+                TieringOffloadingMetrics.TIER_READY,
+                int(tier.is_ready()),
+                labelvalues=self.tier_label(i),
+            )
+
+    def take_stats(self) -> OffloadingStats | None:
+        active_transfer_stats = OffloadingStats()
         self._observe_active_transfer_stats(active_transfer_stats)
 
         stats = None
@@ -252,7 +267,7 @@ class TieringMetricsTracker:
                 stats = self._stats
             else:
                 stats.aggregate(self._stats)
-            self._stats = OffloadingConnectorStats()
+            self._stats = OffloadingStats()
         return stats
 
     def assert_idle(self) -> None:
@@ -309,20 +324,21 @@ class TieringMetricsTracker:
     ) -> None:
         """Record promotion time from job creation to reported completion.
 
-        This is broader than the tier-reported `JobResult.transfer_time`, which
-        covers only the active data movement, and so includes tier queueing.
+        This is broader than the tier-reported `JobResult.transfer_time`, whose
+        timing scope depends on the tier, and includes any tier queueing.
         Failed promotions are observed too; PROMOTION_JOB_FAILURES counts them.
         """
         self._stats.observe_histogram(
             TieringOffloadingMetrics.PROMOTION_LATENCY,
-            time.monotonic() - job_metadata.transfer_job.submit_time,
+            (time.monotonic() if result.finished_at is None else result.finished_at)
+            - job_metadata.transfer_job.submit_time,
             (
                 *self.tier_label(job_metadata.tier_idx),
                 "success" if result.success else "failure",
             ),
         )
 
-    def _observe_active_transfer_stats(self, stats: OffloadingConnectorStats) -> None:
+    def _observe_active_transfer_stats(self, stats: OffloadingStats) -> None:
         for tier_idx, state in enumerate(self._tier_states):
             labelvalues = self.tier_label(tier_idx)
             write_usage = (
