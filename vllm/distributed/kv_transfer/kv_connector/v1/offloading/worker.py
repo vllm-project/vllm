@@ -118,6 +118,9 @@ class OffloadingConnectorWorker:
         self._load_submit_pending = 0
         self._load_submit_idle = threading.Event()
         self._load_submit_idle.set()
+        # Load job ids queued for the submit thread and not yet submitted.
+        self._submitting_load_ids: set[int] = set()
+        self._load_submit_progress = threading.Condition(self._connector_state_lock)
 
     def _init_worker(self, kv_caches: CanonicalKVCaches) -> None:
         self._kv_caches = kv_caches
@@ -230,8 +233,9 @@ class OffloadingConnectorWorker:
         assert self.worker is not None
         jobs_to_flush = kv_connector_metadata.jobs_to_flush or set()
         if jobs_to_flush:
-            # Flushed stores may reuse blocks that in-flight loads still read.
-            self._wait_for_load_submit()
+            # A flushed load must be submitted before compute can wait on it.
+            # Store-only flushes do not wait for unrelated load batches.
+            self._wait_for_flushed_load_submits(jobs_to_flush)
 
         # Pop the flushed jobs out of store_jobs so they run in this step
         # ahead of background stores, and prepare_store_kv must not defer them.
@@ -265,14 +269,15 @@ class OffloadingConnectorWorker:
                     unflushed_deferred.append(job)
 
             # Loads may still be reading chunks that stores reuse after a reset.
-            flushed_loads = jobs_to_flush & self._load_jobs.keys()
+            with self._connector_state_lock:
+                flushed_loads = jobs_to_flush & self._load_jobs.keys()
             if flushed_loads:
-                with self._load_worker_lock, self._store_worker_lock:
+                with self._load_worker_lock:
                     self.worker.make_compute_wait(flushed_loads)
             for job in flushed:
                 self._submit_store(job)
             if remaining := jobs_to_flush - flushed_loads:
-                with self._load_worker_lock, self._store_worker_lock:
+                with self._store_worker_lock:
                     self.worker.make_compute_wait(remaining)
 
             for job in unflushed_deferred:
@@ -343,12 +348,20 @@ class OffloadingConnectorWorker:
                 self._load_submit_error = error
             finally:
                 with self._connector_state_lock:
+                    self._submitting_load_ids.difference_update(metadata.load_jobs)
+                    self._load_submit_progress.notify_all()
                     self._load_submit_pending -= 1
                     if self._load_submit_pending == 0:
                         self._load_submit_idle.set()
 
     def _wait_for_load_submit(self) -> None:
         self._load_submit_idle.wait()
+        self._raise_load_submit_error()
+
+    def _wait_for_flushed_load_submits(self, job_ids: set[int]) -> None:
+        with self._load_submit_progress:
+            while job_ids & self._submitting_load_ids:
+                self._load_submit_progress.wait()
         self._raise_load_submit_error()
 
     def _stop_load_submit_thread(self) -> None:
@@ -368,6 +381,7 @@ class OffloadingConnectorWorker:
             return
         self._ensure_load_submit_thread()
         with self._connector_state_lock:
+            self._submitting_load_ids.update(metadata.load_jobs)
             self._load_submit_pending += 1
             self._load_submit_idle.clear()
         self._load_submit_queue.put(metadata)
@@ -394,6 +408,9 @@ class OffloadingConnectorWorker:
                     device_ptrs,
                     expedited=entry.sync,
                 )
+            with self._connector_state_lock:
+                self._submitting_load_ids.discard(job_id)
+                self._load_submit_progress.notify_all()
             if success:
                 continue
             with self._connector_state_lock:
