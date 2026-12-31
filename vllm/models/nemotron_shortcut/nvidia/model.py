@@ -570,11 +570,18 @@ class ShortcutMoEAttentionLayer(ShortcutMoELayer):
         self.self_attn = NemotronShortcutAttentionLayer.attention(
             config, cache_config, quant_config, f"{prefix}.self_attn", sdsa_buffers
         )
+        nvfp4_kv = isinstance(
+            self.self_attn, NemotronShortcutSparseAttention
+        ) and getattr(self.self_attn.attn.core.impl, "nvfp4_native", False)
         # Converted SDSA can fault in KV compaction when experts run beside it.
         self.moe.runner.early_experts = (
-            _supports_expert_overlap(parallel_config)
-            and isinstance(self.self_attn, NemotronShortcutSparseAttention)
-            and getattr(self.self_attn.attn.core.impl, "nvfp4_native", False)
+            _supports_expert_overlap(parallel_config) and nvfp4_kv
+        )
+        # DCP decode compacts the NVFP4 KV.
+        self.moe.runner.joins_in_full_graph = (
+            nvfp4_kv
+            and parallel_config is not None
+            and parallel_config.decode_context_parallel_size > 1
         )
 
     def mixer_projections(
