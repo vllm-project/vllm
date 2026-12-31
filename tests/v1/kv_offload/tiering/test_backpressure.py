@@ -7,6 +7,7 @@ until explicitly released, allowing precise control over when the manager
 observes store completions and their apparent latency.
 """
 
+import sys
 import threading
 import time
 from collections.abc import Iterable
@@ -15,7 +16,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from tests.v1.kv_offload.conftest import flatten_stats, positions_for
 from vllm.v1.kv_offload.base import (
+    Locality,
     LookupResult,
     OffloadKey,
     OffloadPolicy,
@@ -40,6 +43,7 @@ from vllm.v1.kv_offload.tiering.base import (
 )
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
+    JobKind,
     TieringOffloadingManager,
 )
 
@@ -103,8 +107,11 @@ class DelayedSecondaryTierManager(SecondaryTierManager):
         self.fail_stores = False
         self.num_store_submissions = 0
 
-    def lookup(self, key, req_context):
-        return LookupResult.HIT if key in self.blocks else LookupResult.MISS
+    def lookup(self, keys, req_context):
+        return [
+            LookupResult.HIT if key in self.blocks else LookupResult.MISS
+            for key in keys
+        ]
 
     def submit_store(self, job_metadata: TransferJob) -> None:
         self.num_store_submissions += 1
@@ -131,6 +138,17 @@ class DelayedSecondaryTierManager(SecondaryTierManager):
         if self._request_policy is not None:
             return SecondaryTierRequestContext(policy=self._request_policy)
         return SecondaryTierRequestContext()
+
+    def report_demand(self, parent):
+        self._parent = parent
+
+    def serve(self, keys, req_context, success=True):
+        """Claim `keys` for a peer, and hold the claim until release_jobs()."""
+        self._parent.on_new_request(req_context)
+        claim = self._parent.claim_hits(keys, req_context, promote=False)
+        self._parent.on_request_finished(req_context)
+        assert claim.job is not None
+        self._held_jobs.append(JobResult(job_id=claim.job.job_id, success=success))
 
     def drain_jobs(self):
         self.release_jobs()
@@ -159,12 +177,12 @@ class TestDefaultConfig:
         assert cfg["low_water_s"] == EMABackpressureDetector.LOCAL_LOW_WATER_S
 
     def test_fs_with_remote_locality_gets_network_watermarks(self):
-        cfg = EMABackpressureDetector.default_config("fs", locality="REMOTE")
+        cfg = EMABackpressureDetector.default_config("fs", locality=Locality.REMOTE)
         assert cfg["high_water_s"] == EMABackpressureDetector.NETWORK_HIGH_WATER_S
         assert cfg["low_water_s"] == EMABackpressureDetector.NETWORK_LOW_WATER_S
 
     def test_fs_with_local_locality_gets_local_watermarks(self):
-        cfg = EMABackpressureDetector.default_config("fs", locality="LOCAL")
+        cfg = EMABackpressureDetector.default_config("fs", locality=Locality.LOCAL)
         assert cfg["high_water_s"] == EMABackpressureDetector.LOCAL_HIGH_WATER_S
         assert cfg["low_water_s"] == EMABackpressureDetector.LOCAL_LOW_WATER_S
 
@@ -179,6 +197,78 @@ class TestDefaultConfig:
     def test_failure_threshold_only_for_storage_tiers(self, tier_type, expected):
         cfg = EMABackpressureDetector.default_config(tier_type)
         assert cfg.get("failure_threshold") == expected
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["high_water_s", "low_water_s", "alpha", "decay_half_life_s", "cooldown_s"],
+)
+@pytest.mark.parametrize("value", ["0.01", None, True, False])
+def test_ema_detector_float_options_must_be_numbers(option, value):
+    options = {"high_water_s": 0.010, "low_water_s": 0.002, option: value}
+    with pytest.raises(ValueError, match=f"{option} must be a number, got {value!r}"):
+        EMABackpressureDetector(**options)
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["high_water_s", "low_water_s", "alpha", "decay_half_life_s", "cooldown_s"],
+)
+def test_ema_detector_float_options_must_fit_in_a_float(option):
+    options = {"high_water_s": 0.010, "low_water_s": 0.002, option: 10**400}
+    with pytest.raises(ValueError, match=f"{option} must fit in a float"):
+        EMABackpressureDetector(**options)
+
+
+@pytest.mark.parametrize(
+    ("option", "minimum"), [("warmup_completions", 0), ("failure_threshold", 1)]
+)
+def test_ema_detector_count_options_reject_below_minimum(option, minimum):
+    options = {"high_water_s": 0.010, "low_water_s": 0.002, option: minimum - 1}
+    with pytest.raises(
+        ValueError, match=f"{option} must be >= {minimum}, got {minimum - 1}"
+    ):
+        EMABackpressureDetector(**options)
+
+
+@pytest.mark.parametrize("option", ["warmup_completions", "failure_threshold"])
+@pytest.mark.parametrize("value", ["3", True, 2.5])
+def test_ema_detector_count_options_must_be_integers(option, value):
+    options = {"high_water_s": 0.010, "low_water_s": 0.002, option: value}
+    with pytest.raises(ValueError, match=f"{option} must be an integer, got {value!r}"):
+        EMABackpressureDetector(**options)
+
+
+@pytest.mark.parametrize("option", ["high_water_s", "low_water_s"])
+@pytest.mark.parametrize("value", [0.0, -1.0, float("nan"), float("inf")])
+def test_ema_detector_water_marks_must_be_positive_and_finite(option, value):
+    options = {"high_water_s": 0.010, "low_water_s": 0.002, option: value}
+    with pytest.raises(
+        ValueError, match=f"{option} must be > 0 and finite, got {value}"
+    ):
+        EMABackpressureDetector(**options)
+
+
+@pytest.mark.parametrize("value", [0.0, -1.0, float("nan")])
+def test_ema_detector_decay_half_life_must_be_positive(value):
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"decay_half_life_s must be > 0 \(use inf to disable decay\), "
+            rf"got {value}"
+        ),
+    ):
+        EMABackpressureDetector(
+            high_water_s=0.010, low_water_s=0.002, decay_half_life_s=value
+        )
+
+
+@pytest.mark.parametrize("value", [-1.0, float("nan"), float("inf")])
+def test_ema_detector_cooldown_must_be_non_negative_and_finite(value):
+    with pytest.raises(
+        ValueError, match=f"cooldown_s must be >= 0 and finite, got {value}"
+    ):
+        EMABackpressureDetector(high_water_s=0.010, low_water_s=0.002, cooldown_s=value)
 
 
 class TestIdleDecay:
@@ -290,10 +380,16 @@ class TestBackpressure:
 
     def _store_blocks(self, keys, ctx=_CTX):
         self._start_request(ctx)
-        result = self.manager.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        result = self.manager.prepare_store(
+            keys, positions_for(keys), ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
         assert result is not None
         self.manager.complete_store(
-            keys, ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+            keys,
+            positions_for(keys),
+            ctx,
+            trigger=StoreTrigger.ON_COMPUTE,
+            success=True,
         )
 
     def _simulate_on_schedule_end(self):
@@ -316,7 +412,7 @@ class TestBackpressure:
         """Eight stores at a 75% drop rate yield two submissions and six drops."""
         bp = self.tier.bp_detector
         assert isinstance(bp, EMABackpressureDetector)
-        bp._decay_half_life_s = 0.0
+        bp._decay_half_life_s = float("inf")
         bp._cooldown_s = 0.0
         bp._under_pressure = True
         bp.store_latency_ema = _BP_HIGH_WATER_S * 2.5
@@ -337,7 +433,7 @@ class TestBackpressure:
 
         stats = self.manager.get_stats()
         assert stats is not None
-        reduced = stats.reduce()
+        reduced = flatten_stats(stats)
         stores_key = TieringOffloadingMetrics.BACKPRESSURE_STORES_DROPPED
         blocks_key = TieringOffloadingMetrics.BACKPRESSURE_BLOCKS_DROPPED
         assert reduced[f"{stores_key}:('1:delayed',)"] == 6
@@ -407,6 +503,29 @@ class TestBackpressure:
         assert bp.store_latency_ema > _BP_HIGH_WATER_S
         assert bp.is_under_pressure() is True
 
+    @pytest.mark.parametrize("success", [True, False])
+    def test_serve_claim_is_not_a_store_sample(self, setup, success):
+        """A tier's serve claim pins chunks for a peer. How long the peer holds
+        them, or a failed claim, says nothing about the tier's store path."""
+        bp = _ema_detector(self.tier)
+        for i in range(_BP_WARMUP):
+            self._store_blocks(to_keys([200 + i]))
+            self._backdate_held_jobs(0.001)
+            self.tier.release_jobs()
+            self._simulate_on_schedule_end()
+        ema = bp.store_latency_ema
+
+        for i in range(_BP_FAILURE_THRESHOLD):
+            peer = ReqContext(req_id=f"peer-{i}")
+            self.tier.serve(to_keys([200 + i]), peer, success)
+            self._backdate_held_jobs(5.0)
+            self.tier.release_jobs()
+            self._simulate_on_schedule_end()
+
+        assert not self.manager._jobs
+        assert bp.store_latency_ema == ema
+        assert bp.is_under_pressure() is False
+
     @pytest.mark.parametrize("finish_after_s, pressured", [(0.001, False), (0.1, True)])
     def test_latency_ends_when_the_tier_finished_not_when_polled(
         self, setup, finish_after_s, pressured
@@ -447,7 +566,7 @@ class TestBackpressure:
             self._store_blocks(keys)
             # Pressure is on, so the cascade was skipped. Force-submit
             # a store job manually to get a completion to feed the EMA.
-            job_meta = self.manager._claim(keys, _CTX, 0).job
+            job_meta = self.manager._claim(keys, {}, _CTX, 0, kind=JobKind.STORE).job
             assert job_meta is not None
             job_meta.submit_time = time.monotonic() - 0.001
             self.tier.submit_store(job_meta)
@@ -487,9 +606,11 @@ class TestBackpressure:
         keys2 = to_keys(range(10, 12))
         # Force-submit since pressure is on (cascade would skip).
         for k in keys2:
-            self.primary.prepare_store([k], _CTX, trigger=StoreTrigger.ON_COMPUTE)
-            self.primary.complete_store([k], _CTX, trigger=StoreTrigger.ON_COMPUTE)
-        job_meta = self.manager._claim(keys2, _CTX, 0).job
+            self.primary.prepare_store([k], [16], _CTX, trigger=StoreTrigger.ON_COMPUTE)
+            self.primary.complete_store(
+                [k], [16], _CTX, trigger=StoreTrigger.ON_COMPUTE
+            )
+        job_meta = self.manager._claim(keys2, {}, _CTX, 0, kind=JobKind.STORE).job
         assert job_meta is not None
         job_meta.submit_time = time.monotonic() - mid_latency_s(len(keys2))
         self.tier.submit_store(job_meta)
@@ -508,7 +629,7 @@ class TestBackpressure:
 
         # Blocks should be in primary but NOT in secondary.
         for k in keys:
-            assert self.primary.lookup(k, _CTX) is LookupResult.HIT
+            assert self.primary.lookup([k], _CTX)[0] is LookupResult.HIT
         assert self.tier.get_num_blocks() == initial_blocks
 
     def test_stores_resume_after_pressure_clears(self, setup):
@@ -555,7 +676,7 @@ class TestBackpressure:
 
         stats = self.manager.get_stats()
         assert stats is not None
-        reduced = stats.reduce()
+        reduced = flatten_stats(stats)
 
         ema_key = TieringOffloadingMetrics.BACKPRESSURE_STORE_LATENCY_EMA
         stores_key = TieringOffloadingMetrics.BACKPRESSURE_STORES_DROPPED
@@ -602,7 +723,7 @@ class TestBackpressure:
         new = to_keys(range(10, 12))
         all_keys = existing + new
         result = self.manager.prepare_store(
-            all_keys, ctx, trigger=StoreTrigger.ON_COMPUTE
+            all_keys, positions_for(all_keys), ctx, trigger=StoreTrigger.ON_COMPUTE
         )
         assert result is not None
 
@@ -623,9 +744,9 @@ class TestBackpressure:
         # Lookups still find the blocks and the commit still promotes them.
         self.manager.on_new_request(_CTX)
         for b in blocks:
-            result = self.manager.lookup(b, _CTX)
+            result = self.manager.lookup([b], _CTX)[0]
             assert result is LookupResult.HIT_PENDING
-        assert self.manager.commit_hits(blocks, _CTX) is not None
+        assert self.manager.commit_hits(blocks, positions_for(blocks), _CTX) is not None
         assert self.manager._inflight_promotion_keys == set(blocks)
 
     def _store_and_complete(self, keys):
@@ -639,7 +760,7 @@ class TestBackpressure:
         stores are dropped instead of being submitted to it."""
         bp = self.tier.bp_detector
         assert isinstance(bp, EMABackpressureDetector)
-        bp._decay_half_life_s = 0.0
+        bp._decay_half_life_s = float("inf")
         # A healthy tier that starts failing must not keep bypassing the policy.
         bp._completions = _BP_WARMUP
         bp._healthy_streak = EMABackpressureDetector._HEALTHY_THRESHOLD
@@ -699,7 +820,7 @@ class TestStoreFailures:
         assert bp.is_under_pressure() is False
 
     def test_failure_pressure_drops_all_stores(self):
-        bp = self._make_detector(failure_threshold=1, decay_half_life_s=0.0)
+        bp = self._make_detector(failure_threshold=1, decay_half_life_s=float("inf"))
         bp._completions = _BP_WARMUP
         bp.on_store_failed()
         assert isinstance(bp.policy, ThrottledDropPolicy)
@@ -713,6 +834,19 @@ class TestStoreFailures:
         assert bp.is_under_pressure() is True
         with patch("time.monotonic") as mock_time:
             mock_time.return_value = bp._last_update + 60.0
+            assert bp.is_under_pressure() is False
+
+    def test_failure_pressure_with_huge_high_water_mark_decays(self):
+        """A huge but finite high-water mark must not push the EMA to inf,
+        which idle decay could never bring back below the low-water mark."""
+        bp = self._make_detector(
+            high_water_s=1e308, low_water_s=1.0, failure_threshold=1
+        )
+        bp.on_store_failed()
+        assert bp._ema <= sys.float_info.max
+        assert bp.is_under_pressure() is True
+        with patch("time.monotonic") as mock_time:
+            mock_time.return_value = bp._last_update + 1e6
             assert bp.is_under_pressure() is False
 
     @pytest.mark.parametrize("probe_succeeds", [False, True])
@@ -742,7 +876,7 @@ class TestThrottledDropPolicy:
             high_water_s=_BP_HIGH_WATER_S,
             low_water_s=_BP_LOW_WATER_S,
             cooldown_s=0.0,
-            decay_half_life_s=0.0,
+            decay_half_life_s=float("inf"),
         )
         defaults.update(kwargs)
         return EMABackpressureDetector(**defaults)
@@ -884,7 +1018,7 @@ class TestSharedDropAccounting:
             high_water_s=_BP_HIGH_WATER_S,
             low_water_s=_BP_LOW_WATER_S,
             cooldown_s=0.0,
-            decay_half_life_s=0.0,
+            decay_half_life_s=float("inf"),
         )
         bp._under_pressure = True
         bp.store_latency_ema = _BP_HIGH_WATER_S * 2.5

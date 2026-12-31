@@ -20,6 +20,7 @@ from pydantic import ValidationError
 from tokenizers.decoders import DecodeStream
 
 import vllm.renderers.online_derenderer as online_derenderer_module
+from tests.config_utils import create_test_vllm_config
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
     DeltaMessage,
@@ -50,12 +51,14 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse, UsageInfo
 from vllm.parser import Parser
 from vllm.renderers import BaseRenderer
+from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_derenderer import (
     OnlineDerenderer,
     _decode_params,
     _seed_stream_state,
 )
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.detokenizer_utils import convert_ids_list_to_tokens
 from vllm.tokenizers.mistral import MistralTokenizer
@@ -261,47 +264,27 @@ def tokenizer():
 
 
 @pytest.fixture(scope="module")
-def derenderer(tokenizer, request):
-    """Construct a minimal OnlineDerenderer backed by a stub renderer."""
-    renderer = MagicMock(chat_template_config=None, is_mistral_tokenizer=False)
-    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
-    renderer.get_tokenizer.return_value = tokenizer
-
-    executor = ThreadPoolExecutor(max_workers=1)
-    request.addfinalizer(executor.shutdown)
-    renderer._executor = executor
-
-    model_config = MagicMock()
-    model_config.hf_config.model_type = "llama"
-    model_config.model = MODEL_NAME
-
-    return OnlineDerenderer(OnlineRenderer(model_config, renderer, request_logger=None))
+def renderer(tokenizer, request):
+    config = create_test_vllm_config(model_config_kwargs={"renderer_num_workers": 1})
+    renderer = HfRenderer(config, tokenizer)
+    request.addfinalizer(renderer.shutdown)
+    return renderer
 
 
 @pytest.fixture(scope="module")
-def parsed_derenderer(tokenizer):
-    """OnlineDerenderer with `_FakeParser` wired in as `self.parser`.
-
-    The parser-configured path runs `_derender_chat_stream_parsed` via
-    `make_async(..., executor=renderer._executor)`, so
-    `renderer._executor` must be a real `ThreadPoolExecutor`.
-    `loop.run_in_executor` cannot submit work to a `MagicMock`.
-    """
-    renderer = MagicMock(chat_template_config=None, is_mistral_tokenizer=False)
-    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
-    renderer.get_tokenizer.return_value = tokenizer
-    renderer._executor = ThreadPoolExecutor(max_workers=2)
-
-    model_config = MagicMock()
-    model_config.hf_config.model_type = "llama"
-    model_config.model = MODEL_NAME
-
-    online_renderer = OnlineRenderer(
-        model_config, renderer, request_logger=None, enable_auto_tools=True
+def derenderer(renderer):
+    return OnlineDerenderer(
+        OnlineRenderer(renderer.model_config, renderer, request_logger=None)
     )
-    dr = OnlineDerenderer(online_renderer)
-    dr.parser = _FakeParser
-    return dr
+
+
+@pytest.fixture(scope="module")
+def parsed_derenderer(renderer):
+    online_renderer = OnlineRenderer(
+        renderer.model_config, renderer, request_logger=None, enable_auto_tools=True
+    )
+    online_renderer.parser = _FakeParser
+    return OnlineDerenderer(online_renderer)
 
 
 def test_non_streaming_derender_initializes_parser_prefix(
@@ -318,7 +301,9 @@ def test_non_streaming_derender_initializes_parser_prefix(
         None,
         [FunctionCall(name="tool", arguments="{}")],
     )
-    monkeypatch.setattr(parsed_derenderer, "parser", MagicMock(return_value=parser))
+    monkeypatch.setattr(
+        parsed_derenderer.online_renderer, "parser", MagicMock(return_value=parser)
+    )
     generated_ids = tokenizer.encode("answer", add_special_tokens=False)
     response = GenerateTokensResponse(
         request_id="test",
@@ -374,7 +359,9 @@ async def test_parsed_derender_leaves_out_stop_token_like_engine(
     request = _chat_request(include_stop_str_in_output=include_stop_str_in_output)
 
     with ThreadPoolExecutor(max_workers=1) as executor:
-        renderer = MagicMock(chat_template_config=None, is_mistral_tokenizer=False)
+        renderer = MagicMock(
+            chat_template_config=ChatTemplateConfig(), is_mistral_tokenizer=False
+        )
         renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(
             renderer
         )
@@ -388,7 +375,7 @@ async def test_parsed_derender_leaves_out_stop_token_like_engine(
         derenderer = OnlineDerenderer(
             OnlineRenderer(model_config, renderer, request_logger=None)
         )
-        derenderer.parser = MagicMock(return_value=parser)
+        derenderer.online_renderer.parser = MagicMock(return_value=parser)
 
         def batch_content(token_ids: list[int], finish_reason: str) -> str:
             choice = GenerateTokensChoice(
@@ -448,7 +435,9 @@ def test_derender_text_choices_builds_request_from_parse_context(
             FunctionCall(name="get_weather", arguments="{}"),
         ],
     )
-    monkeypatch.setattr(parsed_derenderer, "parser", MagicMock(return_value=parser))
+    monkeypatch.setattr(
+        parsed_derenderer.online_renderer, "parser", MagicMock(return_value=parser)
+    )
     parse_context = ParseContext.model_validate(
         {
             "tools": _WEATHER_TOOLS,
@@ -484,7 +473,9 @@ def test_derender_text_choices_drops_tool_calls_without_tool_choice(
         None,
         [FunctionCall(name="get_weather", arguments="{}")],
     )
-    monkeypatch.setattr(parsed_derenderer, "parser", MagicMock(return_value=parser))
+    monkeypatch.setattr(
+        parsed_derenderer.online_renderer, "parser", MagicMock(return_value=parser)
+    )
     parse_context = ParseContext.model_validate(
         {"tools": _WEATHER_TOOLS, "tool_choice": tool_choice}
     )
@@ -943,7 +934,7 @@ class TestPromptSeededLeadingSpace:
             ):
                 return DeltaMessage(content=delta_text) if delta_text else None
 
-        monkeypatch.setattr(parsed_derenderer, "parser", _EchoParser)
+        monkeypatch.setattr(parsed_derenderer.online_renderer, "parser", _EchoParser)
         prompt_ids, output_ids, expected = leading_space_ids
 
         chunk, _ = await parsed_derenderer.derender_chat_stream(
@@ -1550,7 +1541,9 @@ class TestDerenderChatStreamParsed:
                 self.num_calls += 1
                 return DeltaMessage(content=str(self.num_calls))
 
-        monkeypatch.setattr(parsed_derenderer, "parser", _CallCountingParser)
+        monkeypatch.setattr(
+            parsed_derenderer.online_renderer, "parser", _CallCountingParser
+        )
         chat_request = _chat_request()
 
         _, state = await parsed_derenderer.derender_chat_stream(
@@ -1861,13 +1854,13 @@ def harmony_tokenizer():
 def harmony_derenderer(harmony_tokenizer):
     """OnlineDerenderer whose parser resolves to the real `HarmonyParser`.
 
-    Same shape as `parsed_derenderer` (mocked renderer, real executor) but
-    with a real tokenizer and parser, so the replay path is exercised
-    against Harmony's actual channel grammar rather than a stub.
+    The replay path exercises Harmony's actual channel grammar.
     """
     from vllm.parser.harmony import HarmonyParser
 
-    renderer = MagicMock(chat_template_config=None, is_mistral_tokenizer=False)
+    renderer = MagicMock(
+        chat_template_config=ChatTemplateConfig(), is_mistral_tokenizer=False
+    )
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     renderer.get_tokenizer.return_value = harmony_tokenizer
     renderer._executor = ThreadPoolExecutor(max_workers=2)
