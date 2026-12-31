@@ -42,7 +42,13 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheTensor
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheMemory,
+    KVCacheTensor,
+    KVCacheViews,
+)
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
@@ -528,7 +534,8 @@ def _open_pair(
         sched.bind_gpu_block_pool(pool)
         sched.bind_kv_cache_manager(_pool_kv_manager(pool))
         caches = _allocate_kv_caches(outermost=outermost, seed=seed)
-        worker.register_kv_caches(caches)
+        memory = KVCacheMemory((), (tuple(caches.values()),), (), {})
+        worker.register_kv_caches(KVCacheViews(caches, memory, ()))
         yield _ConnectorPair(cfg, sched, worker, pool, caches)
     finally:
         if sched.connector_scheduler is not None:
