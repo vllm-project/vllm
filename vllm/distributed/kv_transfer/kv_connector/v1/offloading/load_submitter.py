@@ -2,19 +2,21 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Background submitter for KV offload loads.
 
-Ownership, with no lock on the load jobs:
+The host queues commands and the submit thread runs them in order:
 
-* `_jobs` and `_pending_request` belong to the submit thread. Host code
-  reaches them only through a request it waits on.
-* `_outstanding_job_ids`, `_batches` and `_idle_lock` belong to the host
-  thread; the submit thread only clears `idle` through the lock.
-* `_queue` carries submit batches and wakeups, host writes and the submit
-  thread reads. `_reports` carries finished loads the other way. Both are
-  `queue.SimpleQueue`.
+* a metadata batch: submit its loads, then poll completions
+* `_Fence`: order the next compute work after these loads, then poll
+* `_Poll`: poll completions only
+* `None`: stop
 
-The submit thread runs one loop: submit a batch, answer a wakeup, or stop.
-`_submit_loads` polls completions after each job, so a load that finishes
-while the step's forward runs is reported without another round trip.
+Ordering does the waiting. A fence is queued after the batch that carries its
+loads, so it runs once they are submitted and before any later batch; a store
+flush queues no fence at all, so it never waits for load submission. A poll is
+only queued while no batch is outstanding, so `get_finished` never joins a
+submit in flight.
+
+Completions travel back through `_reports`. `_jobs` belongs to the submit
+thread; the host only reads `_outstanding_job_ids` and the report queue.
 """
 
 import queue
@@ -51,13 +53,13 @@ class LoadReport(NamedTuple):
     transfer_time: float | None
 
 
-class _Request(NamedTuple):
-    # None for a poll-only wakeup.
-    job_ids: set[int] | None
+class _Fence(NamedTuple):
+    job_ids: set[int]
     done: threading.Event
 
 
-_WAKE = object()
+class _Poll(NamedTuple):
+    done: threading.Event
 
 
 class LoadSubmitter:
@@ -73,9 +75,9 @@ class LoadSubmitter:
         self._thread: threading.Thread | None = None
         self._error: BaseException | None = None
         self._ready = threading.Event()
-        self._queue: queue.SimpleQueue[OffloadingConnectorMetadata | object | None] = (
-            queue.SimpleQueue()
-        )
+        self._queue: queue.SimpleQueue[
+            OffloadingConnectorMetadata | _Fence | _Poll | None
+        ] = queue.SimpleQueue()
         # Set while no batch is queued or being submitted.
         self.idle = threading.Event()
         self.idle.set()
@@ -86,8 +88,6 @@ class LoadSubmitter:
         self._reports: queue.SimpleQueue[LoadReport] = queue.SimpleQueue()
         # job_id -> the load's request and destination spec. Submit thread only.
         self._jobs: dict[int, LoadJob] = {}
-        # Fence or poll the submit thread must answer. Host thread only.
-        self._pending_request: _Request | None = None
 
     @property
     def outstanding_job_ids(self) -> set[int]:
@@ -143,19 +143,22 @@ class LoadSubmitter:
         self.raise_error()
 
     def fence(self, job_ids: set[int]) -> None:
-        """Make the compute work submitted next wait for these loads.
-
-        The wakeup is queued after the batch that carries them, so the submit
-        thread has already submitted every one of them when it answers.
-        """
-        self._request(_Request(job_ids, threading.Event()))
+        """Make the compute work submitted next wait for these loads."""
+        fence = _Fence(job_ids, threading.Event())
+        self.start()
+        self._queue.put(fence)
+        fence.done.wait()
+        self.raise_error()
 
     def reap_if_idle(self) -> None:
         """Poll loads unless a submit is in flight."""
         thread = self._thread
         if thread is None or not thread.is_alive() or not self.idle.is_set():
             return
-        self._request(_Request(None, threading.Event()))
+        poll = _Poll(threading.Event())
+        self._queue.put(poll)
+        poll.done.wait()
+        self.raise_error()
 
     def take_reports(self) -> list[LoadReport]:
         reports: list[LoadReport] = []
@@ -172,13 +175,6 @@ class LoadSubmitter:
             error, self._error = self._error, None
             raise error
 
-    def _request(self, request: _Request) -> None:
-        self._pending_request = request
-        self.start()
-        self._queue.put(_WAKE)
-        request.done.wait()
-        self.raise_error()
-
     def _loop(self, device_index: int | None) -> None:
         setup_failed = False
         try:
@@ -194,42 +190,30 @@ class LoadSubmitter:
         while True:
             item = self._queue.get()
             if item is None:
-                self._answer_request()
                 return
-            if item is _WAKE:
-                self._answer_request()
-                continue
-            assert isinstance(item, OffloadingConnectorMetadata)
             try:
-                self._submit_loads(item)
+                if isinstance(item, _Fence):
+                    self._fence(item.job_ids)
+                elif isinstance(item, _Poll):
+                    self._poll()
+                else:
+                    self._submit_loads(item)
             except BaseException as error:
                 self._error = error
             finally:
-                with self._idle_lock:
-                    self._batches -= 1
-                    if self._batches == 0:
-                        self.idle.set()
-                self._answer_request()
+                if isinstance(item, OffloadingConnectorMetadata):
+                    with self._idle_lock:
+                        self._batches -= 1
+                        if self._batches == 0:
+                            self.idle.set()
+                elif item is not None:
+                    item.done.set()
 
-    def _answer_request(self) -> None:
-        request = self._pending_request
-        if request is None:
-            return
-        job_ids = request.job_ids
-        if job_ids is not None:
-            active = job_ids & self._jobs.keys()
-            if not active and not self.idle.is_set():
-                # Its batch is still queued or being submitted.
-                return
-        self._pending_request = None
-        try:
-            if job_ids is not None and active:
-                self._worker.make_compute_wait_loads(active)
-            self._poll()
-        except BaseException as error:
-            self._error = error
-        finally:
-            request.done.set()
+    def _fence(self, job_ids: set[int]) -> None:
+        active = job_ids & self._jobs.keys()
+        if active:
+            self._worker.make_compute_wait_loads(active)
+        self._poll()
 
     def _submit_loads(self, metadata: OffloadingConnectorMetadata) -> None:
         sync_job_ids: set[int] = set()
@@ -246,8 +230,6 @@ class LoadSubmitter:
                 device_ptrs,
                 expedited=entry.sync,
             )
-            # Fence as soon as its loads are out, not after the whole batch.
-            self._answer_request()
             if success:
                 continue
             self._jobs.pop(job_id, None)
@@ -256,7 +238,6 @@ class LoadSubmitter:
             self._reports.put(LoadReport(job_id, load, False, False, True, None, None))
         if sync_job_ids:
             self._worker.wait_loads(sync_job_ids)
-        # One poll per batch; the step's get_finished polls again when idle.
         self._poll()
 
     def _poll(self) -> None:
