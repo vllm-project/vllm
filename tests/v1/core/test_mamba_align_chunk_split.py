@@ -1135,3 +1135,87 @@ def test_mamba_align_skip_admits_short_waiting_request():
     assert out.num_scheduled_tokens.get("short") == 20
     # Deferred long request remains at the head of waiting for the next step.
     assert scheduler.waiting.peek_request().request_id == "long"
+
+
+def test_mamba_align_skip_bounds_head_starvation():
+    """A head waiting request clipped by Mamba alignment can only be bypassed
+    for _MAX_MAMBA_ALIGN_DEFER_STEPS steps across steps; after that the
+    waiting loop breaks so running requests drain and admit the head."""
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.core.sched.scheduler import _MAX_MAMBA_ALIGN_DEFER_STEPS
+
+    spec = MambaSpec(block_size=64, shapes=((1, 1),), dtypes=(torch.float32,))
+    scheduler = create_scheduler(
+        max_num_batched_tokens=160,
+        max_model_len=2048,
+        block_size=64,
+        enable_prefix_caching=True,
+        mamba_layer_config=mamba_layer(
+            spec,
+            enable_prefix_caching=True,
+            num_prefill_checkpoint_blocks=1,
+            prefill_checkpoint_alignment=64,
+        ),
+    )
+
+    from vllm.utils.hashing import get_hash_fn_by_name
+
+    hash_fn = get_hash_fn_by_name("sha256")
+
+    def _mk_req(req_id: str, start_tok: int, length: int):
+        return make_request(
+            request_id=req_id,
+            prompt_token_ids=[start_tok + i for i in range(length)],
+            sampling_params=SamplingParams(ignore_eos=True, max_tokens=1),
+            block_size=64,
+            hash_fn=hash_fn,
+        )
+
+    # Distinct token IDs prevent accidental prefix sharing across requests.
+    # Blocker prefills 128 tokens/step for 6 steps (768 = 6 * 128), leaving
+    # 32 tokens (< 64 Mamba block) on every step while active.
+    blocker = _mk_req("blocker", 1000, 768)
+    long_req = _mk_req("long", 20000, 200)
+    shorts = [
+        _mk_req(f"short_{i}", 30000 + i * 100, 20)
+        for i in range(_MAX_MAMBA_ALIGN_DEFER_STEPS + 2)
+    ]
+    scheduler.add_request(blocker)
+    scheduler.add_request(long_req)
+    for req in shorts:
+        scheduler.add_request(req)
+
+    # First _MAX_MAMBA_ALIGN_DEFER_STEPS steps: long is bypassed and one short
+    # request fits into the leftover 32-token budget each step.
+    for step in range(_MAX_MAMBA_ALIGN_DEFER_STEPS):
+        out = scheduler.schedule()
+        assert out.num_scheduled_tokens.get("blocker") == 128
+        assert "long" not in out.num_scheduled_tokens
+        assert out.num_scheduled_tokens.get(f"short_{step}") == 20
+        assert scheduler._mamba_align_defer_counts.get("long") == step + 1
+        # Unbypassed trailing shorts must not be charged.
+        assert f"short_{step + 1}" not in scheduler._mamba_align_defer_counts
+        scheduler.update_from_output(out, _mock_runner_output(out, scheduler.requests))
+
+    # Next step: long hits its defer cap and breaks the waiting loop, so
+    # short_4 is NOT admitted even though leftover budget could fit it.
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens.get("blocker") == 128
+    assert "long" not in out.num_scheduled_tokens
+    assert f"short_{_MAX_MAMBA_ALIGN_DEFER_STEPS}" not in out.num_scheduled_tokens
+    assert long_req not in scheduler.deferred_waiting
+    assert scheduler.waiting.peek_request().request_id == "long"
+    scheduler.update_from_output(out, _mock_runner_output(out, scheduler.requests))
+
+    # Once blocker finishes its prefill, long is admitted ahead of remaining
+    # shorts and its defer counter is cleared.
+    admitted_long = False
+    for _ in range(10):
+        out = scheduler.schedule()
+        if "long" in out.num_scheduled_tokens:
+            admitted_long = True
+            assert "long" not in scheduler._mamba_align_defer_counts
+            break
+        assert f"short_{_MAX_MAMBA_ALIGN_DEFER_STEPS}" not in out.num_scheduled_tokens
+        scheduler.update_from_output(out, _mock_runner_output(out, scheduler.requests))
+    assert admitted_long
