@@ -36,13 +36,13 @@ _VIEW_ALIGNMENT = 256
 # Global workspace manager instance
 _manager: "WorkspaceManager | None" = None
 _workspace_lane: ContextVar[int] = ContextVar("vllm_workspace_lane", default=0)
-_extra_stream: ContextVar[torch.cuda.Stream | None] = ContextVar(
+_extra_stream: ContextVar[torch.Stream | None] = ContextVar(
     "vllm_workspace_extra_stream", default=None
 )
 
 
 @contextmanager
-def warmup_workspace_stream(stream: torch.cuda.Stream) -> Generator[None]:
+def warmup_workspace_stream(stream: torch.Stream) -> Generator[None]:
     """Also prepare stream-local resources used in this scope for another stream."""
     token = _extra_stream.set(stream)
     try:

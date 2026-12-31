@@ -159,7 +159,6 @@ def test_shared_experts_overlap_keeps_existing_guards(kwargs: dict[str, bool]):
 def test_eplb_determine_shared_experts_order_modes(monkeypatch):
     """Verify _determine_shared_experts_order selects the expected mode."""
     import vllm.envs as envs
-    import vllm.model_executor.layers.fused_moe.runner.shared_experts as se_mod
 
     monkeypatch.setattr(envs, "VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD", 256)
 
@@ -181,9 +180,6 @@ def test_eplb_determine_shared_experts_order_modes(monkeypatch):
 
     # 1. Async prepare/finalize (e.g. deepep_low_latency): MK_INTERNAL_OVERLAPPED
     #    even with no aux stream and across both sides of the token threshold.
-    monkeypatch.setattr(
-        se_mod, "current_platform", SimpleNamespace(is_cuda_alike=lambda: True)
-    )
     async_se = _make_order_subject(
         all2all_backend="deepep_low_latency",
         mk_can_overlap=True,
@@ -195,7 +191,7 @@ def test_eplb_determine_shared_experts_order_modes(monkeypatch):
             == SharedExpertsOrder.MK_INTERNAL_OVERLAPPED
         )
 
-    # 2. Synchronous prepare/finalize on a CUDA-alike platform with aux stream:
+    # 2. Synchronous prepare/finalize with an aux stream:
     #    MULTI_STREAM_OVERLAPPED at/below threshold, NO_OVERLAP above it.
     sync_se = _make_order_subject(
         all2all_backend="passthrough",
@@ -213,26 +209,19 @@ def test_eplb_determine_shared_experts_order_modes(monkeypatch):
             == SharedExpertsOrder.NO_OVERLAP
         )
 
-    # 3. Synchronous prepare/finalize on a platform without a CUDA-like aux
-    #    stream (e.g. native XPU alltoall_batched): always NO_OVERLAP.
-    monkeypatch.setattr(
-        se_mod, "current_platform", SimpleNamespace(is_cuda_alike=lambda: False)
+    # 3. Synchronous prepare/finalize without an aux stream (e.g.
+    #    VLLM_DISABLE_SHARED_EXPERTS_STREAM=1): always NO_OVERLAP.
+    no_stream_se = _make_order_subject(
+        all2all_backend="alltoall_batched",
+        mk_can_overlap=False,
+        stream=None,
     )
-    for stream in (None, object()):
-        xpu_se = _make_order_subject(
-            all2all_backend="alltoall_batched",
-            mk_can_overlap=False,
-            stream=stream,
-        )
-        assert (
-            xpu_se._determine_shared_experts_order(torch.empty(16, 8))
-            == SharedExpertsOrder.NO_OVERLAP
-        )
+    assert (
+        no_stream_se._determine_shared_experts_order(torch.empty(16, 8))
+        == SharedExpertsOrder.NO_OVERLAP
+    )
 
     # 4. Guard active overrides async MK overlap.
-    monkeypatch.setattr(
-        se_mod, "current_platform", SimpleNamespace(is_cuda_alike=lambda: True)
-    )
     guarded_se = _make_order_subject(
         all2all_backend="deepep_low_latency",
         mk_can_overlap=True,
