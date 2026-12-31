@@ -35,6 +35,13 @@ class WaitingPrefillEstimator:
         (preemption), more of the request's prefix has been cached since, or
         the counted prefix has been evicted."""
         kv_cache_manager = self.kv_cache_manager
+        if kv_cache_manager.num_kv_cache_groups > 1:
+            # Hybrid models: the effective hit is reconciled across attention
+            # groups, and sliding-window blocks or Mamba states can be evicted
+            # while the full-attention blocks stay cached. Re-query all groups
+            # on every pass instead of memoizing a hit that only the
+            # full-attention probe below would revalidate.
+            return kv_cache_manager.get_num_cached_tokens(request)
         cached = self._cached_tokens.get(request)
         if cached is not None and cached[0] == request.num_tokens:
             _, num_cached, prefix = cached

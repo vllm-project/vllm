@@ -1715,6 +1715,66 @@ def test_uniboost_recomputes_work_after_prefix_eviction():
     assert scheduler.schedule().scheduled_new_reqs[0].req_id == "short"
 
 
+def test_uniboost_recomputes_work_after_hybrid_group_eviction():
+    """Hybrid models: evicting a non-full-attention group must refresh the hit.
+
+    The last-block probe only covers full-attention groups, so a hybrid model
+    whose sliding-window blocks are evicted while the full-attention blocks
+    stay cached would otherwise keep the memoized hit.
+    """
+    block_size = 16
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        block_size=block_size,
+        cache_aware_admission_window=4,
+        cache_aware_admission_threshold=0,
+        uniboost_gamma=10,
+        mamba_layer_config=SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=block_size,
+                num_kv_heads=1,
+                head_size=1,
+                dtype=torch.float32,
+            ),
+            sliding_window=2 * block_size,
+        ),
+    )
+    mgr = scheduler.kv_cache_manager
+    assert mgr.num_kv_cache_groups == 2
+    seed, warm = create_requests(
+        2,
+        num_tokens=48,
+        block_size=block_size,
+        same_prompt=True,
+        req_ids=["seed", "warm"],
+    )
+    scheduler.add_request(seed)
+    output = scheduler.schedule()
+    _model_output(scheduler, output, [[0]])
+    seed_blocks = mgr.get_block_ids("seed")
+    scheduler.finish_requests("seed", RequestStatus.FINISHED_ABORTED)
+
+    # Both groups hit: 32 of 48 tokens cached, 16 tokens of work.
+    assert mgr.get_num_cached_tokens(warm) == 32
+    assert scheduler.prefill_estimator.num_prefill_tokens(warm) == 16
+
+    # Evict only the sliding-window group's blocks; full attention stays cached.
+    swa_ids = {bid for bid in seed_blocks[1] if bid != 0}
+    assert swa_ids
+    mgr.block_pool.evict_blocks(swa_ids)
+    assert mgr.get_num_cached_tokens(warm) == 0
+    assert scheduler.prefill_estimator.num_prefill_tokens(warm) == 48
+
+    # The 32-token cold request now has less work than W and is admitted first.
+    short = create_requests(
+        2, num_tokens=32, block_size=block_size, req_ids=["unused", "short"]
+    )[1]
+    short.arrival_time = warm.arrival_time
+    scheduler.add_request(warm)
+    scheduler.add_request(short)
+    assert scheduler.schedule().scheduled_new_reqs[0].req_id == "short"
+
+
 @pytest.mark.parametrize("gamma", [0, -1, float("nan"), float("inf")])
 def test_uniboost_rejects_invalid_gamma(gamma):
     with pytest.raises(ValueError, match="uniboost_gamma"):
