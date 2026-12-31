@@ -44,6 +44,7 @@
 
 import math
 from collections.abc import Hashable, Iterable, Mapping, Sequence
+from copy import copy
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
@@ -56,7 +57,9 @@ from transformers.image_transforms import to_pil_image
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.models.encoder_cudagraph_utils import get_capture_grid_thw
 from vllm.model_executor.models.interfaces import (
     SupportsEncoderCudaGraph,
     SupportsMultiModal,
@@ -83,6 +86,7 @@ from vllm.multimodal.processing import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.kimi_vl import KimiVLConfig, MoonViTConfig
+from vllm.transformers_utils.processors.kimi_vl import KimiVLImageProcessor
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphReplayBuffers
 
@@ -159,6 +163,13 @@ KimiVLImageInputs = KimiVLImagePixelInputs
 
 
 class KimiVLProcessingInfo(BaseProcessingInfo):
+    def get_hf_processor(self, **kwargs: object):
+        processor = super().get_hf_processor(**kwargs)
+        if self.ctx.get_mm_config().mm_device_do_normalize:
+            processor = copy(processor)
+            processor.image_processor = KimiVLImageProcessor(processor.image_processor)
+        return processor
+
     def get_hf_config(self):
         return self.ctx.get_hf_config(KimiVLConfig)
 
@@ -307,6 +318,7 @@ class KimiVLForConditionalGeneration(
     nn.Module, SupportsMultiModal, SupportsEncoderCudaGraph, SupportsPP
 ):
     supports_encoder_tp_data = True
+    supports_mm_device_do_normalize = True
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -338,6 +350,7 @@ class KimiVLForConditionalGeneration(
             self.vision_tower = MoonVitPretrainedModel(
                 config.vision_config,
                 prefix=maybe_prefix(prefix, "vision_tower"),
+                input_norm=build_mm_input_norm(model_config, layout="bchw"),
             )
             self.multi_modal_projector = KimiVLMultiModalProjector(
                 config=config,
@@ -449,36 +462,25 @@ class KimiVLForConditionalGeneration(
         )
 
         kh, kw = self.config.vision_config.merge_kernel_size
-        # Ceil so the buffer fits the worst case of one item using the full
-        # budget. Floor under-allocates when budget is not a multiple of
-        # max_batch_size.
-        per_mm_item_output = (token_budget + max_batch_size - 1) // max_batch_size
-
-        # Shape the synthetic grid so neither dimension exceeds Rope2DPosEmb's
-        # precomputed range. Pack as wide a row as fits, then add rows.
-        rope = self.vision_tower.encoder.rope_2d
-        max_wo = rope.max_width // kw
-        wo = min(per_mm_item_output, max_wo)
-        ho = (per_mm_item_output + wo - 1) // wo
-        assert ho * kh <= rope.max_height, (
-            f"per_mm_item_output={per_mm_item_output} exceeds RoPE grid capacity "
-            f"(max {(rope.max_height // kh) * (rope.max_width // kw)} tokens)"
+        grid_thws = get_capture_grid_thw(
+            token_budget,
+            max_batch_size,
+            kh,
+            self.vision_tower.encoder.rope_2d.max_width,
         )
-        grid_hws_list = [(ho * kh, wo * kw) for _ in range(max_batch_size)]
+        grid_hws_list = [(h, w) for _, h, w in grid_thws]
 
         patch_size: int | tuple[int, int] = self.config.vision_config.patch_size
         if isinstance(patch_size, int):
             patch_size = (patch_size, patch_size)
 
         total_patches = sum(h * w for h, w in grid_hws_list)
-        in_channels = 3
-        dummy_pixel_values = torch.randn(
+        dummy_pixel_values = torch.zeros(
             total_patches,
-            in_channels,
-            patch_size[0],
-            patch_size[1],
+            3,
+            *patch_size,
             device=device,
-            dtype=dtype,
+            dtype=self.vision_tower.patch_embed.input_norm.input_dtype or dtype,
         )
 
         buffers = self.vision_tower.prepare_encoder_metadata(

@@ -4,6 +4,7 @@
 //! [`Llm`] over a remote `vllm.Inference` gRPC endpoint.
 
 mod convert;
+mod status;
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -22,19 +23,20 @@ use tonic::{Code, Status};
 use tonic_health::ServingStatus;
 use tonic_health::pb::HealthCheckRequest;
 use tonic_health::pb::health_client::HealthClient;
-use tonic_types::StatusExt as _;
 use uuid::Uuid;
-use vllm_engine_core_client::protocol::output::{RequestError, StopReason};
+use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::{
     BoxGenerateOutputStream, Error, FinishReason, GenerateOutput, GeneratePromptInfo,
-    GenerateRequest, GenerationTask, Llm, LlmInfo, NotReady, PromptCacheUsage, Result,
-    WeightVersions,
+    GenerateRequest, GenerationTask, Llm, LlmInfo, MmInputFormat, NotReady, PromptCacheUsage,
+    Result, WeightVersions,
 };
 
 use vllm_proto as pb;
 
 use self::pb::control_client::ControlClient;
 use self::pb::inference_client::InferenceClient;
+pub use self::status::engine_error_to_status;
+use self::status::{engine_error_from_status, status_to_llm_error};
 
 /// How long `GrpcLlm` waits for the worker's `ModelInfo` when it turns serving.
 const MODEL_INFO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -74,7 +76,7 @@ impl GrpcLlm {
     pub fn new(channel: Channel, max_model_len: NonZeroU32) -> Self {
         let info = LlmInfo {
             max_model_len: max_model_len.get(),
-            model_dtype: None,
+            mm_input_format: MmInputFormat::Images,
             supports_lora: false,
             allow_missing_mm_embeddings: false,
             is_kv_consumer: false,
@@ -183,6 +185,7 @@ impl Llm for GrpcLlm {
         let external_request_id = std::mem::take(&mut request.request_id);
         let data_parallel_rank = request.data_parallel_rank.take();
         let rpc_request_id = Uuid::new_v4();
+        let prompt_token_ids = request.prompt_token_ids.clone();
         let mut grpc_request =
             tonic::Request::new(convert::to_grpc_request(rpc_request_id, request)?);
         if let Some(rank) = data_parallel_rank {
@@ -192,13 +195,17 @@ impl Llm for GrpcLlm {
         let mut client = InferenceClient::new(self.channel.clone())
             .max_decoding_message_size(MAX_RESPONSE_MESSAGE_BYTES);
         let response = client.generate_stream(grpc_request).await.map_err(status_to_llm_error)?;
-        let frames = response.into_inner().map_err(status_to_llm_error);
         Ok(vec![
-            generate_outputs_from_proto(external_request_id, frames).boxed(),
+            generate_outputs_from_proto(
+                external_request_id,
+                prompt_token_ids,
+                response.into_inner(),
+            )
+            .boxed(),
         ])
     }
 
-    async fn abort(&self, _external_ids: &[String]) -> Result<()> {
+    async fn abort(&self, _external_ids: &[String]) -> Result<usize> {
         Err(Error::Unsupported {
             field: "abort by request ID",
         })
@@ -210,11 +217,6 @@ impl Llm for GrpcLlm {
 }
 
 fn reject_unsupported_fields(request: &GenerateRequest) -> Result<()> {
-    if request.mm_features.is_some() {
-        return Err(Error::Unsupported {
-            field: "multimodal inputs",
-        });
-    }
     if request.lora_request.is_some() {
         return Err(Error::Unsupported {
             field: "lora_request",
@@ -247,7 +249,8 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<()> {
 #[try_stream]
 async fn generate_outputs_from_proto(
     request_id: String,
-    frames: impl Stream<Item = Result<pb::GenerateResponse>> + Send,
+    prompt_token_ids: Vec<u32>,
+    frames: impl Stream<Item = std::result::Result<pb::GenerateResponse, Status>> + Send,
     mut y: TryYielder<GenerateOutput, Error>,
 ) -> Result<()> {
     // Prefill progress is for a router pricing the worker; this client does
@@ -258,12 +261,27 @@ async fn generate_outputs_from_proto(
             && frame.outputs.is_none();
         std::future::ready(!progress_only)
     });
-    futures::pin_mut!(frames);
-    let first = frames.try_next().await?.ok_or_else(|| remote_error("missing prompt frame"))?;
-    let prompt = first.prompt_info.ok_or_else(|| remote_error("missing prompt info"))?;
-    if first.outputs.is_some() || prompt.token_ids.len() != prompt.num_prompt_tokens as usize {
-        return Err(remote_error("invalid prompt frame"));
-    }
+    let mut frames = std::pin::pin!(frames.peekable());
+    // A zero-token engine failure can precede the prompt. Keep the status
+    // for the normal finish path and recover the prompt from the request.
+    let prompt = if matches!(frames.as_mut().peek().await, Some(Err(_))) {
+        pb::PromptInfo {
+            token_ids: prompt_token_ids,
+            ..Default::default()
+        }
+    } else {
+        drop(prompt_token_ids);
+        let first = frames
+            .try_next()
+            .await
+            .map_err(status_to_llm_error)?
+            .ok_or_else(|| remote_error("missing prompt frame"))?;
+        let prompt = first.prompt_info.ok_or_else(|| remote_error("missing prompt info"))?;
+        if first.outputs.is_some() || prompt.token_ids.len() != prompt.num_prompt_tokens as usize {
+            return Err(remote_error("invalid prompt frame"));
+        }
+        prompt
+    };
     // Every output repeats the prompt frame's counts, which consumers merge by
     // keeping the largest, so one that stops reading early (e.g. on a
     // stop-string match) still gets them. Workers without these counts report
@@ -286,7 +304,23 @@ async fn generate_outputs_from_proto(
         prompt_token_id_logprobs: None,
     }));
     let mut output_tokens = 0u64;
-    while let Some(frame) = frames.try_next().await? {
+    loop {
+        let (frame, engine_error) = match frames.try_next().await {
+            Ok(Some(frame)) => (frame, None),
+            Ok(None) => return Err(remote_error("generation ended without finish info")),
+            // The engine failed the request: finish it as a local engine does,
+            // with an empty output that repeats the counts.
+            Err(status) => match engine_error_from_status(&status) {
+                Some(finish_reason) => {
+                    let frame = pb::GenerateResponse {
+                        outputs: Some(pb::SequenceOutput::default()),
+                        ..Default::default()
+                    };
+                    (frame, Some(finish_reason))
+                }
+                None => return Err(status_to_llm_error(status)),
+            },
+        };
         let out = frame.outputs.ok_or_else(|| remote_error("missing sequence output"))?;
         if frame.prompt_info.is_some()
             || out.index != 0
@@ -302,10 +336,11 @@ async fn generate_outputs_from_proto(
         )?;
         output_tokens += u64::from(out.num_tokens);
         let terminal = out.finish_info.as_ref();
-        let finish_reason = terminal.map(finish_reason_from_proto).transpose()?;
+        let finish_reason = engine_error.or(terminal.map(finish_reason_from_proto).transpose()?);
+        let finished = finish_reason.is_some();
         // A worker can send a terminal message followed by a non-OK RPC status.
         if let Some(info) = terminal {
-            if frames.try_next().await?.is_some() {
+            if frames.try_next().await.map_err(status_to_llm_error)?.is_some() {
                 return Err(remote_error("output after finish"));
             }
             if u64::from(info.num_output_tokens) != output_tokens {
@@ -339,18 +374,17 @@ async fn generate_outputs_from_proto(
                 terminal.and_then(|f| f.ec_transfer_params_json.as_deref()),
             )?,
             sampling_mask: None,
-            spec_decode_metrics: None,
+            spec_decode_chunks: Default::default(),
             routed_experts: Default::default(),
             aux_objects: None,
             remaining_prefill_tokens: None,
             timestamps: Default::default(),
         })
         .await;
-        if terminal.is_some() {
+        if finished {
             return Ok(());
         }
     }
-    Err(remote_error("generation ended without finish info"))
 }
 
 fn transfer_params_from_json(field: &str, json: Option<&str>) -> Result<Option<Box<Value>>> {
@@ -402,75 +436,10 @@ fn tokenizer_from_model_info(
     }
 }
 
-fn cache_error_from_status(status: &Status) -> Option<RequestError> {
-    let retryable = match status.code() {
-        Code::Unavailable => true,
-        Code::Internal => false,
-        _ => return None,
-    };
-    let info = status.get_details_error_info()?;
-    if info.domain != "vllm.ai" || info.reason != "CACHE_LOAD_FAILED" {
-        return None;
-    }
-    let reasons: Vec<String> = serde_json::from_str(info.metadata.get("reasons")?).ok()?;
-    if reasons.is_empty() || reasons.iter().any(String::is_empty) {
-        return None;
-    }
-    Some(RequestError {
-        code: RequestError::CACHE_LOAD_FAILED.into(),
-        message: status.message().into(),
-        retryable,
-        reasons,
-    })
-}
-
-/// Preserve the worker's error chain except for structured cache failures.
-fn status_to_llm_error(status: Status) -> Error {
-    if let Some(error) = cache_error_from_status(&status) {
-        // Keep the generic worker failure in HTTP error reports.
-        return Error::RemoteCache {
-            message: "Internal: engine failed during generation".into(),
-            error: Box::new(error),
-        };
-    }
-    let code = status.code();
-    let message = StatusChain(&status).to_report_string();
-    match code {
-        // The worker's own message, as a local request error would read.
-        Code::InvalidArgument | Code::OutOfRange | Code::FailedPrecondition => {
-            Error::RemoteInvalidRequest { message }
-        }
-        Code::Unavailable | Code::ResourceExhausted => Error::Unavailable { message },
-        // Every other code becomes an internal error; keep it in the text.
-        _ => remote_error(format!("{code:?}: {message}")),
-    }
-}
-
-/// A gRPC status as an error chain: the status message, then the local
-/// transport error, if any, that produced the status. Unlike `Status`'s own
-/// `Display`, it leaves out tonic's `code: '...', message: "..."` framing.
-/// The message is optional on the wire; without one, the code's description
-/// stands in.
-#[derive(Debug)]
-struct StatusChain<'a>(&'a Status);
-
-impl std::fmt::Display for StatusChain<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.0.message() {
-            "" => f.write_str(self.0.code().description()),
-            message => f.write_str(message),
-        }
-    }
-}
-
-impl std::error::Error for StatusChain<'_> {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        std::error::Error::source(self.0)
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use tonic_health::server::HealthReporter;
     use vllm_llm::GenerateOutputStreamExt as _;
 
@@ -502,7 +471,9 @@ mod tests {
         }
     }
 
-    fn terminal_frames(num_output_tokens: u32) -> [Result<pb::GenerateResponse>; 2] {
+    fn terminal_frames(
+        num_output_tokens: u32,
+    ) -> [std::result::Result<pb::GenerateResponse, Status>; 2] {
         [
             Ok(pb::GenerateResponse {
                 prompt_info: Some(pb::PromptInfo::default()),
@@ -632,17 +603,17 @@ mod tests {
     #[tokio::test]
     async fn terminal_count_must_match_streamed_tokens() {
         let frames = futures::stream::iter(terminal_frames(2));
-        let mut decoded = generate_outputs_from_proto("test".into(), frames).boxed();
-        assert!(
-            matches!(decoded.next().await, Some(Err(Error::Remote { message }))
-            if message.contains("token count"))
+        let mut decoded = generate_outputs_from_proto("test".into(), vec![], frames).boxed();
+        assert_matches!(
+            decoded.next().await,
+            Some(Err(Error::Remote { message })) if message.contains("token count")
         );
     }
 
     #[test]
     fn dropping_unpolled_output_releases_worker_stream() {
         let (worker, frames) = futures::channel::mpsc::unbounded();
-        let output = generate_outputs_from_proto("test".into(), frames);
+        let output = generate_outputs_from_proto("test".into(), vec![], frames);
         assert!(!worker.is_closed());
         drop(output);
         assert!(worker.is_closed());
@@ -668,7 +639,7 @@ mod tests {
             })
         };
         let frames = futures::stream::iter([progress(8), prompt, progress(0), delta, terminal]);
-        let mut output = generate_outputs_from_proto("test".into(), frames).boxed();
+        let mut output = generate_outputs_from_proto("test".into(), vec![], frames).boxed();
         let first = output.try_next().await.unwrap().unwrap();
         assert!(first.prompt_info.is_some());
         let last = output.try_next().await.unwrap().unwrap();
@@ -694,7 +665,7 @@ mod tests {
             ..Default::default()
         });
         let frames = futures::stream::iter([Ok(prompt), delta]);
-        let mut output = generate_outputs_from_proto("test".into(), frames).boxed();
+        let mut output = generate_outputs_from_proto("test".into(), vec![], frames).boxed();
         let first = output.try_next().await.unwrap().unwrap();
         assert_eq!(
             first.prompt_cache_usage,
@@ -714,7 +685,9 @@ mod tests {
         let finish = terminal.outputs.as_mut().and_then(|out| out.finish_info.as_mut());
         finish.unwrap().num_cached_tokens = Some(3);
         let frames = futures::stream::iter([prompt, Ok(terminal)]);
-        let output = generate_outputs_from_proto("test".into(), frames).collect_output().await;
+        let output = generate_outputs_from_proto("test".into(), vec![], frames)
+            .collect_output()
+            .await;
         assert_eq!(
             output.unwrap().usage.prompt_cache_usage,
             PromptCacheUsage {
@@ -724,76 +697,22 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unrelated_or_malformed_details_leave_unavailable_unchanged() {
-        for (domain, reason, reasons) in [
-            ("other", "CACHE_LOAD_FAILED", r#"["KV_LOAD_FAILED"]"#),
-            ("vllm.ai", "OTHER", r#"["KV_LOAD_FAILED"]"#),
-            ("vllm.ai", "CACHE_LOAD_FAILED", "invalid"),
-            ("vllm.ai", "CACHE_LOAD_FAILED", "[]"),
-        ] {
-            let status = Status::with_error_details(
-                Code::Unavailable,
-                "worker unavailable",
-                tonic_types::ErrorDetails::with_error_info(
-                    reason,
-                    domain,
-                    [("reasons".into(), reasons.into())],
-                ),
-            );
-            assert!(matches!(
-                status_to_llm_error(status),
-                Error::Unavailable { .. }
-            ));
-        }
-    }
-
-    /// The worker's message passes through without tonic's framing, after
-    /// the gRPC code when the code has no error kind of its own; a status
-    /// without a message reads as its code's description, and one made from a
-    /// local transport error keeps that error's chain.
-    #[test]
-    fn status_errors_carry_the_worker_chain() {
-        let mut local = Status::unknown("transport error");
-        local.set_source(Arc::new(std::io::Error::other("connection reset by peer")));
-        let statuses = [
-            Status::internal("failed to collect: engine failed during generation"),
-            Status::deadline_exceeded("request timed out"),
-            Status::invalid_argument("top_p must be in (0, 1]."),
-            Status::unavailable("worker stopped"),
-            Status::invalid_argument(""),
-            local,
-        ];
-        let rendered = statuses
-            .into_iter()
-            .map(|status| status_to_llm_error(status).to_report_string())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            rendered,
-            [
-                "remote error: Internal: failed to collect: engine failed during generation",
-                "remote error: DeadlineExceeded: request timed out",
-                "top_p must be in (0, 1].",
-                "unavailable: worker stopped",
-                "Client specified an invalid argument",
-                "remote error: Unknown: transport error: connection reset by peer",
-            ]
-        );
-    }
-
     #[tokio::test]
     async fn terminal_frame_requires_successful_rpc_status() {
-        let frames = futures::stream::iter(terminal_frames(1).into_iter().chain([Err(
-            status_to_llm_error(Status::unavailable("worker stopped")),
-        )]));
-        let mut decoded = generate_outputs_from_proto("test".into(), frames).boxed();
+        let frames = futures::stream::iter(
+            terminal_frames(1)
+                .into_iter()
+                .chain([Err(Status::unavailable("worker stopped"))]),
+        );
+        let mut decoded = generate_outputs_from_proto("test".into(), vec![], frames).boxed();
         let error = decoded
             .next()
             .await
             .expect("status")
             .expect_err("terminal frame must wait for status");
-        assert!(
-            matches!(error, Error::Unavailable { message } if message.contains("worker stopped"))
+        assert_matches!(
+            error,
+            Error::Unavailable { message } if message.contains("worker stopped")
         );
     }
 }

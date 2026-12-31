@@ -32,6 +32,16 @@ pub enum Error {
         token_count: usize,
         row_count: usize,
     },
+    #[error("speculative decoding histogram width changed during request `{request_id}`")]
+    SpecDecodeWidthChanged { request_id: String },
+    #[error(
+        "request `{request_id}` accepted {accepted} tokens, exceeding the speculative width {width}"
+    )]
+    InvalidSpecDecodeCount {
+        request_id: String,
+        accepted: u32,
+        width: u32,
+    },
     #[error("invalid auxiliary output rows")]
     AuxOutputRows(#[from] vllm_engine_core_client::protocol::tensor::ArrayRowsError),
     /// The request asks for prompt logprobs, which the engine does not compute,
@@ -73,12 +83,6 @@ pub enum Error {
     /// A remote implementation rejected the request as invalid.
     #[error("{message}")]
     RemoteInvalidRequest { message: String },
-    /// A remote cache failure retains the worker's details for gRPC callers.
-    #[error("remote error: {message}")]
-    RemoteCache {
-        message: String,
-        error: Box<RequestError>,
-    },
     /// A remote implementation failed the request.
     #[error("remote error: {message}")]
     Remote { message: String },

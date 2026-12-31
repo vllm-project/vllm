@@ -27,8 +27,10 @@ def vqa_ppl_test(
     tol=PPL_TOL,
     answer_as_string=False,
     chat_template: str | None = None,
+    chat_template_kwargs: dict | None = None,
     processor=None,
     vllm_image_prefix_len: int | None = None,
+    skip_first_text_token: bool = False,
 ):
     dataset = load_dataset("lmms-lab-encoder/llava-bench-in-the-wild", split="train")
 
@@ -88,6 +90,7 @@ def vqa_ppl_test(
             chat_template=chat_template,
             add_generation_prompt=False,
             tokenize=False,
+            **(chat_template_kwargs or {}),
         )
         prompts.append(prompt)
 
@@ -142,6 +145,8 @@ def vqa_ppl_test(
                 if token_id in ignore_token_ids:
                     continue
                 token_log_probs.append(token_log_prob.logprob)
+            if skip_first_text_token:
+                token_log_probs = token_log_probs[1:]
 
             neg_log_likelihood = -torch.tensor(
                 token_log_probs, dtype=torch.float32, device="cpu"

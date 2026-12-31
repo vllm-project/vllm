@@ -81,8 +81,9 @@ class KdaWide:
 
     @cute.jit
     def __call__(self, *args):
+        *args, pdl = args
         grid = (self.heads, args[0].shape[0] // self.tokens, 1)
-        launch(self.kernel, args, grid, THREADS, min_blocks_per_mp=CTAS_PER_SM)
+        launch(self.kernel, args, grid, THREADS, pdl=pdl, min_blocks_per_mp=CTAS_PER_SM)
 
     @cute.kernel
     def kernel(self, args):
