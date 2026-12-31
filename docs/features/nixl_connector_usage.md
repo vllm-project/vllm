@@ -92,6 +92,21 @@ mknod /dev/nvidia-caps-imex-channels/channel0 c "$major" 0
 
 Check the transport with `UCX_PROTO_INFO=y`: KV reads should show `cuda_ipc`, not `tcp`. Transfers across hosts use RDMA and need no channel: pass `--enable-extensible-kv-cache` to keep the feature on.
 
+#### Host staging for MLA with circular buffers
+
+Set `"kv_buffer_device": "cpu"` in `--kv-transfer-config` on both sides to
+transfer KV through host memory when the NIC cannot access GPU memory directly.
+For MLA models with circular buffers such as DeepSeek-V4.1, layers that share
+device pages also share host storage. Budget one host copy of the live cache
+per rank. The producer stages the final pages after the last prefill chunk,
+including ring state updated in place. This adds device-to-host and host-to-device
+copies. Requests with `do_remote_decode` are limited to one output token on
+the producer so the advertised blocks match that snapshot. Set
+`--kv-cache-memory-bytes` to limit the size of the host mirror.
+
+CSA host staging requires contiguous layer pages and does not support Mamba
+state or a separate host-resident KV pool.
+
 #### Intel XPU
 
 The XPU Docker image builds UCX with Level Zero support, so NIXL can move KV cache directly between XPU device memory:
