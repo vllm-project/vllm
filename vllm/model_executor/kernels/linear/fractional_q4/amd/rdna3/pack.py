@@ -7,7 +7,7 @@ import flydsl.expr as fx
 import torch
 from flydsl._mlir.dialects import llvm
 
-from .common import _base, _gep, _load, _raw, _run, _stream, _ty
+from .common import _base, _gep, _jit_per_device, _load, _raw, _run, _stream, _ty
 
 
 @flyc.kernel
@@ -43,7 +43,7 @@ def _pack(
         llvm.store(bias, _gep(_base(offsets), dest), alignment=2)
 
 
-@flyc.jit
+@_jit_per_device
 def _launch_pack(
     qw,
     ws,

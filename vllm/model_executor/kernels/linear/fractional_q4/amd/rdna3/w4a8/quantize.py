@@ -14,6 +14,7 @@ from ..common import (
     _base,
     _f32,
     _gep,
+    _jit_per_device,
     _lds_barrier,
     _load,
     _raw,
@@ -139,7 +140,7 @@ def _act_quant(
                 llvm.store(_raw(total), _gep(s_row, step * 32), alignment=4)
 
 
-@flyc.jit
+@_jit_per_device
 def _launch_act_quant(
     x,
     qx,

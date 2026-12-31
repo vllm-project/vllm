@@ -17,6 +17,7 @@ from .common import (
     _fma,
     _gemm,
     _gep,
+    _jit_per_device,
     _lds_barrier,
     _load,
     _min,
@@ -279,7 +280,7 @@ def _w4_wmma(
                 publish(slot, value)
 
 
-@flyc.jit
+@_jit_per_device
 def _launch_wmma(
     qx,
     xs,

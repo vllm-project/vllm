@@ -31,6 +31,7 @@ from ..common import (
     _constant_space,
     _fma,
     _gep,
+    _jit_per_device,
     _lds_barrier,
     _load,
     _min,
@@ -471,7 +472,7 @@ def _build_iu8_activation(
                         fx.Int32(0),
                     )
 
-    @flyc.jit
+    @_jit_per_device
     def _launch_w4a8_iu8_activation(
         qx: fx.Tensor,
         xs: fx.Tensor,

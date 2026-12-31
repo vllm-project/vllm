@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable
+from functools import cache
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -185,13 +186,29 @@ def _pin_lds(allocation, size):
     )
 
 
+def _jit_per_device(launch):
+    """Keep FlyDSL's in-memory HIP module handles local to their device.
+
+    A JIT function caches artifacts by target architecture. Even with
+    separate compiled callables, reusing it on a second GPU of the same
+    architecture can launch a module loaded on the first GPU.
+    """
+
+    @cache
+    def on_device(_device):
+        return flyc.jit(launch)
+
+    return on_device
+
+
 def _run(launch, tensors, args, *, dynamic=None, runtime=None, **options):
     """Cache a factory launcher by device, or a generic launcher by its constants.
 
     Flat tensor arguments have dynamic length by default. Generic launchers
     place constants after the runtime arguments and before the stream.
     """
-    key = (launch, tensors[0].device)
+    device = tensors[0].device
+    key = (launch, device)
     if runtime is not None:
         key += (args[runtime:-1], tuple(options.items()))
     compiled = _compiled.get(key)
@@ -203,7 +220,7 @@ def _run(launch, tensors, args, *, dynamic=None, runtime=None, **options):
         dynamic = range(len(tensors))
     for index in dynamic:
         wrapped[index].mark_shape_dynamic(0)
-    compiled = flyc.compile(launch, *wrapped, *args, **options)
+    compiled = flyc.compile(launch(device), *wrapped, *args, **options)
     if compiled is not None and not fly_env.compile.compile_only:
         _compiled[key] = compiled
 

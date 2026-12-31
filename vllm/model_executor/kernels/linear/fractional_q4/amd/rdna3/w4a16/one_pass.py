@@ -21,6 +21,7 @@ from ..common import (
     _base,
     _fma,
     _gep,
+    _jit_per_device,
     _lds_barrier,
     _min,
     _permlanex16_i32,
@@ -324,7 +325,7 @@ def _get_w4a16_launcher(
                         acc = acc + other
                     publish_col(slot // 8, slot % 8, acc)
 
-    @flyc.jit
+    @_jit_per_device
     def _launch_w4a16_one_pass(
         x: fx.Tensor,
         qw: fx.Tensor,

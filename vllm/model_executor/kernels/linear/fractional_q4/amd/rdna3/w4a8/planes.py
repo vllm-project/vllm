@@ -21,6 +21,7 @@ from ..common import (
     _at,
     _base,
     _gep,
+    _jit_per_device,
     _load,
     _min,
     _raw,
@@ -124,7 +125,7 @@ def _get_planes_launcher(k: int, metadata: bool):
                 st_u = u32(_raw(step))
                 _split_and_store(st_u * u32(256), st_u * u32(4096))
 
-    @flyc.jit
+    @_jit_per_device
     def _launch_w4a8_planes(
         qx: fx.Tensor,
         xs: fx.Tensor,

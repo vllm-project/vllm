@@ -26,6 +26,7 @@ from ..common import (
     _at_segment_end,
     _fma,
     _gep,
+    _jit_per_device,
     _lds_barrier,
     _load,
     _min,
@@ -409,7 +410,7 @@ def _build_weight_lds(k: int, cfg: Iu8WeightLdsConfig, seg_parts: int):
                 if fx.const_expr(j + 1 < TN or b + 1 < TM):  # noqa: SIM102
                     _lds_barrier()
 
-    @flyc.jit
+    @_jit_per_device
     def _launch_w4a8_weight_lds(
         qx: fx.Tensor,
         xs: fx.Tensor,

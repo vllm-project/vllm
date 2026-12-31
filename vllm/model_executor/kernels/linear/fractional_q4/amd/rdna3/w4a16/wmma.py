@@ -28,6 +28,7 @@ from ..common import (
     _base,
     _fma,
     _gep,
+    _jit_per_device,
     _lds_barrier,
     _min,
     _permlanex16_i32,
@@ -639,7 +640,7 @@ def _build_w4a16_wmma(
                         ) * fx.Int64(2)
                         _store_y_bf16_v4_64(v4_bf16, y_ptr, out_off_b)
 
-    @flyc.jit
+    @_jit_per_device
     def _launch_w4a16_wmma(
         x: fx.Tensor,
         qw: fx.Tensor,

@@ -30,6 +30,7 @@ from ..common import (
     _base,
     _fma,
     _gep,
+    _jit_per_device,
     _lds_barrier,
     _load,
     _min,
@@ -494,7 +495,7 @@ def _build_split_k(
             run_k_range(g_beg, fx.Int32(_raw(g_cnt_u)))
             store_partial_f32(sk_id)
 
-    @flyc.jit
+    @_jit_per_device
     def _launch_w4a8_split_k(
         qx: fx.Tensor,
         xs: fx.Tensor,

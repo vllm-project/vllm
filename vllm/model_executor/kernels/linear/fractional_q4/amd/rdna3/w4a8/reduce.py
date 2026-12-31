@@ -20,6 +20,7 @@ from ..common import (
     _at,
     _base,
     _gep,
+    _jit_per_device,
     _load,
     _raw,
     _run,
@@ -72,7 +73,7 @@ def _get_sk4_reduce_launcher() -> Callable:
             out_v2 = llvm.bitcast(_vec(2, "i32"), out_bf4)
             _buf_store_v2(out_v2, y_rsrc, (row * n4 + col4) * u32(8), fx.Int32(0))
 
-    @flyc.jit
+    @_jit_per_device
     def _launch_w4a8_reduce(
         partials: fx.Tensor,
         xs: fx.Tensor,

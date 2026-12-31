@@ -28,6 +28,7 @@ from ..common import (
     _base,
     _fma,
     _gep,
+    _jit_per_device,
     _lds_barrier,
     _load,
     _min,
@@ -326,7 +327,7 @@ def _build_persistent_panel(
                 )
             _lds_barrier()
 
-    @flyc.jit
+    @_jit_per_device
     def _launch_w4a8_persistent_panel(
         qx: fx.Tensor,
         xs: fx.Tensor,

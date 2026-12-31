@@ -16,6 +16,7 @@ from ..common import (
     _fma,
     _gemm,
     _gep,
+    _jit_per_device,
     _lds_barrier,
     _load,
     _min,
@@ -141,7 +142,7 @@ def _w4a8_dot(
                 publish(row, value)
 
 
-@flyc.jit
+@_jit_per_device
 def _launch_w4a8_dot(
     qx,
     xs,

@@ -62,23 +62,45 @@ def test_shared_peak_and_final_group(tmp_path):
     not torch.version.hip or torch.accelerator.device_count() < 2,
     reason="requires two ROCm devices",
 )
-def test_rdna4_launchers_are_per_device():
+def test_rdna_launchers_are_per_device():
+    """Exercise packing, quantization and GEMM on two same-arch devices."""
     pytest.importorskip("flydsl")
-    if not all(
-        torch.cuda.get_device_properties(i).gcnArchName.startswith("gfx1201")
-        for i in range(2)
-    ):
-        pytest.skip("requires two gfx1201 GPUs")
-    from vllm.model_executor.kernels.linear.fractional_q4.amd.rdna4.w4a8 import (
-        quantize,
+    from vllm.model_executor.kernels.linear.fractional_q4.amd import dispatch
+    from vllm.model_executor.kernels.linear.fractional_q4.amd.types import (
+        Layout,
+        Operation,
     )
 
-    runners = []
-    for i in (0, 1):
-        with torch.accelerator.device_index(i):
-            device = torch.device("cuda", i)
-            x = torch.full((2, 4096), 127.0, device=device, dtype=torch.bfloat16)
-            q, _, _ = quantize.act_quant(x)
-            torch.testing.assert_close(q, torch.full_like(q, 127))
-            runners.append(quantize._build_act_quant(device, 4096))
-    assert runners[0] is not runners[1]
+    devices = [torch.cuda.get_device_properties(i) for i in range(2)]
+    arch = dispatch.resolve_arch(devices[0].gcnArchName)
+    if arch not in ("gfx1100", "gfx1151", "gfx1201") or arch != dispatch.resolve_arch(
+        devices[1].gcnArchName
+    ):
+        pytest.skip("requires two supported RDNA GPUs of the same architecture")
+
+    # Use the same specialization on both devices, then hit the first cache
+    # again. FlyDSL module handles are valid only on the GPU that loaded them.
+    m, n, k = 5, 6656, 4096
+    for i in (0, 1, 0):
+        with torch.accelerator.device_index(i), torch.device("cuda"):
+            x = torch.zeros((m, k), dtype=torch.bfloat16)
+            x[:, 0] = 127
+            x[:, -1] = -3
+            packed = torch.full((n, k // 2), 0xA2, dtype=torch.uint8)
+            scale = (i + 1) * 0.5
+            scales = torch.full((n, k // 256), scale, dtype=torch.float16)
+            offsets = torch.full_like(scales, -1.5)
+            weights = dispatch.prepare(Layout.RDNA, packed, scales, offsets)
+            actual = dispatch.linear(
+                x,
+                *weights,
+                arch=arch,
+                bits=8,
+                peak=None,
+                num_cu=devices[i].multi_processor_count,
+                tp_size=1,
+                operation=Operation.LINEAR.value,
+                layout_name=Layout.RDNA.value,
+            )
+            expected = torch.full_like(actual, (127 * 0.5 - 3 * 8.5) * scale)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)

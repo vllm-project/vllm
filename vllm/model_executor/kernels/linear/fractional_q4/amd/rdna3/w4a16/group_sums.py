@@ -13,6 +13,7 @@ from ..common import (
     _base,
     _f32,
     _gep,
+    _jit_per_device,
     _load,
     _raw,
     _run,
@@ -43,7 +44,7 @@ def _group_sums(x, sx, k: fx.Constexpr):
                 llvm.store(_raw(total), _gep(s_row, step * 32), alignment=4)
 
 
-@flyc.jit
+@_jit_per_device
 def _launch_group_sums(x, sx, m: fx.Int32, k: fx.Constexpr, stream: fx.Stream):
     _group_sums(x, sx, k).launch(grid=(m, 1, 1), block=(256, 1, 1), stream=stream)
 

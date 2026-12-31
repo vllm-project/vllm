@@ -36,6 +36,7 @@ from ..common import (
     _f32,
     _fma,
     _gep,
+    _jit_per_device,
     _lds_barrier,
     _load,
     _min,
@@ -468,7 +469,7 @@ def _build_iu4(k: int, cfg: Iu4Config, seg_parts: int, packed_n: int):
                     if fx.const_expr(j + 1 < tiles_n or r + 1 < tiles_m):  # noqa: SIM102
                         _lds_barrier()
 
-    @flyc.jit
+    @_jit_per_device
     def _launch_w4a8_iu4(
         qp: fx.Tensor,
         xs: fx.Tensor,

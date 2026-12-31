@@ -27,6 +27,7 @@ from ..common import (
     _fma,
     _gep,
     _gep64,
+    _jit_per_device,
     _lds_barrier,
     _load,
     _min,
@@ -557,7 +558,7 @@ def _build_iu4_lds(k: int, cfg: Iu4LdsConfig, seg_parts: int) -> tuple[Callable,
                                 alignment=2,
                             )
 
-    @flyc.jit
+    @_jit_per_device
     def _launch_w4a8_iu4_lds(
         qp: fx.Tensor,
         sf: fx.Tensor,
