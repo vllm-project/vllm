@@ -658,18 +658,18 @@ class RequestRunner:
         token_id = next(tokens_iter, None)
         prev_scheduler_output = None
         prev_model_runner_output = None
+        empty_steps = 0
         while True:
             # Strict-always-False frees the request immediately on EOS, but
             # the worker may still have a deferred store queued. In production
             # the next request's step drains it; in single-request tests we
-            # must keep stepping until the scheduler sees no in-flight jobs,
-            # no pending finished_req_ids awaiting build_connector_meta, and no
-            # drain that another idle step can advance.
+            # must keep stepping until build_connector_meta has seen the
+            # finished requests and the connector has no pending push work.
+            idle = not self.scheduler.requests
             if (
-                not self.scheduler.requests
-                and not self.connector_scheduler._job_statuses
-                and not self.connector_scheduler._retry_drains
+                idle
                 and not self.scheduler.finished_req_ids
+                and not self.connector_scheduler.has_pending_push_work()
             ):
                 break
 
@@ -679,6 +679,11 @@ class RequestRunner:
             kv_connector_metadata = scheduler_output.kv_connector_metadata
             assert kv_connector_metadata is not None
             assert isinstance(kv_connector_metadata, OffloadingConnectorMetadata)
+            if idle and not kv_connector_metadata.store_jobs:
+                empty_steps += 1
+                assert empty_steps <= 100, "Offloading connector did not go idle"
+            else:
+                empty_steps = 0
 
             self.worker_connector.handle_preemptions(kv_connector_metadata)
 
@@ -759,10 +764,7 @@ class RequestRunner:
                     break
                 if not self.scheduler.finished_req_ids and (
                     not complete_transfers
-                    or not (
-                        self.connector_scheduler._job_statuses
-                        or self.connector_scheduler._retry_drains
-                    )
+                    or not self.connector_scheduler.has_pending_push_work()
                 ):
                     break
 
