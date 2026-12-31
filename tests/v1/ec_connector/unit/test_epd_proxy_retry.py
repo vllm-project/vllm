@@ -74,6 +74,9 @@ class _EncoderResponse:
     async def text(self):
         return ""
 
+    def release(self):
+        pass
+
 
 class _EncoderSession:
     """Serve one canned encoder reply per attempt."""
