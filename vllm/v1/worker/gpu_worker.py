@@ -2044,6 +2044,7 @@ class Worker(WorkerBase):
                     draft_model or self.model_runner.get_model(),
                     reclaimable=self._kv_cache_reclaimable,
                     fail_if_short=False,
+                    should_recommit=lambda: "kv_cache" not in self._asleep_tags,
                 )
             )
         except BaseException:
@@ -2103,12 +2104,14 @@ class Worker(WorkerBase):
             self._weight_update_states[self._weight_update_is_draft] = (
                 WeightUpdateState.POISONED
             )
-        self._weight_update_kv_cache_loan.close()
-        self.weight_transfer_engine.reset_weight_update_target()
-        if self._weight_update_is_draft and (
-            (draft_model := self.get_draft_model()) is not None
-        ):
-            restore_quantized_lm_heads(draft_model, refresh=refresh)
+        try:
+            self._weight_update_kv_cache_loan.close()
+        finally:
+            self.weight_transfer_engine.reset_weight_update_target()
+            if self._weight_update_is_draft and (
+                (draft_model := self.get_draft_model()) is not None
+            ):
+                restore_quantized_lm_heads(draft_model, refresh=refresh)
 
     def finish_weight_update(self) -> None:
         """Finish the current weight update session."""

@@ -467,6 +467,23 @@ def test_failed_kv_loan_aborts_the_started_update(monkeypatch):
     assert worker.get_weight_update_state() == "poisoned"
 
 
+def test_failed_kv_return_still_resets_draft_target(monkeypatch):
+    engine = _RecordingEngine()
+    engine.supports_draft_weight_update = True
+    worker = _make_worker(engine)
+    monkeypatch.setattr(worker, "_set_draft_weight_update_target", lambda: None)
+    worker.start_draft_weight_update()
+
+    def fail():
+        raise RuntimeError("cannot return KV cache")
+
+    worker._weight_update_kv_cache_loan.callback(fail)
+    with pytest.raises(RuntimeError, match="cannot return KV cache"):
+        worker.finish_weight_update()
+    assert engine.calls == ["start", "finish", "reset"]
+    assert worker.get_weight_update_state() == "poisoned"
+
+
 def test_start_error_lets_engine_abort():
     engine = _RecordingEngine(raise_on_start=True)
     worker = _make_worker(engine)
@@ -574,6 +591,42 @@ def test_finish_rejected_while_weights_asleep_resets_session():
     assert worker._weight_update_active is False
     assert worker.get_weight_update_state() == "poisoned"
     assert engine.reset_count == 1
+
+
+@pytest.mark.parametrize("finish", [False, True])
+def test_sleep_takes_over_borrowed_kv_cache(monkeypatch, finish):
+    from unittest.mock import Mock
+
+    from vllm.v1.worker import extensible_kv_cache
+
+    worker = _make_worker(_RecordingEngine())
+    # A borrowed cache has already lifted its cap in release_physical().
+    cache = Mock(torch_memory_limit=None)
+    monkeypatch.setattr(
+        worker.model_runner, "extensible_kv_cache", cache, raising=False
+    )
+    monkeypatch.setattr(
+        extensible_kv_cache, "_release_for_weight_update", lambda *a, **k: True
+    )
+    monkeypatch.setattr("torch.accelerator.empty_cache", lambda: None)
+    monkeypatch.setattr(Worker, "synchronize_device", lambda self: None)
+    worker._sleep_mode_backend = Mock()
+    worker.start_weight_update()
+    worker.vllm_config.model_config = Mock(enable_nccl_comm_suspend=False)
+    monkeypatch.setattr("torch.accelerator.synchronize", lambda: None)
+    monkeypatch.setattr("torch.accelerator.get_memory_info", lambda: (0, 0))
+    worker.sleep()
+    with pytest.raises(RuntimeError, match="asleep"):
+        if finish:
+            worker.finish_weight_update()
+        else:
+            worker.update_weights({"names": ["w"]})
+
+    cache.set_torch_memory_limit.assert_not_called()
+    worker.wake_up(tags=["weights"])
+    cache.recommit.assert_not_called()
+    worker.wake_up(tags=["kv_cache"])
+    cache.recommit.assert_called_once_with()
 
 
 def test_reload_weights_rejected_while_weights_asleep():

@@ -348,7 +348,7 @@ def test_failed_draft_weight_update_restores_copy(
     head, so it can restore that head too."""
     head = _target_head(monkeypatch)
     drafter = torch.nn.Module()
-    draft_head = quantized_lm_head_copy(head, "fp8")
+    draft_head = _copy(head, "fp8_per_channel")
     drafter.lm_head = draft_head
     shared_during_abort = []
 
