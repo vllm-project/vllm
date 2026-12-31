@@ -71,12 +71,10 @@ def test_restart_reuses_triton_kernels(tmp_path):
     """
     cache_root = tmp_path / "vllm"
     _start(tmp_path, "home-1", cache_root)
-    # Layout-agnostic: only that the first start cached something, so that a
-    # silent failure to compile cannot make the next assertion vacuous.
-    assert any(cache_root.rglob("*")), f"the first start cached nothing in {cache_root}"
-
     rebuilt = _start(tmp_path, "home-2", cache_root)
     assert not rebuilt, (
         f"restart compiled {len(rebuilt)} Triton kernels into a private "
         f"Triton home instead of reusing {cache_root}"
     )
+    # Without this, a start that compiled nothing at all would also pass.
+    assert any((cache_root / "triton_cache").iterdir())
