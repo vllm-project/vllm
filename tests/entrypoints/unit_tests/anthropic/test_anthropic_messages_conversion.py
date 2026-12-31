@@ -1820,7 +1820,10 @@ class TestCacheSalt:
             )
 
         assert response.status_code == HTTPStatus.BAD_REQUEST
-        assert response.json()["error"]["param"] == "cache_salt"
+        body = response.json()
+        assert body["type"] == "error"
+        assert body["error"]["type"] == "invalid_request_error"
+        assert "cache_salt" in body["error"]["message"]
         handler.create_messages.assert_not_awaited()
 
 
