@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import pytest
 
 from tests.v1.kv_offload.conftest import flatten_stats, positions_for
+from tests.v1.kv_offload.cpu.helpers import slot_layouts
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
@@ -63,13 +64,15 @@ class _ExternalFIFOPolicy(CachePolicy):
 
     def insert(
         self,
-        key: OffloadKey,
-        chunk: ChunkStatus,
-        position: int | None,
+        keys: Sequence[OffloadKey],
+        chunks: Sequence[ChunkStatus],
+        positions: Mapping[OffloadKey, int],
         req_context: ReqContext,
     ) -> None:
-        self.inserted_retained.append((key, chunk.retained))
-        self.chunks[key] = chunk
+        del positions, req_context
+        for key, chunk in zip(keys, chunks):
+            self.inserted_retained.append((key, chunk.retained))
+            self.chunks[key] = chunk
 
     def remove(self, key: OffloadKey) -> None:
         self.chunks.pop(key, None)
@@ -1159,7 +1162,7 @@ def test_retained_above_resident_fails_the_stats_assertion() -> None:
     """
     mgr = CPUOffloadingManager(num_chunks=4)
     _store(mgr, [_key(1)], retain="L1")
-    mgr._retention._retained_resident.add(_key(9))
+    mgr._retention._set_resident_slots(_key(9), 1)
 
     with pytest.raises(AssertionError):
         mgr.get_stats()
@@ -1475,3 +1478,30 @@ def test_invalidated_write_pending_chunk_is_not_retained_on_finish(
     _store(mgr, [k1])
     _store(mgr, [k2])
     assert _store(mgr, [k3]) == [k1]
+
+
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_mixed_keys_retain_and_invalidate_all_rank_slots(policy):
+    mgr = CPUOffloadingManager(
+        5, cache_policy=policy, group_slot_layouts=slot_layouts({0: 1, 1: 4})
+    )
+    replica = _key(1)
+    split = make_offload_key(b"split", 1)
+    _store(mgr, [replica, split], retain="L1")
+    gauges = _gauges(mgr)
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 1
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC] == 1
+    ctx = _ctx()
+    mgr.prepare_load([split], [16], ctx)
+    assert _gauges(mgr)[
+        CPUOffloadingMetrics.CPU_CACHE_READ_USAGE_PERC
+    ] == pytest.approx(4 / 5)
+    _send(mgr, _act("cpu.invalidate", lease_id="L1"))
+    assert mgr.lookup([replica], ctx)[0] is LookupResult.MISS
+    assert mgr.lookup([split], ctx)[0] is LookupResult.MISS
+    assert mgr.get_num_available_chunks() == 1
+    mgr.complete_load([split], ctx)
+    assert mgr.get_num_available_chunks() == 5
+    gauges = _gauges(mgr)
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 0
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC] == 0
