@@ -2428,9 +2428,12 @@ class ConformerEncoder(nn.Module):
             return self.pre_encode(x=x, lengths=length, lengths_cpu=length_cpu)
         if length_cpu is None:
             length_cpu = length.cpu()
+        lengths = length_cpu.tolist()
         out_lengths = self.pre_encode.output_lengths(length_cpu).tolist()
         chunks: list[list[int]] = [[]]
-        for i in sorted(range(batch), key=lambda i: -out_lengths[i]):
+        # Sort by input length: clips with equal output lengths can differ in
+        # input length, and each sub-batch is trimmed to its first clip.
+        for i in sorted(range(batch), key=lambda i: -lengths[i]):
             if chunks[-1] and (len(chunks[-1]) + 1) * out_lengths[chunks[-1][0]] > cap:
                 chunks.append([])
             chunks[-1].append(i)
@@ -2445,7 +2448,7 @@ class ConformerEncoder(nn.Module):
             out.copy_(proj.bias.expand_as(out))
         for chunk in chunks:
             rows = async_tensor_h2d(chunk, device=x.device, dtype=torch.long)
-            chunk_x = x[:, : int(length_cpu[chunk[0]])].index_select(0, rows)
+            chunk_x = x[:, : lengths[chunk[0]]].index_select(0, rows)
             chunk_out, _ = self.pre_encode(
                 x=chunk_x,
                 lengths=length.index_select(0, rows),
