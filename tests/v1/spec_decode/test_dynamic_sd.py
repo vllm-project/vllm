@@ -309,8 +309,14 @@ def test_dynamic_sd_pads_new_decode_request_to_running_uniform_k(
         ),
     )
     assert joining.num_computed_tokens == prompt_len
-    assert joining.spec_decode_metrics is not None
-    assert joining.spec_decode_metrics.to_dict()["acceptance_histogram"] == [0] * 4
+    per_request = {o.request_id: o.spec_decode_stats for o in results[0].outputs}
+    joining_stats = per_request[joining.request_id]
+    assert joining_stats is not None
+    assert joining_stats.steps == []
+    for req_id, count in zip(ids, draft_counts):
+        running_stats = per_request[req_id]
+        assert running_stats is not None
+        assert running_stats.steps == ([(count, 0, count)] if count else [])
     scheduler_stats = results[0].scheduler_stats
     assert scheduler_stats is not None
     stats = scheduler_stats.spec_decoding_stats
