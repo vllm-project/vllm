@@ -1692,7 +1692,7 @@ def test_retained_chunks_are_evicted_last(retention_policy):
         assert not chunk.retained
         if key != pending:
             chunk.ref_cnt = 1 if key == pinned else 0
-        policy.insert([key], [chunk], {}, _EMPTY_REQ_CTX)
+        policy.insert(key, chunk, None, _EMPTY_REQ_CTX)
 
     set_lease_count(policy, old, 1)
     set_lease_count(policy, new, 1)
@@ -1712,7 +1712,7 @@ def test_releasing_last_lease_restores_eviction_order(retention_policy, in_fligh
     for i, key in enumerate((old, new)):
         chunk = ChunkStatus(i)
         chunk.ref_cnt = 0
-        policy.insert([key], [chunk], {}, _EMPTY_REQ_CTX)
+        policy.insert(key, chunk, None, _EMPTY_REQ_CTX)
 
     set_lease_count(policy, old, 2)
     set_lease_count(policy, old, 1)
@@ -1740,7 +1740,7 @@ def test_retention_preserves_tail_first_order_within_class(retention_policy):
         chunk.ref_cnt = 0
         if key != middle:
             chunk.lease_cnt = 1
-        policy.insert([key], [chunk], {key: (i + 1) * 16}, ctx)
+        policy.insert(key, chunk, (i + 1) * 16, ctx)
 
     evicted = policy.evict(3, set())
     assert evicted is not None
@@ -1772,7 +1772,7 @@ def test_arc_prefers_non_retained_t2_chunk_over_retained_t1_chunk():
     for i, key in enumerate((recent, frequent)):
         chunk = ChunkStatus(i)
         chunk.ref_cnt = 0
-        policy.insert([key], [chunk], {}, _EMPTY_REQ_CTX)
+        policy.insert(key, chunk, None, _EMPTY_REQ_CTX)
     policy.on_request_finished([frequent], {frequent}, _EMPTY_REQ_CTX)
     set_lease_count(policy, recent, 1)
 
@@ -4369,7 +4369,7 @@ def test_lru_insert_orders_positioned_chunks_without_followup_access(ready_on_in
         chunk = ChunkStatus(chunk_id)
         if ready_on_insert:
             chunk.ref_cnt = 0
-        policy.insert([key], [chunk], positions, ctx)
+        policy.insert(key, chunk, positions[key], ctx)
         if not ready_on_insert:
             chunk.ref_cnt = 0
             policy.mark_evictable([key])
@@ -4494,7 +4494,7 @@ def test_weighted_policy_eviction_is_atomic_when_slots_are_protected(cache_polic
     keys = to_keys([1, 2])
     for key, count in zip(keys, (1, 4)):
         chunk = ChunkStatus(count, num_slots=count)
-        policy.insert([key], [chunk], {}, _EMPTY_REQ_CTX)
+        policy.insert(key, chunk, None, _EMPTY_REQ_CTX)
         chunk.ref_cnt = 0
         policy.mark_evictable([key])
     assert policy.evict(2, {keys[1]}) is None
@@ -4512,8 +4512,8 @@ def test_arc_partition_target_counts_physical_slots():
     replica_chunk = ChunkStatus(4)
     split_chunk.ref_cnt = replica_chunk.ref_cnt = 0
     ctx = make_req_context("arc-slots")
-    policy.insert([split], [split_chunk], {}, ctx)
-    policy.insert([replica], [replica_chunk], {}, ctx)
+    policy.insert(split, split_chunk, None, ctx)
+    policy.insert(replica, replica_chunk, None, ctx)
     policy.on_request_finished([split, replica], {replica}, ctx)
     policy.target_t1_size = 4
 
