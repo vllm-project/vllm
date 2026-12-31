@@ -248,12 +248,12 @@ def apply_top_k_top_p_pytorch(
 
     if p is not None:
         # Accumulate from the low end to preserve small tail probabilities.
-        # Reuse the input as scratch until we scatter the retained scores.
-        torch.softmax(values.flip(-1), dim=-1, out=logits)
-        torch.cumsum(logits, dim=-1, out=logits)
+        # Using out= would bypass the batch-invariant softmax override.
+        probs = values.flip(-1).softmax(dim=-1)
+        torch.cumsum(probs, dim=-1, out=probs)
         # At p=1 even a tail that underflowed to zero must survive.
         threshold = torch.where(p < 1, 1 - p, -1.0)
-        discard = logits <= threshold.unsqueeze(1)
+        discard = probs <= threshold.unsqueeze(1)
         discard[:, -1] = False
         values.masked_fill_(discard.flip(-1), -torch.inf)
 
