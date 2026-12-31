@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -13,7 +14,7 @@ from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables, make_slot_mappings
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -57,6 +58,18 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
         )
         self.expanded_slot_mappings: torch.Tensor
         self.supports_mm_inputs = False
+        # Per-request checkpoint buffers for recurrent (Mamba / GDN / ShortConv)
+        # draft layers so speculative decode steps 1..k-1 can be rolled back
+        # before the next verification round's step-0 prefill.
+        self._mamba_draft_layer_groups: list[tuple[int, list[Any]]] = []
+        self._mamba_draft_checkpoints: list[
+            tuple[int, list[torch.Tensor], list[torch.Tensor]]
+        ] | None = None
+        self._has_mamba_state = False
+        self._draft_attn_disable_spec_decode = False
+        self._mamba_has_checkpoint = torch.zeros(
+            self.max_num_reqs, dtype=torch.bool, device=device
+        )
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         # The expanded prefill adds a correction token to each request.
@@ -73,9 +86,18 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
 
     @property
     def attn_vllm_config(self) -> VllmConfig:
-        if self.speculative_config.kv_cache_dtype is not None:
-            return self._draft_vllm_config
-        return self.vllm_config
+        base_cfg = (
+            self._draft_vllm_config
+            if self.speculative_config.kv_cache_dtype is not None
+            else self.vllm_config
+        )
+        if self._draft_attn_disable_spec_decode:
+            # A standalone recurrent draft model does not run target-side
+            # speculative verification; keeping speculative_config=None ensures
+            # Mamba/GDN attention backends treat multi-token step-0 advances as
+            # normal chunked prefills instead of multi-column spec-verify steps.
+            return replace(base_cfg, speculative_config=None)
+        return base_cfg
 
     def set_attn(
         self,
@@ -86,6 +108,11 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
         target_attn_groups: list[list[AttentionGroup]],
         kernel_block_sizes: list[int],
     ) -> None:
+        self._draft_attn_disable_spec_decode = any(
+            isinstance(spec, MambaSpec) and layer_name in self.draft_attn_layer_names
+            for group in kv_cache_config.kv_cache_groups
+            for layer_name, spec in group.kv_cache_specs.items()
+        )
         super().set_attn(
             model_state,
             kv_cache_config,
@@ -99,6 +126,181 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             self.max_num_tokens + self.max_num_reqs,
             self.device,
         )
+        self._init_mamba_draft_checkpoints(kv_cache_config)
+
+    def _init_mamba_draft_checkpoints(
+        self, kv_cache_config: KVCacheConfig
+    ) -> None:
+        self._mamba_draft_layer_groups = []
+        self._mamba_draft_checkpoints = None
+        self._has_mamba_state = False
+        self._mamba_has_checkpoint.zero_()
+        static_ctx = self.vllm_config.compilation_config.static_forward_context
+        for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
+            layers: list[Any] = []
+            for layer_name, spec in group.kv_cache_specs.items():
+                if not isinstance(spec, MambaSpec):
+                    continue
+                if layer_name not in self.draft_attn_layer_names:
+                    continue
+                layer = static_ctx.get(layer_name)
+                if layer is not None:
+                    layers.append(layer)
+            if layers:
+                self._mamba_draft_layer_groups.append((group_id, layers))
+        self._has_mamba_state = bool(self._mamba_draft_layer_groups)
+
+    def _ensure_mamba_draft_checkpoints(
+        self,
+    ) -> list[tuple[int, list[torch.Tensor], list[torch.Tensor]]]:
+        if self._mamba_draft_checkpoints is not None:
+            return self._mamba_draft_checkpoints
+        resolved: list[tuple[int, list[torch.Tensor], list[torch.Tensor]]] = []
+        for group_id, layers in self._mamba_draft_layer_groups:
+            state_tensors: list[torch.Tensor] = []
+            ckpt_tensors: list[torch.Tensor] = []
+            for layer in layers:
+                if not getattr(layer, "kv_cache", None):
+                    continue
+                layer_cache = layer.kv_cache[0]
+                tensors = (
+                    layer_cache
+                    if isinstance(layer_cache, (tuple, list))
+                    else (layer_cache,)
+                )
+                for state_t in tensors:
+                    if not isinstance(state_t, torch.Tensor) or state_t.numel() == 0:
+                        continue
+                    state_tensors.append(state_t)
+                    ckpt_tensors.append(
+                        torch.empty(
+                            (self.max_num_reqs, *state_t.shape[1:]),
+                            dtype=state_t.dtype,
+                            device=self.device,
+                        )
+                    )
+            if state_tensors:
+                resolved.append((group_id, state_tensors, ckpt_tensors))
+        self._mamba_draft_checkpoints = resolved
+        return resolved
+
+    def _restore_mamba_checkpoints(
+        self, req_state_indices: torch.Tensor, is_continuation: torch.Tensor
+    ) -> None:
+        active = is_continuation & (req_state_indices >= 0)
+        if not bool(active.any()):
+            return
+        active_req_idx = req_state_indices[active].long()
+        assert self.block_tables is not None
+        for group_id, state_tensors, ckpt_tensors in (
+            self._ensure_mamba_draft_checkpoints()
+        ):
+            block_ids = self.block_tables.block_tables[group_id].gpu[
+                active_req_idx, 0
+            ].long()
+            valid_blk = block_ids >= 0
+            if not bool(valid_blk.any()):
+                continue
+            dst_blocks = block_ids[valid_blk]
+            src_reqs = active_req_idx[valid_blk]
+            for state_t, ckpt_t in zip(state_tensors, ckpt_tensors):
+                state_t[dst_blocks] = ckpt_t[src_reqs]
+
+    def _save_mamba_checkpoints(self, req_state_indices: torch.Tensor) -> None:
+        active = req_state_indices >= 0
+        if not bool(active.any()):
+            return
+        active_req_idx = req_state_indices[active].long()
+        assert self.block_tables is not None
+        for group_id, state_tensors, ckpt_tensors in (
+            self._ensure_mamba_draft_checkpoints()
+        ):
+            block_ids = self.block_tables.block_tables[group_id].gpu[
+                active_req_idx, 0
+            ].long()
+            valid_blk = block_ids >= 0
+            if not bool(valid_blk.any()):
+                continue
+            src_blocks = block_ids[valid_blk]
+            dst_reqs = active_req_idx[valid_blk]
+            for state_t, ckpt_t in zip(state_tensors, ckpt_tensors):
+                ckpt_t[dst_reqs] = state_t[src_blocks]
+        self._mamba_has_checkpoint[active_req_idx] = True
+
+    def _prepare_mamba_prefill_inputs(
+        self,
+        input_batch: InputBatch,
+        last_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        is_continuation: torch.Tensor,
+    ) -> tuple[int, np.ndarray]:
+        """Build compact step-0 inputs for recurrent draft models.
+
+        For continuation requests, skips the already-consumed previous
+        correction token at offset 0 and omits trailing rejected padding slots
+        so recurrent layers advance strictly over [accepted_drafts..., correction].
+        """
+        num_reqs = input_batch.num_reqs
+        qsl_cpu = input_batch.query_start_loc_np[: num_reqs + 1]
+        num_rejected_cpu = num_rejected[:num_reqs].cpu().numpy()
+        is_cont_cpu = is_continuation[:num_reqs].cpu().numpy()
+        seq_lens_cpu = input_batch.seq_lens[:num_reqs].cpu().numpy()
+        req_state_idx = input_batch.idx_mapping[:num_reqs]
+        corrections = last_sampled[req_state_idx.clamp(min=0)].to(torch.int32)
+
+        out_qsl_cpu = np.zeros(num_reqs + 1, dtype=np.int32)
+        last_tok_indices = []
+        new_seq_lens = []
+        cursor = 0
+        for i in range(num_reqs):
+            q_start = int(qsl_cpu[i])
+            q_len = int(qsl_cpu[i + 1]) - q_start
+            rej = int(num_rejected_cpu[i])
+            num_valid = max(1, q_len - rej)
+            if bool(is_cont_cpu[i]):
+                # Token at q_start was already consumed as the previous round's
+                # correction token; feed accepted drafts [1:num_valid] + new correction.
+                n_copy = num_valid - 1
+                src_start = q_start + 1
+            else:
+                n_copy = num_valid
+                src_start = q_start
+            out_len = n_copy + 1
+            if n_copy > 0:
+                self.expanded_input_ids[cursor : cursor + n_copy].copy_(
+                    input_batch.input_ids[src_start : src_start + n_copy]
+                )
+                self.expanded_positions[cursor : cursor + n_copy].copy_(
+                    input_batch.positions[src_start : src_start + n_copy]
+                )
+                last_pos = self.expanded_positions[cursor + n_copy - 1]
+                corr_pos = torch.clamp(last_pos + 1, max=self.max_model_len - 1)
+            else:
+                # Continuation with all drafts rejected: only the new correction
+                # token is fed at position(prev_correction) + 1.
+                corr_pos = torch.clamp(
+                    input_batch.positions[q_start] + 1, max=self.max_model_len - 1
+                )
+            self.expanded_input_ids[cursor + n_copy] = corrections[i]
+            self.expanded_positions[cursor + n_copy] = corr_pos
+            last_tok_indices.append(cursor + n_copy)
+            new_seq_lens.append(min(int(seq_lens_cpu[i]) - rej + 1, self.max_model_len))
+            cursor += out_len
+            out_qsl_cpu[i + 1] = cursor
+
+        self.input_buffers.query_start_loc[: num_reqs + 1].copy_(
+            torch.from_numpy(out_qsl_cpu).to(self.device)
+        )
+        self.input_buffers.query_start_loc[num_reqs + 1 :].fill_(cursor)
+        self.input_buffers.seq_lens[:num_reqs].copy_(
+            torch.tensor(new_seq_lens, dtype=torch.int32, device=self.device)
+        )
+        self.input_buffers.seq_lens[num_reqs:].zero_()
+        self.last_token_indices[:num_reqs].copy_(
+            torch.tensor(last_tok_indices, dtype=torch.int64, device=self.device)
+        )
+        self.last_token_indices[num_reqs:].zero_()
+        return cursor, out_qsl_cpu
 
     def _prefill_capture_slot_mappings(self) -> torch.Tensor:
         return self.expanded_slot_mappings
@@ -355,24 +557,56 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             )
             self._sample_prefill_drafts(hidden_states, input_batch.positions, num_reqs)
         else:
-            total_expanded = prepare_prefill_inputs(
-                input_buffers=self.input_buffers,
-                input_batch=input_batch,
-                last_sampled=last_sampled,
-                num_rejected=num_rejected,
-                expanded_input_ids=self.expanded_input_ids,
-                expanded_positions=self.expanded_positions,
-                last_token_indices=self.last_token_indices,
-                max_num_reqs=self.max_num_reqs,
-                max_model_len=self.max_model_len,
-            )
-            max_query_len = int(input_batch.num_scheduled_tokens.max())
-            uniform_token_count = get_uniform_decode_token_count(
-                num_reqs,
-                total_expanded,
-                max_query_len + 1,
-                input_batch.decode_graph_eligible,
-            )
+            use_mamba_rollback = self._has_mamba_state and not dummy_run
+            if use_mamba_rollback:
+                req_state_idx = input_batch.idx_mapping[:num_reqs]
+                qsl_gpu = input_batch.query_start_loc[: num_reqs + 1]
+                q_lens_gpu = qsl_gpu[1:] - qsl_gpu[:-1]
+                valid_req = req_state_idx >= 0
+                is_first_chunk = input_batch.seq_lens[:num_reqs] <= q_lens_gpu
+                new_reqs = valid_req & is_first_chunk
+                if bool(new_reqs.any()):
+                    self._mamba_has_checkpoint[req_state_idx[new_reqs].long()] = False
+                is_continuation = torch.zeros(
+                    num_reqs, dtype=torch.bool, device=self.device
+                )
+                if bool(valid_req.any()):
+                    is_continuation[valid_req] = (~is_first_chunk[valid_req]) & (
+                        self._mamba_has_checkpoint[req_state_idx[valid_req].long()]
+                    )
+                self._restore_mamba_checkpoints(req_state_idx, is_continuation)
+                total_expanded, query_start_loc_cpu = (
+                    self._prepare_mamba_prefill_inputs(
+                        input_batch=input_batch,
+                        last_sampled=last_sampled,
+                        num_rejected=num_rejected,
+                        is_continuation=is_continuation,
+                    )
+                )
+                uniform_token_count = None
+            else:
+                total_expanded = prepare_prefill_inputs(
+                    input_buffers=self.input_buffers,
+                    input_batch=input_batch,
+                    last_sampled=last_sampled,
+                    num_rejected=num_rejected,
+                    expanded_input_ids=self.expanded_input_ids,
+                    expanded_positions=self.expanded_positions,
+                    last_token_indices=self.last_token_indices,
+                    max_num_reqs=self.max_num_reqs,
+                    max_model_len=self.max_model_len,
+                )
+                max_query_len = int(input_batch.num_scheduled_tokens.max())
+                uniform_token_count = get_uniform_decode_token_count(
+                    num_reqs,
+                    total_expanded,
+                    max_query_len + 1,
+                    input_batch.decode_graph_eligible,
+                )
+                query_start_loc_cpu = (
+                    input_batch.query_start_loc_np[: num_reqs + 1]
+                    + self.arange_np[: num_reqs + 1]
+                )
             # Standalone AR prefill adds a correction-token slot per request,
             # so it needs a separate DP sync for the expanded batch.
             prefill_batch_desc, prefill_batch_sync = dispatch_cg_and_sync_dp(
@@ -382,7 +616,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
                 uniform_token_count=uniform_token_count,
                 dp_size=self.dp_size,
                 dp_rank=self.dp_rank,
-                need_eager=is_profile,
+                need_eager=is_profile or use_mamba_rollback,
             )
             num_tokens_across_dp = (
                 prefill_batch_sync.num_tokens_across_dp
@@ -395,10 +629,6 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             num_tokens = prefill_batch_desc.num_tokens
             num_reqs_padded = prefill_batch_desc.num_reqs or num_reqs
 
-            query_start_loc_cpu = (
-                input_batch.query_start_loc_np[: num_reqs + 1]
-                + self.arange_np[: num_reqs + 1]
-            )
             slot_mappings = block_tables.compute_slot_mappings(
                 self.idx_mapping[:num_reqs_padded],
                 self.input_buffers.query_start_loc[: num_reqs_padded + 1],
@@ -431,6 +661,8 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
                     num_tokens_across_dp,
                     prefill_batch_desc.cg_mode,
                 )
+            if use_mamba_rollback:
+                self._save_mamba_checkpoints(req_state_idx)
         if num_speculative_tokens <= 1:
             if num_speculative_tokens == 0:
                 self.draft_tokens[:num_reqs].fill_(-1)
