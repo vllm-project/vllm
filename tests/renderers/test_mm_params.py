@@ -13,29 +13,27 @@ from vllm.entrypoints.serve.tokenize.protocol import (
 )
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.params import MMParams, RawMMParams
+from vllm.renderers.types import MultiModalRequestPolicy
 
 
 class TestValidateRequestMMParamsUntrusted:
     """Without trust, either override must be rejected (fail closed)."""
 
-    def test_mm_processor_kwargs_raises(self, make_renderer) -> None:
-        renderer = make_renderer()
+    def test_mm_processor_kwargs_raises(self) -> None:
         with pytest.raises(VLLMValidationError, match="mm_processor_kwargs"):
-            renderer.validate_request_mm_params(
+            MultiModalRequestPolicy().validate(
                 RawMMParams(mm_processor_kwargs={"x": 1})
             )
 
-    def test_media_io_kwargs_raises(self, make_renderer) -> None:
-        renderer = make_renderer()
+    def test_media_io_kwargs_raises(self) -> None:
         with pytest.raises(VLLMValidationError, match="media_io_kwargs"):
-            renderer.validate_request_mm_params(
+            MultiModalRequestPolicy().validate(
                 RawMMParams(media_io_kwargs={"image": {"x": 1}})
             )
 
-    def test_mm_processor_kwargs_checked_first(self, make_renderer) -> None:
-        renderer = make_renderer()
+    def test_mm_processor_kwargs_checked_first(self) -> None:
         with pytest.raises(VLLMValidationError, match="mm_processor_kwargs"):
-            renderer.validate_request_mm_params(
+            MultiModalRequestPolicy().validate(
                 RawMMParams(
                     mm_processor_kwargs={"a": 1},
                     media_io_kwargs={"image": {"b": 2}},
@@ -46,20 +44,20 @@ class TestValidateRequestMMParamsUntrusted:
 class TestValidateRequestMMParamsEmpty:
     """`None` / empty payloads are not overrides and skip the trust gate."""
 
-    def test_empty_payload_accepted_without_trust(self, make_renderer) -> None:
-        renderer = make_renderer()
-        renderer.validate_request_mm_params(RawMMParams())
-        renderer.validate_request_mm_params(
-            RawMMParams(mm_processor_kwargs={}, media_io_kwargs={})
-        )
+    def test_empty_payload_accepted_without_trust(self) -> None:
+        policy = MultiModalRequestPolicy()
+        policy.validate(RawMMParams())
+        policy.validate(RawMMParams(mm_processor_kwargs={}, media_io_kwargs={}))
         with pytest.raises(VLLMValidationError):
-            renderer.validate_request_mm_params(
-                RawMMParams(mm_processor_kwargs={"x": 1})
-            )
+            policy.validate(RawMMParams(mm_processor_kwargs={"x": 1}))
 
 
 class TestResolveMMParams:
-    """Filter startup-only video options regardless of other defaults."""
+    def test_preserves_mm_processor_kwargs(self, make_renderer) -> None:
+        expected = {"fps": None, "num_frames": 16, "detail": "auto"}
+        request = RawMMParams(mm_processor_kwargs=expected.copy())
+        resolved = make_renderer().resolve_mm_params(request)
+        assert resolved.mm_processor_kwargs == expected
 
     def test_configured_gpu_backend_survives_request(self, make_renderer) -> None:
         renderer = make_renderer()

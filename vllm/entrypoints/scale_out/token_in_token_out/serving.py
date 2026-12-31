@@ -76,7 +76,7 @@ from vllm.multimodal.tensor_transport import (
     validate_mm_tensor_request_size,
 )
 from vllm.outputs import RequestOutput
-from vllm.renderers import MMParams, RawMMParams
+from vllm.renderers import MMParams
 from vllm.renderers.chat_utils import AsyncMultiModalItemTracker
 from vllm.renderers.online_derenderer import OnlineDerenderer
 from vllm.renderers.online_renderer import OnlineRenderer
@@ -366,9 +366,8 @@ class ServingTokens(GenerateBaseServing):
 
         mm_params = None
         if request.content_parts:
-            raw_mm_params = RawMMParams.from_request(request)
             try:
-                self.renderer.validate_request_mm_params(raw_mm_params)
+                raw_mm_params = self.renderer.validated_mm_params(request)
             except VLLMValidationError as exc:
                 return self.create_error_response(exc)
             mm_params = self.online_renderer.renderer.resolve_mm_params(raw_mm_params)
@@ -679,6 +678,9 @@ class ServingTokens(GenerateBaseServing):
                 raise VLLMValidationError(error)
 
         if request.content_parts:
+            if not isinstance(mm_params, MMParams):
+                raise TypeError("Expected resolved MMParams for content_parts.")
+
             # Items in features are already expanded; render every token
             # after the last of them, so new placeholders must lie there.
             feature_ranges = features.mm_placeholders.values() if features else ()
@@ -686,12 +688,6 @@ class ServingTokens(GenerateBaseServing):
                 (p.offset + p.length for rs in feature_ranges for p in rs), default=0
             )
             renderer = self.online_renderer.renderer
-            if mm_params is None:
-                mm_params = renderer.resolve_mm_params(
-                    RawMMParams.from_request(request)
-                )
-            elif not isinstance(mm_params, MMParams):
-                raise TypeError("Expected resolved MMParams for content_parts.")
             tracker = AsyncMultiModalItemTracker(
                 self.model_config,
                 media_io_kwargs=mm_params.media_io_kwargs,

@@ -641,7 +641,10 @@ class TestEmbedPromptExtrasAndCache:
         )
         ctx = _make_embed_serve_context(request)
 
-        assert ctx.raw_mm_params == RawMMParams.from_request(request)
+        assert ctx.raw_mm_params == RawMMParams(
+            mm_processor_kwargs={"do_rescale": False},
+            media_io_kwargs={"image": {"resize": [64, 64]}},
+        )
         assert ctx.prompt_extras == {"cache_salt": "embed-salt-01"}
 
 

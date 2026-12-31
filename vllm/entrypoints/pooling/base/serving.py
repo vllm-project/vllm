@@ -20,7 +20,7 @@ from vllm.entrypoints.serve.engine.types import AnyRequest
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.exceptions import GenerationError
 from vllm.lora.request import LoRARequest
-from vllm.renderers import BaseRenderer, RawMMParams
+from vllm.renderers.base import BaseRenderer
 from vllm.renderers.chat_utils import ChatTemplateConfig
 from vllm.renderers.chat_utils.item_tracker import (
     MediaRequestBudgets,
@@ -185,8 +185,7 @@ class PoolingBaseServing(ABC, BaseServing):
         request: AnyPoolingRequest,
         raw_request: Request | None = None,
     ):
-        raw_mm_params = RawMMParams.from_request(request)
-        self.renderer.validate_request_mm_params(raw_mm_params)
+        raw_mm_params = self.renderer.validated_mm_params(request)
         base_request_id = self._base_request_id(
             raw_request, getattr(request, "request_id", None)
         )

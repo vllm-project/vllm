@@ -88,12 +88,8 @@ class _SupportsChatParams(Protocol):
     ) -> RawChatParams: ...
 
 
-class _CompletionRequest(Protocol):
+class _ChatRequest(_SupportsChatParams, Protocol):
     def build_tok_params(self, model_config: ModelConfig) -> TokenizeParams: ...
-
-
-class _ChatRequest(_SupportsChatParams, _CompletionRequest, Protocol):
-    pass
 
 
 ResponsesPreviousMessages: TypeAlias = (
@@ -837,7 +833,7 @@ class OnlineRenderer:
 
     async def preprocess_completion(
         self,
-        request: _CompletionRequest,
+        request: Any,
         prompt_input: str | list[str] | list[int] | list[list[int]] | None,
         prompt_embeds: bytes | list[bytes] | None,
         *,
@@ -854,14 +850,9 @@ class OnlineRenderer:
             request, prompts, skip_mm_cache=skip_mm_cache, tok_params=tok_params
         )
 
-    def _validated_mm_params(self, request: _CompletionRequest) -> RawMMParams:
-        mm_params = RawMMParams.from_request(request)
-        self.renderer.validate_request_mm_params(mm_params)
-        return mm_params
-
     async def preprocess_cmpl(
         self,
-        request: _CompletionRequest,
+        request: Any,
         prompts: Sequence[PromptType | bytes],
         *,
         skip_mm_cache: bool = False,
@@ -870,7 +861,7 @@ class OnlineRenderer:
         """Copied from GenerateBaseServing._preprocess_cmpl."""
         renderer = self.renderer
         model_config = self.model_config
-        mm_params = self._validated_mm_params(request)
+        mm_params = renderer.validated_mm_params(request)
 
         parsed_prompts = [
             (
@@ -900,7 +891,7 @@ class OnlineRenderer:
         self.renderer.validate_request_chat_template_kwargs(
             getattr(request, "chat_template_kwargs", None)
         )
-        mm_params = self._validated_mm_params(request)
+        mm_params = self.renderer.validated_mm_params(request)
         return self.effective_chat_params(request, tool_dicts), mm_params
 
     async def preprocess_chat(

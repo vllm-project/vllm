@@ -622,11 +622,15 @@ def test_trust_request_mm_kwargs_opt_in_allows_overrides(mm_policy_renderer):
     mm_policy_renderer.set_mm_request_policy(
         MultiModalRequestPolicy(trust_request_mm_kwargs=True)
     )
-    mm_policy_renderer.validate_request_mm_params(
-        RawMMParams(
-            mm_processor_kwargs={"use_audio_in_video": True},
-            media_io_kwargs={"video": {"num_frames": 4}},
-        )
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hello"}],
+        mm_processor_kwargs={"use_audio_in_video": True},
+        media_io_kwargs={"video": {"num_frames": 4}},
+    )
+    assert mm_policy_renderer.validated_mm_params(request) == RawMMParams(
+        mm_processor_kwargs={"use_audio_in_video": True},
+        media_io_kwargs={"video": {"num_frames": 4}},
     )
 
 

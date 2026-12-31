@@ -818,9 +818,10 @@ class BaseRenderer(ABC, Generic[_T]):
             )
         self.validate_request_chat_template()
 
-    def validate_request_mm_params(self, mm_params: RawMMParams) -> None:
-        """Reject untrusted per-request multimodal kwarg overrides."""
+    def validated_mm_params(self, request: object) -> RawMMParams:
+        mm_params = RawMMParams.from_request(request)
         self.mm_request_policy.validate(mm_params)
+        return mm_params
 
     def validate_request_chat_template(self) -> None:
         """Check whether this renderer accepts template source from a request."""
@@ -1631,12 +1632,12 @@ class BaseRenderer(ABC, Generic[_T]):
             else:
                 yield prompt
 
-    def _apply_cmpl_media_io_kwargs(
+    def _apply_prompt_media_io_kwargs(
         self,
         prompts: Sequence[DictPrompt],
         req_media_io_kwargs: dict[str, dict[str, Any]] | None,
     ) -> None:
-        """Completion precedence is request > individual prompt > model."""
+        """Apply model defaults and request kwargs to prompts."""
         default_media_io_kwargs = self._get_default_media_io_kwargs()
         if not default_media_io_kwargs and not req_media_io_kwargs:
             return
@@ -1764,7 +1765,7 @@ class BaseRenderer(ABC, Generic[_T]):
 
         mm_params = require_raw_mm_params(mm_params)
         dict_prompts = self.render_prompts(prompts)
-        self._apply_cmpl_media_io_kwargs(dict_prompts, mm_params.media_io_kwargs)
+        self._apply_prompt_media_io_kwargs(dict_prompts, mm_params.media_io_kwargs)
 
         tok_prompts = self.tokenize_prompts(dict_prompts, tok_params)
 
@@ -1796,7 +1797,7 @@ class BaseRenderer(ABC, Generic[_T]):
 
         mm_params = require_raw_mm_params(mm_params)
         dict_prompts = await self.render_prompts_async(prompts)
-        self._apply_cmpl_media_io_kwargs(dict_prompts, mm_params.media_io_kwargs)
+        self._apply_prompt_media_io_kwargs(dict_prompts, mm_params.media_io_kwargs)
 
         return await self.render_prepared_prompts_async(
             dict_prompts,

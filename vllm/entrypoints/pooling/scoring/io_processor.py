@@ -7,10 +7,10 @@ from typing import Any, TypeAlias, cast
 
 import torch.nn.functional as F
 
-from vllm import PoolingParams, PoolingRequestOutput, TokensPrompt
+from vllm import PoolingParams, PoolingRequestOutput, PromptType, TokensPrompt
 from vllm.exceptions import ChatTemplateResolutionError, VLLMValidationError
 from vllm.logger import init_logger
-from vllm.renderers import RawChatParams, TokenizeParams, merge_kwargs
+from vllm.renderers import RawChatParams, RawMMParams, TokenizeParams, merge_kwargs
 from vllm.renderers.chat_utils import (
     ChatTemplateContentFormat,
     ChatTemplateContentFormatOption,
@@ -279,25 +279,9 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
                 scoring_data, max_tokens_per_query, max_tokens_per_doc
             )
 
-        media_io_kwargs = self.renderer.resolve_mm_params(
-            ctx.raw_mm_params
-        ).media_io_kwargs
-        data_1 = score_data_to_prompts(
-            scoring_data.data_1,
-            "query",
-            self.model_config,
-            media_io_kwargs,
-            self.renderer.mm_processor,
+        prompts, ctx.n_queries = self._build_score_prompts(
+            scoring_data, ctx.raw_mm_params
         )
-        data_2 = score_data_to_prompts(
-            scoring_data.data_2,
-            "document",
-            self.model_config,
-            media_io_kwargs,
-            self.renderer.mm_processor,
-        )
-        prompts = data_1 + data_2
-        ctx.n_queries = len(data_1)
 
         prompts_seq = prompt_to_seq(prompts)
         parsed_prompts = [
@@ -357,24 +341,9 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
 
         # Validate the effective cache salt before loading query or document media.
         ctx.build_prompt_extras(ctx.pooling_params)
-        media_io_kwargs = self.renderer.resolve_mm_params(
-            ctx.build_mm_params(ctx.pooling_params)
-        ).media_io_kwargs
-        data_1 = score_data_to_prompts(
-            scoring_data.data_1,
-            "query",
-            self.model_config,
-            media_io_kwargs,
-            self.renderer.mm_processor,
+        prompts, _ = self._build_score_prompts(
+            scoring_data, ctx.build_mm_params(ctx.pooling_params)
         )
-        data_2 = score_data_to_prompts(
-            scoring_data.data_2,
-            "document",
-            self.model_config,
-            media_io_kwargs,
-            self.renderer.mm_processor,
-        )
-        prompts = data_1 + data_2
 
         return super().get_request_factory_offline(
             OfflineEncodeInputsContext(
@@ -399,6 +368,19 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
 
     #######################################
     # helpers
+
+    def _build_score_prompts(
+        self, data: ScoringData, mm_params: RawMMParams
+    ) -> tuple[list[PromptType], int]:
+        media_io_kwargs = self.renderer.resolve_mm_params(mm_params).media_io_kwargs
+        mm_processor = self.renderer.mm_processor
+        queries = score_data_to_prompts(
+            data.data_1, "query", self.model_config, media_io_kwargs, mm_processor
+        )
+        documents = score_data_to_prompts(
+            data.data_2, "document", self.model_config, media_io_kwargs, mm_processor
+        )
+        return queries + documents, len(queries)
 
     def _post_process(self, outputs: list[PoolingRequestOutput], n_queries: int):
         emb_data_1 = outputs[:n_queries]
@@ -687,22 +669,14 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         cmpl_tok_params = ctx.build_tok_params(self.renderer.default_cmpl_tok_params)
         chat_tok_params = ctx.build_tok_params(self.renderer.default_chat_tok_params)
 
-        # Priority for `chat_template_kwargs`:
-        # explicit `prompt_extras` > `pooling_params.extra_kwargs` fallback.
         prompt_extras = ctx.build_prompt_extras(ctx.pooling_params)
+        extra_kwargs = ctx.pooling_params.extra_kwargs or {}
+        if (kwargs := extra_kwargs.get("chat_template_kwargs")) is not None:
+            prompt_extras["chat_template_kwargs"] = kwargs
+
         mm_params = self.renderer.resolve_mm_params(
             ctx.build_mm_params(ctx.pooling_params)
         )
-        fallback_chat_template_kwargs = (
-            ctx.pooling_params.extra_kwargs.get("chat_template_kwargs")
-            if ctx.pooling_params.extra_kwargs
-            else None
-        )
-        if (
-            fallback_chat_template_kwargs is not None
-            and prompt_extras.get("chat_template_kwargs") is None
-        ):
-            prompt_extras["chat_template_kwargs"] = fallback_chat_template_kwargs
 
         seq_lora_requests = self._lora_request_to_seq(ctx.lora_request, num_requests)
         seq_priority = self._priority_to_seq(ctx.priorities, num_requests)
@@ -792,13 +766,17 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 "compressed_token_type_ids": compressed,
             }
 
-        target_prompt = extract_target_prompt(self.model_config, engine_prompt)
+        engine_prompt_extras: dict[str, Any] = {}
         if (cache_salt := prompt_extras.get("cache_salt")) is not None:
-            target_prompt["cache_salt"] = cache_salt
+            engine_prompt_extras["cache_salt"] = cache_salt
         if mm_params.mm_processor_kwargs is not None:
-            target_prompt["mm_processor_kwargs"] = mm_params.mm_processor_kwargs
+            engine_prompt_extras["mm_processor_kwargs"] = mm_params.mm_processor_kwargs
         if mm_params.media_io_kwargs is not None:
-            target_prompt["media_io_kwargs"] = mm_params.media_io_kwargs
+            engine_prompt_extras["media_io_kwargs"] = mm_params.media_io_kwargs
+
+        if engine_prompt_extras:
+            target_prompt = extract_target_prompt(self.model_config, engine_prompt)
+            target_prompt.update(engine_prompt_extras)
 
         engine_input = self.renderer.process_for_engine(engine_prompt, arrival_time)
 

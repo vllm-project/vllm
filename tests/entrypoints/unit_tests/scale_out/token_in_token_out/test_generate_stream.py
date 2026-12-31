@@ -448,7 +448,8 @@ async def test_content_parts_resolve_media_options_once(
 
 
 @pytest.mark.asyncio
-async def test_content_parts_reject_unresolved_mm_params(image_serving):
+@pytest.mark.parametrize("mm_params", [None, RawMMParams()])
+async def test_content_parts_require_resolved_mm_params(image_serving, mm_params):
     request = GenerateRequest(
         model=MODEL_NAME,
         token_ids=[1],
@@ -456,9 +457,7 @@ async def test_content_parts_reject_unresolved_mm_params(image_serving):
         sampling_params=SamplingParams(max_tokens=1),
     )
     with pytest.raises(TypeError, match="resolved MMParams"):
-        await image_serving.build_engine_input(
-            request, mm_params=RawMMParams.from_request(request)
-        )
+        await image_serving.build_engine_input(request, mm_params=mm_params)
 
 
 @pytest.mark.asyncio

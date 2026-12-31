@@ -1383,8 +1383,6 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 prompt_embeds_tensors,
                 prompt_embeds_placeholder_token_id,
             )
-            if mm_processor_kwargs := mm_params.mm_processor_kwargs:
-                cast(dict, prompt)["mm_processor_kwargs"] = mm_processor_kwargs
         elif prompt_embeds_tensors:
             # Pure mode: no other MM data, mutate prompt to EmbedsPrompt shape.
             assert prompt_embeds_placeholder_token_id is not None
@@ -1484,8 +1482,6 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 prompt_embeds_tensors,
                 prompt_embeds_placeholder_token_id,
             )
-            if mm_processor_kwargs := mm_params.mm_processor_kwargs:
-                cast(dict, prompt)["mm_processor_kwargs"] = mm_processor_kwargs
         elif prompt_embeds_tensors:
             assert prompt_embeds_placeholder_token_id is not None
             self._apply_prompt_embeds_to_prompt(
