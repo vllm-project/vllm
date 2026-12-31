@@ -142,6 +142,30 @@ class QuarkConfig(QuantizationConfig):
     def get_name(self) -> QuantizationMethods:
         return "quark"
 
+    @staticmethod
+    def _map_module_name(hf_to_vllm_mapper: "WeightsMapper", name: str) -> str | None:
+        """Map a module-path entry through a weight-oriented `WeightsMapper`.
+
+        Model mappers often delimit module renames with a trailing dot so they
+        match weight names (e.g. `"lm_head." -> "language_model.lm_head."`,
+        `".attn.proj." -> ".attn.o_proj."`). Probe with a synthetic trailing
+        dot first, then preserve suffix rules that the synthetic dot hides.
+        """
+        if name.endswith(".") or name.startswith("re:"):
+            return hf_to_vllm_mapper.map_name(name)
+        probed = hf_to_vllm_mapper.map_name(f"{name}.")
+        if probed is None:
+            return None
+        probed_bare = probed.removesuffix(".")
+        if probed_bare != name:
+            for suffix, new_key in hf_to_vllm_mapper.orig_to_new_suffix.items():
+                if probed_bare.endswith(suffix):
+                    if new_key is None:
+                        return None
+                    probed_bare = new_key.join(probed_bare.rsplit(suffix, 1))
+            return probed_bare
+        return hf_to_vllm_mapper.map_name(name)
+
     def apply_vllm_mapper(  # noqa: B027
         self, hf_to_vllm_mapper: "WeightsMapper"
     ):
@@ -157,23 +181,34 @@ class QuarkConfig(QuantizationConfig):
 
         for k, v in self.quant_config.items():
             if isinstance(v, list) and all(isinstance(item, str) for item in v):
-                quant_config_with_hf_to_vllm_mapper[k] = hf_to_vllm_mapper.apply_list(v)
+                quant_config_with_hf_to_vllm_mapper[k] = [
+                    mapped
+                    for item in v
+                    if (mapped := self._map_module_name(hf_to_vllm_mapper, item))
+                    is not None
+                ]
             elif isinstance(v, list):
                 quant_config_with_hf_to_vllm_mapper[k] = v
             elif isinstance(v, dict):
-                quant_config_with_hf_to_vllm_mapper[k] = hf_to_vllm_mapper.apply_dict(v)
+                quant_config_with_hf_to_vllm_mapper[k] = {
+                    mapped: val
+                    for key, val in v.items()
+                    if (mapped := self._map_module_name(hf_to_vllm_mapper, key))
+                    is not None
+                }
+            elif isinstance(v, str):
+                mapped = self._map_module_name(hf_to_vllm_mapper, v)
+                if mapped is not None:
+                    quant_config_with_hf_to_vllm_mapper[k] = mapped
             else:
-                if isinstance(v, str):
-                    mapped_v_list = hf_to_vllm_mapper.apply_list([v])
-                    if mapped_v_list:
-                        quant_config_with_hf_to_vllm_mapper[k] = mapped_v_list[0]
-                else:
-                    quant_config_with_hf_to_vllm_mapper[k] = v
+                quant_config_with_hf_to_vllm_mapper[k] = v
 
         self.quant_config = quant_config_with_hf_to_vllm_mapper
-        self.input_rotation_sizes = hf_to_vllm_mapper.apply_dict(
-            self.input_rotation_sizes
-        )
+        self.input_rotation_sizes = {
+            mapped: size
+            for name, size in self.input_rotation_sizes.items()
+            if (mapped := self._map_module_name(hf_to_vllm_mapper, name)) is not None
+        }
 
     def maybe_update_config(
         self,
