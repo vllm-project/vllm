@@ -67,5 +67,4 @@ def try_gateup_swiglu(proj: torch.nn.Module, x: torch.Tensor) -> torch.Tensor | 
         _kernel = None
         return None
     _active = True
-    logger.warning("ARETE_ACTIVE gateup_swiglu_bf16-muse-glimmer-1-5-30b-r1-C7")
     return out
