@@ -264,6 +264,168 @@ def test_inflight_kv_loads_follow_connector_may_load_async(monkeypatch):
     assert late.status == RequestStatus.WAITING
 
 
+def test_preempted_async_load_request_requeues_to_async_kv_waiting(monkeypatch):
+    """A preempted request whose connector still reports may_load_async=True
+    returns to async_kv_waiting so throttling it does not starve local waiting
+    requests and it can start loading early once an in-flight slot frees up."""
+    cfg = create_vllm_config(max_num_seqs=2, max_num_batched_tokens=64, block_size=16)
+    cfg.cache_config.enable_prefix_caching = False
+    cfg.scheduler_config.max_num_inflight_kv_loads = 1
+    sched = create_scheduler(cfg, num_blocks=10)
+
+    remote_preempted = create_request(
+        1, num_tokens=32, do_remote_prefill=True, num_remote_blocks=2
+    )
+    local_running = create_request(2, num_tokens=32)
+    remote_inflight = create_request(
+        3, num_tokens=32, do_remote_prefill=True, num_remote_blocks=2
+    )
+    local_waiting = create_request(4, num_tokens=16)
+
+    # Simulate a connector that can still asynchronously load KV for a
+    # preempted request (e.g. an external KV cache / offloading connector).
+    monkeypatch.setattr(
+        sched.connector,
+        "may_load_async",
+        lambda req: req in (remote_preempted, remote_inflight),
+    )
+
+    # Step 1: remote_preempted loads KV and finishes; local_running runs.
+    sched.add_request(remote_preempted)
+    sched.add_request(local_running)
+    out = sched.schedule()
+    sched.update_from_output(
+        out,
+        create_model_runner_output(
+            [local_running], finished_recving={remote_preempted.request_id}
+        ),
+    )
+
+    # Step 2: remote_preempted runs; remote_inflight holds the sole in-flight
+    # async KV load slot; local_waiting waits.
+    sched.add_request(remote_inflight)
+    sched.add_request(local_waiting)
+    out = sched.schedule()
+    assert sched.running == [local_running, remote_preempted]
+    assert remote_inflight.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert local_waiting.status == RequestStatus.WAITING
+
+    # Step 3: deliver Step 2 output, then preempt remote_preempted (keeping
+    # do_remote_prefill=True so the next lookup still requests an async load).
+    sched.update_from_output(
+        out, create_model_runner_output([local_running, remote_preempted])
+    )
+    remote_preempted.kv_transfer_params["do_remote_prefill"] = True
+    sched.running.remove(remote_preempted)
+    sched._preempt_request(remote_preempted, timestamp=0.0)
+    assert remote_preempted.status == RequestStatus.PREEMPTED
+    assert list(sched.async_kv_waiting) == [remote_preempted]
+    assert list(sched.waiting) == [local_waiting]
+
+    # Step 4: in-flight cap is held by remote_inflight, so remote_preempted
+    # stays throttled in async_kv_waiting while local_waiting is admitted.
+    out = sched.schedule()
+    assert sched.running == [local_running, local_waiting]
+    assert local_waiting.status == RequestStatus.RUNNING
+    assert remote_preempted.status == RequestStatus.PREEMPTED
+    assert list(sched.async_kv_waiting) == [remote_preempted]
+
+    # Step 5: freeing the in-flight slot lets remote_preempted start its async
+    # KV load even while the running batch is full (loads_only).
+    sched.update_from_output(
+        out,
+        create_model_runner_output(
+            list(sched.running), finished_recving={remote_inflight.request_id}
+        ),
+    )
+    sched.finish_requests(remote_inflight.request_id, RequestStatus.FINISHED_ABORTED)
+    out = sched.schedule()
+    assert remote_preempted.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert list(sched.async_kv_waiting) == []
+
+    # Clean up and verify no leaked queue, deferred, or KV block state.
+    sched.update_from_output(
+        out,
+        create_model_runner_output(
+            list(sched.running), finished_recving={remote_preempted.request_id}
+        ),
+    )
+    sched.finish_requests(
+        [
+            local_running.request_id,
+            local_waiting.request_id,
+            remote_preempted.request_id,
+        ],
+        RequestStatus.FINISHED_ABORTED,
+    )
+    sched.schedule()
+    assert_scheduler_empty(sched)
+
+
+@pytest.mark.parametrize("max_inflight, max_per_step", [(1, None), (None, 1)])
+def test_throttled_async_load_in_waiting_queue_does_not_starve_local(
+    monkeypatch, max_inflight, max_per_step
+):
+    """Even when a connector's may_load_async returns False so an async-loading
+    request sits in `waiting`, hitting an async-load limit defers only that
+    request and still admits eligible local requests behind it."""
+    vllm_config = create_vllm_config(max_num_seqs=2)
+    vllm_config.scheduler_config.max_num_inflight_kv_loads = max_inflight
+    vllm_config.scheduler_config.max_async_kv_loads_per_step = max_per_step
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+
+    monkeypatch.setattr(scheduler.connector, "may_load_async", lambda _req: False)
+
+    remote_first = create_request(
+        1, block_size=block_size, num_tokens=block_size * 3, do_remote_prefill=True
+    )
+    remote_throttled = create_request(
+        2, block_size=block_size, num_tokens=block_size * 3, do_remote_prefill=True
+    )
+    local = create_request(3, block_size=block_size, num_tokens=block_size)
+
+    for request in (remote_first, remote_throttled, local):
+        scheduler.add_request(request)
+    assert list(scheduler.async_kv_waiting) == []
+    assert list(scheduler.waiting) == [remote_first, remote_throttled, local]
+
+    out = scheduler.schedule()
+    assert remote_first.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert remote_throttled.status == RequestStatus.WAITING
+    assert list(scheduler.waiting) == [remote_throttled]
+    assert scheduler.running == [local]
+
+    # Once remote_first finishes and frees the cap, remote_throttled starts
+    # loading and runs cleanly without leaving stale deferred state.
+    scheduler.update_from_output(
+        out,
+        create_model_runner_output([local], finished_recving={remote_first.request_id}),
+    )
+    scheduler.finish_requests(remote_first.request_id, RequestStatus.FINISHED_ABORTED)
+    out = scheduler.schedule()
+    assert remote_throttled.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+    scheduler.update_from_output(
+        out,
+        create_model_runner_output(
+            [local], finished_recving={remote_throttled.request_id}
+        ),
+    )
+    out = scheduler.schedule()
+    assert scheduler.running == [local, remote_throttled]
+
+    scheduler.update_from_output(
+        out, create_model_runner_output([local, remote_throttled])
+    )
+    scheduler.finish_requests(
+        [local.request_id, remote_throttled.request_id],
+        RequestStatus.FINISHED_ABORTED,
+    )
+    scheduler.schedule()
+    assert_scheduler_empty(scheduler)
+
+
 def test_basic_lifecycle():
     """Test lifecycle of a remote prefill."""
     vllm_config = create_vllm_config()

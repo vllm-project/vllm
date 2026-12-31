@@ -1255,7 +1255,9 @@ class Scheduler(SchedulerInterface):
                 ):
                     # Its async KV load failed with no valid prefix, so
                     # _update_waiting_for_remote_kv freed its blocks.
-                    self.waiting.prepend_request(request_queue.pop_request())
+                    self._waiting_queue_for(request).prepend_request(
+                        request_queue.pop_request()
+                    )
                     continue
 
                 if request.num_stale_output_tokens and not request.drop_stale_output:
@@ -1478,15 +1480,23 @@ class Scheduler(SchedulerInterface):
                 # has arrived (_update_waiting_for_remote_kv).
                 num_replay_tokens = 0
 
-                if (
-                    load_kv_async
-                    and (
-                        num_async_kv_loads >= max_async_kv_loads
-                        or not self._admits_inflight_kv_load()
-                    )
-                ) or (loads_only and not load_kv_async):
-                    # Past an async KV load limit, or needs a running slot while none
-                    # is free. It waits at the head of its queue; others may admit.
+                if load_kv_async and (
+                    num_async_kv_loads >= max_async_kv_loads
+                    or not self._admits_inflight_kv_load()
+                ):
+                    # Past an async KV load limit. Stop taking from
+                    # async_kv_waiting; if this request came from another queue
+                    # (e.g. a connector whose may_load_async returned False),
+                    # defer it for this step so local requests behind it can
+                    # still admit.
+                    take_async_kv = False
+                    if request_queue is not self.async_kv_waiting:
+                        skip_request(request_queue)
+                    continue
+
+                if loads_only and not load_kv_async:
+                    # Needs a running slot while none is free. It waits at the
+                    # head of its queue; others may admit.
                     if request_queue is not self.async_kv_waiting:
                         break
                     take_async_kv = False
@@ -2143,8 +2153,9 @@ class Scheduler(SchedulerInterface):
             self._num_preempted_reqs += 1
             request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
 
-        # Put the request back to the waiting queue.
-        self.waiting.prepend_request(request)
+        # Put the request back to its waiting queue so a throttled async KV
+        # load does not block local waiting requests.
+        self._waiting_queue_for(request).prepend_request(request)
         self.reset_preempted_req_ids.add(request.request_id)
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
@@ -3270,12 +3281,8 @@ class Scheduler(SchedulerInterface):
         if self.queued_workload_tally is not None:
             self.queued_workload_tally.refresh(request)
 
-    def _enqueue_waiting_request(self, request: Request) -> None:
-        if self._is_blocked_waiting_status(request.status):
-            self.deferred_waiting.add(request)
-        if self._holds_kv_blocks(request):
-            self.kv_holding_waiting.add_request(request)
-        elif (
+    def _waiting_queue_for(self, request: Request) -> RequestQueue:
+        if (
             self.connector is not None
             and (
                 self.scheduler_config.max_num_inflight_kv_loads
@@ -3283,9 +3290,16 @@ class Scheduler(SchedulerInterface):
             )
             and self.connector.may_load_async(request)
         ):
-            self.async_kv_waiting.add_request(request)
+            return self.async_kv_waiting
+        return self.waiting
+
+    def _enqueue_waiting_request(self, request: Request) -> None:
+        if self._is_blocked_waiting_status(request.status):
+            self.deferred_waiting.add(request)
+        if self._holds_kv_blocks(request):
+            self.kv_holding_waiting.add_request(request)
         else:
-            self.waiting.add_request(request)
+            self._waiting_queue_for(request).add_request(request)
 
     def _reorder_waiting_by_cached_prefix(self) -> None:
         """Move waiting requests with a cached prefix to the front of the window.
