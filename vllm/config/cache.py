@@ -378,8 +378,9 @@ class CacheConfig:
     the only supported KV connector. Flushes are most efficient when
     mamba_block_size is a multiple of replayssm_buffer_len, but this is not
     required. Nemotron Shortcut GDP uses cuDNN prefill and FlashInfer replay
-    decode with 1 to 7 speculative tokens. It manages its own buffer length
-    and uses shared-seed stochastic rounding for FP16 and BF16 decode.
+    decode with 1 to 7 speculative tokens. GDP does not support KV connectors,
+    including SimpleCPUOffloadConnector. It manages its own buffer length and
+    uses shared-seed stochastic rounding for FP16 and BF16 decode.
     FP32 uses no stochastic rounding. Mamba rounding options do not
     change the GDP policy."""
     use_kda_recoverssm: bool = field(default=False, init=False)

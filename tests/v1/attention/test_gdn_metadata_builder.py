@@ -502,9 +502,8 @@ def test_gdp_replay_leaves_gated_deltanet_replayssm_off():
 
 
 def test_each_step_and_group_gets_its_own_metadata_object():
-    """GDP replay commits once per KV-cache group per step by marking the
-    metadata object the group's layers share, so each build and each other
-    group's `update_block_table` must return a new object."""
+    """GDP looks up each cache group's plan by metadata identity. A new
+    step or a different group must get a distinct object."""
     builder, other_group = (
         _create_gdn_builder(num_speculative_tokens=3, use_model_managed_replayssm=True)
         for _ in range(2)

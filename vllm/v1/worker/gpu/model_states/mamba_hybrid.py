@@ -10,7 +10,7 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
-from vllm.model_executor.layers.mamba.abstract import MambaStateManager
+from vllm.model_executor.layers.mamba.abstract import MambaBase, MambaStateManager
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -122,9 +122,8 @@ class MambaHybridModelState(DefaultModelState):
         # The generic align copies skip the layers a state manager owns.
         managers: dict[int, MambaStateManager] = {}
         for layer in vllm_config.compilation_config.static_forward_context.values():
-            manager = getattr(layer, "state_manager", None)
-            if manager is not None:
-                managers[id(manager)] = manager
+            if isinstance(layer, MambaBase) and layer.state_manager is not None:
+                managers[id(layer.state_manager)] = layer.state_manager
         self._state_managers = list(managers.values())
         self.postprocess_writes_kv = (
             self._use_replayssm_trackers
