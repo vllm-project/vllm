@@ -37,6 +37,10 @@ new, reading vLLM's KV records and weights as loaded.
   when the batch has no replay graph, serving is text-only with fixed
   verification, and only its last request keeps more rows than a decode holds
   (`DeepseekV41RocmModelState._replay_parts`).
+- KV connectors: the whole layer never calls `wait_for_layer_load` or
+  `save_kv_layer`, so `--monokernel` refuses a connector unless it declares
+  `requires_layerwise_kv_hooks() == False` (NIXL, `OffloadingConnector`,
+  `SimpleCPUOffloadConnector`).
 - Tuned builds (`MonoBuild.tuned`): on gfx950, the target's whole layers at
   TP2 and the target's and DSpark draft's whole layers at TP4 and TP8, of every
   compress ratio, compile paths tuned for those step widths, bit-exact against

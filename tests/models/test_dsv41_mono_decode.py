@@ -14,7 +14,7 @@ from types import MethodType, ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.models.deepseek_v41.amd import mono_decode as md
 from vllm.platforms import current_platform
@@ -854,12 +854,17 @@ def test_other_steps_reduce_wo_b_themselves(run, case):
     assert out is None and not calls
 
 
-def _config(monokernel=True, cache_dtype="auto", **parallel):
+def _config(monokernel=True, cache_dtype="auto", kv_connector=None, **parallel):
     parallel = (
         dict(enable_expert_parallel=False, enable_eplb=False, data_parallel_size=1)
         | parallel
     )
     return SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(
+            kv_connector=kv_connector, kv_role="kv_both"
+        )
+        if kv_connector
+        else None,
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(
                 num_hidden_layers=40,
@@ -908,6 +913,31 @@ def test_off_without_the_flag(monkeypatch):
     assert (
         md.MonoDecodeLayer.create(_decoder_layer(), _config(monokernel=False)) is None
     )
+
+
+@pytest.mark.parametrize(
+    "connector",
+    [
+        "NixlConnector",
+        "NixlPushConnector",
+        "OffloadingConnector",
+        "SimpleCPUOffloadConnector",
+    ],
+)
+def test_opt_in_takes_step_level_kv_connectors(monkeypatch, connector):
+    """A connector that transfers KV between steps keeps working: the whole-layer
+    kernels skip only attention's per-layer KV hooks."""
+    _deployment(monkeypatch)
+    assert md.MonoDecodeLayer.create(_decoder_layer(), _config(kv_connector=connector))
+
+
+def test_opt_in_with_a_layerwise_kv_connector_raises(monkeypatch):
+    """The whole-layer kernels never call wait_for_layer_load or save_kv_layer, so
+    a connector that needs them is an error, not lost or stale KV."""
+    _deployment(monkeypatch)
+    config = _config(kv_connector="ExampleConnector")
+    with pytest.raises(ValueError, match="KV connector ExampleConnector requires"):
+        md.MonoDecodeLayer.create(_decoder_layer(), config)
 
 
 @pytest.mark.parametrize("on", [True, False])
