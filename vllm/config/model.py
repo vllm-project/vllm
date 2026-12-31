@@ -513,6 +513,13 @@ class ModelConfig:
     The offline `LLM` entrypoint uses the synchronous renderer path and
     processes prompts (including multimodal preprocessing) serially, so
     this setting has no effect there (the offline default is 1)."""
+    renderer_prefix_token_cache_tokens: int = Field(default=32 << 20, ge=0)
+    """Token ids that the renderer's prefix token cache keeps across requests,
+    4 bytes each (the default, 32Mi tokens, is 128 MiB). A long multi-turn chat
+    prompt then reuses the ids of the previous turn it extends and encodes only
+    the rest, with ids equal to a whole encode. The `hf` and DeepSeek-V4.1
+    renderers use it for fast tokenizers whose added tokens match the raw text
+    and for prompts of at least 16384 characters. 0 turns the cache off."""
 
     # Pooler config
     pooler_config: PoolerConfig | None = None
@@ -565,6 +572,7 @@ class ModelConfig:
             "tokenizer",
             "tokenizer_mode",
             "renderer_num_workers",
+            "renderer_prefix_token_cache_tokens",
             "seed",
             "hf_config_path",
             "allowed_local_media_path",
