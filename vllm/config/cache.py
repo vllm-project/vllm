@@ -193,6 +193,7 @@ MambaSSMDType = Literal["auto", "float32", "float16", "bfloat16", "int8", "fp8"]
 QUANTIZED_MAMBA_SSM_DTYPES: tuple[str, ...] = ("int8", "fp8")
 """SSM state dtypes stored with an FP32 scale per state row."""
 PrefixCachingHashAlgo = Literal["sha256", "sha256_cbor", "xxhash", "xxhash_cbor"]
+PrefixCachingEvictionPolicy = Literal["lru", "slru"]
 KVOffloadingBackend = Literal["native", "lmcache"]
 
 
@@ -308,6 +309,15 @@ class CacheConfig:
       security risk tolerance against the performance benefits before turning this on.
     - "xxhash_cbor" combines canonical CBOR serialization with xxHash for
       reproducible hashing. Requires the optional `xxhash` package."""
+    prefix_caching_eviction_policy: PrefixCachingEvictionPolicy = "lru"
+    """Eviction policy for automatic prefix caching blocks:
+
+    - "lru" (default): Standard FIFO/LRU eviction over all cached blocks.
+    - "slru": Scan-resistant 2-tier Segmented LRU with a probationary tier for
+      single-use cached blocks and a 75%-capped protected tail for reused
+      prefix blocks. Best for mixed hot-prefix + 1-shot cold-scan workloads
+      (e.g. RAG or tiered KV offloading); keep "lru" for pure multi-turn chat
+      under tight GPU block pressure."""
     prefix_cache_retention_interval: int | None = Field(default=0, ge=0)
     """Token interval between retained sliding-window and Mamba prefix-cache
     checkpoints. `0` retains only semantic checkpoints, including the latest
@@ -484,6 +494,7 @@ class CacheConfig:
             "num_gpu_blocks_override",
             "enable_prefix_caching",
             "prefix_caching_hash_algo",
+            "prefix_caching_eviction_policy",
             "prefix_cache_retention_interval",
             # Prefix-caching implementation detail (doesn't affect compiled graph).
             "prefix_match_unit",

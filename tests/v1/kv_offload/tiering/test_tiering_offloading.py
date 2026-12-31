@@ -6646,28 +6646,60 @@ def test_secondary_lookup_recompute_vs_load_crossover(manager_lock):
         assert manager.lookup(key, med_ctx) == [LookupResult.HIT_PENDING]
         assert sec.calls == 1
 
-        # 3) Dynamic EMA crossover: 300 ms secondary overhead exceeds net
-        # recompute for 4k tokens (4 * (40 - 2) = 152 ms), so skip 4k but
-        # still allow 10k tokens (10 * 38 = 380 ms > 300 ms).
+        # 3) Token-normalized promotion EMA: a 20k-token promotion taking
+        # 354 ms (~17.7 ms / 1k) must NOT cause a subsequent 4k request
+        # (net recompute = 4 * 38 = 152 ms vs est promo = 4 * 17.7 = 70.8 ms)
+        # to skip the tier.
         now = time.monotonic()
+        manager._observe_secondary_promo_latency(0, 0.354, 20000, now)
+        fast_4k_ctx = ReqContext(
+            req_id="fast_4k", num_prompt_tokens=4000, num_computed_tokens=0
+        )
+        manager.on_new_request(fast_4k_ctx)
+        assert manager.lookup(key, fast_4k_ctx) == [LookupResult.HIT_PENDING]
+        assert sec.calls == 2
+
+        # Tiny 64-token tail read (15 ms) is floored at 1k tokens so fixed
+        # open/seek latency cannot extrapolate into an artificially high rate.
+        manager._observe_secondary_promo_latency(0, 0.015, 64, now)
+        fast_4k_2_ctx = ReqContext(
+            req_id="fast_4k_2", num_prompt_tokens=4000, num_computed_tokens=0
+        )
+        manager.on_new_request(fast_4k_2_ctx)
+        assert manager.lookup(key, fast_4k_2_ctx) == [LookupResult.HIT_PENDING]
+        assert sec.calls == 3
+
+        # 4) Fixed lookup overhead + per-token promotion rate crossover:
+        # lookup=200 ms + promo=17.7 ms/1k -> 4k est=270.8 ms > 152 ms (skip),
+        # while 12k est=412.4 ms < 456 ms (allow).
         manager._observe_secondary_lookup_latency(0, 0.200, now)
-        manager._observe_secondary_promo_latency(0, 0.100, now)
+        manager._observe_secondary_promo_latency(0, 0.354, 20000, now)
 
         mid_ctx = ReqContext(
             req_id="mid", num_prompt_tokens=4000, num_computed_tokens=0
         )
         manager.on_new_request(mid_ctx)
         assert manager.lookup(key, mid_ctx) == [LookupResult.MISS]
-        assert sec.calls == 1
+        assert sec.calls == 3
 
         long_ctx = ReqContext(
-            req_id="long", num_prompt_tokens=10000, num_computed_tokens=0
+            req_id="long", num_prompt_tokens=12000, num_computed_tokens=0
         )
         manager.on_new_request(long_ctx)
         assert manager.lookup(key, long_ctx) == [LookupResult.HIT_PENDING]
-        assert sec.calls == 2
+        assert sec.calls == 4
 
-        # 4) After EMA decays during idle, 4k tokens is allowed again.
+        # 5) Congested promotion rate (20k taking 2.5 s -> 125 ms/1k > 38 ms/1k)
+        # skips even long requests until the EMA decays during idle.
+        manager._observe_secondary_promo_latency(0, 2.500, 20000, now)
+        congested_ctx = ReqContext(
+            req_id="congested", num_prompt_tokens=12000, num_computed_tokens=0
+        )
+        manager.on_new_request(congested_ctx)
+        assert manager.lookup(key, congested_ctx) == [LookupResult.MISS]
+        assert sec.calls == 4
+
+        # 6) After EMA decays during idle, 4k tokens is allowed again.
         manager._tier_lookup_updated_at[0] = now - 10.0
         manager._tier_promo_updated_at[0] = now - 10.0
         mid2_ctx = ReqContext(
@@ -6675,16 +6707,16 @@ def test_secondary_lookup_recompute_vs_load_crossover(manager_lock):
         )
         manager.on_new_request(mid2_ctx)
         assert manager.lookup(key, mid2_ctx) == [LookupResult.HIT_PENDING]
-        assert sec.calls == 3
+        assert sec.calls == 5
     finally:
         manager.shutdown()
 
 
 def test_secondary_store_paused_during_active_promotions(manager_lock):
-    """Best-effort cascade stores to a secondary tier pause while promotions
-    are active or within secondary_store_pause_after_read_s, and resume once
-    the read window expires."""
-    primary = CPUPrimaryTierOffloadingManager(num_chunks=8, mmap_region=None)
+    """Best-effort cascade stores defer while promotions are active or within
+    secondary_store_pause_after_read_s, retry once reads clear, and flush via
+    the 2x anti-starvation cap under steady continuous reads."""
+    primary = CPUPrimaryTierOffloadingManager(num_chunks=16, mmap_region=None)
     spec = TieringOffloadingSpec(
         make_offloading_config(
             extra_config={
@@ -6695,42 +6727,239 @@ def test_secondary_store_paused_during_active_promotions(manager_lock):
     )
     assert spec.secondary_store_pause_after_read_s == 2.0
     parent_ctx = _parent_ctx(primary.get_kv_memoryview(), manager_lock)
-    sec = MetricsSecondaryTierManager(spec, parent_ctx, "disk")
+
+    class TrackingSecondary(MetricsSecondaryTierManager):
+        def __init__(self):
+            super().__init__(spec, parent_ctx, "disk")
+            self.finished_req_ids: list[str] = []
+
+        def on_request_finished(self, req_context: ReqContext) -> None:
+            self.finished_req_ids.append(req_context.req_id)
+
+    sec = TrackingSecondary()
     manager = TieringOffloadingManager(
         lock=manager_lock,
         primary_tier=primary,
         secondary_tiers=[sec],
         secondary_store_pause_after_read_s=2.0,
+        group_tokens_per_chunk=(1024,),
     )
     try:
-        # 1) Cold-only seeding (no promotions yet): stores proceed normally.
-        assert manager._should_store_to_tier(sec, 2) is True
+        # 1) Cold-only seeding (no promotions yet): stores submit immediately.
+        k_cold = to_keys([10])
+        cold_ctx = ReqContext(req_id="cold0")
+        manager.on_new_request(cold_ctx)
+        assert (
+            manager.prepare_store(
+                k_cold, [1024], cold_ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
+            is not None
+        )
+        manager.complete_store(
+            k_cold, [1024], cold_ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+        )
+        assert len(sec.submitted_stores) == 1
+        sec.finished_jobs.append(
+            JobResult(job_id=sec.submitted_stores[0].job_id, success=True)
+        )
+        manager._process_finished_jobs()
+        manager.on_request_finished(cold_ctx)
 
-        # 2) Active promotion queued/in-flight pauses cascade stores.
+        # 2) Active promotion defers new cascade stores instead of dropping them.
         k_read = to_keys([1])
         sec.lookup_result = LookupResult.HIT
-        read_ctx = ReqContext(req_id="reader")
+        read_ctx = ReqContext(req_id="reader1")
         manager.on_new_request(read_ctx)
         assert manager.lookup(k_read, read_ctx) == [LookupResult.HIT_PENDING]
-        assert manager.commit_hits(k_read, [16], read_ctx) is not None
-        assert manager._should_store_to_tier(sec, 2) is False
+        assert manager.commit_hits(k_read, [1024], read_ctx) is not None
 
-        # Flush pending load -> promotion job in flight -> still paused.
         manager.on_schedule_end(ScheduleEndContext((), (), ()))
         assert len(sec.submitted_loads) == 1
         assert manager._tier_active_promotions[0] == 1
-        assert manager._should_store_to_tier(sec, 2) is False
 
-        # 3) Promotion finishes -> still paused during the 2.0s holdoff window.
+        # Complete a GPU->CPU store during active promotion: must defer, not drop.
+        k_def = to_keys([20])
+        def_ctx = ReqContext(req_id="writer_deferred")
+        manager.on_new_request(def_ctx)
+        assert (
+            manager.prepare_store(
+                k_def, [1024], def_ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
+            is not None
+        )
+        manager.complete_store(
+            k_def, [1024], def_ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+        )
+        assert len(sec.submitted_stores) == 1
+        assert "writer_deferred" in manager._paused_cascades[0]
+        assert manager.has_pending_work() is True
+
+        # Finishing the writer holds off tier.on_request_finished until retry.
+        manager.on_request_finished(def_ctx)
+        assert "writer_deferred" not in sec.finished_req_ids
+
+        # 3) Promotion completes -> still paused during the 2.0s holdoff window.
         promo_job = sec.submitted_loads[0]
         sec.finished_jobs.append(JobResult(job_id=promo_job.job_id, success=True))
         manager._process_finished_jobs()
         assert manager._tier_active_promotions[0] == 0
-        assert manager._should_store_to_tier(sec, 2) is False
+        manager.on_schedule_end(ScheduleEndContext((), (), ()))
+        assert len(sec.submitted_stores) == 1
+        assert "writer_deferred" in manager._paused_cascades[0]
 
-        # 4) Once holdoff expires, cascade stores resume automatically.
+        # 4) Once holdoff expires, the deferred cascade retries and submits,
+        # then finalizes the finished request cleanly.
         manager._tier_last_promo_at[0] -= 3.0
-        assert manager._should_store_to_tier(sec, 2) is True
+        manager.on_schedule_end(ScheduleEndContext((), (), ()))
+        assert len(sec.submitted_stores) == 2
+        assert list(sec.submitted_stores[1].keys) == list(k_def)
+        assert not manager._paused_cascades[0]
+        assert "writer_deferred" in sec.finished_req_ids
+        sec.finished_jobs.append(
+            JobResult(job_id=sec.submitted_stores[1].job_id, success=True)
+        )
+        manager._process_finished_jobs()
+
+        # 5) Anti-starvation under steady continuous reads (< holdoff apart):
+        # even while promotions remain active / within holdoff, once the 2x
+        # continuous pause cap elapses (4.0s), deferred stores flush so new
+        # blocks still reach the secondary tier.
+        manager._tier_last_promo_at[0] = time.monotonic()
+        k_steady = to_keys([30])
+        steady_ctx = ReqContext(req_id="writer_steady")
+        manager.on_new_request(steady_ctx)
+        assert (
+            manager.prepare_store(
+                k_steady, [1024], steady_ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
+            is not None
+        )
+        manager.complete_store(
+            k_steady,
+            [1024],
+            steady_ctx,
+            trigger=StoreTrigger.ON_COMPUTE,
+            success=True,
+        )
+        assert len(sec.submitted_stores) == 2
+        assert "writer_steady" in manager._paused_cascades[0]
+
+        # Simulate steady reads keeping _tier_last_promo_at fresh while 4.1s
+        # have elapsed since the first store was paused.
+        assert manager._tier_store_pause_started_at[0] is not None
+        manager._tier_store_pause_started_at[0] -= 4.1
+        manager._tier_last_promo_at[0] = time.monotonic()
+        manager.on_schedule_end(ScheduleEndContext((), (), ()))
+        assert len(sec.submitted_stores) == 3
+        assert list(sec.submitted_stores[2].keys) == list(k_steady)
+        assert not manager._paused_cascades[0]
+        assert manager._tier_store_pause_started_at[0] is None
+    finally:
+        manager.shutdown()
+
+
+def test_promotion_latency_normalization_and_paused_eviction(manager_lock):
+    """_complete_promotion normalizes latency by tokens loaded (without
+    double-counting multi-group keys), and paused cascades cleanly skip keys
+    evicted from primary before flush."""
+    from vllm.v1.kv_offload.base import make_offload_key
+
+    primary = CPUPrimaryTierOffloadingManager(num_chunks=2, mmap_region=None)
+    spec = TieringOffloadingSpec(
+        make_offloading_config(
+            extra_config={
+                "cpu_bytes_to_use": 1 << 20,
+                "recompute_ms_per_1k_tokens": 40.0,
+                "h2d_ms_per_1k_tokens": 2.0,
+                "secondary_latency_ema_alpha": 1.0,
+                "secondary_store_pause_after_read_s": 2.0,
+            }
+        )
+    )
+    parent_ctx = _parent_ctx(primary.get_kv_memoryview(), manager_lock)
+    sec = MetricsSecondaryTierManager(spec, parent_ctx, "disk")
+    manager = TieringOffloadingManager(
+        lock=manager_lock,
+        primary_tier=primary,
+        secondary_tiers=[sec],
+        recompute_ms_per_1k_tokens=40.0,
+        h2d_ms_per_1k_tokens=2.0,
+        secondary_latency_ema_alpha=1.0,
+        secondary_store_pause_after_read_s=2.0,
+        # Two KV cache groups each covering 10,000 tokens per chunk.
+        group_tokens_per_chunk=(10000, 10000),
+    )
+    try:
+        # Promote 1 chunk for group 0 + 1 chunk for group 1 (same 10k prompt
+        # span) taking 200 ms -> normalized rate must be 20 ms/1k (NOT 10 ms/1k).
+        k_g0 = make_offload_key(b"blk0", 0)
+        k_g1 = make_offload_key(b"blk0", 1)
+        sec.lookup_result = LookupResult.HIT
+        rctx = ReqContext(req_id="promo_multi")
+        manager.on_new_request(rctx)
+        assert manager.lookup([k_g0, k_g1], rctx) == [
+            LookupResult.HIT_PENDING,
+            LookupResult.HIT_PENDING,
+        ]
+        assert manager.commit_hits([k_g0, k_g1], [10000, 10000], rctx) is not None
+        manager.on_schedule_end(ScheduleEndContext((), (), ()))
+        promo_job = sec.submitted_loads[0]
+        # Materialize the job and finish it with an explicit 200 ms duration.
+        assert promo_job.materialize() is True
+        sec.finished_jobs.append(
+            JobResult(
+                job_id=promo_job.job_id,
+                success=True,
+                finished_at=promo_job.submit_time + 0.200,
+            )
+        )
+        manager._process_finished_jobs()
+        assert manager._tier_promo_s_per_1k_ema[0] == pytest.approx(0.020, rel=1e-3)
+        manager.on_request_finished(rctx)
+
+        # Now pause a cascade store during the holdoff window, then evict its
+        # key from the 2-chunk primary tier before the holdoff expires.
+        k_evict = to_keys([100])
+        w1 = ReqContext(req_id="w_evict")
+        manager.on_new_request(w1)
+        assert (
+            manager.prepare_store(k_evict, [10000], w1, trigger=StoreTrigger.ON_COMPUTE)
+            is not None
+        )
+        manager.complete_store(
+            k_evict, [10000], w1, trigger=StoreTrigger.ON_COMPUTE, success=True
+        )
+        assert "w_evict" in manager._paused_cascades[0]
+        manager.on_request_finished(w1)
+        assert "w_evict" in manager._req_state
+
+        # Fill primary tier (capacity=2) with two newer chunks so k_evict is evicted.
+        for idx in (101, 102):
+            w = ReqContext(req_id=f"fill_{idx}")
+            manager.on_new_request(w)
+            k_fill = to_keys([idx])
+            assert (
+                manager.prepare_store(
+                    k_fill, [10000], w, trigger=StoreTrigger.ON_COMPUTE
+                )
+                is not None
+            )
+            manager.complete_store(
+                k_fill, [10000], w, trigger=StoreTrigger.ON_COMPUTE, success=True
+            )
+            manager.on_request_finished(w)
+        assert primary.lookup(k_evict, w1) == [LookupResult.MISS]
+
+        # Expire holdoff and flush: w_evict's evicted key is skipped cleanly
+        # while the still-resident fill chunks store and w_evict finalizes.
+        manager._tier_last_promo_at[0] -= 3.0
+        manager.on_schedule_end(ScheduleEndContext((), (), ()))
+        assert "w_evict" not in manager._req_state
+        assert not manager._paused_cascades[0]
+        stored_keys = [k for job in sec.submitted_stores for k in job.keys]
+        assert k_evict[0] not in stored_keys
+        assert to_keys([101])[0] in stored_keys
+        assert to_keys([102])[0] in stored_keys
     finally:
         manager.shutdown()
 

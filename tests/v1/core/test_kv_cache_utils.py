@@ -1177,11 +1177,38 @@ def test_free_kv_cache_block_queue_probationary_and_protected_cap():
 
 
 def test_block_pool_scan_resistant_slru_eviction():
-    """Reused prefix blocks survive 1-shot cold scans in BlockPool."""
+    """Opt-in SLRU protects reused prefixes from 1-shot cold scans while
+    default LRU preserves standard FIFO eviction order."""
     from vllm.v1.core.block_pool import BlockPool
 
-    # 10 blocks total: block 0 is null, 9 usable blocks.
-    pool = BlockPool(num_gpu_blocks=10, enable_caching=True, hash_block_size=16)
+    # Default policy is standard LRU: freeing hot blocks then a 7-block cold
+    # scan evicts the older hot blocks first.
+    lru_pool = BlockPool(num_gpu_blocks=10, enable_caching=True, hash_block_size=16)
+    assert lru_pool.eviction_policy == "lru"
+    lru_hot = lru_pool.get_new_blocks(2)
+    for i, blk in enumerate(lru_hot):
+        blk.set_block_hash(
+            make_block_hash_with_group_id(BlockHash(f"lhot{i}".encode()), 0)
+        )
+    lru_pool.free_blocks(lru_hot)
+    lru_pool.touch(lru_hot)
+    lru_pool.free_blocks(lru_hot)
+    lru_cold = lru_pool.get_new_blocks(7)
+    for i, blk in enumerate(lru_cold):
+        blk.set_block_hash(
+            make_block_hash_with_group_id(BlockHash(f"lcold{i}".encode()), 0)
+        )
+    lru_pool.free_blocks(lru_cold)
+    lru_evicted = lru_pool.get_new_blocks(2)
+    assert [b.block_id for b in lru_evicted] == [b.block_id for b in lru_hot]
+
+    # Opt-in SLRU: 10 blocks total (block 0 is null, 9 usable blocks).
+    pool = BlockPool(
+        num_gpu_blocks=10,
+        enable_caching=True,
+        hash_block_size=16,
+        eviction_policy="slru",
+    )
 
     hot = pool.get_new_blocks(2)
     for i, blk in enumerate(hot):

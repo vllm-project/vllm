@@ -50,6 +50,7 @@ from vllm.v1.kv_offload.base import (
     StepEndContext,
     StepResult,
     StoreTrigger,
+    get_offload_group_idx,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager, key_positions
@@ -92,6 +93,11 @@ _TIER_POLL_BACKOFF_S = 1.0
 _TIER_POLL_ERROR_LOG_INTERVAL_S = 30.0
 # How long shutdown() waits for the thread to finish its round.
 _TIER_POLL_JOIN_TIMEOUT_S = 5.0
+# Bounded per-tier queue of requests with read-paused cascade stores awaiting retry.
+_MAX_PAUSED_CASCADES_PER_TIER = 64
+# Anti-starvation cap: maximum continuous store pause as a multiple of
+# secondary_store_pause_after_read_s before paused cascades flush under steady reads.
+_SECONDARY_STORE_MAX_PAUSE_FACTOR = 2.0
 
 
 @dataclass(slots=True)
@@ -506,6 +512,7 @@ class TieringOffloadingManager(OffloadingManager):
         secondary_latency_ema_alpha: float = 0.25,
         secondary_latency_decay_s: float = 5.0,
         secondary_store_pause_after_read_s: float = 0.0,
+        group_tokens_per_chunk: Sequence[int] = (),
     ):
         """Initialize the TieringOffloadingManager.
 
@@ -532,14 +539,18 @@ class TieringOffloadingManager(OffloadingManager):
             h2d_ms_per_1k_tokens: Estimated CPU-to-GPU H2D copy time in
                 milliseconds per 1k tokens subtracted from recompute savings.
             secondary_latency_ema_alpha: Smoothing factor for per-tier lookup
-                and promotion latency EMAs.
+                and token-normalized promotion latency EMAs.
             secondary_latency_decay_s: Exponential decay constant in seconds
                 for per-tier latency EMAs when a tier goes idle.
-            secondary_store_pause_after_read_s: When positive, pause
+            secondary_store_pause_after_read_s: When positive, defer
                 best-effort cascade stores to a secondary tier while promotion
                 reads are active on that tier and for this many seconds after
-                the last promotion completes. Zero disables read-priority
+                the last promotion completes, retrying once reads clear or
+                after a 2x anti-starvation cap. Zero disables read-priority
                 store pausing.
+            group_tokens_per_chunk: Tokens represented by one offload chunk for
+                each KV cache group index, used to normalize promotion latency
+                EMAs by tokens loaded.
 
         """
         # Guards this manager and every tier it composes, the primary tier
@@ -626,9 +637,12 @@ class TieringOffloadingManager(OffloadingManager):
             1.0, max(0.01, float(secondary_latency_ema_alpha))
         )
         self._latency_decay_s = max(0.5, float(secondary_latency_decay_s))
+        self._group_tokens_per_chunk: tuple[int, ...] = tuple(
+            max(0, int(t)) for t in group_tokens_per_chunk
+        )
         n_sec = len(self.secondary_tiers)
         self._tier_lookup_ema_s: list[float] = [0.0] * n_sec
-        self._tier_promo_ema_s: list[float] = [0.0] * n_sec
+        self._tier_promo_s_per_1k_ema: list[float] = [0.0] * n_sec
         self._tier_lookup_updated_at: list[float] = [0.0] * n_sec
         self._tier_promo_updated_at: list[float] = [0.0] * n_sec
         self._secondary_store_pause_after_read_s = max(
@@ -636,6 +650,12 @@ class TieringOffloadingManager(OffloadingManager):
         )
         self._tier_active_promotions: list[int] = [0] * n_sec
         self._tier_last_promo_at: list[float] = [0.0] * n_sec
+        self._tier_store_pause_started_at: list[float | None] = [None] * n_sec
+        # Per-tier FIFO map req_id -> {key: position_or_None} for cascades
+        # paused by read-priority gating (holds no primary pins).
+        self._paused_cascades: list[dict[str, dict[OffloadKey, int | None]]] = [
+            {} for _ in range(n_sec)
+        ]
         self._tier_poll_stop = threading.Event()
         self._tier_poll_thread: threading.Thread | None = None
         self._start_tier_poll_thread()
@@ -918,8 +938,19 @@ class TieringOffloadingManager(OffloadingManager):
 
         if successful_keys:
             now = time.monotonic()
+            finished_at = (
+                completed_job.finished_at
+                if completed_job.finished_at is not None
+                else now
+            )
+            promoted_tokens = self._estimate_promoted_tokens(
+                transfer_job, successful_keys
+            )
             self._observe_secondary_promo_latency(
-                job_metadata.tier_idx, now - transfer_job.submit_time, now
+                job_metadata.tier_idx,
+                finished_at - transfer_job.submit_time,
+                promoted_tokens,
+                now,
             )
             self.primary_tier.complete_write(
                 successful_keys,
@@ -1036,16 +1067,117 @@ class TieringOffloadingManager(OffloadingManager):
                 tier_idx, len(deferred.chunk_ids), now - deferred.deferred_at
             )
 
-    def _is_secondary_read_active(self, tier_idx: int) -> bool:
+    def _is_secondary_read_active(
+        self, tier_idx: int, now: float | None = None
+    ) -> bool:
         if self._tier_active_promotions[tier_idx] > 0:
             return True
         if self._pending_load_submissions.get(tier_idx):
             return True
         last_at = self._tier_last_promo_at[tier_idx]
-        return (
-            last_at > 0.0
-            and (time.monotonic() - last_at) < self._secondary_store_pause_after_read_s
+        if last_at <= 0.0:
+            return False
+        if now is None:
+            now = time.monotonic()
+        return (now - last_at) < self._secondary_store_pause_after_read_s
+
+    def _is_secondary_store_starved(self, tier_idx: int, now: float) -> bool:
+        started_at = self._tier_store_pause_started_at[tier_idx]
+        if started_at is None or self._secondary_store_pause_after_read_s <= 0.0:
+            return False
+        max_pause_s = (
+            self._secondary_store_pause_after_read_s * _SECONDARY_STORE_MAX_PAUSE_FACTOR
         )
+        return (now - started_at) >= max_pause_s
+
+    def _park_paused_cascade(
+        self,
+        tier_idx: int,
+        keys: Collection[OffloadKey],
+        positions: Mapping[OffloadKey, int],
+        req_context: ReqContext,
+        now: float,
+    ) -> None:
+        queue = self._paused_cascades[tier_idx]
+        req_id = req_context.req_id
+        entry = queue.get(req_id)
+        if entry is None:
+            while len(queue) >= _MAX_PAUSED_CASCADES_PER_TIER:
+                oldest_req_id = next(iter(queue))
+                del queue[oldest_req_id]
+                if oldest_req_id in self._req_state:
+                    self._maybe_finalize_request(oldest_req_id)
+            entry = {}
+            queue[req_id] = entry
+        for key in keys:
+            pos = positions.get(key)
+            if key not in entry or pos is not None:
+                entry[key] = pos
+        if self._tier_store_pause_started_at[tier_idx] is None:
+            self._tier_store_pause_started_at[tier_idx] = now
+
+    def _flush_paused_cascades_for_tier(self, tier_idx: int) -> None:
+        self._tier_store_pause_started_at[tier_idx] = None
+        queue = self._paused_cascades[tier_idx]
+        if not queue:
+            return
+        tier = self.secondary_tiers[tier_idx]
+        entries = list(queue.items())
+        queue.clear()
+        for req_id, key_pos in entries:
+            state = self._req_state.get(req_id)
+            if state is None:
+                continue
+            keys = list(key_pos)
+            ready_keys = [
+                key
+                for key, res in zip(
+                    keys, self.primary_tier.lookup(keys, state.req_context)
+                )
+                if res is LookupResult.HIT
+            ]
+            if ready_keys and self._should_store_to_tier(tier, len(ready_keys)):
+                positions = {k: p for k, p in key_pos.items() if p is not None}
+                self._store_to_tier(tier_idx, ready_keys, positions, state.req_context)
+            self._maybe_finalize_request(req_id)
+
+    def _flush_paused_cascades(self) -> None:
+        if self._secondary_store_pause_after_read_s <= 0.0:
+            return
+        now = time.monotonic()
+        for tier_idx, queue in enumerate(self._paused_cascades):
+            read_active = self._is_secondary_read_active(tier_idx, now)
+            if not read_active or (
+                queue and self._is_secondary_store_starved(tier_idx, now)
+            ):
+                self._flush_paused_cascades_for_tier(tier_idx)
+
+    def _cascade_to_tier(
+        self,
+        tier_idx: int,
+        keys: Sequence[OffloadKey],
+        positions: Mapping[OffloadKey, int],
+        req_context: ReqContext,
+    ) -> None:
+        tier = self.secondary_tiers[tier_idx]
+        if not tier.access_mode.can_write:
+            return
+        if self._secondary_store_pause_after_read_s > 0.0:
+            now = time.monotonic()
+            if self._is_secondary_read_active(tier_idx, now):
+                if self._is_secondary_store_starved(tier_idx, now):
+                    # Anti-starvation cap elapsed under steady reads: flush
+                    # deferred cascades and allow this batch through.
+                    self._flush_paused_cascades_for_tier(tier_idx)
+                else:
+                    self._park_paused_cascade(
+                        tier_idx, keys, positions, req_context, now
+                    )
+                    return
+            else:
+                self._flush_paused_cascades_for_tier(tier_idx)
+        if self._should_store_to_tier(tier, len(keys)):
+            self._store_to_tier(tier_idx, keys, positions, req_context)
 
     def _should_store_to_tier(
         self, tier: SecondaryTierManager, num_blocks: int
@@ -1055,10 +1187,6 @@ class TieringOffloadingManager(OffloadingManager):
         # never complete.
         if not tier.access_mode.can_write:
             return False
-        if self._secondary_store_pause_after_read_s > 0.0:
-            tier_idx = self._tier_index[tier]
-            if self._is_secondary_read_active(tier_idx):
-                return False
         detector = tier.bp_detector
         if detector is None:
             return True
@@ -1244,19 +1372,67 @@ class TieringOffloadingManager(OffloadingManager):
         )
         self._tier_lookup_updated_at[tier_idx] = now
 
+    def _estimate_promoted_tokens(
+        self,
+        transfer_job: TieringTransferJob,
+        keys: Collection[OffloadKey],
+    ) -> int:
+        if not keys:
+            return 0
+        if self._group_tokens_per_chunk:
+            counts: dict[int, int] = {}
+            for key in keys:
+                gidx = get_offload_group_idx(key)
+                if gidx < len(self._group_tokens_per_chunk):
+                    counts[gidx] = counts.get(gidx, 0) + 1
+            if counts:
+                return max(
+                    count * self._group_tokens_per_chunk[gidx]
+                    for gidx, count in counts.items()
+                )
+        pos_vals = sorted(
+            {
+                pos
+                for key in keys
+                if (pos := transfer_job.positions.get(key)) is not None and pos > 0
+            }
+        )
+        if len(pos_vals) >= 2:
+            min_step = min(b - a for a, b in zip(pos_vals, pos_vals[1:]))
+            return (pos_vals[-1] - pos_vals[0]) + min(pos_vals[0], min_step)
+        if len(pos_vals) == 1:
+            num_comp = transfer_job.req_context.num_computed_tokens or 0
+            if pos_vals[0] > num_comp:
+                return pos_vals[0] - num_comp
+            return pos_vals[0]
+        num_prompt = transfer_job.req_context.num_prompt_tokens
+        num_comp = transfer_job.req_context.num_computed_tokens
+        if num_prompt is not None and num_comp is not None:
+            return max(0, num_prompt - num_comp)
+        return 0
+
     def _observe_secondary_promo_latency(
-        self, tier_idx: int, elapsed_s: float, now: float
+        self,
+        tier_idx: int,
+        elapsed_s: float,
+        num_tokens: int,
+        now: float,
     ) -> None:
-        if elapsed_s < 0.0:
+        if elapsed_s < 0.0 or num_tokens <= 0:
             return
+        # Normalize promotion duration by tokens loaded (s per 1k tokens),
+        # flooring the denominator at 1k tokens so tiny tail-chunk promotions
+        # dominated by fixed seek/open latency do not extrapolate into
+        # artificially huge per-1k rates.
+        rate_s_per_1k = elapsed_s / max(1.0, num_tokens / 1000.0)
         prev = self._decayed_ema(
-            self._tier_promo_ema_s[tier_idx],
+            self._tier_promo_s_per_1k_ema[tier_idx],
             self._tier_promo_updated_at[tier_idx],
             now,
         )
         a = self._latency_ema_alpha
-        self._tier_promo_ema_s[tier_idx] = (
-            elapsed_s if prev == 0.0 else (1.0 - a) * prev + a * elapsed_s
+        self._tier_promo_s_per_1k_ema[tier_idx] = (
+            rate_s_per_1k if prev == 0.0 else (1.0 - a) * prev + a * rate_s_per_1k
         )
         self._tier_promo_updated_at[tier_idx] = now
 
@@ -1294,12 +1470,12 @@ class TieringOffloadingManager(OffloadingManager):
                 self._tier_lookup_updated_at[tier_idx],
                 now,
             )
-            est_promo = self._decayed_ema(
-                self._tier_promo_ema_s[tier_idx],
+            est_promo_s_per_1k = self._decayed_ema(
+                self._tier_promo_s_per_1k_ema[tier_idx],
                 self._tier_promo_updated_at[tier_idx],
                 now,
             )
-            est_load_overhead_s = est_lookup + est_promo
+            est_load_overhead_s = est_lookup + (rem / 1000.0) * est_promo_s_per_1k
             net_recomp_s = (
                 (rem / 1000.0)
                 * (self._recompute_ms_per_1k_tokens - self._h2d_ms_per_1k_tokens)
@@ -2188,9 +2364,7 @@ class TieringOffloadingManager(OffloadingManager):
             return
 
         for tier_idx in request_level_tiers:
-            tier = self.secondary_tiers[tier_idx]
-            if self._should_store_to_tier(tier, len(ready_keys)):
-                self._store_to_tier(tier_idx, ready_keys, positions, req_context)
+            self._cascade_to_tier(tier_idx, ready_keys, positions, req_context)
 
     def _flush_pending_cascades(self) -> None:
         """Retry request-level cascades parked on an in-flight primary write.
@@ -2279,11 +2453,11 @@ class TieringOffloadingManager(OffloadingManager):
                     or tier_idx not in state.request_level_tiers
                 ):
                     continue
-                if not self._should_store_to_tier(tier, len(stored)):
+                if not tier.access_mode.can_write:
                     continue
                 if position_of is None:
                     position_of = key_positions(keys, positions)
-                self._store_to_tier(tier_idx, stored, position_of, req_context)
+                self._cascade_to_tier(tier_idx, stored, position_of, req_context)
 
         # Note: The async transfers are now in flight. Their completion is
         # tracked via get_finished_jobs() / _maybe_process_finished_jobs().
@@ -2474,6 +2648,8 @@ class TieringOffloadingManager(OffloadingManager):
             return
         if state.pending_cascade_keys:
             return
+        if any(req_id in queue for queue in self._paused_cascades):
+            return
 
         for tier_idx, tier in enumerate(self.secondary_tiers):
             if tier_idx == exclude_tier_idx:
@@ -2560,6 +2736,7 @@ class TieringOffloadingManager(OffloadingManager):
         # safe: _maybe_finalize_request() holds off while pending_cascade_keys is
         # non-empty, so nothing finalizes early and the list still drains.
         self._flush_pending_cascades()
+        self._flush_paused_cascades()
         self.primary_tier.on_schedule_end(context)
         for tier in self.secondary_tiers:
             tier.on_schedule_end(context)
@@ -2586,13 +2763,16 @@ class TieringOffloadingManager(OffloadingManager):
             if thread is None or not thread.is_alive() or len(self.secondary_tiers) > 1:
                 return True
             # Promotions emit stored events; see StepResult.pending.
-            return any(
-                state.pending_cascade_keys for state in self._req_state.values()
-            ) or any(job.transfer_job.is_promotion for job in self._jobs.values())
+            return (
+                any(state.pending_cascade_keys for state in self._req_state.values())
+                or any(self._paused_cascades)
+                or any(job.transfer_job.is_promotion for job in self._jobs.values())
+            )
         return (
             bool(self._jobs)
             or bool(self._deferred_releases)
             or any(state.pending_cascade_keys for state in self._req_state.values())
+            or any(self._paused_cascades)
             or any(tier.has_pending_work() for tier in self.secondary_tiers)
         )
 
@@ -2662,6 +2842,8 @@ class TieringOffloadingManager(OffloadingManager):
         self._promotion_failed_requests.clear()
         self._metrics.assert_idle()
 
+        for queue in self._paused_cascades:
+            queue.clear()
         finished_req_ids = []
         for req_id, state in self._req_state.items():
             state.pending_primary_store_keys = 0
@@ -2686,6 +2868,7 @@ class TieringOffloadingManager(OffloadingManager):
         for i in range(len(self._tier_active_promotions)):
             self._tier_active_promotions[i] = 0
             self._tier_last_promo_at[i] = 0.0
+            self._tier_store_pause_started_at[i] = None
 
     @override
     def on_reset_flushed(

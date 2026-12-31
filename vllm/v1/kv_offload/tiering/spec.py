@@ -23,12 +23,14 @@ Configuration via kv_connector_extra_config:
   - h2d_ms_per_1k_tokens: (optional) Estimated CPU->GPU H2D copy cost in ms per
     1k tokens subtracted from recompute savings (default: 1.2)
   - secondary_latency_ema_alpha: (optional) EMA smoothing factor for live
-    secondary lookup and promotion latency tracking (default: 0.25)
+    secondary lookup latency and token-normalized promotion latency tracking
+    (default: 0.25)
   - secondary_latency_decay_s: (optional) Exponential decay time constant in
     seconds for secondary latency EMAs during idle periods (default: 5.0)
-  - secondary_store_pause_after_read_s: (optional) Seconds to pause best-effort
+  - secondary_store_pause_after_read_s: (optional) Seconds to defer best-effort
     secondary-tier cascade stores during and after active promotion reads on
-    that tier (default: 0.0, disabled)
+    that tier; deferred cascades retry once the read window clears or after a
+    2x anti-starvation cap under steady reads (default: 0.0, disabled)
   - secondary_tiers: (optional) List of secondary tier configurations
     Each secondary tier config is a dict with:
       - type: (required) Type of secondary tier (e.g., "example", "fs",
@@ -595,6 +597,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     secondary_latency_decay_s=self.secondary_latency_decay_s,
                     secondary_store_pause_after_read_s=(
                         self.secondary_store_pause_after_read_s
+                    ),
+                    group_tokens_per_chunk=tuple(
+                        tpb * self.blocks_per_chunk for tpb in self.tokens_per_block
                     ),
                 )
                 self._manager = tiering_manager
