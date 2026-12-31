@@ -307,7 +307,7 @@ class PCPManager:
         for rank, segments in enumerate(segments_by_rank):
             start = rank * padded_num_tokens
             token_ids = segment_token_ids(segments, query_start_loc_np)
-            if route_padding and num_global_tokens > 0:
+            if route_padding:
                 source_ids = (
                     token_ids
                     if len(token_ids) > 0
@@ -360,7 +360,7 @@ class PCPManager:
         overhead = max(2 * pcp_size - 1, per_req_decode)
         if self.dcp_world_size > 1:
             overhead = max(overhead, (pcp_size - 1) * (2 * pcp_size - 1) ** 2)
-        extra = max(0, decode_overhead - overhead) if num_reqs > 0 else 0
+        extra = max(0, decode_overhead - overhead)
         return min(
             num_tokens,
             (num_tokens + num_reqs * overhead + extra) // pcp_size,
@@ -547,15 +547,11 @@ class PCPManager:
                 is_padding, 0
             )
         if self._moe_is_padding is not None:
-            if route_padding:
-                size = self.pcp_world_size * num_local_tokens_padded
-                is_padding = self._moe_is_padding[:size].fill_(False)
-            else:
-                rows = np.arange(num_local_tokens_padded)
-                gathered = rows >= np.array(per_rank_num_tokens)[:, None]
-                is_padding = async_tensor_h2d(
-                    gathered.ravel(), out=self._moe_is_padding[: gathered.size]
-                )
+            rows = np.arange(num_local_tokens_padded)
+            gathered = rows >= np.array(per_rank_num_tokens)[:, None]
+            is_padding = async_tensor_h2d(
+                gathered.ravel(), out=self._moe_is_padding[: gathered.size]
+            )
 
         local_prefill_len_np = global_batch.prefill_len_np[
             local_to_global_batch_req_idx_np
