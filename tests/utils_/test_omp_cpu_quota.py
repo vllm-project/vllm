@@ -104,6 +104,16 @@ def test_autobind_unlimited_quota_unchanged(monkeypatch):
     assert manager.reserved_cpu_list == [15]
 
 
+def test_autobind_unlimited_quota_unchanged_with_api_servers(monkeypatch):
+    # `--api-server-count 2` without DP: one engine, and no quota to share.
+    _mock_cgroup_v2(monkeypatch, "max 100000", num_cpus=16)
+    manager = _make_manager(
+        monkeypatch, num_nodes=1, cpus_per_node=16, world_size=1, dp_size=2
+    )
+
+    assert manager.cpu_lists == [list(range(15))]
+
+
 def test_autobind_quota_split_evenly_across_ranks(monkeypatch):
     # 5.5 CPUs over two NUMA nodes: 3 + 2 threads.
     _mock_cgroup_v2(monkeypatch, "550000 100000", num_cpus=16)

@@ -15,7 +15,7 @@ from vllm import envs
 from vllm.logger import init_logger
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.utils.cpu_resource_utils import LogicalCPUInfo
-from vllm.utils.torch_utils import available_cpu_count
+from vllm.utils.torch_utils import _cgroup_cpu_limit, available_cpu_count
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -319,8 +319,12 @@ class OMPProcessManager:
         selected core and get throttled.
 
         The quota is shared by the API processes on this node and split
-        evenly across ranks, keeping at least one thread per rank.
+        evenly across ranks, keeping at least one thread per rank. Without a
+        quota the lists are returned unchanged.
         """
+        if _cgroup_cpu_limit() is None:
+            return cpu_lists_of_ranks
+
         num_ranks = len(cpu_lists_of_ranks)
         num_threads = sum(len(cpus) for cpus in cpu_lists_of_ranks)
         budget = available_cpu_count() // max(1, self.internal_dp_size)
