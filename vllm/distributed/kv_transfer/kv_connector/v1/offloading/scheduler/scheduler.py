@@ -707,41 +707,22 @@ class OffloadingConnectorScheduler(OffloadingParent):
         *,
         probe: _LookupProbe,
     ) -> None:
-        """Probe the miss test and the full-hit guess.
-
-        Stops early if the first uncomputed full-attention chunk missed: the
-        complete-chunk prefix is then zero, and the cached miss makes the scan
-        stop there without another manager call.
-        """
+        """Probe the attention prefix and the windows at its likely end."""
+        if not self._lookup_groups:
+            return
         max_hit_size_tokens = self._initial_max_hit_size_tokens(
             req_status, max_num_new_tokens
         )
-        if not self._lookup_groups:
-            return
+        first_group = self._lookup_groups[0]
+        first_scan = self._group_scan_slice(
+            req_status, first_group, max_hit_size_tokens
+        )
+        first_keys = first_scan.keys
+        group_cap = first_scan.max_hit_size_tokens
 
-        def scan_groups(cap: int) -> dict[int, _GroupScan]:
-            return {
-                group_idx: self._group_scan_slice(req_status, group_idx, cap)
-                for group_idx in self._lookup_groups
-            }
-
-        scans = scan_groups(max_hit_size_tokens)
-        # The walk skips groups with no whole chunk left, and it sees the
-        # first group first: nothing below it is reachable. Sliding-only models
-        # reach the tail windows in the guess, so they still need this test.
-        first_keys = scans[self._lookup_groups[0]].keys
-        if not first_keys:
-            return
-        group_cap = scans[self._lookup_groups[0]].max_hit_size_tokens
-
-        # Miss test: a miss on the first uncomputed full-attention chunk settles
-        # the complete prefix. The slice is sampled geometrically, so a short
-        # hit costs a few probes instead of a whole-slice guess. Sliding-only
-        # models have no such sentinel: their last run can sit anywhere, so
-        # their tail windows are the first guess below.
-        if self._full_attention_groups:
-            first_config = self.config.kv_group_configs[self._lookup_groups[0]]
-            first_scan = scans[self._lookup_groups[0]]
+        # Sample geometrically so a short hit costs only a few probes.
+        stop_idx = len(first_keys)
+        if self._full_attention_groups and first_keys:
             samples = _probe_samples(len(first_keys))
             _ensure_results(
                 self.manager,
@@ -750,19 +731,25 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 req_context,
                 record_sync=probe.scheduling,
             )
-            if results[first_keys[0]] is LookupResult.MISS:
+            for i in samples:
+                if results[first_keys[i]] is LookupResult.MISS:
+                    stop_idx = i
+                    break
+
+        if stop_idx == 0:
+            # GPU attention can cover a prefix even if the tier adds no chunks.
+            max_hit_size_tokens = min(group_cap, req_status.local_attention_tokens)
+            if max_hit_size_tokens <= req_status.num_locally_computed_tokens:
                 return
-            stop_idx = next(
-                (i for i in samples if results[first_keys[i]] is LookupResult.MISS),
-                len(first_keys),
-            )
+        elif self._full_attention_groups:
+            first_config = self.config.kv_group_configs[first_group]
             # Guess: a full hit up to the first sampled miss.
             max_hit_size_tokens = min(
                 group_cap,
                 first_config.tokens_per_chunk * (first_scan.start_chunk_idx + stop_idx),
             )
             first_scan = self._group_scan_slice(
-                req_status, self._lookup_groups[0], max_hit_size_tokens
+                req_status, first_group, max_hit_size_tokens
             )
             capped_keys = list(first_scan.keys)
             _ensure_results(
@@ -787,9 +774,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     first_config.tokens_per_chunk
                     * (first_scan.start_chunk_idx + hit_chunks),
                 )
-            # The walk caps a sliding scan at the full-attention hit, or at
-            # the group cap when it defers. Place the sliding scans there.
-            scans = scan_groups(max_hit_size_tokens)
 
         # The first full-attention group's capped slice is cached above; only
         # later groups and the sliding tail windows still need a guess. A gap
@@ -797,7 +781,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         guess: list[OffloadKey] = [
             key
             for group_idx in self._full_attention_groups[1:]
-            for key in scans[group_idx].keys
+            for key in self._group_scan_slice(
+                req_status, group_idx, max_hit_size_tokens
+            ).keys
         ]
         guess.extend(self._sliding_window_keys(req_status, max_hit_size_tokens))
         _ensure_results(

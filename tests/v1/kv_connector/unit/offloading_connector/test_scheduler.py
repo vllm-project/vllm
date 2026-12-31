@@ -176,11 +176,13 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.manager import FSOffloadingManager
+from vllm.v1.kv_offload.tiering.base import TieringOffloadingMetrics
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
     TieringOffloadingManager,
 )
+from vllm.v1.kv_offload.tiering.metrics import PRIMARY_TIER_LABEL
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -12536,12 +12538,18 @@ def test_mamba_load_reuses_gpu_attention(
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("common_checkpoint", [True, False])
-def test_mamba_load_requires_a_common_checkpoint(common_checkpoint):
+@pytest.mark.parametrize("num_tokens,attention_probes", [(49, 0), (65, 1)])
+def test_mamba_load_requires_a_common_checkpoint(
+    common_checkpoint, num_tokens, attention_probes
+):
     """A shorter hit must use the same boundary for all recurrent groups."""
     config = create_vllm_config(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
-        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 20},
+        kv_connector_extra_config={
+            "spec_name": "TieringOffloadingSpec",
+            "cpu_bytes_to_use": 1 << 20,
+        },
     )
     config.scheduler_config.async_scheduling = False
     config.cache_config.prefix_cache_retention_interval = 0
@@ -12569,8 +12577,9 @@ def test_mamba_load_requires_a_common_checkpoint(common_checkpoint):
 
         assert isinstance(engine.connector, OffloadingConnector)
         manager = engine.connector.scheduler.manager
-        assert isinstance(manager, CPUOffloadingManager)
+        assert isinstance(manager, TieringOffloadingManager)
         ctx = ReqContext(req_id=producer.request_id)
+        manager.on_new_request(ctx)
         # Group 4 misses at 48. If group 1 also misses at 32, every group
         # still has a state, but there is no common checkpoint.
         chunks = [(g, 48) for g in (1, 2, 3)]
@@ -12585,8 +12594,9 @@ def test_mamba_load_requires_a_common_checkpoint(common_checkpoint):
         assert store is not None and store.keys_to_store == keys
         assert isinstance(store.store_spec, CPULoadStoreSpec)
         manager.complete_store(keys, positions, ctx, trigger=trigger)
+        manager.on_request_finished(ctx)
 
-        req = create_request(num_tokens=49, common_prefix_len=48)
+        req = create_request(num_tokens=num_tokens, common_prefix_len=48)
         assert cache.get_num_cached_tokens_per_group(req) == (48, 0, 0, 0, 0)
         engine.add_request(req)
         output = engine.schedule()
@@ -12598,6 +12608,12 @@ def test_mamba_load_requires_a_common_checkpoint(common_checkpoint):
                 req.num_computed_tokens == output.num_scheduled_tokens[req.request_id]
             )
             return
+
+        # Probe the four states at 48 and 32 without scanning older checkpoints.
+        stats = manager.get_stats()
+        assert stats is not None
+        probes = stats.data["data"][TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED]
+        assert probes[PRIMARY_TIER_LABEL] == attention_probes + 8
 
         [job] = meta.load_jobs.values()
         assert isinstance(job.src_spec, CPULoadStoreSpec)
