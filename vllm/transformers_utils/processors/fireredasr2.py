@@ -5,7 +5,6 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 from transformers import (
     AutoFeatureExtractor,
     AutoTokenizer,
@@ -168,14 +167,6 @@ class FireRedASR2FeatureExtractor(SequenceFeatureExtractor):
                 f"{self.sampling_rate} and not {sampling_rate}."
             )
 
-        def padding_position_is_0(padded_input, input_lengths):
-            N, T = padded_input.size()[:2]
-            mask = torch.ones((N, T)).to(padded_input.device)
-            for i in range(N):
-                mask[i, input_lengths[i] :] = 0
-            mask = mask.unsqueeze(dim=1)
-            return mask.to(torch.uint8)
-
         # initialize the CMVN and Fbank objects
         self.cmvn = CMVN(self.dim, self.means, self.inverse_std_variences)
         self.fbank = KaldifeatFbank(
@@ -186,8 +177,6 @@ class FireRedASR2FeatureExtractor(SequenceFeatureExtractor):
         )
 
         feats = []
-        speech_lengths = []
-        fake_token_lengths = []
         for speech in raw_speech:
             """
             We must multiply by 32768 here because FireRedASR2 loads audio data
@@ -197,22 +186,7 @@ class FireRedASR2FeatureExtractor(SequenceFeatureExtractor):
             fbank = self.fbank(sampling_rate, speech)
             fbank = self.cmvn(fbank)
             fbank = torch.from_numpy(fbank).float()
-            length = fbank.size(0)
             feats.append(fbank)
-            speech_lengths.append(length)
-            padded_input2 = fbank
-            padded_input2 = F.pad(
-                padded_input2, (0, 0, 0, self.context - 1), "constant", 0.0
-            )
-            src_mask = padding_position_is_0(
-                padded_input2[None, :, :], torch.tensor([length], dtype=torch.int32)
-            )
-            x_mask = src_mask
-            mask = x_mask[:, :, :-2:2][:, :, :-2:2]
-            input_lengths = mask[:, -1, :].sum(dim=-1)
-            input_lengths = input_lengths // self.downsample_rate
-            fake_token_len = torch.clamp(input_lengths, min=1)
-            fake_token_lengths.append(fake_token_len)
 
         batched_speech = self.pad(
             BatchFeature({"input_features": feats}),
@@ -220,14 +194,36 @@ class FireRedASR2FeatureExtractor(SequenceFeatureExtractor):
             max_length=max_length if max_length else self.max_length,
             truncation=truncation,
             pad_to_multiple_of=pad_to_multiple_of,
-            return_attention_mask=return_attention_mask or do_normalize,
+            return_attention_mask=True,
         )
+
+        # Keep enough frames for one embedding after subsampling and stacking.
+        min_length = 4 * (self.downsample_rate - 1) + 1
+        if batched_speech.input_features.shape[1] < min_length:
+            batched_speech = self.pad(
+                batched_speech,
+                padding="max_length",
+                max_length=min_length,
+                pad_to_multiple_of=(
+                    pad_to_multiple_of if padding not in (False, "do_not_pad") else None
+                ),
+                return_attention_mask=True,
+            )
+
+        speech_lengths = batched_speech.attention_mask.sum(dim=-1)
+        input_lengths = (speech_lengths + 3) // 4 // self.downsample_rate
+        fake_token_lengths = torch.clamp(input_lengths, min=1)
+        return_attention_mask = return_attention_mask or do_normalize
+        if return_attention_mask is None:
+            return_attention_mask = self.return_attention_mask
+        if not return_attention_mask:
+            batched_speech.pop("attention_mask")
 
         if return_tensors is not None:
             batched_speech = batched_speech.convert_to_tensors(return_tensors)
 
-        batched_speech["speech_lengths"] = torch.tensor(speech_lengths)
-        batched_speech["fake_token_lengths"] = torch.concat(fake_token_lengths)
+        batched_speech["speech_lengths"] = speech_lengths
+        batched_speech["fake_token_lengths"] = fake_token_lengths
         return batched_speech
 
 
