@@ -140,7 +140,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
                 not connector_metadata.store_jobs and not connector_metadata.load_jobs
             )
         if connector_metadata.load_jobs:
-            worker.submit_loads(connector_metadata)
+            worker.submit_loads_in_background(connector_metadata)
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None
