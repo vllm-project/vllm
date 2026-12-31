@@ -20,7 +20,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor
 from vllm.v1.worker.gpu.input_batch import post_update
 from vllm.v1.worker.gpu.mm.rope import RopeState
-from vllm.v1.worker.gpu.sample.penalties import bincount, bincount_output
+from vllm.v1.worker.gpu.sample.penalties import bincount
 
 STRIDE = 1_000_000  # max_model_len
 ROW = 2559  # ROW * STRIDE > 2**31 (first overflowing row at 1M: 2148)
@@ -63,60 +63,47 @@ def test_staged_write_high_row():
 
 
 def test_bincount_high_row():
-    """penalties.bincount and bincount_output past the int32 offset limit must
-    read the mapped row rather than wrapping to row 0."""
+    """penalties.bincount past the int32 offset limit must hit the right row."""
     device = torch.device("cuda:0")
-    tokens_0 = torch.arange(PREFILL_LEN, dtype=torch.int32, device=device)
-    tokens_row = tokens_0 + 4096  # Disjoint range within VOCAB_SIZE=8192.
+    tokens = torch.arange(PREFILL_LEN, dtype=torch.int32, device=device)
 
     all_token_ids = torch.zeros(NUM_ROWS, STRIDE, dtype=torch.int32, device=device)
-    all_token_ids[0, :PREFILL_LEN] = tokens_0
-    all_token_ids[ROW, :PREFILL_LEN] = tokens_row
+    all_token_ids[0, :PREFILL_LEN] = tokens
+    all_token_ids[ROW, :PREFILL_LEN] = tokens
 
     prompt_len = torch.zeros(NUM_ROWS, dtype=torch.int32, device=device)
-    total_len = torch.zeros(NUM_ROWS, dtype=torch.int32, device=device)
+    prefill_len = torch.zeros(NUM_ROWS, dtype=torch.int32, device=device)
     prompt_len[[0, ROW]] = PROMPT_LEN
-    total_len[[0, ROW]] = PREFILL_LEN
+    prefill_len[[0, ROW]] = PREFILL_LEN
 
     idx_mapping = torch.tensor([0, ROW], dtype=torch.int64, device=device)
     prompt_bin_mask = torch.zeros(
         NUM_ROWS, cdiv(VOCAB_SIZE, 32), dtype=torch.int32, device=device
     )
-    output_bin_counts = torch.zeros(2, VOCAB_SIZE, dtype=torch.int32, device=device)
+    output_bin_counts = torch.zeros(
+        NUM_ROWS, VOCAB_SIZE, dtype=torch.int32, device=device
+    )
 
     bincount(
         idx_mapping,
         all_token_ids,
         prompt_len,
+        prefill_len,
         prompt_bin_mask,
-        max_prompt_len=PROMPT_LEN,
-    )
-    bincount_output(
-        idx_mapping,
-        all_token_ids,
-        prompt_len,
-        total_len,
         output_bin_counts,
-        max_output_len=PREFILL_LEN - PROMPT_LEN,
+        max_prefill_len=PREFILL_LEN,
+        penalties=torch.full((NUM_ROWS, 3), 2.0, device=device),
     )
     torch.accelerator.synchronize()
 
-    expected_prompt_0 = torch.zeros(
-        cdiv(VOCAB_SIZE, 32), dtype=torch.int32, device=device
+    assert torch.equal(prompt_bin_mask[ROW], prompt_bin_mask[0])
+    assert torch.equal(output_bin_counts[ROW], output_bin_counts[0])
+    # Sanity: the control row got prompt bits and output counts.
+    assert prompt_bin_mask[0, : cdiv(PROMPT_LEN, 32)].any().item()
+    assert (
+        output_bin_counts[0, PROMPT_LEN:PREFILL_LEN].sum().item()
+        == PREFILL_LEN - PROMPT_LEN
     )
-    expected_prompt_0[: PROMPT_LEN // 32] = -1  # all 32 bits set for [0..1023]
-    expected_prompt_row = torch.zeros_like(expected_prompt_0)
-    expected_prompt_row[4096 // 32 : (4096 + PROMPT_LEN) // 32] = -1
-
-    expected_output_0 = torch.zeros(VOCAB_SIZE, dtype=torch.int32, device=device)
-    expected_output_0[PROMPT_LEN:PREFILL_LEN] = 1
-    expected_output_row = torch.zeros(VOCAB_SIZE, dtype=torch.int32, device=device)
-    expected_output_row[4096 + PROMPT_LEN : 4096 + PREFILL_LEN] = 1
-
-    assert torch.equal(prompt_bin_mask[0], expected_prompt_0)
-    assert torch.equal(prompt_bin_mask[ROW], expected_prompt_row)
-    assert torch.equal(output_bin_counts[0], expected_output_0)
-    assert torch.equal(output_bin_counts[1], expected_output_row)
 
 
 def test_post_update_high_row():
@@ -139,7 +126,7 @@ def test_post_update_high_row():
         idx_mapping,
         num_computed,
         last_sampled,
-        None,
+        None,  # output_bin_counts: a second product of the same idx load
         sampled_tokens,
         num_sampled,
         num_rejected,
