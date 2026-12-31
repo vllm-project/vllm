@@ -198,9 +198,13 @@ def _merge_embeds(
 def _parse_metadata_array(key: str, value: list, metadata_fields: set[str]):
     if key not in metadata_fields:
         raise VLLMValidationError(f"JSON arrays are only supported for metadata: {key}")
-    if not is_list_of_numbers(value):
+    if is_list_of_numbers(value):
+        has_float = any(type(v) is float for v in value)
+    elif value and all(is_list_of_numbers(row) and row for row in value):
+        has_float = any(type(v) is float for row in value for v in row)
+    else:
         raise VLLMValidationError(f"Metadata {key} must be a finite numeric array.")
-    dtype = torch.float64 if any(isinstance(v, float) for v in value) else torch.int64
+    dtype = torch.float64 if has_float else torch.int64
     try:
         return torch.tensor(value, dtype=dtype)
     except (ValueError, TypeError, OverflowError, RuntimeError) as error:

@@ -450,7 +450,7 @@ async def test_http_roundtrip_preserves_payload_and_response_bytes(
                 entry = params.setdefault(
                     mm_hash,
                     {
-                        "metadata": {"image_grid_thw": [[1, 2, 2]]},
+                        "metadata": {"image_grid_thw": [1, 2, 2]},
                         "peer_port": len(seen[stage]),
                         "item_indices": [],
                     },

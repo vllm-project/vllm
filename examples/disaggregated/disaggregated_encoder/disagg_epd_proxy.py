@@ -570,8 +570,7 @@ def rewrite_for_decode(req_data: dict, item_meta: dict[int, list[dict]]) -> dict
                 continue
             # Whatever keys the encoder reported are the metadata its model
             # declared as needed to size the placeholder range; the proxy does
-            # not need to know their names.
-            # Downstream stacks per item; keep the existing per-item vector shape.
+            # not need to know their names or reshape their values.
             if not features or any(not feature["metadata"] for feature in features):
                 # Nothing to size the placeholder range with. A processor cache
                 # hit is not a cause on its own: with the default `lru` type the
@@ -583,10 +582,7 @@ def rewrite_for_decode(req_data: dict, item_meta: dict[int, list[dict]]) -> dict
                 new_content.append(item)
                 continue
             metadata = {
-                feature["modality"] + "_embeds": {
-                    k: [x for v in values for x in (v if isinstance(v, list) else [v])]
-                    for k, values in feature["metadata"].items()
-                }
+                feature["modality"] + "_embeds": dict(feature["metadata"])
                 for feature in features
             }
             new_content.append(

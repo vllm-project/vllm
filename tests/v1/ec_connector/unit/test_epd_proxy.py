@@ -851,7 +851,7 @@ def test_encoder_handles_and_json_metadata_survive_rewrite(proxy, push, monkeypa
         )
     )
     handle = {
-        "metadata": {"image_grid_thw": [[1, 2, 3]]},
+        "metadata": {"image_grid_thw": [1, 2, 3]},
         "item_indices": [0, 1],
         "peer_port": 5601,
     }
@@ -892,3 +892,37 @@ def test_encoder_handles_and_json_metadata_survive_rewrite(proxy, push, monkeypa
         assert prepared["messages"][0]["content"][index]["image_embeds"] == {
             "image_grid_thw": [1, 2, 3]
         }
+
+
+@pytest.mark.parametrize(
+    "video_image_sizes",
+    [
+        [[640, 480], [640, 480], [640, 480], [640, 480]],
+        [[640, 480]],
+    ],
+)
+def test_rewrite_preserves_2d_video_metadata(video_image_sizes):
+    request = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [{"type": "video_url", "video_url": {"url": "video"}}],
+            }
+        ]
+    }
+    rewritten = proxy_module.rewrite_for_decode(
+        request,
+        {
+            0: [
+                {
+                    "mm_hash": "video-hash",
+                    "modality": "video",
+                    "transfer_id": None,
+                    "metadata": {"video_image_sizes": video_image_sizes},
+                }
+            ]
+        },
+    )
+    assert rewritten["messages"][0]["content"][0]["video_embeds"] == {
+        "video_image_sizes": video_image_sizes
+    }

@@ -68,7 +68,9 @@ class ChatCompletionContentPartAudioParam(TypedDict, total=False):
     """The type of the content part."""
 
 
-MultiModalEmbedsPayload: TypeAlias = str | dict[str, str | list[int | float]]
+MultiModalEmbedsPayload: TypeAlias = (
+    str | dict[str, str | list[int | float] | list[list[int | float]]]
+)
 
 
 class ChatCompletionContentPartImageEmbedsParam(TypedDict, total=False):
