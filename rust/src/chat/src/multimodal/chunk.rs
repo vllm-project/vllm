@@ -9,7 +9,7 @@ use crate::error::{Result, multimodal};
 
 /// How a model's preprocessed multimodal item splits along its independent unit axis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ChunkSpec {
+pub struct ChunkSpec {
     /// Name of the `[1, 3]` i64 grid tensor `(units, h, w)` (e.g. `"video_grid_thw"`).
     pub grid_key: &'static str,
     /// Extra `model_specific` tensors whose first axis scales proportionally with `units`.
