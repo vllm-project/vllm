@@ -7,7 +7,7 @@ import os
 import random
 import sys
 import threading
-from collections.abc import Callable, Collection, Iterator, Sequence
+from collections.abc import Callable, Collection, Generator, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import numpy as np
@@ -899,7 +899,7 @@ def current_stream() -> torch.cuda.Stream:
 
 
 @contextlib.contextmanager
-def stream_context(stream: torch.Stream) -> Iterator[None]:
+def stream_context(stream: torch.Stream) -> Generator[None]:
     """Enter `stream` while keeping `current_stream()` in sync.
 
     `with torch.Stream:` enters the stream in C++ without invoking Python's
