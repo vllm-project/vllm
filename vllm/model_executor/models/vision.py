@@ -4,7 +4,7 @@
 import itertools
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Generic, Literal, Protocol, TypeAlias, TypeVar
 
 import torch
@@ -15,10 +15,12 @@ from vllm.config import MultiModalConfig, get_current_vllm_config_or_none
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     tensor_model_parallel_all_gather,
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -323,6 +325,58 @@ def run_dp_sharded_vision_model(
     return vision_embeddings
 
 
+def run_dp_sharded_vision_items(
+    encode: Callable[[list[torch.Tensor]], Sequence[torch.Tensor]],
+    items: list[torch.Tensor],
+    item_num_tokens: list[int],
+    hidden_size: int,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, ...]:
+    """Run `encode` on variable-size items, split across TP ranks.
+
+    Items are assigned to ranks by `item_num_tokens` with
+    `get_load_balance_assignment`. Each rank encodes its share and pads it to
+    the largest share, the outputs are gathered once, and they are returned in
+    input order.
+
+    Args:
+        encode: Encodes a list of items into one output tensor per item.
+        items: The items to encode, identical on every rank.
+        item_num_tokens: Number of output rows of each item.
+        hidden_size: Width of the output rows.
+        dtype: Dtype of the outputs.
+
+    Returns:
+        One output tensor per item, in input order.
+
+    """
+    tp_size = get_tensor_model_parallel_world_size()
+    if tp_size == 1:
+        return tuple(encode(items))
+    item_order, items_per_rank, tokens_per_rank = get_load_balance_assignment(
+        item_num_tokens, tp_size
+    )
+    rank_starts = [0, *itertools.accumulate(items_per_rank)]
+    rank = get_tensor_model_parallel_rank()
+    local_idxs = item_order[rank_starts[rank] : rank_starts[rank + 1]]
+
+    max_tokens = max(tokens_per_rank)
+    encoded = encode([items[i] for i in local_idxs]) if local_idxs else ()
+    padding = torch.empty(
+        (max_tokens - tokens_per_rank[rank], hidden_size),
+        dtype=dtype,
+        device=get_tp_group().device,
+    )
+    gathered = tensor_model_parallel_all_gather(torch.cat([*encoded, padding]), dim=0)
+    compact = torch.cat(
+        [gathered[r * max_tokens :][: tokens_per_rank[r]] for r in range(tp_size)]
+    )
+    outputs = dict(
+        zip(item_order, compact.split([item_num_tokens[i] for i in item_order]))
+    )
+    return tuple(outputs[i] for i in range(len(items)))
+
+
 def get_load_balance_assignment(
     sizes: list[int],
     num_gpus: int = 2,
@@ -601,8 +655,200 @@ def run_dp_sharded_mrope_vision_model(
     return out_embeddings
 
 
-_MAX_POS_EMBED_CACHE_BYTES = 16 * 1024 * 1024  # 16 MiB per module instance
-_POS_EMBED_CACHE_ALIGN_BYTES = 256
+# ---------------------------------------------------------------------------
+# Triton kernel: fused bilinear position-embedding interpolation
+# ---------------------------------------------------------------------------
+# Replaces many small eager-mode CUDA kernels with a single launch.
+# The spatial-merge reorder is baked into the index math so the output
+# is ready to be added to the patch embeddings directly.
+# ---------------------------------------------------------------------------
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _bilinear_pos_embed_kernel(
+        embed_ptr,
+        output_ptr,
+        H,
+        W,
+        h_scale,
+        w_scale,
+        NUM_GRID: tl.constexpr,
+        M_SIZE: tl.constexpr,
+        HIDDEN_DIM: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Fused bilinear pos-embed interpolation with spatial-merge reorder."""
+        pid = tl.program_id(0)
+        total_spatial = H * W
+        spatial_idx = pid % total_spatial
+
+        num_blocks_w = W // M_SIZE
+        block_idx = spatial_idx // (M_SIZE * M_SIZE)
+        local_idx = spatial_idx % (M_SIZE * M_SIZE)
+        br = block_idx // num_blocks_w
+        bc = block_idx % num_blocks_w
+        lr = local_idx // M_SIZE
+        lc = local_idx % M_SIZE
+        row = br * M_SIZE + lr
+        col = bc * M_SIZE + lc
+
+        h_frac = row.to(tl.float32) * h_scale
+        w_frac = col.to(tl.float32) * w_scale
+
+        hf = tl.math.floor(h_frac).to(tl.int32)
+        wf = tl.math.floor(w_frac).to(tl.int32)
+        hc = tl.minimum(hf + 1, NUM_GRID - 1)
+        wc = tl.minimum(wf + 1, NUM_GRID - 1)
+
+        dh = h_frac - hf.to(tl.float32)
+        dw = w_frac - wf.to(tl.float32)
+        w11 = dh * dw
+        w10 = dh - w11
+        w01 = dw - w11
+        w00 = 1.0 - dh - w01
+
+        off00 = (hf * NUM_GRID + wf) * HIDDEN_DIM
+        off01 = (hf * NUM_GRID + wc) * HIDDEN_DIM
+        off10 = (hc * NUM_GRID + wf) * HIDDEN_DIM
+        off11 = (hc * NUM_GRID + wc) * HIDDEN_DIM
+        out_off = pid * HIDDEN_DIM
+
+        # Cast weights to output dtype so the multiply-accumulate stays
+        # in the same precision as the native PyTorch implementation.
+        out_dtype = output_ptr.dtype.element_ty
+        w00_c = w00.to(out_dtype)
+        w01_c = w01.to(out_dtype)
+        w10_c = w10.to(out_dtype)
+        w11_c = w11.to(out_dtype)
+
+        for d in tl.range(0, HIDDEN_DIM, BLOCK_D):
+            cols = d + tl.arange(0, BLOCK_D)
+            mask = cols < HIDDEN_DIM
+
+            e00 = tl.load(embed_ptr + off00 + cols, mask=mask)
+            e01 = tl.load(embed_ptr + off01 + cols, mask=mask)
+            e10 = tl.load(embed_ptr + off10 + cols, mask=mask)
+            e11 = tl.load(embed_ptr + off11 + cols, mask=mask)
+
+            val = w00_c * e00 + w01_c * e01 + w10_c * e10 + w11_c * e11
+
+            tl.store(output_ptr + out_off + cols, val, mask=mask)
+
+    def triton_pos_embed_interpolate(
+        embed_weight: torch.Tensor,
+        t: int,
+        h: int,
+        w: int,
+        num_grid_per_side: int,
+        m_size: int,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Launch the fused Triton kernel for one (t,h,w) grid.
+
+        Returns a tensor of shape `(t * h * w, hidden_dim)` with the
+        bilinearly-interpolated position embeddings in spatial-merge order.
+        """
+        assert h % m_size == 0 and w % m_size == 0, (
+            f"h={h} and w={w} must be divisible by m_size={m_size}"
+        )
+        hidden_dim = embed_weight.shape[1]
+        total_out = t * h * w
+        output = torch.empty(
+            total_out,
+            hidden_dim,
+            device=embed_weight.device,
+            dtype=dtype,
+        )
+
+        h_scale = float(num_grid_per_side - 1) / float(h - 1) if h > 1 else 0.0
+        w_scale = float(num_grid_per_side - 1) / float(w - 1) if w > 1 else 0.0
+
+        BLOCK_D = triton.next_power_of_2(hidden_dim)
+
+        _bilinear_pos_embed_kernel[(total_out,)](
+            embed_weight,
+            output,
+            h,
+            w,
+            h_scale,
+            w_scale,
+            num_grid_per_side,
+            m_size,
+            hidden_dim,
+            BLOCK_D,
+        )
+        return output
+
+
+def pos_embed_interpolate_native(
+    embed_weight: torch.Tensor,
+    t: int,
+    h: int,
+    w: int,
+    num_grid_per_side: int,
+    m_size: int,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Eager PyTorch bilinear position-embedding interpolation.
+
+    Returns a tensor of shape `(t * h * w, hidden_dim)` with the
+    bilinearly-interpolated position embeddings in spatial-merge order.
+    """
+    assert h % m_size == 0 and w % m_size == 0, (
+        f"h={h} and w={w} must be divisible by m_size={m_size}"
+    )
+    hidden_dim = embed_weight.shape[1]
+    device = embed_weight.device
+
+    h_idxs = torch.linspace(
+        0,
+        num_grid_per_side - 1,
+        h,
+        dtype=torch.float32,
+        device=device,
+    )
+    w_idxs = torch.linspace(
+        0,
+        num_grid_per_side - 1,
+        w,
+        dtype=torch.float32,
+        device=device,
+    )
+
+    h_floor = h_idxs.to(torch.long)
+    w_floor = w_idxs.to(torch.long)
+    h_ceil = torch.clamp(h_floor + 1, max=num_grid_per_side - 1)
+    w_ceil = torch.clamp(w_floor + 1, max=num_grid_per_side - 1)
+
+    dh = h_idxs - h_floor
+    dw = w_idxs - w_floor
+
+    dh_grid, dw_grid = torch.meshgrid(dh, dw, indexing="ij")
+    h_floor_grid, w_floor_grid = torch.meshgrid(h_floor, w_floor, indexing="ij")
+    h_ceil_grid, w_ceil_grid = torch.meshgrid(h_ceil, w_ceil, indexing="ij")
+
+    w11 = dh_grid * dw_grid
+    w10 = dh_grid - w11
+    w01 = dw_grid - w11
+    w00 = 1 - dh_grid - w01
+
+    h_grid = torch.stack([h_floor_grid, h_floor_grid, h_ceil_grid, h_ceil_grid])
+    w_grid = torch.stack([w_floor_grid, w_ceil_grid, w_floor_grid, w_ceil_grid])
+    h_grid_idx = h_grid * num_grid_per_side
+
+    indices = (h_grid_idx + w_grid).reshape(4, -1)
+    weights = torch.stack([w00, w01, w10, w11], dim=0).reshape(4, -1, 1)
+    weights = weights.to(dtype=dtype)
+
+    embeds = embed_weight[indices]
+    embeds *= weights
+    combined = embeds.sum(dim=0)
+
+    combined = combined.reshape(h // m_size, m_size, w // m_size, m_size, hidden_dim)
+    combined = combined.permute(0, 2, 1, 3, 4).reshape(1, -1, hidden_dim)
+    repeated = combined.expand(t, -1, -1).reshape(-1, hidden_dim)
+    return repeated.to(dtype=dtype)
 
 
 def interpolate_cls_abs_pos(abs_pos: torch.Tensor, tgt_grid: int) -> torch.Tensor:
@@ -631,141 +877,3 @@ def interpolate_cls_abs_pos(abs_pos: torch.Tensor, tgt_grid: int) -> torch.Tenso
     )
     vision_pos_embed = torch.cat([cls_token, new_pos_embed], dim=0)
     return vision_pos_embed.view(1, tgt_grid * tgt_grid + 1, dim)
-
-
-class InterpolatedPosEmbedCache(torch.nn.Module):
-    """Pre-allocated per-module cache for interpolated positional embeddings.
-
-    Allocates a fixed non-persistent byte buffer at module initialization so
-    its memory footprint is accounted for during model loading and profiling
-    with zero growth during inference. Safe across weight loading/reloads
-    (`process_weights_after_loading`), encoder graph capture (refreshes slots
-    in place and never evicts live slots), and `torch.compile` (bypasses cache).
-    """
-
-    _buffer: torch.Tensor
-
-    def __init__(self, max_bytes: int = _MAX_POS_EMBED_CACHE_BYTES) -> None:
-        super().__init__()
-        self._offset = 0
-        self._buffer_ptr = 0
-        self.register_buffer(
-            "_buffer",
-            torch.empty(max_bytes, dtype=torch.uint8),
-            persistent=False,
-        )
-        # (tgt_size, dtype, device) -> (cached_tensor, weight_data_ptr, weight_version)
-        self._entries: dict[
-            tuple[int, torch.dtype, torch.device],
-            tuple[torch.Tensor, int, int],
-        ] = {}
-
-    def _sync_buffer(self) -> torch.Tensor:
-        buf = self._buffer
-        buf_ptr = buf.data_ptr()
-        if buf_ptr != self._buffer_ptr:
-            self._entries.clear()
-            self._offset = 0
-            self._buffer_ptr = buf_ptr
-        return buf
-
-    def _alloc_slot(
-        self, buf: torch.Tensor, tensor: torch.Tensor
-    ) -> torch.Tensor | None:
-        aligned_offset = (
-            (self._offset + _POS_EMBED_CACHE_ALIGN_BYTES - 1)
-            // _POS_EMBED_CACHE_ALIGN_BYTES
-        ) * _POS_EMBED_CACHE_ALIGN_BYTES
-        nbytes = tensor.nbytes
-        if aligned_offset + nbytes > buf.numel():
-            return None
-        slot = (
-            buf[aligned_offset : aligned_offset + nbytes]
-            .view(tensor.dtype)
-            .view(tensor.shape)
-        )
-        slot.copy_(tensor)
-        self._offset = aligned_offset + nbytes
-        return slot
-
-    def get_or_compute(
-        self,
-        weight: torch.Tensor,
-        tgt_size: int,
-        compute_fn: Callable[[torch.Tensor, int], torch.Tensor],
-    ) -> torch.Tensor:
-        if torch.compiler.is_compiling() or (
-            torch.is_grad_enabled() and weight.requires_grad
-        ):
-            return compute_fn(weight, tgt_size)
-
-        buf = self._sync_buffer()
-        if buf.device != weight.device:
-            return compute_fn(weight, tgt_size)
-
-        key = (tgt_size, weight.dtype, weight.device)
-        ptr = weight.data_ptr()
-        version = weight._version
-        entry = self._entries.get(key)
-        if entry is not None:
-            cached, cached_ptr, cached_version = entry
-            if cached_ptr == ptr and cached_version == version:
-                return cached
-
-        if current_platform.is_current_stream_capturing():
-            return compute_fn(weight, tgt_size)
-
-        # Materialize slot views outside `inference_mode` so `refresh` can
-        # update them in place after weight reloads, keeping graph addresses valid.
-        with torch.inference_mode(False), torch.no_grad():
-            new_pos_embed = compute_fn(weight, tgt_size).contiguous()
-            if entry is not None:
-                cached = entry[0]
-                if cached.shape == new_pos_embed.shape:
-                    cached.copy_(new_pos_embed)
-                    self._entries[key] = (cached, ptr, version)
-                    return cached
-                del self._entries[key]
-
-            slot = self._alloc_slot(buf, new_pos_embed)
-            if slot is not None:
-                self._entries[key] = (slot, ptr, version)
-                return slot
-
-        if new_pos_embed.nbytes > buf.numel():
-            logger.warning_once(
-                "Interpolated positional embedding for size %s (%d bytes) "
-                "exceeds cache buffer size (%d bytes); skipping cache.",
-                tgt_size,
-                new_pos_embed.nbytes,
-                buf.numel(),
-            )
-        return new_pos_embed
-
-    def refresh(
-        self,
-        weight: torch.Tensor,
-        compute_fn: Callable[[torch.Tensor, int], torch.Tensor],
-    ) -> None:
-        """Refresh cached entries in place after weights are loaded or updated."""
-        if not self._entries or weight.device.type == "meta":
-            return
-        buf = self._sync_buffer()
-        if buf.device != weight.device:
-            self._entries.clear()
-            self._offset = 0
-            return
-        ptr = weight.data_ptr()
-        version = weight._version
-        with torch.no_grad():
-            for key, (cached, _, _) in list(self._entries.items()):
-                tgt_size, dtype, device = key
-                if dtype != weight.dtype or device != weight.device:
-                    del self._entries[key]
-                    continue
-                new_pos_embed = compute_fn(weight, tgt_size).contiguous()
-                if cached.shape == new_pos_embed.shape:
-                    cached.copy_(new_pos_embed)
-                    self._entries[key] = (cached, ptr, version)
-                else:
-                    del self._entries[key]

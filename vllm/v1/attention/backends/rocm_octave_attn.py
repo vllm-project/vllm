@@ -95,7 +95,6 @@ def _max_capture_size(vllm_config: VllmConfig) -> int:
 
 
 class RocmOctaveAttentionBackend(AttentionBackend):
-    accept_output_buffer: bool = True
     forward_includes_kv_cache_update: bool = False
 
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]

@@ -5,8 +5,8 @@
 The draft step multiplies `R * k` rows (`R * (k + 1)` for the context
 projections) by 0.7 GB (TP8 rank) to 7 GB (DEP rank) of BF16 weights: a decode
 GEMM whose time is the weight stream. cuBLAS runs these skinny shapes through
-split-K kernels at 2.4-3.6 TB/s (Phase-1 drafter breakdown); the warp split-K of
-`cutedsl/gemm/warp_splitk.py` (many small co-resident CTAs, one cp.async weight
+split-K kernels at 2.4-3.6 TB/s (Phase-1 drafter breakdown); FlashInfer's warp
+split-K (`cutedsl/gemm/decode.py`; many small co-resident CTAs, one cp.async weight
 ring each, mma.sync, FP32 split-K partials reduced in shared memory, one BF16
 rounding) keeps the stream near HBM speed up to 32 rows.
 
@@ -61,10 +61,9 @@ class DraftGemm:
         """Compile the engine of `m` rows (host only; never under capture)."""
         if m in self.engines or not self.eligible or not 1 <= m <= WARP_ROWS:
             return
-        from ..cutedsl.gemm.decode import warp_tactic
-        from ..cutedsl.gemm.warp_splitk import PreparedWarpSplitK
-
         try:
+            from ..cutedsl.gemm.decode import PreparedWarpSplitK, warp_tactic
+
             tactic = warp_tactic(m, self.n, self.k, self.sms)
             self.engines[m] = PreparedWarpSplitK(self.weight, {m: tactic})
         except Exception as exc:  # capability fallback: cuBLAS

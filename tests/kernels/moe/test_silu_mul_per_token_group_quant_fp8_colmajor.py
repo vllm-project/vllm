@@ -83,7 +83,7 @@ def reference_with_clamp(
     return reference(torch.cat([gate, up], dim=-1), use_ue8m0)
 
 
-@pytest.mark.parametrize("T", [128, 256, 512])
+@pytest.mark.parametrize("T", [0, 1, 16, 17, 128, 129, 256, 512])
 @pytest.mark.parametrize("N", [128 * 2, 256 * 2, 768 * 2, 2048 * 2, 7168 * 2])
 def test_silu_mul_fp8_quant_deep_gemm(T: int, N: int):
     set_random_seed(42)
@@ -102,6 +102,17 @@ def test_silu_mul_fp8_quant_deep_gemm(T: int, N: int):
 
     torch.testing.assert_close(output.to(torch.float32), ref_output.to(torch.float32))
     torch.testing.assert_close(output_scales, ref_output_scales)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Triton kernel")
+def test_silu_quant_ue8m0_rounding_boundary():
+    # With gate 32, the group maxima are 446, 448 and 450 around FP8 max.
+    up = torch.tensor([13.9375, 14.0, 14.0625], device=DEVICE, dtype=torch.bfloat16)
+    gate = torch.full_like(up, 32)
+    x = torch.cat((gate, up)).repeat_interleave(GROUP_SIZE)[None, :]
+
+    _, scales = silu_mul_quant_fp8_packed_triton(x)
+    assert scales.T.view(torch.uint8)[0, :3].tolist() == [127, 127, 128]
 
 
 @pytest.mark.parametrize(

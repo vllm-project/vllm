@@ -51,6 +51,12 @@ def activation_to_flashinfer_type(activation: MoEActivation) -> "ActivationType"
             raise ValueError("The installed FlashInfer does not support SWIGLUSTEP")
         return step
 
+    if activation == MoEActivation.CLAMPED_RELU2_NO_MUL:
+        clamped_relu2 = getattr(ActivationType, "ClampedRelu2", None)
+        if clamped_relu2 is None:
+            raise ValueError("The installed FlashInfer does not support ClampedRelu2")
+        return clamped_relu2
+
     # silu and gelu are mapped to their gated versions SwiGLU and GeGLU respectively
     ACTIVATION_TO_FI_ACTIVATION = {
         MoEActivation.SILU_NO_MUL: ActivationType.Silu,
