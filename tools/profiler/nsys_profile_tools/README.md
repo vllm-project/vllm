@@ -17,9 +17,10 @@ profiling and analyzing nsys profile output.
     - `engine`: Engine name (e.g., `vllm`).
     - `model`: Model name (e.g., `llama`, `gpt-oss`, `ds`).
     - `elapsed_nonprofiled_sec`: Wall-clock runtime (in seconds) without
-    profiling. Specify `0` to use the elapsed time from the nsys-rep file
-    (this may inflate non-GPU time if actual runtime without profiling is
-    less). Multiple entries can be provided, separated by spaces.
+    profiling. Specify `0` to use the elapsed time from the nsys-rep file,
+    from the first GPU activity to the last (this may inflate non-GPU time if
+    actual runtime without profiling is less). Multiple entries can be
+    provided, separated by spaces.
 
 - `--out_dir`  
   Output directory for the generated CSV and HTML files.  
