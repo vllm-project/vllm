@@ -45,7 +45,7 @@ _MIN_TOKEN_ID_WINDOW = 64
 
 
 def _encode_terminal_text(tokenizer, text: str) -> tuple[int, ...]:
-    """Return the token-ID sequence for a terminal literal, or ``()``."""
+    """Return the token-ID sequence for a terminal literal, or `()`."""
     try:
         ids = tokenizer.encode(text, add_special_tokens=False)
     except (AttributeError, TypeError, ValueError):

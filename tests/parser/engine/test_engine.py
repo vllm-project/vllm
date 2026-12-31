@@ -1032,6 +1032,7 @@ def test_drop_info_is_built_once_across_requests():
     assert first == second
     assert "".join(e.value for e in first) == "Hello world"
 
+
 _MULTI_TOKEN_START = "<tool calls>"
 _MULTI_TOKEN_END = "</tool calls>"
 _MULTI_TOKEN_IDS = [30, 128825, 10699, 32]
@@ -1065,7 +1066,7 @@ def _multi_token_terminal_config() -> ParserEngineConfig:
 
 
 def _make_multi_token_tokenizer():
-    """``<tool calls>`` spans four tokens and has no single vocabulary entry,
+    """`<tool calls>` spans four tokens and has no single vocabulary entry,
     mirroring DeepSeek-V4.1's multi-token DSML tool opener."""
     tokenizer = make_mock_tokenizer(
         {"<": 30, "tool ": 128825, "calls": 10699, ">": 32},
@@ -1086,7 +1087,7 @@ def _collect_events(engine, chunks):
 
 
 class TestMultiTokenTokenIDTerminal:
-    """A ``token_id_terminals`` literal that spans several tokens must only
+    """A `token_id_terminals` literal that spans several tokens must only
     match when its real token sequence was emitted, not when ordinary subword
     text happens to spell the same characters."""
 
