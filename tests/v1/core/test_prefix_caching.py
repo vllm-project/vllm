@@ -4831,6 +4831,19 @@ def test_abort_preempted_decode_request_with_output_in_flight():
     manager.free(request)
 
 
+def test_state_offer_expires_when_its_block_is_reused():
+    """A connector must not store another state under the offered key."""
+    manager = _make_hybrid_manager(["full", "mamba"])
+    request = make_request("0", list(range(40)), 16, sha256)
+    assert manager.allocate_slots(request, 32) is not None
+    request.num_computed_tokens = 32
+    assert manager.allocate_slots(request, 8) is not None
+    manager.remove_skipped_blocks("0", 40)
+    pool = manager.block_pool
+    pool.get_new_blocks(pool.get_num_free_blocks())
+    assert not manager.take_boundary_state_offloads()
+
+
 def test_can_reset_prefix_cache_counts_deferred_refs_per_pool():
     """Blocks with the same ID in different pools have independent owners."""
     pool_a = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)

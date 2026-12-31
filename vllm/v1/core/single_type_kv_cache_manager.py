@@ -282,7 +282,7 @@ class SingleTypeKVCacheManager(ABC):
         # boundary state so a connector can offload the right block under the
         # right hash. Populated only by mamba.
         self._pending_boundary_state_offloads: list[
-            tuple[str, int, KVCacheBlock, int]
+            tuple[str, int, KVCacheBlock, int, BlockHashWithGroupId]
         ] = []
 
     @classmethod
@@ -638,7 +638,8 @@ class SingleTypeKVCacheManager(ABC):
         """
         pending = self._pending_boundary_state_offloads
         self._pending_boundary_state_offloads = []
-        return pending
+        # Skip a block that got another state since it was offered.
+        return [entry[:4] for entry in pending if entry[2].block_hash == entry[4]]
 
     def finalize_partial_tail_offload(
         self, request: Request
@@ -2892,10 +2893,11 @@ class MambaManager(SingleTypeKVCacheManager):
         return num_computed_tokens - 1
 
     def _record_cached_boundary(self, request_id: str, block: KVCacheBlock) -> None:
-        assert block.block_hash is not None and block.block_hash_num_tokens is not None
+        key, num_tokens = block.block_hash, block.block_hash_num_tokens
+        assert key is not None and num_tokens is not None
         self._record_tip(request_id, block)
         self._pending_boundary_state_offloads.append(
-            (request_id, self.kv_cache_group_id, block, block.block_hash_num_tokens)
+            (request_id, self.kv_cache_group_id, block, num_tokens, key)
         )
 
     def cache_blocks(
