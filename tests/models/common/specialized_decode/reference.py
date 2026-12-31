@@ -596,6 +596,8 @@ def key_table(
         taken = int(ntopk[t]), int(nswa[t])
         groups = []
         if taken[0]:
+            # taken[0] > 0 means ntopk > 0, which only happens when topk_slots is given
+            assert topk_slots is not None
             compressed = topk_slots[t, : taken[0]].long()
             assert int(compressed.max()) < KEY_COMPRESSED - 1, (
                 f"slot {int(compressed.max())} tags to 0xFFFFFFFF, which the "
