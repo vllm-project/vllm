@@ -278,18 +278,13 @@ def _materialize_for_vault(model: nn.Module, target: VaultTarget) -> None:
     )
 
 
-def deposit_to_vault(model: nn.Module, target: VaultTarget) -> bool:
-    """Materialize a loaded model into VMM/memfd and deposit into Vault.
-
-    Returns True if the model was materialized and deposited into the vault.
-    """
+def deposit_to_vault(model: nn.Module, target: VaultTarget) -> None:
+    """Materialize a loaded model into VMM/memfd and deposit into Vault."""
     if not os.path.exists(target.socket_path):
-        return False
+        return
     try:
         _materialize_for_vault(model, target)
         gc.collect()
         torch.accelerator.empty_cache()
     except Exception as e:
         logger.warning("Could not deposit model into weight vault (%s)", e)
-        return False
-    return True

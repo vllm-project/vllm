@@ -3,7 +3,6 @@
 """GPU weight loader backed by a local zero-CUDA WeightVault."""
 
 import dataclasses
-import gc
 from copy import copy
 
 import torch
@@ -16,12 +15,9 @@ from vllm.logger import init_logger
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.utils import (
-    _load_device,
     build_model_from_processed_weights,
     get_draft_load_config,
-    process_weights_after_loading,
 )
-from vllm.model_executor.utils import weights_already_processed
 from vllm.preload.daemon import VaultTarget, deposit_to_vault, vault_rpc
 from vllm.preload.ipc_backends.base import rebuild_entries, record_bytes
 from vllm.preload.protocol import (
@@ -120,7 +116,7 @@ class IpcWeightCacheLoader(BaseModelLoader):
             logger.warning("Weight vault miss/unusable (%s); loading from disk", e)
             record_external_weight_fallback(self.charge_key)
             model = self._default_loader().load_model(vllm_config, model_config, prefix)
-            if deposit_to_vault(
+            deposit_to_vault(
                 model,
                 VaultTarget(
                     socket_path=self.socket_path,
@@ -129,16 +125,7 @@ class IpcWeightCacheLoader(BaseModelLoader):
                     strict_perms=self._strict_perms,
                     timeout_s=self.state_timeout_s,
                 ),
-            ):
-                # Rebinding parameters into VMM storages via set_() leaves any
-                # derived views or cached kernel state pointing at the old
-                # allocations. Rebuild them against the rebound VMM storages
-                # so the old CUDA memory can be reclaimed.
-                target_device, _ = _load_device(self.load_config, vllm_config)
-                with weights_already_processed():
-                    process_weights_after_loading(model, model_config, target_device)
-                gc.collect()
-                torch.accelerator.empty_cache()
+            )
             return model
 
         model = build_model_from_processed_weights(
