@@ -15,7 +15,7 @@ from pathlib import Path
 import pandas as pd
 
 pd.options.display.float_format = "{:.2f}".format
-plotly_found = util.find_spec("plotly.express") is not None
+plotly_found = util.find_spec("plotly") is not None
 
 DEFAULT_INFO_COLS = [
     "Model",
@@ -460,6 +460,7 @@ def _parse_vllm_env_txt(env_path: Path) -> pd.DataFrame:
       - section headers as standalone lines (no ':' or '=')
       - key-value lines like 'OS: Ubuntu ...'
       - env var lines like 'HF_HOME=/data/hf'
+      - package lines like '[pip3] numpy==2.2.6'
     """
     lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines()
     section = "General"
@@ -486,23 +487,12 @@ def _parse_vllm_env_txt(env_path: Path) -> pd.DataFrame:
             set_section(stripped)
             continue
 
-        # env var style: KEY=VALUE (and not a URL with :)
-        if "=" in stripped and ":" not in stripped:
-            k, v = stripped.split("=", 1)
-            k = k.strip()
-            v = v.strip()
-            if k:
-                rows.append({"Section": section, "Key": k, "Value": v})
-            continue
-
-        # key: value
-        if ":" in stripped:
-            k, v = stripped.split(":", 1)
-            k = k.strip()
-            v = v.strip()
-            if k:
-                rows.append({"Section": section, "Key": k, "Value": v})
-            continue
+        # The first separator ends the key; values may contain ':' or '='.
+        separators = [sep for sep in ("==", "=", ":") if sep in stripped]
+        if separators:
+            key, _, value = stripped.partition(min(separators, key=stripped.index))
+            if key := key.strip():
+                rows.append({"Section": section, "Key": key, "Value": value.strip()})
 
     return pd.DataFrame(rows, columns=["Section", "Key", "Value"])
 
