@@ -158,6 +158,8 @@ class OffloadingParallelConfig:
     # True when each rank runs its own engine (torchrun-style launch) rather
     # than one engine driving the workers over RPC.
     per_rank_engine: bool = False
+    # Consecutive tokens stored on one DCP rank before moving to the next.
+    cp_kv_cache_interleave_size: int = 1
 
 
 @dataclass(frozen=True, slots=True)

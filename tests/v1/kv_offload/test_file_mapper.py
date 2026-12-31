@@ -59,6 +59,7 @@ def make_mapper_from_offloading_spec(**kwargs) -> FileMapper:
             pp_size=kwargs.get("pp_size", 1),
             pcp_size=kwargs.get("pcp_size", 1),
             dcp_size=kwargs.get("dcp_size", 1),
+            cp_kv_cache_interleave_size=kwargs.get("cp_kv_cache_interleave_size", 1),
             data_parallel_index=0,
             data_parallel_size=1,
             data_parallel_rank_local=None,
@@ -84,7 +85,8 @@ def make_mapper_from_offloading_spec(**kwargs) -> FileMapper:
 # ---------------------------------------------------------------------------
 
 
-def test_get_file_name_full_structure():
+@pytest.mark.parametrize("interleave", [1, 64])
+def test_get_file_name_full_structure(interleave):
     """Path must match: <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin.
 
     Concretely:
@@ -96,7 +98,9 @@ def test_get_file_name_full_structure():
     rank = 3
     group_idx = 2
     block_hash = bytes(range(8))  # deterministic, non-zero bytes
-    fm = make_mapper_from_offloading_spec(rank=rank)
+    fm = make_mapper_from_offloading_spec(
+        rank=rank, cp_kv_cache_interleave_size=interleave
+    )
     key = make_offload_key(block_hash, group_idx)
     path = fm.get_file_name(key)
 
@@ -127,6 +131,7 @@ def test_get_run_config_fields():
         "pp_size": 3,
         "pcp_size": 2,
         "dcp_size": 2,
+        "cp_kv_cache_interleave_size": 1,
         "dtype": "bfloat16",
         "kv_cache_layout": "LBNHC",
         "file_layout_version": 1,
@@ -251,6 +256,24 @@ def test_direct_layout_separates_persistent_namespaces():
         assert fm.fields["kv_cache_layout"] == layout.name
 
 
+@pytest.mark.parametrize("canonical_layout", [False, True], ids=["direct", "canonical"])
+def test_nonportable_layout_separates_dcp_interleave_sizes(canonical_layout: bool):
+    shared = dict(
+        tp_size=2,
+        world_size=2,
+        dcp_size=2,
+        canonical_layout=canonical_layout,
+        canonical_format="v3-nhd" if canonical_layout else None,
+        is_parallelism_agnostic=False,
+        parallel_agnostic=True,
+    )
+    token = make_mapper_from_offloading_spec(cp_kv_cache_interleave_size=1, **shared)
+    block = make_mapper_from_offloading_spec(cp_kv_cache_interleave_size=64, **shared)
+    key = make_offload_key(b"block", 0)
+    assert token.get_run_config()["cp_kv_cache_interleave_size"] == 1
+    assert token.get_file_name(key) != block.get_file_name(key)
+
+
 def test_direct_layout_requires_resolved_layout():
     with pytest.raises(ValueError, match="KV cache layout has not been resolved"):
         make_mapper_from_offloading_spec(kv_cache_layout=None)
@@ -373,7 +396,8 @@ def test_replicated_layout_run_config_tp_invariant():
     assert tp2.get_run_config() == tp4.get_run_config()
 
 
-def test_canonical_layout_unifies_tp_and_dcp_mla_namespaces():
+@pytest.mark.parametrize("interleave", [1, 32])
+def test_canonical_layout_unifies_tp_and_dcp_mla_namespaces(interleave):
     shared = dict(
         model_name="mla-model",
         groups=((64, "mla_layer"),),
@@ -389,7 +413,11 @@ def test_canonical_layout_unifies_tp_and_dcp_mla_namespaces():
         tp_size=4, dcp_size=1, world_size=4, **shared
     )
     dcp2 = make_mapper_from_offloading_spec(
-        tp_size=4, dcp_size=2, world_size=4, **shared
+        tp_size=4,
+        dcp_size=2,
+        world_size=4,
+        cp_kv_cache_interleave_size=interleave,
+        **shared,
     )
     assert dcp1.base_path == dcp2.base_path
     assert dcp1.get_run_config() == dcp2.get_run_config()

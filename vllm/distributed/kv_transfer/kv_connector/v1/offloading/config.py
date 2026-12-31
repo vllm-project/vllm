@@ -422,6 +422,7 @@ def build_offloading_config(
             pp_size=parallel_config.pipeline_parallel_size,
             pcp_size=parallel_config.prefill_context_parallel_size,
             dcp_size=parallel_config.max_dcp_size,
+            cp_kv_cache_interleave_size=parallel_config.cp_kv_cache_interleave_size,
             data_parallel_index=parallel_config.data_parallel_index,
             data_parallel_size=parallel_config.data_parallel_size,
             data_parallel_rank_local=parallel_config.data_parallel_rank_local,

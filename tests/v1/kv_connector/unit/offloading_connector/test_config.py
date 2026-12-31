@@ -133,10 +133,10 @@ def _make_vllm_config(
     return cast(VllmConfig, config)
 
 
-def _make_kv_cache_config() -> KVCacheConfig:
+def _make_kv_cache_config(block_size: int = 16) -> KVCacheConfig:
     num_blocks = 16
     spec = AttentionSpec(
-        block_size=16,
+        block_size=block_size,
         num_kv_heads=1,
         head_size=1,
         dtype=torch.float32,
@@ -549,6 +549,20 @@ def test_fs_ranks_write_the_files_the_scheduler_probes(
             scheduler_mapper.get_file_names([key], rank)[0]
             for rank in scheduler_mapper.ranks
         ] == [rank_mapper.get_file_name(key) for rank_mapper in rank_mappers]
+
+
+def make_dcp_fs_spec(root_dir: str, rank: int, interleave: int) -> FSOffloadingSpec:
+    config = _make_vllm_config(
+        extra_config={"spec_name": "FSOffloadingSpec", "root_dir": root_dir},
+        tensor_parallel_size=2,
+        decode_context_parallel_size=2,
+    )
+    config.parallel_config.rank = rank
+    config.parallel_config.cp_kv_cache_interleave_size = interleave
+    config.cache_config.kv_cache_layout = "LBNHC"
+    config.cache_config.block_size = 64
+    kv_cache_config = _make_kv_cache_config(config.cache_config.block_size)
+    return FSOffloadingSpec(build_offloading_config(config, kv_cache_config))
 
 
 def test_offloading_skips_scratch_group():
