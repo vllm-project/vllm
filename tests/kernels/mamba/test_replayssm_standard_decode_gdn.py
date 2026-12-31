@@ -25,6 +25,7 @@ from vllm.model_executor.layers.mamba.ops.replayssm_config import (
     _is_blackwell,
 )
 from vllm.third_party.flash_linear_attention.ops import (
+    fold_gated_delta_rule_replayssm_ring,
     fused_recurrent_gated_delta_rule_packed_decode,
     fused_recurrent_gated_delta_rule_replayssm,
 )
@@ -156,8 +157,9 @@ def _run_gdn_standard_decode(
     seed: int = 0,
 ) -> None:
     """Drive `num_steps` decode steps; check the ReplaySSM kernel matches the
-    baseline packed decode each step (and the checkpoint state at flushes).
-    State follows `state_dtype`; the rings use the serving ring dtype.
+    baseline packed decode each step (and the checkpoint state at flushes and
+    after folding the last ring rows). State follows `state_dtype`; the rings
+    use the serving ring dtype.
 
     With `forced_flush_prob`, each row also flushes with that probability
     before its ring is full, as prefix caching forces on block completion."""
@@ -282,6 +284,16 @@ def _run_gdn_standard_decode(
         )
         write_pos = torch.where(is_flush.bool(), 0, write_pos + 1)
 
+    # A prefill that resumes a row folds the ring rows since its last flush in.
+    fold_gated_delta_rule_replayssm_ring(
+        state_cached, d_cache, k_cache, g_cache, ssm_state_indices, write_pos
+    )
+    torch.testing.assert_close(
+        state_cached[state_indices],
+        state_packed[state_indices],
+        rtol=s_rtol,
+        atol=s_atol,
+    )
     # Padding / unused state slots are never written.
     assert torch.equal(state_cached[unused], state_before[unused])
 

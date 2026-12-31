@@ -164,7 +164,7 @@ def test_qwen_gdn_replayssm_warmup_covers_serving_launches(
     """After the warmup, ReplaySSM decode at any request count with either
     `mixed_qkv` layout (packed QKVZ view or contiguous slice) and contiguous or
     strided state indices compiles nothing: the launch config follows the
-    request count."""
+    request count. Neither does the ring fold before a resumed prefill."""
     h, hv, k, v, ring_len, max_num_reqs = 2, 32, 128, 128, 16, 128
     device = torch.device("cuda")
     state = torch.zeros(2, hv, v, k, dtype=torch.float32, device=device)
@@ -219,6 +219,10 @@ def test_qwen_gdn_replayssm_warmup_covers_serving_launches(
                 is_flush=torch.zeros(num_reqs, dtype=torch.int8, device=device),
                 use_qk_l2norm_in_kernel=True,
             )
+        ring_rows = torch.ones(num_reqs, dtype=torch.int32, device=device)
+        replayssm_ops.fold_gated_delta_rule_replayssm_ring(
+            *cache, block_table[:, 0], ring_rows
+        )
     torch.accelerator.synchronize(device)
     assert _num_compiled_replayssm_kernels() == num_compiled
 

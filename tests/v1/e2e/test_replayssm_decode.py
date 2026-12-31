@@ -3,6 +3,7 @@
 """Engine-level parity: ReplaySSM standard decode vs the baseline SSM kernel."""
 
 import os
+import statistics
 import time
 from collections import defaultdict
 from inspect import signature
@@ -17,7 +18,11 @@ from vllm.distributed.kv_transfer import get_kv_transfer_group
 from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (
     SimpleCPUOffloadConnector,
 )
+from vllm.engine.arg_utils import AsyncEngineArgs
+from vllm.engine.protocol import StreamingInput
 from vllm.platforms import current_platform
+from vllm.sampling_params import RequestOutputKind
+from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.metrics.reader import Counter
 
 from ...models.utils import check_logprobs_close
@@ -176,6 +181,97 @@ def test_replayssm_decode_matches_baseline(
 @pytest.mark.parametrize("model_name", GDN_MODELS)
 def test_replayssm_gdn_decode_matches_baseline(vllm_runner, model_name):
     _check_replayssm_parity(vllm_runner, model_name)
+
+
+@large_gpu_mark(min_gb=24)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enable_prefix_caching", [False, True])
+async def test_replayssm_gdn_streaming_input_resume_matches_fresh_prefill(
+    enable_prefix_caching,
+):
+    """The next turn of a streaming-input session prefills from the state its
+    decode steps left, so it must match a fresh request with the same context,
+    whatever the ring holds when the previous turn stops."""
+
+    def params(max_tokens: int) -> SamplingParams:
+        return SamplingParams(
+            max_tokens=max_tokens,
+            ignore_eos=True,
+            temperature=0.0,
+            logprobs=5,
+            output_kind=RequestOutputKind.DELTA,
+        )
+
+    async def session(prompt: str, turn_1_tokens: int):
+        yield StreamingInput(prompt=prompt, sampling_params=params(turn_1_tokens))
+        yield StreamingInput(
+            prompt=" Continue in one sentence, then explain why:",
+            sampling_params=params(16),
+        )
+
+    async def turns(stream):
+        """Each finished turn's context and (token ids, text, logprobs)."""
+        finished, token_ids, logprobs = [], [], []
+        async for out in stream:
+            completion = out.outputs[0]
+            token_ids += completion.token_ids
+            logprobs += completion.logprobs or []
+            if completion.finish_reason is not None:
+                finished.append((out.prompt_token_ids, (token_ids, "", logprobs)))
+                token_ids, logprobs = [], []
+        return finished
+
+    engine = AsyncLLM.from_engine_args(
+        AsyncEngineArgs(
+            model=GDN_MODEL,
+            max_model_len=1024,
+            enable_prefix_caching=enable_prefix_caching,
+            use_replayssm=True,
+            replayssm_buffer_len=16,
+        )
+    )
+    streamed, fresh = [], []
+    try:
+        for i, prompt in enumerate(PROMPTS):
+            # Turn 1 stops with 3, 7, 11 and 15 rows in the 16-row ring.
+            for n in (4, 8, 12, 16):
+                [_, (context, turn_2)] = await turns(
+                    engine.generate(session(prompt, n), params(n), f"{i}-{n}")
+                )
+                [(_, reference)] = await turns(
+                    engine.generate(
+                        TokensPrompt(prompt_token_ids=list(context)),
+                        params(16),
+                        f"{i}-{n}-fresh",
+                    )
+                )
+                streamed.append(turn_2)
+                fresh.append(reference)
+    finally:
+        engine.shutdown()
+    check_logprobs_close(
+        outputs_0_lst=fresh,
+        outputs_1_lst=streamed,
+        name_0="fresh",
+        name_1="streamed",
+    )
+    # A wrong state shifts the logprobs of the whole turn but rarely flips a
+    # greedy token: average the shift of the fresh request's tokens up to the
+    # first mismatch (1.0 for one outside the top 5).
+    shifts = []
+    for (fresh_ids, _, fresh_lps), (ids, _, lps) in zip(fresh, streamed):
+        per_token = []
+        for fresh_token, token, fresh_lp, lp in zip(fresh_ids, ids, fresh_lps, lps):
+            if fresh_token not in lp:
+                per_token.append(1.0)
+                break
+            per_token.append(
+                abs(fresh_lp[fresh_token].logprob - lp[fresh_token].logprob)
+            )
+            if token != fresh_token:
+                break
+        shifts.append(statistics.mean(per_token))
+    assert statistics.mean(shifts) < 0.015, shifts
 
 
 _GDN_SUBJECTS = [

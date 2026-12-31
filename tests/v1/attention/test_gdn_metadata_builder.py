@@ -747,6 +747,52 @@ def test_replayssm_decode_plan_inputs(enable_prefix_caching, match_unit, alignme
         assert plan.seq_lens is None
 
 
+@pytest.mark.parametrize(
+    "enable_prefix_caching,match_unit,continues_ring",
+    [
+        (False, None, [False, True, True, True]),
+        # The ring restarts every 64-token block, or every 16-token match unit.
+        (True, None, [False, True, True, False]),
+        (True, 16, [False, True, False, False]),
+    ],
+)
+def test_replayssm_prefill_rows_continuing_a_ring(
+    enable_prefix_caching, match_unit, continues_ring
+):
+    """Only a prefill row that resumes its own ring folds it: a fresh prompt has
+    none, and a row on a ring restart (a prefix-cache hit with prefix caching)
+    has an exact checkpoint."""
+    builder = _create_gdn_builder(
+        use_replayssm=True, enable_prefix_caching=enable_prefix_caching, block_size=64
+    )
+    builder.vllm_config.cache_config.prefix_match_unit = match_unit
+    # One decode row, then prefills from 0, 70, 96 and 128 computed tokens.
+    meta = _build_replayssm(
+        builder,
+        [151, 20, 80, 106, 140],
+        [1, 20, 10, 10, 12],
+        [False, True, True, True, True],
+    )
+
+    assert (meta.num_decodes, meta.num_prefills) == (1, 4)
+    assert meta.prefill_continues_ring is not None
+    assert meta.prefill_continues_ring.tolist() == continues_ring
+    assert meta.prefill_ring_len is not None
+    assert meta.prefill_ring_len.numel() == meta.num_prefills
+
+
+@pytest.mark.parametrize("num_spec,seq_len", [(3, 80), (0, 10)])
+def test_no_prefill_ring_fold_without_a_ring_to_resume(num_spec, seq_len):
+    """No fold with speculative decoding (the runner commits the ring trackers)
+    or when no prefill row resumes a ring."""
+    builder = _create_gdn_builder(num_spec, use_replayssm=True)
+    drafts = [-1] if num_spec else None
+    meta = _build(builder, BatchSpec(seq_lens=[seq_len], query_lens=[10]), drafts)
+
+    assert meta.num_prefills == 1
+    assert meta.prefill_ring_len is None
+
+
 @pytest.mark.parametrize("num_spec", [0, 3])
 def test_distinct_mamba_groups_use_own_checkpoint_block_ids(num_spec):
     """Each Mamba group consumes its own scheduler-assigned checkpoint block."""

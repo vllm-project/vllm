@@ -91,6 +91,7 @@ from vllm.third_party.flash_linear_attention.ops import (
     chunk_gated_delta_rule as fla_chunk_gated_delta_rule,
 )
 from vllm.third_party.flash_linear_attention.ops import (
+    fold_gated_delta_rule_replayssm_ring,
     fused_post_conv_gating,
     fused_post_conv_prep,
     fused_recurrent_gated_delta_rule_packed_decode,
@@ -2648,6 +2649,20 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # conv output views).
         fused_prefill = None
         fused_prefill_pool = None
+
+        ring_len = attn_metadata.prefill_ring_len
+        if ring_len is not None:
+            # Prefill starts from the checkpoint: fold in the ring rows since
+            # the last flush first.
+            assert attn_metadata.prefill_state_indices is not None
+            fold_indices = attn_metadata.prefill_state_indices[: ring_len.numel()]
+            if self._plans_replayssm_decode:
+                # Only the planner keeps the cursor, and its prefill resets it.
+                cursor = self._replayssm_ring_start[fold_indices.long()]
+                torch.mul(cursor, attn_metadata.prefill_continues_ring, out=ring_len)
+            fold_gated_delta_rule_replayssm_ring(
+                *self.kv_cache[1:5], fold_indices, ring_len
+            )
 
         if attn_metadata.num_prefills > 0:
             if prefill_post_conv is None:

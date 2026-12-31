@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import functools
+
 import torch
 
 from vllm.model_executor.layers.mamba.ops.replayssm_config import (
@@ -417,3 +419,63 @@ def fused_recurrent_gated_delta_rule_replayssm(
         num_stages=num_stages,
     )
     return out, initial_state
+
+
+@functools.cache
+def _neutral_decode_token(
+    device: torch.device, qkv_dim: int, num_v_heads: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    # Zero q/k/v and a = b = -inf: no decay (g = 0) and beta = 0, so a decode
+    # step of this token leaves the replayed state as it is.
+    return (
+        torch.zeros(1, qkv_dim, device=device, dtype=torch.bfloat16),
+        torch.full((1, num_v_heads), -torch.inf, device=device, dtype=torch.bfloat16),
+        torch.zeros(num_v_heads, device=device),
+    )
+
+
+def fold_gated_delta_rule_replayssm_ring(
+    state: torch.Tensor,
+    d_cache: torch.Tensor,
+    k_cache: torch.Tensor,
+    g_cache: torch.Tensor,
+    ssm_state_indices: torch.Tensor,
+    ring_len: torch.Tensor,
+) -> None:
+    """Fold the first `ring_len[i]` ring rows of slot `ssm_state_indices[i]`
+    into its checkpoint, in place, as a flush after them would.
+
+    Runs one flushing decode step of a neutral token. Rows with `ring_len` 0
+    are skipped; `ring_len` is int32 with one entry per row.
+    """
+    num_rows = ssm_state_indices.shape[0]
+    _, HV, V, K = state.shape
+    H = k_cache.shape[1]
+    qkv, gate, zeros = _neutral_decode_token(state.device, 2 * H * K + HV * V, HV)
+    has_ring = ring_len > 0
+    # One launch config for every batch, compiled by the Qwen GDN warmup.
+    block_v, num_warps, num_stages, nk = get_replayssm_config(
+        "gdn_decode", L=d_cache.shape[2], fp32_rings=d_cache.dtype == torch.float32
+    )
+    fused_recurrent_gated_delta_rule_replayssm(
+        mixed_qkv=qkv.expand(num_rows, -1),
+        a=gate.expand(num_rows, -1),
+        b=gate.expand(num_rows, -1),
+        A_log=zeros,
+        dt_bias=zeros,
+        scale=1.0,
+        initial_state=state,
+        d_cache=d_cache,
+        k_cache=k_cache,
+        g_cache=g_cache,
+        out=qkv.new_empty(num_rows, 1, HV, V),
+        # Slot 0, the null block, makes the kernel skip a row.
+        ssm_state_indices=torch.where(has_ring, ssm_state_indices, 0),
+        write_pos=ring_len,
+        is_flush=has_ring.view(torch.int8),
+        use_qk_l2norm_in_kernel=True,
+        block_v=block_v,
+        num_warps=num_warps,
+        num_stages=num_stages,
+        nk=nk,
+    )
