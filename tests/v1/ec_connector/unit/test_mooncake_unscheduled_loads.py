@@ -682,7 +682,8 @@ def test_queued_requests_keep_only_shared_pushes_after_abort(engine, shared):
 
 
 @pytest.mark.parametrize("ec_role", ["ec_consumer", "ec_both"])
-def test_streaming_session_keeps_an_image_added_on_resume(engine):
+@pytest.mark.parametrize("arrival", ["after_schedule", "pending", "loaded"])
+def test_streaming_session_keeps_an_image_added_on_resume(engine, arrival):
     # The session declares the push before the chunk containing the image.
     (session,) = create_requests(1, num_tokens=1, max_tokens=1, req_ids=["stream"])
     session.resumable = True
@@ -691,11 +692,22 @@ def test_streaming_session_keeps_an_image_added_on_resume(engine):
     engine.step(4)
     assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
 
-    engine.add("first", ("h2", "t2"))
+    if arrival == "loaded":
+        # Keep the first request waiting while its shared image loads.
+        engine.push("t2", "h2")
+        engine.add("first", ("h2", "t2"), ("h5", "t5"))
+    else:
+        engine.add("first", ("h2", "t2"))
+    if arrival != "after_schedule":
+        engine.step()
     engine.add("stream", ("h2", "t2"), resumable=True)
-    engine.step()
+    if arrival == "after_schedule":
+        engine.step()
     engine.scheduler.finish_requests("first", RequestStatus.FINISHED_ABORTED)
-    engine.serve("other", ("h2", "t2"))
+    if arrival == "loaded":
+        engine.step(4)
+    else:
+        engine.serve("other", ("h2", "t2"))
     assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
     assert engine.ec.reuse_free_slots() == 1
 

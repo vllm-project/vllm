@@ -512,11 +512,13 @@ class ECMooncakeScheduler:
         consumer_zmq = params.get("consumer_zmq") if isinstance(params, dict) else None
         return isinstance(consumer_zmq, str) and consumer_zmq != ""
 
-    def on_new_request(self, request: Any) -> None:
+    def on_new_request(self, request: Any, start_index: int = 0) -> None:
         if not self._is_consumer:
             return
         outbound_push = self._is_outbound_push(request)
         for index, media_index in self._media_indices(request):
+            if index < start_index:
+                continue
             feature = request.mm_features[index]
             users = self._request_users.setdefault(feature.identifier, {})
             users[request.request_id] = request
@@ -561,13 +563,9 @@ class ECMooncakeScheduler:
         all_ready = True
         awaiting_push = False
         retired: dict[str, str] = {}
-        track_streaming_inputs = getattr(request, "resumable", False)
         for index, media_index in self._media_indices(request):
             feature = request.mm_features[index]
             mm_hash = feature.identifier
-            if track_streaming_inputs:
-                users = self._request_users.setdefault(mm_hash, {})
-                users[request.request_id] = request
             if (
                 feature.mm_position.offset + feature.mm_position.length
                 <= num_computed_tokens
@@ -580,8 +578,6 @@ class ECMooncakeScheduler:
                 else self._request_transfer_id(request, index, media_index)
             )
             if transfer_id is not None:
-                if track_streaming_inputs:
-                    self._track_push_user(request, index, transfer_id)
                 self._transfers.touch_available(
                     transfer_id, now + _RESERVATION_TTL_SECONDS
                 )

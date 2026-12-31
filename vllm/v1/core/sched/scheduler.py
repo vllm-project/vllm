@@ -2227,7 +2227,11 @@ class Scheduler(SchedulerInterface):
                 mm_feature.mm_position = replace(
                     mm_feature.mm_position, offset=mm_feature.mm_position.offset + base
                 )
+            start_index = len(session.mm_features)
             session.mm_features.extend(update.mm_features)
+            # Another request sharing the push can finish before we schedule.
+            if self.ec_connector is not None:
+                self.ec_connector.on_streaming_inputs_added(session, start_index)
 
         session._all_token_ids.extend(update.prompt_token_ids or ())
         session.prompt_token_ids.extend(update.prompt_token_ids or ())
