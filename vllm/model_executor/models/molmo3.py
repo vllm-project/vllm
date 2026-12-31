@@ -276,24 +276,47 @@ class Molmo3VisionBackbone(nn.Module, SupportsQuant):
         patch_pos_ids: torch.Tensor,
     ) -> torch.Tensor:
         ref = self.image_vit.patch_embedding.weight
-        hidden_states = self.image_vit(
-            images.to(device=ref.device, dtype=ref.dtype),
-            output_layers=self.vit_layers,
-        )
-        feats = torch.cat(hidden_states, dim=-1)
-        if n_pre := self.image_vit.num_prefix_tokens:
-            feats = feats[:, n_pre:]
-        feats = feats.reshape(-1, feats.shape[-1])
-
+        images = images.to(device=ref.device, dtype=ref.dtype)
         pos = patch_pos_ids.to(device=ref.device).reshape(-1, 3).clamp_min(0).float()
+        num_frames, num_patches = images.shape[:2]
+        feat_dim = ref.shape[0] * len(self.vit_layers)
+        feats = torch.empty(
+            (num_frames * num_patches, feat_dim),
+            device=ref.device,
+            dtype=ref.dtype,
+        )
+        # Process frames/crops in chunks to bound ViT activation memory for
+        # long videos.
+        chunk_frames = 16
+        for frame_start in range(0, num_frames, chunk_frames):
+            frame_end = min(frame_start + chunk_frames, num_frames)
+            token_start = frame_start * num_patches
+            token_end = frame_end * num_patches
+            hidden_states = self.image_vit(
+                images[frame_start:frame_end],
+                output_layers=self.vit_layers,
+            )
+            chunk_feats = torch.cat(hidden_states, dim=-1)
+            del hidden_states
+            if n_pre := self.image_vit.num_prefix_tokens:
+                chunk_feats = chunk_feats[:, n_pre:]
+            chunk_feats = chunk_feats.reshape(-1, feat_dim)
+            feats[token_start:token_end].copy_(chunk_feats)
+            del chunk_feats
+
         half = torch.arange(
             0, self.sinusoid_dim, 2, device=ref.device, dtype=torch.float32
         )
-        angles = pos[..., None] * torch.exp(
-            half * (-math.log(10000.0) / self.sinusoid_dim)
-        )
-        sin_emb = torch.stack((angles.sin(), angles.cos()), dim=-1).flatten(-3)
-        feats = feats + self.subpatch_pos_embed(sin_emb.to(feats.dtype))[0]
+        inv_freq = torch.exp(half * (-math.log(10000.0) / self.sinusoid_dim))
+        # Compute positional embeddings in chunks so long videos do not
+        # materialize the full FP32 sin/cos buffer at once.
+        chunk_size = 4096
+        for start in range(0, feats.shape[0], chunk_size):
+            end = start + chunk_size
+            angles = pos[start:end, :, None] * inv_freq
+            sin_emb = torch.stack((angles.sin(), angles.cos()), dim=-1).flatten(-3)
+            feats[start:end].add_(self.subpatch_pos_embed(sin_emb.to(feats.dtype))[0])
+            del angles, sin_emb
 
         pool_size = token_pooling.shape[-1]
         tp = token_pooling.to(device=ref.device)
