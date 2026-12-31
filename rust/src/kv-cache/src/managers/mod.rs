@@ -275,8 +275,8 @@ pub enum ManagerConfig {
 #[derive(Default)]
 pub(crate) struct CachedBlockState {
     pub(crate) table: BlockTable,
-    pub(crate) cached_blocks: usize,
-    pub(crate) has_cached_entry: bool,
+    /// Some(0) means prefix adoption ran with no full blocks.
+    pub(crate) cached_blocks: Option<usize>,
     pub(crate) partial_tail_cached: Option<(u32, u32)>,
 }
 
@@ -506,7 +506,7 @@ impl CachePlan {
         ctx: &CacheContext<'_>,
         block_size: usize,
         table: &BlockTable,
-        before: usize,
+        before: Option<usize>,
         should_cache: impl Fn(usize) -> bool,
     ) -> Result<()> {
         let end = ctx.effective_tokens / block_size;
@@ -516,7 +516,7 @@ impl CachePlan {
                 ctx.request_id
             );
         }
-        for index in before.max(table.first_live)..end {
+        for index in before.unwrap_or(0).max(table.first_live)..end {
             let block_id = table.get(index).unwrap_or(0);
             if block_id != 0 && should_cache(index) {
                 let hash_idx = coord.group_hash_index(block_size, index);
@@ -532,10 +532,9 @@ impl CachePlan {
         ctx: &CacheContext<'_>,
         group_id: usize,
         block_size: usize,
-        cached_blocks: &mut usize,
-        has_cached_entry: &mut bool,
+        cached_blocks: &mut Option<usize>,
     ) -> Result<(usize, usize)> {
-        let before = *cached_blocks;
+        let before = cached_blocks.unwrap_or(0);
         let end = ctx.effective_tokens / block_size;
         if before < end {
             let mut stored_indices = Vec::new();
@@ -551,10 +550,9 @@ impl CachePlan {
                 }
             }
             pool.record_full_blocks_stored(group_id, block_size, before, end, stored_indices);
-            *cached_blocks = end;
-            *has_cached_entry = true;
+            *cached_blocks = Some(end);
         }
-        Ok((before, *cached_blocks))
+        Ok((before, before.max(end)))
     }
 }
 

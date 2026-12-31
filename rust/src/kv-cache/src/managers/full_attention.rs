@@ -68,7 +68,7 @@ impl SingleTypeManager for FullAttentionManager {
     ) -> Result<usize> {
         let req_opt = p.req_id.and_then(|id| self.requests.get(&id));
         let held = req_opt.map_or(&[][..], |r| r.table.as_slice());
-        let is_cached_tracked = req_opt.is_some_and(|r| r.has_cached_entry);
+        let is_cached_tracked = req_opt.is_some_and(|r| r.cached_blocks.is_some());
         standard_blocks_to_allocate(
             pool,
             self.block_size,
@@ -103,8 +103,7 @@ impl SingleTypeManager for FullAttentionManager {
             num_local_computed_tokens,
             &mut state.table,
         )?;
-        state.cached_blocks = cached_blocks;
-        state.has_cached_entry = true;
+        state.cached_blocks = Some(cached_blocks);
         if let Some(hit) = partial_hit {
             self.partial_hits.insert(req_id, hit);
         }
@@ -304,7 +303,7 @@ impl SingleTypeManager for FullAttentionManager {
     }
 
     fn has_cached_entry(&self, req_id: ReqId) -> bool {
-        self.requests.get(&req_id).is_some_and(|r| r.has_cached_entry)
+        self.requests.get(&req_id).is_some_and(|r| r.cached_blocks.is_some())
     }
 
     fn needs_caching(
@@ -318,7 +317,7 @@ impl SingleTypeManager for FullAttentionManager {
         num_prompt_tokens: Option<usize>,
     ) -> bool {
         let state_opt = self.requests.get(&req_id);
-        let cached = state_opt.map_or(0, |r| r.cached_blocks);
+        let cached = state_opt.and_then(|r| r.cached_blocks).unwrap_or(0);
         if cached < max_cacheable / self.block_size {
             return true;
         }
@@ -396,7 +395,6 @@ impl SingleTypeManager for FullAttentionManager {
             self.group_id,
             self.block_size,
             &mut state.cached_blocks,
-            &mut state.has_cached_entry,
         )?;
         if let Some((block_id, boundary_tokens, block_hash)) = plan.partial.take() {
             pool.cache_partial(

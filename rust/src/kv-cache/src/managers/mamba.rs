@@ -21,13 +21,16 @@ use crate::managers::{
 
 pub type PendingCheckpointGroup = (usize, Vec<(String, usize, u32)>);
 
-type MambaTipMap = FxHashMap<Box<[u8]>, Option<Box<[u8]>>>;
+enum MambaTip {
+    Root,
+    Fallback,
+    Previous(Box<[u8]>),
+}
 
 #[derive(Default)]
 struct MambaReqState {
     table: BlockTable,
-    cached_blocks: usize,
-    has_cached_entry: bool,
+    cached_blocks: Option<usize>,
     partial_hit: Option<(usize, u32)>,
     allocated: bool,
     last_state_block_idx: Option<usize>,
@@ -77,9 +80,7 @@ pub(crate) struct MambaManager {
     shared_prefix_checkpoint: bool,
     max_admission_blocks: usize,
     requests: FxHashMap<ReqId, MambaReqState>,
-    /// Per-group Mamba tip chains (`None` = root tip, `Some(b"")` = `_FALLBACK_TIP`,
-    /// `Some(prev_hash)` = t-1 fallback hash).
-    tips: MambaTipMap,
+    tips: FxHashMap<Box<[u8]>, MambaTip>,
     pending_prefill_checkpoints: Vec<(String, usize, u32)>,
 }
 
@@ -259,29 +260,23 @@ impl MambaManager {
             return Ok(());
         }
 
-        let mut to_deprioritize: Option<u32> = None;
-        match hit_hash {
-            Some(hh) => match self.tips.get(&hh) {
-                None => {
-                    self.tips.insert(tip_hash, None);
-                }
-                Some(Some(val)) if val.is_empty() => {
-                    self.tips.remove(&hh);
-                    self.tips.insert(tip_hash, None);
-                }
-                Some(_) => {
-                    let prev = self.tips.insert(hh.clone(), Some(Box::new([]))).flatten();
-                    self.tips.insert(tip_hash, Some(hh));
-                    if let Some(prev_hash) = prev
-                        && self.tips.remove(&prev_hash).flatten().is_some()
-                    {
-                        to_deprioritize = pool.find_cached(&prev_hash, self.group_id);
-                    }
-                }
-            },
-            None => {
-                self.tips.insert(tip_hash, None);
+        let mut to_deprioritize = None;
+        if let Some(hit) = hit_hash
+            && let Some(previous) = self.tips.remove(&hit)
+            && !matches!(previous, MambaTip::Fallback)
+        {
+            self.tips.insert(hit.clone(), MambaTip::Fallback);
+            self.tips.insert(tip_hash, MambaTip::Previous(hit));
+            if let MambaTip::Previous(hash) = previous
+                && matches!(
+                    self.tips.remove(&hash),
+                    Some(MambaTip::Fallback | MambaTip::Previous(_))
+                )
+            {
+                to_deprioritize = pool.find_cached(&hash, self.group_id);
             }
+        } else {
+            self.tips.insert(tip_hash, MambaTip::Root);
         }
         if self.tips.len() > pool.num_blocks() {
             self.tips.retain(|h, _| pool.find_cached(h, self.group_id).is_some());
@@ -318,7 +313,7 @@ impl SingleTypeManager for MambaManager {
         let table_len = held.len();
 
         if !self.enable_prefix_caching {
-            let is_cached_tracked = req_opt.is_some_and(|r| r.has_cached_entry);
+            let is_cached_tracked = req_opt.is_some_and(|r| r.cached_blocks.is_some());
             let eff_tokens = p.num_tokens + self.block_size * self.num_speculative_blocks;
             let num_skipped = self.num_skipped_tokens(p.total_computed_tokens) / self.block_size;
             return standard_blocks_to_allocate(
@@ -403,8 +398,7 @@ impl SingleTypeManager for MambaManager {
         } else {
             None
         };
-        state.cached_blocks = cached_blocks;
-        state.has_cached_entry = true;
+        state.cached_blocks = Some(cached_blocks);
         state.partial_hit = partial_hit;
         if let Some(hash) = hit_hash {
             state.req_hit = Some(hash);
@@ -766,7 +760,7 @@ impl SingleTypeManager for MambaManager {
     }
 
     fn has_cached_entry(&self, req_id: ReqId) -> bool {
-        self.requests.get(&req_id).is_some_and(|r| r.has_cached_entry)
+        self.requests.get(&req_id).is_some_and(|r| r.cached_blocks.is_some())
     }
 
     fn needs_caching(
@@ -782,7 +776,7 @@ impl SingleTypeManager for MambaManager {
         if !self.enable_prefix_caching {
             return false;
         }
-        let cached = self.requests.get(&req_id).map_or(0, |r| r.cached_blocks);
+        let cached = self.requests.get(&req_id).and_then(|r| r.cached_blocks).unwrap_or(0);
         if cached < max_cacheable / self.block_size {
             return true;
         }
@@ -854,7 +848,6 @@ impl SingleTypeManager for MambaManager {
             self.group_id,
             self.block_size,
             &mut state.cached_blocks,
-            &mut state.has_cached_entry,
         )?;
         if let Some((source_bid, num_cacheable_tokens, block_hash)) = plan.partial.take() {
             pool.cache_partial(
@@ -866,8 +859,7 @@ impl SingleTypeManager for MambaManager {
             if !num_cacheable_tokens.is_multiple_of(self.block_size) {
                 let block_idx = num_cacheable_tokens / self.block_size;
                 state.partial_hit = Some((block_idx, source_bid));
-                state.cached_blocks = block_idx;
-                state.has_cached_entry = true;
+                state.cached_blocks = Some(block_idx);
                 state.producer_partial_tail = Some((source_bid, num_cacheable_tokens));
             }
         }
@@ -1021,8 +1013,7 @@ impl MambaManager {
         {
             let start_idx = total_computed_tokens / self.block_size;
             if let Some(state) = self.requests.get_mut(&req_id) {
-                state.cached_blocks = state.cached_blocks.max(start_idx + 1);
-                state.has_cached_entry = true;
+                state.cached_blocks = Some(state.cached_blocks.unwrap_or(0).max(start_idx + 1));
                 state.mid_block_states.insert(start_idx);
             }
         }

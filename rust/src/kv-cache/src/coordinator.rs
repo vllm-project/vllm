@@ -25,10 +25,13 @@ use crate::managers::{
 
 struct LookupGroup {
     key: LookupKey,
-    representative_gid: usize,
-    is_full_attention_family: bool,
-    block_size: usize,
     group_ids: Vec<usize>,
+}
+
+impl LookupGroup {
+    fn is_full_attention(&self) -> bool {
+        matches!(self.key, LookupKey::FullAttention(_))
+    }
 }
 
 pub(crate) struct KVCacheCoordinator {
@@ -152,21 +155,16 @@ impl KVCacheCoordinator {
             } else {
                 lookup_groups.push(LookupGroup {
                     key,
-                    representative_gid: gid,
-                    is_full_attention_family: matches!(key, LookupKey::FullAttention(_)),
-                    block_size: mgr.block_size(),
                     group_ids: vec![gid],
                 });
             }
         }
         // Full-attention classes first: downward-closed left-to-right scan bounds
         // every subsequent group cleanly (matches HybridKVCacheCoordinator).
-        lookup_groups.sort_by_key(|g| !g.is_full_attention_family);
+        lookup_groups.sort_by_key(|g| !g.is_full_attention());
 
-        let full_attention_group_id = lookup_groups
-            .first()
-            .filter(|g| g.is_full_attention_family)
-            .map(|g| g.group_ids[0]);
+        let full_attention_group_id =
+            lookup_groups.first().filter(|g| g.is_full_attention()).map(|g| g.group_ids[0]);
 
         let prefix_probe_group_ids = managers
             .iter()
@@ -284,16 +282,15 @@ impl KVCacheCoordinator {
             } else {
                 req_len
             };
-            let (tables, hit_len) = self.managers[lg.representative_gid]
-                .find_longest_cache_hit_groups(
-                    &self.pool,
-                    &self.config,
-                    &lg.group_ids,
-                    block_hashes,
-                    max_cache_hit_length,
-                    effective_req_len,
-                    num_hashes,
-                )?;
+            let (tables, hit_len) = self.managers[lg.group_ids[0]].find_longest_cache_hit_groups(
+                &self.pool,
+                &self.config,
+                &lg.group_ids,
+                block_hashes,
+                max_cache_hit_length,
+                effective_req_len,
+                num_hashes,
+            )?;
             let mut out = self.empty_group_tables();
             for (&gid, tbl) in lg.group_ids.iter().zip(tables) {
                 out[gid] = tbl;
@@ -305,16 +302,16 @@ impl KVCacheCoordinator {
         let mut longest_hit_length = 0usize;
         let mut hit_blocks_by_group: Vec<Option<BlockTable>> = vec![None; num_groups];
         let is_simple_hybrid =
-            self.lookup_groups.len() == 2 && self.lookup_groups[0].is_full_attention_family;
+            self.lookup_groups.len() == 2 && self.lookup_groups[0].is_full_attention();
 
         loop {
             let mut curr_hit_length = hit_length;
             for lg in &self.lookup_groups {
                 let first_gid = lg.group_ids[0];
-                if lg.is_full_attention_family && hit_blocks_by_group[first_gid].is_some() {
+                if lg.is_full_attention() && hit_blocks_by_group[first_gid].is_some() {
                     continue;
                 }
-                let (tables, new_hit_len) = self.managers[lg.representative_gid]
+                let (tables, new_hit_len) = self.managers[first_gid]
                     .find_longest_cache_hit_groups(
                         &self.pool,
                         &self.config,
@@ -341,11 +338,11 @@ impl KVCacheCoordinator {
 
         let mut fallback_buf = Vec::with_capacity(1);
         for lg in &self.lookup_groups {
-            if !lg.is_full_attention_family {
+            let LookupKey::FullAttention(block_size) = lg.key else {
                 continue;
-            }
-            let num_blocks = hit_length.div_ceil(lg.block_size);
-            let partial_hash_idx = (hit_length > 0 && !hit_length.is_multiple_of(lg.block_size))
+            };
+            let num_blocks = hit_length.div_ceil(block_size);
+            let partial_hash_idx = (hit_length > 0 && !hit_length.is_multiple_of(block_size))
                 .then(|| self.config.token_hash_index(hit_length));
             for &gid in &lg.group_ids {
                 if let Some(tbl) = &mut hit_blocks_by_group[gid] {
@@ -391,7 +388,7 @@ impl KVCacheCoordinator {
         let mut hit_lengths = vec![0usize; num_groups];
 
         for lg in &self.lookup_groups {
-            let (tables, group_hit) = self.managers[lg.representative_gid]
+            let (tables, group_hit) = self.managers[lg.group_ids[0]]
                 .find_longest_cache_hit_groups(
                     &self.pool,
                     &self.config,

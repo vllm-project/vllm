@@ -74,7 +74,7 @@ impl SingleTypeManager for ChunkedLocalManager {
     ) -> Result<usize> {
         let req_opt = p.req_id.and_then(|id| self.requests.get(&id));
         let held = req_opt.map_or(&[][..], |r| r.table.as_slice());
-        let is_cached_tracked = req_opt.is_some_and(|r| r.has_cached_entry);
+        let is_cached_tracked = req_opt.is_some_and(|r| r.cached_blocks.is_some());
         let num_skipped = self.num_skipped_tokens(p.total_computed_tokens) / self.block_size;
         standard_blocks_to_allocate(
             pool,
@@ -112,8 +112,7 @@ impl SingleTypeManager for ChunkedLocalManager {
             num_local_computed_tokens,
             &mut state.table,
         )?;
-        state.cached_blocks = cached_blocks;
-        state.has_cached_entry = true;
+        state.cached_blocks = Some(cached_blocks);
         if let Some(hit) = partial_hit {
             self.partial_hits.insert(req_id, hit);
         }
@@ -265,7 +264,7 @@ impl SingleTypeManager for ChunkedLocalManager {
     }
 
     fn has_cached_entry(&self, req_id: ReqId) -> bool {
-        self.requests.get(&req_id).is_some_and(|r| r.has_cached_entry)
+        self.requests.get(&req_id).is_some_and(|r| r.cached_blocks.is_some())
     }
 
     fn needs_caching(
@@ -278,7 +277,7 @@ impl SingleTypeManager for ChunkedLocalManager {
         _processed_computed_tokens: usize,
         _num_prompt_tokens: Option<usize>,
     ) -> bool {
-        let cached = self.requests.get(&req_id).map_or(0, |r| r.cached_blocks);
+        let cached = self.requests.get(&req_id).and_then(|r| r.cached_blocks).unwrap_or(0);
         cached < max_cacheable / self.block_size
     }
 
@@ -314,7 +313,6 @@ impl SingleTypeManager for ChunkedLocalManager {
             self.group_id,
             self.block_size,
             &mut state.cached_blocks,
-            &mut state.has_cached_entry,
         )?;
         Ok(())
     }
