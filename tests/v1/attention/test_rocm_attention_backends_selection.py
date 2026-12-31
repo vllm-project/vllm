@@ -1189,6 +1189,54 @@ def test_auto_selection_for_kv_connector(
     assert backend_path == expected_backend.get_path()
 
 
+@pytest.mark.parametrize(
+    "decode_matches_prefill, expected_backend",
+    [
+        (False, AttentionBackendEnum.TRITON_ATTN),
+        (True, AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN),
+    ],
+)
+def test_batch_invariant_auto_selection_of_unified_attn(
+    decode_matches_prefill,
+    expected_backend,
+    mock_vllm_config,
+    mock_get_cdna_version,
+    monkeypatch,
+):
+    """Under VLLM_BATCH_INVARIANT, automatic selection takes AITER unified
+    attention only when its decode step needs no prefill schedule.
+    --attention-backend takes it in both cases."""
+    from vllm.platforms.rocm import RocmPlatform
+    from vllm.v1.attention.backends import rocm_aiter_unified_attn as unified_attn
+
+    if not unified_attn.RocmAiterUnifiedAttentionBackend.supports_batch_invariance():
+        pytest.skip("needs gfx942 and an AITER with batch-invariant unified attention")
+    monkeypatch.setattr(
+        unified_attn,
+        "aiter_unified_attention_decode_matches_prefill",
+        lambda: decode_matches_prefill,
+    )
+    config = AttentionSelectorConfig(
+        head_size=128,
+        dtype=torch.bfloat16,
+        kv_cache_dtype="auto",
+        block_size=16,
+        use_batch_invariant=True,
+    )
+
+    with patch("vllm._aiter_ops.is_aiter_found_and_supported", return_value=True):
+        auto_path = RocmPlatform.get_attn_backend_cls(
+            selected_backend=None, attn_selector_config=config
+        )
+    explicit_path = RocmPlatform.get_attn_backend_cls(
+        selected_backend=AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN,
+        attn_selector_config=config,
+    )
+
+    assert auto_path == expected_backend.get_path()
+    assert explicit_path == AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN.get_path()
+
+
 def test_unified_attn_prefers_block_contiguous_layout():
     """Unified attn prefers a block-first KV layout, hence ok with kv connectors."""
     from vllm.v1.attention.backends.rocm_aiter_unified_attn import (

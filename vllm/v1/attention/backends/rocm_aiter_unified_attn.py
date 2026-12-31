@@ -61,6 +61,19 @@ def _aiter_unified_attention_deterministic_supported():
     return unified_attention_deterministic_supported
 
 
+def aiter_unified_attention_decode_matches_prefill() -> bool:
+    """Whether AITER's batch-invariant unified attention gives a one-token row
+    the same bits in a decode batch as on its prefill schedule. AITER reports
+    it with a probe, and an AITER without the probe does not give them."""
+    try:
+        from aiter.ops.triton.attention.unified_attention import (
+            unified_attention_deterministic_decode_matches_prefill,
+        )
+    except ImportError:
+        return False
+    return unified_attention_deterministic_decode_matches_prefill()
+
+
 def _batch_invariant_unsupported_reasons(
     head_size: int,
     dtype: torch.dtype,
@@ -267,6 +280,12 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         self._batch_invariant_kwargs = (
             {"deterministic": True} if envs.VLLM_BATCH_INVARIANT else {}
         )
+        # Under the flag every batch takes AITER's prefill schedule, unless
+        # AITER's decode schedule gives a one-token row the same bits.
+        self._pin_prefill_schedule = (
+            envs.VLLM_BATCH_INVARIANT
+            and not aiter_unified_attention_decode_matches_prefill()
+        )
         # RDNA3 has no low precision MMA, preserve query precision
         self.supports_quant_query_input = not on_gfx11()
 
@@ -376,9 +395,9 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         cu_seqlens_q = attn_metadata.query_start_loc
         seqused_k = attn_metadata.seq_lens
         max_seqlen_q = attn_metadata.max_query_len
-        if self._batch_invariant_kwargs:
+        if self._pin_prefill_schedule:
             # AITER runs a batch whose longest query is one token on its decode
-            # schedule and any other batch on its prefill schedule, and the two
+            # schedule and any other batch on its prefill schedule. Here the two
             # can give the same token different bits. A decode step, the
             # one-token tail of a chunked or prefix-cached prompt and a decode
             # row batched with a prefill must all agree, so every batch takes
