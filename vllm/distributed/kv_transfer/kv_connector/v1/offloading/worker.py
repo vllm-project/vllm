@@ -211,10 +211,6 @@ class OffloadingConnectorWorker:
     def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
         jobs_to_flush = kv_connector_metadata.jobs_to_flush or set()
-        if jobs_to_flush and self._load_submitter is not None:
-            # A flushed load must be submitted before compute can wait on it.
-            # Store-only flushes do not wait for unrelated load batches.
-            self._load_submitter.wait_until_submitted(jobs_to_flush)
 
         # Pop the flushed jobs out of store_jobs so they run in this step
         # ahead of background stores, and prepare_store_kv must not defer them.
@@ -256,6 +252,7 @@ class OffloadingConnectorWorker:
                 else set()
             )
             if flushed_loads:
+                # Fencing waits only for this batch, not for later submits.
                 assert submitter is not None
                 submitter.fence(flushed_loads)
             for job in flushed:

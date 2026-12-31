@@ -1,6 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Background submitter for KV offload loads."""
+"""Background submitter for KV offload loads.
+
+Ownership, with no lock on the load jobs:
+
+* `_jobs` and `_pending_request` belong to the submit thread. Host code
+  reaches them only through a request it waits on.
+* `_outstanding_job_ids`, `_batches` and `_idle_lock` belong to the host
+  thread; the submit thread only clears `idle` through the lock.
+* `_queue` carries submit batches and wakeups, host writes and the submit
+  thread reads. `_reports` carries finished loads the other way. Both are
+  `queue.SimpleQueue`.
+
+The submit thread runs one loop: submit a batch, answer a wakeup, or stop.
+`_submit_loads` polls completions after each job, so a load that finishes
+while the step's forward runs is reported without another round trip.
+"""
 
 import queue
 import threading
@@ -36,8 +51,9 @@ class LoadReport(NamedTuple):
     transfer_time: float | None
 
 
-class _LoadFence(NamedTuple):
-    job_ids: set[int]
+class _Request(NamedTuple):
+    # None for a poll-only wakeup.
+    job_ids: set[int] | None
     done: threading.Event
 
 
@@ -60,24 +76,18 @@ class LoadSubmitter:
         self._queue: queue.SimpleQueue[OffloadingConnectorMetadata | object | None] = (
             queue.SimpleQueue()
         )
+        # Set while no batch is queued or being submitted.
         self.idle = threading.Event()
         self.idle.set()
-        # Queued load batches, used only to publish the idle flag.
         self._batches = 0
         self._idle_lock = threading.Lock()
-        # Load ids queued and not yet acknowledged as submitted.
-        self._pending_job_ids: set[int] = set()
-        # Load ids submitted and not yet reported finished.
+        # Load ids enqueued and not yet reported finished.
         self._outstanding_job_ids: set[int] = set()
-        self._progress = threading.Event()
-        self._submitted_job_ids: queue.SimpleQueue[int] = queue.SimpleQueue()
         self._reports: queue.SimpleQueue[LoadReport] = queue.SimpleQueue()
-        # job_id -> the load's request and destination spec.
+        # job_id -> the load's request and destination spec. Submit thread only.
         self._jobs: dict[int, LoadJob] = {}
-        # Load ids not yet submitted.
-        self._unsubmitted_job_ids: set[int] = set()
-        self._fence: _LoadFence | None = None
-        self._poll_done: threading.Event | None = None
+        # Fence or poll the submit thread must answer. Host thread only.
+        self._pending_request: _Request | None = None
 
     @property
     def outstanding_job_ids(self) -> set[int]:
@@ -112,16 +122,14 @@ class LoadSubmitter:
         self._thread = None
         self._jobs.clear()
         self._outstanding_job_ids.clear()
-        self._pending_job_ids.clear()
 
     def submit(self, metadata: OffloadingConnectorMetadata) -> None:
-        """Queue loads. Sync loads wait until submitted."""
+        """Queue loads. Sync loads wait until they are submitted."""
         self.raise_error()
         sync = any(entry.sync for entry in metadata.load_jobs.values())
         if sync:
             self.wait_idle()
         self.start()
-        self._pending_job_ids.update(metadata.load_jobs)
         self._outstanding_job_ids.update(metadata.load_jobs)
         with self._idle_lock:
             self._batches += 1
@@ -134,38 +142,22 @@ class LoadSubmitter:
         self.idle.wait()
         self.raise_error()
 
-    def wait_until_submitted(self, job_ids: set[int]) -> None:
-        while True:
-            self._drain_submitted()
-            if not (job_ids & self._pending_job_ids):
-                break
-            self._progress.wait()
-            self._progress.clear()
-        self.raise_error()
-
     def fence(self, job_ids: set[int]) -> None:
-        fence = _LoadFence(job_ids, threading.Event())
-        self._fence = fence
-        self.start()
-        self._queue.put(_WAKE)
-        fence.done.wait()
-        self.raise_error()
+        """Make the compute work submitted next wait for these loads.
+
+        The wakeup is queued after the batch that carries them, so the submit
+        thread has already submitted every one of them when it answers.
+        """
+        self._request(_Request(job_ids, threading.Event()))
 
     def reap_if_idle(self) -> None:
         """Poll loads unless a submit is in flight."""
         thread = self._thread
-        if thread is None or not thread.is_alive():
+        if thread is None or not thread.is_alive() or not self.idle.is_set():
             return
-        if not self.idle.is_set():
-            return
-        done = threading.Event()
-        self._poll_done = done
-        self._queue.put(_WAKE)
-        done.wait()
-        self.raise_error()
+        self._request(_Request(None, threading.Event()))
 
     def take_reports(self) -> list[LoadReport]:
-        self._drain_submitted()
         reports: list[LoadReport] = []
         while True:
             try:
@@ -179,6 +171,13 @@ class LoadSubmitter:
         if self._error is not None:
             error, self._error = self._error, None
             raise error
+
+    def _request(self, request: _Request) -> None:
+        self._pending_request = request
+        self.start()
+        self._queue.put(_WAKE)
+        request.done.wait()
+        self.raise_error()
 
     def _loop(self, device_index: int | None) -> None:
         setup_failed = False
@@ -195,12 +194,10 @@ class LoadSubmitter:
         while True:
             item = self._queue.get()
             if item is None:
-                self._run_poll_request()
-                self._run_fence()
+                self._answer_request()
                 return
             if item is _WAKE:
-                self._run_poll_request()
-                self._run_fence()
+                self._answer_request()
                 continue
             assert isinstance(item, OffloadingConnectorMetadata)
             try:
@@ -208,56 +205,34 @@ class LoadSubmitter:
             except BaseException as error:
                 self._error = error
             finally:
-                for job_id in item.load_jobs:
-                    if job_id in self._unsubmitted_job_ids:
-                        self._ack(job_id)
                 with self._idle_lock:
                     self._batches -= 1
                     if self._batches == 0:
                         self.idle.set()
-                self._run_fence()
+                self._answer_request()
 
-    def _ack(self, job_id: int) -> None:
-        self._unsubmitted_job_ids.discard(job_id)
-        self._submitted_job_ids.put(job_id)
-        self._progress.set()
-
-    def _drain_submitted(self) -> None:
-        while True:
-            try:
-                job_id = self._submitted_job_ids.get_nowait()
-            except queue.Empty:
-                return
-            self._pending_job_ids.discard(job_id)
-
-    def _run_poll_request(self) -> None:
-        done = self._poll_done
-        if done is None:
+    def _answer_request(self) -> None:
+        request = self._pending_request
+        if request is None:
             return
-        self._poll_done = None
+        job_ids = request.job_ids
+        if job_ids is not None:
+            active = job_ids & self._jobs.keys()
+            if not active and not self.idle.is_set():
+                # Its batch is still queued or being submitted.
+                return
+        self._pending_request = None
         try:
+            if job_ids is not None and active:
+                self._worker.make_compute_wait_loads(active)
             self._poll()
         except BaseException as error:
             self._error = error
         finally:
-            done.set()
-
-    def _run_fence(self) -> None:
-        fence = self._fence
-        if fence is None or fence.job_ids & self._unsubmitted_job_ids:
-            return
-        active = fence.job_ids & self._jobs.keys()
-        self._fence = None
-        try:
-            if active:
-                self._worker.make_compute_wait_loads(active)
-                self._poll()
-        finally:
-            fence.done.set()
+            request.done.set()
 
     def _submit_loads(self, metadata: OffloadingConnectorMetadata) -> None:
         sync_job_ids: set[int] = set()
-        self._unsubmitted_job_ids.update(metadata.load_jobs)
         for job_id, entry in metadata.load_jobs.items():
             assert isinstance(entry.dst_spec, GPULoadStoreSpec)
             load = LoadJob(None if entry.sync else entry.req_id, entry.dst_spec)
@@ -272,8 +247,8 @@ class LoadSubmitter:
                 expedited=entry.sync,
             )
             self._poll()
-            self._ack(job_id)
-            self._run_fence()
+            # Fence as soon as its loads are out, not after the whole batch.
+            self._answer_request()
             if success:
                 continue
             self._jobs.pop(job_id, None)
