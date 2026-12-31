@@ -132,6 +132,37 @@ def test_suffix_cross_request_acceptance(
 
 
 @single_gpu_only
+def test_unmatched_lookup_counts_only_accepted_slots(model_name: str, vllm_runner):
+    """Slots a lookup cannot fill repeat the last token: a context shorter than
+    `prompt_lookup_min` never matches, so a slot counts as a draft token only when
+    verification accepts it, as it does here because the text repeats one token."""
+    with vllm_runner(
+        model_name,
+        block_size=None,
+        speculative_config={
+            "method": "ngram",
+            "prompt_lookup_min": 64,
+            "prompt_lookup_max": 64,
+            "num_speculative_tokens": 3,
+        },
+        max_model_len=1024,
+        disable_log_stats=False,
+        enable_chunked_prefill=None,
+        compilation_config=CompilationConfig(),
+    ) as spec_runner:
+        spec_runner.llm.generate(
+            " a" * 32, SamplingParams(temperature=0, max_tokens=16, ignore_eos=True)
+        )
+        metrics = spec_runner.llm.get_metrics()
+
+    counts = {
+        name: get_spec_decode_metric_value(metrics, f"vllm:spec_decode_num_{name}")
+        for name in ("draft_tokens", "accepted_tokens")
+    }
+    assert counts["draft_tokens"] == counts["accepted_tokens"] > 0, counts
+
+
+@single_gpu_only
 def test_ngram_verification_applies_logit_bias_and_min_p(
     model_name: str,
     vllm_runner,
