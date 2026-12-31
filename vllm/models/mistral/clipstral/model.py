@@ -107,6 +107,7 @@ from vllm.v1.worker.encoder_cudagraph_defs import (
 
 from .configs import MistralContrastiveConfig, MistralContrastiveTextConfig
 from .processing import (
+    DEVICE_NORM_SCALE,
     IMAGE_MEAN,
     IMAGE_STD,
     MistralContrastiveProcessor,
@@ -621,9 +622,13 @@ class MistralContrastiveVisionModel(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
-        # Patches arrive as raw uint8 pixels when normalized on device.
         self.input_norm = (
-            FusedMMInputNorm(list(IMAGE_MEAN), list(IMAGE_STD), rescale_factor=1 / 255)
+            FusedMMInputNorm(
+                list(IMAGE_MEAN),
+                list(IMAGE_STD),
+                rescale_factor=1 / (255 * DEVICE_NORM_SCALE),
+                input_dtype=torch.int16,
+            )
             if device_normalize
             else IdentityInputNorm()
         )
@@ -1350,8 +1355,7 @@ class MistralContrastiveEmbeddingModel(
     """vLLM pooling/embedding model for Mistral Contrastive (Clipstral)."""
 
     is_pooling_model = True
-    # Clipstral resizes float32 pixels, which the uint8 device path cannot preserve.
-    supports_mm_device_do_normalize = False
+    supports_mm_device_do_normalize = True
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_stacked={
