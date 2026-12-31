@@ -585,6 +585,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             registration_data["decode_tp_size"],
             # A push needs the remote's DCP size to be ours.
             dcp_size=self.dcp_size,
+            receiving=False,
         )
         if fut is not None:
 
@@ -841,25 +842,26 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
                 req_id = msg.rsplit(":", 1)[0]
 
-            if (meta := self._recving_metadata.get(req_id)) is None:
-                # The lease may have expired before the notif arrived.
-                self.xfer_stats.record_notification_after_expiry()
-                logger.error(
-                    "Unrecognized request %s notif (may have expired).", req_id
-                )
-                continue
-            # One notif per producer rank writing here, in every PP stage.
-            assert meta.remote is not None
-            expected_notifs = sum(self._push_senders[meta.remote.engine_id].values())
-            self.consumer_notification_counts_by_req[req_id] += 1
-            if self.consumer_notification_counts_by_req[req_id] < expected_notifs:
-                continue
-            del self.consumer_notification_counts_by_req[req_id]
-            # P drove the transfer (we own no NIXL handle), so
-            # materialise an empty ``_recving_transfers`` entry for
-            # ``_pop_done_transfers`` to report done.
-            self._recving_transfers.setdefault(req_id, [])
+            self._on_push_completion(req_id)
         return set()
+
+    def _on_push_completion(self, req_id: str) -> None:
+        if (meta := self._recving_metadata.get(req_id)) is None:
+            # The lease may have expired before the notif arrived.
+            self.xfer_stats.record_notification_after_expiry()
+            logger.error("Unrecognized request %s notif (may have expired).", req_id)
+            return
+        # One notif per producer rank writing here, in every PP stage.
+        assert meta.remote is not None
+        expected_notifs = sum(self._push_senders[meta.remote.engine_id].values())
+        self.consumer_notification_counts_by_req[req_id] += 1
+        if self.consumer_notification_counts_by_req[req_id] < expected_notifs:
+            return
+        del self.consumer_notification_counts_by_req[req_id]
+        # P drove the transfer (we own no NIXL handle), so
+        # materialise an empty ``_recving_transfers`` entry for
+        # ``_pop_done_transfers`` to report done.
+        self._recving_transfers.setdefault(req_id, [])
 
     def get_transfer_results(self) -> KVConnectorTransferResults:
         # Engine main thread asking for completions: also wake the writer

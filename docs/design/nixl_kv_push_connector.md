@@ -11,8 +11,9 @@ Enable push with `"kv_connector": "NixlPushConnector"`. Alternatively, use
 `"kv_connector_extra_config": {"transfer_mode": "push"}`.
 
 For the built-in `NixlConnector`, `transfer_mode` defaults to `"pull"` and accepts
-only `"pull"` or `"push"`; other values raise `ValueError`.
-Explicit `NixlPullConnector` and `NixlPushConnector` names ignore this option.
+`"pull"`, `"push"` or `"auto"`; other values raise `ValueError`.
+Explicit `NixlPullConnector`, `NixlPushConnector` and `NixlAutoConnector` names
+ignore this option.
 `kv_connector_module_path` takes precedence over built-in selection.
 Under `MultiConnector`, set `transfer_mode` in the NIXL child's
 `kv_connector_extra_config`.
@@ -296,6 +297,35 @@ request's destination blocks also remain reserved until outstanding READs drain.
 A READ stuck in `PROC` can keep an unaborted request renewing its P lease;
 lease expiry does not cancel remote DMA. With the `recompute` load failure policy,
 D recomputes locally; this does not retry the network READ.
+
+## Auto mode
+
+`NixlAutoConnector` (`"transfer_mode": "auto"`) picks pull or push for each
+P/D pair. UCX `cuda_ipc` moves KV between two processes on one host only when
+the process that copies has the other process's GPU visible to CUDA, and
+isolated pods can end up with that visibility in one direction only.
+
+- Every engine advertises the UUID of its KV cache GPU and the UUIDs of the
+  GPUs CUDA sees in its process in `NixlAgentMetadata`.
+- After its handshake with P, D chooses once per transfer:
+
+    | D sees P's GPU | P sees D's GPU | Direction |
+    |---|---|---|
+    | yes | any | pull |
+    | no | yes | push |
+    | no | no | pull |
+
+- P stages every finished request for both directions: it exports the pull
+  `kv_transfer_params` and hands the finished blocks to the push writer. D
+  stages a pull receive and a push registration, then either reads or sends
+  the `PUSH_REG`. P pushes only when a `PUSH_REG` arrives, so the two sides
+  cannot disagree.
+- Without a router `transfer_id`, D always pulls.
+
+Auto mode has the push connector's requirements (same block size and DCP size
+on both sides, no mixed-memory KV caches, no bidirectional transfer) and does
+not support pipeline or decode context parallelism. Both engines of a pair
+must run auto mode: the mode is part of the compatibility hash.
 
 ## Scheduler-side responsibilities
 

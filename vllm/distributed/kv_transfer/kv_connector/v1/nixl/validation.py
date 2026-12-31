@@ -129,7 +129,7 @@ def validate_remote_agent_handshake(
         f"DCP sizes must divide one another: local={worker.dcp_size}, "
         f"remote={remote_dcp_size} (engine {remote_engine_id})."
     )
-    if worker._TRANSFER_MODE == "push" and worker.dcp_size != remote_dcp_size:
+    if worker._TRANSFER_MODE != "pull" and worker.dcp_size != remote_dcp_size:
         # Push pairs rank to rank and block to block, like no DCP; unequal
         # shard counts have no such pairing.
         raise NotImplementedError(
@@ -163,7 +163,7 @@ def validate_remote_agent_handshake(
 
     block_size_ratio = worker.transfer_topo.block_size_ratio(nixl_agent_meta.block_size)
     groups_match = worker._groups_match(remote_engine_id)
-    if not groups_match and worker._TRANSFER_MODE == "pull":
+    if not groups_match and worker._TRANSFER_MODE != "push":
         # Blocks pair by group pair; these were never validated with a
         # remote that puts some layer in another cache group.
         if worker.block_size != nixl_agent_meta.block_size:
