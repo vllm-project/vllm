@@ -2048,6 +2048,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # when encoder inputs are scheduled, because this step updates
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
+        elif (
+            self.cudagraph_manager is not None
+            and self.cudagraph_manager.cudagraph_mode == CUDAGraphMode.FULL
+            and scheduler_output.mamba_prefill_checkpoints
+        ):
+            # Unified varlen FULL graphs do not export APC prefill checkpoints.
+            skip_compiled = True
 
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,

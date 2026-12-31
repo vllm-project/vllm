@@ -144,12 +144,20 @@ A full graph must be valid for every attention layer it captures. For a model wi
 
 | Support level | Batches eligible for full capture | Examples on NVIDIA GPUs |
 | --- | --- | --- |
-| `ALWAYS` | All batches, including prefill and mixed batches | FlashAttention 3 and 4, Triton Attention, FlashInfer MLA |
-| `UNIFORM_BATCH` | Decode with equal query lengths, including multi-token verification | FlashAttention 2, FlashMLA, GDN, Mamba2 |
+| `ALWAYS` | All batches, including prefill and mixed batches | FlashAttention 3 and 4, Triton Attention, FlashInfer MLA, Qwen GDN (with FlashInfer GDN prefill and fused CUDA prefill conv) |
+| `UNIFORM_BATCH` | Decode with equal query lengths, including multi-token verification | FlashAttention 2, FlashMLA, GDN (other configs), Mamba2 |
 | `UNIFORM_SINGLE_TOKEN_DECODE` | Decode with one token per request | FlashInfer with decode context parallelism |
 | `NEVER` | None | Default for builders that declare no support |
 
 The same backend can report different levels. For example, FlashInfer can report `UNIFORM_BATCH` for causal attention with its native FlashAttention 2 decode path. With decode context parallelism across multiple ranks, it reports `UNIFORM_SINGLE_TOKEN_DECODE`.
+
+Qwen GDN layers can report `ALWAYS` and use token-keyed, variable-length `FULL` graphs with FlashInfer GDN prefill and the fused CUDA prefill convolution. This requires BF16 activations and convolution state, 128-dimensional key/value heads, width-4 SiLU convolution, and a full-attention backend supporting `ALWAYS` (such as FA3/FA4). For example, use `--attention-backend FLASH_ATTN --compilation-config '{"cudagraph_mode":"FULL"}'`. Unsupported combinations retain the normal CUDA graph fallback policy. Batch invariance, speculative decoding, ReplaySSM and RecoverSSM do not use this path.
+
+The same GDN chunk kernel handles prefill, decode and mixed batches, so `FULL` is intended for prefill-heavy workloads; `FULL_AND_PIECEWISE` retains the specialized decode path and may be faster for small decode batches. Steps exporting Mamba prefix-cache checkpoints run eagerly, while subsequent prefix-cache hits can replay FULL graphs. This execution mode does not itself configure or validate disaggregated KV transfer.
+
+For a disaggregated deployment with a connector that supports both attention KV and GDN state transfer, enable `FULL` on the prefill instance and leave the decode instance's graph mode at its default. Configure the connector separately using the [disaggregated prefill guide](../features/disagg_prefill.md). This preserves the decode instance's specialized GDN path; it does not guarantee identical decode latency when faster prefill changes decode batch formation.
+
+Set `max_num_seqs` to suit the intended concurrency: larger graph request capacities can increase padding work even at the same token budget. Keep capture sizes equal when comparing graph modes, and ensure there are enough Mamba cache blocks for the configured request capacity. Prefix-cache checkpoint export still requires eager execution, so do not assume every prefill step or every long cold request benefits from FULL replay.
 
 If a backend supports full capture only for uniform decode, vLLM can resolve `FULL` to `FULL_AND_PIECEWISE` or `FULL_DECODE_ONLY`. Some combinations fail at startup, such as requesting `FULL` with a backend that reports `NEVER`. See [`resolve_cudagraph_mode_and_sizes`][vllm.config.compilation.CompilationConfig.resolve_cudagraph_mode_and_sizes] for the resolution rules.
 

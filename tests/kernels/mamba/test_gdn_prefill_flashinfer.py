@@ -22,10 +22,114 @@ from vllm.model_executor.layers.mamba.checkpoint import (  # noqa: E402
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     fi_chunk_gated_delta_rule,
 )  # noqa: E402
+from vllm.model_executor.layers.mamba.ops.gdn_prefill_conv import (
+    gdn_prefill_conv,
+)  # noqa: E402
 from vllm.v1.attention.backends.gdn_attn import (  # noqa: E402
     plan_flashinfer_checkpoints,
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID  # noqa: E402
+
+
+@pytest.mark.parametrize("ssm_dtype", [torch.float32, torch.bfloat16])
+def test_varlen_conv_and_gdn_graph_replays_changed_state_slots(ssm_dtype):
+    """One captured bucket must observe new QSL, slots and initial-state flags."""
+    torch.manual_seed(0)
+    device = "cuda"
+    tokens, heads, value_heads, dim, blocks = 64, 2, 4, 128, 8
+    channels = (2 * heads + value_heads) * dim
+    x = torch.randn(tokens, channels, device=device, dtype=torch.bfloat16)
+    weight = torch.randn(channels, 4, device=device, dtype=torch.bfloat16) * 0.1
+    a = torch.randn(tokens, value_heads, device=device, dtype=torch.bfloat16)
+    b = torch.randn_like(a)
+    a_log = torch.zeros(value_heads, device=device)
+    dt_bias = torch.zeros(value_heads, device=device)
+    qsl = torch.tensor([0, 16, 32, 48, 64], dtype=torch.int32, device=device)
+    slots = torch.tensor([1, 2, 3, 4], dtype=torch.int32, device=device)
+    has_state = torch.ones(4, dtype=torch.bool, device=device)
+    conv = torch.randn(blocks, channels, 3, device=device, dtype=torch.bfloat16)
+    recurrent = (
+        torch.randn(blocks, value_heads, dim, dim, device=device, dtype=ssm_dtype)
+        * 0.01
+    )
+    conv[NULL_BLOCK_ID] = float("nan")
+    recurrent[NULL_BLOCK_ID] = float("nan")
+    output = torch.empty(tokens, value_heads, dim, device=device, dtype=x.dtype)
+    is_sm90 = current_platform.is_device_capability(90)
+
+    def forward(conv_state, ssm_state, out):
+        out.zero_()
+        q, k, v, g, beta = gdn_prefill_conv(
+            x,
+            weight,
+            conv_state,
+            qsl,
+            slots,
+            has_state,
+            a,
+            b,
+            a_log,
+            dt_bias,
+            heads,
+            dim,
+            output_g_exp=True,
+        )
+        if is_sm90:
+            # The fused conv leaves the graph bucket's unused rows unwritten.
+            padding = (torch.arange(tokens, device=device) >= qsl[-1]).view(-1, 1, 1)
+            k.masked_fill_(padding, float("nan"))
+            v.masked_fill_(padding, float("nan"))
+        fi_chunk_gated_delta_rule(
+            q=q.unsqueeze(0),
+            k=k.unsqueeze(0),
+            v=v.unsqueeze(0),
+            g=g.unsqueeze(0),
+            beta=beta.unsqueeze(0),
+            initial_state=ssm_state,
+            output_final_state=True,
+            cu_seqlens=qsl,
+            use_qk_l2norm_in_kernel=False,
+            use_cp=False,
+            state_indices=torch.where(has_state, slots, -1),
+            output_state_indices=slots.masked_fill(slots == NULL_BLOCK_ID, -1),
+            output=out,
+            padded_varlen=True,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        forward(conv, recurrent, output)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        forward(conv, recurrent, output)
+
+    # Prefill, decode, mixed and a completely idle DP rank share this bucket.
+    for lengths, state_slots, initial in [
+        ([13, 21, 17, 0], [5, 2, 7, 0], [False, False, True, False]),
+        ([1, 1, 1, 0], [7, 5, 2, 0], [True, True, True, False]),
+        ([1, 31, 0, 1], [2, 6, 0, 5], [True, False, False, True]),
+        ([0, 0, 0, 0], [0, 0, 0, 0], [False] * 4),
+    ]:
+        qsl[1:] = torch.tensor(lengths, device=device).cumsum(0)
+        slots.copy_(torch.tensor(state_slots, device=device))
+        has_state.copy_(torch.tensor(initial, device=device))
+        ref_conv, ref_recurrent = conv.clone(), recurrent.clone()
+        ref_out = torch.empty_like(output)
+        forward(ref_conv, ref_recurrent, ref_out)
+        graph.replay()
+        torch.testing.assert_close(output, ref_out, rtol=0, atol=0)
+        torch.testing.assert_close(conv, ref_conv, rtol=0, atol=0, equal_nan=True)
+        torch.testing.assert_close(
+            recurrent, ref_recurrent, rtol=0, atol=0, equal_nan=True
+        )
+        assert torch.isfinite(output).all()
+        assert torch.isfinite(conv[1:]).all()
+        assert torch.isfinite(recurrent[1:]).all()
+        assert torch.isnan(conv[NULL_BLOCK_ID]).all()
+        assert torch.isnan(recurrent[NULL_BLOCK_ID]).all()
+        assert torch.count_nonzero(output[sum(lengths) :]) == 0
 
 
 def test_flashinfer_gdn_prefill_passes_cu_seqlens_through(monkeypatch):

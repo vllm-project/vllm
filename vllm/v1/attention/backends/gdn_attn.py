@@ -11,6 +11,7 @@ import torch
 from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig
+from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.abstract import (
     get_kv_cache_checkpoint_alignment,
     get_mamba_num_speculative_blocks,
@@ -165,6 +166,9 @@ class GDNAttentionMetadata:
     # Batch invariance: the conv metadata covers the prefills only, and decodes
     # take the decode conv kernel, as in a decode-only step.
     convolve_decodes_separately: bool = False
+    # Unified 1D varlen CUDAGraphMode.FULL path: all sequences (prefill, decode,
+    # mixed, and zero-length padding) run through fused conv + FlashInfer chunk.
+    unified_varlen_full_cg: bool = False
 
     spec_query_start_loc: torch.Tensor | None = None  # shape: [num_spec_decodes + 1,]
     non_spec_query_start_loc: torch.Tensor | None = (
@@ -276,12 +280,17 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         self.use_full_cuda_graph: bool = (
             self.compilation_config.cudagraph_mode.has_full_cudagraphs()
         )
+        self._supports_unified_varlen_full_cg: bool = (
+            type(self).get_cudagraph_support(vllm_config, kv_cache_spec)
+            == AttentionCGSupport.ALWAYS
+        )
         # update_block_table() keeps the source group's batch-level FULL graph
         # buffers, which is safe because the runner reuses metadata at capture.
         self.supports_update_block_table = (
             device.type in ("cuda", "xpu")
-            # Not isinstance: KDA's RecoverSSM/checkpoint metadata is per group.
-            and type(self) is GDNAttentionMetadataBuilder
+            # Subclasses must explicitly opt in; KDA's RecoverSSM/checkpoint
+            # metadata is per group.
+            and type(self)._supports_update_block_table()
         )
         if self.supports_update_block_table:
             # Opts into MRV2's aligned-index precompute.
@@ -336,6 +345,12 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             dtype=torch.int32,
             device=device,
         )
+        if self._supports_unified_varlen_full_cg:
+            self.varlen_has_initial_state: torch.Tensor = torch.empty(
+                (self.decode_cudagraph_max_bs,),
+                dtype=torch.bool,
+                device=device,
+            )
 
         self.use_replayssm: bool = (
             vllm_config.cache_config.use_replayssm
@@ -359,6 +374,26 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             self.decode_is_flush_d: torch.Tensor = torch.zeros(
                 (replayssm_max_bs,), dtype=torch.int8, device=device
             )
+
+    @classmethod
+    def _supports_update_block_table(cls) -> bool:
+        return cls is GDNAttentionMetadataBuilder
+
+    @property
+    def _use_unified_varlen_full_cg(self) -> bool:
+        # Checked dynamically because resolve_cudagraph_mode_and_sizes() runs
+        # after init_attn_backend() in the GPU model runner.
+        return (
+            self._supports_unified_varlen_full_cg
+            and self.compilation_config.cudagraph_mode == CUDAGraphMode.FULL
+        )
+
+    @property
+    def _max_cudagraph_capture_size(self) -> int:
+        return (
+            self.compilation_config.max_cudagraph_capture_size
+            or self.vllm_config.scheduler_config.max_num_batched_tokens
+        )
 
     @staticmethod
     def _check_chunk_metadata_override(
@@ -452,6 +487,47 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 self.kv_cache_spec,
                 self.vllm_config.cache_config.enable_prefix_caching,
                 self.num_speculative_blocks,
+            )
+
+        if (
+            self._use_unified_varlen_full_cg
+            and m.mamba_prefill_checkpoints is None
+            and m.num_reqs <= self.decode_cudagraph_max_bs
+            and m.num_actual_tokens <= self._max_cudagraph_capture_size
+        ):
+            batch_size = m.num_reqs
+            qsl = self.non_spec_query_start_loc[: batch_size + 1]
+            qsl.copy_(query_start_loc[: batch_size + 1], non_blocking=True)
+            active_mask = qsl[1:] > qsl[:-1]
+
+            si = self.non_spec_state_indices_tensor[:batch_size]
+            si.copy_(
+                block_table_tensor[:batch_size, 0].masked_fill(
+                    ~active_mask, NULL_BLOCK_ID
+                ),
+                non_blocking=True,
+            )
+
+            hi = self.varlen_has_initial_state[:batch_size]
+            hi.copy_(
+                (m.compute_num_computed_tokens() > 0) & active_mask,
+                non_blocking=True,
+            )
+            return GDNAttentionMetadata(
+                num_prefills=batch_size,
+                num_prefill_tokens=m.num_actual_tokens,
+                num_decodes=0,
+                num_decode_tokens=0,
+                num_spec_decodes=0,
+                num_spec_decode_tokens=0,
+                num_actual_tokens=m.num_actual_tokens,
+                unified_varlen_full_cg=True,
+                has_initial_state=hi,
+                non_spec_query_start_loc=qsl,
+                non_spec_state_indices_tensor=si,
+                prefill_query_start_loc=qsl,
+                prefill_state_indices=si,
+                prefill_has_initial_state=hi,
             )
 
         uniform_spec_sequence_length = None
@@ -951,6 +1027,22 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         if self.vllm_config.cache_config.enable_prefix_caching:
             assert self.mamba_aligned_state_indices is not None
             blk_table = self.mamba_aligned_state_indices
+        if m.unified_varlen_full_cg:
+            assert m.non_spec_query_start_loc is not None
+            batch_size = m.non_spec_query_start_loc.shape[0] - 1
+            active_mask = (
+                m.non_spec_query_start_loc[1:] > m.non_spec_query_start_loc[:-1]
+            )
+            si = self.non_spec_state_indices_tensor[:batch_size]
+            si.copy_(
+                blk_table[:batch_size, 0].masked_fill(~active_mask, NULL_BLOCK_ID),
+                non_blocking=True,
+            )
+            return replace(
+                m,
+                non_spec_state_indices_tensor=si,
+                prefill_state_indices=si,
+            )
         masks = m.spec_sequence_masks_cpu
         spec_indices = non_spec_indices = prefill_indices = None
         if masks is None:
@@ -999,10 +1091,20 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata
     ):
-        """This method builds the metadata for full cudagraph capture.
-        Currently, only decode is supported for full cudagraphs with Mamba.
-        """
+        """Build persistent metadata for supported FULL graph batches."""
         m = common_attn_metadata
+
+        if self._use_unified_varlen_full_cg:
+            max_tokens = self._max_cudagraph_capture_size
+            assert (
+                m.num_reqs <= self.decode_cudagraph_max_bs
+                and m.num_actual_tokens <= max_tokens
+            ), (
+                f"GDN unified varlen FULL CUDAGraph capture requires "
+                f"batch size ({m.num_reqs}) <= {self.decode_cudagraph_max_bs} "
+                f"and tokens ({m.num_actual_tokens}) <= {max_tokens}."
+            )
+            return self.build(0, m)
 
         assert (
             m.num_reqs <= self.decode_cudagraph_max_bs

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import math
 import shutil
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
@@ -65,6 +66,102 @@ def _set_conv_state_layout(monkeypatch, layout: str) -> None:
 
     monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", layout)
     mamba_utils.get_conv_state_layout.cache_clear()
+
+
+@pytest.mark.skipif(
+    not (
+        current_platform.is_device_capability(90)
+        or current_platform.is_device_capability_family(100)
+    ),
+    reason="This test uses FlashInfer GDN and FA3/FA4 FULL graphs.",
+)
+def test_qwen_gdn_varlen_full_graph_apc_and_wake(vllm_runner):
+    """FULL prefill survives checkpoint fallback, cache hits and discarded state."""
+    prompts = [
+        {"prompt_token_ids": [100 + (i * 17 + j * 31) % 8000 for i in range(n)]}
+        for j, n in enumerate([17, 53, 137, 1537])
+    ]
+    sampling = SamplingParams(temperature=0, max_tokens=16, logprobs=5, ignore_eos=True)
+
+    def comparable(outputs):
+        result = []
+        for request in outputs:
+            completion = request.outputs[0]
+            assert completion.logprobs is not None
+            assert all(
+                math.isfinite(lp.logprob)
+                for step in completion.logprobs
+                for lp in step.values()
+            )
+            result.append((completion.token_ids, completion.text, completion.logprobs))
+        return result
+
+    def steps(llm, mode, batch):
+        return sum(
+            metric.count
+            for metric in llm.get_metrics()
+            if metric.name == "vllm:cudagraph_step_tokens"
+            and metric.labels["runtime_mode"] == str(mode)
+            and metric.labels["batch"] == batch
+        )
+
+    reference = None
+    for mode in (CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.FULL):
+        with vllm_runner(
+            "Qwen/Qwen3.5-0.8B",
+            dtype="bfloat16",
+            language_model_only=True,
+            max_model_len=2048,
+            max_num_seqs=4,
+            max_num_batched_tokens=2048,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=True,
+            enable_sleep_mode=True,
+            gpu_memory_utilization=0.3,
+            attention_backend="FLASH_ATTN",
+            disable_log_stats=False,
+            compilation_config={
+                "cudagraph_mode": mode,
+                "cudagraph_capture_sizes": [1, 4, 16, 64, 256, 512, 2048],
+            },
+        ) as runner:
+            llm = runner.llm
+            full_before = steps(llm, CUDAGraphMode.FULL, "prefill")
+            eager_before = steps(llm, CUDAGraphMode.NONE, "prefill")
+            cold = comparable(llm.generate(prompts, sampling))
+            hot_requests = llm.generate(prompts, sampling)
+            assert hot_requests[-1].num_cached_tokens > 0
+            hot = comparable(hot_requests)
+            if mode == CUDAGraphMode.FULL:
+                assert steps(llm, mode, "prefill") > full_before
+                # Every chunk fits a graph; checkpoint export needs eager.
+                assert steps(llm, CUDAGraphMode.NONE, "prefill") > eager_before
+                llm.sleep(level=1)
+                llm.wake_up(tags=["weights"])
+                llm.wake_up(tags=["kv_cache"])
+                after_wake = comparable(llm.generate(prompts, sampling))
+                assert reference is not None
+                for name, actual in [
+                    ("cold", cold),
+                    ("hit", hot),
+                    ("wake", after_wake),
+                ]:
+                    check_logprobs_close(
+                        outputs_0_lst=reference,
+                        outputs_1_lst=actual,
+                        name_0="piecewise",
+                        name_1=name,
+                        always_check_logprobs=True,
+                    )
+            else:
+                reference = cold
+                check_logprobs_close(
+                    outputs_0_lst=cold,
+                    outputs_1_lst=hot,
+                    name_0="cold",
+                    name_1="hit",
+                    always_check_logprobs=True,
+                )
 
 
 @pytest.mark.parametrize("model", SSM_MODELS + HYBRID_MODELS)
