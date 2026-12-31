@@ -615,6 +615,13 @@ class RequestOffloadState:
     def freeze_context(self) -> None:
         self.finished_context = self.make_req_context()
 
+    def read_only_prefix(self, local_tokens: int) -> int:
+        # A resumed async load can reuse attention beyond the common GPU hit.
+        if self.local_attention_tokens > local_tokens:
+            retained = min(self.local_attention_tokens, self.req.num_computed_tokens)
+            return max(local_tokens, retained)
+        return local_tokens
+
     def first_load_chunk(self, group: GroupOffloadConfig) -> int:
         local = self.num_locally_computed_tokens
         if (

@@ -2170,6 +2170,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             # Record whenever can_write is enabled (even while async_init has not
             # flipped _offloading_enabled yet) so sliding-window stores see them.
             group_ids = self._groups_sharing_offload_pool
+            local = req_status.read_only_prefix(local)
             for group_idx, group_blocks in zip(
                 group_ids, blocks.get_block_ids(group_ids=group_ids), strict=True
             ):
@@ -2408,6 +2409,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         adopted_tokens = num_computed_tokens - local_prefix_tokens
                         if adopted_tokens < hit_tokens:
                             req_status.num_offload_hit_tokens = adopted_tokens
+                        local_prefix_tokens = req_status.read_only_prefix(
+                            local_prefix_tokens
+                        )
                 for group_idx, group_blocks in enumerate(block_id_groups):
                     if group_idx not in self._groups_sharing_offload_pool:
                         continue

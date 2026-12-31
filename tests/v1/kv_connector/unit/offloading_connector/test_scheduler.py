@@ -12537,6 +12537,62 @@ def test_mamba_load_reuses_gpu_attention(
 
 
 @pytest.mark.cpu_test
+def test_retained_attention_preserves_finished_request_store():
+    """Loading only the Mamba state must not invalidate a pending attention store."""
+    engine = _make_sparse_mamba_offload_engine()
+    try:
+        cache = engine.kv_cache_manager
+        assert isinstance(engine.connector, OffloadingConnector)
+        manager = engine.connector.scheduler.manager
+        assert isinstance(manager, CPUOffloadingManager)
+        producer = create_request(num_tokens=49, common_prefix_len=48, max_tokens=1)
+
+        # Pin the CPU tier until the producer finishes, with only Mamba cached.
+        ctx = ReqContext(req_id="pin")
+        keys = [make_offload_key(producer.block_hashes[2], 1)]
+        keys.extend(to_keys(range(manager.get_num_available_chunks() - 1)))
+        positions = [48] * len(keys)
+        trigger = StoreTrigger.ON_COMPUTE
+        assert manager.prepare_store(keys, positions, ctx, trigger=trigger) is not None
+        manager.complete_store(keys, positions, ctx, trigger=trigger)
+        manager.prepare_load(keys, positions, ctx)
+
+        engine.add_request(producer)
+        for _ in range(2):
+            step = engine.schedule()
+            assert not step.kv_connector_metadata.store_jobs
+            attention, state = cache.get_block_ids(producer.request_id)
+            engine.update_from_output(step, _sparse_mamba_runner_output(producer))
+        assert producer.is_finished()
+        cache.evict_blocks({state[2]})
+
+        consumer = create_request(num_tokens=49, common_prefix_len=48)
+        consumer.kv_transfer_params = {"max_offload_tokens": 0}
+        engine.add_request(consumer)
+        step = engine.schedule()
+        [(job_id, load)] = step.kv_connector_metadata.load_jobs.items()
+        assert load.dst_spec.group_sizes == [0, 1]
+        engine.update_from_output(
+            step,
+            create_model_runner_output(
+                [],
+                finished_recving={consumer.request_id},
+                kv_connector_worker_meta=OffloadingWorkerMetadata(
+                    completed_jobs={job_id: 1}
+                ),
+            ),
+        )
+
+        manager.complete_load(keys, ctx)
+        resume = engine.schedule()
+        [store] = resume.kv_connector_metadata.store_jobs.values()
+        assert store.req_id == producer.request_id
+        assert store.src_spec.block_ids.tolist() == attention[:3]
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("common_checkpoint", [True, False])
 @pytest.mark.parametrize("num_tokens,attention_probes", [(49, 0), (65, 1)])
 def test_mamba_load_requires_a_common_checkpoint(
