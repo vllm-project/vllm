@@ -6246,18 +6246,21 @@ def test_scheduler_no_ec_connector_by_default():
     assert scheduler.ec_connector is None
 
 
-@pytest.fixture
-def interleaved_scheduler():
+@pytest.fixture(params=["hybrid", "attention", "uncached"])
+def interleaved_scheduler(request):
+    caching = request.param != "uncached"
+    mamba = None
+    if request.param != "attention":
+        mamba = new_mamba_layer(
+            block_size=16, enable_prefix_caching=caching, num_speculative_blocks=0
+        )
     return create_scheduler(
         async_scheduling=True,
         scheduler_cls=InterleavedScheduler,
-        enable_prefix_caching=True,
+        enable_prefix_caching=caching,
         max_model_len=512,
         max_num_batched_tokens=128,
-        block_size=16,
-        mamba_layer_config=new_mamba_layer(
-            block_size=16, enable_prefix_caching=True, num_speculative_blocks=0
-        ),
+        mamba_layer_config=mamba,
     )
 
 
@@ -6281,6 +6284,46 @@ def test_interleaved_prefills_share_and_refresh_budget(interleaved_scheduler):
     scheduler.add_request(first)
     scheduler.add_request(second)
     assert scheduler.schedule().num_scheduled_tokens == {"d": 1, "0": 32}
+    assert scheduler.schedule().num_scheduled_tokens == {"d": 1, "0": 16, "1": 16}
+
+
+def test_interleaved_exhausted_budget_allows_short_prompt(interleaved_scheduler):
+    scheduler = interleaved_scheduler
+    scheduler.add_request(create_requests(1, num_tokens=8, req_ids=["d"])[0])
+    scheduler.schedule()
+    for req in create_requests(2, num_tokens=300):
+        scheduler.add_request(req)
+    scheduler.add_request(create_requests(1, num_tokens=8, req_ids=["s"])[0])
+    assert scheduler.schedule().num_scheduled_tokens == {"d": 1, "0": 32, "s": 8}
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_interleaved_blocked_prompts_take_turns(interleaved_scheduler, replace):
+    scheduler = interleaved_scheduler
+    scheduler.add_request(create_requests(1, num_tokens=8, req_ids=["d"])[0])
+    scheduler.schedule()
+    for req in create_requests(3, num_tokens=300):
+        scheduler.add_request(req)
+    assert scheduler.schedule().num_scheduled_tokens == {"d": 1, "0": 32}
+    if replace:
+        scheduler.finish_requests("1", RequestStatus.FINISHED_ABORTED)
+        scheduler.add_request(create_requests(2, num_tokens=300)[1])
+    first, second = ("2", "1") if replace else ("1", "2")
+    assert scheduler.schedule().num_scheduled_tokens == {"d": 1, "0": 16, first: 16}
+    assert scheduler.schedule().num_scheduled_tokens == {"d": 1, "0": 16, second: 16}
+
+
+def test_interleaved_cached_suffix_spends_only_uncached_tokens():
+    scheduler = create_scheduler(
+        async_scheduling=True,
+        scheduler_cls=InterleavedScheduler,
+        max_num_batched_tokens=128,
+        enable_prefix_caching=True,
+    )
+    scheduler.add_request(create_requests(1, num_tokens=65, req_ids=["d"])[0])
+    _model_output(scheduler, scheduler.schedule(), [[100]])
+    scheduler.add_request(create_requests(1, num_tokens=80)[0])
+    scheduler.add_request(create_requests(2, num_tokens=300)[1])
     assert scheduler.schedule().num_scheduled_tokens == {"d": 1, "0": 16, "1": 16}
 
 

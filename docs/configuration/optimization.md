@@ -131,26 +131,26 @@ See related papers for more details (<https://arxiv.org/pdf/2401.08671> or <http
 
 ### Limiting long prefills during decode
 
-For models with Mamba layers, prefix caching and chunked prefill, you can
-reduce pauses in active streams when long text prompts arrive. Select the
-optional asynchronous scheduler at startup:
+When long prompts interrupt streaming responses, try the optional asynchronous
+scheduler with chunked prefill enabled.
 
 ```bash
-vllm serve "$MODEL" --enable-prefix-caching --enable-chunked-prefill \
-    --async-scheduling --scheduler-cls vllm.v1.core.sched.interleaved.InterleavedScheduler
+vllm serve "$MODEL" --enable-chunked-prefill --async-scheduling \
+    --scheduler-cls vllm.v1.core.sched.interleaved.InterleavedScheduler
 ```
 
-While a decode request is eligible to run, text prompts longer than one third
-of the scheduling budget (rounded down to whole cache blocks, minimum one
-block) share that limit per step. For example, an 8192-token budget and
-832-token blocks give all long prompts together 2496 tokens per step.
-The usual per-request limits and cache alignment still apply. Smaller prompts
-and multimodal requests do not count against this additional limit.
+While a decode is eligible, long text requests share one third of the scheduled
+token budget per step, rounded down to cache blocks with room for an aligned
+split and draft lookahead. For example, 8192 scheduled tokens and 832-token
+blocks give a shared allowance of 2496 tokens. Only uncached work counts.
+When several long prompts compete, the scheduler reserves one block within
+that allowance for the oldest blocked request. The normal token budget,
+cache boundaries and per-request limits apply.
 
-This can increase time to first token for long prompts under mixed load.
-With no eligible decode, the usual prefill budget applies. The additional
-limit only applies on the Mamba block-aligned path when the cache block size
-is a multiple of the required prefill alignment.
+Short prompts and multimodal requests are exempt. Without eligible decodes,
+the full prefill budget remains available. This policy can increase long prompt
+time to first token and the number of waiting requests examined per step.
+Compare both streaming pauses and first-token latency on your workload.
 
 ## Prefill Progress
 
