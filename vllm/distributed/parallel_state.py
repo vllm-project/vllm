@@ -1829,13 +1829,6 @@ def get_eplb_group() -> GroupCoordinator:
 
 
 _PCP: GroupCoordinator | None = None
-_TP_PCP: GroupCoordinator | None = None
-
-
-def get_tp_pcp_group() -> GroupCoordinator:
-    """TP × PCP ranks within one pipeline stage for recurrent attention."""
-    assert _TP_PCP is not None, "TP × PCP group is not initialized"
-    return _TP_PCP
 
 
 def get_pcp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordinator:
@@ -1846,6 +1839,62 @@ def get_pcp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordin
         return _PCP
     _QUERIED_GROUPS.add(("pcp", parallel_group))
     return group
+
+
+@dataclass(frozen=True, slots=True)
+class GroupProduct:
+    """Tensor sharding over independent axes, with the inner rank varying fastest."""
+
+    outer: GroupCoordinator
+    inner: GroupCoordinator
+
+    @property
+    def ranks(self) -> list[int]:
+        # Add each inner-axis offset to every rank on the outer axis.
+        return [
+            i + j - self.inner.rank for i in self.outer.ranks for j in self.inner.ranks
+        ]
+
+    @property
+    def world_size(self) -> int:
+        return self.outer.world_size * self.inner.world_size
+
+    @property
+    def rank_in_group(self) -> int:
+        return (
+            self.outer.rank_in_group * self.inner.world_size + self.inner.rank_in_group
+        )
+
+    def all_reduce(self, x: torch.Tensor) -> torch.Tensor:
+        return self.outer.all_reduce(self.inner.all_reduce(x))
+
+    def all_gather(self, x: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        return self.outer.all_gather(self.inner.all_gather(x, dim), dim)
+
+
+TensorParallelGroup = GroupCoordinator | GroupProduct
+
+
+def combine_groups(
+    outer: GroupCoordinator, inner: GroupCoordinator
+) -> TensorParallelGroup:
+    """Flatten two independent axes of the model's row-major rank grid."""
+    if outer.world_size == 1:
+        return inner
+    if inner.world_size == 1:
+        return outer
+
+    from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
+
+    # Only reuse stable groups with the same shard order. Elastic EP can resize.
+    product = GroupProduct(outer, inner)
+    ranks = product.ranks
+    for group in (_DCP, _EP):
+        if group is None or isinstance(group, StatelessGroupCoordinator):
+            continue
+        if group.ranks == ranks:
+            return group
+    return product
 
 
 def _aiter_registers_graph_buffers(group: GroupCoordinator) -> bool:
@@ -2447,10 +2496,6 @@ def initialize_model_parallel(
     global _PCP
     assert _PCP is None, "prefill context parallel group is already initialized"
     _PCP = init_group("pcp", pcp_ranks, prefill_context_model_parallel_size)
-    global _TP_PCP
-    recurrent_tp_size = parallel_config.recurrent_tp_size
-    if recurrent_tp_size > tp:
-        _TP_PCP = _PCP if tp == 1 else init_group("tp_pcp", tp_ranks, recurrent_tp_size)
 
     # Build the pipeline model-parallel groups.
     global _PP
@@ -2712,10 +2757,7 @@ def destroy_model_parallel():
         _DCP.destroy()
     _DCP = None
 
-    global _PCP, _TP_PCP
-    if _TP_PCP is not None and _TP_PCP is not _PCP:
-        _TP_PCP.destroy()
-    _TP_PCP = None
+    global _PCP
     if _PCP:
         _PCP.destroy()
     _PCP = None

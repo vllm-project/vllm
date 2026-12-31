@@ -8,7 +8,13 @@ from transformers import Glm5NextTextConfig
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
-from vllm.distributed import GroupCoordinator, divide, get_tp_group, get_tp_pcp_group
+from vllm.distributed import (
+    TensorParallelGroup,
+    combine_groups,
+    divide,
+    get_pcp_group,
+    get_tp_group,
+)
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import (
@@ -102,7 +108,7 @@ class _Glm5NextMergedColumnParallelLinear(MergedColumnParallelLinear):
         input_size: int,
         output_sizes: list[int],
         replicated_shard_ids: tuple[int, ...],
-        tp_group: GroupCoordinator,
+        tp_group: TensorParallelGroup,
         **kwargs,
     ) -> None:
         self.replicated_shard_ids = set(replicated_shard_ids)
@@ -259,7 +265,7 @@ def _resolve_kda_prefill_conv(
 
 
 def _fused_qkv_conv1d(
-    conv_size: int, projection_size: int, tp_group: GroupCoordinator, prefix: str
+    conv_size: int, projection_size: int, tp_group: TensorParallelGroup, prefix: str
 ) -> ColumnParallelLinear:
     """The q|k|v short convs as one `[3 * C_local, 1, K]` parameter.
 
@@ -467,9 +473,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         prefix: str = "",
     ) -> None:
         super().__init__(config, vllm_config, prefix)
-        pc = vllm_config.parallel_config
-        self.pcp_size = divide(pc.recurrent_tp_size, pc.tensor_parallel_size)
-        tp = get_tp_pcp_group() if self.pcp_size > 1 else get_tp_group()
+        self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
+        tp = get_tp_group()
+        if self.pcp_size > 1:
+            tp = combine_groups(get_pcp_group(), tp)
         self.tp_size, self.tp_rank = tp.world_size, tp.rank_in_group
 
         self.head_dim = config.linear_head_dim

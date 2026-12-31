@@ -1333,8 +1333,9 @@ class Glm5NextForCausalLM(
             if vllm_config.speculative_config
             else 0
         )
+        pc = vllm_config.parallel_config
         return MambaStateShapeCalculator.kda_state_shape(
-            vllm_config.parallel_config.recurrent_tp_size,
+            pc.tensor_parallel_size * pc.prefill_context_parallel_size,
             hf_config.linear_num_heads,
             hf_config.linear_head_dim,
             conv_kernel_size=hf_config.linear_conv_kernel_dim,

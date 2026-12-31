@@ -629,9 +629,6 @@ class ParallelConfig:
     """Timeout (in seconds) for cpu communication groups. If None, PyTorch's
     default timeout is used (1800s for gloo)."""
 
-    recurrent_tp_size: int = Field(init=False)
-    """Number of shards for recurrent weights and state within a pipeline stage."""
-
     world_size: int = Field(init=False)
     """world_size is TPxPP, it affects the number of workers we create."""
 
@@ -1444,7 +1441,7 @@ class ParallelConfig:
         return get_compile_factors(self, ignored_factors)
 
     def __post_init__(self) -> None:
-        self.recurrent_tp_size = self.tensor_parallel_size
+        # Continue with the rest of the initialization
         self.world_size = (
             self.pipeline_parallel_size
             * self.tensor_parallel_size

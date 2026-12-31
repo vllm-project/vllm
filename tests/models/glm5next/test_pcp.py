@@ -160,7 +160,6 @@ def test_hybrid_pcp_shards_state_within_each_stage(hybrid_config):
     pc = hybrid_config.parallel_config
     assert pc.for_group(None) == GroupParallelConfig(2, 2, 1)
     assert pc.world_size == 8
-    assert pc.recurrent_tp_size == 4
     _, state = Glm5NextForCausalLM.get_mamba_state_shape_from_config(hybrid_config)
     assert state == (2, 16, 16)
 

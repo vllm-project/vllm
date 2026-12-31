@@ -750,7 +750,6 @@ def test_dcp_group_ranks_match_collective_order(
         engram_config=None,
     )
     groups = _init_parallel_groups(monkeypatch, config)
-    assert "tp_pcp" not in groups
     dcp_groups = groups["dcp"]
     assert all(len(ranks) == dcp_size for ranks in dcp_groups)
     assert all(ranks == sorted(ranks) for ranks in dcp_groups)
@@ -763,7 +762,7 @@ def test_dcp_group_ranks_match_collective_order(
         assert groups["pcp.attention"] == [[0, 1], [2, 3]]
 
 
-def _init_parallel_groups(monkeypatch, config):
+def _init_parallel_groups(monkeypatch, config, rank=0):
     from types import SimpleNamespace
 
     from vllm.config import set_current_vllm_config
@@ -773,7 +772,6 @@ def _init_parallel_groups(monkeypatch, config):
     world_size = pc.world_size
     for name in (
         "_TP",
-        "_TP_PCP",
         "_PP_SINGLE_STAGE",
         "_PP_BROADCAST",
         "_ETP",
@@ -792,15 +790,20 @@ def _init_parallel_groups(monkeypatch, config):
     monkeypatch.setattr(parallel_state, "_WORLD", SimpleNamespace(local_rank=0))
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_world_size", lambda: world_size)
-    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dist, "get_rank", lambda: rank)
     monkeypatch.setattr(parallel_state, "get_node_count", lambda: 1)
 
     groups: dict[str, list[list[int]]] = {}
 
     def make_group(group_ranks, *args, group_name: str, **kwargs):
         groups[group_name] = group_ranks
-        ranks = next(ranks for ranks in group_ranks if 0 in ranks)
-        return SimpleNamespace(ranks=ranks, rank_in_group=0, world_size=len(ranks))
+        ranks = next(ranks for ranks in group_ranks if rank in ranks)
+        return SimpleNamespace(
+            rank=rank,
+            ranks=ranks,
+            rank_in_group=ranks.index(rank),
+            world_size=len(ranks),
+        )
 
     monkeypatch.setattr(parallel_state, "init_model_parallel_group", make_group)
     with set_current_vllm_config(config):
@@ -815,26 +818,39 @@ def _init_parallel_groups(monkeypatch, config):
     return groups
 
 
-@pytest.mark.parametrize("tp", [1, 2])
-def test_kda_group_stays_within_pipeline_stage(monkeypatch, tp):
+@pytest.mark.parametrize("tp,pcp,dcp", [(2, 1, 1), (1, 2, 1), (2, 2, 1), (2, 2, 4)])
+def test_combined_group_stays_within_pipeline_stage(monkeypatch, tp, pcp, dcp):
     from tests.config_utils import create_test_vllm_config
-    from vllm.distributed.parallel_state import get_tp_pcp_group
+    from vllm.distributed import (
+        combine_groups,
+        get_dcp_group,
+        get_pcp_group,
+        get_tp_group,
+    )
 
     config = create_test_vllm_config()
     config.parallel_config = ParallelConfig(
         distributed_executor_backend="mp",
         tensor_parallel_size=tp,
         pipeline_parallel_size=2,
-        prefill_context_parallel_size=2,
+        prefill_context_parallel_size=pcp,
+        decode_context_parallel_size=dcp,
     )
-    size = 2 * tp
-    config.parallel_config.recurrent_tp_size = size
-    groups = _init_parallel_groups(monkeypatch, config)
-    assert get_tp_pcp_group().ranks == list(range(size))
-    assert groups["pcp" if tp == 1 else "tp_pcp"] == [
-        list(range(size)),
-        list(range(size, 2 * size)),
-    ]
+    size = tp * pcp
+    _init_parallel_groups(monkeypatch, config, rank=size + 1)
+    group = combine_groups(get_pcp_group(), get_tp_group())
+    assert group.ranks == list(range(size, 2 * size))
+    assert group.world_size == size
+    assert group.rank_in_group == 1
+    if pcp == 1:
+        assert group is get_tp_group()
+    elif tp == 1:
+        assert group is get_pcp_group()
+    elif dcp == size:
+        assert group is get_dcp_group()
+        reverse = combine_groups(get_tp_group(), get_pcp_group())
+        assert reverse.ranks == [4, 6, 5, 7]
+        assert reverse.rank_in_group == 2
 
 
 if __name__ == "__main__":

@@ -464,9 +464,6 @@ class Glm5NextModelConfig(VerifyAndUpdateConfig):
 
         pc = vllm_config.parallel_config
         if pc.prefill_context_parallel_size > 1:
-            pc.recurrent_tp_size = (
-                pc.tensor_parallel_size * pc.prefill_context_parallel_size
-            )
             spec = vllm_config.speculative_config
             if spec is not None and spec.enable_adaptive_verification:
                 raise NotImplementedError(

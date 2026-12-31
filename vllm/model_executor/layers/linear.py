@@ -12,7 +12,7 @@ from torch.nn.parameter import Parameter
 import vllm.envs as envs
 from vllm.config import ParallelGroup, get_current_vllm_config_or_none
 from vllm.distributed import (
-    GroupCoordinator,
+    TensorParallelGroup,
     divide,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -493,7 +493,7 @@ class ColumnParallelLinear(LinearBase):
         disable_tp: bool = False,
         tp_rank: int | None = None,
         tp_size: int | None = None,
-        tp_group: GroupCoordinator | None = None,
+        tp_group: TensorParallelGroup | None = None,
     ):
         if tp_group is not None:
             assert tp_rank is None and tp_size is None and not disable_tp
@@ -765,7 +765,7 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
         return_bias: bool = True,
         disable_tp: bool = False,
         padding_size: int = 0,
-        tp_group: GroupCoordinator | None = None,
+        tp_group: TensorParallelGroup | None = None,
     ):
         self.padding_size = padding_size
         if tp_group is not None:
@@ -1754,7 +1754,7 @@ class RowParallelLinear(LinearBase):
         *,
         return_bias: bool = True,
         disable_tp: bool = False,
-        tp_group: GroupCoordinator | None = None,
+        tp_group: TensorParallelGroup | None = None,
     ):
         if tp_group is not None:
             assert not disable_tp
