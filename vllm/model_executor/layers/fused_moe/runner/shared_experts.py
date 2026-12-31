@@ -14,9 +14,15 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.utils.torch_utils import (
     aux_stream,
     current_stream,
+    stream_context,
 )
 from vllm.v1.worker.ubatching import (
     dbo_current_ubatch_id,
+)
+from vllm.v1.worker.workspace import (
+    current_workspace_manager,
+    is_workspace_manager_initialized,
+    warmup_workspace_stream,
 )
 
 logger = init_logger(__name__)
@@ -88,7 +94,6 @@ class SharedExperts(torch.nn.Module):
     @property
     def _disable_shared_experts_overlap(self) -> bool:
         # Disable shared expert overlap if:
-        #   - we are using eplb with non-safe backend, because of correctness issues
         #   - we are using flashinfer with DP, since there nothing to gain
         #   - we are using fully-sharded LoRA: the shared experts' LoRA layers
         #     all-gather / all-reduce across TP, and so does the routed
@@ -100,26 +105,19 @@ class SharedExperts(torch.nn.Module):
         if self._lora_fully_sharded:
             return True
 
-        # Both these comm backends have been shown to be safe for shared expert overlap.
-        _EPLB_OVERLAP_SAFE_BACKENDS = (
-            "allgather_reducescatter",
-            "deepep_v2",
-            "flashinfer_nvlink_one_sided",
-        )
-
         parallel_config = self._moe_config.moe_parallel_config
         if getattr(self._layer, "shard_sequence_parallel", False):
             # TODO: we may enable this to optimize further
             return True
-        return (
-            parallel_config.enable_eplb
-            and parallel_config.all2all_backend not in _EPLB_OVERLAP_SAFE_BACKENDS
-        ) or parallel_config.use_fi_nvl_two_sided_kernels
+        return parallel_config.use_fi_nvl_two_sided_kernels
 
     def _determine_shared_experts_order(
         self,
         hidden_states: torch.Tensor,
     ) -> SharedExpertsOrder:
+        return self._order_for_tokens(hidden_states.shape[0])
+
+    def _order_for_tokens(self, num_tokens: int) -> SharedExpertsOrder:
         if self._disable_shared_experts_overlap:
             return SharedExpertsOrder.NO_OVERLAP
 
@@ -128,8 +126,7 @@ class SharedExperts(torch.nn.Module):
 
         should_run_shared_in_aux_stream = (
             self._stream is not None
-            and hidden_states.shape[0]
-            <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
+            and num_tokens <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
         )
 
         if should_run_shared_in_aux_stream:
@@ -152,7 +149,7 @@ class SharedExperts(torch.nn.Module):
         idx = self._output_idx
         assert self._output[idx] is None
         self._input_ready_event[idx].record(current_stream())
-        with self._stream:
+        with stream_context(self._stream):
             self._input_ready_event[idx].wait(self._stream)
             self._output[idx] = self._layer(shared_experts_input)
             self._output_ready_event[idx].record(self._stream)
@@ -186,6 +183,17 @@ class SharedExperts(torch.nn.Module):
 
         assert self._output[self._output_idx] is None
 
-        self._output[self._output_idx] = self._layer(shared_experts_input)
+        # Large warmup batches can skip the stream used by short eager batches.
+        if (
+            order == SharedExpertsOrder.NO_OVERLAP
+            and is_workspace_manager_initialized()
+            and not current_workspace_manager().is_locked()
+            and self._order_for_tokens(1) == SharedExpertsOrder.MULTI_STREAM_OVERLAPPED
+        ):
+            assert self._stream is not None
+            with warmup_workspace_stream(self._stream):
+                self._output[self._output_idx] = self._layer(shared_experts_input)
+        else:
+            self._output[self._output_idx] = self._layer(shared_experts_input)
 
         assert self._output[self._output_idx] is not None
