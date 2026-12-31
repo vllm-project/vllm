@@ -11,19 +11,28 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
-from transformers import Gemma3Config
+from transformers import (
+    Gemma3Config,
+    LlamaConfig,
+    MiniMaxM3VLTextConfig,
+    Qwen3_5MoeTextConfig,
+)
 
+from tests.config_utils import create_test_vllm_config
 from vllm.config import (
     CompilationConfig,
     CompilationMode,
     CUDAGraphMode,
+    DeviceConfig,
     ModelConfig,
     ParallelConfig,
     SchedulerConfig,
     VllmConfig,
 )
 from vllm.distributed.device_communicators import pynccl_allocator
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import cudagraph_utils as gpu_cudagraph_utils
 from vllm.v1.worker.gpu import dp_utils
@@ -142,7 +151,8 @@ def test_full_capture_sets_graph_pool_id_before_cuda_graph(monkeypatch):
 @pytest.mark.parametrize("once", [False, True])
 def test_descs_to_warm_preserves_each_regime(monkeypatch, once):
     monkeypatch.setenv("VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", str(int(once)))
-    config = CompilationConfig(mode=CompilationMode.NONE)
+    config = _create_vllm_config()
+    config.compilation_config = CompilationConfig(mode=CompilationMode.NONE)
     full = CUDAGraphMode.FULL
     pw = CUDAGraphMode.PIECEWISE
     base = BatchExecutionDescriptor(full, 8, 8, uniform_token_count=1)
@@ -170,11 +180,66 @@ def test_descs_to_warm_preserves_each_regime(monkeypatch, once):
     assert selected == set(largest if once else descs)
 
 
+_LLAMA = LlamaConfig(architectures=["LlamaForCausalLM"])
+_MINIMAX_M3 = MiniMaxM3VLTextConfig(architectures=["MiniMaxM3SparseForCausalLM"])
+_QWEN3_5 = Qwen3_5MoeTextConfig(architectures=["Qwen3_5MoeForCausalLM"])
+_QWEN3_5_STATIC_FP8 = Qwen3_5MoeTextConfig(
+    architectures=["Qwen3_5MoeForCausalLM"],
+    quantization_config={"quant_method": "fp8", "activation_scheme": "static"},
+)
+
+
+@pytest.mark.parametrize(
+    ("hf_config", "sm", "setting", "once"),
+    [
+        (_MINIMAX_M3, 100, None, True),
+        (_QWEN3_5, 103, None, True),
+        (_LLAMA, 103, None, False),
+        (_QWEN3_5, 90, None, False),
+        (_QWEN3_5_STATIC_FP8, 103, None, False),
+        (_QWEN3_5, 103, ("model_config", "quantization", "modelopt_mixed"), False),
+        (
+            _QWEN3_5,
+            103,
+            (
+                "attention_config",
+                "backend_per_kind",
+                {"full_attention": AttentionBackendEnum.TRITON_ATTN},
+            ),
+            False,
+        ),
+        (_QWEN3_5, 103, ("parallel_config", "data_parallel_size", 2), False),
+        (_MINIMAX_M3, 103, ("kernel_config", "monokernel", True), False),
+    ],
+)
+def test_warmup_once_per_regime_default(monkeypatch, hf_config, sm, setting, once):
+    monkeypatch.delenv("VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", raising=False)
+    config = create_test_vllm_config(
+        hf_config,
+        device_config=DeviceConfig(device="cuda"),
+        compilation_config=CompilationConfig(mode=CompilationMode.NONE),
+    )
+    if setting:
+        section, name, value = setting
+        setattr(getattr(config, section), name, value)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_platform, "is_device_capability", lambda c: c == sm)
+
+    widest = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 8, None)
+    descs = [widest, replace(widest, num_tokens=4)]
+    default = {widest} if once else set(descs)
+    assert descs_to_warm(descs, config, max_num_reqs=8) == default
+
+    monkeypatch.setenv("VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", "0")
+    assert descs_to_warm(descs, config, max_num_reqs=8) == set(descs)
+
+
 def test_descs_to_warm_distinguishes_compiled_shapes_and_mixed_dummy_batches(
     monkeypatch,
 ):
     monkeypatch.setenv("VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", "1")
-    config = CompilationConfig(
+    config = _create_vllm_config()
+    config.compilation_config = CompilationConfig(
         mode=CompilationMode.VLLM_COMPILE,
         compile_ranges_endpoints=[8, 16],
         compile_sizes=[12],
@@ -200,9 +265,11 @@ def test_descs_to_warm_distinguishes_compiled_shapes_and_mixed_dummy_batches(
     dbo_descs = [twin, replace(twin, num_tokens=6, num_reqs=3)]
     assert descs_to_warm(dbo_descs, config, max_num_reqs=4) == set(dbo_descs)
 
-    stock_config = CompilationConfig(mode=CompilationMode.STOCK_TORCH_COMPILE)
+    config.compilation_config = CompilationConfig(
+        mode=CompilationMode.STOCK_TORCH_COMPILE
+    )
     stock_descs = [pw_descs[0], pw_descs[3]]
-    assert descs_to_warm(stock_descs, stock_config, max_num_reqs=4) == set(stock_descs)
+    assert descs_to_warm(stock_descs, config, max_num_reqs=4) == set(stock_descs)
 
 
 @pytest.mark.parametrize(
