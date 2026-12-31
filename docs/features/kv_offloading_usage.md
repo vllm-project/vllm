@@ -11,7 +11,7 @@ Three specs are available, selected by the `spec_name` key in `kv_connector_extr
 
 - `CPUOffloadingSpec` (default): single CPU tier. Completed GPU blocks are copied into pinned host memory.
 - `TieringOffloadingSpec`: multi-tier. A CPU primary tier plus one or more secondary tiers.
-- `FSOffloadingSpec`: single file tier with direct GPU access. Blocks move between GPU memory and files without staging through host memory. See [Direct Storage Setup](#direct-storage-setup).
+- `FSOffloadingSpec`: single file tier without a CPU primary tier. Blocks move between GPU memory and files either directly via DMA (`gds`, `hipfile`) or through per-thread pinned host bounce buffers (`posix`). See [Direct Storage Setup](#direct-storage-setup).
 
 Within `TieringOffloadingSpec`, only the CPU primary tier has direct GPU access. Secondary tiers cannot read from or write to GPU memory; all GPU↔secondary transfers are staged through the CPU primary tier.
 
@@ -195,12 +195,13 @@ An engine can pass `/health` while a P2P tier is still preparing for handoff.
 
 ## Direct Storage Setup
 
-Set `spec_name` to `"FSOffloadingSpec"` to transfer blocks directly between GPU memory and files under `root_dir`. The worker backend is selected by `fs_backend`:
+Set `spec_name` to `"FSOffloadingSpec"` to transfer blocks between GPU memory and files under `root_dir` without allocating a CPU primary tier. The worker backend is selected by `fs_backend`:
 
 - `gds` (default): NVIDIA GPUDirect Storage (cuFile). Requires an NVIDIA GPU, `libcufile`, and a GDS-capable filesystem.
 - `hipfile`: AMD hipFile. Requires an AMD GPU, ROCm's `libhipfile`, and a filesystem `ais-check` reports as hipFile-capable (xfs or ext4 on local NVMe). hipFile does not yet accept the memory of the extensible KV cache, so this backend turns it off. The size in bytes of an offloaded KV block must be a multiple of 4096.
+- `posix`: Standard POSIX `pread`/`pwrite` with `fsync` before atomic rename, staged through per-thread pinned host buffers via the platform copy engine (CUDA, ROCm, and XPU). Use this on unified-memory platforms (such as NVIDIA DGX Spark GB10) or filesystems where `cuFile`/`hipFile` direct DMA is unavailable, when a persistent file cache is desired without a full CPU primary tier.
 
-Both backends disable their library's compatibility mode and, at startup, round-trip one KV block through `root_dir`, so the engine fails to start rather than silently falling back to POSIX I/O through a host bounce buffer.
+Both `gds` and `hipfile` disable their library's compatibility mode and, at startup, round-trip one KV block through `root_dir`, so the engine fails to start rather than silently falling back to POSIX I/O through a host bounce buffer.
 
 ```bash
 vllm serve <model> \
@@ -218,6 +219,8 @@ vllm serve <model> \
 
 Files are named by block content hash, so blocks written by an earlier run or by another instance with the same model and parallel configuration are found by an asynchronous on-disk lookup. Set `access_mode` to `read` for an instance that only loads files written elsewhere and never writes; the default, `readwrite`, also stores the blocks it computes. Keys found on disk are remembered in an in-memory LRU index of `fs_index_size` entries so later requests skip the disk lookup; dropping a key from the index does not delete its file.
 
+By default (`fs_local_per_rank: false`), disk lookups verify that every non-replicated rank's shard file exists under `root_dir`, which applies to single-host multi-GPU deployments sharing one local directory as well as multi-host deployments over a shared filesystem. In multi-host TP/PP/PCP deployments where each host instead mounts its own node-local `root_dir` (for example per-node NVMe SSDs with no shared filesystem), set `fs_local_per_rank: true` so the scheduler probes only its own rank's local file. Because sibling hosts' local disks are not checked at lookup time, a missing sibling shard (for example after an interrupted store or asymmetric local cache wipe) can still report a lookup `HIT` and then fail that asynchronous load; on load failure the manager forgets the key and marks it a miss so subsequent requests recompute and re-store every rank's shard.
+
 For direct storage, `llm.reset_prefix_cache(reset_connector=True)` clears the in-memory index and ignores results from file lookups started before the reset, even for requests that continue afterward. Files remain on disk and can be found again.
 
 Use a separate `root_dir` for each weight version or give each version a distinct request `cache_salt`. Changing the salt for new requests does not update requests retained with `mode="keep"`. If you rely on the salt for isolation, finish or abort those requests before switching weights and submit any retries with the new salt.
@@ -231,13 +234,15 @@ Use a separate `root_dir` for each weight version or give each version a distinc
 | `spec_name` | no | `CPUOffloadingSpec` | both | Set to `TieringOffloadingSpec` for multi-tier, or `FSOffloadingSpec` for direct storage. |
 | `cpu_bytes_to_use` | yes | — | both | Total bytes of host memory reserved for the CPU tier across all workers (not per-worker). Not used by `FSOffloadingSpec`. When set, it must fit at least one aligned chunk (one per host with a replicated layout). |
 | `fs_index_size` | no | `100000` | direct storage | Number of known file keys `FSOffloadingSpec` remembers in memory. |
+| `fs_local_per_rank` | no | `false` | direct storage | Probe only the scheduler rank's file on disk instead of all ranks' files. Use in multi-host TP/PP/PCP deployments where each host writes to node-local storage rather than a shared filesystem (keep `false` on single-host multi-GPU setups sharing one local directory). If a sibling host's shard is missing, a hit fails its async load and is forgotten so later requests recompute and re-store it. |
 | `enable_kv_events` | no | `false` | direct storage | Publish `BlockStored` KV events (medium `STORAGE`) for successfully stored blocks. Requires KV cache events to be enabled globally. |
 | `locality` | no | unspecified | direct storage | `LOCAL` or `REMOTE` relative to the publishing vLLM instance. Included in the KV events only when explicitly configured. |
 | `root_dir` | yes | — | direct storage | Directory holding the block files for `FSOffloadingSpec`. |
-| `fs_backend` | no | `gds` | direct storage | Worker backend for `FSOffloadingSpec`: `gds` (NVIDIA cuFile) or `hipfile` (AMD hipFile). |
+| `fs_backend` | no | `gds` | direct storage | Worker backend for `FSOffloadingSpec`: `gds` (NVIDIA cuFile), `hipfile` (AMD hipFile), or `posix` (pinned host bounce buffers + POSIX `pread`/`pwrite` on CUDA, ROCm, and XPU). |
 | `fs_backend_module_path` | no | — | direct storage | Python import path for a custom `FSOffloadingWorker` class named by `fs_backend`. Required only when `fs_backend` is not built-in (advanced). |
 | `gds_max_io_threads` | no | `32` | direct storage | Thread pool size for the `gds` backend's cuFile calls. |
 | `hipfile_max_io_threads` | no | `32` | direct storage | Thread pool size for the `hipfile` backend's hipFile calls. |
+| `posix_max_io_threads` | no | `32` | direct storage | Thread pool size for the `posix` backend's staged file I/O calls. |
 | `block_size` | no | GPU block size | both | Offloaded block size in tokens; must be a multiple of the GPU block size. Mutually exclusive with `blocks_per_chunk`. |
 | `blocks_per_chunk` | no | `1` | both | Offloaded chunk size in GPU blocks; must be > 0. Alternative to `block_size` for models whose KV cache groups have different block sizes. |
 | `eviction_policy` | no | `lru` | both | Primary tier policy: built-in `lru`/`arc`, or a custom `CachePolicy` name (see [Custom Eviction Policies](#custom-eviction-policies)). |

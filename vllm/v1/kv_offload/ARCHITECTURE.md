@@ -23,8 +23,9 @@ Native offload core
         │        │  ParentManager / SecondaryTierManager
         │        └─ tiering/ secondary tiers (fs, obj, p2p, kvcr, example)
         │              all via the CPU primary
-        └─ fs/ direct path (FSOffloadingSpec)
-              device memory to files, no CPU staging
+        └─ fs/ file-only path (FSOffloadingSpec)
+              device memory to files without the CPU primary tier
+              (direct DMA via gds/hipfile, or pinned host bounce buffers via posix)
 ```
 
 ## Roles

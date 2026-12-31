@@ -21,12 +21,14 @@ class FsAsyncLookupManager(AsyncLookupManager):
     """Async existence checks for files named by a FileMapper."""
 
     def __init__(
-        self, file_mapper: FileMapper, tier_type: str, all_ranks: bool = False
+        self,
+        file_mapper: FileMapper,
+        tier_type: str,
+        ranks: tuple[int, ...] | None = None,
     ) -> None:
         super().__init__(tier_type=tier_type)
         self._file_mapper = file_mapper
-        # Direct FS: each worker reads its own file, so a hit needs all of them.
-        self._ranks = tuple(file_mapper.ranks) if all_ranks else (file_mapper.rank,)
+        self._ranks = (file_mapper.rank,) if ranks is None else ranks
 
     def batch_lookup(self, keys: list[OffloadKey]) -> Iterable[bool]:
         fm = self._file_mapper

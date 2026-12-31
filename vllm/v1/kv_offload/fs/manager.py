@@ -34,8 +34,7 @@ DEFAULT_INDEX_SIZE = 100_000
 
 class FSOffloadingManager(OffloadingManager):
     """Tracks content-addressed KV files that the worker moves to and from
-    device memory directly, unlike FileSystemTierManager, which stages
-    through the CPU tier.
+    device memory without the CPU primary tier, unlike FileSystemTierManager.
 
     Keys are looked up on disk asynchronously, so files written by other
     instances or earlier runs are reused. Keys found on disk or stored by
@@ -50,6 +49,7 @@ class FSOffloadingManager(OffloadingManager):
         index_size: int = DEFAULT_INDEX_SIZE,
         enable_events: bool = False,
         locality: Locality | None = None,
+        lookup_ranks: tuple[int, ...] | None = None,
     ):
         assert index_size > 0
         self.medium = Medium.STORAGE
@@ -59,9 +59,8 @@ class FSOffloadingManager(OffloadingManager):
         self._index: OrderedDict[OffloadKey, None] = OrderedDict()
         # Keys whose store is in flight; their files may be incomplete.
         self._storing: set[OffloadKey] = set()
-        self._fs_lookup = FsAsyncLookupManager(
-            file_mapper, tier_type="fs", all_ranks=True
-        )
+        ranks = tuple(file_mapper.ranks) if lookup_ranks is None else lookup_ranks
+        self._fs_lookup = FsAsyncLookupManager(file_mapper, tier_type="fs", ranks=ranks)
 
     def _remember(self, key: OffloadKey) -> None:
         self._index[key] = None

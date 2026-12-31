@@ -100,7 +100,7 @@ def test_invalid_locality_raises_at_construction(tmp_path):
         _make_spec(tmp_path, locality="NEARBY")
 
 
-@pytest.mark.parametrize("fs_backend", ["gds", "hipfile"])
+@pytest.mark.parametrize("fs_backend", ["gds", "hipfile", "posix"])
 @pytest.mark.parametrize("max_io_threads", [0, -1])
 def test_max_io_threads_must_be_positive(tmp_path, fs_backend, max_io_threads):
     key = f"{fs_backend}_max_io_threads"
@@ -108,7 +108,7 @@ def test_max_io_threads_must_be_positive(tmp_path, fs_backend, max_io_threads):
         _make_spec(tmp_path, fs_backend=fs_backend, **{key: max_io_threads})
 
 
-@pytest.mark.parametrize("fs_backend", ["gds", "hipfile"])
+@pytest.mark.parametrize("fs_backend", ["gds", "hipfile", "posix"])
 @pytest.mark.parametrize("max_io_threads", [True, 0.5, 2.5, float("inf"), "4", None])
 def test_max_io_threads_must_be_an_integer(tmp_path, fs_backend, max_io_threads):
     key = f"{fs_backend}_max_io_threads"
@@ -116,6 +116,12 @@ def test_max_io_threads_must_be_an_integer(tmp_path, fs_backend, max_io_threads)
         ValueError, match=f"{key} must be an integer, got {max_io_threads!r}"
     ):
         _make_spec(tmp_path, fs_backend=fs_backend, **{key: max_io_threads})
+
+
+@pytest.mark.parametrize("val", ["true", 1, 0, []])
+def test_fs_local_per_rank_must_be_a_bool(tmp_path, val):
+    with pytest.raises(ValueError, match="fs_local_per_rank must be a boolean"):
+        _make_spec(tmp_path, fs_local_per_rank=val)
 
 
 @pytest.mark.parametrize(
@@ -202,7 +208,11 @@ def test_store_events_need_the_global_and_tier_flags(
 
 @pytest.mark.parametrize(
     "fs_backend, access",
-    [("gds", KVCacheAccess.IN_PROCESS), ("hipfile", KVCacheAccess.REGISTERS)],
+    [
+        ("gds", KVCacheAccess.IN_PROCESS),
+        ("hipfile", KVCacheAccess.REGISTERS),
+        ("posix", KVCacheAccess.IN_PROCESS),
+    ],
 )
 def test_backend_declares_its_kv_cache_access(tmp_path, fs_backend, access):
     """The hipFile backend cannot transfer the extensible KV cache, so it
