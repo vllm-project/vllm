@@ -75,6 +75,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
     MAX_HANDLE_LEN,
     MAX_MONGREL_KV_BLOB_BYTES,
     MAX_MONGREL_KV_DECODED_BYTES,
+    MAX_MONGREL_KV_LAYERS,
     MAX_TENANT_LEN,
     MHSP_INDEXER_RING_ENTRIES,
     MHSP_LAYER_TYPE_GDN,
@@ -87,7 +88,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
     MHSP_PRESENCE_KV,
     MONGREL_KV_MAGIC,
     MONGRELKV_SALT_PREFIX,
+    SCOPE_GENERIC_GLOBAL,
     SCOPE_LAYERS_MAP,
+    SCOPE_TO_WIRE_ID,
     CascadeAttnLayer,
     CascadeHeader,
     CascadeMambaLayer,
@@ -216,6 +219,7 @@ def _compute_policy_digest(
     *,
     require_manifest: bool,
     strict_bolt_geometry: bool,
+    allow_partial_global_scopes: bool,
     allowed_page_dirs: tuple[str, ...],
 ) -> str:
     """Compute a deterministic digest of the active connector security policy so
@@ -245,11 +249,24 @@ def _compute_policy_digest(
         policy.current_unix_ts,
         require_manifest,
         strict_bolt_geometry,
+        allow_partial_global_scopes,
         allowed_page_dirs,
     ):
         h.update(repr(item).encode("utf-8"))
         h.update(b"\x00")
     return h.hexdigest()
+
+
+def _safe_getattr(obj: Any, name: str, default: Any = None) -> Any:
+    """Safely read an attribute from potentially heterogeneous HF configs
+    (e.g., ``Gemma4TextConfig``, whose per-layer attributes raise
+    ``AmbiguousGlobalPerLayerAttributeError`` on direct access)."""
+    if obj is None:
+        return default
+    try:
+        return getattr(obj, name, default)
+    except Exception:
+        return default
 
 
 def _write_f32_chunk_to_cpu_slice(
@@ -848,7 +865,7 @@ class MongrelKVCaptureTask:
     write_manifest: bool = False
     raw_source_bytes: bytes | None = None
     # MKKV options
-    scope: str = "fa_5_11_17_23"
+    scope: str = "auto"
     mkkv_version: int = 2
     mkkv_quant: str = "int4_g32"
     mkkv_layer_quants: tuple[tuple[int, str], ...] = ()
@@ -907,6 +924,23 @@ class _PreparedRequestPlan:
     pages: tuple[MongrelKVPageLoadSpec, ...]
     isolation_salt: str
     deferred_error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MongrelKVConnectorConfig:
+    """Strict typed configuration flags parsed from ``kv_connector_extra_config``."""
+
+    allow_partial_global_scopes: bool = False
+
+    @classmethod
+    def from_extra_config(cls, extra: Mapping[str, Any]) -> MongrelKVConnectorConfig:
+        raw_allow_partial = extra.get("allow_partial_global_scopes", False)
+        if not isinstance(raw_allow_partial, bool):
+            raise ValueError(
+                "allow_partial_global_scopes must be a bool, "
+                f"got {type(raw_allow_partial).__name__}"
+            )
+        return cls(allow_partial_global_scopes=raw_allow_partial)
 
 
 @dataclass(slots=True)
@@ -988,6 +1022,12 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 f"max_inline_bytes must be in (0, {MAX_MONGREL_KV_BLOB_BYTES}]"
             )
 
+        self._connector_config: MongrelKVConnectorConfig = (
+            MongrelKVConnectorConfig.from_extra_config(extra)
+        )
+        self._allow_partial_global_scopes: bool = (
+            self._connector_config.allow_partial_global_scopes
+        )
         self._strict_bolt_geometry: bool = bool(
             extra.get("strict_bolt_geometry", False)
         )
@@ -1012,6 +1052,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         # inferring default RoPE parameters (no hardcoded Bolt assumptions).
         self._layer_bindings: dict[str, _LayerBinding] = {}
         self._bindings_by_index: dict[int, list[_LayerBinding]] = {}
+        self._tensor_owned_layer_names: frozenset[str] = frozenset()
         self._hash_block_size: int = int(vllm_config.cache_config.block_size)
         self._scheduler_block_size: int = int(vllm_config.cache_config.block_size)
         self._build_layer_bindings(kv_cache_config)
@@ -1118,6 +1159,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             self._security_policy,
             require_manifest=self._require_manifest,
             strict_bolt_geometry=self._strict_bolt_geometry,
+            allow_partial_global_scopes=self._allow_partial_global_scopes,
             allowed_page_dirs=self._allowed_page_dirs,
         )
 
@@ -1147,7 +1189,30 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         mc = getattr(self._vllm_config, "model_config", None)
         if mc is None:
             return None
-        return getattr(mc, "hf_text_config", None) or getattr(mc, "hf_config", None)
+        cfg = getattr(mc, "hf_text_config", None) or getattr(mc, "hf_config", None)
+        if cfg is not None and _safe_getattr(cfg, "text_config") is not None:
+            return _safe_getattr(cfg, "text_config")
+        return cfg
+
+    @staticmethod
+    def _infer_gemma4_per_layer_global_head_dim(hf_cfg: Any) -> int | None:
+        """Read global full-attention ``head_dim`` from ``Gemma4TextConfig``
+        ``per_layer_config`` without triggering heterogeneous attribute errors."""
+        layer_types = _safe_getattr(hf_cfg, "layer_types")
+        per_layer_cfg = _safe_getattr(hf_cfg, "per_layer_config")
+        if isinstance(layer_types, Sequence) and isinstance(per_layer_cfg, Mapping):
+            for idx, ltype in enumerate(layer_types):
+                if ltype != "full_attention":
+                    continue
+                lcfg = per_layer_cfg.get(idx)
+                if lcfg is None:
+                    lcfg = per_layer_cfg.get(str(idx))
+                if isinstance(lcfg, Mapping) and lcfg.get("head_dim") is not None:
+                    return int(lcfg["head_dim"])
+                lhd = _safe_getattr(lcfg, "head_dim")
+                if lhd is not None:
+                    return int(lhd)
+        return None
 
     def _discover_default_rope_params(
         self, vllm_config: VllmConfig
@@ -1155,30 +1220,33 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         """Dynamically infer default ``(rope_style, rope_dim, rope_base)`` from
         ``hf_config`` and ``KVCacheConfig`` without hardcoding Bolt assumptions."""
         hf_cfg = self._get_hf_text_config()
-        model_type = str(getattr(hf_cfg, "model_type", "") or "").lower()
-        raw_archs = getattr(hf_cfg, "architectures", None) or ()
+        model_type = str(_safe_getattr(hf_cfg, "model_type", "") or "").lower()
+        raw_archs = _safe_getattr(hf_cfg, "architectures") or ()
         archs = [str(a).lower() for a in raw_archs]
 
-        # 1. Explicit Gemma 4 / Bolt model config
+        # 1. Explicit Gemma 4 / Bolt model config (E2B, E4B/Bolt, 26B-A4B, 31B)
         if "gemma4" in model_type or any("gemma4" in a for a in archs):
             rope_base = BOLT_GLOBAL_ROPE_BASE
             rope_dim = BOLT_GLOBAL_ROPE_DIM
-            rp = getattr(hf_cfg, "rope_parameters", None)
+            rp = _safe_getattr(hf_cfg, "rope_parameters")
             if isinstance(rp, Mapping):
                 full_rp = rp.get("full_attention", rp)
                 if isinstance(full_rp, Mapping):
                     if full_rp.get("rope_theta") is not None:
                         rope_base = float(full_rp["rope_theta"])
                     prf = full_rp.get("partial_rotary_factor")
-                    ghd = getattr(hf_cfg, "global_head_dim", None) or getattr(
-                        hf_cfg, "head_dim", None
+                    ghd = (
+                        _safe_getattr(hf_cfg, "global_head_dim")
+                        or self._infer_global_attention_head_dim()
+                        or self._infer_gemma4_per_layer_global_head_dim(hf_cfg)
+                        or _safe_getattr(hf_cfg, "head_dim")
                     )
                     if prf is not None and ghd is not None:
                         cand = int(round(float(ghd) * float(prf)))
                         if cand > 0 and cand % 2 == 0:
                             rope_dim = cand
-            elif getattr(hf_cfg, "rope_theta", None) is not None:
-                rope_base = float(hf_cfg.rope_theta)
+            elif _safe_getattr(hf_cfg, "rope_theta") is not None:
+                rope_base = float(_safe_getattr(hf_cfg, "rope_theta"))
             return "gemma4_proportional", rope_dim, rope_base
 
         # 2. Nemotron-H / Cascade 3 hybrid is strictly pure NoPE regardless of
@@ -1187,18 +1255,18 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             return "none", 0, 10_000.0
 
         # 3. Generic RoPE models declaring rope_theta / rope_parameters
-        rope_theta = getattr(hf_cfg, "rope_theta", None)
-        rp = getattr(hf_cfg, "rope_parameters", None)
+        rope_theta = _safe_getattr(hf_cfg, "rope_theta")
+        rp = _safe_getattr(hf_cfg, "rope_parameters")
         if rope_theta is None and isinstance(rp, Mapping):
             rope_theta = rp.get("rope_theta")
         if rope_theta is not None:
-            hd = getattr(hf_cfg, "head_dim", None)
-            if hd is None and getattr(hf_cfg, "hidden_size", None) is not None:
-                nh = int(getattr(hf_cfg, "num_attention_heads", 1) or 1)
-                hd = int(hf_cfg.hidden_size) // max(1, nh)
+            hd = _safe_getattr(hf_cfg, "head_dim")
+            if hd is None and _safe_getattr(hf_cfg, "hidden_size") is not None:
+                nh = int(_safe_getattr(hf_cfg, "num_attention_heads", 1) or 1)
+                hd = int(_safe_getattr(hf_cfg, "hidden_size")) // max(1, nh)
             if hd is None:
                 hd = self._infer_global_attention_head_dim() or BOLT_GLOBAL_ROPE_DIM
-            prf = getattr(hf_cfg, "partial_rotary_factor", None)
+            prf = _safe_getattr(hf_cfg, "partial_rotary_factor")
             if prf is None and isinstance(rp, Mapping):
                 prf = rp.get("partial_rotary_factor")
             rdim = int(round(int(hd) * float(prf))) if prf is not None else int(hd)
@@ -1228,6 +1296,11 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
     def _build_layer_bindings(self, kv_cache_config: KVCacheConfig) -> None:
         self._layer_bindings.clear()
         self._bindings_by_index.clear()
+        self._tensor_owned_layer_names = frozenset(
+            lname
+            for tensor in (kv_cache_config.kv_cache_tensors or ())
+            for lname in tensor.layers
+        )
         if kv_cache_config.kv_cache_groups:
             self._hash_block_size = math.gcd(
                 *(g.block_size for g in kv_cache_config.kv_cache_groups)
@@ -1408,6 +1481,107 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 b.layer_name,
             ),
         )
+
+    def _kv_owning_global_attention_bindings(self) -> list[_LayerBinding]:
+        """Return KV-owning global full-attention bindings in ascending layer
+        order, deduplicating cross-layer KV-sharing consumer layers (e.g., Bolt
+        E4B layers 29/35/41 or Gemma 4 E2B layers 19/24/29/34)."""
+        all_global = self._all_full_attention_bindings()
+        if self._kv_caches is not None:
+            owning: list[_LayerBinding] = []
+            seen_cache_ids: set[int] = set()
+            for b in all_global:
+                kv_cache = self._kv_caches.get(b.layer_name)
+                if kv_cache is not None:
+                    cid = id(kv_cache)
+                    if cid in seen_cache_ids:
+                        continue
+                    seen_cache_ids.add(cid)
+                owning.append(b)
+            return owning
+        if self._tensor_owned_layer_names:
+            filtered = [
+                b for b in all_global if b.layer_name in self._tensor_owned_layer_names
+            ]
+            if filtered:
+                return filtered
+        return all_global
+
+    def _find_missing_owning_global_layers(
+        self,
+        covered_layer_names: set[str],
+        covered_cache_ids: set[int],
+    ) -> list[int | str]:
+        missing: list[int | str] = []
+        for b in self._kv_owning_global_attention_bindings():
+            if b.layer_name in covered_layer_names:
+                continue
+            if self._kv_caches is not None:
+                kv_cache = self._kv_caches.get(b.layer_name)
+                if kv_cache is not None and id(kv_cache) in covered_cache_ids:
+                    continue
+            missing.append(b.layer_idx if b.layer_idx is not None else b.layer_name)
+        return missing
+
+    def _check_mkkv_global_layer_coverage(
+        self,
+        page: MkkvPage,
+        covered_layer_names: set[str],
+        covered_cache_ids: set[int],
+    ) -> None:
+        """Fail closed if an MKKV page omits any KV-owning global attention
+        layer of the loaded model (preventing silent higher-layer zeroing)
+        unless ``allow_partial_global_scopes=True`` is explicitly enabled."""
+        if self._allow_partial_global_scopes:
+            return
+        missing = self._find_missing_owning_global_layers(
+            covered_layer_names, covered_cache_ids
+        )
+        if missing:
+            raise MongrelKVCodecError(
+                f"MKKV page scope {page.scope!r} (layers {list(page.layer_ids)}) "
+                "does not cover all KV-owning global attention layers of the "
+                f"loaded model; missing global layer IDs: {missing}. "
+                "Refusing partial global injection to prevent silent higher-layer "
+                "zeroing (use scope='generic_global' [scope_id=8] to capture and "
+                "inject all model global layers, or explicitly set "
+                "allow_partial_global_scopes=True for partial-global ablation)."
+            )
+
+    def _discover_owning_global_layer_ids(self) -> tuple[int, ...]:
+        """Return strictly ascending integer layer IDs of all KV-owning global
+        full-attention layers in this model."""
+        owning = self._kv_owning_global_attention_bindings()
+        if not owning:
+            raise MongrelKVCodecError(
+                "Model has no KV-owning global full-attention layers for MKKV scope"
+            )
+        layer_ids: list[int] = []
+        for b in owning:
+            if b.layer_idx is None:
+                raise MongrelKVCodecError(
+                    f"Global attention layer {b.layer_name!r} has no integer layer ID"
+                )
+            layer_ids.append(b.layer_idx)
+        if len(set(layer_ids)) != len(layer_ids):
+            raise MongrelKVCodecError(
+                f"Duplicate global attention layer indices discovered: {layer_ids}"
+            )
+        if len(layer_ids) > MAX_MONGREL_KV_LAYERS:
+            raise MongrelKVCodecError(
+                f"Model has {len(layer_ids)} KV-owning global attention layers, "
+                f"exceeding MAX_MONGREL_KV_LAYERS={MAX_MONGREL_KV_LAYERS}"
+            )
+        return tuple(layer_ids)
+
+    def _resolve_default_capture_scope(self) -> str:
+        """Select default MKKV capture scope for this model: keep
+        ``'fa_5_11_17_23'`` when owning global layers equal ``(5, 11, 17, 23)``
+        (Bolt E4B compatibility), otherwise use ``'generic_global'``."""
+        global_ids = self._discover_owning_global_layer_ids()
+        if global_ids == SCOPE_LAYERS_MAP["fa_5_11_17_23"]:
+            return "fa_5_11_17_23"
+        return SCOPE_GENERIC_GLOBAL
 
     def _all_mamba_bindings(self) -> list[_LayerBinding]:
         return sorted(
@@ -1620,6 +1794,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                     f"MKKV decoded FP32 size {page.decoded_f32_bytes} exceeds "
                     f"{MAX_MONGREL_KV_DECODED_BYTES} B budget"
                 )
+            covered_global_names: set[str] = set()
+            covered_global_cache_ids: set[int] = set()
             for layer in page.layers:
                 binding = self._resolve_attention_binding(layer.layer_id)
                 if binding is None:
@@ -1660,7 +1836,16 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                         f"mismatches model head_size=({spec.head_size}, "
                         f"{spec.head_size_v})"
                     )
+                if model_is_global:
+                    covered_global_names.add(binding.layer_name)
+                    if self._kv_caches is not None:
+                        c = self._kv_caches.get(binding.layer_name)
+                        if c is not None:
+                            covered_global_cache_ids.add(id(c))
                 loaded_groups.add(binding.group_id)
+            self._check_mkkv_global_layer_coverage(
+                page, covered_global_names, covered_global_cache_ids
+            )
             return loaded_groups
 
         if isinstance(page, Qwen4StatePage):
@@ -2392,7 +2577,21 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             # Validate lexical path safety now (confined again via dirfd on write).
             self._validate_capture_output_rel(output_path)
 
-        scope = str(raw_cap.get("scope", "fa_5_11_17_23"))
+        raw_scope = raw_cap.get("scope")
+        if fmt == "mkkv":
+            if raw_scope is None or str(raw_scope).strip().lower() == "auto":
+                scope = self._resolve_default_capture_scope()
+            else:
+                scope = str(raw_scope)
+                if scope not in SCOPE_TO_WIRE_ID:
+                    raise MongrelKVCodecError(f"Unknown MKKV scope: {scope!r}")
+            if self._strict_bolt_geometry and scope == SCOPE_GENERIC_GLOBAL:
+                raise MongrelKVCodecError(
+                    "MKKV scope_id=8 ('generic_global') is rejected under "
+                    "strict_bolt_geometry=True"
+                )
+        else:
+            scope = str(raw_scope) if raw_scope is not None else "fa_5_11_17_23"
         mkkv_version = int(raw_cap.get("version", 2))
         mkkv_quant = str(raw_cap.get("quant", "int4_g32"))
         raw_lq = raw_cap.get("layer_quants")
@@ -3912,6 +4111,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 or binding.indexer_kind is not None
             ):
                 continue
+            if not binding.is_sliding_window and not self._allow_partial_global_scopes:
+                continue
             kv_cache = self._kv_caches.get(binding.layer_name)
             if kv_cache is None or id(kv_cache) in seen_ids:
                 continue
@@ -3973,6 +4174,9 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                         "Non-zero RoPE delta is unsupported for MKKV scopes "
                         "containing local SWA layers"
                     )
+                resolved_mkkv_layers: list[tuple[_LayerBinding, MkkvLayerBlob]] = []
+                covered_global_names: set[str] = set()
+                covered_global_cache_ids: set[int] = set()
                 for layer in page.layers:
                     binding = self._resolve_attention_binding(layer.layer_id)
                     if binding is None:
@@ -3983,6 +4187,16 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                         raise MongrelKVCodecError(
                             f"MKKV layer {layer.layer_id} global/SWA mismatch"
                         )
+                    if not binding.is_sliding_window:
+                        covered_global_names.add(binding.layer_name)
+                        kv_c = self._kv_caches.get(binding.layer_name)
+                        if kv_c is not None:
+                            covered_global_cache_ids.add(id(kv_c))
+                    resolved_mkkv_layers.append((binding, layer))
+                self._check_mkkv_global_layer_coverage(
+                    page, covered_global_names, covered_global_cache_ids
+                )
+                for binding, layer in resolved_mkkv_layers:
                     staged_attn.append(
                         self._stage_mkkv_layer_write(
                             binding,
@@ -4603,7 +4817,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         self,
         block_ids_by_group: Sequence[Sequence[int]],
         *,
-        scope: str,
+        scope: str = "auto",
         n_tokens: int,
         version: int = 2,
         quant: KvQuantKind | str = KvQuantKind.INT4_G32,
@@ -4630,7 +4844,20 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             raise MongrelKVError(
                 "register_kv_caches must be called before extract_mkkv_page"
             )
-        if scope not in SCOPE_LAYERS_MAP:
+        if scope == "auto":
+            exp_layers = self._discover_owning_global_layer_ids()
+            resolved_scope = (
+                "fa_5_11_17_23"
+                if exp_layers == SCOPE_LAYERS_MAP["fa_5_11_17_23"]
+                else SCOPE_GENERIC_GLOBAL
+            )
+        elif scope == SCOPE_GENERIC_GLOBAL:
+            exp_layers = self._discover_owning_global_layer_ids()
+            resolved_scope = SCOPE_GENERIC_GLOBAL
+        elif scope in SCOPE_LAYERS_MAP:
+            exp_layers = SCOPE_LAYERS_MAP[scope]
+            resolved_scope = scope
+        else:
             raise MongrelKVCodecError(f"Unknown MKKV scope: {scope!r}")
         if type(start_token) is not int or start_token < 0:
             raise MongrelKVCodecError(f"Invalid start_token={start_token!r}")
@@ -4640,7 +4867,6 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             raise MongrelKVCodecError(f"Unsupported MKKV version {version}")
 
         _, tp_size = _get_tp_rank_and_size()
-        exp_layers = SCOPE_LAYERS_MAP[scope]
         layers_kv: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         n_kv_heads: int | None = None
         delta_pos = (
@@ -4695,7 +4921,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         assert n_kv_heads is not None
         if version == 1:
             return encode_mkkv_v1(
-                scope=scope,
+                scope=resolved_scope,
                 quant=quant,
                 n_tokens=n_tokens,
                 layers_kv=layers_kv,
@@ -4709,7 +4935,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         else:
             resolved_lq = dict(layer_quants)
         return encode_mkkv_v2(
-            scope=scope,
+            scope=resolved_scope,
             n_tokens=n_tokens,
             layers_kv=layers_kv,
             layer_quants=resolved_lq,

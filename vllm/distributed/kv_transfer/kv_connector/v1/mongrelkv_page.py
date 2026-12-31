@@ -100,6 +100,9 @@ BOLT_GLOBAL_ROPE_BASE: float = 1_000_000.0
 
 GLOBAL_LAYERS: frozenset[int] = frozenset({5, 11, 17, 23, 29, 35, 41})
 
+SCOPE_GENERIC_GLOBAL: str = "generic_global"
+SCOPE_ID_GENERIC_GLOBAL: int = 8
+
 SCOPE_LAYERS_MAP: dict[str, tuple[int, ...]] = {
     "full_0_23": tuple(range(24)),
     "top_17_23": (17, 18, 19, 20, 21, 22, 23),
@@ -120,8 +123,37 @@ SCOPE_TO_WIRE_ID: dict[str, int] = {
     "fa_plus_22": 5,
     "fa_plus_top17": 6,
     "top_11_23": 7,
+    SCOPE_GENERIC_GLOBAL: SCOPE_ID_GENERIC_GLOBAL,
 }
 WIRE_ID_TO_SCOPE: dict[int, str] = {v: k for k, v in SCOPE_TO_WIRE_ID.items()}
+
+
+def scope_has_local_layers(scope: str) -> bool:
+    """Return True if a named MKKV scope contains any local SWA layers."""
+    if scope == SCOPE_GENERIC_GLOBAL:
+        return False
+    if scope not in SCOPE_LAYERS_MAP:
+        raise MongrelKVCodecError(f"Unknown MKKV scope: {scope!r}")
+    return any(lid not in GLOBAL_LAYERS for lid in SCOPE_LAYERS_MAP[scope])
+
+
+def _validate_generic_global_layer_ids(
+    keys: Sequence[Any] | set[Any],
+) -> tuple[int, ...]:
+    """Validate and return strictly ascending uint16 layer IDs for scope_id=8."""
+    for lid in keys:
+        if type(lid) is not int or lid < 0 or lid > 0xFFFF:
+            raise MongrelKVCodecError(
+                f"MKKV generic_global layer_id must be uint16 int (0..=65535), "
+                f"got {lid!r}"
+            )
+    sorted_ids = tuple(sorted(keys))
+    if not sorted_ids or len(sorted_ids) > MAX_MONGREL_KV_LAYERS:
+        raise MongrelKVCodecError(
+            f"MKKV generic_global requires 1..={MAX_MONGREL_KV_LAYERS} layers, "
+            f"got {len(sorted_ids)}"
+        )
+    return sorted_ids
 
 
 class KvQuantKind(enum.Enum):
@@ -1764,12 +1796,26 @@ def decode_mkkv(
     if scope_id not in WIRE_ID_TO_SCOPE:
         raise MongrelKVCodecError(f"Unknown MKKV scope_id {scope_id}")
     scope = WIRE_ID_TO_SCOPE[scope_id]
-    expected_layers = SCOPE_LAYERS_MAP[scope]
-    if n_layers != len(expected_layers) or n_layers > MAX_MONGREL_KV_LAYERS:
-        raise MongrelKVCodecError(
-            f"MKKV header n_layers ({n_layers}) != expected {len(expected_layers)} "
-            f"for scope {scope}"
-        )
+    is_generic_global = scope_id == SCOPE_ID_GENERIC_GLOBAL
+    if is_generic_global:
+        if strict_bolt_geometry:
+            raise MongrelKVCodecError(
+                "MKKV scope_id=8 ('generic_global') is rejected under "
+                "strict_bolt_geometry=True"
+            )
+        if n_layers < 1 or n_layers > MAX_MONGREL_KV_LAYERS:
+            raise MongrelKVCodecError(
+                f"MKKV generic_global n_layers ({n_layers}) must be in "
+                f"1..={MAX_MONGREL_KV_LAYERS}"
+            )
+        expected_layers: tuple[int, ...] | None = None
+    else:
+        expected_layers = SCOPE_LAYERS_MAP[scope]
+        if n_layers != len(expected_layers) or n_layers > MAX_MONGREL_KV_LAYERS:
+            raise MongrelKVCodecError(
+                f"MKKV header n_layers ({n_layers}) != expected "
+                f"{len(expected_layers)} for scope {scope}"
+            )
     if n_tokens == 0:
         raise MongrelKVCodecError("MKKV n_tokens must be >= 1")
     if n_kv_heads == 0:
@@ -1810,9 +1856,11 @@ def decode_mkkv(
         tuple[int, int, bool, KvQuantKind, int, int, int, int, int, int, int, int]
     ] = []
     decoded_f32_bytes = 0
+    prev_layer_id: int | None = None
 
-    for idx, exp_lid in enumerate(expected_layers):
-        exp_global = exp_lid in GLOBAL_LAYERS
+    for idx in range(n_layers):
+        exp_lid = None if expected_layers is None else expected_layers[idx]
+        exp_global = True if is_generic_global else (exp_lid in GLOBAL_LAYERS)
         if not is_mixed_v2:
             if pos + MONGREL_KV_V1_DESC_BYTES > total_len:
                 raise MongrelKVCodecError(
@@ -1873,17 +1921,27 @@ def decode_mkkv(
                     f"(0x{reserved0:02x}, 0x{reserved1:02x})"
                 )
 
-        if layer_id != exp_lid:
-            raise MongrelKVCodecError(
-                f"MKKV layer[{idx}] id ({layer_id}) != expected {exp_lid} "
-                f"for scope {scope}"
-            )
-        if strict_bolt_geometry:
-            exp_hd = BOLT_GLOBAL_HEAD_DIM if exp_global else BOLT_LOCAL_HEAD_DIM
-            if head_dim != exp_hd:
+        if is_generic_global:
+            if prev_layer_id is not None and layer_id <= prev_layer_id:
                 raise MongrelKVCodecError(
-                    f"MKKV layer {layer_id} head_dim ({head_dim}) != expected {exp_hd}"
+                    f"MKKV generic_global layer[{idx}] id ({layer_id}) must be "
+                    f"strictly greater than previous layer id ({prev_layer_id})"
                 )
+            prev_layer_id = layer_id
+        else:
+            assert exp_lid is not None
+            if layer_id != exp_lid:
+                raise MongrelKVCodecError(
+                    f"MKKV layer[{idx}] id ({layer_id}) != expected {exp_lid} "
+                    f"for scope {scope}"
+                )
+            if strict_bolt_geometry:
+                exp_hd = BOLT_GLOBAL_HEAD_DIM if exp_global else BOLT_LOCAL_HEAD_DIM
+                if head_dim != exp_hd:
+                    raise MongrelKVCodecError(
+                        f"MKKV layer {layer_id} head_dim ({head_dim}) != "
+                        f"expected {exp_hd}"
+                    )
 
         exp_data_len, exp_scales_len = expected_mkkv_layer_lengths(
             layer_quant, n_tokens, n_kv_heads, head_dim
@@ -1993,8 +2051,14 @@ def encode_mkkv_v1(
     strict_bolt_geometry: bool = False,
 ) -> bytes:
     """Encode ``{layer_id: (k_f32, v_f32)}`` into canonical ``MKKV`` v1 bytes."""
-    if scope not in SCOPE_LAYERS_MAP:
+    if scope not in SCOPE_TO_WIRE_ID:
         raise MongrelKVCodecError(f"Unknown MKKV scope: {scope!r}")
+    is_generic_global = scope == SCOPE_GENERIC_GLOBAL
+    if is_generic_global and strict_bolt_geometry:
+        raise MongrelKVCodecError(
+            "MKKV scope_id=8 ('generic_global') is rejected under "
+            "strict_bolt_geometry=True"
+        )
     q = quant if isinstance(quant, KvQuantKind) else KvQuantKind.from_name(quant)
     if n_tokens <= 0 or n_kv_heads <= 0:
         raise MongrelKVCodecError("n_tokens and n_kv_heads must be >= 1")
@@ -2002,12 +2066,15 @@ def encode_mkkv_v1(
         raise MongrelKVCodecError(
             f"Bolt E4B requires n_kv_heads={BOLT_KV_HEADS}, got {n_kv_heads}"
         )
-    exp_layers = SCOPE_LAYERS_MAP[scope]
-    extra = sorted(set(layers_kv.keys()) - set(exp_layers))
-    if extra:
-        raise MongrelKVCodecError(
-            f"layers_kv contains layers outside scope {scope}: {extra}"
-        )
+    if is_generic_global:
+        exp_layers = _validate_generic_global_layer_ids(set(layers_kv.keys()))
+    else:
+        exp_layers = SCOPE_LAYERS_MAP[scope]
+        extra = sorted(set(layers_kv.keys()) - set(exp_layers))
+        if extra:
+            raise MongrelKVCodecError(
+                f"layers_kv contains layers outside scope {scope}: {extra}"
+            )
 
     # Pass 1: validate geometry and wire/FP32 ceilings before quantizing.
     prepared: list[tuple[int, int, bool, np.ndarray, np.ndarray]] = []
@@ -2029,7 +2096,7 @@ def encode_mkkv_v1(
                 f"(n_tokens={n_tokens}, n_kv_heads={n_kv_heads})"
             )
         head_dim = int(k_f32.shape[2])
-        is_glob = lid in GLOBAL_LAYERS
+        is_glob = True if is_generic_global else (lid in GLOBAL_LAYERS)
         if strict_bolt_geometry:
             exp_hd = BOLT_GLOBAL_HEAD_DIM if is_glob else BOLT_LOCAL_HEAD_DIM
             if head_dim != exp_hd:
@@ -2094,22 +2161,40 @@ def encode_mkkv_v2(
     strict_bolt_geometry: bool = False,
 ) -> bytes:
     """Encode mixed per-layer precision KV into canonical ``MKKV`` v2 bytes."""
-    if scope not in SCOPE_LAYERS_MAP:
+    if scope not in SCOPE_TO_WIRE_ID:
         raise MongrelKVCodecError(f"Unknown MKKV scope: {scope!r}")
+    is_generic_global = scope == SCOPE_GENERIC_GLOBAL
+    if is_generic_global and strict_bolt_geometry:
+        raise MongrelKVCodecError(
+            "MKKV scope_id=8 ('generic_global') is rejected under "
+            "strict_bolt_geometry=True"
+        )
     if n_tokens <= 0 or n_kv_heads <= 0:
         raise MongrelKVCodecError("n_tokens and n_kv_heads must be >= 1")
     if strict_bolt_geometry and n_kv_heads != BOLT_KV_HEADS:
         raise MongrelKVCodecError(
             f"Bolt E4B requires n_kv_heads={BOLT_KV_HEADS}, got {n_kv_heads}"
         )
-    exp_layers = SCOPE_LAYERS_MAP[scope]
-    exp_set = set(exp_layers)
-    extra_q = sorted(set(layer_quants.keys()) - exp_set)
-    extra_kv = sorted(set(layers_kv.keys()) - exp_set)
-    if extra_q or extra_kv:
-        raise MongrelKVCodecError(
-            f"MKKV v2 layers outside scope {scope}: quants={extra_q}, kv={extra_kv}"
+    if is_generic_global:
+        exp_layers = _validate_generic_global_layer_ids(set(layers_kv.keys()))
+        exp_set = set(exp_layers)
+        extra_q = sorted(
+            k for k in layer_quants if type(k) is not int or k not in exp_set
         )
+        if extra_q:
+            raise MongrelKVCodecError(
+                f"MKKV v2 layer_quants contains layers absent from layers_kv "
+                f"for scope {scope}: {extra_q}"
+            )
+    else:
+        exp_layers = SCOPE_LAYERS_MAP[scope]
+        exp_set = set(exp_layers)
+        extra_q = sorted(set(layer_quants.keys()) - exp_set)
+        extra_kv = sorted(set(layers_kv.keys()) - exp_set)
+        if extra_q or extra_kv:
+            raise MongrelKVCodecError(
+                f"MKKV v2 layers outside scope {scope}: quants={extra_q}, kv={extra_kv}"
+            )
 
     # Pass 1: validate geometry and wire/FP32 ceilings before quantizing.
     prepared: list[tuple[int, int, KvQuantKind, np.ndarray, np.ndarray]] = []
@@ -2135,7 +2220,7 @@ def encode_mkkv_v2(
                 f"(n_tokens={n_tokens}, n_kv_heads={n_kv_heads})"
             )
         head_dim = int(k_f32.shape[2])
-        is_glob = lid in GLOBAL_LAYERS
+        is_glob = True if is_generic_global else (lid in GLOBAL_LAYERS)
         if strict_bolt_geometry:
             exp_hd = BOLT_GLOBAL_HEAD_DIM if is_glob else BOLT_LOCAL_HEAD_DIM
             if head_dim != exp_hd:
@@ -2190,6 +2275,9 @@ def encode_mkkv_v2(
         out.extend(k_scales)
         out.extend(v_scales)
     return bytes(out)
+
+
+parse_mkkv = decode_mkkv
 
 
 # ---------------------------------------------------------------------------

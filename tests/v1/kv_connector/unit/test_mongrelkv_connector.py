@@ -13,6 +13,7 @@ import json
 import math
 import os
 import struct
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -40,7 +41,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector import (
     MONGRELKV_SALT_PREFIX,
     STANDARD_SALT_ESCAPE_PREFIX,
     MongrelKVConnector,
+    MongrelKVConnectorConfig,
     MongrelKVConnectorMetadata,
+    MongrelKVLoadTask,
+    MongrelKVPageLoadSpec,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
     BOLT_GLOBAL_HEAD_DIM,
@@ -52,6 +56,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
     CHSP_MAGIC,
     HYBRID_ENVELOPE_BYTES,
     HYBRID_FLAG_RECURRENT_QUANT_INT8_G32,
+    MAX_MONGREL_KV_LAYERS,
     MHSP_LAYER_ROW_BYTES,
     MHSP_LAYER_TYPE_GDN,
     MHSP_LAYER_TYPE_MTP,
@@ -62,9 +67,17 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
     MHSP_PRESENCE_INDEXER,
     MHSP_PRESENCE_KV,
     MONGREL_KV_HEADER_BYTES,
+    MONGREL_KV_HEADER_FMT,
     MONGREL_KV_MAGIC,
+    MONGREL_KV_QUANT_MIXED_V2,
+    MONGREL_KV_V1_DESC_FMT,
     MONGREL_KV_V2_DESC_BYTES,
+    MONGREL_KV_V2_DESC_FMT,
+    SCOPE_GENERIC_GLOBAL,
+    SCOPE_ID_GENERIC_GLOBAL,
     SCOPE_LAYERS_MAP,
+    SCOPE_TO_WIRE_ID,
+    WIRE_ID_TO_SCOPE,
     CascadeAttnLayer,
     CascadeHeader,
     CascadeMambaLayer,
@@ -105,6 +118,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
     read_hmac_key_file,
     rebase_rope_keys_f32,
     resolve_confined_page_path,
+    scope_has_local_layers,
     sign_manifest_hmac,
     validate_closed_manifest_schema,
     verify_crc32,
@@ -6036,7 +6050,10 @@ def test_sparse_skip_retry_local_hit_running_decode_and_partial_mkkv_zeroing(
     small_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=8, seed=212)
     (tmp_path / "p8.mkkv").write_bytes(
         encode_mkkv_v1(
-            scope="fa_5_11_17_23", quant=KvQuantKind.BF16, n_tokens=8, layers_kv=small_kv
+            scope="fa_5_11_17_23",
+            quant=KvQuantKind.BF16,
+            n_tokens=8,
+            layers_kv=small_kv,
         )
     )
     req3 = create_request(num_tokens=64, max_tokens=2)
@@ -6072,7 +6089,7 @@ def test_sparse_skip_retry_local_hit_running_decode_and_partial_mkkv_zeroing(
     req4.num_computed_tokens = 132
     swa_mgr = sched.kv_cache_manager.coordinator.single_type_managers[1]
     assert len(swa_mgr.req_to_blocks[req4.request_id]) == 1
-    # First decode step (total 133 tokens, compacted SWA 5 tokens <= 32): 0 new SWA blocks!
+    # First decode step (total 133 tokens, compacted SWA 5 <= 32): 0 new SWA blocks!
     needed_decode_swa = swa_mgr.get_num_blocks_to_allocate(
         request_id=req4.request_id,
         num_tokens=133,
@@ -6084,20 +6101,82 @@ def test_sparse_skip_retry_local_hit_running_decode_and_partial_mkkv_zeroing(
     assert needed_decode_swa == 0
     sched.kv_cache_manager.free(req4)
 
-    # 5) Partial MKKV scope (donor_23_only) zeroes uncovered global layers 5, 11, 17
-    d23_kv = _make_bolt_synthetic_kv(scope="donor_23_only", n_tokens=16, seed=213)
-    (tmp_path / "d23.mkkv").write_bytes(
-        encode_mkkv_v1(
-            scope="donor_23_only", quant=KvQuantKind.BF16, n_tokens=16, layers_kv=d23_kv
-        )
+    # 5) Partial MKKV scope (donor_23_only) fails closed by default
+    #    (allow_partial_global_scopes=False) without zeroing uncovered global
+    #    layers, and only zeroes uncovered global layers when explicitly opted
+    #    in via allow_partial_global_scopes=True.
+    for bad_flag in ("true", 1, 0, None):
+        with pytest.raises(ValueError, match="allow_partial_global_scopes"):
+            MongrelKVConnectorConfig.from_extra_config(
+                {"allow_partial_global_scopes": bad_flag}
+            )
+    assert (
+        MongrelKVConnectorConfig.from_extra_config({}).allow_partial_global_scopes
+        is False
     )
-    kv_cfg5, caches5 = _make_bolt_hybrid_kv_cache_config(
+
+    d23_kv = _make_bolt_synthetic_kv(scope="donor_23_only", n_tokens=16, seed=213)
+    d23_blob = encode_mkkv_v1(
+        scope="donor_23_only", quant=KvQuantKind.BF16, n_tokens=16, layers_kv=d23_kv
+    )
+    (tmp_path / "d23.mkkv").write_bytes(d23_blob)
+
+    # 5a) Default allow_partial_global_scopes=False fails closed on scheduler & worker
+    kv_cfg5_strict, caches5_strict = _make_bolt_hybrid_kv_cache_config(
         cfg, num_blocks=32, dtype=torch.float32
     )
-    for cname, tensor in caches5.items():
+    for tensor in caches5_strict.values():
         tensor.fill_(7.5)
-    sched5 = _make_hybrid_scheduler(cfg, kv_cfg5)
-    worker5 = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg5)
+    sched5_strict = _make_hybrid_scheduler(cfg, kv_cfg5_strict)
+    worker5_strict = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg5_strict)
+    worker5_strict.register_kv_caches(caches5_strict)
+
+    req5_strict = create_request(num_tokens=32, max_tokens=2)
+    req5_strict.kv_transfer_params = {"mongrel_kv_page": "d23.mkkv", "pos_offset": 0}
+    with pytest.raises(MongrelKVCodecError, match=r"\[5, 11, 17\].*generic_global"):
+        sched5_strict.add_request(req5_strict)
+
+    direct_task5 = MongrelKVLoadTask(
+        req_id="d23-strict-worker",
+        start_token=0,
+        num_tokens=16,
+        block_ids_by_group=((1,), (2,)),
+        pages=(
+            MongrelKVPageLoadSpec(
+                source_kind="file",
+                token_offset=0,
+                n_tokens=16,
+                expected_sha256=compute_sha256_hex(d23_blob),
+                expected_crc32=compute_crc32(d23_blob),
+                magic=MONGREL_KV_MAGIC,
+                path=str(tmp_path / "d23.mkkv"),
+                scheduler_policy_digest=worker5_strict._policy_digest,
+            ),
+        ),
+        loaded_group_ids=(0,),
+        unpopulated_swa_group_ids=(1,),
+    )
+    with pytest.raises(MongrelKVCodecError, match=r"\[5, 11, 17\].*generic_global"):
+        worker5_strict._execute_load_task(direct_task5)
+    for lid in (5, 11, 17, 23):
+        assert torch.all(caches5_strict[f"model.layers.{lid}.self_attn.attn"][1] == 7.5)
+
+    # 5b) Explicit allow_partial_global_scopes=True permits ablation & zeroes
+    #     uncovered global layers 5, 11, 17 cleanly.
+    cfg5 = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "allow_partial_global_scopes": True,
+        },
+        block_size=16,
+    )
+    kv_cfg5, caches5 = _make_bolt_hybrid_kv_cache_config(
+        cfg5, num_blocks=32, dtype=torch.float32
+    )
+    for tensor in caches5.values():
+        tensor.fill_(7.5)
+    sched5 = _make_hybrid_scheduler(cfg5, kv_cfg5)
+    worker5 = MongrelKVConnector(cfg5, KVConnectorRole.WORKER, kv_cfg5)
     worker5.register_kv_caches(caches5)
     req5 = create_request(num_tokens=32, max_tokens=2)
     req5.kv_transfer_params = {"mongrel_kv_page": "d23.mkkv", "pos_offset": 0}
@@ -6112,7 +6191,7 @@ def test_sparse_skip_retry_local_hit_running_decode_and_partial_mkkv_zeroing(
     worker5.clear_connector_metadata()
     assert not xfer5.failed_sync_recving
     gblk = task5.block_ids_by_group[0][0]
-    # Populated layer 23 holds injected data; uncovered global layers 5, 11, 17 are zeroed!
+    # Layer 23 holds injected data; uncovered global layers 5, 11, 17 are zeroed!
     assert not torch.all(caches5["model.layers.23.self_attn.attn"][gblk] == 0)
     for uncov_lid in (5, 11, 17):
         assert torch.all(
@@ -6759,3 +6838,940 @@ def test_vectorized_slot_indices_and_swa_zero_plan_parity():
     # Block 6 -> kblocks 12, 13 (whole); Block 8 -> kblocks 16, 17 (whole)
     assert boundary_spans == ((6, 7),)
     assert whole_ids is not None and whole_ids.tolist() == [7, 12, 13, 16, 17]
+
+
+# ---------------------------------------------------------------------------
+# 15. Generic global scope (scope_id=8) & Gemma 4 30L / 60L / E2B support
+# ---------------------------------------------------------------------------
+
+
+def _make_gemma4_model_kv_caches(
+    vllm_config: Any,
+    *,
+    num_layers: int,
+    global_layer_ids: Sequence[int],
+    global_kv_heads: int,
+    swa_kv_heads: int,
+    global_head_dim: int = 512,
+    swa_head_dim: int = 256,
+    global_block_size: int = 32,
+    swa_block_size: int = 16,
+    num_blocks: int = 32,
+    dtype: torch.dtype = torch.bfloat16,
+    shared_kv_layers: dict[int, int] | None = None,
+) -> tuple[KVCacheConfig, KVCacheViews]:
+    """Build a realistic Gemma 4 hybrid KV cache layout (26B-A4B 30L, 31B 60L,
+    E2B 35L, or E4B 42L) with optional cross-layer KV sharing."""
+    from vllm.v1.worker.utils import add_kv_sharing_layers_to_kv_cache_groups
+
+    shared_map = shared_kv_layers or {}
+    global_set = set(global_layer_ids)
+    owning_global = [
+        f"model.layers.{lid}.self_attn.attn"
+        for lid in sorted(global_set)
+        if lid not in shared_map
+    ]
+    owning_swa = [
+        f"model.layers.{lid}.self_attn.attn"
+        for lid in range(num_layers)
+        if lid not in global_set and lid not in shared_map
+    ]
+    g_spec = AttentionSpec(
+        block_size=global_block_size,
+        num_kv_heads=global_kv_heads,
+        head_size=global_head_dim,
+        dtype=dtype,
+    )
+    s_spec = AttentionSpec(
+        block_size=swa_block_size,
+        num_kv_heads=swa_kv_heads,
+        head_size=swa_head_dim,
+        dtype=dtype,
+    )
+    max_page = max(g_spec.page_size_bytes, s_spec.page_size_bytes)
+    if g_spec.page_size_bytes < max_page:
+        g_spec = replace(g_spec, page_size_padded=max_page)
+    if s_spec.page_size_bytes < max_page:
+        s_spec = replace(s_spec, page_size_padded=max_page)
+
+    groups = [
+        make_kv_cache_group(owning_global, g_spec, manager_cls=FullAttentionManager),
+        make_kv_cache_group(
+            owning_swa,
+            s_spec,
+            manager_config=SlidingWindowManager.config(sliding_window=512),
+        ),
+    ]
+    kv_cfg, kv_caches = allocate_kv_caches(
+        vllm_config, groups, num_blocks=num_blocks, device="cpu"
+    )
+    if shared_map:
+        name_map = {
+            f"model.layers.{consumer}.self_attn.attn": (
+                f"model.layers.{donor}.self_attn.attn"
+            )
+            for consumer, donor in shared_map.items()
+        }
+        add_kv_sharing_layers_to_kv_cache_groups(name_map, kv_cfg.kv_cache_groups)
+        for consumer_name, donor_name in name_map.items():
+            kv_caches[consumer_name] = kv_caches[donor_name]
+    return kv_cfg, kv_caches
+
+
+def _make_synthetic_layer_kv(
+    layer_ids: Sequence[int],
+    *,
+    n_tokens: int,
+    n_kv_heads: int,
+    head_dim: int = 512,
+    seed: int = 17,
+) -> dict[int, tuple[np.ndarray, np.ndarray]]:
+    rng = np.random.default_rng(seed)
+    return {
+        lid: (
+            rng.normal(0.0, 0.5, size=(n_tokens, n_kv_heads, head_dim)).astype(
+                np.float32
+            ),
+            rng.normal(0.0, 0.5, size=(n_tokens, n_kv_heads, head_dim)).astype(
+                np.float32
+            ),
+        )
+        for lid in layer_ids
+    }
+
+
+def test_mkkv_generic_global_scope_id_8_codec_contract_and_negative_cases():
+    """Verify canonical wire contract and fail-closed negative tests for
+    MKKV scope_id=8 ('generic_global') across v1 and v2."""
+    assert SCOPE_TO_WIRE_ID[SCOPE_GENERIC_GLOBAL] == SCOPE_ID_GENERIC_GLOBAL == 8
+    assert WIRE_ID_TO_SCOPE[8] == SCOPE_GENERIC_GLOBAL
+    assert scope_has_local_layers(SCOPE_GENERIC_GLOBAL) is False
+    assert scope_has_local_layers("fa_5_11_17_23") is False
+    assert scope_has_local_layers("fa_plus_22") is True
+    with pytest.raises(MongrelKVCodecError, match="Unknown MKKV scope"):
+        scope_has_local_layers("no_such_scope")
+
+    # Roundtrip arbitrary non-Bolt ascending global layers (v1 BF16 & v2 mixed)
+    lids = (4, 9, 14, 29, 59)
+    n_tokens, n_kv_heads, head_dim = 4, 4, 512
+    layers_kv = _make_synthetic_layer_kv(
+        lids, n_tokens=n_tokens, n_kv_heads=n_kv_heads, head_dim=head_dim, seed=401
+    )
+    blob_v1 = encode_mkkv_v1(
+        scope=SCOPE_GENERIC_GLOBAL,
+        quant=KvQuantKind.BF16,
+        n_tokens=n_tokens,
+        layers_kv=layers_kv,
+        n_kv_heads=n_kv_heads,
+    )
+    dec_v1 = decode_mkkv(blob_v1, strict_bolt_geometry=False)
+    assert dec_v1.version == 1
+    assert dec_v1.scope == SCOPE_GENERIC_GLOBAL
+    assert dec_v1.scope_id == 8
+    assert dec_v1.layer_ids == lids
+    assert dec_v1.has_local_layers is False
+    assert all(layer.is_global for layer in dec_v1.layers)
+
+    lquants = {
+        4: KvQuantKind.INT4_G32,
+        9: KvQuantKind.INT4_G32,
+        14: KvQuantKind.INT8_G32,
+        29: KvQuantKind.INT4_G32,
+        59: KvQuantKind.BF16,
+    }
+    blob_v2 = encode_mkkv_v2(
+        scope=SCOPE_GENERIC_GLOBAL,
+        n_tokens=n_tokens,
+        layers_kv=layers_kv,
+        layer_quants=lquants,
+        n_kv_heads=n_kv_heads,
+    )
+    dec_v2 = decode_mkkv(blob_v2, strict_bolt_geometry=False)
+    assert dec_v2.version == 2
+    assert dec_v2.scope == SCOPE_GENERIC_GLOBAL
+    assert dec_v2.scope_id == 8
+    assert dec_v2.layer_ids == lids
+    assert dec_v2.has_local_layers is False
+    assert all(layer.is_global for layer in dec_v2.layers)
+    assert {layer.layer_id: layer.quant for layer in dec_v2.layers} == lquants
+
+    # strict_bolt_geometry=True rejects scope_id=8 in encode and decode
+    with pytest.raises(MongrelKVCodecError, match="strict_bolt_geometry"):
+        decode_mkkv(blob_v1, strict_bolt_geometry=True)
+    with pytest.raises(MongrelKVCodecError, match="strict_bolt_geometry"):
+        decode_mkkv(blob_v2, strict_bolt_geometry=True)
+    with pytest.raises(MongrelKVCodecError, match="strict_bolt_geometry"):
+        encode_mkkv_v1(
+            scope=SCOPE_GENERIC_GLOBAL,
+            quant=KvQuantKind.BF16,
+            n_tokens=n_tokens,
+            layers_kv=layers_kv,
+            n_kv_heads=BOLT_KV_HEADS,
+            strict_bolt_geometry=True,
+        )
+    with pytest.raises(MongrelKVCodecError, match="strict_bolt_geometry"):
+        encode_mkkv_v2(
+            scope=SCOPE_GENERIC_GLOBAL,
+            n_tokens=n_tokens,
+            layers_kv=layers_kv,
+            layer_quants=lquants,
+            n_kv_heads=BOLT_KV_HEADS,
+            strict_bolt_geometry=True,
+        )
+
+    # n_layers == 0 rejected in encode and wire decode
+    with pytest.raises(MongrelKVCodecError, match="1..=64"):
+        encode_mkkv_v1(
+            scope=SCOPE_GENERIC_GLOBAL,
+            quant=KvQuantKind.BF16,
+            n_tokens=1,
+            layers_kv={},
+            n_kv_heads=2,
+        )
+    with pytest.raises(MongrelKVCodecError, match="1..=64"):
+        encode_mkkv_v2(
+            scope=SCOPE_GENERIC_GLOBAL,
+            n_tokens=1,
+            layers_kv={},
+            layer_quants={},
+            n_kv_heads=2,
+        )
+    hdr_zero = struct.pack(
+        MONGREL_KV_HEADER_FMT, MONGREL_KV_MAGIC, 1, 8, 0, 0, 2, 1, 0, 0
+    )
+    with pytest.raises(MongrelKVCodecError, match="1..=64"):
+        decode_mkkv(hdr_zero)
+
+    # n_layers == 65 (> MAX_MONGREL_KV_LAYERS=64) rejected in encode and decode
+    kv_65 = _make_synthetic_layer_kv(
+        range(MAX_MONGREL_KV_LAYERS + 1),
+        n_tokens=1,
+        n_kv_heads=1,
+        head_dim=32,
+        seed=402,
+    )
+    with pytest.raises(MongrelKVCodecError, match="1..=64"):
+        encode_mkkv_v1(
+            scope=SCOPE_GENERIC_GLOBAL,
+            quant=KvQuantKind.BF16,
+            n_tokens=1,
+            layers_kv=kv_65,
+            n_kv_heads=1,
+        )
+    with pytest.raises(MongrelKVCodecError, match="1..=64"):
+        encode_mkkv_v2(
+            scope=SCOPE_GENERIC_GLOBAL,
+            n_tokens=1,
+            layers_kv=kv_65,
+            layer_quants={lid: KvQuantKind.BF16 for lid in kv_65},
+            n_kv_heads=1,
+        )
+    hdr_65 = struct.pack(
+        MONGREL_KV_HEADER_FMT,
+        MONGREL_KV_MAGIC,
+        2,
+        8,
+        MONGREL_KV_QUANT_MIXED_V2,
+        0,
+        1,
+        1,
+        MAX_MONGREL_KV_LAYERS + 1,
+        0,
+    )
+    with pytest.raises(MongrelKVCodecError, match="1..=64"):
+        decode_mkkv(hdr_65)
+
+    # Hand-crafted wire negative tests for scope_id=8:
+    # unsorted layer IDs, duplicate layer IDs, v1 is_global=0 and is_global=2,
+    # v2 layer_quant_id=0, v2 reserved0/reserved1 != 0.
+    zero_bf16 = bytes(1 * 1 * 32 * 2)  # 64 B
+
+    def _raw_v1_two_layers(lid0: int, lid1: int, *, g0: int = 1, g1: int = 1) -> bytes:
+        hdr = struct.pack(
+            MONGREL_KV_HEADER_FMT, MONGREL_KV_MAGIC, 1, 8, 0, 0, 1, 1, 2, 0
+        )
+        d0 = struct.pack(MONGREL_KV_V1_DESC_FMT, lid0, 32, g0, 0, 64, 64, 0, 0)
+        d1 = struct.pack(MONGREL_KV_V1_DESC_FMT, lid1, 32, g1, 0, 64, 64, 0, 0)
+        return hdr + d0 + zero_bf16 + zero_bf16 + d1 + zero_bf16 + zero_bf16
+
+    def _raw_v2_two_layers(
+        lid0: int,
+        lid1: int,
+        *,
+        q0: int = 1,
+        r0: int = 0,
+        r1: int = 0,
+    ) -> bytes:
+        hdr = struct.pack(
+            MONGREL_KV_HEADER_FMT,
+            MONGREL_KV_MAGIC,
+            2,
+            8,
+            MONGREL_KV_QUANT_MIXED_V2,
+            0,
+            1,
+            1,
+            2,
+            0,
+        )
+        d0 = struct.pack(MONGREL_KV_V2_DESC_FMT, lid0, 32, q0, 0, r0, r1, 64, 64, 0, 0)
+        d1 = struct.pack(MONGREL_KV_V2_DESC_FMT, lid1, 32, 1, 0, 0, 0, 64, 64, 0, 0)
+        return hdr + d0 + zero_bf16 + zero_bf16 + d1 + zero_bf16 + zero_bf16
+
+    assert decode_mkkv(_raw_v1_two_layers(5, 29)).layer_ids == (5, 29)
+    assert decode_mkkv(_raw_v2_two_layers(5, 29)).layer_ids == (5, 29)
+
+    for bad_blob, pat in (
+        (_raw_v1_two_layers(29, 5), "strictly greater"),
+        (_raw_v1_two_layers(5, 5), "strictly greater"),
+        (_raw_v2_two_layers(29, 5), "strictly greater"),
+        (_raw_v2_two_layers(5, 5), "strictly greater"),
+        (_raw_v1_two_layers(5, 29, g0=0), "is_global"),
+        (_raw_v1_two_layers(5, 29, g1=2), "is_global"),
+        (_raw_v2_two_layers(5, 29, q0=0), "layer_quant_id"),
+        (_raw_v2_two_layers(5, 29, r0=1), "reserved"),
+        (_raw_v2_two_layers(5, 29, r1=1), "reserved"),
+    ):
+        with pytest.raises(MongrelKVCodecError, match=pat):
+            decode_mkkv(bad_blob)
+
+
+def test_gemma4_26b_a4b_30l_generic_global_fail_closed_and_roundtrip(tmp_path: Path):
+    """Gemma 4 26B-A4B (30L): 5 global layers [5,11,17,23,29] (n_kv_heads=2,
+    head_dim=512) + 25 SWA layers (n_kv_heads=8, head_dim=256).
+
+    Verifies:
+    1) Real Gemma4TextConfig RoPE discovery returns
+       ('gemma4_proportional', 128, 1_000_000.0).
+    2) Injecting 24L fa_5_11_17_23 FAILS CLOSED on both scheduler and worker
+       with missing layer [29] and ZERO mutation of layer 29!
+    3) Default capture (omitted scope), scope='auto', and scope='generic_global'
+       produce scope_id=8 covering all 5 global layers.
+    4) Roundtrip extraction & re-injection for v2 mixed l29q8_restq4 AND v1 BF16
+       hydrates all 5 global layers bit-exactly, compacts/zeroes all 25 SWA
+       layers, and passes non-zero pos_offset RoPE rebasing!"""
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+
+    global_lids = (5, 11, 17, 23, 29)
+    swa_lids = tuple(i for i in range(30) if i not in global_lids)
+    cap_dir = tmp_path / "gemma4_26b"
+    cap_dir.mkdir()
+
+    cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(cap_dir)],
+            "allowed_capture_dirs": [str(cap_dir)],
+        },
+        block_size=16,
+    )
+    hf_26b = Gemma4TextConfig(
+        num_hidden_layers=30,
+        hidden_size=2816,
+        num_attention_heads=16,
+        num_key_value_heads=8,
+        num_global_key_value_heads=2,
+        head_dim=256,
+        global_head_dim=512,
+        attention_k_eq_v=True,
+        num_kv_shared_layers=0,
+        enable_moe_block=True,
+    )
+    cfg.model_config.hf_config = hf_26b
+    cfg.model_config.hf_text_config = hf_26b
+
+    kv_cfg, src_caches = _make_gemma4_model_kv_caches(
+        cfg,
+        num_layers=30,
+        global_layer_ids=global_lids,
+        global_kv_heads=2,
+        swa_kv_heads=8,
+        global_block_size=32,
+        swa_block_size=16,
+        num_blocks=32,
+        dtype=torch.float32,
+    )
+    sched = _make_hybrid_scheduler(cfg, kv_cfg)
+    assert isinstance(sched.connector, MongrelKVConnector)
+    worker = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(src_caches)
+
+    # 1) Real Gemma4TextConfig RoPE discovery (no heterogeneous attr crash!)
+    for conn in (sched.connector, worker):
+        summary = conn.discovered_architecture_summary()
+        assert summary["full_attention_layers"] == list(global_lids)
+        assert len(summary["swa_attention_layers"]) == 25
+        assert summary["default_rope_style"] == "gemma4_proportional"
+        assert summary["default_rope_dim"] == 128
+        assert summary["default_rope_base"] == 1_000_000.0
+
+    # 2) Injecting 24L fa_5_11_17_23 FAILS CLOSED and NEVER zeroes layer 29!
+    bolt_24l_kv = _make_bolt_synthetic_kv(
+        scope="fa_5_11_17_23", n_tokens=32, n_kv_heads=2, seed=501
+    )
+    bolt_24l_blob = encode_mkkv_v1(
+        scope="fa_5_11_17_23",
+        quant=KvQuantKind.BF16,
+        n_tokens=32,
+        layers_kv=bolt_24l_kv,
+        n_kv_heads=2,
+    )
+    (cap_dir / "bolt_24l.mkkv").write_bytes(bolt_24l_blob)
+
+    req_bad = create_request(num_tokens=40, max_tokens=1)
+    req_bad.kv_transfer_params = {"mongrel_kv_page": "bolt_24l.mkkv"}
+    with pytest.raises(MongrelKVCodecError, match=r"\[29\].*generic_global"):
+        sched.add_request(req_bad)
+
+    # Even direct worker execution fails closed before mutating layer 29!
+    src_caches["model.layers.29.self_attn.attn"][1].fill_(9.25)
+    direct_bad_task = MongrelKVLoadTask(
+        req_id="26b-bad-24l",
+        start_token=0,
+        num_tokens=32,
+        block_ids_by_group=((1,), (2,)),
+        pages=(
+            MongrelKVPageLoadSpec(
+                source_kind="file",
+                token_offset=0,
+                n_tokens=32,
+                expected_sha256=compute_sha256_hex(bolt_24l_blob),
+                expected_crc32=compute_crc32(bolt_24l_blob),
+                magic=MONGREL_KV_MAGIC,
+                path=str(cap_dir / "bolt_24l.mkkv"),
+                scheduler_policy_digest=worker._policy_digest,
+            ),
+        ),
+        loaded_group_ids=(0,),
+        unpopulated_swa_group_ids=(1,),
+    )
+    with pytest.raises(MongrelKVCodecError, match=r"\[29\].*generic_global"):
+        worker._execute_load_task(direct_bad_task)
+    assert torch.all(src_caches["model.layers.29.self_attn.attn"][1] == 9.25)
+
+    # 3) Capture with OMITTED scope defaults to generic_global (scope_id=8) with
+    #    v2 mixed quant l29q8_restq4 AND direct extract_mkkv_page(scope='auto')
+    n_tokens = 32
+    l29q8_restq4 = {
+        5: "int4_g32",
+        11: "int4_g32",
+        17: "int4_g32",
+        23: "int4_g32",
+        29: "int8_g32",
+    }
+    req_cap = create_request(num_tokens=n_tokens, max_tokens=1)
+    req_cap.kv_transfer_params = {
+        "mongrel_kv_capture": {
+            "format": "mkkv",
+            # scope intentionally omitted -> auto-resolves to "generic_global"!
+            "version": 2,
+            "layer_quants": l29q8_restq4,
+            "output_path": "gemma4_26b_l29q8.mkkv",
+        }
+    }
+    sched.add_request(req_cap)
+    cap_out = sched.schedule()
+    assert isinstance(cap_out.kv_connector_metadata, MongrelKVConnectorMetadata)
+    assert len(cap_out.kv_connector_metadata.captures) == 1
+    assert cap_out.kv_connector_metadata.captures[0].scope == SCOPE_GENERIC_GLOBAL
+
+    cap_gblk = cap_out.scheduled_new_reqs[0].block_ids[0][0]
+    syn_30l = _make_synthetic_layer_kv(
+        global_lids, n_tokens=n_tokens, n_kv_heads=2, head_dim=512, seed=502
+    )
+    for lid, (k_arr, v_arr) in syn_30l.items():
+        kv_cat = np.concatenate([k_arr, v_arr], axis=-1)
+        src_caches[f"model.layers.{lid}.self_attn.attn"][cap_gblk] = torch.from_numpy(
+            np.ascontiguousarray(kv_cat.transpose(1, 0, 2))
+        )
+
+    worker.bind_connector_metadata(cap_out.kv_connector_metadata)
+    worker.wait_for_save()
+    worker.clear_connector_metadata()
+
+    blob_v2 = (cap_dir / "gemma4_26b_l29q8.mkkv").read_bytes()
+    dec_v2 = decode_mkkv(blob_v2)
+    assert dec_v2.version == 2
+    assert dec_v2.scope == SCOPE_GENERIC_GLOBAL
+    assert dec_v2.scope_id == 8
+    assert dec_v2.layer_ids == global_lids
+    assert dec_v2.has_local_layers is False
+    assert {la.layer_id: la.quant.value for la in dec_v2.layers} == l29q8_restq4
+
+    # Also test direct extract_mkkv_page(scope="auto") for v1 BF16
+    blob_v1 = worker.extract_mkkv_page(
+        ((cap_gblk,), (1,)),
+        scope="auto",
+        n_tokens=n_tokens,
+        version=1,
+        quant=KvQuantKind.BF16,
+    )
+    dec_v1 = decode_mkkv(blob_v1)
+    assert dec_v1.version == 1
+    assert dec_v1.scope == SCOPE_GENERIC_GLOBAL
+    assert dec_v1.scope_id == 8
+    assert dec_v1.layer_ids == global_lids
+    (cap_dir / "gemma4_26b_bf16.mkkv").write_bytes(blob_v1)
+
+    # 4) Re-inject BOTH v2 l29q8_restq4 (at pos_offset=0) AND v1 BF16 (with
+    #    non-zero pos_offset=32 RoPE rebasing) into clean caches!
+    for fname, blob, pos_off in (
+        ("gemma4_26b_l29q8.mkkv", blob_v2, 0),
+        ("gemma4_26b_bf16.mkkv", blob_v1, 32),
+    ):
+        kv_cfg2, dst_caches = _make_gemma4_model_kv_caches(
+            cfg,
+            num_layers=30,
+            global_layer_ids=global_lids,
+            global_kv_heads=2,
+            swa_kv_heads=8,
+            global_block_size=32,
+            swa_block_size=16,
+            num_blocks=32,
+            dtype=torch.float32,
+        )
+        sched2 = _make_hybrid_scheduler(cfg, kv_cfg2)
+        worker2 = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg2)
+        worker2.register_kv_caches(dst_caches)
+
+        if pos_off == 0:
+            req_load = create_request(num_tokens=n_tokens + 4, max_tokens=1)
+            req_load.kv_transfer_params = {"mongrel_kv_page": fname, "pos_offset": 0}
+            sched2.add_request(req_load)
+            assert req_load.sparse_kv_group_skips == {1: n_tokens}
+            out2 = sched2.schedule()
+            g_blks = out2.scheduled_new_reqs[0].block_ids[0]
+            swa_blks = out2.scheduled_new_reqs[0].block_ids[1]
+            # Seed SWA blocks with sentinel + NaN to verify clean zeroing!
+            for slid in swa_lids:
+                for sb in swa_blks:
+                    dst_caches[f"model.layers.{slid}.self_attn.attn"][sb].fill_(4.5)
+                    dst_caches[f"model.layers.{slid}.self_attn.attn"][sb, 0, 0, 0] = (
+                        float("nan")
+                    )
+            worker2.bind_connector_metadata(out2.kv_connector_metadata)
+            worker2.start_load_kv(_make_dummy_forward_context())
+            xfer2 = worker2.get_transfer_results(set())
+            worker2.clear_connector_metadata()
+            assert not xfer2.failed_sync_recving
+            target_gblk = g_blks[0]
+            for slid in swa_lids:
+                assert torch.all(
+                    dst_caches[f"model.layers.{slid}.self_attn.attn"][swa_blks] == 0.0
+                )
+        else:
+            # Non-zero pos_offset=32 RoPE rebasing into global block index 1
+            for lid in global_lids:
+                dst_caches[f"model.layers.{lid}.self_attn.attn"][1].fill_(2.5)
+            for slid in swa_lids:
+                dst_caches[f"model.layers.{slid}.self_attn.attn"][10].fill_(3.5)
+            rebase_task = MongrelKVLoadTask(
+                req_id="26b-rope-offset-32",
+                start_token=pos_off,
+                num_tokens=n_tokens,
+                block_ids_by_group=((1, 2), (9, 10)),
+                pages=(
+                    MongrelKVPageLoadSpec(
+                        source_kind="file",
+                        token_offset=pos_off,
+                        n_tokens=n_tokens,
+                        expected_sha256=compute_sha256_hex(blob),
+                        expected_crc32=compute_crc32(blob),
+                        magic=MONGREL_KV_MAGIC,
+                        path=str(cap_dir / fname),
+                        captured_token_origin=0,
+                        rope_style=worker2._default_rope_style,
+                        rope_dim=worker2._default_rope_dim,
+                        rope_base=worker2._default_rope_base,
+                        scheduler_policy_digest=worker2._policy_digest,
+                    ),
+                ),
+                loaded_group_ids=(0,),
+                unpopulated_swa_group_ids=(1,),
+            )
+            worker2._execute_load_task(rebase_task)
+            target_gblk = 2
+            # Warmed prefix block 1 untouched; continuation SWA block 10 zeroed
+            for lid in global_lids:
+                assert torch.all(
+                    dst_caches[f"model.layers.{lid}.self_attn.attn"][1] == 2.5
+                )
+
+        parsed_ref = decode_mkkv(blob)
+        for layer in parsed_ref.layers:
+            k_ref, v_ref = parsed_ref.dequantize_layer(layer)
+            if pos_off > 0:
+                k_ref = rebase_rope_keys_f32(
+                    k_ref,
+                    delta_pos=pos_off,
+                    rope_dim=128,
+                    rope_base=1_000_000.0,
+                    rope_style="gemma4_proportional",
+                )
+            cache = dst_caches[f"model.layers.{layer.layer_id}.self_attn.attn"]
+            got_k = cache[target_gblk, :, :, :512].transpose(0, 1)
+            got_v = cache[target_gblk, :, :, 512:].transpose(0, 1)
+            assert torch.equal(got_k, torch.from_numpy(k_ref)), (
+                f"26B-A4B L{layer.layer_id} K mismatch (pos_offset={pos_off})"
+            )
+            assert torch.equal(got_v, torch.from_numpy(v_ref)), (
+                f"26B-A4B L{layer.layer_id} V mismatch (pos_offset={pos_off})"
+            )
+
+
+def test_gemma4_31b_60l_generic_global_fail_closed_and_roundtrip(tmp_path: Path):
+    """Gemma 4 31B (60L): 10 global layers [5,11,17,23,29,35,41,47,53,59]
+    (n_kv_heads=4, head_dim=512) + 50 SWA layers (n_kv_heads=16, head_dim=256).
+
+    Verifies:
+    1) Real Gemma4TextConfig RoPE discovery returns
+       ('gemma4_proportional', 128, 1_000_000.0).
+    2) Injecting 24L fa_5_11_17_23 FAILS CLOSED naming missing layers
+       [29, 35, 41, 47, 53, 59] with ZERO corruption on both scheduler & worker!
+    3) Extracting & re-injecting generic_global (scope_id=8) hydrates ALL 10
+       global layers [5..59] accurately and leaves all 50 SWA layers compacted."""
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+
+    global_lids = (5, 11, 17, 23, 29, 35, 41, 47, 53, 59)
+    swa_lids = tuple(i for i in range(60) if i not in global_lids)
+    cap_dir = tmp_path / "gemma4_31b"
+    cap_dir.mkdir()
+
+    cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(cap_dir)],
+            "allowed_capture_dirs": [str(cap_dir)],
+        },
+        block_size=16,
+    )
+    hf_31b = Gemma4TextConfig(
+        num_hidden_layers=60,
+        hidden_size=5376,
+        num_attention_heads=32,
+        num_key_value_heads=16,
+        num_global_key_value_heads=4,
+        head_dim=256,
+        global_head_dim=512,
+        attention_k_eq_v=True,
+        num_kv_shared_layers=0,
+    )
+    cfg.model_config.hf_config = hf_31b
+    cfg.model_config.hf_text_config = hf_31b
+
+    kv_cfg, src_caches = _make_gemma4_model_kv_caches(
+        cfg,
+        num_layers=60,
+        global_layer_ids=global_lids,
+        global_kv_heads=4,
+        swa_kv_heads=16,
+        global_block_size=32,
+        swa_block_size=16,
+        num_blocks=16,
+        dtype=torch.bfloat16,
+    )
+    sched = _make_hybrid_scheduler(cfg, kv_cfg)
+    assert isinstance(sched.connector, MongrelKVConnector)
+    worker = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(src_caches)
+
+    summary = worker.discovered_architecture_summary()
+    assert summary["full_attention_layers"] == list(global_lids)
+    assert len(summary["swa_attention_layers"]) == 50
+    assert summary["default_rope_style"] == "gemma4_proportional"
+    assert summary["default_rope_dim"] == 128
+    assert summary["default_rope_base"] == 1_000_000.0
+
+    # Injecting 24L fa_5_11_17_23 (with 4 heads) FAILS CLOSED with exact missing IDs
+    kv_24l = _make_bolt_synthetic_kv(
+        scope="fa_5_11_17_23", n_tokens=32, n_kv_heads=4, seed=601
+    )
+    blob_24l = encode_mkkv_v1(
+        scope="fa_5_11_17_23",
+        quant=KvQuantKind.BF16,
+        n_tokens=32,
+        layers_kv=kv_24l,
+        n_kv_heads=4,
+    )
+    (cap_dir / "bolt_24l_4h.mkkv").write_bytes(blob_24l)
+
+    req_bad = create_request(num_tokens=40, max_tokens=1)
+    req_bad.kv_transfer_params = {"mongrel_kv_page": "bolt_24l_4h.mkkv"}
+    with pytest.raises(
+        MongrelKVCodecError,
+        match=r"\[29, 35, 41, 47, 53, 59\].*generic_global",
+    ):
+        sched.add_request(req_bad)
+
+    for hi_lid in (29, 35, 41, 47, 53, 59):
+        src_caches[f"model.layers.{hi_lid}.self_attn.attn"][1].fill_(5.5)
+    bad_worker_task = MongrelKVLoadTask(
+        req_id="31b-bad-24l",
+        start_token=0,
+        num_tokens=32,
+        block_ids_by_group=((1,), (2,)),
+        pages=(
+            MongrelKVPageLoadSpec(
+                source_kind="file",
+                token_offset=0,
+                n_tokens=32,
+                expected_sha256=compute_sha256_hex(blob_24l),
+                expected_crc32=compute_crc32(blob_24l),
+                magic=MONGREL_KV_MAGIC,
+                path=str(cap_dir / "bolt_24l_4h.mkkv"),
+                scheduler_policy_digest=worker._policy_digest,
+            ),
+        ),
+        loaded_group_ids=(0,),
+        unpopulated_swa_group_ids=(1,),
+    )
+    with pytest.raises(
+        MongrelKVCodecError,
+        match=r"\[29, 35, 41, 47, 53, 59\].*generic_global",
+    ):
+        worker._execute_load_task(bad_worker_task)
+    for hi_lid in (29, 35, 41, 47, 53, 59):
+        assert torch.all(src_caches[f"model.layers.{hi_lid}.self_attn.attn"][1] == 5.5)
+
+    # Extract all 10 global layers via generic_global v2 (l59q8_restq4) & re-inject
+    n_tokens = 32
+    syn_60l = _make_synthetic_layer_kv(
+        global_lids, n_tokens=n_tokens, n_kv_heads=4, head_dim=512, seed=602
+    )
+    for lid, (k_arr, v_arr) in syn_60l.items():
+        kv_cat = np.concatenate([k_arr, v_arr], axis=-1)
+        src_caches[f"model.layers.{lid}.self_attn.attn"][1] = torch.from_numpy(
+            np.ascontiguousarray(kv_cat.transpose(1, 0, 2))
+        ).to(torch.bfloat16)
+
+    l59q8_restq4 = {
+        lid: (KvQuantKind.INT8_G32 if lid == 59 else KvQuantKind.INT4_G32)
+        for lid in global_lids
+    }
+    blob_60l = worker.extract_mkkv_page(
+        ((1,), (2,)),
+        scope=SCOPE_GENERIC_GLOBAL,
+        n_tokens=n_tokens,
+        version=2,
+        layer_quants=l59q8_restq4,
+    )
+    dec_60l = decode_mkkv(blob_60l)
+    assert dec_60l.version == 2
+    assert dec_60l.scope == SCOPE_GENERIC_GLOBAL
+    assert dec_60l.scope_id == 8
+    assert dec_60l.n_kv_heads == 4
+    assert dec_60l.layer_ids == global_lids
+    (cap_dir / "gemma4_31b_60l.mkkv").write_bytes(blob_60l)
+
+    kv_cfg2, dst_caches = _make_gemma4_model_kv_caches(
+        cfg,
+        num_layers=60,
+        global_layer_ids=global_lids,
+        global_kv_heads=4,
+        swa_kv_heads=16,
+        global_block_size=32,
+        swa_block_size=16,
+        num_blocks=16,
+        dtype=torch.bfloat16,
+    )
+    sched2 = _make_hybrid_scheduler(cfg, kv_cfg2)
+    worker2 = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg2)
+    worker2.register_kv_caches(dst_caches)
+
+    req_ok = create_request(num_tokens=n_tokens + 4, max_tokens=1)
+    req_ok.kv_transfer_params = {"mongrel_kv_page": "gemma4_31b_60l.mkkv"}
+    sched2.add_request(req_ok)
+    assert req_ok.sparse_kv_group_skips == {1: n_tokens}
+    out2 = sched2.schedule()
+    gblk = out2.scheduled_new_reqs[0].block_ids[0][0]
+    swa_blks = out2.scheduled_new_reqs[0].block_ids[1]
+    for slid in swa_lids:
+        dst_caches[f"model.layers.{slid}.self_attn.attn"][swa_blks] = 2.0
+
+    worker2.bind_connector_metadata(out2.kv_connector_metadata)
+    worker2.start_load_kv(_make_dummy_forward_context())
+    xfer2 = worker2.get_transfer_results(set())
+    worker2.clear_connector_metadata()
+    assert not xfer2.failed_sync_recving
+
+    for layer in dec_60l.layers:
+        k_ref, v_ref = dec_60l.dequantize_layer(layer)
+        cache = dst_caches[f"model.layers.{layer.layer_id}.self_attn.attn"]
+        assert torch.equal(
+            cache[gblk, :, :, :512].transpose(0, 1),
+            torch.from_numpy(k_ref).to(torch.bfloat16),
+        )
+        assert torch.equal(
+            cache[gblk, :, :, 512:].transpose(0, 1),
+            torch.from_numpy(v_ref).to(torch.bfloat16),
+        )
+    for slid in swa_lids:
+        assert torch.all(
+            dst_caches[f"model.layers.{slid}.self_attn.attn"][swa_blks] == 0.0
+        )
+
+
+def test_gemma4_e2b_35l_kv_sharing_dedup_and_bolt_default_scope_compat(tmp_path: Path):
+    """Gemma 4 E2B (35L): 3 owning global layers [4, 9, 14] (n_kv_heads=1,
+    head_dim=512) with shared global consumers [19, 24, 29, 34] aliasing layer 14.
+
+    Also verifies Bolt E4B ((5, 11, 17, 23) + shared [29, 35, 41]) continues to
+    default to 'fa_5_11_17_23' when scope is omitted or 'auto'."""
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+
+    e2b_owning_global = (4, 9, 14)
+    e2b_all_global = (4, 9, 14, 19, 24, 29, 34)
+    e2b_shared_map = {
+        lid: (14 if lid in e2b_all_global else 13) for lid in range(15, 35)
+    }
+
+    cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "allowed_capture_dirs": [str(tmp_path)],
+        },
+        block_size=16,
+    )
+    hf_e2b = Gemma4TextConfig(
+        num_hidden_layers=35,
+        hidden_size=1536,
+        num_attention_heads=8,
+        num_key_value_heads=1,
+        num_global_key_value_heads=1,
+        head_dim=256,
+        global_head_dim=512,
+        num_kv_shared_layers=20,
+        layer_types=[
+            "full_attention" if i in e2b_all_global else "sliding_attention"
+            for i in range(35)
+        ],
+    )
+    cfg.model_config.hf_config = hf_e2b
+    cfg.model_config.hf_text_config = hf_e2b
+
+    kv_cfg, src_caches = _make_gemma4_model_kv_caches(
+        cfg,
+        num_layers=35,
+        global_layer_ids=e2b_all_global,
+        global_kv_heads=1,
+        swa_kv_heads=1,
+        global_block_size=16,
+        swa_block_size=32,
+        num_blocks=32,
+        dtype=torch.float32,
+        shared_kv_layers=e2b_shared_map,
+    )
+    sched = _make_hybrid_scheduler(cfg, kv_cfg)
+    assert isinstance(sched.connector, MongrelKVConnector)
+    worker = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(src_caches)
+
+    # Deduplication finds exact 3 owning global layers on both scheduler & worker!
+    assert sched.connector._discover_owning_global_layer_ids() == e2b_owning_global
+    assert worker._discover_owning_global_layer_ids() == e2b_owning_global
+    assert sched.connector._resolve_default_capture_scope() == SCOPE_GENERIC_GLOBAL
+
+    n_tokens = 16
+    syn_e2b = _make_synthetic_layer_kv(
+        e2b_owning_global, n_tokens=n_tokens, n_kv_heads=1, head_dim=512, seed=701
+    )
+    for lid, (k_arr, v_arr) in syn_e2b.items():
+        kv_cat = np.concatenate([k_arr, v_arr], axis=-1)
+        src_caches[f"model.layers.{lid}.self_attn.attn"][1] = torch.from_numpy(
+            np.ascontiguousarray(kv_cat.transpose(1, 0, 2))
+        )
+
+    blob_e2b = worker.extract_mkkv_page(
+        ((1,), (2,)),
+        scope="auto",
+        n_tokens=n_tokens,
+        version=2,
+        layer_quants={
+            4: KvQuantKind.INT4_G32,
+            9: KvQuantKind.INT4_G32,
+            14: KvQuantKind.INT8_G32,
+        },
+    )
+    dec_e2b = decode_mkkv(blob_e2b)
+    assert dec_e2b.scope == SCOPE_GENERIC_GLOBAL
+    assert dec_e2b.scope_id == 8
+    assert dec_e2b.layer_ids == e2b_owning_global
+    assert dec_e2b.n_kv_heads == 1
+    assert dec_e2b.has_local_layers is False
+    (tmp_path / "e2b.mkkv").write_bytes(blob_e2b)
+
+    # Re-inject into a fresh E2B cache: hydrates [4, 9, 14] & aliased [19..34]!
+    kv_cfg2, dst_caches = _make_gemma4_model_kv_caches(
+        cfg,
+        num_layers=35,
+        global_layer_ids=e2b_all_global,
+        global_kv_heads=1,
+        swa_kv_heads=1,
+        global_block_size=16,
+        swa_block_size=32,
+        num_blocks=32,
+        dtype=torch.float32,
+        shared_kv_layers=e2b_shared_map,
+    )
+    sched2 = _make_hybrid_scheduler(cfg, kv_cfg2)
+    worker2 = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg2)
+    worker2.register_kv_caches(dst_caches)
+
+    req_e2b = create_request(num_tokens=n_tokens + 4, max_tokens=1)
+    req_e2b.kv_transfer_params = {"mongrel_kv_page": "e2b.mkkv"}
+    sched2.add_request(req_e2b)
+    out_e2b = sched2.schedule()
+    gblk = out_e2b.scheduled_new_reqs[0].block_ids[0][0]
+    worker2.bind_connector_metadata(out_e2b.kv_connector_metadata)
+    worker2.start_load_kv(_make_dummy_forward_context())
+    xfer = worker2.get_transfer_results(set())
+    worker2.clear_connector_metadata()
+    assert not xfer.failed_sync_recving
+
+    for layer in dec_e2b.layers:
+        k_ref, v_ref = dec_e2b.dequantize_layer(layer)
+        cache = dst_caches[f"model.layers.{layer.layer_id}.self_attn.attn"]
+        assert torch.equal(
+            cache[gblk, :, :, :512].transpose(0, 1), torch.from_numpy(k_ref)
+        )
+        assert torch.equal(
+            cache[gblk, :, :, 512:].transpose(0, 1), torch.from_numpy(v_ref)
+        )
+    # Shared consumers 19, 24, 29, 34 read the hydrated layer 14 tensor!
+    for shared_lid in (19, 24, 29, 34):
+        assert (
+            dst_caches[f"model.layers.{shared_lid}.self_attn.attn"]
+            is dst_caches["model.layers.14.self_attn.attn"]
+        )
+
+    # Bolt E4B (42L, owning global [5, 11, 17, 23], shared [29, 35, 41])
+    # keeps default scope 'fa_5_11_17_23' for backwards compatibility!
+    bolt_all_global = (5, 11, 17, 23, 29, 35, 41)
+    bolt_shared_map = {
+        lid: (23 if lid in bolt_all_global else 22) for lid in range(24, 42)
+    }
+    bolt_kv_cfg, bolt_caches = _make_gemma4_model_kv_caches(
+        cfg,
+        num_layers=42,
+        global_layer_ids=bolt_all_global,
+        global_kv_heads=2,
+        swa_kv_heads=2,
+        global_block_size=16,
+        swa_block_size=32,
+        num_blocks=16,
+        dtype=torch.float32,
+        shared_kv_layers=bolt_shared_map,
+    )
+    bolt_sched = _make_hybrid_scheduler(cfg, bolt_kv_cfg)
+    assert isinstance(bolt_sched.connector, MongrelKVConnector)
+    bolt_worker = MongrelKVConnector(cfg, KVConnectorRole.WORKER, bolt_kv_cfg)
+    bolt_worker.register_kv_caches(bolt_caches)
+    assert bolt_sched.connector._discover_owning_global_layer_ids() == (5, 11, 17, 23)
+    assert bolt_worker._discover_owning_global_layer_ids() == (5, 11, 17, 23)
+    assert bolt_sched.connector._resolve_default_capture_scope() == "fa_5_11_17_23"
+
+    bolt_auto_blob = bolt_worker.extract_mkkv_page(
+        ((1,), (2,)), scope="auto", n_tokens=16, version=1, quant=KvQuantKind.BF16
+    )
+    bolt_auto_dec = decode_mkkv(bolt_auto_blob, strict_bolt_geometry=True)
+    assert bolt_auto_dec.scope == "fa_5_11_17_23"
+    assert bolt_auto_dec.scope_id == 4
+    assert bolt_auto_dec.layer_ids == (5, 11, 17, 23)
