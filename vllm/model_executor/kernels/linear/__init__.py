@@ -339,11 +339,12 @@ def _batch_invariant_fp8_kernel(kernel, config, quantization: str):
     if kernel_cls is None:
         raise ValueError(f"Batch-invariant FP8: {failure_reasons[0]}")
     linear_backend = _get_linear_backend(quantization=quantization)
-    if linear_backend not in ("auto", "triton"):
+    if linear_backend not in ("auto", kernel.backend or "triton"):
         logger.warning_once(
             "VLLM_BATCH_INVARIANT overrides --linear-backend=%s; "
-            "using the Triton backend for deterministic execution.",
+            "using %s for deterministic execution.",
             linear_backend,
+            kernel.__name__,
         )
     return kernel
 
