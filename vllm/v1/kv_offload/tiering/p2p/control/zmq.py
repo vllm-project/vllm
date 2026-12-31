@@ -235,11 +235,23 @@ class ZmqTransport(ControlTransport):
         # Numbers each opened connection: its routing id and its inproc
         # monitor endpoint must both differ from every earlier connection's.
         self._connection_seq = 0
+        # The fd of the inbound TCP connection each peer DEALER sends on: the
+        # ROUTER's monitor names a lost connection only by its fd.
+        self._inbound_fds: dict[_RoutingId, int] = {}
+        # Peer DEALERs whose TCP connection was lost, until poll() acts on them.
+        self._lost_dealers: list[_RoutingId] = []
 
         self._zmq_ctx = zmq.Context()
         try:
             self._router: zmq.Socket = self._zmq_ctx.socket(zmq.ROUTER)
             _apply_heartbeat(self._router)
+            monitor_addr = "inproc://p2p-router-monitor"
+            self._router.monitor(monitor_addr, zmq.EVENT_DISCONNECTED)
+            self._router_monitor: zmq.Socket = self._zmq_ctx.socket(zmq.PAIR)
+            # Unbounded: a full queue would block libzmq's I/O thread, and any
+            # TCP client can add events while nobody polls.
+            self._router_monitor.setsockopt(zmq.RCVHWM, 0)
+            self._router_monitor.connect(monitor_addr)
             bind_addr = _tcp_addr(host, port)
             self._router.bind(bind_addr)
         except Exception:
@@ -284,7 +296,10 @@ class ZmqTransport(ControlTransport):
         - Checks monitors for disconnections
         - Removes and closes dead connections
         """
+        # Before the ROUTER, so that what a lost peer sent last is still read.
+        self._read_router_monitor()
         self._recv_router()
+        self._mark_lost_connections()
         self._check_monitors()
         self._sweep_dead_connections()
 
@@ -425,7 +440,7 @@ class ZmqTransport(ControlTransport):
         """Non-blocking: receive all pending messages from ROUTER."""
         while True:
             try:
-                frames = self._router.recv_multipart(zmq.NOBLOCK)
+                frames = self._router.recv_multipart(zmq.NOBLOCK, copy=False)
             except zmq.Again:
                 break
             except zmq.ZMQError as exc:
@@ -440,7 +455,7 @@ class ZmqTransport(ControlTransport):
                 )
                 continue
 
-            identity, data = frames
+            identity, data = (frame.bytes for frame in frames)
             routing_id = _RoutingId.decode(identity)
             if routing_id is None:
                 logger.warning(
@@ -456,6 +471,12 @@ class ZmqTransport(ControlTransport):
                 routing_id,
                 len(data),
             )
+
+            if routing_id not in self._inbound_fds:
+                # The fd may be reused. Its earlier owners' events are already
+                # queued, so consume them before this DEALER claims it.
+                self._read_router_monitor()
+                self._inbound_fds[routing_id] = frames[1].get(zmq.SRCFD)
 
             try:
                 msg = msgspec.msgpack.decode(data)
@@ -534,6 +555,36 @@ class ZmqTransport(ControlTransport):
                 )
                 conn.mark_dead()
             self._pending_inbound[peer_id] = (routing_id, [msg])
+
+    def _read_router_monitor(self) -> None:
+        """Non-blocking: collect the peer DEALERs whose connection was lost."""
+        while True:
+            try:
+                event = zmq.utils.monitor.recv_monitor_message(
+                    self._router_monitor, zmq.NOBLOCK
+                )
+            except zmq.Again:
+                return
+            fd = event["value"]
+            for routing_id in [r for r, f in self._inbound_fds.items() if f == fd]:
+                del self._inbound_fds[routing_id]
+                self._lost_dealers.append(routing_id)
+
+    def _mark_lost_connections(self) -> None:
+        """Mark dead each connection fed by a lost DEALER.
+
+        The peer has dropped its session with that DEALER, and cannot say so.
+        """
+        for routing_id in self._lost_dealers:
+            conn = self._connections.get(routing_id.peer_id)
+            if conn is not None and conn._peer_dealer == routing_id:
+                logger.debug(
+                    "ZmqTransport %s: lost the connection from %s",
+                    self._local_id,
+                    routing_id,
+                )
+                conn.mark_dead()
+        self._lost_dealers.clear()
 
     def _check_monitors(self) -> None:
         """Non-blocking: check all monitor sockets for fatal events."""

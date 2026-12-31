@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import collections
 import errno
+import os
 import select
 import socket
 import time
+from collections.abc import Callable
 
 import msgspec
 import pytest
@@ -104,6 +106,16 @@ def _wait_for_messages(
             return msgs
         time.sleep(0.005)
     raise AssertionError(f"got {len(msgs)}/{n} messages within {deadline}s")
+
+
+def _poll_until_dead(
+    transport: ZmqTransport, conn: ZmqConnection, deadline: float = 2.0
+) -> None:
+    end = time.monotonic() + deadline
+    while conn.alive and time.monotonic() < end:
+        transport.poll()
+        time.sleep(0.005)
+    assert not conn.alive, "the lost connection is still alive"
 
 
 def _wait_for_router_event(monitor: zmq.Socket, event: int, deadline: float = 10.0):
@@ -405,6 +417,7 @@ def _make_fault_transport(
     with monkeypatch.context() as m:
         m.setattr(zmq, "Context", make_ctx)
         transport, port = _make_transport()
+    proxies[-1].monitors.clear()  # Keep only the monitors of later connections.
     return transport, port, proxies[-1]
 
 
@@ -413,7 +426,9 @@ class _StagedRouterSocket:
 
     def __init__(self, sock: zmq.Socket) -> None:
         self._sock = sock
-        self._staged: collections.deque[list[bytes]] = collections.deque()
+        self._staged: collections.deque[list[zmq.Frame]] = collections.deque()
+        # Called once in place of the next receive, with that receive.
+        self.intercept: Callable[[Callable[[], list]], list] | None = None
 
     def stage_frames(self, count: int, deadline: float = 2.0) -> None:
         poller = zmq.Poller()
@@ -423,15 +438,21 @@ class _StagedRouterSocket:
             if poller.poll(50):
                 while len(self._staged) < count:
                     try:
-                        self._staged.append(self._sock.recv_multipart(zmq.NOBLOCK))
+                        self._staged.append(
+                            self._sock.recv_multipart(zmq.NOBLOCK, copy=False)
+                        )
                     except zmq.Again:
                         break
         assert len(self._staged) == count
 
-    def recv_multipart(self, flags: int = 0):
+    def recv_multipart(self, flags: int = 0, *, copy: bool):
+        assert not copy, "staged frames are zmq.Frame objects"
         if self._staged:
             return self._staged.popleft()
-        return self._sock.recv_multipart(flags)
+        intercept, self.intercept = self.intercept, None
+        if intercept is not None:
+            return intercept(lambda: self.recv_multipart(flags, copy=copy))
+        return self._sock.recv_multipart(flags, copy=copy)
 
     def __getattr__(self, name: str):
         return getattr(self._sock, name)
@@ -452,6 +473,10 @@ class _FaultInjectingContext:
     def stage_router_frames(self, count: int) -> None:
         assert self._router is not None
         self._router.stage_frames(count)
+
+    def intercept_router_recv(self, intercept) -> None:
+        assert self._router is not None
+        self._router.intercept = intercept
 
     def fail_on_socket_call(self, call_num: int, err: zmq.ZMQError) -> None:
         self._socket_calls = 0
@@ -929,6 +954,171 @@ class TestZmqReconnect:
             transport_a.close()
             filler.close()
             full.close()
+            if wedged:
+                _WEDGED_TRANSPORTS.append(transport_b)
+            else:
+                transport_b.close()
+
+
+class TestInboundConnectionLoss:
+    """A peer whose connection to the ROUTER is lost has dropped its session.
+
+    The peer's listener stays open, so this side's own DEALER stays connected
+    and only the ROUTER can tell.
+    """
+
+    def test_lost_inbound_connection_ends_only_its_peer(self):
+        transport_b, port_b = _make_transport()
+        ctx = zmq.Context()
+        _, dealer_a, listener_a = _fake_peer(ctx, port_b)
+        _, dealer_c, listener_c = _fake_peer(ctx, port_b)
+        try:
+            a, c = dealer_a(1), dealer_c(1)
+            _send(a, 1)
+            conn_a = _wait_for_inbound(transport_b)[0]
+            _send(c, 1)
+            conn_c = _wait_for_inbound(transport_b)[0]
+
+            a.close()
+            _poll_until_dead(transport_b, conn_a)
+
+            _send(c, 2)
+            assert _wait_for_messages(transport_b, conn_c, 2) == [{"n": 1}, {"n": 2}]
+            assert conn_c.alive
+        finally:
+            transport_b.close()
+            ctx.destroy(linger=0)
+
+    def test_replaced_connection_ends_after_its_replacement_arrived(self):
+        """The old connection's end does not take the peer's new one with it."""
+        transport_b, port_b = _make_transport()
+        ctx = zmq.Context()
+        _, dealer, listener = _fake_peer(ctx, port_b)
+        try:
+            old, new = dealer(1, 0), dealer(1, 1)
+            _send(old, 1)
+            _wait_for_inbound(transport_b)
+            _send(new, 2)
+            conn = _wait_for_inbound(transport_b)[0]
+
+            old.close()
+            assert transport_b._router_monitor.poll(2000), "no disconnect event"
+            transport_b.poll()
+            assert conn.alive
+
+            new.close()
+            _poll_until_dead(transport_b, conn)
+        finally:
+            transport_b.close()
+            ctx.destroy(linger=0)
+
+    def test_reused_fd_is_not_mistaken_for_its_earlier_owner(self, monkeypatch):
+        """A lost peer's event does not end the peer that got its fd.
+
+        The loss and the new peer's first message both land after poll() has
+        read the monitor. The test holds the free fds, so that the ROUTER can
+        only accept the new peer on the lost one's fd. Nothing else may open or
+        close an fd meanwhile, so A has its own context, whose destroy() waits.
+        """
+        client_fd = os.open(os.devnull, os.O_RDONLY)
+        held = [client_fd]
+        transport_b, port_b, proxy = _make_fault_transport(monkeypatch)
+        ctx, ctx_a = zmq.Context(), zmq.Context()
+        peer_a, _, listener_a = _fake_peer(ctx, port_b)
+        peer_c, _, listener_c = _fake_peer(ctx, port_b)
+        a, c = ctx_a.socket(zmq.DEALER), ctx.socket(zmq.DEALER)
+        a.identity, c.identity = f"{peer_a}#1.0".encode(), f"{peer_c}#1.0".encode()
+        try:
+            a.connect(f"tcp://127.0.0.1:{port_b}")
+            _send(a, 1)
+            conn_a = _wait_for_inbound(transport_b)[0]
+            conn_a.send({"n": 0})
+            assert listener_a.poll(2000), "B's own connection to A never opened"
+            (fd,) = transport_b._inbound_fds.values()
+
+            def lose_a_and_connect_c(recv):
+                ctx_a.destroy(linger=0)
+                assert transport_b._router_monitor.poll(2000), "no disconnect event"
+                deadline = time.monotonic() + 2
+                while fd not in held:
+                    assert time.monotonic() < deadline, "the lost fd was never freed"
+                    held.append(os.open(os.devnull, os.O_RDONLY))
+                    if held[-1] > fd:
+                        os.close(held.pop())
+                        time.sleep(0.001)  # libzmq is still closing it.
+                for free_fd in (client_fd, fd):
+                    held.remove(free_fd)
+                    os.close(free_fd)
+                c.connect(f"tcp://127.0.0.1:{port_b}")
+                _send(c, 1)
+                assert transport_b._router.poll(2000), "C never reached the ROUTER"
+                return recv()
+
+            proxy.intercept_router_recv(lose_a_and_connect_c)
+            conn_c = _wait_for_inbound(transport_b)[0]
+            assert not conn_a.alive
+            transport_b.poll()
+            assert conn_c.alive
+            assert transport_b._inbound_fds == {conn_c._peer_dealer: fd}
+            assert not transport_b._lost_dealers
+
+            c.close(linger=0)
+            _poll_until_dead(transport_b, conn_c)
+        finally:
+            for held_fd in held:
+                os.close(held_fd)
+            transport_b.close()
+            ctx_a.destroy(linger=0)
+            ctx.destroy(linger=0)
+
+    def test_last_message_before_the_loss_is_delivered(self, monkeypatch):
+        """A peer's last message and its loss both land while poll() runs."""
+        transport_b, port_b, proxy = _make_fault_transport(monkeypatch)
+        ctx = zmq.Context()
+        _, dealer, listener = _fake_peer(ctx, port_b)
+        try:
+            sock = dealer(1)
+            _send(sock, 1)
+            conn = _wait_for_inbound(transport_b)[0]
+            assert _wait_for_messages(transport_b, conn, 1) == [{"n": 1}]
+
+            def send_last_message_and_leave(recv):
+                try:
+                    return recv()
+                finally:
+                    _send(sock, 2)
+                    assert transport_b._router.poll(2000), "message never arrived"
+                    sock.close()
+                    assert transport_b._router_monitor.poll(2000), "no disconnect event"
+
+            proxy.intercept_router_recv(send_last_message_and_leave)
+            transport_b.poll()
+            _poll_until_dead(transport_b, conn)
+            assert conn.recv() == [{"n": 2}]
+        finally:
+            transport_b.close()
+            ctx.destroy(linger=0)
+
+    def test_unread_disconnects_do_not_block_the_transport(self):
+        """Clients that come and go while nobody polls cannot wedge libzmq.
+
+        libzmq sends monitor events with a blocking send from its I/O thread,
+        and by default 2000 unread ones fill the queue.
+        """
+        transport_b, port_b = _make_transport()
+        ctx = zmq.Context()
+        _, dealer, listener = _fake_peer(ctx, port_b)
+        wedged = True
+        try:
+            for _ in range(2200):
+                socket.create_connection(("127.0.0.1", port_b), timeout=2).close()
+            sock = dealer(1)
+            _send(sock, 1)
+            # Not through poll(), which would empty the queue.
+            assert transport_b._router.poll(5000), "libzmq's I/O thread is blocked"
+            wedged = False
+        finally:
+            ctx.destroy(linger=0)
             if wedged:
                 _WEDGED_TRANSPORTS.append(transport_b)
             else:

@@ -2186,12 +2186,10 @@ class TestBidirectionalManager:
 
     @staticmethod
     def _zmq_manager_pair():
-        """Two managers on real ZMQ transports, and a monitor on B's ROUTER."""
-        import zmq
-
+        """Two managers on real ZMQ transports."""
         from .test_zmq_transport import _make_transport
 
-        managers, transports = [], []
+        managers = []
         for _ in range(2):
             mgr = _make_manager()
             transport, port = _make_transport()
@@ -2199,15 +2197,10 @@ class TestBidirectionalManager:
             mgr._local_id = f"127.0.0.1:{port}"
             mgr._data = _FakeData(mgr._local_id)
             managers.append(mgr)
-            transports.append(transport)
-        monitor = transports[1]._router.get_monitor_socket(
-            zmq.EVENT_HANDSHAKE_SUCCEEDED | zmq.EVENT_DISCONNECTED
-        )
-        return managers, monitor
+        return managers
 
     @staticmethod
-    def _close_zmq_managers(managers, monitor) -> None:
-        monitor.close(linger=0)
+    def _close_zmq_managers(managers) -> None:
         # Avoid queuing shutdown messages to an already closed peer.
         for mgr in managers:
             mgr._control.close()
@@ -2245,7 +2238,11 @@ class TestBidirectionalManager:
 
         from .test_zmq_transport import _wait_for_router_event
 
-        (mgr_a, mgr_b), monitor = self._zmq_manager_pair()
+        mgr_a, mgr_b = self._zmq_manager_pair()
+        # Replaces the transport's own monitor: a socket has only one.
+        monitor = mgr_b._control._router.get_monitor_socket(
+            zmq.EVENT_HANDSHAKE_SUCCEEDED | zmq.EVENT_DISCONNECTED
+        )
         try:
             peer_a, peer_b = mgr_a._local_id, mgr_b._local_id
             port_b = int(peer_b.rsplit(":", 1)[1])
@@ -2279,7 +2276,7 @@ class TestBidirectionalManager:
             assert mgr_b._sessions[peer_a] is not old_peer_session
             assert mgr_a.lookup([b"key"], ctx)[0] == LookupResult.MISS
         finally:
-            self._close_zmq_managers((mgr_a, mgr_b), monitor)
+            self._close_zmq_managers((mgr_a, mgr_b))
 
     def test_reconnect_replaces_session_the_peer_left(self):
         """A reconnect replaces the session its peer dropped without a word.
@@ -2287,7 +2284,7 @@ class TestBidirectionalManager:
         A's connection to B dies without a disconnect reaching B, so B's
         session for A is still open when A's new ConnectMsg arrives.
         """
-        (mgr_a, mgr_b), monitor = self._zmq_manager_pair()
+        mgr_a, mgr_b = self._zmq_manager_pair()
         try:
             peer_a, peer_b = mgr_a._local_id, mgr_b._local_id
             port_b = int(peer_b.rsplit(":", 1)[1])
@@ -2314,7 +2311,39 @@ class TestBidirectionalManager:
             poll_until(lambda: self._both_ready(mgr_a, mgr_b))
             assert mgr_b._sessions[peer_a] is not old_peer_session
         finally:
-            self._close_zmq_managers((mgr_a, mgr_b), monitor)
+            self._close_zmq_managers((mgr_a, mgr_b))
+
+    def test_producer_drops_the_fetch_of_a_lost_consumer(self):
+        """B never writes for a fetch whose consumer lost its connection to B.
+
+        A frees the load's destination as soon as it sees the loss, and cannot
+        send B a disconnect. B's own connection to A stays up.
+        """
+        mgr_a, mgr_b = self._zmq_manager_pair()
+        try:
+            peer_a, peer_b = mgr_a._local_id, mgr_b._local_id
+
+            def poll_until(condition):
+                self._poll_until((mgr_a, mgr_b), condition)
+
+            params = _remote_prefiller_kv_params(
+                "127.0.0.1", int(peer_b.rsplit(":", 1)[1])
+            )
+            mgr_a.on_new_request(_req_context(params))
+            poll_until(lambda: self._both_ready(mgr_a, mgr_b))
+            mgr_a.submit_load(_job_metadata(1, kv_params=params))
+            poll_until(lambda: "req-1" in mgr_b._kv_to_session)
+
+            mgr_a._sessions[peer_b]._conn.mark_dead()
+            assert JobResult(job_id=1, success=False) in mgr_a.get_finished_jobs()
+            poll_until(lambda: peer_a not in mgr_b._sessions)
+
+            mgr_b.submit_store(
+                _job_metadata(2, kv_params=_remote_decoder_kv_params("req-1"))
+            )
+            assert mgr_b._data._next_id == 0, "B wrote into chunks A had freed"
+        finally:
+            self._close_zmq_managers((mgr_a, mgr_b))
 
     def test_rejected_connect_tells_the_peer(self):
         """A peer whose ConnectMsg is rejected learns it before its own timeout.
@@ -2322,7 +2351,7 @@ class TestBidirectionalManager:
         A ROUTER keeps answering the peer's heartbeats after this side gives up
         on the connection, so only a DisconnectMsg tells the peer.
         """
-        (mgr_a, mgr_b), monitor = self._zmq_manager_pair()
+        mgr_a, mgr_b = self._zmq_manager_pair()
         try:
             peer_b = mgr_b._local_id
             port_b = int(peer_b.rsplit(":", 1)[1])
@@ -2337,7 +2366,7 @@ class TestBidirectionalManager:
             assert peer_b in mgr_a._sessions
             self._poll_until((mgr_a, mgr_b), lambda: peer_b not in mgr_a._sessions)
         finally:
-            self._close_zmq_managers((mgr_a, mgr_b), monitor)
+            self._close_zmq_managers((mgr_a, mgr_b))
 
     def test_both_loads_succeed(self):
         mgr_a, mgr_b = _build_paired_managers()

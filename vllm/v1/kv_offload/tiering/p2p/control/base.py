@@ -37,6 +37,8 @@ Implementor contracts
 - ControlConnection.recv() returns all messages received since the
   last call (may be empty). Messages are dicts (already deserialized).
 - ControlConnection.alive returns False after mark_dead() or close().
+- ControlTransport.poll() marks a connection dead when it sees either
+  direction lost: the peer drops it, even if this side can still send.
 - ControlTransport.poll() returns newly accepted connections only —
   not previously returned ones. Each connection appears exactly once.
 - ControlTransport.connect() creates an outbound connection to a peer
