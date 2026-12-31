@@ -771,19 +771,38 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> RequestLoadPlan:
         child = self._connectors[index]
         loaded_groups = child.get_loaded_kv_cache_group_ids_for_prefix(request, end)
+        load_range = KVLoadRange(start, end)
+        use_range_api = False
         if validate_windows:
-            windows = child.get_loadable_window_group_ids(request, end)
-            loaded_groups = tuple(
+            windows = set(child.get_loadable_window_group_ids(request, end))
+            groups = self._kv_cache_config.kv_cache_groups
+            window_mgr_types = (
+                SlidingWindowManager,
+                MambaManager,
+                CircularBufferManager,
+            )
+            filtered_groups = tuple(
                 group_id
                 for group_id in loaded_groups
                 if group_id in windows
-                or not issubclass(
-                    self._kv_cache_config.kv_cache_groups[group_id].manager_cls,
-                    (SlidingWindowManager, MambaManager, CircularBufferManager),
-                )
+                or not issubclass(groups[group_id].manager_cls, window_mgr_types)
             )
+            if len(filtered_groups) < len(loaded_groups) and child.supports_load_range:
+                window_group_ids = tuple(
+                    group_id
+                    for group_id in filtered_groups
+                    if issubclass(groups[group_id].manager_cls, window_mgr_types)
+                )
+                load_range = KVLoadRange(
+                    start,
+                    end,
+                    window_group_ids=window_group_ids,
+                    window_end_token=end if window_group_ids else None,
+                )
+                use_range_api = True
+            loaded_groups = filtered_groups
         return RequestLoadPlan(
-            assignments=(ConnectorLoad(index, KVLoadRange(start, end), False),),
+            assignments=(ConnectorLoad(index, load_range, use_range_api),),
             is_async=load_modes[index],
             fallback_index=index,
             load_modes=load_modes,
