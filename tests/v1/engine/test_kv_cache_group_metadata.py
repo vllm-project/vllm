@@ -73,7 +73,9 @@ def test_global_layout_finalizes_worker_interleave_before_profiling(
         pass
 
     class LocalExecutor:
+        vllm_config = config
         set_kv_cache_layout = Executor.set_kv_cache_layout
+        sync_prefix_caching_from_workers = Executor.sync_prefix_caching_from_workers
 
         def get_kv_cache_layer_configs(self):
             return specs
@@ -81,9 +83,8 @@ def test_global_layout_finalizes_worker_interleave_before_profiling(
         def get_supported_kv_cache_layouts(self):
             return [["BLHNC"] for _ in workers]
 
-        def collective_rpc(self, method, args):
-            for worker in workers:
-                getattr(worker, method)(*args)
+        def collective_rpc(self, method, args=()):
+            return [getattr(worker, method)(*args) for worker in workers]
 
         def determine_available_memory(self):
             assert all(
