@@ -49,6 +49,56 @@ def test_triton_sparse_mla_gate(monkeypatch) -> None:
         rocm_aiter_ops.refresh_env_variables()
 
 
+@pytest.mark.parametrize("num_heads", [8, 16])  # HY4.1 Flash TP4: DSA, SWA
+@pytest.mark.parametrize("lengths", [[1, 37, 512], [2048, 300, 5]])
+@torch.inference_mode()
+def test_triton_sparse_mla_sink_matches_reference(num_heads, lengths) -> None:
+    """The kernel the BF16 sink layers take with the flag set: decode rows of
+    a 576-wide BF16 cache, ragged indices, and the per-head sink in the
+    softmax denominator, against float32 attention."""
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.platforms.rocm import on_gfx942, on_gfx950
+
+    if not (on_gfx942() or on_gfx950()):
+        pytest.skip("aiter's sparse MLA kernel runs on gfx942 and gfx950")
+    gen = torch.Generator().manual_seed(0)
+    device, rank, rope, slots = "cuda", 512, 64, 4096
+    q = torch.randn(len(lengths), num_heads, rank + rope, generator=gen)
+    kv = torch.randn(slots, rank + rope, generator=gen)
+    sink = torch.randn(num_heads, generator=gen) * 2
+    rows = [torch.randperm(slots, generator=gen)[:n] for n in lengths]
+    indptr = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()])
+    q, kv = q.bfloat16(), kv.bfloat16()
+    scale = (rank + rope) ** -0.5
+    out = torch.empty(
+        len(lengths), num_heads, rank, dtype=torch.bfloat16, device=device
+    )
+
+    rocm_aiter_ops.triton_sparse_mla_fwd(
+        q.to(device),
+        kv.to(device).view(-1, 1, 1, rank + rope),
+        out,
+        scale,
+        indptr.int().to(device),
+        torch.cat(rows).int().to(device),
+        kv_lora_rank=rank,
+        qk_rope_head_dim=rope,
+        attn_sink=sink.to(device),
+        has_invalid=False,
+    )
+
+    for token, row in enumerate(rows):
+        keys = kv[row].float()
+        scores = q[token].float() @ keys.T * scale
+        peak = torch.maximum(scores.amax(-1), sink)
+        weights = torch.exp(scores - peak[:, None])
+        expected = weights @ keys[:, :rank]
+        expected /= (weights.sum(-1) + torch.exp(sink - peak))[:, None]
+        torch.testing.assert_close(
+            out[token].float().cpu(), expected, rtol=2e-2, atol=2e-2
+        )
+
+
 @pytest.mark.parametrize(
     "rope_dim",
     [0, 64],

@@ -1495,7 +1495,11 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             )
             current_workspace_manager().get_simultaneous(*self.pcp_dcp_workspace_specs)
         triton_lane_declined: str | None = None
-        if rocm_aiter_ops.is_triton_sparse_mla_enabled():
+        # On gfx942 only BF16 sink layers take the Triton lane, which applies
+        # the sink in-kernel.
+        if rocm_aiter_ops.is_triton_sparse_mla_enabled(
+            gfx942_ok=sinks is not None and kv_cache_dtype in ("auto", "bfloat16")
+        ):
             triton_lane_declined = self._aiter_sparse_mla_unsupported_reason(
                 vllm_config
             )

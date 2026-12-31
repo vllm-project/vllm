@@ -2970,14 +2970,15 @@ class rocm_aiter_ops:
 
     @classmethod
     @if_aiter_supported
-    def is_triton_sparse_mla_enabled(cls) -> bool:
+    def is_triton_sparse_mla_enabled(cls, gfx942_ok: bool = False) -> bool:
+        """gfx942_ok: the caller's layers also run the kernel on gfx942."""
         if not cls._TRITON_SPARSE_MLA:
             return False
-        from vllm.platforms.rocm import on_gfx950
+        from vllm.platforms.rocm import on_gfx942, on_gfx950
 
         if not cls._AITER_ENABLED:
             reason = "VLLM_ROCM_USE_AITER is off"
-        elif not on_gfx950():
+        elif not (on_gfx950() or (gfx942_ok and on_gfx942())):
             reason = "the kernel is gfx950-only"
         else:
             return True
