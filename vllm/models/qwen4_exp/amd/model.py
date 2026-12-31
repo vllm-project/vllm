@@ -94,6 +94,20 @@ from .qsa import Qwen4ExpQSAAttention
 from .specialized_decode.runtime import build_specialized_decode
 
 
+@torch.library.custom_op("qwen4_exp_amd::mtp_hidden_copy", mutates_args=("buf",))
+def _mtp_hidden_copy_op(buf: torch.Tensor, src: torch.Tensor) -> None:
+    buf[:src.shape[0]].copy_(src)
+
+
+@_mtp_hidden_copy_op.register_fake
+def _mtp_hidden_copy_op_fake(buf, src) -> None:
+    return None
+
+
+def _mtp_hidden_copy(buf: torch.Tensor, src: torch.Tensor) -> None:
+    _mtp_hidden_copy_op(buf, src)
+
+
 def without_modelopt_fp4(
     quant_config: QuantizationConfig | None,
 ) -> QuantizationConfig | None:
@@ -675,8 +689,7 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
             # Capture the pre-final-mixer multi-stream hidden state
             # [T, hc_count*H] for the MTP drafter (zero extra compute:
             # this tensor is needed by the final mixer regardless).
-            num_tokens = multi_hidden.shape[0]
-            self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+            _mtp_hidden_copy(self._mtp_hidden_buffer, multi_hidden)
         if aux_hidden_states:
             return sample_hidden_states, aux_hidden_states
         return sample_hidden_states
