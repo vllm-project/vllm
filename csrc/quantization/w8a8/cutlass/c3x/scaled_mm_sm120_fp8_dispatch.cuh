@@ -281,11 +281,15 @@ inline void cutlass_gemm_sm120_fp8_batch_invariant_dispatch(
   int64_t const waves_64 = div_ceil(tiles_64, int64_t{sms});
   int64_t const waves_128 = div_ceil(tiles_128, int64_t{sms});
   // 128x128 Cooperative (2 stages) does 4x the tile work of 64x64 Pingpong
-  // (5 stages) and costs ~3.1-3.5x per wave on >=64-SM GDDR7 GPUs (~2.8x on
-  // 48-SM GB10). Keep M64 when 128x128 does not save enough waves (including
-  // sparse tail waves just past a wave boundary) or for medium M*N on <=40 SMs.
-  if ((sms >= 64 ? waves_64 <= 3 * waves_128 : waves_64 < 3 * waves_128) ||
-      (sms <= 40 && int64_t{M} * N <= int64_t{1024} * 6144)) {
+  // (5 stages) and costs ~3.3x per effective 64x64 wave on >=64-SM GDDR7 GPUs
+  // (~2.8x on 48-SM GB10), weighting fractional SM load (tiles_64 / sms) and
+  // wave count equally so sparse 64x64 tails do not prematurely flip to
+  // 128x128. Keep M64 when 128x128 saves too few waves or on <=40-SM GPUs.
+  int64_t const eff_tiles_64_x2 = tiles_64 + waves_64 * int64_t{sms};
+  bool const keep_m64 =
+      sms >= 64 ? 3 * eff_tiles_64_x2 <= 20 * waves_128 * int64_t{sms}
+                : waves_64 < 3 * waves_128;
+  if (keep_m64 || (sms <= 40 && int64_t{M} * N <= int64_t{1024} * 6144)) {
     return cutlass_gemm_caller<typename ConfigM64::Cutlass3xGemm>(
         out, a, b, std::forward<EpilogueArgs>(args)...);
   }
