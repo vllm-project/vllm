@@ -848,16 +848,12 @@ steps:
   - tests/distributed/test_weight_transfer_m2n.py
   commands:
     - >-
-      pytest -v -s
-      tests/distributed/test_context_parallel.py::test_mooncake_consumer_starts_with_two_pcp_shards
-      tests/distributed/test_context_parallel.py::test_kimi_image_pcp_matches_unpartitioned
-      tests/distributed/test_context_parallel.py::test_flash_attention_dcp_matches_tp
-      tests/distributed/test_context_parallel.py::test_unused_parallel_group_fails
-      tests/distributed/test_context_parallel.py::test_flash_attention_dcp_sinks
-      tests/distributed/test_context_parallel.py::test_dcp_routed_experts_match_tp[2]
-      tests/distributed/test_context_parallel.py::test_pcp_routed_experts_match_tp[1-no-ep]
-      tests/distributed/test_context_parallel.py::test_pcp_routed_experts_match_tp[1-ep]
-      tests/distributed/test_context_parallel.py::test_flashinfer_dcp_fp8_kv_cache
+      pytest -v -s tests/distributed/test_context_parallel.py
+      -k "not (test_cuda_cp_generation_short
+      or test_dcp_routed_experts_match_tp[4]
+      or test_pcp_routed_experts_match_tp[2-
+      or test_pcp_dcp_routed_expert_objects_with_cpu_offloading
+      or test_pcp_routed_expert_replay_with_mtp)"
     - >-
       pytest -v -s
       tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_distributed_direct_a2a_matches_reference[cuda-packed-ws2]
