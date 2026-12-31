@@ -549,8 +549,8 @@ class OffloadingManager(ABC):
             req_context: per-request context (e.g. kv_transfer_params).
             trigger: why the connector asks for the store.
             drain: whether the store continues a finished request's tail. A
-                manager that evicts should not evict the request's own chunks
-                for it: the suffix cannot be hit without the prefix.
+                manager that evicts should not evict the request's earlier
+                chunks for it: later chunks cannot be hit without them.
 
         Returns:
             A PrepareStoreOutput indicating which blocks need storing,

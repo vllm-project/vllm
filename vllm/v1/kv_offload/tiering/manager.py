@@ -978,6 +978,19 @@ class TieringOffloadingManager(OffloadingManager):
                 tier_idx, len(deferred.chunk_ids), now - deferred.deferred_at
             )
 
+    @staticmethod
+    def _is_cascade_target(
+        tier_idx: int, state: RequestState, trigger: StoreTrigger
+    ) -> bool:
+        if state.skip_cascade_tiers and tier_idx in state.skip_cascade_tiers:
+            return False
+        # An earlier request computed a hit's chunks, so only a request-level
+        # tier takes them.
+        return trigger is not StoreTrigger.ON_HIT or (
+            state.request_level_tiers is not None
+            and tier_idx in state.request_level_tiers
+        )
+
     def _should_store_to_tier(
         self, tier: SecondaryTierManager, num_blocks: int
     ) -> bool:
@@ -1925,9 +1938,9 @@ class TieringOffloadingManager(OffloadingManager):
         # happens later in complete_store(), after the GPU→Primary transfer
         # completes.
         if drain:
-            skip_tiers = state.skip_cascade_tiers
+            # A readable cascade target can serve the prefix after CPU eviction.
             drain = not any(
-                (skip_tiers is None or tier_idx not in skip_tiers)
+                self._is_cascade_target(tier_idx, state, trigger)
                 and tier.access_mode.can_read
                 and tier.access_mode.can_write
                 for tier_idx, tier in enumerate(self.secondary_tiers)
@@ -2081,17 +2094,9 @@ class TieringOffloadingManager(OffloadingManager):
                 for key in completed:
                     state.pending_cascade_positions.pop(key, None)
             # Each participating tier gets its own pin for the async transfer.
-            skip_tiers = state.skip_cascade_tiers
             position_of = None
             for tier_idx, tier in enumerate(self.secondary_tiers):
-                if skip_tiers is not None and tier_idx in skip_tiers:
-                    continue
-                # An earlier request computed a hit's chunks, so only a
-                # request-level tier takes them.
-                if trigger is StoreTrigger.ON_HIT and (
-                    state.request_level_tiers is None
-                    or tier_idx not in state.request_level_tiers
-                ):
+                if not self._is_cascade_target(tier_idx, state, trigger):
                     continue
                 if not self._should_store_to_tier(tier, len(stored)):
                     continue
