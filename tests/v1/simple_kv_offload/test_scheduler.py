@@ -805,6 +805,30 @@ def test_eager_store_and_load_roundtrip() -> None:
     assert len(meta2.load_cpu_blocks) == len(meta2.load_gpu_blocks)
 
 
+def test_eager_store_waits_for_confirmed_block() -> None:
+    fix = make_scheduler(num_cpu_blocks=8, num_gpu_blocks=16, lazy=False)
+    sched = fix.scheduler
+    req = make_request(num_blocks=1)
+    blocks = _alloc_and_register(fix, req, num_blocks=1)
+    sched.update_state_after_alloc(req, blocks, num_external_tokens=0)
+    ids = blocks.get_block_ids()
+    req.num_output_placeholders = 1
+    meta = sched.build_connector_meta(
+        make_scheduler_output({req.request_id: 1}, new_reqs={req.request_id: ids})
+    )
+    assert not meta.store_gpu_blocks
+
+    # The next step confirms the last token without sending the block ID again.
+    req.num_output_placeholders = 0
+    meta = sched.build_connector_meta(
+        make_scheduler_output(
+            {req.request_id: 1}, cached_req_new_blocks={req.request_id: None}
+        )
+    )
+    assert meta.store_gpu_blocks == ids[0]
+    simulate_store_completion(sched, meta.store_event)
+
+
 def test_prompt_logprobs_skip_cpu_cache_lookup() -> None:
     """Prompt logprobs require every prompt token to be recomputed."""
     fix = make_scheduler(num_cpu_blocks=8, num_gpu_blocks=16, lazy=False)

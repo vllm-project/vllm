@@ -788,6 +788,17 @@ class SimpleCPUOffloadScheduler:
             if not block_ids_by_group:
                 continue
 
+            # Keep accumulating block IDs above, but skip selection between
+            # confirmed block boundaries. Hybrid groups can advance separately.
+            if num_groups == 1:
+                req = state.request
+                confirmed = req.num_computed_tokens - req.num_output_placeholders
+                if (
+                    confirmed
+                    < (state.num_stored_blocks[0] + 1) * self.group_block_sizes[0]
+                ):
+                    continue
+
             gpu_block_ids, advanced_per_group, block_meta = (
                 self._select_eager_blocks_to_store(state, block_ids_by_group)
             )
