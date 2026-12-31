@@ -362,14 +362,18 @@ async def test_non_streaming_reasoning_tokens_e2e(client: OpenAI, model_name: st
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
-async def test_max_tokens(client: OpenAI, model_name: str):
+@pytest.mark.parametrize("effort", ["low", "max"])
+async def test_max_tokens(client: OpenAI, model_name: str, effort: str):
+    """Truncated responses still echo the requested reasoning effort."""
     response = await client.responses.create(
         model=model_name,
         input="What is the first paragraph of Moby Dick?",
-        reasoning={"effort": "low"},
+        reasoning={"effort": effort},
         max_output_tokens=30,
+        temperature=0.0,
     )
     assert response is not None
+    assert response.reasoning.effort == effort
     assert response.status == "incomplete"
     assert response.incomplete_details.reason == "max_output_tokens"
 

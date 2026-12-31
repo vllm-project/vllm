@@ -4,7 +4,7 @@
 # Adapted from
 # https://github.com/lm-sys/FastChat/blob/168ccc29d3f7edc50823016105c024fe2282732a/fastchat/protocol/openai_api_protocol.py
 import time
-from typing import Annotated, Any, ClassVar, Literal, TypeAlias
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, TypeAlias
 
 from openai.types.responses import (
     ResponseCodeInterpreterCallCodeDeltaEvent,
@@ -60,6 +60,9 @@ from pydantic import (
     PrivateAttr,
     TypeAdapter,
     ValidationError,
+    ValidatorFunctionWrapHandler,
+    WrapValidator,
+    create_model,
     field_serializer,
     field_validator,
     model_validator,
@@ -83,6 +86,7 @@ from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.renderers import (
     RawChatParams,
+    ReasoningEffort,
     TokenizeParams,
     merge_kwargs,
 )
@@ -500,6 +504,32 @@ class PromptCacheOptionsParam(PromptCacheOptions):
         )
 
 
+def _validate_reasoning(value: Any, handler: ValidatorFunctionWrapHandler) -> Reasoning:
+    if isinstance(value, Reasoning):
+        return value
+    validated = handler(value)
+    # Keep nested SDK objects and distinguish omitted fields from explicit nulls.
+    fields = {k: v for k, v in validated if k in validated.model_fields_set}
+    return Reasoning().model_copy(update=fields)
+
+
+if TYPE_CHECKING or Reasoning.model_fields["effort"].annotation == (
+    ReasoningEffort | None
+):
+    ReasoningParam = Reasoning
+else:
+    # Older SDKs omit "max". Keep the SDK schema name and all other fields.
+    ReasoningParam = Annotated[
+        create_model(
+            "Reasoning",
+            __base__=Reasoning,
+            __doc__=Reasoning.__doc__,
+            effort=(ReasoningEffort | None, None),
+        ),
+        WrapValidator(_validate_reasoning),
+    ]
+
+
 class ResponsesRequest(OpenAIBaseModel):
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/responses/create
@@ -527,7 +557,12 @@ class ResponsesRequest(OpenAIBaseModel):
     parallel_tool_calls: bool | None = True
     previous_response_id: str | None = None
     prompt: ResponsePrompt | None = None
-    reasoning: Reasoning | None = None
+    reasoning: ReasoningParam | None = None
+    """Set `reasoning.effort` to `"max"` to request the highest reasoning effort.
+    By default, no effort is specified. If the model's chat template does not
+    support `"max"`, use `--reasoning-effort-map` to map it to a supported level.
+    """
+
     include_reasoning: bool = Field(
         default=True,
         description=(
@@ -1345,7 +1380,7 @@ class ResponsesResponse(OpenAIBaseModel):
     prompt_cache_options: PromptCacheOptions | None = None
     prompt_cache_key: str | None = None
     prompt_cache_retention: PromptCacheRetention | None = None
-    reasoning: Reasoning | None = None
+    reasoning: ReasoningParam | None = None
     safety_identifier: str | None = None
     service_tier: Literal["auto", "default", "flex", "scale", "priority"]
     status: ResponseStatus
