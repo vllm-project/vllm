@@ -446,7 +446,7 @@ class CudaVmmDriver(VmmDriver):
         self._check(lib.cuCtxSetCurrent(pctx))
 
 
-class HipVmmDriver(VmmDriver):
+class HipVmmDriver(VmmDriver):  # unref: ignore[unused-class]
     """HIP mirrors the CUDA VMM API with identical signatures, structs and constants."""
 
     dlpack_device_type = 10  # kDLROCM
@@ -521,7 +521,7 @@ class HipVmmDriver(VmmDriver):
             self._check(self._lib.hipSetDevice(device_index))
 
 
-class XpuVmmDriver(VmmDriver):
+class XpuVmmDriver(VmmDriver):  # unref: ignore[unused-class]
     """Intel XPU VMM on PyTorch's SYCL context, through vllm-xpu-kernels ops."""
 
     def __init__(self) -> None:
