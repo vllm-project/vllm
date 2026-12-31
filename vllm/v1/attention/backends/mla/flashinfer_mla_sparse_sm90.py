@@ -215,6 +215,9 @@ class FlashInferMLASparseSM90Backend(AttentionBackend):
         use_mm_prefix: bool,
         device_capability: DeviceCapability,
     ) -> str | None:
+        if not use_mla:
+            # validate_configuration() already reports "non-MLA not supported".
+            return None
         if not has_flashinfer_sm90_nope_mla():
             return (
                 "FLASHINFER_MLA_SPARSE_SM90 requires FlashInfer with SM90 "

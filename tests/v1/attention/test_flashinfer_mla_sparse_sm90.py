@@ -759,6 +759,47 @@ def test_supports_combination_gates(monkeypatch, default_vllm_config):
     assert "requires FlashInfer" in (call() or "")
 
 
+def test_supports_combination_skips_checks_for_non_mla(monkeypatch):
+    import vllm.config as cfg
+
+    monkeypatch.setattr(sm90_mod, "has_flashinfer_sm90_nope_mla", lambda: False)
+    monkeypatch.setattr(
+        cfg,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=SimpleNamespace())
+        ),
+    )
+    assert (
+        FlashInferMLASparseSM90Backend.supports_combination(
+            head_size=128,
+            dtype=torch.bfloat16,
+            kv_cache_dtype="fp8_e4m3",
+            block_size=64,
+            use_mla=False,
+            has_sink=False,
+            use_sparse=False,
+            use_mm_prefix=False,
+            device_capability=SimpleNamespace(major=9),
+        )
+        is None
+    )
+    reasons = FlashInferMLASparseSM90Backend.validate_configuration(
+        head_size=128,
+        dtype=torch.bfloat16,
+        kv_cache_dtype="fp8_e4m3",
+        block_size=64,
+        use_mla=False,
+        has_sink=False,
+        use_sparse=False,
+        use_mm_prefix=False,
+        use_per_head_quant_scales=False,
+        device_capability=SimpleNamespace(major=9),
+        attn_type="decoder",
+    )
+    assert "non-MLA not supported" in reasons
+
+
 @pytest.mark.parametrize(
     ("kv_dtype", "rope_dim", "enabled", "expected"),
     [

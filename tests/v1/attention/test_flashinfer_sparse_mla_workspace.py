@@ -132,6 +132,44 @@ def test_single_context_parallel_mode_allows_flashinfer_sparse(
     assert reason is None
 
 
+def test_non_mla_model_skips_checks_and_reports_non_mla():
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+        ),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace()),
+    )
+    with patch("vllm.config.get_current_vllm_config", return_value=config):
+        reason = FlashInferMLASparseTRTLLMBackend.supports_combination(
+            head_size=128,
+            dtype=torch.bfloat16,
+            kv_cache_dtype="fp8",
+            block_size=64,
+            use_mla=False,
+            has_sink=False,
+            use_sparse=False,
+            use_mm_prefix=False,
+            device_capability=SimpleNamespace(major=10),
+        )
+        reasons = FlashInferMLASparseTRTLLMBackend.validate_configuration(
+            head_size=128,
+            dtype=torch.bfloat16,
+            kv_cache_dtype="fp8",
+            block_size=64,
+            use_mla=False,
+            has_sink=False,
+            use_sparse=False,
+            use_mm_prefix=False,
+            use_per_head_quant_scales=False,
+            device_capability=SimpleNamespace(major=10),
+            attn_type="decoder",
+        )
+
+    assert reason is None
+    assert "non-MLA not supported" in reasons
+
+
 def test_default_constant_matches_envs_default(monkeypatch):
     from vllm import envs
 
