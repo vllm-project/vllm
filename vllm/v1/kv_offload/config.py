@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -20,6 +21,18 @@ def check_bool_option(key: str, value: Any) -> bool:
 def get_bool_option(extra_config: Mapping[str, Any], key: str, default: bool) -> bool:
     """Read a boolean option, rejecting any other type."""
     return check_bool_option(key, extra_config.get(key, default))
+
+
+def check_path_option(key: str, value: Any) -> str:
+    """Return a non-empty string path, rejecting None, empty, or non-path values."""
+    if value is None or (isinstance(value, str) and not value):
+        raise ValueError(f"{key} must be specified")
+    if not isinstance(value, (str, os.PathLike)):
+        raise ValueError(f"{key} must be a path, got {value!r}")
+    path = os.fspath(value)
+    if not isinstance(path, str) or not path or "\x00" in path:
+        raise ValueError(f"{key} must be a path, got {value!r}")
+    return path
 
 
 def get_int_option(extra_config: Mapping[str, Any], key: str, default: int) -> int:
@@ -169,6 +182,9 @@ class OffloadingConfig:
     # True when the canonical per-layer host byte layout was requested via
     # kv_connector_extra_config; certified per-layer at worker registration.
     canonical_layout: bool = False
+    # Resolved storage namespace identity of the canonical byte format
+    # (e.g. "v3-nhd"), populated by the adapter when canonical_layout is True.
+    canonical_format: str | None = None
     # Resolved KVCacheLayout name of the worker KV cache.
     kv_cache_layout: str | None = None
     # Writer groups holding identical copies of each canonical KV slice
