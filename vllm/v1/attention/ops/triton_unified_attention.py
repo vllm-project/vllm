@@ -415,6 +415,7 @@ def kernel_unified_attention(
     v_cache_delta: tl.int64 = 0,
     K_ALIGN: tl.constexpr = 1,
     V_ALIGN: tl.constexpr = 1,
+    ONE_BLOCK_PER_SEQ: tl.constexpr = False,
 ):
     # Strides as visible multiples of the alignment found by kv_tile_alignment,
     # and V addressed from K, let the K/V tile loads compile to vector loads.
@@ -461,7 +462,12 @@ def kernel_unified_attention(
         cur_batch_query_len,
         seq_len,
     ) = resolve_seq_and_query_len(
-        query_start_len_ptr, seq_lens_ptr, q_block_global_idx, num_seqs, BLOCK_Q
+        query_start_len_ptr,
+        seq_lens_ptr,
+        q_block_global_idx,
+        num_seqs,
+        BLOCK_Q,
+        ONE_BLOCK_PER_SEQ,
     )
 
     if q_block_local_idx * BLOCK_Q >= cur_batch_query_len:
@@ -1632,15 +1638,16 @@ def unified_attention(
                 if config is not None:
                     TILE_SIZE_PREFILL, launch_num_warps, launch_num_stages = config
 
+    single_token_decode = use_3d and max_seqlen_q == 1
+
     # With a sliding window, splitting the whole sequence into segments leaves
     # most of them outside the window once seq_len exceeds it. For a plain
     # causal window and one query token per sequence (what
     # split_k_segment_layout assumes), split only the window's tiles
     # instead. Every other case keeps the whole-sequence split.
     window_segments = bool(
-        use_3d
+        single_token_decode
         and window_aware_segments
-        and max_seqlen_q == 1
         and sliding_window_val > 0
         and chunk_lookback < 0
         and use_causal
@@ -1677,7 +1684,9 @@ def unified_attention(
         grid = (total_num_q_blocks, num_kv_heads)
         tile_size = TILE_SIZE_PREFILL
     else:
-        grid = (total_num_q_blocks, num_kv_heads, num_par_softmax_segments)
+        # Empty sequences still get a block and exit before reading the KV cache.
+        q_blocks = num_seqs if single_token_decode else total_num_q_blocks
+        grid = (q_blocks, num_kv_heads, num_par_softmax_segments)
         tile_size = TILE_SIZE_DECODE
 
     launch_kwargs: dict[str, int] = {}
@@ -1779,6 +1788,7 @@ def unified_attention(
         NUM_SEGMENTS_PER_SEQ=num_segments,
         USE_FP8=output_scale is not None,
         IS_3D=use_3d,
+        ONE_BLOCK_PER_SEQ=single_token_decode,
         KV_QUANT_MODE=kv_quant_mode,
         Q_IS_FP8=(q.dtype == current_platform.fp8_dtype()),
         CHUNK_LOOKBACK=chunk_lookback,

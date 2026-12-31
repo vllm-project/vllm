@@ -52,26 +52,28 @@ def resolve_seq_and_query_len(
     q_block_global_idx,
     num_seqs,
     BLOCK_Q: tl.constexpr,
+    ONE_BLOCK_PER_SEQ: tl.constexpr = False,
 ):
     """Resolve the (sequence, q-block-within-sequence) pair and load the
     per-sequence lengths.
 
-    Shared across every attention kernel — the `q_block_global_idx`
-    program id indexes into the flattened `(seq, q_block_in_seq)`
-    space, and a binary search over `query_start_len_ptr` recovers
-    the (seq, local-q-block) pair.
+    A one-block-per-sequence grid maps program IDs directly to sequences.
+    Otherwise, search the cumulative query lengths for the owning sequence.
 
     Returns `(seq_idx, q_block_local_idx, cur_batch_in_all_start_index,
     cur_batch_query_len, seq_len)`.  Callers must still early-return
     when `q_block_local_idx * BLOCK_Q >= cur_batch_query_len` (Triton
     helpers cannot return from the caller).
     """
-    # find_seq_idx is defined below; forward use is fine inside @triton.jit.
-    seq_idx = find_seq_idx(
-        query_start_len_ptr, q_block_global_idx, num_seqs, BLOCK_Q, True
-    )
-    q_block_start_idx = tl.load(query_start_len_ptr + seq_idx) // BLOCK_Q + seq_idx
-    q_block_local_idx = q_block_global_idx - q_block_start_idx
+    if ONE_BLOCK_PER_SEQ:
+        seq_idx = q_block_global_idx
+        q_block_local_idx = 0
+    else:
+        seq_idx = find_seq_idx(
+            query_start_len_ptr, q_block_global_idx, num_seqs, BLOCK_Q, True
+        )
+        q_block_start_idx = tl.load(query_start_len_ptr + seq_idx) // BLOCK_Q + seq_idx
+        q_block_local_idx = q_block_global_idx - q_block_start_idx
     cur_start = tl.load(query_start_len_ptr + seq_idx)
     cur_stop = tl.load(query_start_len_ptr + seq_idx + 1)
     cur_batch_query_len = cur_stop - cur_start

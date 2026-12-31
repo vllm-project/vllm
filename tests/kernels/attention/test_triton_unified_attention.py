@@ -175,6 +175,14 @@ def test_splitk_admission_preserves_decode_and_bounds_verification(
     assert _uses_splitk(monkeypatch, query_len, scratch, **options) is expected
 
 
+def test_splitk_decode_launches_one_query_block_per_sequence(monkeypatch):
+    num_seqs = 8
+    _launch_kwargs(monkeypatch, 1, _scratch(num_seqs), num_seqs=num_seqs, threshold=32)
+    grid = attention.kernel_unified_attention.__getitem__.call_args.args[0]
+    assert len(grid) == 3
+    assert grid[0] == num_seqs
+
+
 @pytest.mark.parametrize(
     "query_len,options,expect_3d,expect_window_segments",
     [
@@ -462,6 +470,10 @@ def test_reduce_segments_leaves_graph_padding_untouched(query_lens, seq_lens) ->
 @pytest.mark.parametrize(
     ("seq_lens", "num_heads", "q_dtype"),
     [
+        # An empty sequence makes later query offsets differ from sequence IDs.
+        pytest.param(
+            [(1, 128), (0, 0), (1, 129), (1, 257)], (8, 1), None, id="decode-empty-seq"
+        ),
         *[
             pytest.param([(w, 128), (w, 129), (w, 257)], (8, 1), None, id=f"w{w}")
             for w in range(2, MAX_3D_QUERY_LEN + 1, 2)
