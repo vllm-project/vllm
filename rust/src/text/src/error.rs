@@ -181,7 +181,9 @@ impl Error {
                 | LlmError::QueueFull
                 | LlmError::PrefillBacklogFull
                 | LlmError::EngineFaulted => ErrorKind::Unavailable,
-                LlmError::SamplingMaskTokenCountMismatch { .. }
+                LlmError::SpecDecodeWidthChanged { .. }
+                | LlmError::InvalidSpecDecodeCount { .. }
+                | LlmError::SamplingMaskTokenCountMismatch { .. }
                 | LlmError::EngineRequestFailed { .. }
                 | LlmError::InvalidPoolingOutput { .. }
                 | LlmError::AuxOutputRows(_)

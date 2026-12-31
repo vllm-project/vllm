@@ -21,6 +21,7 @@ from vllm.model_executor.model_loader import get_model_loader_cls
 from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter, sp_shard
 from vllm.models.hy_v4_flash.common.engram_ops import (
     gated_update,
     lookup_norm,
@@ -505,8 +506,12 @@ class FlashEngram(nn.Module):
             )
         else:
             x = self._wait_for_lookup(hashes.shape[0])
+        sequence_parallel = hidden.shape[0] < hashes.shape[0]
         proj = F.linear(x, self.proj_weight.flatten(0, 1), self.proj_bias.flatten())
-        if local.tp_size > 1:
+        if sequence_parallel:
+            proj = sp_reduce_scatter(proj)
+            hashes = sp_shard(hashes)
+        elif local.tp_size > 1:
             proj = tensor_model_parallel_all_reduce(proj)
         return gated_update(
             hidden,

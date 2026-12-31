@@ -38,6 +38,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import nvfp4_kv_cache_full_dim, nvfp4_split_data_scale
 from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.core.kv_cache_planning import layer_tp_replicas
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
 from vllm.v1.worker.utils import AttentionGroup
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -126,6 +127,7 @@ def worker_config(
     config = VllmConfig(compilation_config=CompilationConfig(**compile))
     if drafts:  # MTP: a decode request verifies 1 + drafts tokens
         config.speculative_config = SimpleNamespace(
+            method="mtp",
             num_speculative_tokens=drafts,
             kv_cache_dtype=None,  # the target's
             parallel_drafting=False,
@@ -1376,3 +1378,12 @@ def test_write_index_qk_fp8_scaling_and_edge_cases() -> None:
     assert packed_query[:2, :2].float().tolist() == [[prefill.E4M3_MAX, -112.0]] * 2
     assert not bool(packed_query.isnan().any())
     assert packed_query[2:5, 0].float().tolist() == [0.0, prefill.E4M3_MAX, 0.0]
+
+
+def test_core_cache_is_replicated_across_tp():
+    spec = backend.SdsaAttentionBackend.customize_spec(
+        AttentionSpec(
+            block_size=PAGE, num_kv_heads=1, head_size=HEAD, dtype=torch.uint8
+        )
+    )
+    assert layer_tp_replicas(spec, tp_size=4, dcp_size=1) == 4
