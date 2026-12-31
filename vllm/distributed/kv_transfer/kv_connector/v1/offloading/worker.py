@@ -284,6 +284,7 @@ class OffloadingConnectorWorker:
 
     def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
+        self.worker.begin_step()
         jobs_to_flush = kv_connector_metadata.jobs_to_flush or set()
 
         # Pop the flushed jobs out of store_jobs so they run in this step
@@ -340,6 +341,7 @@ class OffloadingConnectorWorker:
 
     def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
+        self.worker.begin_step()
         if not metadata.offloading_enabled:
             assert not metadata.store_jobs and not metadata.load_jobs
         for job in self._unsubmitted_store_jobs:
