@@ -332,3 +332,40 @@ class _SettlingStatus(FakeStatus):
 
     def Failed(self) -> bool:
         return time.monotonic() >= self._until
+
+
+# --- DeepSeek MI300X validation (2026-12-31): mixed batch, settle vs deadline ----
+
+
+def test_mixed_batch_pending_past_deadline_stays_non_fatal():
+    """One ERR_RDMA_OP plus one work request that never settles: when the
+    deadline passes the batch still holds a pending read of the consumer's
+    blocks -- a late write may land -- so the error stays a plain
+    TransferError (no consumer notification, no peer teardown), as before."""
+    wrapper = _wrapper(transfer_timeout=0.05)
+    statuses = [FakeStatus("failed", "Work Request Flushed Error"), FakeStatus()]
+    with pytest.raises(TransferError) as excinfo:
+        wrapper.waiting_for_transfer_complete(statuses, fail_fast=False)
+    assert not isinstance(excinfo.value, FatalTransferError)
+
+
+def test_finalize_mixed_batch_that_settles_notifies_consumer():
+    """End-to-end: one ERR_RDMA_OP + one in-flight WRITE that then flushes.
+    _finalize_if_complete waits for the pending one (fail_fast=False), the
+    batch is terminal with a failure, and the consumer is told once."""
+    h = _setup_writer()
+    h.wrapper.waiting_for_transfer_complete = lambda statuses, fail_fast=True: (
+        MoRIIOWrapper.waiting_for_transfer_complete(
+            h.wrapper, statuses, fail_fast=fail_fast
+        )
+    )
+    h.allocation.transfer_statuses = [
+        FakeStatus("failed", "Work Request Flushed Error"),
+        _SettlingStatus(delay=0.02, message="Work Request Flushed Error"),
+    ]
+
+    h.writer._finalize_if_complete("transfer", h.allocation)
+
+    assert h.notifications == [("transfer", "write_failed")]
+    assert h.invalidations == ["10.0.0.2:6301"]
+    assert [ack.transfer_id for ack in h.wrapper.done_req_ids] == ["transfer"]
