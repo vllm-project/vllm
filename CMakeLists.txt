@@ -149,20 +149,6 @@ define_extension_target(
   WITH_SOABI)
 
 #
-# kv_offload_native extension (pure CXX; must stay above the non-CUDA device
-# branch so CPU builds define the target before the early return).
-# GIL-free fill of direct-layout CPU offload copy descriptors.
-#
-define_extension_target(
-  kv_offload_native
-  DESTINATION vllm
-  NO_TORCH
-  LANGUAGE CXX
-  SOURCES csrc/kv_offload_native.cpp
-  USE_SABI 3.11
-  WITH_SOABI)
-
-#
 # Forward the non-CUDA device extensions to external CMake scripts.
 #
 if (NOT VLLM_TARGET_DEVICE STREQUAL "cuda" AND

@@ -35,11 +35,6 @@ from vllm.v1.kv_offload.cpu.engines.base import (
 from vllm.v1.kv_offload.cpu.rows import TensorRows
 from vllm.v1.kv_offload.pointer_utils import iter_pointer_groups
 
-try:
-    from vllm.kv_offload_native import fill_direct_ops as _native_fill_direct_ops
-except ImportError:
-    _native_fill_direct_ops = None
-
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.cpu.endpoints.base import CPUEndpoint
 
@@ -198,32 +193,6 @@ class CopyPlanner:
         )
         self._fill_group_ops = (
             self._fill_canonical_ops if canonical_layout else self._fill_direct_ops
-        )
-        # Static layout tables for the native direct-layout fill.
-        self._cpu_bases = np.fromiter(
-            (row.base for row in cpu_rows), dtype=np.uint64, count=len(cpu_rows)
-        )
-        self._cpu_strides = np.fromiter(
-            (row.stride for row in cpu_rows), dtype=np.uint64, count=len(cpu_rows)
-        )
-        self._cpu_row_sizes = np.fromiter(
-            (row.size for row in cpu_rows), dtype=np.uint64, count=len(cpu_rows)
-        )
-        self._group_ref_counts = np.fromiter(
-            (len(refs) for refs in layer_refs_per_group),
-            dtype=np.int32,
-            count=len(layer_refs_per_group),
-        )
-        flat_refs = [ref for refs in layer_refs_per_group for ref in refs]
-        self._ref_tensor_idxs = np.fromiter(
-            (ref.tensor_idx for ref in flat_refs),
-            dtype=np.int32,
-            count=len(flat_refs),
-        )
-        self._ref_page_sizes = np.fromiter(
-            (ref.page_size_bytes for ref in flat_refs),
-            dtype=np.uint64,
-            count=len(flat_refs),
         )
         # Reusable per-block base-pointer scratch for the canonical fill,
         # sized to the largest possible group (grown on demand)
@@ -409,24 +378,6 @@ class CopyPlanner:
         Returns (number of descriptors filled, bytes they copy)."""
         cpu_blocks = cpu_spec.block_ids
         assert cpu_blocks.ndim == 1
-        if _native_fill_direct_ops is not None and self._canonical_copy_plans is None:
-            return _native_fill_direct_ops(
-                all_src,
-                all_dst,
-                all_sizes,
-                device_ptrs.ptrs,
-                np.ascontiguousarray(cpu_blocks, dtype=np.int32),
-                self._cpu_bases,
-                self._cpu_strides,
-                self._cpu_row_sizes,
-                np.asarray(device_ptrs.group_block_counts, dtype=np.int32),
-                self._group_ref_counts,
-                np.asarray(device_ptrs.block_indices, dtype=np.int32),
-                self._ref_tensor_idxs,
-                self._ref_page_sizes,
-                self.blocks_per_chunk,
-                self.device_to_cpu,
-            )
         num_cpu_blocks = len(cpu_blocks)
 
         cpu_offset = 0
