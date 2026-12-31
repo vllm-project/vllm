@@ -9,11 +9,15 @@ https://arxiv.org/abs/2310.18547
 import torch
 
 from vllm.lora.ops.triton_ops.fp8_kernel_utils import do_shrink_kernel_fp8
-from vllm.lora.ops.triton_ops.utils import _get_lora_a_ptr, get_lora_op_configs
+from vllm.lora.ops.triton_ops.utils import (
+    _get_lora_a_ptr,
+    _lora_ptr_key,
+    get_lora_op_configs,
+)
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
-_SHRINK_LORA_SCALE_PTR_DICT: dict[tuple[int, ...], tuple] = {}
+_SHRINK_LORA_SCALE_PTR_DICT: dict[tuple, tuple] = {}
 
 
 def _get_shrink_lora_scale_ptr(
@@ -34,7 +38,7 @@ def _get_shrink_lora_scale_ptr(
     Refer to:
     https://github.com/triton-lang/triton/blob/release/3.1.x/python/tutorials/08-grouped-gemm.py
     """
-    key = tuple(lora_weight.data_ptr() for lora_weight in lora_scale_weights)
+    key = _lora_ptr_key(lora_scale_weights)
 
     if values := _SHRINK_LORA_SCALE_PTR_DICT.get(key):
         return values
@@ -73,13 +77,15 @@ def _get_shrink_lora_scale_ptr(
     ):
         raise ValueError("All LoRA scale weights must have the same stride.")
 
-    _SHRINK_LORA_SCALE_PTR_DICT[key] = (
+    values = (
         scale_ptr_tensor,
         scale_l_strides[0],
         scale_n_strides[0],
         scale_k_strides[0],
     )
-    return _SHRINK_LORA_SCALE_PTR_DICT.get(key)
+    if len(lora_scale_weights) > 1:
+        _SHRINK_LORA_SCALE_PTR_DICT[key] = values
+    return values
 
 
 @triton.jit

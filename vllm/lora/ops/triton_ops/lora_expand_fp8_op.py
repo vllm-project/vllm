@@ -41,8 +41,9 @@ def _get_expand_lora_scale_ptr(lora_weights: list[torch.Tensor], device: torch.d
         # directly without pointer indirection (matches SLICE_NUM == 1 path).
         ptr_tensor = lora_weights[0]
 
-    _EXPAND_LORA_SCALE_PTR_DICT[key] = ptr_tensor
-    return _EXPAND_LORA_SCALE_PTR_DICT.get(key)
+    if len(lora_weights) > 1:
+        _EXPAND_LORA_SCALE_PTR_DICT[key] = ptr_tensor
+    return ptr_tensor
 
 
 @triton.jit

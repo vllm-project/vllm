@@ -27,8 +27,17 @@ def use_lora_kernel_reduction(split_k_reduction: str = "atomic") -> bool:
     return is_batch_invariant or split_k_reduction == "kernel"
 
 
-_LORA_A_PTR_DICT: dict[tuple[int, ...], tuple[torch.tensor, ...]] = {}
-_LORA_B_PTR_DICT: dict[tuple[int, ...], tuple[torch.tensor, ...]] = {}
+_LORA_A_PTR_DICT: dict[tuple, tuple[torch.tensor, ...]] = {}
+_LORA_B_PTR_DICT: dict[tuple, tuple[torch.tensor, ...]] = {}
+
+
+def _lora_ptr_key(weights: list[torch.Tensor]) -> tuple:
+    """Cache key for the pointer LUTs.
+
+    An address can be reused by a tensor with another layout, so the pointer
+    alone does not identify the cached strides and sizes.
+    """
+    return tuple((w.data_ptr(), w.shape, w.stride()) for w in weights)
 
 
 def _get_lora_a_ptr(lora_a_weights: list[torch.Tensor], device: torch.device):
@@ -37,7 +46,7 @@ def _get_lora_a_ptr(lora_a_weights: list[torch.Tensor], device: torch.device):
     Refer to:
     https://github.com/triton-lang/triton/blob/release/3.1.x/python/tutorials/08-grouped-gemm.py
     """
-    key = tuple(lora_weight.data_ptr() for lora_weight in lora_a_weights)
+    key = _lora_ptr_key(lora_a_weights)
 
     if values := _LORA_A_PTR_DICT.get(key):
         return values
@@ -71,13 +80,16 @@ def _get_lora_a_ptr(lora_a_weights: list[torch.Tensor], device: torch.device):
     ):
         raise ValueError("All LoRA weights must have the same stride.")
 
-    _LORA_A_PTR_DICT[key] = (
+    values = (
         lora_ptr_tensor,
         lora_strides_d0[0],
         lora_strides_d1[0],
         lora_strides_d2[0],
     )
-    return _LORA_A_PTR_DICT.get(key)
+    # A single slice holds the weight itself; caching it would keep it alive.
+    if len(lora_a_weights) > 1:
+        _LORA_A_PTR_DICT[key] = values
+    return values
 
 
 def _get_lora_b_ptr(
@@ -89,7 +101,7 @@ def _get_lora_b_ptr(
     https://github.com/triton-lang/triton/blob/release/3.1.x/python/tutorials/08-grouped-gemm.py
 
     """
-    key = tuple(lora_weight.data_ptr() for lora_weight in lora_weights)
+    key = (offset_start, *_lora_ptr_key(lora_weights))
     if values := _LORA_B_PTR_DICT.get(key):
         return values
     slice_offset_lst = []
@@ -154,7 +166,7 @@ def _get_lora_b_ptr(
         same_stride = False
     # MAX_N is the maximum hidden size among all the lora_b weights
     MAX_N = max(hidden_sizes)
-    _LORA_B_PTR_DICT[key] = (
+    values = (
         slice_start_tensor,
         lora_ptr_tensor,
         lora_strides_d0_tensor,
@@ -164,7 +176,9 @@ def _get_lora_b_ptr(
         same_stride,
         MAX_N,
     )
-    return _LORA_B_PTR_DICT.get(key)
+    if len(lora_weights) > 1:
+        _LORA_B_PTR_DICT[key] = values
+    return values
 
 
 @functools.lru_cache
