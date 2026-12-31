@@ -43,7 +43,11 @@ _DEEPGEMM_BLACKWELL_EXCLUDED_MODEL_TYPES: dict[str, tuple[int, ...]] = {
 def get_paged_mqa_page_sizes() -> tuple[int, ...]:
     """KV page sizes (in cache entries) the paged-MQA logits kernels take (only
     64 on SM120); larger storage blocks are split into one of these."""
-    return (64,) if current_platform.is_device_capability_family(120) else (32, 64)
+    # gfx1201 also reports capability (12, 0).
+    is_sm120 = (
+        current_platform.is_cuda() and current_platform.is_device_capability_family(120)
+    )
+    return (64,) if is_sm120 else (32, 64)
 
 
 def should_auto_disable_deep_gemm(model_type: str | None) -> bool:
@@ -271,6 +275,13 @@ def _import_deep_gemm():
 
     Returns `None` when neither source is usable.
     """
+    # Set up deep_gemm cache path
+    DEEP_GEMM_JIT_CACHE_ENV_NAME = "DG_JIT_CACHE_DIR"
+    if not os.environ.get(DEEP_GEMM_JIT_CACHE_ENV_NAME, None):
+        os.environ[DEEP_GEMM_JIT_CACHE_ENV_NAME] = os.path.join(
+            envs.VLLM_CACHE_ROOT, "deep_gemm"
+        )
+
     # 1. Try the external (pip-installed) package first.
     try:
         module = importlib.import_module("deep_gemm")
@@ -369,13 +380,6 @@ def _lazy_init() -> None:
 
     if not has_deep_gemm():
         return
-
-    # Set up deep_gemm cache path
-    DEEP_GEMM_JIT_CACHE_ENV_NAME = "DG_JIT_CACHE_DIR"
-    if not os.environ.get(DEEP_GEMM_JIT_CACHE_ENV_NAME, None):
-        os.environ[DEEP_GEMM_JIT_CACHE_ENV_NAME] = os.path.join(
-            envs.VLLM_CACHE_ROOT, "deep_gemm"
-        )
 
     _dg = _import_deep_gemm()
     if _dg is None:

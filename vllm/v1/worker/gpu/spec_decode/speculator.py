@@ -89,6 +89,9 @@ class BaseSpeculator(ABC):
     # Draft logits for probabilistic rejection sampling, or None for
     # greedy-draft verification and for speculators without a draft model.
     draft_logits: DraftLogitsCache | None = None
+    # Per request state, how many of its draft slots hold a draft; None when
+    # `propose` always drafts every slot.
+    num_drafted_per_req: torch.Tensor | None = None
 
     @abstractmethod
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
@@ -207,7 +210,7 @@ class DraftModelSpeculator(BaseSpeculator):
         self.vocab_size = self.draft_model_config.get_vocab_size()
         self.dtype = vllm_config.model_config.dtype
         self.use_fp64_gumbel = vllm_config.model_config.use_fp64_gumbel
-        self.use_local_argmax_reduction = (
+        self.use_local_argmax_reduction = bool(
             self.speculative_config.use_local_argmax_reduction
         )
 
