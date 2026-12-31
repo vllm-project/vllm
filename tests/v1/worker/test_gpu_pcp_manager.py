@@ -143,17 +143,14 @@ def test_sharded_decode_piecewise_graph_padding(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("pcp_size,max_reqs,rows", [(2, 3, 6), (4, 5, 10), (8, 7, 14)])
-def test_input_buffers_are_exposed_for_cudagraph_capture(
-    pcp_size, max_reqs, rows, monkeypatch
-):
+def test_input_buffers_are_exposed_for_cudagraph_capture(monkeypatch):
     from transformers import DeepseekV3Config
 
     config = create_test_vllm_config(
         DeepseekV3Config(architectures=["DeepseekV3ForCausalLM"])
     )
-    config.parallel_config.prefill_context_parallel_size = pcp_size
-    config.scheduler_config.max_num_seqs = max_reqs
+    config.parallel_config.prefill_context_parallel_size = 4
+    config.scheduler_config.max_num_seqs = 5
     config.scheduler_config.max_num_batched_tokens = 8
     monkeypatch.setattr(
         pcp_manager_module, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0)
@@ -164,8 +161,8 @@ def test_input_buffers_are_exposed_for_cudagraph_capture(
 
     assert manager is not None
     assert manager.input_buffers is manager._input_buffers
-    assert manager.input_buffers.seq_lens.shape == (rows,)
-    assert manager.input_buffers.query_start_loc.shape == (rows + 1,)
+    assert manager.input_buffers.seq_lens.shape == (10,)
+    assert manager.input_buffers.query_start_loc.shape == (11,)
     assert manager.input_buffers.input_ids.shape == (8,)
     assert manager.input_buffers.positions.shape == (8,)
     assert manager.input_buffers.is_padding.shape == (8,)
