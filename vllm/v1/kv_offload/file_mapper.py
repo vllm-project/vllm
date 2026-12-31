@@ -109,8 +109,14 @@ class FileMapper:
             }
             for group in config.groups
         ]
-        if config.canonical_layout and config.canonical_format is None:
-            raise ValueError("Canonical storage requires a resolved canonical format")
+        canonical_format = None
+        if config.canonical_layout:
+            if config.canonical_format is None:
+                raise ValueError(
+                    "Canonical format has not been resolved; canonical_layout "
+                    "requires canonical_format in OffloadingConfig."
+                )
+            canonical_format = config.canonical_format
         return cls(
             root_dir=root_dir,
             model_name=config.model.name,
@@ -125,7 +131,7 @@ class FileMapper:
             kv_cache_groups=kv_cache_groups,
             parallel_agnostic=parallel_agnostic,
             replicated_layout=(parallel_agnostic and config.replicated_layout),
-            canonical_format=config.canonical_format,
+            canonical_format=canonical_format,
             kv_cache_layout=config.kv_cache_layout,
         )
 

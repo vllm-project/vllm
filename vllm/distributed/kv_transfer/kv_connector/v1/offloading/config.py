@@ -312,7 +312,7 @@ def build_offloading_config(
     # create_worker fails closed on this flag.
     is_parallelism_agnostic = False
     canonical_kv_replicas = 1
-    canonical_format = None
+    canonical_format: str | None = None
     if canonical_layout:
         state_formats: list[str] = []
         replicated_layout = False
@@ -323,6 +323,8 @@ def build_offloading_config(
         total_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
         raw_layout = vllm_config.cache_config.kv_cache_layout
         kv_cache_layout = raw_layout if isinstance(raw_layout, str) else None
+        if kv_cache_layout is not None:
+            canonical_format = canonical_format_id(kv_cache_layout)
 
         # Certify per layer, as the mapping derivation does. Shared CPU rows
         # use one canonical_kv_replicas divisor and need uniform writer counts
@@ -356,12 +358,10 @@ def build_offloading_config(
             (num_writers,) = unique_writers
             assert num_writers is not None
             canonical_kv_replicas = num_writers
-        if kv_cache_layout is not None:
-            canonical_format = canonical_format_id(kv_cache_layout)
-            if state_formats:
-                # Persistent tiers transfer whole rows, including allocation padding.
-                row_bytes = worker_kv_bytes_per_block * tp_size
-                canonical_format += f"+{row_bytes}+" + "+".join(state_formats)
+        if canonical_format is not None and state_formats:
+            # Persistent tiers transfer whole rows, including allocation padding.
+            row_bytes = worker_kv_bytes_per_block * tp_size
+            canonical_format += f"+{row_bytes}+" + "+".join(state_formats)
 
     kv_events_config = vllm_config.kv_events_config
     # MLA workers normalize cache_config.cache_dtype in place (e.g. fp8 ->
