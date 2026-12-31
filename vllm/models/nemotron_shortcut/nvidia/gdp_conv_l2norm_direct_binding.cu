@@ -6,7 +6,7 @@
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 
-#include "gdp_conv_l2norm_ffi.h"
+#include "cake_ffi_checks.h"
 
 #include <cstdint>
 
