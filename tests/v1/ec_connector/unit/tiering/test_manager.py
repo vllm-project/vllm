@@ -37,11 +37,13 @@ class _FakeSecondary:
         self.read_completions: list[ECReadResult] = []
         self.shutdown_called = False
         self.lookup_pending = False
+        self.lookups: list[str] = []
 
     def contains(self, cache_key: str) -> bool:
         return cache_key in self.entries
 
     def lookup(self, cache_key, file_size_bytes, request_id):
+        self.lookups.append(cache_key)
         if self.lookup_pending:
             return None
         return self.contains(cache_key)
@@ -832,6 +834,78 @@ def test_prompt_embeds_bypass_tiering_while_image_transfers_remain_enabled(
     finally:
         scheduler.request_finished(request)
         scheduler.shutdown()
+
+
+@pytest.fixture
+def pending_probe_scheduler(monkeypatch, request):
+    from vllm.distributed.ec_transfer.ec_connector.tiering import scheduler as module
+
+    secondary = _FakeSecondary()
+    secondary.lookup_pending = True
+    monkeypatch.setattr(module, "ECFileSystemTierManager", lambda **kwargs: secondary)
+    return request.getfixturevalue("indexed_scheduler"), secondary
+
+
+def test_arrival_promotes_pending_hit_before_pinning_cpu_hit(pending_probe_scheduler):
+    scheduler, secondary = pending_probe_scheduler
+    primary = scheduler._primary
+    primary.alloc("busy", primary.num_blocks - 2)
+    primary.alloc("A", 2, (2, 32))
+    primary.mark_ready("A")
+    digest = scheduler._tiering_manager._namespace_digest
+    key_b = build_ec_cache_key(digest, "B", "image", 2, 128)
+    first = image_request("B", request_id="first")
+    scheduler.on_new_request(first)
+    assert secondary.lookups == [key_b]
+    assert not secondary.read_submissions
+
+    secondary.entries.add(key_b)
+    secondary.lookup_pending = False
+    scheduler.on_new_request(image_request("A", request_id="second"))
+    assert secondary.read_submissions == [key_b]
+    assert primary.get("A") is None
+    _complete_promotion(secondary)
+    assert scheduler.ensure_cache_available(first, 0)
+    assert scheduler.has_cache_item("B")
+
+
+def test_prefetch_probes_polled_once_per_request_pass(pending_probe_scheduler):
+    """Each pass scans pending probes at most once and keeps shared waiters."""
+    scheduler, secondary = pending_probe_scheduler
+    scheduler._primary.alloc("ready", 2, (2, 32))
+    scheduler._primary.mark_ready("ready")
+    identifiers = ("A", "B", "C", "D")
+    digest = scheduler._tiering_manager._namespace_digest
+    keys = [build_ec_cache_key(digest, key, "image", 2, 128) for key in identifiers]
+    hit, miss = keys[:2]
+    first = image_request("ready", *identifiers, request_id="first")
+    second = image_request("A", "B", request_id="second")
+
+    scheduler.on_new_request(first)
+    assert secondary.lookups == keys
+    secondary.lookups.clear()
+    assert scheduler.ensure_cache_available(first, 0, set(identifiers))
+    assert not secondary.lookups
+    assert not scheduler.ensure_cache_available(first, 0)
+    assert secondary.lookups == keys * 2
+
+    secondary.lookups.clear()
+    scheduler.on_new_request(second)
+    assert secondary.lookups == keys + [hit, miss]
+    scheduler.request_finished(first)
+    secondary.lookups.clear()
+    secondary.entries.add(hit)
+    secondary.lookup_pending = False
+    scheduler._tiering_manager.poll()
+    assert secondary.lookups == [hit, miss]
+    assert secondary.read_submissions == [hit]
+    _complete_promotion(secondary)
+    assert scheduler.ensure_cache_available(second, 0)
+    assert scheduler.has_cache_item("A")
+    assert not scheduler.has_cache_item("B")
+    assert not scheduler._primary.get("A").evictable
+    scheduler.request_finished(second)
+    assert scheduler._primary.get("A").evictable
 
 
 def test_mixed_images_prefetch_both_and_gpu_hits_bypass_file_waits(

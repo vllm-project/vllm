@@ -120,9 +120,15 @@ class ECTieringManager:
         num_tokens: int,
         shape: tuple[int, int],
         element_size: int,
+        *,
+        poll: bool = True,
     ) -> None:
-        """Try one early read without waiting or displacing pinned entries."""
-        self.poll()
+        """Try one early read without waiting or displacing pinned entries.
+
+        With poll=False, the caller must poll before the first prefetch.
+        """
+        if poll:
+            self.poll()
         available = True
         if (
             identifier not in self._pending_read_identifiers
@@ -264,6 +270,14 @@ class ECTieringManager:
             return
         self._pending_writes[descriptor.cache_key] = identifier
 
+    def hold_if_ready(self, request_id: str, identifier: str) -> bool:
+        """Hold a ready primary entry without polling the secondary tier."""
+        entry = self._primary.get(identifier)
+        if entry is None or not entry.ready:
+            return False
+        self._hold_primary_entry(request_id, identifier)
+        return True
+
     def ensure_primary_entry(
         self,
         identifier: str,
@@ -272,13 +286,17 @@ class ECTieringManager:
         shape: tuple[int, int],
         element_size: int,
         request_id: str = "",
+        *,
+        poll: bool = True,
     ) -> bool:
-        """Wait for submitted reads; allow recomputation when promotion cannot start."""
-        entry = self._primary.get(identifier)
-        if entry is not None and entry.ready:
-            self._hold_primary_entry(request_id, identifier)
-            return True
-        self.poll()
+        """Wait for submitted reads and allow recomputation if promotion cannot start.
+
+        With poll=False, the caller must have polled during this admission pass.
+        """
+        if poll:
+            if self.hold_if_ready(request_id, identifier):
+                return True
+            self.poll()
         available = self._ensure_primary_entry(
             identifier,
             modality,
@@ -351,7 +369,7 @@ class ECTieringManager:
         return False
 
     def poll(self) -> tuple[list[ECReadResult], list[ECWriteResult]]:
-        """Publish completed loads and release pins for completed stores."""
+        """Publish loads, release store pins, and advance pending prefetch probes."""
         read_completions = self._secondary.poll_completed_reads()
         for completion in read_completions:
             identifier = self._pending_reads.pop(completion.cache_key)
