@@ -1363,15 +1363,19 @@ def _on_gfx12x() -> bool:
 
 @pytest.mark.skipif(not _on_gfx12x(), reason="Gfx12xInt4Experts runs on gfx12x")
 @pytest.mark.parametrize(
-    "m,e,n,k,group_size,tiles",
+    "m,e,n,k,group_size,expert0_rows,ep_size,tiles",
     [
         # Few rows per expert: 256 deep, and 64 wide from K = 1024.
-        (1, 8, 256, 1024, 128, [(64, 256), (128, 256)]),
-        (32, 64, 256, 512, 64, [(128, 256), (128, 256)]),
-        # Many rows per expert, with partial row tiles.
-        (222, 8, 256, 512, 128, [(128, 128), (128, 128)]),
+        (1, 8, 256, 1024, 128, None, 1, [(64, 256), (128, 256)]),
+        (32, 64, 256, 512, 64, None, 1, [(128, 256), (128, 256)]),
+        # Many rows per expert: the full row tile, and the quarter one for the rest.
+        (222, 8, 256, 512, 128, None, 1, [(128, 128), (128, 128)]),
         # K is not a multiple of 128, and N tail in the down projection.
-        (222, 8, 320, 448, 64, [(128, 64), (128, 64)]),
+        (222, 8, 320, 448, 64, None, 1, [(128, 64), (128, 64)]),
+        # 24 rows in a block of 64: the half row tile.
+        (64, 8, 256, 512, 128, 24, 1, [(128, 128), (128, 128)]),
+        # Half of the experts are on another rank.
+        (64, 8, 256, 512, 128, None, 2, [(128, 128), (128, 128)]),
     ],
 )
 def test_gfx12x_int4_experts(
@@ -1380,6 +1384,8 @@ def test_gfx12x_int4_experts(
     n: int,
     k: int,
     group_size: int,
+    expert0_rows: int | None,
+    ep_size: int,
     tiles: list[tuple[int, int]],
     monkeypatch,
     workspace_init,
@@ -1387,9 +1393,22 @@ def test_gfx12x_int4_experts(
     topk, dtype = 2, torch.bfloat16
     a = torch.randn((m, k), device=DEVICE_TYPE, dtype=dtype) / 10
     score = torch.randn((m, e), device=DEVICE_TYPE, dtype=dtype)
+    if expert0_rows is not None:
+        score[:expert0_rows, 0] = 10
+        score[expert0_rows:, 0] = -10
     w1_ref, w2_ref, w1_qweight, w2_qweight, w1_scales, w2_scales, _, _ = (
         _make_wn16_weights(e, n, k, group_size, False, 4, dtype)
     )
+    expert_map = None
+    if ep_size > 1:
+        local = torch.arange(0, e, ep_size, device=DEVICE_TYPE)
+        expert_map = torch.full((e,), -1, device=DEVICE_TYPE, dtype=torch.int32)
+        expert_map[local] = torch.arange(
+            len(local), device=DEVICE_TYPE, dtype=torch.int32
+        )
+        w1_ref, w2_ref = w1_ref[local], w2_ref[local]
+        w1_qweight, w2_qweight = w1_qweight[local], w2_qweight[local]
+        w1_scales, w2_scales = w1_scales[local], w2_scales[local]
     quant_config = int4_w4a16_moe_quant_config(
         w1_scale=w1_scales,
         w2_scale=w2_scales,
@@ -1411,6 +1430,7 @@ def test_gfx12x_int4_experts(
         def __getitem__(self, grid):
             def launch(*args, **kwargs):
                 launches.append((kwargs["BLOCK_SIZE_N"], kwargs["BLOCK_SIZE_K"]))
+                args[2].fill_(float("nan"))  # the kernel must write every row
                 return kernel[grid](*args, **kwargs)
 
             return launch
@@ -1425,15 +1445,22 @@ def test_gfx12x_int4_experts(
             topk_ids,
             activation=MoEActivation.SILU,
             global_num_experts=e,
-            expert_map=None,
+            expert_map=expert_map,
             apply_router_weight_on_input=False,
         )
-        ref = torch_moe(a.float(), w1_ref.float(), w2_ref.float(), score, topk)
+        ref = torch_moe(
+            a.float(),
+            w1_ref.float(),
+            w2_ref.float(),
+            score,
+            topk,
+            expert_map=expert_map,
+        )
 
     assert launches == tiles
-    # About twice the measured error, for outputs up to ~0.17.
+    # The largest error over 120 seeds is 1.6e-3, for outputs up to ~0.2.
     torch.testing.assert_close(
-        output.float(), ref, atol=0.25 * torch.finfo(dtype).eps, rtol=0
+        output.float(), ref, atol=0.5 * torch.finfo(dtype).eps, rtol=0
     )
 
 
@@ -1445,7 +1472,8 @@ def test_gfx12x_int4_experts(
         ("zero_points", False),
         ("fp16", False),
         ("group_32", False),
-        ("tuned_config", False),
+        ("tuned_tiles", False),
+        ("tuned_warps", False),
     ],
 )
 def test_gfx12x_int4_experts_launch_gate(case: str, launched: bool, monkeypatch):
@@ -1467,9 +1495,11 @@ def test_gfx12x_int4_experts_launch_gate(case: str, launched: bool, monkeypatch)
     m, e, n, k = 32, 4, 128, 256
     group_size = 32 if case == "group_32" else 128
     dtype = torch.float16 if case == "fp16" else torch.bfloat16
-    config = {"BLOCK_SIZE_M": 32}
-    if case == "tuned_config":
+    config = {"BLOCK_SIZE_M": 32, "GROUP_SIZE_M": 1, "SPLIT_K": 1}
+    if case == "tuned_tiles":
         config |= {"BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64}
+    elif case == "tuned_warps":
+        config |= {"num_warps": 8}
     zp = torch.empty((e, n // 2, k // group_size), dtype=torch.uint8)
     scale = torch.empty((e, n, k // group_size), dtype=dtype)
     experts = gfx12x_int4_moe.Gfx12xInt4Experts(

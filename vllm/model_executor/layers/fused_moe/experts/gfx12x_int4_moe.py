@@ -4,8 +4,8 @@
 
 `Gfx12xInt4Experts` is `TritonWNA16Experts` with its own kernel for symmetric
 int4 weights and bf16 activations, on the same packed uint8 `[E, N, K // 2]`
-layout. Launches the kernel does not cover, and any config that sets its own N
-tile, stay on the generic kernel.
+layout. Launches the kernel does not cover, and any tuned config, stay on the
+generic kernel.
 """
 
 from typing import Any
@@ -385,7 +385,9 @@ def _try_launch(
     block_k = 128 if group_size % 128 == 0 else 64
     if not (
         B_zp is None
-        and "BLOCK_SIZE_N" not in config
+        # Only the default config: the launch below sets every other field itself,
+        # so it would ignore a tuned one.
+        and config == {"BLOCK_SIZE_M": block_m, "GROUP_SIZE_M": 1, "SPLIT_K": 1}
         and block_m in (16, 32, 64)
         and compute_type == tl.bfloat16
         and A.stride(1) == 1
