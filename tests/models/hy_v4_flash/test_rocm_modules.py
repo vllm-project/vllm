@@ -617,6 +617,51 @@ def _mrope_reference(x, positions, theta):
     return torch.stack((x1 * cos - x2 * sin, x2 * cos + x1 * sin), -1).flatten(-2)
 
 
+@requires_rocm_indexpool
+@pytest.mark.parametrize("kind", list(_LAYER_THETAS))
+def test_attention_writes_its_output_in_place(
+    kind, dist_init, attention_vllm_config, workspace_init, monkeypatch
+):
+    """The MLA layer writes straight into the caller's output buffer rather
+    than into a new tensor that is then copied over."""
+    from vllm.models.hy_v4.amd.model import _normalize_hyv4_config
+    from vllm.models.hy_v4_flash.amd.attention import HYV4FlashAttention
+
+    vllm_config = attention_vllm_config
+    config = _normalize_hyv4_config(vllm_config.model_config.hf_text_config)
+    buffer = torch.empty((4, config.index_topk), dtype=torch.int32, device=DEVICE)
+    with set_default_torch_dtype(torch.bfloat16), torch.device(DEVICE):
+        layer = HYV4FlashAttention(
+            vllm_config,
+            config,
+            list(_LAYER_THETAS).index(kind),
+            buffer,
+            "model.layers.0.self_attn",
+        )
+    written = []
+
+    def attend(self, q, kv_c_normed, k_pe, output_shape=None, **kwargs):
+        output = kwargs.get("output")
+        if output is None:
+            output = torch.empty(output_shape, dtype=q.dtype, device=q.device)
+        written.append(output)
+        return output.fill_(3.0)
+
+    monkeypatch.setattr(type(layer.mla_attn), "forward", attend)
+    monkeypatch.setattr(layer.indexer, "forward", lambda *args, **kwargs: None)
+    tokens, heads = 2, layer.num_local_heads
+    q = torch.zeros(tokens, heads, layer.qk_head_dim, device=DEVICE).bfloat16()
+    kv_c = torch.zeros(tokens, 512, device=DEVICE).bfloat16()
+    k_pe = torch.zeros(tokens, 1, 64, device=DEVICE).bfloat16()
+    out = torch.zeros(tokens, heads * layer.v_head_dim, device=DEVICE).bfloat16()
+    hidden = torch.zeros(tokens, config.hidden_size, device=DEVICE).bfloat16()
+
+    layer._indexer_and_attn(hidden, None, None, q, kv_c, k_pe, out)
+
+    assert len(written) == 1 and written[0] is out
+    assert bool((out == 3).all())
+
+
 def _prepared_qkv(layer, positions, hidden, monkeypatch):
     """What `layer` hands its indexer and MLA backend for `hidden`."""
     prepared = {}

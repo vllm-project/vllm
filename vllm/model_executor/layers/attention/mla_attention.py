@@ -1100,7 +1100,12 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         k_pe: torch.Tensor,
         output_shape: torch.Size | None = None,
         mqa_q_prepared: torch.Tensor | None = None,
+        output: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """`output`, if given, is written in place and returned; otherwise a new
+        tensor of `output_shape` is."""
+        if output is None:
+            output = torch.empty(output_shape, dtype=q.dtype, device=q.device)
         if self.use_direct_call:
             forward_context: ForwardContext = get_forward_context()
             attn_metadata_raw = forward_context.attn_metadata
@@ -1134,7 +1139,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 )
             if self.hisparse_cache is not None:
                 self.hisparse_cache.finish_kv_update()
-            output = torch.empty(output_shape, dtype=q.dtype, device=q.device)
             self.forward_impl(
                 q,
                 kv_c_normed,
@@ -1156,7 +1160,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     self.kv_cache_dtype,
                     self._k_scale,
                 )
-            output = torch.empty(output_shape, dtype=q.dtype, device=q.device)
             torch.ops.vllm.unified_mla_attention_with_output(
                 q,
                 kv_c_normed,
