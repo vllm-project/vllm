@@ -2499,6 +2499,9 @@ class MooncakeStoreWorker:
             len(regions),
             sum(regions.values()),
         )
+        self._init_lookup_key_prefixes()
+        if self._selective_lease is not None:
+            self._selective_lease.lookup_key_prefixes = self._lookup_key_prefixes
 
         # Start transfer threads
         if self.can_put:
