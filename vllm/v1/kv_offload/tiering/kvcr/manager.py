@@ -5,6 +5,7 @@
 import ctypes
 import mmap
 import socket
+import threading
 import time
 import uuid
 from collections.abc import Collection, Iterable, Mapping, Sequence
@@ -48,6 +49,7 @@ from kvcr.types import (
     PinResult,
     QueryStatus,
     RegionDescriptor,
+    TransferError,
 )
 from typing_extensions import override
 
@@ -152,6 +154,35 @@ def _kvcr_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
     }
 
 
+class _ResilienceHazard(NamedTuple):
+    """A framework-memory access that KVCR has not yet reported quiesced."""
+
+    op_handle: OpHandle
+    source_keys: tuple[OffloadKey, ...] | None
+    destination_regions: tuple[MemoryRef, ...]
+
+
+def _resilience_hazards(error: TransferError) -> list[_ResilienceHazard]:
+    hazards: list[_ResilienceHazard] = []
+    if error.source_owners:
+        keys = tuple(
+            sorted(
+                OffloadKey(bytes(key))
+                for key, owner in error.source_owners.items()
+                if owner == "framework"
+            )
+        )
+        if keys:
+            hazards.append(_ResilienceHazard(error.op_handle, keys, ()))
+    if error.destination_owner == "framework":
+        hazards.append(
+            _ResilienceHazard(
+                error.op_handle, None, tuple(error.destination_regions or ())
+            )
+        )
+    return hazards
+
+
 class _FrameworkPinAdapter:
     """Adapt KVCR framework pin callbacks to primary-tier store jobs."""
 
@@ -159,33 +190,41 @@ class _FrameworkPinAdapter:
         self._tier = tier
         self._next_request_id = 0
         self._next_pin_request_id = 0
+        self._lock = threading.Lock()
         self._pending_pins: dict[PinRequestId, tuple[BlockKey, ...]] = {}
         self._completed_pins: list[tuple[PinRequestId, PinResult]] = []
         self._pin_jobs: dict[str, int] = {}
+        self._pin_keys: dict[str, frozenset[OffloadKey]] = {}
         self._pin_job_results: list[JobResult] = []
 
     def request_pin(self, keys: Collection[BlockKey]) -> PinRequestId:
         # The parent callback is valid only from serve_external_requests().
-        request = PinRequestId(self._next_pin_request_id)
-        self._next_pin_request_id += 1
-        self._pending_pins[request] = tuple(keys)
-        return request
+        with self._lock:
+            request = PinRequestId(self._next_pin_request_id)
+            self._next_pin_request_id += 1
+            self._pending_pins[request] = tuple(keys)
+            return request
 
     def process_pending(self, parent: ParentManager) -> None:
-        pending = self._pending_pins
-        self._pending_pins = {}
-        self._completed_pins.extend(
+        with self._lock:
+            pending = self._pending_pins
+            self._pending_pins = {}
+        completed = [
             (request, self._resolve_pin(parent, keys))
             for request, keys in pending.items()
-        )
+        ]
+        with self._lock:
+            self._completed_pins.extend(completed)
 
     def poll_pin_results(self) -> list[tuple[PinRequestId, PinResult]]:
-        completed = self._completed_pins
-        self._completed_pins = []
-        return completed
+        with self._lock:
+            completed = self._completed_pins
+            self._completed_pins = []
+            return completed
 
     def cancel_pin_request(self, request: PinRequestId) -> None:
-        self._pending_pins.pop(request, None)
+        with self._lock:
+            self._pending_pins.pop(request, None)
 
     def _resolve_pin(
         self, parent: ParentManager, keys: Collection[BlockKey]
@@ -221,7 +260,9 @@ class _FrameworkPinAdapter:
             for key, chunk_id in zip(job_keys, job.chunk_ids.tolist()):
                 descriptors[BlockKey(key)] = [make_descriptor(chunk_id)]
             pin_handle = f"kvcr-job-{job.job_id}"
-            self._pin_jobs[pin_handle] = job.job_id
+            with self._lock:
+                self._pin_jobs[pin_handle] = job.job_id
+                self._pin_keys[pin_handle] = frozenset(job_keys)
             # A pin request is the demand; the read itself happens remotely.
             parent.on_demand(job_keys, time.monotonic())
             return pin_handle, descriptors
@@ -235,23 +276,37 @@ class _FrameworkPinAdapter:
                 except Exception:
                     logger.warning("KVCR source request cleanup failed", exc_info=True)
             if job is not None and pin_handle is None:
-                self._pin_job_results.append(
-                    JobResult(job_id=job.job_id, success=False)
-                )
+                with self._lock:
+                    self._pin_job_results.append(
+                        JobResult(job_id=job.job_id, success=False)
+                    )
 
     def release_pin(self, pin_handle: str) -> bool:
-        job_id = self._pin_jobs.pop(pin_handle, None)
-        if job_id is not None:
-            self._pin_job_results.append(JobResult(job_id=job_id, success=True))
+        with self._lock:
+            job_id = self._pin_jobs.pop(pin_handle, None)
+            keys = self._pin_keys.pop(pin_handle, None)
+        if job_id is None:
+            return True
+        deferred_release = self._tier._defer_key_hazards(keys) if keys else None
+        with self._lock:
+            self._pin_job_results.append(
+                JobResult(
+                    job_id=job_id,
+                    success=deferred_release is None,
+                    deferred_release=deferred_release,
+                )
+            )
         return True
 
     def has_active_pins(self) -> bool:
-        return bool(self._pin_jobs)
+        with self._lock:
+            return bool(self._pin_jobs)
 
     def take_pin_job_results(self) -> list[JobResult]:
-        results = self._pin_job_results
-        self._pin_job_results = []
-        return results
+        with self._lock:
+            results = self._pin_job_results
+            self._pin_job_results = []
+            return results
 
 
 class _VllmKeyAdapter:
@@ -444,6 +499,14 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         nixl_agent_name = f"KVCR-{uuid.uuid4()}"
         self._framework_pin_adapter = _FrameworkPinAdapter(self)
         self._inventory_events: list[OffloadingEvent] = []
+        self._resilience_lock = threading.RLock()
+        self._resilience_hazards: set[_ResilienceHazard] = set()
+        self._resilience_op_hazards: dict[OpHandle, set[_ResilienceHazard]] = {}
+        self._resilience_region_hazards: dict[MemoryRef, set[_ResilienceHazard]] = {}
+        self._resilience_key_hazards: dict[OffloadKey, set[_ResilienceHazard]] = {}
+        self._resilience_waiters: list[
+            tuple[threading.Event, set[_ResilienceHazard]]
+        ] = []
 
         try:
             self._kvcr = KVCR(
@@ -465,6 +528,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                     inventory_sink=(self._record_inventory if events_enabled else None),
                     stats_factory=(OffloadingStats if enable_telemetry else None),
                     policy=selected_policy,
+                    on_resilience_event=self._on_resilience_event,
                 ),
                 KVCRBackendConfigs(
                     framework_regions=[
@@ -634,6 +698,98 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
     def serve_external_requests(self, parent: ParentManager) -> None:
         self._framework_pin_adapter.process_pending(parent)
 
+    def _on_resilience_event(self, error: Exception) -> None:
+        if not isinstance(error, TransferError):
+            logger.warning("KVCR resilience event: %s", error)
+            return
+        hazards = _resilience_hazards(error)
+        if not hazards:
+            return
+        with self._resilience_lock:
+            if error.state == "uncertain":
+                for hazard in hazards:
+                    self._add_hazard(hazard)
+            elif error.state == "quiesced":
+                for hazard in hazards:
+                    self._release_hazard(hazard)
+            else:
+                logger.warning(
+                    "KVCR resilience event has unknown state %r", error.state
+                )
+
+    def _add_hazard(self, hazard: _ResilienceHazard) -> None:
+        if hazard in self._resilience_hazards:
+            return
+        self._resilience_hazards.add(hazard)
+        if hazard.source_keys is not None:
+            for key in hazard.source_keys:
+                self._resilience_key_hazards.setdefault(key, set()).add(hazard)
+        else:
+            self._resilience_op_hazards.setdefault(hazard.op_handle, set()).add(hazard)
+            for region in hazard.destination_regions:
+                self._resilience_region_hazards.setdefault(region, set()).add(hazard)
+
+    def _release_hazard(self, hazard: _ResilienceHazard) -> None:
+        if hazard not in self._resilience_hazards:
+            return
+        self._resilience_hazards.remove(hazard)
+        if hazard.source_keys is not None:
+            for key in hazard.source_keys:
+                pending = self._resilience_key_hazards[key]
+                pending.remove(hazard)
+                if not pending:
+                    del self._resilience_key_hazards[key]
+        else:
+            pending = self._resilience_op_hazards[hazard.op_handle]
+            pending.remove(hazard)
+            if not pending:
+                del self._resilience_op_hazards[hazard.op_handle]
+            for region in hazard.destination_regions:
+                region_pending = self._resilience_region_hazards[region]
+                region_pending.remove(hazard)
+                if not region_pending:
+                    del self._resilience_region_hazards[region]
+        waiters: list[tuple[threading.Event, set[_ResilienceHazard]]] = []
+        for event, hazards in self._resilience_waiters:
+            hazards.discard(hazard)
+            if hazards:
+                waiters.append((event, hazards))
+            else:
+                event.set()
+        self._resilience_waiters = waiters
+
+    def _deferred_hazard_event(
+        self, hazards: Iterable[_ResilienceHazard]
+    ) -> threading.Event | None:
+        pending = set(hazards)
+        if not pending:
+            return None
+        event = threading.Event()
+        self._resilience_waiters.append((event, pending))
+        return event
+
+    def _defer_promotion_hazards(
+        self, op_handle: OpHandle, job: TransferJob
+    ) -> threading.Event | None:
+        with self._resilience_lock:
+            hazards = set(self._resilience_op_hazards.get(op_handle, ()))
+            for chunk_id in job.chunk_ids.tolist():
+                hazards.update(
+                    self._resilience_region_hazards.get(
+                        self._make_descriptor(chunk_id), ()
+                    )
+                )
+            return self._deferred_hazard_event(hazards)
+
+    def _defer_key_hazards(
+        self, keys: Collection[OffloadKey]
+    ) -> threading.Event | None:
+        with self._resilience_lock:
+            hazards: set[_ResilienceHazard] = set()
+            for key in keys:
+                hazards.update(self._resilience_key_hazards.get(key, ()))
+            return self._deferred_hazard_event(hazards)
+
     def _poll_finished_jobs(self) -> list[JobResult]:
         results: list[JobResult] = []
         completed_prefixes: list[tuple[dict[OffloadKey, int], int]] = []
@@ -668,11 +824,22 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             if completed_prefixes and completed_prefixes[-1][0] is positions:
                 end_token = max(end_token, completed_prefixes.pop()[1])
             completed_prefixes.append((positions, end_token))
+            deferred_release = None
+            # KVCR delivers resilience callbacks before returning the
+            # completions from the same poll.
+            if job.is_promotion:
+                deferred_release = self._defer_promotion_hazards(op_handle, job)
+            else:
+                deferred_release = self._defer_key_hazards(job.keys)
+            if deferred_release is not None:
+                success = False
+                successful_keys = None
             results.append(
                 JobResult(
                     job_id=job.job_id,
                     success=success,
                     successful_keys=successful_keys if not success else None,
+                    deferred_release=deferred_release,
                 )
             )
         for positions, end_token in completed_prefixes:
