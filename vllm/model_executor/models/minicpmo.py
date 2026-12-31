@@ -326,6 +326,15 @@ class MiniCPMOProcessingInfo(MiniCPMVProcessingInfo):
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         return {**super().get_supported_mm_limits(), "audio": None}
 
+    def get_mm_max_tokens_per_item(
+        self, seq_len: int, mm_counts: Mapping[str, int]
+    ) -> Mapping[str, int]:
+        return {
+            **super().get_mm_max_tokens_per_item(seq_len, mm_counts),
+            "audio": self.get_max_audio_tokens_per_chunk()
+            * self.get_max_audio_chunks_with_most_features(),
+        }
+
     def get_audio_chunk_input(self, mm_kwargs: Mapping[str, object]) -> bool:
         # Non-streaming chat uses one pair of markers per clip from 4.5 on.
         return bool(mm_kwargs.get("chunk_input", self.get_model_version() < (4, 5)))
