@@ -264,11 +264,8 @@ pub struct GenerateOutput {
 }
 
 impl GenerateOutput {
-    /// Returns the prompt token IDs when this output carries
-    /// [`GeneratePromptInfo`].
-    ///
-    /// Only the first output for a request can return `Some`; all later outputs
-    /// return `None`.
+    /// Returns the full prompt IDs on the first output for a token prompt.
+    /// Embedding prompts carry [`GeneratePromptInfo`] but never return IDs.
     pub fn prompt_token_ids(&self) -> Option<&Arc<[u32]>> {
         self.prompt_info.as_ref()?.context.token_ids()
     }
