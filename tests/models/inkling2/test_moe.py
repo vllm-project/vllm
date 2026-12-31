@@ -1139,6 +1139,19 @@ def test_e4m3_decode_and_scale_edge_cases():
             )
             assert out_mxfp8[row, 0x7F].isnan() and out_mxfp8[row, 0xFF].isnan()
 
+        # Average 32 unit weights so each output equals its E8M0 scale.
+        scale_act = torch.zeros_like(act)
+        scale_act[:count, :32] = 1 / 32
+        w_mxfp8.fill_(1.0)
+        ws_mxfp8[0, :, 0] = codes.view(torch.uint8)
+        out = nvfp4_bmm.bmm_a16(
+            scale_act, w_mxfp8, ws_mxfp8, None, tiles, plan, max_rows=count
+        )
+        expected = codes.view(torch.float8_e8m0fnu).float().bfloat16()
+        torch.testing.assert_close(
+            out[:count], expected.expand(count, -1), atol=0, rtol=0, equal_nan=True
+        )
+
         # Large `expert_scale` (`2^110 * 2^22 > fp32 max`) with zero activations.
         zero_act = torch.zeros_like(act)
         ws_ones = torch.ones((1, n, k // 16), dtype=torch.float32, device="cuda").to(
@@ -1187,28 +1200,7 @@ def test_e4m3_decode_and_scale_edge_cases():
         assert (out_big_zero[:count] == 0).all()
 
         # All 16 e2m1 codes (low and high nibbles).
-        e2m1_vals = torch.tensor(
-            [
-                0.0,
-                0.5,
-                1.0,
-                1.5,
-                2.0,
-                3.0,
-                4.0,
-                6.0,
-                -0.0,
-                -0.5,
-                -1.0,
-                -1.5,
-                -2.0,
-                -3.0,
-                -4.0,
-                -6.0,
-            ],
-            dtype=torch.bfloat16,
-            device="cuda",
-        )
+        e2m1_vals = torch.tensor(E2M1, dtype=torch.bfloat16, device="cuda")
         w_e2m1 = torch.zeros((1, n, k // 2), dtype=torch.uint8, device="cuda")
         nibbles = torch.arange(16, dtype=torch.uint8, device="cuda")
         w_e2m1[0, :16, 0] = nibbles  # low nibble at k=0

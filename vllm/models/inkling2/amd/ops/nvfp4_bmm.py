@@ -76,6 +76,7 @@ def _dequant_mxfp8(values, exponents, ROWS: tl.constexpr, BK: tl.constexpr):
     exponents = exponents.to(tl.uint32)
     scales = tl.where(exponents == 0, 0x00400000, exponents << 23)
     scales = scales.to(tl.float32, bitcast=True)
+    scales = tl.where(exponents == 255, float("nan"), scales)
     scales = tl.broadcast_to(scales[:, :, None], (ROWS, BK // 32, 32))
     return (_e4m3_to_fp32_scaled(values) * 256.0) * tl.reshape(scales, (ROWS, BK))
 
@@ -285,22 +286,15 @@ def bmm_a16(
         _a16_gemv_kernel[grid](*args, ROWS=rows, **base, **gemv_cfg)
     else:
         block_m = min(max(tile, 16), 64)
-        if on_rdna4():
-            gemm_cfg = dict(
-                BM=block_m,
-                BN=64,
-                BK=64 if (block_m == 64 or k % 128 != 0) else 128,
-                num_warps=4,
-                num_stages=2 if block_m == 64 else 1,
-            )
-        else:
-            gemm_cfg = dict(
-                BM=block_m,
-                BN=64,
-                BK=128 if k % 128 == 0 else 64,
-                num_warps=4,
-                num_stages=2,
-            )
+        rdna4 = on_rdna4()
+        small_tile = block_m < 64
+        gemm_cfg = dict(
+            BM=block_m,
+            BN=64,
+            BK=128 if k % 128 == 0 and (small_tile or not rdna4) else 64,
+            num_warps=4,
+            num_stages=1 if rdna4 and small_tile else 2,
+        )
         gemm_cfg.update(config or {})
         assert k % gemm_cfg["BK"] == 0
         grid = (
