@@ -60,8 +60,13 @@ pub(crate) fn validate_endpoint(endpoint: &str) -> Result<()> {
         // Scheme-less `host:port` is normalized to `http://` below.
         return Ok(());
     };
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        bail!("unsupported OTLP traces endpoint scheme '{scheme}'; use http:// or https://");
+    if !scheme.eq_ignore_ascii_case("http")
+        && !scheme.eq_ignore_ascii_case("https")
+        && !scheme.eq_ignore_ascii_case("grpc")
+    {
+        bail!(
+            "unsupported OTLP traces endpoint scheme '{scheme}'; use http://, https://, or grpc://"
+        );
     }
     if rest.trim().is_empty() {
         bail!("OTLP traces endpoint '{endpoint}' is missing a host");
@@ -70,11 +75,17 @@ pub(crate) fn validate_endpoint(endpoint: &str) -> Result<()> {
 }
 
 /// Default a scheme-less endpoint to plaintext `http://`, so a bare `host:port`
-/// is accepted.
+/// is accepted. `grpc://` is accepted as an alias for plaintext gRPC (as used by
+/// vLLM's OpenTelemetry examples) and mapped to `http://`, the URI scheme tonic
+/// expects.
 fn normalize_endpoint(endpoint: &str) -> Cow<'_, str> {
     let endpoint = endpoint.trim();
-    if endpoint.contains("://") {
-        Cow::Borrowed(endpoint)
+    if let Some((scheme, rest)) = endpoint.split_once("://") {
+        if scheme.eq_ignore_ascii_case("grpc") {
+            Cow::Owned(format!("http://{rest}"))
+        } else {
+            Cow::Borrowed(endpoint)
+        }
     } else {
         Cow::Owned(format!("http://{endpoint}"))
     }
@@ -168,6 +179,8 @@ mod tests {
         );
         assert_eq!(normalize_endpoint("http://x:4317"), "http://x:4317");
         assert_eq!(normalize_endpoint("https://x:4317"), "https://x:4317");
+        assert_eq!(normalize_endpoint("grpc://x:4317"), "http://x:4317");
+        assert_eq!(normalize_endpoint("GRPC://x:4317"), "http://x:4317");
     }
 
     #[test]
@@ -191,13 +204,28 @@ mod tests {
         super::shutdown_provider(provider, tokio::time::Instant::now()).await;
     }
 
+    /// Documented vLLM setup passes a `grpc://` endpoint; it must build as
+    /// plaintext gRPC after normalization to `http://`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn grpc_endpoint_builds_exporter() {
+        let obs = ObservabilityConfig {
+            otlp_traces_endpoint: Some("grpc://localhost:4317".to_string()),
+            collect_detailed_traces: None,
+        };
+        let provider = init_tracer_provider(&obs).unwrap().expect("provider initialized");
+        super::shutdown_provider(provider, tokio::time::Instant::now()).await;
+    }
+
     #[test]
     fn endpoint_scheme_is_validated() {
         validate_endpoint("localhost:4317").unwrap();
         validate_endpoint("http://localhost:4317").unwrap();
         validate_endpoint("https://collector.example:4317").unwrap();
         validate_endpoint("HTTPS://collector.example:4317").unwrap();
-        validate_endpoint("grpc://collector.example:4317").unwrap_err();
+        validate_endpoint("grpc://collector.example:4317").unwrap();
+        validate_endpoint("GRPC://collector.example:4317").unwrap();
+        validate_endpoint("grpcs://collector.example:4317").unwrap_err();
         validate_endpoint("ftp://collector.example:4317").unwrap_err();
         validate_endpoint("https://").unwrap_err();
         validate_endpoint("   ").unwrap_err();
