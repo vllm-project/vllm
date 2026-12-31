@@ -1975,9 +1975,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
         stride = group_config.tokens_per_chunk
         num_chunks = cdiv(num_cached_tokens, stride)
         tail: int | None = None
-        if (
-            partial_tail_boundary is not None
-            and num_cached_tokens == partial_tail_boundary
+        if partial_tail_boundary is not None and (
+            num_cached_tokens == partial_tail_boundary
+            or (
+                not group_config.requires_cow_source
+                and round_down(partial_tail_boundary, stride)
+                < num_cached_tokens
+                <= partial_tail_boundary
+            )
         ):
             tail = partial_tail_boundary
         end_chunk_idx = num_chunks - (tail is not None)

@@ -1199,6 +1199,54 @@ def test_cpu_offload_hybrid_partial_tail_truncated_range():
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("num_tokens", [113, 160])
+def test_cpu_offload_hybrid_partial_tail_shortened_inside_tail_block(num_tokens):
+    """A full-attention range shortened inside a partial-tail block reuses the
+    cached partial-tail key instead of asking for an uncached complete chunk."""
+    cache = _range_cache("mamba", num_blocks=64)
+    full = AttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
+    )
+    cache.kv_cache_groups[0] = make_kv_cache_group(["full"], full)
+    cache.cache_hit_alignment_tokens = 16
+    peer = {"endpoint": 64, "groups": [0, 1], "windows": {"96": [1]}}
+    config = _cpu_range_config(peer, cpu_index=1)
+    config.cache_config.block_size = 64
+    config.cache_config.mamba_block_size = 16
+    with _open_cpu_range(config, cache, cpu_index=1) as (multi, cpu, manager):
+        assert cpu.scheduler.config.supports_partial_tail
+        request = create_request(num_tokens=num_tokens)
+        full_complete_key = make_offload_key(request.block_hashes[3], 0)
+        full_tail_key = make_offload_key(request.block_hashes[6], 0)
+        mamba_tail_key = make_offload_key(request.block_hashes[6], 1)
+        _seed_offload_keys(
+            manager,
+            [full_complete_key, full_tail_key, mamba_tail_key],
+            [64, 112, 112],
+        )
+        multi.on_new_request(request)
+        assert multi.get_num_new_matched_tokens(request, 0) == (112, True)
+        blocks = KVCacheBlocks(
+            (
+                [KVCacheBlock(10), KVCacheBlock(11)],
+                [KVCacheBlock(i) for i in (0, 0, 0, 0, 0, 23)],
+            )
+        )
+        multi.update_state_after_alloc(request, blocks, 96)
+        cpu_meta = multi.build_connector_meta(SchedulerOutput.make_empty()).metadata[1]
+        assert isinstance(cpu_meta, OffloadingConnectorMetadata)
+        ((_, job),) = cpu_meta.load_jobs.items()
+        assert isinstance(job.dst_spec, GPULoadStoreSpec)
+        assert job.dst_spec.group_sizes == [1, 0]
+        assert job.dst_spec.block_ids.tolist() == [11]
+        assert cpu.get_external_cache_hit_sources(request, 32) == {
+            CacheHitSource.HOST: 32
+        }
+        assert not manager.is_evictable(full_tail_key)
+        assert manager.is_evictable(mamba_tail_key)
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("kind", ["swa", "mamba", "bounded"])
 def test_cpu_offload_hybrid_split_load_scheduler_and_fence(kind):
     # Sized so only the skipped/unoffloaded window group reuses pending-store blocks.
