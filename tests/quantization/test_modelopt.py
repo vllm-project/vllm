@@ -2646,3 +2646,49 @@ def test_modelopt_w8a16_fp8_keeps_fused_shard_scales(
     else:
         assert requantized == [[2, 4]]
         assert layer.weight_scale.item() == 2.0
+
+
+def test_modelopt_nvfp4_moe_supports_pre_processed_weights_by_backend():
+    from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
+    from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4FusedMoE
+    from vllm.preload.protocol import (
+        UnsupportedQuantForIPCError,
+        check_ipc_quant_support,
+    )
+
+    supported = {
+        NvFp4MoeBackend.FLASHINFER_TRTLLM,
+        NvFp4MoeBackend.VLLM_CUTLASS,
+    }
+    for backend in NvFp4MoeBackend:
+        method = ModelOptNvFp4FusedMoE.__new__(ModelOptNvFp4FusedMoE)
+        method.nvfp4_backend = backend
+        expected = backend in supported
+        assert method.supports_pre_processed_weights is expected
+
+        layer = torch.nn.Module()
+        layer.quant_method = method
+        if expected:
+            check_ipc_quant_support(layer)
+        else:
+            with pytest.raises(UnsupportedQuantForIPCError):
+                check_ipc_quant_support(layer)
+
+
+def test_mxfp4_moe_supports_pre_processed_weights_by_backend():
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+    from vllm.model_executor.layers.quantization.mxfp4 import (
+        Mxfp4MoEMethod,
+        PackedMxfp4MoEMethod,
+    )
+
+    for backend in Mxfp4MoeBackend:
+        method = Mxfp4MoEMethod.__new__(Mxfp4MoEMethod)
+        method.mxfp4_backend = backend
+        assert method.supports_pre_processed_weights is (
+            backend == Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8
+        )
+
+        packed = PackedMxfp4MoEMethod.__new__(PackedMxfp4MoEMethod)
+        packed.mxfp4_backend = backend
+        assert packed.supports_pre_processed_weights is False
