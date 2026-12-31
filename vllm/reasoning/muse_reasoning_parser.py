@@ -181,21 +181,36 @@ class MuseReasoningParser(ReasoningParser):
         start_id = self.vocab.get("<|start|>") if callable(get_vocab) else None
         if start_id is None or not input_ids:
             return input_ids
-        pos = len(input_ids)
+        n = len(input_ids)
+        # Need `"assistant"` plus one delimiter char (`\s` or `<`).
+        need = len("assistant") + 1
+        pos = n
         last_assistant_start = -1
         while (pos := rfind_tokens(input_ids, (start_id,), stop=pos)) >= 0:
-            role_prefix = self.model_tokenizer.decode(
-                list(input_ids[pos + 1 : min(pos + 6, len(input_ids))])
-            )
+            end = min(pos + 1 + need, n)
+            role_prefix = self.model_tokenizer.decode(list(input_ids[pos + 1 : end]))
+            while len(role_prefix) < need and end < n and end - pos <= 64:
+                end = min(end + need, n)
+                role_prefix = self.model_tokenizer.decode(
+                    list(input_ids[pos + 1 : end])
+                )
+            if len(role_prefix) < need and end < n:
+                return input_ids
             if role_prefix.startswith("assistant") and (
-                len(role_prefix) == len("assistant")
+                self._glimmer_compat
+                or len(role_prefix) == len("assistant")
                 or role_prefix[len("assistant")].isspace()
                 or role_prefix[len("assistant")] == "<"
             ):
                 last_assistant_start = pos
                 if self._glimmer_compat:
                     return input_ids[pos:]
-            elif not role_prefix or "assistant".startswith(role_prefix):
+            elif (
+                self._glimmer_compat
+                or not role_prefix
+                or role_prefix[0].isspace()
+                or role_prefix[0] == "<"
+            ):
                 continue
             else:
                 if last_assistant_start >= 0:
@@ -225,6 +240,12 @@ class MuseReasoningParser(ReasoningParser):
     def is_reasoning_end_streaming(
         self, input_ids: Sequence[int], delta_ids: Iterable[int]
     ) -> bool:
+        """Detect a reasoning-to-tool transition completing in `delta_ids`.
+
+        Callers (`StructuredOutputManager` and `DelegatingParser`) latch once
+        `True` is returned, so checking the bounded suffix around `delta_ids`
+        before delegating to `is_reasoning_end` keeps per-step cost O(1).
+        """
         delta_len = (
             len(delta_ids)
             if isinstance(delta_ids, Sequence)
@@ -232,7 +253,6 @@ class MuseReasoningParser(ReasoningParser):
         )
         if delta_len <= 0 or not input_ids:
             return False
-        # Only decode the bounded tail that could complete an ATEM opening tag.
         n = len(input_ids)
         tail_start = max(0, n - delta_len - (len(_FUNCTION_CALLS_OPEN) - 1))
         try:

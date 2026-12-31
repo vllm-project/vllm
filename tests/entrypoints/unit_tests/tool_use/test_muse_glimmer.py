@@ -542,3 +542,38 @@ def test_is_reasoning_end_streaming_avoids_full_prompt_decode(parser_cls):
     )
     assert parser.is_reasoning_end(trailing_start) is True
     assert tok.max_decoded_len <= 32
+
+
+@pytest.mark.parametrize(
+    "parser_cls",
+    [MuseGlimmerReasoningParser, MuseReasoningParser],
+)
+def test_is_reasoning_end_char_tokenized_assistant_role(parser_cls):
+    """Multi-token `assistant` headers (char-level tokenizer) classify cleanly."""
+    from tests.entrypoints.unit_tests.tool_use.test_muse import _CharTokenizer
+
+    tok = _CharTokenizer()
+    parser = parser_cls(tok)
+    prompt = TokenBuffer(
+        tok.encode(
+            "<|start|>user<|message|>"
+            + "x" * 2_000
+            + "<|eot|><|start|>assistant to=self<|message|>"
+        )
+    )
+    output = tok.encode(
+        "Plan.<|eom|><|start|>assistant to=read.read<|message|><atem:function_calls>"
+    )
+    assert parser.is_reasoning_end(prompt) is False
+    view = TokenIdsView(prompt, output)
+    assert parser.is_reasoning_end(view) is True
+    assert parser.is_reasoning_end_streaming(view, output[-1:]) is True
+    # Trailing incomplete `<|start|>` at EOF must not hide the open tool call.
+    partial_eof = TokenIdsView(prompt, output + tok.encode("<|start|>"))
+    assert parser.is_reasoning_end(partial_eof) is True
+    # A non-assistant role sharing the prefix (`assistantfoo`) starts a new
+    # non-assistant section rather than matching `assistant`.
+    other_role = TokenIdsView(
+        prompt, output + tok.encode("<|start|>assistantfoo<|message|>")
+    )
+    assert parser.is_reasoning_end(other_role) is False
