@@ -32,6 +32,9 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
     ECMooncakeConnectorMetadata,
     ECMooncakePushSpec,
 )
+from vllm.distributed.ec_transfer.ec_connector.mooncake.producer import (
+    ProducerPushManager,
+)
 from vllm.distributed.ec_transfer.ec_connector.mooncake.reservation import (
     ConsumerReservationState,
     ReservationEvent,
@@ -1092,18 +1095,21 @@ def test_expired_retry_fails_before_dispatch_and_at_task_start(
 
     # 1. schedule_retry never clamps retry_at onto retry_deadline, and
     # take_due_retries separates expired records from due ones before dispatch.
+    # Use a standalone manager so the producer dispatcher cannot expire the
+    # fake-clock record with real time.monotonic().
+    unit_mgr = ProducerPushManager()
     spec_unit = ECMooncakePushSpec(
         "h-unit", NBYTES, SHAPE, "bfloat16", tp2.shard0_addr, "t-unit", "p-unit"
     )
-    rec_unit, _ = mgr.reserve(spec_unit, Future)
-    assert mgr.schedule_retry(rec_unit, 10.0, 0.08, initial_delay_s=0.05) is True
+    rec_unit, _ = unit_mgr.reserve(spec_unit, Future)
+    assert unit_mgr.schedule_retry(rec_unit, 10.0, 0.08, initial_delay_s=0.05) is True
     assert rec_unit.retry_at == pytest.approx(10.05)
     assert rec_unit.retry_at < rec_unit.retry_deadline
 
-    due, expired = mgr.take_due_retries(10.08)
+    due, expired = unit_mgr.take_due_retries(10.08)
     assert due == {}
     assert expired == [rec_unit]
-    assert mgr.schedule_retry(rec_unit, 10.05, 0.08, initial_delay_s=0.05) is False
+    assert unit_mgr.schedule_retry(rec_unit, 10.05, 0.08, initial_delay_s=0.05) is False
     rec_unit.reservation_future.set_result([])
 
     # 2. _reserve_batch rechecks retry_deadline at task start: zero reserve RPCs
