@@ -1237,6 +1237,12 @@ class TieringOffloadingManager(OffloadingManager):
         position_of = key_positions(keys, positions)
         wanted = position_of.keys()
         if not wanted or len(wanted) > self.primary_tier._num_chunks:
+            if not self._metrics.has_promotion_without_space(req_context) and any(
+                source_tier is not None
+                for _, _, source_tier in self._locate(list(wanted), req_context)
+            ):
+                # The set needs a promotion of its own, besides any it waits on.
+                self._metrics.on_promotion_without_space(req_context)
             self._release_plan(req_id)
             return None
         for key in [k for k in state.plan_sources if k not in wanted]:
@@ -1397,7 +1403,7 @@ class TieringOffloadingManager(OffloadingManager):
             # Primary tier is full
             if state is not None:
                 self._unpin(state, list(state.commit_pins))
-            self._metrics.on_promotion_allocation_failure()
+            self._metrics.on_promotion_allocation_failure(req_context)
             return None
 
         store_spec = primary_write_result.store_spec
@@ -1504,7 +1510,10 @@ class TieringOffloadingManager(OffloadingManager):
         num_needed = (
             len(keys) + num_pending_residents + len(self._unallocated_promotion_keys)
         )
-        return num_needed <= self.primary_tier.get_num_available_chunks()
+        has_space = num_needed <= self.primary_tier.get_num_available_chunks()
+        if keys and not has_space:
+            self._metrics.on_promotion_without_space(state.req_context)
+        return has_space
 
     def _queue_promotion(
         self,
@@ -1748,6 +1757,7 @@ class TieringOffloadingManager(OffloadingManager):
                     )
                 if popped is not None:
                     self._metrics.on_job_unregistered(popped)
+                    self._metrics.on_promotion_transfer_failure(job_metadata)
                     self._maybe_update_plan_sources(popped, job_metadata.requested_keys)
                 # Drop this batch: its keys are no longer in flight, so the
                 # request reports them missing and recomputes instead of

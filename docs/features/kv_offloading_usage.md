@@ -436,7 +436,7 @@ Chunks that a `p2p` or `kvcr` tier serves to its peers count in the cascade seri
 | `vllm:kv_offload_tiering_read_time_total`, `vllm:kv_offload_tiering_write_time_total` | Counter | Seconds of these transfers. Only the built-in `fs` and `obj` tiers measure them, and a tier that reports no time has no series. |
 | `vllm:kv_offload_tiering_promotion_latency_seconds` | Histogram | Time from the creation of a promotion job until it completes, including the wait in the tier's queue. Also labeled by `result` (`success` or `failure`). |
 | `vllm:kv_offload_tiering_promotion_job_failures_total`, `vllm:kv_offload_tiering_cascade_job_failures_total` | Counter | Failed promotion jobs, failed cascade jobs. |
-| `vllm:kv_offload_tiering_promotion_allocation_failures_total` | Counter | Promotions that found no room in the CPU tier. Has no `tier` label. |
+| `vllm:kv_offload_tiering_promotion_failed_requests_total` | Counter | Requests with a failed promotion. Labeled by `reason` instead of `tier`: `no_space` if the CPU tier had no space for it, at once or after it was admitted, or `transfer_error` if its transfer failed. A request counts once per reason, and so does each fetch of a `p2p` peer. |
 | `vllm:kv_offload_tiering_active_promotion_jobs`, `vllm:kv_offload_tiering_active_cascade_jobs` | Gauge | Promotion jobs in flight, cascade jobs in flight. |
 | `vllm:kv_offload_tiering_primary_write_usage_perc`, `vllm:kv_offload_tiering_primary_read_usage_perc` | Gauge | Share of the CPU tier's chunks that promotions are writing, that cascades are reading. |
 | `vllm:kv_offload_tiering_deferred_release_chunks` | Gauge | CPU chunks of failed promotions, held until the tier can no longer write to them. |
@@ -444,7 +444,7 @@ Chunks that a `p2p` or `kvcr` tier serves to its peers count in the cascade seri
 | `vllm:kv_offload_tiering_backpressure_store_latency_ema` | Gauge | Moving average of the tier's store latency, in seconds per MiB. Only for tiers with a `backpressure` config. |
 | `vllm:kv_offload_tiering_backpressure_stores_dropped_total`, `vllm:kv_offload_tiering_backpressure_blocks_dropped_total` | Counter | Stores skipped under back-pressure, chunks in those stores. |
 
-`vllm:kv_offload_tiering_tier_ready` is described under [Readiness Metrics](#readiness-metrics). `vllm:kv_offload_tiering_lookup_sync_delay_seconds` is [deprecated](../usage/metrics.md#deprecation-policy).
+`vllm:kv_offload_tiering_tier_ready` is described under [Readiness Metrics](#readiness-metrics). `vllm:kv_offload_tiering_lookup_sync_delay_seconds` and `vllm:kv_offload_tiering_promotion_allocation_failures_total` are [deprecated](../usage/metrics.md#deprecation-policy).
 
 A chunk is looked up in the CPU tier first and then in the secondary tiers in order, and the first hit ends the search. The hit rate of a tier therefore covers only the chunks that reached it:
 

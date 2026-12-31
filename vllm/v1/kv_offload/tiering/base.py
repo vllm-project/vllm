@@ -68,6 +68,7 @@ class TieringOffloadingMetrics:
     PROMOTION_ALLOCATION_FAILURES = (
         "vllm:kv_offload_tiering_promotion_allocation_failures"
     )
+    PROMOTION_FAILED_REQUESTS = "vllm:kv_offload_tiering_promotion_failed_requests"
     ACTIVE_PROMOTION_JOBS = "vllm:kv_offload_tiering_active_promotion_jobs"
     ACTIVE_CASCADE_JOBS = "vllm:kv_offload_tiering_active_cascade_jobs"
     BACKPRESSURE_STORE_LATENCY_EMA = (
