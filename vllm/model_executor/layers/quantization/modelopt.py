@@ -1149,6 +1149,7 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             set_weight_attrs(param, {"dummy_weight_value": value})
 
     @property
+    # ty: ignore[incompatible-property-override]
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
         from vllm.distributed.localization import get_localized_resources
 

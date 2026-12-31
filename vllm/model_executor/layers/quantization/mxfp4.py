@@ -899,6 +899,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         )
 
     @property
+    # ty: ignore[incompatible-property-override]
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
         return self.mxfp4_backend in (
             Mxfp4MoeBackend.NONE,
