@@ -20,6 +20,7 @@ fi
 
 SRC_REPO="$1"
 TAG="$2"
+shift 2  # remaining arguments: aliases for the same image (e.g. latest)
 NAME="${SRC_REPO#vllm/}"
 NAME="${NAME/-openai/}"
 HF_NAMESPACE="${HF_NAMESPACE:-vllm}"
@@ -56,3 +57,8 @@ echo "FROM ${src}" | docker buildx build - \
   --platform "${platforms}" \
   --provenance=false \
   --output "type=image,name=${dst},push=true,compression=uncompressed,force-compression=true"
+
+# Other tags of the same image
+for tag in "$@"; do
+  docker buildx imagetools create -t "${DST_REPO}:${tag}" "${dst}"
+done

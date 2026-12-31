@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1200" height="414" viewBox="0 0 1200 414" role="img" aria-label="Two photos in one request" aria-describedby="desc">
+  <desc id="desc">The proxy dispatches photos A and B to separate encoders in parallel.
+    Prefill pulls both embeddings, places A before B and passes the KV cache to
+    Decode. The proxy streams the answer back to the client.</desc>
+  <defs>
+    <path id="skyline" d="M0 61V41h8v-8h8v9h5V24h5v-4h3v4h4v12h8V15h3V9h2v6h3v31h5V31h11V21l12 10v11h6V26h5v-4h5v17h6V10h3V6h5v4h3v31h5V26h8v11h7V19h6v-4h2v4h4v10h6v-5h8v37Z"/>
+    <g id="harbor">
+      <path fill="currentColor" opacity=".42" d="M0 33l23-16 13 7 27-11 35 18 25-17 33 17v25H0Z"/>
+      <use xlink:href="#skyline" fill="currentColor"/>
+      <path stroke="#fff" opacity=".48" stroke-width="2" d="M4 65h19m8 5h17m4-6h24m12 4h18m13-4h25M12 74h15m39-2h17m21 1h27"/>
+    </g>
+    <clipPath id="photo"><rect width="156" height="80" rx="8"/></clipPath>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0 0L8 4 0 8Z" fill="#637993"/>
+    </marker>
+    <g id="a">
+      <rect width="42" height="34" rx="6" fill="#1762cc"/>
+      <rect x="46" width="42" height="34" rx="6" fill="#1762cc"/>
+      <rect x="92" width="42" height="34" rx="6" fill="#1762cc"/>
+      <g fill="#fff" font-size="17" font-weight="bold">
+        <text x="21" y="23">A1</text><text x="67" y="23">A2</text><text x="113" y="23">A3</text>
+      </g>
+    </g>
+    <g id="b">
+      <rect width="42" height="34" rx="6" fill="#087c73"/>
+      <rect x="46" width="42" height="34" rx="6" fill="#087c73"/>
+      <g fill="#fff" font-size="17" font-weight="bold">
+        <text x="21" y="23">B1</text><text x="67" y="23">B2</text>
+      </g>
+    </g>
+  </defs>
+  <rect width="1200" height="414" rx="16" fill="white"/>
+  <g font-family="Arial, Helvetica, sans-serif" fill="#172942" text-anchor="middle">
+    <g font-size="22" font-weight="bold">
+      <text x="124" y="42">One request</text>
+      <text x="399" y="42">Parallel encoding</text>
+      <text x="762" y="42">Prefill</text>
+      <text x="1103" y="42">Decode</text>
+    </g>
+    <rect x="20" y="68" width="208" height="258" rx="14" fill="#f5f8fc" stroke="#cbd7e6"/>
+    <g font-size="17" font-weight="bold">
+      <text x="124" y="95">Which photo shows</text>
+      <text x="124" y="117">Hong Kong at night?</text>
+    </g>
+    <g transform="translate(46 132)" clip-path="url(#photo)">
+      <rect width="156" height="80" fill="#a7dcfb"/>
+      <circle cx="121" cy="14" r="10" fill="#fff3bf"/>
+      <rect y="54" width="156" height="26" fill="#5faddb"/>
+      <use xlink:href="#harbor" color="#36659c"/>
+      <rect width="29" height="27" rx="6" fill="#1762cc"/>
+      <text x="14" y="20" fill="white" font-size="18" font-weight="bold">A</text>
+    </g>
+    <g transform="translate(46 226)" clip-path="url(#photo)">
+      <rect width="156" height="80" fill="#30457d"/>
+      <path d="M119 4a10 10 0 1 0 12 12A11 11 0 0 1 119 4" fill="#fff4ca"/>
+      <rect y="54" width="156" height="26" fill="#284d75"/>
+      <use xlink:href="#harbor" color="#101f43"/>
+      <path d="M9 37h5m10-5h6m12-9h6m-6 7h6m7 7h9m5 1h6m10-6h6m10-16h7m-7 7h7m-7 7h7m10 5h5m11-12h6M9 48h132"
+            stroke="#ffcf73" stroke-width="2.5" stroke-dasharray="3 2"/>
+      <rect width="29" height="27" rx="6" fill="#087c73"/>
+      <text x="14" y="20" fill="white" font-size="18" font-weight="bold">B</text>
+    </g>
+    <g fill="#f5f8fc" stroke="#cbd7e6">
+      <rect x="298" y="128" width="202" height="86" rx="12"/>
+      <rect x="298" y="224" width="202" height="86" rx="12"/>
+      <rect x="576" y="150" width="372" height="138" rx="12"/>
+      <rect x="1026" y="168" width="154" height="102" rx="12"/>
+    </g>
+    <g font-size="18" fill="#455872">
+      <text x="399" y="97">Proxy routes images</text>
+      <text x="762" y="97">One ordered prompt</text>
+      <text x="538" y="160">EC</text>
+      <text x="538" y="256">EC</text>
+      <text x="987" y="207">KV</text>
+    </g>
+    <g font-size="19" font-weight="bold">
+      <text x="399" y="155">Encoder 0</text>
+      <text x="399" y="251">Encoder 1</text>
+      <text x="1103" y="212">Generate</text>
+      <text x="1103" y="237">tokens</text>
+    </g>
+    <use xlink:href="#a" x="332" y="167"/>
+    <use xlink:href="#b" x="355" y="263"/>
+    <g transform="translate(591 199)">
+      <g fill="#c3cfdf">
+        <rect width="13" height="36" rx="4"/>
+        <rect x="16" width="13" height="36" rx="4"/>
+        <rect x="32" width="13" height="36" rx="4"/>
+        <rect x="48" width="13" height="36" rx="4"/>
+        <rect x="181" width="13" height="36" rx="4"/>
+        <rect x="197" width="13" height="36" rx="4"/>
+        <rect x="297" width="13" height="36" rx="4"/>
+        <rect x="313" width="13" height="36" rx="4"/>
+        <rect x="329" width="13" height="36" rx="4"/>
+        <rect x="109" y="58" width="13" height="16" rx="3"/>
+      </g>
+      <text x="180" y="72" font-size="17" fill="#455872">Text tokens</text>
+      <g font-weight="bold" font-size="17">
+        <text x="121" y="-12" fill="#1762cc">Image A</text>
+        <text x="253" y="-12" fill="#087c73">Image B</text>
+        <g fill="#1762cc">
+          <rect x="67" width="34" height="36" rx="5"/>
+          <rect x="104" width="34" height="36" rx="5"/>
+          <rect x="141" width="34" height="36" rx="5"/>
+        </g>
+        <g fill="#087c73">
+          <rect x="218" width="34" height="36" rx="5"/>
+          <rect x="255" width="34" height="36" rx="5"/>
+        </g>
+        <g fill="#fff">
+          <text x="84" y="24">A1</text><text x="121" y="24">A2</text>
+          <text x="158" y="24">A3</text><text x="235" y="24">B1</text>
+          <text x="272" y="24">B2</text>
+        </g>
+      </g>
+    </g>
+    <g stroke="#637993" stroke-width="2.4" fill="none" marker-end="url(#arrow)">
+      <path d="M236 171h52"/><path d="M236 267h52"/>
+      <path d="M508 171h58"/><path d="M508 267h58"/>
+      <path d="M956 219h60"/>
+      <path d="M1103 280v79q0 12-12 12H528"/>
+    </g>
+    <text x="837" y="359" font-size="20" text-anchor="end" fill="#455872">Stream via proxy</text>
+    <rect x="20" y="344" width="492" height="54" rx="12" fill="#e5f6f2"/>
+    <text x="266" y="378" font-size="20" font-weight="bold" fill="#075e57">Photo B shows Hong Kong at night.</text>
+  </g>
+</svg>
