@@ -259,7 +259,7 @@ class CPUOffloadingManager(OffloadingManager):
             if chunk is None or chunk.invalidated or chunk is not expected:
                 not_cached += 1
                 continue
-            if chunk.retained:
+            if self._retention.is_leased(key):
                 retained += 1
                 continue
             applied += 1
@@ -351,7 +351,7 @@ class CPUOffloadingManager(OffloadingManager):
 
     def _record_request_cache_access(
         self,
-        keys: Iterable[OffloadKey],
+        keys: Collection[OffloadKey],
         positions: Mapping[OffloadKey, int],
         req_context: ReqContext,
         inserted_keys: Collection[OffloadKey] = (),
@@ -387,6 +387,9 @@ class CPUOffloadingManager(OffloadingManager):
             new_keys.append(key)
         if new_keys:
             self._policy.on_request_access(new_keys, positions, req_context)
+        # The request drops the chunks in stored_chunks when it finishes.
+        dropped = state.stored_chunks or {}
+        self._retention.hold(req_context, (key for key in keys if key not in dropped))
         if inserted_keys:
             state.inserted_keys.update(inserted_keys)
         if reused_keys:
@@ -671,11 +674,11 @@ class CPUOffloadingManager(OffloadingManager):
         # Record once before any allocation-related early return. Store
         # candidates are classified as insertions only after allocation succeeds.
         if not has_invalidated and self.counts is None:
-            access_keys: Iterable[OffloadKey] = keys
+            access_keys: Collection[OffloadKey] = keys
         else:
             recorded_keys = set(keys_to_store)
             recorded_keys.update(ready_existing_keys, pending_existing_keys)
-            access_keys = (key for key in keys if key in recorded_keys)
+            access_keys = [key for key in keys if key in recorded_keys]
         self._record_request_cache_access(
             access_keys,
             positions,
@@ -844,6 +847,8 @@ class CPUOffloadingManager(OffloadingManager):
         # Promotions are not recorded, so a request-scoped invalidate keeps them.
         if record_stored and state.stored_chunks is not None:
             state.stored_chunks.update(zip(keys_to_store, chunks))
+        else:
+            self._retention.hold(req_context, keys_to_store)
 
         # build store specs for allocated chunks
         store_spec = self._get_load_store_spec(keys_to_store, chunks)

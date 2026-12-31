@@ -216,8 +216,9 @@ const DEFINITIONS: &[Definition] = &[
     },
     Definition {
         name: "vllm:kv_offload_cpu_cache_retained_perc",
-        help: "Fraction of the CPU KV-cache pool whose chunks carry a live retention lease (0.0 = \
-               nothing retained, 1.0 = the whole pool is). Subtract it from \
+        help: "Fraction of the CPU KV-cache pool whose chunks carry a live retention lease or \
+               belong to an unfinished request with a retain hint (0.0 = nothing retained, 1.0 = \
+               the whole pool is). Subtract it from \
                vllm:kv_offload_cpu_cache_resident_perc to get the share a hinted store can still \
                claim. Unlike CPU_CACHE_USAGE_PERC, it counts resident chunks rather than chunks \
                pinned by active transfers",

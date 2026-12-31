@@ -20,7 +20,8 @@ class ChunkStatus(
     num_slots - physical slots owned by this key.
     ref_cnt - the current number of transfers using this chunk as a source.
         A value of -1 indicates the chunk is not yet ready to be read.
-    lease_cnt - the number of leases preferring to keep the chunk resident.
+    lease_cnt - the number of leases, and of unfinished requests with a retain,
+        preferring to keep the chunk resident.
     ready_time - monotonic time at which the chunk became readable.
     last_demand_time - monotonic time of the last demand, or ready_time
         if there was none.
@@ -43,7 +44,7 @@ class ChunkStatus(
 
     @property
     def retained(self) -> bool:
-        """Return whether this chunk has an active retention lease."""
+        """Return whether a lease or an unfinished request retains this chunk."""
         return self.lease_cnt > 0
 
     @property
