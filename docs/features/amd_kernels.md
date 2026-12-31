@@ -56,6 +56,7 @@ route and amd-kernels entry.
 | `kv_score` | compressor `kv_score` + indexer `weights_proj` in one GEMM | 1-1024 | |
 | `dense_gemm` | fused `wq_a` + `wkv`, indexer `wq_b` (MXFP8) | 1-768 | |
 | `wq_b` | attention `wq_b` on `norm_dual`'s MXFP8 rows | 769-1024 | `norm_dual` |
+| `wq_b_rope` | attention `wq_b` + `rope_insert`: the GEMM writes the fp8 q (RoPE + fp8 cast in its epilogue), then the KV RoPE + fp8 insert; bitwise `wq_b` + `rope_insert` | 80-256, 288-1024 | `norm_dual` |
 | `indexer` | decode rows of the MXFP4 top-512 indexer | 1-768 | |
 | `prefill_topk` | the MXFP4 indexer's top-512 over each prefill chunk's logits | prefill chunks of 128+ rows, rows of 16384+ entries | |
 | `sparse_mla` | decode rows of the AITER sparse MLA, MXFP8 epilogue | 1-768 | |
@@ -73,10 +74,20 @@ route and amd-kernels entry.
 | `draft_router` | DSpark draft router (128 experts, top 3) | 1-1024 | |
 | `markov` | DSpark's sequential Markov draft steps in one launch | 1-160 requests | |
 
-`prefill_topk` is the one route that serves prefill rows: it replaces the
-stock top-k of each prefill chunk (the scorer stays stock) and writes the same
-set of columns in ascending order. `fused_ep8` needs EP size 8 and the unfused
-shared expert; above 1024 rows per rank MegaMoE runs. While the MoE-block routes are on, MegaMoE layers run the
+With `wq_b_rope` on, `wq_b` and `rope_insert` serve only the calls it declines,
+which by rows are 1-79 and 257-287. `wq_b`'s rows 769-1024 lie inside
+`wq_b_rope`'s, so `wq_b` runs only where `wq_b_rope` declines for another
+reason, such as a KV cache that is not plain fp8.
+
+`prefill_topk` is the one route bounded by the prefill chunk, not the step: it
+serves the prefill chunks of steps of any size, replacing each chunk's stock
+top-k (the scorer stays stock) with the same set of columns in ascending order.
+The other routes serve steps of at most 1024 rows (up to 4096 for the
+`mhc_seam` variant that also emits DSpark's auxiliary state).
+
+`fused_ep8` needs EP size 8, the unfused shared expert and MXFP8 activations
+(it is off with `--quantization-config.moe.activation mxfp4`); above 1024 rows
+per rank MegaMoE runs. While the MoE-block routes are on, MegaMoE layers run the
 shared expert after the routed experts on one stream.
 
 ## Configuration keys

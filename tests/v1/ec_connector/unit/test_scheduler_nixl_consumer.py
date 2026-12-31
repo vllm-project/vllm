@@ -62,6 +62,46 @@ def _create_ec_scheduler(monkeypatch, session, **kwargs):
     )
 
 
+def test_idle_p2p_consumer_has_no_pending_work(monkeypatch):
+    scheduler = _create_ec_scheduler(monkeypatch, _FakeSession())
+    try:
+        assert not scheduler.has_requests()
+
+        (request,) = create_requests(num_requests=1)
+        scheduler.add_request(request)
+        scheduler.schedule()
+        scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_STOPPED)
+        assert scheduler.schedule().finished_req_ids == {request.request_id}
+        assert not scheduler.has_requests()
+    finally:
+        scheduler.shutdown()
+
+
+def test_pending_read_keeps_p2p_consumer_busy_after_abort(monkeypatch):
+    session = _FakeSession()
+    scheduler = _create_ec_scheduler(monkeypatch, session)
+    try:
+        (request,) = create_requests(
+            num_requests=1,
+            mm_hashes_list=[["h1"]],
+            mm_positions=[[PlaceholderRange(offset=0, length=1)]],
+        )
+        request.ec_transfer_params = _params("h1", 1)
+        scheduler.add_request(request)
+        scheduler.schedule()
+        assert session.started == ["h1"]
+
+        scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+        assert scheduler.schedule().finished_req_ids == {request.request_id}
+        assert scheduler.has_requests()
+
+        session._results.completed.add("h1")
+        scheduler.schedule()
+        assert not scheduler.has_requests()
+    finally:
+        scheduler.shutdown()
+
+
 def test_ec_connector_running_readmission_with_one_scheduler_slot(monkeypatch):
     """A waiting READ owner must not block the only running request."""
     session = _FakeSession()

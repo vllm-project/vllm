@@ -11,6 +11,7 @@ These tests cover:
   F) Indexer fused two-stage Triton kernel: head=512 cr>=128 (no-overlap)
 """
 
+import functools
 import importlib
 import math
 from types import SimpleNamespace
@@ -1525,6 +1526,9 @@ def test_v41_pcp_compressor_latent_is_gathered_for_cache_writes(monkeypatch):
         _fused_qnorm_rope_kv_insert=lambda q, kv, pos, meta: q,
         _sparse_indexer_and_attn=lambda *args: None,
     )
+    attention._q_proj_rope_kv_insert = functools.partial(
+        DeepseekV4Attention._q_proj_rope_kv_insert, attention
+    )
     rows = torch.zeros(2, 4)
     positions = torch.arange(2)
     with override_forward_context(ForwardContext({}, metadata, {})):
@@ -1633,6 +1637,9 @@ def test_v41_attention_joins_cache_writes_before_consumption(use_aux, use_graph)
         _wq_b_proj=lambda qr, scale: qr.clone(),
         _fused_qnorm_rope_kv_insert=lambda q, kv, pos, meta: q,
         _sparse_indexer_and_attn=observe,
+    )
+    attention._q_proj_rope_kv_insert = functools.partial(
+        DeepseekV4Attention._q_proj_rope_kv_insert, attention
     )
 
     def run():
@@ -1835,11 +1842,15 @@ def _build_pcp_ring_metadata(
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Triton kernel")
 @pytest.mark.parametrize("pcp_size", [2, 4])
-@pytest.mark.parametrize("num_speculative_tokens", [0, 5, 9])
+@pytest.mark.parametrize(
+    "num_speculative_tokens,kv_transfer",
+    [(0, False), pytest.param(0, True, id="kv-transfer"), (5, False), (9, False)],
+)
 def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
-    pcp_size, num_speculative_tokens, monkeypatch
+    pcp_size, num_speculative_tokens, kv_transfer, monkeypatch
 ):
-    """Cross-rank pairs and rejection rollback preserve the reference latents."""
+    """PCP preserves pairs across KV handoff and speculative rollback."""
+    from vllm.config import KVTransferConfig
     from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.models.deepseek_v41 import compressor as compressor_module
     from vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache import (
@@ -1857,7 +1868,13 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
     # Block 0 is reserved as the null block; requests use physical blocks 1/2.
     reference_state = torch.zeros(3, capacity, 1024, device=device)
     rank_states = [reference_state.clone() for _ in range(pcp_size)]
+    kv_transfer_config = None
+    if kv_transfer:
+        kv_transfer_config = KVTransferConfig(
+            kv_connector="NixlPullConnector", kv_role="kv_producer"
+        )
     config = SimpleNamespace(
+        kv_transfer_config=kv_transfer_config,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32, max_num_seqs=4),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
         speculative_config=SimpleNamespace(
@@ -2005,6 +2022,13 @@ def test_v41_pcp_compressor_preserves_pairs_and_decode_state(
         for state in rank_states[1:]:
             torch.testing.assert_close(state, rank_states[0], rtol=0, atol=0)
         starts[request_order] += lengths
+        if kv_transfer and step == 1:
+            # Request 1 (block 2) has 12 tokens. Replay position 11 using 10.
+            row = (starts[1] - 2) % capacity
+            torch.testing.assert_close(
+                rank_states[0][2, row], reference_state[2, row], rtol=0, atol=0
+            )
+            starts[1] -= 1
         if num_speculative_tokens and step >= 2:
             # Alternate odd/even accepted prefixes, including first-draft rejection.
             starts[request_order] -= lengths - np.array(
@@ -3382,6 +3406,7 @@ def test_v41_rocm_csa2_full_pipeline(monkeypatch, projects):
     """
     from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
+    from vllm.models.deepseek_v41.attention import DeepseekV4Attention
     from vllm.models.deepseek_v41.compressor import DeepseekCompressor
 
     torch.manual_seed(43)
@@ -3471,6 +3496,9 @@ def test_v41_rocm_csa2_full_pipeline(monkeypatch, projects):
         _wq_b_proj=wq_b,
         _fused_qnorm_rope_kv_insert=qnorm_insert,
     )
+    attention._q_proj_rope_kv_insert = functools.partial(
+        DeepseekV4Attention._q_proj_rope_kv_insert, attention
+    )
 
     context = ForwardContext({}, {}, {})
     with override_forward_context(context):
@@ -3512,6 +3540,7 @@ def test_v41_rocm_csa2_reindex_pipeline(projects):
     """_forward_csa2_reindex: serial projections, then SWA q path vs q-side."""
     from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
+    from vllm.models.deepseek_v41.attention import DeepseekV4Attention
 
     torch.manual_seed(45)
     num_tokens = 19
@@ -3575,6 +3604,9 @@ def test_v41_rocm_csa2_reindex_pipeline(projects):
         _split_qkv_and_norm=lambda qr_kv_: (qr, None, kv),
         _wq_b_proj=wq_b,
         _fused_qnorm_rope_kv_insert=qnorm_insert,
+    )
+    attention._q_proj_rope_kv_insert = functools.partial(
+        DeepseekV4Attention._q_proj_rope_kv_insert, attention
     )
 
     context = ForwardContext({}, {}, {})

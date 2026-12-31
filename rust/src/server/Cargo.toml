@@ -80,6 +80,7 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
 vllm-engine-core-client = { workspace = true, features = ["test-util"] }
+vllm-llm = { workspace = true, features = ["test-util"] }
 vllm-mm-cache = { workspace = true, features = ["test-util"] }
 vllm-text = { workspace = true, features = ["test-util"] }
 vllm-tokenizer = { workspace = true, features = ["test-utils"] }
