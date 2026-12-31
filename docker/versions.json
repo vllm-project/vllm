@@ -55,6 +55,9 @@
     "SCCACHE_S3_NO_CREDENTIALS": {
       "default": "0"
     },
+    "PYTORCH_CHANNEL": {
+      "default": "nightly"
+    },
     "TORCH_CUDA_ARCH_LIST": {
       "default": "7.5 8.0 8.6 8.9 9.0 10.0 11.0 12.0"
     },

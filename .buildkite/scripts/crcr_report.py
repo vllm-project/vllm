@@ -31,12 +31,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+
+import regex as re
 
 # Buildkite job states -> the conclusion vocabulary HUD already stores for
 # GitHub Actions callbacks, so nightly rows aggregate with the rest.
@@ -66,7 +67,7 @@ PYTORCH_REPO = "https://github.com/pytorch/pytorch.git"
 
 
 def release_tag_for(sha: str, ls_remote_output: str) -> str | None:
-    """The release tag at commit ``sha``, from ``git ls-remote --tags`` output.
+    """The release tag at commit `sha`, from `git ls-remote --tags` output.
 
     The newest candidate wins: a released wheel can be the build of the last
     candidate, and the relay files the run under whichever tag is reported.
