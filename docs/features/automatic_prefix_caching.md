@@ -131,6 +131,37 @@ The replay rings keep the cached inputs in the SSM state dtype, so the rebuilt s
 
 With `--prefix-match-unit`, a request can resume inside a Mamba block, so ReplaySSM also flushes its exact state at every prefix match unit. A unit that is a multiple of the buffer length adds no flushes.
 
+### Nemotron Shortcut GDP ReplaySSM
+
+On Nemotron Shortcut, `--use-replayssm` uses one Gated DeltaProduct (GDP) checkpoint for prefill and speculative decode.
+
+Use an SM100-class GPU, BF16 activations and convolution state, and 1 to 7 speculative tokens. Install cuDNN frontend 1.33.0 or newer and a FlashInfer build that includes [GDP replay](https://github.com/flashinfer-ai/flashinfer/pull/10771). The pinned FlashInfer 0.7.7 package lacks these kernels. To try a tested nightly without changing the packages in your vLLM environment, install the two wheels in a separate directory and use it for this server process.
+
+```bash
+GDP_DEPS=$(mktemp -d)
+uv pip install --target "$GDP_DEPS" --no-deps --index-url https://flashinfer.ai/whl/nightly/ flashinfer-python==0.7.8.dev20261230
+uv pip install --target "$GDP_DEPS" --no-deps nvidia-cudnn-frontend==1.34.0
+```
+
+Set `MODEL` to a Nemotron Shortcut checkpoint with an MTP head.
+
+```bash
+PYTHONPATH="$GDP_DEPS${PYTHONPATH:+:$PYTHONPATH}" vllm serve "$MODEL" \
+    --dtype bfloat16 \
+    --use-replayssm \
+    --mamba-ssm-cache-dtype float16 \
+    --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+    --enable-prefix-caching
+```
+
+With GDP replay, `--mamba-ssm-cache-dtype auto` selects FP16. You can also select `float32` or `bfloat16` for both phases. Without replay, GDP uses FP32 and rejects both `float16` and `bfloat16`.
+
+For FP8 GDP replay, use `--mamba-ssm-cache-dtype fp8 --no-enable-prefix-caching` and install a FlashInfer build with the FP8 GDP replay API. Each chunk resumes by dequantizing its cached E4M3FN state into FP16 for cuDNN. Prefill then writes E4M3FN codes and FP32 row scales back to the checkpoint. FlashInfer decode reads the same checkpoint and stores its K and U history in E4M3FN.
+
+With prefix caching enabled, `--prefix-match-unit 16` lets GDP reuse a prompt prefix aligned to 16 tokens. For example, a 2,010-token prompt with one token of lookahead can reuse up to 2,000 tokens. GDP can save the eligible prefix state and its convolution history before processing the last 10 tokens in the same forward. ReplaySSM uses the same prefill checkpoint selection and chunking rules as ordinary GDP, including when a resumed prompt crosses a page boundary.
+
+FP16, BF16, and FP8 replay use shared-seed stochastic rounding when folding decode history into the checkpoint. FP16 and BF16 use that rounding for decode prefix publication as well. FP32 uses no stochastic rounding. FP8 prefill uses round-to-nearest for its checkpoint writes. The Mamba rounding flags and `--replayssm-buffer-len` have no effect on GDP replay. KV connectors, microbatching and adaptive verification are unsupported.
+
 ## Example workloads
 
 We describe two example workloads, where APC can provide huge performance benefit:

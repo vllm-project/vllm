@@ -4,6 +4,7 @@
 deployment the model refuses, and its block size and KV cache groups."""
 
 import math
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -19,7 +20,10 @@ from vllm.models.nemotron_shortcut.nvidia.model import (
 from vllm.models.nemotron_shortcut.nvidia.sdsa import SdsaConfig, backend
 from vllm.models.nemotron_shortcut.nvidia.sdsa.attention import SdsaIndexerCache
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
-from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
+from vllm.v1.core.kv_cache_planning import (
+    get_kv_cache_config_from_groups,
+    get_kv_cache_groups,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     MambaSpec,
@@ -27,7 +31,7 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
     get_kv_quant_mode,
 )
-from vllm.v1.worker.utils import customize_attention_spec
+from vllm.v1.worker.utils import allocate_kv_cache, customize_attention_spec
 
 from ..utils import make_config
 
@@ -151,7 +155,7 @@ def core_spec(block_size: int, cache_dtype: str) -> AttentionSpec:
     return customize_attention_spec(backend.SdsaAttentionBackend, spec, "core")
 
 
-def layer_configs(block_size: int) -> dict:
+def layer_configs(block_size: int, replay: MambaSpec | None = None) -> dict:
     """Every SDSA core and indexer cache, and every GDP state, in layer order
     (each indexer right after its core), as the workers report them, with the
     SDSA backends' own specs (whole 64-token kernel blocks); the MTP head's core
@@ -170,7 +174,7 @@ def layer_configs(block_size: int) -> dict:
         ),
         "indexer",
     )
-    gdp = MambaSpec(
+    gdp = replay or MambaSpec(
         block_size=block_size,
         shapes=GDP_SHAPES,
         dtypes=GDP_DTYPES,
@@ -187,7 +191,9 @@ def layer_configs(block_size: int) -> dict:
             configs[f"{prefix}.self_attn.attn.indexer.cache"] = full_layer(index)
         elif layer_type != "mlp":
             configs[f"{prefix}.mixer"] = mamba_layer(
-                gdp, enable_prefix_caching=True, num_speculative_blocks=MTP
+                gdp,
+                enable_prefix_caching=True,
+                num_speculative_blocks=0 if replay else MTP,
             )
     return configs
 
@@ -217,6 +223,55 @@ def test_block_outer_row():
     num_groups = NUM_GDP // STATES_PER_ROW
     sizes = [len(group.layer_names) for group in gdp_groups]
     assert sizes == [STATES_PER_ROW] * num_groups
+
+
+def test_replay_checkpoint_precision_sizes_the_packed_cache():
+    """Smaller checkpoints must fit more blocks in the same backing allocation."""
+    model = NemotronShortcutForCausalLM
+    config = vllm_config(draft_cache_dtype="nvfp4")
+    text = config.model_config.hf_text_config
+    text.gdp_head_dim, text.gdp_num_householder = 64, 3
+    cache = config.cache_config
+    cache.use_replayssm = True
+    layout = cache.get_resolved_kv_cache_layout()
+    budget = 16 << 20
+    capacities = {}
+    for dtype in ("auto", "float16", "bfloat16", "float32", "fp8"):
+        cache.mamba_ssm_cache_dtype = dtype
+        page = MambaSpec(
+            block_size=-1,
+            shapes=model.get_mamba_state_shape_from_config(config),
+            dtypes=model.get_mamba_state_dtype_from_config(config),
+            block_stride_alignment=16,
+        )
+        block = model.get_packed_hybrid_block_size(
+            config, CORE_BYTES, page.page_size_bytes, 64
+        )
+        assert block is not None
+        configs = layer_configs(block, replace(page, block_size=block))
+        groups = get_kv_cache_groups(config, configs)
+        plan = get_kv_cache_config_from_groups(config, groups, num_blocks=1)
+        stride = plan.kv_cache_tensors[0].block_stride
+        plan = get_kv_cache_config_from_groups(config, groups, budget // stride)
+        views = allocate_kv_cache(plan, torch.device("cpu"), layout)
+        raw = views["model.layers.0.mixer"]
+        states = page.split_states(raw)
+        checkpoint = states[1]
+        expected = {"auto": torch.float16, "fp8": torch.float8_e4m3fn}
+        assert checkpoint.dtype == (
+            expected[dtype] if dtype in expected else getattr(torch, dtype)
+        )
+        if dtype == "fp8":
+            for scale in states[-2:]:
+                assert scale.dtype == torch.float32
+                assert scale.data_ptr() % 16 == 0
+                assert scale.stride(0) * scale.element_size() == stride
+        assert checkpoint.stride(0) * checkpoint.element_size() == stride
+        assert raw.untyped_storage().nbytes() == plan.num_blocks * stride
+        capacities[dtype] = plan.num_blocks
+    assert capacities["auto"] == capacities["float16"] == capacities["bfloat16"]
+    assert capacities["float16"] > capacities["float32"]
+    assert capacities["fp8"] > capacities["float16"]
 
 
 def test_mtp_indexer_cache_follows_its_own_kv_cache():

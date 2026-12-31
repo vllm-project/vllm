@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""GDP prefill with after-block state checkpoints.
+"""cuDNN GDP prefill with either an indexed state pool or after-block checkpoints.
+
+Replay uses the indexed mode. The FROST frontend supports FP16 state pools
+and overwriting the selected slots. FlashInfer's pool validator only accepts
+FP32 and BF16, so use the same cuDNN graph builder as the series path.
+
 
 A prefill whose rows cross a prefix-cache checkpoint otherwise runs as two
 FROST calls (gdp.py `_split_prefill`): phase 1 up to each row's checkpoint,
@@ -114,7 +119,7 @@ def count(kind: str) -> None:
         )
 
 
-def _build(handle, q, k, v, g, beta, cu, init, out, final, ckpt, nh):
+def _build(handle, q, k, v, g, beta, cu, init, out, final, aux, nh, indexed):
     import cudnn
 
     dt = cudnn.datatypes._torch_to_cudnn_data_type
@@ -128,6 +133,16 @@ def _build(handle, q, k, v, g, beta, cu, init, out, final, ckpt, nh):
                 data_type=dt(t.dtype),
             ).set_uid(uid)
 
+        if indexed:
+            options = dict(
+                state_indices=dec(aux, "state_indices", 201),
+                overwrite_initial_state=True,
+            )
+        else:
+            options = dict(
+                checkpoint_every_n_tokens=CADENCE_TOKENS * nh,
+                checkpoint_after_block=True,
+            )
         res = graph.gdp(
             q=dec(q, "q", 1),
             k=dec(k, "k", 2),
@@ -145,14 +160,12 @@ def _build(handle, q, k, v, g, beta, cu, init, out, final, ckpt, nh):
             name="gdp",
             num_householder=nh,
             gate_domain="linear",
-            checkpoint_every_n_tokens=CADENCE_TOKENS * nh,
-            checkpoint_after_block=True,
+            **options,
         )
-        for t, uid, ref in (
-            (res[0], 1000, out),
-            (res[1], 1001, final),
-            (res[2], 1002, ckpt),
-        ):
+        outputs = [(res[0], 1000, out), (res[1], 1001, final)]
+        if not indexed:
+            outputs.append((res[2], 1002, aux))
+        for t, uid, ref in outputs:
             t.set_uid(uid).set_output(True).set_dim(list(ref.shape)).set_stride(
                 list(ref.stride())
             ).set_data_type(dt(ref.dtype))
@@ -175,34 +188,106 @@ def gdp_prefill_series(
     """chunk_gated_delta_product (cuDNN backend) as gdp.py calls it, plus the
     after-block checkpoint series into `checkpoints` [cap, H, V, K]. The graph
     is built once per layout; a build error raises."""
+    final = torch.empty(
+        (cu_seqlens.shape[0] - 1,) + tuple(checkpoints.shape[1:]),
+        dtype=initial_state.dtype,
+        device=q.device,
+    )
+    _execute(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        cu_seqlens,
+        initial_state,
+        output,
+        final,
+        checkpoints,
+        num_householder,
+        indexed=False,
+    )
+    return output, final
+
+
+def gdp_prefill_indexed(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    num_householder: int,
+    pool: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    output: torch.Tensor,
+    slots: torch.Tensor,
+) -> None:
+    """Read and replace each sequence's replay checkpoint in its own slot.
+
+    The caller provides distinct active slots and zeros fresh checkpoints.
+    The block stride may include other replay states and cache padding.
+    """
+    _execute(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        cu_seqlens,
+        pool,
+        output,
+        pool,
+        slots,
+        num_householder,
+        indexed=True,
+    )
+
+
+def _execute(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    cu_seqlens,
+    initial_state,
+    output,
+    final,
+    aux,
+    num_householder,
+    *,
+    indexed,
+):
     import cudnn
     from flashinfer.cudnn.linear_attention import _create_cudnn_handle
 
     stream = torch.cuda.current_stream(q.device)
     handle = _create_cudnn_handle(stream)
     cudnn.set_stream(handle, stream.cuda_stream)
-    final = torch.empty(
-        (cu_seqlens.shape[0] - 1,) + tuple(checkpoints.shape[1:]),
-        dtype=initial_state.dtype,
-        device=q.device,
-    )
-    ops = (q, k, v, g, beta, cu_seqlens, initial_state, output, final, checkpoints)
+    ops = (q, k, v, g, beta, cu_seqlens, initial_state, output, final, aux)
     key = tuple((t.shape, t.stride(), t.dtype) for t in ops) + (
         num_householder,
+        indexed,
         q.device.index,
     )
     graph = _GRAPHS.get(key)
     if graph is None:
-        graph = _GRAPHS[key] = _build(handle, *ops, num_householder)
+        graph = _build(handle, *ops, num_householder, indexed)
+        if len(_GRAPHS) >= 512:
+            _GRAPHS.pop(next(iter(_GRAPHS)))
+        _GRAPHS[key] = graph
     size = max(graph.get_workspace_size(), 1)
     if torch.cuda.is_current_stream_capturing():
         ws = torch.empty(size, dtype=torch.uint8, device=q.device)
     else:
-        ws = _WS.get(q.device.index)
+        stream_key = (q.device.index, stream.cuda_stream)
+        ws = _WS.get(stream_key)
         if ws is None or ws.numel() < size:
-            ws = _WS[q.device.index] = torch.empty(
-                size, dtype=torch.uint8, device=q.device
-            )
+            if ws is not None:
+                from vllm.models.nemotron_shortcut.nvidia import gdp_prefill_fast
+
+                gdp_prefill_fast.invalidate_workspace(stream_key)
+            ws = _WS[stream_key] = torch.empty(size, dtype=torch.uint8, device=q.device)
     graph.execute(
         {
             1: q,
@@ -214,9 +299,8 @@ def gdp_prefill_series(
             200: initial_state,
             1000: output,
             1001: final,
-            1002: checkpoints,
+            (201 if indexed else 1002): aux,
         },
         workspace=ws,
         handle=handle,
     )
-    return output, final

@@ -32,6 +32,7 @@ each is bit-identical to the plain path it replaces:
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from typing import Any
 
@@ -240,6 +241,9 @@ class CakeMtpLauncher:
             "heads": int(v.shape[3]),
             "num_tokens": int(T),
             "scale": float(K**-0.5),
+            # FlashInfer passes -inf for an unset decay floor. Older argument
+            # plans omit this key.
+            "lower_bound": -math.inf,
             "disable_state_update": 0,
             "use_ssm_state_indices": 1,
         }
@@ -418,6 +422,7 @@ try:
         s_b=None,
         NBH: tl.constexpr = 0,
         PDL: tl.constexpr = False,
+        g_clamp=None,
     ):
         # s_a / s_b (GDP no-copy): row strides of a [T, H] and b [T, NBH]
         # views (None: contiguous). Loads only; the arithmetic is unchanged.
@@ -439,6 +444,8 @@ try:
         x = libdevice.add_rn(a, tl.load(dtb_ptr + h, mask=m, other=0.0))
         sp = tl.where(x > 20.0, x, libdevice.log1p(libdevice.exp(x)))
         decay = libdevice.mul_rn(tl.load(nea_ptr + h, mask=m, other=0.0), sp)
+        if g_clamp is not None:
+            decay = tl.maximum(decay, -g_clamp)
         tl.store(g_ptr + offs, libdevice.exp(decay), mask=m)
         # beta = float(sigmoid(b)): PyTorch's bf16 sigmoid (1 / (1 + exp(-x))
         # in fp32, IEEE division, rounded to bf16), then float.

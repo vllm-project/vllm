@@ -723,6 +723,8 @@ class VllmConfig:
         return (
             self.cache_config.use_replayssm
             and self.mamba_config.backend == MambaBackendEnum.FLASHINFER
+            # A model-managed ReplaySSM runs its own kernels, not Mamba-2's.
+            and not self.use_model_managed_replayssm
         )
 
     @property
@@ -731,7 +733,25 @@ class VllmConfig:
         return (
             self.cache_config.use_replayssm
             and not self.cache_config.use_kda_recoverssm
+            and not self.use_model_managed_replayssm
             and (self.use_flashinfer_replayssm or self.num_speculative_tokens > 0)
+        )
+
+    @property
+    def use_model_managed_replayssm(self) -> bool:
+        """`--use-replayssm` on a model that manages its own ReplaySSM
+        (`SupportsReplaySSM.manages_replayssm`)."""
+        return (
+            self.cache_config.use_replayssm
+            and self.model_config is not None
+            and self.model_config.manages_replayssm
+        )
+
+    @property
+    def use_fp8_model_managed_replayssm(self) -> bool:
+        return (
+            self.use_model_managed_replayssm
+            and self.cache_config.mamba_ssm_cache_dtype == "fp8"
         )
 
     @property
@@ -4236,6 +4256,9 @@ class VllmConfig:
         ssm_dtype = self.cache_config.mamba_ssm_cache_dtype
         if ssm_dtype not in QUANTIZED_MAMBA_SSM_DTYPES:
             return self
+        if self.use_fp8_model_managed_replayssm:
+            # The model validates its own FP8 kernels and cache configuration.
+            return self
         use_replayssm = self.cache_config.use_replayssm
         for kind, backend, supported in (
             (
@@ -4297,8 +4320,12 @@ class VllmConfig:
                 "--use-replayssm is not supported for architecture "
                 f"{self.model_config.architecture!r}"
             )
+        # A model-owned backend validates its own kernels and ring geometry.
+        # Connector checks below apply to every replay backend.
+        builtin = not self.use_model_managed_replayssm
         if (
-            self.mamba_config.backend == MambaBackendEnum.FLASHINFER
+            builtin
+            and self.mamba_config.backend == MambaBackendEnum.FLASHINFER
             and self.cache_config.replayssm_buffer_len > 16
         ):
             raise ValueError(
@@ -4317,14 +4344,14 @@ class VllmConfig:
                 )
             if self.mamba_config.backend != MambaBackendEnum.TRITON:
                 raise ValueError("RecoverSSM requires --mamba-backend triton")
-        elif self.mamba_config.backend not in (
+        elif builtin and self.mamba_config.backend not in (
             MambaBackendEnum.TRITON,
             MambaBackendEnum.FLASHINFER,
         ):
             raise ValueError(
                 "--use-replayssm requires --mamba-backend triton or flashinfer"
             )
-        elif (
+        elif builtin and (
             self.mamba_config.backend == MambaBackendEnum.FLASHINFER
             or use_mamba_replayssm_spec
         ):

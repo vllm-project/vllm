@@ -5,7 +5,7 @@ reclassification of non-spec decodes as prefills when spec decodes exist.
 Covers the fix for https://github.com/vllm-project/vllm/issues/34845.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pytest
 import torch
@@ -18,6 +18,7 @@ from tests.v1.attention.utils import (
 )
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import SpeculativeConfig
+from vllm.config.cache import MambaSSMDType
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
 from vllm.v1.attention.backend import CommonAttentionMetadata
@@ -170,15 +171,26 @@ def _create_gdn_builder(
     full_cuda_graph: bool = False,
     adaptive_verification: bool = False,
     *,
+    use_model_managed_replayssm: bool = False,
     use_replayssm: bool = False,
     enable_prefix_caching: bool = False,
     block_size: int = BLOCK_SIZE,
+    ssm_dtype: MambaSSMDType = "auto",
 ) -> GDNAttentionMetadataBuilder:
     """Create a GDNAttentionMetadataBuilder with minimal config."""
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B",
         block_size=block_size,
     )
+    if use_model_managed_replayssm:
+        # --use-replayssm on a model that manages its own ReplaySSM.
+        vllm_config.cache_config.use_replayssm = True
+        model_config = vllm_config.model_config
+        model_config._model_info = replace(
+            model_config._model_info, manages_replayssm=True
+        )
+    assert vllm_config.use_model_managed_replayssm == use_model_managed_replayssm
+    vllm_config.cache_config.mamba_ssm_cache_dtype = ssm_dtype
     vllm_config.compilation_config.cudagraph_mode = (
         CUDAGraphMode.FULL_AND_PIECEWISE if full_cuda_graph else CUDAGraphMode.NONE
     )
@@ -464,6 +476,20 @@ def test_one_token_chunk_classification(
         assert meta.has_initial_state is None
 
 
+def test_fp8_gdp_replay_prefills_a_resumed_single_token():
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[65], query_lens=[1]), BLOCK_SIZE, DEVICE
+    ).replace(is_prefilling=torch.tensor([True]))
+    builder = _create_gdn_builder(
+        num_speculative_tokens=3, use_model_managed_replayssm=True, ssm_dtype="fp8"
+    )
+    metadata = builder.build(0, common)
+    assert metadata.num_decodes == 0
+    assert metadata.num_prefills == metadata.num_prefill_tokens == 1
+    assert metadata.has_initial_state is not None
+    assert metadata.has_initial_state.tolist() == [True]
+
+
 def test_one_token_first_chunk_excludes_padding():
     """Neither padding requests nor padding tokens count as prefill work."""
     common = create_common_attn_metadata(
@@ -480,6 +506,38 @@ def test_one_token_first_chunk_excludes_padding():
     assert meta.num_prefills == 1
     assert meta.num_decode_tokens == 1
     assert meta.num_prefill_tokens == 1
+
+
+def test_gdp_replay_leaves_gated_deltanet_replayssm_off():
+    """`--use-replayssm` on a Gated DeltaProduct model selects GDP replay,
+    which keeps its own cursors, not Gated DeltaNet ReplaySSM's ring."""
+    builder = _create_gdn_builder(
+        num_speculative_tokens=3, use_model_managed_replayssm=True
+    )
+    assert not builder.use_replayssm
+    assert builder.replayssm_buffer_len is None
+
+
+def test_each_step_and_group_gets_its_own_metadata_object():
+    """GDP looks up each cache group's plan by metadata identity. A new
+    step or a different group must get a distinct object."""
+    builder, other_group = (
+        _create_gdn_builder(num_speculative_tokens=3, use_model_managed_replayssm=True)
+        for _ in range(2)
+    )
+    # GDP replay runs without prefix caching.
+    for b in (builder, other_group):
+        b.vllm_config.cache_config.enable_prefix_caching = False
+    batch = BatchSpec(seq_lens=[80, 96], query_lens=[4, 4])
+    draft_tokens = [3, 3]
+    step = _build(builder, batch, draft_tokens)
+    next_step = _build(builder, batch, draft_tokens)
+    common = _common_attn_metadata(other_group, batch)
+    regathered = other_group.update_block_table(
+        step, common.block_table_tensor, common.slot_mapping
+    )
+
+    assert len({id(step), id(next_step), id(regathered)}) == 3
 
 
 def test_cudagraph_capture_batch_stays_decode_only():
