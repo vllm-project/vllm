@@ -539,8 +539,8 @@ class RequestOffloadState:
     # Fine-grained token boundary selected beyond the last complete offload
     # chunk. It is consumed when the corresponding load is scheduled.
     partial_tail_boundary: int | None = None
-    # The last walk's full-attention hit boundary, so a refused commit can
-    # still pin the junction for the recompute.
+    # The last walk's full-attention hit boundary. A range load can read up to
+    # it, and a refused commit can still pin the junction for the recompute.
     junction_boundary: int | None = None
     # An earlier connector may cover tokens between the GPU hit and this load.
     load_start_token: int | None = None

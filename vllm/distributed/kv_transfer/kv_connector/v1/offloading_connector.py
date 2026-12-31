@@ -253,6 +253,10 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
             )
         )
 
+    def get_full_attention_match(self, request: Request) -> tuple[int, bool]:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.get_full_attention_match(request)
+
     def get_loadable_window_group_ids(
         self, request: Request, end_token: int
     ) -> tuple[int, ...]:

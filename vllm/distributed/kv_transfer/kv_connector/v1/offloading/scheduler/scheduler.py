@@ -1074,6 +1074,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 )
                 if not scan.keys:
                     # We can only load less than a chunk, so skip.
+                    if group_config.sliding_window_size_in_chunks is None:
+                        # A full-attention group with smaller chunks may have a hit.
+                        probe.readable_full_attention_boundary = num_computed_tokens
                     return 0, full_attention_hit_boundary
                 max_hit_size_tokens = scan.max_hit_size_tokens
 
@@ -1590,6 +1593,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             handler.on_request_restarted(request.request_id)
         req_status.admission_pending = True
         req_status.num_offload_hit_tokens = 0
+        req_status.junction_boundary = None
 
         if req_status.transfer_jobs:
             logger.debug(
@@ -1637,6 +1641,15 @@ class OffloadingConnectorScheduler(OffloadingParent):
             req_status, num_computed_tokens, num_hit_tokens
         )
         return num_hit_tokens, bool(num_hit_tokens) and not sync_load
+
+    def get_full_attention_match(self, request: Request) -> tuple[int, bool]:
+        """The readable hit of the full-attention groups, for a range load."""
+        if request.request_id in self._current_batch_sync_loads:
+            # The sync load budget covers only the complete hit.
+            return 0, False
+        req_status = self._req_status[request.request_id]
+        end = req_status.junction_boundary or 0
+        return max(0, end - req_status.num_locally_computed_tokens), True
 
     def _report_request_keys(self, req_status: RequestOffloadState) -> None:
         """Report the keys the request gained to the manager. Call this before
@@ -2214,7 +2227,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             end = load_range.end_token
             hit_end = local + req_status.num_offload_hit_tokens
             if num_external_tokens:
-                assert local <= start < end <= hit_end
+                full_attention_end = max(hit_end, req_status.junction_boundary or 0)
+                assert local <= start < end <= full_attention_end
             if window_group_ids:
                 assert load_range.window_end_token is not None
                 window_end = load_range.window_end_token

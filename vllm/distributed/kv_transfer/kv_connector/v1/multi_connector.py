@@ -833,10 +833,22 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         ]
 
         covered = num_computed_tokens
+        # The longest complete hit bounds the plan. Its connector can restore the
+        # windows there, and it can load alone if Core shortens the prefix.
+        longest = max(toks for toks, _ in matches)
+        load_modes = [is_async for _, is_async in matches]
         ranges: dict[int, KVLoadRange] = {}
         for i, ((toks, _), connector) in enumerate(zip(matches, self._connectors)):
+            if not connector.supports_load_range:
+                continue
+            full_attention_toks, load_async = connector.get_full_attention_match(
+                request
+            )
+            full_attention_toks = min(full_attention_toks, longest)
+            if full_attention_toks > toks:
+                toks, load_modes[i] = full_attention_toks, load_async
             endpoint = num_computed_tokens + toks
-            if endpoint <= covered or not connector.supports_load_range:
+            if endpoint <= covered:
                 continue
             alignment = self._effective_load_range_alignment(connector)
             if ranges:
@@ -865,23 +877,21 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         if not ranges:
             return self._select_single_load(request, matches, num_computed_tokens)
 
-        terminal_connector = next(reversed(ranges))
-
         if len(ranges) == 1 and all(
             issubclass(g.manager_cls, FullAttentionManager)
             for g in self._kv_cache_config.kv_cache_groups
         ):
             return self._select_single_load(request, matches, num_computed_tokens)
 
-        async_loads = tuple(i for i in ranges if matches[i][1])
+        async_loads = tuple(i for i in ranges if load_modes[i])
         if async_loads and len(async_loads) != len(ranges):
             # A range request has one scheduler-level completion state. Mixing
             # sync and async children can acknowledge tokens that a sync child
             # has not loaded in the step where the request is parked.
             return self._select_single_load(request, matches, num_computed_tokens)
 
-        longest_single = max(matches, key=lambda match: match[0])
-        if longest_single[0] > covered - num_computed_tokens:
+        longest_match = (longest, bool(async_loads))
+        if longest > covered - num_computed_tokens or longest_match not in matches:
             return self._select_single_load(request, matches, num_computed_tokens)
 
         prefix_plan = RequestLoadPlan(
@@ -889,8 +899,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 ConnectorLoad(i, load_range, True) for i, load_range in ranges.items()
             ),
             is_async=bool(async_loads),
-            fallback_index=terminal_connector,
-            load_modes=tuple(is_async for _, is_async in matches),
+            fallback_index=matches.index(longest_match),
+            load_modes=tuple(load_modes),
         )
         plan = self._assign_windows(request, prefix_plan)
         if plan is None:
