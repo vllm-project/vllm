@@ -816,6 +816,9 @@ class SymmMemEplbCommunicator(EplbCommunicator):
             _group_can_attempt_mnnvl,
         )
 
+        if not (current_platform.is_cuda() or current_platform.is_xpu()):
+            raise ValueError("symm_mem EPLB requires CUDA or XPU")
+
         ep_group = group_coordinator.device_group
         cpu_group = group_coordinator.cpu_group
         device = layer[0].device
@@ -823,8 +826,6 @@ class SymmMemEplbCommunicator(EplbCommunicator):
         if current_platform.is_xpu():
             # Rendezvous fails if the GPUs cannot map each other's memory.
             connected = single_node
-        elif not current_platform.is_cuda():
-            raise ValueError("symm_mem EPLB requires CUDA or XPU")
         elif single_node:
             physical_ids = [0] * cpu_group.size()
             torch.distributed.all_gather_object(
