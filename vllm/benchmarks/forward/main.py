@@ -37,6 +37,8 @@ from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 logger = init_logger(__name__)
 
+OUTPUT_JSON_SCHEMA_VERSION = 1
+
 
 def add_cli_args(parser: FlexibleArgumentParser) -> None:
     parser.add_argument(
@@ -299,6 +301,7 @@ def main(args: argparse.Namespace) -> None:
             latency = rank0["latency_us"]  # Each replay is the max over ranks.
             results.append(
                 {
+                    "schema_version": OUTPUT_JSON_SCHEMA_VERSION,
                     "case": case.name,
                     "requests": [asdict(r) for r in case.requests],
                     "median_us": latency["median"],

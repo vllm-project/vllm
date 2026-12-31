@@ -194,6 +194,9 @@ vllm bench forward --model Qwen/Qwen3-1.7B \
     --case verify=16*4@4096:3
 ```
 
+`--output-json PATH` writes a JSON list of per-case result objects, each tagged
+with `"schema_version": 1` (bumped on breaking output schema changes).
+
 See [vllm bench forward](./bench/forward.md) for the full reference of all available arguments.
 
 ### latency

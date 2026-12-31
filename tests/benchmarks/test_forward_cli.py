@@ -15,7 +15,7 @@ from tests.v1.core.utils import new_kv_cache_group
 from vllm.benchmarks.forward.batch import build_batch
 from vllm.benchmarks.forward.capture import write_input_ids
 from vllm.benchmarks.forward.kv_init import touched_kv_views, zero_kv_blocks
-from vllm.benchmarks.forward.main import run_case
+from vllm.benchmarks.forward.main import OUTPUT_JSON_SCHEMA_VERSION, run_case
 from vllm.benchmarks.forward.profile import summarize
 from vllm.benchmarks.forward.routing import RoutingFixture, zipf_topk_ids
 from vllm.benchmarks.forward.shapes import jitter_kv_lens, parse_case
@@ -459,6 +459,7 @@ def test_bench_forward_pipeline(tmp_path):
     result = subprocess.run(command, capture_output=True, text=True, timeout=600)
     assert result.returncode == 0, result.stdout + result.stderr
     (row,) = json.loads(output.read_text())
+    assert row["schema_version"] == OUTPUT_JSON_SCHEMA_VERSION == 1
     assert row["median_us"] > 0
     assert [r["pp_rank"] for r in row["ranks"]] == [0, 1]
     for rank in row["ranks"]:
@@ -752,6 +753,7 @@ def test_bench_forward(tmp_path):
     results = {row["case"]: row for row in json.loads(output.read_text())}
     assert list(results) == ["decode", "prefill", "mix"]
     for row in results.values():
+        assert row["schema_version"] == OUTPUT_JSON_SCHEMA_VERSION == 1
         rank0 = row["ranks"][0]
         assert len(rank0["batch_order"]) == len(row["requests"])
         assert rank0["finite"] and rank0["graph_deterministic"]
