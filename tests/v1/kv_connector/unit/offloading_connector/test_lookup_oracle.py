@@ -26,7 +26,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     OffloadingConnectorScheduler,
 )
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    ChunkedLocalAttentionManager,
+    DFlashSlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.kv_offload.base import LookupResult, make_offload_key
 
@@ -40,14 +43,20 @@ SHAPE = {"num_kv_heads": 1, "head_size": 1, "dtype": torch.float32}
 
 
 class Group(NamedTuple):
-    """An attention KV cache group."""
+    """A KV cache group."""
 
     chunk: int  # In tokens.
     window: int | None = None
     # A DFlash drafter: its window ends with the request, not with the hit.
     draft: bool = False
+    # A chunk holds one recurrent state, taken after its last token.
+    recurrent: bool = False
+    # Chunked local attention: a token attends only to tokens in the same
+    # `window`-sized part of the request.
+    local: bool = False
 
 
+STATES = Group(16, window=2, recurrent=True)
 LAYOUTS = {
     "full": [Group(4)],
     "window": [Group(4, 9)],
@@ -60,6 +69,11 @@ LAYOUTS = {
     "draft": [Group(16), Group(4, 16, draft=True)],
     "draft_and_window": [Group(8), Group(4, 11), Group(4, 24, draft=True)],
     "large_draft_chunks": [Group(4), Group(16, 24, draft=True)],
+    "window_and_states": [Group(16), Group(4, 9), STATES],
+    "states_and_window": [Group(16), STATES, Group(4, 24)],
+    "draft_and_states": [Group(16), Group(4, 16, draft=True), STATES],
+    "full_and_local": [Group(4), Group(4, 16, local=True)],
+    "large_full_and_local": [Group(8), Group(4, 24, local=True)],
 }
 
 
@@ -72,7 +86,7 @@ def longest_hit(
 ) -> tuple[int, set[LookupResult]]:
     """Try every boundary. Return the most tokens that can be loaded, and the
     statuses of the chunks this takes."""
-    window_chunks = [chunk for chunk, window, _ in layout if window]
+    window_chunks = [group.chunk for group in layout if group.window]
     # With a window the last prompt token is always computed again.
     cap = min(
         num_tokens - bool(window_chunks),
@@ -86,19 +100,19 @@ def longest_hit(
     for end in range(num_computed + shortest, cap + 1):
         if end != cap and all(end % group.chunk for group in layout):
             continue
-        needed = {
-            group_statuses[idx]
-            for group_statuses, (chunk, window, draft) in zip(statuses, layout)
-            for idx in range(
+        if any(group.recurrent and end % group.chunk for group in layout):
+            continue
+        needed = set()
+        for group_statuses, group in zip(statuses, layout):
+            if not group.window:
+                first = 0
+            elif group.local:
+                first = end // group.window * group.window
+            else:
                 # A token attends to the `window - 1` tokens before it.
-                max(
-                    num_computed,
-                    (num_tokens if draft else end) - window + 1 if window else 0,
-                )
-                // chunk,
-                cdiv(end, chunk),
-            )
-        }
+                first = (num_tokens if group.draft else end) - group.window + 1
+            start = max(num_computed, first) // group.chunk
+            needed.update(group_statuses[start : cdiv(end, group.chunk)])
         if needed <= present:
             best = end - num_computed, needed
     return best
@@ -108,9 +122,20 @@ def longest_hit(
 def test_walk_finds_the_longest_hit(request_runner, name):
     layout = LAYOUTS[name]
     groups = []
-    for idx, (chunk, window, draft) in enumerate(layout):
+    for idx, (chunk, window, draft, recurrent, local) in enumerate(layout):
         spec = AttentionSpec(block_size=chunk, **SHAPE)
-        if draft:
+        if recurrent:
+            layer = mamba_layer(
+                enable_prefix_caching=True,
+                block_size=chunk,
+                shapes=((4, 4),),
+                dtypes=(torch.float32,),
+            )
+        elif local:
+            layer = ChunkedLocalAttentionManager.layer_config(
+                spec, attention_chunk_size=window
+            )
+        elif draft:
             layer = DFlashSlidingWindowManager.layer_config(
                 spec,
                 sliding_window=window,
