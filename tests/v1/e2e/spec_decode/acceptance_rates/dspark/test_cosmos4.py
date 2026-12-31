@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Serve a local Cosmos4/DSpec checkpoint pair with a known target distribution."""
+"""Serve Cosmos4 with a bundled DSpec draft and a known target distribution."""
 
 from pathlib import Path
 
@@ -51,6 +51,7 @@ def test_cosmos4_dspec_generation(
     target, draft = write_dspec_configs(tmp_path)
     _write_target(target)
     write_dspec_weights(draft)
+    draft.rename(target / "dspec")
     with vllm_runner(
         str(target),
         skip_tokenizer_init=True,
@@ -64,8 +65,7 @@ def test_cosmos4_dspec_generation(
         enforce_eager=not adaptive,
         compilation_config=CompilationConfig(),
         speculative_config={
-            "method": "dspark",
-            "model": str(draft),
+            "method": "dspec",
             "num_speculative_tokens": 8,
             "draft_sample_method": "probabilistic" if adaptive else "greedy",
             "rejection_sample_method": "standard",

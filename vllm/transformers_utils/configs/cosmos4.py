@@ -2,22 +2,24 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Cosmos4 configurations.
 
-``Cosmos4TextConfig`` is the text backbone configuration (``model_type`` ``cosmos4_text``). ``Cosmos4Config`` is
-the multimodal checkpoint configuration (``model_type`` ``cosmos4``): the text backbone, the Qwen3-VL
-vision tower without DeepStack and the optional ``cosmos_audio`` section of an audio export.
+`Cosmos4TextConfig` configures the text backbone (`model_type` `cosmos4_text`).
+`Cosmos4Config` configures the multimodal checkpoint (`model_type` `cosmos4`),
+including the text backbone, the Qwen3-VL vision tower without DeepStack and
+the optional `cosmos_audio` section of an audio export.
 """
 
 from typing import Any
 
-from transformers.configuration_utils import PretrainedConfig
+from transformers.configuration_utils import PreTrainedConfig
 from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLVisionConfig
 
-DEFAULT_MROPE_SECTION = [24, 20, 20]
+DEFAULT_MROPE_SECTION = (24, 20, 20)
 
 
-class Cosmos4TextConfig(PretrainedConfig):
+class Cosmos4TextConfig(PreTrainedConfig):
     model_type = "cosmos4_text"
     head_dtype = "float32"
+    ignore_keys_at_rope_validation = {"mrope_section"}
 
     def __init__(
         self,
@@ -44,7 +46,7 @@ class Cosmos4TextConfig(PretrainedConfig):
         full_attention_interval: int = 6,
         layer_types: list[str] | None = None,
         rope_theta: float = 10000.0,
-        rope_scaling: dict[str, Any] | None = None,
+        rope_parameters: dict[str, Any] | None = None,
         full_attention_rope: bool = False,
         use_attention_sinks: bool = True,
         mlp_only_layers: list[int] | None = None,
@@ -66,7 +68,9 @@ class Cosmos4TextConfig(PretrainedConfig):
     ) -> None:
         if layer_types is None:
             layer_types = [
-                "full_attention" if (index + 1) % full_attention_interval == 0 else "sliding_attention"
+                "full_attention"
+                if (index + 1) % full_attention_interval == 0
+                else "sliding_attention"
                 for index in range(num_hidden_layers)
             ]
         self.vocab_size = vocab_size
@@ -80,9 +84,12 @@ class Cosmos4TextConfig(PretrainedConfig):
         self.loop_gate_rank = loop_gate_rank
         self.loop_gate_seed = loop_gate_seed
         if loop_enabled and (
-            loop_num_passes not in (2, 3) or not 0 < loop_core_start < loop_core_end < num_hidden_layers
+            loop_num_passes not in (2, 3)
+            or not 0 < loop_core_start < loop_core_end < num_hidden_layers
         ):
-            raise ValueError("Loop serving requires a nonempty middle core and two or three passes")
+            raise ValueError(
+                "Loop serving requires a nonempty middle core and two or three passes"
+            )
         self.num_attention_heads = num_attention_heads
         self.num_key_value_heads = num_key_value_heads
         self.head_dim = head_dim
@@ -95,7 +102,7 @@ class Cosmos4TextConfig(PretrainedConfig):
         self.full_attention_interval = full_attention_interval
         self.layer_types = list(layer_types)
         self.rope_theta = rope_theta
-        self.rope_scaling = rope_scaling
+        self.rope_parameters = dict(rope_parameters or {})
         self.full_attention_rope = full_attention_rope
         self.use_attention_sinks = use_attention_sinks
         self.mlp_only_layers = [0] if mlp_only_layers is None else list(mlp_only_layers)
@@ -123,10 +130,13 @@ class Cosmos4VisionConfig(Qwen3VLVisionConfig):
     model_type = "cosmos4_vision"
 
 
-class Cosmos4Config(PretrainedConfig):
+class Cosmos4Config(PreTrainedConfig):
     model_type = "cosmos4"
     head_dtype = "float32"
-    sub_configs = {"vision_config": Cosmos4VisionConfig, "text_config": Cosmos4TextConfig}
+    sub_configs = {
+        "vision_config": Cosmos4VisionConfig,
+        "text_config": Cosmos4TextConfig,
+    }
 
     def __init__(
         self,
@@ -140,7 +150,9 @@ class Cosmos4Config(PretrainedConfig):
         **kwargs: Any,
     ) -> None:
         self.text_config = (
-            text_config if isinstance(text_config, Cosmos4TextConfig) else Cosmos4TextConfig(**(text_config or {}))
+            text_config
+            if isinstance(text_config, Cosmos4TextConfig)
+            else Cosmos4TextConfig(**(text_config or {}))
         )
         self.vision_config = (
             vision_config
@@ -151,10 +163,11 @@ class Cosmos4Config(PretrainedConfig):
         self.video_token_id = video_token_id
         self.vision_start_token_id = vision_start_token_id
         self.vision_end_token_id = vision_end_token_id
-        # {"config": Qwen3-Omni audio model config, "token_ids": [start, pad, end], "sampling_rate", "layout"}
+        # Qwen3-Omni audio config, start/pad/end token IDs, sample rate and layout.
         self.cosmos_audio = cosmos_audio
-        # vLLM hands a model 3-row positions only when its configuration names an ``mrope_section``. The
-        # checkpoint leaves ``rope_scaling`` unset and the backbone applies the default sections.
+        # vLLM supplies 3-row positions when the config names an `mrope_section`.
         kwargs.pop("mrope_section", None)
-        self.mrope_section = list((self.text_config.rope_scaling or {}).get("mrope_section", DEFAULT_MROPE_SECTION))
+        self.mrope_section = list(
+            self.text_config.rope_parameters.get("mrope_section", DEFAULT_MROPE_SECTION)
+        )
         super().__init__(**kwargs)

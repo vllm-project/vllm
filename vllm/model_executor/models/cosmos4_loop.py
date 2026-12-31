@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Feedback gate of the Cosmos4 loop model: mixes the state before the repeated layers with their output."""
+"""Feedback gate that mixes the Cosmos4 loop layers' input and output states."""
 
 import torch
 from torch import nn
@@ -18,8 +18,12 @@ class Cosmos4LoopFeedback(nn.Module):
         z = anchor.float()
         delta = first_core.float() - z
         z_norm = z * torch.rsqrt(z.square().mean(-1, keepdim=True) + self.eps)
-        delta_norm = delta * torch.rsqrt(delta.square().mean(-1, keepdim=True) + self.eps)
-        u = self.down_proj(torch.cat((z_norm, delta_norm), dim=-1).to(self.down_proj.weight.dtype))
+        delta_norm = delta * torch.rsqrt(
+            delta.square().mean(-1, keepdim=True) + self.eps
+        )
+        u = self.down_proj(
+            torch.cat((z_norm, delta_norm), dim=-1).to(self.down_proj.weight.dtype)
+        )
         forget = self.forget_proj(u).float().tanh()
         gain = self.gain_proj(u).float().tanh()
         return ((1.0 - forget) * z + gain * delta).to(anchor.dtype)

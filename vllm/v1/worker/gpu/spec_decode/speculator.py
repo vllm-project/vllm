@@ -86,9 +86,6 @@ class BaseSpeculator(ABC):
 
     num_query_per_req: int = 1
     supports_mm_inputs: bool = False
-    # Replicated samplers whose decisions can differ across tensor-parallel
-    # ranks can opt in to sharing rank zero's decisions.
-    requires_tp_rank_sync: ClassVar[bool] = False
     # Draft logits for probabilistic rejection sampling, or None for
     # greedy-draft verification and for speculators without a draft model.
     draft_logits: DraftLogitsCache | None = None
@@ -171,6 +168,8 @@ class BaseSpeculator(ABC):
 
 
 class DraftModelSpeculator(BaseSpeculator):
+    # Replicated samplers can opt in to sharing rank zero's decisions.
+    requires_tp_rank_sync: ClassVar[bool] = False
     # Draft prefill runs on the target's batch, so it can reuse the target
     # forward's attention metadata. Otherwise the drafter rebuilds it.
     can_reuse_target_attn_metadata: bool = True

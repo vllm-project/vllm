@@ -26,7 +26,7 @@ def _export_dimension(key: str, value: object, conv: dict[str, Any]) -> int:
 
 
 class DSparkConvSpeculatorConfig(DSparkSpeculatorConfig):
-    speculator_class: ClassVar[str] = (
+    speculator_class = (
         "vllm.v1.worker.gpu.spec_decode.dspark.conv_speculator.DSparkConvSpeculator"
     )
     supported_options: ClassVar[frozenset[str]] = frozenset()

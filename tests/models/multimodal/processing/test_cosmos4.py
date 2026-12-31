@@ -170,23 +170,32 @@ def test_preselected_video_rejects_sparse_frames(checkpoint: Path) -> None:
         )
 
 
-@pytest.mark.parametrize(("seconds", "sampling_rate"), [(3.0, 16000), (7.3, 16000), (2.5, 44100)])
+@pytest.mark.parametrize(
+    ("seconds", "sampling_rate"), [(3.0, 16000), (7.3, 16000), (2.5, 44100)]
+)
 def test_audio_has_13_tokens_per_second(
     checkpoint: Path, seconds: float, sampling_rate: int
 ) -> None:
     processor = _processor(checkpoint, audio=1)
     start, pad, end = _ids(processor, *AUDIO_TOKENS)
     samples = np.zeros(round(seconds * sampling_rate), dtype=np.float32)
-    ids = _process(processor, AUDIO_PROMPT, {"audio": [(samples, sampling_rate)]})
+    items = processor.info.parse_mm_data({"audio": [(samples, sampling_rate)]})
+    processed = processor(AUDIO_PROMPT, mm_items=items)
     mel_frames = round(seconds * 16000) // media_policy.AUDIO_HOP_LENGTH
     expected = media_policy.audio_token_length(mel_frames)
-    assert ids == [start] + [pad] * expected + [end]
+    assert list(processed["prompt_token_ids"]) == [start] + [pad] * expected + [end]
     assert expected == pytest.approx(13 * seconds, abs=1)
+    data = processed["mm_kwargs"].get_data(device="meta")
+    assert data["audio_features"].is_meta
+    assert data["audio_feature_lengths"].tolist() == [mel_frames]
+    assert data["audio_token_lengths"].tolist() == [expected]
 
 
 def test_image_video_and_audio_keep_their_order(checkpoint: Path) -> None:
     processor = _processor(checkpoint, image=1, video=1, audio=1)
-    image_pad, video_pad, audio_pad = _ids(processor, "<|image_pad|>", "<|video_pad|>", AUDIO_TOKENS[1])
+    image_pad, video_pad, audio_pad = _ids(
+        processor, "<|image_pad|>", "<|video_pad|>", AUDIO_TOKENS[1]
+    )
     ids = _process(
         processor,
         "A" + IMAGE_PROMPT + "B" + VIDEO_PROMPT + AUDIO_PROMPT + "C",
@@ -201,4 +210,6 @@ def test_image_video_and_audio_keep_their_order(checkpoint: Path) -> None:
     # The loader supplied 16 frames without requesting a second sampling pass.
     assert ids.count(video_pad) == 8 * 64
     last = lambda token: len(ids) - 1 - ids[::-1].index(token)
-    assert last(image_pad) < ids.index(video_pad) < last(video_pad) < ids.index(audio_pad)
+    assert (
+        last(image_pad) < ids.index(video_pad) < last(video_pad) < ids.index(audio_pad)
+    )

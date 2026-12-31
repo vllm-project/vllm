@@ -27,7 +27,9 @@ HEAD, TEXT, TAIL = [1, 2], [7, 8, 9], [3]
 
 
 def _inv_freq(head_dim: int, theta: float) -> torch.Tensor:
-    return 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
+    return 1.0 / (
+        theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)
+    )
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])
@@ -47,14 +49,17 @@ def test_equal_axes_reduce_to_text_angles() -> None:
     )
 
 
-def test_axis_ownership_of_frequency_slots() -> None:
+@pytest.mark.parametrize("section", [(24, 20, 20), (32, 13, 19)])
+def test_axis_ownership_of_frequency_slots(section: tuple[int, int, int]) -> None:
     # Temporal 1, height 2, width 3 everywhere: the angle of a slot divided by
     # its inverse frequency names the axis that owns it.
     positions = torch.tensor([[1] * 4, [2] * 4, [3] * 4])
-    owner = (rotary_angles(positions, 128, 10000.0) / _inv_freq(128, 10000.0)).round()
+    owner = (
+        rotary_angles(positions, 128, 10000.0, section) / _inv_freq(128, 10000.0)
+    ).round()
     expected = torch.ones(64)
-    expected[1:60:3] = 2  # height: slots 1, 4, ... below 3 * 20
-    expected[2:60:3] = 3  # width: slots 2, 5, ... below 3 * 20
+    expected[1 : 3 * section[1] : 3] = 2
+    expected[2 : 3 * section[2] : 3] = 3
     assert torch.equal(owner, expected.expand(4, -1))
 
 
@@ -73,7 +78,9 @@ def _image(height: int, width: int) -> list[int]:
 def _video(patches: int, height: int, width: int) -> list[int]:
     tokens: list[int] = []
     for index in range(patches):  # "<t seconds>" then one block per patch
-        tokens += [27, 100 + index, 6486, 29, START] + [VIDEO] * (height * width) + [END]
+        tokens += (
+            [27, 100 + index, 6486, 29, START] + [VIDEO] * (height * width) + [END]
+        )
     return tokens
 
 
@@ -90,7 +97,9 @@ def _reference_positions(
         if ids[index] in (IMAGE, VIDEO):
             height, width = next(grid_iter)
             for offset in range(height * width):
-                rows.append((position, position + offset // width, position + offset % width))
+                rows.append(
+                    (position, position + offset // width, position + offset % width)
+                )
             position += max(height, width)
             index += height * width
         else:
@@ -159,7 +168,9 @@ def test_stray_pads_outside_media_are_text() -> None:
     positions, delta = mrope_positions(
         ids, [(4, 2)], (IMAGE, VIDEO), spans=[(start, start + 8)]
     )
-    clean = [9 if index in (1, len(ids) - 2) else token for index, token in enumerate(ids)]
+    clean = [
+        9 if index in (1, len(ids) - 2) else token for index, token in enumerate(ids)
+    ]
     reference, reference_delta = mrope_positions(clean, [(4, 2)], (IMAGE, VIDEO))
     assert np.array_equal(positions, reference) and delta == reference_delta
 
@@ -192,7 +203,9 @@ def test_audio_token_length() -> None:
 
     # A clip is encoded in chunks of 100 mel frames (one second) of 13 tokens.
     for frames in list(range(1, 400)) + [1000, 6000, 30000, 126000]:
-        expected = (frames // 100) * 13 + (conv_stack(frames % 100) if frames % 100 else 0)
+        expected = (frames // 100) * 13 + (
+            conv_stack(frames % 100) if frames % 100 else 0
+        )
         assert media_policy.audio_token_length(frames) == expected
     assert media_policy.audio_token_length(100) == 13
     assert media_policy.audio_token_ceiling(1260) == 16380
@@ -226,7 +239,9 @@ def test_video_with_audio_track_equals_video_followed_by_audio_part() -> None:
         (HEAD + IMAGE_PART + AUDIO_PART + TAIL, 1),
     ],
 )
-def test_prompt_with_all_audio_blocks_is_unchanged(prompt: list[int], audio_count: int) -> None:
+def test_prompt_with_all_audio_blocks_is_unchanged(
+    prompt: list[int], audio_count: int
+) -> None:
     snapshot = list(prompt)
     assert _add(prompt, audio_count) == snapshot
     assert prompt == snapshot  # the input is not modified
@@ -236,9 +251,17 @@ def test_prompt_with_all_audio_blocks_is_unchanged(prompt: list[int], audio_coun
     ("prompt", "audio_count", "expected"),
     [
         # An explicit audio part after the video: items are [track, part].
-        (VIDEO_PART + AUDIO_PART + TEXT, 2, VIDEO_PART + AUDIO_PART + AUDIO_PART + TEXT),
+        (
+            VIDEO_PART + AUDIO_PART + TEXT,
+            2,
+            VIDEO_PART + AUDIO_PART + AUDIO_PART + TEXT,
+        ),
         # An explicit audio part before the video: items are [part, track].
-        (AUDIO_PART + TEXT + VIDEO_PART, 2, AUDIO_PART + TEXT + VIDEO_PART + AUDIO_PART),
+        (
+            AUDIO_PART + TEXT + VIDEO_PART,
+            2,
+            AUDIO_PART + TEXT + VIDEO_PART + AUDIO_PART,
+        ),
         # Two videos with an image between them; the image is left alone.
         (
             VIDEO_PART + IMAGE_PART + VIDEO_PART + TEXT,
@@ -311,5 +334,7 @@ def test_vlm_config_builds_its_parts_and_names_the_mrope_sections() -> None:
     assert config.cosmos_audio is None
     # vLLM passes 3-row positions to a model whose config names these sections.
     assert config.mrope_section == [24, 20, 20]
-    custom = Cosmos4Config(text_config={"rope_scaling": {"mrope_section": [32, 16, 16]}})
+    custom = Cosmos4Config(
+        text_config={"rope_parameters": {"mrope_section": [32, 16, 16]}}
+    )
     assert custom.mrope_section == [32, 16, 16]

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -14,9 +16,17 @@ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
 )
 
 
+@contextmanager
+def _edit_config(checkpoint: Path) -> Iterator[dict[str, Any]]:
+    path = checkpoint / "config.json"
+    config = json.loads(path.read_text())
+    yield config
+    path.write_text(json.dumps(config))
+
+
 def _spec(
     target: Path,
-    draft: Path,
+    draft: Path | None = None,
     *,
     parallel: ParallelConfig | None = None,
     **options: Any,
@@ -27,7 +37,7 @@ def _spec(
             model=str(target), skip_tokenizer_init=True, dtype="bfloat16"
         ),
         target_parallel_config=parallel or ParallelConfig(),
-        model=str(draft),
+        model=str(draft) if draft is not None else None,
         draft_sample_method="probabilistic",
         rejection_sample_method="standard",
         **options,
@@ -61,18 +71,35 @@ def test_dspec_resolves_exported_layer_ids_once(
             "vision_config": {"deepstack_visual_indexes": []},
         }
     target_file.write_text(json.dumps(target_cfg))
-    draft_file = draft / "config.json"
-    draft_cfg = json.loads(draft_file.read_text())
-    draft_cfg["num_target_layers"] = depth
-    draft_cfg["dflash_config"]["target_layer_ids"] = target_ids
-    draft_file.write_text(json.dumps(draft_cfg))
+    with _edit_config(draft) as cfg:
+        cfg["num_target_layers"] = depth
+        cfg["dflash_config"]["target_layer_ids"] = target_ids
 
-    spec = _spec(
-        target, draft, enable_adaptive_verification=True, num_speculative_tokens=8
-    )
+    bundled = draft.rename(target / "dspec")
+    spec = _spec(target, enable_adaptive_verification=True, num_speculative_tokens=8)
+    assert spec.draft_model_config.model == str(bundled)
     assert get_eagle3_aux_layers_from_config(spec) == expected
     assert spec.speculator_config.num_lookahead_tokens == 8
     assert spec.uses_aux_hidden_states
+
+
+@pytest.mark.parametrize("method", ["dspec", "dspark"])
+def test_dspec_method_loads_bundled_draft(tmp_path: Path, method: str) -> None:
+    target, draft = write_dspec_configs(tmp_path)
+    bundled = draft.rename(target / "dspec")
+    spec = _spec(target, method=method)
+    assert spec.method == "dspark"
+    assert spec.draft_model_config.model == str(bundled)
+    assert spec.num_speculative_tokens == 8
+
+
+def test_dspec_missing_bundle_requires_explicit_draft(tmp_path: Path) -> None:
+    target, draft = write_dspec_configs(tmp_path)
+    draft = draft.rename(target / "dspark")
+    with pytest.raises(ValueError, match=r"dspec/.*speculative_config.model"):
+        _spec(target)
+    assert _spec(target, subfolder="dspark").draft_model_config.model == str(draft)
+    assert _spec(target, draft).draft_model_config.model == str(draft)
 
 
 @pytest.mark.parametrize("draft_tp", [1, 2])
@@ -82,10 +109,8 @@ def test_dspec_rejects_batch_sharded_verification(
     # Qwen3 implements compute_logits_local, so the runner would otherwise
     # verify rank zero's proposals using each request owner's draft logits.
     target, draft = write_dspec_configs(tmp_path)
-    target_file = target / "config.json"
-    cfg = json.loads(target_file.read_text())
-    cfg.update(model_type="qwen3", architectures=["Qwen3ForCausalLM"])
-    target_file.write_text(json.dumps(cfg))
+    with _edit_config(target) as cfg:
+        cfg.update(model_type="qwen3", architectures=["Qwen3ForCausalLM"])
     parallel = ParallelConfig(
         tensor_parallel_size=2,
         distributed_executor_backend="mp",
@@ -104,14 +129,12 @@ def test_dspec_defaults_to_all_prediction_slots(
     tmp_path: Path, anchor: bool, location: str, method: str | None
 ) -> None:
     target, draft = write_dspec_configs(tmp_path)
-    path = draft / "config.json"
-    cfg = json.loads(path.read_text())
-    cfg["sample_from_anchor"] = anchor
-    if location == "nested":
-        del cfg["block_size"]
-    elif location == "top":
-        del cfg["dflash_config"]["block_size"]
-    path.write_text(json.dumps(cfg))
+    with _edit_config(draft) as cfg:
+        cfg["sample_from_anchor"] = anchor
+        if location == "nested":
+            del cfg["block_size"]
+        elif location == "top":
+            del cfg["dflash_config"]["block_size"]
     spec = _spec(target, draft, method=method)
     assert spec.num_speculative_tokens == (8 if anchor else 7)
     assert spec.speculator_config.num_lookahead_tokens == 8
@@ -119,27 +142,23 @@ def test_dspec_defaults_to_all_prediction_slots(
 
 def test_dspec_fill_in_explicit_width_reserves_anchor(tmp_path: Path) -> None:
     target, draft = write_dspec_configs(tmp_path)
-    path = draft / "config.json"
-    cfg = json.loads(path.read_text())
-    cfg["sample_from_anchor"] = False
-    path.write_text(json.dumps(cfg))
+    with _edit_config(draft) as cfg:
+        cfg["sample_from_anchor"] = False
     spec = _spec(target, draft, num_speculative_tokens=4)
     assert spec.speculator_config.num_lookahead_tokens == 5
     with pytest.raises(ValueError, match="block_size"):
         _spec(target, draft, num_speculative_tokens=8)
-    cfg["block_size"] = cfg["dflash_config"]["block_size"] = 1
-    path.write_text(json.dumps(cfg))
+    with _edit_config(draft) as cfg:
+        cfg["block_size"] = cfg["dflash_config"]["block_size"] = 1
     with pytest.raises(ValueError, match="block_size"):
         _spec(target, draft)
 
 
 def test_dspec_accepts_matching_eagle_layers_and_null_mlp(tmp_path: Path) -> None:
     target, draft = write_dspec_configs(tmp_path)
-    path = draft / "config.json"
-    cfg = json.loads(path.read_text())
-    cfg["eagle_aux_hidden_state_layer_ids"] = [1, 2]
-    cfg["dflash_config"]["markov_hidden_mlp"] = None
-    path.write_text(json.dumps(cfg))
+    with _edit_config(draft) as cfg:
+        cfg["eagle_aux_hidden_state_layer_ids"] = [1, 2]
+        cfg["dflash_config"]["markov_hidden_mlp"] = None
     spec = _spec(target, draft)
     assert get_eagle3_aux_layers_from_config(spec) == (1, 2)
 
@@ -149,15 +168,11 @@ def test_dspec_rejects_eagle_layer_override(
     tmp_path: Path, eagle_ids: list[int]
 ) -> None:
     target, draft = write_dspec_configs(tmp_path)
-    target_file = target / "config.json"
-    target_cfg = json.loads(target_file.read_text())
-    target_cfg["num_hidden_layers"] = 3
-    target_file.write_text(json.dumps(target_cfg))
-    path = draft / "config.json"
-    cfg = json.loads(path.read_text())
-    cfg["num_target_layers"] = 3
-    cfg["eagle_aux_hidden_state_layer_ids"] = eagle_ids
-    path.write_text(json.dumps(cfg))
+    with _edit_config(target) as target_cfg:
+        target_cfg["num_hidden_layers"] = 3
+    with _edit_config(draft) as cfg:
+        cfg["num_target_layers"] = 3
+        cfg["eagle_aux_hidden_state_layer_ids"] = eagle_ids
     with pytest.raises(ValueError, match="eagle_aux_hidden_state_layer_ids"):
         _spec(target, draft)
 
@@ -168,12 +183,10 @@ def test_dspec_rejects_boolean_dimensions_equal_to_one(
     tmp_path: Path, key: str, nested: bool
 ) -> None:
     target, draft = write_dspec_configs(tmp_path)
-    path = draft / "config.json"
-    cfg = json.loads(path.read_text())
-    cfg[key] = cfg["dflash_config"][key] = 1
-    section = cfg["dflash_config"] if nested else cfg
-    section[key] = True
-    path.write_text(json.dumps(cfg))
+    with _edit_config(draft) as cfg:
+        cfg[key] = cfg["dflash_config"][key] = 1
+        section = cfg["dflash_config"] if nested else cfg
+        section[key] = True
     with pytest.raises(ValueError, match=key):
         _spec(target, draft, num_speculative_tokens=1)
 
@@ -213,10 +226,8 @@ def test_dspec_rejects_incompatible_exports(
     tmp_path: Path, key: str, value: object
 ) -> None:
     target, draft = write_dspec_configs(tmp_path)
-    draft_file = draft / "config.json"
-    config = json.loads(draft_file.read_text())
-    section = config if key in config else config["dflash_config"]
-    section[key] = value
-    draft_file.write_text(json.dumps(config))
+    with _edit_config(draft) as config:
+        section = config if key in config else config["dflash_config"]
+        section[key] = value
     with pytest.raises(ValueError, match=key):
         _spec(target, draft)

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Checkpoint tensor-name prefixes of a Cosmos4 VLM export and the module each one loads into."""
+"""Cosmos4 multimodal checkpoint prefixes."""
 
 # Checkpoint prefix -> prefix inside ``Cosmos4ForConditionalGeneration``.
 CHECKPOINT_PREFIXES: dict[str, str] = {

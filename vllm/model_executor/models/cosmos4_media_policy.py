@@ -7,23 +7,20 @@ import sys
 from collections.abc import Mapping
 from typing import Any
 
+from vllm.model_executor.models.qwen3_omni_moe_thinker import (
+    _get_feat_extract_output_lengths as audio_token_length,
+)
+
 AUDIO_SAMPLING_RATE = 16000
 AUDIO_HOP_LENGTH = 160
 AUDIO_MEL_BINS = 128
 AUDIO_FFT_SIZE = 400
-# Longest clip the frontend takes in one piece, in seconds (``WhisperFeatureExtractor.chunk_length``).
+# Maximum clip length in seconds (`WhisperFeatureExtractor.chunk_length`).
 AUDIO_CHUNK_SECONDS = 300
 
 
-def audio_token_length(feature_length: int) -> int:
-    """Audio tokens of a clip with ``feature_length`` mel frames (13 per 100 frames plus the remainder's share)."""
-    remainder = feature_length % 100
-    feature = (remainder - 1) // 2 + 1
-    return ((feature - 1) // 2 + 1 - 1) // 2 + 1 + (feature_length // 100) * 13
-
-
 def audio_token_ceiling(seconds: int) -> int:
-    """Audio tokens of a clip ``seconds`` long, the longest the server decodes."""
+    """Count audio tokens for a clip `seconds` long, the server's limit."""
     return audio_token_length(seconds * AUDIO_SAMPLING_RATE // AUDIO_HOP_LENGTH)
 
 

@@ -3,7 +3,7 @@
 """Tiny Cosmos4 vision-language and DSpec checkpoint directories for tests.
 
 No Cosmos4 checkpoint is public yet, so the tests build a local one: a small
-``cosmos4`` config with the vision tower and the audio branch, and the
+`cosmos4` config with the vision tower and the audio branch, and the
 tokenizer and processor settings of Qwen3-VL (which Cosmos4 uses) with the three
 audio tokens and an audio branch in the chat template added. The VLM holds no
 weights: the tests need the configuration and the processor only, or initialize

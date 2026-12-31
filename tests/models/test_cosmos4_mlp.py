@@ -1,16 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-from vllm.config import VllmConfig, set_current_vllm_config
+from tests.config_utils import create_test_model_config
+from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
 from vllm.engine.arg_utils import EngineArgs
 from vllm.forward_context import set_forward_context
+from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.model_loader.reload.layerwise import (
     get_layerwise_info,
@@ -28,7 +31,7 @@ def _cosmos4_config(
     tmp_path: Path,
     *,
     fp8: bool = False,
-    loop: bool = False,
+    loop_passes: int = 0,
     moe: bool = False,
     head_dtype: str | None = None,
 ) -> VllmConfig:
@@ -37,13 +40,14 @@ def _cosmos4_config(
         vocab_size=256,
         hidden_size=128,
         intermediate_size=128,
-        num_hidden_layers=3 if loop else 1,
-        mlp_only_layers=[0, 1, 2] if loop else [0],
+        num_hidden_layers=3 if loop_passes else 1,
+        mlp_only_layers=[0, 1, 2] if loop_passes else [0],
         num_attention_heads=2,
         num_key_value_heads=1,
         head_dim=64,
         use_attention_sinks=False,
-        loop_enabled=loop,
+        loop_enabled=bool(loop_passes),
+        loop_num_passes=loop_passes or 2,
         loop_core_start=1,
         loop_core_end=2,
     )
@@ -69,6 +73,16 @@ def _cosmos4_config(
     ).create_engine_config()
 
 
+@contextmanager
+def _model(config: VllmConfig) -> Iterator[Cosmos4ForCausalLM]:
+    with (
+        set_current_vllm_config(config),
+        set_default_torch_dtype(config.model_config.dtype),
+        torch.device(config.device_config.device_type),
+    ):
+        yield Cosmos4ForCausalLM(vllm_config=config)
+
+
 @pytest.mark.parametrize("packed", [False, True])
 @torch.no_grad()
 def test_cosmos4_buffers_all_experts_for_online_quantization(
@@ -86,12 +100,7 @@ def test_cosmos4_buffers_all_experts_for_online_quantization(
     else:
         weights.extend([(f"{prefix}.gate_proj", gate), (f"{prefix}.up_proj", up)])
 
-    with (
-        set_current_vllm_config(config),
-        set_default_torch_dtype(torch.bfloat16),
-        torch.device(config.device_config.device_type),
-    ):
-        model = Cosmos4ForCausalLM(vllm_config=config)
+    with _model(config) as model:
         experts = model.get_submodule(f"{prefix}.routed_experts")
         # Use the same meta parameters and loaders as online quantization.
         # Defer packing so we can inspect the shards on any backend.
@@ -114,12 +123,7 @@ def test_cosmos4_buffers_all_experts_for_online_quantization(
 @torch.inference_mode()
 def test_cosmos4_mlp_checkpoint_matches_split_swiglu(tmp_path, dist_init, packed):
     config = _cosmos4_config(tmp_path)
-    with (
-        set_current_vllm_config(config),
-        set_default_torch_dtype(torch.bfloat16),
-        torch.device("cuda"),
-    ):
-        model = Cosmos4ForCausalLM(vllm_config=config)
+    with _model(config) as model:
         prefix = "model.layers.0.mlp"
         down = torch.eye(128, dtype=torch.bfloat16)
         gate = down.roll(1, dims=0)
@@ -135,6 +139,7 @@ def test_cosmos4_mlp_checkpoint_matches_split_swiglu(tmp_path, dist_init, packed
             f"{prefix}.down_proj.weight",
             f"{prefix}.gate_up_proj.weight",
         }
+        process_weights_after_loading(model, config.model_config, down.device)
         x = torch.linspace(-2, 2, 384, dtype=torch.bfloat16).reshape(3, 128)
         product = F.silu(F.linear(x, gate).float()) * F.linear(x, up).float()
         expected = F.linear(product.to(x.dtype), down)
@@ -145,12 +150,7 @@ def test_cosmos4_mlp_checkpoint_matches_split_swiglu(tmp_path, dist_init, packed
 @torch.inference_mode()
 def test_cosmos4_fused_qkv_scales(tmp_path: Path, dist_init: None) -> None:
     config = _cosmos4_config(tmp_path, fp8=True)
-    with (
-        set_current_vllm_config(config),
-        set_default_torch_dtype(torch.bfloat16),
-        torch.device("cuda"),
-    ):
-        model = Cosmos4ForCausalLM(vllm_config=config)
+    with _model(config) as model:
         prefix = "model.layers.0.self_attn.qkv_proj"
         scales = {"weight_scale": 0.125, "input_scale": 0.25}
         model.load_weights(
@@ -166,21 +166,17 @@ def test_cosmos4_fused_qkv_scales(tmp_path: Path, dist_init: None) -> None:
 @torch.inference_mode()
 def test_cosmos4_logits_match_dense_projection(tmp_path, dist_init, head_dtype):
     config = _cosmos4_config(tmp_path, head_dtype=head_dtype)
-    with (
-        set_current_vllm_config(config),
-        set_default_torch_dtype(torch.bfloat16),
-        torch.device("cuda"),
-    ):
-        model = Cosmos4ForCausalLM(vllm_config=config)
-        generator = torch.Generator(device="cuda").manual_seed(0)
+    with _model(config) as model:
+        generator = torch.Generator(device=model.lm_head.weight.device).manual_seed(0)
         weight = torch.randn(256, 128, generator=generator)
         x = torch.randn(3, 128, generator=generator)
         model.load_weights([("lm_head.weight", weight)])
-        expected = (
-            torch.mm(x, weight.T, out_dtype=torch.float32)
-            if head_dtype is None
-            else F.linear(x, weight)
-        )
+        if head_dtype == "model":
+            expected = F.linear(x, weight)
+        elif x.is_cpu:
+            expected = F.linear(x.float(), weight.float())
+        else:
+            expected = torch.mm(x, weight.T, out_dtype=torch.float32)
         torch.testing.assert_close(model.compute_logits(x), expected, rtol=0, atol=0)
 
 
@@ -190,7 +186,7 @@ def test_cosmos4_logits_match_dense_projection(tmp_path, dist_init, head_dtype):
     [(48, 2048, 32), (94, 4096, 64)],
     ids=["super", "ultra"],
 )
-def test_cosmos4_head_default(tmp_path, multimodal, layers, width, heads):
+def test_cosmos4_head_default(multimodal, layers, width, heads):
     config = {
         "model_type": "cosmos4_text",
         "architectures": ["Cosmos4ForCausalLM"],
@@ -204,9 +200,9 @@ def test_cosmos4_head_default(tmp_path, multimodal, layers, width, heads):
             "architectures": ["Cosmos4ForConditionalGeneration"],
             "text_config": config,
         }
-    (tmp_path / "config.json").write_text(json.dumps(config))
-    args = EngineArgs(model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True)
-    assert args.create_engine_config().model_config.head_dtype == torch.float32
+    assert (
+        create_test_model_config(config, dtype="bfloat16").head_dtype == torch.float32
+    )
 
 
 @pytest.mark.parametrize("merged", [False, True])
@@ -216,12 +212,7 @@ def test_cosmos4_aux_states_precede_final_norm(
 ) -> None:
     config = _cosmos4_config(tmp_path)
     device = torch.device(config.device_config.device_type)
-    with (
-        set_current_vllm_config(config),
-        set_default_torch_dtype(torch.bfloat16),
-        device,
-    ):
-        model = Cosmos4ForCausalLM(vllm_config=config)
+    with _model(config) as model:
         for param in model.parameters():
             if param.ndim == 2:
                 param.fill_(1 / 64)
@@ -255,6 +246,8 @@ def test_cosmos4_aux_states_precede_final_norm(
             final, aux = model(**args)
         assert len(aux) == 2
         assert torch.equal(aux[0], embeds)
+        if merged:
+            assert aux[0] is embeds
         assert aux[1] is norm_states[1][0]
         assert plain is norm_states[0][1]
         assert final is norm_states[1][1]
@@ -268,12 +261,7 @@ def test_cosmos4_drafter_shares_full_vocab_logits(
     tmp_path: Path, dist_init: None, head_dtype: str | None
 ) -> None:
     config = _cosmos4_config(tmp_path, head_dtype=head_dtype)
-    with (
-        set_current_vllm_config(config),
-        set_default_torch_dtype(torch.bfloat16),
-        torch.device(config.device_config.device_type),
-    ):
-        model = Cosmos4ForCausalLM(vllm_config=config)
+    with _model(config) as model:
         weight = torch.eye(256, 128).flip(0)
         model.load_weights([("lm_head.weight", weight)])
         hidden = torch.eye(128)[:3]
@@ -291,13 +279,19 @@ def test_cosmos4_drafter_shares_full_vocab_logits(
         assert torch.equal(processor.get_top_tokens(head, hidden), expected.argmax(-1))
 
 
+@pytest.mark.parametrize("passes", [2, 3])
+def test_cosmos4_loop_uses_separate_kv_caches(
+    tmp_path: Path, dist_init: None, passes: int
+) -> None:
+    config = _cosmos4_config(tmp_path, loop_passes=passes)
+    with _model(config):
+        prefix = "model.layers.1.self_attn"
+        assert set(get_layers_from_vllm_config(config, Attention)) == {
+            f"model.layers.{idx}.self_attn.attn" for idx in range(3)
+        } | {f"{prefix}.loop_pass{i}.attn" for i in range(1, passes)}
+
+
 def test_cosmos4_loop_rejects_aux_states(tmp_path: Path, dist_init: None) -> None:
-    config = _cosmos4_config(tmp_path, loop=True)
-    with (
-        set_current_vllm_config(config),
-        set_default_torch_dtype(torch.bfloat16),
-        torch.device(config.device_config.device_type),
-    ):
-        model = Cosmos4ForCausalLM(vllm_config=config)
-        with pytest.raises(ValueError, match="loop"):
-            model.set_aux_hidden_state_layers((1,))
+    config = _cosmos4_config(tmp_path, loop_passes=2)
+    with _model(config) as model, pytest.raises(ValueError, match="loop"):
+        model.set_aux_hidden_state_layers((1,))

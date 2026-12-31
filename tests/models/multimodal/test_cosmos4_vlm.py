@@ -8,9 +8,10 @@ from pathlib import Path
 import pytest
 import torch
 
-from vllm.config import set_current_vllm_config
+from vllm.config import LoadConfig, set_current_vllm_config
 from vllm.engine.arg_utils import EngineArgs
-from vllm.model_executor.models import cosmos4_media_policy as media_policy
+from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
+from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.models.cosmos4_vlm import Cosmos4ForConditionalGeneration
 from vllm.model_executor.models.cosmos4_weight_map import CHECKPOINT_PREFIXES
 from vllm.multimodal.inputs import (
@@ -23,6 +24,8 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 
 from ..cosmos4_utils import AUDIO_D_MODEL, HIDDEN_SIZE, make_cosmos4_vlm_checkpoint
 
+pytestmark = pytest.mark.core_model
+
 
 def _build(checkpoint: Path) -> Cosmos4ForConditionalGeneration:
     config = EngineArgs(
@@ -31,7 +34,7 @@ def _build(checkpoint: Path) -> Cosmos4ForConditionalGeneration:
     with (
         set_current_vllm_config(config),
         set_default_torch_dtype(torch.bfloat16),
-        torch.device("cuda"),
+        torch.device(config.device_config.device_type),
     ):
         return Cosmos4ForConditionalGeneration(vllm_config=config)
 
@@ -48,7 +51,7 @@ def model(checkpoint: Path, dist_init) -> Cosmos4ForConditionalGeneration:
 
 def _to_checkpoint_name(name: str) -> str:
     """The name a parameter has in a checkpoint: the split text layout and the
-    prefixes of ``CHECKPOINT_PREFIXES``."""
+    prefixes of `CHECKPOINT_PREFIXES`."""
     for checkpoint_prefix, model_prefix in CHECKPOINT_PREFIXES.items():
         if name.startswith(model_prefix):
             name = checkpoint_prefix + name[len(model_prefix) :]
@@ -64,7 +67,9 @@ def test_model_has_the_vision_audio_and_language_parts(model) -> None:
     assert model.audio_projector.linear_fc1.in_features == AUDIO_D_MODEL
     assert model.audio_projector.linear_fc2.out_features == HIDDEN_SIZE
     mapping = model.get_mm_mapping()
-    assert "audio_projector" in mapping.connector and "audio_tower." in mapping.tower_model
+    assert (
+        "audio_projector" in mapping.connector and "audio_tower." in mapping.tower_model
+    )
 
 
 def test_config_without_audio_builds_no_audio_branch(tmp_path: Path, dist_init) -> None:
@@ -97,22 +102,28 @@ def test_weights_load_under_their_checkpoint_names(model) -> None:
 
 @torch.inference_mode()
 def test_audio_clips_embed_to_13_tokens_per_second(model) -> None:
-    lengths = [300, 730, 57]  # mel frames of three clips (100 per second)
+    tower = model.audio_tower
+    DummyModelLoader(LoadConfig(load_format="dummy")).load_weights(
+        tower, model.model_config
+    )
+    process_weights_after_loading(tower, model.model_config, tower.device)
+    lengths = torch.tensor([300, 730, 57])
     generator = torch.Generator().manual_seed(0)
     features = [torch.randn(length, 128, generator=generator) for length in lengths]
     embeddings = model.embed_multimodal(
-        audio_features=features, audio_feature_lengths=torch.tensor(lengths)
+        audio_features=features,
+        audio_feature_lengths=lengths,
+        audio_token_lengths=torch.tensor([39, 95, 8]),
     )
-    assert [e.shape for e in embeddings] == [
-        (media_policy.audio_token_length(length), HIDDEN_SIZE) for length in lengths
-    ]
-    assert embeddings[0].shape[0] == 39
+    assert [e.shape for e in embeddings] == [(n, HIDDEN_SIZE) for n in (39, 95, 8)]
     assert all(torch.isfinite(e.float()).all() for e in embeddings)
     # A clip's embedding does not depend on the clips it is batched with.
     alone = model.embed_multimodal(
-        audio_features=features[1:2], audio_feature_lengths=torch.tensor(lengths[1:2])
+        audio_features=features[1:2], audio_feature_lengths=lengths[1:2]
     )
-    torch.testing.assert_close(alone[0].float(), embeddings[1].float(), atol=0.05, rtol=0)
+    torch.testing.assert_close(
+        alone[0].float(), embeddings[1].float(), atol=0.05, rtol=0
+    )
 
 
 def _feature(modality: str, offset: int, frames: int, height: int, width: int):
@@ -121,16 +132,24 @@ def _feature(modality: str, offset: int, frames: int, height: int, width: int):
         data=MultiModalKwargsItem({f"{modality}_grid_thw": grid}),
         modality=modality,
         identifier=f"{modality}-{offset}",
-        mm_position=PlaceholderRange(offset=offset, length=frames * (height * width // 4 + 2)),
+        mm_position=PlaceholderRange(
+            offset=offset, length=frames * (height * width // 4 + 2)
+        ),
     )
 
 
 def test_mrope_positions_of_a_prompt_with_an_image(model) -> None:
     config = model.config
-    start, pad, end = config.vision_start_token_id, config.image_token_id, config.vision_end_token_id
+    start, pad, end = (
+        config.vision_start_token_id,
+        config.image_token_id,
+        config.vision_end_token_id,
+    )
     # An image patch grid of 8 x 12 is a merged grid of 4 x 6.
     tokens = [1, 2, start] + [pad] * 24 + [end, 3]
-    positions, delta = model.get_mrope_input_positions(tokens, [_feature("image", 2, 1, 8, 12)])
+    positions, delta = model.get_mrope_input_positions(
+        tokens, [_feature("image", 2, 1, 8, 12)]
+    )
     assert positions.shape == (3, len(tokens))
     assert positions[:, :3].tolist() == [[0, 1, 2]] * 3
     block = positions[:, 3:27]

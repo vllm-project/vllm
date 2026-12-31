@@ -712,13 +712,10 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
                 sequence_lengths,
             )
 
-        # Apply output layers
-        hidden_states = self.ln_post(hidden_states)
-        hidden_states = self.proj1(hidden_states)
-        hidden_states = self.act(hidden_states)
-        hidden_states = self.proj2(hidden_states)
+        return self.project_output(self.ln_post(hidden_states))
 
-        return hidden_states
+    def project_output(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.proj2(self.act(self.proj1(hidden_states)))
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)

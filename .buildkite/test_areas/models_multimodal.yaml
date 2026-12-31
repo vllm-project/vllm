@@ -111,6 +111,7 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/models/multimodal
+  - tests/models/cosmos4_utils.py
   working_dir: "/vllm-workspace/"
   commands:
     - >-
@@ -150,6 +151,7 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/models/multimodal
+  - tests/models/cosmos4_utils.py
   - tests/models/registry.py
   device: cpu-medium
   working_dir: "/vllm-workspace/"

@@ -24,13 +24,8 @@ def _run_sync(rank: int, rendezvous: str, use_cuda: bool) -> None:
             torch.accelerator.set_device_index(rank)
             comm = PyNcclCommunicator(dist.group.WORLD, device=device)
             assert not comm.disabled
-        sync = SpecDecodeTPSync(
-            dist.group.WORLD,
-            max_num_reqs=4,
-            num_speculative_steps=2,
-            device=device,
-            pynccl_comm=comm,
-        )
+        confidence = torch.empty(4, 2, device=device)
+        sync = SpecDecodeTPSync(dist.group.WORLD, confidence, pynccl_comm=comm)
         # An empty step between sampling and verification must leave all
         # ranks ready to reuse the buffer for the next nonempty batch.
         for width, n in [(1, 3), (3, 0), (3, 2)]:
@@ -50,9 +45,9 @@ def _run_sync(rank: int, rendezvous: str, use_cuda: bool) -> None:
 
             expected = torch.arange(n * 2, device=device).view(n, 2)
             drafts = expected + rank
-            confidence = torch.full((4, 2), 0.25 + 0.5 * rank, device=device)
+            confidence.fill_(0.25 + 0.5 * rank)
             adaptive = width == 3
-            sync.broadcast_drafts(drafts, confidence if adaptive else None)
+            sync.broadcast_drafts(drafts, adaptive=adaptive)
             assert torch.equal(drafts, expected)
             # Only active slots participate in adaptive verification.
             if adaptive:
