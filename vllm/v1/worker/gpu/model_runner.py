@@ -910,8 +910,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
         if self.speculator is not None:
             # After set_attn, so the speculator can size its cudagraph mode
-            # to its own attention support.
-            self.speculator.init_cudagraph_manager(cudagraph_mode)
+            # to its own attention support. A full draft graph cannot hold the
+            # PCP sparse indexer, so the draft runs eagerly on PCP (prefill)
+            # instances.
+            draft_cudagraph_mode = cudagraph_mode
+            if self.parallel_config.prefill_context_parallel_size > 1:
+                draft_cudagraph_mode = CUDAGraphMode.NONE
+            self.speculator.init_cudagraph_manager(draft_cudagraph_mode)
 
         allocate_fn: Callable[[int], torch.Tensor] | None = None
         if self.extensible_kv_cache is not None:
@@ -2517,7 +2522,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         num_drafted_tokens_per_req, num_verified_tokens_per_req = (
-            self._get_num_drafted_and_verified(input_batch)
+            self._get_num_drafted_and_verified(input_batch, num_sampled)
         )
         # Start async output copy here so that it can overlap with speculator proposal.
         async_output = AsyncOutput(
@@ -2533,8 +2538,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
         )
 
-        # Collect KV transfer results now; finalize saves after the drafter runs.
-        defer_kv_finalize = self.speculator is not None
+        # Collect KV transfer results now; finalize saves after postprocess
+        # and the drafter run.
+        defer_kv_finalize = (
+            self.speculator is not None or self.model_state.postprocess_writes_kv
+        )
         model_runner_output.kv_connector_output = self.kv_connector.post_forward(
             finished_req_ids, defer_finalize=defer_kv_finalize
         )
@@ -2627,14 +2635,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.finalize_step()
         model_runner_output.ec_connector_output = ec_connector_output
 
-        if self.speculator is not None and self.kv_connector.requires_step_completion:
-            # The output copy was enqueued before the drafter's KV writes.
+        if defer_kv_finalize and self.kv_connector.requires_step_completion:
+            # The output copy was enqueued before postprocess and drafter KV writes.
             async_output.wait_for_stream(self.main_stream)
 
         return self.kv_connector.add_kv_checksums(async_output)
 
     def _get_num_drafted_and_verified(
-        self, input_batch: InputBatch
+        self, input_batch: InputBatch, num_sampled: torch.Tensor
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Drafted and verified draft tokens per request.
 
@@ -2648,11 +2656,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
         # -1 marks a draft slot without a draft token.
         num_drafted = (draft_tokens != -1).sum(dim=-1)
-        if self.draft_early_exit is not None:
-            num_drafted = self.draft_early_exit.clamp_num_drafted(
-                num_drafted, input_batch.idx_mapping
-            )
         num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
+        if self.speculator.num_drafted_per_req is not None:
+            # A slot past the drafts still counts if verification accepted it.
+            num_drafted = torch.minimum(
+                num_drafted,
+                torch.maximum(
+                    self.speculator.num_drafted_per_req[input_batch.idx_mapping],
+                    num_sampled - num_bonus_tokens,
+                ),
+            )
         num_in_forward = input_batch.cu_num_logits.diff() - num_bonus_tokens
         num_verified = torch.minimum(num_in_forward, num_drafted)
         return num_drafted, num_verified
