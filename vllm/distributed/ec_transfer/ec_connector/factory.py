@@ -80,7 +80,7 @@ class ECConnectorFactory:
 
 ECConnectorFactory.register_connector(
     "ECExampleConnector",
-    "vllm.distributed.ec_transfer.ec_connector.example_connector",
+    "vllm.distributed.ec_transfer.ec_connector.example.connector",
     "ECExampleConnector",
 )
 
@@ -98,6 +98,6 @@ ECConnectorFactory.register_connector(
 
 ECConnectorFactory.register_connector(
     "ECMooncakeConnector",
-    "vllm.distributed.ec_transfer.ec_connector.mooncake_ec_connector",
+    "vllm.distributed.ec_transfer.ec_connector.mooncake.connector",
     "ECMooncakeConnector",
 )

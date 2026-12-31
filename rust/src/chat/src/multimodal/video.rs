@@ -102,10 +102,15 @@ impl MultimodalModelInfo {
         // Hand the replacement hook the clip's decoder-side sampling so
         // temporal groups are stamped with the actually-sampled frames'
         // times. A clip whose decoder reported no sampling (`None`)
-        // keeps the spec's per-grid synthetic stamps, and a spec without
-        // a media-aware hook ignores this entirely.
+        // gets synthetic stamps, from its effective rate where the spec
+        // reads it, and a spec without a media-aware hook ignores this
+        // entirely.
         let media = [MediaItemInfo {
             video_sampling: clip.sampling.clone(),
+            video_sample_fps: Some(clip.sample_fps),
+            video_frame_count: Some(
+                clip.rgb_video().map_or(clip.frames.len(), |rgb| rgb.frames.len()),
+            ),
         }];
         let mut clip_replacements = support.spec.prompt_replacements_with_media(
             &self.context,
@@ -253,6 +258,7 @@ fn build_video_item(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -342,11 +348,11 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("malformed video preprocessor config should fail"),
         };
-        assert!(matches!(
+        assert_matches!(
             error,
             Error::Multimodal(message)
                 if message.contains(&format!("failed to parse {}", video_config_path.display()))
-        ));
+        );
     }
 
     #[test]
@@ -378,18 +384,18 @@ mod tests {
         .unwrap();
 
         let primary = &item.data[VIDEO_PRIMARY_KEY];
-        assert!(matches!(
+        assert_matches!(
             &primary.field,
             MmField::Flat(MmFlatField { slices, dim: 0, .. })
                 if matches!(
                     slices.as_slice(),
                     [MmSlice::Slice(SliceSpec { start: Some(0), stop: Some(6), step: None })]
                 )
-        ));
+        );
 
         // Batched metadata drops its singleton batch axis per item.
         let grid = &item.data["video_grid_thw"];
-        assert!(matches!(&grid.field, MmField::Batched(_)));
+        assert_matches!(&grid.field, MmField::Batched(_));
         let MmKwargValue::Tensor(grid_tensor) = grid.data.as_ref().unwrap() else {
             panic!("expected tensor value for video_grid_thw");
         };
@@ -425,7 +431,7 @@ mod tests {
             assert_eq!(seconds.is_some(), sent, "{model_type}");
             assert_eq!(item.data.contains_key("video_second_per_grid"), !sent);
             if let Some(seconds) = seconds {
-                assert!(matches!(&seconds.field, MmField::Batched(field) if field.keep_on_cpu));
+                assert_matches!(&seconds.field, MmField::Batched(field) if field.keep_on_cpu);
                 let Some(MmKwargValue::Tensor(tensor)) = &seconds.data else {
                     panic!("second_per_grid_ts should be a tensor");
                 };
@@ -590,8 +596,11 @@ mod tests {
             .data
             .as_raw_view()
             .unwrap()
-            .chunks_exact(8)
-            .map(|chunk| i64::from_ne_bytes(chunk.try_into().unwrap()))
+            .as_chunks()
+            .0
+            .iter()
+            .copied()
+            .map(i64::from_ne_bytes)
             .collect::<Vec<_>>();
         assert_eq!(indices, [0, 30, 60, 90]);
 

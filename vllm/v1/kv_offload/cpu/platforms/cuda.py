@@ -99,7 +99,18 @@ def swap_blocks_batch(
     Selected only by the CUDA runtime, so the device is CUDA.
     """
     n = src_addrs.numel()
-    if n < min_ops:
+    # Too few descriptors to amortize Triton's launch cost. On the small-copy
+    # path, coalesced runs that reached THRESHOLD_BYTES use DMA. The large-page
+    # path keeps 32-64 KiB batches on Triton and sends larger coalesced runs
+    # to DMA.
+    use_dma = n < min_ops
+    if not use_dma:
+        total_bytes = int(sizes.sum().item())
+        if min_ops == MIN_N:
+            use_dma = total_bytes >= n * THRESHOLD_BYTES
+        else:
+            use_dma = total_bytes > n * MAX_TRITON_PAGE_BYTES
+    if use_dma:
         ops.swap_blocks_batch(
             src_addrs,
             dst_addrs,

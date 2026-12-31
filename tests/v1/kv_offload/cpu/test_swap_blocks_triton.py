@@ -6,7 +6,10 @@ import pytest
 import torch
 
 from vllm.platforms import current_platform
-from vllm.v1.kv_offload.cpu.platforms.cuda import swap_blocks_batch
+from vllm.v1.kv_offload.cpu.platforms.cuda import (
+    MIN_N_LARGE_PAGE,
+    swap_blocks_batch,
+)
 
 
 def _addrs(buffers: list[torch.Tensor]) -> torch.Tensor:
@@ -51,6 +54,7 @@ def test_triton_swap_whole_block_pages(page_bytes: int):
         offsets + dst.data_ptr(),
         sizes_t.clone(),
         bytes_per_chunk=8192,
+        min_ops=MIN_N_LARGE_PAGE,
     )
     torch.accelerator.synchronize()
 
