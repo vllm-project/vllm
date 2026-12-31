@@ -5,9 +5,6 @@ import hashlib
 import json
 from collections.abc import Iterable
 
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
-    canonical_format_id,
-)
 from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadKey,
@@ -116,8 +113,12 @@ class FileMapper:
         ]
         canonical_format = None
         if config.canonical_layout:
-            assert config.kv_cache_layout is not None
-            canonical_format = canonical_format_id(config.kv_cache_layout)
+            if config.canonical_format is None:
+                raise ValueError(
+                    "Canonical format has not been resolved; canonical_layout "
+                    "requires canonical_format in OffloadingConfig."
+                )
+            canonical_format = config.canonical_format
         # The engine sets its KV identity before the KV connectors start.
         assert config.model.kv_identity is not None
         return cls(
