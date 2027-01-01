@@ -109,19 +109,20 @@ def _get_hisparse_worker(runner: VllmRunner) -> HiSparseConnectorWorker:
     reason="HiSparse is not supported on this platform",
 )
 @pytest.mark.parametrize(
-    "with_offloading,attention_backend",
+    "sync_load_budget_bytes,attention_backend",
     [
-        pytest.param(False, None, id="standalone"),
-        pytest.param(True, None, id="offload"),
+        pytest.param(None, None, id="standalone"),
+        pytest.param(0, None, id="offload"),
+        pytest.param(1 << 30, None, id="offload-sync"),
         # Offloading does not touch the attention kernels: FA4 runs standalone.
-        pytest.param(False, "FLASH_ATTN_MLA_SPARSE_FA4", id="standalone-fa4"),
+        pytest.param(None, "FLASH_ATTN_MLA_SPARSE_FA4", id="standalone-fa4"),
     ],
 )
 @create_new_process_for_each_test()
 def test_hisparse_write_back_and_prefix_restore(
     monkeypatch: pytest.MonkeyPatch,
     vllm_runner: type[VllmRunner],
-    with_offloading: bool,
+    sync_load_budget_bytes: int | None,
     attention_backend: str | None,
 ):
     """Written-back prefixes restore and FULL-graph decode writes reach host KV.
@@ -149,7 +150,7 @@ def test_hisparse_write_back_and_prefix_restore(
         "kv_connector_extra_config": {"host_pool_gib": 1},
     }
     kv_transfer_config = KVTransferConfig(**hisparse_connector)
-    if with_offloading:
+    if sync_load_budget_bytes is not None:
         kv_transfer_config = KVTransferConfig(
             kv_connector="MultiConnector",
             kv_role="kv_both",
@@ -159,7 +160,10 @@ def test_hisparse_write_back_and_prefix_restore(
                     {
                         "kv_connector": "OffloadingConnector",
                         "kv_role": "kv_both",
-                        "kv_connector_extra_config": {"cpu_bytes_to_use": 1 << 30},
+                        "kv_connector_extra_config": {
+                            "cpu_bytes_to_use": 1 << 30,
+                            "sync_load_budget_bytes": sync_load_budget_bytes,
+                        },
                     },
                 ]
             },
@@ -217,6 +221,8 @@ def test_hisparse_write_back_and_prefix_restore(
         verified_rows = {"target": 0, "draft": 0}
         copied_nonzero_kv = False
         draft_check_pending = False
+        replay_connector = None
+        saw_sync_restore = False
 
         def check_host_rows(layer_indices: set[int], kind: str) -> None:
             nonlocal copied_nonzero_kv
@@ -246,9 +252,14 @@ def test_hisparse_write_back_and_prefix_restore(
                     verified_rows[kind] += num_rows
 
         def finish_forward():
-            nonlocal full_replay_pending, draft_check_pending
+            nonlocal full_replay_pending, draft_check_pending, saw_sync_restore
             try:
                 original_finish_forward()
+                if replay_connector is not None:
+                    hi, offload = replay_connector._get_connector_metadata().metadata
+                    if any(job.sync for job in offload.load_jobs.values()):
+                        assert any(t.is_restore for t in hi.command.page_transfers)
+                        saw_sync_restore = True
                 if not full_replay_pending:
                     return
                 target_layers = set(range(len(worker.cache_handles))) - draft_layers
@@ -278,11 +289,16 @@ def test_hisparse_write_back_and_prefix_restore(
 
         assert _num_hisparse_transfers(runner) > 0
         load_bytes = _offload_load_bytes()
+        if sync_load_budget_bytes:
+            # Check the replay itself, since a load can fall back to async.
+            replay_connector = model_runner.kv_connector.kv_connector
         actual = runner.generate_greedy([target], max_tokens=8)
+        if sync_load_budget_bytes:
+            assert saw_sync_restore
         runner.generate_greedy([[42]], max_tokens=1)
 
         assert actual == expected
-        if with_offloading:
+        if sync_load_budget_bytes is not None:
             assert _offload_load_bytes() > load_bytes
 
 

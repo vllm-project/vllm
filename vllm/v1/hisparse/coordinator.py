@@ -572,7 +572,16 @@ class HiSparseCoordinator:
         """
         if not self.device_managers:
             return
+        assert self.host_manager is not None
         for request_id, num_tokens in requests:
+            # A same-step indexer load has no receive notification. Only
+            # restore from an already cached host prefix, never from pages
+            # merely allocated for an outstanding remote import.
+            pending = self._pending_import_tokens.get(request_id)
+            if pending is not None:
+                cached = self.host_manager.num_cached_block.get(request_id, 0)
+                if cached * self.host_manager.block_size >= pending:
+                    self.finish_host_import(request_id, failed=False)
             self.plan_write_backs(
                 request_id, max(0, num_tokens - self.num_reprefillable_tokens)
             )
