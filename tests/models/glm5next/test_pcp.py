@@ -289,21 +289,12 @@ def default_state(hybrid_config, dist_init, monkeypatch):
         yield DefaultModelState(hybrid_config, torch.nn.Identity(), None, device)
 
 
-def test_global_tail_cache_does_not_require_prompt_rollback(default_state):
-    runner = _make_runner({"tail": (32, 33)}, decode_query_len=4)
-    device = torch.device("cpu")
-    _, _, groups, runner.pcp_manager = _partition(
-        default_state, InputBatch.make_dummy(1, 1, InputBuffers(2, 2, device)), [TAIL]
-    )
-    kv = _init_builders(default_state, groups)
-    runner.has_mamba_layers = kv.has_mamba_layers
-    output = SchedulerOutput.make_empty()
-    output.num_scheduled_tokens = {"tail": 4}
-    output.total_num_scheduled_tokens = 4
-    output.scheduled_spec_decode_tokens = {"tail": [-1] * 3}
-    rows, _ = runner.gather_batch_req_state(output, False)
-    assert rows.prefill_runs_as_decode_np is None
-    assert not rows.decode_graph_eligible
+def test_pcp_prompt_tail_stays_prefill_on_local_rows(default_state):
+    batch = _hybrid_batch({"tail": (32, 33, 4)}, drafts={"tail": [-1] * 3})
+    local, requests, _, _ = _partition(default_state, batch, [TAIL])
+    assert requests.prefill_runs_as_decode_np.tolist() == [True]
+    assert local.prefill_runs_as_decode_np is None
+    assert local.has_prefill and not local.decode_graph_eligible
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -365,7 +356,6 @@ def _hybrid_batch(requests, drafts=None, decode_query_len=4):
     # Request values are (computed prompt tokens, prompt length, scheduled).
     runner = _make_runner({r: v[:2] for r, v in requests.items()}, decode_query_len)
     device = torch.device("cpu")
-    runner.has_mamba_layers = True
     runner.pcp_manager = PCPManager(2, 0, device, True, 4, 16)
     output = SchedulerOutput.make_empty()
     output.num_scheduled_tokens = {r: v[2] for r, v in requests.items()}

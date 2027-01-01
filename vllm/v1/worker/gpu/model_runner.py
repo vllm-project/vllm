@@ -761,7 +761,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
         kv_cache_config = deepcopy(kv_cache_config)
         self.kv_cache_config = kv_cache_config
-        self.has_mamba_layers = kv_cache_config.has_mamba_layers
         self.extensible_kv_cache: ExtensibleKVCache | None = None
         if extensible:
             self.extensible_kv_cache = ExtensibleKVCache(
@@ -1551,8 +1550,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         prefill_runs_as_decode_np = None
         decode_graph_eligible = not has_prefill
-        pcp = self.pcp_manager
-        if has_prefill and (pcp is None or self.has_mamba_layers):
+        if has_prefill:
             # A prompt tail with placeholder drafts needs rollback even when
             # PCP partitions it as a prefill and disallows decode graphs.
             num_new_tokens = num_scheduled_tokens
@@ -1560,7 +1558,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_new_tokens = num_new_tokens - num_draft_tokens_np
             one_token_ext = (num_new_tokens == 1) & (num_computed_prefill_tokens_np > 0)
             prefill_runs_as_decode_np = is_prefilling_np & one_token_ext
-            decode_graph_eligible = pcp is None and bool(
+            decode_graph_eligible = self.pcp_manager is None and bool(
                 (prefill_runs_as_decode_np | ~is_prefilling_np).all()
             )
 
