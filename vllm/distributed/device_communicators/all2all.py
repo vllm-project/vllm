@@ -3,7 +3,7 @@
 import os
 import threading
 from collections.abc import Generator
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -36,6 +36,10 @@ from .base_device_communicator import All2AllManagerBase, Cache
 if TYPE_CHECKING:
     from flashinfer.fused_moe import QuantFormat
     from flashinfer.moe_ep import NVLinkOneSidedAlltoAll, NVLinkTwoSidedAlltoAll
+
+    from vllm.model_executor.layers.fused_moe.prepare_finalize.moonep import (
+        MoonEPBufferPool,
+    )
 
 
 logger = init_logger(__name__)
@@ -1400,6 +1404,9 @@ class MoonEPAll2AllManager(All2AllManagerBase):
         super().__init__(cpu_group, tcp_store_group)
         self._device_group = device_group
         self.handle_cache = Cache()
+        # Cache holds weak references. Keep pools alive until collective
+        # teardown even if model layers are released first.
+        self._pools: list[MoonEPBufferPool] = []
 
     def _make_buffer_kwargs(
         self,
@@ -1435,7 +1442,9 @@ class MoonEPAll2AllManager(All2AllManagerBase):
         logger.debug("MoonEP all2all args %s", buffer_kwargs)
 
         def make_pool(**kw):
-            return MoonEPBufferPool(kw, max_tokens_per_rank=kw["S"])
+            pool = MoonEPBufferPool(kw, max_tokens_per_rank=kw["S"])
+            self._pools.append(pool)
+            return pool
 
         handle: MoonEPBufferPool = self.handle_cache.get_or_create(
             buffer_kwargs, make_pool
@@ -1444,6 +1453,8 @@ class MoonEPAll2AllManager(All2AllManagerBase):
 
     def destroy(self):
         with self.handle_cache._lock:
-            for _, handle in self.handle_cache._cache.items():
-                handle.destroy()
+            with ExitStack() as cleanup:
+                for pool in reversed(self._pools):
+                    cleanup.callback(pool.destroy)
+            self._pools.clear()
             self.handle_cache._cache.clear()

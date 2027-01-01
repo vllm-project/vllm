@@ -576,7 +576,7 @@ def has_moonep() -> bool:
 def check_moonep_system_support() -> None:
     """Raise if the current device cannot run MoonEP.
 
-    MoonEP's symmetric-memory buffers require CUDA VMM plus NVSwitch multicast
+    Legacy symmetric-memory buffers require CUDA VMM plus NVSwitch multicast
     (SHARP) on every EP rank; NVLink-only topologies without NVSwitch (e.g.
     4x H100 NV6) fail deep inside `moonep.Buffer` otherwise.
     """
@@ -585,6 +585,11 @@ def check_moonep_system_support() -> None:
             "MoonEP not available. Install it from "
             "https://github.com/MoonshotAI/MoonEP."
         )
+    import moonep  # type: ignore[import-not-found]
+
+    if hasattr(moonep, "ExpertSpec") and hasattr(moonep, "ExpertPool"):
+        # v0.1 checks the NCCL group and transport at Buffer construction.
+        return
     from moonep._C import (  # type: ignore[import-not-found]
         nvl_multicast_supported,
     )

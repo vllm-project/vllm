@@ -352,6 +352,9 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
     described above for the Modular case.
     """
 
+    def abort(self) -> None:
+        """Release per-step state if execution fails after prepare returned."""
+
     @abstractmethod
     def prepare(
         self,
@@ -1747,54 +1750,61 @@ class FusedMoEKernelModularImpl:
             apply_router_weight_in_prepare,
         )
 
-        # Stash the original unquantized hidden states on the LoRA context
-        # so apply_w13_lora sees correct-magnitude activations instead of
-        # the potentially quantized values produced by _prepare().
-        lora_ctx = getattr(self.fused_experts, "_lora_context", None)
-        if lora_ctx is not None:
-            lora_ctx.original_hidden_states = hidden_states
+        lora_ctx = None
+        try:
+            # Stash the original unquantized hidden states on the LoRA context
+            # so apply_w13_lora sees correct-magnitude activations instead of
+            # the potentially quantized values produced by _prepare().
+            lora_ctx = getattr(self.fused_experts, "_lora_context", None)
+            if lora_ctx is not None:
+                lora_ctx.original_hidden_states = hidden_states
 
-        fused_out = self._fused_experts(
-            in_dtype=hidden_states.dtype,
-            a1q=a1q,
-            a1q_scale=a1q_scale,
-            w1=w1,
-            w2=w2,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            activation=activation,
-            global_num_experts=global_num_experts,
-            local_num_experts=local_num_experts,
-            expert_map=expert_map,
-            apply_router_weight_on_input=apply_router_weight_on_input,
-            expert_tokens_meta=expert_tokens_meta,
-            output_alias=output,
-        )
+            fused_out = self._fused_experts(
+                in_dtype=hidden_states.dtype,
+                a1q=a1q,
+                a1q_scale=a1q_scale,
+                w1=w1,
+                w2=w2,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=activation,
+                global_num_experts=global_num_experts,
+                local_num_experts=local_num_experts,
+                expert_map=expert_map,
+                apply_router_weight_on_input=apply_router_weight_on_input,
+                expert_tokens_meta=expert_tokens_meta,
+                output_alias=output,
+            )
 
-        if lora_ctx is not None:
-            lora_ctx.original_hidden_states = None
+            if lora_ctx is not None:
+                lora_ctx.original_hidden_states = None
 
-        if isinstance(fused_out, UnfinalizedMoEOutput):
-            # Nothing below can run on an unfinalized output: finalize is the
-            # local top-k reduction (and, for DP/EP, the combine) that the
-            # consumer takes over.
-            if not self.prepare_finalize.supports_deferred_moe_finalize():
-                raise RuntimeError(
-                    f"{type(self.prepare_finalize).__name__} cannot pass through "
-                    "a deferred MoE output."
-                )
-            return fused_out
+            if isinstance(fused_out, UnfinalizedMoEOutput):
+                # Nothing below can run on an unfinalized output: finalize is the
+                # local top-k reduction (and, for DP/EP, the combine) that the
+                # consumer takes over.
+                if not self.prepare_finalize.supports_deferred_moe_finalize():
+                    raise RuntimeError(
+                        f"{type(self.prepare_finalize).__name__} cannot pass through "
+                        "a deferred MoE output."
+                    )
+                return fused_out
 
-        return self._finalize(
-            output,
-            fused_out,
-            hidden_states,
-            topk_weights,
-            topk_ids,
-            apply_router_weight_on_input,
-            shared_experts=shared_experts,
-            shared_experts_input=shared_experts_input,
-        )
+            return self._finalize(
+                output,
+                fused_out,
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                apply_router_weight_on_input,
+                shared_experts=shared_experts,
+                shared_experts_input=shared_experts_input,
+            )
+        except BaseException:
+            if lora_ctx is not None:
+                lora_ctx.original_hidden_states = None
+            self.prepare_finalize.abort()
+            raise
 
 
 @final
