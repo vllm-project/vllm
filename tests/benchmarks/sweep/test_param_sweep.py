@@ -10,6 +10,46 @@ from vllm.benchmarks.sweep import serve as sweep_serve
 from vllm.benchmarks.sweep.param_sweep import ParameterSweep, ParameterSweepItem
 
 
+def test_resume_named_workload(tmp_path: Path, capsys: pytest.CaptureFixture):
+    case = tmp_path / "BENCH--short"
+    case.mkdir()
+    record = dict(_benchmark_name="short", num_prompts=3, completed=3, run_number=0)
+    (case / "run=0.json").write_text(json.dumps(record))
+    summary = case / "summary.json"
+    csv = tmp_path / "summary.csv"
+    summary.write_text(json.dumps([record]))
+    csv.write_text("num_prompts,completed\n3,3\n")
+    original = summary.read_bytes(), csv.read_bytes()
+
+    def resume(num_prompts: int):
+        sweep_serve.run_combs(
+            [],
+            [],
+            [],
+            show_stdout=False,
+            server_ready_timeout=1,
+            serve_params=ParameterSweep.from_records([{}]),
+            bench_params=ParameterSweep.read_from_dict(
+                {"short": {"num_prompts": num_prompts}}
+            ),
+            link_vars=[],
+            experiment_dir=tmp_path,
+            num_runs=1,
+            warmup_num_prompts=0,
+            dry_run=False,
+            continue_on_error=True,
+        )
+
+    with pytest.raises(ValueError, match="short.*num_prompts.*3.*7"):
+        resume(7)
+    assert (summary.read_bytes(), csv.read_bytes()) == original
+    assert "[SKIPPED BENCHMARK]" not in capsys.readouterr().out
+
+    resume(3)
+    assert "[SKIPPED BENCHMARK]" in capsys.readouterr().out
+    assert json.loads(summary.read_text()) == [record]
+
+
 class TestParameterSweepItem:
     """Test ParameterSweepItem functionality."""
 

@@ -64,6 +64,10 @@ def _update_run_data(
     return run_data
 
 
+class _WorkloadMismatchError(ValueError):
+    pass
+
+
 def run_benchmark(
     server: ServerProcess | None,
     bench_cmd: list[str],
@@ -95,10 +99,18 @@ def run_benchmark(
 
     if output_path.exists():
         print("Found existing results.")
-        print("[SKIPPED BENCHMARK]")
-
         with output_path.open("rb") as f:
             run_data = json.load(f)
+            for key, value in bench_overrides.items():
+                if key == "_benchmark_name":
+                    continue
+                if key not in run_data or run_data[key] != value:
+                    cached = repr(run_data[key]) if key in run_data else "<missing>"
+                    raise _WorkloadMismatchError(
+                        f"Cannot resume workload {bench_overrides.name!r}: "
+                        f"{key} was {cached}, requested {value!r}"
+                    )
+            print("[SKIPPED BENCHMARK]")
             return _update_run_data(
                 run_data,
                 serve_overrides,
@@ -246,7 +258,7 @@ def run_comb(
                 dry_run=dry_run,
             )
         except Exception as exc:
-            if not continue_on_error:
+            if not continue_on_error or isinstance(exc, _WorkloadMismatchError):
                 raise
             failure_path = output_path.with_name(output_path.stem + ".failure.json")
             failure_path.parent.mkdir(parents=True, exist_ok=True)
@@ -351,7 +363,7 @@ def run_combs(
                     if comb_data is not None:
                         all_data.extend(comb_data)
         except Exception as exc:
-            if not continue_on_error:
+            if not continue_on_error or isinstance(exc, _WorkloadMismatchError):
                 raise
             failure_name = sanitize_filename(
                 f"SERVE-{serve_comb.name or 'default'}-failure.json"
