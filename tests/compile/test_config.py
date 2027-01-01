@@ -561,7 +561,7 @@ def test_cudagraph_sizes_post_init(
 
 @pytest.fixture
 def capture_platform_config(monkeypatch):
-    def resolve(platform, settings=None, *, adaptive=False):
+    def resolve(platform, settings=None, *, adaptive=False, draft_eager=None):
         monkeypatch.setattr("vllm.platforms.current_platform", platform)
         monkeypatch.setattr("vllm.config.vllm.current_platform", platform)
         return EngineArgs(
@@ -574,6 +574,7 @@ def capture_platform_config(monkeypatch):
                 "model": "facebook/opt-125m",
                 "num_speculative_tokens": 2,
                 "enable_adaptive_verification": adaptive,
+                "enforce_eager": draft_eager,
             },
             compilation_config={
                 "cudagraph_mode": "FULL_AND_PIECEWISE",
@@ -648,6 +649,21 @@ def test_platform_capture_policy_preserves_users_and_drafter(
     resolved = copy.deepcopy({name: getattr(cc, name) for name in _CAPTURE_SIZE_FIELDS})
     cc = replace(config).compilation_config
     assert resolved == {name: getattr(cc, name) for name in _CAPTURE_SIZE_FIELDS}
+
+
+def test_eager_draft_skips_one_token_capture_grid(capture_platform_config):
+    """The target still captures three tokens per request with an eager draft."""
+    config = capture_platform_config(
+        NativePlatform(),
+        {
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "decode_cudagraph_capture_request_sizes": [1, 2, 4],
+        },
+        draft_eager=True,
+    )
+    assert config.get_draft_decode_cudagraph_request_sizes() == []
+    assert config.compilation_config.cudagraph_capture_sizes == [3, 6, 12]
+    assert config.compilation_config.max_cudagraph_capture_size == 12
 
 
 def test_platform_adaptive_capture_grid(capture_platform_config):
@@ -731,6 +747,7 @@ def _mock_config_for_cudagraph_sizes(
     config.speculative_config = (
         fake_speculative_config(
             method=method,
+            enforce_eager=None,
             num_speculative_tokens=num_speculative_tokens,
             num_speculative_tokens_per_batch_size=schedule,
             uses_dynamic_speculative_decoding=lambda: schedule is not None,
