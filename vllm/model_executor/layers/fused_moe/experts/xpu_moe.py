@@ -74,7 +74,8 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
-        return mk.FusedMoEActivationFormat.Standard
+        # Rows without a route (topk_ids == -1) are skipped in apply().
+        return mk.FusedMoEActivationFormat.PaddedStandard
 
     @staticmethod
     def _supports_expert_bias() -> bool:
@@ -224,6 +225,38 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         if not self._weights_match(w1, w2):
             self.initialize_weights(w1, w2, topk_ids.size(-1), activation, expert_map)
         assert self.fused_moe_impl is not None
+        meta = expert_tokens_meta
+        if meta is not None and meta.expert_input_alignment is not None:
+            # Expanded dispatch: rows arrive grouped by local expert.
+            align = meta.expert_input_alignment
+            assert meta.expert_num_tokens is not None
+            # The grouped GEMM packs blocks back to back, so count the padding.
+            rows_per_expert = (
+                (meta.expert_num_tokens + align - 1) // align * align
+            ).to(torch.int32)
+            self.fused_moe_impl.apply_experts(
+                output=output,
+                remapped_hidden_states=hidden_states,
+                rows_per_expert=rows_per_expert,
+                num_tokens=hidden_states.size(0),
+                a1q_scale=a1q_scale,
+                a2_scale=a2_scale,
+            )
+            if not apply_router_weight_on_input:
+                # apply_experts stops before the weighted gather.
+                output.mul_(topk_weights.to(output.dtype))
+            return
+        if (
+            meta is not None
+            and meta.psum_recv_per_rank is not None
+            and a1q_scale is None
+            and self.quant_config.act_scale_is_tensor_wide(self.quant_config.a1_scale)
+        ):
+            # Padding rows are uninitialized; the kernel's tensor-wide
+            # activation scale would read them.
+            rows = torch.arange(hidden_states.size(0), device=hidden_states.device)
+            pad = rows >= meta.psum_recv_per_rank[-1:]
+            hidden_states = hidden_states.masked_fill(pad.unsqueeze(1), 0)
         if self.moe_config.ep_size > 1:
             # Avoid topk_ids = -1, remap them to an
             # expert not owned by this rank so they are skipped.
