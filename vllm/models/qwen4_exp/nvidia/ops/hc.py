@@ -3,7 +3,7 @@
 """NVIDIA HyperConnection kernels for Qwen4Exp."""
 
 from dataclasses import dataclass
-from typing import TypeAlias
+from typing import TYPE_CHECKING, TypeAlias
 
 import torch
 
@@ -11,6 +11,9 @@ import vllm.envs as envs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import num_compute_units
+
+if TYPE_CHECKING:
+    from .hc_allreduce import HcAllReduce
 
 
 @dataclass(slots=True)
@@ -22,7 +25,15 @@ class GatedSharedMoEOutput:
     shared_gate: torch.Tensor  # [M, 1] gate logits
 
 
-BlockOutput: TypeAlias = torch.Tensor | GatedSharedMoEOutput
+@dataclass(slots=True)
+class PartialBlockOutput:
+    """A TP partial sum whose reduction is deferred to the next HC boundary."""
+
+    partial: torch.Tensor
+    workspace: "HcAllReduce"
+
+
+BlockOutput: TypeAlias = torch.Tensor | GatedSharedMoEOutput | PartialBlockOutput
 
 
 @triton.jit
@@ -583,6 +594,10 @@ def _hc_combine_kernel(
 def _split_block_output(
     block_output: BlockOutput,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, int]:
+    if isinstance(block_output, PartialBlockOutput):
+        from vllm.distributed import tensor_model_parallel_all_reduce
+
+        block_output = tensor_model_parallel_all_reduce(block_output.partial)
     if not isinstance(block_output, GatedSharedMoEOutput):
         return block_output, None, None, 0
     routed, shared, gate = (
@@ -721,6 +736,13 @@ def hc_combine_norm(
     eps: float,
     hc_count: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if isinstance(block_output, PartialBlockOutput):
+        workspace = block_output.workspace
+        if workspace.supports(block_output.partial, residual, norm_weight):
+            return workspace(
+                block_output.partial, residual, injection_logits, norm_weight, eps
+            )
+
     block_output, shared, shared_gate, stride_shared = _split_block_output(block_output)
     N, DIM = residual.shape
     assert DIM % hc_count == 0
