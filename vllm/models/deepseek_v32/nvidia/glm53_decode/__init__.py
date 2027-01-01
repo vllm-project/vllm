@@ -191,8 +191,7 @@ def _build_moe(moe, stream):
             router_logits=moe.experts.gate(x)[0],
             topk_indices_dtype=torch.int32,
         )
-        output = kernel(x, weights, ids)
-        main.wait_stream(stream)
+        output = kernel(x, weights, ids, stream)
         return RouteMajorMoEOutput(output, weights, ids, shared_output)
 
     logger.info_once("GLM-5.3 specialized decode uses route-major MoE finalize")

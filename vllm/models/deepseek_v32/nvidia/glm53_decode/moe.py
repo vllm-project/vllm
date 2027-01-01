@@ -43,7 +43,7 @@ class RouteMajorExperts:
             and not is_deep_gemm_e8m0_used()
         )
 
-    def __call__(self, x, weights, ids):
+    def __call__(self, x, weights, ids, aux_stream: torch.cuda.Stream):
         experts = self.experts
         quant = experts.quant_config
         w13, w2 = self.w13, self.w2
@@ -92,6 +92,7 @@ class RouteMajorExperts:
             per_out_ch_quant=quant.per_out_ch_quant,
             block_shape=quant.block_shape,
         )
+        torch.cuda.current_stream().wait_stream(aux_stream)
         gate_up = x.new_empty((m, top_k, up_width))
         gemm(
             a1,
