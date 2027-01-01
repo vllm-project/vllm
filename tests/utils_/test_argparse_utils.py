@@ -200,6 +200,49 @@ def test_config_file(parser_with_config):
         )
 
 
+def test_config_equals_sign(parser_with_config, cli_config_file):
+    # `--config=<path>` must load the file just like `--config <path>`,
+    # with CLI arguments still overriding config-file values.
+    args = parser_with_config.parse_args(
+        ["serve", "mymodel", f"--config={cli_config_file}"]
+    )
+    assert args.port == 12312
+    assert args.tensor_parallel_size == 2
+    assert args.trust_remote_code
+
+    args = parser_with_config.parse_args(
+        [
+            "serve",
+            "mymodel",
+            "--tensor-parallel-size",
+            "3",
+            f"--config={cli_config_file}",
+            "--port",
+            "666",
+        ]
+    )
+    assert args.tensor_parallel_size == 3
+    assert args.port == 666
+
+
+def test_config_equals_sign_errors(parser_with_config, cli_config_file):
+    # Duplicate config files are rejected in either form.
+    with pytest.raises(AssertionError, match="More than one config file"):
+        parser_with_config.parse_args(
+            [
+                "serve",
+                "mymodel",
+                "--config",
+                cli_config_file,
+                f"--config={cli_config_file}",
+            ]
+        )
+
+    # An empty `--config=` value is an error, not a silent no-op.
+    with pytest.raises(ValueError, match="No config file specified"):
+        parser_with_config.parse_args(["serve", "mymodel", "--config="])
+
+
 def test_no_model_tag(parser_with_config, cli_config_file):
     with pytest.raises(ValueError):
         parser_with_config.parse_args(["serve", "--config", cli_config_file])
