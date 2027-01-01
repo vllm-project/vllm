@@ -19,7 +19,10 @@ import torch
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.model_executor.warmup.attention_warmup import (
+    collect_triton_attn_segment_switch_thresholds,
     mixed_batch_attention_warmup,
+    rocm_aiter_unified_prefix_prefill_warmup,
+    triton_attn_prefix_prefill_warmup,
 )
 from vllm.model_executor.warmup.b12x_warmup import b12x_warmup
 from vllm.model_executor.warmup.cutedsl_warmup import cutedsl_warmup
@@ -133,6 +136,110 @@ def _warmup_flashinfer_attention(worker: "Worker") -> None:
     if eligible_pp_ranks > 0:
         logger.info_once("Warming up FlashInfer attention.")
         mixed_batch_attention_warmup(worker)
+
+
+def _warmup_rocm_aiter_unified_attention(worker: "Worker") -> None:
+    from vllm.distributed.parallel_state import get_pp_group
+
+    if not worker.vllm_config.kernel_config.enable_jit_warmup:
+        return
+
+    def _is_rocm_aiter_unified_backend(backend) -> bool:
+        try:
+            return backend.get_name() == "ROCM_AITER_UNIFIED_ATTN"
+        except NotImplementedError:
+            return False
+
+    runner = worker.model_runner
+    local_has_backend = bool(runner.attn_groups) and any(
+        _is_rocm_aiter_unified_backend(group.backend)
+        for groups in runner.attn_groups
+        for group in groups
+    )
+    if runner.extensible_kv_cache is not None:
+        available_blocks = runner.extensible_kv_cache.num_committed_blocks
+    else:
+        kv_cfg = getattr(runner, "kv_cache_config", None)
+        available_blocks = kv_cfg.num_blocks if kv_cfg is not None else 0
+
+    local_ready = (
+        not runner.is_pooling_model
+        and not worker.model_config.is_encoder_decoder
+        and available_blocks > 0
+    )
+
+    # _dummy_run participates in PP collectives; every PP rank must agree.
+    pp_group = get_pp_group()
+    has_backend_ranks = int(local_has_backend)
+    ready_ranks = int(local_ready)
+    if pp_group.world_size > 1:
+        flags = torch.tensor(
+            [has_backend_ranks, ready_ranks], dtype=torch.int32, device="cpu"
+        )
+        pp_group.cpu_all_reduce_(flags)
+        has_backend_ranks = int(flags[0].item())
+        ready_ranks = int(flags[1].item())
+
+    if has_backend_ranks > 0 and ready_ranks == pp_group.world_size:
+        rocm_aiter_unified_prefix_prefill_warmup(worker)
+
+
+def _warmup_triton_attn_prefix_prefill(worker: "Worker") -> None:
+    from vllm.distributed.parallel_state import get_pp_group
+
+    if not worker.vllm_config.kernel_config.enable_jit_warmup:
+        return
+
+    def _is_triton_attn_backend(backend) -> bool:
+        try:
+            return backend.get_name() == "TRITON_ATTN"
+        except NotImplementedError:
+            return False
+
+    runner = worker.model_runner
+    local_has_backend = bool(runner.attn_groups) and any(
+        _is_triton_attn_backend(group.backend)
+        for groups in runner.attn_groups
+        for group in groups
+    )
+    if runner.extensible_kv_cache is not None:
+        available_blocks = runner.extensible_kv_cache.num_committed_blocks
+    else:
+        kv_cfg = getattr(runner, "kv_cache_config", None)
+        available_blocks = kv_cfg.num_blocks if kv_cfg is not None else 0
+
+    local_ready = (
+        not runner.is_pooling_model
+        and not worker.model_config.is_encoder_decoder
+        and available_blocks > 0
+    )
+
+    # _dummy_run participates in PP collectives; every PP rank must agree on
+    # eligibility AND run the identical union of segment-switch warmup shapes.
+    pp_group = get_pp_group()
+    has_backend_ranks = int(local_has_backend)
+    ready_ranks = int(local_ready)
+    segment_switch_thresholds = collect_triton_attn_segment_switch_thresholds(worker)
+    if pp_group.world_size > 1:
+        flags = torch.tensor(
+            [has_backend_ranks, ready_ranks], dtype=torch.int32, device="cpu"
+        )
+        pp_group.cpu_all_reduce_(flags)
+        has_backend_ranks = int(flags[0].item())
+        ready_ranks = int(flags[1].item())
+        if has_backend_ranks > 0 and ready_ranks == pp_group.world_size:
+            gathered: list[tuple[tuple[int, int], ...]] = [()] * pp_group.world_size
+            torch.distributed.all_gather_object(
+                gathered, segment_switch_thresholds, group=pp_group.cpu_group
+            )
+            segment_switch_thresholds = tuple(
+                sorted({t for rank_t in gathered for t in rank_t})
+            )
+
+    if has_backend_ranks > 0 and ready_ranks == pp_group.world_size:
+        triton_attn_prefix_prefill_warmup(
+            worker, segment_switch_thresholds=segment_switch_thresholds
+        )
 
 
 def _ll_bf16_router_shapes_from_model(
@@ -346,6 +453,12 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
     # Run next so input-prep kernels JIT against pristine runner state.
     if enable_jit_warmup:
+        if (
+            worker.vllm_config.kv_transfer_config is not None
+            and hasattr(worker.model_runner, "block_tables")
+            and hasattr(worker.model_runner.block_tables, "warmup_sparse_kv_kernels")
+        ):
+            worker.model_runner.block_tables.warmup_sparse_kv_kernels()
         kimi_k3_triton_warmup(worker)
         watermark_sample_warmup(worker)
         qwen4_exp_qsa_triton_warmup(worker)
@@ -387,6 +500,7 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
         rocm_segmented_attn_autotune_warmup(worker)
         rocm_aiter_gemm_warmup(worker.model_runner)
+        _warmup_rocm_aiter_unified_attention(worker)
         if worker.vllm_config.model_config.hf_text_config.model_type == (
             "muse_spark_text"
         ):
@@ -397,6 +511,8 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
             from vllm.models.deepseek_v41.amd import akr_warmup
 
             akr_warmup.prefill_warmup(worker)
+
+    _warmup_triton_attn_prefix_prefill(worker)
 
     flashinfer_sparse_mla_decode_autotune_warmup(worker)
     deepseek_v4_sparse_mla_attention_warmup(worker)

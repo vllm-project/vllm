@@ -1526,19 +1526,67 @@ def zero_experts_compute_triton(
     return output
 
 
-# Adapted from: https://github.com/sgl-project/sglang/pull/2628
-def get_config_file_name(
-    E: int, N: int, dtype: str | None, block_shape: list[int] | None = None
-) -> str:
-    device_name = get_device_name_as_file_name()
+_DEFAULT_CONFIG_FOLDER = os.path.join(
+    os.path.dirname(os.path.realpath(__file__)), "configs"
+)
+
+# Fallback device-name aliases for hardware-equivalent ROCm SKUs whose shipped
+# tuned configs use alternate amdsmi/OAM naming or share the identical gfx942
+# (CDNA3, 304-CU) compute/LDS architecture. Only consulted when an exact
+# device-name match is absent.
+_ROCM_DEVICE_NAME_CONFIG_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "AMD_Instinct_MI325X": ("AMD_Instinct_MI325_OAM", "AMD_Instinct_MI300X"),
+    "AMD_Instinct_MI325_OAM": ("AMD_Instinct_MI325X", "AMD_Instinct_MI300X"),
+    "AMD_Instinct_MI325X_VF": (
+        "AMD_Instinct_MI325X",
+        "AMD_Instinct_MI325_OAM",
+        "AMD_Instinct_MI300X",
+    ),
+    "AMD_Instinct_MI300X": ("AMD_Instinct_MI325X", "AMD_Instinct_MI325_OAM"),
+    "AMD_Instinct_MI300X_HF": (
+        "AMD_Instinct_MI300X",
+        "AMD_Instinct_MI325X",
+        "AMD_Instinct_MI325_OAM",
+    ),
+    "AMD_Instinct_MI300X_VF": (
+        "AMD_Instinct_MI300X",
+        "AMD_Instinct_MI325X",
+        "AMD_Instinct_MI325_OAM",
+    ),
+    "AMD_Instinct_MI350X": ("AMD_Instinct_MI350_OAM",),
+    "AMD_Instinct_MI350_OAM": ("AMD_Instinct_MI350X",),
+    "AMD_Instinct_MI355X": ("AMD_Instinct_MI355_OAM",),
+    "AMD_Instinct_MI355_OAM": ("AMD_Instinct_MI355X",),
+}
+
+
+def _normalize_config_device_name(device_name: str) -> str:
     # Set device_name to H200 if a device from the H200 family is detected
     if "H200" in device_name.split("_"):
-        device_name = "NVIDIA_H200"
+        return "NVIDIA_H200"
+    return device_name
+
+
+def _format_config_file_name(
+    E: int,
+    N: int,
+    device_name: str,
+    dtype: str | None,
+    block_shape: list[int] | None = None,
+) -> str:
     dtype_selector = "" if not dtype else f",dtype={dtype}"
     block_shape_selector = (
         "" if not block_shape or not all(block_shape) else f",block_shape={block_shape}"
     ).replace(" ", "")
     return f"E={E},N={N},device_name={device_name}{dtype_selector}{block_shape_selector}.json"  # noqa: E501
+
+
+# Adapted from: https://github.com/sgl-project/sglang/pull/2628
+def get_config_file_name(
+    E: int, N: int, dtype: str | None, block_shape: list[int] | None = None
+) -> str:
+    device_name = _normalize_config_device_name(get_device_name_as_file_name())
+    return _format_config_file_name(E, N, device_name, dtype, block_shape)
 
 
 # Adapted from: https://github.com/sgl-project/sglang/pull/2628
@@ -1566,24 +1614,30 @@ def get_moe_configs(
     # First look up if an optimized configuration is available in the configs
     # directory
     block_shape = [block_n, block_k] if block_n and block_k else None
-    json_file_name = get_config_file_name(E, N, dtype, block_shape)
+    primary_device_name = _normalize_config_device_name(get_device_name_as_file_name())
+    candidate_device_names = (
+        primary_device_name,
+        *_ROCM_DEVICE_NAME_CONFIG_FALLBACKS.get(primary_device_name, ()),
+    )
+    candidate_file_names = [
+        _format_config_file_name(E, N, device_name, dtype, block_shape)
+        for device_name in candidate_device_names
+    ]
     if down_moe:
-        json_file_name = json_file_name.removesuffix(".json") + "_down.json"
+        candidate_file_names = [
+            name.removesuffix(".json") + "_down.json" for name in candidate_file_names
+        ]
 
     config_file_paths = []
-
-    # note that we prioritize user defined config
+    # Prioritize user-defined configs over bundled configs for each device name,
+    # while always preferring an exact device-name match over any fallback alias.
     user_defined_config_folder = envs.VLLM_TUNED_CONFIG_FOLDER
-    if user_defined_config_folder is not None:
-        user_defined_config_file_path = os.path.join(
-            user_defined_config_folder, json_file_name
-        )
-        config_file_paths.append(user_defined_config_file_path)
-
-    default_config_file_path = os.path.join(
-        os.path.dirname(os.path.realpath(__file__)), "configs", json_file_name
-    )
-    config_file_paths.append(default_config_file_path)
+    for json_file_name in candidate_file_names:
+        if user_defined_config_folder is not None:
+            config_file_paths.append(
+                os.path.join(user_defined_config_folder, json_file_name)
+            )
+        config_file_paths.append(os.path.join(_DEFAULT_CONFIG_FOLDER, json_file_name))
 
     for config_file_path in config_file_paths:
         if os.path.exists(config_file_path):

@@ -22,11 +22,16 @@ from vllm.v1.attention.backend import (
     AttentionCGSupport,
     CommonAttentionMetadata,
 )
+from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
+    SlidingWindowManager,
+)
 from vllm.v1.hisparse.binding import (
     init_hisparse_kv_cache,
     resolve_hisparse_specs,
 )
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheConfig,
     KVCacheLayerConfig,
     KVCacheSpec,
@@ -448,6 +453,67 @@ def get_varlen_cudagraph_unsupported_backend(
     return None
 
 
+_PERSISTENT_GROUP_SEQ_LENS_BACKENDS: frozenset[str] = frozenset({"TRITON_ATTN"})
+
+
+def get_persistent_group_seq_lens_groups(
+    kv_cache_config: KVCacheConfig,
+    attn_groups: list[list[AttentionGroup]],
+    vllm_config: VllmConfig,
+) -> tuple[int, ...]:
+    """Return compactable SWA KV cache group IDs eligible for persistent
+    `group_seq_lens` FULL & PIECEWISE CUDA/HIP graph capture.
+
+    Fail-closed scope: enabled only when a KV connector is configured, context
+    parallelism / RSWA / encoder-decoder are inactive, and every metadata
+    builder in the SWA group uses a verified backend (`TRITON_ATTN`) over
+    ordinary causal `AttentionSpec`. Unverified backends retain the
+    `need_eager` guard.
+
+    Models with `is_mm_prefix_lm` (e.g., Gemma 4) are eligible here because
+    CUDA/HIP graph capture uses strictly causal pure-text dummy inputs (empty
+    `mm_prefix_ranges`); `GPUModelRunner.execute_model` still fail-closes
+    to eager whenever sparse KV skips are combined with active multimodal /
+    bidirectional prefix tokens in the current batch.
+    """
+    if vllm_config.kv_transfer_config is None:
+        return ()
+    parallel_config = vllm_config.parallel_config
+    if (
+        parallel_config.max_dcp_size > 1
+        or parallel_config.prefill_context_parallel_size > 1
+    ):
+        return ()
+    model_config = vllm_config.model_config
+    if model_config.rswa_window is not None or model_config.is_encoder_decoder:
+        return ()
+
+    eligible: list[int] = []
+    for gid, kv_group in enumerate(kv_cache_config.kv_cache_groups):
+        if (
+            not issubclass(kv_group.manager_cls, SlidingWindowManager)
+            or issubclass(kv_group.manager_cls, DFlashSlidingWindowManager)
+            or kv_group.sliding_window_reach <= 0
+            or (
+                kv_group.kv_cache_specs
+                and kv_group.draft_layer_names.issuperset(kv_group.kv_cache_specs)
+            )
+        ):
+            continue
+        if gid >= len(attn_groups):
+            continue
+        groups = groups_with_metadata_builders(attn_groups[gid])
+        if not groups:
+            continue
+        if all(
+            isinstance(g.kv_cache_spec, AttentionSpec)
+            and g.backend.get_name() in _PERSISTENT_GROUP_SEQ_LENS_BACKENDS
+            for g in groups
+        ):
+            eligible.append(gid)
+    return tuple(eligible)
+
+
 def init_kv_cache(
     forward_context: dict[str, Any],
     kv_cache_config: KVCacheConfig,
@@ -543,6 +609,8 @@ def build_attn_metadata(
     req_idx: np.ndarray | None = None,
     spec_tree_parents: torch.Tensor | None = None,
     pcp_partitioned: bool = False,
+    group_seq_lens: Mapping[int, tuple[torch.Tensor, torch.Tensor | None, int]]
+    | None = None,
 ) -> dict[str, Any]:
     seq_lens = seq_lens[:num_reqs]
     if rswa_prefix_lens is not None and rswa_prefix_lens.shape[0] < num_reqs:
@@ -595,12 +663,21 @@ def build_attn_metadata(
                 num_logits_indices=fast_prefill.num_logits_indices,
                 max_logits_per_req=fast_prefill.max_logits_per_req,
             )
+        if group_seq_lens is not None and i in group_seq_lens:
+            g_seq_lens, g_seq_lens_cpu_ub, g_max_seq_len = group_seq_lens[i]
+            g_seq_lens = g_seq_lens[:num_reqs]
+            if g_seq_lens_cpu_ub is not None:
+                g_seq_lens_cpu_ub = g_seq_lens_cpu_ub[:num_reqs]
+        else:
+            g_seq_lens = seq_lens
+            g_seq_lens_cpu_ub = seq_lens_cpu_upper_bound
+            g_max_seq_len = max_seq_len
         common_attn_metadata = CommonAttentionMetadata(
             query_start_loc=query_start_loc_gpu,
             query_start_loc_cpu=query_start_loc_cpu,
-            seq_lens=seq_lens,
-            seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-            max_seq_len=max_seq_len,
+            seq_lens=g_seq_lens,
+            seq_lens_cpu_upper_bound=g_seq_lens_cpu_ub,
+            max_seq_len=g_max_seq_len,
             num_reqs=num_reqs,
             num_actual_tokens=num_tokens,
             max_query_len=max_query_len,

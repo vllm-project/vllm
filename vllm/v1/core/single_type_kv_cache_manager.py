@@ -262,6 +262,16 @@ class SingleTypeKVCacheManager(ABC):
         self._pending_boundary_state_offloads: list[
             tuple[str, int, KVCacheBlock, int]
         ] = []
+        # Per-request skipped unpopulated prefix token counts for sparse KV
+        # connectors (e.g. global-only pages omitting SWA groups). Empty when
+        # unused.
+        self._req_kv_pos_skip: dict[str, int] = {}
+
+    def set_kv_pos_skip(self, request_id: str, skip: int) -> None:
+        if skip > 0:
+            self._req_kv_pos_skip[request_id] = skip
+        else:
+            self._req_kv_pos_skip.pop(request_id, None)
 
     @classmethod
     def _get_num_evictable_blocks(cls, blocks: Sequence[KVCacheBlock]):
@@ -350,6 +360,14 @@ class SingleTypeKVCacheManager(ABC):
                 ),
                 max(cap - self._num_recyclable_blocks(held), 0),
             )
+        skip = self._req_kv_pos_skip.get(request_id, 0)
+        if skip > 0:
+            floor = (
+                0 if request_id in self.num_cached_block else num_local_computed_tokens
+            )
+            num_tokens = max(floor, num_tokens - skip)
+            total_computed_tokens = max(floor, total_computed_tokens - skip)
+            num_tokens_main_model = max(floor, num_tokens_main_model - skip)
         num_required_blocks = cdiv(num_tokens, self.block_size)
         num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
         num_unbacked_blocks = self._num_unbacked_leading_blocks(num_tokens_main_model)
@@ -439,6 +457,9 @@ class SingleTypeKVCacheManager(ABC):
         # requests are short-circuited there), so the request has no blocks yet.
         req_blocks = self.req_to_blocks[request_id]
         assert len(req_blocks) == 0
+        skip = self._req_kv_pos_skip.get(request_id, 0)
+        if skip > 0:
+            num_external_computed_tokens = max(0, num_external_computed_tokens - skip)
         num_total_computed_tokens = (
             num_local_computed_tokens + num_external_computed_tokens
         )
@@ -497,6 +518,11 @@ class SingleTypeKVCacheManager(ABC):
                 belongs to, as for `allocate_new_blocks`.
 
         """
+        skip = self._req_kv_pos_skip.get(request_id, 0)
+        if skip > 0:
+            num_external_computed_tokens = max(0, num_external_computed_tokens - skip)
+            if num_external_computed_tokens <= 0:
+                return
         num_total_computed_tokens = (
             num_local_computed_tokens + num_external_computed_tokens
         )
@@ -554,6 +580,10 @@ class SingleTypeKVCacheManager(ABC):
             self.new_block_ids.append(cow_block.block_id)
             cow_blocks.append(cow_block)
 
+        skip = self._req_kv_pos_skip.get(request_id, 0)
+        if skip > 0:
+            num_tokens = max(0, num_tokens - skip)
+            num_tokens_main_model = max(0, num_tokens_main_model - skip)
         req_blocks = self.req_to_blocks[request_id]
         # The nulls are new block-table entries the worker must append too.
         null_blocks = [self._null_block] * max(
@@ -677,6 +707,10 @@ class SingleTypeKVCacheManager(ABC):
         """
         if not self.prefix_cacheable(self.manager_config):
             return
+        if self._req_kv_pos_skip.get(request.request_id, 0) > 0:
+            # Compacted sparse-skip groups hold shifted continuation tokens and
+            # must not register blocks under uncompacted prompt hashes.
+            return
         num_cached_blocks = self.num_cached_block.get(request.request_id, 0)
         num_hashed_tokens = len(request.block_hashes) * self.block_pool.hash_block_size
         num_full_blocks = min(num_tokens, num_hashed_tokens) // self.block_size
@@ -756,6 +790,7 @@ class SingleTypeKVCacheManager(ABC):
         req_blocks = self.req_to_blocks.pop(request_id, [])
         self.num_cached_block.pop(request_id, None)
         self._partial_hit_reqs.pop(request_id, None)
+        self._req_kv_pos_skip.pop(request_id, None)
         return req_blocks
 
     def cache_retained_blocks(self, request: Request) -> None:
@@ -865,6 +900,9 @@ class SingleTypeKVCacheManager(ABC):
 
         """
         del num_prompt_tokens
+        skip = self._req_kv_pos_skip.get(request_id, 0)
+        if skip > 0:
+            processed_computed_tokens = max(0, processed_computed_tokens - skip)
         # Remove the blocks that will be skipped during attention computation.
         num_skipped_tokens = self.get_num_skipped_tokens(processed_computed_tokens)
         if num_skipped_tokens <= 0:

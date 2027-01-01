@@ -983,6 +983,75 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for c in self._connectors:
             c.on_new_request(request)
 
+    def validate_resolved_match(
+        self,
+        request: "Request",
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+    ) -> bool:
+        req_id = request.request_id
+        ok = True
+        if self._range_load:
+            assignments: dict[int, int] = {}
+            if num_external_computed_tokens > 0 and req_id in self._load_plans:
+                plan = self._load_plans[req_id]
+                if plan.assignments:
+                    start = plan.assignments[0].load_range.start_token
+                    resolved = self._resolve_plan_for_prefix(
+                        request, start + num_external_computed_tokens
+                    )
+                    assignments = {
+                        a.connector_index: a.load_range.num_tokens
+                        for a in resolved.assignments
+                    }
+            for i, c in enumerate(self._connectors):
+                if not c.validate_resolved_match(
+                    request, num_local_computed_tokens, assignments.get(i, 0)
+                ):
+                    ok = False
+        else:
+            chosen_connector = self._requests_to_connector.get(req_id, -1)
+            for i, c in enumerate(self._connectors):
+                ext = num_external_computed_tokens if i == chosen_connector else 0
+                if not c.validate_resolved_match(
+                    request, num_local_computed_tokens, ext
+                ):
+                    ok = False
+        return ok and not self.is_request_rejected(req_id)
+
+    def is_request_rejected(self, request_id: str) -> bool:
+        return any(c.is_request_rejected(request_id) for c in self._connectors)
+
+    def take_rejected_requests(self) -> dict[str, str]:
+        rejected: dict[str, str] = {}
+        for c in self._connectors:
+            for req_id, err_msg in c.take_rejected_requests().items():
+                rejected.setdefault(req_id, err_msg)
+        return rejected
+
+    def can_skip_mamba_prefill_checkpoints(self, request: "Request") -> bool:
+        req_id = request.request_id
+        if self.is_request_rejected(req_id):
+            return False
+        if self._range_load:
+            plan = self._load_plans.get(req_id)
+            if (
+                plan is None
+                or plan.is_async
+                or len(plan.assignments) != 1
+                or plan.assignments[0].load_range.start_token != 0
+            ):
+                return False
+            return self._connectors[
+                plan.assignments[0].connector_index
+            ].can_skip_mamba_prefill_checkpoints(request)
+        chosen_connector = self._requests_to_connector.get(req_id)
+        if chosen_connector is None:
+            return False
+        return self._connectors[chosen_connector].can_skip_mamba_prefill_checkpoints(
+            request
+        )
+
     def may_load_async(self, request: "Request") -> bool:
         return any(c.may_load_async(request) for c in self._connectors)
 

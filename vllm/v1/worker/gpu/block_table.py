@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
+import numpy as np
 import torch
 
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.buffer_utils import (
@@ -48,6 +49,7 @@ class BlockTables:
         slot_mapping_enabled: list[bool] | None = None,
         dcp_sharded: list[bool] | None = None,
         sliding_window_reach: list[int] | None = None,
+        persistent_group_seq_lens_groups: Sequence[int] = (),
     ):
         self.block_sizes = block_sizes
         self.max_num_reqs = max_num_reqs
@@ -90,6 +92,42 @@ class BlockTables:
             (self.num_kv_cache_groups, self.max_num_reqs), dtype=torch.int32
         )
         self._num_blocks_dirty = False
+        # Per-(group, req) skipped unpopulated prefix token count for sparse KV
+        # connectors (0 for all standard requests / populated groups).
+        self.kv_pos_skip = UvaBackedTensor(
+            (self.num_kv_cache_groups, self.max_num_reqs), dtype=torch.int32
+        )
+        self.has_sparse_kv_skips: bool = False
+        self._kv_pos_skip_dirty: bool = False
+        self._active_skip_groups: frozenset[int] = frozenset()
+        persistent_groups = tuple(
+            sorted(
+                {
+                    int(g)
+                    for g in persistent_group_seq_lens_groups
+                    if 0 <= int(g) < self.num_kv_cache_groups
+                }
+            )
+        )
+        self._persistent_group_seq_lens_groups: tuple[int, ...] = persistent_groups
+        self._persistent_group_seq_lens_set: frozenset[int] = frozenset(
+            persistent_groups
+        )
+        self._group_seq_lens_buf: torch.Tensor | None = None
+        self._persistent_group_ids_tensor: torch.Tensor | None = None
+        self._cached_group_ids_key: tuple[int, ...] | None = None
+        self._cached_group_ids_dev: torch.Tensor | None = None
+        if persistent_groups:
+            # Pre-allocate persistent device buffer before CUDA/HIP graph
+            # capture so FULL & PIECEWISE graphs bind stable addresses.
+            self._group_seq_lens_buf = torch.zeros(
+                (self.num_kv_cache_groups, self.max_num_reqs),
+                dtype=torch.int32,
+                device=device,
+            )
+            self._persistent_group_ids_tensor = torch.tensor(
+                persistent_groups, dtype=torch.int32, device=device
+            )
         self.fused_writer: FusedStagedWriter | None = None
         if self.num_kv_cache_groups > 1:
             # Only the multi-group path uses the fused writer.
@@ -136,6 +174,271 @@ class BlockTables:
         )
         self.input_block_table_ptrs = self._make_ptr_tensor(self.input_block_tables)
 
+    def _get_group_ids_tensor(
+        self,
+        target_groups: tuple[int, ...],
+        persistent_groups: tuple[int, ...],
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Return a cached int32 device tensor for `target_groups` so steady-
+        state sparse batches never trigger per-step host-to-device transfers."""
+        persistent_tensor = getattr(self, "_persistent_group_ids_tensor", None)
+        if (
+            target_groups == persistent_groups
+            and persistent_tensor is not None
+            and persistent_tensor.device == device
+        ):
+            return persistent_tensor
+        cached_dev = getattr(self, "_cached_group_ids_dev", None)
+        if (
+            getattr(self, "_cached_group_ids_key", None) == target_groups
+            and cached_dev is not None
+            and cached_dev.device == device
+        ):
+            return cached_dev
+        group_ids_dev = torch.tensor(target_groups, dtype=torch.int32, device=device)
+        self._cached_group_ids_key = target_groups
+        self._cached_group_ids_dev = group_ids_dev
+        return group_ids_dev
+
+    @property
+    def has_persistent_group_seq_lens(self) -> bool:
+        return bool(getattr(self, "_persistent_group_seq_lens_groups", ()))
+
+    @property
+    def persistent_group_seq_lens_groups(self) -> tuple[int, ...]:
+        return getattr(self, "_persistent_group_seq_lens_groups", ())
+
+    def has_uncaptured_sparse_kv_skips(self) -> bool:
+        """True iff any active sparse KV skip targets a group without a
+        captured persistent `_group_seq_lens_buf`."""
+        if not self.has_sparse_kv_skips:
+            return False
+        persistent_set = getattr(self, "_persistent_group_seq_lens_set", frozenset())
+        active_groups = getattr(self, "_active_skip_groups", None)
+        if active_groups is None:
+            group_any = self.kv_pos_skip.np.any(axis=1)
+            active_groups = frozenset(
+                int(g) for g, active in enumerate(group_any) if active
+            )
+        return bool(active_groups - persistent_set)
+
+    def set_kv_pos_skip(
+        self,
+        req_index: int,
+        group_skips: Mapping[int, int] | None,
+    ) -> None:
+        if not group_skips and not self.has_sparse_kv_skips:
+            return
+        self.kv_pos_skip.np[:, req_index] = 0
+        if group_skips:
+            for group_id, skip in group_skips.items():
+                if 0 <= group_id < self.num_kv_cache_groups and skip > 0:
+                    self.kv_pos_skip.np[group_id, req_index] = skip
+        group_any = self.kv_pos_skip.np.any(axis=1)
+        self.has_sparse_kv_skips = bool(group_any.any())
+        self._active_skip_groups = frozenset(
+            int(g) for g, active in enumerate(group_any) if active
+        )
+        self._kv_pos_skip_dirty = True
+
+    def get_capture_group_seq_lens(
+        self,
+        seq_lens: torch.Tensor,
+        seq_lens_cpu_upper_bound: torch.Tensor | None,
+        num_reqs_padded: int,
+        max_seq_len: int,
+    ) -> dict[int, tuple[torch.Tensor, torch.Tensor | None, int]] | None:
+        """Bind persistent per-group seq_lens views for CUDA/HIP graph capture
+        and dummy runs.
+
+        Copies dummy `seq_lens` into `_group_seq_lens_buf` without
+        reallocating so FULL graph capture (including `seq_lens.fill_(1)`)
+        and PIECEWISE capture record stable persistent buffer addresses.
+        """
+        persistent_groups = getattr(self, "_persistent_group_seq_lens_groups", ())
+        if not persistent_groups or num_reqs_padded <= 0:
+            return None
+        buf = self._group_seq_lens_buf
+        assert buf is not None
+        assert num_reqs_padded <= buf.shape[1], (
+            f"num_reqs_padded ({num_reqs_padded}) exceeds persistent "
+            f"_group_seq_lens_buf width ({buf.shape[1]})"
+        )
+        src = seq_lens[:num_reqs_padded]
+        cpu_ub = (
+            seq_lens_cpu_upper_bound[:num_reqs_padded]
+            if seq_lens_cpu_upper_bound is not None
+            else None
+        )
+        result: dict[int, tuple[torch.Tensor, torch.Tensor | None, int]] = {}
+        for g in persistent_groups:
+            row = buf[g, :num_reqs_padded]
+            row.copy_(src)
+            if num_reqs_padded < buf.shape[1]:
+                buf[g, num_reqs_padded:].zero_()
+            result[g] = (row, cpu_ub, max_seq_len)
+        return result
+
+    def prepare_group_seq_lens(
+        self,
+        idx_mapping: torch.Tensor | None,
+        idx_mapping_np: np.ndarray,
+        seq_lens: torch.Tensor,
+        seq_lens_cpu_upper_bound: torch.Tensor | None,
+        num_reqs: int,
+        num_reqs_padded: int | None = None,
+        *,
+        max_seq_len_upper_bound: int = 0,
+    ) -> dict[int, tuple[torch.Tensor, torch.Tensor | None, int]] | None:
+        """Refresh per-group adjusted `seq_lens` in `_group_seq_lens_buf`.
+
+        On CUDA/ROCm, launches a single Triton kernel
+        `_prepare_group_seq_lens_kernel` across all target groups (zeroing
+        padding rows and avoiding CPU->GPU copies or `.max().item()` GPU
+        syncs). Refreshes EVERY step when persistent groups exist — including
+        ordinary-only batches after sparse requests finish — so FULL CUDA/HIP
+        graphs never read stale previous-step lengths.
+        """
+        num_rows = num_reqs if num_reqs_padded is None else num_reqs_padded
+        persistent_groups = getattr(self, "_persistent_group_seq_lens_groups", ())
+        active_groups = getattr(self, "_active_skip_groups", None)
+        if active_groups is None:
+            if self.has_sparse_kv_skips:
+                group_any = self.kv_pos_skip.np.any(axis=1)
+                active_groups = frozenset(
+                    int(g) for g, active in enumerate(group_any) if active
+                )
+            else:
+                active_groups = frozenset()
+        if not persistent_groups and not self.has_sparse_kv_skips:
+            return None
+        if num_rows <= 0:
+            return None
+
+        target_groups = tuple(sorted(set(persistent_groups) | set(active_groups)))
+        if not target_groups:
+            return None
+
+        if persistent_groups:
+            buf = self._group_seq_lens_buf
+            assert buf is not None
+            assert (
+                buf.device == seq_lens.device
+                and buf.dtype == seq_lens.dtype
+                and num_rows <= buf.shape[1]
+            ), (
+                f"Persistent _group_seq_lens_buf mismatch: buf=({buf.shape}, "
+                f"{buf.dtype}, {buf.device}) vs req=({num_rows}, "
+                f"{seq_lens.dtype}, {seq_lens.device})"
+            )
+        else:
+            buf_cols = max(self.max_num_reqs, num_rows)
+            if (
+                self._group_seq_lens_buf is None
+                or self._group_seq_lens_buf.device != seq_lens.device
+                or self._group_seq_lens_buf.dtype != seq_lens.dtype
+                or self._group_seq_lens_buf.shape[1] < buf_cols
+            ):
+                self._group_seq_lens_buf = torch.zeros(
+                    (self.num_kv_cache_groups, buf_cols),
+                    dtype=seq_lens.dtype,
+                    device=seq_lens.device,
+                )
+            buf = self._group_seq_lens_buf
+
+        if seq_lens.is_cuda:
+            assert idx_mapping is not None, (
+                "GPU prepare_group_seq_lens requires device idx_mapping tensor"
+            )
+            group_ids_dev = self._get_group_ids_tensor(
+                target_groups, persistent_groups, seq_lens.device
+            )
+            _prepare_group_seq_lens_kernel[(len(target_groups),)](
+                group_ids_dev,
+                idx_mapping,
+                seq_lens,
+                self.kv_pos_skip.gpu,
+                self.kv_pos_skip.gpu.stride(0),
+                buf,
+                buf.stride(0),
+                num_reqs,
+                num_rows,
+                HAS_KV_POS_SKIP=self.has_sparse_kv_skips,
+                BLOCK_SIZE=1024,
+            )
+        else:
+            idx_batch = idx_mapping_np[:num_reqs]
+            valid = idx_batch >= 0
+            safe_idx = np.where(valid, idx_batch, 0)
+            valid_t = torch.from_numpy(valid)
+            for g in target_groups:
+                row = buf[g, :num_rows]
+                if num_reqs > 0:
+                    if self.has_sparse_kv_skips:
+                        skips_np = np.where(valid, self.kv_pos_skip.np[g, safe_idx], 0)
+                        skips_t = torch.from_numpy(skips_np).to(dtype=seq_lens.dtype)
+                        adj = torch.clamp(seq_lens[:num_reqs] - skips_t, min=0)
+                    else:
+                        adj = seq_lens[:num_reqs]
+                    row[:num_reqs].copy_(torch.where(valid_t, adj, 0))
+                if num_rows > num_reqs:
+                    row[num_reqs:].zero_()
+
+        # Build CPU upper bounds without any GPU->CPU synchronization.
+        idx_batch = idx_mapping_np[:num_reqs]
+        valid = idx_batch >= 0
+        safe_idx = np.where(valid, idx_batch, 0)
+        result: dict[int, tuple[torch.Tensor, torch.Tensor | None, int]] = {}
+        for g in target_groups:
+            g_seq_lens = buf[g, :num_rows]
+            g_cpu_ub: torch.Tensor | None = None
+            if seq_lens_cpu_upper_bound is not None:
+                if self.has_sparse_kv_skips and num_reqs > 0:
+                    skips_np = np.where(valid, self.kv_pos_skip.np[g, safe_idx], 0)
+                    g_cpu_ub = torch.zeros(
+                        num_rows, dtype=seq_lens_cpu_upper_bound.dtype
+                    )
+                    g_cpu_ub[:num_reqs] = torch.clamp(
+                        seq_lens_cpu_upper_bound[:num_reqs]
+                        - torch.from_numpy(skips_np).to(
+                            dtype=seq_lens_cpu_upper_bound.dtype
+                        ),
+                        min=0,
+                    )
+                else:
+                    g_cpu_ub = seq_lens_cpu_upper_bound[:num_rows]
+                g_max = int(g_cpu_ub[:num_reqs].max().item()) if num_reqs > 0 else 0
+            elif not seq_lens.is_cuda:
+                g_max = int(g_seq_lens[:num_reqs].max().item()) if num_reqs > 0 else 0
+            else:
+                g_max = max_seq_len_upper_bound
+            result[g] = (g_seq_lens, g_cpu_ub, g_max)
+        return result or None
+
+    def compute_group_seq_lens(
+        self,
+        idx_mapping_np: np.ndarray,
+        seq_lens: torch.Tensor,
+        seq_lens_cpu_upper_bound: torch.Tensor | None,
+        num_reqs: int,
+        for_capture: bool = False,
+        idx_mapping: torch.Tensor | None = None,
+        num_reqs_padded: int | None = None,
+    ) -> dict[int, tuple[torch.Tensor, torch.Tensor | None, int]] | None:
+        """Compute per-group adjusted seq_lens for groups with non-zero sparse
+        KV prefix skips. Returns None (zero overhead) when no skips are active."""
+        if not self.has_sparse_kv_skips or for_capture or num_reqs <= 0:
+            return None
+        return self.prepare_group_seq_lens(
+            idx_mapping=idx_mapping,
+            idx_mapping_np=idx_mapping_np,
+            seq_lens=seq_lens,
+            seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+            num_reqs=num_reqs,
+            num_reqs_padded=num_reqs_padded,
+        )
+
     def append_block_ids(
         self,
         req_index: int,
@@ -173,6 +476,9 @@ class BlockTables:
         if self._num_blocks_dirty:
             self.num_blocks.copy_to_uva()
             self._num_blocks_dirty = False
+        if self._kv_pos_skip_dirty:
+            self.kv_pos_skip.copy_to_uva()
+            self._kv_pos_skip_dirty = False
 
     def gather_block_tables(
         self,
@@ -222,7 +528,10 @@ class BlockTables:
             num_computed_tokens,
             self.sliding_window_reach,
             self.block_sizes_tensor,
+            self.kv_pos_skip.gpu,
+            self.kv_pos_skip.gpu.stride(0),
             MASK_SLIDING_WINDOW=mask_sliding_window,
+            HAS_KV_POS_SKIP=self.has_sparse_kv_skips,
             BLOCK_SIZE=1024,
         )
         return tuple(bt[:num_reqs_padded] for bt in out)
@@ -268,10 +577,13 @@ class BlockTables:
             self.dcp_sharded,
             slot_mappings,
             slot_mappings.stride(0),
+            self.kv_pos_skip.gpu,
+            self.kv_pos_skip.gpu.stride(0),
             self.cp_rank,
             CP_SIZE=self.cp_size,
             CP_INTERLEAVE=self.cp_interleave,
             PAD_ID=PAD_SLOT_ID,
+            HAS_KV_POS_SKIP=self.has_sparse_kv_skips,
             TRITON_BLOCK_SIZE=1024,
         )
         return slot_mappings[:, :num_tokens_padded]
@@ -287,6 +599,109 @@ class BlockTables:
         # rather than allocating a new tensor.
         return self.slot_mappings[:, :num_tokens]
 
+    def warmup_sparse_kv_kernels(self) -> int:
+        """Pre-compile sparse-KV Triton block-table, slot-mapping, and
+        group-seq-lens kernels (including `HAS_KV_POS_SKIP=True`) on tiny
+        throwaway GPU buffers so the first sparse KV connector request incurs
+        zero cold-start JIT compilation stall.
+
+        Returns the number of Triton kernel launches issued (0 on CPU / empty /
+        non-Triton environments).
+        """
+        if (
+            not HAS_TRITON
+            or not torch.cuda.is_available()
+            or self.device.type != "cuda"
+            or self.num_kv_cache_groups == 0
+        ):
+            return 0
+
+        launched = 0
+        dummy_idx = torch.tensor([-1], dtype=torch.int64, device=self.device)
+        dummy_gids = torch.zeros((1,), dtype=torch.int32, device=self.device)
+        dummy_seq = torch.ones((1,), dtype=torch.int32, device=self.device)
+        dummy_gseq_out = torch.zeros(
+            (self.num_kv_cache_groups, self.max_num_reqs),
+            dtype=torch.int32,
+            device=self.device,
+        )
+        for has_skip in (False, True):
+            _prepare_group_seq_lens_kernel[(1,)](
+                dummy_gids,
+                dummy_idx,
+                dummy_seq,
+                self.kv_pos_skip.gpu,
+                self.kv_pos_skip.gpu.stride(0),
+                dummy_gseq_out,
+                dummy_gseq_out.stride(0),
+                1,
+                1,
+                HAS_KV_POS_SKIP=has_skip,
+                BLOCK_SIZE=1024,
+            )
+            launched += 1
+
+        dummy_bt_dst = [
+            torch.zeros((1, b.gpu.shape[1]), dtype=torch.int32, device=self.device)
+            for b in self.block_tables
+        ]
+        dummy_bt_ptrs = self._make_ptr_tensor(dummy_bt_dst)
+        dummy_computed = torch.zeros(
+            (self.max_num_reqs,), dtype=torch.int32, device=self.device
+        )
+        mask_modes = (False, True) if self.has_sliding_window_groups else (False,)
+        for mask_sw in mask_modes:
+            for has_skip in (False, True):
+                _gather_block_tables_kernel[(self.num_kv_cache_groups, 1)](
+                    dummy_idx,
+                    self.block_table_ptrs,
+                    dummy_bt_ptrs,
+                    self.block_table_strides,
+                    self.num_blocks.gpu,
+                    self.num_blocks.gpu.stride(0),
+                    0,
+                    dummy_computed if mask_sw else self.sliding_window_reach,
+                    self.sliding_window_reach,
+                    self.block_sizes_tensor,
+                    self.kv_pos_skip.gpu,
+                    self.kv_pos_skip.gpu.stride(0),
+                    MASK_SLIDING_WINDOW=mask_sw,
+                    HAS_KV_POS_SKIP=has_skip,
+                    BLOCK_SIZE=1024,
+                )
+                launched += 1
+
+        dummy_slots = make_slot_mappings(
+            self.num_kv_cache_groups, self.slot_mappings.shape[1], self.device
+        )
+        dummy_qsl = torch.tensor([0, 0], dtype=torch.int32, device=self.device)
+        dummy_pos = torch.zeros((1,), dtype=torch.int64, device=self.device)
+        for has_skip in (False, True):
+            _compute_slot_mappings_kernel[(self.num_kv_cache_groups, 2)](
+                dummy_slots.shape[1],
+                dummy_idx,
+                dummy_qsl,
+                dummy_pos,
+                self.block_table_ptrs,
+                self.block_table_strides,
+                self.block_sizes_tensor,
+                self.slot_mapping_enabled,
+                self.dcp_sharded,
+                dummy_slots,
+                dummy_slots.stride(0),
+                self.kv_pos_skip.gpu,
+                self.kv_pos_skip.gpu.stride(0),
+                self.cp_rank,
+                CP_SIZE=self.cp_size,
+                CP_INTERLEAVE=self.cp_interleave,
+                PAD_ID=PAD_SLOT_ID,
+                HAS_KV_POS_SKIP=has_skip,
+                TRITON_BLOCK_SIZE=1024,
+            )
+            launched += 1
+
+        return launched
+
 
 @triton.jit(do_not_specialize=["num_reqs"])
 def _gather_block_tables_kernel(
@@ -300,7 +715,10 @@ def _gather_block_tables_kernel(
     num_computed_tokens_ptr,  # [max_num_reqs]
     sliding_window_reach_ptr,  # [num_kv_cache_groups]
     block_sizes_ptr,  # [num_kv_cache_groups]
+    kv_pos_skip_ptr,  # [num_kv_cache_groups, max_num_reqs]
+    kv_pos_skip_stride,
     MASK_SLIDING_WINDOW: tl.constexpr,
+    HAS_KV_POS_SKIP: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     # kv cache group id
@@ -332,6 +750,9 @@ def _gather_block_tables_kernel(
     if MASK_SLIDING_WINDOW:
         reach = tl.load(sliding_window_reach_ptr + group_id)
         first_pos = tl.load(num_computed_tokens_ptr + req_idx)
+        if HAS_KV_POS_SKIP:
+            skip = tl.load(kv_pos_skip_ptr + group_id * kv_pos_skip_stride + req_idx)
+            first_pos = tl.maximum(first_pos - skip, 0)
         block_size = tl.load(block_sizes_ptr + group_id)
         num_null = tl.where(
             reach > 0, tl.maximum(first_pos - reach, 0) // block_size, 0
@@ -360,10 +781,13 @@ def _compute_slot_mappings_kernel(
     dcp_sharded,  # [num_kv_cache_groups]
     slot_mappings_ptr,  # [num_kv_cache_groups, max_num_tokens]
     slot_mappings_stride,
+    kv_pos_skip_ptr,  # [num_kv_cache_groups, max_num_reqs]
+    kv_pos_skip_stride,
     cp_rank,
     CP_SIZE: tl.constexpr,
     CP_INTERLEAVE: tl.constexpr,
     PAD_ID: tl.constexpr,
+    HAS_KV_POS_SKIP: tl.constexpr,
     TRITON_BLOCK_SIZE: tl.constexpr,
 ):
     # kv cache group id
@@ -398,6 +822,13 @@ def _compute_slot_mappings_kernel(
     for i in range(start_idx, end_idx, TRITON_BLOCK_SIZE):
         offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
         positions = tl.load(pos + offset, mask=offset < end_idx, other=0)
+        if HAS_KV_POS_SKIP:
+            skip = tl.load(
+                kv_pos_skip_ptr + group_id * kv_pos_skip_stride + req_state_idx,
+                mask=is_real_req,
+                other=0,
+            )
+            positions = tl.maximum(positions - skip, 0)
 
         if CP_SIZE == 1:
             # Common case: Context parallelism is not used.
@@ -429,3 +860,45 @@ def _compute_slot_mappings_kernel(
 
         slot_ids = tl.where(mapping_enabled & is_real_req, slot_ids, PAD_ID)
         tl.store(slot_mapping_ptr + offset, slot_ids, mask=offset < end_idx)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "num_reqs",
+        "num_reqs_padded",
+        "kv_pos_skip_stride",
+        "out_stride",
+    ]
+)
+def _prepare_group_seq_lens_kernel(
+    group_ids_ptr,  # [num_active_groups]
+    idx_mapping_ptr,  # [num_reqs]
+    seq_lens_ptr,  # [num_reqs_padded]
+    kv_pos_skip_ptr,  # [num_kv_cache_groups, max_num_reqs]
+    kv_pos_skip_stride,
+    out_ptr,  # [num_kv_cache_groups, max_num_reqs]
+    out_stride,
+    num_reqs,
+    num_reqs_padded,
+    HAS_KV_POS_SKIP: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    active_idx = tl.program_id(0)
+    group_id = tl.load(group_ids_ptr + active_idx)
+    out_row_ptr = out_ptr + group_id * out_stride
+    skip_row_ptr = kv_pos_skip_ptr + group_id * kv_pos_skip_stride
+
+    for i in tl.range(0, num_reqs_padded, BLOCK_SIZE):
+        row = i + tl.arange(0, BLOCK_SIZE)
+        in_padded = row < num_reqs_padded
+        in_real = row < num_reqs
+        req_idx = tl.load(idx_mapping_ptr + row, mask=in_real, other=-1)
+        is_valid = in_real & (req_idx >= 0)
+        seq_len = tl.load(seq_lens_ptr + row, mask=is_valid, other=0)
+        if HAS_KV_POS_SKIP:
+            skip = tl.load(skip_row_ptr + req_idx, mask=is_valid, other=0)
+            adj = tl.maximum(seq_len - skip, 0)
+        else:
+            adj = seq_len
+        val = tl.where(is_valid, adj, 0)
+        tl.store(out_row_ptr + row, val, mask=in_padded)

@@ -145,6 +145,13 @@ class InputBatch:
     # request's `num_sampled` (0 within a prefill).
     spec_tree_path: torch.Tensor | None = None
 
+    # Per-KV-cache-group adjusted (seq_lens, seq_lens_cpu_upper_bound, max_seq_len)
+    # for sparse KV connectors that leave a group unpopulated over a prefix span.
+    # None when unused (zero overhead).
+    group_seq_lens: dict[int, tuple[torch.Tensor, torch.Tensor | None, int]] | None = (
+        None
+    )
+
     @classmethod
     def make_dummy(
         cls,

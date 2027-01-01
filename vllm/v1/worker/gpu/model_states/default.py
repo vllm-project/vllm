@@ -311,5 +311,6 @@ class DefaultModelState(ModelState):
             ubatch_idx=ubatch_idx,
             fast_prefill=input_batch.fast_prefill,
             model_specific_attn_metadata=model_specific_attn_metadata,
+            group_seq_lens=input_batch.group_seq_lens,
         )
         return attn_metadata

@@ -120,6 +120,7 @@ from vllm.v1.worker.gpu.attn_utils import (
     FastPrefillHelper,
     build_slot_mappings_by_layer,
     get_kv_cache_layer_configs,
+    get_persistent_group_seq_lens_groups,
     init_attn_backend,
     init_kv_cache,
     warn_if_kv_cache_dtype_recipe_unused,
@@ -308,6 +309,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.encoder_cache = None
         if self.supports_mm_inputs and self.is_first_pp_rank:
             self.encoder_cache = EncoderCache()
+        # Mirrored on every PP rank (encoder_cache exists only on PP rank 0)
+        # so all PP stages agree on mm_prefix_lm graph-replay guards.
+        self._mm_req_ids: set[str] = set()
         self.ec_connector = get_ec_connector(vllm_config, self.encoder_cache)
 
         self.num_speculative_steps = vllm_config.num_speculative_tokens
@@ -825,6 +829,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.adaptive_verification is not None and self.draft_early_exit is not None:
             self.adaptive_verification.enable_draft_early_exit(self.draft_early_exit)
 
+        persistent_group_seq_lens_groups = get_persistent_group_seq_lens_groups(
+            self.kv_cache_config, self.attn_groups, self.vllm_config
+        )
         self.block_tables = BlockTables(
             block_sizes=[g.block_size for g in kv_cache_groups],
             max_num_reqs=self.max_num_reqs,
@@ -837,6 +844,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cp_size=self.dcp_size,
             cp_rank=self.dcp_rank,
             cp_interleave=self.cp_interleave,
+            persistent_group_seq_lens_groups=persistent_group_seq_lens_groups,
         )
         if self.pcp_manager is not None:
             self.pcp_manager.set_block_tables(self.block_tables)
@@ -1370,10 +1378,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Call model_state.remove_request *before* req_states.remove_request
         # so the model_state can still look up the slot index.
         self.model_state.remove_request(req_id)
+        if (mm_req_ids := getattr(self, "_mm_req_ids", None)) is not None:
+            mm_req_ids.discard(req_id)
         self.draft_tokens_handler.discard(req_id)
         req_idx = self.req_states.remove_request(req_id)
         if req_idx is None:
             return False
+        self.block_tables.set_kv_pos_skip(req_idx, None)
         if self.pooling_runner is not None:
             self.pooling_runner.remove_request(req_idx)
         if self.pp_handler is not None:
@@ -1449,6 +1460,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
             if self.encoder_cache is not None:
                 self.encoder_cache.add_request(req_id, new_req_data.mm_features)
+            if (mm_req_ids := getattr(self, "_mm_req_ids", None)) is not None:
+                if new_req_data.mm_features:
+                    mm_req_ids.add(req_id)
+                else:
+                    mm_req_ids.discard(req_id)
 
             self.model_state.add_request(req_index, new_req_data)
             mrope_position_delta = self.model_state.get_mrope_position_delta(req_index)
@@ -1458,6 +1474,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
             self.block_tables.append_block_ids(
                 req_index, new_req_data.packed_block_ids, overwrite=True
+            )
+            self.block_tables.set_kv_pos_skip(
+                req_index, new_req_data.sparse_kv_group_skips
             )
             self.lora_state.add_request(req_id, req_index, new_req_data.lora_request)
 
@@ -1975,6 +1994,61 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.ec_connector.no_forward(scheduler_output).ec_connector_output,
         )
 
+    def _batch_has_active_mm_prefix(
+        self,
+        scheduler_output: SchedulerOutput,
+        batch_req_state: "BatchReqState | None",
+    ) -> bool:
+        """Return True if an `is_mm_prefix_lm` model's current batch has
+        active multimodal or bidirectional prefix tokens (fail-closed).
+
+        Pure-text prefill and decode steps on multimodal-capable prefix-LM
+        models (e.g., Gemma 4) carry empty `mm_prefix_ranges` and zero
+        multimodal features, so they remain strictly causal and safely replay
+        captured FULL & PIECEWISE CUDA/HIP graphs.
+        """
+        model_config = getattr(self, "model_config", None)
+        if not getattr(model_config, "is_mm_prefix_lm", False):
+            return False
+        if scheduler_output.scheduled_encoder_inputs:
+            return True
+        req_ids = (
+            batch_req_state.req_ids
+            if batch_req_state is not None
+            else tuple(scheduler_output.num_scheduled_tokens.keys())
+        )
+        if not req_ids:
+            return False
+        model_state = getattr(self, "model_state", None)
+        if model_state is None:
+            # Fail-closed if prefix-LM state cannot be inspected.
+            return True
+        supports_mm = bool(getattr(model_config, "supports_multimodal_inputs", True))
+        mm_prefix_ranges = getattr(model_state, "mm_prefix_ranges", None)
+        if mm_prefix_ranges is None:
+            if supports_mm:
+                # Fail-closed for custom/unrecognized ModelState lacking
+                # mm_prefix_ranges tracking.
+                return True
+        elif any(
+            not (
+                req_id in mm_prefix_ranges
+                and isinstance(mm_prefix_ranges[req_id], list)
+                and len(mm_prefix_ranges[req_id]) == 0
+            )
+            for req_id in req_ids
+        ):
+            # Require explicit per-request empty list `[]`; missing, None,
+            # non-list, or non-empty entries fail closed to eager.
+            return True
+        blocks = getattr(model_state, "blocks", None)
+        if blocks and any(blocks.get(req_id) for req_id in req_ids):
+            return True
+        mm_req_ids = getattr(self, "_mm_req_ids", None)
+        if mm_req_ids is None:
+            return supports_mm
+        return any(req_id in mm_req_ids for req_id in req_ids)
+
     @torch.inference_mode()
     def execute_model(
         self,
@@ -2049,6 +2123,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        # Sparse KV connectors that compact unpopulated prefix groups supply
+        # per-group adjusted seq_lens. Verified compact-SWA groups capture a
+        # persistent _group_seq_lens_buf for FULL & PIECEWISE graphs; any
+        # uncaptured sparse-skip group — or any active multimodal /
+        # bidirectional prefix tokens on an is_mm_prefix_lm model — still
+        # forces eager (fail-closed), and microbatching stays disabled while
+        # sparse skips are active.
+        has_sparse_kv_skips = (
+            not dummy_run
+            and hasattr(self, "block_tables")
+            and self.block_tables.has_sparse_kv_skips
+        )
+        has_active_mm_prefix = (
+            not dummy_run
+            and has_sparse_kv_skips
+            and self._batch_has_active_mm_prefix(scheduler_output, batch_req_state)
+        )
+        need_eager_for_sparse_kv = has_sparse_kv_skips and (
+            self.block_tables.has_uncaptured_sparse_kv_skips() or has_active_mm_prefix
+        )
+
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -2057,11 +2152,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.dp_size,
             self.dp_rank,
             max_query_len=max_query_len,
-            need_eager=is_profile or skip_compiled,
+            need_eager=is_profile or skip_compiled or need_eager_for_sparse_kv,
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
             allow_ubatching=(
-                self.ubatch_runner is not None and not skip_attn_for_dummy_run
+                self.ubatch_runner is not None
+                and not skip_attn_for_dummy_run
+                and not has_sparse_kv_skips
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
@@ -2235,6 +2332,51 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
                     for groups in attn_groups
                 ]
+            for_capture = dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL
+            if need_eager_for_sparse_kv:
+                assert batch_desc.cg_mode != CUDAGraphMode.FULL, (
+                    "FULL cudagraph replay is unsupported with uncaptured "
+                    "sparse_kv_group_skips or active mm_prefix_lm tokens"
+                )
+            if has_sparse_kv_skips:
+                assert batch_desc.num_ubatches == 1, (
+                    "Microbatching (num_ubatches > 1) is unsupported with "
+                    "sparse_kv_group_skips"
+                )
+            if dummy_run:
+                if self.block_tables.has_persistent_group_seq_lens:
+                    dummy_rows = (
+                        input_batch.num_reqs_after_padding
+                        if batch_desc.cg_mode == CUDAGraphMode.FULL
+                        else input_batch.num_reqs
+                    )
+                    dummy_max_seq_len = (
+                        self.max_model_len
+                        if for_capture
+                        else int(
+                            input_batch.seq_lens_cpu_upper_bound[:dummy_rows]
+                            .max()
+                            .item()
+                        )
+                    )
+                    input_batch.group_seq_lens = (
+                        self.block_tables.get_capture_group_seq_lens(
+                            input_batch.seq_lens,
+                            input_batch.seq_lens_cpu_upper_bound,
+                            dummy_rows,
+                            max_seq_len=dummy_max_seq_len,
+                        )
+                    )
+            elif self.block_tables.has_persistent_group_seq_lens or has_sparse_kv_skips:
+                input_batch.group_seq_lens = self.block_tables.prepare_group_seq_lens(
+                    input_batch.idx_mapping,
+                    input_batch.idx_mapping_np,
+                    input_batch.seq_lens,
+                    input_batch.seq_lens_cpu_upper_bound,
+                    input_batch.num_reqs,
+                    input_batch.num_reqs_after_padding,
+                    max_seq_len_upper_bound=self.max_model_len,
+                )
             attn_metadata = self.model_state.prepare_attn(
                 input_batch,
                 batch_desc.cg_mode,
@@ -2245,7 +2387,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # FULL replay reads capture-time metadata buffers. Re-stage them
                 # from the zeroed dummy block tables instead of retaining state
                 # indices from the previous real batch.
-                for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
+                for_capture=for_capture,
             )
 
         input_ids = input_batch.input_ids

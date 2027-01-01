@@ -61,6 +61,8 @@ class NewRequestData:
     prompt_embeds_offset: int = 0
     # DeepSeek-V4.1 only: SWA bounded replay; see Request.replay_start.
     replay_start: int = 0
+    # Per-group skipped unpopulated prefix tokens for sparse KV connectors.
+    sparse_kv_group_skips: dict[int, int] | None = None
 
     @classmethod
     def from_request(
@@ -98,6 +100,7 @@ class NewRequestData:
             prompt_embeds_offset=offset,
             prefill_token_ids=prefill_token_ids,
             replay_start=request.replay_start,
+            sparse_kv_group_skips=request.sparse_kv_group_skips,
         )
 
     @property
