@@ -28,9 +28,7 @@ from kvcr.types import (
     QueryStatus,
 )
 
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
-    OffloadingConnectorStats,
-)
+from tests.v1.kv_offload.conftest import flatten_stats
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     LookupResult,
@@ -40,6 +38,7 @@ from vllm.v1.kv_offload.base import (
     ScheduleEndContext,
     make_offload_key,
 )
+from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.kv_offload.tiering.backpressure import EMABackpressureDetector
 from vllm.v1.kv_offload.tiering.base import (
     ClaimResult,
@@ -93,7 +92,7 @@ class RecordingKVCR:
         self.framework_control: _StubControlChannel | None = None
         self.inventory_sink = None
         self.query_status = QueryStatus.MISS
-        self.stats: OffloadingConnectorStats | None = None
+        self.stats: OffloadingStats | None = None
         self.submit_hint_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         self.discard_hint_calls: list[str] = []
         self.align_sequence_calls: list[tuple[list[BlockKey], bool]] = []
@@ -163,7 +162,7 @@ class RecordingKVCR:
         self.completed = []
         return completed
 
-    def get_stats(self) -> OffloadingConnectorStats | None:
+    def get_stats(self) -> OffloadingStats | None:
         stats = self.stats
         self.stats = None
         return stats
@@ -337,6 +336,61 @@ def test_startup_failure_cleanup(monkeypatch, error_type, secondary_g2_slots):
     retained.clear()
     for region in mappings:
         region.close()
+
+
+@pytest.mark.parametrize("close_fails", [False, True], ids=["close_ok", "close_fails"])
+def test_shutdown_after_drain_failure(monkeypatch, close_fails: bool):
+    """Close is always attempted; a failed close keeps registered buffers alive."""
+    retained: list[object] = []
+    monkeypatch.setattr(kvcr_manager, "_RETAINED_NATIVE_BUFFERS", retained)
+    mapping = mmap.mmap(-1, mmap.PAGESIZE)
+    primary_kv_view = memoryview(mapping)
+    local_mapping = mmap.mmap(-1, mmap.PAGESIZE)
+    monkeypatch.setattr(
+        kvcr_manager, "mmap", SimpleNamespace(mmap=lambda *_: local_mapping)
+    )
+
+    kvcr = RecordingKVCR()
+    tier = _make_tier(
+        monkeypatch,
+        kvcr,
+        primary_kv_view=primary_kv_view,
+        secondary_g2_slots=1,
+    )
+    tier.submit_load(_job(12, ReqContext(req_id="req"), OffloadKey(b"k0"), 2))
+    close_calls: list[bool] = []
+
+    def poll_raises():
+        raise RuntimeError("progress thread died")
+
+    def close():
+        close_calls.append(True)
+        if close_fails:
+            raise RuntimeError("close failed")
+
+    monkeypatch.setattr(kvcr, "poll_completed", poll_raises)
+    monkeypatch.setattr(kvcr, "close", close)
+    try:
+        with pytest.raises(RuntimeError, match="progress thread died"):
+            tier.shutdown()
+
+        assert close_calls == [True]
+        if close_fails:
+            primary_kv_view.release()
+            assert retained
+            assert not local_mapping.closed
+            for region in (mapping, local_mapping):
+                with pytest.raises(BufferError):
+                    region.close()
+        else:
+            assert not retained
+            assert local_mapping.closed
+    finally:
+        primary_kv_view.release()
+        retained.clear()
+        for region in (mapping, local_mapping):
+            if not region.closed:
+                region.close()
 
 
 def test_kvcr_tier_configures_service_for_local_dp_rank(monkeypatch):
@@ -685,7 +739,7 @@ def test_kvcr_telemetry_is_opt_in_and_namespaced_at_vllm_boundary(
     returned = tier.get_stats()
 
     assert returned is stats
-    assert returned.reduce() == {f"{namespaced_name}:{labels}": value}
+    assert flatten_stats(returned) == {f"{namespaced_name}:{labels}": value}
 
 
 @pytest.mark.parametrize(
