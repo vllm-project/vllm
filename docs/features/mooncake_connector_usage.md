@@ -328,7 +328,7 @@ The following Prometheus metrics are exported when MooncakeConnector is active, 
 | ------------- | ------ | ------------- |
 | `vllm:mooncake_xfer_time_seconds` | Histogram | Per-transfer copy duration (seconds). |
 | `vllm:mooncake_bytes_transferred` | Histogram | Bytes moved per transfer. |
-| `vllm:mooncake_num_descriptors` | Histogram | Descriptor count per transfer. |
+| `vllm:mooncake_num_descriptors` | Histogram | Descriptor count per transfer. The highest finite bucket covers up to 200,000 descriptors. |
 | `vllm:mooncake_num_failed_transfers` | Counter | Cumulative count of failed KV-block transfers. |
 | `vllm:mooncake_num_failed_recvs` | Counter | Cumulative count of failed KV-block receives. |
 | `vllm:mooncake_num_kv_expired_reqs` | Counter | Requests whose KV blocks expired on the prefiller before the decoder read them (tracked on the P instance). |

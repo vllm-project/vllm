@@ -14,6 +14,28 @@ PromMetricT = TypeVar("PromMetricT", bound=PromMetric)
 
 logger = init_logger(__name__)
 
+# NIXL and Mooncake can both exceed 100k descriptors per long-context transfer.
+NUM_DESCRIPTORS_BUCKETS = (
+    10,
+    20,
+    30,
+    50,
+    75,
+    100,
+    200,
+    400,
+    1000,
+    2000,
+    4000,
+    10000,
+    20000,
+    50000,
+    75000,
+    100000,
+    150000,
+    200000,
+)
+
 
 @dataclass
 class KVConnectorStats:
