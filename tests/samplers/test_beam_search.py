@@ -443,6 +443,30 @@ def test_beam_search_structured_output(
             jsonschema.validate(instance=parsed, schema=json_schema)
 
 
+@pytest.mark.parametrize("model", MODELS)
+def test_beam_search_structured_output_ignore_eos_no_duplicates(
+    vllm_runner, model: str
+) -> None:
+    """A beam whose grammar terminated must be returned only once."""
+    params = BeamSearchParams(
+        beam_width=4,
+        max_tokens=16,
+        ignore_eos=True,
+        structured_outputs=StructuredOutputsParams(choice=["yes", "no"]),
+    )
+    with vllm_runner(
+        model,
+        max_model_len=128,
+        structured_outputs_config=dict(backend="xgrammar"),
+        **(dict(enforce_eager=True) | EXTRA_ENGINE_KWARGS),
+    ) as vllm_model:
+        [output] = vllm_model.llm.beam_search(["Is the sky blue?"], params)
+
+    sequences = [tuple(seq.tokens) for seq in output.sequences]
+    assert sequences
+    assert len(sequences) == len(set(sequences))
+
+
 @pytest.mark.parametrize("later_wins", [False, True])
 def test_beam_search_bounds_finished_histories(monkeypatch, later_wins):
     llm = LLM.__new__(LLM)

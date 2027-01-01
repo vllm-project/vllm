@@ -282,6 +282,13 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
                                 break
 
             if not active_indices:
+                # The caller adds the remaining beams to `completed`, so drop
+                # the ones that were just added.
+                for instance in instances_batch:
+                    completed_ids = {id(beam) for beam in instance.completed}
+                    instance.beams = [
+                        beam for beam in instance.beams if id(beam) not in completed_ids
+                    ]
                 return True
 
             active_beams = [all_beams[i] for i in active_indices]
