@@ -1049,6 +1049,54 @@ def test_qsa_sparse_attention_warmup_covers_serving(
                 )
 
 
+@requires_qsa_kernels
+@pytest.mark.parametrize("over_2gib", [False, True])
+def test_qsa_sparse_attention_warmup_covers_large_queries(
+    monkeypatch: pytest.MonkeyPatch, over_2gib: bool
+) -> None:
+    """Triton compiles another variant once Q and the output reach 2 GiB."""
+    backend = pytest.importorskip("triton.backends.amd.compiler").HIPBackend
+    if not hasattr(backend, "is_within_2gb"):
+        pytest.skip("Triton no longer specializes tensor arguments")
+
+    num_heads, num_kv_heads, head_dim = 24, 2, 256
+    max_small_rows = (2**31 - 1) // (num_heads * head_dim * 2)
+    max_rows = max_small_rows + over_2gib
+    warmed = []
+
+    def record(q, *args, NUM_SPLITS, grid, **kwargs) -> None:
+        is_small = backend.is_within_2gb(q)
+        assert backend.is_within_2gb(args[7]) == is_small  # the output
+        warmed.append((NUM_SPLITS, is_small))
+
+    monkeypatch.setattr(
+        qsa_ops, "_qsa_sparse_paged_gqa_splitk_kernel", SimpleNamespace(warmup=record)
+    )
+    monkeypatch.setattr(
+        qsa_ops,
+        "_qsa_merge_splitk_kernel",
+        SimpleNamespace(warmup=lambda *args, **kwargs: None),
+    )
+    cache = torch.empty(
+        40, 64, num_kv_heads, head_dim, device="meta", dtype=torch.bfloat16
+    )
+    qsa_ops.warmup_qsa_sparse_paged_attention(
+        cache,
+        cache,
+        torch.empty(max_rows, 2051, device="meta", dtype=torch.int32),
+        torch.empty(48, 34, device="meta", dtype=torch.int32),
+        num_query_heads=num_heads,
+        query_dtype=torch.bfloat16,
+    )
+
+    largest_query = torch.empty(
+        max_rows, num_heads, head_dim, device="meta", dtype=torch.bfloat16
+    )
+    assert backend.is_within_2gb(largest_query) is not over_2gib
+    assert (1, True) in warmed
+    assert [launch for launch in warmed if not launch[1]] == [(1, False)] * over_2gib
+
+
 def _small_qwen4_exp(hf_config):
     """Three GDN layers and the first QSA layer, without the PLE table."""
     text_config = hf_config.get_text_config()
@@ -1062,13 +1110,25 @@ def _small_qwen4_exp(hf_config):
     return hf_config
 
 
-def _record_compiles(worker) -> None:
+def _start_recording_compiles(worker) -> None:
     from vllm.triton_utils import triton
 
     worker.compiled_kernels = names = []
-    triton.knobs.runtime.jit_post_compile_hook = lambda **kwargs: names.append(
-        kwargs["fn"].name
-    )
+    worker.previous_compile_hook = previous = triton.knobs.runtime.jit_post_compile_hook
+
+    def record(**kwargs):
+        names.append(kwargs["fn"].name)
+        return previous(**kwargs) if previous is not None else None
+
+    triton.knobs.runtime.jit_post_compile_hook = record
+
+
+def _stop_recording_compiles(worker) -> list[str]:
+    """Restore the hook: the worker can share the process of later tests."""
+    from vllm.triton_utils import triton
+
+    triton.knobs.runtime.jit_post_compile_hook = worker.previous_compile_hook
+    return worker.compiled_kernels
 
 
 @requires_qsa_kernels
@@ -1088,16 +1148,24 @@ def test_qsa_serving_compiles_no_sparse_kernel(vllm_runner, monkeypatch) -> None
         limit_mm_per_prompt={"image": 0, "video": 0},
         kernel_config={"enable_jit_warmup": True},
     ) as runner:
-        runner.llm.collective_rpc(_record_compiles)
-        for batch in ([1], [16], [300, 600], [2500], [5 + 97 * i for i in range(33)]):
-            runner.llm.generate(
-                [
-                    TokensPrompt(prompt_token_ids=[9 + i] * n)
-                    for i, n in enumerate(batch)
-                ],
-                params,
-            )
-        (compiled,) = runner.llm.collective_rpc(lambda worker: worker.compiled_kernels)
+        runner.llm.collective_rpc(_start_recording_compiles)
+        try:
+            for batch in (
+                [1],
+                [16],
+                [300, 600],
+                [2500],
+                [5 + 97 * i for i in range(33)],
+            ):
+                runner.llm.generate(
+                    [
+                        TokensPrompt(prompt_token_ids=[9 + i] * n)
+                        for i, n in enumerate(batch)
+                    ],
+                    params,
+                )
+        finally:
+            (compiled,) = runner.llm.collective_rpc(_stop_recording_compiles)
     unexpected = {
         qsa_ops._qsa_sparse_paged_gqa_splitk_kernel.fn.__name__,
         qsa_ops._qsa_merge_splitk_kernel.fn.__name__,

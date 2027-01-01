@@ -1573,29 +1573,37 @@ def warmup_qsa_sparse_paged_attention(
 
     The tensors are the ones serving passes: Triton's key on ROCm includes
     their strides and whether their storage fits in 2 GiB. `logical_indices`
-    has one row per token of the largest step. A KV cache that shrinks to
-    2 GiB or less after warmup compiles again.
+    has one row per token of the largest step, which also bounds the storage
+    of Q and the output. A KV cache that shrinks to 2 GiB or less after warmup
+    compiles again.
     """
     max_num_rows, selection_width = logical_indices.shape
-    configs = sorted(
+    row_bytes = num_query_heads * k_cache.shape[3] * query_dtype.itemsize
+    # Each configuration, and whether Q and the output reach 2 GiB with it.
+    launches = sorted(
         {
-            _select_sparse_config(
-                num_rows,
-                num_query_heads,
-                k_cache.shape[2],
-                selection_width,
-                k_cache.dtype,
+            (
+                _select_sparse_config(
+                    num_rows,
+                    num_query_heads,
+                    k_cache.shape[2],
+                    selection_width,
+                    k_cache.dtype,
+                ),
+                num_rows * row_bytes >= 2**31,
             )
             for num_rows in range(1, max_num_rows + 1)
         }
     )
     # The row count is not specialized, so any value compiles the same variant.
     num_rows = 16
-    q = TritonWarmupTensor(
-        query_dtype, shape=(num_rows, num_query_heads, k_cache.shape[3])
-    )
     token_to_req = TritonWarmupTensor(torch.int32, shape=(num_rows,))
-    for config in configs:
+    for config, is_large in launches:
+        q = TritonWarmupTensor(
+            query_dtype,
+            shape=(num_rows, num_query_heads, k_cache.shape[3]),
+            ptr_range_bytes=max_num_rows * row_bytes if is_large else 0,
+        )
         _launch_qsa_sparse_paged_attention(
             q,
             k_cache,
@@ -1607,7 +1615,7 @@ def warmup_qsa_sparse_paged_attention(
             config,
             compile_only=True,
         )
-    return configs
+    return [config for config, _ in launches]
 
 
 def qsa_store_cache_rows(
