@@ -29,6 +29,7 @@ or just on the low or high end.
 | [SiLU+Mul + Quant](#silumul--quantization-fuse_act_quant)                      | `fuse_act_quant`             | SiLU+Mul activation → FP8/FP4 quant            | O1 (conditional)               | 1-4%               | No        | Always       |
 | [RMSNorm + Padding](#rmsnorm--padding-fuse_act_padding)                        | `fuse_act_padding`           | Residual add + RMSNorm → padding               | O1 (ROCm/AITER only)           | TBD                | No        | Always       |
 | [MLA Dual RMSNorm](#mla-dual-rmsnorm-fuse_mla_dual_rms_norm)                   | `fuse_mla_dual_rms_norm`     | Paired Q + KV RMSNorm (+ FP8 quant) → 1 kernel | O1 (ROCm/AITER only)           | 1-2%               | No        | Always       |
+| [GEMM + SiLU+Mul (QuACK)](#gemm--silumul-quack-fuse_gemm_swiglu_quack)         | `fuse_gemm_swiglu_quack`     | gate_up GEMM → SiLU+Mul                        | Off by default                 | 2-4%               | No        | High         |
 
 ## Support Matrix
 
@@ -47,6 +48,7 @@ The table below lists the quantization schemes supported by each fusion on each 
 | `fuse_act_quant`             | FP8 static, NVFP4                        | FP8 static, FP8 per-group (128/64)       | FP8 static, FP8 per-group (128/64)       | —             | FP8 per-group                            |
 | `fuse_act_padding`           | —                                        | —                                        | —                                        | —             | FP16/BF16                                |
 | `fuse_mla_dual_rms_norm`     | —                                        | —                                        | —                                        | —             | BF16                                     |
+| `fuse_gemm_swiglu_quack`     | FP16/BF16, FP8 block (DeepGEMM UE8M0)    | —                                        | —                                        | —             | —                                        |
 
 \* `fuse_attn_quant` support depends on the attention backend in use; not all backends support
 fused quantization output. See the [`fuse_attn_quant` section](#attention--quantization-fuse_attn_quant)
@@ -343,3 +345,38 @@ q_fp8, q_scale, kv_normed = fused_mla_dual_rms_norm_per_token_quant(
   works.
 - [Attention Backends](attention_backends.md) — attention-specific kernel
   selection.
+
+### GEMM + SiLU+Mul, QuACK (`fuse_gemm_swiglu_quack`)
+
+!!! info
+    SM100/SM103 only, with `quack-kernels` installed. Off by default.
+
+**What it fuses.** Replaces an unquantized MLP's gate_up GEMM followed by `silu_and_mul` with one
+[QuACK](https://github.com/Dao-AILab/quack) gated GEMM, which applies SiLU-and-mul in the GEMM epilogue,
+so the `(num_tokens, 2 * intermediate_size)` tensor is never written to memory.
+
+It applies only to batches of at least `quack_swiglu_min_tokens` tokens (default 16): the pass adds a compile-range
+boundary there, and smaller batches compile exactly as without it. It is skipped for other quantized models and under
+`VLLM_BATCH_INVARIANT=1`.
+
+**Block-FP8 models.** For a block-FP8 model that runs DeepGEMM with UE8M0 scales, the same flag rewrites the whole MLP
+(quant → gate_up GEMM → SiLU+Mul → quant → down_proj GEMM) into one op. For batches of at least
+`quack_fp8_mlp_min_tokens` tokens (default 128) it runs MXFP8 quantization, one QuACK gated GEMM with MXFP8 output
+and one QuACK MXFP8 GEMM, reusing the FP8 weights as they are. Results then differ from the DeepGEMM path within FP8
+quantization error, since activations use 1x32 instead of 1x128 scales. Smaller batches run the original kernels with
+bit-identical results; the dispatch is inside the op, so no compile range is added.
+
+Memory: the MXFP8 scales add 1/32 of the MLP weight size. On `quack-kernels==0.6.5` the flag also keeps one interleaved
+copy of every gate_up weight (the size of the FP8 gate_up weights again: 3.4 GiB for Qwen3-8B-FP8, 15.6 GiB for
+Qwen3-32B-FP8), which comes out of the KV cache budget; the size is logged at load time. QuACK releases with the
+concat layout for gated weights need no copy. These operands are built at load, before the graph is compiled; if
+no MLP of the model turns out to have the pattern, they are released with a warning before the KV cache is sized, so the KV cache gets that memory back.
+
+```bash
+vllm serve Qwen/Qwen3-32B -cc.pass_config.fuse_gemm_swiglu_quack=True
+```
+
+**Code locations.**
+
+- Pass: [`vllm/compilation/passes/fusion/quack_swiglu_fusion.py`](https://github.com/vllm-project/vllm/blob/main/vllm/compilation/passes/fusion/quack_swiglu_fusion.py)
+- Op and config table: [`vllm/model_executor/layers/quack_swiglu.py`](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/quack_swiglu.py)
