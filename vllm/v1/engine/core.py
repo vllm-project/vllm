@@ -273,6 +273,7 @@ class EngineCore:
                 hash_block_size,
                 caching_hash_fn,
                 vllm_config.num_hash_lookahead_tokens,
+                kv_cache_utils.num_prompt_embeds_hash_threads(vllm_config),
             )
             self.prefix_hash_config = PrefixHashConfig(
                 hash_algo=vllm_config.cache_config.prefix_caching_hash_algo,
@@ -1847,7 +1848,6 @@ class EngineCoreProc(EngineCore):
                 and engine_core is not None
                 and engine_core.shutdown_state == EngineShutdownState.SHUTTING_DOWN
                 and not engine_core.has_work()
-                and engine_core.vllm_config.shutdown_timeout == 0
             )
             raise
         except Exception as e:
@@ -1865,13 +1865,10 @@ class EngineCoreProc(EngineCore):
             if engine_core is not None:
                 engine_core.shutdown()
             if clean_shutdown:
-                from vllm.platforms import current_platform
-
-                if current_platform.is_rocm():
-                    # Cleanup above already unfreezes and collects the heap.
-                    # Freeze the surviving graph to skip another slow cyclic-GC
-                    # scan during finalization; process exit reclaims it.
-                    gc.freeze()
+                # Cleanup above already unfreezes and collects the heap.
+                # Freeze the surviving graph to skip another slow cyclic-GC
+                # scan during finalization; process exit reclaims it.
+                gc.freeze()
 
     def _init_data_parallel(self, vllm_config: VllmConfig):
         pass
