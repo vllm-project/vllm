@@ -60,6 +60,11 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
         return None
 
     @override
+    def needs_write_candidates(self, scheduler_output: SchedulerOutput) -> bool:
+        block_state = scheduler_output.kv_connector_block_state
+        return bool(block_state and block_state.boundary_state_offloads)
+
+    @override
     def build_store_jobs(
         self,
         scheduler_output: SchedulerOutput,

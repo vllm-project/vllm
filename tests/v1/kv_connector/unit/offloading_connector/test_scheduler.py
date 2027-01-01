@@ -13713,3 +13713,67 @@ def test_same_step_finished_requests_preserve_insertion_order():
     scheduler.build_connector_meta(output)
 
     assert finished_order == req_ids
+
+
+def test_on_compute_reused_block_flushes_pending_store_after_idle_decode_steps(
+    request_runner,
+):
+    """Reusing a finished request's pending store block flushes that job even
+    after idle decode steps with empty new_block_ids."""
+    runner = request_runner(block_size=4, num_gpu_blocks=4, async_scheduling=False)
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    runner.new_request(token_ids=[1, 2, 3, 4], req_id="0")
+    req0 = runner.scheduler.requests["0"]
+
+    pending_store_ids: set[int] = set()
+    for _ in range(5):
+        out = runner.scheduler.schedule()
+        meta = out.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        pending_store_ids.update(meta.store_jobs)
+        runner.scheduler.update_from_output(out, create_model_runner_output([req0]))
+    assert pending_store_ids
+
+    runner.scheduler.finish_requests(["0"], RequestStatus.FINISHED_ABORTED)
+    runner.new_request(token_ids=list(range(10, 22)), req_id="1")
+    out = runner.scheduler.schedule()
+    meta = out.kv_connector_metadata
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    assert meta.jobs_to_flush is not None
+    assert pending_store_ids <= meta.jobs_to_flush
+
+
+def test_on_preemption_reused_block_flushes_store_after_idle_steps(request_runner):
+    """Preempting a request and reallocating its block in the same step emits
+    the spill job in jobs_to_flush."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=4,
+        async_scheduling=False,
+        extra_config_overrides={
+            "store_trigger": "on_preemption",
+            "access_mode": "write",
+        },
+    )
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    runner.new_request(token_ids=list(range(1, 9)), req_id="0")
+    runner.new_request(token_ids=list(range(20, 24)), req_id="1")
+    req0, req1 = runner.scheduler.requests["0"], runner.scheduler.requests["1"]
+
+    out = runner.scheduler.schedule()
+    meta = out.kv_connector_metadata
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    assert not meta.store_jobs
+    runner.scheduler.update_from_output(out, create_model_runner_output([req0, req1]))
+
+    out = runner.scheduler.schedule()
+    assert out.preempted_req_ids == {"1"}
+    meta = out.kv_connector_metadata
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    assert len(meta.store_jobs) == 1
+    assert meta.jobs_to_flush is not None
+    assert meta.store_jobs.keys() <= meta.jobs_to_flush

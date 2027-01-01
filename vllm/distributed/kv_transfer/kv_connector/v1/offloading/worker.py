@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import defaultdict
+from contextlib import suppress
 from typing import NamedTuple
 
 import torch
@@ -20,6 +21,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     _TransferMetricName,
 )
+from vllm.distributed.parallel_state import get_tp_group
 from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
@@ -328,6 +330,16 @@ class OffloadingConnectorWorker:
                 self._submit_store(job)
             if remaining := jobs_to_flush - flushed_loads:
                 self.worker.make_compute_wait(remaining)
+
+            if jobs_to_wait := kv_connector_metadata.jobs_to_wait:
+                # The filesystem worker drains all I/O before raising a store
+                # failure. get_finished() reports it to the cache manager.
+                with suppress(OSError, RuntimeError):
+                    self.worker.wait(jobs_to_wait)
+                # A single Push registration can authorize writes to every TP
+                # shard. Even ranks without a local copy must join this fence.
+                if self.vllm_config.parallel_config.tensor_parallel_size > 1:
+                    get_tp_group().barrier()
 
             for job in unflushed_deferred:
                 self._submit_store(job)
