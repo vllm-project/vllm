@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import sys
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -468,6 +470,48 @@ def has_xgrammar_unsupported_json_features(schema: dict[str, Any]) -> bool:
     return check_object(schema)
 
 
+# Limit retained schema strings to 64 MiB per process.
+_MAX_CACHED_JSON_SCHEMA_BYTES = 256 * 1024
+
+
+def _validate_json_schema_uncached(raw_json: str | dict[str, Any]) -> None:
+    if isinstance(raw_json, str):
+        try:
+            schema = json.loads(raw_json)
+        except RecursionError:
+            check_json_nesting(raw_json)
+            raise
+        except json.JSONDecodeError as e:
+            raise VLLMValidationError("Invalid JSON grammar specification.") from e
+        check_json_nesting(schema)
+        grammar_input: str | dict[str, Any] = (
+            raw_json if isinstance(schema, dict) else schema
+        )
+    else:
+        check_json_nesting(raw_json)
+        schema = raw_json
+        grammar_input = raw_json
+
+    try:
+        if has_xgrammar_unsupported_json_features(schema):
+            raise VLLMValidationError(
+                "The provided JSON schema contains features not supported by xgrammar."
+            )
+        xgr.Grammar.from_json_schema(grammar_input)
+    except VLLMValidationError:
+        raise
+    except Exception as err:
+        raise VLLMValidationError(
+            f"Failed to transform json schema into a grammar: {err}"
+        ) from err
+
+
+@lru_cache(maxsize=256)
+def _validate_cached_json_schema(schema_str: str) -> None:
+    # Cache successful validation only. The engine compiles its own grammar.
+    _validate_json_schema_uncached(schema_str)
+
+
 def validate_xgrammar_grammar(sampling_params: SamplingParams) -> None:
     """Validate that the request is supported by structured output.
 
@@ -511,28 +555,22 @@ def validate_xgrammar_grammar(sampling_params: SamplingParams) -> None:
         return
 
     if so_params.json is not None:
-        check_json_nesting(so_params.json)
+        schema_str: str | None = None
         if isinstance(so_params.json, str):
+            schema_str = so_params.json
+        elif isinstance(so_params.json, dict):
             try:
-                schema = json.loads(so_params.json)
-            except json.JSONDecodeError as e:
-                raise VLLMValidationError("Invalid JSON grammar specification.") from e
-        else:
-            schema = so_params.json
+                schema_str = json.dumps(so_params.json, separators=(",", ":"))
+            except (TypeError, ValueError, RecursionError):
+                schema_str = None
 
-        try:
-            if has_xgrammar_unsupported_json_features(schema):
-                raise VLLMValidationError(
-                    "The provided JSON schema contains features not supported "
-                    "by xgrammar."
-                )
-            xgr.Grammar.from_json_schema(schema)
-        except VLLMValidationError:
-            raise
-        except Exception as err:
-            raise VLLMValidationError(
-                f"Failed to transform json schema into a grammar: {err}"
-            ) from err
+        if (
+            schema_str is not None
+            and sys.getsizeof(schema_str) <= _MAX_CACHED_JSON_SCHEMA_BYTES
+        ):
+            _validate_cached_json_schema(schema_str)
+        else:
+            _validate_json_schema_uncached(so_params.json)
         return
 
     if so_params.json_object:

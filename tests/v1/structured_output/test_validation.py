@@ -20,7 +20,11 @@ from vllm.v1.structured_output import backend_guidance
 from vllm.v1.structured_output.backend_outlines import (
     validate_structured_output_request_outlines,
 )
-from vllm.v1.structured_output.backend_xgrammar import validate_xgrammar_grammar
+from vllm.v1.structured_output.backend_xgrammar import (
+    _MAX_CACHED_JSON_SCHEMA_BYTES,
+    _validate_cached_json_schema,
+    validate_xgrammar_grammar,
+)
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
 
@@ -226,6 +230,51 @@ INVALID_JSON_SCHEMA = {"type": "object", "properties": {"name": {"type": "str"}}
 STRUCTURAL_TAG = (
     '{"type": "structural_tag", "format": {"type": "const_string", "value": "hi"}}'
 )
+
+
+def test_json_schema_validation_cache():
+    def validate(schema: str | dict):
+        outputs = StructuredOutputsParams(json=schema)
+        validate_xgrammar_grammar(SamplingParams(structured_outputs=outputs))
+
+    cache = _validate_cached_json_schema
+    cache.cache_clear()
+    try:
+        # Repeated dict and compact str schemas hit the cache.
+        validate(JSON_SCHEMA)
+        validate(JSON_SCHEMA)
+        validate(json.dumps(JSON_SCHEMA, separators=(",", ":")))
+        assert cache.cache_info().hits == 2
+        assert cache.cache_info().misses == 1
+        assert cache.cache_info().currsize == 1
+
+        # Errors are never cached (invalid schema, unsupported feature,
+        # malformed JSON, and non-dict JSON values).
+        for bad_schema in (
+            INVALID_JSON_SCHEMA,
+            GUIDANCE_JSON_SCHEMA,
+            '{"type": ',
+            "true",
+        ):
+            for _ in range(2):
+                with pytest.raises(VLLMValidationError):
+                    validate(bad_schema)
+        assert cache.cache_info().currsize == 1
+        assert cache.cache_info().hits == 2
+
+        # Oversized schemas bypass the cache without evicting cached entries.
+        padding = " " * _MAX_CACHED_JSON_SCHEMA_BYTES
+        validate(padding + json.dumps(JSON_SCHEMA))
+        with pytest.raises(VLLMValidationError):
+            validate(padding + json.dumps(INVALID_JSON_SCHEMA))
+        assert cache.cache_info().currsize == 1
+
+        # Non-serializable dict values fall back to the uncached error path.
+        with pytest.raises(VLLMValidationError):
+            validate({"type": object()})
+        assert cache.cache_info().currsize == 1
+    finally:
+        cache.cache_clear()
 
 
 @pytest.mark.parametrize(
