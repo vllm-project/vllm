@@ -813,6 +813,139 @@ def test_parallel_fill_masks_grammar_invalid_implicit_end(
         assert row_pattern() == "C"
 
 
+class _RecordingExecutor(ThreadPoolExecutor):
+    """Thread pool that records the number of rows of each submitted task."""
+
+    def __init__(self, max_workers: int, fail_submit_at: int | None = None):
+        super().__init__(max_workers=max_workers)
+        self.task_sizes: list[int] = []
+        self.fail_submit_at = fail_submit_at
+
+    def submit(self, fn, /, *args, **kwargs):
+        self.task_sizes.append(len(args[0]))
+        if len(self.task_sizes) == self.fail_submit_at:
+            raise RuntimeError("fill failed")
+        return super().submit(fn, *args, **kwargs)
+
+
+def _build_bitmask_fill_batch(manager, tokenizer, backend, num_requests):
+    """Requests with three different bitmask rows and their serial bitmask."""
+    prefixes = ("", "{", '{"')
+    requests = {}
+    for i in range(num_requests):
+        request = _build_request(
+            manager,
+            tokenizer,
+            request_id=f"{backend}-{i}",
+            backend=backend,
+            prefix=prefixes[i % len(prefixes)],
+            reasoning_ended=True,
+        )
+        requests[request.request_id] = request
+    expected_bitmask = manager.grammar_bitmask(requests, list(requests), {})
+    assert expected_bitmask is not None
+    expected_bitmask = expected_bitmask.copy()
+    assert len(set(map(bytes, expected_bitmask))) == len(prefixes)
+    return requests, expected_bitmask
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize(
+    ("costly_rows", "max_workers", "expected_task_sizes"),
+    [
+        pytest.param((), 4, [], id="cheap_rows_stay_serial"),
+        # Whatever their position, only the costly rows leave the calling thread.
+        pytest.param((0, 1, 7), 4, [1, 1, 1], id="mixed_costly_first"),
+        pytest.param((5, 10, 11), 4, [1, 1, 1], id="mixed_costly_last"),
+        pytest.param(tuple(range(12)), 4, [3, 3, 3, 3], id="all_costly"),
+        pytest.param(tuple(range(12)), 1, [12], id="all_costly_one_worker"),
+        pytest.param((0, 3, 6, 9, 10), 1, [5], id="mixed_one_worker"),
+    ],
+)
+def test_bitmask_fill_uses_pool_for_costly_rows(
+    tokenizer,
+    backend: StructuredOutputsBackend,
+    costly_rows: tuple[int, ...],
+    max_workers: int,
+    expected_task_sizes: list[int],
+):
+    manager = _create_manager(num_spec_tokens=0)
+    requests, expected_bitmask = _build_bitmask_fill_batch(
+        manager, tokenizer, backend, num_requests=12
+    )
+    request_ids = list(requests)
+    # The cost of the last row of a request decides where its next row is
+    # filled. Set it here so that the test does not depend on timing.
+    for i, request in enumerate(requests.values()):
+        request.structured_output_request.bitmask_fill_cost_s = (
+            1.0 if i in costly_rows else 0.0
+        )
+    # The original pool has not started a thread yet; no need to shut it down.
+    manager.executor_for_fillmask = _RecordingExecutor(max_workers=max_workers)
+    manager.fill_bitmask_max_workers = max_workers
+
+    manager._grammar_bitmask.zero_()
+    bitmask = manager.grammar_bitmask(requests, request_ids, {})
+    np.testing.assert_array_equal(bitmask, expected_bitmask)
+    assert manager.executor_for_fillmask.task_sizes == expected_task_sizes
+    # Every row was timed again, in the pool or on the calling thread.
+    for request in requests.values():
+        assert request.structured_output_request.bitmask_fill_cost_s not in (0.0, 1.0)
+    manager.executor_for_fillmask.shutdown()
+    manager.clear_backend()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("error_in", ["pool_task", "calling_thread", "submit"])
+def test_bitmask_fill_error_waits_for_pool_tasks(
+    tokenizer, monkeypatch, backend: StructuredOutputsBackend, error_in: str
+):
+    manager = _create_manager(num_spec_tokens=0)
+    requests, expected_bitmask = _build_bitmask_fill_batch(
+        manager, tokenizer, backend, num_requests=12
+    )
+    request_ids = list(requests)
+    # Rows 0, 4 and 8 go to the pool, one task each.
+    for i, request in enumerate(requests.values()):
+        request.structured_output_request.bitmask_fill_cost_s = (
+            1.0 if i in (0, 4, 8) else 0.0
+        )
+
+    def grammar_of(row: int):
+        return requests[request_ids[row]].structured_output_request.grammar
+
+    # The pool task of row 0 is still running when the error occurs.
+    fill_row_0 = grammar_of(0).fill_bitmask
+
+    def slow_fill(bitmask, idx):
+        time.sleep(0.2)
+        fill_row_0(bitmask, idx)
+
+    def fail(bitmask, idx):
+        raise RuntimeError("fill failed")
+
+    monkeypatch.setattr(grammar_of(0), "fill_bitmask", slow_fill)
+    if error_in == "pool_task":
+        monkeypatch.setattr(grammar_of(4), "fill_bitmask", fail)
+    elif error_in == "calling_thread":
+        monkeypatch.setattr(grammar_of(5), "fill_bitmask", fail)
+    manager.executor_for_fillmask = _RecordingExecutor(
+        max_workers=4, fail_submit_at=3 if error_in == "submit" else None
+    )
+    manager.fill_bitmask_max_workers = 4
+
+    manager._grammar_bitmask.zero_()
+    with pytest.raises(RuntimeError, match="fill failed"):
+        manager.grammar_bitmask(requests, request_ids, {})
+    assert manager.executor_for_fillmask.task_sizes == [1, 1, 1]
+    # The error is raised only after the running pool task has written its row.
+    np.testing.assert_array_equal(
+        manager._grammar_bitmask.numpy()[0], expected_bitmask[0]
+    )
+    manager.executor_for_fillmask.shutdown()
+    manager.clear_backend()
+
+
 @pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize(
     ("use_reasoner", "reasoning_ended", "enable_in_reasoning"),
@@ -1046,8 +1179,7 @@ def test_clear_backend_without_grammar(skip_tokenizer_init, max_num_seqs):
     executors = []
     if not skip_tokenizer_init:
         executors.append(manager.executor)
-    if max_num_seqs > manager.fill_bitmask_parallel_threshold:
-        executors.append(manager.executor_for_fillmask)
+    executors.append(manager.executor_for_fillmask)
     for executor in executors:
         with pytest.raises(RuntimeError, match="cannot schedule new futures"):
             executor.submit(int, 0)
