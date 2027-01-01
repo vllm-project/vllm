@@ -195,12 +195,21 @@ def build_buckets(mantissa_lst: list[int], max_value: int) -> list[float]:
 def build_1_2_5_buckets(max_value: int) -> list[float]:
     """Build a 1-2-5 series of buckets capped at `max_value`.
 
+    When `max_value` is not itself a 1-2-5 value it is appended as the
+    final bucket so that every value in ``[1, max_value]`` has a finite
+    bucket boundary.
+
     Example:
         >>> build_1_2_5_buckets(100)
         [1, 2, 5, 10, 20, 50, 100]
+        >>> build_1_2_5_buckets(4096)
+        [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 4096]
 
     """
-    return build_buckets([1, 2, 5], max_value)
+    buckets = build_buckets([1, 2, 5], max_value)
+    if not buckets or buckets[-1] != max_value:
+        buckets.append(float(max_value))
+    return buckets
 
 
 def histogram_buckets(
