@@ -393,19 +393,19 @@ class TokenizeParams:
         )
 
         # https://huggingface.co/docs/transformers/en/pad_truncation
-        if padding := tokenization_kwargs.pop("padding", None):
+        if (padding := tokenization_kwargs.pop("padding", None)) is not None:
             if padding == "max_length":
                 pad_prompt_tokens = max_length
-            elif padding in (False, "do_not_pad"):
+            elif padding is False or padding == "do_not_pad":
                 pad_prompt_tokens = None
             else:
                 # To emit the below warning
                 tokenization_kwargs["padding"] = padding
 
-        if truncation := tokenization_kwargs.pop("truncation", None):
-            if truncation in (True, "longest_first"):
+        if (truncation := tokenization_kwargs.pop("truncation", None)) is not None:
+            if truncation is True or truncation == "longest_first":
                 truncate_prompt_tokens = max_length if has_max_length else -1
-            elif truncation in (False, "do_not_truncate"):
+            elif truncation is False or truncation == "do_not_truncate":
                 truncate_prompt_tokens = None
             else:
                 # To emit the below warning
