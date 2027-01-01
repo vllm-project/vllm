@@ -795,6 +795,108 @@ def test_spin_until_readable_sleeps_on_remote_socket():
     reader.buffer.get_metadata.assert_not_called()
 
 
+def test_spin_condition_honors_vllm_shm_busy_loop_s(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("VLLM_SHM_BUSY_LOOP_S", "0.00025")
+    writer = MessageQueue(
+        n_reader=1,
+        n_local_reader=1,
+        max_chunk_bytes=1024 * 1024,
+        max_chunks=2,
+    )
+    reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
+    try:
+        writer.wait_until_ready()
+        reader.wait_until_ready()
+        cond = reader._spin_condition
+        assert cond is not None
+        assert cond.busy_loop_s == pytest.approx(0.00025)
+
+        cond.record_read()
+        time.sleep(0.002)
+        with mock.patch.object(cond.poller, "poll", wraps=cond.poller.poll) as poll_spy:
+            cond.wait(timeout_ms=5)
+            poll_spy.assert_called_once_with(timeout=5)
+    finally:
+        writer.shutdown()
+        reader.shutdown()
+
+    monkeypatch.setenv("VLLM_SHM_BUSY_LOOP_S", "0")
+    writer2 = MessageQueue(
+        n_reader=1,
+        n_local_reader=1,
+        max_chunk_bytes=1024 * 1024,
+        max_chunks=2,
+    )
+    reader2 = MessageQueue.create_from_handle(writer2.export_handle(), rank=0)
+    try:
+        writer2.wait_until_ready()
+        reader2.wait_until_ready()
+        cond2 = reader2._spin_condition
+        assert cond2 is not None
+        assert cond2.busy_loop_s == 0.0
+
+        cond2.record_read()
+        with mock.patch.object(
+            cond2.poller, "poll", wraps=cond2.poller.poll
+        ) as poll_spy:
+            cond2.wait(timeout_ms=5)
+            poll_spy.assert_called_once_with(timeout=5)
+    finally:
+        writer2.shutdown()
+        reader2.shutdown()
+
+
+def test_spin_until_readable_sleeps_after_busy_loop_and_wakes(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("VLLM_SHM_BUSY_LOOP_S", "0.00025")
+    monkeypatch.setenv("VLLM_SHM_POLL_SLEEP_US", "500")
+    writer = MessageQueue(
+        n_reader=1,
+        n_local_reader=1,
+        max_chunk_bytes=1024 * 1024,
+        max_chunks=2,
+    )
+    reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
+    try:
+        writer.wait_until_ready()
+        reader.wait_until_ready()
+
+        # After busy_loop_s elapses, spin_until_readable sleeps in bounded
+        # intervals instead of tight-spinning until deadline.
+        with mock.patch.object(
+            shm_broadcast.time, "sleep", wraps=time.sleep
+        ) as sleep_spy:
+            reader.spin_until_readable([], time.monotonic() + 0.015)
+            assert sleep_spy.call_count >= 1
+            for call_args in sleep_spy.call_args_list:
+                assert 0.0 < call_args.args[0] <= 0.0005 + 1e-9
+
+        # Wakes promptly when a message arrives while sleeping.
+        timer = threading.Timer(0.01, writer.enqueue, args=("wake-msg",))
+        timer.start()
+        try:
+            t0 = time.monotonic()
+            reader.spin_until_readable([], t0 + 5.0)
+            elapsed = time.monotonic() - t0
+            assert elapsed < 1.0
+            assert reader.readable()
+            assert reader.dequeue(timeout=5) == "wake-msg"
+        finally:
+            timer.cancel()
+
+        # Default VLLM_SHM_POLL_SLEEP_US=0 preserves pure sched_yield polling.
+        monkeypatch.setenv("VLLM_SHM_POLL_SLEEP_US", "0")
+        with mock.patch.object(
+            shm_broadcast.time, "sleep", wraps=time.sleep
+        ) as sleep_spy:
+            reader.spin_until_readable([], time.monotonic() + 0.002)
+            sleep_spy.assert_not_called()
+    finally:
+        writer.shutdown()
+        reader.shutdown()
+
+
 def test_readable_does_not_wait_on_remote_socket():
     reader = mock.Mock(
         shutting_down=False, _is_local_reader=False, _is_remote_reader=True

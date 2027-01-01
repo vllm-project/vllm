@@ -682,3 +682,19 @@ class TestVllmMaxNSequences:
 
         with pytest.raises(VLLMValidationError, match="n must be at most 128"):
             SamplingParams(n=129)
+
+
+def test_shm_spin_envs_defaults_override_and_not_compile_factor(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.delenv("VLLM_SHM_BUSY_LOOP_S", raising=False)
+    monkeypatch.delenv("VLLM_SHM_POLL_SLEEP_US", raising=False)
+    assert envs.VLLM_SHM_BUSY_LOOP_S == 1.0
+    assert envs.VLLM_SHM_POLL_SLEEP_US == 0.0
+
+    monkeypatch.setenv("VLLM_SHM_BUSY_LOOP_S", "0.00025")
+    monkeypatch.setenv("VLLM_SHM_POLL_SLEEP_US", "200")
+    assert envs.VLLM_SHM_BUSY_LOOP_S == 0.00025
+    assert envs.VLLM_SHM_POLL_SLEEP_US == 200.0
+    assert "VLLM_SHM_BUSY_LOOP_S" not in envs.compile_factors()
+    assert "VLLM_SHM_POLL_SLEEP_US" not in envs.compile_factors()

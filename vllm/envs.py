@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     VLLM_USE_MODELSCOPE: bool = False
     VLLM_USE_FASTOKENS: bool = False
     VLLM_RINGBUFFER_WARNING_INTERVAL: int = 60
+    VLLM_SHM_BUSY_LOOP_S: float = 1.0
+    VLLM_SHM_POLL_SLEEP_US: float = 0.0
     VLLM_NCCL_SO_PATH: str | None = None
     LD_LIBRARY_PATH: str | None = None
     VLLM_ROCM_SLEEP_MEM_CHUNK_SIZE: int = 256
@@ -782,6 +784,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Interval in seconds to log a warning message when the ring buffer is full
     "VLLM_RINGBUFFER_WARNING_INTERVAL": lambda: int(
         os.environ.get("VLLM_RINGBUFFER_WARNING_INTERVAL", "60")
+    ),
+    # Duration in seconds that shared-memory MessageQueue readers spin with
+    # sched_yield() after a read (or at the start of spin_until_readable() when
+    # VLLM_SHM_POLL_SLEEP_US > 0) before falling back to idle notification wait
+    # or sleeping. Lowering this reduces host CPU contention on high-rank DP
+    # deployments whose step latency is shorter than the default 1s window.
+    "VLLM_SHM_BUSY_LOOP_S": lambda: float(
+        os.environ.get("VLLM_SHM_BUSY_LOOP_S", "1.0")
+    ),
+    # Sleep interval in microseconds used by MessageQueue.spin_until_readable()
+    # once the initial VLLM_SHM_BUSY_LOOP_S spin budget expires. Defaults to 0
+    # (keep tight sched_yield() polling until deadline). Setting a small
+    # positive value (e.g. 200) avoids pegging a full CPU core per rank during
+    # model execution.
+    "VLLM_SHM_POLL_SLEEP_US": lambda: float(
+        os.environ.get("VLLM_SHM_POLL_SLEEP_US", "0.0")
     ),
     # path to cudatoolkit home directory, under which should be bin, include,
     # and lib directories.
@@ -2655,6 +2673,8 @@ def compile_factors() -> dict[str, object]:
         "VLLM_RPC_BASE_PATH",
         "VLLM_USE_MODELSCOPE",
         "VLLM_RINGBUFFER_WARNING_INTERVAL",
+        "VLLM_SHM_BUSY_LOOP_S",
+        "VLLM_SHM_POLL_SLEEP_US",
         "VLLM_DEBUG_DUMP_PATH",
         # Expert-load dump directory; the counting runs in eager or CUDA graph
         # regions only (DeepSeek-V4.1 on ROCm is not torch.compiled).
