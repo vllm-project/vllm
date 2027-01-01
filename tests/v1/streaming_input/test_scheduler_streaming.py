@@ -27,6 +27,7 @@ from vllm.v1.core.kv_cache_utils import (
     hash_block_tokens,
     init_none_hash,
 )
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreOutput, FinishReason
 from vllm.v1.kv_cache_interface import (
@@ -856,3 +857,95 @@ def test_overflow_update_is_dropped_and_session_resumes():
     assert dropped_output.finish_reason == FinishReason.LENGTH
     assert resumed_output.new_token_ids == [13]
     assert list(session.all_token_ids)[-4:] == [40, 41, 42, 13]
+
+
+def test_preempted_streaming_session_stop_does_not_underflow_paused_new_drain():
+    """A resumable session preempted before an in-flight async stop lands in
+    `waiting` (not `kv_holding_waiting`) and holds no KV blocks. Under
+    `PauseState.PAUSED_NEW`, `get_num_unfinished_requests()` must not subtract
+    it from `len(kv_holding_waiting)` and underflow."""
+    scheduler = create_async_scheduler(
+        async_scheduling=True,
+        max_num_seqs=2,
+        num_blocks=3,  # block 0 is null block -> 2 usable blocks
+        block_size=16,
+    )
+    running = DummyRequest("running", resumable=False, prompt_token_ids=list(range(16)))
+    session = DummyRequest(
+        "session", resumable=True, prompt_token_ids=list(range(16)), max_tokens=1
+    )
+    scheduler.add_request(running)
+    scheduler.add_request(session)
+
+    # Step 1: both prefill and consume the 2 usable KV blocks.
+    out1 = scheduler.schedule()
+    assert set(out1.num_scheduled_tokens) == {"running", "session"}
+
+    # Step 2 (while step 1 is still in flight): `running` needs a 2nd block and
+    # FCFS-preempts `session`, freeing its KV blocks and worker slot.
+    out2 = scheduler.schedule()
+    assert "session" in out2.preempted_req_ids
+    assert session.num_computed_tokens == 0
+
+    # Step 1 finishes: `session` emits STOP_TOKEN from the stale step and parks
+    # in `WAITING_FOR_STREAMING_REQ` inside `waiting` (not `kv_holding_waiting`).
+    mro1 = ModelRunnerOutput(
+        req_ids=["running", "session"],
+        sampled_token_ids=[[1], [STOP_TOKEN]],
+        logprobs=None,
+        prompt_logprobs_dict={"running": None, "session": None},
+        pooler_output=[],
+    )
+    scheduler.update_from_output(out1, mro1)
+    assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    assert session in scheduler.waiting
+    assert session not in scheduler.kv_holding_waiting
+    assert scheduler.num_waiting_for_streaming_input == 1
+    assert scheduler.num_kv_holding_streaming_input == 0
+
+    scheduler.set_pause_state(PauseState.PAUSED_NEW)
+    # `running` is still active; drain must NOT report 0 unfinished requests.
+    assert scheduler.get_num_unfinished_requests() == 1
+    assert scheduler.has_unfinished_requests()
+
+    # Once `running` finishes, drain must report 0 (never -1).
+    scheduler.finish_requests("running", RequestStatus.FINISHED_ABORTED)
+    assert scheduler.get_num_unfinished_requests() == 0
+    assert not scheduler.has_unfinished_requests()
+
+    # Aborting the parked preempted session cleanly decrements only total count.
+    scheduler.finish_requests("session", RequestStatus.FINISHED_ABORTED)
+    assert scheduler.num_waiting_for_streaming_input == 0
+    assert scheduler.num_kv_holding_streaming_input == 0
+
+
+def test_preempted_streaming_session_stop_does_not_leak_worker_slot():
+    """A preempted resumable session parked in `WAITING_FOR_STREAMING_REQ` no
+    longer holds a worker slot and must not reduce admission capacity in
+    `schedule()`."""
+    scheduler = create_async_scheduler(
+        async_scheduling=True,
+        max_num_seqs=2,
+        num_blocks=8,
+        block_size=16,
+    )
+    session = DummyRequest(
+        "session", resumable=True, prompt_token_ids=list(range(10)), max_tokens=16
+    )
+    scheduler.add_request(session)
+    scheduler.update_from_output(scheduler.schedule(), _model_output("session", [10]))
+    in_flight = scheduler.schedule()
+
+    scheduler.running.remove(session)
+    scheduler._preempt_request(session, timestamp=0.0)
+    scheduler.update_from_output(in_flight, _model_output("session", [STOP_TOKEN]))
+    assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    assert session.num_computed_tokens == 0
+
+    # Both slots of `max_num_seqs=2` must remain available for new requests.
+    r1 = DummyRequest("r1", resumable=False, prompt_token_ids=[1, 2, 3])
+    r2 = DummyRequest("r2", resumable=False, prompt_token_ids=[4, 5, 6])
+    scheduler.add_request(r1)
+    scheduler.add_request(r2)
+    out = scheduler.schedule()
+    assert set(out.num_scheduled_tokens) == {"r1", "r2"}

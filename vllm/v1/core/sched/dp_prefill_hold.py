@@ -599,8 +599,9 @@ class PrefillHold:
             if sched.prefill_kv_stopped
             else None
         )
-        # Sessions waiting for their next streaming input keep their slots.
-        slots = sched.max_num_active_reqs - sched.num_waiting_for_streaming_input
+        # Sessions waiting for their next streaming input keep their slots
+        # while they still hold KV blocks.
+        slots = sched.max_num_active_reqs - sched.num_kv_holding_streaming_input
         slots -= len(sched.running)
         for req in self._startable_waiting():
             if slots <= 0:
