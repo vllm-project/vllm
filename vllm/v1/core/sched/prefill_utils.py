@@ -20,6 +20,8 @@ class _PrefixHit:
     """Local prefix-cache hit, -1 until probed."""
     prefix: int = 0
     """Cached prefix probed with `num_cached`, to tell when it grows."""
+    invalidations: int = 0
+    """The block pool's `prefix_cache_invalidation_count` when probed."""
     lookup_hit: int | None = None
     """Local and external hit of the scheduler's last lookup."""
 
@@ -95,15 +97,29 @@ class WaitingPrefillEstimator:
         return hit.lookup_hit
 
     def _num_cached_tokens(self, request: Request) -> int:
-        """`get_num_cached_tokens`, redone only when num_tokens changes
-        or more of the request's prefix has been cached since."""
+        """`get_num_cached_tokens`, redone only when num_tokens changes, more
+        of the request's prefix has been cached since, or some of it has been
+        evicted or reset since.
+
+        The growth probe starts after the probed prefix and cannot see a loss
+        within it. Once the prefix cache has lost blocks (the block pool counts
+        such invalidations), the probe starts one block earlier instead: blocks
+        are freed and so evicted tail first, so a cached prefix loses its last
+        block before any earlier one, and a reset drops them all."""
         kv_cache_manager = self.kv_cache_manager
+        block_pool = kv_cache_manager.block_pool
         hit = self._hit(request)
+        invalidations = block_pool.prefix_cache_invalidation_count
+        probe_from = hit.prefix
+        if hit.invalidations != invalidations:
+            probe_from = max(0, hit.prefix - block_pool.hash_block_size)
         if (
             hit.num_cached >= 0
-            and kv_cache_manager.extend_cached_prefix(request, hit.prefix) == hit.prefix
+            and kv_cache_manager.extend_cached_prefix(request, probe_from) == hit.prefix
         ):
+            hit.invalidations = invalidations
             return hit.num_cached
         hit.num_cached = kv_cache_manager.get_num_cached_tokens(request)
         hit.prefix = kv_cache_manager.extend_cached_prefix(request, hit.num_cached)
+        hit.invalidations = invalidations
         return hit.num_cached
