@@ -569,7 +569,8 @@ def _gfx1151_bf16_deferred_tile(
     MALL. M <= 8 is served by wvSplitK_int4_g. None where it does not win:
     K < 1024, narrow N at M 17..32 and below g128, g32 above M 16, g64 at
     M 33..64, g128 at M <= 16 unless K is tall or N is wide and at least
-    8192, and above M 32 tall K or, unless N is wide, K * N of 32e6 or more.
+    8192, and above M 32 tall K or N below 2K (with the weights centred the
+    deferred kernel no longer wins there).
     """
     if M <= 8 or M > 128 or K < 1024 or group_size not in (32, 64, 128):
         return None
@@ -591,10 +592,8 @@ def _gfx1151_bf16_deferred_tile(
         return (16, 32, 2, 2, 3) if wide and N >= 8192 else None
     if M <= 32:
         return (32, 64, 4, 1, 2) if wide else (32, 64, 4, 2, 1)
-    if tall or (not wide and K * N >= 32_000_000):
+    if tall or not wide:
         return None
-    if not wide:
-        return (16, 64, 2, 1, 1) if M <= 48 and K < 6144 else (32, 64, 2, 1, 1)
     if M <= 48 or (M <= 64 and N < 4 * K):
         return (16, 64, 2, 1, 2)
     return (64, 64, 2, 1, 1)

@@ -377,8 +377,7 @@ def test_gfx1151_bf16_decode_tile_selection(M, K, N, G, expected):
         (16, 5120, 34816, 128, (16, 32, 2, 2, 3)),
         (16, 17408, 5120, 128, (16, 64, 4, 2, 3)),  # tall K
         (32, 6144, 5120, 128, (32, 64, 4, 2, 1)),  # N < 2K
-        (48, 4096, 4096, 128, (16, 64, 2, 1, 1)),
-        (48, 6144, 5120, 128, (32, 64, 2, 1, 1)),  # K >= 6144
+        (48, 4096, 8192, 128, (16, 64, 2, 1, 2)),
         (64, 5120, 14336, 128, (16, 64, 2, 1, 2)),  # N < 4K
         (64, 5120, 34816, 128, (64, 64, 2, 1, 1)),
         # Where the deferred kernel loses, keep the fused-dequant tiles.
@@ -386,7 +385,9 @@ def test_gfx1151_bf16_decode_tile_selection(M, K, N, G, expected):
         (16, 6144, 5120, 128, None),  # N < 2K
         (16, 2560, 6144, 128, None),  # wide N below 8192
         (48, 17408, 5120, 128, None),  # tall K
-        (48, 8192, 5120, 128, None),  # K * N >= 32e6
+        (48, 4096, 4096, 128, None),  # N < 2K above M 32
+        (48, 6144, 5120, 128, None),  # N < 2K above M 32
+        (64, 3584, 3584, 128, None),  # N < 2K above M 32
         (48, 4096, 6144, 64, None),  # g64 at M 33..64
         (24, 2048, 6144, 32, None),  # g32 above M 16
         (24, 5120, 96, 128, None),  # narrow N
@@ -409,7 +410,7 @@ def test_gfx1151_bf16_deferred_tile_selection(M, K, N, G, expected):
         (16, 2048, 1024, 32),  # g32, unroll 4
         (24, 1024, 1024, 64),
         (32, 1024, 2048, 128),
-        (40, 1024, 1024, 128),  # M not a multiple of BLOCK_M
+        (40, 1024, 2048, 128),  # M not a multiple of BLOCK_M
         (56, 1024, 3072, 128),
         (96, 1024, 1024, 64),
         (128, 1024, 2048, 128),
