@@ -591,8 +591,15 @@ class KVCacheManager:
 
         num_local = per_group_hits[fa_group_id]
         blocks = self.create_kv_cache_blocks(computed)
+        diverged = any(
+            hit < num_local
+            for hit, group in zip(
+                per_group_hits, self.kv_cache_config.kv_cache_groups, strict=True
+            )
+            if group.prefix_cacheable
+        )
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
-        return blocks, num_local, 0, min(per_group_hits) < num_local
+        return blocks, num_local, 0, diverged
 
     def allocate_slots(
         self,
