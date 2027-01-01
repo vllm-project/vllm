@@ -86,13 +86,15 @@ def chunk_kda_fwd_kernel_intra_token_parallel(
     i_ts = i_tc + i_s * BC
 
     G: tl.constexpr = HV // H
+    bos_i64 = bos.to(tl.int64)
+    i_t_i64 = i_t.to(tl.int64)
 
-    q += bos * H * K
-    k += bos * H * K
-    g += bos * HV * K
-    Aqk += bos * HV * BT
-    Akk += bos * HV * BC
-    beta += bos * HV
+    q += bos_i64 * H * K
+    k += bos_i64 * H * K
+    g += bos_i64 * HV * K
+    Aqk += bos_i64 * HV * BT
+    Akk += bos_i64 * HV * BC
+    beta += bos_i64 * HV
 
     BK: tl.constexpr = triton.next_power_of_2(K)
     o_hv = i_hg * BH + tl.arange(0, BH)
@@ -104,18 +106,19 @@ def chunk_kda_fwd_kernel_intra_token_parallel(
 
     # q/k: [B, T, H, K], manual load via mapped qk head index
     p_qk = o_h[:, None] * K + o_k[None, :]
-    b_q = tl.load(q + i_t * H * K + p_qk, mask=m_hk, other=0).to(tl.float32)
-    b_k = tl.load(k + i_t * H * K + p_qk, mask=m_hk, other=0).to(tl.float32)
+    b_q = tl.load(q + i_t_i64 * H * K + p_qk, mask=m_hk, other=0).to(tl.float32)
+    b_k = tl.load(k + i_t_i64 * H * K + p_qk, mask=m_hk, other=0).to(tl.float32)
 
     # g: [B, T, HV, K], beta: [B, T, HV]
-    desc_g = make_tensor_descriptor(g + i_t * HV * K, [HV, K], [K, 1], [BH, BK])
+    desc_g = make_tensor_descriptor(g + i_t_i64 * HV * K, [HV, K], [K, 1], [BH, BK])
     b_g = desc_g.load([i_hg * BH, 0]).to(tl.float32)
-    b_beta = tl.load(beta + i_t * HV + o_hv, mask=m_hv, other=0).to(tl.float32)
+    b_beta = tl.load(beta + i_t_i64 * HV + o_hv, mask=m_hv, other=0).to(tl.float32)
     b_k *= b_beta[:, None]
 
     for j in range(i_ts, min(i_t + 1, min(T, i_ts + BC))):
-        b_kj = tl.load(k + j * H * K + p_qk, mask=m_hk, other=0).to(tl.float32)
-        desc_gj = make_tensor_descriptor(g + j * HV * K, [HV, K], [K, 1], [BH, BK])
+        j_i64 = j.to(tl.int64)
+        b_kj = tl.load(k + j_i64 * H * K + p_qk, mask=m_hk, other=0).to(tl.float32)
+        desc_gj = make_tensor_descriptor(g + j_i64 * HV * K, [HV, K], [K, 1], [BH, BK])
         b_gj = desc_gj.load([i_hg * BH, 0]).to(tl.float32)
 
         b_kgj = tl.where(m_k[None, :], b_kj * exp2(b_g - b_gj), 0.0)
@@ -123,12 +126,12 @@ def chunk_kda_fwd_kernel_intra_token_parallel(
         b_Akk = tl.sum(b_k * b_kgj, axis=1) * tl.where(j < i_t, 1.0, 0.0)
 
         tl.store(
-            Aqk + i_t * HV * BT + o_hv * BT + j % BT,
+            Aqk + i_t_i64 * HV * BT + o_hv * BT + j % BT,
             b_Aqk.to(Aqk.dtype.element_ty),
             mask=m_hv,
         )
         tl.store(
-            Akk + i_t * HV * BC + o_hv * BC + j - i_ts,
+            Akk + i_t_i64 * HV * BC + o_hv * BC + j - i_ts,
             b_Akk.to(Akk.dtype.element_ty),
             mask=m_hv,
         )

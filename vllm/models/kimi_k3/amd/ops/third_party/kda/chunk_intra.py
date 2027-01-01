@@ -88,8 +88,9 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
             tl.load(cu_seqlens + i_n + 1).to(tl.int32),
         )
         T = eos - bos
+        bos_i64 = bos.to(tl.int64)
     else:
-        bos, eos = i_b * T, i_b * T + T
+        bos_i64 = i_b.to(tl.int64) * T
 
     if i_t * BT >= T:
         return
@@ -99,12 +100,12 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
     i_tc2 = i_t * BT + 2 * BC
     i_tc3 = i_t * BT + 3 * BC
 
-    q += (bos * H + i_h) * K
-    k += (bos * H + i_h) * K
-    g += (bos * HV + i_hv) * K
-    Aqk += (bos * HV + i_hv) * BT
-    Akk += (bos * HV + i_hv) * BT
-    Akkd += (bos * HV + i_hv) * BC
+    q += (bos_i64 * H + i_h) * K
+    k += (bos_i64 * H + i_h) * K
+    g += (bos_i64 * HV + i_hv) * K
+    Aqk += (bos_i64 * HV + i_hv) * BT
+    Akk += (bos_i64 * HV + i_hv) * BT
+    Akkd += (bos_i64 * HV + i_hv) * BC
 
     o_i = tl.arange(0, BC)
     m_tc1 = (i_tc1 + o_i) < T
@@ -145,7 +146,9 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
             b_k1 = desc_kk.load([i_tc1, i_k * BK]).to(tl.float32)
             b_g1 = desc_gk.load([i_tc1, i_k * BK]).to(tl.float32)
             # [BK]
-            b_gn1 = tl.load(g + i_tc1 * HV * K + o_k, mask=m_k, other=0).to(tl.float32)
+            b_gn1 = tl.load(
+                g + i_tc1.to(tl.int64) * HV * K + o_k, mask=m_k, other=0
+            ).to(tl.float32)
             # [BC, BK]
             b_gqn = tl.where(m_tc1[:, None], exp2(b_g1 - b_gn1[None, :]), 0)
             # [BK, BC]
@@ -160,9 +163,9 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
                 b_k2 = desc_kk.load([i_tc2, i_k * BK]).to(tl.float32)
                 b_g2 = desc_gk.load([i_tc2, i_k * BK]).to(tl.float32)
                 # [BK]
-                b_gn2 = tl.load(g + i_tc2 * HV * K + o_k, mask=m_k, other=0).to(
-                    tl.float32
-                )
+                b_gn2 = tl.load(
+                    g + i_tc2.to(tl.int64) * HV * K + o_k, mask=m_k, other=0
+                ).to(tl.float32)
                 # [BC, BK]
                 b_gqn2 = tl.where(m_tc2[:, None], exp2(b_g2 - b_gn2[None, :]), 0)
                 b_qg2 = b_q2 * b_gqn2
@@ -183,9 +186,9 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
                     b_k3 = desc_kk.load([i_tc3, i_k * BK]).to(tl.float32)
                     b_g3 = desc_gk.load([i_tc3, i_k * BK]).to(tl.float32)
                     # [BK]
-                    b_gn3 = tl.load(g + i_tc3 * HV * K + o_k, mask=m_k, other=0).to(
-                        tl.float32
-                    )
+                    b_gn3 = tl.load(
+                        g + i_tc3.to(tl.int64) * HV * K + o_k, mask=m_k, other=0
+                    ).to(tl.float32)
                     # [BC, BK]
                     b_gqn3 = tl.where(m_tc3[:, None], exp2(b_g3 - b_gn3[None, :]), 0)
                     b_qg3 = b_q3 * b_gqn3
@@ -210,18 +213,22 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
     # save off-diagonal Aqk blocks and prepare Akk
     ################################################################################
     desc_Aqk = make_tensor_descriptor(Aqk, [T, BT], [HV * BT, 1], [BC, BC])
-    p_beta = beta + bos * HV + i_hv
+    p_beta = beta + bos_i64 * HV + i_hv
     o_bc = tl.arange(0, BC)
     if i_tc1 < T:
         desc_Aqk.store([i_tc1, 0], (b_Aqk10 * scale).to(desc_Aqk.dtype))
 
-        b_b1 = tl.load(p_beta + (i_tc1 + o_bc) * HV, mask=i_tc1 + o_bc < T, other=0).to(tl.float32)
+        b_b1 = tl.load(
+            p_beta + (i_tc1 + o_bc).to(tl.int64) * HV, mask=i_tc1 + o_bc < T, other=0
+        ).to(tl.float32)
         b_Akk10 = b_Akk10 * b_b1[:, None]
     if i_tc2 < T:
         desc_Aqk.store([i_tc2, 0], (b_Aqk20 * scale).to(desc_Aqk.dtype))
         desc_Aqk.store([i_tc2, BC], (b_Aqk21 * scale).to(desc_Aqk.dtype))
 
-        b_b2 = tl.load(p_beta + (i_tc2 + o_bc) * HV, mask=i_tc2 + o_bc < T, other=0).to(tl.float32)
+        b_b2 = tl.load(
+            p_beta + (i_tc2 + o_bc).to(tl.int64) * HV, mask=i_tc2 + o_bc < T, other=0
+        ).to(tl.float32)
         b_Akk20 = b_Akk20 * b_b2[:, None]
         b_Akk21 = b_Akk21 * b_b2[:, None]
     if i_tc3 < T:
@@ -229,7 +236,9 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
         desc_Aqk.store([i_tc3, BC], (b_Aqk31 * scale).to(desc_Aqk.dtype))
         desc_Aqk.store([i_tc3, 2 * BC], (b_Aqk32 * scale).to(desc_Aqk.dtype))
 
-        b_b3 = tl.load(p_beta + (i_tc3 + o_bc) * HV, mask=i_tc3 + o_bc < T, other=0).to(tl.float32)
+        b_b3 = tl.load(
+            p_beta + (i_tc3 + o_bc).to(tl.int64) * HV, mask=i_tc3 + o_bc < T, other=0
+        ).to(tl.float32)
         b_Akk30 = b_Akk30 * b_b3[:, None]
         b_Akk31 = b_Akk31 * b_b3[:, None]
         b_Akk32 = b_Akk32 * b_b3[:, None]
@@ -254,22 +263,22 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
         b_Ai33 = -tl.where(m_A, b_Ai33, 0)
 
         for i in range(2, min(BC, T - i_tc0)):
-            b_a00 = -tl.load(Akkd + (i_tc0 + i) * HV * BC + o_i)
+            b_a00 = -tl.load(Akkd + (i_tc0 + i).to(tl.int64) * HV * BC + o_i)
             b_a00 = tl.where(o_i < i, b_a00, 0.0)
             b_a00 += tl.sum(b_a00[:, None] * b_Ai00, 0)
             b_Ai00 = tl.where((o_i == i)[:, None], b_a00, b_Ai00)
         for i in range(BC + 2, min(2 * BC, T - i_tc0)):
-            b_a11 = -tl.load(Akkd + (i_tc0 + i) * HV * BC + o_i)
+            b_a11 = -tl.load(Akkd + (i_tc0 + i).to(tl.int64) * HV * BC + o_i)
             b_a11 = tl.where(o_i < i - BC, b_a11, 0.0)
             b_a11 += tl.sum(b_a11[:, None] * b_Ai11, 0)
             b_Ai11 = tl.where((o_i == i - BC)[:, None], b_a11, b_Ai11)
         for i in range(2 * BC + 2, min(3 * BC, T - i_tc0)):
-            b_a22 = -tl.load(Akkd + (i_tc0 + i) * HV * BC + o_i)
+            b_a22 = -tl.load(Akkd + (i_tc0 + i).to(tl.int64) * HV * BC + o_i)
             b_a22 = tl.where(o_i < i - 2 * BC, b_a22, 0.0)
             b_a22 += tl.sum(b_a22[:, None] * b_Ai22, 0)
             b_Ai22 = tl.where((o_i == i - 2 * BC)[:, None], b_a22, b_Ai22)
         for i in range(3 * BC + 2, min(4 * BC, T - i_tc0)):
-            b_a33 = -tl.load(Akkd + (i_tc0 + i) * HV * BC + o_i)
+            b_a33 = -tl.load(Akkd + (i_tc0 + i).to(tl.int64) * HV * BC + o_i)
             b_a33 = tl.where(o_i < i - 3 * BC, b_a33, 0.0)
             b_a33 += tl.sum(b_a33[:, None] * b_Ai33, 0)
             b_Ai33 = tl.where((o_i == i - 3 * BC)[:, None], b_a33, b_Ai33)
@@ -386,8 +395,9 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
             tl.load(cu_seqlens + i_n + 1).to(tl.int32),
         )
         T = eos - bos
+        bos_i64 = bos.to(tl.int64)
     else:
-        bos, eos = i_b * T, i_b * T + T
+        bos_i64 = i_b.to(tl.int64) * T
 
     i_ti = i_t * BT + i_i * BC
     if i_ti >= T:
@@ -396,12 +406,12 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     o_c = i_ti + tl.arange(0, BC)
     m_c = o_c < T
 
-    q = q + (bos * H + i_h) * K
-    k = k + (bos * H + i_h) * K
-    g = g + (bos * HV + i_hv) * K
-    beta = beta + bos * HV + i_hv
-    Aqk = Aqk + (bos * HV + i_hv) * BT
-    Akk = Akk + (bos * HV + i_hv) * BC
+    q = q + (bos_i64 * H + i_h) * K
+    k = k + (bos_i64 * H + i_h) * K
+    g = g + (bos_i64 * HV + i_hv) * K
+    beta = beta + bos_i64 * HV + i_hv
+    Aqk = Aqk + (bos_i64 * HV + i_hv) * BT
+    Akk = Akk + (bos_i64 * HV + i_hv) * BC
 
     desc_q = make_tensor_descriptor(q, [T, K], [H * K, 1], [BC, BK])
     desc_k = make_tensor_descriptor(k, [T, K], [H * K, 1], [BC, BK])
@@ -410,7 +420,7 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
     b_q = desc_q.load([i_ti, 0])
     b_k = desc_k.load([i_ti, 0])
     b_g = desc_g.load([i_ti, 0])
-    b_beta = tl.load(beta + o_c * HV, mask=m_c, other=0).to(tl.float32)
+    b_beta = tl.load(beta + o_c.to(tl.int64) * HV, mask=m_c, other=0).to(tl.float32)
 
     if USE_GATHER:
         b_gn = gather(
@@ -418,7 +428,11 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
         )
     else:
         # caculate offset
-        p_gn = g + (i_ti + min(BC // 2, T - i_ti - 1)) * HV * K + tl.arange(0, BK)
+        p_gn = (
+            g
+            + (i_ti + min(BC // 2, T - i_ti - 1)).to(tl.int64) * HV * K
+            + tl.arange(0, BK)
+        )
         b_gn = tl.load(p_gn, mask=tl.arange(0, BK) < K, other=0.0)
         b_gn = b_gn[None, :]
 
@@ -455,7 +469,7 @@ def chunk_kda_fwd_kernel_intra_sub_chunk(
 
     b_Ai = -b_Akk
     for i in range(2, min(BC, T - i_ti)):
-        b_a = -tl.load(Akk + (i_ti + i) * HV * BC + o_i)
+        b_a = -tl.load(Akk + (i_ti + i).to(tl.int64) * HV * BC + o_i)
         b_a = tl.where(o_i < i, b_a, 0.0)
         b_a += tl.sum(b_a[:, None] * b_Ai, 0)
         b_Ai = tl.where((o_i == i)[:, None], b_a, b_Ai)
