@@ -256,6 +256,8 @@ def test_repeated_image_hits_the_processor_cache():
         ("google/gemma-3-4b-it", "<start_of_image> What is this?"),
         ("HuggingFaceTB/SmolVLM-256M-Instruct", "<image>What is this?"),
         ("BAAI/Emu3-Chat-hf", "<image> and more text"),
+        ("google/paligemma-3b-mix-224", "caption en"),
+        ("google/paligemma-3b-mix-224", "<image>caption en"),
     ],
 )
 def test_spliced_prompt_matches_hf_expansion(model_id, prompt):
