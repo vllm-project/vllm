@@ -193,6 +193,9 @@ def get_processor_config(
     return {}
 
 
+cached_get_processor_config = lru_cache(get_processor_config)
+
+
 def get_processor_cls_name_from_config(
     processor_name: str,
     revision: str | None = "main",
