@@ -103,7 +103,7 @@ from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
 from .mega_moe import Qwen4ExpMegaMoeBlock
 from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
 from .ple_layer import Qwen4ExpPLELayer
-from .qsa import Qwen4ExpQSAAttention
+from .qsa import Qwen4ExpQSAAttention, supports_qsa_fused_gather
 
 
 def without_modelopt_fp4(
@@ -275,6 +275,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
         layer_type: str,
         prefix: str = "",
         topk_indices_buffer: torch.Tensor | None = None,
+        *,
+        qsa_gathers_input: bool = False,
     ) -> None:
         super().__init__()
         config: Qwen4ExpTextConfig = vllm_config.model_config.hf_text_config
@@ -288,6 +290,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         self.use_sequence_parallel = (
             vllm_config.parallel_config.use_sequence_parallel_moe
         )
+        self.qsa_gathers_input = False
         self.ple: Qwen4ExpPLELayer | None = None
         ple_layer_ids = config.ple_layer_ids
         if (self.layer_idx + 1) in ple_layer_ids:
@@ -328,6 +331,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             else:
                 if topk_indices_buffer is None:
                     raise ValueError("QSA layers require a shared top-k buffer")
+                self.qsa_gathers_input = qsa_gathers_input
                 self.self_attn = Qwen4ExpQSAAttention(
                     vllm_config=vllm_config,
                     config=config,
@@ -336,6 +340,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                     quant_config=quant_config,
                     prefix=f"{prefix}.self_attn",
                     reduce_results=not self.use_hc_sequence_parallel,
+                    gather_input=self.qsa_gathers_input,
                 )
         else:
             raise ValueError(f"Invalid layer_type {layer_type}")
@@ -412,7 +417,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             hidden_states, block_input, injection = attn_hc.mix(hidden_states)
 
         captured_aux = block_input if return_aux_hidden_state else None
-        if self.use_hc_sequence_parallel:
+        if self.use_hc_sequence_parallel and not self.qsa_gathers_input:
             # Positions retain the full token axis for both text and MRoPE inputs.
             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
         if self.layer_type == "linear_attention":
@@ -535,6 +540,11 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
             )
         else:
             self.topk_indices_buffer = None
+        qsa_gathers_input = (
+            bool(self._qsa_layer_ids)
+            and self.use_hc_sequence_parallel
+            and supports_qsa_fused_gather(vllm_config)
+        )
         self.embed_tokens: VocabParallelEmbedding | PPMissingLayer
         if get_pp_group().is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
@@ -550,6 +560,7 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
                 layer_type=config.layer_types[layer_idx],
                 prefix=prefix,
                 topk_indices_buffer=self.topk_indices_buffer,
+                qsa_gathers_input=qsa_gathers_input,
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
