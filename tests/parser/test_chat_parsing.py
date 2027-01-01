@@ -810,6 +810,32 @@ class ChatResponseTemplateParserTest(unittest.TestCase):
         self.assertEqual(closes[0]["value"], "hi")
         self.assertEqual(message, {"role": "assistant", "x": "hi"})
 
+    def test_longer_tool_opener_spans_multiple_chunks(self):
+        spec: dict[str, Any] = copy.deepcopy(smollm_template)
+        field = spec["fields"]["tool_calls"]
+        field["open"] = ["<tool_call>", "<tool_call>```json\n"]
+        field["close"] = ["</tool_call>", "\n```</tool_call>"]
+        spec["fields"] = {"tool_calls": field}
+        chunks = ("<tool_call>`", "``js", 'on\n{"name":"weather","arguments":{}}\n```</tool_call>')
+        parser = ResponseParser(spec, prefix="")
+        for chunk in chunks:
+            parser.feed(chunk)
+        message, _ = parser.finalize()
+        self.assertEqual(message, parse_response("".join(chunks), spec, prefix=""))
+
+    def test_overlapping_close_commits_as_soon_as_decided(self):
+        spec = {
+            "defaults": {"role": "assistant"},
+            "start_anchor": "<|assistant|>",
+            "fields": {"content": {"close": ["END", "ENDXYZ"]}},
+        }
+        for final, closer in [("Z", "ENDXYZ"), ("!", "END")]:
+            parser = ResponseParser(spec, prefix="")
+            for chunk in ("hiENDX", "Y"):
+                self.assertFalse(any(e["type"] == "region_close" for e in parser.feed(chunk)))
+            closes = [e for e in parser.feed(final) if e["type"] == "region_close"]
+            self.assertEqual([e["end"] for e in closes], [len("hi" + closer)])
+
     def test_literal_list_rejects_empty_and_non_string(self):
         for bad_open in ([], [""], [1, 2], {"foo": "bar"}):
             spec = {
