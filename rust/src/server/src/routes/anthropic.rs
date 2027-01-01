@@ -17,7 +17,10 @@ use vllm_chat::ChatTokenUsage;
 
 use self::convert::prepare_chat_request;
 pub(super) use self::convert::prepare_messages_request;
-use self::response::{AnthropicError, convert_output_blocks, convert_usage, stop_delta};
+use self::response::{
+    AnthropicError, OutputLimits, convert_output_blocks, convert_usage, messages_request_error,
+    stop_delta,
+};
 pub(super) use self::types::MessagesRequest;
 use self::types::{
     ContextManagement, CountTokensResponse, MessagesInput, MessagesResponse, MessagesStopReason,
@@ -68,13 +71,17 @@ pub(super) async fn messages(
         .resolve_model_with_default_mm_loras(Some(&body.input.model), body.media_modalities())
         .await;
     let options = state.api_server_options;
+    let limits = OutputLimits {
+        max_tokens: body.max_tokens,
+        max_model_len: state.chat.text().llm().info().max_model_len,
+    };
     let count_reasoning_tokens = state.chat.reasoning_parser_name().is_some();
     let ctx = resolve_request_context(&headers, "msg_", None)?;
     let request = prepare_messages_request(body, &model_resolution, ctx)?;
     validate_max_output_tokens(
         "max_tokens",
         request.sampling_params.max_tokens,
-        state.chat.text().llm().info().max_model_len,
+        limits.max_model_len,
     )?;
     let stream_requested = request.intermediate;
     let request_id = request.request_id.clone();
@@ -85,7 +92,7 @@ pub(super) async fn messages(
         .chat(request)
         .instrument(span.clone())
         .await
-        .map_err(|error| chat_request_error("failed to submit Messages request", error))?;
+        .map_err(|error| messages_request_error("failed to submit Messages request", error))?;
     if stream_requested {
         return Ok(sse_response(
             stream::messages_stream(
@@ -93,6 +100,7 @@ pub(super) async fn messages(
                 request_id,
                 response_model,
                 options,
+                limits,
                 count_reasoning_tokens,
             )
             .instrument_stream(span),
@@ -104,7 +112,12 @@ pub(super) async fn messages(
             .collect_message()
             .await
             .map_err(|error| chat_request_error("failed to collect Messages response", error))?;
-        let stop = stop_delta(&completion.finish_reason, &completion.message)?;
+        let stop = stop_delta(
+            &completion.finish_reason,
+            &completion.message,
+            completion.usage.engine,
+            limits,
+        )?;
         let log_text = options
             .log_outputs
             .logs_complete()

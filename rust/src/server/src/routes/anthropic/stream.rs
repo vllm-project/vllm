@@ -12,7 +12,9 @@ use vllm_chat::{AssistantBlockKind, ChatEvent, ChatEventStream};
 use vllm_llm::TokenUsage;
 
 use super::log_message_completion;
-use super::response::{AnthropicError, convert_usage, stop_delta, thinking_signature};
+use super::response::{
+    AnthropicError, OutputLimits, convert_usage, stop_delta, thinking_signature,
+};
 use super::types::{
     MessagesResponse, MessagesStopReason, MessagesUsage, OutputContentBlock, StopDelta,
 };
@@ -26,9 +28,18 @@ pub(super) fn messages_stream(
     request_id: String,
     model: String,
     options: ApiServerOptions,
+    limits: OutputLimits,
     count_reasoning_tokens: bool,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
-    stream_events(stream, request_id, model, options, count_reasoning_tokens).map(|event| {
+    stream_events(
+        stream,
+        request_id,
+        model,
+        options,
+        limits,
+        count_reasoning_tokens,
+    )
+    .map(|event| {
         Ok(match event {
             Ok(event) => event.into_sse(),
             Err(error) => {
@@ -48,6 +59,7 @@ async fn stream_events(
     request_id: String,
     model: String,
     options: ApiServerOptions,
+    limits: OutputLimits,
     count_reasoning_tokens: bool,
     mut y: TryYielder<MessageStreamEvent, ApiError>,
 ) -> Result<(), ApiError> {
@@ -185,7 +197,7 @@ async fn stream_events(
                 usage: final_usage,
                 ..
             } => {
-                let delta = stop_delta(&finish_reason, &message)?;
+                let delta = stop_delta(&finish_reason, &message, final_usage.engine, limits)?;
                 if let Some(delta_log) = delta_log.as_mut() {
                     delta_log.finish(delta.stop_reason.as_ref().map(MessagesStopReason::as_str));
                 }
