@@ -16,8 +16,9 @@ class DynamicSDAcceptanceCap:
     """Tracks recent first-draft acceptance rate and caps dynamic SD's K.
 
     Only the first draft position is tracked because every K >= 1 drafts it,
-    so the estimate does not depend on the currently selected K and cannot
-    make K oscillate.
+    so position zero stays observable for every K >= 1. This avoids feedback
+    from sampling later positions less often as K falls; ordinary variation
+    in acceptance can still cross thresholds.
     """
 
     def __init__(
