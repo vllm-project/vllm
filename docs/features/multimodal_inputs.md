@@ -206,9 +206,11 @@ Multi-image input can be extended to perform video captioning. We show this with
 
 When loading images with transparency (including RGBA images and PNGs with a tRNS chunk), vLLM converts them to RGB format. By default, transparent pixels are replaced with white background. You can customize this background color using the `rgba_background_color` parameter in `media_io_kwargs`.
 
-With the default Pillow backend, Inkling 2 uses the image returned by the shared
-media loader even when multimodal processor caching is disabled. This preserves
-the loader's image mode, background color, and EXIF orientation handling.
+Inkling 2 chat preserves transparency by default so the model's image processor
+can composite it over a gray checkerboard. Set `rgba_background_color` for a
+solid background or `image_mode` to `"RGB"` for white. With the default Pillow
+backend, the loader applies EXIF orientation even when multimodal processor
+caching is disabled.
 
 When supplying a custom `MediaWithBytes` image to Inkling 2, use `uint8` for
 raw pixel values. Floating-point pixels in the range [0, 1] are normalized.

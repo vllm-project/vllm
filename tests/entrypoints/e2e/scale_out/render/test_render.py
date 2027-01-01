@@ -38,13 +38,8 @@ def server():
 
 def test_inkling2_render_uses_loaded_pixels_with_cache_disabled():
     model = "thinkingmachines/Inkling-2-Small"
-    args = [
-        "--mm-processor-cache-gb",
-        "0",
-        "--media-io-kwargs",
-        '{"image": {"rgba_background_color": [10, 20, 30]}}',
-    ]
-    image_url = encode_image_url(Image.new("RGBA", (2, 2)), image_mode=None)
+    args = ["--mm-processor-cache-gb", "0", "--trust-request-mm-kwargs"]
+    image_url = encode_image_url(Image.new("RGBA", (9, 1)), image_mode=None)
     messages = [
         {
             "role": "user",
@@ -53,17 +48,25 @@ def test_inkling2_render_uses_loaded_pixels_with_cache_disabled():
     ]
 
     with RemoteLaunchRenderServer(model, args) as server:
-        response = httpx.post(
-            server.url_for("v1/chat/completions/render"),
-            json={"model": model, "messages": messages},
-            timeout=30,
-        )
-
-    response.raise_for_status()
-    encoded = response.json()["features"]["kwargs_data"]["image"][0]
-    pixels = decode_mm_kwargs_item(encoded)["vision_pixels"].data
-    assert isinstance(pixels, torch.Tensor)
-    assert pixels[0, 0, 0].tolist() == [10, 20, 30]
+        for media_io_kwargs, expected in (
+            (None, [[204] * 3, [153] * 3]),
+            ({"image": {"image_mode": "RGB"}}, [[255] * 3] * 2),
+            ({"image": {"rgba_background_color": [10, 20, 30]}}, [[10, 20, 30]] * 2),
+        ):
+            response = httpx.post(
+                server.url_for("v1/chat/completions/render"),
+                json={
+                    "model": model,
+                    "messages": messages,
+                    "media_io_kwargs": media_io_kwargs,
+                },
+                timeout=30,
+            )
+            response.raise_for_status()
+            encoded = response.json()["features"]["kwargs_data"]["image"][0]
+            pixels = decode_mm_kwargs_item(encoded)["vision_pixels"].data
+            assert isinstance(pixels, torch.Tensor)
+            assert pixels[0, 0, [0, 8]].tolist() == expected
 
 
 def test_cohere_request_template_rejected_with_server_template():
