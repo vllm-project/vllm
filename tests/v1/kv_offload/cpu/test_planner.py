@@ -102,6 +102,7 @@ def test_descriptors_across_groups(device_to_cpu: bool, canonical_layout: bool) 
 
     gpu_spec = GPULoadStoreSpec([9, 4, 7, 1, 3], (3, 0, 2), block_indices=(5, 0, 1))
     device_ptrs = resolve_device_pointers(gpu_spec, kv_caches)
+    np.testing.assert_array_equal(device_ptrs.block_ids, [9, 4, 7, 1, 3])
     src, dst, sizes = _plan(planner, device_ptrs, CPULoadStoreSpec([6, 2, 5]))
 
     # Four ranks take turns storing canonical pages. This one stores every fourth.
