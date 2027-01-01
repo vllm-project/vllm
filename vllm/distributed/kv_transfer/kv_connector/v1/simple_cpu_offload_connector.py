@@ -13,6 +13,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
     KVConnectorRole,
+    KVConnectorTransferResults,
     SupportsHMA,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
@@ -145,6 +146,12 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError("num_cpu_blocks must be a positive integer")
 
         lazy_offload = bool(extra_config.get("lazy_offload", False))
+        # pin_memory=false forces pageable host caches (generic copy
+        # backend); unset or true keeps the platform PIN_MEMORY default.
+        pin_memory = extra_config.get("pin_memory")
+        pin_memory = None if pin_memory is None else bool(pin_memory)
+        staging_bytes = extra_config.get("torch_copy_staging_bytes")
+        torch_copy_staging_bytes = None if staging_bytes is None else int(staging_bytes)
 
         kv_offload_backend = str(extra_config.get("kv_offload_backend", "cpu"))
         if kv_offload_backend not in VALID_KV_OFFLOAD_BACKENDS:
@@ -180,6 +187,8 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 raise ValueError(
                     'cpu_hugepage_block_size applies only to kv_offload_backend="cpu".'
                 )
+            if pin_memory is not None:
+                raise ValueError('pin_memory applies only to kv_offload_backend="cpu".')
         else:
             ignored = [k for k in _DISK_ONLY_KEYS if k in extra_config]
             if ignored:
@@ -247,6 +256,8 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 use_page_cache=use_page_cache,
                 num_cpu_blocks=num_cpu_blocks,
                 cpu_hugepage_size=cpu_hugepage_size,
+                pin_memory=pin_memory,
+                torch_copy_staging_bytes=torch_copy_staging_bytes,
             )
 
     # --- Worker-side methods ---
@@ -305,6 +316,14 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         if self.worker_handler is not None:
             return self.worker_handler.get_finished(finished_req_ids)
         return None, None
+
+    def get_transfer_results(
+        self,
+        finished_req_ids: set[str],
+    ) -> KVConnectorTransferResults:
+        if self.worker_handler is not None:
+            return self.worker_handler.get_transfer_results(finished_req_ids)
+        return KVConnectorTransferResults()
 
     def build_connector_worker_meta(self):
         if self.worker_handler is not None:

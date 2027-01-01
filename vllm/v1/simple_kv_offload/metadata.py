@@ -48,6 +48,11 @@ class SimpleCPUOffloadWorkerMetadata(KVConnectorWorkerMetadata):
     """
 
     completed_store_events: dict[int, int]
+    failed_store_events: dict[int, int] = field(default_factory=dict)
+    # CPU source blocks dropped by a partial load transfer. The
+    # scheduler evicts their hash mappings so the (never landed)
+    # blocks are never served again.
+    dropped_load_cpu_blocks: set[int] = field(default_factory=set)
 
     def aggregate(
         self, other: "KVConnectorWorkerMetadata"
@@ -56,4 +61,13 @@ class SimpleCPUOffloadWorkerMetadata(KVConnectorWorkerMetadata):
         merged = dict(self.completed_store_events)
         for k, v in other.completed_store_events.items():
             merged[k] = merged.get(k, 0) + v
-        return SimpleCPUOffloadWorkerMetadata(completed_store_events=merged)
+        merged_failed = dict(self.failed_store_events)
+        for k, v in other.failed_store_events.items():
+            merged_failed[k] = merged_failed.get(k, 0) + v
+        return SimpleCPUOffloadWorkerMetadata(
+            completed_store_events=merged,
+            failed_store_events=merged_failed,
+            dropped_load_cpu_blocks=(
+                self.dropped_load_cpu_blocks | other.dropped_load_cpu_blocks
+            ),
+        )
