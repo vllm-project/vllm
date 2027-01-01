@@ -4557,3 +4557,295 @@ def test_on_new_request_lazily_allocates_request_access_state(monkeypatch):
     manager.on_request_finished(store_ctx)
     assert "writer" not in manager._request_accesses
     assert policy_finishes == ["writer"]
+
+
+def test_prepare_load_transfers_full_commit_pins_without_drop_refs(monkeypatch):
+    manager = make_cpu_manager(num_chunks=4)
+    keys = to_keys([1, 2, 3])
+    positions = [16, 32, 48]
+    _store_ready(manager, keys)
+    stored_ids = [manager._policy.get(k).chunk_id for k in keys]
+    ctx = make_req_context("reader")
+
+    committed = manager.commit_hits(keys, positions, ctx)
+    assert committed is not None and committed.readable
+    assert ctx.req_id in manager._commit_pins
+
+    drop_calls: list[list[OffloadKey]] = []
+    pin_calls: list[OffloadKey] = []
+    orig_drop_refs = manager._drop_refs
+    orig_pin = manager._pin
+
+    def spy_drop_refs(dropped):
+        drop_calls.append(list(dropped))
+        return orig_drop_refs(dropped)
+
+    def spy_pin(key, chunk):
+        pin_calls.append(key)
+        return orig_pin(key, chunk)
+
+    monkeypatch.setattr(manager, "_drop_refs", spy_drop_refs)
+    monkeypatch.setattr(manager, "_pin", spy_pin)
+
+    spec = manager.prepare_load(keys, positions, ctx)
+    verify_load_output(spec, stored_ids)
+    assert drop_calls == []
+    assert pin_calls == []
+    assert ctx.req_id not in manager._commit_pins
+    for key in keys:
+        chunk = manager._policy.get(key)
+        assert chunk is not None and chunk.ref_cnt == 1
+        assert manager.is_evictable(key) is False
+
+    manager.complete_load(keys, ctx)
+    for key in keys:
+        chunk = manager._policy.get(key)
+        assert chunk is not None and chunk.ref_cnt == 0
+        assert manager.is_evictable(key) is True
+
+
+def test_prepare_load_subset_releases_unclaimed_commit_pins(monkeypatch):
+    manager = make_cpu_manager(num_chunks=4)
+    k1, k2, k3 = to_keys([1, 2, 3])
+    _store_ready(manager, [k1, k2, k3])
+    ctx = make_req_context("subset")
+
+    committed = manager.commit_hits([k1, k2, k3], [16, 32, 48], ctx)
+    assert committed is not None and committed.readable
+
+    drop_calls: list[set[OffloadKey]] = []
+    orig_drop_refs = manager._drop_refs
+
+    def spy_drop_refs(dropped):
+        drop_calls.append(set(dropped))
+        return orig_drop_refs(dropped)
+
+    monkeypatch.setattr(manager, "_drop_refs", spy_drop_refs)
+
+    manager.prepare_load([k1, k2], [16, 32], ctx)
+    assert drop_calls == [{k3}]
+    assert ctx.req_id not in manager._commit_pins
+    assert manager._policy.get(k1).ref_cnt == 1
+    assert manager._policy.get(k2).ref_cnt == 1
+    assert manager._policy.get(k3).ref_cnt == 0
+    assert manager.is_evictable(k1) is False
+    assert manager.is_evictable(k2) is False
+    assert manager.is_evictable(k3) is True
+
+    manager.complete_load([k1, k2], ctx)
+    assert manager.is_evictable(k1) is True
+    assert manager.is_evictable(k2) is True
+
+
+def test_prepare_load_duplicate_keys_pin_extra_references(monkeypatch):
+    manager = make_cpu_manager(num_chunks=2)
+    [key] = to_keys([1])
+    _store_ready(manager, [key])
+    ctx = make_req_context("dup")
+    assert manager.commit_hits([key], [16], ctx) is not None
+
+    drop_calls: list[list[OffloadKey]] = []
+    orig_drop_refs = manager._drop_refs
+
+    def spy_drop_refs(dropped):
+        drop_calls.append(list(dropped))
+        return orig_drop_refs(dropped)
+
+    monkeypatch.setattr(manager, "_drop_refs", spy_drop_refs)
+
+    manager.prepare_load([key, key], [16, 16], ctx)
+    assert drop_calls == []
+    assert manager._policy.get(key).ref_cnt == 2
+    assert manager.is_evictable(key) is False
+
+    manager.complete_load([key], ctx)
+    assert manager._policy.get(key).ref_cnt == 1
+    assert manager.is_evictable(key) is False
+
+    manager.complete_load([key], ctx)
+    assert manager._policy.get(key).ref_cnt == 0
+    assert manager.is_evictable(key) is True
+
+
+def test_prepare_load_without_commit_and_concurrent_shared_key():
+    manager = make_cpu_manager(num_chunks=4)
+    k1, k2 = to_keys([1, 2])
+    _store_ready(manager, [k1, k2])
+
+    no_commit_ctx = make_req_context("no-commit")
+    manager.prepare_load([k1, k2], [16, 32], no_commit_ctx)
+    assert manager._policy.get(k1).ref_cnt == 1
+    assert manager._policy.get(k2).ref_cnt == 1
+    manager.complete_load([k1, k2], no_commit_ctx)
+    assert manager.is_evictable(k1) is True
+    assert manager.is_evictable(k2) is True
+
+    req_a = make_req_context("req-a")
+    req_b = make_req_context("req-b")
+    assert manager.commit_hits([k1, k2], [16, 32], req_a) is not None
+    assert manager.commit_hits([k1], [16], req_b) is not None
+    assert manager._policy.get(k1).ref_cnt == 2
+    assert manager._policy.get(k2).ref_cnt == 1
+
+    manager.prepare_load([k1, k2], [16, 32], req_a)
+    assert manager._policy.get(k1).ref_cnt == 2
+    assert manager._policy.get(k2).ref_cnt == 1
+
+    manager.prepare_load([k1], [16], req_b)
+    assert manager._policy.get(k1).ref_cnt == 2
+
+    manager.complete_load([k1, k2], req_a)
+    assert manager._policy.get(k1).ref_cnt == 1
+    assert manager.is_evictable(k1) is False
+    assert manager._policy.get(k2).ref_cnt == 0
+    assert manager.is_evictable(k2) is True
+
+    manager.complete_load([k1], req_b)
+    assert manager._policy.get(k1).ref_cnt == 0
+    assert manager.is_evictable(k1) is True
+
+
+def test_prepare_load_transfers_pin_for_invalidated_key_until_complete(monkeypatch):
+    manager = make_cpu_manager(num_chunks=2, enable_events=True)
+    [key] = to_keys([1])
+    writer = ReqContext(
+        req_id="writer",
+        kv_hints=KvHintsEnvelope(
+            protocol_version="0.1",
+            message_id="m1",
+            actions=[KvHintAction("a1", "cpu.invalidate", "1.0", {"scope": "request"})],
+        ),
+    )
+    manager.on_new_request(writer)
+    assert (
+        manager.prepare_store([key], [16], writer, trigger=StoreTrigger.ON_COMPUTE)
+        is not None
+    )
+    manager.complete_store([key], [16], writer, trigger=StoreTrigger.ON_COMPUTE)
+    list(manager.take_events())
+
+    reader = make_req_context("reader")
+    assert manager.commit_hits([key], [16], reader) is not None
+    manager.on_request_finished(writer)
+    assert manager.is_invalidated(key)
+    assert manager.invalidation_epoch == 1
+    assert manager.lookup([key], reader) == [LookupResult.MISS]
+    assert manager._policy.get(key).ref_cnt == 1
+
+    drop_calls: list[list[OffloadKey]] = []
+    pin_calls: list[OffloadKey] = []
+    orig_drop_refs = manager._drop_refs
+    orig_pin = manager._pin
+
+    def spy_drop_refs(dropped):
+        drop_calls.append(list(dropped))
+        return orig_drop_refs(dropped)
+
+    def spy_pin(k, chunk):
+        pin_calls.append(k)
+        return orig_pin(k, chunk)
+
+    monkeypatch.setattr(manager, "_drop_refs", spy_drop_refs)
+    monkeypatch.setattr(manager, "_pin", spy_pin)
+
+    manager.prepare_load([key], [16], reader)
+    assert drop_calls == []
+    assert pin_calls == []
+    assert manager.is_invalidated(key)
+    assert manager._policy.get(key).ref_cnt == 1
+
+    manager.complete_load([key], reader)
+    assert manager._policy.get(key) is None
+    assert not manager.is_invalidated(key)
+    assert manager.get_num_available_chunks() == 2
+    [event] = list(manager.take_events())
+    assert event.removed and event.keys == [key]
+
+
+def test_prepare_load_and_on_demand_batch_first_demand_metrics(monkeypatch):
+    clock = 0.0
+    monotonic_calls = 0
+
+    def fake_monotonic() -> float:
+        nonlocal monotonic_calls
+        monotonic_calls += 1
+        return clock
+
+    monkeypatch.setattr(manager_module, "monotonic", fake_monotonic)
+    manager = make_cpu_manager(num_chunks=5)
+    k1, k2, k3, k4, k5 = to_keys([1, 2, 3, 4, 5])
+    for idx, key in enumerate((k1, k2, k3, k4, k5), start=1):
+        clock = idx * 10.0
+        _store_ready(manager, [key])
+
+    monotonic_calls = 0
+    reader1 = make_req_context("r1")
+    reader2 = make_req_context("r2")
+    manager.prepare_load([], [], reader1)
+    assert monotonic_calls == 0
+
+    clock = 60.0
+    manager.prepare_load([k1, k2, k1], [16, 32, 16], reader1)
+    assert monotonic_calls == 1
+    assert manager._policy.get(k1).last_demand_time == 60.0
+    assert manager._policy.get(k2).last_demand_time == 60.0
+
+    clock = 70.0
+    manager.prepare_load([k1], [16], reader2)
+    assert manager._policy.get(k1).last_demand_time == 70.0
+
+    manager.on_demand([k3, k4, k3, k1], 80.0)
+    manager.on_demand([k1], 65.0)
+    manager.on_demand([k5], 45.0)
+    assert manager._policy.get(k3).last_demand_time == 80.0
+    assert manager._policy.get(k4).last_demand_time == 80.0
+    assert manager._policy.get(k1).last_demand_time == 80.0
+    assert manager._policy.get(k5).last_demand_time == 50.0
+    assert manager._policy.get(k5).ever_used is False
+
+    manager.on_demand([k5], 90.0)
+    assert manager._policy.get(k5).ever_used is True
+    assert manager._policy.get(k5).last_demand_time == 90.0
+
+    stats = manager.get_stats()
+    assert stats is not None
+    assert stats.data["data"][CPUOffloadingMetrics.CPU_CHUNK_TIME_TO_FIRST_DEMAND] == {
+        (): [50.0, 40.0, 50.0, 40.0, 40.0]
+    }
+
+
+def test_prepare_load_multi_slot_spec_preserves_rank_chunk_ids():
+    manager = CPUOffloadingManager(
+        6, "lru", group_slot_layouts=slot_layouts({0: 1, 1: 2})
+    )
+    replicated = make_offload_key(b"replica", 0)
+    split1 = make_offload_key(b"split-1", 1)
+    split2 = make_offload_key(b"split-2", 1)
+    keys = [replicated, split1, split2]
+    positions = [16, 16, 32]
+    writer = make_req_context("writer")
+    out = manager.prepare_store(
+        keys, positions, writer, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert out is not None and isinstance(out.store_spec, CPULoadStoreSpec)
+    assert out.store_spec.rank_chunk_ids is not None
+    stored_rank_ids = out.store_spec.rank_chunk_ids
+    manager.complete_store(keys, positions, writer, trigger=StoreTrigger.ON_COMPUTE)
+
+    reader = make_req_context("reader")
+    load_keys = [split2, replicated, split1]
+    load_positions = [32, 16, 16]
+    assert manager.commit_hits(load_keys, load_positions, reader) is not None
+    load_spec = manager.prepare_load(load_keys, load_positions, reader)
+    assert isinstance(load_spec, CPULoadStoreSpec)
+    assert load_spec.rank_chunk_ids is not None
+    assert np.array_equal(
+        load_spec.rank_chunk_ids,
+        stored_rank_ids[:, [2, 0, 1]],
+    )
+    assert np.array_equal(
+        load_spec.chunk_ids,
+        out.store_spec.chunk_ids[[2, 0, 1]],
+    )
+    manager.complete_load(load_keys, reader)
+    assert all(manager.is_evictable(k) is True for k in load_keys)
