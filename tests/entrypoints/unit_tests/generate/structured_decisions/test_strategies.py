@@ -2036,6 +2036,11 @@ def test_knowline_selection():
         ({"twice_max_tokens": True}, "non-negative int"),
         ({"twice_max_tokens": "3k"}, "non-negative int"),
         ({"twice_max_tokens": 3.5}, "non-negative int"),
+        ({"temperature": 0}, "positive number"),
+        ({"temperature": -1.26}, "positive number"),
+        ({"temperature": True}, "positive number"),
+        ({"temperature": "1.26"}, "positive number"),
+        ({"temperature": float("nan")}, "positive number"),
     ],
     indirect=["knowline_context"],
 )
@@ -2104,6 +2109,53 @@ async def test_knowline_reads_the_requested_label_ids(
     mass = sum(weights)
     assert wide.probs == pytest.approx([w / mass for w in weights])
     assert wide.label_mass == pytest.approx(mass)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "knowline_context",
+    [{"temperature": 2.0}],
+    indirect=True,
+)
+async def test_knowline_temperature_scales_the_label_softmax(
+    knowline_reader, knowline_context, knowline_tokenizer
+):
+    strategy = knowline_reader
+    questions = [
+        build_question(
+            str(n),
+            "choice",
+            None,
+            {f"o{i}": None for i in range(n)},
+            255,
+            question_types=strategy.question_types,
+        )
+        for n in (255, 2)
+    ]
+    wide, narrow = await read_knowline(strategy, questions)
+    # The fixture's two label logprobs are log(1/8) and log(1/4); without
+    # temperature they softmax to [1/3, 2/3]. Dividing by 2.0 moves mass to
+    # the stronger option.
+    assert narrow.probs == pytest.approx([0.4142, 0.5858], abs=1e-4)
+    # label_mass sums the raw label probabilities, independent of temperature.
+    assert narrow.label_mass == pytest.approx(0.375)
+    # The wide question's labels carry the same three anchor weights, so its
+    # temperature-scaled probabilities put sqrt(1/8), sqrt(1/4), and sqrt(1/2)
+    # above the 252 remaining sqrt(1e-4) entries.
+    scaled_mass = (
+        math.sqrt(0.125) + math.sqrt(0.25) + math.sqrt(0.5) + 252 * math.sqrt(1e-4)
+    )
+    significant = sorted(p for p in wide.probs if p > 0.01)
+    assert significant == pytest.approx(
+        [
+            math.sqrt(0.125) / scaled_mass,
+            math.sqrt(0.25) / scaled_mass,
+            math.sqrt(0.5) / scaled_mass,
+        ],
+        abs=1e-4,
+    )
+    assert wide.label_mass == pytest.approx(0.125 + 0.25 + 0.5 + 252 * 1e-4)
+    assert wide.argmax_is_label and not narrow.argmax_is_label
     calls = strategy.context.engine_client.generate.call_args_list
     for q, result, call in zip(questions, (wide, narrow), calls, strict=True):
         prompt, params = call.args[:2]
