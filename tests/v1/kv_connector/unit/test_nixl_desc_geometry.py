@@ -415,6 +415,27 @@ def test_compatibility_hash_ignores_non_attention_backends(
 
 
 @pytest.mark.cpu_test
+def test_add_remote_agent_pairs_the_remote_regions_of_local_layers():
+    """A push PP stage only writes the decoder regions for its own layers."""
+    producer, _ = _make_packed_mla_view_worker(
+        {"L2": (0, 128), "L3": (128, 128)}, 256, pp_size=2, one_group=True
+    )
+    consumer, _ = _make_packed_mla_view_worker(
+        {f"L{i}": (128 * i, 128) for i in range(4)}, 512, one_group=True
+    )
+    payload = consumer.xfer_handshake_metadata
+    producer.preflight_remote_agent(payload, consumer.engine_id, remote_tp_size=1)
+    assert consumer.engine_id not in producer.dst_num_blocks
+    assert not producer.nixl_wrapper.dlists
+    metadata = msgspec.msgpack.decode(
+        payload.agent_metadata_bytes, type=NixlAgentMetadata
+    )
+    producer.add_remote_agent(metadata)
+    pairs = remote_stage(producer, consumer.engine_id).pairs
+    assert (pair_remotes(pairs), pair_locals(pairs)) == ([2, 3], [0, 1])
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("p_num_blocks, d_num_blocks", [(4, 4), (4, 6), (6, 4)])
 def test_packed_mla_pp_pairs_asymmetric_strides_and_overlapping_layers(
     p_num_blocks, d_num_blocks
@@ -1914,6 +1935,70 @@ def test_mismatched_mla_kernel_page_rejected_for_mla_hybrid():
             )
     with pytest.raises(NotImplementedError, match="do not shard this layer"):
         worker.add_remote_agent(meta_r, remote_tp_rank=0, remote_tp_size=2)
+    assert meta_r.engine_id not in worker.dst_num_blocks
+    with pytest.raises(KeyError):
+        worker.transfer_topo.get_engine_info(meta_r.engine_id)
+
+
+@pytest.mark.cpu_test
+def test_reject_mixed_memory_producer_before_preparing_descriptors():
+    worker, _ = _make_packed_mla_view_worker(
+        {"L0": (0, 128), "L1": (128, 128)}, 256, worker_cls=NixlPullConnectorWorker
+    )
+    payload = worker.xfer_handshake_metadata
+    meta = msgspec.msgpack.decode(payload.agent_metadata_bytes, type=NixlAgentMetadata)
+    meta.engine_id = "remote"
+    meta.region_mem_types = ["VRAM", "DRAM"]
+    with pytest.raises(NotImplementedError, match="mixed-memory producer"):
+        worker.add_remote_agent(meta)
+    assert not worker.nixl_wrapper.dlists
+    assert meta.engine_id not in worker.dst_num_blocks
+
+    candidate = replace(payload, agent_metadata_bytes=msgspec.msgpack.encode(meta))
+    with pytest.raises(NotImplementedError, match="mixed-memory producer"):
+        worker.preflight_remote_agent(candidate, meta.engine_id, remote_tp_size=1)
+
+
+@pytest.mark.cpu_test
+def test_preflight_requires_compatible_hash_before_decoding():
+    """The runtime opt-out cannot authorize a proposed KV format change."""
+    worker, _ = _make_packed_mla_view_worker({"L0": (0, 128)}, 128)
+    worker.enforce_compat_hash = False
+    payload = replace(
+        worker.xfer_handshake_metadata,
+        compatibility_hash="incompatible",
+        agent_metadata_bytes=b"",
+    )
+    with pytest.raises(RuntimeError, match="compatibility hash mismatch"):
+        worker.preflight_remote_agent(payload, "remote", remote_tp_size=1)
+
+
+@pytest.mark.cpu_test
+def test_preflight_checks_candidate_even_for_a_registered_engine():
+    """A live peer's TP slices must not mask an invalid replacement."""
+    worker = _make_mla_hybrid_worker(
+        local_block_size=12, kernel_block_size=4, num_logical_blocks=8
+    ).worker
+    meta = _make_remote_meta(
+        worker, remote_block_size=8, remote_kernel_block_size=4, remote_num_logical=12
+    )
+    _register_remote_agents(worker, meta, tp_size=2)
+    payload = replace(
+        worker.xfer_handshake_metadata,
+        agent_metadata_bytes=msgspec.msgpack.encode(meta),
+    )
+    layout = worker.preflight_remote_agent(payload, meta.engine_id, remote_tp_size=2)
+    assert layout.block_size_ratio == 1
+
+    # The old and new peers have the same engine ID and layer names.
+    meta.layer_meta_tensors["mla.0"] = {}
+    candidate = replace(payload, agent_metadata_bytes=msgspec.msgpack.encode(meta))
+    with pytest.raises(NotImplementedError, match="do not shard this layer"):
+        worker.preflight_remote_agent(candidate, meta.engine_id, remote_tp_size=2)
+    assert (
+        worker.preflight_remote_agent(payload, meta.engine_id, remote_tp_size=2)
+        == layout
+    )
 
 
 @pytest.mark.cpu_test
@@ -1931,6 +2016,9 @@ def test_dcp_rejects_different_logical_block_sizes():
         worker.add_remote_agent(
             meta_r, remote_tp_rank=0, remote_tp_size=2, remote_dcp_size=2
         )
+    # The same engine can retry with a compatible non-DCP plan.
+    worker.add_remote_agent(meta_r, remote_tp_rank=0, remote_tp_size=2)
+    assert worker.transfer_topo.get_engine_info(meta_r.engine_id).remote_dcp_size == 1
 
 
 def _make_csa_linear_ple_worker(
