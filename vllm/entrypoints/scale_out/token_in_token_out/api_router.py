@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.serve.tokenize.serving import ServingTokenization
 from vllm.entrypoints.serve.utils.api_utils import (
+    FastJsonAPIRoute,
     load_aware_call,
     validate_json_request,
     with_cancellation,
@@ -42,7 +43,7 @@ def engine_client(request: Request) -> EngineClient:
     return request.app.state.engine_client
 
 
-router = APIRouter()
+router = APIRouter(route_class=FastJsonAPIRoute)
 
 
 async def _send_parts(parts: list[bytes]) -> AsyncGenerator[bytes, None]:

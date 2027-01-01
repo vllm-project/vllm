@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Request
 
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.api_utils import (
+    FastJsonAPIRoute,
     load_aware_call,
     validate_json_request,
     with_cancellation,
@@ -15,7 +16,7 @@ from vllm.logger import init_logger
 from .protocol import RerankRequest, ScoreRequest
 from .serving import ServingScores
 
-router = APIRouter()
+router = APIRouter(route_class=FastJsonAPIRoute)
 
 logger = init_logger(__name__)
 
