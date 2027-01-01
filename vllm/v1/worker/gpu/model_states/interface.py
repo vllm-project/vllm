@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from contextlib import nullcontext
-from typing import Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 import torch.nn as nn
@@ -25,6 +25,9 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 
 
 class ModelSpecificAttnMetadata:
@@ -254,6 +257,15 @@ class ModelState(ABC):
         self, input_batch: InputBatch, req_states: RequestState
     ) -> dict[str, Any]:
         raise NotImplementedError
+
+    def run_pw_graph(
+        self,
+        manager: "CudaGraphManager",
+        model: nn.Module,
+        inputs: dict[str, Any],
+    ) -> Any:
+        """Replay a piecewise graph, allowing model-specific input staging."""
+        return manager.run_pw_graph(model, inputs)
 
     @abstractmethod
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:

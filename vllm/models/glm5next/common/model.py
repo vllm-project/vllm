@@ -119,6 +119,7 @@ from .multimodal import (
 )
 
 if TYPE_CHECKING:
+    from vllm.distributed.request_parallel import RequestPlan
     from vllm.v1.worker.gpu.model_states.interface import ModelState
 
     from ..nvidia.specialized_decode.runtime.decode import SpecializedDecode
@@ -698,6 +699,7 @@ class Glm5NextDecoderLayer(nn.Module):
         residual: torch.Tensor | None = None,
         post: torch.Tensor | None = None,
         comb: torch.Tensor | None = None,
+        request_plan: "RequestPlan | None" = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor | None,
@@ -757,6 +759,12 @@ class Glm5NextDecoderLayer(nn.Module):
                 fn_split=self.hc_attn_fn_split,
             )
 
+        if request_plan is not None:
+            from vllm.distributed import get_dp_group
+
+            group = get_dp_group().device_group
+            x = request_plan.exchange(x, group, restore=True)
+
         # Attention needs the full token sequence; mHC above ran on the SP
         # shard. Gather for attention, scatter back afterward (DSv4 pattern).
         if self.is_sequence_parallel:
@@ -769,6 +777,9 @@ class Glm5NextDecoderLayer(nn.Module):
 
         if self.is_sequence_parallel:
             x = sp_reduce_scatter(x)
+
+        if request_plan is not None:
+            x = request_plan.exchange(x, group, restore=False)
 
         # Fuse post-attn hc_post + pre-FFN hc_pre (+ RMSNorm) into one kernel.
         residual, post, comb, x = self.hc_fused_post_pre(
@@ -1015,6 +1026,13 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             post = None
             comb = None
 
+        request_plan = kwargs.get("request_plan")
+        if request_plan is not None:
+            from vllm.distributed import get_dp_group
+
+            group = get_dp_group().device_group
+            hidden_states = request_plan.exchange(hidden_states, group, restore=False)
+
         full_num_tokens = positions.shape[0]
         if self.is_sequence_parallel:
             hidden_states = sp_shard(hidden_states)
@@ -1027,9 +1045,13 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                 )
                 if self.is_sequence_parallel:
                     aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
+                if request_plan is not None:
+                    aux_hidden_state = request_plan.exchange(
+                        aux_hidden_state, group, restore=True
+                    )
                 aux_hidden_states.append(aux_hidden_state)
             hidden_states, residual, post, comb = layer(
-                positions, hidden_states, residual, post, comb
+                positions, hidden_states, residual, post, comb, request_plan
             )
 
         if not get_pp_group().is_last_rank:
@@ -1046,11 +1068,15 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             final_aux = self._aux_hidden_state(hidden_states, residual, post, comb)
             if self.is_sequence_parallel:
                 final_aux = sp_all_gather(final_aux)[:full_num_tokens]
+            if request_plan is not None:
+                final_aux = request_plan.exchange(final_aux, group, restore=True)
             aux_hidden_states.append(final_aux)
 
         if self.is_sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
 
+        if request_plan is not None:
+            hidden_states = request_plan.exchange(hidden_states, group, restore=True)
         hidden_states = self.norm(hidden_states)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
@@ -1301,6 +1327,12 @@ class Glm5NextForCausalLM(
             step = decode.plan(positions, intermediate_tensors)
             if step is not None:
                 return decode.run(step, input_ids, inputs_embeds)
+        plan = kwargs.get("request_plan")
+        if plan is not None:
+            with plan.eager_context():
+                return self.model(
+                    input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
+                )
         hidden_states = self.model(
             input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
         )
@@ -1513,6 +1545,10 @@ class Glm5NextForConditionalGeneration(
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors:
+        if kwargs.get("request_plan") is not None:
+            return self.language_model(
+                input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
+            )
         decode = self.language_model.specialized_decode
         if decode is not None and intermediate_tensors is None:
             step = decode.plan(positions, intermediate_tensors)

@@ -125,6 +125,18 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
         residual: torch.Tensor | None,
         attn_in: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.forward_with_layout(
+            positions, hidden_states, residual, attn_in, None
+        )
+
+    def forward_with_layout(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        attn_in: torch.Tensor | None,
+        request_plan,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         full_num_tokens = positions.shape[0]
         use_sequence_parallel = (
             self.use_sequence_parallel or hidden_states.shape[0] < full_num_tokens
@@ -147,7 +159,14 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
                 hidden_states, residual, self.input_layernorm
             )
         # self_attn's o_proj runs reduce_results=False; reduce before RMSNorm.
-        hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
+        if request_plan is not None and request_plan.mla:
+            hidden_states = self.self_attn.forward_with_layout(
+                positions, hidden_states, request_plan
+            )
+        else:
+            hidden_states = self.self_attn(
+                positions=positions, hidden_states=hidden_states
+            )
         if use_sequence_parallel:
             hidden_states = sp_reduce_scatter(hidden_states)
             hidden_states, residual = self.post_attention_layernorm(
@@ -158,7 +177,11 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
                 hidden_states, residual, self.post_attention_layernorm
             )
 
-        if use_sequence_parallel and not self.use_sequence_parallel:
+        if request_plan is not None and not request_plan.mla:
+            from vllm.distributed.request_parallel import run_sharded_mlp
+
+            hidden_states = run_sharded_mlp(self.mlp, hidden_states, request_plan)
+        elif use_sequence_parallel and not self.use_sequence_parallel:
             # These MLP/expert weights retain their existing TP/EP layout.
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
             hidden_states = self.mlp(hidden_states)
@@ -270,6 +293,18 @@ class DeepseekV32Model(torch.nn.Module):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
+        return self.forward_with_layout(
+            input_ids, positions, intermediate_tensors, inputs_embeds, None
+        )
+
+    def forward_with_layout(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None,
+        inputs_embeds: torch.Tensor | None,
+        request_plan,
+    ) -> torch.Tensor | IntermediateTensors:
         full_num_tokens = positions.shape[0]
         use_sequence_parallel = self.use_sequence_parallel or (
             self.use_residual_sequence_parallel
@@ -327,7 +362,14 @@ class DeepseekV32Model(torch.nn.Module):
                 aux_hidden_states.append(
                     hidden_states if residual is None else hidden_states + residual
                 )
-            hidden_states, residual = layer(positions, hidden_states, residual, attn_in)
+            if request_plan is None:
+                hidden_states, residual = layer(
+                    positions, hidden_states, residual, attn_in
+                )
+            else:
+                hidden_states, residual = layer.forward_with_layout(
+                    positions, hidden_states, residual, attn_in, request_plan
+                )
             attn_in = None
 
         if not get_pp_group().is_last_rank:

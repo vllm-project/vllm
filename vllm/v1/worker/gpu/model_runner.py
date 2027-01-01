@@ -2249,6 +2249,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
             )
 
+        # Use the agreed mode, not the local request mix. An idle or decode
+        # rank still needs to participate when another rank has a prefill.
+        input_batch.dp_full_decode = batch_desc.cg_mode == CUDAGraphMode.FULL
+        if dp_sync_state is not None and batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
+            input_batch.dp_graph_num_tokens = batch_desc.num_tokens
+            input_batch.dp_graph_dummy = dummy_run and not is_profile
+
         input_ids = input_batch.input_ids
         inputs_embeds = None
         ec_connector_output = None
@@ -2370,8 +2377,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     # cudagraph, chosen inside run_pw_graph). cg_mode is only
                     # PIECEWISE after the cudagraph manager exists.
                     assert self.cudagraph_manager is not None
-                    model_output = self.cudagraph_manager.run_pw_graph(
-                        self.model, model_inputs
+                    model_output = self.model_state.run_pw_graph(
+                        self.cudagraph_manager, self.model, model_inputs
                     )
                 else:
                     # Eager (NONE): call the raw model directly.

@@ -1083,6 +1083,34 @@ def _reserve_kv_counters(device: torch.device, num_rows: int, num_heads: int) ->
         _fi_sparse_kv_counters = torch.zeros(nbytes, dtype=torch.uint8, device=device)
 
 
+@functools.cache
+def _rp_mla_dispatch(device: torch.device):
+    # The runner is an internal FlashInfer API. Keep other versions and
+    # architectures on the public wrapper until their ABI is validated.
+    import flashinfer
+
+    version = flashinfer.__version__.split("+")[0]
+    if version != "0.7.7" or torch.cuda.get_device_capability(device) != (10, 0):
+        return None
+
+    try:
+        from flashinfer.mla._core import _BatchMLAPagedAttentionTrtllmGenBackend
+        from flashinfer.utils import device_support_pdl, get_device_sm_count
+    except ImportError:
+        return None
+
+    make_runner = getattr(
+        _BatchMLAPagedAttentionTrtllmGenBackend, "from_functional", None
+    )
+    if not callable(make_runner):
+        return None
+    return (
+        make_runner,
+        get_device_sm_count(device),
+        device_support_pdl(device),
+    )
+
+
 def _kv_counters(num_rows: int, num_heads: int) -> dict[str, torch.Tensor]:
     """`multi_ctas_kv_counter_buffer` for one launch when the reserved
     counters cover it; otherwise FlashInfer allocates its own."""
@@ -2261,6 +2289,33 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         return_lse: bool | None = None,
         kv_layer: AttentionLayer | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        return self.run_sparse_mqa(
+            q,
+            kv_cache,
+            topk_indices,
+            valid_counts,
+            layer=layer,
+            block_size=block_size,
+            is_decode=is_decode,
+            return_lse=return_lse,
+            kv_layer=kv_layer,
+        )
+
+    def run_sparse_mqa(
+        self,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_cache: torch.Tensor,
+        topk_indices: torch.Tensor,
+        valid_counts: torch.Tensor,
+        *,
+        layer: AttentionLayer,
+        block_size: int,
+        is_decode: bool,
+        return_lse: bool | None = None,
+        kv_layer: AttentionLayer | None = None,
+        rp_prefill: bool = False,
+        rp_output: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         seq_lens = valid_counts
         if isinstance(q, tuple):
             ql_nope, q_pe = q
@@ -2343,9 +2398,12 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
                 topk_lens = prepare_sparse_mla_safe_lengths(topk_indices, seq_lens)
 
         num_tokens = q.shape[0]
-        out = q.new_empty(
-            (num_tokens, padded_heads, self.kv_lora_rank), dtype=torch.bfloat16
-        )
+        if rp_output is not None and padded_heads == num_heads:
+            out = rp_output
+        else:
+            out = q.new_empty(
+                (num_tokens, padded_heads, self.kv_lora_rank), dtype=torch.bfloat16
+            )
         lse = None
         if need_lse:
             lse = q.new_empty((num_tokens, padded_heads), dtype=torch.float32)
@@ -2374,6 +2432,54 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
                     extra_kwargs["sparse_mla_top_k_lens"] = topk_lens[start:end]
                 if lse is not None:
                     extra_kwargs["lse"] = lse[start:end]
+                # RP runs outside capture and already has flat physical slots.
+                # Bind the current replica only for this call. Holding the runner
+                # across layers would keep an owner's temporary pages alive.
+                if (
+                    rp_prefill
+                    and not is_decode
+                    and lse is None
+                    and not self.is_nope_mla
+                    and q.dtype == torch.float8_e4m3fn
+                    and q.shape[-1] == 576
+                    and page_rows == 64
+                    and num_heads == padded_heads == 64
+                    and not isinstance(bmm1_scale, torch.Tensor)
+                    and not isinstance(bmm2_scale, torch.Tensor)
+                    and not torch.cuda.is_current_stream_capturing()
+                    and (dispatch := _rp_mla_dispatch(q.device)) is not None
+                ):
+                    make_runner, sm_count, pdl = dispatch
+                    runner = make_runner(
+                        kv_cache=kv_cache.unsqueeze(1),
+                        workspace_buffer=self._workspace_buffer,
+                        sm_count=sm_count,
+                        qk_nope_head_dim=self.qk_nope_head_dim,
+                        kv_lora_rank=self.kv_lora_rank,
+                        qk_rope_head_dim=self.qk_rope_head_dim,
+                        max_seq_len=sparse_topk_capacity,
+                        sparse_mla_top_k=sparse_topk_capacity,
+                        bmm1_scale=bmm1_scale,
+                        bmm2_scale=bmm2_scale,
+                        sinks=None,
+                        skip_softmax_threshold_scale_factor=None,
+                        enable_pdl=pdl,
+                        is_var_seq=False,
+                        uses_shared_paged_kv_idx=True,
+                        return_lse=False,
+                        lse=None,
+                    )
+                    runner(
+                        inputs=[
+                            query[start:end],
+                            block_tables[start:end],
+                            seq_lens[start:end],
+                            out[start:end].unsqueeze(1),
+                        ],
+                        tactic=-1,
+                        **extra_kwargs,
+                    )
+                    continue
                 trtllm_batch_decode_with_kv_cache_mla(
                     query=query[start:end],
                     kv_cache=kv_cache.unsqueeze(1),
@@ -2392,6 +2498,8 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
                     **extra_kwargs,
                 )
         out = out[:, :num_heads]
+        if rp_output is not None and padded_heads != num_heads:
+            rp_output.copy_(out)
         if lse is not None:
             lse = lse[:, :num_heads]
         if self.is_nope_mla and needs_empty_query_guard:

@@ -136,6 +136,13 @@ class InputBatch:
     # group_id -> {row_idx: (checkpoint_offset, checkpoint_block_id)}.
     mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
 
+    # Shared pre-routing graph capacity. None on eager steps, where local
+    # batch sizes cannot be used to decide whether to enter a collective.
+    dp_graph_num_tokens: int | None = None
+    # An idle peer participates in graph replay without owning any tokens.
+    dp_graph_dummy: bool = False
+    dp_full_decode: bool = False
+
     @classmethod
     def make_dummy(
         cls,

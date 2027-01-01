@@ -308,6 +308,16 @@ class GlmLoopForCausalLMConfig(VerifyAndUpdateConfig):
         from vllm.platforms import current_platform
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
+        extra = vllm_config.additional_config
+        if (
+            isinstance(extra, dict)
+            and extra.get("request_parallel", False) is not False
+        ):
+            raise ValueError(
+                "GLM-5.4 does not support request_parallel. "
+                "Its later cycles require two KV banks."
+            )
+
         cache_config = vllm_config.cache_config
         requested_cache_dtype = cache_config.cache_dtype
         parallel_config = vllm_config.parallel_config
