@@ -21,6 +21,7 @@ Covers two bugs:
 from __future__ import annotations
 
 import json
+import sys
 from typing import Any
 
 import pytest
@@ -29,6 +30,7 @@ from openai.types.responses.tool_param import FunctionToolParam
 from tests.tool_parsers.utils import run_tool_extraction_streaming
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.parser import ParserManager
 from vllm.tool_parsers.poolside_v1_tool_parser import PoolsideV1ToolParser
 
 
@@ -388,3 +390,58 @@ def test_nullable_string_keeps_raw_text(raw: str, expected: Any, stream: bool) -
     else:
         calls = parser.extract_tool_calls(output, request).tool_calls
     assert [json.loads(c.function.arguments) for c in calls] == [{"note": expected}]
+
+
+def test_streaming_does_not_reparse_arguments_per_delta() -> None:
+    """A delta must not re-parse the arguments that were already streamed."""
+
+    def lines_executed_for_last_delta(content_length: int) -> int:
+        request = _build_chat_request(tool_choice="auto")
+        parser = _make_parser(request)
+        head = "<tool_call>write_file\n<arg_key>content</arg_key><arg_value>"
+        run_tool_extraction_streaming(
+            parser, [head, *["abcd"] * (content_length // 4)], request
+        )
+        num_lines = 0
+
+        def trace(frame, event, arg):
+            nonlocal num_lines
+            num_lines += event == "line"
+            return trace
+
+        previous_trace = sys.gettrace()
+        sys.settrace(trace)
+        try:
+            delta = parser.extract_tool_calls_streaming(
+                "", "", "abcd", [], [], [], request
+            )
+        finally:
+            sys.settrace(previous_trace)
+        assert delta.tool_calls[0].function.arguments == "abcd"
+        return num_lines
+
+    assert lines_executed_for_last_delta(4000) == lines_executed_for_last_delta(40)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("abc", "abc"), ("abc\n", "abc\n"), ("", ""), ("abc</arg_value>", "abc")],
+)
+def test_streaming_completes_arguments_cut_off_by_max_tokens(
+    value: str, expected: str
+) -> None:
+    request = _build_chat_request(tool_choice="auto")
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="poolside_v1", enable_auto_tools=True
+    )
+    assert parser_cls is not None
+    parser = parser_cls(_StubTokenizer(), request.tools)
+    output = f"<tool_call>write_file\n<arg_key>content</arg_key><arg_value>{value}"
+    arguments = ""
+    for i, char in enumerate(output):
+        delta = parser.parse_delta(
+            char, [0], request, prompt_token_ids=[], finished=i == len(output) - 1
+        )
+        for tool_call in delta.tool_calls if delta else []:
+            arguments += tool_call.function.arguments or ""
+    assert json.loads(arguments) == {"content": expected}

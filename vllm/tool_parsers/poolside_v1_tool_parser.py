@@ -547,15 +547,20 @@ class PoolsideV1ToolParser(ToolParser):
         except Exception:
             return None
 
+    def get_remaining_unstreamed_args(self) -> str:
+        if self._in_tool_call:
+            # Generation stopped inside this call: complete its arguments.
+            result = self._complete_json_prefix(
+                self.streamed_args_for_tool[self.current_tool_id],
+                Allow.ALL,
+            )
+            if result is not None:
+                self.prev_tool_call_arr[self.current_tool_id]["arguments"] = result
+        return super().get_remaining_unstreamed_args()
+
     def _update_tool_args(
         self, pending: dict[int, DeltaToolCall], fragment: str
     ) -> None:
-        result = self._complete_json_prefix(
-            self.streamed_args_for_tool[self.current_tool_id],
-            Allow.ALL,
-        )
-        if result is not None:
-            self.prev_tool_call_arr[self.current_tool_id]["arguments"] = result
         delta = self._get_or_create_delta(pending)
         assert delta.function is not None
         if delta.function.arguments is None:
