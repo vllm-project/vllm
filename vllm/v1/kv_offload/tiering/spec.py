@@ -197,6 +197,15 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             ),
             labelnames=(TIER_LABEL,),
         )
+        metrics[TieringOffloadingMetrics.PROMOTED_CHUNK_EVICTIONS] = (
+            OffloadingCounterMetadata(
+                documentation=(
+                    "Physical CPU slots evicted after promotion, by source tier and "
+                    "whether a GPU load or peer ever demanded the key."
+                ),
+                labelnames=(TIER_LABEL, "ever_used"),
+            )
+        )
         metrics[TieringOffloadingMetrics.READ_TIME] = OffloadingCounterMetadata(
             documentation=(
                 "Total time spent reading from secondary tiers into the primary "

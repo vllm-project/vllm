@@ -507,6 +507,7 @@ Chunks that a `p2p` or `kvcr` tier serves to its peers count in the cascade seri
 | `vllm:kv_offload_tiering_lookup_keys_queried_total` | Counter | Keys these calls looked up. |
 | `vllm:kv_offload_tiering_lookup_async_delay_seconds` | Histogram | Time from the tier's first undecided answer for a chunk until its hit or miss. |
 | `vllm:kv_offload_tiering_read_bytes_total`, `vllm:kv_offload_tiering_write_bytes_total` | Counter | Bytes promoted from the tier, bytes cascaded to it. |
+| `vllm:kv_offload_tiering_promoted_chunk_evictions_total` | Counter | Physical CPU slots evicted for capacity after promotion, labeled by source `tier` and `ever_used`. |
 | `vllm:kv_offload_tiering_read_time_total`, `vllm:kv_offload_tiering_write_time_total` | Counter | Seconds of these transfers. Only the built-in `fs` and `obj` tiers measure them, and a tier that reports no time has no series. |
 | `vllm:kv_offload_tiering_promotion_latency_seconds` | Histogram | Time from the creation of a promotion job until it completes, including the wait in the tier's queue. Also labeled by `result` (`success` or `failure`). |
 | `vllm:kv_offload_tiering_promotion_job_failures_total`, `vllm:kv_offload_tiering_cascade_job_failures_total` | Counter | Failed promotion jobs, failed cascade jobs. |
@@ -532,6 +533,26 @@ Reads that run in parallel each add their own seconds, so this query gives the a
 ```promql
 sum by (tier) (rate(vllm:kv_offload_tiering_read_bytes_total[5m]))
   / sum by (tier) (rate(vllm:kv_offload_tiering_read_time_total[5m]))
+```
+
+### Evictions of promoted chunks
+
+For each `ever_used` value, the sum across source tiers is the promoted
+subset of [CPU chunk evictions](#cpu-chunk-eviction-metrics). Ordinary stores
+only contribute to the CPU total. Each key contributes all its physical slots.
+Demand counts when requested, even if a load fails. Invalidation and reset
+do not count as capacity evictions.
+
+This query shows the fraction of evicted promoted slots that saw no demand
+in their residency. A tier with only used evictions reports zero. A tier
+with no evictions in the window is omitted.
+
+```promql
+(
+  sum by (tier) (rate(vllm:kv_offload_tiering_promoted_chunk_evictions_total{ever_used="false"}[5m]))
+  or 0 * sum by (tier) (rate(vllm:kv_offload_tiering_promoted_chunk_evictions_total[5m]))
+)
+/ (sum by (tier) (rate(vllm:kv_offload_tiering_promoted_chunk_evictions_total[5m])) > 0)
 ```
 
 ## Secondary tier metrics

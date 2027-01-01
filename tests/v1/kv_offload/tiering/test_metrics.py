@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import gc
+import weakref
 from collections.abc import Iterable
 from types import SimpleNamespace
 
@@ -57,6 +59,22 @@ def create_cascade_job(
         kind=JobKind.STORE,
         chunk_ids=np.array(chunk_ids, dtype=np.int32),
     )
+
+
+def test_eviction_observer_does_not_retain_tracker():
+    tracker = TieringMetricsTracker(["fs", "fs"], 4, 16)
+    observe = tracker.promotion_evictions(1)
+    observe(False, 2)
+    stats = tracker.take_stats()
+    assert stats is not None
+    metric = TieringOffloadingMetrics.PROMOTED_CHUNK_EVICTIONS
+    assert stats.metric_sections()[1][metric] == {("2:fs", "false"): 2}
+
+    # Keeping a chunk's callback alive must not pin the manager's metrics.
+    ref = weakref.ref(tracker)
+    del tracker
+    gc.collect()
+    assert ref() is None
 
 
 def test_tiering_metrics_tracker_records_lookup_metrics():

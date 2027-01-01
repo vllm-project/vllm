@@ -722,6 +722,16 @@ def test_prom_metrics_registers_tiering_metrics_from_spec():
         TieringOffloadingMetrics.CHUNK_QUERIES
     ]
     assert metric.kwargs["labelnames"] == ["model_name", "engine", "tier"]
+    name = TieringOffloadingMetrics.PROMOTED_CHUNK_EVICTIONS
+    metric = prom_metrics._offloading_metric_defs[name]
+    assert metric.kwargs["labelnames"] == ["model_name", "engine", "tier", "ever_used"]
+    stats = OffloadingConnectorStats()
+    labels = ("1:fs", "false")
+    stats.increase_counter(name, 2, labels)
+    prom_metrics.observe(stats.data, engine_idx=0)
+    counter = prom_metrics.offloading_metrics[0, name, labels]
+    assert isinstance(counter, _FakeMetric)
+    assert counter.increments == [2]
 
 
 def test_aggregate_into_empty_stats():

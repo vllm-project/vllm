@@ -308,6 +308,13 @@ const DEFINITIONS: &[Definition] = &[
         kind: Kind::Histogram(LOOKUP_ASYNC_DELAY_BUCKETS),
     },
     Definition {
+        name: "vllm:kv_offload_tiering_promoted_chunk_evictions",
+        help: "Physical CPU slots evicted after promotion, by source tier and whether a GPU \
+               load or peer ever demanded the key",
+        labels: &["tier", "ever_used"],
+        kind: Kind::Counter,
+    },
+    Definition {
         name: "vllm:kv_offload_tiering_read_bytes",
         help: "Total bytes read from secondary tiers into the primary tier, labeled by tier",
         labels: &["tier"],
@@ -783,6 +790,19 @@ mod tests {
                     BTreeMap::from([(vec!["1:kvcr".to_string()], OffloadingSample::Value(3.0))]),
                 ),
                 (
+                    "vllm:kv_offload_tiering_promoted_chunk_evictions".to_string(),
+                    BTreeMap::from([
+                        (
+                            vec!["1:kvcr".to_string(), "false".to_string()],
+                            OffloadingSample::Value(2.0),
+                        ),
+                        (
+                            vec!["1:kvcr".to_string(), "true".to_string()],
+                            OffloadingSample::Value(3.0),
+                        ),
+                    ]),
+                ),
+                (
                     "vllm:kv_offload_tiering_promotion_latency_seconds".to_string(),
                     BTreeMap::from([(
                         vec!["1:kvcr".to_string(), "success".to_string()],
@@ -836,6 +856,8 @@ mod tests {
             vllm:kv_offload_store_size_sum{model_name="model",engine="0"} 10000000.0
             vllm:kv_offload_store_time_total{model_name="model",engine="0"} 0.5
             vllm:kv_offload_tiering_chunk_hits_total{model_name="model",engine="0",tier="1:kvcr"} 6.0
+            vllm:kv_offload_tiering_promoted_chunk_evictions_total{model_name="model",engine="0",tier="1:kvcr",ever_used="false"} 4.0
+            vllm:kv_offload_tiering_promoted_chunk_evictions_total{model_name="model",engine="0",tier="1:kvcr",ever_used="true"} 6.0
             vllm:kv_offload_tiering_promotion_latency_seconds_count{model_name="model",engine="0",tier="1:kvcr",result="success"} 2
             vllm:kv_offload_tiering_promotion_latency_seconds_sum{model_name="model",engine="0",tier="1:kvcr",result="success"} 0.04
             vllm:kv_offload_tiering_tier_ready{model_name="model",engine="0",tier="1:kvcr"} 1.0

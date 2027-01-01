@@ -31,6 +31,7 @@ from tests.v1.kv_offload.conftest import (
     make_offloading_config,
     positions_for,
 )
+from tests.v1.kv_offload.cpu.helpers import slot_layouts
 from tests.v1.kv_offload.tiering.test_obj_tier import MockNixlAgent, _make_tier
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state import (
     _parse_tier_filter,
@@ -524,6 +525,80 @@ def recording_tiers(manager_lock, request):
         yield manager, primary, first, second, peer
     finally:
         manager.shutdown()
+
+
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_promoted_chunk_evictions_count_physical_slots(manager_lock, policy, request):
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=2,
+        mmap_region=None,
+        cache_policy=policy,
+        group_slot_layouts=slot_layouts({0: 2}),
+    )
+    tier = ExampleSecondaryTierManager(
+        _MOCK_OFFLOADING_SPEC,
+        _parent_ctx(primary.get_kv_memoryview(), manager_lock),
+        "example",
+    )
+    manager = TieringOffloadingManager(manager_lock, primary, [tier])
+    request.addfinalizer(manager.shutdown)
+    metric = TieringOffloadingMetrics.PROMOTED_CHUNK_EVICTIONS
+    for i, key in enumerate(to_keys([1, 2])):
+        tier.chunks[key] = True
+        ctx = ReqContext(str(i))
+        manager.on_new_request(ctx)
+        assert manager.commit_hits([key], [16], ctx) is not None
+        for _ in range(2):
+            manager.on_schedule_end(ScheduleEndContext((), (), ()))
+        manager.on_request_finished(ctx)
+    values = manager.get_stats().metric_sections()[1]
+    assert values[metric] == {("1:example", "false"): 2}
+    manager.reset_cache()
+    assert metric not in manager.get_stats().metric_sections()[1]
+
+
+@pytest.mark.parametrize("demand", ["load", "failed_load", "peer"])
+def test_promoted_chunk_evictions_by_tier_and_demand(recording_tiers, demand):
+    manager, primary, first, second, _ = recording_tiers
+    a, b, c = to_keys(range(3))
+    step = ScheduleEndContext((), (), ())
+    for i, (tier, key) in enumerate(((first, a), (second, b))):
+        ctx = ReqContext(str(i))
+        manager.on_new_request(ctx)
+        tier.answers[key] = LookupResult.HIT
+        assert manager.commit_hits([key], [16], ctx) is not None
+        manager.on_schedule_end(step)
+        job = tier.submitted_loads.pop()
+        assert job.materialize()
+        tier.finished_jobs.append(JobResult(job.job_id, success=True))
+        manager.on_schedule_end(step)
+        if key == a:
+            if demand == "peer":
+                primary.on_demand([a], time.monotonic())
+            else:
+                manager.prepare_load([a], [16], ctx)
+                transfer = CompletedTransfer(
+                    [a], [16], ctx, None, success=demand == "load"
+                )
+                manager.on_step_end(StepEndContext([transfer]))
+        manager.on_request_finished(ctx)
+
+    # Evict both promotions and one ordinary store together.
+    trigger = StoreTrigger.ON_COMPUTE
+    manager.on_new_request(_CTX)
+    assert primary.prepare_store([c], [16], _CTX, trigger=trigger) is not None
+    primary.complete_store([c], [16], _CTX, trigger=trigger)
+    keys = to_keys(range(3, 6))
+    result = primary.prepare_store(keys, positions_for(keys), _CTX, trigger=trigger)
+    assert result is not None and set(result.evicted_keys) == {a, b, c}
+    values = manager.get_stats().metric_sections()[1]
+    assert values[CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS] == {
+        ("true",): 1,
+        ("false",): 2,
+    }
+    metric = TieringOffloadingMetrics.PROMOTED_CHUNK_EVICTIONS
+    assert values[metric] == {("1:first", "true"): 1, ("2:second", "false"): 1}
+    assert metric not in manager.get_stats().metric_sections()[1]
 
 
 @pytest.mark.parametrize("answer", [LookupResult.MISS, LookupResult.RETRY])
@@ -2138,6 +2213,17 @@ class TestTieringOffloadingManager:
             expected_source_keys, source
         )
         assert self.manager._req_state[_CTX.req_id].commit_pins == set()
+
+        # Only published keys can contribute when the pool turns over.
+        evict = ReqContext("evict")
+        self.manager.on_new_request(evict)
+        assert self.primary_tier.prepare_write(to_keys(range(10, 15)), {}, evict)
+        values = self.manager.get_stats().metric_sections()[1]
+        metric = TieringOffloadingMetrics.PROMOTED_CHUNK_EVICTIONS
+        if expected_source_keys:
+            assert values[metric] == {("1:example", "false"): len(expected_source_keys)}
+        else:
+            assert metric not in values
 
     def _promote_with_deferred_release(
         self, monkeypatch, chunks, successful_indices=(), preset=False

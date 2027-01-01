@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
 from collections import OrderedDict
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from time import monotonic
 
@@ -171,7 +171,9 @@ class CPUOffloadingManager(OffloadingManager):
     def _get_num_free_chunks(self) -> int:
         return len(self._free_list) + self._num_chunks - self._num_allocated_chunks
 
-    def _allocate_chunks(self, keys: list[OffloadKey]) -> list[ChunkStatus]:
+    def _allocate_chunks(
+        self, keys: list[OffloadKey], make_chunk: Callable[[int, int], ChunkStatus]
+    ) -> list[ChunkStatus]:
         if not self._group_slot_layouts:
             n = len(keys)
             num_fresh = min(n, self._num_chunks - self._num_allocated_chunks)
@@ -183,16 +185,16 @@ class CPUOffloadingManager(OffloadingManager):
             if num_fresh:
                 start = self._num_allocated_chunks
                 self._num_allocated_chunks = start + num_fresh
-                chunks = [ChunkStatus(cid) for cid in range(start, start + num_fresh)]
+                chunks = [make_chunk(cid, 1) for cid in range(start, start + num_fresh)]
 
             if num_reused:
                 reused_ids = free_list[-num_reused:]
                 del free_list[-num_reused:]
                 reused_ids.reverse()
                 if chunks:
-                    chunks.extend(ChunkStatus(cid) for cid in reused_ids)
+                    chunks.extend(make_chunk(cid, 1) for cid in reused_ids)
                 else:
-                    chunks = [ChunkStatus(cid) for cid in reused_ids]
+                    chunks = [make_chunk(cid, 1) for cid in reused_ids]
             return chunks
 
         chunks = []
@@ -205,11 +207,14 @@ class CPUOffloadingManager(OffloadingManager):
                     self._num_allocated_chunks += 1
                 else:
                     slots.append(self._free_list.pop())
-            chunk = ChunkStatus(slots[0], num_slots)
+            chunk = make_chunk(slots[0], num_slots)
             if num_slots > 1:
                 self._chunk_slots[chunk.chunk_id] = slots
             chunks.append(chunk)
         return chunks
+
+    def _on_evictions(self, evicted: list[tuple[OffloadKey, ChunkStatus]]) -> None:
+        """Observe a committed capacity eviction before the slots are reused."""
 
     def _slots_per_key(self, key: OffloadKey) -> int:
         layout = self._group_slot_layouts.get(get_offload_group_idx(key))
@@ -621,6 +626,7 @@ class CPUOffloadingManager(OffloadingManager):
         drain: bool = False,
         record_stored: bool = False,
         extra_protected: Iterable[OffloadKey] = (),
+        chunk_factory: Callable[[int, int], ChunkStatus] = ChunkStatus,
     ) -> PrepareStoreOutput | None:
         if not isinstance(keys, list):
             keys = list(keys)
@@ -787,6 +793,7 @@ class CPUOffloadingManager(OffloadingManager):
             if evicted is None:
                 return None
 
+            self._on_evictions(evicted)
             now = monotonic()
             lifetimes: list[float] = []
             idle_times: list[float] = []
@@ -819,7 +826,7 @@ class CPUOffloadingManager(OffloadingManager):
                 self._chunk_stats.increase_counter(evictions, unused_slots, ("false",))
         self._add_removed_event(to_evict)
 
-        chunks = self._allocate_chunks(keys_to_store)
+        chunks = self._allocate_chunks(keys_to_store, chunk_factory)
         assert len(chunks) == len(keys_to_store), (
             "Chunk pool did not allocate the expected number of chunks"
         )

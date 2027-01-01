@@ -52,6 +52,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager, key_positions
+from vllm.v1.kv_offload.cpu.policies.base import ChunkStatus
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.kv_offload.tiering.base import (
@@ -275,6 +276,12 @@ class _DeferredRelease(NamedTuple):
     deferred_at: float
 
 
+class _ObservedChunk(ChunkStatus, gc=False, kw_only=True):
+    """Only promoted residencies carry a shared eviction callback."""
+
+    on_evict: Callable[[bool, int], None]
+
+
 class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
     """CPUOffloadingManager with a primary/secondary transfer interface.
 
@@ -314,6 +321,7 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         req_context: ReqContext,
         *,
         extra_protected: Iterable[OffloadKey] = (),
+        chunk_factory: Callable[[int, int], ChunkStatus] = ChunkStatus,
     ) -> PrepareStoreOutput | None:
         """Prepare a secondary-to-primary write. It has no store trigger.
 
@@ -321,8 +329,18 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         keys in `extra_protected`, unless the write would fail without them.
         """
         return self._prepare_store(
-            keys, positions, req_context, extra_protected=extra_protected
+            keys,
+            positions,
+            req_context,
+            extra_protected=extra_protected,
+            chunk_factory=chunk_factory,
         )
+
+    @override
+    def _on_evictions(self, evicted: list[tuple[OffloadKey, ChunkStatus]]) -> None:
+        for _, chunk in evicted:
+            if type(chunk) is _ObservedChunk:
+                chunk.on_evict(chunk.ever_used, chunk.num_slots)
 
     def complete_write(
         self,
@@ -551,6 +569,12 @@ class TieringOffloadingManager(OffloadingManager):
             num_primary_chunks=self.primary_tier.num_chunks,
             primary_chunk_size=primary_chunk_size,
         )
+        self._promotion_chunk_factories = [
+            functools.partial(
+                _ObservedChunk, on_evict=self._metrics.promotion_evictions(i)
+            )
+            for i in range(len(self.secondary_tiers))
+        ]
 
         # Pending promotion requests accumulated during lookup() calls; flushed
         # as one batched submit_load() per (tier, request) in on_schedule_end().
@@ -1397,6 +1421,7 @@ class TieringOffloadingManager(OffloadingManager):
             offload_keys,
             positions,
             req_context,
+            chunk_factory=self._promotion_chunk_factories[tier_idx],
             extra_protected=chain.from_iterable(
                 plan.plan_sources for plan in self._pending_promotion_plans()
             ),

@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
-import functools
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
+
+import msgspec
 
 from vllm.v1.kv_offload.base import LookupResult, OffloadKey, ReqContext
 from vllm.v1.kv_offload.stats import OffloadingStats
@@ -44,8 +45,23 @@ class _RequestMetricsState:
     promotion_failures: set[str] = field(default_factory=set)
 
 
+class _PromotionEvictions(msgspec.Struct, gc=False):
+    """Shared by all promotions from one source, including across stats drains."""
+
+    used: int = 0
+    unused: int = 0
+
+    def __call__(self, ever_used: bool, num_slots: int) -> None:
+        if ever_used:
+            self.used += num_slots
+        else:
+            self.unused += num_slots
+
+
 @dataclass(slots=True)
 class _TierState:
+    label: TierLabel
+    evictions: _PromotionEvictions = field(default_factory=_PromotionEvictions)
     active_promotion_count: int = 0
     active_cascade_count: int = 0
     primary_write_chunk_count: int = 0
@@ -60,16 +76,20 @@ class TieringMetricsTracker:
         num_primary_chunks: int,
         primary_chunk_size: int,
     ) -> None:
-        self._tier_types = tier_types
         self._num_primary_chunks = num_primary_chunks
         self._primary_chunk_size = primary_chunk_size
         self._request_states: dict[str, _RequestMetricsState] = {}
-        self._tier_states = [_TierState() for _ in tier_types]
+        self._tier_states = [
+            _TierState(label=(f"{i}:{tier_type}",))
+            for i, tier_type in enumerate(tier_types, start=1)
+        ]
         self._stats = OffloadingStats()
 
-    @functools.cache  # noqa: B019
     def tier_label(self, tier_idx: int) -> TierLabel:
-        return (f"{tier_idx + 1}:{self._tier_types[tier_idx]}",)
+        return self._tier_states[tier_idx].label
+
+    def promotion_evictions(self, tier_idx: int) -> _PromotionEvictions:
+        return self._tier_states[tier_idx].evictions
 
     @property
     def primary_tier_label(self) -> TierLabel:
@@ -293,19 +313,9 @@ class TieringMetricsTracker:
             )
 
     def take_stats(self) -> OffloadingStats | None:
-        active_transfer_stats = OffloadingStats()
-        self._observe_active_transfer_stats(active_transfer_stats)
-
-        stats = None
-        if not active_transfer_stats.is_empty():
-            stats = active_transfer_stats
-        if not self._stats.is_empty():
-            if stats is None:
-                stats = self._stats
-            else:
-                stats.aggregate(self._stats)
-            self._stats = OffloadingStats()
-        return stats
+        stats, self._stats = self._stats, OffloadingStats()
+        self._observe_tier_stats(stats)
+        return None if stats.is_empty() else stats
 
     def assert_idle(self) -> None:
         assert all(
@@ -375,9 +385,24 @@ class TieringMetricsTracker:
             ),
         )
 
-    def _observe_active_transfer_stats(self, stats: OffloadingStats) -> None:
-        for tier_idx, state in enumerate(self._tier_states):
-            labelvalues = self.tier_label(tier_idx)
+    def _observe_tier_stats(self, stats: OffloadingStats) -> None:
+        for state in self._tier_states:
+            labelvalues = state.label
+            evictions = state.evictions
+            if evictions.used:
+                stats.increase_counter(
+                    TieringOffloadingMetrics.PROMOTED_CHUNK_EVICTIONS,
+                    evictions.used,
+                    (*labelvalues, "true"),
+                )
+                evictions.used = 0
+            if evictions.unused:
+                stats.increase_counter(
+                    TieringOffloadingMetrics.PROMOTED_CHUNK_EVICTIONS,
+                    evictions.unused,
+                    (*labelvalues, "false"),
+                )
+                evictions.unused = 0
             write_usage = (
                 state.primary_write_chunk_count / self._num_primary_chunks
                 if self._num_primary_chunks > 0
