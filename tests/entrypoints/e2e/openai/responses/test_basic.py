@@ -22,6 +22,64 @@ async def test_input_list_validation_stops_at_first_invalid_item(
     assert multiple_message.splitlines()[0] == first_message.splitlines()[0]
 
 
+@pytest.mark.skip_rust_frontend("inline compaction is not supported")
+@pytest.mark.asyncio
+async def test_inline_compaction_round_trip(client: openai.AsyncOpenAI):
+    stream = await client.responses.create(
+        input=[
+            {"role": "user", "content": "The project name is Saturn."},
+            {"type": "compaction_trigger"},
+        ],
+        stream=True,
+        store=False,
+        temperature=0,
+        extra_body={
+            "chat_template_kwargs": {"enable_thinking": False},
+            "structured_outputs": {"choice": ["yes", "no"]},
+            "stop": ["Saturn"],
+        },
+    )
+    events = [event async for event in stream]
+    assert [event.sequence_number for event in events] == list(range(len(events)))
+    assert [event.type for event in events] == [
+        "response.created",
+        "response.in_progress",
+        "response.output_item.added",
+        "response.output_item.done",
+        "response.completed",
+    ]
+    item = events[-2].item
+    assert item.type == "compaction"
+    assert item.encrypted_content
+    assert events[-1].response.output == [item]
+    assert events[-1].response.usage.output_tokens > 0
+
+    response = await client.responses.create(
+        input=[
+            {"type": "compaction", "encrypted_content": item.encrypted_content},
+            {"role": "user", "content": "What is the project name?"},
+        ],
+        temperature=0,
+        extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+    )
+    assert "Saturn" in response.output_text
+
+
+@pytest.mark.skip_rust_frontend("inline compaction is not supported")
+@pytest.mark.asyncio
+async def test_incomplete_compaction(client: openai.AsyncOpenAI):
+    response = await client.responses.create(
+        input=[
+            {"role": "user", "content": "The project name is Saturn."},
+            {"type": "compaction_trigger"},
+        ],
+        max_output_tokens=1,
+        temperature=0,
+    )
+    assert response.status == "incomplete"
+    assert response.output == []
+
+
 @pytest.mark.asyncio
 async def test_simple_input(client: openai.AsyncOpenAI):
     response = await client.responses.create(input="What is 13 * 24?")
