@@ -4,6 +4,20 @@
 import pytest
 import torch
 
+from tests.kernels.quantization.fractional_q4.utils import ARCH, requires_rdna
+from vllm.model_executor.kernels.linear.fractional_q4.amd import dispatch
+
+pytestmark = requires_rdna
+
+
+@pytest.fixture(scope="module", autouse=True)
+def same_arch_devices():
+    if torch.accelerator.device_count() < 2:
+        pytest.skip("requires two RDNA devices")
+    other = torch.cuda.get_device_properties(1)
+    if dispatch.resolve_arch(other.gcnArchName) != ARCH:
+        pytest.skip("requires two GPUs of the same supported architecture")
+
 
 def _worker(rank, init_method):
     from vllm.config import VllmConfig, set_current_vllm_config
@@ -50,34 +64,18 @@ def _worker(rank, init_method):
             cleanup_dist_env_and_memory()
 
 
-@pytest.mark.skipif(
-    not torch.version.hip or torch.accelerator.device_count() < 2,
-    reason="requires two ROCm devices",
-)
 def test_shared_peak_and_final_group(tmp_path):
     torch.multiprocessing.spawn(_worker, args=((tmp_path / "init").as_uri(),), nprocs=2)
 
 
-@pytest.mark.skipif(
-    not torch.version.hip or torch.accelerator.device_count() < 2,
-    reason="requires two ROCm devices",
-)
-def test_rdna_launchers_are_per_device():
+def test_w4a8_device_switch():
     """Exercise packing, quantization and GEMM on two same-arch devices."""
-    pytest.importorskip("flydsl")
-    from vllm.model_executor.kernels.linear.fractional_q4.amd import dispatch
     from vllm.model_executor.kernels.linear.fractional_q4.amd.types import (
         Layout,
         Operation,
     )
 
     devices = [torch.cuda.get_device_properties(i) for i in range(2)]
-    arch = dispatch.resolve_arch(devices[0].gcnArchName)
-    if arch not in ("gfx1100", "gfx1151", "gfx1201") or arch != dispatch.resolve_arch(
-        devices[1].gcnArchName
-    ):
-        pytest.skip("requires two supported RDNA GPUs of the same architecture")
-
     # Use the same specialization on both devices, then hit the first cache
     # again. FlyDSL module handles are valid only on the GPU that loaded them.
     m, n, k = 5, 6656, 4096
@@ -94,7 +92,7 @@ def test_rdna_launchers_are_per_device():
             actual = dispatch.linear(
                 x,
                 *weights,
-                arch=arch,
+                arch=ARCH,
                 bits=8,
                 peak=None,
                 num_cu=devices[i].multi_processor_count,

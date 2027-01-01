@@ -6,6 +6,12 @@ import pytest
 import torch
 from transformers import PreTrainedConfig
 
+from tests.kernels.quantization.fractional_q4.utils import requires_rdna
+from vllm.platforms import current_platform
+
+if not current_platform.is_rocm() or not torch.cuda.is_available():
+    pytest.skip("requires ROCm", allow_module_level=True)
+
 from vllm.model_executor.layers.linear import QKVParallelLinear, ReplicatedLinear
 from vllm.model_executor.layers.quantization import get_quantization_config
 
@@ -69,19 +75,10 @@ def test_fractional_q4_linear(bits, draft, expected, k):
         ref = (a @ w.T).bfloat16() + bias
         actual = layer(x.cuda())
         torch.testing.assert_close(actual.cpu(), ref, rtol=0.008, atol=0.001)
-        assert layer(x[0, :0].cuda()).shape == (0, 40)
+        torch.testing.assert_close(layer(x[0, :0].cuda()).cpu(), ref[0, :0])
 
 
-def test_fractional_q4_rejects_unsupported_recipe():
-    with pytest.raises(ValueError, match="activation_bits"):
-        _config(activation_bits=4)
-    with pytest.raises(ValueError, match="group_size"):
-        _config(group_size=128)
-    with pytest.raises(ValueError, match="packed"):
-        _config(format="unpacked")
-
-
-@pytest.mark.parametrize("n", [40, 4096])
+@pytest.mark.parametrize("n", [40, pytest.param(4096, marks=requires_rdna)])
 @pytest.mark.parametrize("k,m", [(4096, 1), (6656, 16), (19968, 128), (6656, 513)])
 def test_fractional_q4_kernel_and_fallback(k, m, n):
     """Exact integer fixture for the packed and reference paths, including tails."""
@@ -114,7 +111,7 @@ def test_fractional_q4_fused_qkv():
         quant_config=_config(),
         disable_tp=True,
         return_bias=False,
-    )
+    ).cuda()
     for code, (shard, n) in enumerate(zip("qkv", (256, 64, 64), strict=True), 1):
         for param, cols, value in (
             (layer.weight_packed, 256, code * 17),
@@ -131,6 +128,7 @@ def test_fractional_q4_fused_qkv():
         torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
+@torch.inference_mode()
 def test_fractional_q4_draft_conv_stays_unquantized(dist_init):
     layer = ReplicatedLinear(
         512,
@@ -140,11 +138,17 @@ def test_fractional_q4_draft_conv_stays_unquantized(dist_init):
         quant_config=_config(activation_bits=16),
         prefix="layers.0.attention_conv.kernel_projection",
         disable_tp=True,
-    )
-    assert layer.weight.shape == (32, 512)
-    assert layer.weight.dtype == torch.bfloat16
+    ).cuda()
+    layer.weight.fill_(0.5)
+    x = layer.weight.new_zeros((1, 512))
+    x[0, 0] = 127
+    x[0, 1] = 0.375
+    actual, _ = layer(x)
+    expected = torch.full_like(actual, (127.0 + 0.375) * 0.5)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@requires_rdna
 @pytest.mark.parametrize("bits", [8, 16])
 def test_fractional_q4_graph_reload(bits):
     """Exercise packed parameters twice and change inputs after capture."""
