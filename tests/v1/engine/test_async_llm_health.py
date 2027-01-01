@@ -117,3 +117,49 @@ async def test_concurrent_health_checks_share_one_probe():
     await engine.check_health_generate(0.05)
 
     assert engine.engine_core.check_health_generate_async.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_shutdown_cancels_pending_health_probe_tasks():
+    """Shutting down AsyncLLM cancels and clears any in-flight health probes."""
+    engine = make_async_engine(None)
+
+    with pytest.raises(EngineUnhealthyError, match="timed out"):
+        await engine.check_health_generate(0.01)
+
+    assert 0 in engine._health_probe_tasks
+    probe_task = engine._health_probe_tasks[0]
+    assert not probe_task.done()
+
+    engine.shutdown()
+    await asyncio.sleep(0)
+
+    assert probe_task.cancelled()
+    assert engine._health_probe_tasks == {}
+
+
+@pytest.mark.asyncio
+async def test_check_health_generate_empty_engine_ranks():
+    """An empty engine rank list returns cleanly instead of raising ValueError."""
+    engine = make_async_engine()
+
+    await engine.check_health_generate(0.05)
+
+
+@pytest.mark.parametrize("timeout_s", ["inf", "-inf", "nan"])
+def test_health_generate_rejects_non_finite_timeout(timeout_s: str):
+    """Non-finite timeout_s values are rejected with 422 instead of hanging."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from vllm.entrypoints.serve.instrumentator import health
+
+    app = FastAPI()
+    app.include_router(health.router)
+    app.state.engine_client = AsyncMock()
+
+    with TestClient(app) as client:
+        response = client.get(f"/health_generate?timeout_s={timeout_s}")
+
+    assert response.status_code == 422
+    app.state.engine_client.check_health_generate.assert_not_awaited()
