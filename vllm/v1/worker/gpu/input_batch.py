@@ -136,6 +136,15 @@ class InputBatch:
     # group_id -> {row_idx: (checkpoint_offset, checkpoint_block_id)}.
     mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
 
+    # [num_reqs_padded, num_speculative_tokens + 1] parent of each verify row
+    # within its request (-1 for the root, chains for requests without drafts).
+    # Set only when the speculator drafts trees; see `SpecTreeInputs`.
+    spec_tree_parents: torch.Tensor | None = None
+    # Set by the tree rejection sampler: `[num_reqs, num_speculative_tokens + 1]`
+    # verify row at each depth of the accepted path, whose length is the
+    # request's `num_sampled` (0 within a prefill).
+    spec_tree_path: torch.Tensor | None = None
+
     @classmethod
     def make_dummy(
         cls,

@@ -320,6 +320,10 @@ def set_default_torch_num_threads(num_threads: int | None = None):
 
     `None` means using the value of the environment variable `OMP_NUM_THREADS`
     (or `1` if that is not available).
+
+    With OpenMP, save and restore the calling thread's setting independently.
+    This does not cap other active threads or isolate PyTorch's shared default
+    for newly initialized threads.
     """
     if num_threads is None:
         num_threads = 1
@@ -938,21 +942,24 @@ def new_unpooled_stream(
 #
 # aux_stream() is currently used for:
 #   - MoE shared_expert overlap with router
-_aux_stream: torch.cuda.Stream | None = None
+_aux_stream: torch.Stream | None = None
 
 
-def aux_stream() -> torch.cuda.Stream | None:
-    """Ensures aux_stream is initialized only once. On NVIDIA GPUs it is created
-    with `new_unpooled_stream()`, outside torch's stream pool; on other platforms
-    it behaves the same as `torch.Stream`."""
+def aux_stream() -> torch.Stream | None:
+    """Ensures aux_stream is initialized only once. On CUDA it is created with
+    `new_unpooled_stream()`, outside torch's stream pool; CUDA-like platforms
+    keep `torch.cuda.Stream`, and other platforms use `torch.Stream`."""
     global _aux_stream
 
     from vllm.platforms import current_platform
 
-    if _aux_stream is None and current_platform.is_cuda_alike():
-        _aux_stream = (
-            new_unpooled_stream() if current_platform.is_cuda() else torch.cuda.Stream()
-        )
+    if _aux_stream is None:
+        if current_platform.is_cuda():
+            _aux_stream = new_unpooled_stream()
+        elif current_platform.is_cuda_alike():
+            _aux_stream = torch.cuda.Stream()
+        else:
+            _aux_stream = torch.Stream()
 
     return _aux_stream
 

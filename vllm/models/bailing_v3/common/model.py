@@ -63,7 +63,7 @@ from vllm.v1.attention.backends.mla.index_group import (
 )
 
 from .attention import BailingMoeV3MLAAttention
-from .kda import BailingMoeV3KimiDeltaAttention
+from .kda import BailingMoeV3KimiDeltaAttention, get_kda_head_dim
 from .quantization import (
     _configure_ling_fp8_quant_config,
     _get_block_fp8_mlp_padded_intermediate_size,
@@ -83,7 +83,7 @@ def _get_kda_state_shape_for_config(
     shapes = MambaStateShapeCalculator.kda_state_shape(
         vllm_config.parallel_config.tensor_parallel_size,
         config.num_attention_heads,
-        config.head_dim,
+        get_kda_head_dim(config),
         conv_kernel_size=config.short_conv_kernel_size,
         num_spec=num_spec,
     )

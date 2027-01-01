@@ -8,6 +8,7 @@ management). Message-content agnostic.
 
 from __future__ import annotations
 
+import contextlib
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -288,8 +289,12 @@ class ZmqTransport(ControlTransport):
         self._sweep_dead_connections()
 
         # Create connections for new inbound peers
+        if not self._pending_inbound:
+            return _EMPTY_NEW_CONNECTIONS
+        pending = self._pending_inbound
+        self._pending_inbound = {}
         new_connections: list[ControlConnection] | None = None
-        for peer_id, (routing_id, msgs) in self._pending_inbound.items():
+        for peer_id, (routing_id, msgs) in pending.items():
             # A connection it replaced was marked dead and has been swept.
             assert peer_id not in self._connections, peer_id
             logger.info(
@@ -297,18 +302,26 @@ class ZmqTransport(ControlTransport):
                 self._local_id,
                 peer_id,
             )
-            conn = self._open_connection(
-                peer_id,
-                direction="inbound",
-                replies_to=routing_id.nonce,
-            )
+            try:
+                conn = self._open_connection(
+                    peer_id,
+                    direction="inbound",
+                    replies_to=routing_id.nonce,
+                )
+            except zmq.ZMQError as exc:
+                logger.debug(
+                    "ZmqTransport %s: failed to accept INBOUND connection from %s: %s",
+                    self._local_id,
+                    peer_id,
+                    exc,
+                )
+                continue
             conn._peer_dealer = routing_id
             for msg in msgs:
                 conn.enqueue(msg)
             if new_connections is None:
                 new_connections = []
             new_connections.append(conn)
-        self._pending_inbound.clear()
 
         return (
             new_connections if new_connections is not None else _EMPTY_NEW_CONNECTIONS
@@ -352,27 +365,39 @@ class ZmqTransport(ControlTransport):
         seq = self._connection_seq
         self._connection_seq += 1
         dealer = self._zmq_ctx.socket(zmq.DEALER)
-        _apply_heartbeat(dealer)
-        dealer.identity = _RoutingId(
-            self._local_id, self._incarnation, seq, replies_to
-        ).encode()
-        # ZMQ_IMMEDIATE stays 0: messages queue before the TCP connect
-        # completes, so the ConnectMsg sent right after connect() fits.
-        dealer.setsockopt(zmq.SNDHWM, _SNDHWM)
-        dealer.setsockopt(zmq.LINGER, _DEALER_LINGER_MS)
+        monitor_enabled = False
+        monitor_sock: zmq.Socket | None = None
+        try:
+            _apply_heartbeat(dealer)
+            dealer.identity = _RoutingId(
+                self._local_id, self._incarnation, seq, replies_to
+            ).encode()
+            # ZMQ_IMMEDIATE stays 0: messages queue before the TCP connect
+            # completes, so the ConnectMsg sent right after connect() fits.
+            dealer.setsockopt(zmq.SNDHWM, _SNDHWM)
+            dealer.setsockopt(zmq.LINGER, _DEALER_LINGER_MS)
 
-        # Unique per connection, not per peer: libzmq releases an inproc
-        # endpoint on its reaper thread after the DEALER's close() has already
-        # returned, so reusing the peer-derived address on a reconnect races
-        # that teardown and fails with EADDRINUSE.
-        safe_id = peer_id.replace(":", "-").replace("/", "-")
-        monitor_addr = f"inproc://p2p-monitor-{safe_id}-{seq}"
-        dealer.monitor(monitor_addr, _MONITOR_EVENT_MASK)
+            # Unique per connection, not per peer: libzmq releases an inproc
+            # endpoint on its reaper thread after the DEALER's close() has
+            # already returned, so reusing the peer-derived address on a
+            # reconnect races that teardown and fails with EADDRINUSE.
+            safe_id = peer_id.replace(":", "-").replace("/", "-")
+            monitor_addr = f"inproc://p2p-monitor-{safe_id}-{seq}"
+            dealer.monitor(monitor_addr, _MONITOR_EVENT_MASK)
+            monitor_enabled = True
 
-        monitor_sock = self._zmq_ctx.socket(zmq.PAIR)
-        monitor_sock.connect(monitor_addr)
+            monitor_sock = self._zmq_ctx.socket(zmq.PAIR)
+            monitor_sock.connect(monitor_addr)
 
-        dealer.connect(dealer_addr)
+            dealer.connect(dealer_addr)
+        except Exception:
+            if monitor_enabled:
+                with contextlib.suppress(zmq.ZMQError):
+                    dealer.disable_monitor()
+            if monitor_sock is not None:
+                monitor_sock.close(linger=0)
+            dealer.close(linger=0)
+            raise
 
         sockets = _Sockets(dealer=dealer, monitor=monitor_sock)
         conn = ZmqConnection(peer_id, sockets)

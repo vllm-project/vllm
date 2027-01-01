@@ -8,8 +8,8 @@ import torch
 
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import get_current_vllm_config_or_none
-from vllm.distributed import get_dcp_group
+from vllm.config import ParallelGroup, get_current_vllm_config_or_none
+from vllm.distributed import get_dcp_world_size_and_rank
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
@@ -63,52 +63,6 @@ if current_platform.is_cuda_alike():
 # The specialized decode's kpool stage (specialized_decode/kpool.py), when
 # installed: CuTe kernels for the decode kernels below inside planned steps.
 SPECIALIZED_KPOOL: Any = None
-
-
-# kpool write helper: form pools from the current token batch and compress them
-# into the index K cache via the fused Triton kernel.
-
-
-def _kpool_compress_insert(
-    k: torch.Tensor,
-    gate_score: torch.Tensor,
-    ape: torch.Tensor,
-    kv_cache: torch.Tensor,
-    slot_mapping: torch.Tensor,
-    kpool: int,
-    head_dim: int,
-    round_scale: bool,
-) -> None:
-    """Pool `kpool` consecutive tokens into one fp8 K and write at pool slots.
-
-    `slot_mapping` is pool-granular (compress_ratio == kpool on the spec):
-    only the *last* token of each complete pool carries a valid (>=0) slot;
-    intra-pool tokens are -1. Every position is treated as a pool-completion
-    candidate and non-completions are masked off inside the kernel. Compacting
-    the valid rows first costs two device syncs on the eager prefill path and
-    buys nothing numerically. Assumes pool-aligned chunk starts.
-    """
-    n = slot_mapping.shape[0]
-    # No pool can complete in a batch smaller than one pool.
-    if n < kpool:
-        return
-    # The first kpool - 1 rows never write. Use overlapping read-only
-    # windows for the remaining rows; slot_mapping masks non-completions.
-    loc = slot_mapping[kpool - 1 :]
-    write_mask = loc >= 0
-    kpool_ops.kpool_compress_and_write_cache(
-        kv_cache,
-        k[:n].unfold(0, kpool, 1).transpose(1, 2),
-        gate_score[:n].unfold(0, kpool, 1).transpose(1, 2),
-        ape,
-        loc.to(torch.int64),
-        pool_size=kpool,
-        head_dim=head_dim,
-        write_mask=write_mask,
-        round_scale=round_scale,
-        write_cache=True,
-        return_compressed=False,
-    )
 
 
 @eager_break_during_capture
@@ -248,35 +202,32 @@ def sparse_attn_indexer_kpool(
             # compress_ratio == index_kpool makes slot_mapping pool-granular.
             n_prefill = num_tokens - num_decode_tokens
             if n_prefill > 0:
-                # decode tokens are batched first; prefill tokens follow.
-                prefill_slice = slice(num_decode_tokens, num_tokens)
-                _kpool_compress_insert(
-                    k[prefill_slice],
-                    gate_score[prefill_slice],
-                    compress_ape,
+                assert tail_kv_cache is not None and tail_prefix is not None
+                tail_meta = attn_metadata[_resolve_layer_name(tail_prefix)]
+                assert isinstance(tail_meta, DeepseekV32IndexerMetadata)
+                prefill = slice(num_decode_tokens, num_tokens)
+                tail_slots = tail_meta.slot_mapping[prefill]
+                kpool_ops.kpool_compress_and_write_cache(
                     kv_cache,
-                    slot_mapping[prefill_slice],
+                    k[prefill],
+                    gate_score[prefill],
+                    compress_ape,
+                    slot_mapping[prefill],
                     index_kpool,
                     head_dim,
-                    round_scale=(scale_fmt is not None),
+                    tail_kv_cache=tail_kv_cache,
+                    tail_slot_mapping=tail_slots,
+                    round_scale=scale_fmt is not None,
                 )
-                # Persist each request's incomplete prefill pool so decode can
-                # finish it, including after PD transfer. Tail slots use
-                # ``pos % kpool`` within the request's tail block. Processing
-                # only the batch's trailing tokens would miss all but the last
-                # request in a multi-request prefill.
-                if tail_kv_cache is not None and tail_prefix is not None:
-                    tail_meta = attn_metadata.get(_resolve_layer_name(tail_prefix))
-                    if tail_meta is not None:
-                        assert isinstance(tail_meta, DeepseekV32IndexerMetadata)
-                        kpool_ops.kpool_seed_tail_cache(
-                            tail_kv_cache,
-                            k[prefill_slice],
-                            gate_score[prefill_slice],
-                            tail_meta.slot_mapping[prefill_slice],
-                            index_kpool,
-                            head_dim,
-                        )
+                # Consume the previous chunk's tail before overwriting its ring.
+                kpool_ops.kpool_seed_tail_cache(
+                    tail_kv_cache,
+                    k[prefill],
+                    gate_score[prefill],
+                    tail_slots,
+                    index_kpool,
+                    head_dim,
+                )
         else:
             # standard: per-token fp8 quant + scatter (all tokens).
             assert scale_fmt is not None
@@ -802,6 +753,8 @@ class SparseAttnIndexerKpool(CustomOp):
     ):
         super().__init__()
         self.k_cache = k_cache
+        if k_cache is not None:
+            k_cache.parallel_group = ParallelGroup.INDEXER
         self.tail_cache = tail_cache
         self.quant_block_size = quant_block_size
         self.scale_fmt = scale_fmt
@@ -831,15 +784,17 @@ class SparseAttnIndexerKpool(CustomOp):
         )
         _parallel = _cfg.parallel_config if _cfg is not None else None
         self._parallel_config = _parallel
-        self.dcp_world_size = 1
-        self.dcp_rank = 0
-        if _parallel is not None and _parallel.decode_context_parallel_size > 1:
+        self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
+            _parallel is not None
+            and _parallel.for_group(ParallelGroup.INDEXER).decode_context_parallel_size
+            > 1
+        )
+        if self.dcp_world_size > 1:
+            assert _parallel is not None
             if _parallel.prefill_context_parallel_size > 1:
                 raise NotImplementedError(
                     "SparseAttnIndexerKpool does not support PCP+DCP."
                 )
-            self.dcp_world_size = _parallel.decode_context_parallel_size
-            self.dcp_rank = get_dcp_group().rank_in_group
             if current_platform.is_cuda() and has_cutedsl():
                 from vllm.model_executor.kernels.attention.dsa.dcp_indexer_cutedsl import (  # noqa: E501
                     _PACK_DCP_TOPK_CANDIDATES_KERNEL,

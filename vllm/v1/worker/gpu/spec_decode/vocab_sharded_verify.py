@@ -64,7 +64,7 @@ from vllm.v1.worker.gpu.spec_decode.draft_logits import (
     draft_logits_row,
 )
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
-    RejectionSampler,
+    ChainRejectionSampler,
     gather_draft_sampled,
 )
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
@@ -915,7 +915,7 @@ class VocabShardedVerifier:
         self,
         model_state: ModelState,
         sampler: Sampler,
-        rejection_sampler: RejectionSampler,
+        rejection_sampler: ChainRejectionSampler,
         vocab_start: int,
         vocab_local: int,
         vocab_size: int,
@@ -952,7 +952,7 @@ class VocabShardedVerifier:
         tp = get_tp_group()
         model = model_state.model
         reason = None
-        if type(rejection_sampler) is not RejectionSampler:
+        if type(rejection_sampler) is not ChainRejectionSampler:
             reason = "the model uses a custom rejection sampler"
         elif not hasattr(model, "compute_logits_local"):
             reason = f"{type(model).__name__} does not implement compute_logits_local"
@@ -969,7 +969,7 @@ class VocabShardedVerifier:
         if reason is not None:
             logger.warning("Disabling vocab-sharded verification: %s.", reason)
             return None
-        assert isinstance(rejection_sampler, RejectionSampler)
+        assert isinstance(rejection_sampler, ChainRejectionSampler)
         start = tp.rank_in_group * width
         end = min(start + width, vocab_size)
         logger.info(

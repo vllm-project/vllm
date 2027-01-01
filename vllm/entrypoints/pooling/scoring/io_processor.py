@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
 from collections.abc import Sequence
-from functools import cached_property
+from functools import cached_property, partial
 from typing import Any, TypeAlias, cast
 
 import torch.nn.functional as F
@@ -31,7 +31,7 @@ from vllm.transformers_utils.config import (
     get_sentence_transformers_chat_template_kwargs,
 )
 
-from ..base.io_processor import PoolingIOProcessor
+from ..base.io_processor import PoolingIOProcessor, PreparedRequests
 from ..pooling.protocol import PoolingCompletionRequest
 from ..types import (
     AnyOfflineInputsContext,
@@ -57,6 +57,7 @@ from .utils import (
     get_num_special_tokens_for_pair,
     parse_score_messages,
     score_data_to_prompts,
+    score_data_to_prompts_async,
     truncate_score_content,
     truncate_text_to_tokens,
     validate_score_input,
@@ -266,9 +267,7 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
     #######################################
     # online APIs
 
-    def get_request_factory_online(
-        self, ctx: PoolingServeContext
-    ) -> Sequence[AnyRenderParam]:
+    def prepare_requests(self, ctx: PoolingServeContext) -> PreparedRequests:
         request = ctx.request
         scoring_data = self.valid_inputs_online(request)
 
@@ -280,18 +279,20 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
                 scoring_data, max_tokens_per_query, max_tokens_per_doc
             )
 
+        return partial(self._resolve_requests, ctx, scoring_data)
+
+    async def _resolve_requests(
+        self, ctx: PoolingServeContext, scoring_data: ScoringData
+    ) -> Sequence[AnyRenderParam]:
+        request = ctx.request
         media_io_kwargs = merge_media_io_kwargs(
             getattr(self.model_config.multimodal_config, "media_io_kwargs", None),
             (ctx.prompt_extras or {}).get("media_io_kwargs"),
         )
-        data_1 = score_data_to_prompts(
-            scoring_data.data_1, "query", self.model_config, media_io_kwargs
+        prompts = await score_data_to_prompts_async(
+            scoring_data, self.model_config, media_io_kwargs, self.renderer.mm_processor
         )
-        data_2 = score_data_to_prompts(
-            scoring_data.data_2, "document", self.model_config, media_io_kwargs
-        )
-        prompts = data_1 + data_2
-        ctx.n_queries = len(data_1)
+        ctx.n_queries = len(scoring_data.data_1)
 
         prompts_seq = prompt_to_seq(prompts)
         parsed_prompts = [
@@ -354,10 +355,18 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
             prompt_extras.get("media_io_kwargs"),
         )
         data_1 = score_data_to_prompts(
-            scoring_data.data_1, "query", self.model_config, media_io_kwargs
+            scoring_data.data_1,
+            "query",
+            self.model_config,
+            media_io_kwargs,
+            self.renderer.mm_processor,
         )
         data_2 = score_data_to_prompts(
-            scoring_data.data_2, "document", self.model_config, media_io_kwargs
+            scoring_data.data_2,
+            "document",
+            self.model_config,
+            media_io_kwargs,
+            self.renderer.mm_processor,
         )
         prompts = data_1 + data_2
 
@@ -847,7 +856,12 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
             )
 
         conversation, mm_data, mm_uuids = parse_score_messages(
-            data_1, data_2, model_config, content_format, media_io_kwargs
+            data_1,
+            data_2,
+            model_config,
+            content_format,
+            media_io_kwargs,
+            self.renderer.mm_processor,
         )
 
         # Limit text before composing the pair, preserving image blocks.
@@ -942,7 +956,11 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 prompt_inputs = tokenizer(full_prompt, **encode_kwargs)
             except ChatTemplateResolutionError:
                 conversation, mm_data, mm_uuids = parse_score_messages(
-                    data_1, data_2, model_config, media_io_kwargs=media_io_kwargs
+                    data_1,
+                    data_2,
+                    model_config,
+                    media_io_kwargs=media_io_kwargs,
+                    mm_processor=self.renderer.mm_processor,
                 )
                 prompt_1, prompt_2 = (message["content"] for message in conversation)
                 assert isinstance(prompt_1, str) and isinstance(prompt_2, str)
@@ -1065,9 +1083,7 @@ class JinaRankingIOProcessor(LateInteractionIOProcessor, JinaRankingIOProcessorM
     name = "jina-reranking-scoring"
     pooling_task: PoolingTask = "token_embed"
 
-    def get_request_factory_online(
-        self, ctx: PoolingServeContext
-    ) -> Sequence[AnyRenderParam]:
+    def prepare_requests(self, ctx: PoolingServeContext) -> Sequence[AnyRenderParam]:
         request = ctx.request
         ctx.n_queries = 1
 

@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""A Mooncake EC consumer loads each pushed embedding into the encoder cache as
-soon as it arrives, before its request is scheduled, while the engine frees only
-entries it scheduled. These tests drive the real scheduler, worker, reservation
-manager and receive buffer on CPU (transport faked) and check that a request
-finishing before it is scheduled gives its receive-buffer slots back, without
-dropping anything a live request needs.
+"""Mooncake can load pushed embeddings on `ec_consumer` and `ec_both` before
+their requests are scheduled. The engine only frees entries it scheduled.
+These tests use the real scheduler, worker and receive buffer on CPU with a
+fake transport to verify that slots are reclaimed when their last user finishes.
 
 The default buffer holds exactly two embeddings, so a third successful push means an
 earlier slot was reclaimed.
@@ -13,6 +11,7 @@ earlier slot was reclaimed.
 
 import ctypes
 import itertools
+import threading
 import time
 import types
 from collections import deque
@@ -26,6 +25,7 @@ from tests.v1.core.utils import create_requests, create_scheduler
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
 from vllm import SamplingParams
 from vllm.config import ECTransferConfig
+from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 from vllm.distributed.ec_transfer.ec_connector.mooncake import (
     config as config_mod,
 )
@@ -34,6 +34,9 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake import (
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake import (
     scheduler as scheduler_mod,
+)
+from vllm.distributed.ec_transfer.ec_connector.mooncake import (
+    transfer as transfer_mod,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake import (
     worker as worker_mod,
@@ -46,11 +49,18 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
 from vllm.distributed.ec_transfer.ec_connector.mooncake.state import (
     SchedulerTransferState,
 )
-from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+from vllm.multimodal.inputs import (
+    MultiModalFeatureSpec,
+    MultiModalFieldConfig,
+    MultiModalFieldElem,
+    MultiModalKwargsItem,
+    PlaceholderRange,
+)
 from vllm.utils.network_utils import get_open_port
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import ECConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
+from vllm.v1.worker.gpu import ec_connector as gpu_ec_connector_mod
 
 pytestmark = pytest.mark.cpu_test
 
@@ -104,9 +114,14 @@ def mock_mooncake_transfer(monkeypatch):
 
 
 @pytest.fixture
-def ec(monkeypatch):
+def ec_role():
+    return "ec_consumer"
+
+
+@pytest.fixture
+def ec(monkeypatch, ec_role):
     cfg = config_mod.MooncakeECConfig(
-        is_producer=False,
+        is_producer=ec_role == "ec_both",
         is_consumer=True,
         protocol="rdma",
         buffer_device="cpu",
@@ -122,7 +137,8 @@ def ec(monkeypatch):
     )
     mock_mooncake_transfer(monkeypatch)
     monkeypatch.setattr(worker_mod, "get_ip", lambda: "127.0.0.1")
-    vllm_config = SimpleNamespace(model_config=None)
+    vllm_config = create_ec_vllm_config(ec_role=ec_role)
+    vllm_config.model_config.multimodal_config = None
 
     sched = scheduler_mod.ECMooncakeScheduler(vllm_config)
     sched._event_inbox.close()
@@ -321,6 +337,93 @@ def test_mixed_prompt_embeds_only_wait_for_image(ec):
     assert ec.step().dropped == ["h"]
 
 
+def _mixed_video_request(ec, metadata_only=False):
+    req = _request("r", ("image", "t"))
+    # Put the video first to exercise hash matching for the image transfer.
+    req.mm_features[0].mm_position = PlaceholderRange(offset=4, length=10)
+    field = MultiModalFieldConfig.batched("video").field
+    data = MultiModalKwargsItem(
+        {"video_grid_thw": MultiModalFieldElem(torch.tensor([1, 4, 4]), field)}
+    )
+    if not metadata_only:
+        data["video_embeds"] = MultiModalFieldElem(torch.zeros(4, 8), field)
+    req.mm_features.insert(
+        0,
+        MultiModalFeatureSpec(
+            data=data,
+            modality="video",
+            identifier="video",
+            mm_position=PlaceholderRange(offset=0, length=4),
+            is_metadata_only=metadata_only,
+        ),
+    )
+    ec.sched._metadata_resolver._cache["video"] = {"video_grid_thw"}
+    return req
+
+
+@pytest.mark.parametrize("evicted", [False, True])
+def test_unlisted_video_reuses_existing_transfer(ec, evicted):
+    ec.push("v", "video")
+    if evicted:
+        first = _request("first", ("video", "v"))
+        assert not ec.sched.ensure_cache_available(first, 0)
+        ec.step()
+        ec.sched.update_state_after_alloc(first, 0)
+        ec.sched.update_state_after_free(first, 0)
+        ec.step(freed=["video"])
+
+    req = _mixed_video_request(ec)
+    ec.sched.on_new_request(req)
+    ec.push("t", "image")
+    assert not ec.sched.ensure_cache_available(req, 0)
+    assert ec.sched._transfers.get("v").state is SchedulerTransferState.LOADING
+    assert not ec.sched.ensure_cache_available(req, 0)
+    ec.step()
+    assert ec.sched.ensure_cache_available(req, 0)
+    assert "video" in ec.encoder_cache
+
+
+@pytest.mark.parametrize("metadata_only", [False, True])
+def test_mixed_video_embeds_only_wait_for_missing_tensors(ec, metadata_only):
+    req = _mixed_video_request(ec, metadata_only)
+
+    ec.sched.on_new_request(req)
+    assert not ec.sched.ensure_cache_available(req, 0)
+    ec.push("t", "image")
+    assert not ec.sched.ensure_cache_available(req, 0)
+    ec.step()
+    assert ec.sched.ensure_cache_available(req, 0) is (not metadata_only)
+    record = ec.sched._transfers.get("r:0")
+    if metadata_only:
+        assert record is not None
+        assert record.state is SchedulerTransferState.WAITING_EVENT
+    else:
+        assert record is None
+        ec.sched.update_state_after_free(req, 0)
+        ec.sched.request_finished(req)
+        assert ec.sched._unresolved_transfer_ids == 0
+
+
+def test_mismatched_video_hash_keeps_wait_and_warning(ec):
+    req = _mixed_video_request(ec)
+    req.ec_transfer_params["ec_items"].append(
+        {"mm_hash": "wrong-video", "transfer_id": "v"}
+    )
+    ec.sched.on_new_request(req)
+    ec.push("t", "image")
+    assert not ec.sched.ensure_cache_available(req, 0)
+    ec.step()
+    assert not ec.sched.ensure_cache_available(req, 0)
+    record = ec.sched._transfers.get("r:0")
+    assert record is not None
+    assert record.state is SchedulerTransferState.WAITING_EVENT
+
+    ec.sched.update_state_after_free(req, 0)
+    assert ec.sched._unresolved_transfer_ids == 1
+    ec.sched.request_finished(req)
+    assert ec.sched._unresolved_transfer_ids == 2
+
+
 def test_request_failing_before_scheduling_frees_its_slots(ec):
     # Two of three images arrive and fill the buffer; the third cannot.
     req = _request("r", ("h1", "t1"), ("h2", "t2"), ("h3", "t3"))
@@ -442,7 +545,7 @@ def test_scheduled_request_is_left_to_the_engine(ec):
 
 
 @pytest.fixture(params=[1, 2], ids=["sync", "async"])
-def engine(ec, monkeypatch, request):
+def engine(ec, ec_role, monkeypatch, request):
     monkeypatch.setattr(connector_mod, "ECMooncakeScheduler", lambda _: ec.sched)
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
@@ -452,7 +555,7 @@ def engine(ec, monkeypatch, request):
         enable_prefix_caching=True,
         async_scheduling=request.param == 2,
         use_ec_connector=ECTransferConfig(
-            ec_connector="ECMooncakeConnector", ec_role="ec_consumer"
+            ec_connector="ECMooncakeConnector", ec_role=ec_role
         ),
     )
     return _Engine(ec, scheduler, max_in_flight=request.param)
@@ -470,7 +573,7 @@ class _Engine:
     def push(self, transfer_id, mm_hash):
         self.ec.push(transfer_id, mm_hash, int(mm_hash[1:]))
 
-    def add(self, request_id, *items, max_tokens=1, gap=0):
+    def add(self, request_id, *items, max_tokens=1, gap=0, resumable=False):
         """Queue a request with `gap` text tokens before each image after the first."""
         stride = SHAPE[0] + gap
         (req,) = create_requests(
@@ -488,6 +591,7 @@ class _Engine:
         )
         if items[0][1] is not None:
             req.ec_transfer_params = _request(request_id, *items).ec_transfer_params
+        req.resumable = resumable
         self.scheduler.add_request(req)
         return req
 
@@ -546,9 +650,70 @@ class _Engine:
         return req
 
 
+@pytest.mark.parametrize("ec_role", ["ec_consumer", "ec_both"])
 def test_finished_requests_give_back_their_slots(engine):
     for i in range(1, 7):
         engine.serve(f"r{i}", (f"h{i}", f"t{i}"))
+
+
+@pytest.mark.parametrize("ec_role", ["ec_consumer", "ec_both"])
+@pytest.mark.parametrize("shared", [False, True], ids=["distinct", "shared"])
+def test_queued_requests_keep_only_shared_pushes_after_abort(engine, shared):
+    engine.scheduler.max_num_active_reqs = 1
+    engine.push("a1", "h1")
+    engine.push("a2", "h2")
+    engine.add("A1", ("h1", "a1"), ("h5", "a5"))
+    engine.add("A2", ("h2", "a2"), ("h6", "a6"))
+    engine.add("running", ("h0", None), max_tokens=100)
+    engine.step()  # Loads are READY for sync, still LOADING for async.
+    assert {"h1", "h2"} <= engine.ec.encoder_cache.keys()
+
+    engine.add("C", ("h1", "c1"), ("h3", "c3"))
+    engine.add("D", ("h2", "a2" if shared else "d2"), ("h4", "d4"))
+    engine.scheduler.finish_requests(("A1", "A2"), RequestStatus.FINISHED_ABORTED)
+    engine.step()
+    if shared:
+        assert engine.ec.sched.has_cache_item("h2")
+        assert engine.ec.reuse_free_slots() == 1
+        engine.scheduler.finish_requests("D", RequestStatus.FINISHED_ABORTED)
+        engine.step()
+    assert engine.ec.reuse_free_slots() == 2
+    engine.push("c3", "h3")
+
+
+@pytest.mark.parametrize("ec_role", ["ec_consumer", "ec_both"])
+@pytest.mark.parametrize("arrival", ["after_schedule", "pending", "loaded"])
+def test_streaming_session_keeps_an_image_added_on_resume(engine, arrival):
+    # The session declares the push before the chunk containing the image.
+    (session,) = create_requests(1, num_tokens=1, max_tokens=1, req_ids=["stream"])
+    session.resumable = True
+    session.ec_transfer_params = {"ec_items": [{"transfer_id": "t2"}]}
+    engine.scheduler.add_request(session)
+    engine.step(4)
+    assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+
+    if arrival == "loaded":
+        # Keep the first request waiting while its shared image loads.
+        engine.push("t2", "h2")
+        engine.add("first", ("h2", "t2"), ("h5", "t5"))
+    else:
+        engine.add("first", ("h2", "t2"))
+    if arrival != "after_schedule":
+        engine.step()
+    engine.add("stream", ("h2", "t2"), resumable=True)
+    if arrival == "after_schedule":
+        engine.step()
+    engine.scheduler.finish_requests("first", RequestStatus.FINISHED_ABORTED)
+    if arrival == "loaded":
+        engine.step(4)
+    else:
+        engine.serve("other", ("h2", "t2"))
+    assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    assert engine.ec.reuse_free_slots() == 1
+
+    engine.scheduler.finish_requests("stream", RequestStatus.FINISHED_ABORTED)
+    engine.step(3)
+    assert engine.ec.reuse_free_slots() == 2
 
 
 def test_evicted_image_is_reused_without_a_push(engine):
@@ -619,6 +784,7 @@ def test_slot_is_kept_for_every_request_sharing_a_push(engine, gap):
     assert engine.ec.reuse_free_slots() == 2
 
 
+@pytest.mark.parametrize("ec_role", ["ec_consumer", "ec_both"])
 def test_finished_request_does_not_cancel_a_push_it_shares(engine):
     engine.scheduler.max_num_active_reqs = 2
     engine.push("t0", "h1")
@@ -956,3 +1122,386 @@ def test_image_without_a_slot_does_not_fail_the_rest_of_its_batch(
         assert consumer.encoder_cache.keys() == {"h1", "h2"}
         for mm_hash, tensor in consumer.encoder_cache.items():
             assert torch.equal(tensor, images[mm_hash])
+
+
+def _ec_both_request(request_id: str, mm_hash: str, params: dict) -> Request:
+    return Request(
+        request_id=request_id,
+        prompt_token_ids=[1] * 10,
+        sampling_params=SamplingParams(extra_args={"ec_transfer_params": params}),
+        pooling_params=None,
+        mm_features=[
+            MultiModalFeatureSpec(
+                data=None,
+                modality="image",
+                identifier=mm_hash,
+                mm_position=PlaceholderRange(offset=0, length=4),
+            )
+        ],
+    )
+
+
+def _make_ec_both_scheduler(request):
+    vllm_config = create_ec_vllm_config(
+        ec_role="ec_both",
+        dtype=torch.bfloat16,
+        encoder_output_widths={"image": SHAPE[1]},
+    )
+    vllm_config.model_config.multimodal_config = None
+    sched = scheduler_mod.ECMooncakeScheduler(vllm_config)
+    sched._event_inbox.close()
+    sched._event_inbox = _NoEvents()
+    request.addfinalizer(sched.close)
+    return vllm_config, sched
+
+
+def test_ec_both_outbound_push_does_not_wait_or_self_cancel(monkeypatch, request):
+    mock_mooncake_transfer(monkeypatch)
+    _, sched = _make_ec_both_scheduler(request)
+    cancelled: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        sched,
+        "_cancel_remote",
+        lambda addr, transfer_id: cancelled.append((addr, transfer_id)) or True,
+    )
+
+    outbound = _ec_both_request(
+        "r-out",
+        "h1",
+        {
+            "consumer_zmq": "tcp://127.0.0.1:19999",
+            "ec_items": [{"transfer_id": "t-out"}],
+        },
+    )
+    sched.on_new_request(outbound)
+    assert sched.ensure_cache_available(outbound, 0)
+    assert sched._transfers.get("t-out") is None
+
+    sched.update_state_after_alloc(outbound, 0)
+    meta = sched.build_connector_meta(SchedulerOutput.make_empty())
+    assert [push.transfer_id for push in meta.pushes] == ["t-out"]
+
+    sched.update_state_after_free(outbound, 0)
+    assert sched._pending_cancels == {}
+    _, items = sched.request_finished(outbound)
+    assert items is not None and items["h1"]["transfer_id"] == "t-out"
+    assert sched.take_evictable_items() == []  # Encoded locally.
+    assert sched._transfers.get("t-out") is None
+    assert sched._pending_cancels == {}
+
+    # The same ID in the opposite direction has its own lifetime.
+    output = SchedulerOutput.make_empty()
+    output.free_encoder_mm_hashes = ["h1"]
+    sched.build_connector_meta(output)
+    inbound = _ec_both_request(
+        "r-in", "h1", {"ec_items": [{"mm_hash": "h1", "transfer_id": "t-out"}]}
+    )
+    sched.on_new_request(inbound)
+    assert not sched.ensure_cache_available(inbound, 0)
+    record = sched._transfers.get("t-out")
+    assert record is not None
+    assert record.state is SchedulerTransferState.WAITING_EVENT
+    sched.request_finished(inbound)
+    assert record.state is SchedulerTransferState.CANCELLED
+    for future in list(sched._pending_cancels.values()):
+        future.result(timeout=5)
+    assert cancelled == [(sched._control_addr, "t-out")]
+
+
+def _make_ec_both_runner(monkeypatch, request):
+    both_cfg = replace(
+        config_mod.MooncakeECConfig.from_vllm_config(None),
+        is_producer=True,
+        is_consumer=True,
+        control_timeout_ms=10_000,
+    )
+    monkeypatch.setattr(
+        config_mod.MooncakeECConfig,
+        "from_vllm_config",
+        classmethod(lambda c, v: both_cfg),
+    )
+    vllm_config, both_sched = _make_ec_both_scheduler(request)
+    conn = connector_mod.ECMooncakeConnector(vllm_config, ECConnectorRole.WORKER)
+    assert conn._worker is not None
+    conn._worker._consumer_memory.prepare(torch.device("cpu"))
+    request.addfinalizer(conn.shutdown)
+    monkeypatch.setattr(
+        both_sched,
+        "_cancel_remote",
+        lambda addr, transfer_id: conn._worker._reservations.cancel(transfer_id, ""),
+    )
+    both = _Env(both_sched, conn._worker)
+    monkeypatch.setattr(gpu_ec_connector_mod, "get_ec_transfer", lambda: conn)
+    runner_ec = gpu_ec_connector_mod.ActiveECConnector(vllm_config, both.encoder_cache)
+    return both, runner_ec
+
+
+def test_ec_both_outbound_push_binds_same_step_consumer_load(ec, monkeypatch, request):
+    pushed = threading.Event()
+    complete = ec.worker._reservations.complete
+
+    def observe_complete(transfer_id, reservation_id):
+        result = complete(transfer_id, reservation_id)
+        if transfer_id == "t-out":
+            pushed.set()
+        return result
+
+    monkeypatch.setattr(ec.worker._reservations, "complete", observe_complete)
+    ec.worker._control_port = get_open_port()
+    ec.worker.start_services()
+    peer_addr = f"tcp://127.0.0.1:{ec.worker._control_port}"
+
+    both, runner_ec = _make_ec_both_runner(monkeypatch, request)
+    both.push("t-in", "h1", value=7.0)
+    req = _ec_both_request(
+        "r-out",
+        "h1",
+        {"consumer_zmq": peer_addr, "ec_items": [{"transfer_id": "t-out"}]},
+    )
+    assert not both.sched.ensure_cache_available(req, 0)
+    meta = both.meta()
+    assert [load.transfer_id for load in meta.loads] == ["t-in"]
+    assert [push.transfer_id for push in meta.pushes] == ["t-out"]
+
+    step_out = SchedulerOutput.make_empty()
+    step_out.ec_connector_metadata = meta
+    with runner_ec.maybe_get_output(step_out) as ec_out:
+        pass
+    assert ec_out is not None
+    both.sched.update_connector_output(ec_out)
+
+    assert pushed.wait(timeout=10)
+    assert both.sched.ensure_cache_available(req, 0)
+    ec.load(
+        ECMooncakeConnectorMetadata(
+            loads=[ECMooncakeLoadSpec("h1", NBYTES, SHAPE, "bfloat16", "t-out")]
+        )
+    )
+    assert torch.equal(
+        ec.encoder_cache["h1"], torch.full(SHAPE, 7.0, dtype=torch.bfloat16)
+    )
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["load", "cached"])
+def test_ec_both_outbound_push_holds_receive_slot_across_cancel(
+    ec, monkeypatch, request, cached
+):
+    reserve_started = threading.Event()
+    allow_reserve = threading.Event()
+    pushed = threading.Event()
+
+    orig_reserve = ec.worker._reserve_push_destination
+
+    def blocking_reserve(payload):
+        if payload["transfer_id"] == "t-out":
+            reserve_started.set()
+            assert allow_reserve.wait(timeout=10)
+        return orig_reserve(payload)
+
+    orig_complete = ec.worker._reservations.complete
+
+    def observe_complete(transfer_id, reservation_id):
+        result = orig_complete(transfer_id, reservation_id)
+        if transfer_id == "t-out":
+            pushed.set()
+        return result
+
+    monkeypatch.setattr(ec.worker, "_reserve_push_destination", blocking_reserve)
+    monkeypatch.setattr(ec.worker._reservations, "complete", observe_complete)
+    ec.worker._control_port = get_open_port()
+    ec.worker.start_services()
+    peer_addr = f"tcp://127.0.0.1:{ec.worker._control_port}"
+
+    both, runner_ec = _make_ec_both_runner(monkeypatch, request)
+    request.addfinalizer(allow_reserve.set)
+    lease_released = threading.Event()
+    orig_release = both.worker._consumer_memory.release_cached
+
+    def observe_release(lease):
+        orig_release(lease)
+        if lease.key == "h1":
+            lease_released.set()
+
+    monkeypatch.setattr(both.worker._consumer_memory, "release_cached", observe_release)
+
+    both.push("t-in", "h1", value=7.0)
+    req = _ec_both_request(
+        "r-out",
+        "h1",
+        {"consumer_zmq": peer_addr, "ec_items": [{"transfer_id": "t-out"}]},
+    )
+    both.sched.on_new_request(req)
+    if cached:
+        inbound = _ec_both_request(
+            "r-in", "h1", {"ec_items": [{"transfer_id": "t-in"}]}
+        )
+        both.sched.on_new_request(inbound)
+        assert not both.sched.ensure_cache_available(inbound, 0)
+        both.step()
+        both.sched.update_state_after_alloc(inbound, 0)
+        both.sched.request_finished(inbound)
+        assert both.sched.take_evictable_items() == []
+
+    assert both.sched.ensure_cache_available(req, 0) is cached
+    step_out = SchedulerOutput.make_empty()
+    step_out.ec_connector_metadata = both.meta()
+    with runner_ec.maybe_get_output(step_out) as ec_out:
+        pass
+    assert ec_out is not None
+    both.sched.update_connector_output(ec_out)
+    assert reserve_started.wait(timeout=5)
+
+    # Cancel r-out while the destination reservation is pending.
+    _, items = both.sched.request_finished(req)
+    assert items is not None and items["h1"]["transfer_id"] == "t-out"
+    freed = both.sched.take_evictable_items()
+    drop_meta = both.meta(freed)
+    if cached:
+        assert freed == ["h1"]
+    else:
+        assert drop_meta.dropped == ["h1"]
+    both.load(drop_meta, freed)
+    both.worker.get_finished({req.request_id})
+    assert "h1" not in both.encoder_cache
+
+    # Only the second slot is free; h1's slot must stay leased until t-out settles.
+    assert both.reuse_free_slots() == 1
+
+    allow_reserve.set()
+    assert pushed.wait(timeout=10)
+    assert lease_released.wait(timeout=10)
+
+    ec.load(
+        ECMooncakeConnectorMetadata(
+            loads=[ECMooncakeLoadSpec("h1", NBYTES, SHAPE, "bfloat16", "t-out")]
+        )
+    )
+    assert torch.equal(
+        ec.encoder_cache["h1"], torch.full(SHAPE, 7.0, dtype=torch.bfloat16)
+    )
+
+    # Once settled, the lease is released and both slots can be reclaimed.
+    assert both.reuse_free_slots() == 2
+
+
+class _OverlapCheckingEngine:
+    """Fake Mooncake engine that rejects overlapping registrations."""
+
+    def __init__(self) -> None:
+        self.regions: dict[int, int] = {}
+
+    def initialize(self, hostname, metadata, protocol, device) -> int:
+        return 0
+
+    def get_rpc_port(self) -> int:
+        return 1
+
+    def batch_register_memory(self, addresses, lengths) -> int:
+        pending: list[tuple[int, int]] = []
+        for addr, length in zip(addresses, lengths):
+            end = addr + length
+            for base, size in (*self.regions.items(), *pending):
+                if addr < base + size and base < end:
+                    return -302
+            pending.append((addr, length))
+        for addr, length in pending:
+            self.regions[addr] = length
+        return 0
+
+    def unregister_memory(self, address: int) -> int:
+        return 0 if self.regions.pop(address, None) is not None else -1
+
+    def batch_unregister_memory(self, addresses) -> int:
+        for address in addresses:
+            if self.regions.pop(address, None) is None:
+                return -1
+        return 0
+
+    def batch_transfer_sync_write(self, session, sources, destinations, lengths) -> int:
+        for src, dst, length in zip(sources, destinations, lengths):
+            end = src + length
+            if not any(
+                base <= src < base + size and end <= base + size
+                for base, size in self.regions.items()
+            ):
+                return -1
+            ctypes.memmove(dst, src, length)
+        return 0
+
+
+def test_ec_both_outbound_push_fallback_skips_registered_receive_slot(
+    ec, monkeypatch, request
+):
+    completed_tids: set[str] = set()
+    both_pushed = threading.Event()
+    orig_complete = ec.worker._reservations.complete
+
+    def observe_complete(transfer_id, reservation_id):
+        result = orig_complete(transfer_id, reservation_id)
+        if transfer_id in {"t-out-1", "t-out-2"}:
+            completed_tids.add(transfer_id)
+            if completed_tids == {"t-out-1", "t-out-2"}:
+                both_pushed.set()
+        return result
+
+    monkeypatch.setattr(ec.worker._reservations, "complete", observe_complete)
+    ec.worker._control_port = get_open_port()
+    ec.worker.start_services()
+    peer_addr = f"tcp://127.0.0.1:{ec.worker._control_port}"
+
+    engine = _OverlapCheckingEngine()
+    monkeypatch.setattr(transfer_mod, "TransferEngine", lambda: engine)
+    monkeypatch.setattr(worker_mod, "MooncakeTransfer", transfer_mod.MooncakeTransfer)
+
+    both, runner_ec = _make_ec_both_runner(monkeypatch, request)
+    # Fill the staging slab so _push_batch falls back to acquire_sources().
+    held = both.worker._producer_memory.stage(
+        [
+            torch.zeros(SHAPE, dtype=torch.bfloat16),
+            torch.zeros(SHAPE, dtype=torch.bfloat16),
+        ]
+    )
+    assert held is not None
+    request.addfinalizer(lambda: both.worker._producer_memory.release(held))
+
+    both.push("t-in", "h1", value=7.0)
+    both.encoder_cache["h2"] = torch.full(SHAPE, 11.0, dtype=torch.bfloat16)
+
+    req1 = _ec_both_request(
+        "r-out-1",
+        "h1",
+        {"consumer_zmq": peer_addr, "ec_items": [{"transfer_id": "t-out-1"}]},
+    )
+    req2 = _ec_both_request(
+        "r-out-2",
+        "h2",
+        {"consumer_zmq": peer_addr, "ec_items": [{"transfer_id": "t-out-2"}]},
+    )
+    both.sched.update_state_after_alloc(req2, 0)
+    assert not both.sched.ensure_cache_available(req1, 0)
+
+    step_out = SchedulerOutput.make_empty()
+    step_out.ec_connector_metadata = both.meta()
+    with runner_ec.maybe_get_output(step_out) as ec_out:
+        pass
+    assert ec_out is not None
+    both.sched.update_connector_output(ec_out)
+
+    assert both_pushed.wait(timeout=10)
+    ec.load(
+        ECMooncakeConnectorMetadata(
+            loads=[
+                ECMooncakeLoadSpec("h1", NBYTES, SHAPE, "bfloat16", "t-out-1"),
+                ECMooncakeLoadSpec("h2", NBYTES, SHAPE, "bfloat16", "t-out-2"),
+            ]
+        )
+    )
+    assert torch.equal(
+        ec.encoder_cache["h1"], torch.full(SHAPE, 7.0, dtype=torch.bfloat16)
+    )
+    assert torch.equal(
+        ec.encoder_cache["h2"], torch.full(SHAPE, 11.0, dtype=torch.bfloat16)
+    )
+    assert both.worker._consumer_memory.tensor is not None
+    assert both.worker._consumer_memory.tensor.data_ptr() in engine.regions
+    assert both.worker._transfer._source_registrations == {}

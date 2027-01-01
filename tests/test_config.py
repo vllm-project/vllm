@@ -12,7 +12,7 @@ from dataclasses import MISSING, Field, asdict, dataclass, field
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import patch
 
 import pydantic
@@ -20,8 +20,10 @@ import pytest
 import torch
 from huggingface_hub import ResolvedRevision, constants
 from pydantic import ValidationError
+from transformers import DeepseekV3Config, Gemma2Config
 
 import vllm.config.vllm as vllm_config_module
+from tests.config_utils import create_test_model_config, create_test_vllm_config
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm import LLM
 from vllm.compilation.backends import VllmBackend
@@ -39,6 +41,7 @@ from vllm.config import (
     ModelConfig,
     ObservabilityConfig,
     ParallelConfig,
+    ParallelGroup,
     PoolerConfig,
     SchedulerConfig,
     SpeculativeConfig,
@@ -51,11 +54,13 @@ from vllm.config.compilation import CompilationMode, CUDAGraphMode, PassConfig
 from vllm.config.kernel import IrOpPriorityConfig
 from vllm.config.load import LoadConfig
 from vllm.config.mamba import MambaBackendEnum
+from vllm.config.parallel import GroupParallelConfig
 from vllm.config.profiler import ProfilerConfig
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.speculative import _validate_qwen3_omni_dspark
 from vllm.config.utils import get_field, hash_config, is_runtime_default
 from vllm.config.vllm import OPTIMIZATION_LEVEL_TO_CONFIG, OptimizationLevel
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.sampling_params import BeamSearchParams
@@ -518,6 +523,113 @@ def test_sampling_replay_config(config, message):
     else:
         with pytest.raises(ValueError, match=message):
             VllmConfig._verify_sampling_replay_config(config)
+
+
+class SimpleCPUOffloadConnector(KVConnectorBase_V1):
+    """External connector without ReplaySSM support, named as the built-in one."""
+
+
+class ExternalReplaySSMConnector(KVConnectorBase_V1):
+    @classmethod
+    def supports_replayssm(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        return True
+
+
+def _connector(name: str, **kwargs) -> dict[str, Any]:
+    return {"kv_connector": name, "kv_role": "kv_both", **kwargs}
+
+
+def _external(name: str) -> dict[str, Any]:
+    return _connector(name, kv_connector_module_path=__name__)
+
+
+def _multi(*children: dict[str, Any]) -> dict[str, Any]:
+    return _connector(
+        "MultiConnector", kv_connector_extra_config={"connectors": list(children)}
+    )
+
+
+_MULTI_ERROR = r"not supported by KV connector MultiConnector\.$"
+
+
+@pytest.mark.parametrize(
+    ("connector", "error"),
+    [
+        pytest.param(
+            _connector("SimpleCPUOffloadConnector"), None, id="simple-cpu-offload"
+        ),
+        pytest.param(
+            _connector(
+                "SimpleCPUOffloadConnector",
+                kv_connector_extra_config={"kv_offload_backend": "disk"},
+            ),
+            r"not supported by KV connector SimpleCPUOffloadConnector\.$",
+            id="simple-cpu-offload-disk-backend",
+        ),
+        pytest.param(
+            _connector("NixlConnector"),
+            r"not supported by KV connector NixlConnector\.$",
+            id="nixl-pd",
+        ),
+        pytest.param(
+            _connector("OffloadingConnector"),
+            r"KV connector OffloadingConnector\. .*VLLM_USE_SIMPLE_KV_OFFLOAD=1\.$",
+            id="offloading-connector",
+        ),
+        pytest.param(
+            _multi(_connector("SimpleCPUOffloadConnector")),
+            None,
+            id="multi-simple-cpu-offload",
+        ),
+        pytest.param(_multi(), _MULTI_ERROR, id="multi-empty"),
+        pytest.param(
+            _multi(
+                _connector("NixlConnector"), _connector("SimpleCPUOffloadConnector")
+            ),
+            _MULTI_ERROR,
+            id="multi-nixl-and-simple-cpu-offload",
+        ),
+        pytest.param(
+            _multi(_multi(_connector("SimpleCPUOffloadConnector"))),
+            None,
+            id="nested-multi-simple-cpu-offload",
+        ),
+        pytest.param(
+            _external("SimpleCPUOffloadConnector"),
+            r"not supported by KV connector SimpleCPUOffloadConnector\.$",
+            id="external-unsupported",
+        ),
+        pytest.param(
+            _external("ExternalReplaySSMConnector"), None, id="external-supported"
+        ),
+    ],
+)
+def test_replayssm_validates_kv_connectors(connector, error):
+    """ReplaySSM accepts only KV connectors whose class declares
+    `supports_replayssm`."""
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            use_replayssm=True,
+            enable_prefix_caching=True,
+            replayssm_buffer_len=16,
+        ),
+        num_speculative_tokens=0,
+        model_config=SimpleNamespace(
+            supports_replayssm=True,
+            architecture="NemotronHForCausalLM",
+            dtype=torch.bfloat16,
+        ),
+        mamba_config=SimpleNamespace(
+            backend=MambaBackendEnum.TRITON, enable_stochastic_rounding=False
+        ),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1, use_ubatching=False),
+        kv_transfer_config=KVTransferConfig(**connector),
+    )
+    if error:
+        with pytest.raises(ValueError, match=error):
+            validate_mamba_cached_kernel(config)
+    else:
+        validate_mamba_cached_kernel(config)
 
 
 def test_kda_recoverssm_derivation_is_revalidated():
@@ -1023,6 +1135,7 @@ def test_kv_offloading_does_not_skip_dcp_interleave_validation():
         ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=2,
+            max_dcp_size=2,
             cp_kv_cache_interleave_size=3,
         ),
         scheduler_config=SimpleNamespace(disable_chunked_mm_input=False),
@@ -1054,6 +1167,21 @@ def test_nixl_dcp_check_skipped_for_submodel_config():
     assert submodel_config.model_config.is_submodel_config
     assert submodel_config.model_config.architectures == []
     assert submodel_config.model_config.use_mla is False
+
+
+def test_nixl_accepts_dcp_smaller_than_tp(nixl_kv_transfer_config):
+    """A NIXL side may shard KV over DCP groups smaller than its TP size,
+    replicating it across the groups."""
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=4,
+            decode_context_parallel_size=2,
+            distributed_executor_backend="mp",
+        ),
+        kv_transfer_config=nixl_kv_transfer_config,
+    )
+    assert config.parallel_config.decode_context_parallel_size == 2
 
 
 @pytest.mark.parametrize("connector", ["NixlConnector", "NixlPullConnector"])
@@ -2342,6 +2470,130 @@ def _parallel_config(**kwargs) -> ParallelConfig:
     return ParallelConfig(**kwargs)
 
 
+def _group_config(*, tp=None, pcp=None, dcp=None, model_pcp=1, model_dcp=1):
+    return _parallel_config(
+        tensor_parallel_size=4,
+        prefill_context_parallel_size=model_pcp,
+        decode_context_parallel_size=model_dcp,
+        tensor_parallel_group_sizes=tp or {},
+        prefill_context_parallel_group_sizes=pcp or {},
+        decode_context_parallel_group_sizes=dcp or {},
+    )
+
+
+def test_deprecated_dcp_q_replicate(monkeypatch, tmp_path):
+    """The environment wins, and models that never replicated queries ignore it."""
+
+    def q_sizes(hf_config, replicate=None):
+        path = tmp_path / hf_config.model_type
+        hf_config.save_pretrained(path)
+        config = VllmConfig(
+            model_config=ModelConfig(str(path), skip_tokenizer_init=True),
+            parallel_config=_parallel_config(
+                tensor_parallel_size=4,
+                decode_context_parallel_size=2,
+                dcp_q_replicate=replicate,
+            ),
+        )
+        return config.parallel_config.tensor_parallel_group_sizes
+
+    deepseek = DeepseekV3Config(architectures=["DeepseekV3ForCausalLM"])
+    monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
+    assert q_sizes(deepseek, True) == {"q_proj": 2}
+    monkeypatch.setenv("VLLM_DCP_Q_REPLICATE", "0")
+    assert q_sizes(deepseek, True) == {"q_proj": 4}
+    monkeypatch.setenv("VLLM_DCP_Q_REPLICATE", "1")
+    gemma = Gemma2Config(architectures=["Gemma2ForCausalLM"], num_key_value_heads=1)
+    assert q_sizes(gemma) == {}
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
+@pytest.mark.parametrize(
+    "dcp, groups, shard_q, expected",
+    [
+        (1, {}, {}, {"attention": 4}),
+        (4, {}, {}, {"attention": 4}),
+        (2, {}, {}, {}),
+        # The deprecated settings only fill in the sizes that are unset.
+        (1, {}, {"mode": "fuse_sp"}, {"attention": 4, "q_proj": 4}),
+        (1, {"attention": 2}, {"mode": "fuse_sp"}, {"attention": 2}),
+        (1, {}, {"mode": "fuse_sp", "enabled": False}, {}),
+    ],
+)
+def test_shardq_group_defaults(dcp, groups, shard_q, expected):
+    config = VllmConfig(
+        model_config=ModelConfig(
+            hf_overrides={
+                "architectures": ["DeepseekV32ForCausalLM"],
+                "num_key_value_heads": 1,
+                "num_experts": 8,
+                "index_topk": 2048,
+            }
+        ),
+        parallel_config=_parallel_config(
+            tensor_parallel_size=4,
+            data_parallel_size=2,
+            enable_expert_parallel=True,
+            all2all_backend="allgather_reducescatter",
+            decode_context_parallel_size=dcp,
+            prefill_context_parallel_group_sizes=groups,
+        ),
+        attention_config=AttentionConfig(
+            sparse_mla_shard_q=shard_q.get("enabled"),
+            sparse_mla_shard_q_mode=shard_q.get("mode"),
+        ),
+    )
+    assert config.parallel_config.prefill_context_parallel_group_sizes == expected
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
+@pytest.mark.parametrize(
+    "sizes",
+    [{"pcp": {"q_proj": 2}}, {"pcp": {"q_proj": 4}, "dcp": {"indexer": 4}}],
+    ids=["not equal to tp", "with dcp"],
+)
+def test_unsupported_q_proj_pcp_fails(sizes):
+    with pytest.raises(ValueError, match="-pcp.q_proj requires"):
+        create_test_vllm_config(parallel_config=_group_config(**sizes))
+
+
+@pytest.mark.parametrize(
+    "sizes, group, expected",
+    [
+        ({"model_dcp": 4}, "attention", (1, 1, 4)),
+        ({"tp": {"q_proj": 2}, "model_dcp": 2}, "q_proj", (2, 1, 2)),
+        ({"tp": {"q_proj": 2}, "model_dcp": 2}, "indexer", (2, 1, 2)),
+        ({"dcp": {"indexer": 4}}, "indexer", (4, 1, 4)),
+        ({"dcp": {"attention": 4, "attention.indexer": 1}}, "indexer", (1, 1, 1)),
+        ({"pcp": {"attention": 4}}, "attention", (1, 4, 1)),
+        ({"tp": {"attention": 2}}, "attention", (2, 2, 1)),
+        ({"tp": {"attention": 1}, "pcp": {"q_proj": 4}}, "attention", (1, 4, 1)),
+        ({"pcp": {"attention": 4}}, "indexer", (1, 1, 1)),
+    ],
+)
+def test_parallel_group_sizes_override_model_wide_sizes(sizes, group, expected):
+    config = _group_config(**sizes)
+    assert config.for_group(ParallelGroup(group)) == GroupParallelConfig(*expected)
+    assert config.world_size == 4
+
+
+@pytest.mark.parametrize(
+    ("sizes", "error"),
+    [
+        ({"tp": {"q_proj": 3}}, "tp.q_proj=3"),
+        ({"tp": {"q_proj": 2}, "model_pcp": 2, "model_dcp": 2}, "tp.q_proj=2"),
+        ({"dcp": {"indexer": 4}, "model_dcp": 2}, "same DCP size"),
+        ({"dcp": {"indexer": 3}}, "divisible"),
+        ({"pcp": {"attention": 3}}, "pcp.attention=3 must divide tp=4"),
+        ({"pcp": {"attention": 4}, "model_pcp": 2}, "requires pcp=1"),
+        ({"tp": {"attention": 1}, "pcp": {"attention": 2}}, "must equal tp"),
+    ],
+)
+def test_parallel_group_sizes_validation(sizes, error):
+    with pytest.raises(ValueError, match=error):
+        _group_config(**sizes)
+
+
 @pytest.fixture
 def one_sided_capable_host(monkeypatch):
     """A GB200 host with FlashInfer present, i.e. everything but the EP group."""
@@ -2797,6 +3049,35 @@ def test_one_sided_all2all_default_yields_to_moe_ep_backend(hgx_host):
     config = _one_full_ep_node_config(
         kernel_config=KernelConfig(moe_backend="flashinfer_moe_ep_cutedsl")
     )
+    assert config.parallel_config.all2all_backend == "passthrough"
+
+
+def test_draft_moe_backend_leaving_moe_ep_uses_allgather_reducescatter(hgx_host):
+    """A draft on a regular MoE backend cannot use the MoE-EP target's
+    `passthrough`, so it gets AG/RS while the target keeps `passthrough`."""
+    model_config = ModelConfig(_MOE_MODEL)
+    parallel_config = _parallel_config(
+        enable_expert_parallel=True, data_parallel_size=8, data_parallel_size_local=8
+    )
+    speculative_config = SpeculativeConfig(
+        method="draft_model",
+        model=_MOE_MODEL,
+        num_speculative_tokens=1,
+        moe_backend="triton",
+        target_model_config=model_config,
+        target_parallel_config=parallel_config,
+    )
+    config = VllmConfig(
+        model_config=model_config,
+        parallel_config=parallel_config,
+        kernel_config=KernelConfig(moe_backend="flashinfer_moe_ep_cutedsl"),
+        speculative_config=speculative_config,
+    )
+
+    draft_config = speculative_config.apply_draft_overrides(config)
+
+    assert draft_config.kernel_config.moe_backend == "triton"
+    assert draft_config.parallel_config.all2all_backend == "allgather_reducescatter"
     assert config.parallel_config.all2all_backend == "passthrough"
 
 
@@ -4296,6 +4577,20 @@ def test_draft_runner(model_id, expected_runner_type, expected_convert_type):
     assert config.convert_type == expected_convert_type
 
 
+@pytest.mark.parametrize("runner", ["generate", "draft"])
+@pytest.mark.parametrize("convert", ["embed", "classify"])
+def test_convert_requires_pooling_runner(runner, convert):
+    """A non-`none` --convert must be rejected early when the runner is not
+    pooling, so pooler_config cannot be left unresolved until model loading."""
+    with pytest.raises(ValueError, match="requires `--runner pooling`"):
+        ModelConfig(
+            "Qwen/Qwen2.5-0.5B-Instruct",
+            runner=runner,
+            convert=convert,
+            pooler_config=PoolerConfig(),
+        )
+
+
 MODEL_IDS_EXPECTED = [
     ("Qwen/Qwen1.5-7B", 32768),
     ("mistralai/Mistral-7B-v0.1", 4096),
@@ -4755,6 +5050,39 @@ def test_generation_config_loading():
 
     assert model_config.get_diff_sampling_param() == override_generation_config
 
+    # `default_max_new_tokens` is the default, not the `max_new_tokens` cap.
+    model_config = ModelConfig(
+        model_id,
+        generation_config="vllm",
+        override_generation_config={
+            "default_max_new_tokens": 8,
+            "max_new_tokens": 64,
+        },
+    )
+    assert model_config.get_diff_sampling_param() == {"max_tokens": 8}
+
+
+@pytest.mark.parametrize(
+    "generation_config, value", [("vllm", 0), ("vllm", "8"), ("/a/folder", 8)]
+)
+def test_default_max_new_tokens_rejected(generation_config, value):
+    with pytest.raises(ValidationError, match="default_max_new_tokens"):
+        ModelConfig(
+            "Qwen/Qwen2.5-1.5B-Instruct",
+            generation_config=generation_config,
+            override_generation_config={"default_max_new_tokens": value},
+        )
+
+
+def test_override_generation_config_warns_on_unsupported_keys():
+    with patch("vllm.config.model.logger.warning_once") as warning:
+        ModelConfig(
+            "Qwen/Qwen2.5-1.5B-Instruct",
+            generation_config="vllm",
+            override_generation_config={"temperature": 0.5, "default_max_tokens": 8},
+        )
+    assert "default_max_tokens" in [c.args[1] for c in warning.mock_calls]
+
 
 @pytest.mark.parametrize(
     "pt_load_map_location",
@@ -4912,6 +5240,142 @@ def test_get_and_verify_max_len_already_scaled(rope_type, factor, expected_max_l
     )
 
     assert actual_max_len == expected_max_len
+
+
+def test_get_and_verify_max_len_allow_long_max_model_len(
+    caplog_vllm, disable_log_dedup
+):
+    """`_get_and_verify_max_len` rejects lengths past the model limit unless
+    `allow_long_max_model_len=True`."""
+    from transformers import PreTrainedConfig
+
+    from vllm.config.model import _get_and_verify_max_len
+    from vllm.transformers_utils.model_arch_config_convertor import (
+        ModelArchConfigConvertorBase,
+    )
+
+    hf_config = PreTrainedConfig(max_position_embeddings=2048)
+    model_arch_config = ModelArchConfigConvertorBase(hf_config, hf_config).convert()
+
+    with pytest.raises(ValueError, match="--allow-long-max-model-len"):
+        _get_and_verify_max_len(
+            hf_config=hf_config,
+            model_arch_config=model_arch_config,
+            tokenizer_config=None,
+            max_model_len=4096,
+            disable_sliding_window=False,
+            sliding_window=None,
+        )
+
+    actual_max_len = _get_and_verify_max_len(
+        hf_config=hf_config,
+        model_arch_config=model_arch_config,
+        tokenizer_config=None,
+        max_model_len=4096,
+        disable_sliding_window=False,
+        sliding_window=None,
+        allow_long_max_model_len=True,
+    )
+    assert actual_max_len == 4096
+    assert any("--allow-long-max-model-len" in msg for msg in caplog_vllm.messages)
+
+
+def test_model_config_allow_long_max_model_len(
+    monkeypatch: pytest.MonkeyPatch, caplog_vllm, disable_log_dedup
+):
+    """`ModelConfig.allow_long_max_model_len` overrides derived max_model_len,
+    keeps `VLLM_ALLOW_LONG_MAX_MODEL_LEN` as a deprecated fallback, and lets
+    the explicit flag win over `VLLM_ALLOW_LONG_MAX_MODEL_LEN=0`."""
+    monkeypatch.delenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", raising=False)
+
+    with pytest.raises(ValueError, match="--allow-long-max-model-len"):
+        create_test_model_config(max_model_len=4096)
+
+    # Explicit config field succeeds without emitting an env deprecation warning.
+    caplog_vllm.clear()
+    config = create_test_model_config(max_model_len=4096, allow_long_max_model_len=True)
+    assert config.max_model_len == 4096
+    assert config.allow_long_max_model_len is True
+    assert not any(
+        "VLLM_ALLOW_LONG_MAX_MODEL_LEN" in msg for msg in caplog_vllm.messages
+    )
+
+    # Deprecated env var fallback still works and emits a deprecation warning.
+    caplog_vllm.clear()
+    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
+    env_config = create_test_model_config(max_model_len=4096)
+    assert env_config.max_model_len == 4096
+    assert env_config.allow_long_max_model_len is True
+    assert any(
+        "VLLM_ALLOW_LONG_MAX_MODEL_LEN" in msg
+        and "v0.38.0" in msg
+        and "--allow-long-max-model-len" in msg
+        for msg in caplog_vllm.messages
+    )
+
+    # Explicit flag wins over deprecated env var set to 0.
+    monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "0")
+    override_config = create_test_model_config(
+        max_model_len=4096, allow_long_max_model_len=True
+    )
+    assert override_config.max_model_len == 4096
+    assert override_config.allow_long_max_model_len is True
+
+
+def test_engine_args_allow_long_max_model_len_cli(monkeypatch: pytest.MonkeyPatch):
+    """`--allow-long-max-model-len` parses via EngineArgs and reaches ModelConfig."""
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    monkeypatch.delenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", raising=False)
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+
+    assert parser.parse_args([]).allow_long_max_model_len is False
+    assert (
+        parser.parse_args(["--allow-long-max-model-len"]).allow_long_max_model_len
+        is True
+    )
+    assert (
+        parser.parse_args(["--no-allow-long-max-model-len"]).allow_long_max_model_len
+        is False
+    )
+
+    base_model = create_test_model_config().model
+    args = parser.parse_args(
+        [
+            "--model",
+            base_model,
+            "--max-model-len",
+            "4096",
+            "--allow-long-max-model-len",
+            "--skip-tokenizer-init",
+        ]
+    )
+    model_config = EngineArgs.from_cli_args(args).create_model_config()
+    assert model_config.allow_long_max_model_len is True
+    assert model_config.max_model_len == 4096
+
+
+def test_speculative_draft_inherits_allow_long_max_model_len(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Speculative draft ModelConfig inherits `allow_long_max_model_len` from
+    the target ModelConfig so extended draft lengths work without the env var."""
+    monkeypatch.delenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", raising=False)
+
+    target_config = create_test_model_config(
+        max_model_len=4096, allow_long_max_model_len=True
+    )
+    spec_config = SpeculativeConfig(
+        target_model_config=target_config,
+        target_parallel_config=ParallelConfig(),
+        model=target_config.model,
+        method="draft_model",
+        num_speculative_tokens=3,
+        max_model_len=4096,
+    )
+    assert spec_config.draft_model_config.allow_long_max_model_len is True
+    assert spec_config.draft_model_config.max_model_len == 4096
 
 
 class MockConfig:
@@ -5384,6 +5848,7 @@ def test_validate_mamba_align_subblock_prefill():
         model_config=SimpleNamespace(is_hybrid=True),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=1,
+            max_dcp_size=1,
         ),
         scheduler_config=SimpleNamespace(
             max_num_batched_tokens=8192,
@@ -5658,6 +6123,8 @@ def test_fusion_pass_op_priority():
     [
         ("deepep_v2", False, True),
         ("deepep_v2", True, False),
+        ("mooncake_ep_v2", False, True),
+        ("mooncake_ep_v2", True, False),
         ("deepep_low_latency", False, False),
     ],
 )

@@ -95,6 +95,8 @@ class KimiK3IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> DeepseekV32IndexerMetadata:
+        # The runner refreshes this buffer in place before each draft step.
+        self.input_slot_mapping = common_attn_metadata.slot_mapping
         slot_mapping = get_compressed_slot_mapping(
             common_attn_metadata.num_actual_tokens,
             common_attn_metadata.slot_mapping,
@@ -124,6 +126,28 @@ class KimiK3IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
                 self.cp_kv_cache_interleave_size,
             )
         return metadata
+
+    def update_draft_decode_metadata(
+        self,
+        metadata: DeepseekV32IndexerMetadata,
+    ) -> None:
+        super().update_draft_decode_metadata(metadata)
+        if metadata.decode is None or metadata.num_decode_tokens == 0:
+            return
+        n = metadata.num_decode_tokens
+        assert metadata.block_table is not None
+        get_compressed_slot_mapping(
+            n,
+            self.input_slot_mapping[:n],
+            self.arange_buffer[: n + 1],
+            metadata.seq_lens[:n],
+            metadata.block_table[:n],
+            self.kv_cache_spec.block_size,
+            compress_ratio=1,
+            out=metadata.slot_mapping[:n],
+            dcp_world_size=self.dcp_world_size,
+            cp_interleave=self.cp_kv_cache_interleave_size,
+        )
 
 
 class KimiK3IndexerBackend(DeepseekV32IndexerBackend):

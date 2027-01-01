@@ -58,6 +58,7 @@ from vllm.model_executor.models.utils import (
 from .model import (
     NemotronShortcutMoEAttentionLayer,
     ShortcutMoEAttentionLayer,
+    _supports_expert_overlap,
     load_nemotron_shortcut_weights,
 )
 from .sdsa import SdsaAttention, SdsaBuffers, SdsaConfig, allocate_sdsa_buffers
@@ -183,6 +184,9 @@ class NemotronShortcutMultiTokenPredictor(nn.Module):
                 for i in range(num_blocks)
             }
         )
+        self._mask_unread = num_blocks == 1 and _supports_expert_overlap(
+            vllm_config.parallel_config, draft_mask=True
+        )
         self._sparse_attentions = [
             module
             for module in self.layers.modules()
@@ -193,6 +197,11 @@ class NemotronShortcutMultiTokenPredictor(nn.Module):
                 raise ValueError("Nemotron Shortcut MTP index sharing requires SDSA")
             for attention in self._sparse_attentions:
                 attention.enable_mtp_index_sharing()
+
+    def set_prefill_rows(self, rows: torch.Tensor) -> None:
+        if self._mask_unread and self._sparse_attentions:
+            name = self._sparse_attentions[0].core.layer_name
+            self.layers["0"].block.moe.draft_prefill = (name, rows)
 
     def set_skip_topk(self, skip: bool) -> None:
         for attention in self._sparse_attentions:

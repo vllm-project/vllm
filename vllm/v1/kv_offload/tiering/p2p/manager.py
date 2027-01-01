@@ -8,6 +8,7 @@ Owns transports and a single bidirectional P2PSession per remote peer.
 from __future__ import annotations
 
 import contextlib
+import sys
 import time
 import uuid
 from collections.abc import Iterable, Sequence
@@ -18,6 +19,7 @@ from typing_extensions import override
 
 import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.v1.core.kv_cache_utils import get_none_hash_seed
 from vllm.v1.kv_offload.base import (
     LookupResult,
@@ -25,6 +27,7 @@ from vllm.v1.kv_offload.base import (
     OffloadPolicy,
     ReqContext,
     ScheduleEndContext,
+    StoreTrigger,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.file_mapper import FileMapper
@@ -38,7 +41,11 @@ from vllm.v1.kv_offload.tiering.deferred_setup import DeferredPrimaryRegionSetup
 from vllm.v1.kv_offload.tiering.p2p.control import ControlTransport, ZmqTransport
 from vllm.v1.kv_offload.tiering.p2p.data import DataTransport, NixlTransport
 from vllm.v1.kv_offload.tiering.p2p.session import P2PSession
-from vllm.v1.kv_offload.tiering.p2p.session.protocol import TYPE_KEY, DisconnectMsg
+from vllm.v1.kv_offload.tiering.p2p.session.protocol import (
+    TYPE_KEY,
+    ConnectMsg,
+    DisconnectMsg,
+)
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 if TYPE_CHECKING:
@@ -295,8 +302,8 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 otherwise it falls back to a UCX-only agent with
                 `num_threads` threads.
             num_threads: NIXL agent worker threads for the UCX-only
-                branch. Ignored when `backends` contains a non-UCX
-                entry.
+                branch. Must be a positive integer; unused when
+                `backends` contains a non-UCX entry.
             ucx_backend_params: Extra init params for the UCX backend,
                 mirroring NixlConnector's `ucx_backend_params` (e.g.
                 `{"ucx_error_handling_mode": "none"}`). UCX-only branch:
@@ -320,7 +327,9 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
 
         Raises:
             ValueError: If `unbound_store_timeout_s` is not a positive
-                number, or anything convertible to one.
+                finite number, if `port` is not an integer in 1-65535,
+                before or after the `data_parallel_index` offset, or if
+                `num_threads` is not a positive integer.
 
         """
         backpressure_detector = kwargs.pop("backpressure_detector", None)
@@ -343,26 +352,38 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             tier_type,
             access_mode=access_mode,
         )
-        try:
-            timeout_s = float(unbound_store_timeout_s)
-        except (TypeError, ValueError):
-            timeout_s = float("nan")
-        if not timeout_s > 0:
+        if self.access_mode.can_write and any(
+            t is not StoreTrigger.ON_COMPUTE for t in offloading_spec.store_triggers
+        ):
             raise ValueError(
-                f"unbound_store_timeout_s must be a positive number, got "
+                "A writable P2P secondary tier only supports "
+                "store_trigger='on_compute'; set 'access_mode': 'read' on the "
+                "p2p tier or use store_trigger='on_compute'."
+            )
+        # bool is an int subclass; reject non-numeric values (including quoted numbers).
+        if (
+            isinstance(unbound_store_timeout_s, bool)
+            or not isinstance(unbound_store_timeout_s, (int, float))
+            or not (0 < unbound_store_timeout_s <= sys.float_info.max)
+        ):
+            raise ValueError(
+                f"unbound_store_timeout_s must be a positive finite number, got "
                 f"{unbound_store_timeout_s!r}"
             )
-        self._unbound_store_timeout_s = timeout_s
+        self._unbound_store_timeout_s = float(unbound_store_timeout_s)
 
         # Block hashes chain from NONE_HASH (see v1/core/kv_cache_utils.py).
-        # Peers whose seeds differ compute different hashes for identical
-        # content, so lookups silently miss and no KV crosses the wire. The
-        # seed is advertised and verified against each peer during the
-        # handshake, so a mismatch is rejected loudly instead of degrading
-        # silently. Resolved lazily in _get_hash_seed: this tier is built
-        # before init_none_hash runs, and a non-cryptographic hash algorithm
-        # seeds NONE_HASH randomly, so the value is only known afterwards.
+        # Peers whose algorithms or seeds differ compute different hashes for
+        # identical content, so lookups silently miss and no KV crosses the
+        # wire. The seed and the hash of a reference block are advertised and
+        # verified against each peer during the handshake, so a mismatch is
+        # rejected loudly instead of degrading silently. The seed is resolved
+        # lazily in _get_hash_seed: this tier is built before init_none_hash
+        # runs, and a non-cryptographic hash algorithm seeds NONE_HASH
+        # randomly, so the value is only known afterwards.
         self._hash_seed: str | None = None
+        hash_fn = get_hash_fn_by_name(offloading_spec.config.cache.hash_algo)
+        self._reference_hash = hash_fn(ConnectMsg.REFERENCE_BLOCK)
         if host is None:
             host = envs.VLLM_P2P_SIDE_CHANNEL_HOST
         if port is None:
@@ -371,7 +392,19 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         # data-parallel index so replicas on a host don't collide (mirrors
         # NIXL). For DP=1 the index is 0, leaving the base port unchanged.
         dp_index = offloading_spec.config.parallel.data_parallel_index
-        port = int(port) + dp_index
+        # bool is an int subclass, so compare the exact type.
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError(f"port must be an integer in 1-65535, got {port!r}")
+        if not 1 <= port + dp_index <= 65535:
+            raise ValueError(
+                "port + data_parallel_index must be in 1-65535, got "
+                f"{port} + {dp_index}"
+            )
+        if type(num_threads) is not int or num_threads <= 0:
+            raise ValueError(
+                f"num_threads must be a positive integer, got {num_threads!r}"
+            )
+        port += dp_index
         # Two decoupled identities:
         #   _local_id (``host:port``): the ZMQ control identity that peers
         #     dial back, used verbatim (the socket binds this host/port and
@@ -400,7 +433,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                     self._primary_kv_view,
                     config_fields=config_fields,
                     backends=backends,
-                    num_threads=int(num_threads),
+                    num_threads=num_threads,
                     ucx_backend_params=ucx_backend_params,
                 )
             except Exception:
@@ -952,6 +985,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 transport=self._data,
                 local_block_len=self._data.block_len,
                 local_hash_seed=self._get_hash_seed(),
+                local_reference_hash=self._reference_hash,
                 conn=conn,
             )
         except Exception:
@@ -1022,6 +1056,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                     transport=self._data,
                     local_block_len=self._data.block_len,
                     local_hash_seed=self._get_hash_seed(),
+                    local_reference_hash=self._reference_hash,
                     conn=conn,
                 )
                 logger.info(
@@ -1061,8 +1096,10 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             for job_id in close_result.failed_jobs:
                 self._load_job_to_req_id.pop(job_id, None)
                 self._finished_jobs.append(JobResult(job_id=job_id, success=False))
-            for job_id in close_result.failed_stores:
-                self._finished_jobs.append(JobResult(job_id=job_id, success=False))
+            for sr in close_result.stores:
+                self._finished_jobs.append(
+                    JobResult(job_id=sr.job_id, success=sr.success)
+                )
             self._retain(pid, close_result.retained)
             # Fail every live client-side request bound to the dead session so
             # lookup()/submit_load() return MISS/failed instead of retrying or
@@ -1294,8 +1331,10 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             for job_id in close_result.failed_jobs:
                 self._load_job_to_req_id.pop(job_id, None)
                 self._finished_jobs.append(JobResult(job_id=job_id, success=False))
-            for job_id in close_result.failed_stores:
-                self._finished_jobs.append(JobResult(job_id=job_id, success=False))
+            for sr in close_result.stores:
+                self._finished_jobs.append(
+                    JobResult(job_id=sr.job_id, success=sr.success)
+                )
             self._retain(pid, close_result.retained)
             self._fail_requests_for_session(session)
             self._failed_serve_ctxs.extend(close_result.failed_serves)
@@ -1345,10 +1384,15 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                     JobResult(
                         job_id=lr.job_id,
                         success=lr.success,
+                        successful_keys=lr.successful_keys,
                         deferred_release=lr.deferred_release,
                     )
                 )
-                if not lr.success and not lr.request_finished:
+                if (
+                    not lr.success
+                    and not lr.successful_keys
+                    and not lr.request_finished
+                ):
                     if owner_req_id is not None:
                         if owner_req_id in self._fetching:
                             self._failed_req_ids.add(owner_req_id)
@@ -1459,7 +1503,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         _SHUTDOWN_DRAIN_TIMEOUT_S elapses: the engine is exiting, and a
         wedged peer must not hang shutdown.
         """
-        ids = [tid for s in self._sessions.values() for tid in s._server._inflight]
+        ids = [tid for s in self._sessions.values() for tid in s.inflight_transfer_ids]
         ids.extend(self._retained)
         if not ids:
             return

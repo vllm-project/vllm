@@ -231,10 +231,11 @@ def _reference(reference, activation, x, ids, weights, expert_map, lora=None):
 
 
 def _run(experts, layer, activation, x, ids, weights, expert_map):
+    _, _, n, k, _ = experts.moe_problem_size(x, layer.w13_weight, layer.w2_weight, ids)
     workspace13_shape, workspace2_shape, _ = experts.workspace_shapes(
         M=T,
-        N=N,
-        K=K,
+        N=n,
+        K=k,
         topk=TOPK,
         global_num_experts=E,
         local_num_experts=layer.local_num_experts,
