@@ -36,15 +36,10 @@ from vllm.renderers import BaseRenderer
 from vllm.tasks import SupportedTask
 from vllm.tracing import instrument
 from vllm.utils.async_utils import in_loop
-from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.utils.network_utils import (
     close_sockets,
     get_open_zmq_inproc_path,
     make_zmq_socket,
-)
-from vllm.v1.core.kv_cache_utils import (
-    BlockHash,
-    get_request_block_hasher,
 )
 from vllm.v1.engine import (
     EEP_NOTIFICATION_CALL_ID,
@@ -58,7 +53,6 @@ from vllm.v1.engine import (
     EngineHealthState,
     KVCacheGroupMetadata,
     PauseMode,
-    PrefixHashConfig,
     ReconfigureDistributedRequest,
     ReconfigureRankType,
     UtilityOutput,
@@ -92,73 +86,14 @@ _R = TypeVar("_R")  # Return type for collective_rpc
 EngineIdentity = bytes
 
 
-class _FrontendHashView:
-    """Lightweight Request-compatible view over EngineCoreRequest for frontend
-    prompt block hashing."""
-
-    __slots__ = (
-        "block_hashes",
-        "num_tokens",
-        "mm_features",
-        "_all_token_ids",
-        "all_token_ids",
-        "lora_request",
-        "cache_salt",
-        "prompt_embeds",
-        "_prompt_embeds_per_block_hashes",
-    )
-
-    def __init__(self, request: EngineCoreRequest) -> None:
-        token_ids = request.prompt_token_ids
-        assert token_ids is not None
-        if not isinstance(token_ids, list):
-            token_ids = token_ids.tolist()
-        if request.prompt_is_token_ids is not None:
-            # Match Request.__init__: zero out positions backed by prompt_embeds.
-            token_ids = [
-                t if is_tok else 0
-                for t, is_tok in zip(token_ids, request.prompt_is_token_ids)
-            ]
-        self.block_hashes: list[BlockHash] = []
-        self.num_tokens = len(token_ids)
-        self.mm_features = request.mm_features or []
-        self._all_token_ids = token_ids
-        self.all_token_ids = token_ids
-        self.lora_request = request.lora_request
-        self.cache_salt = request.cache_salt
-        self.prompt_embeds = request.prompt_embeds
-        self._prompt_embeds_per_block_hashes: dict[tuple[int, int], bytes] = {}
-
-
-def _build_prompt_block_hasher(
-    cfg: PrefixHashConfig,
-) -> Callable[[Any], list[BlockHash]]:
-    hash_fn = get_hash_fn_by_name(cfg.hash_algo)
-    return get_request_block_hasher(
-        cfg.hash_block_size,
-        hash_fn,
-        cfg.num_lookahead_tokens,
-        none_hash=BlockHash(cfg.none_hash),
-    )
-
-
-def _with_packed_prompt(
-    request: EngineCoreRequest,
-    block_hashes: list[BlockHash] | None = None,
-) -> EngineCoreRequest:
+def _with_packed_prompt(request: EngineCoreRequest) -> EngineCoreRequest:
     """Copy of request with its prompt token ids as an int32 ndarray, which is
     sent out of band when long and decoded by the engine without a Python int
     per token. The frontend keeps the original."""
-    updates: dict[str, Any] = {}
-    if isinstance(request.prompt_token_ids, list):
-        updates["prompt_token_ids"] = np.frombuffer(
-            array("i", request.prompt_token_ids), dtype=np.int32
-        )
-    if block_hashes is not None:
-        updates["block_hashes"] = block_hashes
-    if not updates:
+    if not isinstance(request.prompt_token_ids, list):
         return request
-    return msgspec.structs.replace(request, **updates)
+    packed = np.frombuffer(array("i", request.prompt_token_ids), dtype=np.int32)
+    return msgspec.structs.replace(request, prompt_token_ids=packed)
 
 
 class EngineCoreClient(ABC):
@@ -760,10 +695,6 @@ class MPClient(EngineCoreClient):
         self._effective_attention_block_sizes: set[int | None] = set()
         self._kv_event_sources: dict[int, KVEventsConfig] = {}
         self._kv_cache_groups: list[KVCacheGroupMetadata] = []
-        self._prefix_hash_config: PrefixHashConfig | None = None
-        self._prompt_block_hasher: Callable[[Any], list[BlockHash]] | None = None
-        self._prefix_hash_configs: dict[int, PrefixHashConfig] = {}
-        self._prompt_block_hashers: dict[int, Callable[[Any], list[BlockHash]]] = {}
 
         # ZMQ setup.
         sync_ctx = zmq.Context(io_threads=2)
@@ -1074,16 +1005,6 @@ class MPClient(EngineCoreClient):
             else:
                 parallel_config._coord_store_port = response.coord_store_port
 
-        if response.prefix_hash_config is not None:
-            hasher = _build_prompt_block_hasher(response.prefix_hash_config)
-            self._prefix_hash_configs[response.data_parallel_rank] = (
-                response.prefix_hash_config
-            )
-            self._prompt_block_hashers[response.data_parallel_rank] = hasher
-            if self._prefix_hash_config is None:
-                self._prefix_hash_config = response.prefix_hash_config
-                self._prompt_block_hasher = hasher
-
         for attribute in (
             "coordinator_input_address",
             "coordinator_output_address",
@@ -1098,27 +1019,6 @@ class MPClient(EngineCoreClient):
 
     def get_kv_event_sources(self) -> dict[int, KVEventsConfig]:
         return dict(self._kv_event_sources)
-
-    def _prepare_add_request(
-        self,
-        request: EngineCoreRequest,
-        engine: EngineIdentity | None = None,
-    ) -> EngineCoreRequest:
-        """Compute prompt block hashes in the frontend when prefix hashing is
-        configured and pack prompt token ids for transport."""
-        block_hashes: list[BlockHash] | None = None
-        hashers = getattr(self, "_prompt_block_hashers", None)
-        if engine is not None and hashers:
-            hasher = hashers.get(int.from_bytes(engine, "little"))
-        else:
-            hasher = self._prompt_block_hasher
-        if (
-            hasher is not None
-            and request.block_hashes is None
-            and request.prompt_token_ids is not None
-        ):
-            block_hashes = hasher(_FrontendHashView(request))
-        return _with_packed_prompt(request, block_hashes=block_hashes)
 
 
 def _process_utility_output(
@@ -1253,7 +1153,7 @@ class SyncMPClient(MPClient):
     def add_request(self, request: EngineCoreRequest) -> None:
         if self.is_dp:
             self.engines_running = True
-        self._send_input(EngineCoreRequestType.ADD, self._prepare_add_request(request))
+        self._send_input(EngineCoreRequestType.ADD, _with_packed_prompt(request))
 
     def abort_requests(self, request_ids: list[str]) -> None:
         if request_ids and not self.resources.engine_dead:
@@ -1539,9 +1439,7 @@ class AsyncMPClient(MPClient):
 
     async def add_request_async(self, request: EngineCoreRequest) -> None:
         request.client_index = self.client_index
-        await self._send_input(
-            EngineCoreRequestType.ADD, self._prepare_add_request(request)
-        )
+        await self._send_input(EngineCoreRequestType.ADD, _with_packed_prompt(request))
         self._ensure_output_queue_task()
 
     async def abort_requests_async(self, request_ids: list[str]) -> None:
@@ -1903,7 +1801,7 @@ class DPAsyncMPClient(AsyncMPClient):
 
         # The engine that receives it wakes the other ranks if they are idle.
         chosen_engine = self.get_core_engine_for_request(request)
-        request = self._prepare_add_request(request, engine=chosen_engine)
+        request = _with_packed_prompt(request)
         await self._send_input(EngineCoreRequestType.ADD, request, chosen_engine)
 
         self._ensure_output_queue_task()
