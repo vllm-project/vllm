@@ -15,6 +15,7 @@ import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
 from flydsl._mlir.dialects import llvm
+from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import math as fmath
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T, as_ir_value
@@ -48,9 +49,17 @@ def uniform_f32(value):
     return uniform(fx.Float32(value).bitcast(fx.Int32)).bitcast(fx.Float32)
 
 
-def spin_pause() -> None:
-    """Keep tagged-mailbox polling loads inside the retry loop."""
-    llvm.InlineAsmOp(None, [], "s_nop 0", "", has_side_effects=True)
+def traced(fn):
+    """Apply flydsl's AST rewriting to a helper, so its `while` / `if` over
+    traced values lower to scf ops. Kernels rewrite only their own body."""
+    return ASTRewriter.transform(fn)
+
+
+def spin_pause(sleep: int = 0) -> None:
+    """Keep tagged-mailbox polling loads inside the retry loop; with `sleep` the
+    wave first sleeps about 64 * sleep clocks."""
+    asm = f"s_sleep {sleep}" if sleep else "s_nop 0"
+    llvm.InlineAsmOp(None, [], asm, "", has_side_effects=True)
 
 
 def read_lane_i32(value, lane):

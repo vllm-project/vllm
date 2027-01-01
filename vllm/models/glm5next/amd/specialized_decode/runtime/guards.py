@@ -34,6 +34,13 @@ def model_refusals(backbone: nn.Module) -> list[str]:
             reasons.append(f"layer {idx}: needs the attention's o_proj")
         if is_dsa(layer) and getattr(layer.self_attn, "indexer", None) is None:
             reasons.append(f"layer {idx}: sparse attention without its indexer")
+        if is_dsa(layer) and layer.self_attn.mla_attn.mla_attn.use_shardq:
+            reasons.append(f"layer {idx}: ShardQ prefill (set -pcp.attention 1)")
+        if is_dsa(layer):
+            kv = layer.self_attn.mla_attn.mla_attn.kv_cache_dtype
+            if kv not in arch.kv_dtypes:
+                kinds = " or ".join(arch.kv_dtypes)
+                reasons.append(f"layer {idx}: {kv} KV cache (needs {kinds})")
         if is_dsa(layer) and not arch.fp8_projections:
             fp8 = fp8_projections(layer)
             if fp8:

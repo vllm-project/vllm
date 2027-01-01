@@ -5,12 +5,13 @@ arch, the per-step plan, cache binding and the fail-stop. The layer builders are
 kit's fakes."""
 
 import sys
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from vllm.config.compilation import CUDAGraphMode
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.models.glm5next.amd.specialized_decode.runtime import (
@@ -85,6 +86,33 @@ def test_refusals_read_a_real_vllm_config():
     assert any("capture sizes [3]" in r for r in _reasons(cfg)), _reasons(cfg)
 
 
+def test_dcp_of_the_indexer_alone_is_refused():
+    """`-dcp.indexer` shards the indexer's caches; the model-wide size stays 1."""
+    from vllm.config import ParallelConfig
+
+    parallel = ParallelConfig(
+        tensor_parallel_size=4, decode_context_parallel_group_sizes={"indexer": 4}
+    )
+    assert parallel.decode_context_parallel_size == 1
+    cfg = kit.make_vllm_config(parallel_config=parallel)
+    dcp = [r for r in _reasons(cfg) if "decode context" in r]
+    assert dcp == ["decode context parallel of the indexer group (-dcp.indexer 4)"]
+
+
+def test_model_wide_dcp_keeps_its_reason():
+    """The model-wide size is refused in the feature's words, also beside a group's."""
+    from vllm.config import ParallelConfig
+
+    parallel = ParallelConfig(
+        tensor_parallel_size=4,
+        decode_context_parallel_size=2,
+        decode_context_parallel_group_sizes={"indexer": 2},
+    )
+    cfg = kit.make_vllm_config(parallel_config=parallel)
+    dcp = [r for r in _reasons(cfg) if "decode context" in r]
+    assert dcp == ["decode context parallel"]
+
+
 def test_every_reason_is_reported_at_once():
     cfg = kit.make_vllm_config(
         parallel=dict(
@@ -129,6 +157,23 @@ def test_bf16_and_e4m3_kv_caches_pass(cache):
 )
 def test_graph_modes(compilation, ok):
     assert (_reasons(kit.make_vllm_config(compilation=compilation)) == []) is ok
+
+
+@pytest.mark.parametrize("name", ARCHS)
+@pytest.mark.parametrize("drafts", [0, 5])
+def test_breakable_cuda_graphs_per_arch(monkeypatch, name, drafts):
+    """Breakable CUDA graphs are vLLM's piecewise graphs without torch.compile:
+    their steps run vLLM's layers. gfx942's MTP verify steps are served beside
+    them; its plain decode and gfx950 refuse."""
+    _on(monkeypatch, name)
+    monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "1")
+    mtp = SimpleNamespace(method="mtp", num_speculative_tokens=drafts)
+    cfg = kit.make_vllm_config(
+        compilation=dict(mode=CompilationMode.NONE, use_breakable_cudagraph=True),
+        speculative_config=mtp if drafts else None,
+    )
+    served = name == "gfx942" and drafts > 0
+    assert _reasons(cfg) == ([] if served else ["breakable CUDA graphs"])
 
 
 def test_switch_off_is_none_and_on_raises_with_every_reason():
@@ -210,13 +255,39 @@ def test_decode_config_takes_the_archs_widths(monkeypatch, name):
     assert (cfg.widths, cfg.tokens) == (arch.widths, arch.tokens)
 
 
-@pytest.mark.parametrize("name", ARCHS)
-def test_mtp_per_arch(monkeypatch, name):
-    """gfx950 runs MTP as verify steps; gfx942 builds none and refuses MTP."""
+@pytest.mark.parametrize(
+    "name, drafts, tokens, reason",
+    [
+        ("gfx950", 5, (6,), None),
+        ("gfx942", 5, (6, 12, 18), None),
+        (
+            "gfx942",
+            3,
+            None,
+            "MTP with 3 drafts on gfx942 (its launches are built for 5)",
+        ),
+    ],
+)
+def test_mtp_per_arch(monkeypatch, name, drafts, tokens, reason):
+    """gfx942's launches take the verify steps of one to three requests of five
+    drafts, 6 to 18 rows. Wider steps are not refused: they run vLLM's layers."""
     _on(monkeypatch, name)
+    mtp = SimpleNamespace(method="mtp", num_speculative_tokens=drafts)
+    cfg = kit.make_vllm_config(speculative_config=mtp)
+    assert _reasons(cfg) == ([reason] if reason else [])
+    if reason is None:
+        monkeypatch.setattr(spec, "refusal_reasons", lambda cfg: [])
+        got = spec.specialized_decode_config(cfg)
+        assert (got.widths, got.tokens, got.tpr) == (tokens, tokens, 6)
+
+
+def test_an_arch_without_verify_launches_refuses_mtp(monkeypatch):
+    arch = replace(spec.ARCHS["gfx942"], verify_requests=())
+    monkeypatch.setitem(spec.ARCHS, "gfx942", arch)
+    _on(monkeypatch, "gfx942")
     mtp = SimpleNamespace(method="mtp", num_speculative_tokens=5)
     reasons = _reasons(kit.make_vllm_config(speculative_config=mtp))
-    assert reasons == ([] if name == "gfx950" else ["MTP verify steps on gfx942"])
+    assert reasons == ["MTP verify steps on gfx942"]
 
 
 def test_fp8_max_is_the_archs_fp8_format():
@@ -238,6 +309,8 @@ def _model_refusals(
     proj=torch.bfloat16,
     target=None,
     cus=256,
+    shardq=False,
+    kv="auto",
 ):
     """`guards.model_refusals` on a KDA and a sparse kernel layer, FlyDSL compiling
     for `target` (default: the device)."""
@@ -258,6 +331,8 @@ def _model_refusals(
         attn = SimpleNamespace(
             o_proj=weight, fused_qkv_a_proj=weight, q_b_proj=weight, indexer=object()
         )
+        mla = SimpleNamespace(use_shardq=shardq, kv_cache_dtype=kv)
+        attn.mla_attn = SimpleNamespace(mla_attn=mla)
         method = EXPERTS[experts or spec.ARCHS[name].experts]
         mlp = SimpleNamespace(
             is_fused_shared_expert_enabled=fused,
@@ -297,6 +372,23 @@ def test_fp8_attention_projections_per_arch(monkeypatch, name, proj):
 
 
 @pytest.mark.parametrize("name", ARCHS)
+def test_shardq_layers_are_refused(monkeypatch, name):
+    """A sparse layer whose prefill is split across the TP ranks (ShardQ)."""
+    reasons = _model_refusals(monkeypatch, name, shardq=True)
+    assert reasons == ["layer 2: ShardQ prefill (set -pcp.attention 1)"]
+
+
+@pytest.mark.parametrize("name", ARCHS)
+def test_a_layers_own_kv_cache_dtype_is_refused(monkeypatch, name):
+    """`--kv-cache-dtype-per-layer` packs one layer's KV cache; the deployment's
+    `cache_dtype`, which the config's refusal reads, stays as it is."""
+    kinds = spec.ARCHS[name].kv_dtypes
+    assert all(_model_refusals(monkeypatch, name, kv=kv) == [] for kv in kinds)
+    reasons = _model_refusals(monkeypatch, name, kv="fp8_ds_mla")
+    assert reasons == [f"layer 2: fp8_ds_mla KV cache (needs {' or '.join(kinds)})"]
+
+
+@pytest.mark.parametrize("name", ARCHS)
 @pytest.mark.parametrize("target", ARCHS)
 def test_flydsl_compiles_for_the_device(monkeypatch, name, target):
     mismatch = f"FlyDSL compiles for {target}, the device is {name}"
@@ -318,13 +410,12 @@ def test_every_cta_resident(monkeypatch, name, cus, ok):
     assert (_model_refusals(monkeypatch, name, cus=cus) == []) is ok
 
 
-def _decode(monkeypatch, log=None, rank=0, **fakes):
+def _decode(monkeypatch, log=None, rank=0, cfg=None, **fakes):
     log = [] if log is None else log
     kit.patch_layers(monkeypatch, log, rank=rank, **fakes)
     backbone = kit.FakeBackbone()
-    d = SpecializedDecode(
-        backbone, spec.DecodeConfig(tp_size=4, vllm_config=kit.make_vllm_config())
-    )
+    cfg = cfg or spec.DecodeConfig(tp_size=4, vllm_config=kit.make_vllm_config())
+    d = SpecializedDecode(backbone, cfg)
     d.prepare_kv()
     return d, backbone, log
 
@@ -398,6 +489,47 @@ def test_layer_eligibility_can_decline(monkeypatch):
     fc = kit.forward_context(kit.decode_metadata(_names(backbone)))
     assert _plan(monkeypatch, d, fc, 2) is None
     assert failstop.counters["vllm_path:long context"] >= 1
+
+
+def test_a_verify_step_of_two_requests_runs_vllm_layers(monkeypatch):
+    """Where the launches take one request's verify step, a step of two requests
+    is not refused: it runs vLLM's layers, counted under its token count."""
+    tpr = 6
+    cfg = spec.DecodeConfig(
+        tp_size=4,
+        vllm_config=kit.make_vllm_config(),
+        widths=(tpr,),
+        tokens=(tpr,),
+        tpr=tpr,
+    )
+    d, backbone, _ = _decode(monkeypatch, cfg=cfg)
+    md = kit.decode_metadata(_names(backbone), max_query_len=tpr)
+    fc = kit.forward_context(md)
+    step = _plan(monkeypatch, d, fc, tpr)
+    assert step is not None and step.step.width == tpr
+    key = f"vllm_path:{2 * tpr} tokens"
+    before = failstop.counters[key]
+    assert _plan(monkeypatch, d, fc, 2 * tpr) is None
+    assert failstop.counters[key] == before + 1
+
+
+@pytest.mark.parametrize("requests", [1, 2, 4])
+def test_a_verify_step_runs_the_launches_of_its_own_width(monkeypatch, requests):
+    """Where launches are built for verify steps of one, two and four requests, a
+    step runs the launches of exactly its rows (a verify step is not padded up),
+    and a step of three requests, which has none, vLLM's layers."""
+    cfg = spec.DecodeConfig(
+        tp_size=4,
+        vllm_config=kit.make_vllm_config(),
+        widths=(6, 12, 24),
+        tokens=(6, 12, 24),
+        tpr=6,
+    )
+    d, backbone, _ = _decode(monkeypatch, cfg=cfg)
+    fc = kit.forward_context(kit.decode_metadata(_names(backbone), max_query_len=6))
+    step = _plan(monkeypatch, d, fc, 6 * requests)
+    assert step is not None and step.kernels is d.kernels[6 * requests]
+    assert _plan(monkeypatch, d, fc, 18) is None
 
 
 def test_decision_matches_on_every_rank(monkeypatch):
@@ -539,23 +671,26 @@ def test_fault_spec_needs_a_stall():
 
 
 @pytest.mark.parametrize(
-    "tokens, max_query_len, runs",
+    "widths, tokens, max_query_len, runs",
     [
-        (8, 4, True),  # two requests, each its token and three drafts
-        (4, 4, True),
-        (6, 4, False),  # not whole requests
-        (8, 5, False),  # a query longer than a request's rows
+        ((4, 8), 8, 4, True),  # two requests, each its token and three drafts
+        ((4, 8), 4, 4, True),
+        ((4, 8), 6, 4, False),  # not whole requests
+        ((4, 8), 8, 5, False),  # a query longer than a request's rows
+        ((6,), 6, 6, True),  # gfx942: one request, its token and five drafts
+        ((6,), 12, 6, False),  # two requests: no launch that wide
+        ((6,), 1, 1, False),  # the request decodes one token without drafts
     ],
 )
-def test_verify_steps_route_by_whole_requests(tokens, max_query_len, runs):
+def test_verify_steps_route_by_whole_requests(widths, tokens, max_query_len, runs):
     from vllm.models.glm5next.amd.specialized_decode.runtime import routing
 
     cfg = spec.DecodeConfig(
         tp_size=4,
         vllm_config=kit.make_vllm_config(),
-        widths=(4, 8),
-        tokens=(4, 8),
-        tpr=4,
+        widths=widths,
+        tokens=widths,
+        tpr=widths[0],
     )
     md = kit.decode_metadata(["a", "b"], max_query_len=max_query_len)
     reason = routing.step_reason(kit.forward_context(md), tokens, cfg, ["a", "b"])

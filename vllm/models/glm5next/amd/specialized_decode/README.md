@@ -31,7 +31,9 @@ post contracts the streams) run vLLM's code.
   TP2); wider verify steps run vLLM's layers.
 - gfx942 (MI325X): `zai-org/GLM-5.3-Flash`, block-FP8 experts on the `AITER`
   MoE backend; TP 4; decode of 1, 2 or 4 rows (widths 2/4); KV cache and
-  attention projections bf16; no MTP.
+  attention projections bf16. MTP with 5 draft tokens (validated on MI300X):
+  verify steps of one to three requests (6, 12 or 18 rows); wider verify steps
+  run vLLM's layers.
 
 ## Layout
 

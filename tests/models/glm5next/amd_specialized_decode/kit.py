@@ -28,6 +28,7 @@ def make_vllm_config(**overrides: Any) -> SimpleNamespace:
         enable_expert_parallel=False,
         enable_eplb=False,
         decode_context_parallel_size=1,
+        decode_context_parallel_group_sizes={},
         prefill_context_parallel_size=1,
         tensor_parallel_size=4,
         use_sequence_parallel_moe=False,

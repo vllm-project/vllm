@@ -5,11 +5,14 @@ every kernel layer of a step, and one op per layer holding its weights."""
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
 
+import flydsl.compiler as flyc
 import torch
 
 from vllm.models.glm5next.amd.specialized_decode.mono.abi import FaultSpec
+from vllm.models.glm5next.amd.specialized_decode.mono.arch import GFX942
 from vllm.models.glm5next.amd.specialized_decode.mono.config import HC_MULT, HIDDEN
 from vllm.models.glm5next.amd.specialized_decode.mono.ffn.kernel import (
     build_flash_ffn_kernel,
@@ -167,7 +170,7 @@ class FlashFfnRuntime:
         self.tpr = tpr
         self.kda, self.dsa, self.max_pools = kda, dsa, max_pools
         self.dsa_fp8 = dsa_fp8
-        self.launch, self.sc, self.sy = build_flash_ffn_kernel(
+        launch, self.sc, self.sy = build_flash_ffn_kernel(
             width,
             rank=rank,
             npes=npes,
@@ -184,6 +187,12 @@ class FlashFfnRuntime:
             fault=fault,
             tpr=tpr,
         )
+        if GFX942 and tpr > 1:
+            # a call of the launch traces its kernel again; a gfx942 verify step's
+            # launch is compiled once and called compiled
+            pointers = len(inspect.signature(launch.func).parameters) - 1  # not stream
+            launch = flyc.compile(launch, *([0] * pointers), compile_only=True)
+        self.launch = launch
         dev = torch.device("cuda", torch.accelerator.current_device_index())
         self.peer = PeerBuffers(self.sy["_bytes"], rank, npes, group)
         self.scratch = torch.zeros(self.sc["_bytes"], dtype=torch.uint8, device=dev)
@@ -297,6 +306,7 @@ class FlashFfnOp:
             "tail_block_elems": tail.stride(0),
             "tail_gate_elems": tail.stride(1),
             "k_scale": 0 if c.k_scale is None else c.k_scale.data_ptr(),
+            "tail_blocks": tail.shape[0],
         }
         host = [values[name] for name in DSA_TAB]
         if host != self._tab_host:
@@ -410,6 +420,6 @@ class FlashFfnOp:
             p(rt.step),
             rt.rank,
             self.layer,
-            stream=torch.cuda.current_stream(),
+            torch.cuda.current_stream(),
         )
         return x_out, res_out, post_out, comb_out

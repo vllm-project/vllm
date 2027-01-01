@@ -52,6 +52,7 @@ POLL_STAGES = (
     "iselect",
     "split",
     "uv",
+    "midq",
 )
 # rows of a projection task: one MFMA tile, or one tile a wave when K is 128
 IN_TILE = 16
@@ -109,6 +110,8 @@ DSA_TAB = (
     # f32 scalar: the MLA cache's per-tensor scale when it holds e4m3 (vLLM's
     # ``_k_scale``); unused for a bf16 cache
     "k_scale",
+    # blocks of the tail cache (gfx942's verify step bounds its tail slots, as vLLM)
+    "tail_blocks",
 )
 
 N_ROW_TILES = HIDDEN // ROW_TILE
@@ -177,6 +180,20 @@ def kda_split(npes: int, samples: int, tpr: int) -> int:
     return split
 
 
+def in_task_tiles(npes: int, wide: bool) -> int:
+    """16-row tiles of the merged in-proj weight a task takes: two in a wide
+    launch whose tiles outnumber the grid, so a CTA has all its weights on their
+    way before the gate's rows arrive."""
+    tiles = (FlashShard(npes).kda_in_rows + IN_TILE - 1) // IN_TILE
+    return 2 if wide and tiles > BLOCKS else 1
+
+
+def seam_parts(samples: int, wide: bool) -> int:
+    """Tasks a 32-column seam tile: a wide launch shares the rows of one out
+    over two CTAs, every CTA one task."""
+    return 2 if wide and samples % 2 == 0 else 1
+
+
 def _align(size: int, alignment: int = 256) -> int:
     return (size + alignment - 1) // alignment * alignment
 
@@ -188,8 +205,12 @@ def layout(
     kda: bool = False,
     dsa: bool = False,
     max_pools: int = 0,
+    tpr: int = 1,
+    wide: bool = False,
 ):
-    """Byte offsets of the per-rank scratch and the symmetric peer buffer."""
+    """Byte offsets of the per-rank scratch and the symmetric peer buffer of a
+    launch with `tpr` rows a request. In a `wide` launch a (row, slot)'s mid is
+    bf16, then FP8 words (`midq`) and their blocks' f32 scales (`midqs`)."""
     pair_bytes = 8
     shard = FlashShard(npes)
     items = []
@@ -205,9 +226,10 @@ def layout(
             ("proj", samples * shard.kda_in_rows * pair_bytes),
             ("gates", samples * 2 * shard.kda_proj * pair_bytes),
             ("o_in", samples * shard.kda_proj // 2 * pair_bytes),
-            # a split verify step's KDA outputs before the gated RMSNorm
-            ("o_kda", samples * shard.kda_proj * pair_bytes),
         ]
+        if tpr > 1:
+            # a split verify step's KDA outputs before the gated RMSNorm
+            items.append(("o_kda", samples * shard.kda_proj * pair_bytes))
     if dsa:
         H = shard.mla_heads
         items += [
@@ -244,7 +266,14 @@ def layout(
         ("xqs", samples * XQ_GROUPS * pair_bytes),
         ("sel", samples * MOE_SLOTS * pair_bytes),
         ("prob", samples * MOE_SLOTS * pair_bytes),
-        ("mid", samples * MOE_SLOTS * inter * pair_bytes),
+        ("mid", samples * MOE_SLOTS * inter // (2 if wide else 1) * pair_bytes),
+    ]
+    if wide:
+        items += [
+            ("midq", samples * MOE_SLOTS * inter // 4 * pair_bytes),
+            ("midqs", samples * MOE_SLOTS * inter // 128 * pair_bytes),
+        ]
+    items += [
         ("poll_abort", 4),
         ("poll_err_addr", 8),
         ("poll_xrank_addr", 8),
@@ -276,18 +305,23 @@ def stage_tasks(
     kda: bool = False,
     dsa: bool = False,
     tpr: int = 1,
+    wide: bool = False,
 ):
     """`(stage name, task count)` pairs in execution order. `iscore` is sized
     per row at run time; its count here only places the next stage. With `tpr`
     tokens a request (speculative verify), `kda` and `cache` walk a request's
-    rows in order, one task a request (and head, times `kda_split`)."""
+    rows in order, one task a request (and head, times `kda_split`). In a `wide`
+    launch the up/gate tasks are counted at run time and shared out over every
+    CTA, a `midq` task quantizes a (row, slot)'s mid, and a down task is a 16-row
+    tile."""
     shard = FlashShard(npes)
     requests = samples // tpr
+    seam = seam_parts(samples, wide) * N_ROW_TILES
     attention = []
     if dsa:
         H = shard.mla_heads
         attention = [
-            ("aseam", N_ROW_TILES),
+            ("aseam", seam),
             ("agate", samples),
             ("qkv_a", N_QKV),
             ("qnorm", samples),
@@ -302,13 +336,23 @@ def stage_tasks(
             ("oproj", HIDDEN // O_TILE),
         ]
     if kda:
+        in_rows = in_task_tiles(npes, wide) * IN_TILE
         attention = [
-            ("aseam", N_ROW_TILES),
+            ("aseam", seam),
             ("agate", samples),
-            ("inproj", (shard.kda_in_rows + IN_TILE - 1) // IN_TILE),
+            ("inproj", (shard.kda_in_rows + in_rows - 1) // in_rows),
             ("fgb", 2 * shard.kda_proj // FGB_TILE),
             ("kda", requests * shard.kda_heads * kda_split(npes, samples, tpr)),
             ("oproj", HIDDEN // O_TILE),
+        ]
+    if wide:
+        return attention + [
+            ("seam", seam),
+            ("gate", samples),
+            ("router", samples * N_ROUTER),
+            ("ug", BLOCKS),
+            ("midq", samples * MOE_SLOTS),
+            ("down", BLOCKS),
         ]
     return attention + [
         ("seam", N_ROW_TILES),

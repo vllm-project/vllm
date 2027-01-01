@@ -33,6 +33,8 @@ MAX_LEN = 8192
 LENS = (4100, 1500, 2050, 7000, 2049, 64, 3333)
 # 128k with no tail and with a 1-token tail, and 200k
 LONG_LENS = (131072, 131073, 200000)
+# more pools than gfx942 scores for every row in one task
+LONGEST_LENS = (300000,)
 GFX942 = _on_gfx942()
 # the index cache's FP8, as vLLM stores it on this arch
 IDX_FP8, IDX_MAX = (
@@ -175,8 +177,12 @@ class _Dsa:
 class _Caches:
     """Random caches for S / tpr requests of up to MAX_LEN tokens, the block table,
     and the step's row table: `tpr` rows a request (an MTP verify step: its
-    token and drafts at consecutive positions); the last request pads when there
-    is more than one."""
+    token and drafts at consecutive positions, the index cache's block table a
+    row a token as vLLM's indexer flattens the step, here with the blocks of
+    that token's own pools only); the requests take `lens` in turn, the last one
+    pads when there is more than one (`pad`; a served step has no padding
+    request). `ib` is the index cache's block table a request: the MLA one, or on
+    gfx942 in a verify step one of its own (`_own_index_blocks`)."""
 
     def __init__(
         self,
@@ -187,6 +193,7 @@ class _Caches:
         kv_fp8: bool = False,
         max_len: int = MAX_LEN,
         lens: tuple[int, ...] = LENS,
+        pad: bool = True,
     ) -> None:
         from vllm.models.glm5next.amd.specialized_decode.mono.config import (
             INDEX_DIM,
@@ -232,23 +239,53 @@ class _Caches:
         ).bfloat16()
         perm = torch.randperm(nb - 1, generator=g, device=device) + 1
         self.bt = perm[: R * per].view(R, per).int().contiguous()
-        lens = list(lens[: R - 1]) + [0] if R > 1 else [lens[0]]
+        self.ibt = self.bt.repeat_interleave(tpr, 0)
+        real = max(R - 1, 1) if pad else R
+        lens = [lens[q % len(lens)] for q in range(real)] + [0] * (R - real)
         self.lens = lens
         rows = torch.full((S, ROW_WORDS), -1, dtype=torch.int32, device=device)
         for q, n in enumerate(lens):
             for j in range(tpr):
                 r = q * tpr + j
                 rows[r, ROW_BT] = q
-                rows[r, ROW_IBT] = q
+                rows[r, ROW_IBT] = r
                 if n == 0:
                     continue
                 pos = n - tpr + j
+                if tpr > 1:
+                    # block 0 is no request's: a row read for another token shows
+                    self.ibt[r, -(-((pos + 1) // 4) // ipb) :] = 0
                 blk = int(self.bt[q, pos // BLOCK])
                 rows[r, 0] = pos
                 rows[r, 1] = blk * BLOCK + pos % BLOCK
                 rows[r, 2] = blk * ipb + (pos // 4) % ipb if pos % 4 == 3 else -1
                 rows[r, 3] = (q + 1) * ring + pos % ring
         self.rows = rows
+        self.ib = self.bt
+        if tpr > 1 and GFX942:
+            self._own_index_blocks()
+
+    def _own_index_blocks(self) -> None:
+        """Makes a read of index blocks through another table or row show: the
+        index cache's blocks move to ids of their own (none keeps its MLA block's
+        id), token r names row 2 r + 1 of the index block table, and the rows
+        between hold its request's blocks in another order."""
+        from vllm.models.glm5next.amd.specialized_decode.mono.ffn.layout import ROW_IBT
+
+        nb, ipb, rows = self.idx.shape[0], self.ipb, self.rows
+        move = torch.arange(nb, device=rows.device)
+        move[1:] = 1 + (move[1:] - 1 + nb // 2) % (nb - 1)
+        idx = torch.empty_like(self.idx)
+        idx[move] = self.idx
+        self.idx = idx
+        slot = rows[:, 2].long().clamp(min=0)
+        moved = (move[slot // ipb] * ipb + slot % ipb).int()
+        rows[:, 2] = torch.where(rows[:, 2] < 0, rows[:, 2], moved)
+        rows[:, ROW_IBT] = 2 * torch.arange(len(rows), device=rows.device).int() + 1
+        self.ib = move[self.bt.long()].int()
+        other = self.ib.repeat_interleave(self.tpr, 0).flip(1)
+        token = move[self.ibt.long()].int()
+        self.ibt = torch.stack([other, token], 1).flatten(0, 1)
 
     def caches(self):
         from vllm.models.glm5next.amd.specialized_decode.mono.ffn.op import (
@@ -292,6 +329,15 @@ def _e4m3(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return e4m3.view(torch.uint8)
 
 
+def _issue(ops, ins, cache, tables) -> list[list[torch.Tensor]]:
+    """A step's launches on the same inputs, each one's outputs copied: the
+    runtime writes an output set again two launches on."""
+    return [
+        [t.clone() for t in op.launch(*ins, caches=cache.caches(), **tables)]
+        for op in ops
+    ]
+
+
 def _check(
     rank: int,
     tp: int,
@@ -302,7 +348,15 @@ def _check(
     widths: tuple[int, ...],
     bounds: dict[str, Bound],
     lens: tuple[int, ...] = LENS,
+    max_len: int = 0,
+    pad: bool = True,
+    served: tuple[int, int] | None = None,
 ) -> None:
+    """`max_len`: a model length to build the launch for, past the histories.
+    `pad` off: every request is one of `lens`, as in a served step. `served`
+    (launches a step, pool limit): the launch is built as the service builds it,
+    with early-out polls, and issued that many times on the same inputs, as a
+    step's layers follow each other; every launch gives the first one's outputs."""
     import torch.distributed as dist
     import torch.nn.functional as F
 
@@ -333,8 +387,8 @@ def _check(
     lay, dsa = _Layer(rank, tp, device), _Dsa(rank, tp, device, fp8)
     H = dsa.H
     group = get_tp_group().cpu_group
-    max_len = max(MAX_LEN, -(-max(lens) // 1024) * 1024)
-    max_pools = max_len // 4
+    max_len = max(MAX_LEN, -(-max(max_len, *lens) // 1024) * 1024)
+    launches, max_pools = served or (1, max_len // 4)
     wfmt = "/".join("fp8" if f else "bf16" for f in fp8)
     title = f"DSA layer, TP{tp}, q_a|kv_a/q_b/o_proj {wfmt}, KV cache "
     title += "fp8" if kv_fp8 else "bf16"
@@ -348,16 +402,17 @@ def _check(
             tp,
             group,
             2048 // tp,
-            1,
+            launches,
             POLL_TIMEOUT_US,
-            False,
+            served is not None,
             dsa=True,
             max_pools=max_pools,
             dsa_fp8=fp8,
             tpr=tpr,
             kv_fp8=kv_fp8,
         )
-        op = FlashFfnOp(rt, lay.weights(), 0, dsa=dsa.weights())
+        w, dw = lay.weights(), dsa.weights()
+        ops = [FlashFfnOp(rt, w, i, dsa=dw) for i in range(launches)]
         g = lay.g
         x = torch.randn(S, HIDDEN, generator=g, device=device).bfloat16()
         res = torch.randn(S, HC_MULT, HIDDEN, generator=g, device=device).bfloat16()
@@ -373,27 +428,24 @@ def _check(
             kv_fp8=kv_fp8,
             max_len=max_len,
             lens=lens,
+            pad=pad,
         )
         before = cache.clone()
         rows = cache.rows
-        # the last request pads, unless it is the only one
-        live = S if tpr > 1 and tpr == S else S - tpr
+        # the last request pads, unless it is the only one or `pad` is off
+        live = S if not pad or (tpr > 1 and tpr == S) else S - tpr
         pos = rows[:, 0].long()
         dist.barrier(group)
-        outs = [
-            t.clone()
-            for t in op.launch(
-                x,
-                res,
-                post,
-                comb,
-                caches=cache.caches(),
-                rows=rows,
-                block_table=cache.bt,
-            )
-        ]
+        tables = dict(rows=rows, block_table=cache.bt, idx_block_table=cache.ibt)
+        # the cache writes are idempotent
+        step = _issue(ops, (x, res, post, comb), cache, tables)
         torch.accelerator.synchronize()
         assert not rt.words.any(), f"S={S}: expired waits {rt.words.tolist()}"
+        outs = step[0]
+        for k, again in enumerate(step[1:], 1):
+            assert all(torch.equal(o, w) for o, w in zip(again, outs)), (
+                f"S={S}: launch {k} of the step differs from the first"
+            )
         y, r2, p2, c2 = outs
         gathered = [torch.empty_like(y).cpu() for _ in range(tp)]
         dist.all_gather(gathered, y.cpu(), group=group)
@@ -451,7 +503,7 @@ def _check(
         n = live
         pool_slot = torch.tensor(
             [
-                int(cache.bt[r // tpr, int(pos[r]) // BLOCK]) * cache.ipb
+                int(cache.ib[r // tpr, int(pos[r]) // BLOCK]) * cache.ipb
                 + (int(pos[r]) // 4) % cache.ipb
                 for r in range(n)
             ],
@@ -533,7 +585,7 @@ def _check(
                 continue
             npool = L // 4
             p = torch.arange(npool, device=device)
-            blk = cache.bt[r // tpr, (p * 4) // BLOCK].long()
+            blk = cache.ib[r // tpr, (p * 4) // BLOCK].long()
             off = p % cache.ipb
             k8 = vals[blk, off].to(F64)  # [P, 128]
             dots = torch.relu(k8 @ q8[r].to(F64).T)  # [P, 32]
@@ -608,33 +660,107 @@ def _check(
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             rt.advance_step()
-            res_g = op.launch(
-                x,
-                res,
-                post,
-                comb,
-                caches=cache.caches(),
-                rows=rows,
-                block_table=cache.bt,
-            )
+            res_g = _issue(ops, (x, res, post, comb), cache, tables)
         for i in range(REPLAYS):
             graph.replay()
             if i % 100 == 99 or i == REPLAYS - 1:
                 torch.accelerator.synchronize()
-                assert all(torch.equal(o, w) for o, w in zip(res_g, outs)), (
-                    f"S={S}: replay {i} differs"
-                )
+                for again in res_g:
+                    assert all(torch.equal(o, w) for o, w in zip(again, outs)), (
+                        f"S={S}: replay {i} differs"
+                    )
         assert not rt.words.any()
         dist.barrier(group)
         rt.close()
     num.check()
 
 
+def _check_stray_tail(rank: int, tp: int, device, fp8, tpr: int) -> None:
+    """One request's verify step whose kpool tail slots lie past the tail cache
+    (vLLM's decode update takes such a slot for invalid): the launch completes and
+    stashes nothing, in the cache or in the memory after it."""
+    import torch.distributed as dist
+
+    from vllm.distributed import get_tp_group
+    from vllm.models.glm5next.amd.specialized_decode.mono.config import (
+        HC_MULT,
+        HIDDEN,
+    )
+    from vllm.models.glm5next.amd.specialized_decode.mono.ffn.op import (
+        FlashFfnOp,
+        FlashFfnRuntime,
+    )
+
+    lay, dsa = _Layer(rank, tp, device), _Dsa(rank, tp, device, fp8)
+    group = get_tp_group().cpu_group
+    rt = FlashFfnRuntime(
+        tpr,
+        rank,
+        tp,
+        group,
+        2048 // tp,
+        1,
+        POLL_TIMEOUT_US,
+        False,
+        dsa=True,
+        max_pools=MAX_LEN // 4,
+        dsa_fp8=fp8,
+        tpr=tpr,
+    )
+    op = FlashFfnOp(rt, lay.weights(), 0, dsa=dsa.weights())
+    g = lay.g
+    x = torch.randn(tpr, HIDDEN, generator=g, device=device).bfloat16()
+    res = torch.randn(tpr, HC_MULT, HIDDEN, generator=g, device=device).bfloat16()
+    post = torch.rand(tpr, HC_MULT, 1, generator=g, device=device) * 2
+    comb = torch.softmax(
+        torch.randn(tpr, HC_MULT, HC_MULT, generator=g, device=device), -1
+    )
+    cache = _Caches(tpr, device, seed=10 + tpr, tpr=tpr)
+    # the tail cache is the first blocks of a buffer the test owns
+    blocks = cache.tail.shape[0]
+    whole = torch.cat([cache.tail, torch.zeros_like(cache.tail)])
+    cache.tail = whole[:blocks]
+    rows = cache.rows.clone()
+    rows[:, 3] = blocks * cache.ring + rows[:, 0] % cache.ring
+    before = whole.clone()
+    dist.barrier(group)
+    outs = op.launch(
+        x,
+        res,
+        post,
+        comb,
+        caches=cache.caches(),
+        rows=rows,
+        block_table=cache.bt,
+        idx_block_table=cache.ibt,
+    )
+    torch.accelerator.synchronize()
+    assert not rt.words.any(), f"expired waits {rt.words.tolist()}"
+    assert all(torch.isfinite(o.float()).all() for o in outs)
+    assert torch.equal(whole.view(torch.int16), before.view(torch.int16)), (
+        "a tail slot past the cache was written"
+    )
+    dist.barrier(group)
+    rt.close()
+
+
 # q_a | kv_a, q_b, o_proj: FP8 block-128, or bf16 (vLLM dequantizes some on load)
-def _check_fault(rank: int, tp: int, device) -> None:
+def _check_fault(
+    rank: int,
+    tp: int,
+    device,
+    tpr: int = 1,
+    width: int = 0,
+    served: tuple[int, int] | None = None,
+) -> None:
     """A stalled rank in a whole sparse-attention launch at the serving settings
     (early-out polls, rows past the indexer's 2048 tokens): the waiting ranks
-    expire, report it, and finish the launch without a memory fault."""
+    expire, report it, and finish the launch without a memory fault; the step
+    before, the same launch not stalled, sets no error word. `tpr` > 1: the
+    launch of an MTP verify step of `width` rows. `served`: a served step's
+    launches and the pool limit they are built for; the step is whole requests
+    of long contexts (`LONGEST_LENS`, `LONG_LENS`), none padding, and the rank
+    stalls in the first of its launches."""
     import os
     import tempfile
 
@@ -653,25 +779,32 @@ def _check_fault(rank: int, tp: int, device) -> None:
 
     from ._ffn import FAULT_POLL_TIMEOUT_US
 
-    S = 4 if GFX942 else 8
+    S = width or (4 if GFX942 else 8)
     fmt = FORMATS["bf16" if GFX942 else "mixed"]
     lay, dsa = _Layer(rank, tp, device), _Dsa(rank, tp, device, fmt)
     group = get_tp_group().cpu_group
+    lens, max_len = LENS, MAX_LEN
+    launches, max_pools = served or (1, MAX_LEN // 4)
+    if served:
+        lens = (*LONGEST_LENS, *LONG_LENS)
+        max_len = -(-max(lens) // 1024) * 1024
     rt = FlashFfnRuntime(
         S,
         rank,
         tp,
         group,
         2048 // tp,
-        1,
+        launches,
         FAULT_POLL_TIMEOUT_US,
         True,
         dsa=True,
-        max_pools=MAX_LEN // 4,
+        max_pools=max_pools,
         dsa_fp8=fmt,
-        fault=FaultSpec(rank=1, step=0, us=2_000_000),
+        tpr=tpr,
+        fault=FaultSpec(rank=1, step=1, us=2_000_000),
     )
-    op = FlashFfnOp(rt, lay.weights(), 0, dsa=dsa.weights())
+    w, dw = lay.weights(), dsa.weights()
+    ops = [FlashFfnOp(rt, w, i, dsa=dw) for i in range(launches)]
     g = lay.g
     x = torch.randn(S, HIDDEN, generator=g, device=device).bfloat16()
     res = torch.randn(S, HC_MULT, HIDDEN, generator=g, device=device).bfloat16()
@@ -679,15 +812,22 @@ def _check_fault(rank: int, tp: int, device) -> None:
     comb = torch.softmax(
         torch.randn(S, HC_MULT, HC_MULT, generator=g, device=device), -1
     )
-    cache = _Caches(S, device, seed=10 + S)
-    dist.barrier(group)
-    op.launch(
-        x, res, post, comb, caches=cache.caches(), rows=cache.rows, block_table=cache.bt
+    cache = _Caches(
+        S, device, seed=10 + S, tpr=tpr, max_len=max_len, lens=lens, pad=not served
     )
-    torch.accelerator.synchronize()
-    dist.barrier(group)
+    tables = dict(rows=cache.rows, block_table=cache.bt, idx_block_table=cache.ibt)
     report = [None] * tp
-    dist.all_gather_object(report, rt.words.tolist(), group=group)
+    # step 0 is not stalled, step 1 is; the cache writes are idempotent
+    for stalled in (False, True):
+        dist.barrier(group)
+        for op in ops:
+            op.launch(x, res, post, comb, caches=cache.caches(), **tables)
+        torch.accelerator.synchronize()
+        dist.barrier(group)
+        dist.all_gather_object(report, rt.words.tolist(), group=group)
+        if not stalled:
+            assert not any(any(w) for w in report), report
+            rt.advance_step()
     if rank == 0:
         waiting = [r for r in range(tp) if r != 1]
         assert rt.flags is not None
@@ -697,14 +837,199 @@ def _check_fault(rank: int, tp: int, device) -> None:
     rt.close()
 
 
+# the held-wave cells, named by what the held task's workgroup goes on to (`18-`:
+# in a step of three requests): the requests' tokens and the index-query task
+HELD = {
+    "select": (LENS[:2], 33),
+    "scoring": ((LENS[0], LENS[3]), 1),
+    "18-select": ((*LENS[:2], LENS[3]), 93),
+}
+
+
+def _after_index_q(pos: list[int], tp: int, tpr: int, task: int) -> str | None:
+    """The first stage behind index-query task `task` with work on that task's
+    workgroup, in a wide verify step of rows at `pos`: "uk", "scoring" (a
+    pool-scoring tile of a scored row, tiled as `dsa_iscore` tiles), "select" (a
+    scored row's pool select) or None."""
+    from vllm.models.glm5next.amd.specialized_decode.mono.config import (
+        KPOOL,
+        TOPK_TOKENS,
+    )
+    from vllm.models.glm5next.amd.specialized_decode.mono.ffn.layout import (
+        POOLS_PER_TASK,
+        stage_tasks,
+    )
+    from vllm.models.glm5next.amd.specialized_decode.mono.ffn.verify_layout import (
+        row_groups,
+    )
+    from vllm.models.glm5next.amd.specialized_decode.mono.layout import BLOCKS
+
+    S = len(pos)
+    order = stage_tasks(S, 2048 // tp, tp, dsa=True, tpr=tpr, wide=True)
+    base, acc = {}, 0
+    for name, n in order:
+        base[name], acc = acc % BLOCKS, acc + n
+    wg = base["index_q"] + task
+    tile = (wg - base["uk"]) % BLOCKS
+    if tile < dict(order)["uk"]:
+        return "uk"
+    pools = [(p + 1) // KPOOL if p >= TOPK_TOKENS else 0 for p in pos]
+    sets = row_groups(S, 6)
+    if len(sets) == 1:
+        # one group: the select workgroups' tiles are exchanged for late ones
+        lo, hi = (base["iselect"] - base["uk"]) % BLOCKS, BLOCKS - 2 * S
+        if lo <= tile < lo + S or hi <= tile < hi + S:
+            tile += hi - lo if tile < hi else lo - hi
+    for gi, (first, count) in enumerate(sets):
+        mine = (tile + gi * (BLOCKS // len(sets))) % BLOCKS
+        if mine * POOLS_PER_TASK < max(pools[first : first + count]):
+            return "scoring"
+    row = (wg - base["iselect"]) % BLOCKS
+    return "select" if row < S and pools[row] else None
+
+
+def _check_held_wave(rank: int, tp: int, device, writer: str) -> None:
+    """A verify step of two requests (12 rows) or of three (18 rows, the `18-`
+    cell), launched as built and launched with one wave of an index-query task
+    held behind its first row group's barrier (`_hold`): the same bytes. The
+    task's workgroup goes straight on to write the LDS words the held wave has
+    yet to read: at 18 rows the task's second row group (16 rows are staged at
+    once), and for `writer` (`HELD`) a row's pool select or a pool-scoring tile
+    of the second request."""
+    import os
+    import tempfile
+
+    import torch.distributed as dist
+
+    # a private cache keeps the held build apart
+    os.environ["FLYDSL_RUNTIME_CACHE_DIR"] = tempfile.mkdtemp(prefix="mono_hold_")
+
+    from vllm.distributed import get_tp_group
+    from vllm.models.glm5next.amd.specialized_decode.mono.abi import FaultSpec
+    from vllm.models.glm5next.amd.specialized_decode.mono.config import (
+        HC_MULT,
+        HIDDEN,
+        INDEX_DIM,
+        INDEX_HEADS,
+        TOPK_TOKENS,
+    )
+    from vllm.models.glm5next.amd.specialized_decode.mono.ffn import verify_dsa
+    from vllm.models.glm5next.amd.specialized_decode.mono.ffn.op import (
+        FlashFfnOp,
+        FlashFfnRuntime,
+    )
+
+    from . import _hold
+
+    tpr, us = 6, 2000
+    lens, task = HELD[writer]
+    S = tpr * len(lens)
+    fmt = FORMATS["bf16"]
+    lay, dsa = _Layer(rank, tp, device), _Dsa(rank, tp, device, fmt)
+    group = get_tp_group().cpu_group
+    g = lay.g
+    x = torch.randn(S, HIDDEN, generator=g, device=device).bfloat16()
+    res = torch.randn(S, HC_MULT, HIDDEN, generator=g, device=device).bfloat16()
+    post = torch.rand(S, HC_MULT, 1, generator=g, device=device) * 2
+    comb = torch.softmax(
+        torch.randn(S, HC_MULT, HC_MULT, generator=g, device=device), -1
+    )
+    cache = _Caches(S, device, seed=10 + S, tpr=tpr, lens=lens, pad=False)
+    after = _after_index_q(cache.rows[:, 0].tolist(), tp, tpr, task)
+    want = writer.rpartition("-")[2]
+    assert after == want, f"task {task}'s workgroup goes on to {after}"
+    stage = verify_dsa.dsa_index_q
+    seen = []
+    for hold in (False, True):
+        c = cache.clone()
+        if hold:
+            verify_dsa.dsa_index_q = _hold.held(stage, task, 7, us)
+        try:
+            rt = FlashFfnRuntime(
+                S,
+                rank,
+                tp,
+                group,
+                2048 // tp,
+                1,
+                POLL_TIMEOUT_US,
+                False,
+                dsa=True,
+                max_pools=MAX_LEN // 4,
+                dsa_fp8=fmt,
+                tpr=tpr,
+                # no such rank stalls; its `us` keeps the held build's key apart
+                fault=FaultSpec(rank=tp, step=0, us=us) if hold else None,
+            )
+            op = FlashFfnOp(rt, lay.weights(), 0, dsa=dsa.weights())
+            dist.barrier(group)
+            outs = op.launch(
+                x,
+                res,
+                post,
+                comb,
+                caches=c.caches(),
+                rows=c.rows,
+                block_table=c.bt,
+                idx_block_table=c.ibt,
+            )
+            torch.accelerator.synchronize()
+        finally:
+            verify_dsa.dsa_index_q = stage
+        assert not rt.words.any(), f"hold={hold}: expired waits {rt.words.tolist()}"
+        iq8 = rt.scratch[rt.sc["iq8"] :].view(torch.int32)
+        sel = rt.scratch[rt.sc["tok_sel"] :].view(torch.int32)
+        seen.append(
+            [
+                t.clone()
+                for t in (
+                    *outs,
+                    iq8[: S * INDEX_HEADS * INDEX_DIM // 2],
+                    sel[: S * TOPK_TOKENS],
+                    c.kv,
+                    c.idx,
+                    c.tail,
+                )
+            ]
+        )
+        dist.barrier(group)
+        rt.close()
+    names = ("x", "residual", "post", "comb", "index query", "selection")
+    names += ("MLA cache", "index cache", "kpool tail")
+    for name, plain, late in zip(names, *seen):
+        assert torch.equal(plain, late), f"{name}: differs with a held wave"
+
+
 TIE_LENS = (62593, 65536, 40000, 2050, 64, 16001, 62592)
 
 
-def _check_ties(rank: int, tp: int, device, live: float) -> None:
+def _second_histogram(scores: torch.Tensor) -> bool:
+    """Whether the verify step's pool select takes its second histogram for a row
+    with these pool scores: more pools than its candidates hold share the top 12
+    bits of the 512th largest key, and no more its top 24."""
+    from vllm.models.glm5next.amd.specialized_decode.mono.config import TOPK_POOLS
+    from vllm.models.glm5next.amd.specialized_decode.mono.ffn.verify_layout import (
+        SELECT_CAP,
+    )
+
+    bits = scores.contiguous().view(torch.int32).long()
+    # the select's radix key: unsigned, in the scores' order
+    key = torch.where(bits >= 0, bits + 2**31, ~bits)
+    edge = key.topk(TOPK_POOLS).values[-1]
+    in12, in24 = (int((key >> shift == edge >> shift).sum()) for shift in (20, 8))
+    return in12 > SELECT_CAP >= in24
+
+
+def _check_ties(
+    rank: int, tp: int, device, live: float, tpr: int = 1, spread: float = 0.0
+) -> None:
     """Rows up to the model length on an index cache whose pools mostly score
     exactly 0 (`live`: the share of pools with nonzero keys), so the top-512
     threshold falls in a bin of thousands of tied pools: every row still
-    attends 2048 distinct tokens of its own, and the launch completes."""
+    attends 2048 distinct tokens of its own, and the launch completes. `tpr` >
+    1: a verify step of four requests, whose pools are a top 512 of the launch's
+    own scores. `spread`: every pool has one key and a scale up to `spread` above
+    the smallest, so a row's scores share 12 bits of the select's key and no more."""
     import torch.distributed as dist
 
     from vllm.distributed import get_tp_group
@@ -712,6 +1037,7 @@ def _check_ties(rank: int, tp: int, device, live: float) -> None:
         HC_MULT,
         HIDDEN,
         INDEX_DIM,
+        TOPK_POOLS,
         TOPK_TOKENS,
     )
     from vllm.models.glm5next.amd.specialized_decode.mono.ffn.op import (
@@ -719,7 +1045,7 @@ def _check_ties(rank: int, tp: int, device, live: float) -> None:
         FlashFfnRuntime,
     )
 
-    S, max_len = 4 if GFX942 else 8, 65536
+    S, max_len = 4 * tpr if tpr > 1 or GFX942 else 8, 65536
     fmt = FORMATS["bf16" if GFX942 else "mixed"]
     lay, dsa = _Layer(rank, tp, device), _Dsa(rank, tp, device, fmt)
     group = get_tp_group().cpu_group
@@ -735,6 +1061,7 @@ def _check_ties(rank: int, tp: int, device, live: float) -> None:
         dsa=True,
         max_pools=max_len // 4,
         dsa_fp8=fmt,
+        tpr=tpr,
     )
     op = FlashFfnOp(rt, lay.weights(), 0, dsa=dsa.weights())
     g = lay.g
@@ -744,13 +1071,21 @@ def _check_ties(rank: int, tp: int, device, live: float) -> None:
     comb = torch.softmax(
         torch.randn(S, HC_MULT, HC_MULT, generator=g, device=device), -1
     )
-    cache = _Caches(S, device, seed=10 + S, max_len=max_len, lens=TIE_LENS)
+    cache = _Caches(S, device, seed=10 + S, tpr=tpr, max_len=max_len, lens=TIE_LENS)
+    tables = {"idx_block_table": cache.ibt} if tpr > 1 else {}
     # zero the FP8 keys of all but a ``live`` share of the pools (alike on every
     # rank: the index is replicated)
     nb, ipb = cache.idx.shape[:2]
     keep = torch.rand(nb, ipb, generator=torch.Generator().manual_seed(7)) < live
     vals = cache.idx.view(nb, -1)[:, _icache_perm(ipb, device)].view(nb, ipb, INDEX_DIM)
     vals[~keep.to(device)] = 0
+    if spread:
+        vals[:] = vals[0, 0].clone()
+        order = torch.randperm(nb * ipb, generator=torch.Generator().manual_seed(7))
+        scales = 2.0**-7 * (1 + spread * order.view(nb, ipb) / (nb * ipb))
+        cache.idx.view(nb, -1)[:, ipb * INDEX_DIM :] = (
+            scales.float().to(device).view(torch.uint8)
+        )
     cache.idx.view(nb, -1)[:, _icache_perm(ipb, device)] = vals.view(nb, -1)
     dist.barrier(group)
     outs = [
@@ -763,6 +1098,7 @@ def _check_ties(rank: int, tp: int, device, live: float) -> None:
             caches=cache.caches(),
             rows=cache.rows,
             block_table=cache.bt,
+            **tables,
         )
     ]
     torch.accelerator.synchronize()
@@ -770,7 +1106,10 @@ def _check_ties(rank: int, tp: int, device, live: float) -> None:
     assert all(torch.isfinite(o.float()).all() for o in outs)
     sel = rt.scratch[rt.sc["tok_sel"] :].view(torch.int32)[: S * TOPK_TOKENS]
     sel = sel.view(S, TOPK_TOKENS).cpu()
-    for r, n in enumerate(cache.lens):
+    scores = _box(rt, "iscores", S * (max_len // 4)).view(S, -1).cpu()
+    second = False
+    # a row's history: the tokens through its own
+    for r, n in enumerate((cache.rows[:, 0] + 1).tolist()):
         if n <= TOPK_TOKENS:
             continue
         t = sel[r]
@@ -778,6 +1117,14 @@ def _check_ties(rank: int, tp: int, device, live: float) -> None:
         assert t.unique().numel() == TOPK_TOKENS, (r, n, t.unique().numel())
         tail = n % 4
         assert set(range(n - tail, n)) <= set(t.tolist()), (r, n, "tail")
+        if tpr > 1:
+            own = scores[r, : n // 4]
+            pools = (t[t < n - tail] // 4).unique()
+            assert pools.numel() == TOPK_POOLS, (r, n, pools.numel())
+            edge = own.topk(TOPK_POOLS).values[-1]
+            assert bool((own[pools] >= edge).all()), (r, n, "below the 512th score")
+            second |= _second_histogram(own)
+    assert second or not spread, "no row's select took its second histogram"
     rt.close()
 
 
