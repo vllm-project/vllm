@@ -280,7 +280,8 @@ mod tests {
 
         assert_matches!(
             decode(nixl.clone()),
-            KvConnectorStats::Nixl(stats) if stats.bytes_transferred == [4096]
+            KvConnectorStats::Nixl(stats)
+                if stats.bytes_transferred == [4096] && stats.prepare_duration.is_empty()
         );
         assert_matches!(
             decode(mooncake_transfer.clone()),
@@ -312,6 +313,7 @@ mod tests {
 
     fn nixl_stats() -> NixlStats {
         NixlStats {
+            prepare_duration: vec![0.0001],
             transfer_duration: vec![0.01, 0.02],
             post_duration: vec![0.001, 0.002],
             bytes_transferred: vec![4096, 8192],
@@ -375,6 +377,8 @@ mod tests {
             vllm:nixl_num_notifications_after_expiry_total{model_name="model",engine="0"} 2
             vllm:nixl_post_time_seconds_count{model_name="model",engine="0"} 2
             vllm:nixl_post_time_seconds_sum{model_name="model",engine="0"} 0.003
+            vllm:nixl_prepare_time_seconds_count{model_name="model",engine="0"} 1
+            vllm:nixl_prepare_time_seconds_sum{model_name="model",engine="0"} 0.0001
             vllm:nixl_xfer_time_seconds_count{model_name="model",engine="0"} 2
             vllm:nixl_xfer_time_seconds_sum{model_name="model",engine="0"} 0.03"#]]
         .assert_eq(&connector_series());
@@ -444,6 +448,8 @@ mod tests {
             vllm:nixl_num_notifications_after_expiry_total{model_name="model",engine="0"} 0
             vllm:nixl_post_time_seconds_count{model_name="model",engine="0"} 0
             vllm:nixl_post_time_seconds_sum{model_name="model",engine="0"} 0.0
+            vllm:nixl_prepare_time_seconds_count{model_name="model",engine="0"} 0
+            vllm:nixl_prepare_time_seconds_sum{model_name="model",engine="0"} 0.0
             vllm:nixl_xfer_time_seconds_count{model_name="model",engine="0"} 0
             vllm:nixl_xfer_time_seconds_sum{model_name="model",engine="0"} 0.0"#]]
         .assert_eq(&connector_series);

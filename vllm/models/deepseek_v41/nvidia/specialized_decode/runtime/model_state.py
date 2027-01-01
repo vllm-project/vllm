@@ -97,12 +97,9 @@ class DeepseekV41MetadataGraphModelState(DeepseekV41ModelState):
         # and the event that ends it.
         self._staged_lookback: tuple[InputBatch, torch.cuda.Event] | None = None
 
-    def initialize_kv_cache(
-        self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
-    ) -> None:
-        super().initialize_kv_cache(kv_cache_config, block_tables)
-        # Memory profiling's recordings wrote the builders of its KV cache.
+    def release_inner_cudagraphs(self) -> None:
         self.graphs.release()
+        super().release_inner_cudagraphs()
 
     def _upload_replay_start(self, values: np.ndarray, num_reqs: int) -> torch.Tensor:
         # Decode steps upload only zeros; the capture's zeroing is the only
