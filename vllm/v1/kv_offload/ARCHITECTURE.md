@@ -114,9 +114,14 @@ search for `from vllm` under the package and fix the one you touch.
 3. `allocate_slots` → `update_state_after_alloc` → `manager.prepare_load`; the
    adapter builds a load spec of destination block ids.
 4. `build_connector_meta` packs load/store jobs and calls
-   `manager.on_schedule_end`.
+   `manager.on_schedule_end`. After planning spills, the adapter matches
+   possible peer destinations against pending store sources, including
+   jobs still draining after reset.
 5. `handle_preemptions` submits stores that must complete before block reuse
-   and fences compute on their completion, then drains previously queued
+   and fences compute on their completion. Before a peer can start a load,
+   the worker waits for overlapping stores and joins the other TP ranks.
+   One rank can publish a destination for the whole group. The worker
+   then drains previously queued
    `ON_COMPUTE` stores and any remaining background `ON_PREEMPTION` stores
    (whose source KV is already computed). The model-runner hook `pre_forward`
    binds metadata for the connector worker and calls `start_load_kv` when a

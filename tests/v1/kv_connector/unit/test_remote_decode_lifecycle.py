@@ -4,6 +4,7 @@ import copy
 
 import pytest
 
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, KVConnectorOutput
 from vllm.v1.request import FinishReason, RequestStatus
 
@@ -281,6 +282,11 @@ def test_pending_kv_transfers_until_send_finishes():
         scheduler_output, create_model_runner_output(reqs=[request])
     )
     assert request.is_finished()
+    # A pause that drains KV loads keeps stepping for the send, but does not
+    # count it as unfinished, which would keep all DP ranks running.
+    scheduler.set_pause_state(PauseState.PAUSED_ALL, drain_kv_loads=True)
+    assert scheduler.has_requests()
+    assert not scheduler.has_unfinished_requests()
     scheduler_output = scheduler.schedule()
     assert scheduler_output.has_pending_kv_transfers
 
