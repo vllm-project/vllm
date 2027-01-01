@@ -798,6 +798,19 @@ class TestResponseFormat:
         assert params.structured_outputs is not None
         assert params.structured_outputs.json == schema
 
+    def test_empty_json_schema_is_preserved(self):
+        # `{}` is a valid JSON Schema (accepts any JSON value); it must
+        # not be downgraded to the stricter json_object mode as falsy.
+        result = _convert(
+            _make_request(response_format={"type": "json_object", "json_schema": {}})
+        )
+
+        assert result.response_format is not None
+        assert result.response_format.type == "json_schema"
+        assert result.response_format.json_schema is not None
+        dumped = result.response_format.json_schema.model_dump(exclude_none=True)
+        assert dumped["json_schema"] == {}
+
 
 # ======================================================================
 # Tools / tool_choice

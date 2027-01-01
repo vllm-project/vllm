@@ -596,13 +596,13 @@ class CohereServingChatV2(OpenAIServingChat):
         if rf is None or rf.type == "text":
             return
         chat_req.response_format = ResponseFormat(
-            type="json_schema" if rf.json_schema else "json_object",
+            type="json_schema" if rf.json_schema is not None else "json_object",
             json_schema=(
                 JsonSchemaResponseFormat(
                     name="cohere_v2_json_schema",
                     schema=rf.json_schema,
                 )
-                if rf.json_schema
+                if rf.json_schema is not None
                 else None
             ),
         )

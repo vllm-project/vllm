@@ -792,7 +792,11 @@ class AnthropicServingMessages(OpenAIServingChat):
     ) -> None:
         """Handle output configuration such as output format and effort."""
         output_config: AnthropicOutputConfig | None = anthropic_request.output_config
-        if output_config and output_config.format and output_config.format.json_schema:
+        if (
+            output_config
+            and output_config.format
+            and output_config.format.json_schema is not None
+        ):
             req.response_format = ResponseFormat(
                 type=output_config.format.type,
                 json_schema=JsonSchemaResponseFormat(

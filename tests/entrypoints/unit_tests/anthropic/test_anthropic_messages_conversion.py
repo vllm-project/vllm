@@ -2853,3 +2853,22 @@ class TestWatermarking:
         params = _convert(request).to_sampling_params(16, {})
 
         assert params.watermarking is watermarking
+
+
+class TestOutputConfigFormat:
+    def test_empty_json_schema_is_preserved(self):
+        # `{}` is a valid JSON Schema (accepts any JSON value); it must
+        # still enable structured output instead of being dropped as
+        # falsy.
+        request = _make_request(
+            [{"role": "user", "content": "Hello"}],
+            output_config={"format": {"type": "json_schema", "schema": {}}},
+        )
+
+        result = _convert(request)
+
+        assert result.response_format is not None
+        assert result.response_format.type == "json_schema"
+        assert result.response_format.json_schema is not None
+        dumped = result.response_format.json_schema.model_dump(exclude_none=True)
+        assert dumped["json_schema"] == {}
