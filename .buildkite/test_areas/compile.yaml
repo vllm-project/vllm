@@ -70,6 +70,9 @@ steps:
     # this runner has 2 GPUs available even though num_devices=2 is not set
     - pytest -v -s tests/compile/passes/distributed/test_fusion_all_reduce.py
   mirror:
+    b300:
+      label: ":nvidia: (B300) Fusion and Compile"
+      gpu_memory_mib: 6144
     amd:
       automatic_shard: true
       label: ":amd: (MI355) Fusion and Compile FP8"
