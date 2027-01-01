@@ -163,7 +163,7 @@ def explore_comb_workloads(
                 "skipping intermediate workload levels."
             )
         print("[WL END]")
-        return []
+        return serial_workload_data or batch_workload_data or []
 
     serial_workload_value = math.ceil(
         _estimate_workload_avg(serial_workload_data, workload_var)

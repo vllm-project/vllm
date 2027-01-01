@@ -93,6 +93,9 @@ You can optionally run an unmeasured warmup before each parameter combination by
 You can use `--continue-on-error` to record a failed warmup, benchmark run, or server configuration and continue processing the remaining sweep combinations. Failure details are saved in `.failure.json` files.
 
 Both options are also supported by `vllm bench sweep serve_workload`.
+With `--continue-on-error`, if either the serial or batch benchmark has no
+successful runs, the sweep skips intermediate workloads and keeps successful
+runs from the other endpoint in `summary.csv`.
 
 When a sweep stops its server, it terminates workers in the same process group,
 even if the server process has already exited, and waits for the server process
