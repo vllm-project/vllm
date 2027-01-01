@@ -13,7 +13,7 @@ from einops import rearrange
 from transformers.image_processing_utils import BatchFeature
 
 from vllm.config import ModelConfig, VllmConfig
-from vllm.config.multimodal import MultiModalDummyOptions
+from vllm.config.multimodal import ImageDummyOptions, MultiModalDummyOptions
 from vllm.distributed import parallel_state
 from vllm.distributed import utils as dist_utils
 from vllm.inputs import MultiModalDataDict
@@ -69,8 +69,8 @@ from vllm.transformers_utils.configs.isaac import (
 from vllm.transformers_utils.processors.isaac import (
     IsaacImageProcessor,
     IsaacProcessor,
-    get_image_size_for_max_num_patches,
 )
+from vllm.utils.math_utils import cdiv
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -399,6 +399,10 @@ def pixel_shuffle_varlen(
 # ============================================================================
 
 
+def _get_max_image_tokens(config: IsaacConfig) -> int:
+    return config.vision_max_num_patches // config.pixel_shuffle_scale**2
+
+
 class IsaacProcessingInfo(BaseProcessingInfo):
     def get_hf_config(self) -> IsaacConfig:
         if hasattr(self.ctx, "get_hf_config"):
@@ -442,18 +446,28 @@ class IsaacProcessingInfo(BaseProcessingInfo):
             image_token=hf_config.vision_token,
         )
 
-    def get_image_size_with_most_features(self) -> ImageSize:
-        hf_config = self.get_hf_config()
-        # Get target dimensions
-        target_height, target_width = get_image_size_for_max_num_patches(
-            9999999,
-            9999999,
-            hf_config.video_patch_size,
-            hf_config.vision_max_num_patches,
-            min_num_patches=hf_config.vision_min_num_patches,
-            pixel_shuffle_scale=hf_config.pixel_shuffle_scale,
+    def get_image_size_with_most_features(
+        self, overrides: ImageDummyOptions | None = None
+    ) -> ImageSize:
+        config = self.get_hf_config()
+        unit = config.video_patch_size * config.pixel_shuffle_scale
+        max_tokens = _get_max_image_tokens(config)
+        max_width = max_height = max_tokens * unit
+        if overrides:
+            max_width = overrides.width or max_width
+            max_height = overrides.height or max_height
+
+        # Isaac rounds each dimension up to a full pixel-shuffle group.
+        max_cols = cdiv(max_width, unit)
+        max_rows = min(cdiv(max_height, unit), max_tokens)
+        # Maximize the token count, preferring the most square grid on ties.
+        cols, rows = max(
+            ((min(max_cols, max_tokens // r), r) for r in range(1, max_rows + 1)),
+            key=lambda grid: (grid[0] * grid[1], min(grid)),
         )
-        return ImageSize(width=target_width, height=target_height)
+        return ImageSize(
+            width=min(cols * unit, max_width), height=min(rows * unit, max_height)
+        )
 
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         return {"image": None}
@@ -463,11 +477,7 @@ class IsaacProcessingInfo(BaseProcessingInfo):
         seq_len: int,
         mm_counts: Mapping[str, int],
     ) -> Mapping[str, int]:
-        hf_config = self.get_hf_config()
-        num_vision_tokens = hf_config.vision_max_num_patches // (
-            hf_config.pixel_shuffle_scale**2
-        )
-        return {"image": num_vision_tokens}
+        return {"image": _get_max_image_tokens(self.get_hf_config())}
 
 
 class IsaacDummyInputsBuilder(BaseDummyInputsBuilder[IsaacProcessingInfo]):
@@ -485,14 +495,15 @@ class IsaacDummyInputsBuilder(BaseDummyInputsBuilder[IsaacProcessingInfo]):
         mm_counts: Mapping[str, int],
         mm_options: MultiModalDummyOptions,
     ) -> MultiModalDataDict:
-        target_width, target_height = self.info.get_image_size_with_most_features()
+        target_width, target_height = self.info.get_image_size_with_most_features(
+            mm_options.get("image")
+        )
 
         return {
             "image": self._get_dummy_images(
                 width=target_width,
                 height=target_height,
                 num_images=mm_counts.get("image", 0),
-                overrides=mm_options.get("image"),
             ),
         }
 
