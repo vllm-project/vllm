@@ -66,6 +66,9 @@ class SpeculatorConfig:
     one_token_draft_decodes: ClassVar[bool] = False
 
     supports_watermarking: ClassVar[bool] = False
+    # Whether requests may carry their own LoRA adapter. A drafter that uses
+    # LoRA for its own draft adapter can turn this off.
+    supports_request_lora: ClassVar[bool] = True
     # Prefill context parallelism.
     supports_pcp: ClassVar[bool] = False
     # Its context KV is projected from the target's hidden states, so it supports
