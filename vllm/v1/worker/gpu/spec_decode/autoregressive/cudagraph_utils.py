@@ -34,6 +34,60 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
     earlier capture would execute kernels with stale buffer contents.
     """
 
+    kv_only_map: dict[BatchExecutionDescriptor, SpeculatorBatchDescriptor] | None = None
+
+    def _dynamic_schedule(self) -> list[int]:
+        spec = self.vllm_config.speculative_config
+        assert spec is not None
+        return build_dynamic_sd_schedule_lookup(
+            spec.num_speculative_tokens_per_batch_size,
+            vllm_max_batch_size=self.max_num_reqs,
+            vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
+        )
+
+    def add_kv_only_graphs(self) -> None:
+        """Register one-token draft prefill variants without changing dispatch."""
+        if self.kv_only_map is not None or 1 not in self.decode_max_reqs:
+            return
+        spec = self.vllm_config.speculative_config
+        if not self.vllm_config.num_spec_tokens_for_verification or spec is None:
+            return
+
+        # DP padding and runtime fallback can select K=0 outside the local tier.
+        schedule = None
+        if (
+            self.dp_size == 1
+            and spec.uses_dynamic_speculative_decoding()
+            and getattr(spec, "enable_realized_tau_fallback", False) is not True
+        ):
+            schedule = self._dynamic_schedule()
+        # Look up the padded descriptor for each actual batch size. A bucket
+        # can straddle a tier boundary even if its upper endpoint has K > 0.
+        reachable = {
+            desc
+            for (q, _, _), table in self._decode_descs.items()
+            if q == 1
+            for n, desc in enumerate(table)
+            if n and (schedule is None or schedule[n] == 0)
+        }
+        full = self._capture_descs.get(CUDAGraphMode.FULL, [])
+        self.kv_only_map = {
+            desc: SpeculatorBatchDescriptor(**vars(desc), num_speculative_tokens=0)
+            for desc in full
+            if desc in reachable
+        }
+        if self.kv_only_map:
+            full.extend(self.kv_only_map.values())
+            full.sort(key=lambda desc: desc.num_tokens, reverse=True)
+
+    def run_prefill_graph(
+        self, desc: BatchExecutionDescriptor, num_speculative_tokens: int
+    ) -> None:
+        # The first step back into drafting can also have one input token.
+        if num_speculative_tokens == 0 and self.kv_only_map:
+            desc = self.kv_only_map.get(desc, desc)
+        self.run_fullgraph(desc)
+
     def specialize_spec_tokens(
         self, desc: BatchExecutionDescriptor, num_speculative_tokens: int
     ) -> BatchExecutionDescriptor:
@@ -59,13 +113,7 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
         slot_mappings_buffer: torch.Tensor | None = None,
     ) -> None:
         if specialize_spec_tokens:
-            speculative_config = self.vllm_config.speculative_config
-            assert speculative_config is not None
-            dense_schedule = build_dynamic_sd_schedule_lookup(
-                speculative_config.num_speculative_tokens_per_batch_size,
-                vllm_max_batch_size=self.max_num_reqs,
-                vllm_num_speculative_tokens=self.vllm_config.num_speculative_tokens,
-            )
+            dense_schedule = self._dynamic_schedule()
             # K follows the unpadded scheduled request count, so one graph
             # size can need several widths.
             reachable = {
@@ -108,18 +156,13 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 slot_mappings_buffer=slot_mappings_buffer,
             )
 
-            forward_kwargs = {}
-            # Only draft decode takes num_speculative_steps. Draft prefill can also
-            # have query length 1 when verification is disabled.
-            if (
-                self.decode_query_len == 1
-                and self.vllm_config.num_spec_tokens_for_verification > 0
-            ):
-                forward_kwargs["num_speculative_steps"] = (
-                    desc.num_speculative_tokens
-                    if isinstance(desc, SpeculatorBatchDescriptor)
-                    else self.vllm_config.num_speculative_tokens
-                )
+            forward_kwargs: dict[str, int | bool] = {}
+            if isinstance(desc, SpeculatorBatchDescriptor):
+                k = desc.num_speculative_tokens
+                if k == 0:
+                    forward_kwargs["skip_sample"] = True
+                else:
+                    forward_kwargs["num_speculative_steps"] = k
             return lambda cg_mode: forward_fn(
                 num_reqs,
                 num_tokens,
