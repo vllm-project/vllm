@@ -216,6 +216,23 @@ def test_set_torch_threads_for_runtime(restore_torch_threads):
     assert torch.get_num_threads() == 1
 
 
+def test_runtime_threads_warn_on_mkl_override(
+    vllm_runner, monkeypatch, caplog_mp_spawn
+):
+    """A fresh worker should warn even when OMP_NUM_THREADS is one."""
+    monkeypatch.delenv(OMP_NUM_THREADS_SET_BY_VLLM, raising=False)
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    monkeypatch.setenv("MKL_NUM_THREADS", "4")
+    with (
+        caplog_mp_spawn("WARNING") as logs,
+        vllm_runner("vllm/tiny-random-LlamaForCausalLM", enforce_eager=True),
+    ):
+        pass
+    assert "OMP_NUM_THREADS=1, MKL_NUM_THREADS=4" in logs.text
+    assert "leaving Torch threads at 4" in logs.text
+
+
 def test_runtime_threads_respect_user_omp_num_threads(
     restore_torch_threads, monkeypatch: pytest.MonkeyPatch
 ):
@@ -224,6 +241,17 @@ def test_runtime_threads_respect_user_omp_num_threads(
     torch.set_num_threads(3)
     set_torch_threads_for_runtime()
     assert torch.get_num_threads() == 3
+
+
+def test_runtime_threads_no_warning_for_single_thread(
+    restore_torch_threads, monkeypatch, caplog_vllm, disable_log_dedup
+):
+    """Torch can be single-threaded even with a larger OMP_NUM_THREADS."""
+    monkeypatch.delenv(OMP_NUM_THREADS_SET_BY_VLLM, raising=False)
+    monkeypatch.setenv("OMP_NUM_THREADS", "4")
+    torch.set_num_threads(1)
+    set_torch_threads_for_runtime()
+    assert "OMP_NUM_THREADS" not in caplog_vllm.text
 
 
 def test_runtime_threads_override_vllm_set_omp_num_threads(
