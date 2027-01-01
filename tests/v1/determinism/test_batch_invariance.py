@@ -18,6 +18,8 @@ from utils import (
 
 import vllm.envs as envs
 from vllm import LLM, SamplingParams
+from vllm.inputs import TokensPrompt
+from vllm.platforms import current_platform
 from vllm.transformers_utils.config import get_config
 
 
