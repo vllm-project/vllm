@@ -3777,7 +3777,10 @@ def test_round2_p0_sparse_kv_disables_full_cudagraph_and_ubatching_and_reuses_bu
                 num_ubatches=num_ubatches,
             )
 
+    from vllm.platforms import current_platform
+
     cg_mgr = _FakeCudaGraphManager()
+    monkeypatch.setattr(current_platform, "device_count", lambda: 4)
     p_cfg = ParallelConfig(
         tensor_parallel_size=2,
         enable_dbo=True,
@@ -13361,7 +13364,9 @@ def test_amd_qsa_sparse_config_and_cdna3_beta_warmup_dtype(monkeypatch):
     import sys
     import types
 
-    if not torch.cuda.is_available() and "vllm.platforms.rocm" not in sys.modules:
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_rocm() and "vllm.platforms.rocm" not in sys.modules:
         fake_rocm = types.ModuleType("vllm.platforms.rocm")
         fake_rocm.get_cdna_version = lambda: 3  # type: ignore[attr-defined]
         monkeypatch.setitem(sys.modules, "vllm.platforms.rocm", fake_rocm)
@@ -13394,6 +13399,7 @@ def test_amd_qsa_sparse_config_and_cdna3_beta_warmup_dtype(monkeypatch):
             self._sink.append((args, kwargs))
 
     monkeypatch.setattr(amd_qsa_mod, "HAS_TRITON", True)
+    monkeypatch.setattr(amd_qsa_mod, "get_cdna_version", lambda: 3)
     monkeypatch.setattr(amd_qsa_mod, "_qsa_mqa_paged_kernel", _FakeKernel(mqa_calls))
     monkeypatch.setattr(
         amd_qsa_mod, "_qsa_mqa_paged_rows_kernel", _FakeKernel(rows_calls)
@@ -16467,3 +16473,163 @@ def test_async_capture_error_isolation_and_shutdown_drain(
     worker.shutdown()
     # Zero leftover temp files
     assert not [f for f in cap_dir.iterdir() if ".tmp." in f.name]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/HIP GPU")
+def test_cuda_triton_stat_verified_and_async_capture_bit_exact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """GPU end-to-end test: verifies single-sync CUDA pinned-D2H async capture
+    bit-exact parity against sync capture, followed by Triton INT8 dequant +
+    scatter cold load and zero-disk-read stat-verified hydrated-first warm hit."""
+    import time
+
+    import vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector as conn_mod
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector import (
+        MongrelKVCaptureTask,
+    )
+
+    cap_dir = tmp_path / "cuda_caps"
+    cap_dir.mkdir()
+    n_tokens = 32
+    block_size = 16
+    syn_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=n_tokens, seed=509)
+
+    vllm_cfg_sync = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(cap_dir)],
+            "allowed_capture_dirs": [str(cap_dir)],
+            "require_manifest": False,
+            "immutable_page_cache": False,
+            "async_capture": False,
+        },
+        block_size=block_size,
+    )
+    kv_cfg, src_caches = _make_bolt_hybrid_kv_cache_config(
+        vllm_cfg_sync, num_blocks=16, dtype=torch.bfloat16, device="cuda"
+    )
+    for lid, (k_arr, v_arr) in syn_kv.items():
+        cache = src_caches[f"model.layers.{lid}.self_attn.attn"]
+        kv_cat = np.concatenate([k_arr, v_arr], axis=-1)
+        t_gpu = torch.from_numpy(kv_cat).to(device="cuda", dtype=torch.bfloat16)
+        cache[1].copy_(t_gpu[:16].transpose(0, 1))
+        cache[2].copy_(t_gpu[16:32].transpose(0, 1))
+    torch.accelerator.synchronize()
+
+    w_sync = MongrelKVConnector(vllm_cfg_sync, KVConnectorRole.WORKER, kv_cfg)
+    w_sync.register_kv_caches(src_caches)
+    t_sync = MongrelKVCaptureTask(
+        req_id="cuda-sync",
+        page_format="mkkv",
+        start_token=0,
+        n_tokens=n_tokens,
+        block_ids_by_group=((1, 2), (1, 2)),
+        output_path="cuda_sync.mkkv",
+        scope="fa_5_11_17_23",
+        mkkv_version=2,
+        mkkv_quant="int8_g32",
+    )
+    w_sync.bind_connector_metadata(MongrelKVConnectorMetadata(captures=[t_sync]))
+    w_sync.wait_for_save()
+    w_sync.clear_connector_metadata()
+
+    vllm_cfg_async = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(cap_dir)],
+            "allowed_capture_dirs": [str(cap_dir)],
+            "require_manifest": False,
+            "immutable_page_cache": False,
+            "async_capture": True,
+            "async_capture_workers": 2,
+        },
+        block_size=block_size,
+    )
+    w_async = MongrelKVConnector(vllm_cfg_async, KVConnectorRole.WORKER, kv_cfg)
+    w_async.register_kv_caches(src_caches)
+    t_async = replace(t_sync, req_id="cuda-async", output_path="cuda_async.mkkv")
+    w_async.bind_connector_metadata(MongrelKVConnectorMetadata(captures=[t_async]))
+    w_async.wait_for_save()
+    w_async.clear_connector_metadata()
+    assert w_async.wait_for_async_captures(timeout=15.0) is True
+    w_async.shutdown()
+
+    sync_bytes = (cap_dir / "cuda_sync.mkkv").read_bytes()
+    async_bytes = (cap_dir / "cuda_async.mkkv").read_bytes()
+    assert async_bytes == sync_bytes
+
+    # Age past racy-clean window; test Triton cold load + stat-verified hit.
+    time.sleep(0.06)
+    page_path = cap_dir / "cuda_async.mkkv"
+    sched = MongrelKVConnector(vllm_cfg_sync, KVConnectorRole.SCHEDULER, kv_cfg)
+    _, dst_caches = _make_bolt_hybrid_kv_cache_config(
+        vllm_cfg_sync, num_blocks=16, dtype=torch.bfloat16, device="cuda"
+    )
+    w_load = MongrelKVConnector(vllm_cfg_sync, KVConnectorRole.WORKER, kv_cfg)
+    w_load.register_kv_caches(dst_caches)
+
+    req1 = create_request(num_tokens=n_tokens + 8, max_tokens=1, block_size=block_size)
+    req1.kv_transfer_params = {
+        "tenant_id": "cuda-t",
+        "mongrel_kv_page": str(page_path),
+    }
+    sched.on_new_request(req1)
+    plan1 = sched._prepared_plans[req1.request_id]
+    w_load._execute_load_task(
+        MongrelKVLoadTask(
+            req_id="cuda-load-1",
+            start_token=0,
+            num_tokens=n_tokens,
+            block_ids_by_group=((1, 2), (1, 2)),
+            pages=plan1.pages,
+            loaded_group_ids=plan1.loaded_group_ids,
+            tenant_id="cuda-t",
+        )
+    )
+    torch.accelerator.synchronize()
+
+    orig_bundle = conn_mod.read_confined_page_bundle
+    orig_blob = conn_mod.read_confined_page_blob
+    b_reads = 0
+    f_reads = 0
+
+    def _cb(*a, **kw):
+        nonlocal b_reads
+        b_reads += 1
+        return orig_bundle(*a, **kw)
+
+    def _cf(*a, **kw):
+        nonlocal f_reads
+        f_reads += 1
+        return orig_blob(*a, **kw)
+
+    monkeypatch.setattr(conn_mod, "read_confined_page_bundle", _cb)
+    monkeypatch.setattr(conn_mod, "read_confined_page_blob", _cf)
+
+    req2 = create_request(num_tokens=n_tokens + 8, max_tokens=1, block_size=block_size)
+    req2.kv_transfer_params = {
+        "tenant_id": "cuda-t",
+        "mongrel_kv_page": str(page_path),
+    }
+    sched.on_new_request(req2)
+    plan2 = sched._prepared_plans[req2.request_id]
+    w_load._execute_load_task(
+        MongrelKVLoadTask(
+            req_id="cuda-load-2",
+            start_token=0,
+            num_tokens=n_tokens,
+            block_ids_by_group=((3, 4), (3, 4)),
+            pages=plan2.pages,
+            loaded_group_ids=plan2.loaded_group_ids,
+            tenant_id="cuda-t",
+        )
+    )
+    torch.accelerator.synchronize()
+    assert b_reads == 0
+    assert f_reads == 0
+    assert sched.stats()["scheduler_stat_path_cache"]["stat_hits"] == 1
+    assert w_load.stats()["worker_stat_path_cache"]["stat_hits"] == 1
+    assert w_load.stats()["worker_hydrated_cache"]["hits"] == 1
+    for lid in syn_kv:
+        c = dst_caches[f"model.layers.{lid}.self_attn.attn"]
+        assert torch.equal(c[1], c[3])
+        assert torch.equal(c[2], c[4])
