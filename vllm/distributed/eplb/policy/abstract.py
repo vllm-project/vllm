@@ -52,6 +52,12 @@ class AbstractEplbPolicy(ABC):
     """The policy returns the old map when moving is not worth it, so no
     platform gate is applied on top."""
 
+    @property
+    def releases_gil(self) -> bool:
+        """Whether `rebalance_experts` runs native code with the GIL released,
+        allowing async EPLB to invoke it without spawning a policy subprocess."""
+        return False
+
     @abstractmethod
     def rebalance_experts(
         self,

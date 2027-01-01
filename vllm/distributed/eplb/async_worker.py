@@ -32,7 +32,11 @@ def start_async_worker(
     device_index = state.device_index
     assert state.is_async
 
-    policy_process = EplbPolicyProcess(state.policy) if not is_profile else None
+    policy_process = (
+        EplbPolicyProcess(state.policy)
+        if not is_profile and not state.policy.releases_gil
+        else None
+    )
     state.policy_process = policy_process
 
     def thread_target() -> None:

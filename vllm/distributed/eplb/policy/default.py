@@ -16,8 +16,17 @@ import torch
 
 from .abstract import AbstractEplbPolicy, EplbStats
 
+try:
+    import vllm.eplb_C as _eplb_C  # pyright: ignore[reportMissingImports]
+except ImportError:
+    _eplb_C = None
+
 
 class DefaultEplbPolicy(AbstractEplbPolicy):
+    @property
+    def releases_gil(self) -> bool:
+        return type(self) is DefaultEplbPolicy and _eplb_C is not None
+
     @classmethod
     def balanced_packing(
         cls, weight: np.ndarray, num_packs: int
@@ -44,7 +53,7 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
             return pack_index, rank_in_pack
 
         # Sort and get indices in descending order
-        indices = np.argsort(-weight, axis=-1)
+        indices = np.argsort(-weight, axis=-1, kind="stable")
 
         pack_index = np.full((num_layers, num_groups), -1, dtype=np.int64)
         rank_in_pack = np.full((num_layers, num_groups), -1, dtype=np.int64)
@@ -279,33 +288,60 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
         num_groups = stats.num_groups
         num_nodes = stats.num_nodes
         num_ranks = stats.num_gpus
-        weight_np = stats.global_expert_load_window.float().cpu().numpy()
+        weight_np = np.ascontiguousarray(
+            stats.global_expert_load_window.float().cpu().numpy(),
+            dtype=np.float32,
+        )
         old_phy2log_np = (
-            old_global_expert_indices.cpu().numpy()
+            np.ascontiguousarray(
+                old_global_expert_indices.cpu().numpy(), dtype=np.int64
+            )
             if old_global_expert_indices is not None
             else None
         )
 
-        if num_groups % num_nodes == 0:
-            # use hierarchical load-balance policy
-            phy2log_np = self.rebalance_experts_hierarchical(
-                weight_np, num_replicas, num_groups, num_nodes, num_ranks
-            )
-        else:
-            # use global load-balance policy
-            phy2log_np = self.rebalance_experts_hierarchical(
-                weight_np, num_replicas, 1, 1, num_ranks
-            )
+        if num_groups % num_nodes != 0:
+            num_groups = 1
+            num_nodes = 1
 
-        # Optional postprocessing to preserve slots for experts moving
-        # within the same GPU
-        # Only apply when the number of GPUs and slots per GPU remain unchanged.
-        # Helps to avoid unnecessary weight copying when experts move
-        # within the same GPU.
+        if self.releases_gil:
+            assert _eplb_C is not None
+            num_layers, num_logical = weight_np.shape
+            assert num_logical % num_groups == 0
+            assert num_groups % num_nodes == 0
+            assert num_ranks % num_nodes == 0
+            assert num_replicas % num_ranks == 0
+            assert num_replicas >= num_logical
+            use_old = (
+                old_phy2log_np
+                if (
+                    old_phy2log_np is not None
+                    and num_ranks > 0
+                    and old_phy2log_np.shape == (num_layers, num_replicas)
+                )
+                else None
+            )
+            phy2log = torch.empty((num_layers, num_replicas), dtype=torch.int64)
+            _eplb_C.rebalance_experts_default(
+                weight_np,
+                num_layers,
+                num_logical,
+                num_replicas,
+                num_groups,
+                num_nodes,
+                num_ranks,
+                use_old,
+                phy2log.numpy(),
+            )
+            return phy2log
+
+        phy2log_np = self.rebalance_experts_hierarchical(
+            weight_np, num_replicas, num_groups, num_nodes, num_ranks
+        )
+
         if old_phy2log_np is not None:
             phy2log_np = self.preserve_intragpu_slots(
                 phy2log_np, num_ranks, old_phy2log_np
             )
 
-        phy2log = torch.from_numpy(phy2log_np)
-        return phy2log
+        return torch.from_numpy(phy2log_np)
