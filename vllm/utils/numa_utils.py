@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 _NUMACTL_ARGS_ENV = "_VLLM_INTERNAL_NUMACTL_ARGS"
 _NUMACTL_PYTHON_EXECUTABLE_ENV = "_VLLM_INTERNAL_NUMACTL_PYTHON_EXECUTABLE"
 _MPOL_DEFAULT = 0
+_MPOL_PREFERRED = 1
 
 
 @cache
@@ -55,6 +56,18 @@ def _get_mempolicy() -> int | None:
         return mode.value if ret == 0 else None
     except Exception:
         return None
+
+
+def bind_current_thread_to_numa_node(node: int) -> None:
+    """Bind this thread's CPUs and prefer memory from the same NUMA node."""
+    libnuma = get_libnuma()
+    if libnuma is None or libnuma.numa_available() < 0:
+        raise RuntimeError("API tokenizer NUMA binding requires Linux libnuma")
+    if libnuma.numa_run_on_node(node) != 0:
+        raise RuntimeError(f"Cannot bind API tokenizer thread to NUMA node {node}")
+    libnuma.numa_set_preferred(node)
+    if _get_mempolicy() != _MPOL_PREFERRED:
+        raise RuntimeError(f"Cannot prefer NUMA node {node} for tokenizer memory")
 
 
 def _is_auto_numa_available(
