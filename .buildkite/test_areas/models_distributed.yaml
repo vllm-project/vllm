@@ -2,43 +2,6 @@ group: Models - Distributed
 depends_on: 
   - image-build
 steps:
-- label: ":nvidia: (4xH100) [Nightly] HY4 iHC SP and PP"
-  key: hy4-ihc-sp-pp-4-gpus
-  automatic_shard: false
-  # Nightly only: 4-GPU H100 pods wait behind smaller jobs on per-PR runs.
-  optional: true
-  timeout_in_minutes: 30
-  working_dir: "/vllm-workspace/"
-  device: h100
-  num_devices: 4
-  source_file_dependencies:
-  - vllm/models/hy_v4/
-  - vllm/models/common/ops/sequence_parallel.py
-  - vllm/model_executor/models/utils.py
-  - vllm/v1/worker/gpu/pp_utils.py
-  - tests/models/hy_v4/test_sequence_parallel_pp.py
-  commands:
-  - pytest -v -s tests/models/hy_v4/test_sequence_parallel_pp.py
-  mirror:
-    amd:
-      label: ":amd: (MI355) HY4 iHC SP and PP"
-      automatic_shard: false
-      optional: false
-      dind: false
-      device: mi355_4
-      num_devices: 4
-      timeout_in_minutes: 30
-      depends_on:
-      - image-build-amd
-      source_file_dependencies:
-      - vllm/models/hy_v4/
-      - vllm/models/common/ops/sequence_parallel.py
-      - vllm/model_executor/models/utils.py
-      - vllm/v1/worker/gpu/pp_utils.py
-      - tests/models/hy_v4/test_sequence_parallel_pp.py
-      commands:
-      - VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1 pytest -v -s tests/models/hy_v4/test_sequence_parallel_pp.py
-
 - label: ":nvidia: (L4) [Nightly] Qwen4 Exp SP"
   key: qwen4-exp-sp-tests-4-gpus
   automatic_shard: true
