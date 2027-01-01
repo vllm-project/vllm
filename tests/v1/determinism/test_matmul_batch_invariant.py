@@ -401,3 +401,35 @@ def test_tuned_split_k_shapes_batch_invariance(monkeypatch, family, n, k):
     assert table is not None
     monkeypatch.setitem(table, (n, k), table[(n, k)]._replace(split_k=1))
     assert not torch.equal(bi.linear_batch_invariant(x[:16], w, bias), full[:16])
+
+
+def test_ampere_batch_invariant_moe_config(monkeypatch):
+    """SM80 resolves tuned BF16 MoE configs without altering matmul fallback."""
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        current_platform, "get_device_capability", lambda: DeviceCapability(8, 0)
+    )
+    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_RESOLVED", False)
+    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_FOR_DEVICE", None)
+    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_ARCH_FAMILY", None)
+
+    assert bi_configs.get_batch_invariant_moe_config(128, 768, 2048, None, None) == {
+        "BLOCK_SIZE_M": 64,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 64,
+        "GROUP_SIZE_M": 8,
+        "SPLIT_K": 1,
+        "num_warps": 4,
+        "num_stages": 4,
+    }
+    assert (
+        bi_configs.get_batch_invariant_moe_config(
+            128, 768, 2048, "fp8_w8a8", [128, 128]
+        )
+        == bi_configs._BATCH_INVARIANT_MOE_DEFAULT_CONFIG
+    )
+    default = {"BLOCK_SIZE_M": 128}
+    assert (
+        bi_configs._get_matmul_config(16, 4096, 4096, torch.bfloat16, default)
+        == default
+    )
