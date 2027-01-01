@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DeepSeek-V4.1 FlashMLA sparse backend, metadata, and metadata builders."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 import torch
@@ -10,6 +10,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_pcp_group
+from vllm.models.deepseek_v41.common.ops import compute_global_topk_indices_and_lens
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.backend import (
@@ -168,6 +169,31 @@ class DeepseekV4FlashMLAMetadata(AttentionMetadata):
     topk_tokens: int
     # See CommonAttentionMetadata.pcp_partitioned.
     pcp_partitioned: bool = False
+    _decode_topk: tuple[torch.Tensor, torch.Tensor] | None = field(
+        default=None, init=False, repr=False
+    )
+
+    def get_decode_topk(
+        self,
+        local_indices: torch.Tensor,
+        swa_metadata: DeepseekSparseSWAMetadata,
+        compress_ratio: int,
+        *,
+        refresh: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Share KV slots within this compressed cache until the next index source."""
+        if refresh or self._decode_topk is None:
+            assert swa_metadata.is_valid_token is not None
+            assert swa_metadata.token_to_req_indices is not None
+            rows = swa_metadata.num_decode_tokens
+            self._decode_topk = compute_global_topk_indices_and_lens(
+                local_indices[:rows],
+                swa_metadata.token_to_req_indices,
+                self.block_table[: swa_metadata.num_decodes],
+                self.block_size // compress_ratio,
+                swa_metadata.is_valid_token[:rows],
+            )
+        return self._decode_topk
 
 
 class DeepseekV4SparseMLAMetadataBuilder(
