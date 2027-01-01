@@ -32,7 +32,7 @@ def test_bench_mm_processor(tmp_path):
         str(NUM_PROMPTS),
         "--random-input-len",
         "32",
-        "--random-output-len",
+        "--output-len",
         "1",
         "--random-mm-base-items-per-request",
         "1",
@@ -64,6 +64,7 @@ def test_bench_mm_processor(tmp_path):
 
     payload = json.loads(output_json.read_text())
     assert payload["config"]["model"] == MODEL_NAME
+    assert payload["config"]["output_len"] == 1
     assert payload["completed"] == NUM_PROMPTS
     assert payload["failed"] == 0
 

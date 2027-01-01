@@ -24,6 +24,7 @@ import numpy as np
 
 from vllm.benchmarks.datasets import (
     MultiModalConversationDataset,
+    RandomDataset,
     VisionArenaDataset,
 )
 from vllm.benchmarks.throughput import get_requests
@@ -187,6 +188,13 @@ def validate_args(args):
         args.lora_path = None
     if not hasattr(args, "max_loras"):
         args.max_loras = None
+    # Resolved here so that --output-json records the length that was used.
+    if args.random_output_len is None:
+        args.random_output_len = (
+            RandomDataset.DEFAULT_OUTPUT_LEN
+            if args.output_len is None
+            else args.output_len
+        )
 
     if args.dataset_name == "hf" and not args.dataset_path:
         raise ValueError(
@@ -400,6 +408,14 @@ def add_cli_args(parser: FlexibleArgumentParser) -> None:
 
     add_random_dataset_base_args(parser)
     add_random_multimodal_dataset_args(parser)
+    # Unset unless passed, so --output-len applies when given.
+    for action in parser._actions:
+        if action.dest == "random_output_len":
+            action.default = None
+            action.help = (
+                f"{action.help} Takes precedence over --output-len; if neither "
+                f"is set, {RandomDataset.DEFAULT_OUTPUT_LEN}."
+            )
 
     # HuggingFace dataset arguments
     parser.add_argument(
