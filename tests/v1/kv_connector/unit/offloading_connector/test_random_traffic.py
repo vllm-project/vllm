@@ -42,6 +42,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
 )
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
@@ -165,6 +166,8 @@ def make_configs(
         ),
         device_config=DeviceConfig("cpu"),
     )
+    # The CPU platform turns async scheduling off.
+    config.scheduler_config.async_scheduling = setup.async_scheduling
     # Connectors are constructed after the layout is resolved.
     config.cache_config.kv_cache_layout = "LBNHC"
     full = AttentionSpec(
@@ -198,6 +201,7 @@ class Traffic:
                 kv_cache_config=caches,
                 hash_block_size=BLOCK_SIZE,
             )
+        assert isinstance(self.scheduler, AsyncScheduler) == setup.async_scheduling
         init_none_hash(sha256)
         self.block_hasher = get_request_block_hasher(BLOCK_SIZE, sha256)
         self.prefixes = [self._tokens(8, 48) for _ in range(4)]
