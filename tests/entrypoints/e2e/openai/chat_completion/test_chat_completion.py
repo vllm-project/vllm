@@ -1,9 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
+from pathlib import Path
+
+import aiohttp
 import openai  # use the official client for correctness check
 import pytest
 import pytest_asyncio
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 from tests.utils import RemoteOpenAIServer
 from vllm import envs
@@ -380,3 +386,43 @@ async def test_beam_search_chat_completion(client: openai.AsyncOpenAI):
     beams = [tuple(choice["token_ids"]) for choice in choices]
     assert len(set(beams)) == 3
     assert completion.usage.completion_tokens == sum(map(len, beams))
+
+
+@pytest.mark.asyncio
+async def test_multi_turn_non_streaming_json(server, monkeypatch):
+    script_dir = Path(__file__).resolve().parents[5] / "benchmarks" / "multi_turn"
+    monkeypatch.syspath_prepend(str(script_dir))
+    from benchmark_serving_multi_turn import send_request
+
+    expected = []
+    async with aiohttp.ClientSession() as session:
+
+        async def pretty_completion(request):
+            payload = await request.json()
+            payload["temperature"] = 0.0
+            async with session.post(
+                f"{server.url_root}/v1/chat/completions",
+                json=payload,
+            ) as upstream:
+                upstream.raise_for_status()
+                data = await upstream.json()
+            expected.append(data["choices"][0]["message"]["content"])
+            return web.Response(
+                text=json.dumps(data, indent=2), content_type="application/json"
+            )
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", pretty_completion)
+        async with TestServer(app) as proxy:
+            result = await send_request(
+                session,
+                [{"role": "user", "content": "Hello"}],
+                str(proxy.make_url("/v1/chat/completions")),
+                MODEL_NAME,
+                stream=False,
+                max_tokens=1,
+            )
+
+    assert result.valid
+    assert [result.content] == expected
+    assert result.ttft_ms == result.latency_ms
