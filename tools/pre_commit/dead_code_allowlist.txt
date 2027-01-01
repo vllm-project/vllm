@@ -265,11 +265,8 @@ vllm/platforms/rocm.py:unused-attribute:RocmPlatform.additional_env_vars
 vllm/plugins/io_processors/interface.py:unused-method:IOProcessor.merge_sampling_params
 vllm/plugins/io_processors/interface.py:unused-method:IOProcessor.post_process_async
 vllm/plugins/io_processors/interface.py:unused-method:IOProcessor.pre_process_async
-vllm/profiler/layerwise_profile.py:unused-class:layerwise_profile
-vllm/profiler/layerwise_profile.py:unused-method:LayerwiseProfileResults.convert_stats_to_dict
 vllm/profiler/layerwise_profile.py:unused-method:LayerwiseProfileResults.export_model_stats_table_csv
 vllm/profiler/layerwise_profile.py:unused-method:LayerwiseProfileResults.export_summary_stats_table_csv
-vllm/profiler/layerwise_profile.py:unused-method:LayerwiseProfileResults.print_model_table
 vllm/profiler/layerwise_profile.py:unused-method:LayerwiseProfileResults.print_summary_table
 vllm/profiler/layerwise_profile.py:unused-method:_ModuleTreeNode.is_torch_op
 vllm/profiler/wrapper.py:unused-attribute:TorchProfilerWrapper._warmup_iterations
