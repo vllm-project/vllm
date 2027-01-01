@@ -15,6 +15,7 @@ import torch
 from tests.utils import wait_for_memory_to_settle
 from vllm import LLM, SamplingParams
 from vllm.distributed import cleanup_dist_env_and_memory
+from vllm.platforms import current_platform
 
 from .utils import _skip_if_insufficient_gpus_for_tp, get_test_prompts, greedy_sampling
 
@@ -115,6 +116,22 @@ def _dspark_sharding_state(worker) -> tuple[bool, bool]:
     return sharded, speculator._sharded_sequential_comm is not None
 
 
+class XPUDeterministicWorker:
+    """Make native oneDNN operations deterministic before model loading."""
+
+    def init_worker_extension(self):
+        self.deterministic_enabled = torch.are_deterministic_algorithms_enabled()
+        self.deterministic_warn_only = (
+            torch.is_deterministic_algorithms_warn_only_enabled()
+        )
+        torch.use_deterministic_algorithms(True)
+
+    def destroy_worker_extension(self):
+        torch.use_deterministic_algorithms(
+            self.deterministic_enabled, warn_only=self.deterministic_warn_only
+        )
+
+
 def test_dspark_sharded_sampling_equivalence(monkeypatch: pytest.MonkeyPatch):
     """Batch-sharded sampling, including the sharded draft logits cache and
     the batch-sharded DSpark sequential sampling loop, must match replicated
@@ -145,6 +162,12 @@ def test_dspark_sharded_sampling_equivalence(monkeypatch: pytest.MonkeyPatch):
                 # Under torch.compile, Inductor benchmarks reduction block sizes
                 # per boot, so the two boots could otherwise sum in different orders.
                 compilation_config={"inductor_compile_config": {"deterministic": True}},
+                # Inductor settings do not cover native oneDNN matmuls.
+                worker_extension_cls=(
+                    f"{__name__}.XPUDeterministicWorker"
+                    if current_platform.is_xpu()
+                    else ""
+                ),
             )
             try:
                 states = llm.llm_engine.collective_rpc(_dspark_sharding_state)
