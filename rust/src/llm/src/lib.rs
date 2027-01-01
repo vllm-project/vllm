@@ -68,6 +68,8 @@ pub struct LlmInfo {
     pub mm_input_format: MmInputFormat,
     /// Whether the engine was started with LoRA support.
     pub supports_lora: bool,
+    /// Whether beam steps can request exact allowlist scores.
+    pub supports_beam_allowlist: bool,
     /// Whether the engine accepts placeholder metadata without embedding tensors.
     pub allow_missing_mm_embeddings: bool,
     /// Whether the engine receives KV cache transferred from another instance.
@@ -204,6 +206,10 @@ impl EngineCoreLlm {
                 dtype: client.model_dtype(),
             },
             supports_lora: client.ready_response().supports_lora,
+            supports_beam_allowlist: client
+                .ready_responses()
+                .iter()
+                .all(|r| r.supports_beam_allowlist),
             allow_missing_mm_embeddings: client.ready_response().allow_missing_mm_embeddings,
             is_kv_consumer: client.ready_response().is_kv_consumer,
             writes_aux_objects: client.ready_response().writes_aux_objects,

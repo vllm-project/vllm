@@ -23,7 +23,7 @@ pub struct DecodedTokenLogprob {
     pub bytes: Vec<u8>,
     /// Log probability of this token candidate.
     pub logprob: f32,
-    /// Vocabulary rank of this token candidate.
+    /// One-based rank, or zero when unavailable (including exact-ID beam scores).
     pub rank: u32,
 }
 
