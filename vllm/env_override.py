@@ -118,23 +118,63 @@ def _get_cgroup_cpu_quota():
     return None
 
 
-def _get_cgroup_memory_limit_bytes():
-    """Return the cgroup memory limit in bytes when one is configured."""
-    for path in (
-        "/sys/fs/cgroup/memory.max",
-        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+def _get_meminfo_available_bytes():
+    """Return MemAvailable (bytes) from /proc/meminfo when available."""
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _get_cgroup_memory_available_bytes():
+    """Return the memory left under the cgroup limit when one is configured."""
+    for limit_path, usage_path in (
+        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+        (
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+            "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+        ),
     ):
         try:
-            with open(path, encoding="utf-8") as f:
+            with open(limit_path, encoding="utf-8") as f:
                 raw = f.read().strip()
-            if raw and raw != "max":
-                value = int(raw)
-                # cgroup v1 reports a huge sentinel value when unlimited.
-                if 0 < value < (1 << 60):
-                    return value
+            if not raw or raw == "max":
+                continue
+            limit = int(raw)
+            # cgroup v1 reports a huge sentinel value when unlimited.
+            if not (0 < limit < (1 << 60)):
+                continue
         except (OSError, ValueError):
             continue
+        try:
+            with open(usage_path, encoding="utf-8") as f:
+                usage = int(f.read().strip())
+        except (OSError, ValueError):
+            return limit
+        return max(0, limit - usage)
     return None
+
+
+def _get_available_memory_bytes():
+    """Best-effort bytes still available to this process."""
+    candidates = [
+        value
+        for value in (
+            _get_meminfo_available_bytes(),
+            _get_cgroup_memory_available_bytes(),
+        )
+        if value is not None
+    ]
+    if candidates:
+        return min(candidates)
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (AttributeError, OSError, ValueError):
+        return None
 
 
 def _default_flashinfer_jit_max_jobs() -> int:
@@ -145,7 +185,8 @@ def _default_flashinfer_jit_max_jobs() -> int:
     container with a large host cpuset can exhaust the cgroup memory limit
     and kill EngineCore before the server becomes ready. Respect an explicit
     MAX_JOBS setting; otherwise cap parallelism based on the effective CPU
-    quota and available memory budget (roughly 8 GiB per compiler job).
+    quota and the memory still available to this process (roughly 8 GiB per
+    compiler job).
     """
     try:
         cpu_count = len(os.sched_getaffinity(0))
@@ -156,12 +197,7 @@ def _default_flashinfer_jit_max_jobs() -> int:
         cpu_count = min(cpu_count, quota)
     jobs = max(1, cpu_count // 2)
 
-    memory_bytes = _get_cgroup_memory_limit_bytes()
-    if memory_bytes is None:
-        try:
-            memory_bytes = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-        except (AttributeError, OSError, ValueError):
-            memory_bytes = None
+    memory_bytes = _get_available_memory_bytes()
     if memory_bytes:
         jobs = min(jobs, max(1, memory_bytes // (8 * 1024**3)))
     return max(1, min(jobs, 8))

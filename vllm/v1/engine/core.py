@@ -211,15 +211,14 @@ class EngineCore:
         if kv_cache_config.has_mamba_layers:
             mamba_blocks = kv_cache_config.num_blocks
             scheduler_config = vllm_config.scheduler_config
-            if 0 < mamba_blocks < scheduler_config.max_num_seqs:
-                requested_max_num_seqs = scheduler_config.max_num_seqs
-                scheduler_config.max_num_seqs = mamba_blocks
+            previous_max_num_seqs = scheduler_config.clamp_max_num_seqs(mamba_blocks)
+            if previous_max_num_seqs is not None:
                 logger.warning(
                     "max_num_seqs (%d) exceeds available Mamba cache blocks (%d); "
                     "lowering max_num_seqs to %d for this run.",
-                    requested_max_num_seqs,
+                    previous_max_num_seqs,
                     mamba_blocks,
-                    mamba_blocks,
+                    scheduler_config.max_num_seqs,
                 )
 
         self.structured_output_manager = StructuredOutputManager(vllm_config)
