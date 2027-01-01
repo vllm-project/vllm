@@ -2935,10 +2935,11 @@ def test_schedule_concurrent_batches(
     scheduler.update_from_output(scheduler_output1, model_runner_output)
 
 
-def test_full_sequence_admission_covers_the_first_decode_step():
+@pytest.mark.parametrize(("max_tokens", "waits"), [(4, True), (1, False)])
+def test_full_sequence_admission_covers_the_first_decode_step(max_tokens, waits):
     """Admission counts the first spec decode step, so a request whose step
     needs a block the pool lacks waits instead of being preempted after its
-    prefill runs."""
+    prefill runs. A request that finishes with its prefill has no such step."""
     scheduler = create_scheduler(
         block_size=16,
         num_blocks=7,  # Six usable blocks after the null block.
@@ -2978,9 +2979,11 @@ def test_full_sequence_admission_covers_the_first_decode_step():
         step()
 
     [request] = create_requests(
-        num_requests=1, num_tokens=30, max_tokens=4, req_ids=["v"]
+        num_requests=1, num_tokens=30, max_tokens=max_tokens, req_ids=["v"]
     )
     scheduler.add_request(request)
+    step()
+    assert (request in scheduler.waiting) is waits
     for _ in range(100):
         if not scheduler.requests:
             break
@@ -2988,6 +2991,46 @@ def test_full_sequence_admission_covers_the_first_decode_step():
 
     assert not scheduler.requests
     assert request.num_preemptions == 0
+
+
+@pytest.mark.parametrize(("num_tokens", "admitted"), [(29, True), (30, False)])
+def test_full_sequence_admission_keeps_lookahead_without_a_decode_step(
+    num_tokens, admitted
+):
+    """The last prefill chunk allocates the lookahead even when it ends the
+    request, so a chunked prompt is admitted only if both fit."""
+    model_config = ModelConfig(
+        model="Qwen/Qwen3-Next-80B-A3B-Instruct",
+        max_model_len=128,
+        skip_tokenizer_init=True,
+    )
+    scheduler = create_scheduler(
+        model=model_config.model,
+        max_model_len=128,
+        max_num_batched_tokens=20,
+        block_size=16,
+        num_blocks=3,  # 32 usable slots after the null block.
+        speculative_config=SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=3,
+            target_model_config=model_config,
+            target_parallel_config=ParallelConfig(),
+        ),
+    )
+    assert scheduler.num_lookahead_tokens == 3
+    [request] = create_requests(num_requests=1, num_tokens=num_tokens, max_tokens=1)
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    if not admitted:
+        assert not output.num_scheduled_tokens
+        return
+    assert output.num_scheduled_tokens == {request.request_id: 20}
+    _model_output(scheduler, output, [[]])
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {request.request_id: num_tokens - 20}
+    _model_output(scheduler, output, [[7]])
+    assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
 
 
 @pytest.mark.parametrize("enable_chunked_prefill", [True, False])
@@ -11190,6 +11233,16 @@ def test_diffusion_prompt_logprobs_arrive_with_first_tokens(async_scheduling, tm
     assert output.new_prompt_logprobs_tensors is None
     assert output.prefill_stats is None
     assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+
+
+def test_diffusion_admission_covers_the_canvas_of_a_single_token_request():
+    """A diffusion prefill samples no token, so even `max_tokens=1` needs room
+    for a canvas step."""
+    # 32 usable slots hold the prompt but not the prompt and its canvas.
+    scheduler = _diffusion_scheduler(async_scheduling=False, num_blocks=3)
+    [request] = create_requests(num_requests=1, num_tokens=30, max_tokens=1)
+    scheduler.add_request(request)
+    assert not scheduler.schedule().num_scheduled_tokens
 
 
 def test_diffusion_scheduler_narrows_the_canvas_per_request():
