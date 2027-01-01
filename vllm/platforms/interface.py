@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import contextlib
 import enum
 import functools
 import itertools
@@ -22,6 +21,7 @@ if TYPE_CHECKING:
     from vllm.config import ParallelConfig, VllmConfig
     from vllm.config.compilation import CUDAGraphCaptureDefaults
     from vllm.config.kernel import IrOpPriorityConfig
+    from vllm.device_allocator import MemAllocator
     from vllm.inputs import EngineInput
     from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEExperts
     from vllm.pooling_params import PoolingParams
@@ -38,6 +38,7 @@ logger = init_logger(__name__)
 
 _assigned_physical_gpu_ids: list[int] | None = None
 _assigned_visible_device_ids: list[int] | None = None
+_remapped_visible_to_physical_gpu_ids: dict[int, int] | None = None
 
 
 def set_assigned_physical_gpu_ids(
@@ -54,6 +55,7 @@ def set_assigned_physical_gpu_ids(
 
     This is expected to run during single-threaded worker initialization."""
     global _assigned_physical_gpu_ids, _assigned_visible_device_ids
+    global _remapped_visible_to_physical_gpu_ids
     if _assigned_physical_gpu_ids is not None:
         if _assigned_physical_gpu_ids != ids:
             raise RuntimeError(
@@ -63,10 +65,21 @@ def set_assigned_physical_gpu_ids(
         return
     _assigned_physical_gpu_ids = ids
     _assigned_visible_device_ids = visible_ids
+    _remapped_visible_to_physical_gpu_ids = None
 
 
 def get_assigned_physical_gpu_ids() -> list[int] | None:
     return _assigned_physical_gpu_ids
+
+
+def remap_assigned_physical_gpu_ids(ids: list[int], visible_ids: list[int]) -> None:
+    """Replace the physical GPU IDs assigned to this process after a
+    checkpoint restore onto different GPUs."""
+    global _assigned_physical_gpu_ids, _assigned_visible_device_ids
+    global _remapped_visible_to_physical_gpu_ids
+    _remapped_visible_to_physical_gpu_ids = dict(zip(visible_ids, ids, strict=True))
+    _assigned_physical_gpu_ids = list(ids)
+    _assigned_visible_device_ids = list(visible_ids)
 
 
 @functools.cache
@@ -208,6 +221,13 @@ class Platform:
         """Return the device implementation for the common HiSparse runtime."""
         return None
 
+    @classmethod
+    def get_vmm_driver_cls(cls) -> str | None:
+        """Return the fully qualified `VmmDriver` class name for this platform,
+        or None if VMM is not supported. Platforms returning a driver class must
+        expose `set_per_process_memory_fraction` on their torch device module."""
+        return None
+
     def is_rocm(self) -> bool:
         return self._enum == PlatformEnum.ROCM
 
@@ -254,6 +274,14 @@ class Platform:
             return False
 
         return cumem_available
+
+    @classmethod
+    def get_mem_allocator_instance(cls) -> "MemAllocator":
+        """Return the platform's sleep-mode memory allocator instance."""
+        raise RuntimeError(
+            "Sleep mode allocator is not available on platform "
+            f"{cls.__name__} (device_type={getattr(cls, 'device_type', '')})."
+        )
 
     def defer_lora_linear_bias(self) -> bool:
         """Whether row-parallel LoRA adds bias after the TP all-reduce.
@@ -378,7 +406,15 @@ class Platform:
         This is the inverse of the env-var translation performed by
         logical_device_id_to_visible_device_id() and is independent of any
         logical-to-physical mapping set via set_assigned_physical_gpu_ids().
+        When `remap_assigned_physical_gpu_ids` has remapped a visible ordinal
+        at runtime, the remapped physical ID takes precedence over the env var.
         """
+        if (
+            _assigned_physical_gpu_ids is not None
+            and _remapped_visible_to_physical_gpu_ids is not None
+            and device_id in _remapped_visible_to_physical_gpu_ids
+        ):
+            return _remapped_visible_to_physical_gpu_ids[device_id]
         device_control_env = os.environ.get(cls.device_control_env_var, "")
         if not device_control_env:
             return device_id
@@ -393,14 +429,22 @@ class Platform:
         )
 
     @classmethod
+    def remap_device(cls, device_control_id: int | str, visible_id: int = 0) -> None:
+        """Remap this process's assigned GPU after checkpoint restore."""
+        physical_id = (
+            device_control_id
+            if isinstance(device_control_id, int)
+            else cls.device_control_id_to_physical_device_id(device_control_id)
+        )
+        remap_assigned_physical_gpu_ids([physical_id], [visible_id])
+
+    @classmethod
     def import_kernels(cls) -> None:
         """Import any platform-specific C kernels."""
         try:
             import vllm._C  # noqa: F401
         except ImportError as e:
             logger.warning_once("Failed to import from vllm._C: %s", repr(e))
-        with contextlib.suppress(ImportError):
-            import vllm._moe_C_stable_libtorch  # noqa: F401
 
     @classmethod
     def register_triton_kernel_overrides(cls) -> None:
@@ -1328,6 +1372,12 @@ class Platform:
         return True
 
     @classmethod
+    def is_uva_available(cls) -> bool:
+        """Checks whether Unified Virtual Addressing (UVA) is available."""
+        # Pinned host memory views are incoherent under confidential compute.
+        return cls.is_pin_memory_available() and not cls.is_confidential_compute()
+
+    @classmethod
     def get_current_memory_usage(
         cls, device: torch.types.Device | None = None
     ) -> float:
@@ -1370,6 +1420,16 @@ class Platform:
         KV cache), at least. The sizing keeps the larger of this and the
         profiled peak. 0: the profiled peak alone."""
         return 0
+
+    @classmethod
+    def supports_non_gated_moe(cls) -> bool:
+        """Whether this platform supports non-gated MoE activations."""
+        return cls._enum in (
+            PlatformEnum.CUDA,
+            PlatformEnum.ROCM,
+            PlatformEnum.XPU,
+            PlatformEnum.CPU,
+        )
 
     @classmethod
     def supports_eplb(cls) -> bool:

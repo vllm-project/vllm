@@ -116,10 +116,32 @@ function (vllm_finalize_hipify_target)
 
   set(CSRC_BUILD_DIR ${CMAKE_CURRENT_BINARY_DIR}/csrc)
   set(HIPIFY_MANIFEST ${CMAKE_CURRENT_BINARY_DIR}/hipify-source-map.json)
+
+  # hipify rewrites the build-tree copies of csrc/ headers that the compiled
+  # objects depend on. Ninja only re-stats files after a command when they are
+  # declared outputs of it, so list every file hipify may write; otherwise an
+  # edited header is picked up one build late.
+  file(GLOB_RECURSE _CSRC_FILES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/csrc/*)
+  execute_process(
+    COMMAND ${Python_EXECUTABLE} ${CMAKE_SOURCE_DIR}/cmake/hipify.py
+      -p ${CMAKE_SOURCE_DIR}/csrc -o ${CSRC_BUILD_DIR} --list-outputs
+    OUTPUT_VARIABLE _HIPIFY_OUTPUTS
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    COMMAND_ERROR_IS_FATAL ANY)
+  string(REPLACE "\n" ";" _HIPIFY_OUTPUTS "${_HIPIFY_OUTPUTS}")
+  list(APPEND ALL_BYPRODUCTS ${_HIPIFY_OUTPUTS})
+  list(REMOVE_DUPLICATES ALL_BYPRODUCTS)
+  # Absolute, so a relative `csrc/x.cu` cannot resolve to its build-tree copy,
+  # which is now a byproduct of this same target.
+  set(_HIPIFY_SRC_DEPS)
+  foreach(_SRC ${ALL_SRCS})
+    get_filename_component(_SRC "${_SRC}" ABSOLUTE BASE_DIR ${CMAKE_SOURCE_DIR})
+    list(APPEND _HIPIFY_SRC_DEPS "${_SRC}")
+  endforeach()
   add_custom_target(
     hipify_all
     COMMAND ${Python_EXECUTABLE} ${CMAKE_SOURCE_DIR}/cmake/hipify.py -p ${CMAKE_SOURCE_DIR}/csrc -o ${CSRC_BUILD_DIR} --manifest ${HIPIFY_MANIFEST} ${ALL_SRCS}
-    DEPENDS ${CMAKE_SOURCE_DIR}/cmake/hipify.py ${ALL_SRCS}
+    DEPENDS ${CMAKE_SOURCE_DIR}/cmake/hipify.py ${_HIPIFY_SRC_DEPS}
     BYPRODUCTS ${ALL_BYPRODUCTS} ${HIPIFY_MANIFEST}
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     VERBATIM
@@ -273,6 +295,7 @@ endmacro()
 # COMPILE_FLAGS <flags>      - Extra compiler flags passed to NVCC/hip.
 # INCLUDE_DIRECTORIES <dirs> - Extra include directories.
 # LIBRARIES <libraries>      - Extra link libraries.
+# NO_TORCH                   - Use the Python C API without PyTorch linkage.
 # WITH_SOABI                 - Generate library with python SOABI suffix name.
 # USE_SABI <version>         - Use python stable api <version>
 #
@@ -281,7 +304,7 @@ endmacro()
 function (define_extension_target MOD_NAME)
   cmake_parse_arguments(PARSE_ARGV 1
     ARG
-    "WITH_SOABI"
+    "WITH_SOABI;NO_TORCH"
     "DESTINATION;LANGUAGE;USE_SABI"
     "SOURCES;ARCHITECTURES;COMPILE_FLAGS;INCLUDE_DIRECTORIES;LIBRARIES")
 
@@ -327,17 +350,17 @@ function (define_extension_target MOD_NAME)
   target_compile_options(${MOD_NAME} PRIVATE
     $<$<COMPILE_LANGUAGE:${ARG_LANGUAGE}>:${ARG_COMPILE_FLAGS}>)
 
-  target_compile_definitions(${MOD_NAME} PRIVATE
-    "-DTORCH_EXTENSION_NAME=${MOD_NAME}")
-
-  target_link_libraries(${MOD_NAME} PRIVATE torch ${ARG_LIBRARIES})
-
-  # Don't use `TORCH_LIBRARIES` for CUDA since it pulls in a bunch of
-  # dependencies that are not necessary and may not be installed.
-  if (ARG_LANGUAGE STREQUAL "CUDA")
-    target_link_libraries(${MOD_NAME} PRIVATE torch CUDA::cudart CUDA::cuda_driver ${ARG_LIBRARIES})
-  else()
-    target_link_libraries(${MOD_NAME} PRIVATE torch ${TORCH_LIBRARIES} ${ARG_LIBRARIES})
+  if(NOT ARG_NO_TORCH)
+    target_compile_definitions(${MOD_NAME} PRIVATE TORCH_EXTENSION_NAME=${MOD_NAME})
+    if(ARG_LANGUAGE STREQUAL "CUDA")
+      # Avoid pulling in unrelated dependencies from TORCH_LIBRARIES.
+      target_link_libraries(${MOD_NAME} PRIVATE torch CUDA::cudart CUDA::cuda_driver)
+    else()
+      target_link_libraries(${MOD_NAME} PRIVATE ${TORCH_LIBRARIES})
+    endif()
+  endif()
+  if(ARG_LIBRARIES)
+    target_link_libraries(${MOD_NAME} PRIVATE ${ARG_LIBRARIES})
   endif()
 
   install(TARGETS ${MOD_NAME} LIBRARY DESTINATION ${ARG_DESTINATION} COMPONENT ${MOD_NAME})

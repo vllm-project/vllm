@@ -127,6 +127,7 @@ endif()
 define_extension_target(
   spinloop
   DESTINATION vllm
+  NO_TORCH
   LANGUAGE CXX
   SOURCES ${VLLM_SPINLOOP_EXT_SRC}
   COMPILE_FLAGS ${SPINLOOP_COMPILE_FLAGS}
@@ -141,6 +142,7 @@ define_extension_target(
 define_extension_target(
   fs_io_C
   DESTINATION vllm
+  NO_TORCH
   LANGUAGE CXX
   SOURCES csrc/fs_io.cpp
   USE_SABI 3.11
@@ -231,7 +233,7 @@ elseif(VLLM_GPU_LANG STREQUAL "HIP")
   # Compress the offloaded device binaries for ROCm.
   #
   # The 9-arch release build packed ~2 GiB of .hip_fatbin into _rocm_C.abi3.so
-  # (whose kernels are now in _C_stable_libtorch.abi3.so), which pushed the
+  # (whose kernels are now in _C.abi3.so), which pushed the
   # module past the 2 GiB reach of the 32-bit PC-relative relocations in
   # crtbegin's .text and made both mold and lld fail with
   # "relocation R_X86_64_PC32 against .eh_frame out of range". Every ROCm
@@ -309,21 +311,24 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   define_extension_target(
     cumem_allocator
     DESTINATION vllm
+    NO_TORCH
     LANGUAGE CXX
     SOURCES "csrc/cumem_allocator.cpp"
     LIBRARIES ${CUMEM_LIBS}
     USE_SABI 3.8
     WITH_SOABI)
+  if(VLLM_GPU_LANG STREQUAL "HIP")
+    target_compile_definitions(cumem_allocator PRIVATE USE_ROCM __HIP_PLATFORM_AMD__)
+    target_include_directories(cumem_allocator SYSTEM PRIVATE "${ROCM_PATH}/include")
+  endif()
 endif()
 
-# TORCH_TARGET_VERSION of _C_stable_libtorch, _moe_C_stable_libtorch and the
-# object libraries linked into them (currently 2.11). Objects linked into one
-# library must be built against the same version.
+# The GPU extension and all linked object libraries must target the same Torch ABI.
 set(VLLM_TORCH_TARGET_VERSION "0x020B000000000000ULL")
 
 if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   #
-  # _C_stable_libtorch extension (ops registered via STABLE_TORCH_LIBRARY)
+  # _C extension (ops registered via STABLE_TORCH_LIBRARY)
   #
   if(Torch_VERSION VERSION_GREATER_EQUAL "2.13" AND
      Torch_VERSION VERSION_LESS "2.14")
@@ -402,6 +407,23 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/fused_kimi_k3_mla_key_concat_kv_cache_kernel.cu"
     "csrc/hisparse_kernels.cu")
 
+  list(APPEND VLLM_STABLE_EXT_SRC
+    "csrc/moe/torch_bindings.cpp"
+    "csrc/moe/moe_align_sum_kernels.cu"
+    "csrc/moe/topk_softmax_kernels.cu"
+    "csrc/moe/topk_softplus_sqrt.cu"
+    # Split softplus-sqrt instantiations by gating and index dtype so Ninja
+    # can compile the nine pairs in parallel.
+    "csrc/moe/topk_softplus_sqrt_f32_int32.cu"
+    "csrc/moe/topk_softplus_sqrt_f32_uint32.cu"
+    "csrc/moe/topk_softplus_sqrt_f32_int64.cu"
+    "csrc/moe/topk_softplus_sqrt_f16_int32.cu"
+    "csrc/moe/topk_softplus_sqrt_f16_uint32.cu"
+    "csrc/moe/topk_softplus_sqrt_f16_int64.cu"
+    "csrc/moe/topk_softplus_sqrt_bf16_int32.cu"
+    "csrc/moe/topk_softplus_sqrt_bf16_uint32.cu"
+    "csrc/moe/topk_softplus_sqrt_bf16_int64.cu")
+
   if(VLLM_GPU_LANG STREQUAL "HIP")
     list(APPEND VLLM_STABLE_EXT_SRC
       "csrc/fused_minimax_m3_qknorm_rope_kv_insert_kernel.cu"
@@ -411,6 +433,11 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 
   if(VLLM_GPU_LANG STREQUAL "CUDA")
     list(APPEND VLLM_STABLE_EXT_SRC
+      "csrc/moe/moe_wna16.cu"
+      "csrc/moe/grouped_topk_kernels.cu"
+      "csrc/moe/fused_globalize_align_block_size.cu"
+      "csrc/moe/permute_unpermute_kernels/moe_permute_unpermute_kernel.cu"
+      "csrc/moe/moe_permute_unpermute_op.cu"
       "csrc/fused_qknorm_rope_cache_kernel.cu"
       "csrc/attention/dcp_utils/dcp_direct_a2a_lse_reduce.cu"
       "csrc/attention/dcp_utils/dcp_direct_kv_gather.cu"
@@ -473,6 +500,20 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       DEFINES VLLM_ENABLE_COOPERATIVE_TOPK=1
     )
 
+    # Prefer native FP32 warp-max on the SM100 family.
+    optional_cuda_sources(muse_spark_routing
+      ARCHS ALL
+      PREFER_ARCHS 13.0: 10.0f
+      SRCS "csrc/moe/muse_spark_routing.cu"
+    )
+
+    # Rubin LUT-B MoE GEMM; tcgen05 decompress::lut::b needs CUDA 13.4.
+    optional_cuda_sources(lut_b_moe
+      ARCHS 13.4: 10.7f
+      SRCS "csrc/moe/lut_b_moe_sm107.cu"
+      DEFINES VLLM_ENABLE_LUT_B_MOE=1
+    )
+
     # Marlin is also built for 9.0, since Machete does not support all of its
     # group sizes and shapes.
     cuda_archs_for_compiler(MARLIN_OTHER_ARCHS "${CUDA_ARCHS}" ${MARLIN_ARCHS})
@@ -510,6 +551,28 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
           "csrc/quantization/marlin/marlin.cu"
           "csrc/quantization/marlin/gptq_marlin_repack.cu"
           "csrc/quantization/marlin/awq_marlin_repack.cu"
+        COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
+      )
+
+      generate_cuda_sources(moe_marlin
+        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/marlin/generate_kernels.py"
+        ARGS ${CUDA_ARCHS_STR}
+          "${CMAKE_CURRENT_SOURCE_DIR}/csrc/moe/marlin_moe_wna16")
+      file(GLOB MARLIN_MOE_SRCS "csrc/moe/marlin_moe_wna16/sm80_kernel_*.cu")
+      optional_cuda_sources(marlin_moe
+        ARCHS 8.0+PTX
+        SRCS ${MARLIN_MOE_SRCS}
+        COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
+      )
+      file(GLOB MARLIN_MOE_SM75_SRCS "csrc/moe/marlin_moe_wna16/sm75_kernel_*.cu")
+      optional_cuda_sources(marlin_moe_sm75
+        ARCHS 7.5
+        SRCS ${MARLIN_MOE_SM75_SRCS}
+        COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
+      )
+      optional_cuda_sources(marlin_moe_ops
+        ARCHS ${MARLIN_ARCHS}
+        SRCS "csrc/moe/marlin_moe_wna16/ops.cu"
         COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
       )
     else()
@@ -892,7 +955,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       ${VLLM_ATTENTION_PAGED_ATTN_SRC})
 
     # RDNA kernels. The VLLM_ROCM_GFX* and VLLM_ROCM_RDNA_ATTN definitions set
-    # on _C_stable_libtorch below gate their registrations.
+    # on _C below gate their registrations.
     set(VLLM_ROCM_HAS_GFX1100 OFF)
     if(VLLM_GPU_ARCHES MATCHES "gfx1100")
       set(VLLM_ROCM_HAS_GFX1100 ON)
@@ -922,7 +985,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 
     # RDNA attention kernels (gfx1150, gfx1151, gfx1152, gfx1153; RDNA4: gfx1200,
     # gfx1201): the registry here, the kernels in the object libraries linked
-    # into _C_stable_libtorch below.
+    # into _C below.
     set(VLLM_ROCM_HAS_RDNA_ATTN OFF)
     include(cmake/rocm_rdna_attn.cmake)
     rdna_attn_targets(VLLM_RDNA_ATTN_TARGETS)
@@ -931,15 +994,15 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       list(APPEND VLLM_STABLE_EXT_SRC "csrc/rocm/rdna_registry.cu")
     endif()
 
-    # Registrations of the ROCm ops built into _C_stable_libtorch, in the
+    # Registrations of the ROCm ops built into _C, in the
     # _rocm_C namespace.
     list(APPEND VLLM_STABLE_EXT_SRC "csrc/rocm/torch_bindings.cpp")
   endif()
 
-  message(STATUS "Enabling C_stable extension.")
+  message(STATUS "Enabling _C extension.")
   list(REMOVE_DUPLICATES VLLM_STABLE_EXT_SRC)
   define_extension_target(
-    _C_stable_libtorch
+    _C
     DESTINATION vllm
     LANGUAGE ${VLLM_GPU_LANG}
     SOURCES ${VLLM_STABLE_EXT_SRC}
@@ -967,45 +1030,69 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       HIP_STANDARD_REQUIRED ON
       HIP_ARCHITECTURES "${VLLM_OCTAVE_RDNA4_ARCHES}"
       POSITION_INDEPENDENT_CODE ON)
-    # Compressed like the rest of _C_stable_libtorch: llvm-objdump --offloading (the release
+    # Compressed like the rest of _C: llvm-objdump --offloading (the release
     # arch check in Dockerfile.rocm) reads only the bundles of the first one's kind.
     target_compile_options(octave_rdna4 PRIVATE --offload-compress)
-    target_link_libraries(_C_stable_libtorch PRIVATE octave_rdna4)
+    target_link_libraries(_C PRIVATE octave_rdna4)
     message(STATUS
       "Building RDNA4 Octave ops for ${VLLM_OCTAVE_RDNA4_ARCHES}")
   endif()
   # These gate the RDNA registrations in rocm/torch_bindings.cpp.
   if(VLLM_ROCM_HAS_GFX1100)
-    target_compile_definitions(_C_stable_libtorch PRIVATE VLLM_ROCM_GFX1100)
+    target_compile_definitions(_C PRIVATE VLLM_ROCM_GFX1100)
   endif()
   if(VLLM_ROCM_HAS_GFX115X)
-    target_compile_definitions(_C_stable_libtorch PRIVATE VLLM_ROCM_GFX115X)
+    target_compile_definitions(_C PRIVATE VLLM_ROCM_GFX115X)
   endif()
   if(VLLM_ROCM_HAS_RDNA_ATTN)
     # Also brings the VLLM_RDNA_ATTN_<arch> definitions rdna_registry.cu reads.
-    target_link_libraries(_C_stable_libtorch PRIVATE ${VLLM_RDNA_ATTN_TARGETS})
-    target_compile_definitions(_C_stable_libtorch PRIVATE VLLM_ROCM_RDNA_ATTN)
+    target_link_libraries(_C PRIVATE ${VLLM_RDNA_ATTN_TARGETS})
+    target_compile_definitions(_C PRIVATE VLLM_ROCM_RDNA_ATTN)
   endif()
   if(VLLM_ROCM_HAS_GFX11)
-    target_compile_definitions(_C_stable_libtorch PRIVATE VLLM_ROCM_GFX11)
+    target_compile_definitions(_C PRIVATE VLLM_ROCM_GFX11)
   endif()
 
-  # Set TORCH_TARGET_VERSION for stable ABI compatibility.
-  # This ensures we only use C-shim APIs available in PyTorch 2.11.
-  # _C_stable_libtorch is abi compatible with PyTorch >= TORCH_TARGET_VERSION
-  # which is currently set to 2.11.
-  target_compile_definitions(_C_stable_libtorch PRIVATE
+  target_compile_definitions(_C PRIVATE
     TORCH_TARGET_VERSION=${VLLM_TORCH_TARGET_VERSION} ${VLLM_STABLE_EXT_DEFINES})
 
   # Needed to use cuda/hip APIs from C-shim
   if(VLLM_GPU_LANG STREQUAL "CUDA")
-    target_compile_definitions(_C_stable_libtorch PRIVATE USE_CUDA)
+    target_compile_definitions(_C PRIVATE USE_CUDA)
     # Needed by CUTLASS kernels
-    target_compile_definitions(_C_stable_libtorch PRIVATE
+    target_compile_definitions(_C PRIVATE
       CUTLASS_ENABLE_DIRECT_CUDA_DRIVER_CALL=1)
   elseif(VLLM_GPU_LANG STREQUAL "HIP")
-    target_compile_definitions(_C_stable_libtorch PRIVATE USE_ROCM)
-    
+    target_compile_definitions(_C PRIVATE USE_ROCM)
+
+    # TopK softplus-sqrt specializes on wavefront size. ROCm exposes that
+    # value at runtime, so both arms are instantiated unless the build says which
+    # one the targeted archs can select (gfx9xx is wave64, every other supported
+    # arch is wave32 - that is what Utils::get_warp_size() returns). Keep the
+    # ^gfx9 predicate below in sync with the __GFX9__ branch of
+    # Utils::get_warp_size() in csrc/core/cuda_compat.h.
+    set(TOPK_WAVE_ONLY_DEFINE "")
+    set(_MOE_WAVE64_ARCHS ${VLLM_GPU_ARCHES})
+    list(FILTER _MOE_WAVE64_ARCHS INCLUDE REGEX "^gfx9")
+    set(_MOE_WAVE32_ARCHS ${VLLM_GPU_ARCHES})
+    list(FILTER _MOE_WAVE32_ARCHS EXCLUDE REGEX "^gfx9")
+    if(_MOE_WAVE64_ARCHS AND NOT _MOE_WAVE32_ARCHS)
+      message(STATUS "topk softplus-sqrt: wave64 only (gfx9 archs: ${VLLM_GPU_ARCHES})")
+      set(TOPK_WAVE_ONLY_DEFINE VLLM_TOPK_SOFTPLUS_SQRT_WAVE64_ONLY)
+    elseif(_MOE_WAVE32_ARCHS AND NOT _MOE_WAVE64_ARCHS)
+      message(STATUS "topk softplus-sqrt: wave32 only (non-gfx9 archs: ${VLLM_GPU_ARCHES})")
+      set(TOPK_WAVE_ONLY_DEFINE VLLM_TOPK_SOFTPLUS_SQRT_WAVE32_ONLY)
+    else()
+      message(STATUS "topk softplus-sqrt: both wavefront sizes (archs: ${VLLM_GPU_ARCHES})")
+    endif()
+    if (TOPK_WAVE_ONLY_DEFINE)
+      # Set on the whole extension rather than per source: the dispatch unit also
+      # sees the launcher template body, and one definition for the target keeps
+      # every unit consistent (the dispatch does not instantiate it, see the
+      # extern declarations in the header).
+      target_compile_definitions(_C PRIVATE ${TOPK_WAVE_ONLY_DEFINE})
+    endif()
+
     # The paged attention units are identical whatever the arch list is; whether the
     # Navi (gfx11/gfx12) kernel set is needed is decided here, as a compile
     # definition, so no generated file has to be rewritten for a different build
@@ -1018,11 +1105,11 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     if(_ROCM_NO_NAVI_ARCHS AND NOT _ROCM_NAVI_ARCHS)
       message(STATUS "paged attention: CDNA only (${VLLM_GPU_ARCHES}), "
                      "Navi kernels not instantiated")
-      target_compile_definitions(_C_stable_libtorch PRIVATE VLLM_ROCM_ATTN_NO_NAVI)
+      target_compile_definitions(_C PRIVATE VLLM_ROCM_ATTN_NO_NAVI)
     endif()
   endif()
 
-  # On ROCm, _C_stable_libtorch calls raw HIP APIs (e.g. hipGetDevice in
+  # On ROCm, _C calls raw HIP APIs (e.g. hipGetDevice in
   # get_device_prop()) which must resolve to the same libamdhip64.so that
   # PyTorch uses.  When PyTorch bundles its own copy (pip/conda wheels),
   # the raw HIP calls would otherwise resolve to the system ROCm copy,
@@ -1037,180 +1124,14 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       PATHS "${TORCH_INSTALL_PREFIX}/lib" NO_DEFAULT_PATH)
     if(_STABLE_TORCH_AMDHIP64)
       message(STATUS "Found PyTorch-bundled libamdhip64 at ${_STABLE_TORCH_AMDHIP64}")
-      target_link_libraries(_C_stable_libtorch PRIVATE ${_STABLE_TORCH_AMDHIP64})
+      target_link_libraries(_C PRIVATE ${_STABLE_TORCH_AMDHIP64})
     endif()
-  endif()
-endif()
-
-#
-# _moe_C_stable_libtorch extension
-#
-
-#
-# The softplus-sqrt topk kernels are instantiated one translation unit per
-# (gating dtype, topk_indices dtype) pair, in topk_softplus_sqrt_<dtype>_<idx>.cu,
-# so that ninja generates the device code for each pair in parallel instead of
-# serializing it onto a single core.
-set(VLLM_TOPK_SOFTPLUS_SQRT_SRC
-  "csrc/moe/topk_softplus_sqrt_f32_int32.cu"
-  "csrc/moe/topk_softplus_sqrt_f32_uint32.cu"
-  "csrc/moe/topk_softplus_sqrt_f32_int64.cu"
-  "csrc/moe/topk_softplus_sqrt_f16_int32.cu"
-  "csrc/moe/topk_softplus_sqrt_f16_uint32.cu"
-  "csrc/moe/topk_softplus_sqrt_f16_int64.cu"
-  "csrc/moe/topk_softplus_sqrt_bf16_int32.cu"
-  "csrc/moe/topk_softplus_sqrt_bf16_uint32.cu"
-  "csrc/moe/topk_softplus_sqrt_bf16_int64.cu")
-
-set(VLLM_MOE_EXT_SRC
-  "csrc/moe/torch_bindings.cpp"
-  "csrc/moe/moe_align_sum_kernels.cu"
-  "csrc/moe/topk_softmax_kernels.cu"
-  "csrc/moe/topk_softplus_sqrt.cu"
-  ${VLLM_TOPK_SOFTPLUS_SQRT_SRC})
-
-if(VLLM_GPU_LANG STREQUAL "CUDA")
-  list(APPEND VLLM_MOE_EXT_SRC
-    "csrc/moe/moe_wna16.cu"
-    "csrc/moe/grouped_topk_kernels.cu"
-    "csrc/moe/fused_globalize_align_block_size.cu"
-    "csrc/moe/permute_unpermute_kernels/moe_permute_unpermute_kernel.cu"
-    "csrc/moe/moe_permute_unpermute_op.cu")
-
-  set_gencode_flags_for_srcs(
-    SRCS "${VLLM_MOE_EXT_SRC}"
-    CUDA_ARCHS "${CUDA_ARCHS}")
-
-  # Prefer native FP32 warp-max on the SM100 family.
-  optional_cuda_sources(muse_spark_routing
-    ARCHS ALL
-    PREFER_ARCHS 13.0: 10.0f
-    SRCS "csrc/moe/muse_spark_routing.cu"
-    EXT VLLM_MOE_EXT
-  )
-
-  # Rubin LUT-B MoE GEMM; tcgen05 decompress::lut::b needs CUDA 13.4.
-  optional_cuda_sources(lut_b_moe
-    ARCHS 13.4: 10.7f
-    SRCS "csrc/moe/lut_b_moe_sm107.cu"
-    EXT VLLM_MOE_EXT
-    DEFINES VLLM_ENABLE_LUT_B_MOE=1
-  )
-
-  if(MARLIN_OTHER_ARCHS)
-    # Sources are generated for preselected input type pairs and schedules.
-    list(JOIN CUDA_ARCHS "," CUDA_ARCHS_STR)
-    generate_cuda_sources(moe_marlin
-      "${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/marlin/generate_kernels.py"
-      ARGS ${CUDA_ARCHS_STR}
-        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/moe/marlin_moe_wna16")
-    file(GLOB MARLIN_MOE_SRCS "csrc/moe/marlin_moe_wna16/sm80_kernel_*.cu")
-    optional_cuda_sources(marlin_moe
-      ARCHS 8.0+PTX
-      SRCS ${MARLIN_MOE_SRCS}
-      EXT VLLM_MOE_EXT
-      COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
-    )
-    file(GLOB MARLIN_MOE_SM75_SRCS "csrc/moe/marlin_moe_wna16/sm75_kernel_*.cu")
-    optional_cuda_sources(marlin_moe_sm75
-      ARCHS 7.5
-      SRCS ${MARLIN_MOE_SM75_SRCS}
-      EXT VLLM_MOE_EXT
-      COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
-    )
-    optional_cuda_sources(marlin_moe_ops
-      ARCHS ${MARLIN_ARCHS}
-      SRCS "csrc/moe/marlin_moe_wna16/ops.cu"
-      EXT VLLM_MOE_EXT
-      COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
-    )
-  else()
-    message(STATUS "Not building Marlin MoE kernels: no supported archs in "
-                   "${CUDA_ARCHS}")
-  endif()
-endif()
-
-message(STATUS "Enabling MoE C_stable extension.")
-define_extension_target(
-  _moe_C_stable_libtorch
-  DESTINATION vllm
-  LANGUAGE ${VLLM_GPU_LANG}
-  SOURCES ${VLLM_MOE_EXT_SRC}
-  COMPILE_FLAGS ${VLLM_GPU_FLAGS}
-  ARCHITECTURES ${VLLM_GPU_ARCHES}
-  INCLUDE_DIRECTORIES ${CUTLASS_INCLUDE_DIR}
-  INCLUDE_DIRECTORIES ${CUTLASS_TOOLS_UTIL_INCLUDE_DIR}
-  USE_SABI 3
-  WITH_SOABI)
-
-# Set TORCH_TARGET_VERSION for stable ABI compatibility.
-# This ensures we only use C-shim APIs available in PyTorch 2.11.
-# _moe_C_stable_libtorch is abi compatible with PyTorch >= TORCH_TARGET_VERSION
-# which is currently set to 2.11.
-target_compile_definitions(_moe_C_stable_libtorch PRIVATE
-  TORCH_TARGET_VERSION=${VLLM_TORCH_TARGET_VERSION} ${VLLM_MOE_EXT_DEFINES})
-
-# Needed to use cuda/hip APIs from C-shim
-if(VLLM_GPU_LANG STREQUAL "CUDA")
-  target_compile_definitions(_moe_C_stable_libtorch PRIVATE USE_CUDA)
-  # Needed by CUTLASS kernels
-  target_compile_definitions(_moe_C_stable_libtorch PRIVATE
-    CUTLASS_ENABLE_DIRECT_CUDA_DRIVER_CALL=1)
-elseif(VLLM_GPU_LANG STREQUAL "HIP")
-  target_compile_definitions(_moe_C_stable_libtorch PRIVATE USE_ROCM)
-
-  # The kernel is specialized on the wavefront size, but ROCm only exposes that
-  # value at runtime, so both arms are instantiated unless the build says which
-  # one the targeted archs can select (gfx9xx is wave64, every other supported
-  # arch is wave32 - that is what Utils::get_warp_size() returns). Keep the
-  # ^gfx9 predicate below in sync with the __GFX9__ branch of
-  # Utils::get_warp_size() in csrc/core/cuda_compat.h.
-  set(TOPK_WAVE_ONLY_DEFINE "")
-  set(_MOE_WAVE64_ARCHS ${VLLM_GPU_ARCHES})
-  list(FILTER _MOE_WAVE64_ARCHS INCLUDE REGEX "^gfx9")
-  set(_MOE_WAVE32_ARCHS ${VLLM_GPU_ARCHES})
-  list(FILTER _MOE_WAVE32_ARCHS EXCLUDE REGEX "^gfx9")
-  if(_MOE_WAVE64_ARCHS AND NOT _MOE_WAVE32_ARCHS)
-    message(STATUS "topk softplus-sqrt: wave64 only (gfx9 archs: ${VLLM_GPU_ARCHES})")
-    set(TOPK_WAVE_ONLY_DEFINE VLLM_TOPK_SOFTPLUS_SQRT_WAVE64_ONLY)
-  elseif(_MOE_WAVE32_ARCHS AND NOT _MOE_WAVE64_ARCHS)
-    message(STATUS "topk softplus-sqrt: wave32 only (non-gfx9 archs: ${VLLM_GPU_ARCHES})")
-    set(TOPK_WAVE_ONLY_DEFINE VLLM_TOPK_SOFTPLUS_SQRT_WAVE32_ONLY)
-  else()
-    message(STATUS "topk softplus-sqrt: both wavefront sizes (archs: ${VLLM_GPU_ARCHES})")
-  endif()
-  if (TOPK_WAVE_ONLY_DEFINE)
-    # Set on the whole extension rather than per source: the dispatch unit also
-    # sees the launcher template body, and one definition for the target keeps
-    # every unit consistent (the dispatch does not instantiate it, see the
-    # extern declarations in the header).
-    target_compile_definitions(_moe_C_stable_libtorch PRIVATE
-      ${TOPK_WAVE_ONLY_DEFINE})
-  endif()
-endif()
-
-# On ROCm, _moe_C_stable_libtorch calls raw HIP APIs (e.g. hipGetDevice in
-# get_device_prop()) which must resolve to the same libamdhip64.so that
-# PyTorch uses.  When PyTorch bundles its own copy (pip/conda wheels),
-# the raw HIP calls would otherwise resolve to the system ROCm copy,
-# initializing a second HIP runtime that corrupts device state (wrong
-# device on DeviceGuard, core dumps on multi-GPU tests).
-#
-# If PyTorch doesn't bundle libamdhip64 (built from source against system
-# ROCm), there is only one copy in the process and no action is needed —
-# the HIP compiler already links the system libamdhip64 automatically.
-if(VLLM_GPU_LANG STREQUAL "HIP")
-  find_library(_MOE_STABLE_TORCH_AMDHIP64 amdhip64
-    PATHS "${TORCH_INSTALL_PREFIX}/lib" NO_DEFAULT_PATH)
-  if(_MOE_STABLE_TORCH_AMDHIP64)
-    message(STATUS "Found PyTorch-bundled libamdhip64 for _moe_C_stable_libtorch at ${_MOE_STABLE_TORCH_AMDHIP64}")
-    target_link_libraries(_moe_C_stable_libtorch PRIVATE ${_MOE_STABLE_TORCH_AMDHIP64})
   endif()
 endif()
 
 if(VLLM_GPU_LANG STREQUAL "HIP")
   #
-  # Skinny GEMMs (_rocm_C_skinny, linked into _C_stable_libtorch)
+  # Skinny GEMMs (_rocm_C_skinny, linked into _C)
   #
   # The skinny GEMM launchers are split per kernel family: the kernels (and the
   # device code they instantiate) are shared through skinny_gemms.cuh, but each
@@ -1249,7 +1170,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/rocm/skinny_gemms_int8_n4.cu"
     "csrc/rocm/skinny_gemms_int8_n5.cu")
   # All families are built into _rocm_C_skinny below. Their op registrations
-  # are in rocm/torch_bindings.cpp, built into _C_stable_libtorch.
+  # are in rocm/torch_bindings.cpp, built into _C.
   list(APPEND VLLM_SKINNY_SRC ${VLLM_SKINNY_INT4_SRC} ${VLLM_SKINNY_INT8_SRC})
 
   # skinny_gemms*.cu are built on gfx9/gfx11 ISA (MFMA, dot2/dot4, legacy
@@ -1272,14 +1193,14 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     target_compile_options(_rocm_C_skinny PRIVATE
       $<$<COMPILE_LANGUAGE:${VLLM_GPU_LANG}>:${VLLM_GPU_FLAGS}>)
     # The skinny GEMMs only use the stable ABI and are linked into
-    # _C_stable_libtorch, so they build against its TORCH_TARGET_VERSION.
+    # _C, so they build against its TORCH_TARGET_VERSION.
     target_compile_definitions(_rocm_C_skinny PRIVATE
       TORCH_TARGET_VERSION=${VLLM_TORCH_TARGET_VERSION} USE_ROCM)
     target_link_libraries(_rocm_C_skinny PRIVATE torch)
-    target_link_libraries(_C_stable_libtorch PRIVATE _rocm_C_skinny)
+    target_link_libraries(_C PRIVATE _rocm_C_skinny)
   else()
     message(STATUS "Only gfx1250, skipping skinny_gemms")
-    target_compile_definitions(_C_stable_libtorch PRIVATE VLLM_SKIP_SKINNY_GEMMS)
+    target_compile_definitions(_C PRIVATE VLLM_SKIP_SKINNY_GEMMS)
   endif()
 endif()
 

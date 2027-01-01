@@ -52,6 +52,7 @@ Example out-of-tree tier configuration:
 }
 """
 
+import sys
 import threading
 from collections.abc import Mapping
 from dataclasses import replace
@@ -68,7 +69,6 @@ from vllm.v1.kv_offload.base import (
     OffloadingManager,
     OffloadingMetricMetadata,
     OffloadingParent,
-    StoreTrigger,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
@@ -111,7 +111,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     SHARED_REGION_PER_RANK = False
     # create_worker certifies every layer for canonical offload.
     supports_canonical_layout = True
-    STORE_TRIGGERS_ALLOWED = (StoreTrigger.ON_COMPUTE,)
+    # Secondary tiers store one copy per rank.
+    supports_per_group_layout = False
     extra_config_keys = CPUOffloadingSpec.extra_config_keys | {
         "backpressure",
         "secondary_tiers",
@@ -251,8 +252,22 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             OffloadingCounterMetadata(
                 documentation=(
                     "Number of promotion attempts that failed because the "
-                    "primary tier could not allocate space."
+                    "primary tier could not allocate space. "
+                    "DEPRECATED in v0.37.0, hidden in v0.38.0 and removed in "
+                    "v0.39.0. Use "
+                    "vllm:kv_offload_tiering_promotion_failed_requests instead."
                 ),
+            )
+        )
+        metrics[TieringOffloadingMetrics.PROMOTION_FAILED_REQUESTS] = (
+            OffloadingCounterMetadata(
+                documentation=(
+                    "Number of requests with a failed promotion, labeled by "
+                    "reason: no_space if the primary tier had no space for it, "
+                    "transfer_error if its transfer failed. A request counts "
+                    "once per reason, and so does each fetch of a P2P peer."
+                ),
+                labelnames=("reason",),
             )
         )
         metrics[TieringOffloadingMetrics.PRIMARY_WRITE_USAGE_PERC] = (
@@ -384,6 +399,10 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         return metrics
 
     def __init__(self, config: OffloadingConfig):
+        if self._store_threshold(config.extra_config) >= 2:
+            raise ValueError(
+                "store_threshold is not supported for TieringOffloadingSpec"
+            )
         super().__init__(config)
         # Redeclare for mypy: parent sets this but `--follow-imports skip` hides it
         self._manager: OffloadingManager | None = None
@@ -407,9 +426,23 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         # Pause between tier-poll rounds for tiers that need servicing
         # between engine steps. Zero or negative disables the thread, which
         # restores per-step servicing.
-        self.tier_poll_interval_s = float(
-            self.extra_config.get("tier_poll_interval_s", DEFAULT_TIER_POLL_INTERVAL_S)
+        tier_poll_interval_s = self.extra_config.get(
+            "tier_poll_interval_s", DEFAULT_TIER_POLL_INTERVAL_S
         )
+        # bool is an int subclass; reject non-numeric values (including quoted numbers).
+        if (
+            isinstance(tier_poll_interval_s, bool)
+            or not isinstance(tier_poll_interval_s, (int, float))
+            or not (
+                -sys.float_info.max <= tier_poll_interval_s <= threading.TIMEOUT_MAX
+            )
+        ):
+            raise ValueError(
+                "tier_poll_interval_s must be a finite number <= "
+                f"threading.TIMEOUT_MAX ({threading.TIMEOUT_MAX}), or <= 0 to "
+                f"disable the tier-poll thread, got {tier_poll_interval_s!r}"
+            )
+        self.tier_poll_interval_s = float(tier_poll_interval_s)
 
         # Backpressure config is merged field-by-field in priority order
         # (highest first):
@@ -462,11 +495,6 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
         """
         if not self._manager:
-            if int(self.extra_config.get("store_threshold", 0)) >= 2:
-                raise ValueError(
-                    "store_threshold is not supported for TieringOffloadingSpec"
-                )
-
             scheduler_mmap: SharedOffloadRegion | None = None
             primary_tier: CPUPrimaryTierOffloadingManager | None = None
             secondary_tiers: list[SecondaryTierManager] = []
@@ -567,9 +595,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             ):
                 logger.warning(
                     "Secondary-tier KV is only valid for engines with the same "
-                    "parallel configuration; sharing it across TP sizes needs "
-                    "canonical_layout=true in kv_connector_extra_config, "
-                    "parallelism-agnostic KV cache layers, and no PP, DCP or PCP."
+                    "parallel configuration; sharing it across TP and DCP sizes "
+                    "needs canonical_layout=true in kv_connector_extra_config, "
+                    "parallelism-agnostic KV cache layers, and no PP or PCP."
                 )
 
         return self._manager
@@ -691,8 +719,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             raise RuntimeError(
                 "canonical_layout was requested but the KV cache layout "
                 "could not be certified for canonical offload (offload "
-                "workers must be exactly the TP group, and packed / "
-                "cross-layer KV layouts are not supported). Remove "
+                "workers must be exactly the TP group, and every layer "
+                "must map cleanly to a single contiguous byte span). Remove "
                 "canonical_layout from kv_connector_extra_config."
             )
         self.all_layers_portable = all(

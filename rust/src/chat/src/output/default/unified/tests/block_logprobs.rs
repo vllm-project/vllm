@@ -154,7 +154,7 @@ async fn report(
         !run.buffered,
     )
     .map_err(crate::Error::from);
-    let parsed = unified_event_stream(decoded, parser(&tokenizer), run.attach);
+    let parsed = unified_event_stream(decoded, parser(&tokenizer), run.attach, false);
     let events: Vec<ChatEvent> =
         structured_chat_event_stream(parsed, None).try_collect().await.unwrap();
 
@@ -169,7 +169,7 @@ async fn report(
             } => {
                 let deltas = match kind {
                     AssistantBlockKind::Reasoning => &mut reported.reasoning,
-                    AssistantBlockKind::Text => &mut reported.answer,
+                    AssistantBlockKind::Text { .. } => &mut reported.answer,
                     AssistantBlockKind::ToolCall => unreachable!(),
                 };
                 let rows = logprobs.iter().map(|row| -row.entries[0].logprob as usize).collect();
@@ -476,7 +476,7 @@ async fn an_inserted_separator_carries_no_row() {
 fn queued_rows_per_update(text: &str) -> Vec<usize> {
     let tokenizer = tokenizer();
     let mut decoder = tokenizer.create_decode_stream(&[THINK_ID], false, 0);
-    let mut state = super::super::UnifiedParserState::new(qwen3_parser(&tokenizer), true);
+    let mut state = super::super::UnifiedParserState::new(qwen3_parser(&tokenizer), true, false);
     let mut queued = Vec::new();
     for (position, token_id) in encode(text).into_iter().enumerate() {
         decoder.push_token(token_id).unwrap();
