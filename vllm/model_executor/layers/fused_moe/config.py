@@ -1175,6 +1175,10 @@ class FusedMoEParallelConfig:
         return self.use_all2all_kernels and self.all2all_backend == "deepep_v2"
 
     @property
+    def use_mooncake_ep_v2_kernels(self):
+        return self.use_all2all_kernels and self.all2all_backend == "mooncake_ep_v2"
+
+    @property
     def use_moonep_kernels(self):
         return self.use_all2all_kernels and self.all2all_backend == "moonep"
 
@@ -1413,6 +1417,9 @@ class FusedMoEConfig:
     activation_situ_beta: float | None = None
     activation_situ_linear_beta: float | None = None
 
+    # Tanh clamp scale of CLAMPED_RELU2_NO_MUL.
+    activation_clamped_relu2_limit: float | None = None
+
     max_capture_size: int = 0
 
     # Set by __post_init__
@@ -1490,14 +1497,10 @@ class FusedMoEConfig:
                 "Turn it off by setting VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=0"
             )
 
-        if not self.is_act_and_mul and not (
-            current_platform.is_cuda_alike()
-            or current_platform.is_xpu()
-            or current_platform.is_cpu()
-        ):
+        if not self.is_act_and_mul and not current_platform.supports_non_gated_moe():
             raise NotImplementedError(
-                "is_act_and_mul=False is supported only for CUDA, XPU, ROCm and "
-                "CPU for now"
+                "is_act_and_mul=False is not supported on "
+                f"{type(current_platform).__name__}"
             )
 
     @property
@@ -1520,7 +1523,7 @@ class FusedMoEConfig:
             or self.moe_backend == "batched_triton"
         ):
             return FusedMoEActivationFormat.BatchedExperts
-        elif conf.use_deepep_v2_kernels:
+        elif conf.use_deepep_v2_kernels or conf.use_mooncake_ep_v2_kernels:
             return FusedMoEActivationFormat.PaddedStandard
         else:
             return FusedMoEActivationFormat.Standard
@@ -1698,6 +1701,10 @@ class FusedMoEConfig:
     @property
     def use_deepep_v2_kernels(self):
         return self.moe_parallel_config.use_deepep_v2_kernels
+
+    @property
+    def use_mooncake_ep_v2_kernels(self):
+        return self.moe_parallel_config.use_mooncake_ep_v2_kernels
 
     @property
     def use_moonep_kernels(self):

@@ -1,0 +1,181 @@
+# yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
+meta:
+  title: "INTELLECT-4"
+  slug: "intellect-4"
+  provider: "Prime Intellect"
+  description: "Mixture-of-Experts model (284B total, 13B active) post-trained from DeepSeek-V4-Flash-Base for long-running agentic work, natively trained as a recursive language model (RLM) that acts by writing Python."
+  date_added: 2026-12-18
+  date_updated: 2026-12-18
+  tasks:
+    - text
+  related_recipes:
+    - deepseek-ai/DeepSeek-V4-Flash
+  # Verified with this recipe's commands on vLLM main (chat with reasoning, tool
+  # call, streaming): B200 TP4 and H100 TP8 on 0.36.0rc1.dev347+gc9d9a1274;
+  # B300 TP4 and GB200 TP4 on 0.36.0rc1.dev382+gcc0198894.
+  # H200 TP4 (Hopper command) verified in an earlier, separate run.
+  hardware:
+    b200: verified
+    h100: verified
+    b300: verified
+    gb200: verified
+    h200: verified
+  default_hardware: b200
+
+model:
+  model_id: "PrimeIntellect/INTELLECT-4"
+  # The intellect4 renderer, reasoning parser and tool parser (vllm-project/vllm#73587)
+  # merged after releases/v0.36.0 was cut, so the first release with them is 0.37.0.
+  min_vllm_version: "0.37.0"
+  nightly_required: true
+  architecture: moe
+  parameter_count: "284B"
+  active_parameters: "13B"
+  context_length: 1048576
+  base_args:
+    # INTELLECT-4 has no Jinja chat template: this mode renders chat messages
+    # straight to token ids.
+    - "--tokenizer-mode"
+    - "intellect4"
+    - "--kv-cache-dtype"
+    - "fp8"
+    - "--block-size"
+    - "256"
+
+features:
+  reasoning:
+    description: "Separate the model's reasoning from the final answer with the INTELLECT-4 parser."
+    args:
+      - "--reasoning-parser"
+      - "intellect4"
+  tool_calling:
+    description: "Automatic tool choice with the INTELLECT-4 tool-call parser (same parser as reasoning)."
+    args:
+      - "--tool-call-parser"
+      - "intellect4"
+      - "--enable-auto-tool-choice"
+
+opt_in_features: []
+
+variants:
+  default:
+    precision: mxfp8
+    # model.safetensors.index.json total_size = 296.28 GB (MXFP8 experts,
+    # shared experts and attention projections; BF16 wo_a / indexer /
+    # compressors / router / embeddings; F32 norms) × 1.2 → 356 GB.
+    vram_minimum_gb: 356
+    description: "MXFP8 weights (E4M3 with one E8M0 scale per 32 values) for routed and shared experts and the attention projections; the rest stays BF16/F32. Bit-identical to the online MXFP8 weights used during RL."
+
+compatible_strategies:
+  - single_node_tp
+  - single_node_tep
+
+default_strategy: single_node_tp
+
+hardware_overrides:
+  blackwell:
+    # Native MXFP8 MoE (TRT-LLM) and the FP4 indexer cache, as served on B200/B300.
+    extra_args:
+      - "--moe-backend"
+      - "flashinfer_trtllm"
+      - "--attention_config.indexer_kv_dtype"
+      - "mxfp4"
+  hopper:
+    # Hopper has no MXFP8 tensor cores: the MXFP8 experts run through Marlin
+    # (weight-only dequant) and the MXFP8 linears through vLLM's automatic
+    # kernel selection (Humming on H100). The indexer cache stays FP8.
+    extra_args:
+      - "--moe-backend"
+      - "marlin"
+
+# 4 GPUs hold the 296 GB of weights with room for KV cache on B200, B300, GB200 and
+# H200; H100 (80 GB) needs a full node of 8.
+strategy_min_gpus:
+  h100: 8
+
+strategy_overrides:
+  single_node_tp:
+    tp:
+      default: 4
+      h100: 8
+
+guide: |
+  ## Overview
+
+  INTELLECT-4 is a Mixture-of-Experts model with 284B total and 13B active
+  parameters. Prime Intellect post-trained it from
+  [DeepSeek-V4-Flash-Base](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-Base)
+  for long-running agentic work.
+
+  INTELLECT-4 is natively trained to be a recursive language model (RLM). It
+  acts by writing Python in a persistent kernel. It calls tools from code,
+  compacts its own context to work past the context window, and delegates
+  subtasks to sub-agents. Prime Intellect recommends trying it out in
+  [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent), its RLM
+  harness.
+
+  The model uses the DeepSeek-V4 architecture (`DeepseekV4ForCausalLM`): 43
+  layers with hybrid compressed sparse attention, 256 routed experts and a
+  1M-token context.
+
+  This checkpoint is MXFP8. The routed experts, shared experts and the attention
+  projections `wq_a`, `wq_b`, `wkv` and `wo_b` are stored as FP8 E4M3 with an E8M0
+  scale per 32 values; `wo_a`, the indexer, the compressors, the router and the
+  embeddings stay BF16. These are exactly the weights the RL run served: its
+  inference engines quantized the BF16 weights online with
+  `--quantization mxfp8` and the same layers left out, and the trainer ran the same
+  layers in MXFP8. The checkpoint carries its quantization config, so no
+  `--quantization` flag is needed.
+
+  INTELLECT-4 has no Jinja chat template. `--tokenizer-mode intellect4` renders
+  chat messages to token ids directly, and the `intellect4` parser separates
+  reasoning, content and tool calls in the output.
+
+  ## Prerequisites
+
+  - vLLM nightly: the `intellect4` tokenizer mode and parsers ship in 0.37.0.
+  - 4 GPUs of 141 GB or more (B200, B300, GB200, H200) for the 296 GB of weights plus
+    KV cache; 8 GPUs on H100.
+  - Blackwell runs the MXFP8 experts on native MX tensor cores. Hopper has none,
+    so the experts run through Marlin with weight-only dequantization and are
+    slower.
+  - The first start on B200 autotunes the FlashInfer MXFP8 kernels and takes
+    about 20 minutes beyond loading the weights.
+
+  ## Tested configurations
+
+  Both runs used vLLM main at `0.36.0rc1.dev347+gc9d9a1274` (the
+  `vllm/vllm-openai:nightly` image plus that wheel) and this recipe's default
+  command with reasoning and tool calling on. Each passed a chat request
+  (reasoning separated, answer correct, clean stop), an automatic tool call and
+  a streamed response.
+
+  - 4x B200, TP4, FlashInfer TRT-LLM MXFP8 MoE.
+  - 8x H100, TP8, Marlin MoE.
+
+  On B200 this checkpoint also produced token-for-token and logprob-identical
+  greedy output to the BF16 checkpoint quantized online with
+  `--quantization mxfp8`.
+
+  ## Client usage
+
+  ```bash
+  curl http://localhost:8000/v1/chat/completions \
+    -H "Content-Type: application/json" \
+    -d '{
+      "model": "PrimeIntellect/INTELLECT-4",
+      "messages": [{"role": "user", "content": "Write a Python function that checks whether a string is a palindrome."}],
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "max_tokens": 4096
+    }'
+  ```
+
+  The reasoning arrives in `reasoning` and the answer in `content`. Tool calls
+  use the standard OpenAI `tools` field.
+
+  ## References
+
+  - [Model card](https://huggingface.co/PrimeIntellect/INTELLECT-4)
+  - [INTELLECT-4 renderer and parsers in vLLM (#73587)](https://github.com/vllm-project/vllm/pull/73587)
+  - [Tool calling: INTELLECT-4](https://docs.vllm.ai/en/latest/features/tool_calling.html)

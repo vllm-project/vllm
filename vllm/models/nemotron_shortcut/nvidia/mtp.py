@@ -58,9 +58,11 @@ from vllm.model_executor.models.utils import (
 from .model import (
     NemotronShortcutMoEAttentionLayer,
     ShortcutMoEAttentionLayer,
+    _supports_expert_overlap,
     load_nemotron_shortcut_weights,
 )
 from .sdsa import SdsaAttention, SdsaBuffers, SdsaConfig, allocate_sdsa_buffers
+from .sdsa.prefill import get_mtp_indexer_cache_dtype
 
 
 class NemotronShortcutMTPLayer(nn.Module):
@@ -182,6 +184,9 @@ class NemotronShortcutMultiTokenPredictor(nn.Module):
                 for i in range(num_blocks)
             }
         )
+        self._mask_unread = num_blocks == 1 and _supports_expert_overlap(
+            vllm_config.parallel_config, draft_mask=True
+        )
         self._sparse_attentions = [
             module
             for module in self.layers.modules()
@@ -192,6 +197,11 @@ class NemotronShortcutMultiTokenPredictor(nn.Module):
                 raise ValueError("Nemotron Shortcut MTP index sharing requires SDSA")
             for attention in self._sparse_attentions:
                 attention.enable_mtp_index_sharing()
+
+    def set_prefill_rows(self, rows: torch.Tensor) -> None:
+        if self._mask_unread and self._sparse_attentions:
+            name = self._sparse_attentions[0].core.layer_name
+            self.layers["0"].block.moe.draft_prefill = (name, rows)
 
     def set_skip_topk(self, skip: bool) -> None:
         for attention in self._sparse_attentions:
@@ -262,10 +272,12 @@ class NemotronShortcutMTP(
         self.vllm_config = vllm_config
         # The draft head attends in the target's KV cache group, with the
         # target's SDSA config. An hf_overrides of the target's config does not
-        # reach the draft's config, so take the target's SDSA fields.
+        # reach the draft's config, so take the target's SDSA fields, except an
+        # indexer cache dtype that sdsa_mtp_indexer_dtype sets for the
+        # head alone. "auto" follows the head's own KV cache dtype.
         target_config = vllm_config.model_config.hf_text_config
         config.index_topk = target_config.index_topk
-        config.sdsa_indexer_dtype = getattr(target_config, "sdsa_indexer_dtype", "auto")
+        config.sdsa_indexer_dtype = get_mtp_indexer_cache_dtype(target_config)
         config.sdsa_decode_core = getattr(target_config, "sdsa_decode_core", "auto")
         config.sdsa_decode_fused = getattr(target_config, "sdsa_decode_fused", "auto")
         config.sdsa_prefill_core = getattr(target_config, "sdsa_prefill_core", "auto")

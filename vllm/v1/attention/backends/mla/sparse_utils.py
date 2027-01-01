@@ -23,6 +23,8 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 )
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
+from vllm.v1.attention.backend import CommonAttentionMetadata
+from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import AttentionSpec, get_block_table_width
 
 
@@ -55,6 +57,22 @@ def request_row_bounds(req_idx: np.ndarray) -> np.ndarray:
         "rows of one request must be adjacent"
     )
     return bounds
+
+
+def pcp_shard_rows(
+    metadata: CommonAttentionMetadata, dcp_world_size: int, interleave: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Original request and largest DCP shard for each PCP row."""
+    req_idx = metadata.req_idx
+    if req_idx is None:
+        req_idx = np.arange(metadata.num_reqs)
+    shard_rows = metadata.dcp_local_seq_lens_cpu_upper_bound
+    if shard_rows is None:
+        # Dummy batches bypass the PCP manager and have one row per request.
+        lengths = metadata.seq_lens_cpu_upper_bound
+        assert lengths is not None
+        shard_rows = get_dcp_local_seq_lens(lengths, dcp_world_size, 0, interleave)
+    return req_idx, shard_rows.numpy()
 
 
 def gathered_prefill_shards(
@@ -131,7 +149,10 @@ class ConvertReqIndexToGlobalIndexKernel(
         block_table_stride: int
 
     @staticmethod
-    @triton.jit(do_not_specialize=["max_num_blocks_per_req", "workspace_rank_stride"])
+    @triton.jit(
+        do_not_specialize=["max_num_blocks_per_req", "workspace_rank_stride"],
+        do_not_specialize_on_alignment=["req_id_ptr", "prefill_request_id_ptr"],
+    )
     def sparse_mla_index_remap_kernel(
         req_id_ptr,  # int32 [num_tokens]
         block_table_ptr,  # int32 [num_requests, max_num_blocks_per_req]
@@ -411,7 +432,7 @@ class ConvertReqIndexToGlobalIndexKernel(
             NUM_TOPK_TOKENS=num_topk_tokens,
             max_num_blocks_per_req=max_num_blocks_per_req,
         )
-        if dcp_size > 1 and vllm_config.attention_config.sparse_mla_shard_q:
+        if dcp_size > 1 and vllm_config.parallel_config.use_attention_pcp:
             from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS, TABLE_PAGES_ALIGN
 
             # DCP ShardQ steps remap onto the gathered context's pages, without

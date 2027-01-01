@@ -211,17 +211,8 @@ class DraftEarlyExit:
         if num_speculative_tokens > 1:
             self.num_drafted_per_req[idx_mapping] = self.num_drafted
         else:
-            # No multi-step decode ran.
-            self.num_drafted_per_req[idx_mapping] = num_speculative_tokens
-
-    def clamp_num_drafted(
-        self, num_drafted: torch.Tensor, idx_mapping: torch.Tensor
-    ) -> torch.Tensor:
-        """`num_drafted` capped at each request's draft count: slots past an early
-        drafting stop keep older draft tokens."""
-        return torch.minimum(
-            num_drafted, self.num_drafted_per_req[idx_mapping].to(num_drafted.dtype)
-        )
+            # Assigning a Python scalar via advanced indexing would synchronize.
+            self.num_drafted_per_req.index_fill_(0, idx_mapping, num_speculative_tokens)
 
     def graded_rejections(
         self,

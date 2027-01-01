@@ -32,7 +32,7 @@ readonly IMAGE_TAG="$1"
 readonly EXPECTED_COMMIT="$2"
 readonly DEADLINE_EPOCH="$(( $(date +%s) + RUN_LIMIT_S ))"
 RUN_ID="" CONTAINER_NAME="" CONTAINER_ID=""
-GPU_UUID="" PORT_ONE="" PORT_TWO=""
+GPU_UUID="" PORT_ONE="" PORT_TWO="" PORT_THREE=""
 LINK_REMAP_BASELINE=""
 CHECK_CLEANUP_STATE=0
 SNAPSHOT_PIDS=()
@@ -74,7 +74,7 @@ state_clean() {
     [[ -z "$output" ]] || return 1
     output="$(link_remaps)" || return 1
     [[ "$output" == "$LINK_REMAP_BASELINE" ]] || return 1
-    for port in "$PORT_ONE" "$PORT_TWO"; do
+    for port in "$PORT_ONE" "$PORT_TWO" "$PORT_THREE"; do
         [[ -n "$port" ]] || continue
         output="$(port_listeners "$port")" || return 1
         [[ -z "$output" ]] || return 1
@@ -134,19 +134,29 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 parse_inspect() {
+    local expected_portable="${1:-false}"
     timeout 30s python3 -c '
 import json, math, sys
 data = json.load(sys.stdin)
-model, revision, gpu_uuid, token_id, text = sys.argv[1:]
+model, revision, gpu_uuid, token_id, text, portable = sys.argv[1:]
 expected = {
     "boundary": "post-engine-init-reloadable-state-released",
+    "portable": portable == "true",
     "model": model, "model_revision": revision,
-    "gpu_uuid": gpu_uuid, "oracle_token_ids": [int(token_id)],
+    "gpu_uuid": gpu_uuid,
+    "oracle_token_ids": [int(token_id)],
     "oracle_text": text,
 }
 bad = next((field for field, value in expected.items() if data.get(field) != value), None)
 if bad:
     raise SystemExit(f"inspect field {bad} mismatch: {data.get(bad)!r}")
+inventory = data.get("gpu_inventory")
+if (
+    not isinstance(inventory, list)
+    or gpu_uuid not in inventory
+    or len(set(inventory)) != len(inventory)
+):
+    raise SystemExit(f"inspect gpu_inventory invalid: {inventory!r}")
 logprob = data.get("oracle_sampled_token_logprob")
 if type(logprob) is not float or not math.isfinite(logprob):
     raise SystemExit("inspect logprob is not finite")
@@ -157,7 +167,7 @@ for pid in pids:
     print(f"pid={pid}")
 print(f"oracle_logprob={logprob}")
 ' "$MODEL" "$MODEL_REVISION" "$GPU_UUID" "$EXPECTED_TOKEN_ID" \
-        "$EXPECTED_TEXT"
+        "$EXPECTED_TEXT" "$expected_portable"
 }
 
 assert_oracle() {
@@ -218,7 +228,7 @@ GPU_PIDS="$(gpu_pids)" || die "failed to inspect the selected GPU"
 
 RUN_ID="snapshot-e2e-$(date +%s)-$$-$RANDOM"
 CONTAINER_NAME="vllm-$RUN_ID"
-read -r PORT_ONE PORT_TWO < <(python3 -c 'import socket; s=[socket.socket(),socket.socket()]; [x.bind(("127.0.0.1",0)) for x in s]; print(*(x.getsockname()[1] for x in s))')
+read -r PORT_ONE PORT_TWO PORT_THREE < <(python3 -c 'import socket; s=[socket.socket() for _ in range(3)]; [x.bind(("127.0.0.1",0)) for x in s]; print(*(x.getsockname()[1] for x in s))')
 LINK_REMAP_BASELINE="$(link_remaps)" \
     || die "cannot inventory /dev/shm; check CI runner permissions"
 
@@ -286,30 +296,65 @@ INSPECT_LOGPROB="$(sed -n 's/^oracle_logprob=//p' <<< "$INSPECT_RECEIPT")"
 state_clean || die "create left recorded state alive"
 echo "$INSPECT_RECEIPT"
 
-run "restore compact snapshot 1" 900 "${OFFLINE_EXEC[@]}" \
-    vllm snapshot restore /e2e/artifact --host 127.0.0.1 --port "$PORT_ONE"
-PORT_LISTENERS="$(port_listeners "$PORT_ONE")" || die "failed to inspect restore 1 port"
-[[ -n "$PORT_LISTENERS" ]] || die "restore 1 did not bind its port"
-GPU_PIDS="$(gpu_pids)" || die "failed to inspect the selected GPU"
-[[ -n "$GPU_PIDS" ]] || die "restore 1 did not engage the selected GPU"
-assert_oracle "$PORT_ONE" 1
-run "stop container after restore 1" 60 docker stop --time 20 "$CONTAINER_NAME" >/dev/null
-[[ "$(docker container inspect --format '{{.Id}}' "$CONTAINER_NAME")" == "$CONTAINER_ID" ]] \
-    || die "docker stop replaced the container"
-wait_clean || die "restore 1 teardown left residue"
+verify_restore() {
+    local ordinal="$1" port="$2" artifact="$3"
+    shift 3
+    run "restore compact snapshot ${ordinal}" 900 "${OFFLINE_EXEC[@]}" \
+        vllm snapshot restore "$artifact" "$@" --host 127.0.0.1 --port "$port"
+    PORT_LISTENERS="$(port_listeners "$port")" || die "failed to inspect restore ${ordinal} port"
+    [[ -n "$PORT_LISTENERS" ]] || die "restore ${ordinal} did not bind its port"
+    GPU_PIDS="$(gpu_pids)" || die "failed to inspect the selected GPU"
+    [[ -n "$GPU_PIDS" ]] || die "restore ${ordinal} did not engage the selected GPU"
+    assert_oracle "$port" "$ordinal"
+}
 
-run "start the same container" 60 docker start "$CONTAINER_NAME" >/dev/null
-[[ "$(docker container inspect --format '{{.Id}}' "$CONTAINER_NAME")" == "$CONTAINER_ID" ]] \
-    || die "docker start replaced the container"
-run "restore compact snapshot 2" 900 "${OFFLINE_EXEC[@]}" \
-    vllm snapshot restore /e2e/artifact --host 127.0.0.1 --port "$PORT_TWO"
-PORT_LISTENERS="$(port_listeners "$PORT_TWO")" || die "failed to inspect restore 2 port"
-[[ -n "$PORT_LISTENERS" ]] || die "restore 2 did not bind its port"
-GPU_PIDS="$(gpu_pids)" || die "failed to inspect the selected GPU"
-[[ -n "$GPU_PIDS" ]] || die "restore 2 did not engage the selected GPU"
-assert_oracle "$PORT_TWO" 2
-run "stop container after restore 2" 60 docker stop --time 20 "$CONTAINER_NAME" >/dev/null
-wait_clean || die "restore 2 teardown left residue"
+restart_container() {
+    local label="$1"
+    run "stop container after ${label}" 60 docker stop --time 20 "$CONTAINER_NAME" >/dev/null
+    [[ "$(docker container inspect --format '{{.Id}}' "$CONTAINER_NAME")" == "$CONTAINER_ID" ]] \
+        || die "docker stop replaced the container"
+    wait_clean || die "${label} teardown left residue"
+    run "start the same container" 60 docker start "$CONTAINER_NAME" >/dev/null
+    [[ "$(docker container inspect --format '{{.Id}}' "$CONTAINER_NAME")" == "$CONTAINER_ID" ]] \
+        || die "docker start replaced the container"
+}
+
+verify_restore 1 "$PORT_ONE" /e2e/artifact
+restart_container "restore 1"
+verify_restore 2 "$PORT_TWO" /e2e/artifact --device-map "$GPU_UUID"
+restart_container "restore 2"
+
+run "remove in-place artifact before portable pass" 60 docker exec "$CONTAINER_NAME" \
+    rm -rf /e2e/artifact
+run "create portable initialized snapshot" 1200 "${OFFLINE_EXEC[@]}" \
+    vllm snapshot create "$MODEL" --revision "$MODEL_REVISION" \
+    --tokenizer-revision "$MODEL_REVISION" --snapshot-dir /e2e/portable \
+    --portable --work-dir /e2e/portable-work \
+    --dtype float16 --max-model-len 512 --gpu-memory-utilization 0.50
+wait_clean || die "portable create left process, GPU, port, or link-remap residue"
+
+INSPECT_JSON="$(run "inspect portable initialized snapshot" 120 \
+    "${OFFLINE_EXEC[@]}" vllm snapshot inspect /e2e/portable)"
+INSPECT_RECEIPT="$(printf '%s' "$INSPECT_JSON" | parse_inspect true)"
+mapfile -t SNAPSHOT_PIDS < <(sed -n 's/^pid=//p' <<< "$INSPECT_RECEIPT")
+INSPECT_LOGPROB="$(sed -n 's/^oracle_logprob=//p' <<< "$INSPECT_RECEIPT")"
+(( ${#SNAPSHOT_PIDS[@]} > 0 )) || die "portable inspect returned no PIDs"
+state_clean || die "portable create left recorded state alive"
+echo "$INSPECT_RECEIPT"
+
+run "clear portable work dir before restore" 60 docker exec "$CONTAINER_NAME" \
+    rm -rf /e2e/portable-work
+verify_restore portable "$PORT_THREE" /e2e/portable --portable
+PORTABLE_PID="$(docker exec "$CONTAINER_NAME" cat /e2e/portable-work/restored.pid)"
+NSPID_INFO="$(docker exec "$CONTAINER_NAME" awk \
+    '/^PPid:/ {ppid=$2} /^NSpid:/ {nspid=$2" "$3; n=NF-1} END {print ppid, n, nspid}' \
+    "/proc/${PORTABLE_PID}/status")"
+read -r STUB_PID NS_DEPTH NS_OUTER NS_INNER <<< "$NSPID_INFO"
+[[ "$NS_DEPTH" == "2" && "$NS_OUTER" == "$PORTABLE_PID" && "$NS_INNER" == "${SNAPSHOT_PIDS[0]}" ]] \
+    || die "portable restore PID namespace mismatch: ${NSPID_INFO} (expected inner ${SNAPSHOT_PIDS[0]})"
+SNAPSHOT_PIDS=("$STUB_PID" "$PORTABLE_PID")
+run "stop container after portable restore" 60 docker stop --time 20 "$CONTAINER_NAME" >/dev/null
+wait_clean || die "portable restore teardown left residue"
 cleanup || die "exact cleanup failed"
-echo "container_id=$CONTAINER_ID restore_1_port=$PORT_ONE restore_2_port=$PORT_TWO"
+echo "container_id=$CONTAINER_ID restore_1_port=$PORT_ONE restore_2_port=$PORT_TWO portable_port=$PORT_THREE"
 echo "result=PASS"

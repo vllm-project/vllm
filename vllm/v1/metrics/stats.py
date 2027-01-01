@@ -12,7 +12,7 @@ from vllm.logger import init_logger
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.metrics.iteration_workload import QueuedWorkload, ScheduledWorkload
 from vllm.v1.metrics.perf import PerfStats
-from vllm.v1.spec_decode.metrics import SpecDecodingStats
+from vllm.v1.metrics.spec_decode import SpecDecodingStats
 
 logger = init_logger(__name__)
 
@@ -369,9 +369,9 @@ class RequestSpecDecodeMetrics:
     Accumulates, over one sequence's verify steps, a histogram of accepted
     draft-token counts (`j`, draft-only) and the total number of proposed
     draft tokens. When `detailed` is requested it also records the ordered
-    per-step accepted/proposed sequences (`summary` omits them). Tracked per
-    engine `Request` (one per sampled sequence, so `n > 1` yields one per
-    child), surfaced via `EngineCoreOutput` and the response
+    per-step accepted/proposed sequences (`summary` omits them). Accumulated per
+    frontend request from the verification steps in `EngineCoreOutput` (one per sampled
+    sequence, so `n > 1` yields one per child), surfaced in the response
     `metrics.speculative_decoding` for single-sequence requests (see
     `to_dict`).
 

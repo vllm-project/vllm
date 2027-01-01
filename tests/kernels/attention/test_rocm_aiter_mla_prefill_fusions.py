@@ -159,6 +159,7 @@ def _build_metadata(context_lens: list[int], device: torch.device):
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
             prefill_backend=prefill_backend,
+            kv_cache_dtype=spec.cache_dtype_str,
             q_lora_rank=None,
             kv_lora_rank=KV_LORA_RANK,
             qk_nope_head_dim=QK_NOPE_HEAD_DIM,

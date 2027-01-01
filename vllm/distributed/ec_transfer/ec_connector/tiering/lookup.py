@@ -9,7 +9,7 @@ from stat import S_ISREG
 
 from vllm.distributed.ec_transfer.ec_connector.tiering.layout import get_ec_entry_path
 from vllm.v1.kv_offload.async_lookup import AsyncLookupManager
-from vllm.v1.kv_offload.base import OffloadKey, ReqContext
+from vllm.v1.kv_offload.base import OffloadKey
 
 
 class ECFileLookup(AsyncLookupManager):
@@ -24,9 +24,7 @@ class ECFileLookup(AsyncLookupManager):
             cache_key.encode("ascii") + file_size_bytes.to_bytes(8, "big")
         )
 
-    def batch_lookup(
-        self, keys: list[OffloadKey], req_context: ReqContext
-    ) -> Iterable[bool]:
+    def batch_lookup(self, keys: list[OffloadKey]) -> Iterable[bool]:
         for key in keys:
             path = get_ec_entry_path(
                 self._root_dir, self._namespace_digest, key[:-8].decode("ascii")

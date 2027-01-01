@@ -4,12 +4,16 @@
 
 from __future__ import annotations
 
+import collections
+import errno
 import select
 import socket
 import time
 
+import msgspec
 import pytest
 import zmq
+from zmq.utils.monitor import recv_monitor_message
 
 from vllm.v1.kv_offload.tiering.p2p.control import zmq as zmq_module
 from vllm.v1.kv_offload.tiering.p2p.control.zmq import (
@@ -100,6 +104,42 @@ def _wait_for_messages(
             return msgs
         time.sleep(0.005)
     raise AssertionError(f"got {len(msgs)}/{n} messages within {deadline}s")
+
+
+def _wait_for_router_event(monitor: zmq.Socket, event: int, deadline: float = 10.0):
+    """Consume ROUTER monitor events until `event`, skipping unrelated ones."""
+    end = time.monotonic() + deadline
+    while (left := end - time.monotonic()) > 0:
+        if monitor.poll(int(left * 1000)) and (
+            recv_monitor_message(monitor)["event"] == event
+        ):
+            return
+    raise AssertionError(f"no ROUTER monitor event {event:#x} within {deadline}s")
+
+
+def _fake_peer(ctx: zmq.Context, port: int):
+    """A fake peer of the transport on `port`: its id, a DEALER factory, and
+    its listener.
+
+    The caller keeps the listener open: the transport dials back every
+    inbound peer, and a refused dial kills the connection.
+    """
+    listener = ctx.socket(zmq.ROUTER)
+    peer_id = f"127.0.0.1:{listener.bind_to_random_port('tcp://127.0.0.1')}"
+
+    def dealer(incarnation: int, seq: int = 0) -> zmq.Socket:
+        sock = ctx.socket(zmq.DEALER)
+        sock.identity = f"{peer_id}#{incarnation}.{seq}".encode()
+        # Queued messages must not keep ctx.destroy() waiting once B closes.
+        sock.setsockopt(zmq.LINGER, 0)
+        sock.connect(f"tcp://127.0.0.1:{port}")
+        return sock
+
+    return peer_id, dealer, listener
+
+
+def _send(sock: zmq.Socket, n: int) -> None:
+    sock.send(msgspec.msgpack.encode({"n": n}))
 
 
 def _make_mock_connection(peer_id: str = "test:1234") -> ZmqConnection:
@@ -276,6 +316,184 @@ class TestZmqTransportConnectivity:
         finally:
             transport.close()
 
+    def test_poll_partial_inbound_failure_does_not_wedge_subsequent_polls(
+        self, monkeypatch
+    ):
+        """A ZMQError while accepting one inbound peer must not orphan earlier
+        accepted peers, wedge subsequent polls, or drop later peers in the batch."""
+        client_ctx = zmq.Context()
+        transport, port, proxy = _make_fault_transport(monkeypatch)
+
+        peer_a, dealer_a, listener_a = _fake_peer(client_ctx, port)
+        peer_b, dealer_b, listener_b = _fake_peer(client_ctx, port)
+        peer_c, dealer_c, listener_c = _fake_peer(client_ctx, port)
+        dealer_by_peer = {peer_a: dealer_a, peer_b: dealer_b, peer_c: dealer_c}
+        seq_by_peer = {peer_a: 1, peer_b: 2, peer_c: 3}
+        try:
+            sock_a = dealer_a(1, 0)
+            sock_b = dealer_b(1, 0)
+            sock_c = dealer_c(1, 0)
+            _send(sock_a, 1)
+            _send(sock_b, 2)
+            _send(sock_c, 3)
+            proxy.stage_router_frames(3)
+
+            # Peer 1 uses DEALER + PAIR (2 sockets); fail peer 2's DEALER (#3).
+            proxy.fail_on_socket_call(3, zmq.ZMQError(errno.EMFILE))
+            accepted = transport.poll()
+            proxy.clear_fault()
+
+            accepted_ids = {c.peer_id for c in accepted}
+            assert len(accepted) == 2
+            assert accepted_ids < {peer_a, peer_b, peer_c}
+            for conn in accepted:
+                assert list(conn.recv()) == [{"n": seq_by_peer[conn.peer_id]}]
+
+            # Subsequent polls stay healthy instead of raising AssertionError.
+            assert list(transport.poll()) == []
+
+            # The failed peer can reconnect once resources recover.
+            failed_peer = ({peer_a, peer_b, peer_c} - accepted_ids).pop()
+            sock_retry = dealer_by_peer[failed_peer](1, 1)
+            _send(sock_retry, 4)
+            reconnected = _wait_for_inbound(transport)
+            assert [c.peer_id for c in reconnected] == [failed_peer]
+            assert _wait_for_messages(transport, reconnected[0], 1) == [{"n": 4}]
+            _ = (listener_a, listener_b, listener_c)
+        finally:
+            transport.close()
+            client_ctx.destroy(linger=0)
+
+    @pytest.mark.parametrize("fail_at", ["pair_socket", "dealer_connect"])
+    def test_open_connection_closes_sockets_on_setup_failure(
+        self, monkeypatch, fail_at
+    ):
+        """A setup error inside connect() closes any sockets already created
+        and leaves the peer unconnected so a later retry succeeds."""
+        transport, _, proxy = _make_fault_transport(monkeypatch)
+        expected_errno = errno.EMFILE if fail_at == "pair_socket" else errno.EINVAL
+        try:
+            proxy.fail_next_connect(fail_at, zmq.ZMQError(expected_errno), monkeypatch)
+            with pytest.raises(zmq.ZMQError) as exc_info:
+                transport.connect("127.0.0.1:1")
+            proxy.clear_fault()
+
+            assert exc_info.value.errno == expected_errno
+            assert len(proxy.dealers) == 1
+            assert proxy.dealers[0].closed
+            if fail_at == "dealer_connect":
+                assert len(proxy.monitors) == 1
+                assert proxy.monitors[0].closed
+
+            # Public API check: a subsequent connect does not hit a duplicate entry.
+            conn = transport.connect("127.0.0.1:1")
+            assert conn.alive
+        finally:
+            transport.close()
+
+
+def _make_fault_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[ZmqTransport, int, _FaultInjectingContext]:
+    real_context = zmq.Context
+    proxies: list[_FaultInjectingContext] = []
+
+    def make_ctx() -> _FaultInjectingContext:
+        proxies.append(_FaultInjectingContext(real_context))
+        return proxies[-1]
+
+    with monkeypatch.context() as m:
+        m.setattr(zmq, "Context", make_ctx)
+        transport, port = _make_transport()
+    return transport, port, proxies[-1]
+
+
+class _StagedRouterSocket:
+    """Wraps a real ROUTER socket so tests can stage N frames before poll()."""
+
+    def __init__(self, sock: zmq.Socket) -> None:
+        self._sock = sock
+        self._staged: collections.deque[list[bytes]] = collections.deque()
+
+    def stage_frames(self, count: int, deadline: float = 2.0) -> None:
+        poller = zmq.Poller()
+        poller.register(self._sock, zmq.POLLIN)
+        end = time.monotonic() + deadline
+        while len(self._staged) < count and time.monotonic() < end:
+            if poller.poll(50):
+                while len(self._staged) < count:
+                    try:
+                        self._staged.append(self._sock.recv_multipart(zmq.NOBLOCK))
+                    except zmq.Again:
+                        break
+        assert len(self._staged) == count
+
+    def recv_multipart(self, flags: int = 0):
+        if self._staged:
+            return self._staged.popleft()
+        return self._sock.recv_multipart(flags)
+
+    def __getattr__(self, name: str):
+        return getattr(self._sock, name)
+
+
+class _FaultInjectingContext:
+    """Wraps a real zmq.Context for external-boundary fault injection."""
+
+    def __init__(self, context_cls: type[zmq.Context]) -> None:
+        self._ctx = context_cls()
+        self._router: _StagedRouterSocket | None = None
+        self.dealers: list[zmq.Socket] = []
+        self.monitors: list[zmq.Socket] = []
+        self._socket_calls = 0
+        self._fail_call: tuple[int, zmq.ZMQError] | None = None
+        self._connect_fault: tuple[str, zmq.ZMQError, pytest.MonkeyPatch] | None = None
+
+    def stage_router_frames(self, count: int) -> None:
+        assert self._router is not None
+        self._router.stage_frames(count)
+
+    def fail_on_socket_call(self, call_num: int, err: zmq.ZMQError) -> None:
+        self._socket_calls = 0
+        self._fail_call = (call_num, err)
+
+    def fail_next_connect(
+        self, fail_at: str, err: zmq.ZMQError, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._connect_fault = (fail_at, err, monkeypatch)
+
+    def clear_fault(self) -> None:
+        self._fail_call = None
+        self._connect_fault = None
+
+    def socket(self, sock_type: int):
+        if sock_type == zmq.ROUTER:
+            self._router = _StagedRouterSocket(self._ctx.socket(sock_type))
+            return self._router
+        if self._fail_call is not None:
+            self._socket_calls += 1
+            if self._socket_calls == self._fail_call[0]:
+                raise self._fail_call[1]
+        if self._connect_fault is not None:
+            fail_at, err, _ = self._connect_fault
+            if fail_at == "pair_socket" and sock_type == zmq.PAIR:
+                raise err
+        sock = self._ctx.socket(sock_type)
+        if sock_type == zmq.DEALER:
+            self.dealers.append(sock)
+            if self._connect_fault is not None:
+                fail_at, err, monkeypatch = self._connect_fault
+                if fail_at == "dealer_connect":
+                    monkeypatch.setattr(
+                        sock, "connect", lambda _addr: (_ for _ in ()).throw(err)
+                    )
+        elif sock_type == zmq.PAIR:
+            self.monitors.append(sock)
+        return sock
+
+    def __getattr__(self, name: str):
+        return getattr(self._ctx, name)
+
 
 class TestZmqReconnect:
     """Reconnecting to a peer whose connection died (real ZMQ sockets).
@@ -349,11 +567,10 @@ class TestZmqReconnect:
     def test_inbound_message_survives_dead_registration(self):
         """A reconnecting peer's first message is not dropped.
 
-        poll() must retire connections killed by their session before routing
-        traffic, otherwise the message is enqueued into the dead connection and
-        discarded when it is swept — and a session announces itself only once.
-        Covers only that between-polls window: a peer dying while poll() runs,
-        or dying silently until the heartbeat expires, is out of scope.
+        The receiver's session killed its connection, which stays registered
+        until the next sweep. The reconnect's message must open a new
+        connection, not go into the dead one and be discarded with it: a
+        session announces itself only once.
         """
         transport_a, port_a = _make_transport()
         transport_b, _ = _make_transport()
@@ -366,6 +583,9 @@ class TestZmqReconnect:
             _wait_for_messages(transport_a, inbound, 1)
 
             inbound.mark_dead()
+            conn_b.mark_dead()
+            transport_b.poll()
+            conn_b = transport_b.connect(f"127.0.0.1:{port_a}")
             conn_b.send({"type": "connect", "seq": 2})
 
             # Wait until the frame is readable on the ROUTER, so the message is
@@ -382,6 +602,244 @@ class TestZmqReconnect:
         finally:
             transport_a.close()
             transport_b.close()
+
+    @pytest.mark.parametrize("receiver_connection", ["open", "closed"])
+    def test_reconnect_before_old_connection_retired(self, receiver_connection):
+        """A reconnect gets through while B's ROUTER still holds the old pipe.
+
+        B's ROUTER is not read between the old connection's disconnect and the
+        reconnect's handshake, so the old pipe still holds its routing id. B
+        may still have its connection for A open (A left without telling it),
+        or have closed it already (A told it first).
+        """
+        transport_a, _ = _make_transport()
+        transport_b, port_b = _make_transport()
+        monitor = transport_b._router.get_monitor_socket(
+            zmq.EVENT_HANDSHAKE_SUCCEEDED | zmq.EVENT_DISCONNECTED
+        )
+        try:
+            peer_b = f"127.0.0.1:{port_b}"
+            old = transport_a.connect(peer_b)
+            old.send({"type": "connect", "seq": 1})
+            _wait_for_router_event(monitor, zmq.EVENT_HANDSHAKE_SUCCEEDED)
+            b_old = _wait_for_inbound(transport_b)[0]
+            _wait_for_messages(transport_b, b_old, 1)
+            if receiver_connection == "closed":
+                b_old.mark_dead()
+                transport_b.poll()
+            old.mark_dead()
+            transport_a.poll()
+            _wait_for_router_event(monitor, zmq.EVENT_DISCONNECTED)
+
+            new = transport_a.connect(peer_b)
+            new.send({"type": "connect", "seq": 2})
+            _wait_for_router_event(monitor, zmq.EVENT_HANDSHAKE_SUCCEEDED)
+
+            new_conns = _wait_for_inbound(transport_b)
+            assert len(new_conns) == 1
+            assert new_conns[0] is not b_old
+            msgs = _wait_for_messages(transport_b, new_conns[0], 1)
+            assert msgs == [{"type": "connect", "seq": 2}]
+            assert not b_old.alive
+        finally:
+            monitor.close(linger=0)
+            transport_a.close()
+            transport_b.close()
+
+    def test_old_connection_leftovers_do_not_reach_replacement(self):
+        """A's goodbye on the old connection cannot end the new one.
+
+        A sends a disconnect on its old connection and reconnects, and both
+        land before B reads its ROUTER again.
+        """
+        transport_a, _ = _make_transport()
+        transport_b, port_b = _make_transport()
+        monitor = transport_b._router.get_monitor_socket(zmq.EVENT_HANDSHAKE_SUCCEEDED)
+        try:
+            peer_b = f"127.0.0.1:{port_b}"
+            old = transport_a.connect(peer_b)
+            old.send({"type": "connect", "seq": 1})
+            _wait_for_router_event(monitor, zmq.EVENT_HANDSHAKE_SUCCEEDED)
+            b_old = _wait_for_inbound(transport_b)[0]
+            _wait_for_messages(transport_b, b_old, 1)
+
+            old.send({"type": "disconnect"})
+            old.mark_dead()
+            transport_a.poll()
+            new = transport_a.connect(peer_b)
+            new.send({"type": "connect", "seq": 2})
+            _wait_for_router_event(monitor, zmq.EVENT_HANDSHAKE_SUCCEEDED)
+
+            new_conns = _wait_for_inbound(transport_b)
+            assert len(new_conns) == 1
+            msgs = _wait_for_messages(transport_b, new_conns[0], 1)
+            transport_b.poll()
+            msgs += new_conns[0].recv()
+            assert msgs == [{"type": "connect", "seq": 2}]
+            assert not b_old.alive
+        finally:
+            monitor.close(linger=0)
+            transport_a.close()
+            transport_b.close()
+
+    def test_replaced_dealer_cannot_reach_its_replacement(self):
+        """Messages from a DEALER the peer has replaced are dropped.
+
+        That covers an older DEALER of the same run, and any DEALER of an
+        earlier run, even one first read after the restarted run's.
+        """
+        transport_b, port_b = _make_transport()
+        ctx = zmq.Context()
+        peer_a, dealer, listener = _fake_peer(ctx, port_b)
+        try:
+            old, current = dealer(1, 0), dealer(1, 1)
+            _send(current, 1)
+            conn = _wait_for_inbound(transport_b)[0]
+            assert _wait_for_messages(transport_b, conn, 1) == [{"n": 1}]
+
+            _send(old, 2)
+            restarted = dealer(2, 0)
+            _send(restarted, 3)
+            new = _wait_for_inbound(transport_b)[0]
+            assert _wait_for_messages(transport_b, new, 1) == [{"n": 3}]
+            assert not conn.alive
+
+            earlier_run = dealer(0, 9)
+            _send(current, 4)
+            _send(earlier_run, 5)
+            _send(restarted, 6)
+            assert _wait_for_messages(transport_b, new, 1) == [{"n": 6}]
+            assert transport_b._connections[peer_a] is new
+        finally:
+            transport_b.close()
+            ctx.destroy(linger=0)
+
+    def test_earlier_clock_restart_is_locked_out_only_while_old_connection_open(
+        self,
+    ):
+        """A restarted peer whose clock reads earlier is not locked out for good.
+
+        Its DEALERs order before the previous run's, so they are dropped only
+        until the connection the previous run fed is gone.
+        """
+        transport_b, port_b = _make_transport()
+        ctx = zmq.Context()
+        _, dealer, listener = _fake_peer(ctx, port_b)
+        poller = zmq.Poller()
+        poller.register(transport_b._router, zmq.POLLIN)
+        try:
+            previous_run = dealer(2)
+            _send(previous_run, 1)
+            conn = _wait_for_inbound(transport_b)[0]
+            assert _wait_for_messages(transport_b, conn, 1) == [{"n": 1}]
+
+            restarted = dealer(1)
+            _send(restarted, 2)
+            assert poller.poll(2000), "message never reached the ROUTER"
+            assert not transport_b.poll()
+            assert conn.alive and not conn.recv()
+
+            conn.mark_dead()
+            transport_b.poll()
+            _send(restarted, 3)
+            new = _wait_for_inbound(transport_b)[0]
+            assert _wait_for_messages(transport_b, new, 1) == [{"n": 3}]
+        finally:
+            transport_b.close()
+            ctx.destroy(linger=0)
+
+    def test_released_dealer_cannot_reach_next_connection(self):
+        """A DEALER whose connection was released cannot feed the next one.
+
+        B retires A's connection and dials A again; a late message from A's
+        old DEALER must not bind B's new connection.
+        """
+        transport_b, port_b = _make_transport()
+        ctx = zmq.Context()
+        peer_a, dealer, listener = _fake_peer(ctx, port_b)
+        poller = zmq.Poller()
+        poller.register(transport_b._router, zmq.POLLIN)
+        try:
+            old = dealer(1, 0)
+            _send(old, 1)
+            conn = _wait_for_inbound(transport_b)[0]
+            assert _wait_for_messages(transport_b, conn, 1) == [{"n": 1}]
+            conn.mark_dead()
+            transport_b.poll()
+
+            new_conn = transport_b.connect(peer_a)
+            _send(old, 2)
+            assert poller.poll(2000), "message never reached the ROUTER"
+            assert not transport_b.poll()
+            assert not new_conn.recv()
+
+            fresh = dealer(1, 1)
+            _send(fresh, 3)
+            assert _wait_for_messages(transport_b, new_conn, 1) == [{"n": 3}]
+            assert new_conn.alive
+        finally:
+            transport_b.close()
+            ctx.destroy(linger=0)
+
+    def test_late_reply_does_not_bind_the_retry(self):
+        """A reply to a connect that timed out cannot feed the retry.
+
+        Bound to that reply, the retry would take the peer's answer to the
+        retry for a reconnect, and the two sides would keep replacing each
+        other's connections.
+        """
+        transport_a, _ = _make_transport()
+        transport_b, port_b = _make_transport()
+        poller = zmq.Poller()
+        poller.register(transport_a._router, zmq.POLLIN)
+        try:
+            peer_b = f"127.0.0.1:{port_b}"
+            first = transport_a.connect(peer_b)
+            first.send({"type": "connect", "seq": 1})
+            b_first = _wait_for_inbound(transport_b)[0]
+            first.mark_dead()
+            transport_a.poll()
+
+            retry = transport_a.connect(peer_b)
+            retry.send({"type": "connect", "seq": 2})
+            b_first.send({"type": "connect_ack", "seq": 1})
+            assert poller.poll(2000), "late reply never reached the ROUTER"
+            transport_a.poll()
+            assert not retry.recv()
+
+            b_retry = _wait_for_inbound(transport_b)[0]
+            assert b_retry.recv() == [{"type": "connect", "seq": 2}]
+            assert not b_first.alive
+            b_retry.send({"type": "connect_ack", "seq": 2})
+            assert _wait_for_messages(transport_a, retry, 1) == [
+                {"type": "connect_ack", "seq": 2}
+            ]
+            retry.send({"type": "ping"})
+            assert _wait_for_messages(transport_b, b_retry, 1) == [{"type": "ping"}]
+            assert not transport_a.poll() and not transport_b.poll()
+            assert retry.alive and b_retry.alive
+        finally:
+            transport_a.close()
+            transport_b.close()
+
+    def test_unparsable_routing_id_is_dropped(self):
+        """A sender whose routing id is not a transport's cannot break poll()."""
+        transport_b, port_b = _make_transport()
+        ctx = zmq.Context()
+        try:
+            stray = ctx.socket(zmq.DEALER)
+            stray.identity = b"\xff\x01"
+            stray.connect(f"tcp://127.0.0.1:{port_b}")
+            stray.send(msgspec.msgpack.encode({"type": "connect"}))
+            poller = zmq.Poller()
+            poller.register(transport_b._router, zmq.POLLIN)
+            assert poller.poll(2000), "message never reached the ROUTER"
+
+            assert not transport_b.poll()
+            assert not transport_b._connections
+        finally:
+            transport_b.close()
+            ctx.destroy(linger=0)
 
     def test_close_with_unsent_message_keeps_transport_usable(self, monkeypatch):
         """A connection closed with an unsent message does not wedge the transport.

@@ -9,7 +9,6 @@ from vllm import envs
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import ReplicatedLinear
-from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import rocm_fp8_paged_mqa_logits
 
@@ -22,6 +21,7 @@ from .indexpool_ops import (
     rope_inverse_frequencies,
     rotate_indexer,
     select_groups,
+    select_groups_triton,
     write_pool,
 )
 from .indexpool_prepare import prepare_groups, write_tails
@@ -30,10 +30,12 @@ from .indexpool_prepare import prepare_groups, write_tails
 class FlashCompressedIndexer(nn.Module):
     def __init__(self, vllm_config, config, topk_indices_buffer, prefix):
         super().__init__()
-        if current_platform.fp8_dtype() != torch.float8_e4m3fn:
-            raise NotImplementedError("Flash IndexPool requires OCP FP8 (gfx950)")
         self.ratio = config.compressed_indexer_compress_ratio
         self.group_budget = config.compressed_indexer_group_topk - 1
+        from vllm.platforms.rocm import on_gfx950
+
+        # The Triton selection is validated on gfx950 only.
+        self.select_groups = select_groups_triton if on_gfx950() else select_groups
         self.num_heads = config.compressed_indexer_num_attention_heads
         if not 1 <= self.num_heads <= 64:
             raise ValueError("IndexPool requires 1..64 scoring heads")
@@ -202,7 +204,7 @@ class FlashCompressedIndexer(nn.Module):
                 width,
                 cache_layout="NORMAL",
             )
-            recalled = select_groups(logits, bounds, self.group_budget)
+            recalled = self.select_groups(logits, bounds, self.group_budget)
             output[begin:end].copy_(
                 expand_groups(
                     recalled,

@@ -4,6 +4,7 @@
 from contextlib import nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -40,6 +41,7 @@ def make_manager(
         prefill_len=SimpleNamespace(np=np.ones(num_reqs, dtype=np.int32)),
     )
     manager.cost_tables = (np.zeros(num_reqs + 1), verify_cost_ms)
+    manager.kv_cost_ms_per_token = 0.0
     manager._max_total_logits = 1 << 30
     manager.num_bonus_tokens = 1
     manager._undrafted = None
@@ -464,43 +466,80 @@ def test_undrafted_estimates_fold_the_oldest_step_drafted_positions() -> None:
     assert manager._stale_num_drafted[manager._stale_idx].np.tolist() == [1, 2]
 
 
-def test_profiled_batches_seed_cost_curves_via_consumer(monkeypatch):
+def test_profiled_batches_separate_kv_reads_from_token_cost(monkeypatch):
+    """Profiling must not price extra drafts like extra requests: a request
+    brings its whole KV, a draft only one more query row. The fit recovers the
+    token-count curve and the per-KV-token cost the timings were built from."""
     manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
     manager.req_states = SimpleNamespace(max_num_batched_tokens=4096, max_num_reqs=64)
     manager.num_speculative_steps = 7
     manager.num_bonus_tokens = 1
-    curves: dict[str, list[tuple[int, float]]] = {}
+    curves: dict[str, Any] = {}
     monkeypatch.setattr(
         manager,
         "set_cost_curves",
-        lambda draft, verify: curves.update(draft=draft, verify=verify),
+        lambda draft, verify, kv: curves.update(draft=draft, verify=verify, kv=kv),
     )
 
-    timings = [
-        StepTimingSample(
-            forward_ms=float(batch["num_tokens"]),
-            drafter_ms=1.0,
-            num_target_tokens=batch["num_tokens"],
-            num_reqs=batch["num_tokens"] // 8,
-            # Only the captured sizes replay a graph; the tail sizes run eager.
-            full_cudagraph=batch["num_tokens"] <= 1024,
+    def dense_ms(num_tokens: int) -> float:
+        return 1.0 + 0.01 * num_tokens
+
+    kv_ms = 2e-5
+    batches = list(manager.batches_to_profile([8, 1024]))
+    timings = []
+    for batch in batches:
+        num_kv_tokens = batch["num_reqs"] * batch["context_len"] + batch["num_tokens"]
+        timings.append(
+            StepTimingSample(
+                forward_ms=dense_ms(batch["num_tokens"]) + kv_ms * num_kv_tokens,
+                drafter_ms=1.0,
+                num_target_tokens=batch["num_tokens"],
+                num_reqs=batch["num_reqs"],
+                # Only the captured sizes replay a graph; the tail sizes run eager.
+                full_cudagraph=batch["num_tokens"] <= 1024,
+                num_kv_tokens=num_kv_tokens,
+            )
         )
-        for batch in manager.batches_to_profile([8, 1024])
-    ]
     manager.set_initial_cost_curves(timings)
 
+    # Each size runs on the fewest requests that carry it, at two contexts.
+    assert {(b["num_tokens"], b["num_reqs"]) for b in batches} == {
+        (8, 1),
+        (1024, 64),
+        (1536, 64),
+        (2048, 64),
+        (4096, 64),
+    }
+    assert len({b["context_len"] for b in batches}) == 2
     # Tail beyond the last capture size: 1.5x then doubling to the max.
-    assert curves["verify"] == [
-        (8, 8.0),
-        (1024, 1024.0),
-        (1536, 1536.0),
-        (2048, 2048.0),
-        (4096, 4096.0),
-    ]
+    sizes = [8, 1024, 1536, 2048, 4096]
+    assert [size for size, _ in curves["verify"]] == sizes
+    assert [ms for _, ms in curves["verify"]] == pytest.approx(
+        [dense_ms(size) for size in sizes]
+    )
+    assert curves["kv"] == pytest.approx(kv_ms)
     # Eager batches must not contribute to the draft curve: keyed by request
     # count they would land inside the captured range and, once made monotonic,
     # smear that eager cost across every larger request count.
-    assert curves["draft"] == [(1, 1.0), (128, 1.0)]
+    assert curves["draft"] == [(1, 1.0), (64, 1.0)]
+
+
+def test_kv_reads_are_a_fixed_cost_that_drafts_amortize():
+    # The KV term is the same for every budget: on long contexts it dominates
+    # the step, so drafts that would not pay for a short step pay for this one.
+    manager = make_manager(
+        np.array([[0.5, 0.5], [0.5, 0.5]], dtype=np.float32),
+        np.array([1.0, 1.0, 1.0, 1.5, 2.0, 2.5, 3.0]),
+    )
+    scheduled, drafts, slots = np.array([3, 3]), np.array([2, 2]), np.arange(2)
+
+    manager.get_num_tokens(scheduled, drafts, slots)
+    assert manager._batch_budget is not None
+    assert manager._batch_budget[2] == 0
+
+    manager.kv_cost_ms_per_token = 2.5
+    manager.get_num_tokens(scheduled, drafts, slots)
+    assert manager._batch_budget[2] == 4
 
 
 def test_compact_batch_preserves_totals_and_bounds():
@@ -647,6 +686,66 @@ def test_draft_budget_kernel_matches_global_topk(num_steps, num_reqs):
             confidence_probs, idx_mapping, scheduled, draft_budget
         )
         assert torch.equal(capacities, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_nan_confidences_do_not_affect_other_requests():
+    """One request's NaN confidences neither shrink the batch's budget, overrun
+    the logits layout, nor reach the estimates new requests start from."""
+    device = torch.device("cuda")
+    req_states = SimpleNamespace(
+        device=device,
+        num_speculative_steps=2,
+        max_num_reqs=2,
+        num_computed_tokens_np=np.ones(2, dtype=np.int32),
+        prefill_len=SimpleNamespace(np=np.ones(2, dtype=np.int32)),
+    )
+    manager = AdaptiveVerificationManager(
+        req_states,
+        torch.zeros(3, dtype=torch.int32, device=device),
+        num_bonus_tokens=1,
+        max_total_logits=16,
+    )
+    manager.cost_tables = (np.zeros(3), np.ones(7))
+    early_exit = early_exit_module.DraftEarlyExit(
+        max_num_reqs=2, num_speculative_steps=2, device=device
+    )
+    early_exit.num_drafted_per_req.fill_(2)
+    manager.enable_draft_early_exit(early_exit)
+    slots = np.arange(2)
+    idx_mapping = torch.arange(2, device=device)
+    batch = SimpleNamespace(num_reqs=2, idx_mapping=idx_mapping, idx_mapping_np=slots)
+    probs = torch.tensor([[float("nan")] * 2, [0.9, 0.9]], device=device)
+    for _ in range(3):
+        manager.record_confidences(probs, batch)  # type: ignore[arg-type]
+
+    # Two target tokens and both of the valid request's drafts.
+    assert manager.get_num_tokens(np.array([3, 3]), np.array([2, 2]), slots) == 4
+    cu_num_logits, *_ = manager.reallocate_drafts(idx_mapping)
+    assert cu_num_logits.tolist() == [0, 1, 4]
+    assert manager._undrafted is not None
+    manager._undrafted.reset(0)
+    assert np.isfinite(manager._undrafted.mean(slots)).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "invalid", [float("nan"), -float("nan"), float("inf"), -float("inf"), -1.0, 1.1]
+)
+def test_draft_budget_kernel_admits_exact_budget_on_invalid_confidences(invalid):
+    """The step is sized for exactly draft_budget drafts: an invalid confidence
+    must neither take slots past the budget nor leave it short."""
+    confidence_probs = torch.tensor(
+        [[0.9] * 5, [invalid] * 5], dtype=torch.float32, device="cuda"
+    )
+    idx_mapping = torch.arange(2, device="cuda")
+    survival = torch.empty(10, dtype=torch.int32, device="cuda")
+    for draft_budget in range(1, 10):
+        capacities = torch.full((2,), 5, dtype=torch.int32, device="cuda")
+        assign_draft_token_budget(
+            confidence_probs, idx_mapping, capacities, draft_budget, survival
+        )
+        assert capacities.tolist() == [min(draft_budget, 5), max(draft_budget - 5, 0)]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

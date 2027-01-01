@@ -834,6 +834,7 @@ def _make_cudagraph_manager(capture_sizes: list[int]) -> CudaGraphManager:
             decode_query_lens={1: vllm_config.scheduler_config.max_num_seqs},
             ubatch_runner=cast(UBatchRunner, object()),
         )
+    manager.prepare_capture()
     manager._graphs_captured = True
     return manager
 
