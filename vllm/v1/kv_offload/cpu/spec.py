@@ -47,8 +47,9 @@ _CHUNK_AGE_BUCKETS = (1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 14400, 86400)
 _TRACKER_ENTRIES_PER_CHUNK = 4
 
 
-def _all_workers_barrier() -> None:
-    """Wait for the workers sharing an offload region during startup."""
+def _region_barrier_groups() -> tuple[Any, ...]:
+    """Process groups whose workers synchronize on startup for this offload
+    region."""
     from vllm.distributed.parallel_state import (
         get_inner_dp_world_group,
         get_pcp_group,
@@ -59,16 +60,19 @@ def _all_workers_barrier() -> None:
     if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
         # Serving replicas never enter this barrier. With PP=1, TP x PCP
         # covers every worker in the joining replica.
-        for group in (get_tp_group(), get_pcp_group()):
-            if group.world_size > 1:
-                group.barrier()
-        return
+        return (get_tp_group(), get_pcp_group())
 
     try:
-        group = get_inner_dp_world_group()
+        return (get_inner_dp_world_group(),)
     except AssertionError:
-        group = get_world_group()
-    group.barrier()
+        return (get_world_group(),)
+
+
+def _all_workers_barrier() -> None:
+    """Wait for the workers sharing an offload region during startup."""
+    for group in _region_barrier_groups():
+        if group.world_size > 1:
+            group.barrier()
 
 
 class CPUOffloadingSpec(OffloadingSpec):
@@ -275,14 +279,14 @@ class CPUOffloadingSpec(OffloadingSpec):
         ) and self._uses_shared_region()
         region_copies = 1
         if config.worker_kv_bytes_per_block > 0 and world_size > 0:
-            shared_row = self.replicated_layout or config.canonical_layout
-            # Shared-row workers keep one region per host. The configured
-            # budget covers every host in the engine, including each row's
-            # padding.
-            if shared_row:
+            # Replicated workers share one row per host. The configured budget
+            # covers every host in the engine, including each row's padding.
+            if self.replicated_layout:
                 region_copies = world_size // config.parallel.local_world_size
             region_budget = cpu_bytes_to_use // region_copies
-            num_copies = 1 if shared_row else world_size
+            num_copies = (
+                1 if self.replicated_layout or config.canonical_layout else world_size
+            )
             # A canonical row holds every layer's canonical page once.
             if config.canonical_layout:
                 kv_bytes_per_block = max(

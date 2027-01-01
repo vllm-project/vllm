@@ -54,7 +54,7 @@ Example out-of-tree tier configuration:
 
 import sys
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -77,7 +77,7 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
 )
-from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec, _region_barrier_groups
 from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
@@ -656,33 +656,32 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
     @override
     def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
-        if self.secondary_tier_configs and self.config.parallel.world_size > 1:
-            from vllm.distributed.parallel_state import (
-                get_pcp_group,
-                get_pp_group,
-                get_tp_group,
-            )
-
-            _reject_groups_across_nodes(
-                (get_tp_group(), get_pp_group(), get_pcp_group()),
+        check_nodes = (
+            bool(self.secondary_tier_configs) or self.config.canonical_layout
+        ) and self.config.parallel.world_size > 1
+        error: Exception | None = None
+        if check_nodes:
+            error = _check_workers_on_one_node(
                 "TieringOffloadingSpec secondary tiers are not supported on "
-                "engines whose workers span several nodes.",
+                "engines whose workers span several nodes."
+                if self.secondary_tier_configs
+                else "TieringOffloadingSpec canonical_layout is not supported on "
+                "engines whose workers span several nodes."
             )
+        if self.config.canonical_layout and error is None:
+            try:
+                self._validate_canonical_refs(kv_caches)
+            except RuntimeError as exc:
+                error = exc
+        if check_nodes:
+            error = _sync_startup_error(error)
+        if error is not None:
+            raise error
         if self.config.canonical_layout:
-            self._validate_canonical_refs(kv_caches)
-            if not self.secondary_tier_configs and any(
-                ref.mapping is not None and ref.mapping.num_writers > 1
-                for group_refs in kv_caches.group_data_refs
-                for ref in group_refs
-            ):
-                from vllm.distributed.parallel_state import get_tp_group
-
-                _reject_groups_across_nodes(
-                    (get_tp_group(),),
-                    "TieringOffloadingSpec canonical_layout with replicated "
-                    "KV pages is not supported when a tensor-parallel group "
-                    "spans several nodes.",
-                )
+            logger.info(
+                "Canonical KV layout enabled (all_layers_portable=%s)",
+                self.all_layers_portable,
+            )
         runtime = get_device_runtime()
         engine_rank = self.config.parallel.rank % self._workers_per_engine
         rank = (
@@ -759,26 +758,37 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 "kv_connector_extra_config or disable parallel-agnostic "
                 "secondary tiers."
             )
-        logger.info(
-            "Canonical KV layout enabled (all_layers_portable=%s)",
-            self.all_layers_portable,
-        )
 
 
-def _reject_groups_across_nodes(groups: Sequence[Any], message: str) -> None:
-    """Raise if any process group spans nodes; collective over every group.
+def _check_workers_on_one_node(message: str) -> NotImplementedError | None:
+    """Return an error if any of this rank's TP/PP/PCP groups spans nodes.
 
-    Secondary tiers run in the engine core and read only its node's CPU region
-    (#54415), and replicated canonical pages rotate writes across TP peers in
-    node-local /dev/shm while every peer reloads from its own node's mapping.
+    Every rank joins every group's collective before returning.
     """
-    from vllm.distributed.parallel_state import in_the_same_node_as
+    from vllm.distributed.parallel_state import (
+        get_pcp_group,
+        get_pp_group,
+        get_tp_group,
+        in_the_same_node_as,
+    )
 
-    # Every rank must join every collective before any of them raises.
     spans = [
         group.world_size > 1
         and not all(in_the_same_node_as(group.cpu_group, source_rank=0))
-        for group in groups
+        for group in (get_tp_group(), get_pp_group(), get_pcp_group())
     ]
-    if any(spans):
-        raise NotImplementedError(message)
+    return NotImplementedError(message) if any(spans) else None
+
+
+def _sync_startup_error(error: Exception | None) -> Exception | None:
+    """Return the first startup error across every worker sharing the region
+    barrier, so no rank blocks in SharedOffloadRegion while a peer raises."""
+    import torch.distributed as dist
+
+    for group in _region_barrier_groups():
+        if group.world_size <= 1:
+            continue
+        gathered: list[Exception | None] = [None] * group.world_size
+        dist.all_gather_object(gathered, error, group=group.cpu_group)
+        error = next((err for err in gathered if err is not None), None)
+    return error

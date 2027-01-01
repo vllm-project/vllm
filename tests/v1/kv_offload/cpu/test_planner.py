@@ -57,9 +57,7 @@ def test_canonical_descriptors(device_to_cpu: bool, slot: int) -> None:
         slot=slot,
     )
     ref = CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=0x40, mapping=mapping)
-    rows = [
-        TensorRows(base=base, stride=0x40, size=0x40) for base in (0x1000, 0x5000)
-    ]
+    rows = [TensorRows(base=base, stride=0x40, size=0x40) for base in (0x1000, 0x5000)]
     planner = CopyPlanner(rows, 1, [[ref]], device_to_cpu, canonical_layout=True)
 
     device_ptrs = DevicePointers(
