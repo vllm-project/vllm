@@ -26,7 +26,11 @@ from transformers import (
     PreTrainedConfig,
     core_model_loading,
 )
-from transformers.conversion_mapping import WeightConverter, WeightRenaming
+from transformers.conversion_mapping import (
+    WeightConverter,
+    WeightRenaming,
+    get_checkpoint_conversion_mapping,
+)
 from transformers.utils.generic import is_flash_attention_requested
 
 from vllm.assets.image import ImageAsset
@@ -1683,6 +1687,29 @@ def test_split_into_vllm_fused_qkv(lora, dist_init, default_vllm_config):
     assert torch.equal(qkv.weight, fused)
 
 
+def test_permuted_split_into_projections():
+    """Kimi-K2.6's `wqkv`, stored for interleaved RoPE, gets its q and k rows permuted,
+    bias included. A quantized module can't take it."""
+    model = nn.Module()
+    model.attn = nn.ModuleDict({f"{p}_proj": nn.Linear(8, 8) for p in "qkv"})
+    stub = _stub_for(model, *get_checkpoint_conversion_mapping("kimi_k25"))
+    stub.config.vision_config = PreTrainedConfig(num_attention_heads=2)
+    weight, bias = torch.rand(24, 8), torch.rand(24)
+    weights = [("model.wqkv.weight", weight), ("model.wqkv.bias", bias)]
+
+    Base.load_weights(stub, weights)
+
+    rows = [0, 2, 1, 3, 4, 6, 5, 7]
+    rows += [8 + row for row in rows] + list(range(16, 24))
+    projs = model.attn.values()
+    assert torch.equal(torch.cat([proj.weight for proj in projs]), weight[rows])
+    assert torch.equal(torch.cat([proj.bias for proj in projs]), bias[rows])
+
+    model.attn.q_proj.quant_method = SimpleNamespace(uses_meta_device=False)
+    with pytest.raises(ValueError, match="quantized module is not supported"):
+        list(stub._apply_conversion_mapping(weights))
+
+
 def test_joining_into_a_quantized_module_is_rejected():
     """Converting into a quantized module by joining its sources (Molmo2's `wte`
     embeddings) is rejected, unless it quantizes online after loading."""
@@ -1698,7 +1725,7 @@ def test_joining_into_a_quantized_module_is_rejected():
     wte += [("model.wte.new_embedding", torch.rand(1, 2))]
 
     model.embed_tokens.quant_method = SimpleNamespace(uses_meta_device=False)
-    with pytest.raises(ValueError, match="quantized tensors is not supported"):
+    with pytest.raises(ValueError, match="quantized module is not supported"):
         list(convert(wte))
     model.embed_tokens.quant_method.uses_meta_device = True
     assert [name for name, _ in convert(wte)] == ["model.embed_tokens.weight"]
