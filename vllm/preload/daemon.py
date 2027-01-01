@@ -15,6 +15,7 @@ import torch
 import torch.nn as nn
 
 from vllm.logger import init_logger
+from vllm.preload.fingerprint import WeightCacheKey
 from vllm.preload.ipc_backends.base import StorageRecord, record_bytes
 from vllm.preload.ipc_backends.memfd_storage import collect_shared_host_entries
 from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
@@ -24,7 +25,6 @@ from vllm.preload.protocol import (
     VaultRequest,
     VaultResponse,
     VaultSlot,
-    WeightCacheKey,
     WeightCacheUnavailableError,
     check_ipc_quant_support,
     ensure_private_socket_dir,
