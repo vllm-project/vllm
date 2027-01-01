@@ -12,9 +12,13 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
 )
+from tests.v1.kv_offload.conftest import TEST_HASH_ALGO
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     TransferJob,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
+    _TransferMetricName,
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import get_dtype_size
@@ -193,7 +197,9 @@ def _offloading_config(rank: int = 0) -> OffloadingConfig:
         extra_config={},
         engine_id="test-engine",
         model=OffloadingModelConfig(name="test-model", dtype="float16"),
-        cache=OffloadingCacheConfig(tokens_per_hash=16, blocks_per_chunk=1),
+        cache=OffloadingCacheConfig(
+            tokens_per_hash=16, blocks_per_chunk=1, hash_algo=TEST_HASH_ALGO
+        ),
         parallel=OffloadingParallelConfig(
             rank=rank,
             world_size=2,
@@ -343,8 +349,30 @@ def test_load_completion(sync: bool):
     meta = worker.build_connector_worker_meta()
     assert meta is not None
     assert meta.completed_jobs == {11: 1}
-    assert meta.transfer_stats.load.bytes == 64
-    assert meta.transfer_stats.store.is_empty()
+    _, values = meta.transfer_stats.metric_sections()
+    assert values == {
+        _TransferMetricName.LOAD_BYTES: {(): 64},
+        _TransferMetricName.LOAD_TIME: {(): 0.5},
+        _TransferMetricName.LOAD_SIZE: {(): [64]},
+    }
+
+
+def test_zero_byte_store_is_an_observation():
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.prepare_store_kv(_store_metadata(11))
+    worker.start_kv_transfers(_empty_metadata())
+    worker.worker.get_finished.return_value = [
+        TransferResult(job_id=11, success=True, transfer_size=0, transfer_time=0.0)
+    ]
+    worker.get_finished(set())
+    meta = worker.build_connector_worker_meta()
+    assert meta is not None
+    _, values = meta.transfer_stats.metric_sections()
+    assert values == {
+        _TransferMetricName.STORE_BYTES: {(): 0},
+        _TransferMetricName.STORE_TIME: {(): 0.0},
+        _TransferMetricName.STORE_SIZE: {(): [0]},
+    }
 
 
 def _kv_cache_config(num_groups: int) -> KVCacheConfig:

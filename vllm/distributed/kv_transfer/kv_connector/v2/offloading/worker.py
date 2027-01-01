@@ -66,6 +66,9 @@ class OffloadingConnectorWorker(KVConnectorWorker):  # unref: ignore[unused-clas
             kv_caches,
             self._group_ids,
             canonical_layout=self._spec.config.canonical_layout,
+            per_group_layout=(
+                self._spec.replicated_layout and not self._spec.config.replicated_layout
+            ),
         )
         self._worker = self._spec.get_worker(self._kv_caches)
         self._worker.start_deferred_setup()
