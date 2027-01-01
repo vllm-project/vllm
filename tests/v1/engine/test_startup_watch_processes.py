@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import multiprocessing
 import os
 import threading
 from contextlib import nullcontext
@@ -15,7 +16,7 @@ import pytest
 import torch
 import zmq
 
-from vllm.config import ParallelConfig, WatchdogConfig
+from vllm.config import ParallelConfig, VllmConfig, WatchdogConfig
 from vllm.config.utils import hash_config
 from vllm.utils import torch_utils
 from vllm.v1.engine import EngineCoreReadyResponse
@@ -319,6 +320,30 @@ class _FinishedProcess(BaseProcess):
     @property
     def exitcode(self) -> int | None:
         return 1
+
+
+def test_engine_core_crash_prints_one_traceback(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture
+):
+    """The engine logs the error, so the exiting process must not print it too."""
+    engine_core = MagicMock()
+    engine_core.run_busy_loop.side_effect = ValueError("engine crashed")
+    monkeypatch.setattr(core_module, "EngineCoreProc", lambda *_, **__: engine_core)
+
+    process = multiprocessing.get_context("fork").Process(
+        target=EngineCoreProc.run_engine_core,
+        kwargs={"vllm_config": VllmConfig()},
+        daemon=True,
+    )
+    process.start()
+    process.join(timeout=60)
+
+    captured = capfd.readouterr()
+    output = captured.out + captured.err
+    assert process.exitcode == 1
+    assert "EngineCore encountered a fatal error." in output
+    assert output.count("ValueError: engine crashed") == 1
+    assert "EngineCore failed with ValueError; see the log above." in captured.err
 
 
 def test_wait_for_engine_startup_reports_watched_process_exit():
