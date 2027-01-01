@@ -3288,6 +3288,7 @@ class Scheduler(SchedulerInterface):
     def _waiting_queue_for(self, request: Request) -> RequestQueue:
         if (
             self.connector is not None
+            and not request.skip_reading_external_kv
             and (
                 self.scheduler_config.max_num_inflight_kv_loads
                 or self.scheduler_config.max_async_kv_loads_per_step

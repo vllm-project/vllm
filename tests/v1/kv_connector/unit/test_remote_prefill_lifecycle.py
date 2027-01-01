@@ -517,6 +517,161 @@ def test_throttled_waiting_backlog_avoids_repeat_lookups(monkeypatch):
     assert_scheduler_empty(scheduler)
 
 
+def test_failed_async_kv_load_recompute_avoids_priority_deadlock(monkeypatch):
+    """A request whose async KV load failed with 0 valid blocks under
+    kv_load_failure_policy='recompute' has skip_reading_external_kv=True and
+    must route to `waiting` rather than `async_kv_waiting` even when the
+    connector's may_load_async stays True.
+
+    Under PRIORITY + max_num_inflight_kv_loads=1, routing it to
+    `async_kv_waiting` behind a higher-priority async request would deadlock:
+    the failed request still holds the completed-waiting slot while sitting
+    behind the higher-priority request that cannot start until that slot frees.
+    """
+    cfg = create_vllm_config(max_num_seqs=2, max_num_batched_tokens=64, block_size=16)
+    cfg.cache_config.enable_prefix_caching = False
+    cfg.scheduler_config.policy = "priority"
+    cfg.scheduler_config.max_num_inflight_kv_loads = 1
+    cfg.kv_transfer_config.kv_load_failure_policy = "recompute"
+    sched = create_scheduler(cfg, num_blocks=10)
+
+    failed_req = create_request(
+        1, num_tokens=32, do_remote_prefill=True, num_remote_blocks=2
+    )
+    failed_req.priority = 10
+    higher_prio_async = create_request(
+        2, num_tokens=32, do_remote_prefill=True, num_remote_blocks=2
+    )
+    higher_prio_async.priority = 0
+
+    # Simulate an offloading/external-cache connector whose may_load_async
+    # stays True for requests regardless of past load failures.
+    monkeypatch.setattr(sched.connector, "may_load_async", lambda _req: True)
+
+    # Step 1: failed_req starts loading and holds the sole in-flight slot;
+    # higher_prio_async arrives and waits in async_kv_waiting.
+    sched.add_request(failed_req)
+    out = sched.schedule()
+    assert failed_req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    sched.add_request(higher_prio_async)
+    assert list(sched.async_kv_waiting) == [higher_prio_async]
+
+    # Step 2: failed_req finishes receiving with all blocks invalid (0 valid
+    # prefix blocks -> recompute with skip_reading_external_kv=True).
+    failed_blocks = set(sched.kv_cache_manager.get_block_ids(failed_req.request_id)[0])
+    sched.update_from_output(
+        out,
+        create_model_runner_output(
+            [],
+            finished_recving={failed_req.request_id},
+            invalid_block_ids=failed_blocks,
+        ),
+    )
+    assert failed_req.skip_reading_external_kv
+
+    # Step 3: failed_req must route to `waiting` and be scheduled for local
+    # recompute instead of deadlocking behind higher_prio_async in
+    # `async_kv_waiting`.
+    out = sched.schedule()
+    assert sched.running == [failed_req]
+    assert failed_req.status == RequestStatus.RUNNING
+
+    # Step 4: scheduling failed_req released the completed-waiting slot, so
+    # higher_prio_async now starts loading from `async_kv_waiting`.
+    sched.update_from_output(out, create_model_runner_output([failed_req]))
+    out = sched.schedule()
+    assert higher_prio_async.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert list(sched.async_kv_waiting) == []
+
+    # Cleanup.
+    sched.update_from_output(
+        out,
+        create_model_runner_output(
+            [failed_req], finished_recving={higher_prio_async.request_id}
+        ),
+    )
+    sched.finish_requests(
+        [failed_req.request_id, higher_prio_async.request_id],
+        RequestStatus.FINISHED_ABORTED,
+    )
+    sched.schedule()
+    assert_scheduler_empty(sched)
+
+
+def test_failed_kv_load_recompute_does_not_hol_block_async_kv_waiting(monkeypatch):
+    """Under FCFS + loads_only (running batch full), a preempted request with
+    skip_reading_external_kv=True (e.g. after a failed KV load) must return to
+    `waiting` rather than the head of `async_kv_waiting`, so healthy async loads
+    behind it are not head-of-line blocked."""
+    cfg = create_vllm_config(max_num_seqs=2, max_num_batched_tokens=64, block_size=16)
+    cfg.cache_config.enable_prefix_caching = False
+    cfg.scheduler_config.max_num_inflight_kv_loads = 1
+    cfg.kv_transfer_config.kv_load_failure_policy = "recompute"
+    sched = create_scheduler(cfg, num_blocks=10)
+
+    local_running = create_request(1, num_tokens=16)
+    failed_req = create_request(2, num_tokens=32)
+    local_fill = create_request(3, num_tokens=16)
+    healthy_async = create_request(
+        4, num_tokens=32, do_remote_prefill=True, num_remote_blocks=2
+    )
+
+    monkeypatch.setattr(
+        sched.connector,
+        "may_load_async",
+        lambda req: req in (failed_req, healthy_async),
+    )
+
+    # Step 1: local_running and failed_req run (filling max_num_seqs=2).
+    sched.add_request(local_running)
+    sched.add_request(failed_req)
+    out = sched.schedule()
+    assert sched.running == [local_running, failed_req]
+    sched.update_from_output(
+        out, create_model_runner_output([local_running, failed_req])
+    )
+
+    # Step 2: healthy_async is queued in async_kv_waiting; failed_req suffers a
+    # KV load failure and is preempted with skip_reading_external_kv=True,
+    # while local_fill fills the freed running slot (so loads_only triggers).
+    sched.add_request(healthy_async)
+    failed_req.has_failed_kv_load = True
+    assert failed_req.skip_reading_external_kv
+    sched.running.remove(failed_req)
+    sched._preempt_request(failed_req, timestamp=0.0)
+    sched.add_request(local_fill)
+
+    assert list(sched.waiting) == [failed_req, local_fill]
+    assert list(sched.async_kv_waiting) == [healthy_async]
+
+    # Step 3: failed_req is recomputed from `waiting` (filling max_num_seqs=2),
+    # and in loads_only mode healthy_async is NOT head-of-line blocked behind
+    # failed_req in `async_kv_waiting` and starts its async KV load immediately.
+    out = sched.schedule()
+    assert sched.running == [local_running, failed_req]
+    assert healthy_async.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert list(sched.async_kv_waiting) == []
+
+    # Cleanup.
+    sched.update_from_output(
+        out,
+        create_model_runner_output(
+            [local_running, failed_req], finished_recving={healthy_async.request_id}
+        ),
+    )
+    sched.finish_requests(
+        [
+            local_running.request_id,
+            failed_req.request_id,
+            local_fill.request_id,
+            healthy_async.request_id,
+        ],
+        RequestStatus.FINISHED_ABORTED,
+    )
+    sched.schedule()
+    assert_scheduler_empty(sched)
+
+
 def test_basic_lifecycle():
     """Test lifecycle of a remote prefill."""
     vllm_config = create_vllm_config()
