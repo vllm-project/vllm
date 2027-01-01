@@ -358,6 +358,14 @@ class EncoderCacheManager:
         self.num_embeds_by_hash[mm_hash] = num_embeds
         self.num_free_slots -= num_embeds
 
+    def rollback_planned_evictions(
+        self, evictions: list[tuple[str, int]], keep: int = 0
+    ) -> None:
+        """Restore speculative evictions appended past *keep* during planning."""
+        while len(evictions) > keep:
+            mm_hash, num_embeds = evictions.pop()
+            self._restore_evicted_entry(mm_hash, num_embeds)
+
     def commit_evictions(self, evictions: list[tuple[str, int]]) -> None:
         """Evict the planned entries when the encoder allocations are committed."""
         for mm_hash, _ in evictions:
