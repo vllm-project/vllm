@@ -1403,7 +1403,7 @@ def test_sink_full_attention_reserves_sink_blocks(
         num_sink_blocks + 2,
     ]
     assert block_pool.get_num_free_blocks() == expected_free - 2
-    manager.free("req-1")
+    block_pool.free_blocks(manager.pop_blocks_for_free("req-1"))
     assert block_pool.get_num_free_blocks() == expected_free
 
     # Exhaust every remaining free block and confirm sink blocks are never reused.
@@ -1414,8 +1414,42 @@ def test_sink_full_attention_reserves_sink_blocks(
     )
     assert block_pool.get_num_free_blocks() == 0
     assert reserved_ids.isdisjoint({b.block_id for b in req2_blocks})
-    manager.free("req-2")
+    block_pool.free_blocks(manager.pop_blocks_for_free("req-2"))
     assert block_pool.get_num_free_blocks() == expected_free
+
+
+@pytest.mark.parametrize("num_sink_blocks", [1, 2])
+def test_sink_full_attention_reserves_physical_sink_blocks_with_dcp(
+    num_sink_blocks: int,
+):
+    """Under DCP the manager's block_size is scaled, but StaticSinkAttention
+    writes and plan_kv_cache budgets sink_len // physical block_size blocks."""
+    block_size = 16
+    dcp_world_size = 2
+    spec = SinkFullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.float32,
+        ),
+        sink_len=num_sink_blocks * block_size,
+    )
+    kv_cache_group = new_kv_cache_group(["layer"], spec)
+    block_pool = BlockPool(
+        num_gpu_blocks=10, enable_caching=True, hash_block_size=block_size
+    )
+    SinkFullAttentionManager(
+        kv_cache_group,
+        block_pool=block_pool,
+        enable_caching=True,
+        kv_cache_group_id=0,
+        scheduler_block_size=block_size * dcp_world_size,
+        dcp_world_size=dcp_world_size,
+    )
+
+    assert kv_cache_group.num_reserved_blocks == num_sink_blocks
+    assert set(block_pool.reserved_block_ids) == set(range(1, num_sink_blocks + 1))
 
 
 @pytest.mark.parametrize("num_sink_groups", [1, 2])
@@ -1460,7 +1494,7 @@ def test_sink_full_attention_reset_prefix_cache_and_usage(num_sink_groups: int):
     assert not block_pool.reset_prefix_cache()
 
     # After freeing all requests, usage returns to 0 and reset succeeds.
-    managers[0].free("req-1")
+    block_pool.free_blocks(managers[0].pop_blocks_for_free("req-1"))
     assert block_pool.get_usage() == 0.0
     assert block_pool.reset_prefix_cache()
 

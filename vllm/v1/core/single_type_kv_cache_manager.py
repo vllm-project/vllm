@@ -3164,7 +3164,11 @@ class SinkFullAttentionManager(FullAttentionManager):
 
     def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
         super().__init__(kv_cache_group, **kwargs)
-        num_sink_block = self.num_reserved_blocks(self.manager_config, self.block_size)
+        # StaticSinkAttention and plan_kv_cache count sink blocks in physical
+        # blocks; under DCP self.block_size is scaled by dcp_world_size.
+        num_sink_block = self.num_reserved_blocks(
+            self.manager_config, self.group_block_size
+        )
         # StaticSinkAttention populates blocks [1, num_sink_block] once and
         # prepends them to every request's block table.
         self.block_pool.reserve_blocks(range(1, num_sink_block + 1))
