@@ -23,6 +23,7 @@ from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
     BatchedHummingGroupedExperts,
     HummingGroupedExperts,
     HummingIndexedExperts,
+    get_humming_moe_gemm_type,
 )
 from vllm.model_executor.layers.quantization.utils.humming.linear import (
     get_live_param,
@@ -36,8 +37,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     FP8_DTYPE,
     GroupShape,
     QuantKey,
+    kFp8Dynamic128Sym,
 )
 from vllm.model_executor.utils import replace_parameter
+from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_humming
 
 if TYPE_CHECKING:
@@ -400,6 +403,7 @@ def _prepare_and_transform_sublayer(
 ) -> "LayerConfig":
     """Prepare Humming configuration and transform one sublayer's tensors."""
     from vllm.utils.humming import (
+        Mxfp4WeightSchema,
         prepare_and_transform_humming_tensors,
     )
 
@@ -407,11 +411,30 @@ def _prepare_and_transform_sublayer(
     for name in ("input_scale", "input_scale_2"):
         if name != input_schema.static_tensor_scale_name:
             source_tensors.pop(name, None)
+    # SM90 indexed MXFP4 with block FP8 supports 128-wide N tiles. Avoid
+    # storing an extra tile of weights and scales on every local expert.
+    moe = layer.moe_config
+    pad_n = 256
+    if (
+        sublayer_name == "w13"
+        and shape_n % 256 == 128
+        and shape_k % 128 == 0
+        and moe.activation.is_gated
+        and not (has_bias or moe.is_lora_enabled or moe.moe_parallel_config.use_ep)
+        and param_dtype == torch.bfloat16
+        and current_platform.is_device_capability(90)
+        and not (envs.VLLM_BATCH_INVARIANT or envs.VLLM_HUMMING_USE_F16_ACCUM)
+        and weight_schema == Mxfp4WeightSchema().to_humming_schema(param_dtype)
+        and input_schema == humming_schema.quant_key_to_input_schema(kFp8Dynamic128Sym)
+        and get_humming_moe_gemm_type(moe) == "indexed"
+    ):
+        pad_n = 128
+
     config, tensors = prepare_and_transform_humming_tensors(
         tensors=source_tensors,
         shape_n=shape_n,
         shape_k=shape_k,
-        pad_n_to_multiple=256,
+        pad_n_to_multiple=pad_n,
         pad_k_to_multiple=128,
         input_schema=input_schema,
         weight_schema=weight_schema,

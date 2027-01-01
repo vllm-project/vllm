@@ -192,11 +192,20 @@ def test_humming_activation_key_preserves_explicit_overrides(
     reason="needs humming on Hopper",
 )
 @pytest.mark.parametrize(
-    "qat_activation_key,expected_group_size",
-    [(kMxfp8Dynamic, 128), (None, None)],
+    "qat_activation_key,gemm_type,expected_group_size,expected_w13_n",
+    [
+        (kMxfp8Dynamic, "indexed", 128, 640),
+        (kMxfp8Dynamic, "grouped", 128, 768),
+        (None, "indexed", None, 768),
+    ],
 )
 def test_humming_mxfp4_moe_honors_qat_activation_key(
-    monkeypatch, default_vllm_config, qat_activation_key, expected_group_size
+    monkeypatch,
+    default_vllm_config,
+    qat_activation_key,
+    gemm_type,
+    expected_group_size,
+    expected_w13_n,
 ):
     """MXFP4 experts trained against MXFP8 activations (e.g. Ergo) run them
     as block FP8 on Hopper; experts without a QAT key keep BF16."""
@@ -205,7 +214,8 @@ def test_humming_mxfp4_moe_honors_qat_activation_key(
     from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 
     monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
-    num_experts, hidden, inter = 4, 512, 256
+    monkeypatch.setenv("VLLM_HUMMING_MOE_GEMM_TYPE", gemm_type)
+    num_experts, hidden, inter = 4, 384, 320
     moe_config = dataclasses.replace(
         make_dummy_moe_config(
             num_experts=num_experts, hidden_dim=hidden, intermediate_size=inter
@@ -238,6 +248,15 @@ def test_humming_mxfp4_moe_honors_qat_activation_key(
         weights["w2_weight_scale"],
         activation_quant_key=method.activation_key,
     )
+
+    # Both projections are one 128-column tile short of a 256 boundary.
+    w13, w2 = layer.humming_configs["w13"], layer.humming_configs["w2"]
+    assert w13.shape_n == expected_w13_n
+    assert w13.shape_n - w13.pad_shape_n == 2 * inter
+    assert layer.w13_weight.nbytes == num_experts * expected_w13_n * hidden // 2
+    assert layer.w13_weight_scale.nbytes == num_experts * expected_w13_n * hidden // 32
+    assert (w2.shape_n, w2.pad_shape_n) == (512, 128)
+    assert (w2.shape_k, w2.pad_shape_k) == (384, 64)
 
     for schema in layer.input_schemas.values():
         if expected_group_size is None:
