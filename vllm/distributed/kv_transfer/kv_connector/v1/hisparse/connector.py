@@ -61,6 +61,8 @@ class HiSparseConnectorMetadata(KVConnectorMetadata):
     row_mirrors: dict[str, tuple[HiSparseRowMirror, ...]]
     all_context_pages_on_device: bool
     residency_updates: dict[str, HiSparseResidencyUpdate]
+    is_global_reuse_step: bool = False
+    reuse_req_ids: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -98,10 +100,12 @@ class HiSparseConnectorScheduler:
         *,
         async_speculative: bool,
         draft_kv_lookahead: int = 0,
+        retrieve_stride: int = 1,
     ) -> None:
         self.coordinator: HiSparseCoordinator | None = None
         self.async_speculative = async_speculative
         self.draft_kv_lookahead = draft_kv_lookahead
+        self.retrieve_stride = retrieve_stride
         self.requests: dict[str, Request] = {}
 
     def bind_coordinator(self, coordinator: HiSparseCoordinator) -> None:
@@ -188,15 +192,43 @@ class HiSparseConnectorScheduler:
                     ),
                 ),
             )
+        all_on_device = self.coordinator.all_context_pages_on_device(scheduled_requests)
+        residency_updates = self.coordinator.take_residency_updates(
+            scheduler_output.num_scheduled_tokens
+        )
+        is_global_reuse_step = False
+        reuse_req_ids: frozenset[str] = frozenset()
+        if self.retrieve_stride > 1:
+            finished = getattr(scheduler_output, "finished_req_ids", None) or ()
+            preempted = getattr(scheduler_output, "preempted_req_ids", None) or ()
+            is_global_reuse_step, reuse_req_ids = self.coordinator.step_decode_reuse(
+                tuple(
+                    (
+                        req_id,
+                        start,
+                        count,
+                        self.requests[req_id].num_prompt_tokens,
+                    )
+                    for req_id, start, count in scheduled_requests
+                ),
+                retrieve_stride=self.retrieve_stride,
+                all_context_pages_on_device=all_on_device,
+                residency_updates=residency_updates,
+                reset_req_ids=(
+                    *(req.req_id for req in scheduler_output.scheduled_new_reqs),
+                    *finished,
+                    *preempted,
+                ),
+            )
         return HiSparseConnectorMetadata(
             command,
             host_cow_copies,
             tuple(host_block_ids),
             row_mirrors,
-            self.coordinator.all_context_pages_on_device(scheduled_requests),
-            self.coordinator.take_residency_updates(
-                scheduler_output.num_scheduled_tokens
-            ),
+            all_on_device,
+            residency_updates,
+            is_global_reuse_step=is_global_reuse_step,
+            reuse_req_ids=reuse_req_ids,
         )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
@@ -240,12 +272,17 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_worker: HiSparseConnectorWorker | None = None
         if role == KVConnectorRole.SCHEDULER:
             speculative_config = vllm_config.speculative_config
+            hisparse_cfg = vllm_config.attention_config.hisparse_config
+            retrieve_stride = (
+                hisparse_cfg.retrieve_stride if hisparse_cfg is not None else 1
+            )
             self.connector_scheduler = HiSparseConnectorScheduler(
                 async_speculative=bool(
                     vllm_config.scheduler_config.async_scheduling
                     and speculative_config is not None
                 ),
                 draft_kv_lookahead=vllm_config.num_lookahead_tokens,
+                retrieve_stride=retrieve_stride,
             )
             max_model_len = vllm_config.model_config.max_model_len
             steady_concurrency = get_hisparse_steady_state_concurrency(
@@ -410,4 +447,8 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> tuple[bool, dict[str, Any] | None]:
         assert self.connector_scheduler is not None
         self.connector_scheduler.requests.pop(request.request_id, None)
+        if self.connector_scheduler.coordinator is not None:
+            self.connector_scheduler.coordinator.reuse_initialized_reqs.discard(
+                request.request_id
+            )
         return False, None

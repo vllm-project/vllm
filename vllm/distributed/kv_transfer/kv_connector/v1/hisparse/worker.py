@@ -23,6 +23,7 @@ from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tp_group,
 )
+from vllm.logger import init_logger
 from vllm.utils.torch_utils import new_unpooled_stream
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.single_type_kv_cache_manager import HiSparseHotManager
@@ -38,6 +39,7 @@ from vllm.v1.hisparse.runtime import (
     int64_address,
     release_pinned_state,
     update_hisparse_residency,
+    update_hisparse_reuse_mask,
 )
 from vllm.v1.hisparse.types import HiSparsePageTransfer, HiSparseRowMirror
 from vllm.v1.kv_cache_interface import (
@@ -50,6 +52,8 @@ if TYPE_CHECKING:
         HiSparseConnectorMetadata,
     )
     from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+
+logger = init_logger(__name__)
 
 
 class _DMADescriptors(NamedTuple):
@@ -389,6 +393,15 @@ class HiSparseConnectorWorker:
             (cache.residency for cache in cache_handles if cache.residency is not None),
             None,
         )
+        self.req_reuse_mask: torch.Tensor | None = next(
+            (
+                cache.runtime.req_reuse_mask
+                for cache in cache_handles
+                if cache.runtime.req_reuse_mask is not None
+            ),
+            None,
+        )
+        self._req_reuse_mask_dirty = False
         self._pending_invalid_block_ids: list[int] = []
         # Destination block ids of host copies this worker has run.
         self._completed_host_copy_dst_ids: list[int] = []
@@ -490,6 +503,7 @@ class HiSparseConnectorWorker:
         self._pending_invalid_block_ids.extend(metadata.host_block_ids)
         if request_state_indices is not None:
             self.set_request_state_indices(request_state_indices)
+        self._update_step_reuse(metadata, request_ids)
         if metadata.residency_updates:
             assert self.residency is not None
             assert request_state_indices is not None and request_ids is not None
@@ -499,6 +513,32 @@ class HiSparseConnectorWorker:
                 request_ids,
                 request_state_indices,
             )
+
+    def _update_step_reuse(
+        self,
+        metadata: HiSparseConnectorMetadata,
+        request_ids: list[str] | None,
+    ) -> None:
+        req_reuse_mask = getattr(self, "req_reuse_mask", None)
+        if req_reuse_mask is None:
+            return
+        reuse_req_ids = metadata.reuse_req_ids
+        flags = (
+            tuple(req_id in reuse_req_ids for req_id in request_ids)
+            if request_ids and reuse_req_ids
+            else ()
+        )
+        for handle in (*self.cache_handles, *self.kv_sharing_handles):
+            if not handle.draft_layer:
+                handle.runtime.step_req_reuse_flags = flags
+        if self.backend.is_current_stream_capturing():
+            return
+        if any(flags):
+            update_hisparse_reuse_mask(req_reuse_mask, flags)
+            self._req_reuse_mask_dirty = True
+        elif self._req_reuse_mask_dirty:
+            req_reuse_mask.zero_()
+            self._req_reuse_mask_dirty = False
 
     def _clear_forward_mirror_state(self) -> None:
         self._per_layer_mirrored.clear()
@@ -604,6 +644,10 @@ class HiSparseConnectorWorker:
     def reset_hot_state(self) -> None:
         for runtime in self.leader_runtimes:
             runtime.reset_hot_state()
+        req_reuse_mask = getattr(self, "req_reuse_mask", None)
+        if req_reuse_mask is not None:
+            req_reuse_mask.zero_()
+            self._req_reuse_mask_dirty = False
 
     def get_kv_connector_stats(self) -> HiSparseKVConnectorStats | None:
         stats = None
@@ -1044,6 +1088,15 @@ class HiSparseConnectorWorker:
     def shutdown(self) -> None:
         if not self._initialized:
             return
+        if self.leader_runtimes and self.leader_runtimes[0].retrieve_stride > 1:
+            group = self.leader_runtimes[0].index_group
+            logger.debug(
+                "StrideKV worker summary (stride=%d): decode_resolve_calls=%d, "
+                "decode_reuse_calls=%d",
+                group.retrieve_stride,
+                group.decode_resolve_calls,
+                group.decode_reuse_calls,
+            )
         if self._slot_mapping_staging is not None:
             self._slot_mapping_staging.stream.synchronize()
         if self.dma_stream is not None:

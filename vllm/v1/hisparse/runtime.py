@@ -25,7 +25,7 @@ from vllm.utils.mem_utils import get_max_shared_memory_bytes
 from vllm.utils.torch_utils import async_tensor_h2d, new_unpooled_stream
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.hisparse.backend import get_hisparse_backend
-from vllm.v1.hisparse.types import HiSparseResidencyUpdate
+from vllm.v1.hisparse.types import ACTIVE_TAIL_PAGES, HiSparseResidencyUpdate
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
@@ -142,6 +142,7 @@ class ResolvedHiSparseConfig:
     # verification row's top-k.
     max_union_rows: int
     eager_host_mirror: bool = True
+    retrieve_stride: int = 1
 
     @classmethod
     def from_vllm_config(
@@ -193,11 +194,48 @@ class ResolvedHiSparseConfig:
                     padding,
                     device_buffer_size + padding,
                 )
+        retrieve_stride = config.retrieve_stride
+        if retrieve_stride > 1:
+            if vllm_config.speculative_config is not None:
+                raise ValueError(
+                    "HiSparse retrieve_stride > 1 does not support speculative "
+                    "decoding / MTP."
+                )
+            parallel_cfg = getattr(vllm_config, "parallel_config", None)
+            if parallel_cfg is not None and parallel_cfg.use_ubatching:
+                raise ValueError(
+                    "HiSparse retrieve_stride > 1 does not support dual-batch "
+                    "overlap (DBO) microbatching."
+                )
+            model_cfg = getattr(vllm_config, "model_config", None)
+            if (
+                model_cfg is not None
+                and getattr(model_cfg.hf_text_config, "indexer_budget", None) is None
+            ):
+                raise ValueError(
+                    "HiSparse retrieve_stride > 1 currently supports QSA models "
+                    "(indexer_budget) only."
+                )
+            eff_block_size = block_size or (
+                vllm_config.cache_config.block_size
+                if vllm_config.cache_config is not None
+                else None
+            )
+            if eff_block_size is not None:
+                max_window = ACTIVE_TAIL_PAGES * eff_block_size
+                if max_query_len * retrieve_stride > max_window:
+                    raise ValueError(
+                        f"HiSparse retrieve_stride={retrieve_stride} with "
+                        f"max_decode_query_len={max_query_len} exceeds pinned "
+                        f"tail capacity ({max_window} tokens for "
+                        f"block_size={eff_block_size})."
+                    )
         return cls(
             top_k=model_top_k,
             device_buffer_size=device_buffer_size,
             max_union_rows=min_device_buffer_size,
             eager_host_mirror=config.eager_host_mirror,
+            retrieve_stride=retrieve_stride,
         )
 
     def in_units(self, rows_per_unit: int) -> ResolvedHiSparseConfig:
@@ -690,6 +728,7 @@ class HiSparseIndexGroup:
         top_k: int,
         copy_stream: torch.Stream | None = None,
         logical_topk_ready: torch.Event | None = None,
+        retrieve_stride: int = 1,
     ) -> None:
         self.device_global_indices = torch.full(
             (max_num_reqs, hot_buffer_stride),
@@ -714,6 +753,18 @@ class HiSparseIndexGroup:
             2, dtype=stats_dtype, device="cpu", pin_memory=True
         )
         self.stats_row_bytes = 0
+        self.retrieve_stride = retrieve_stride
+        self.decode_resolve_calls = 0
+        self.decode_reuse_calls = 0
+        self.cached_physical_slots: torch.Tensor | None = None
+        self.cached_visible_units: torch.Tensor | None = None
+        if retrieve_stride > 1:
+            self.cached_physical_slots = torch.full(
+                (max_num_reqs, top_k), -1, dtype=torch.int32, device=device
+            )
+            self.cached_visible_units = torch.zeros(
+                max_num_reqs, dtype=torch.int32, device=device
+            )
 
 
 class HiSparseRuntime:
@@ -765,6 +816,7 @@ class HiSparseRuntime:
                 f"HiSparse requires 16-byte aligned KV rows, got {row_bytes}B."
             )
 
+        self.retrieve_stride = config.retrieve_stride
         self.is_group_leader = index_group is None
         if index_group is None:
             index_group = HiSparseIndexGroup(
@@ -775,6 +827,7 @@ class HiSparseRuntime:
                 config.top_k,
                 copy_stream,
                 logical_topk_ready,
+                retrieve_stride=config.retrieve_stride,
             )
             index_group.leader = self
         else:
@@ -798,6 +851,8 @@ class HiSparseRuntime:
         self.cache_ops: Any = None
         self.host_pool: HiSparseHostPool | None = None
         self.request_state_indices: torch.Tensor | None = None
+        self.req_reuse_mask: torch.Tensor | None = None
+        self.step_req_reuse_flags: tuple[bool, ...] = ()
         self.device_group_index = -1
         self._swap_step.clear()
         self._swap_staged.clear()
@@ -818,6 +873,30 @@ class HiSparseRuntime:
     def unbind_cache(self) -> None:
         """Restore the unbound state without unregistering the host pool."""
         self._reset_binding_state()
+
+    def is_decode_all_reuse(self, num_decodes: int) -> bool:
+        return (
+            self.retrieve_stride > 1
+            and num_decodes > 0
+            and len(self.step_req_reuse_flags) >= num_decodes
+            and all(self.step_req_reuse_flags[:num_decodes])
+        )
+
+    def has_decode_reuse(self, num_decodes: int) -> bool:
+        return (
+            self.retrieve_stride > 1
+            and num_decodes > 0
+            and any(self.step_req_reuse_flags[:num_decodes])
+        )
+
+    def decode_row_reuse_mask(
+        self, num_decodes: int, decode_query_len: int = 1
+    ) -> torch.Tensor:
+        assert self.req_reuse_mask is not None
+        req_mask = self.req_reuse_mask[:num_decodes] != 0
+        if decode_query_len > 1:
+            req_mask = req_mask.repeat_interleave(decode_query_len)
+        return req_mask
 
     def bind_hot_cache(
         self,
@@ -841,6 +920,8 @@ class HiSparseRuntime:
             group.device_global_indices = owner_group.device_global_indices
             group.lru_slots = owner_group.lru_slots
             group.swap_stats = owner_group.swap_stats
+            group.cached_physical_slots = owner_group.cached_physical_slots
+            group.cached_visible_units = owner_group.cached_visible_units
         self.hot = PagedCacheView.bind(
             raw_tensor,
             dtype=self.kv_dtype,
@@ -959,6 +1040,13 @@ class HiSparseRuntime:
         group.device_global_indices.fill_(-1)
         group.lru_slots.copy_(group.lru_init.expand_as(group.lru_slots))
         group.swap_stats.zero_()
+        group.decode_resolve_calls = 0
+        group.decode_reuse_calls = 0
+        self.step_req_reuse_flags = ()
+        if group.cached_physical_slots is not None:
+            group.cached_physical_slots.fill_(-1)
+        if group.cached_visible_units is not None:
+            group.cached_visible_units.zero_()
         group.copy_stream.wait_stream(compute_stream)
 
     def invalidate_sorted_slots(
@@ -1175,6 +1263,8 @@ class HiSparseRuntime:
         )
 
         if self.is_group_leader:
+            if device_handle.forward.num_decode_tokens > 0:
+                group.decode_resolve_calls += 1
             self._resolve_and_stage_group(
                 device_handle=device_handle,
                 req_id_per_token=req_id_per_token,
@@ -1278,6 +1368,19 @@ def update_hisparse_residency(
     )
     state_rows = request_state_indices[values[0]]
     residency[:, state_rows, values[1]] = values[2:]
+
+
+def update_hisparse_reuse_mask(
+    req_reuse_mask: torch.Tensor,
+    reuse_flags: Sequence[bool],
+) -> None:
+    """Async-stage per-request StrideKV reuse flags (`0` or `1`) onto GPU."""
+    host_mask = np.zeros(req_reuse_mask.numel(), dtype=np.int32)
+    if reuse_flags:
+        host_mask[: len(reuse_flags)] = reuse_flags
+    req_reuse_mask.copy_(
+        async_tensor_h2d(host_mask, device=req_reuse_mask.device, dtype=torch.int32)
+    )
 
 
 class HiSparseCacheHandle:
@@ -1454,8 +1557,15 @@ def initialize_hisparse_runtime_buffers(
     request_state_indices = torch.full(
         (max_num_reqs,), -1, dtype=torch.int32, device=device
     )
+    req_reuse_mask = (
+        torch.zeros((max_num_reqs,), dtype=torch.int32, device=device)
+        if any(h.runtime.retrieve_stride > 1 for h in cache_handles)
+        else None
+    )
     for cache_handle in cache_handles:
         cache_handle.runtime.request_state_indices = request_state_indices
+        if req_reuse_mask is not None and not cache_handle.draft_layer:
+            cache_handle.runtime.req_reuse_mask = req_reuse_mask
 
 
 def create_hisparse_cache_handle(
