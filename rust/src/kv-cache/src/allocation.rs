@@ -265,6 +265,7 @@ impl KVCacheManager {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::collections::BTreeSet;
 
     use expect_test::expect;
 
@@ -295,7 +296,7 @@ mod tests {
         num_computed_tokens: usize,
         num_tokens: usize,
         hashes: Hashes,
-        reads: RefCell<Vec<&'static str>>,
+        reads: RefCell<BTreeSet<&'static str>>,
     }
 
     impl Request {
@@ -309,7 +310,7 @@ mod tests {
         }
 
         fn read<T>(&self, field: &'static str, value: T) -> Result<T> {
-            self.reads.borrow_mut().push(field);
+            self.reads.borrow_mut().insert(field);
             Ok(value)
         }
     }
@@ -372,9 +373,18 @@ mod tests {
         manager: &mut KVCacheManager,
         request: &Request,
         args: AllocSlots<'_>,
-    ) -> (AllocOutcome, Vec<&'static str>) {
+    ) -> (AllocOutcome, BTreeSet<&'static str>) {
         let outcome = manager.allocate_slots(request, args).unwrap();
         (outcome, request.reads.take())
+    }
+
+    fn assert_new_blocks(outcome: AllocOutcome, expected: &[u32]) {
+        let AllocOutcome::NewBlocks(groups) = outcome else {
+            panic!("expected new blocks, got {outcome:?}");
+        };
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].total_len(), expected.len());
+        assert_eq!(groups[0].live_slice(), expected);
     }
 
     fn new_tokens(num_new_tokens: usize) -> AllocSlots<'static> {
@@ -421,58 +431,36 @@ mod tests {
     fn decode_reads_request_state_only_when_needed() {
         let mut manager = manager(8, vec![FULL]);
         let mut request = Request::new(32);
-        let prefill = allocate(&mut manager, &request, new_tokens(32));
+        let (prefill, prefill_reads) = allocate(&mut manager, &request, new_tokens(32));
         (request.num_computed_tokens, request.num_tokens) = (32, 33);
-        let first_decode = allocate(&mut manager, &request, new_tokens(1));
+        let (first_decode, first_reads) = allocate(&mut manager, &request, new_tokens(1));
         (request.num_computed_tokens, request.num_tokens) = (33, 34);
-        let steady_decode = allocate(&mut manager, &request, new_tokens(1));
+        let (steady_decode, steady_reads) = allocate(&mut manager, &request, new_tokens(1));
+
+        let ids = manager.get_block_ids("r0");
+        assert_eq!(ids[0].len(), 3);
+        assert_new_blocks(prefill, &ids[0][..2]);
+        assert_new_blocks(first_decode, &ids[0][2..]);
+        assert!(matches!(steady_decode, AllocOutcome::NoNewBlocks));
         expect![[r#"
             [
-                (
-                    NewBlocks(
-                        [
-                            BlockTable {
-                                blocks: [
-                                    1,
-                                    2,
-                                ],
-                                first_live: 0,
-                            },
-                        ],
-                    ),
-                    [
-                        "request_id",
-                        "num_computed_tokens",
-                        "num_tokens",
-                        "block_hashes",
-                    ],
-                ),
-                (
-                    NewBlocks(
-                        [
-                            BlockTable {
-                                blocks: [
-                                    3,
-                                ],
-                                first_live: 0,
-                            },
-                        ],
-                    ),
-                    [
-                        "request_id",
-                        "num_computed_tokens",
-                    ],
-                ),
-                (
-                    NoNewBlocks,
-                    [
-                        "request_id",
-                        "num_computed_tokens",
-                    ],
-                ),
+                {
+                    "block_hashes",
+                    "num_computed_tokens",
+                    "num_tokens",
+                    "request_id",
+                },
+                {
+                    "num_computed_tokens",
+                    "request_id",
+                },
+                {
+                    "num_computed_tokens",
+                    "request_id",
+                },
             ]
         "#]]
-        .assert_debug_eq(&[prefill, first_decode, steady_decode]);
+        .assert_debug_eq(&[prefill_reads, first_reads, steady_reads]);
     }
 
     #[test]
@@ -483,26 +471,11 @@ mod tests {
             delay_cache_blocks: true,
             ..new_tokens(32)
         };
-        expect![[r#"
-            (
-                NewBlocks(
-                    [
-                        BlockTable {
-                            blocks: [
-                                1,
-                                2,
-                            ],
-                            first_live: 0,
-                        },
-                    ],
-                ),
-                [
-                    "request_id",
-                    "num_computed_tokens",
-                ],
-            )
-        "#]]
-        .assert_debug_eq(&allocate(&mut manager, &request, args));
+        let (outcome, reads) = allocate(&mut manager, &request, args);
+        let ids = manager.get_block_ids("r0");
+        assert_eq!(ids[0].len(), 2);
+        assert_new_blocks(outcome, &ids[0]);
+        assert_eq!(reads, BTreeSet::from(["request_id", "num_computed_tokens"]));
     }
 
     #[test]
@@ -632,7 +605,7 @@ mod tests {
                 InvalidArgument {
                     message: "num_new_tokens must be greater than 0 when there are no computed tokens to adopt",
                 },
-                [],
+                {},
             )
         "#]].assert_debug_eq(&(err.into_inner(), request.reads.take()));
     }

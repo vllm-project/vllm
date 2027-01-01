@@ -3252,12 +3252,8 @@ def test_rust_scheduler_output_packed_array_contract_with_connectors(monkeypatch
     assert groups[0] == long_new.block_ids[0]
 
 
-def test_rust_partial_tail_rehash_and_zeroing_parity():
-    """Regression parity for:
-    1) FullAttentionManager registering a secondary partial tail hash when a
-       preempted request re-admits on another request's full blocks;
-    2) record_blocks_for_zeroing matching Python on SWA groups with null blocks.
-    """
+def test_rust_partial_tail_rehash_parity():
+    """Re-admitting a request on shared full blocks must restore its partial hash."""
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
     def run_partial_tail(mgr_cls):
@@ -3400,53 +3396,20 @@ def test_rust_partial_tail_rehash_and_zeroing_parity():
     assert rs_res == py_res
     assert len(rs_res[0]) == 1 and rs_res[1] == (80, 0) and len(rs_res[2]) == 1
 
-    def run_zeroing_parity(mgr_cls):
-        cfg = KVCacheConfig(
-            num_blocks=32,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                new_kv_cache_group(
-                    ["l0"],
-                    AttentionSpec(
-                        block_size=16,
-                        num_kv_heads=1,
-                        head_size=16,
-                        dtype=torch.float32,
-                    ),
-                ),
-                new_kv_cache_group(
-                    ["l1"],
-                    sliding_window_layer(
-                        AttentionSpec(
-                            block_size=16,
-                            num_kv_heads=1,
-                            head_size=16,
-                            dtype=torch.float32,
-                        ),
-                        32,
-                    ),
-                ),
-            ],
-        )
-        cfg.needs_kv_cache_zeroing = True
-        mgr = mgr_cls(
-            kv_cache_config=cfg,
-            max_model_len=256,
-            scheduler_block_size=16,
-            hash_block_size=16,
-            enable_caching=True,
-        )
-        req = make_request("r0", list(range(64)), 16, sha256)
-        assert mgr.allocate_slots(req, 64) is not None
-        mgr.take_new_block_ids()
-        mgr.remove_skipped_blocks("r0", 64)
-        assert mgr.get_block_ids("r0")[1][0] == 0
-        mgr.record_blocks_for_zeroing("r0", 0)
-        return mgr.take_new_block_ids()
 
-    py_zero = run_zeroing_parity(KVCacheManager)
-    rs_zero = run_zeroing_parity(RustKVCacheManager)
-    assert rs_zero == py_zero
+def test_swa_zeroing_with_null_blocks(make_manager):
+    cfg = _make_hybrid_kv_cache_config(16, 32, ["full", "sliding_window"])
+    cfg.needs_kv_cache_zeroing = True
+    mgr = make_manager(cfg, max_model_len=256, hash_block_size=16, enable_caching=True)
+    req = make_request("r0", list(range(64)), 16, sha256)
+    assert mgr.allocate_slots(req, 64) is not None
+    mgr.take_new_block_ids()
+    mgr.remove_skipped_blocks(req.request_id, 64)
+    full, swa = mgr.get_block_ids(req.request_id)
+    assert swa[0] == 0
+
+    mgr.record_blocks_for_zeroing(req.request_id, 0)
+    assert mgr.take_new_block_ids() == full + swa
 
 
 @pytest.mark.cpu_test
@@ -4157,8 +4120,6 @@ def test_rust_admission_cap_recyclable_and_decode_step_parity():
 def test_rust_forward_anchored_sends_and_skipped_blocks_parity():
     """Verify #69857 / #77720 ForwardAnchoredSends.arm() and per-group
     get_num_skipped_blocks() match Python across Full, SWA, ChunkedLocal, and Mamba."""
-    from types import SimpleNamespace
-
     from vllm.distributed.kv_transfer.kv_connector.utils import ForwardAnchoredSends
     from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
 
@@ -4231,12 +4192,9 @@ def test_rust_forward_anchored_sends_and_skipped_blocks_parity():
 
         fas = ForwardAnchoredSends(cfg, enabled=True)
         fas.track(req)
-        sched_out = SimpleNamespace(
-            has_sync_kv_loads=False,
-            kv_connector_block_state=None,
-            kv_checksum_scheduled=None,
-            num_scheduled_tokens={"r_fas": 80},
-        )
+        sched_out = SchedulerOutput.make_empty()
+        sched_out.num_scheduled_tokens = {req.request_id: req.num_prompt_tokens}
+        sched_out.total_num_scheduled_tokens = req.num_prompt_tokens
         armed = fas.arm(sched_out, mgr)
         assert len(armed) == 1
         armed_req, prompt_blocks = armed[0]
