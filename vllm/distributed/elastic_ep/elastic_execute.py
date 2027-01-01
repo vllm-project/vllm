@@ -12,8 +12,6 @@ import torch
 import torch.nn as nn
 from torch.distributed import P2POp
 
-from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
-from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.compilation.wrapper import reset_compile_wrapper
 from vllm.config import ParallelConfig, set_current_vllm_config
 from vllm.config.utils import hash_config_cached
@@ -56,7 +54,6 @@ from vllm.platforms import current_platform
 from vllm.utils import is_moe_layer
 from vllm.v1.engine import ReconfigureDistributedRequest, ReconfigureRankType
 from vllm.v1.worker.dp_utils import skip_dp_coordination
-from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 from vllm.v1.worker.workspace import lock_workspace, unlock_workspace
 
 logger = init_logger(__name__)
@@ -160,6 +157,16 @@ class ElasticEPScalingExecutor:
                 continue
             if param.data_ptr() not in expert_weights_set:
                 all_params.append(param.data)
+
+        draft = self.worker.model_runner.get_draft_model()
+        if draft is not None:
+            target_ptrs = {param.data_ptr() for param in state_dict.values()}
+            # The dense draft is separate from the target except for shared weights.
+            all_params.extend(
+                param.data
+                for param in draft.state_dict().values()
+                if param.data_ptr() not in target_ptrs
+            )
 
         assert len(all_params) > 0
         p2p_ops = []
@@ -362,14 +369,22 @@ class ElasticEPScalingExecutor:
 
         ranks_to_send = list(range(old_dp_size + recv_begin, old_dp_size + recv_end))
 
-        model = self.worker.model_runner.get_model()
+        # EPLB may register only the language model of a multimodal target.
+        # Use its expert_weights to filter the full target's state_dict.
+        model_runner = self.worker.model_runner
+        model = model_runner.get_model()
+        eplb_state = model_runner.eplb_state
+        assert eplb_state is not None
+        model_state = eplb_state.model_states[
+            hash_config_cached(model_runner.model_config)
+        ]
         for new_worker_rank in sorted(ranks_to_send):
             self._transfer_non_expert_weights(
                 model=model,
                 is_sender=True,
                 peer_rank=new_worker_rank,
                 dp_group=standby_dp_group,
-                expert_weights=model.expert_weights,
+                expert_weights=model_state.model.expert_weights,
             )
         torch.accelerator.synchronize()
 
@@ -448,53 +463,16 @@ class ElasticEPScalingExecutor:
 
     def _release_cuda_graphs(self) -> None:
         runner = self.worker.model_runner
-        if runner.cudagraph_manager is not None:
-            runner.cudagraph_manager.release_graphs()
-        speculator = runner.speculator
-        for attr in vars(speculator).values() if speculator else ():
-            if isinstance(attr, CudaGraphManager):
-                attr.release_graphs()
+        runner.release_graphs()
 
         torch.compiler.reset()
         with set_current_vllm_config(self.worker.vllm_config):
             reset_compile_wrapper(self.worker.model_runner.get_model())
-            if draft_model := getattr(speculator, "model", None):
+            if draft_model := getattr(runner.speculator, "model", None):
                 reset_compile_wrapper(draft_model)
 
         gc.collect()
-        torch.accelerator.synchronize()
         torch.accelerator.empty_cache()
-        self._switch_to_fresh_graph_pool()
-
-    def _switch_to_fresh_graph_pool(self) -> None:
-        # Libraries may keep capture-time tensors alive after their graphs are
-        # released (e.g. FlyDSL retains the last launch's DLPack arguments), so
-        # the old pool cannot be erased. Re-capturing into that pool trips the
-        # allocator's "use_count > 0" assert; capture into a fresh one instead.
-        platform_cls = type(current_platform)
-        if platform_cls._global_graph_pool is None:
-            return
-        new_pool = current_platform.graph_pool_handle()
-        platform_cls._global_graph_pool = new_pool
-
-        model_runner = self.worker.model_runner
-        manager = model_runner.cudagraph_manager
-        speculator = model_runner.speculator
-        managers = [manager] + [
-            attr
-            for attr in (vars(speculator).values() if speculator else ())
-            if isinstance(attr, CudaGraphManager)
-        ]
-        for m in managers:
-            if m is not None and m.pool is not None:
-                m.pool = new_pool
-
-        wrappers: list[CUDAGraphWrapper | BreakableCUDAGraphWrapper] = [
-            *CUDAGraphWrapper._all_instances,
-            *BreakableCUDAGraphWrapper._all_instances,
-        ]
-        for wrapper in wrappers:
-            wrapper.graph_pool = new_pool
 
     def switch_and_remove(self) -> None:
         # Removing ranks skipped preparation, so wait for prior cleanup here.
@@ -568,8 +546,7 @@ class ElasticEPScalingExecutor:
         )
         eplb_state.reconfigure_physical_expert_slots(model_config, num_physical_experts)
 
-        model = self.worker.model_runner.get_model()
-        model.expert_weights = []
+        model = eplb_model_state.model
         with set_current_vllm_config(self.worker.vllm_config):
             model.set_eplb_state(
                 eplb_model_state.expert_load_pass_buffer,

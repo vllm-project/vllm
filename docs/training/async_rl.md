@@ -38,11 +38,14 @@ such as `sleep`, keep queueing new requests.
 The `clear_cache` parameter controls whether to clear the KV cache, prefix cache and encoder cache
 after pausing. With `mode="keep"`, it preempts running requests, which are recomputed with the new
 weights on resume, and keeps the multimodal processor cache, which holds preprocessed inputs rather
-than model outputs and which requests kept across the pause may still read.
+than model outputs and which requests kept across the pause may still read. The pause first waits for
+KV loads in flight from a KV connector. With disaggregated prefill, pause decode instances before
+prefill instances, as a load may wait for a prefill that a paused instance no longer runs.
 
 `clear_cache=True` also resets a configured KV connector's cache. To clear only the local caches,
 pause with `clear_cache=False`, then call
-`reset_prefix_cache(reset_running_requests=True, reset_connector=False)`. Block hashes do not cover
+`reset_prefix_cache(reset_running_requests=True, reset_connector=False)`, which fails while a KV load
+is in flight. `sleep(level=1, mode="keep", reset_connector=False)` waits for it. Block hashes do not cover
 the weights, so keep the connector's cache only if the weights do not change, or give requests a
 `cache_salt` per weight version.
 
@@ -64,7 +67,7 @@ With `VLLM_SERVER_DEV_MODE=1`, the vLLM HTTP server exposes the same functionali
 - `POST /resume` - Resume generation
 - `POST /abort_requests` - Abort in-flight requests without pausing the scheduler (send `{}` to abort all, or `{"request_ids": [...]}`)
 - `POST /update_weight_version` - Set the `weight_version` label without changing weights (send `{"new_version": "v8"}`)
-- `GET /weight_info` - Return the latest committed `weight_version`
+- `GET /weight_info` - Return the latest committed `weight_version` and the weight update `state`
 
 !!! note "Data Parallelism"
     When using data parallelism with vLLM's **internal load balancer** (i.e. `data_parallel_backend="ray"`), pause and resume are handled automatically across all DP ranks -- a single call is sufficient. When using an **external load balancer** (i.e. multiple independent vLLM instances behind a proxy), you must send pause and resume requests to **every** engine instance individually before and after the weight update, and set the weight version on every instance too.

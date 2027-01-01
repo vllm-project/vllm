@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """NIXL request failure isolation with real E/PD servers and an injected NACK.
 
-Requires two CUDA GPUs and NIXL. Set MODEL to override the small default model.
+Requires two CUDA or XPU GPUs and NIXL. Set MODEL to override the small default model.
 """
 
 import asyncio
@@ -36,7 +36,8 @@ DEFAULT_EC_CPU_BYTES = 64 << 20
 
 
 def _server(role: str, cpu_bytes: int = DEFAULT_EC_CPU_BYTES) -> RemoteOpenAIServer:
-    devices = os.environ.get("CUDA_VISIBLE_DEVICES", "0,1").split(",")
+    env_var = current_platform.device_control_env_var
+    devices = os.environ.get(env_var, "0,1").split(",")
     common = [
         "--host",
         "127.0.0.1",
@@ -70,15 +71,18 @@ def _server(role: str, cpu_bytes: int = DEFAULT_EC_CPU_BYTES) -> RemoteOpenAISer
     return RemoteOpenAIServer(
         MODEL,
         common + role_args + ["--ec-transfer-config", config],
-        env_dict={"CUDA_VISIBLE_DEVICES": devices[0 if producer else 1]},
+        env_dict={env_var: devices[0 if producer else 1]},
     )
 
 
 @pytest.fixture(scope="module")
 def encoder(request):
     pytest.importorskip("nixl")
-    if not current_platform.is_cuda() or current_platform.device_count() < 2:
-        pytest.skip("Requires two CUDA GPUs")
+    if (
+        not (current_platform.is_cuda() or current_platform.is_xpu())
+        or current_platform.device_count() < 2
+    ):
+        pytest.skip("Requires two CUDA or XPU GPUs")
     with _server("ec_producer") as probe:
         if getattr(request, "param", None) != "eviction":
             yield probe

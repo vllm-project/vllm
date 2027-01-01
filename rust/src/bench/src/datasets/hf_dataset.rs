@@ -1713,6 +1713,6 @@ mod tests {
     #[test]
     fn test_read_json_rows_unsupported_layout() {
         let path = write_temp_file("scalar.json", r#"{"a": 1, "b": 2}"#);
-        assert!(read_json_rows(&path, 10).is_err());
+        read_json_rows(&path, 10).unwrap_err();
     }
 }

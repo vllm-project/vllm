@@ -3,15 +3,12 @@
 
 //! Chat encoding of `mistral_common`'s v11, v13 and v15 instruct tokenizers.
 
-use std::io;
-
-use serde::Serialize as _;
-use serde_json::ser::Formatter;
 use serde_json::{Value, json};
 
 use crate::error::{Error, Result, invalid_reasoning_control};
 use crate::event::AssistantContentBlock;
 use crate::reasoning::ReasoningControl;
+use crate::renderer::python_json;
 use crate::request::{ChatContent, ChatMessage, ChatRequest, ChatTool, GenerationPromptMode};
 
 /// Tekken instruct versions, in order of introduction.
@@ -119,7 +116,12 @@ pub(super) fn encode(
 ) -> Result<Vec<Piece>> {
     let mut out = Vec::new();
     out.push(Piece::Token("<s>"));
-    let messages = &request.messages;
+    // Tools are listed up front, so a tool declaration leaves only its text.
+    let messages: Vec<_> = request
+        .messages
+        .iter()
+        .filter_map(ChatMessage::without_declared_tools)
+        .collect();
     let tools = request.listed_tools();
     let is_preamble = |message: &ChatMessage| {
         matches!(
@@ -128,7 +130,7 @@ pub(super) fn encode(
         )
     };
     let first_body = messages.iter().position(|m| !is_preamble(m)).unwrap_or(messages.len());
-    let last_user = messages.iter().rposition(|m| matches!(m, ChatMessage::User { .. }));
+    let last_user = messages.iter().rposition(|m| matches!(**m, ChatMessage::User { .. }));
     let continue_final =
         request.chat_options.generation_prompt_mode == GenerationPromptMode::ContinueFinalAssistant;
 
@@ -141,7 +143,7 @@ pub(super) fn encode(
         if version == Version::V11 && Some(index) == last_user {
             write_tools(&mut out, tools)?;
         }
-        match message {
+        match &**message {
             ChatMessage::System { content } | ChatMessage::Developer { content, .. } => {
                 out.push(Piece::Token("[SYSTEM_PROMPT]"));
                 out.push(Piece::Text(content_text(content, version)?));
@@ -171,6 +173,7 @@ pub(super) fn encode(
                 out.push(Piece::Text(content_text(content, version)?));
                 out.push(Piece::Token("[/TOOL_RESULTS]"));
             }
+            ChatMessage::ToolDeclaration { .. } => unreachable!("replaced by its text above"),
             ChatMessage::Custom { role, .. } => {
                 return Err(Error::ChatTemplate(format!(
                     "the mistral renderer does not support the message role {role:?}"
@@ -193,7 +196,7 @@ fn write_declarations(
     write_tools(out, tools)?;
     if version == Version::V15 {
         out.push(Piece::Token("[MODEL_SETTINGS]"));
-        out.push(Piece::Text(to_json(&json!({
+        out.push(Piece::Text(python_json::dumps(&json!({
             "reasoning_effort": effort.unwrap_or("none")
         }))));
         out.push(Piece::Token("[/MODEL_SETTINGS]"));
@@ -224,7 +227,7 @@ fn write_tools(out: &mut Vec<Piece>, tools: &[ChatTool]) -> Result<()> {
         })
         .collect();
     out.push(Piece::Token("[AVAILABLE_TOOLS]"));
-    out.push(Piece::Text(to_json(&Value::Array(specs))));
+    out.push(Piece::Text(python_json::dumps(&Value::Array(specs))));
     out.push(Piece::Token("[/AVAILABLE_TOOLS]"));
     Ok(())
 }
@@ -236,7 +239,7 @@ fn write_assistant(
 ) -> Result<()> {
     for block in blocks {
         match block {
-            AssistantContentBlock::Text { text } => out.push(Piece::Text(text.clone())),
+            AssistantContentBlock::Text { text, .. } => out.push(Piece::Text(text.clone())),
             // Before v13 there is no [THINK]: the reasoning is not replayed.
             AssistantContentBlock::Reasoning { text } if version >= Version::V13 => {
                 out.push(Piece::Token("[THINK]"));
@@ -254,7 +257,7 @@ fn write_assistant(
                 out.push(Piece::Token("[ARGS]"));
                 // `mistral_common` parses the arguments and dumps them again.
                 let arguments = match serde_json::from_str::<Value>(&call.arguments) {
-                    Ok(value) => to_json(&value),
+                    Ok(value) => python_json::dumps(&value),
                     Err(_) => call.arguments.clone(),
                 };
                 out.push(Piece::Text(arguments));
@@ -277,46 +280,5 @@ fn content_text(content: &ChatContent, version: Version) -> Result<String> {
                 .collect::<Result<Vec<_>>>()?
                 .join(separator))
         }
-    }
-}
-
-/// JSON as Python's `json.dumps(value, ensure_ascii=False)` writes it: `", "`
-/// and `": "` separators, keys in insertion order.
-fn to_json(value: &Value) -> String {
-    let mut buffer = Vec::new();
-    let mut serializer = serde_json::Serializer::with_formatter(&mut buffer, PythonFormatter);
-    value.serialize(&mut serializer).expect("writing JSON to memory cannot fail");
-    String::from_utf8(buffer).expect("JSON output is UTF-8")
-}
-
-struct PythonFormatter;
-
-impl Formatter for PythonFormatter {
-    fn begin_array_value<W: ?Sized + io::Write>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> io::Result<()> {
-        if first {
-            Ok(())
-        } else {
-            writer.write_all(b", ")
-        }
-    }
-
-    fn begin_object_key<W: ?Sized + io::Write>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> io::Result<()> {
-        if first {
-            Ok(())
-        } else {
-            writer.write_all(b", ")
-        }
-    }
-
-    fn begin_object_value<W: ?Sized + io::Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        writer.write_all(b": ")
     }
 }

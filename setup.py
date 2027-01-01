@@ -1004,8 +1004,10 @@ class precompiled_wheel_utils:
             print(f"Using user-specified precompiled wheel location: {wheel_location}")
             return wheel_location, None
         else:
+            variant = os.getenv("VLLM_PRECOMPILED_WHEEL_VARIANT", None)
             # ROCm: resolve wheels from wheels.vllm.ai with environment-matched variant
-            if precompiled_wheel_utils.is_rocm_system():
+            may_use_rocm = variant is None or variant.startswith("rocm")
+            if may_use_rocm and precompiled_wheel_utils.is_rocm_system():
                 return precompiled_wheel_utils.determine_wheel_url_rocm()
 
             import platform
@@ -1013,7 +1015,6 @@ class precompiled_wheel_utils:
             arch = platform.machine()
             # try to fetch the wheel metadata from the nightly wheel repo,
             # detecting CUDA variant from system if not specified
-            variant = os.getenv("VLLM_PRECOMPILED_WHEEL_VARIANT", None)
             if variant is None:
                 variant = precompiled_wheel_utils.detect_system_cuda_variant()
             commit = os.getenv("VLLM_PRECOMPILED_WHEEL_COMMIT", "").lower()
@@ -1121,10 +1122,7 @@ class precompiled_wheel_utils:
                             # CpuPlatform.import_kernels() selects one at runtime.
                             "vllm/_C_AVX512.abi3.so",
                             "vllm/_C_AVX2.abi3.so",
-                            "vllm/_C_stable_libtorch.abi3.so",
-                            "vllm/_moe_C_stable_libtorch.abi3.so",
                             "vllm/_flashmla_C.abi3.so",
-                            "vllm/_flashmla_extension_C.abi3.so",
                             "vllm/_flashkda_C.abi3.so",
                             "vllm/_sparse_flashmla_C.abi3.so",
                             "vllm/_deepselect_C.abi3.so",
@@ -1293,10 +1291,6 @@ def _is_cpu() -> bool:
 
 def _is_xpu() -> bool:
     return VLLM_TARGET_DEVICE == "xpu"
-
-
-def _build_custom_ops() -> bool:
-    return _is_cuda() or _is_hip()
 
 
 def get_rocm_version():
@@ -1582,9 +1576,6 @@ if _is_cuda():
     ):
         # These extensions are optional on unsupported GPU architectures.
         ext_modules.append(CMakeExtension(name="vllm._flashmla_C", optional=True))
-        ext_modules.append(
-            CMakeExtension(name="vllm._flashmla_extension_C", optional=True)
-        )
         ext_modules.append(CMakeExtension(name="vllm._deepselect_C", optional=True))
         ext_modules.append(CMakeExtension(name="vllm._deep_gemm_C", optional=True))
     ext_modules.append(CMakeExtension(name="vllm._flashkda_C", optional=True))
@@ -1593,15 +1584,15 @@ if _is_cuda():
     # tml-fa4 is copied into an isolated vllm.third_party package.
     ext_modules.append(CMakeExtension(name="vllm.tml_fa4", optional=True))
 
+if _is_cpu() or _is_cuda() or _is_hip():
+    ext_modules.append(CMakeExtension(name="vllm._C"))
+
 if _is_cpu():
     import platform
 
     if platform.machine() in ("x86_64", "AMD64"):
-        ext_modules.append(CMakeExtension(name="vllm._C"))
         ext_modules.append(CMakeExtension(name="vllm._C_AVX512"))
         ext_modules.append(CMakeExtension(name="vllm._C_AVX2"))
-    else:
-        ext_modules.append(CMakeExtension(name="vllm._C"))
 
     if (
         platform.machine() in ("aarch64",)
@@ -1610,10 +1601,6 @@ if _is_cpu():
     ):
         ext_modules.append(CMakeExtension(name="vllm._C_SVE256"))
         ext_modules.append(CMakeExtension(name="vllm._C_SVE128"))
-
-if _build_custom_ops() and (_is_cuda() or _is_hip()):
-    ext_modules.append(CMakeExtension(name="vllm._C_stable_libtorch"))
-    ext_modules.append(CMakeExtension(name="vllm._moe_C_stable_libtorch"))
 
 package_data = {
     "vllm": [
@@ -1632,12 +1619,16 @@ package_data = {
         # Expert placement plans (EPLB initial_placement)
         "distributed/eplb/plans/*.npz",
         "model_executor/layers/quantization/utils/configs/*.json",
+        "model_executor/kernels/linear/mxfp6/configs/*.json",
         "entrypoints/serve/instrumentator/static/*.js",
         "entrypoints/serve/instrumentator/static/*.css",
         "distributed/kv_transfer/kv_connector/v1/hf3fs/utils/*.cpp",
         "models/deepseek_v41/nvidia/specialized_decode/attention/*.cu",
         # Inkling2 TRT-LLM-gen expert GEMM binding (FlashInfer JIT)
         "models/inkling2/nvidia/ops/*.cu",
+        # Nemotron Shortcut GDP prefill conv + L2 norm kernels (FlashInfer JIT)
+        "models/nemotron_shortcut/nvidia/gdp_conv_l2norm_*.cu",
+        "models/nemotron_shortcut/nvidia/cake_ffi_checks.h",
         # ZAYA1 gfx950 kernels, compiled at first use
         "models/zaya/amd/*.hip",
         # Built-in multimodal chat template fallbacks (registry.py)
@@ -1729,7 +1720,7 @@ setup(
         "zen": ["zentorch==2.14.0.4"],
         "bench": ["pandas", "matplotlib", "seaborn", "datasets", "scipy", "plotly"],
         "tensorizer": ["tensorizer==2.12.1"],
-        "fastsafetensors": ["fastsafetensors >= 0.3.3"],
+        "fastsafetensors": ["fastsafetensors >= 0.5"],
         "instanttensor": ["instanttensor >= 0.2.2"],
         "runai": ["runai-model-streamer[s3,gcs,azure] >= 0.17.1"],
         "audio": [

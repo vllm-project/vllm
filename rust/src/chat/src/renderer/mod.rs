@@ -23,6 +23,7 @@ mod inkling;
 mod kimi_k3;
 pub mod mistral;
 mod prompt_writer;
+mod python_json;
 mod qwen4;
 mod selection;
 #[cfg(test)]
@@ -102,6 +103,12 @@ pub trait ChatRenderer: Send + Sync {
     /// Render an OpenAI completions `prompt` and `suffix` into the model's
     /// fill-in-the-middle prompt text, or `None` if the model has none.
     fn render_completion_suffix(&self, _prompt: &str, _suffix: &str) -> Option<String> {
+        None
+    }
+
+    /// The effort to use for `none` if this renderer cannot turn reasoning off,
+    /// or `None` if `none` turns it off.
+    fn none_effort_fallback(&self) -> Option<&'static str> {
         None
     }
 }

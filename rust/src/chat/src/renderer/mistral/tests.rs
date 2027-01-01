@@ -18,7 +18,10 @@ use super::encoding::{self, Piece, Version};
 use crate::ChatRenderer;
 use crate::EffortValue;
 use crate::reasoning::ReasoningControl;
-use crate::renderer::test_utils::{FixtureFile, FixtureRequestOptions};
+use crate::renderer::test_utils::{
+    FixtureFile, FixtureRequestOptions, assert_tool_declaration_lists_tools_up_front,
+    tool_declaration_request,
+};
 use crate::request::{ChatMessage, ChatRequest, GenerationPromptMode};
 
 const OPTIONS: FixtureRequestOptions = FixtureRequestOptions {
@@ -90,6 +93,45 @@ fn control_tokens_in_client_text_stay_text() {
     );
 }
 
+/// `mistral_common` writes tool schemas and replayed arguments with `json.dumps`.
+#[test]
+fn floats_are_spelled_as_python_does() {
+    let request = serde_json::from_value::<FixtureFile>(json!({
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "tool_calls": [{
+                "id": "abcdefghi",
+                "type": "function",
+                "function": {"name": "train", "arguments": "{\"lr\": 0.00001}"},
+            }]},
+        ],
+    }))
+    .unwrap()
+    .into_chat_request(OPTIONS);
+    let pieces = encoding::encode(&request, Version::V13, None).unwrap();
+    assert_eq!(
+        pieces_text(&pieces),
+        r#"<s>[INST]hi[/INST][TOOL_CALLS]train[ARGS]{"lr": 1e-05}</s>"#
+    );
+}
+
+#[test]
+fn declared_tools_are_listed_up_front() {
+    let render = |request: &ChatRequest| {
+        pieces_text(&encoding::encode(request, Version::V13, None).unwrap())
+    };
+    assert_tool_declaration_lists_tools_up_front(render);
+    // A declaration without text writes no turn.
+    assert_eq!(
+        render(&tool_declaration_request(None)),
+        concat!(
+            r#"<s>[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "lookup", "#,
+            r#""description": "Look up", "parameters": {"type": "object"}}}][/AVAILABLE_TOOLS]"#,
+            "[INST]question[/INST]",
+        )
+    );
+}
+
 #[test]
 fn effort_defaults_to_none_and_accepts_none_or_high() {
     let mut request = ChatRequest::for_test();
@@ -98,7 +140,7 @@ fn effort_defaults_to_none_and_accepts_none_or_high() {
     assert_eq!(effort_of(&request), "high");
     request.chat_options.reasoning_effort = Some(EffortValue::from("medium"));
     let control = ReasoningControl::resolve(&request, &HashMap::new()).unwrap();
-    assert!(encoding::resolve_effort(&control).is_err());
+    encoding::resolve_effort(&control).unwrap_err();
 }
 
 #[test]
