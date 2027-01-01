@@ -816,7 +816,7 @@ class BlockPool:
             return False
         return True
 
-    def _clear_prefix_cache(self) -> None:
+    def _clear_prefix_cache(self, *, emit_event: bool = True) -> None:
         """Call only after can_reset_prefix_cache succeeds for every pool."""
         # Remove all hashes so that no new blocks will hit. Clear in place: a
         # new map created after the startup gc.freeze() would not be frozen.
@@ -839,7 +839,7 @@ class BlockPool:
 
         logger.info("Successfully reset prefix cache")
 
-        if self.enable_kv_cache_events:
+        if self.enable_kv_cache_events and emit_event:
             self.kv_event_queue.append(AllBlocksCleared())
 
     def reset_prefix_cache(self) -> bool:
