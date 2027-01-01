@@ -366,7 +366,7 @@ class AiterFlashAttentionDecodeMetadata:
     swa_seq_lens: torch.Tensor | None = None
     swa_max_seq_len: int = 0
     # Speculative-decode verify: the full-attention layers' work map for this step.
-    verify_map: tuple[torch.Tensor, torch.Tensor] | None = None
+    verify_map: tuple | None = None
 
 
 @dataclass(slots=True)
@@ -640,6 +640,7 @@ class AiterFlashAttentionMetadataBuilder(
         sliding_window_configs: set[tuple[int, int] | None] = set()
         kv_sharing_shape = None
         self._verify_kv_heads: int | None = None
+        self._verify_head_size = self.headdim
         swa_tables_needed = False
         fp8_query: list[bool] = []
         windowed: list[bool] = []
@@ -665,6 +666,7 @@ class AiterFlashAttentionMetadataBuilder(
                 )
             if layer.impl._fast_verify and layer.impl.sliding_window[0] == -1:
                 self._verify_kv_heads = layer.impl.num_kv_heads
+                self._verify_head_size = layer.impl.head_size
             if layer.impl.sliding_window[0] != -1 and not layer.impl._fast_verify:
                 swa_tables_needed = True
             # Per-head q scales are only known once the weights are loaded.
@@ -718,7 +720,9 @@ class AiterFlashAttentionMetadataBuilder(
             None
             if self._verify_kv_heads is None
             else rocm_gqa_verify.map_buffers(
-                vllm_config.scheduler_config.max_num_seqs, device
+                vllm_config.scheduler_config.max_num_seqs,
+                device,
+                self._verify_head_size,
             )
         )
 
@@ -910,14 +914,21 @@ class AiterFlashAttentionMetadataBuilder(
             if (
                 self._verify_map_buffers is not None
                 and self._verify_kv_heads is not None
-                and rocm_gqa_verify.uniform_query_len(
-                    num_decodes, num_decode_tokens, decode_max_query_len
+                and rocm_gqa_verify.decode_supported(
+                    self._verify_head_size,
+                    num_decodes,
+                    num_decode_tokens,
+                    decode_max_query_len,
                 )
             ):
                 verify_map = rocm_gqa_verify.verify_map(
                     common_attn_metadata.seq_lens[:num_decodes],
                     self._verify_kv_heads,
                     self._verify_map_buffers,
+                    head_size=self._verify_head_size,
+                    cu_seqlens_q=common_attn_metadata.query_start_loc[
+                        : num_decodes + 1
+                    ],
                 )
             decode_metadata = AiterFlashAttentionDecodeMetadata(
                 max_query_len=decode_max_query_len,
@@ -1261,6 +1272,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
             self.alibi_slopes,
             sinks,
             self.logits_soft_cap,
+            windowed=self.sliding_window[0] != -1,
         )
         from vllm.platforms.rocm import get_cdna_version
 
