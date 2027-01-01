@@ -465,10 +465,11 @@ def _selective_scan_update_kernel(
         state_batch_idx = tl.load(state_batch_indices_ptr).to(tl.int64)
         state_ptr += state_batch_idx * stride_state_batch + pid_h * stride_state_head
     else:
+        pid_b_i64 = pid_b.to(tl.int64)
         dst_state_ptr = (
-            state_ptr + pid_b * stride_state_batch + pid_h * stride_state_head
+            state_ptr + pid_b_i64 * stride_state_batch + pid_h * stride_state_head
         )
-        state_ptr += pid_b * stride_state_batch + pid_h * stride_state_head
+        state_ptr += pid_b_i64 * stride_state_batch + pid_h * stride_state_head
 
     x_ptr += bos * stride_x_batch + pid_h * stride_x_head
     dt_ptr += bos * stride_dt_batch + pid_h * stride_dt_head
