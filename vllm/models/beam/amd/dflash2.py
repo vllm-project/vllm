@@ -344,7 +344,10 @@ class DFlash2BeamModel(nn.Module):
         draft_config = config.dflash_config
         params_dtype = vllm_config.model_config.dtype
         self.input_embedding_scale = float(
-            draft_config.get("input_embedding_scale", 1.0)
+            draft_config.get(
+                "input_embedding_scale",
+                getattr(config, "input_embedding_scale", 1.0),
+            )
         )
 
         # Replaced by the target's embedding when the speculator loads the draft.

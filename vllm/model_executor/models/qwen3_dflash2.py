@@ -528,9 +528,6 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
             prefix=prefix,
         )
         draft_config = self.config.dflash_config
-        self.input_embedding_scale = float(
-            draft_config.get("input_embedding_scale", 1.0)
-        )
         # Without its own tag the selector shares the draft head's compile cache.
         with set_model_tag("dflash2_candidate_selector"):
             self.candidate_selector = CandidateSelector(
@@ -541,9 +538,6 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
                 params_dtype=vllm_config.model_config.dtype,
                 prefix=maybe_prefix(prefix, "candidate_selector"),
             )
-
-    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return super().embed_input_ids(input_ids) * self.input_embedding_scale
 
 
 class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):

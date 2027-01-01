@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import importlib
 from types import MethodType, SimpleNamespace
 from unittest import mock
 
@@ -600,6 +601,49 @@ def test_dflash2_rejects_conflicting_sample_from_anchor(monkeypatch):
         pytest.raises(ValueError, match="Conflicting sample_from_anchor"),
     ):
         DFlash2Qwen3Model(vllm_config=vllm_config)
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("nested", [True, False])
+@pytest.mark.parametrize("model_name", ["DFlashQwen3Model", "DFlash2Qwen3Model"])
+def test_draft_scales_embedding_rows(monkeypatch, model_name, nested):
+    """A draft trained on scaled rows of the target's embedding table sets
+    `input_embedding_scale` in `dflash_config` or at the top level."""
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.models import qwen3_dflash2
+
+    hf_config = _dflash2_hf_config(None, None, 5)
+    if nested:
+        hf_config.dflash_config["input_embedding_scale"] = 4.0
+    else:
+        hf_config.input_embedding_scale = 4.0
+    vllm_config = _draft_vllm_config(monkeypatch, hf_config)
+    with set_current_vllm_config(vllm_config):
+        model = getattr(qwen3_dflash2, model_name)(vllm_config=vllm_config)
+    weight = torch.nn.init.normal_(model.embed_tokens.weight)
+    input_ids = torch.arange(hf_config.vocab_size)
+
+    torch.testing.assert_close(model.embed_input_ids(input_ids), weight[input_ids] * 4)
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("vendor", ["amd", "nvidia"])
+def test_beam_draft_scales_embedding_rows(monkeypatch, vendor):
+    """The Beam drafts read `input_embedding_scale` themselves."""
+    from vllm.config import set_current_vllm_config
+
+    beam_dflash2 = importlib.import_module(f"vllm.models.beam.{vendor}.dflash2")
+    hf_config = _dflash2_hf_config(None, None, 5)
+    hf_config.num_hidden_layers = 0
+    hf_config.dflash_config["target_layer_ids"] = [0]
+    hf_config.input_embedding_scale = 4.0
+    vllm_config = _draft_vllm_config(monkeypatch, hf_config)
+    with set_current_vllm_config(vllm_config):
+        model = beam_dflash2.DFlash2BeamModel(vllm_config=vllm_config)
+    weight = torch.nn.init.normal_(model.embed_tokens.weight)
+    input_ids = torch.arange(hf_config.vocab_size)
+
+    torch.testing.assert_close(model.embed_input_ids(input_ids), weight[input_ids] * 4)
 
 
 def _dflash2_hf_config(dflash_flag, top_level_flag, block_size):
