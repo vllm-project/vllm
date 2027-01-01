@@ -1945,6 +1945,17 @@ class SupportsMRoPE(Protocol):
         MRO of your model class.
     """
 
+    supports_linear_text_mrope: ClassVar[bool] = False
+    """
+    Set to `True` on models whose `get_mrope_input_positions` returns
+    `[0, 1, ..., N - 1]` broadcast across every M-RoPE channel with
+    `delta = 0` whenever `mm_features` is empty.
+
+    When set, the GPU model runner skips host-side M-RoPE position construction
+    and staging for text-only requests (and skips allocating the prefill
+    position table entirely when multimodal inputs are disabled).
+    """
+
     def get_mrope_input_positions(
         self,
         input_tokens: list[int],
