@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Iterable
+from typing import NamedTuple
 
 import torch
 import torch.nn as nn
@@ -12,6 +13,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.logits_processor import LogitsProcessor, _topk
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.platforms import current_platform
+from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.xpress import kernels
 from vllm.v1.worker.gpu.spec_decode.xpress.config import XPressSpeculatorConfig
 
@@ -19,6 +21,20 @@ from .qwen3_dflash import DFlashQwen3ForCausalLM, DFlashQwen3Model
 from .utils import AutoWeightsLoader, maybe_prefix, process_eagle_weight
 
 logger = init_logger(__name__)
+
+
+class DraftSampling(NamedTuple):
+    """Inputs of a probabilistic draft, one row per draft slot."""
+
+    pos: torch.Tensor  # [N * (B-1)]
+    idx_mapping: torch.Tensor  # [N * (B-1)], -1 for padding
+    draft_step: torch.Tensor  # [N * (B-1)]
+    temperature: torch.Tensor  # [max_num_reqs]
+    seeds: torch.Tensor  # [max_num_reqs]
+    use_fp64: bool
+    # [num_rows, B-1, V], filled with the logits each draft token is drawn from.
+    logits_cache: torch.Tensor
+    logits_cache_row_mapping: torch.Tensor | None
 
 
 class XPressRefinerHead(nn.Module):
@@ -114,7 +130,7 @@ class XPressRefinerHead(nn.Module):
     def refine_bias(self, prev_ids: torch.Tensor, hcache: torch.Tensor) -> torch.Tensor:
         return self.w2(self._refine_latent(prev_ids, hcache))
 
-    def jacobi_refine_greedy(
+    def jacobi_refine(
         self,
         base_logits_full: torch.Tensor,
         h_full: torch.Tensor,
@@ -122,12 +138,21 @@ class XPressRefinerHead(nn.Module):
         tok_am1_ids: torch.Tensor,
         num_passes: int,
         return_logits: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        sampling: DraftSampling | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """The refined draft ids [N, B-1] and, if return_logits, the last pass's
         refined logits per draft slot [N * (B-1), C or V]: over the top-C
         candidates if topc is set, else over the vocabulary (a scratch buffer
-        that the next call overwrites)."""
-        # Greedy, so a settled prefix stays settled and K passes converge monotonically.
+        that the next call overwrites). Last, the candidates' ids [N * (B-1), C],
+        or None without topc.
+
+        Drafts are greedy unless `sampling` is given. Without topc, sampling fills
+        its logits cache; with topc, the caller caches the returned logits."""
+        # Greedy, or sampled with the same noise in every pass, so a settled prefix
+        # stays settled and K passes converge monotonically. A slot's logits read
+        # only earlier slots, hence never its own noise: the last pass's logits are
+        # the distribution its token is drawn from, converged or not. Logits
+        # recomputed from the final block would not be.
         N, B, _ = base_logits_full.shape
         hcache = self.hidden_cache(h_full)
         blk = torch.empty(N, B, dtype=torch.long, device=h_full.device)
@@ -168,6 +193,17 @@ class XPressRefinerHead(nn.Module):
                 dtype=base_logits_full.dtype,
                 device=base_logits_full.device,
             )
+            topc_sampling = (
+                (
+                    sampling.pos,
+                    sampling.idx_mapping,
+                    sampling.temperature,
+                    sampling.seeds,
+                    sampling.use_fp64,
+                )
+                if sampling is not None
+                else ()
+            )
             for _ in range(num_passes):
                 kernels.xpress_latent_pass(
                     blk,
@@ -185,10 +221,14 @@ class XPressRefinerHead(nn.Module):
                 bias_c = torch.bmm(w2c, lat0.view(rows, self.rank, 1)).view(N, B - 1, c)
                 # One launch for add + argmax + the candidate-to-vocab gather.
                 kernels.fused_topc_argmax_to_blk(
-                    base_c.view(N, B - 1, c), bias_c, cand.view(N, B - 1, c), blk
+                    base_c.view(N, B - 1, c),
+                    bias_c,
+                    cand.view(N, B - 1, c),
+                    blk,
+                    *topc_sampling,
                 )
             logits = base_c + bias_c.view(rows, c) if return_logits else None
-            return blk[:, 1:], logits
+            return blk[:, 1:], logits, cand
 
         sc = self._scratch_buffers(base_logits_full.dtype, base_logits_full.device)
         lat, bias = sc["lat"][:N], sc["bias"][:rows]
@@ -212,10 +252,26 @@ class XPressRefinerHead(nn.Module):
                 buf.get("wgu_t"),
             )
             torch.mm(lat.view(rows, self.rank), buf["w2_t"], out=bias)
-            kernels.fused_add_argmax_to_blk(base, bias, ov, oi, blk)
+            if sampling is None:
+                kernels.fused_add_argmax_to_blk(base, bias, ov, oi, blk)
+            else:
+                blk[:, 1:] = gumbel_sample(
+                    base,
+                    sampling.idx_mapping,
+                    sampling.temperature,
+                    sampling.seeds,
+                    sampling.pos,
+                    apply_temperature=True,
+                    is_drafting=True,
+                    logits_cache=sampling.logits_cache,
+                    logits_cache_col=sampling.draft_step,
+                    use_fp64=sampling.use_fp64,
+                    logits_cache_row_mapping=sampling.logits_cache_row_mapping,
+                    bias=bias,
+                ).view(N, B - 1)
         # The next pass overwrites bias, so the sum can take its place.
         logits = bias.add_(base) if return_logits else None
-        return blk[:, 1:], logits
+        return blk[:, 1:], logits, None
 
     @torch.no_grad()
     def process_weights_after_loading(self) -> None:

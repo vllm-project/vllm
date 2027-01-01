@@ -113,6 +113,36 @@ def _cache_draft_logits_kernel(
     tl.store(cached_candidate_ptr + cache_base + offsets, token_ids, mask=mask)
 
 
+def cache_candidate_logits(
+    draft_logits: DraftLogitsCache,
+    cached_candidate_ids: torch.Tensor,
+    candidate_ids: torch.Tensor,
+    scores: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    num_reqs: int,
+) -> None:
+    """Cache a draft step's candidate scores in a cache filled with -inf.
+
+    `cached_candidate_ids` ([max_num_reqs, num_steps, top_k]) tracks the columns
+    each cache row holds, which this clears first.
+    """
+    _, num_steps, top_k = cached_candidate_ids.shape
+    _cache_draft_logits_kernel[(num_reqs * num_steps,)](
+        draft_logits.values,
+        cached_candidate_ids,
+        candidate_ids,
+        scores,
+        idx_mapping,
+        draft_logits.row_mapping,
+        draft_logits.values.stride(0),
+        draft_logits.values.stride(1),
+        num_steps=num_steps,
+        top_k=top_k,
+        BLOCK_K=triton.next_power_of_2(top_k),
+        num_warps=1,
+    )
+
+
 class CandidateSampler:
     """The shared DFlash2/LiLiCorr candidate walk and realized proposal cache."""
 
@@ -176,35 +206,14 @@ class CandidateSampler:
             )
 
         if draft_logits is not None:
-            self._cache_draft_logits(
-                candidate_ids,
-                num_reqs * self.num_steps,
-                idx_mapping,
+            cache_candidate_logits(
                 draft_logits,
+                self.cached_candidate_ids,
+                candidate_ids,
+                self.scores,
+                idx_mapping,
+                num_reqs,
             )
-
-    def _cache_draft_logits(
-        self,
-        candidate_ids: torch.Tensor,
-        num_sample: int,
-        idx_mapping: torch.Tensor,
-        draft_logits: DraftLogitsCache,
-    ) -> None:
-        block_k = triton.next_power_of_2(self.top_k)
-        _cache_draft_logits_kernel[(num_sample,)](
-            draft_logits.values,
-            self.cached_candidate_ids,
-            candidate_ids,
-            self.scores,
-            idx_mapping,
-            draft_logits.row_mapping,
-            draft_logits.values.stride(0),
-            draft_logits.values.stride(1),
-            num_steps=self.num_steps,
-            top_k=self.top_k,
-            BLOCK_K=block_k,
-            num_warps=1,
-        )
 
 
 class DFlash2Speculator(DFlashSpeculator):
