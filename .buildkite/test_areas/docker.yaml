@@ -9,6 +9,7 @@ steps:
   device: cpu-small
   source_file_dependencies:
     - .buildkite/release-pipeline.yaml
+    - .buildkite/scripts/build-cpu-release-image.sh
     - .buildkite/scripts/docker-build-metadata-args.sh
     - .buildkite/scripts/rocm/build.sh
     - .buildkite/scripts/rocm/publish.sh

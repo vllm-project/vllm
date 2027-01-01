@@ -482,7 +482,7 @@ ENV HF_XET_HIGH_PERFORMANCE 1
 ENV HF_HUB_DOWNLOAD_TIMEOUT 60
 
 ######################### RELEASE IMAGE #########################
-FROM base-arch AS vllm-openai
+FROM base-arch AS vllm-installed
 
 WORKDIR /vllm-workspace
 
@@ -491,11 +491,31 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,from=vllm-build,src=/vllm-workspace/dist,target=dist \
     uv pip install "$(realpath dist/*.whl)[audio,bench,runai]"
 
-# Add labels to document build configuration
+# Export the installed package version for the release build's LABEL.
+FROM vllm-installed AS version-calc
+RUN python -c 'from importlib.metadata import version; print(version("vllm") or "unknown")' \
+    > /vllm-version.txt
+
+FROM scratch AS vllm-version
+COPY --from=version-calc /vllm-version.txt /
+
+FROM vllm-installed AS vllm-openai
+
+ARG VLLM_BUILD_COMMIT=unknown
+ARG VLLM_BUILD_PIPELINE=local
+ARG VLLM_BUILD_URL
+ARG VLLM_VERSION=unknown
+LABEL maintainer="vLLM Project"
 LABEL org.opencontainers.image.title="vLLM CPU"
 LABEL org.opencontainers.image.description="vLLM inference engine for CPU platforms"
 LABEL org.opencontainers.image.vendor="vLLM Project"
 LABEL org.opencontainers.image.source="https://github.com/vllm-project/vllm"
+LABEL org.opencontainers.image.revision="${VLLM_BUILD_COMMIT}"
+LABEL org.opencontainers.image.version="${VLLM_VERSION}"
+LABEL org.opencontainers.image.url="${VLLM_BUILD_URL}"
+LABEL ai.vllm.build.commit="${VLLM_BUILD_COMMIT}"
+LABEL ai.vllm.build.pipeline="${VLLM_BUILD_PIPELINE}"
+LABEL ai.vllm.build.url="${VLLM_BUILD_URL}"
 
 # Build configuration labels
 ARG TARGETARCH
