@@ -23,13 +23,20 @@ NVFP4_TEST_MODEL = os.getenv(
 )
 
 
+def _memory_kwargs() -> dict:
+    # A fixed KV cache size fits small GPUs; a utilization fraction does not.
+    # The utilization is still checked against free memory at startup, so keep
+    # it low enough for GPUs that also drive a display.
+    if util := os.getenv("VLLM_NVFP4_TEST_GPU_MEMORY_UTILIZATION"):
+        return {"gpu_memory_utilization": float(util)}
+    return {"gpu_memory_utilization": 0.5, "kv_cache_memory_bytes": 512 * 1024 * 1024}
+
+
 def _make_llm(max_num_seqs: int, backend: str) -> LLM:
     return LLM(
         model=NVFP4_TEST_MODEL,
         max_num_seqs=max_num_seqs,
-        gpu_memory_utilization=float(
-            os.getenv("VLLM_NVFP4_TEST_GPU_MEMORY_UTILIZATION", "0.05")
-        ),
+        **_memory_kwargs(),
         max_model_len=int(os.getenv("VLLM_NVFP4_TEST_MAX_MODEL_LEN", "2048")),
         dtype="auto",
         tensor_parallel_size=int(os.getenv("VLLM_NVFP4_TEST_TP_SIZE", "1")),
