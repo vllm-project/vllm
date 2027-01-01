@@ -37,12 +37,7 @@ pub fn deserialize_request_top_k<'de, D>(deserializer: D) -> Result<Option<u32>,
 where
     D: Deserializer<'de>,
 {
-    match Option::<i64>::deserialize(deserializer)? {
-        None => Ok(None),
-        Some(value) => vllm_text::normalize_top_k(value)
-            .map(|value| Some(value.unwrap_or(0)))
-            .map_err(serde::de::Error::custom),
-    }
+    vllm_text::deserialize_top_k(deserializer)
 }
 
 /// `vllm_xargs` request parameters for custom extensions.
