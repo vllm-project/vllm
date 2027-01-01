@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -122,11 +123,11 @@ def test_flashinfer_sampler_fallback_when_jit_cannot_target_gpu(monkeypatch):
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
 def test_flashinfer_sampler_fallback_when_flashinfer_disabled(monkeypatch):
-    """Without flashinfer-cubin, nvcc or ninja, FlashInfer cannot build its
-    sampling kernels, so the sampler must fall back to native sampling."""
+    """An unavailable FlashInfer installation must not require a backend import."""
     from vllm.v1.worker.gpu.sample import topk_topp_sampler
 
     monkeypatch.setattr(topk_topp_sampler, "has_flashinfer", lambda: False)
+    monkeypatch.setitem(sys.modules, "vllm.v1.attention.backends.flashinfer", None)
 
     monkeypatch.delenv("VLLM_USE_FLASHINFER_SAMPLER", raising=False)
     assert topk_topp_sampler.flashinfer_sampler_supported() is False
