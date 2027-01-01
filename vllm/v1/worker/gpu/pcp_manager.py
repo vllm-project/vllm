@@ -30,6 +30,9 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# Largest rank load over the mean that whole prefills may cause in a step.
+_WHOLE_PREFILL_MAX_SKEW = 1.125
+
 
 @dataclass(frozen=True, slots=True)
 class PCPBatchMetadata:
@@ -75,6 +78,7 @@ class PCPManager:
         dcp_rank: int = 0,
         cp_interleave: int = 1,
         moe_gathers_tokens: bool = False,
+        whole_prefill_max_tokens: int = 0,
     ) -> None:
         self.pcp_world_size = pcp_world_size
         self.pcp_rank = pcp_rank
@@ -83,6 +87,10 @@ class PCPManager:
         self.dcp_rank = dcp_rank
         self.cp_interleave = cp_interleave
         self.shard_decode_requests = shard_decode_requests
+        # DCP shards the KV cache, so every rank needs rows of every prefill.
+        self.whole_prefill_max_tokens = (
+            whole_prefill_max_tokens if dcp_world_size == 1 else 0
+        )
         self.moe_gathers_tokens = moe_gathers_tokens
 
         self._global_batch: InputBatch | None = None
@@ -237,6 +245,43 @@ class PCPManager:
             replicated |= drops_a_chunk
         return replicated
 
+    def whole_prefill_owners(
+        self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
+    ) -> np.ndarray:
+        """Per global request, the one PCP rank that takes it whole, or -1.
+
+        A prefill cut into `2 * pcp_world_size` chunks makes every rank attend
+        its two chunks against the rest of the request as context, which it
+        gathers from the cache and projects every layer. For short prefills
+        that context pass costs more than the attention it feeds. They are
+        handed out whole instead, one per rank at a time and longest first, so
+        every rank gets the same number; the remainder is split as usual, and
+        so is everything when the lengths are too uneven to balance.
+        """
+        query_lens = np.asarray(num_scheduled_tokens, dtype=np.int64)
+        owners = np.full(query_lens.shape[0], -1, dtype=np.int64)
+        if self.whole_prefill_max_tokens == 0:
+            return owners
+        eligible = np.flatnonzero(
+            np.asarray(is_prefilling, dtype=np.bool_)
+            & (query_lens > 0)
+            & (query_lens <= self.whole_prefill_max_tokens)
+        )
+        num_whole = eligible.size // self.pcp_world_size * self.pcp_world_size
+        order = eligible[np.argsort(-query_lens[eligible], kind="stable")][:num_whole]
+        loads = np.zeros(self.pcp_world_size, dtype=np.int64)
+        for start in range(0, num_whole, self.pcp_world_size):
+            # The longest of this round goes to the rank that is lightest so far.
+            round_reqs = order[start : start + self.pcp_world_size]
+            round_owners = np.argsort(loads, kind="stable")
+            owners[round_reqs] = round_owners
+            loads[round_owners] += query_lens[round_reqs]
+        # Every rank is padded to the largest one, so lengths too uneven to
+        # balance cost more than the context pass they would save.
+        if loads.max() * self.pcp_world_size > _WHOLE_PREFILL_MAX_SKEW * loads.sum():
+            owners[:] = -1
+        return owners
+
     def _partition_queries(
         self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
     ) -> list[list[QuerySegment]]:
@@ -250,8 +295,10 @@ class PCPManager:
             for request, length in enumerate(num_decode_tokens.tolist())
             if length
         ]
+        whole_owners = self.whole_prefill_owners(num_scheduled_tokens, is_prefilling)
+        is_whole = whole_owners >= 0
         prefills_by_rank = zigzag_partition(
-            num_scheduled_tokens - num_decode_tokens,
+            np.where(is_whole, 0, num_scheduled_tokens - num_decode_tokens),
             self.pcp_world_size,
             # Equal first chunks let every rank derive the same DCP chunk plan.
             distribute_evenly=False,
@@ -259,6 +306,14 @@ class PCPManager:
                 num_scheduled_tokens, is_prefilling
             ),
         )
+        if is_whole.any():
+            # A short prefill handed out whole is one segment on its owner rank
+            # and needs no context pass; keep each rank's prefills in batch order.
+            for request in np.flatnonzero(is_whole).tolist():
+                prefills_by_rank[int(whole_owners[request])].append(
+                    QuerySegment(request, 0, int(num_scheduled_tokens[request]))
+                )
+            prefills_by_rank = [sorted(prefills) for prefills in prefills_by_rank]
         # KV and hidden states are gathered back to every PCP rank, so decode
         # ownership does not need to persist across steps.
         num_owners = self.pcp_world_size if self.shard_decode_requests else 1
@@ -831,4 +886,5 @@ def maybe_build_pcp_manager(
         cp_interleave=parallel_config.cp_kv_cache_interleave_size,
         # Without EP all2all kernels, MoERunner all-gathers PCP tokens to route.
         moe_gathers_tokens=not parallel_config.enable_expert_parallel,
+        whole_prefill_max_tokens=parallel_config.pcp_whole_prefill_max_tokens,
     )
