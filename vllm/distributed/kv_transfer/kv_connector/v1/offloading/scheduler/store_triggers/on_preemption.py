@@ -23,6 +23,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_tri
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.store_triggers.candidates import (  # noqa: E501
     KeyChunk,
     add_store_job,
+    committed_num_tokens,
     iter_store_chunks,
     store_boundaries,
     window_is_masked,
@@ -34,14 +35,9 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     StoreTrigger,
 )
-from vllm.v1.request import Request, RequestStatus
+from vllm.v1.request import RequestStatus
 
 logger = init_logger(__name__)
-
-
-def _committed_tokens(req: Request, computed_tokens: int) -> int:
-    """Leave out rejected speculative drafts and unconfirmed sampled slots."""
-    return min(computed_tokens, max(req.num_prompt_tokens, req.num_tokens - 1))
 
 
 class OnPreemptionStoreHandler(StoreTriggerHandler):
@@ -77,43 +73,26 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
     ) -> int | None:
         req = req_status.req
         if req.is_finished() or req.status is RequestStatus.PREEMPTED:
-            # A preempted request gets new blocks before the next spill.
+            # Nothing reads the blocks of a finished request after this step. A
+            # preempted one gets new blocks before the next spill.
             return None
         if self._config.supports_handoff:
             # The spill ends at a recurrent state, which can be much earlier.
             return 0
+        groups = self._config.kv_group_configs
         num_tokens = req_status.num_offloadable_tokens(
-            _committed_tokens(req, req.num_computed_tokens)
+            committed_num_tokens(req, req.num_computed_tokens)
         )
-        storable_chunks = self._storable_chunks(req_status, num_tokens)
-        if not storable_chunks:
-            return 0
-        window_anchor = self._window_anchor(storable_chunks)
-        if (alignment := self._config.alignment_tokens) is not None:
-            window_anchor = round_down(window_anchor, alignment)
-        start_chunk = self._config.kv_group_configs[config_group_idx].load_start_chunk(
-            window_anchor, req.num_tokens
+        # The spill ends at most this far below its tokens: it rounds them down to
+        # the chunks of each group, and then to the largest chunk.
+        slack = 2 * max(group.tokens_per_chunk for group in groups)
+        start_chunk = groups[config_group_idx].load_start_chunk(
+            max(0, num_tokens - slack), req.num_tokens
         )
-        # The tokens only grow until the spill, but its window can start up to
-        # two chunks earlier when it does not end at a chunk boundary.
+        # The tokens only grow until the spill, but it can start two chunks earlier:
+        # its `window` counts a partial chunk at the end that is not stored, and
+        # `load_start_chunk` rounds up at the end of an attention chunk.
         return max(0, start_chunk - 2)
-
-    def _storable_chunks(
-        self, req_status: RequestOffloadState, num_offloadable: int
-    ) -> list[tuple[int, int]]:
-        """The groups a spill reads, with their number of storable chunks."""
-        groups = self._config.kv_group_configs
-        return [
-            (i, count)
-            for i, (group, state) in enumerate(zip(groups, req_status.group_states))
-            if not group.requires_cow_source
-            and (count := req_status.storable_chunks(group, state, num_offloadable)) > 0
-        ]
-
-    def _window_anchor(self, storable_chunks: list[tuple[int, int]]) -> int:
-        """The last position up to which all of these groups have chunks."""
-        groups = self._config.kv_group_configs
-        return min(count * groups[i].tokens_per_chunk for i, count in storable_chunks)
 
     @override
     def build_store_jobs(
@@ -142,7 +121,7 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
                     len(req_status.transfer_jobs),
                 )
                 continue
-            committed_tokens = _committed_tokens(req_status.req, computed_tokens)
+            committed_tokens = committed_num_tokens(req_status.req, computed_tokens)
             if committed_tokens <= 0:
                 continue
             self._offer_preempted(req_status, committed_tokens, sink)
@@ -185,10 +164,17 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
             )
 
         groups = self._config.kv_group_configs
-        storable_chunks = self._storable_chunks(req_status, num_offloadable)
+        storable_chunks = [
+            (i, count)
+            for i, (group, state) in enumerate(zip(groups, req_status.group_states))
+            if not group.requires_cow_source
+            and (count := req_status.storable_chunks(group, state, num_offloadable)) > 0
+        ]
         if not storable_chunks:
             return
-        window_anchor = self._window_anchor(storable_chunks)
+        window_anchor = min(
+            count * groups[i].tokens_per_chunk for i, count in storable_chunks
+        )
         boundaries = store_boundaries(
             self._config, req_status.req, resume_tokens=num_offloadable
         )
