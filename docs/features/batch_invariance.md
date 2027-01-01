@@ -131,7 +131,6 @@ Batch invariance has been tested and verified on the following models:
 - **Llama 3**: Llama3.1 and 3.2 series, `meta-llama/Llama-3.2-1B-Instruct`, `meta-llama/Llama-3.2-3B-Instruct` for example
 - **GPT-OSS**: `openai/gpt-oss-20b`, `openai/gpt-oss-120b`
 - **Mistral**: `mistralai/Mistral-7B-v0.3`
-- **Granite SWA**: `ibm-granite/granite-swash-2b` (sliding-window attention; FLASH_ATTN and TRITON_ATTN backends)
 - **GLM-4 series**: `zai-org/glm-4-9b-chat`
 - **Phi series**: `microsoft/Phi-3.5-mini-instruct`, `microsoft/phi-4`
 - **Granite 3.1 (MoE)**: `ibm-granite/granite-3.1-1b-a400m-instruct`, `ibm-granite/granite-3.1-3b-a800m-instruct`
@@ -143,7 +142,7 @@ Batch invariance has been tested and verified on the following models:
 - **Gemma 2**: `google/gemma-2-2b-it`
 - **PLaMo3**: `pfnet/plamo-3-nict-2b-base`
 - **Granite MoE SWA**: `ibm-granite/granite-swash-3b-a600m` (MoE + sliding-window attention; FLASH_ATTN and TRITON_ATTN backends; FLEX_ATTENTION and decode-vs-prefill test excluded due to per-layer SWA KV window differences)
-- **Granite SWA**: `ibm-granite/granite-swash-2b` (sliding-window attention; FLASH_ATTN and TRITON_ATTN backends)
+- **Granite SWA**: `ibm-granite/granite-swash-2b` (sliding-window attention; TRITON_ATTN backend. FLASH_ATTN has a known batch-invariance limitation under ragged chunked prefill, tracked by a skipped test in `test_batch_invariance.py`)
 - **Qwen3-0.6B**: `Qwen/Qwen3-0.6B`
 
 Other models may also work, but these have been explicitly validated. If you encounter issues with a specific model, please report them on the [GitHub issue tracker](https://github.com/vllm-project/vllm/issues/new/choose).
