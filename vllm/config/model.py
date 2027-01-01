@@ -2476,6 +2476,10 @@ class ModelConfig:
         return self._model_info.supports_replayssm
 
     @property
+    def has_custom_replayssm_kernels(self) -> bool:
+        return self._model_info.has_custom_replayssm_kernels
+
+    @property
     def use_mla(self) -> bool:
         if envs.VLLM_MLA_DISABLE:
             return False

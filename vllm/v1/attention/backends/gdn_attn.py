@@ -206,6 +206,20 @@ class GDNAttentionMetadata:
     non_spec_query_lens_cpu: list[int] | None = None
     token_chunk_offset_ptr: torch.Tensor | None = None
 
+    def replayssm_prefilling_rows(
+        self, num_reqs: int, *, replay_decodes: bool
+    ) -> torch.Tensor:
+        """Classify the rows whose forward rewrote the canonical checkpoint.
+
+        Verification always replays. Without drafts, GDP still replays the
+        leading single-token decodes while GDN runs its prefill kernels.
+        """
+        if self.spec_sequence_masks_cpu is not None:
+            return ~self.spec_sequence_masks_cpu[:num_reqs]
+        if replay_decodes and self.num_decodes:
+            return torch.arange(num_reqs, device="cpu") >= self.num_decodes
+        return torch.ones(num_reqs, dtype=torch.bool, device="cpu")
+
 
 class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]):
     kv_cache_spec: MambaSpec
@@ -340,6 +354,8 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         self.use_replayssm: bool = (
             vllm_config.cache_config.use_replayssm
             and not vllm_config.cache_config.use_kda_recoverssm
+            # Custom kernels pack their own decode inputs.
+            and not vllm_config.use_custom_replayssm_kernels
         )
         self.replayssm_buffer_len: int | None = (
             vllm_config.cache_config.replayssm_buffer_len

@@ -21,13 +21,25 @@ class ReplaySSMPlan(NamedTuple):
     """The canonical prefix states a ReplaySSM step publishes, as the runner
     plans them: `[layers, max_num_reqs]` source and destination slots, and
     per request the ring start, the ring rows to fold (-1: none) and the
-    compacted indices of the requests that publish one."""
+    compacted indices of the requests that publish one. Banked histories
+    also identify the bank holding the committed rows."""
 
     src_slots: torch.Tensor
     dst_slots: torch.Tensor
     ring_start: torch.Tensor
     replay_prefix_len: torch.Tensor
     active_request_indices: torch.Tensor
+    ring_bank: torch.Tensor | None = None
+
+    @property
+    def common_args(self) -> tuple[torch.Tensor, ...]:
+        return (
+            self.src_slots,
+            self.dst_slots,
+            self.ring_start,
+            self.replay_prefix_len,
+            self.active_request_indices,
+        )
 
 
 class MambaBase(AttentionLayerBase):
@@ -43,6 +55,11 @@ class MambaBase(AttentionLayerBase):
     use_replayssm: bool = False
     use_flashinfer_replayssm: bool = False
     use_replayssm_trackers: bool = False
+    # A banked mixer rolls its convolution ring when it folds the history.
+    replayssm_banked: bool = False
+    # Some prefill kernels export canonical checkpoints directly, including
+    # the convolution state. The worker only needs to publish decode prefixes.
+    replayssm_prefill_writes_prefixes: bool = False
     replayssm_buffer_len: int | None = None
     requires_grid_checkpoint_alignment: bool = False
 
@@ -59,6 +76,7 @@ class MambaBase(AttentionLayerBase):
     # ReplaySSM keeps each slot's ring trackers (ring_start, num_committed) in
     # the last page state, after the conv and SSM states and the three rings. These
     # are page-strided views, and every layer's page holds its own copy.
+    # Banked histories append (active_bank, padding) to keep 16-byte alignment.
     @property
     def _replayssm_ring_start(self) -> torch.Tensor:
         return self.kv_cache[-1][:, 0]

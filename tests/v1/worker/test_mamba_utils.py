@@ -40,6 +40,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.mamba_utils import (
     _TEMPORAL_TILES,
     MambaSpecDecodeGPUContext,
+    _coalesce_replayssm_copies,
     _get_mamba_spec_for_layer,
     _reinterpret_u64_as_i64,
     get_mamba_group_ids,
@@ -555,6 +556,42 @@ def _make_gpu_ctx(
     )
 
 
+@pytest.mark.parametrize("shift_conv", [False, True])
+def test_replayssm_copy_span_excludes_page_padding(shift_conv):
+    page = torch.zeros(3, 128, dtype=torch.uint8)
+    states = (
+        page[:, 16:32].view(torch.bfloat16),
+        page[:, 32:96].view(torch.float16),
+        page[:, 96:112].view(torch.int32),
+    )
+    first = get_conv_copy_spec if shift_conv else get_temporal_copy_spec
+    copies, funcs = _coalesce_replayssm_copies(
+        states, (first, get_temporal_copy_spec, get_temporal_copy_spec)
+    )
+    start = 32 if shift_conv else 16
+    assert len(copies) == len(funcs) == 1 + int(shift_conv)
+    if shift_conv:
+        assert copies[0] is states[0]
+    assert copies[-1].data_ptr() == page[:, start:].data_ptr()
+    assert copies[-1].shape == (3, 112 - start)
+    assert copies[-1].stride() == (128, 1)
+
+
+def test_replayssm_copy_span_requires_adjacent_matching_rows():
+    page = torch.zeros(3, 128, dtype=torch.uint8)
+    funcs = (get_temporal_copy_spec,) * 2
+    for tail in (
+        page[:, 48:64],
+        page[:, 32:64].clone(),
+        page[:, 32:64].as_strided((3, 32), (96, 1)),
+        page[:, 32:64:2],
+    ):
+        states = (page[:, :32], tail)
+        copies, actual = _coalesce_replayssm_copies(states, funcs)
+        assert copies is states
+        assert actual == funcs
+
+
 def test_replayssm_gpu_copy_layout_preserves_canonical_cpu_copies():
     mixer = _TestReplaySSMMixer()
     spec = MambaSpec(
@@ -653,7 +690,9 @@ def test_flashinfer_replayssm_rejects_misaligned_page_layout():
         "fresh_slot",
     ],
 )
+@pytest.mark.parametrize("banked", [False, True])
 def test_replayssm_precopy_moves_packed_state_and_trackers(
+    banked,
     layout,
     previous_column,
     computed,
@@ -664,7 +703,14 @@ def test_replayssm_precopy_moves_packed_state_and_trackers(
     conv_shape = (8, 6) if is_conv_state_dim_first() else (6, 8)
     spec = MambaSpec(
         block_size=16,
-        shapes=(conv_shape, (1, 4, 4), (1, 20, 4), (1, 20, 4), (1, 20), (2,)),
+        shapes=(
+            conv_shape,
+            (1, 4, 4),
+            (1, 20, 4),
+            (1, 20, 4),
+            (1, 20),
+            (4 if banked else 2,),
+        ),
         dtypes=(
             torch.bfloat16,
             torch.float32,
@@ -704,6 +750,7 @@ def test_replayssm_precopy_moves_packed_state_and_trackers(
     forward_context = {}
     for name in layer_names:
         mixer = PackedReplaySSMMixer()
+        mixer.replayssm_banked = banked
         mixer.replayssm_buffer_len = 16
         mixer.A = -torch.ones(1, device=device)
         forward_context[name] = mixer
@@ -730,6 +777,7 @@ def test_replayssm_precopy_moves_packed_state_and_trackers(
         [persistent_table],
         [batch_table],
     )
+    assert ctx.num_states == len(layer_names) * (1 if banked else 2)
     initial_accepted = 1 if previous_column < 0 else 3
     accepted = torch.tensor([1, initial_accepted], dtype=torch.int32, device=device)
     computed_gpu = torch.tensor([0, computed], dtype=torch.int32, device=device)
@@ -759,14 +807,16 @@ def test_replayssm_precopy_moves_packed_state_and_trackers(
                 torch.testing.assert_close(actual, before, rtol=0, atol=0)
             # A fresh slot restarts with an empty ring; the same column keeps it.
             expected_trackers = (
-                [0, 0]
+                [0] * spec.shapes[-1][0]
                 if previous_column < 0
                 else source[idx][destination_slot].tolist()
             )
             assert mixer.kv_cache[idx][destination_slot].tolist() == expected_trackers
             continue
         conv = mixer.kv_cache[0][destination_slot]
-        if is_conv_state_dim_first():
+        if banked:
+            torch.testing.assert_close(conv, source[0][source_slot], rtol=0, atol=0)
+        elif is_conv_state_dim_first():
             torch.testing.assert_close(
                 conv[:, :4], source[0][source_slot, :, 2:], rtol=0, atol=0
             )

@@ -349,11 +349,14 @@ class CacheConfig:
     mamba_ssm_cache_dtype: MambaSSMDType = "auto"
     """The data type to use for the Mamba cache (ssm state only, conv state will
     still be controlled by mamba_cache_dtype). If set to 'auto', the data type
-    for the ssm state will be determined by mamba_cache_dtype. 'int8' and 'fp8'
+    for the ssm state normally follows mamba_cache_dtype. Nemotron Shortcut
+    GDP defaults to FP16 with --use-replayssm and FP32 without it. Explicit
+    'float16' and 'bfloat16' require --use-replayssm on this model. 'int8' and 'fp8'
     (E4M3FN) store one FP32 scale per state row; only Mamba2 decode and prefill
     backends that declare these dtypes accept them (currently FlashInfer
-    ReplaySSM with Triton prefill). Decode writes honor the Mamba
-    stochastic-rounding settings; prefill uses nearest rounding."""
+    ReplaySSM with Triton prefill). For these 8-bit dtypes, decode writes
+    honor the Mamba stochastic-rounding settings and prefill uses nearest
+    rounding."""
     enable_mamba_shared_prefix_checkpoint: bool = False
     """Also register a Mamba checkpoint at the shared-prefix junction --
     where a sibling request was observed to resume -- instead of only at the
@@ -374,7 +377,12 @@ class CacheConfig:
     Pipeline parallelism is not supported, and `SimpleCPUOffloadConnector` is
     the only supported KV connector. Flushes are most efficient when
     mamba_block_size is a multiple of replayssm_buffer_len, but this is not
-    required."""
+    required. Nemotron Shortcut GDP uses cuDNN prefill and FlashInfer replay
+    decode with 1 to 7 speculative tokens. GDP does not support KV connectors,
+    including SimpleCPUOffloadConnector. It manages its own buffer length and
+    uses shared-seed stochastic rounding for FP16 and BF16 decode.
+    FP32 uses no stochastic rounding. Mamba rounding options do not
+    change the GDP policy."""
     use_kda_recoverssm: bool = field(default=False, init=False)
     """Whether Kimi-K3 KDA uses RecoverSSM speculative decode."""
 

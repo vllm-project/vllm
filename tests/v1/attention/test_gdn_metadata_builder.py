@@ -5,7 +5,7 @@ reclassification of non-spec decodes as prefills when spec decodes exist.
 Covers the fix for https://github.com/vllm-project/vllm/issues/34845.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pytest
 import torch
@@ -170,6 +170,7 @@ def _create_gdn_builder(
     full_cuda_graph: bool = False,
     adaptive_verification: bool = False,
     *,
+    use_custom_replayssm_kernels: bool = False,
     use_replayssm: bool = False,
     enable_prefix_caching: bool = False,
     block_size: int = BLOCK_SIZE,
@@ -179,6 +180,14 @@ def _create_gdn_builder(
         model_name="Qwen/Qwen3.5-0.8B",
         block_size=block_size,
     )
+    if use_custom_replayssm_kernels:
+        # --use-replayssm on a model that supplies its own decode kernels.
+        vllm_config.cache_config.use_replayssm = True
+        model_config = vllm_config.model_config
+        model_config._model_info = replace(
+            model_config._model_info, has_custom_replayssm_kernels=True
+        )
+    assert vllm_config.use_custom_replayssm_kernels == use_custom_replayssm_kernels
     vllm_config.compilation_config.cudagraph_mode = (
         CUDAGraphMode.FULL_AND_PIECEWISE if full_cuda_graph else CUDAGraphMode.NONE
     )
@@ -480,6 +489,38 @@ def test_one_token_first_chunk_excludes_padding():
     assert meta.num_prefills == 1
     assert meta.num_decode_tokens == 1
     assert meta.num_prefill_tokens == 1
+
+
+def test_gdp_replay_leaves_gated_deltanet_replayssm_off():
+    """GDP uses the worker trackers and packs its own verification windows."""
+    builder = _create_gdn_builder(
+        num_speculative_tokens=3, use_custom_replayssm_kernels=True
+    )
+    assert builder.vllm_config.use_replayssm_trackers
+    assert not builder.use_replayssm
+    assert builder.replayssm_buffer_len is None
+
+
+def test_each_step_and_group_gets_its_own_metadata_object():
+    """GDP looks up each cache group's plan by metadata identity. A new
+    step or a different group must get a distinct object."""
+    builder, other_group = (
+        _create_gdn_builder(num_speculative_tokens=3, use_custom_replayssm_kernels=True)
+        for _ in range(2)
+    )
+    # GDP replay runs without prefix caching.
+    for b in (builder, other_group):
+        b.vllm_config.cache_config.enable_prefix_caching = False
+    batch = BatchSpec(seq_lens=[80, 96], query_lens=[4, 4])
+    draft_tokens = [3, 3]
+    step = _build(builder, batch, draft_tokens)
+    next_step = _build(builder, batch, draft_tokens)
+    common = _common_attn_metadata(other_group, batch)
+    regathered = other_group.update_block_table(
+        step, common.block_table_tensor, common.slot_mapping
+    )
+
+    assert len({id(step), id(next_step), id(regathered)}) == 3
 
 
 def test_cudagraph_capture_batch_stays_decode_only():

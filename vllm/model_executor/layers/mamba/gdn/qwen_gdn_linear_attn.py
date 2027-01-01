@@ -1240,7 +1240,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         def materialize(num_reqs: int) -> None:
             gdn_replayssm_materialize(
                 *tables,
-                *plan,
+                *plan.common_args,
                 num_reqs=num_reqs,
                 state_dtype=state_dtype,
                 ring_dtype=ring_dtype,
@@ -1258,12 +1258,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self, attn_metadata: object, num_reqs: int
     ) -> torch.Tensor:
         assert isinstance(attn_metadata, GDNAttentionMetadata)
-        # Speculative verify rows replay the rings; every other row ran the
-        # prefill kernels, which rewrite the live checkpoint.
-        masks = attn_metadata.spec_sequence_masks_cpu
-        if masks is None:
-            return torch.ones(num_reqs, dtype=torch.bool, device="cpu")
-        return ~masks[:num_reqs]
+        return attn_metadata.replayssm_prefilling_rows(num_reqs, replay_decodes=False)
 
     def _aiter_fused_gdn_decode_unsupported_reason(
         self, vllm_config: VllmConfig

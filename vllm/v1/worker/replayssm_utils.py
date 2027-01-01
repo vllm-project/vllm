@@ -57,12 +57,16 @@ def _store_trackers(
     start,
     committed,
     mask,
+    bank=None,
 ):
     """Write a slot's trackers to every layer of a cache group."""
     for layer in range(first_layer, first_layer + num_layers):
         row = _tracker_row(tracker_ptrs, tracker_slot_strides, layer, slot)
         tl.store(row, start, mask=mask)
         tl.store(row + 1, committed, mask=mask)
+        if bank is not None:
+            tl.store(row + 2, bank, mask=mask)
+            tl.store(row + 3, 0, mask=mask)
 
 
 @triton.jit
@@ -92,6 +96,7 @@ def _reset_new_replayssm_slots_kernel(
     block_table_strides,
     PAD_SLOT_ID: tl.constexpr,
     HAS_IDX_MAPPING: tl.constexpr,
+    BANKED: tl.constexpr = False,
 ) -> None:
     """Reset the trackers of a fresh destination slot in this cache group.
 
@@ -136,10 +141,11 @@ def _reset_new_replayssm_slots_kernel(
         0,
         0,
         valid_dst & ~valid_src,
+        0 if BANKED else None,
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_accepted_tokens"])
 def _postprocess_replayssm_kernel(
     idx_mapping,
     query_metadata,
@@ -167,6 +173,8 @@ def _postprocess_replayssm_kernel(
     HAS_IDX_MAPPING: tl.constexpr,
     MATERIALIZE_PREFIXES: tl.constexpr,
     LIVE_COL_IS_ZERO: tl.constexpr,
+    plan_ring_bank=None,
+    PREFILL_WRITES_PREFIXES: tl.constexpr = False,
 ) -> None:
     """Commit a completed step and prepare an optional prefix snapshot."""
     batch_idx = tl.program_id(0)
@@ -230,6 +238,13 @@ def _postprocess_replayssm_kernel(
     )
     valid_live = valid_live_col & (live_slot != PAD_SLOT_ID)
     wants_materialize = MATERIALIZE_PREFIXES & valid_live & boundary & (dst_col >= 0)
+    if PREFILL_WRITES_PREFIXES:
+        wants_materialize = wants_materialize & ~prefilling
+    if plan_ring_bank is not None:
+        # An in-place fold must include all accepted trailing tokens.
+        wants_materialize = wants_materialize & (
+            (dst_col != live_col) | (computed_after % MAMBA_BLOCK_SIZE == 0)
+        )
     dst_slot = tl.load(
         block_table + batch_idx * block_table_stride_req + dst_col,
         mask=wants_materialize,
@@ -251,7 +266,7 @@ def _postprocess_replayssm_kernel(
                 tl.where(materialize, dst_slot, PAD_SLOT_ID),
             )
     if prefilling:
-        if MATERIALIZE_PREFIXES:
+        if MATERIALIZE_PREFIXES and not PREFILL_WRITES_PREFIXES:
             first_col = computed_before // MAMBA_BLOCK_SIZE
             last_col = tl.maximum(
                 (computed_after + MAMBA_BLOCK_SIZE - 1) // MAMBA_BLOCK_SIZE - 1,
@@ -272,9 +287,11 @@ def _postprocess_replayssm_kernel(
                     0,
                     0,
                     prefill_slot != PAD_SLOT_ID,
+                    0 if plan_ring_bank is not None else None,
                 )
         else:
-            # Mode none has one live column, regardless of the prompt length.
+            # Only the live column needs reset in mode none or with a
+            # mixer that exports its own detached checkpoints.
             _store_trackers(
                 tracker_ptrs,
                 tracker_slot_strides,
@@ -284,6 +301,7 @@ def _postprocess_replayssm_kernel(
                 0,
                 0,
                 valid_live,
+                0 if plan_ring_bank is not None else None,
             )
         if wants_materialize & (live_col != dst_col):
             # Prefill already wrote canonical state; only another slot needs a copy.
@@ -294,7 +312,15 @@ def _postprocess_replayssm_kernel(
         )
         old_start = tl.load(live_row)
         old_committed = tl.load(live_row + 1)
-        checkpointed = old_committed + query_len > LOGICAL_WINDOW
+        if plan_ring_bank is not None:
+            # Each bank has room for a full verification window past the
+            # logical history. Fold only once the old history exceeds it.
+            checkpointed = old_committed > LOGICAL_WINDOW
+            next_bank = tl.load(live_row + 2) ^ checkpointed.to(tl.int32)
+            tl.store(plan_ring_bank + batch_idx, next_bank, mask=writes_plan)
+        else:
+            checkpointed = old_committed + query_len > LOGICAL_WINDOW
+            next_bank = None
         next_start = tl.where(
             checkpointed,
             (old_start + old_committed) % RING_BUFFER_LEN,
@@ -310,6 +336,7 @@ def _postprocess_replayssm_kernel(
             next_start,
             next_committed,
             valid_live,
+            next_bank,
         )
 
         if wants_materialize:
@@ -332,6 +359,7 @@ def _postprocess_replayssm_kernel(
         0,
         0,
         materialize,
+        0 if plan_ring_bank is not None else None,
     )
 
 
@@ -385,6 +413,7 @@ class ReplaySSMModelContext:
     plan_ring_start: torch.Tensor
     plan_flush_count: torch.Tensor
     active_request_indices: torch.Tensor
+    ring_bank: torch.Tensor | None
     max_num_reqs: int
     mamba_block_size: int
     logical_window: int
@@ -403,6 +432,7 @@ class ReplaySSMModelContext:
         mixers = [mixer for group, _, _ in grouped for mixer in group]
         first = mixers[0]
         first_spec = grouped[0][1]
+        banked = first.replayssm_banked
         # Homogeneous groups share cache-hit lookup, logical columns, and replay
         # transitions. The scheduler still assigns each group its own slots.
         assert all(spec == first_spec for _, spec, _ in grouped), (
@@ -412,9 +442,21 @@ class ReplaySSMModelContext:
         assert all(
             [(state.shape[1:], state.dtype) for state in mixer.kv_cache[1:]] == geometry
             and mixer.replayssm_buffer_len == first.replayssm_buffer_len
+            and mixer.replayssm_banked == banked
+            and mixer.replayssm_prefill_writes_prefixes
+            == first.replayssm_prefill_writes_prefixes
             for mixer in mixers
         ), "ReplaySSM trackers require equal materialization geometry"
 
+        for mixer in mixers:
+            trackers = mixer.kv_cache[-1]
+            if (
+                trackers.dtype != torch.int32
+                or trackers.ndim != 2
+                or trackers.shape[1] != (4 if banked else 2)
+                or trackers.stride(1) != 1
+            ):
+                raise ValueError("Invalid ReplaySSM tracker layout")
         device = first.kv_cache[1].device
         block_tables = [table for _, _, table in grouped]
         src_slots = torch.full(
@@ -434,6 +476,9 @@ class ReplaySSMModelContext:
             active_request_indices=torch.full(
                 (max_num_reqs,), -1, dtype=torch.int32, device=device
             ),
+            ring_bank=torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
+            if banked
+            else None,
         )
         # Equal specs mean one layer type, which checks its layers' page layout
         # and supplies the launch.
@@ -471,12 +516,15 @@ class ReplaySSMModelContext:
             plan_ring_start=plan.ring_start,
             plan_flush_count=plan.replay_prefix_len,
             active_request_indices=plan.active_request_indices,
+            ring_bank=plan.ring_bank,
             max_num_reqs=max_num_reqs,
             mamba_block_size=first_spec.block_size,
             logical_window=int(first.replayssm_buffer_len),
-            # Every ReplaySSM layer's state ends with three rings and the ring
-            # trackers; the first ring is [slots, heads, R, dim].
-            ring_buffer_len=first.kv_cache[-4].size(2),
+            # The cursor indexes convolution rows for banked history and
+            # the first history ring for a circular buffer.
+            ring_buffer_len=first.kv_cache[0].size(1)
+            if banked
+            else first.kv_cache[-4].size(2),
             materialize_prefixes=materialize_prefixes,
             materialize=materialize,
         )
@@ -518,6 +566,7 @@ class ReplaySSMModelContext:
             self.block_table_strides,
             PAD_SLOT_ID=NULL_BLOCK_ID,
             HAS_IDX_MAPPING=idx_mapping is not None,
+            BANKED=self.ring_bank is not None,
         )
 
     def postprocess(
@@ -563,6 +612,8 @@ class ReplaySSMModelContext:
             HAS_IDX_MAPPING=idx_mapping is not None,
             MATERIALIZE_PREFIXES=self.materialize_prefixes,
             LIVE_COL_IS_ZERO=live_cols is None,
+            plan_ring_bank=self.ring_bank,
+            PREFILL_WRITES_PREFIXES=self.mixers[0].replayssm_prefill_writes_prefixes,
         )
         if not self.materialize_prefixes:
             return

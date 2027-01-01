@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
+from collections.abc import Sequence
 from typing import Any, cast
 
 import torch
@@ -745,10 +746,41 @@ def _get_mamba_gpu_state_copy_funcs(
                 "ReplaySSM trackers require two canonical states, an optional "
                 "SSM scale page, three ring states and the ring trackers"
             )
+        if layer.replayssm_banked:
+            # The convolution is a complete ring, never a sliding window.
+            # Its materializer publishes the convolution and checkpoint together.
+            return (get_temporal_copy_spec,) * len(spec.shapes)
         # The scale page, the rings and their trackers move with the state
         # between block columns.
         return state_copy_funcs + (get_temporal_copy_spec,) * (4 + scale_pages)
     return state_copy_funcs + (get_temporal_copy_spec,) * scale_pages
+
+
+def _coalesce_replayssm_copies(
+    states: Sequence[torch.Tensor], funcs: MambaStateCopyFuncs
+) -> tuple[Sequence[torch.Tensor], MambaStateCopyFuncs]:
+    """Combine adjacent full-state copies within one layer, excluding page padding."""
+    # A sliding convolution uses a different source offset from the history.
+    start = funcs.index(get_temporal_copy_spec)
+    first = states[start]
+    stride = first.stride(0) * first.element_size()
+    storage = first.untyped_storage().data_ptr()
+    size = 0
+    for state, func in zip(states[start:], funcs[start:], strict=True):
+        if (
+            func is not get_temporal_copy_spec
+            or state.untyped_storage().data_ptr() != storage
+            or state.data_ptr() != first.data_ptr() + size
+            or state.size(0) != first.size(0)
+            or state.stride(0) * state.element_size() != stride
+            or not state[0].is_contiguous()
+        ):
+            return states, funcs
+        size += state[0].nbytes
+    if size > stride or first.stride(-1) != 1:
+        return states, funcs
+    span = first.view(torch.uint8).as_strided((first.size(0), size), (stride, 1))
+    return (*states[:start], span), funcs[: start + 1]
 
 
 @dataclasses.dataclass(slots=True)
@@ -766,10 +798,8 @@ class MambaSpecDecodeGPUContext:
     window with offset-based copies), 0 for temporal states (full block copies).
     """
 
-    # Per-state metadata tensors (shape: [num_states]). Mamba groups may have
-    # different numbers of state types (for example, GDN has two while PLE
-    # short-conv has one).
-    # These are populated from forward_context during the first forward pass
+    # Reserve one descriptor per state. Only the first num_states entries
+    # are used after adjacent ReplaySSM copies are combined at cache binding.
     state_base_addrs: torch.Tensor  # int64: base address of each state tensor
     state_block_strides: torch.Tensor  # int64: bytes per block
     state_elem_sizes: torch.Tensor  # int32: element size in bytes
@@ -972,7 +1002,7 @@ class MambaSpecDecodeGPUContext:
                 state_copy_funcs = _get_mamba_gpu_state_copy_funcs(
                     mamba_spec, attention, mamba_state_copy_funcs
                 )
-                kv_caches: list[torch.Tensor] = attention.kv_cache
+                kv_caches: Sequence[torch.Tensor] = attention.kv_cache
                 uses_replayssm_trackers = (
                     isinstance(attention, MambaBase)
                     and attention.use_replayssm_trackers
@@ -990,6 +1020,9 @@ class MambaSpecDecodeGPUContext:
                             "ReplaySSM trackers require all bound cache states"
                         )
                     mixers.append(attention)
+                    kv_caches, state_copy_funcs = _coalesce_replayssm_copies(
+                        kv_caches, state_copy_funcs
+                    )
                 if len(kv_caches) < len(state_copy_funcs):
                     raise ValueError(
                         f"Expected at least {len(state_copy_funcs)} Mamba state "
@@ -1086,7 +1119,7 @@ class MambaSpecDecodeGPUContext:
                     )
                 )
 
-        assert idx == self.num_states
+        self.num_states = idx
         if replayssm_groups and has_baseline_temporal_state:
             raise ValueError(
                 "ReplaySSM trackers cannot mix with Mamba layers that keep a "

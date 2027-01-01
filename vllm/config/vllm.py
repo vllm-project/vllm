@@ -723,15 +723,26 @@ class VllmConfig:
         return (
             self.cache_config.use_replayssm
             and self.mamba_config.backend == MambaBackendEnum.FLASHINFER
+            # Only Mamba-2 uses the standard FlashInfer warmup and layout.
+            and not self.use_custom_replayssm_kernels
         )
 
     @property
     def use_replayssm_trackers(self) -> bool:
-        """Mamba2 ReplaySSM whose rings follow the runner-committed trackers."""
+        """ReplaySSM layers with worker-committed ring trackers."""
         return (
             self.cache_config.use_replayssm
             and not self.cache_config.use_kda_recoverssm
             and (self.use_flashinfer_replayssm or self.num_speculative_tokens > 0)
+        )
+
+    @property
+    def use_custom_replayssm_kernels(self) -> bool:
+        """Whether this model supplies a custom ReplaySSM decode kernel."""
+        return (
+            self.cache_config.use_replayssm
+            and self.model_config is not None
+            and self.model_config.has_custom_replayssm_kernels
         )
 
     @property
@@ -4297,8 +4308,12 @@ class VllmConfig:
                 "--use-replayssm is not supported for architecture "
                 f"{self.model_config.architecture!r}"
             )
+        # A model-owned backend validates its own kernels and ring geometry.
+        # Connector checks below apply to every replay backend.
+        builtin = not self.use_custom_replayssm_kernels
         if (
-            self.mamba_config.backend == MambaBackendEnum.FLASHINFER
+            builtin
+            and self.mamba_config.backend == MambaBackendEnum.FLASHINFER
             and self.cache_config.replayssm_buffer_len > 16
         ):
             raise ValueError(
@@ -4317,14 +4332,14 @@ class VllmConfig:
                 )
             if self.mamba_config.backend != MambaBackendEnum.TRITON:
                 raise ValueError("RecoverSSM requires --mamba-backend triton")
-        elif self.mamba_config.backend not in (
+        elif builtin and self.mamba_config.backend not in (
             MambaBackendEnum.TRITON,
             MambaBackendEnum.FLASHINFER,
         ):
             raise ValueError(
                 "--use-replayssm requires --mamba-backend triton or flashinfer"
             )
-        elif (
+        elif builtin and (
             self.mamba_config.backend == MambaBackendEnum.FLASHINFER
             or use_mamba_replayssm_spec
         ):
