@@ -260,7 +260,7 @@ impl SamplingParams {
 pub struct TextRequest {
     /// Stable caller-supplied request ID.
     pub request_id: String,
-    /// Prompt text or prompt token IDs for this request.
+    /// Prompt text, token IDs, or precomputed embeddings.
     pub prompt: Prompt,
     /// Multimodal inputs prepared by a higher-level frontend. Raw text
     /// requests keep this empty; multimodal chat uses it with pre-tokenized

@@ -23,7 +23,7 @@ pub(crate) fn to_grpc_request(
 ) -> Result<pb::GenerateRequest, LlmError> {
     let GeneratePrompt::TokenIds(ids) = request.prompt else {
         return Err(LlmError::Unsupported {
-            field: "prompt embeddings",
+            field: "prompt_embeds",
         });
     };
     let sampling_params = request.sampling_params;
@@ -286,7 +286,7 @@ mod tests {
         assert!(matches!(
             to_grpc_request(Uuid::nil(), request),
             Err(LlmError::Unsupported {
-                field: "prompt embeddings"
+                field: "prompt_embeds"
             })
         ));
     }
