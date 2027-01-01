@@ -299,3 +299,38 @@ def test_instance_built_before_decoration_keeps_plain_call():
 
     torch.testing.assert_close(trainer_model(x), expected)
     assert len(calls) == 2
+
+
+def test_support_torch_compile_forwards_prefix_to_wrapper():
+    @support_torch_compile
+    class NonEncoderModel(nn.Module):
+        def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+            super().__init__()
+            self.linear = nn.Linear(MLP_SIZE, MLP_SIZE)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.linear(x)
+
+    @support_torch_compile(is_encoder=True)
+    class EncoderModel(nn.Module):
+        def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+            super().__init__()
+            self.linear = nn.Linear(MLP_SIZE, MLP_SIZE)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.linear(x)
+
+    vllm_config = VllmConfig(
+        compilation_config=CompilationConfig(mode=CompilationMode.VLLM_COMPILE),
+    )
+
+    with set_current_vllm_config(vllm_config):
+        prefixed = NonEncoderModel(vllm_config=vllm_config, prefix="language_model")
+        unprefixed = NonEncoderModel(vllm_config=vllm_config)
+        encoder = EncoderModel(vllm_config=vllm_config, prefix="vision_tower")
+
+    assert prefixed._compile_prefix == "language_model"
+    assert prefixed._compile_tag == "language_model"
+    assert unprefixed._compile_prefix == ""
+    assert encoder._compile_prefix == "EncoderModel"
+    assert encoder._compile_tag == "EncoderModel"
