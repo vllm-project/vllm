@@ -5,14 +5,12 @@ use serde::{Deserialize, Serialize};
 // The parts of `SchedulerStats` that only metrics read are defined next to
 // the metric families they feed.
 pub use vllm_metrics::{
-    BaseCacheStats, CachedTokensBySource, CudagraphStats, DebugPerfStats, Hf3fsStats,
-    HiSparseStats, KvCacheEvictionEvent, KvConnectorStats, KvFetchReqsByStage, MooncakeRecord,
-    MooncakeStats, MooncakeTransferStats, MultiConnectorStats, NixlStats, OffloadingSample,
-    OffloadingStats, PerfStats, PrefixCacheStats, SimpleCpuOffloadData, SimpleCpuOffloadStats,
-    SpecDecodingStats, UmbpOperationCounts, UmbpStats,
+    BaseCacheStats, CachedTokensBySource, CudagraphStats, DebugPerfStats, EcConnectorStats,
+    EcCpuSample, EcCpuStats, Hf3fsStats, HiSparseStats, KvCacheEvictionEvent, KvConnectorStats,
+    KvFetchReqsByStage, MooncakeRecord, MooncakeStats, MooncakeTransferStats, MultiConnectorStats,
+    NixlStats, OffloadingSample, OffloadingStats, PerfStats, PrefixCacheStats,
+    SimpleCpuOffloadData, SimpleCpuOffloadStats, SpecDecodingStats, UmbpOperationCounts, UmbpStats,
 };
-
-use super::OpaqueValue;
 
 /// Breakdown of a scheduled prefill computation.
 ///
@@ -120,10 +118,9 @@ pub struct SchedulerStats {
     pub spec_decoding_stats: Option<SpecDecodingStats>,
     /// Connector-specific KV transfer stats.
     pub kv_connector_stats: Option<KvConnectorStats>,
-    /// Connector-specific encoder cache transfer stats, passed through as the
-    /// engine's connector reports them.
+    /// Connector-specific encoder cache transfer stats.
     #[serde(default)]
-    pub ec_connector_stats: Option<OpaqueValue>,
+    pub ec_connector_stats: Option<EcConnectorStats>,
     /// Iterations to report, with `--enable-logging-iteration-details`: timed on
     /// the GPU by the output worker, or untimed from EngineCore.
     #[serde(default)]
