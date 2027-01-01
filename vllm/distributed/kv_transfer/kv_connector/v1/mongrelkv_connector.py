@@ -1653,6 +1653,7 @@ class _BoundedReadBufferPool:
 DEFAULT_ASYNC_CAPTURE_WORKERS: int = 2
 MAX_ASYNC_CAPTURE_WORKERS: int = 16
 DEFAULT_ASYNC_CAPTURE_MAX_INFLIGHT_BYTES: int = 512 * 1024 * 1024
+LONG_CONTEXT_ASYNC_CAPTURE_MAX_INFLIGHT_BYTES: int = 2 * 1024 * 1024 * 1024
 DEFAULT_ASYNC_CAPTURE_MAX_INFLIGHT_TASKS: int = 16
 
 
@@ -1714,6 +1715,11 @@ class MongrelKVConnectorConfig:
             LONG_CONTEXT_STAGING_SLAB_MAX_BYTES
             if long_context
             else DEFAULT_STAGING_SLAB_MAX_BYTES
+        )
+        default_async_inflight = (
+            LONG_CONTEXT_ASYNC_CAPTURE_MAX_INFLIGHT_BYTES
+            if long_context
+            else DEFAULT_ASYNC_CAPTURE_MAX_INFLIGHT_BYTES
         )
         max_page_bytes = _parse_bounded_byte_limit(
             extra,
@@ -1784,7 +1790,7 @@ class MongrelKVConnectorConfig:
             async_capture_max_inflight_bytes=_parse_pos_int_extra(
                 extra,
                 "async_capture_max_inflight_bytes",
-                DEFAULT_ASYNC_CAPTURE_MAX_INFLIGHT_BYTES,
+                default_async_inflight,
             ),
             async_capture_max_inflight_tasks=_parse_pos_int_extra(
                 extra,

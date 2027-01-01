@@ -13464,6 +13464,9 @@ def test_worker_hydrated_cache_2gib_default_and_lru_stats():
     cfg = MongrelKVConnectorConfig.from_extra_config({})
     assert cfg.worker_hydrated_cache_max_bytes == 2 * 1024 * 1024 * 1024
     assert cfg.worker_hydrated_cache_max_entries == 16
+    assert cfg.async_capture_max_inflight_bytes == 512 * 1024 * 1024
+    cfg_lc = MongrelKVConnectorConfig.from_extra_config({"long_context": True})
+    assert cfg_lc.async_capture_max_inflight_bytes == 2 * 1024 * 1024 * 1024
 
     cache: _BoundedLruCache[str, str] = _BoundedLruCache(max_entries=2, max_bytes=100)
     assert cache.get("a") is None
