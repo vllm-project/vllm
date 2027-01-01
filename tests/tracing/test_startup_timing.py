@@ -3,9 +3,21 @@
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 
-from vllm.tracing import instrument, startup_timing
+import pytest
+
+from tests.tracing.conftest import FAKE_TRACE_SERVER_ADDRESS, FakeTraceService
+from vllm.tracing import init_tracer, instrument, startup_timing
 from vllm.triton_utils import triton
+
+
+@pytest.fixture
+def unsampled_parent(monkeypatch):
+    """Keep timing-only tests untraced even with a process-wide tracer provider."""
+    monkeypatch.setenv(
+        "traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+    )
 
 
 def _flashinfer_build(seconds: float, pid: int | None = None, at: float | None = None):
@@ -20,7 +32,94 @@ def _flashinfer_build(seconds: float, pid: int | None = None, at: float | None =
         f.write(json.dumps(record) + "\n")
 
 
-def test_dump_reports_flashinfer_builds_and_open_phases(tmp_path, monkeypatch):
+def test_startup_spans_with_late_builds(monkeypatch, trace_service: FakeTraceService):
+    """A build read at dump belongs to the innermost span at build time."""
+    monkeypatch.delenv("VLLM_STARTUP_TIMING_DIR", raising=False)
+    monkeypatch.delenv("FLASHINFER_JIT_BUILD_LOG", raising=False)
+    init_tracer("test.startup", FAKE_TRACE_SERVER_ADDRESS)
+
+    @instrument(span_name="Compile graph", record_exception=False)
+    def compile_graph():
+        _flashinfer_build(1.0)
+        raise RuntimeError("retry compilation")
+
+    @instrument(span_name="Worker init")
+    def worker():
+        startup_timing.start(rank=3)
+        with startup_timing.phase("torch.compile"):
+            with pytest.raises(RuntimeError, match="retry compilation"):
+                compile_graph()
+            build_end = time.time()
+        _flashinfer_build(2.0, pid=os.getpid() + 1, at=build_end)
+        return startup_timing.dump()
+
+    data = worker()
+    assert data is not None
+    assert "FLASHINFER_JIT_BUILD_LOG" not in os.environ
+    assert not os.path.exists(data["flashinfer_log"])
+    assert trace_service.wait_for_spans(count=3)
+    spans = trace_service.get_all_spans()
+    assert len(spans) == 3
+    by_name = {s["name"]: s for s in spans}
+    worker_span = by_name["Worker init"]
+    compile_span = by_name["torch.compile"]
+    graph_span = by_name["Compile graph"]
+    assert graph_span["parent_span_id"] == compile_span["span_id"]
+    assert compile_span["parent_span_id"] == worker_span["span_id"]
+    assert not worker_span["events"]
+    for span in spans:
+        assert span["attributes"]["vllm.worker.rank"] == 3
+        assert span["attributes"]["vllm.startup.flashinfer_jit.seconds"] > 0
+    for span, event in zip((graph_span, compile_span), data["events"], strict=True):
+        assert span["events"] == [
+            {
+                "name": "flashinfer_jit",
+                "attributes": {
+                    "vllm.kernel.name": "fmha",
+                    "vllm.kernel.duration_seconds": event["seconds"],
+                },
+                "time_unix_nano": int(event["end"] * 1e9),
+            }
+        ]
+    assert graph_span["end_time_unix_nano"] <= compile_span["end_time_unix_nano"]
+
+
+def test_triton_events_from_compile_thread(tmp_path, monkeypatch, trace_service):
+    """Compiler threads have no current span. Attribute their work by time."""
+    monkeypatch.setenv("VLLM_STARTUP_TIMING_DIR", str(tmp_path))
+    init_tracer("test.startup", FAKE_TRACE_SERVER_ADDRESS)
+
+    def kernel():
+        times = triton.knobs.CompileTimes(
+            ir_initialization=1_000, lowering_stages=[], store_results=0
+        )
+        for hit in (False, True):
+            triton.knobs.compilation.listener(
+                src=None, metadata={"name": "kernel"}, times=times, cache_hit=hit
+            )
+        triton.knobs.autotuning.listener(fn=kernel, duration=0.01, cache_hit=False)
+
+    startup_timing.start(rank=1)
+    with ThreadPoolExecutor(1) as pool, startup_timing.phase("JIT warmup"):
+        pool.submit(kernel).result()
+        startup_timing.dump()
+
+    assert trace_service.wait_for_spans()
+    (span,) = trace_service.get_all_spans()
+    assert span["name"] == "JIT warmup"
+    kinds = ["triton_compile", "triton_cache_load", "triton_autotune"]
+    assert [e["name"] for e in span["events"]] == kinds
+    metrics = startup_timing.summarize(tmp_path)
+    for kind in kinds:
+        assert (
+            span["attributes"][f"vllm.startup.{kind}.seconds"]
+            == metrics[f"JIT warmup [{kind}]"]
+        )
+
+
+def test_dump_reports_flashinfer_builds_and_open_phases(
+    tmp_path, monkeypatch, unsampled_parent
+):
     """Builds from this process and FlashInfer's compile subprocesses are
     reported; older records and malformed lines are not. A phase still open at
     `dump` is reported, the build log variable is removed, and a second `dump`
@@ -50,14 +149,14 @@ def test_dump_reports_flashinfer_builds_and_open_phases(tmp_path, monkeypatch):
     assert len(list(tmp_path.glob("*-rank0.json"))) == 1
 
 
-def test_default_recording_leaves_flashinfer_unset(monkeypatch):
-    """Without a timing directory, vLLM leaves FlashInfer's build log unset and
-    the summary says so. `start` discards a recording that was not dumped."""
+def test_default_recording_leaves_flashinfer_unset(monkeypatch, unsampled_parent):
+    """An untraced worker leaves FlashInfer's build log unset without a timing
+    directory. `start` discards a recording that was not dumped."""
     monkeypatch.delenv("VLLM_STARTUP_TIMING_DIR", raising=False)
     monkeypatch.delenv("FLASHINFER_JIT_BUILD_LOG", raising=False)
-    startup_timing.start(rank=0)
     with startup_timing.phase("Load model"):
-        pass
+        startup_timing.start(rank=0)
+        assert "FLASHINFER_JIT_BUILD_LOG" not in os.environ
     startup_timing.start(rank=0)
     with startup_timing.phase("torch.compile"):
         pass

@@ -78,6 +78,16 @@ class FakeTraceService(TraceServiceServicer):
                                 {
                                     "name": span.name,
                                     "attributes": decode_attributes(span.attributes),
+                                    "events": [
+                                        {
+                                            "name": event.name,
+                                            "attributes": decode_attributes(
+                                                event.attributes
+                                            ),
+                                            "time_unix_nano": event.time_unix_nano,
+                                        }
+                                        for event in span.events
+                                    ],
                                     "trace_id": span.trace_id.hex(),
                                     "span_id": span.span_id.hex(),
                                     "parent_span_id": span.parent_span_id.hex()

@@ -51,19 +51,21 @@ def test_traces(
             outputs = llm.generate(prompts, sampling_params=sampling_params)
             print(f"test_traces outputs is : {outputs}")
 
-            # Wait for the "llm_request" span to be exported.
-            # The BatchSpanProcessor batches spans and exports them periodically,
-            # so we need to wait specifically for the llm_request span to appear.
+            # Worker startup and request spans are batched in different processes.
             timeout = 15
             deadline = time.time() + timeout
             llm_request_spans = []
+            load_spans = []
             while time.time() < deadline:
                 all_spans = trace_service.get_all_spans()
                 llm_request_spans = [s for s in all_spans if s["name"] == "llm_request"]
-                if llm_request_spans:
+                load_spans = [s for s in all_spans if s["name"] == "Load model"]
+                if llm_request_spans and load_spans:
                     break
                 time.sleep(0.5)
 
+            assert len(load_spans) == 1
+            assert load_spans[0]["attributes"]["vllm.worker.rank"] == 0
             assert len(llm_request_spans) == 1, (
                 f"Expected exactly 1 'llm_request' span, but got "
                 f"{len(llm_request_spans)}. "

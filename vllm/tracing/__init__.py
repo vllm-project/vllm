@@ -3,6 +3,7 @@
 
 import functools
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any, TypeAlias
 
 # Import the implementation details
@@ -12,9 +13,9 @@ from .otel import (
     extract_trace_context,
     init_otel_tracer,
     init_otel_worker_tracer,
-    instrument_otel,
     is_otel_available,
     manual_instrument_otel,
+    otel_function_span,
     otel_import_error_traceback,
 )
 from .utils import (
@@ -58,7 +59,7 @@ _REGISTERED_TRACING_BACKENDS: dict[
         is_otel_available,
         init_otel_tracer,
         init_otel_worker_tracer,
-        instrument_otel,
+        otel_function_span,
         manual_instrument_otel,
     ),
 }
@@ -105,15 +106,16 @@ def instrument(
         )
 
     # Dispatch to OTel (and potentially others later)
-    is_available, _, _, otel_instrument, _ = _REGISTERED_TRACING_BACKENDS["otel"]
+    is_available, _, _, function_span, _ = _REGISTERED_TRACING_BACKENDS["otel"]
+    start_span = nullcontext
     if is_available():
-        obj = otel_instrument(
+        start_span = function_span(
             func=obj,
             span_name=span_name,
             attributes=attributes,
             record_exception=record_exception,
         )
-    return startup_timing.wrap(obj, span_name)
+    return startup_timing.wrap(obj, span_name, start_span)
 
 
 def instrument_manual(
