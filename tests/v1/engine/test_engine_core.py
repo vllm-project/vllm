@@ -1055,6 +1055,7 @@ def _checkpoint_engine_core_proc() -> tuple[EngineCoreProc, MagicMock, MagicMock
     core.model_executor = executor
     core.vllm_config = MagicMock(kv_transfer_config=None)
     core.vllm_config.model_config.enable_sleep_mode = True
+    core.vllm_config.model_config.enable_nccl_comm_suspend = False
     core.vllm_config.aux_output_config.enabled = False
     core._reset_caches = MagicMock()  # type: ignore[method-assign]
     core.reject_new_requests = False
@@ -1153,11 +1154,15 @@ def test_checkpoint_prepare_refuses_unsupported_kv_connector():
     scheduler.set_pause_state.assert_not_called()
 
 
-def test_checkpoint_prepare_release_weights_then_restore_run_in_order():
+@pytest.mark.parametrize("enable_nccl_comm_suspend", [False, True])
+def test_checkpoint_prepare_release_weights_then_restore_run_in_order(
+    enable_nccl_comm_suspend: bool,
+):
     """Weight-releasing prepare resets caches and sleeps at level 2 before
     stopping communicators; restore reloads weights before waking KV cache and
     resuming scheduling, and a subsequent KV-only cycle switches back cleanly."""
     core, scheduler, executor = _checkpoint_engine_core_proc()
+    core.vllm_config.model_config.enable_nccl_comm_suspend = enable_nccl_comm_suspend
     events: list[object] = []
 
     def record_rpc(method, timeout=None, args=(), kwargs=None):
@@ -1165,7 +1170,13 @@ def test_checkpoint_prepare_release_weights_then_restore_run_in_order():
         return [False] if method == "has_incomplete_weight_update" else None
 
     executor.collective_rpc.side_effect = record_rpc
-    executor.sleep.side_effect = lambda lvl: events.append(("sleep", lvl))
+    if enable_nccl_comm_suspend:
+        executor.sleep.side_effect = lambda lvl, *, suspend_comms=True: events.append(
+            ("sleep", lvl, suspend_comms)
+        )
+    else:
+        # Strict single-arg lambda pins compatibility with custom executors.
+        executor.sleep.side_effect = lambda lvl: events.append(("sleep", lvl, True))
     executor.discard.side_effect = lambda tags: events.append(("discard", tags))
     executor.wake_up.side_effect = lambda tags: events.append(("wake_up", tags))
     core._reset_caches = MagicMock(  # type: ignore[method-assign]
@@ -1182,7 +1193,7 @@ def test_checkpoint_prepare_release_weights_then_restore_run_in_order():
         ("pause", PauseState.PAUSED_NEW),
         ("rpc", "synchronize_device"),
         "reset_caches",
-        ("sleep", 2),
+        ("sleep", 2, not enable_nccl_comm_suspend),
         ("rpc", "checkpoint_prepare"),
         ("rpc", "synchronize_device"),
     ]

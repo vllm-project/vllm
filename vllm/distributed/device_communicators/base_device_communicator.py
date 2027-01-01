@@ -270,11 +270,37 @@ class DeviceCommunicatorBase:
     def checkpoint_restore(self) -> None:
         """Restore communicator state after checkpoint (default: no-op)."""
 
+    def _suspend_workspaces(self) -> None:
+        """Release reclaimable auxiliary workspaces for sleep (default: no-op)."""
+
+    def _resume_workspaces(self) -> None:
+        """Restore auxiliary workspaces released by `_suspend_workspaces`."""
+
+    def _suspend_comm(self) -> None:
+        """Release reclaimable communicator memory without workspaces."""
+
+    def _resume_comm(self) -> None:
+        """Restore communicator memory released by `_suspend_comm`."""
+
     def suspend(self) -> None:
-        """Release reclaimable communicator memory (default: no-op)."""
+        """Release reclaimable communicator memory (default: no-op).
+
+        Subclasses that split auxiliary workspace and communicator teardown
+        (or subclass `CudaCommunicator`) should override `_suspend_workspaces`
+        and `_suspend_comm` so `parallel_state` can run two-pass global LIFO
+        teardown across parallel groups.
+        """
+        self._suspend_workspaces()
+        self._suspend_comm()
 
     def resume(self) -> None:
-        """Restore memory released by `suspend` (default: no-op)."""
+        """Restore memory released by `suspend` (default: no-op).
+
+        Subclasses using the two-pass split hooks should override
+        `_resume_comm` and `_resume_workspaces`.
+        """
+        self._resume_comm()
+        self._resume_workspaces()
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         if dim < 0:
@@ -536,6 +562,10 @@ class FTOnlyCommunicator(DeviceCommunicatorBase):
         {
             "checkpoint_prepare",
             "checkpoint_restore",
+            "_suspend_workspaces",
+            "_resume_workspaces",
+            "_suspend_comm",
+            "_resume_comm",
             "suspend",
             "resume",
             "retire_device_collectives",

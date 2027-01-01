@@ -237,11 +237,16 @@ class CUDACheckpointExecutor(MultiprocExecutor):
             callback()
 
     @_serialized
-    def sleep(self, level=1):
+    def sleep(self, level=1, *, suspend_comms: bool = True):
         if self.is_failed:
             raise RuntimeError("CUDA checkpoint executor failed")
         if level != 1:
             raise ValueError("CUDA checkpoint currently supports sleep level 1 only")
+        if not suspend_comms:
+            raise ValueError(
+                "CUDA checkpoint does not support sleeping without "
+                "suspending communicators"
+            )
         if self._checkpoint_active:
             return
         # Match the parent's no-op after KV-first partial wake: weights are
@@ -256,11 +261,16 @@ class CUDACheckpointExecutor(MultiprocExecutor):
                 self.collective_rpc(
                     _validate_nccl_checkpoint, args=(False,), timeout=30
                 )
-            super().sleep(level)
-            if self._use_nccl_suspend:
-                self.collective_rpc(_validate_nccl_checkpoint, args=(True,), timeout=30)
+            super().sleep(
+                level,
+                suspend_comms=not (
+                    self._checkpoint_flashinfer and self._use_nccl_suspend
+                ),
+            )
             if self._checkpoint_flashinfer:
                 self.collective_rpc("checkpoint_prepare", timeout=120)
+            if self._use_nccl_suspend:
+                self.collective_rpc(_validate_nccl_checkpoint, args=(True,), timeout=30)
             self._checkpoint.suspend([w.proc.pid for w in self.workers])
             self._checkpoint_active = True
         except Exception:
