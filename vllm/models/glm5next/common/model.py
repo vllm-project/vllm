@@ -234,9 +234,32 @@ class Glm5NextMLP(nn.Module):
         else:
             self.act_fn = SiluAndMul()
 
+        self.fused_gate_up_min_tokens = None
+        if current_platform.is_cuda() and isinstance(quant_config, Fp8Config):
+            from vllm.models.glm5next.nvidia.ops.fp8_gate_up import (
+                fused_gate_up_min_tokens,
+            )
+
+            self.round_silu = SiluAndMulWithClamp.enabled()
+            self.fused_gate_up_min_tokens = fused_gate_up_min_tokens(
+                self.gate_up_proj, swiglu_limit, self.round_silu
+            )
+
     def forward(self, x):
-        gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        if (
+            self.fused_gate_up_min_tokens is not None
+            and isinstance(x, torch.Tensor)
+            and x.ndim == 2
+            and x.dtype == torch.bfloat16
+            and x.shape[0] >= self.fused_gate_up_min_tokens
+            and x.is_contiguous()
+        ):
+            from vllm.models.glm5next.nvidia.ops.fp8_gate_up import fused_gate_up
+
+            x = fused_gate_up(x, self.gate_up_proj, self.round_silu)
+        else:
+            gate_up, _ = self.gate_up_proj(x)
+            x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
 

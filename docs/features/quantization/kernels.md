@@ -6,6 +6,15 @@ linear layers: the backends that provide kernels and how to select one. MoE
 expert layers are selected separately with `--moe-backend`; see
 [Fused MoE Kernel Features](../../design/moe_kernel_features.md).
 
+On Hopper, GLM-5.3-Flash can fuse its dense gate and up projections with
+clamped SwiGLU when using block-FP8 weights with 128 × 128 scales and a
+DeepGEMM-compatible linear backend. The minimum local token count is 512,
+1,024, 2,048, or 4,096 for a local intermediate width of 12,288, 6,144,
+3,072, or 1,536 respectively. Width counts one projection after sharding.
+At width 1,536 with the CUDA `silu_and_mul_with_clamp` custom op enabled,
+the minimum is 8,192 tokens. Smaller batches, other widths, LoRA, and
+batch-invariant inference keep the separate operations.
+
 The tables are generated at docs build time by
 `docs/mkdocs/gen_files/generate_quantization_tables.py` from the kernel
 registries in `vllm/model_executor/kernels/linear/__init__.py` and the
