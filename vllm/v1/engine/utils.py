@@ -259,6 +259,20 @@ def _exited_cleanly(proc: BaseProcess) -> bool:
     return info is not None and info.si_code == os.CLD_EXITED and info.si_status == 0
 
 
+def _finalize_engine_procs(
+    procs: list[BaseProcess],
+    manager_stopped: threading.Event,
+) -> None:
+    """Mark the process manager stopped before terminating processes.
+
+    Used as the `weakref.finalize` callback for `CoreEngineProcManager` so
+    `manager_stopped` is set before SIGTERM is sent, without holding a strong
+    reference back to the manager instance.
+    """
+    manager_stopped.set()
+    shutdown(procs)
+
+
 class CoreEngineProcManager:
     """Utility class to handle creation, readiness, and shutdown
     of background processes used by the AsyncLLM and LLMEngine.
@@ -312,10 +326,12 @@ class CoreEngineProcManager:
                 )
             )
 
-        self._finalizer = weakref.finalize(self, shutdown, self.processes)
         self.manager_stopped = threading.Event()
         self.failed_proc_name: str | None = None
         self._coord_store: object | None = None
+        self._finalizer = weakref.finalize(
+            self, _finalize_engine_procs, self.processes, self.manager_stopped
+        )
 
         # All ranks share this config object: capture the user-provided
         # --device-ids list before the per-rank shard overwrites it. Mutating
@@ -373,22 +389,30 @@ class CoreEngineProcManager:
                 )
             shutdown(self.processes, timeout=process_timeout)
 
-    def monitor_engine_liveness(self) -> None:
-        """Monitor engine core process liveness."""
+    def monitor_engine_liveness(self) -> bool:
+        """Monitor engine core process liveness.
+
+        Returns True if monitoring ended because shutdown was requested,
+        or False if an engine core process exited unexpectedly.
+        """
         sentinel_to_proc = {proc.sentinel: proc for proc in self.processes}
         sentinels = set(sentinel_to_proc.keys())
+        unexpected_exit = False
 
         while sentinels and not self.manager_stopped.is_set():
             died_sentinels = connection.wait(sentinels, timeout=1)
 
             for sentinel in died_sentinels:
                 proc = sentinel_to_proc.pop(cast(int, sentinel))
-                if not self.manager_stopped.is_set() and not _exited_cleanly(proc):
-                    self.failed_proc_name = proc.name
+                if not self.manager_stopped.is_set():
+                    unexpected_exit = True
+                    if not _exited_cleanly(proc):
+                        self.failed_proc_name = proc.name
             if died_sentinels:
                 break
 
         self.shutdown()
+        return not unexpected_exit
 
     def sentinels(self) -> list:
         return [proc.sentinel for proc in self.processes]
@@ -1098,9 +1122,15 @@ class CoreEngineActorManager:
     def get_run_refs(self):
         return self.run_refs
 
-    def monitor_engine_liveness(self) -> None:
+    def monitor_engine_liveness(self) -> bool:
+        """Monitor engine core actor liveness.
+
+        Returns True if monitoring ended because shutdown was requested
+        (or no actors remain), or False if an actor failed unexpectedly.
+        """
         import ray
 
+        unexpected_failure = False
         while not self.manager_stopped.is_set():
             actor_run_refs = list(self.get_run_refs())
             if not actor_run_refs:
@@ -1110,7 +1140,6 @@ class CoreEngineActorManager:
                 )
                 break
             actor_done_refs, _ = ray.wait(actor_run_refs, timeout=5)
-            unexpected_failure = False
             for actor_ref in actor_done_refs:
                 if self.manager_stopped.is_set():
                     break
@@ -1120,13 +1149,15 @@ class CoreEngineActorManager:
                 try:
                     ray.get(actor_ref)
                 except ray.exceptions.RayActorError:
-                    self.failed_proc_name = f"Actor {actor_ref}"
-                    unexpected_failure = True
+                    if not self.manager_stopped.is_set():
+                        self.failed_proc_name = f"Actor {actor_ref}"
+                        unexpected_failure = True
 
             if unexpected_failure:
                 break
 
         self.shutdown()
+        return not unexpected_failure
 
     def shutdown(self, timeout: float | None = None) -> None:
         import ray
