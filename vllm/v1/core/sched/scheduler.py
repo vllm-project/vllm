@@ -1189,6 +1189,7 @@ class Scheduler(SchedulerInterface):
                 self._reorder_waiting_by_cached_prefix()
 
             step_skipped_waiting: deque[Request] = deque()
+            step_demoted_preempted: deque[Request] = deque()
             step_skipped_kv_holding: deque[Request] = deque()
             step_skipped_async_kv: deque[Request] = deque()
             # Async loads started this step: newer than any block-holder.
@@ -1499,11 +1500,19 @@ class Scheduler(SchedulerInterface):
                     continue
 
                 if loads_only and not load_kv_async:
-                    # Needs a running slot while none is free. It waits at the
-                    # head of its queue; others may admit.
+                    # Needs a running slot while none is free.
                     if request_queue is not self.async_kv_waiting:
                         break
-                    take_async_kv = False
+                    # Confirmed local execution (no async KV load): move it back
+                    # to `waiting` so healthy async loads behind it are not
+                    # head-of-line blocked under loads_only. Preempted requests
+                    # keep front-of-queue priority under FCFS; fresh ones append.
+                    self.deferred_waiting.discard(request)
+                    popped = request_queue.pop_request()
+                    if popped.num_preemptions > 0:
+                        step_demoted_preempted.appendleft(popped)
+                    else:
+                        self.waiting.add_request(popped)
                     continue
 
                 if load_kv_async:
@@ -1880,6 +1889,8 @@ class Scheduler(SchedulerInterface):
                 self.kv_holding_waiting.prepend_requests(step_skipped_kv_holding)
             for request in step_started_kv_loads:
                 self.kv_holding_waiting.add_request(request)
+            if step_demoted_preempted:
+                self.waiting.prepend_requests(step_demoted_preempted)
             if step_skipped_waiting:
                 self.waiting.prepend_requests(step_skipped_waiting)
             if step_skipped_async_kv:
