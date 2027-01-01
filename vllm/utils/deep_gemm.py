@@ -43,7 +43,11 @@ _DEEPGEMM_BLACKWELL_EXCLUDED_MODEL_TYPES: dict[str, tuple[int, ...]] = {
 def get_paged_mqa_page_sizes() -> tuple[int, ...]:
     """KV page sizes (in cache entries) the paged-MQA logits kernels take (only
     64 on SM120); larger storage blocks are split into one of these."""
-    return (64,) if current_platform.is_device_capability_family(120) else (32, 64)
+    # gfx1201 also reports capability (12, 0).
+    is_sm120 = (
+        current_platform.is_cuda() and current_platform.is_device_capability_family(120)
+    )
+    return (64,) if is_sm120 else (32, 64)
 
 
 def should_auto_disable_deep_gemm(model_type: str | None) -> bool:
@@ -103,6 +107,7 @@ class DeepGemmQuantScaleFMT(Enum):
             cls.UE8M0
             if (
                 current_platform.is_device_capability_family(100)
+                or current_platform.is_device_capability_family(110)
                 or current_platform.is_device_capability_family(120)
             )
             else cls.FLOAT32_CEIL_UE8M0
@@ -271,6 +276,13 @@ def _import_deep_gemm():
 
     Returns `None` when neither source is usable.
     """
+    # Set up deep_gemm cache path
+    DEEP_GEMM_JIT_CACHE_ENV_NAME = "DG_JIT_CACHE_DIR"
+    if not os.environ.get(DEEP_GEMM_JIT_CACHE_ENV_NAME, None):
+        os.environ[DEEP_GEMM_JIT_CACHE_ENV_NAME] = os.path.join(
+            envs.VLLM_CACHE_ROOT, "deep_gemm"
+        )
+
     # 1. Try the external (pip-installed) package first.
     try:
         module = importlib.import_module("deep_gemm")
@@ -369,13 +381,6 @@ def _lazy_init() -> None:
 
     if not has_deep_gemm():
         return
-
-    # Set up deep_gemm cache path
-    DEEP_GEMM_JIT_CACHE_ENV_NAME = "DG_JIT_CACHE_DIR"
-    if not os.environ.get(DEEP_GEMM_JIT_CACHE_ENV_NAME, None):
-        os.environ[DEEP_GEMM_JIT_CACHE_ENV_NAME] = os.path.join(
-            envs.VLLM_CACHE_ROOT, "deep_gemm"
-        )
 
     _dg = _import_deep_gemm()
     if _dg is None:
@@ -723,9 +728,11 @@ def mqa_logits_use_mx_scales() -> bool:
     head weights pick the reduction: FP32 weights reduce in FP32, BF16 weights
     in BF16 and emit BF16 logits. FP8 indexer K caches then store each
     token's power-of-two scale as four equal UE8M0 bytes instead of an fp32.
+    Thor (SM110) runs the same SM100 kernels.
     """
-    return current_platform.is_cuda() and current_platform.is_device_capability_family(
-        100
+    return current_platform.is_cuda() and (
+        current_platform.is_device_capability_family(100)
+        or current_platform.is_device_capability_family(110)
     )
 
 
@@ -747,7 +754,7 @@ def mqa_logits_mx_inputs(
     it is passed with unit MX scales, which is exact since relu commutes with
     a positive scale. `weights` are cast to `logits_dtype`, so BF16 logits
     reduce in BF16 and FP32 logits in FP32. Returns `(q_scale, weights)`
-    unchanged off SM100.
+    unchanged off SM100 and SM110.
     """
     if not mqa_logits_use_mx_scales():
         return q_scale, weights

@@ -160,6 +160,18 @@ def get_mrope_position_limit(
     )
 
 
+def reject_mixed_dcp_sizes(vllm_config: VllmConfig) -> None:
+    """Check for connectors that apply one DCP size to every KV cache."""
+    parallel_config = vllm_config.parallel_config
+    group_sizes = parallel_config.decode_context_parallel_group_sizes.values()
+    if {*group_sizes} - {parallel_config.decode_context_parallel_size}:
+        assert vllm_config.kv_transfer_config is not None
+        raise ValueError(
+            f"{vllm_config.kv_transfer_config.kv_connector} does not support "
+            "different DCP sizes per parallelism group."
+        )
+
+
 def get_max_offload_tokens(kv_transfer_params: dict[str, Any] | None) -> int | None:
     """Parse the request's offload cap, preserving zero and rejecting booleans."""
     raw = kv_transfer_params.get("max_offload_tokens") if kv_transfer_params else None
@@ -170,6 +182,86 @@ def get_max_offload_tokens(kv_transfer_params: dict[str, Any] | None) -> int | N
             "max_offload_tokens must be a non-negative int, got %r; ignoring", raw
         )
     return None
+
+
+def get_prefill_backoff(
+    kv_cache_config: KVCacheConfig, num_reprefillable_tokens: int
+) -> int:
+    """Minimum number of prompt tokens the prefiller must leave for the decoder."""
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        ChunkedLocalAttentionManager,
+        SlidingWindowManager,
+    )
+
+    # Processing the last token on P can overwrite the Mamba state or drop
+    # the oldest block in the window that D needs to recompute that token.
+    needs_last_token = kv_cache_config.has_mamba_layers or any(
+        issubclass(g.manager_cls, (SlidingWindowManager, ChunkedLocalAttentionManager))
+        for g in kv_cache_config.kv_cache_groups
+    )
+    # MTP can require a longer suffix to rebuild unverified draft KV.
+    return max(int(needs_last_token), num_reprefillable_tokens)
+
+
+def _align_to_mm_item(request: "Request", stop: int) -> int:
+    """Keep a multimodal placeholder whole so the model can parse it."""
+    for feature in reversed(request.mm_features):
+        pos = feature.mm_position
+        if pos.offset < stop < pos.offset + pos.length:
+            stop = pos.offset
+    return stop
+
+
+def get_prefill_stop(
+    request: "Request",
+    backoff: int,
+    get_checkpoint: Callable[[int], int] | None,
+) -> int:
+    """Return the prefix length P offers and D can load. Zero skips transfer."""
+    limit = request.num_prompt_tokens - backoff
+    if request.skip_reading_external_kv or limit <= 0:
+        return 0
+
+    # On D, remote_num_tokens is where P stopped this turn.
+    # On P, it describes the previous turn's KV and does not set this limit.
+    params = request.kv_transfer_params or {}
+    remote = (
+        params.get("remote_num_tokens") if params.get("do_remote_prefill") else None
+    )
+    if remote is not None:
+        if remote > limit or _align_to_mm_item(request, remote) != remote:
+            logger.warning_once(
+                "Cannot resume at the prefiller's stop (%d tokens). "
+                "Recomputing locally.",
+                remote,
+            )
+            return 0
+        return remote
+
+    # Match a local prefill of the full prompt. The manager already accounts
+    # for hash lookahead when choosing the checkpoint.
+    checkpoint = (
+        get_checkpoint(request.num_prompt_tokens) if get_checkpoint is not None else 0
+    )
+    # Skip the optional checkpoint if it would split a multimodal item.
+    if checkpoint > 0 and _align_to_mm_item(request, checkpoint) == checkpoint:
+        return checkpoint
+    return _align_to_mm_item(request, limit)
+
+
+def truncate_prompt_for_prefill(
+    request: "Request", stop: int, hash_block_size: int | None, hash_lookahead: int
+) -> None:
+    """Shorten P's prompt once, before its local cache lookup."""
+    params = request.kv_transfer_params
+    assert params is not None
+    if params.get("_p_side_truncated") or not 0 < stop < request.num_prompt_tokens:
+        return
+
+    assert hash_block_size is not None
+    request.truncate_prompt(stop, hash_block_size, hash_lookahead)
+    request.max_tokens = 1
+    params["_p_side_truncated"] = True
 
 
 def clip_ssm_state_blocks(blocks: list[int], num_spec_blocks: int) -> list[int]:
@@ -944,11 +1036,7 @@ class TransferTopology:
 
     @property
     def dcp_rank(self) -> int:
-        """This rank's DCP coverage rank.
-
-        with `dcp_size in (1, tp_size)` enforced at the connector boundary, a
-        rank's DCP identity is always exactly `tp_rank % dcp_size`.
-        """
+        """This rank's DCP rank: DCP groups are contiguous TP ranks."""
         return self.tp_rank % self.dcp_size
 
     # ============================================================
@@ -1185,7 +1273,6 @@ class ForwardAnchoredSends:
             if scheduler_output.kv_checksum_scheduled is not None
             else None
         )
-        managers = kv_cache_manager.coordinator.single_type_managers
         armed: list[tuple[Request, tuple[list[int], ...]]] = []
         for req_id, req in list(self._pending.items()):
             num_tokens = scheduler_output.num_scheduled_tokens.get(req_id)
@@ -1197,25 +1284,15 @@ class ForwardAnchoredSends:
             del self._pending[req_id]
             if checksum_reqs is not None and req_id in checksum_reqs:
                 continue
-            block_ids = kv_cache_manager.get_block_ids_for_computed_tokens(
+            prompt_blocks = kv_cache_manager.get_block_ids_for_computed_tokens(
                 req_id, req.num_prompt_tokens
             )
-            prompt_blocks = tuple(
-                (
-                    # Mirror remove_skipped_blocks(): pad with NULL_BLOCK_ID (0)
-                    # to preserve block-count parity with the consumer.
-                    [0] * n_skip + blocks[n_skip:]
-                    if (
-                        n_skip := min(
-                            max(0, mgr.get_num_skipped_tokens(req.num_prompt_tokens))
-                            // mgr.block_size,
-                            len(blocks),
-                        )
-                    )
-                    else blocks
-                )
-                for blocks, mgr in zip(block_ids, managers, strict=True)
-            )
+            # Keep block positions aligned with the consumer.
+            skipped = kv_cache_manager.get_num_skipped_blocks(req.num_prompt_tokens)
+            for blocks, count in zip(prompt_blocks, skipped, strict=True):
+                if count:
+                    count = min(count, len(blocks))
+                    blocks[:count] = [0] * count
             if not any(prompt_blocks):
                 continue
             self._armed.add(req_id)

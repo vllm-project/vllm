@@ -27,10 +27,17 @@ def _has_device_capability(major: int) -> bool:
     return current_platform.is_cuda() and current_platform.has_device_capability(major)
 
 
-def _has_cooperative_topk() -> bool:
+def _can_launch_cooperative_topk() -> bool:
     return _has_device_capability(
         90
-    ) and not current_platform.is_device_capability_family(120)
+    ) and not current_platform.is_device_capability_family(110)
+
+
+def _has_cooperative_topk() -> bool:
+    return (
+        _can_launch_cooperative_topk()
+        and not current_platform.is_device_capability_family(120)
+    )
 
 
 def _on_gfx950() -> bool:
@@ -69,8 +76,8 @@ requires_bf16_topk_smem = pytest.mark.skipif(
 COOPERATIVE_TOPK_BACKEND = pytest.param(
     "cooperative_topk",
     marks=pytest.mark.skipif(
-        not _has_device_capability(90),
-        reason="cooperative_topk requires SM90+",
+        not _can_launch_cooperative_topk(),
+        reason="cooperative_topk requires SM90+, not SM110",
     ),
 )
 PERSISTENT_TOPK_BACKEND = pytest.param(
@@ -1849,7 +1856,8 @@ def test_deepseek_topk_backends_no_error_and_reference(
 
 
 @pytest.mark.skipif(
-    not _has_cooperative_topk(), reason="cooperative_topk requires SM90+ (non-SM12x)"
+    not _has_cooperative_topk(),
+    reason="cooperative_topk requires SM90+, not SM110 or SM12x",
 )
 @pytest.mark.parametrize("top_k", [512, 2048])
 # 1-4 rows take the 16-CTA cluster on SM100 (8-CTA below), then 8, 4 and 2.
@@ -1890,7 +1898,10 @@ def test_cooperative_topk_rows_shorter_than_stride(
         )
 
 
-@pytest.mark.skipif(not _has_device_capability(90), reason="This test requires SM90+")
+@pytest.mark.skipif(
+    not _can_launch_cooperative_topk(),
+    reason="cooperative_topk requires SM90+, not SM110",
+)
 @torch.inference_mode()
 def test_cooperative_topk_512_tie_workspace_is_per_row() -> None:
     """Regression test for TopK=512 tie workspace row overlap."""
@@ -1934,7 +1945,10 @@ def _assert_cooperative_topk_exact(
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-@pytest.mark.skipif(not _has_device_capability(90), reason="This test requires SM90+")
+@pytest.mark.skipif(
+    not _can_launch_cooperative_topk(),
+    reason="cooperative_topk requires SM90+, not SM110",
+)
 @pytest.mark.parametrize("top_k", [512, 1024, 2048])
 @pytest.mark.parametrize("seq_len", [8192, 32768, 131072, 262144, 524288])
 @torch.inference_mode()
@@ -1949,7 +1963,10 @@ def test_cooperative_topk_candidate_overflow(seq_len: int, top_k: int) -> None:
     _assert_cooperative_topk_exact(logits, indices, seq_len, top_k)
 
 
-@pytest.mark.skipif(not _has_device_capability(90), reason="This test requires SM90+")
+@pytest.mark.skipif(
+    not _can_launch_cooperative_topk(),
+    reason="cooperative_topk requires SM90+, not SM110",
+)
 @pytest.mark.parametrize("num_rows", [33, 34, 64])
 @pytest.mark.parametrize("seq_len", [65535, 65536, 65537])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -1971,7 +1988,10 @@ def test_cooperative_topk_overflow_cluster_boundary(
     _assert_cooperative_topk_exact(logits, indices, seq_len, top_k)
 
 
-@pytest.mark.skipif(not _has_device_capability(90), reason="This test requires SM90+")
+@pytest.mark.skipif(
+    not _can_launch_cooperative_topk(),
+    reason="cooperative_topk requires SM90+, not SM110",
+)
 @pytest.mark.parametrize("num_rows", [1, 64])
 @pytest.mark.parametrize("top_k", [512, 2048])
 # 8192 takes the register path, 32768 the cluster path.
@@ -2011,7 +2031,10 @@ def _negative_halfway_threshold() -> tuple[float, torch.Tensor]:
     return float(values[top]), near
 
 
-@pytest.mark.skipif(not _has_device_capability(90), reason="This test requires SM90+")
+@pytest.mark.skipif(
+    not _can_launch_cooperative_topk(),
+    reason="cooperative_topk requires SM90+, not SM110",
+)
 @pytest.mark.parametrize("top_k", [512, 1024, 2048])
 @pytest.mark.parametrize(
     "num_rows,seq_len",
@@ -2068,7 +2091,10 @@ def test_cooperative_topk_negative_inf_ties(
     _assert_cooperative_topk_exact(logits, indices, seq_len, top_k)
 
 
-@pytest.mark.skipif(not _has_device_capability(90), reason="This test requires SM90+")
+@pytest.mark.skipif(
+    not _can_launch_cooperative_topk(),
+    reason="cooperative_topk requires SM90+, not SM110",
+)
 @pytest.mark.parametrize("top_k", [512, 2048])
 @pytest.mark.parametrize("num_rows,seq_len", [(33, 262144), (34, 131072), (64, 262144)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -2916,7 +2942,7 @@ SPARSE_INDEXER_EXPLICIT_BACKENDS = [
         "cooperative",
         marks=pytest.mark.skipif(
             not _has_cooperative_topk(),
-            reason="cooperative_topk requires SM90+ (non-SM12x)",
+            reason="cooperative_topk requires SM90+, not SM110 or SM12x",
         ),
     ),
     pytest.param(
@@ -3510,3 +3536,77 @@ def test_sparse_indexer_candidate_topk_remap_gfx950(width: int) -> None:
         remap(logits, ends[:4], out, positions, block)
     with pytest.raises(RuntimeError, match="block start"):
         remap(logits, ends, out, positions[:, :1], 2**31)
+
+
+def _canonical_topk_reference(logits, row_starts, row_ends, topk):
+    """Every key above a row's k-th score plus its lowest-index keys tied at
+    it, ascending with `-1` fill (rows shorter than `topk` keep all keys)."""
+    out = torch.full((logits.shape[0], topk), -1, dtype=torch.int32)
+    for r in range(logits.shape[0]):
+        start, end = int(row_starts[r]), int(row_ends[r])
+        scores = logits[r, start:end].double().cpu()
+        if end - start <= topk:
+            out[r, : end - start] = torch.arange(end - start)
+            continue
+        kth = scores.topk(topk).values[-1]
+        above = scores > kth
+        ties = (scores == kth).nonzero().squeeze(1)[: topk - int(above.sum())]
+        chosen = above.clone()
+        chosen[ties] = True
+        out[r] = chosen.nonzero().squeeze(1).to(torch.int32)
+    return out
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA top-k kernels")
+def test_prefill_topk_canonicalization_drops_out_of_range_indices() -> None:
+    """An index outside its row (stale shared memory from top-k on NaN scores)
+    must not be read: the canonical pass drops it and, as the key it replaced
+    lies above the k-th score, still returns the exact top-k."""
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.indexer_topk import _canonicalize_topk_rows
+
+    set_random_seed(0)
+    topk, rows, width = 512, 2, 4096
+    logits = torch.randn(rows, width, device="cuda")
+    row_starts = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    row_ends = torch.full((rows,), width, dtype=torch.int32, device="cuda")
+    indices = torch.empty(rows, topk, dtype=torch.int32, device="cuda")
+    ops.top_k_per_row_prefill(
+        logits, row_starts, row_ends, indices, rows, width, 1, topk
+    )
+    for row, bad_index in enumerate([width, 2**30]):
+        best = logits[row].argmax().to(torch.int32)
+        indices[row, (indices[row] == best).nonzero()[0]] = bad_index
+
+    _canonicalize_topk_rows(logits, None, row_ends, indices, topk)
+
+    expected = _canonical_topk_reference(logits, row_starts, row_ends, topk)
+    torch.testing.assert_close(indices.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA top-k kernels")
+def test_prefill_topk_is_deterministic_and_sorted() -> None:
+    """Prefill top-k rows hold the same keys in ascending order on every run,
+    tied keys at the k-th score lowest index first: a tied row would
+    otherwise pick its keys, and sparse MLA sum them, in atomic order."""
+    from vllm.model_executor.layers.indexer_topk import get_indexer_topk
+
+    set_random_seed(0)
+    topk, rows, width = 2048, 12, 9000
+    # Few distinct values, so most rows tie at the k-th score.
+    logits = torch.randint(0, 64, (rows, width), device="cuda").float()
+    logits[1] = torch.randn(width, device="cuda")
+    row_starts = torch.tensor(
+        [0, 0, 5, 100, 0, 7, 0, 0, 3000, 0, 1, 0], dtype=torch.int32, device="cuda"
+    )
+    row_ends = torch.tensor(
+        [9000, 9000, 4000, 2148, 2047, 9000, 0, 2048, 8999, 6000, 2050, 1],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    expected = _canonical_topk_reference(logits, row_starts, row_ends, topk)
+    topk_op = get_indexer_topk("auto")
+    for _ in range(3):
+        out = torch.full((rows, topk), 7, dtype=torch.int32, device="cuda")
+        topk_op.forward_prefill(logits, row_starts, row_ends, out, topk)
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
