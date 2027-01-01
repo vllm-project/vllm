@@ -33,6 +33,7 @@ from .swa import FlashSparseBackend, FlashSWABackend, FlashWindowIndexer
 class HYV4FlashMLAAttention(MLAAttention):
     # FlashSWABackend indexes live pages and forces the paged FP8 kernel.
     supports_fp8_ds_mla_sliding_window = True
+    supports_sparse_pcp_cudagraph = True
 
 
 class HYV4FlashAttention(HYV4MLAAttention):

@@ -4,6 +4,7 @@
 
 from dataclasses import dataclass, replace
 from math import lcm
+from typing import Any
 
 import torch
 
@@ -35,6 +36,9 @@ class IndexPoolMetadata:
     block_table: torch.Tensor
     num_actual_tokens: int
     max_seq_len: int
+    pcp_partitioned: bool = False
+    max_num_seqs: int = 0
+    pcp_plan: Any = None
 
 
 class IndexPoolMetadataBuilder(AttentionMetadataBuilder[IndexPoolMetadata]):
@@ -43,6 +47,7 @@ class IndexPoolMetadataBuilder(AttentionMetadataBuilder[IndexPoolMetadata]):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.max_model_len = vllm_config.model_config.max_model_len
+        self.max_num_seqs = vllm_config.scheduler_config.max_num_seqs
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         cm = common_attn_metadata
@@ -52,12 +57,14 @@ class IndexPoolMetadataBuilder(AttentionMetadataBuilder[IndexPoolMetadata]):
             block_table=cm.block_table_tensor[: cm.num_reqs],
             num_actual_tokens=cm.num_actual_tokens,
             max_seq_len=cm.max_seq_len,
+            pcp_partitioned=cm.pcp_partitioned,
+            max_num_seqs=self.max_num_seqs,
         )
 
     def build_for_cudagraph_capture(self, common_attn_metadata):
         """Reserve scoring width for replay beyond the dummy's short context."""
         metadata = self.build(0, common_attn_metadata)
-        return replace(metadata, max_seq_len=self.max_model_len)
+        return replace(metadata, max_seq_len=self.max_model_len, pcp_partitioned=False)
 
 
 class IndexPoolBackend(DeepseekV32IndexerBackend):
@@ -84,7 +91,7 @@ class IndexPoolBackend(DeepseekV32IndexerBackend):
 
     @classmethod
     def supports_pcp(cls):
-        return False
+        return True
 
 
 class IndexPoolTailBackend(KpoolTailBackend):
@@ -98,7 +105,7 @@ class IndexPoolTailBackend(KpoolTailBackend):
 
     @classmethod
     def supports_pcp(cls):
-        return False
+        return True
 
 
 def tail_ring_size(ratio: int, speculative_tokens: int) -> int:

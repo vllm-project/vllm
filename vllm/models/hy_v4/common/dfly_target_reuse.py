@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
@@ -143,6 +143,19 @@ class HYV4DFlyTargetReuse:
             [index_layer_ids.index(i) for i in config.target_index_layer],
             dtype=torch.int32,
             device=first.device,
+        )
+
+    def restore_pcp_snapshots(self, pcp_manager: Any) -> None:
+        """All-gather PCP-local target top-k snapshots back to global batch order."""
+        if pcp_manager._local_batch is None:
+            return
+        local_padded = pcp_manager._local_batch.num_tokens_after_padding
+        local = self.snapshots[:, :local_padded].transpose(0, 1).contiguous()
+        restored = pcp_manager.restore_hidden_states(local.flatten(1))
+        self.snapshots[:, : restored.shape[0]].copy_(
+            restored.view(restored.shape[0], self.snapshots.shape[0], -1).transpose(
+                0, 1
+            )
         )
 
     def validate_groups(self, config: KVCacheConfig) -> None:
