@@ -442,35 +442,44 @@ def _get_tool_schema_from_name_and_params(
     }
 
 
+_DEFS_KEYS = ("$defs", "definitions")
+
+
 def _get_tool_schema_from_tool(tool: Tool) -> dict:
     name, params = _extract_tool_info(tool)
+    if params:
+        params = {k: v for k, v in params.items() if k not in _DEFS_KEYS}
     return _get_tool_schema_from_name_and_params(name, params)
 
 
 def _get_tool_schema_defs(
     tools: list[Tool],
 ) -> dict:
-    all_defs: dict[str, dict[str, Any]] = {}
+    all_defs: dict[str, dict[str, dict[str, Any]]] = {
+        "$defs": {},
+        "definitions": {},
+    }
     for tool in tools:
         name, params = _extract_tool_info(tool)
         if params is None:
             continue
-        defs = params.pop("$defs", {})
-        if not isinstance(defs, dict):
-            raise VLLMValidationError(
-                f"`$defs` in the parameters of tool '{name}' must be an "
-                f"object, got {type(defs).__name__}.",
-                parameter="tools",
-            )
-        for def_name, def_schema in defs.items():
-            if def_name in all_defs and all_defs[def_name] != def_schema:
+        for key, key_defs in all_defs.items():
+            defs = params.get(key, {})
+            if not isinstance(defs, dict):
                 raise VLLMValidationError(
-                    f"Tool definition '{def_name}' has multiple schemas, "
-                    "which is not supported.",
+                    f"`{key}` in the parameters of tool '{name}' must be an "
+                    f"object, got {type(defs).__name__}.",
                     parameter="tools",
                 )
-            all_defs[def_name] = def_schema
-    return all_defs
+            for def_name, def_schema in defs.items():
+                if def_name in key_defs and key_defs[def_name] != def_schema:
+                    raise VLLMValidationError(
+                        f"Tool definition '{def_name}' has multiple schemas, "
+                        "which is not supported.",
+                        parameter="tools",
+                    )
+                key_defs[def_name] = def_schema
+    return {key: key_defs for key, key_defs in all_defs.items() if key_defs}
 
 
 def _get_json_schema_from_tools(
@@ -491,9 +500,7 @@ def _get_json_schema_from_tools(
     # field was never set and the default (true) applies.
     if parallel_tool_calls is False:
         json_schema["maxItems"] = 1
-    json_schema_defs = _get_tool_schema_defs(fn_tools)
-    if json_schema_defs:
-        json_schema["$defs"] = json_schema_defs
+    json_schema.update(_get_tool_schema_defs(fn_tools))
     return json_schema
 
 
