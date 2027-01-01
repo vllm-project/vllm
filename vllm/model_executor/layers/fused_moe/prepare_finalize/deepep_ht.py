@@ -6,6 +6,7 @@ import deep_ep
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceContiguous,
@@ -86,6 +87,20 @@ class DeepEPHTPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         # From https://github.com/deepseek-ai/DeepEP/blob/9fe9021f29c9083cd1808ab36b740208524d9f63/deep_ep/buffer.py#L164
         self.available_rank_configs = [2, 4, 8, 16, 24, 32, 64, 128, 144, 160]
 
+        # Unpartitioned MI300X/MI325X: 64 CUs with 80-slot rings, the ring bytes of
+        # DeepEP's 20 CUs x 256 slots.
+        self.dispatch_config = self.combine_config = None
+        if current_platform.is_rocm() and num_dispatchers == 8:
+            from vllm.platforms.rocm import on_gfx942
+
+            if (
+                on_gfx942()
+                and current_platform.num_compute_units() == 304
+                and not get_current_vllm_config().parallel_config.use_ubatching
+            ):
+                self.dispatch_config = deep_ep.Config(64, 6, 80, 6, 128)
+                self.combine_config = deep_ep.Config(64, 4, 80, 6, 128)
+
     def _sync_dbo_comm_if_needed(self) -> None:
         if self.sync_dbo_comm and dbo_enabled():
             # ROCm DeepEP HT dispatch/combine reuse Buffer-owned communication
@@ -110,11 +125,15 @@ class DeepEPHTPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         return torch.int64
 
     def _get_dispatch_config(self) -> deep_ep.Config | None:
+        if self.dispatch_config is not None:
+            return self.dispatch_config
         if self.num_dispatchers_ not in self.available_rank_configs:
             return None
         return deep_ep.Buffer.get_dispatch_config(self.num_dispatchers_)
 
     def _get_combine_config(self) -> deep_ep.Config | None:
+        if self.combine_config is not None:
+            return self.combine_config
         if self.num_dispatchers_ not in self.available_rank_configs:
             return None
         return deep_ep.Buffer.get_combine_config(self.num_dispatchers_)
