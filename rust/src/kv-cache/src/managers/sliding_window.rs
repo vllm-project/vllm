@@ -13,8 +13,8 @@ use crate::error::{Result, bail_invalid_config, bail_invariant};
 use crate::managers::{
     AllocCheckContext, CacheContext, CachePlan, CachedBlockState, CoordConfig, LookupKey,
     SingleTypeManager, StepOutputs, adopt_local_blocks, allocate_external_blocks_in_table,
-    apply_consumer_cow, capped_required_blocks, estimate_table_cached_tokens,
-    record_table_blocks_for_zeroing, scan_groups_forward, standard_blocks_to_allocate,
+    capped_required_blocks, estimate_table_cached_tokens, record_table_blocks_for_zeroing,
+    scan_groups_forward, standard_blocks_to_allocate,
 };
 
 fn is_sliding_window_block_reachable(
@@ -61,7 +61,6 @@ pub(crate) struct SlidingWindowManager {
     same_step_hits: bool,
     max_admission_blocks: usize,
     requests: FxHashMap<ReqId, CachedBlockState>,
-    partial_hits: FxHashMap<ReqId, (usize, u32)>,
     cached_block_ids_this_step: FxHashSet<u32>,
 }
 
@@ -90,7 +89,6 @@ impl SlidingWindowManager {
             same_step_hits,
             max_admission_blocks,
             requests: FxHashMap::default(),
-            partial_hits: FxHashMap::default(),
             cached_block_ids_this_step: FxHashSet::default(),
         })
     }
@@ -134,51 +132,6 @@ impl SlidingWindowManager {
                 }
             }
         }
-    }
-
-    fn allocate_new_blocks_with_unbacked(
-        &mut self,
-        pool: &mut BlockPool,
-        outputs: &mut StepOutputs,
-        coord: &CoordConfig,
-        req_id: ReqId,
-        num_tokens: usize,
-        unbacked: usize,
-    ) -> Result<Option<BlockTable>> {
-        let state = self.requests.entry(req_id).or_default();
-        let mut allocated = Vec::new();
-        if !self.partial_hits.is_empty()
-            && let Some((block_idx, source_block_id)) = self.partial_hits.remove(&req_id)
-        {
-            let cow_bid = pool.allocate()?;
-            apply_consumer_cow(
-                pool,
-                outputs,
-                self.group_id,
-                &mut state.table,
-                block_idx,
-                source_block_id,
-                cow_bid,
-                "partial-hit CoW source block invalid",
-            )?;
-            outputs.push_new_block_id(self.group_id, cow_bid);
-            allocated.push(cow_bid);
-        }
-
-        let num_nulls = unbacked.saturating_sub(state.table.total_len());
-        state.table.push_nulls(num_nulls);
-        let count = num_tokens.div_ceil(self.block_size).saturating_sub(state.table.total_len());
-        if count > 0 {
-            let new_start = allocated.len();
-            pool.allocate_into(count, &mut allocated)?;
-            let new_ids = &allocated[new_start..];
-            if coord.needs_kv_cache_zeroing {
-                outputs.extend_new_block_ids(self.group_id, new_ids);
-            }
-            state.table.extend_from_slice(new_ids);
-        }
-        Ok((num_nulls > 0 || !allocated.is_empty())
-            .then(|| BlockTable::from_tail(num_nulls, allocated)))
     }
 }
 
@@ -270,9 +223,7 @@ impl SingleTypeManager for SlidingWindowManager {
             &mut state.table,
         )?;
         state.cached_blocks = Some(cached_blocks);
-        if let Some(hit) = partial_hit {
-            self.partial_hits.insert(req_id, hit);
-        }
+        state.partial_hit = partial_hit;
         Ok(())
     }
 
@@ -316,11 +267,19 @@ impl SingleTypeManager for SlidingWindowManager {
         _num_encoder_tokens: usize,
         _reachable_boundaries: &[usize],
     ) -> Result<Option<BlockTable>> {
-        self.allocate_new_blocks_with_unbacked(pool, outputs, coord, req_id, num_tokens, 0)
+        let state = self.requests.entry(req_id).or_default();
+        state.allocate_new_blocks(
+            pool,
+            outputs,
+            coord,
+            self.group_id,
+            self.block_size,
+            num_tokens,
+            0,
+        )
     }
 
     fn pop_blocks_for_free(&mut self, req_id: ReqId) -> BlockTable {
-        self.partial_hits.remove(&req_id);
         self.requests.remove(&req_id).map_or_else(BlockTable::default, |s| s.table)
     }
 
@@ -755,9 +714,17 @@ impl SingleTypeManager for DFlashSlidingWindowManager {
         _reachable_boundaries: &[usize],
     ) -> Result<Option<BlockTable>> {
         let unbacked = self.unbacked_leading_blocks(num_tokens_main_model);
-        self.tb
-            .inner
-            .allocate_new_blocks_with_unbacked(pool, outputs, coord, req_id, num_tokens, unbacked)
+        let inner = &mut self.tb.inner;
+        let state = inner.requests.entry(req_id).or_default();
+        state.allocate_new_blocks(
+            pool,
+            outputs,
+            coord,
+            inner.group_id,
+            inner.block_size,
+            num_tokens,
+            unbacked,
+        )
     }
 
     fn pop_blocks_for_free(&mut self, req_id: ReqId) -> BlockTable {
@@ -1075,10 +1042,11 @@ impl SingleTypeManager for SparseSlidingWindowManager {
         _num_encoder_tokens: usize,
         reachable_boundaries: &[usize],
     ) -> Result<Option<BlockTable>> {
-        if self.tb.inner.partial_hits.contains_key(&req_id) {
+        let state = self.tb.inner.requests.get(&req_id);
+        if state.is_some_and(|s| s.partial_hit.is_some()) {
             bail_invariant!("SparseSlidingWindowManager does not support partial hits");
         }
-        let start = self.tb.inner.requests.get(&req_id).map_or(0, |r| r.table.total_len());
+        let start = state.map_or(0, |s| s.table.total_len());
         let end = num_tokens.div_ceil(self.tb.inner.block_size);
         if start >= end {
             return Ok(None);

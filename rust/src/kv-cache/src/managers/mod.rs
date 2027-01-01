@@ -277,7 +277,53 @@ pub(crate) struct CachedBlockState {
     pub(crate) table: BlockTable,
     /// Some(0) means prefix adoption ran with no full blocks.
     pub(crate) cached_blocks: Option<usize>,
+    pub(crate) partial_hit: Option<(usize, u32)>,
     pub(crate) partial_tail_cached: Option<(u32, u32)>,
+}
+
+impl CachedBlockState {
+    fn allocate_new_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        outputs: &mut StepOutputs,
+        coord: &CoordConfig,
+        group_id: usize,
+        block_size: usize,
+        num_tokens: usize,
+        unbacked: usize,
+    ) -> Result<Option<BlockTable>> {
+        let mut allocated = Vec::new();
+        if let Some((block_idx, source_block_id)) = self.partial_hit.take() {
+            let cow_bid = pool.allocate()?;
+            apply_consumer_cow(
+                pool,
+                outputs,
+                group_id,
+                &mut self.table,
+                block_idx,
+                source_block_id,
+                cow_bid,
+                "partial-hit CoW source block invalid",
+            )?;
+            outputs.push_new_block_id(group_id, cow_bid);
+            allocated.push(cow_bid);
+        }
+
+        let num_nulls = unbacked.saturating_sub(self.table.total_len());
+        self.table.push_nulls(num_nulls);
+        let count = num_tokens.div_ceil(block_size).saturating_sub(self.table.total_len());
+        if count > 0 {
+            let new_start = allocated.len();
+            pool.allocate_into(count, &mut allocated)?;
+            let new_ids = &allocated[new_start..];
+            if coord.needs_kv_cache_zeroing {
+                outputs.extend_new_block_ids(group_id, new_ids);
+            }
+            self.table.extend_from_slice(new_ids);
+        }
+        Ok((num_nulls > 0 || !allocated.is_empty())
+            .then(|| BlockTable::from_tail(num_nulls, allocated)))
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -13,8 +13,8 @@ use crate::error::{Result, bail_invalid_config};
 use crate::managers::{
     AllocCheckContext, CacheContext, CachePlan, CachedBlockState, CoordConfig, LookupKey,
     SingleTypeManager, StepOutputs, adopt_local_blocks, allocate_external_blocks_in_table,
-    apply_consumer_cow, estimate_table_cached_tokens, record_table_blocks_for_zeroing,
-    remove_blocks_in_range, scan_groups_forward, standard_blocks_to_allocate,
+    estimate_table_cached_tokens, record_table_blocks_for_zeroing, remove_blocks_in_range,
+    scan_groups_forward, standard_blocks_to_allocate,
 };
 
 pub(crate) struct FullAttentionManager {
@@ -23,7 +23,6 @@ pub(crate) struct FullAttentionManager {
     max_admission_blocks: usize,
     rswa_window: Option<usize>,
     requests: FxHashMap<ReqId, CachedBlockState>,
-    partial_hits: FxHashMap<ReqId, (usize, u32)>,
 }
 
 impl FullAttentionManager {
@@ -45,7 +44,6 @@ impl FullAttentionManager {
             max_admission_blocks,
             rswa_window,
             requests: FxHashMap::default(),
-            partial_hits: FxHashMap::default(),
         })
     }
 }
@@ -104,9 +102,7 @@ impl SingleTypeManager for FullAttentionManager {
             &mut state.table,
         )?;
         state.cached_blocks = Some(cached_blocks);
-        if let Some(hit) = partial_hit {
-            self.partial_hits.insert(req_id, hit);
-        }
+        state.partial_hit = partial_hit;
         Ok(())
     }
 
@@ -149,40 +145,18 @@ impl SingleTypeManager for FullAttentionManager {
         _reachable_boundaries: &[usize],
     ) -> Result<Option<BlockTable>> {
         let state = self.requests.entry(req_id).or_default();
-        let mut allocated = Vec::new();
-        if !self.partial_hits.is_empty()
-            && let Some((block_idx, source_block_id)) = self.partial_hits.remove(&req_id)
-        {
-            let cow_bid = pool.allocate()?;
-            apply_consumer_cow(
-                pool,
-                outputs,
-                self.group_id,
-                &mut state.table,
-                block_idx,
-                source_block_id,
-                cow_bid,
-                "partial-hit CoW source block invalid",
-            )?;
-            outputs.push_new_block_id(self.group_id, cow_bid);
-            allocated.push(cow_bid);
-        }
-
-        let count = num_tokens.div_ceil(self.block_size).saturating_sub(state.table.total_len());
-        if count > 0 {
-            let new_start = allocated.len();
-            pool.allocate_into(count, &mut allocated)?;
-            let new_ids = &allocated[new_start..];
-            if coord.needs_kv_cache_zeroing {
-                outputs.extend_new_block_ids(self.group_id, new_ids);
-            }
-            state.table.extend_from_slice(new_ids);
-        }
-        Ok((!allocated.is_empty()).then(|| BlockTable::from_tail(0, allocated)))
+        state.allocate_new_blocks(
+            pool,
+            outputs,
+            coord,
+            self.group_id,
+            self.block_size,
+            num_tokens,
+            0,
+        )
     }
 
     fn pop_blocks_for_free(&mut self, req_id: ReqId) -> BlockTable {
-        self.partial_hits.remove(&req_id);
         self.requests.remove(&req_id).map_or_else(BlockTable::default, |s| s.table)
     }
 
