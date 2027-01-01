@@ -715,10 +715,7 @@ class B12xExperts(mk.FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_current_device() -> bool:
-        if not (
-            current_platform.is_cuda()
-            and current_platform.is_device_capability_family(120)
-        ):
+        if not current_platform.is_cuda_capability_family(120):
             return False
         fused_moe = get_b12x_fused_moe()
         if fused_moe is None:

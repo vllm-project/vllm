@@ -1805,8 +1805,7 @@ class VllmConfig:
         if (
             cache_dtype == "float16"
             and model_dtype == "bfloat16"
-            and current_platform.is_cuda()
-            and current_platform.is_device_capability_family(120)
+            and current_platform.is_cuda_capability_family(120)
             and getattr(self.model_config, "architecture", None)
             in (
                 "Inkling2ForConditionalGeneration",

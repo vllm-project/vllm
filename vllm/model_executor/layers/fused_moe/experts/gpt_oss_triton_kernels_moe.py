@@ -65,9 +65,7 @@ def _triton_kernel_moe_supports_current_device() -> bool:
 
 @functools.cache
 def _is_sm12x() -> bool:
-    return current_platform.is_cuda() and current_platform.is_device_capability_family(
-        120
-    )
+    return current_platform.is_cuda_capability_family(120)
 
 
 # Consumer Blackwell has 99KB of opt-in shared memory: with block_m >= 64 the

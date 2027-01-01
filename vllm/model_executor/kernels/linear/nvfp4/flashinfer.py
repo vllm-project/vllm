@@ -391,8 +391,7 @@ class FlashInferB12xNvFp4LinearKernel(NvFp4LinearKernel):
         cls, compute_capability: int | None = None
     ) -> tuple[bool, str | None]:
         if (
-            current_platform.is_cuda()
-            and current_platform.is_device_capability_family(120)
+            current_platform.is_cuda_capability_family(120)
             and has_flashinfer_b12x_gemm()
         ):
             return True, None
