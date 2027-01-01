@@ -198,6 +198,22 @@ class CPUOffloadingSpec(OffloadingSpec):
                     buckets=(0.1, 0.5, 1, 5, 15, 60, 300, 1800, 3600, 14400),
                 )
             ),
+            CPUOffloadingMetrics.CPU_LEASE_TIME_TO_NEXT_REQUEST: (
+                OffloadingHistogramMetadata(
+                    documentation=(
+                        "Seconds from the last grant of a cpu.retain lease to the "
+                        "next request that retains it. Also observed when the lease "
+                        "expired before that request."
+                    ),
+                    buckets=_CHUNK_AGE_BUCKETS,
+                )
+            ),
+            CPUOffloadingMetrics.CPU_LEASE_EXPIRATIONS: OffloadingCounterMetadata(
+                documentation=(
+                    "cpu.retain leases that expired before another request "
+                    "retained them."
+                ),
+            ),
         }
         if cls._store_threshold(extra_config) >= 2:
             definitions[CPUOffloadingMetrics.STORES_SKIPPED] = (

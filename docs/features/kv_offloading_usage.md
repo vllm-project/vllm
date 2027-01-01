@@ -356,7 +356,7 @@ kv_hints = KvHintsEnvelope(
 - A lease ends when its TTL passes, on `cpu.release` or `cpu.invalidate`, when the CPU cache is reset, or when a refresh prunes its evicted keys and leaves it with no chunks to track. The tier tracks up to 64,000 leases; a `cpu.retain` that would start another one is dropped. A retain adds missing chunks only while all leases together track fewer of them than the tier has room for, so it can cover just the start of a prompt.
 - An envelope whose `protocol_version` is not `0.1` is skipped, and so is a `cpu.*` action of another type, or one whose `action_version` major is not `1`, whose `action_id` repeats an earlier one in the envelope, or whose `lease_id`, `scope` or `ttl_s` is invalid. `vllm:kv_offload_hint_actions` counts each action by outcome (see [KV hint action metrics](#kv-hint-action-metrics)).
 
-`vllm:kv_offload_cpu_cache_retained_perc` reports the share of the tier that live leases hold (see [CPU cache occupancy metrics](#cpu-cache-occupancy-metrics)).
+`vllm:kv_offload_cpu_cache_retained_perc` reports the share of the tier that live leases hold (see [CPU cache occupancy metrics](#cpu-cache-occupancy-metrics)). To choose a TTL, measure how long sessions wait between two requests (see [KV hint lease metrics](#kv-hint-lease-metrics)).
 
 ### When to send the hints
 
@@ -465,6 +465,25 @@ All five divide by `cpu_num_chunks`, the chunk slot count from `vllm:kv_offload_
 | `not_cached` | The chunk is absent or already invalidated. An absent chunk that a retain's lease has room for is retained when it is stored. A request-scoped invalidate also counts a replaced chunk here and leaves its replacement intact. |
 | `lease_limit` | A new `cpu.retain` lease hit the active lease limit. |
 | `retained` | A `cpu.invalidate` left the key cached because another live lease still retains it. |
+
+## KV hint lease metrics
+
+These series show whether `default_retention_ttl_s` fits the sessions of a deployment.
+
+| Prometheus metric | Type | What it measures |
+| --- | --- | --- |
+| `vllm:kv_offload_cpu_lease_time_to_next_request_seconds` | Histogram | Seconds from the last grant of a lease until the next request with a `cpu.retain` for it arrives, whether or not the lease expired in between. |
+| `vllm:kv_offload_cpu_lease_expirations_total` | Counter | Leases that expired before such a request. |
+
+This query gives the TTL that would have covered 95% of the waits:
+
+```promql
+histogram_quantile(0.95,
+  sum by (le) (rate(vllm:kv_offload_cpu_lease_time_to_next_request_seconds_bucket[1h])))
+```
+
+- Short waits count too, although the KV is often still in GPU memory then. The waits that need the CPU tier are longer, so use a high quantile. The time a request spends in the engine's queue comes on top.
+- A session that never comes back only raises the counter. A longer TTL does not help it and keeps its chunks in the tier for longer. End its lease with `cpu.release` or `cpu.invalidate` instead.
 
 ## Transfer and lookup metrics
 

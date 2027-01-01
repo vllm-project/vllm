@@ -3,7 +3,7 @@
 import heapq
 import sys
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
@@ -41,6 +41,15 @@ class HintKeyOutcomes(NamedTuple):
 
 
 _NO_HINT_KEY_OUTCOMES = HintKeyOutcomes()
+
+
+class LeaseStats(NamedTuple):
+    """How the leases fit the requests that come back for them."""
+
+    # Seconds from the last grant of a lease to the next request that retains it.
+    times_to_next_request: Sequence[float]
+    # Leases that expired before such a request.
+    num_expired: int
 
 
 @dataclass(slots=True)
@@ -94,6 +103,12 @@ class RetentionLeases:
         self._num_retained_slots = 0
         # (action_type, outcome) -> count for vllm:kv_offload_hint_actions.
         self._action_outcomes: Counter[tuple[str, str]] = Counter()
+        # lease_id -> its last grant, until a request retains or ends the lease.
+        # An expired lease stays, or the stats would miss the requests that come
+        # too late for it. Past MAX_LEASES the oldest entry goes.
+        self._last_grants: OrderedDict[str, float] = OrderedDict()
+        self._times_to_next_request: list[float] = []
+        self._num_expired = 0
 
     @property
     def _num_missing(self) -> int:
@@ -139,6 +154,7 @@ class RetentionLeases:
 
     def _release(self, lease_id: str, message_id: str) -> AbstractSet[OffloadKey]:
         """Release a lease and return the keys it held."""
+        self._last_grants.pop(lease_id, None)
         # A release also cancels retains pending on active requests, except
         # those from its own envelope: n>1 children share one and each applies it.
         for req_id, pending in list(self._pending_retains.items()):
@@ -240,6 +256,7 @@ class RetentionLeases:
             if lease is not None and lease.expires_at == expires_at:
                 expired.add(lease_id)
         self._remove_leases(expired)
+        self._num_expired += len(expired & self._last_grants.keys())
 
     def on_new_request(self, req_context: ReqContext) -> HintInvalidations:
         """Apply the request's releases and lease invalidates now, and defer
@@ -249,10 +266,12 @@ class RetentionLeases:
             return _NO_INVALIDATIONS
         actions = parse_cpu_actions(hints, req_context.session_id, self._default_ttl_s)
         self._action_outcomes.update(actions.outcomes)
-        if actions.invalidations:
-            # An expired lease holds no keys, even before on_schedule_end
-            # sweeps it.
-            self.sweep_expired()
+        # An expired lease holds no keys, even before on_schedule_end sweeps it.
+        now = time.monotonic()
+        self.sweep_expired(now)
+        for lease_id in actions.retains:
+            if (granted_at := self._last_grants.pop(lease_id, None)) is not None:
+                self._times_to_next_request.append(now - granted_at)
         invalidated: list[OffloadKey] = []
         for lease_id in actions.invalidations:
             invalidated.extend(self._release(lease_id, hints.message_id))
@@ -311,6 +330,12 @@ class RetentionLeases:
         # the whole prompt goes to the head of each group.
         missing.sort(key=lambda key: pending.keys.get(key, sys.maxsize))
         num_granted = self._grant(pending.ttls, resident, missing, now)
+        for lease_id in pending.ttls:
+            if lease_id in self._leases:
+                self._last_grants[lease_id] = now
+                self._last_grants.move_to_end(lease_id)
+        while len(self._last_grants) > MAX_LEASES:
+            self._last_grants.popitem(last=False)
         return HintKeyOutcomes(
             applied=num_granted * len(resident),
             not_cached=num_granted * (num_keys - len(resident)),
@@ -321,6 +346,12 @@ class RetentionLeases:
         """Return the action outcomes collected since the last call."""
         outcomes, self._action_outcomes = self._action_outcomes, Counter()
         return outcomes
+
+    def take_lease_stats(self) -> LeaseStats:
+        """Return the lease stats collected since the last call."""
+        stats = LeaseStats(self._times_to_next_request, self._num_expired)
+        self._times_to_next_request, self._num_expired = [], 0
+        return stats
 
     def on_key_inserted(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         """Set `lease_cnt` on a stored key that live leases hold.
@@ -363,3 +394,4 @@ class RetentionLeases:
         self._num_leases.clear()
         self._expiry_heap.clear()
         self._pending_retains.clear()
+        self._last_grants.clear()

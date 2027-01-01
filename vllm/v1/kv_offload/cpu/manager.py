@@ -1190,4 +1190,14 @@ class CPUOffloadingManager(OffloadingManager):
                 CPUOffloadingMetrics.HINT_ACTIONS, count, labelvalues=labels
             )
 
+        lease_stats = self._retention.take_lease_stats()
+        for seconds in lease_stats.times_to_next_request:
+            stats.observe_histogram(
+                CPUOffloadingMetrics.CPU_LEASE_TIME_TO_NEXT_REQUEST, seconds
+            )
+        if lease_stats.num_expired:
+            stats.increase_counter(
+                CPUOffloadingMetrics.CPU_LEASE_EXPIRATIONS, lease_stats.num_expired
+            )
+
         return stats
