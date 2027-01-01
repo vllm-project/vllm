@@ -51,7 +51,7 @@ from vllm.v1.worker.gpu.async_utils import async_copy_to_np
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.ec_connector import NO_OP_EC_CONNECTOR
-from vllm.v1.worker.gpu.input_batch import InputBuffers
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_runner import ExecuteModelState, GPUModelRunner
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
@@ -573,6 +573,26 @@ def _make_capture_runner(
     runner.use_aux_hidden_state_outputs = False
     runner.kv_connector = model_runner_module.NO_OP_KV_CONNECTOR
     return runner
+
+
+@pytest.mark.parametrize("with_speculator", [False, True])
+def test_capture_decoder_graphs_updates_dummy_batch(monkeypatch, with_speculator):
+    runner = _make_capture_runner(monkeypatch, captured=True)
+    batch = InputBatch.make_dummy(1, 2, InputBuffers(1, 2, torch.device("cpu")))
+    parents = torch.tensor([[-1, 0]], dtype=torch.int32)
+
+    def update_input_batch(input_batch, *, dummy):
+        assert dummy
+        input_batch.spec_tree_parents = parents
+
+    def capture(*args, update_input_batch_hook, **kwargs):
+        if update_input_batch_hook is not None:
+            update_input_batch_hook(batch)
+
+    if with_speculator:
+        runner.speculator = SimpleNamespace(update_input_batch=update_input_batch)
+    runner.capture_decoder_graphs(SimpleNamespace(capture=capture))
+    assert batch.spec_tree_parents is (parents if with_speculator else None)
 
 
 def test_capture_model_locks_workspace_after_capture(monkeypatch):

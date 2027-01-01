@@ -278,9 +278,11 @@ class CudaGraphManager:
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
         decode_request_sizes: Sequence[int] | None = None,
+        prefill_token_sizes: Sequence[int] | None = None,
     ):
         self.vllm_config = vllm_config
         self.decode_request_sizes = decode_request_sizes
+        self.prefill_token_sizes = prefill_token_sizes
         self.device = device
         self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.compilation_config = vllm_config.compilation_config
@@ -428,9 +430,10 @@ class CudaGraphManager:
         mixed_mode = self.cudagraph_mode.mixed_mode()
         if not mixed_mode:
             return
-        prefill_sizes = sorted(
-            compilation_config.prefill_cudagraph_capture_token_sizes or []
-        )
+        prefill_sizes = self.prefill_token_sizes
+        if prefill_sizes is None:
+            prefill_sizes = compilation_config.prefill_cudagraph_capture_token_sizes
+        prefill_sizes = sorted(prefill_sizes or [])
         max_num_tokens = self.max_num_reqs * self.vllm_config.model_config.max_model_len
         for num_tokens in prefill_sizes:
             if num_tokens > max_num_tokens:
@@ -690,6 +693,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         lora_capture_cases: list[int] | None = None,
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
+        prefill_token_sizes: Sequence[int] | None = None,
     ):
         super().__init__(
             vllm_config,
@@ -699,6 +703,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             lora_capture_cases=lora_capture_cases,
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
+            prefill_token_sizes=prefill_token_sizes,
         )
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []

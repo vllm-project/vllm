@@ -1264,6 +1264,28 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and self.cudagraph_manager.needs_capture()
         )
 
+    def capture_decoder_graphs(self, manager: ModelCudaGraphManager) -> InputBuffers:
+        input_buffers = self.input_buffers
+        if self.pcp_manager is not None:
+            input_buffers = self.pcp_manager.input_buffers
+        manager.capture(
+            self.model,
+            self.model_state,
+            input_buffers,
+            self.intermediate_tensors,
+            self.block_tables,
+            self.attn_groups,
+            self.kv_cache_config,
+            pcp_manager=self.pcp_manager,
+            use_aux_hidden_state_outputs=self.use_aux_hidden_state_outputs,
+            lora_capture_hook=create_lora_capture_hook(self.lora_config, self),
+            update_input_batch_hook=None
+            if self.speculator is None
+            else functools.partial(self.speculator.update_input_batch, dummy=True),
+            pp_handler=self.pp_handler,
+        )
+        return input_buffers
+
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
         assert self.cudagraph_manager is not None
@@ -1292,29 +1314,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.model_state.encoder_runner.capture()
 
                 if capture_decoder:
-                    input_buffers = self.input_buffers
-                    if self.pcp_manager is not None:
-                        input_buffers = self.pcp_manager.input_buffers
-                    self.cudagraph_manager.capture(
-                        self.model,
-                        self.model_state,
-                        input_buffers,
-                        self.intermediate_tensors,
-                        self.block_tables,
-                        self.attn_groups,
-                        self.kv_cache_config,
-                        pcp_manager=self.pcp_manager,
-                        use_aux_hidden_state_outputs=self.use_aux_hidden_state_outputs,
-                        lora_capture_hook=create_lora_capture_hook(
-                            self.lora_config, self
-                        ),
-                        update_input_batch_hook=None
-                        if self.speculator is None
-                        else functools.partial(
-                            self.speculator.update_input_batch, dummy=True
-                        ),
-                        pp_handler=self.pp_handler,
-                    )
+                    input_buffers = self.capture_decoder_graphs(self.cudagraph_manager)
                     self.model_state.capture_inner_cudagraphs(
                         input_buffers,
                         self.block_tables,
@@ -1987,6 +1987,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_dummy_reqs: int | None = None,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
+        *,
+        cudagraph_manager: ModelCudaGraphManager | None = None,
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
         # Drain transfers that still read pages this step may reuse.
         self.kv_connector.handle_preemptions(scheduler_output)
@@ -2049,8 +2051,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        manager = cudagraph_manager or self.cudagraph_manager
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
-            self.cudagraph_manager,
+            manager,
             num_reqs,
             num_toks,
             uniform_tok_count,
@@ -2328,11 +2331,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Use explicit cudagraph replay for FULL mode.
             # NOTE(woosuk): Here, we don't need to pass the input tensors,
             # because they are already copied to the CUDA graph input buffers.
-            assert self.cudagraph_manager is not None
+            assert manager is not None
             self.kv_connector.pre_forward(
                 scheduler_output, input_batch, attn_metadata=attn_metadata
             )
-            model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
+            model_output = manager.run_fullgraph(batch_desc)
         else:
             # For piecewise and eager mode, just call model().
             batch_descriptor = BatchDescriptor(
@@ -2368,10 +2371,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     # Run the PIECEWISE graph (compiled PW cudagraph or breakable
                     # cudagraph, chosen inside run_pw_graph). cg_mode is only
                     # PIECEWISE after the cudagraph manager exists.
-                    assert self.cudagraph_manager is not None
-                    model_output = self.cudagraph_manager.run_pw_graph(
-                        self.model, model_inputs
-                    )
+                    assert manager is not None
+                    model_output = manager.run_pw_graph(self.model, model_inputs)
                 else:
                     # Eager (NONE): call the raw model directly.
                     model_output = self.model(**model_inputs)
