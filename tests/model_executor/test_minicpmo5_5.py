@@ -183,16 +183,25 @@ def test_minicpmo5_5_mixed_audio_image(vllm_runner):
     assert "little lamb" in transcript[0].outputs[0].text.lower()
 
 
-def test_minicpmo5_5_image_and_video_normalization():
+@pytest.mark.parametrize("device_normalize", [None, False])
+def test_minicpmo5_5_image_and_video_normalization(
+    device_normalize, default_vllm_config
+):
     """Images and video frames must reach the vision tower normalized."""
     import torch
 
     from vllm.config import ModelConfig
+    from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
     from vllm.multimodal import MULTIMODAL_REGISTRY
 
     config = ModelConfig(
-        model=_resolve_model("openbmb/MiniCPM-o-5_5"), trust_remote_code=True
+        model=_resolve_model("openbmb/MiniCPM-o-5_5"),
+        trust_remote_code=True,
+        mm_device_do_normalize=device_normalize,
     )
+    enabled = config.get_multimodal_config().mm_device_do_normalize
+    assert enabled is (device_normalize is None)
+    norm = build_mm_input_norm(config, layout="bchw")
     processor = MULTIMODAL_REGISTRY.create_processor(config)
     image = Image.new("RGB", (448, 448), color="red")
     media = {"image": [image], "video": [np.stack([image, image])]}
@@ -203,6 +212,9 @@ def test_minicpmo5_5_image_and_video_normalization():
     for key in ("pixel_values", "video_pixel_values"):
         pixels = outputs[key][0]
         assert isinstance(pixels, torch.Tensor)
+        if enabled:
+            assert pixels.dtype == torch.uint8
+            pixels = norm.forward_native(pixels, torch.float32)
         assert pixels[0, :, 0, 0].tolist() == [1.0, -1.0, -1.0]
 
 

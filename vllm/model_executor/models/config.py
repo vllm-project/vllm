@@ -149,6 +149,14 @@ class MiniCPMO5_5Config(VerifyAndUpdateConfig):
         if model_config.multimodal_config is not None:
             model_config.multimodal_config.interleave_mm_strings = True
 
+        config = model_config.hf_image_processor_config
+        if "norm_mean" in config and "norm_std" in config:
+            model_config.hf_image_processor_config = {
+                "image_mean": config["norm_mean"],
+                "image_std": config["norm_std"],
+                **config,
+            }
+
 
 class MiniMaxM3SparseConfig(VerifyAndUpdateConfig):
     @staticmethod
