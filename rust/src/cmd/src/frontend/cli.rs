@@ -188,6 +188,16 @@ pub struct RenderArgs {
         value_parser = parse_truthy_flag.try_map(Fixed::<true>::try_from)
     )]
     pub enforce_strict_tool_calling: Option<Fixed<true>>,
+    /// Whether exception messages are redacted from the logs. Like Python, it
+    /// is set only through `VLLM_REDACT_EXCEPTION_MESSAGES`. The Rust renderer
+    /// logs error text as is, so only off is accepted.
+    #[arg(
+        long,
+        hide = true,
+        env = "VLLM_REDACT_EXCEPTION_MESSAGES",
+        value_parser = parse_int_flag.try_map(Fixed::<false>::try_from)
+    )]
+    pub redact_exception_messages: Option<Fixed<false>>,
     /// Select the native chat renderer implementation.
     #[arg(long = "tokenizer-mode", default_value_t)]
     renderer: RendererSelection,
@@ -569,6 +579,18 @@ pub struct ServerArgs {
     #[arg(long, hide = true, env = "VLLM_REQUEST_BODY_LOG_LEVEL")]
     #[serde(default)]
     pub request_body_log_level: Option<String>,
+
+    /// Whether exception messages are redacted from the logs. Like Python, it
+    /// is set only through `VLLM_REDACT_EXCEPTION_MESSAGES`. The Rust frontend
+    /// logs error text as is, so only off is accepted.
+    #[arg(
+        long,
+        hide = true,
+        env = "VLLM_REDACT_EXCEPTION_MESSAGES",
+        value_parser = parse_int_flag.try_map(Fixed::<false>::try_from)
+    )]
+    #[serde(default)]
+    pub redact_exception_messages: Option<Fixed<false>>,
 
     /// If set to True, log model outputs (generations). Output text and
     /// finish reasons are logged at INFO, while output token IDs are logged at
