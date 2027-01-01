@@ -1708,8 +1708,9 @@ LAYER_CORES = {
 def dsa_layer(config, topk_buffer, heads=HEADS):
     """A real KimiK3DSAAttention (`heads` over all TP ranks) on random weights,
     its MLA weights processed."""
+    from transformers import KimiLinearConfig
+
     from vllm.models.kimi_k3.nvidia.dsa import KimiK3DSAAttention
-    from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
     text = KimiLinearConfig(
         hidden_size=LAYER_HIDDEN,
@@ -3880,7 +3881,7 @@ def test_dsa_capability_gates():
         dsa_unsupported,
     )
 
-    dsa = SimpleNamespace(index_rope_dim=0, index_k_norm_type="layernorm")
+    dsa = {"dsa_layers": [], "index_rope_dim": 0, "index_k_norm_type": "layernorm"}
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(dsa_config=dsa)),
         cache_config=SimpleNamespace(cache_dtype="fp8_ds_mla"),
@@ -3890,10 +3891,10 @@ def test_dsa_capability_gates():
         ("index_rope_dim", 64, "RoPE"),
         ("index_k_norm_type", "rmsnorm", "LayerNorm"),
     ):
-        saved = getattr(dsa, attr)
-        setattr(dsa, attr, value)
+        saved = dsa[attr]
+        dsa[attr] = value
         reason = dsa_unsupported(config)
-        setattr(dsa, attr, saved)
+        dsa[attr] = saved
         assert reason is not None and expected in reason, (attr, reason)
 
 

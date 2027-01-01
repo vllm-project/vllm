@@ -8,6 +8,7 @@ import torch
 from einops import rearrange
 from torch import nn
 from torch.nn.parameter import Parameter
+from transformers import KimiLinearConfig
 
 from vllm import _custom_ops as ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
@@ -69,7 +70,6 @@ from vllm.models.kimi_k3.nvidia.recoverssm.kernels import (
 )
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
-from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.utils.flashinfer import (
     flashinfer_fused_kda_decode,
     flashinfer_packed_fused_kda_decode,

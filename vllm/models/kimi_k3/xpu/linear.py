@@ -6,6 +6,7 @@ from typing import Any, cast
 
 import torch
 from torch import nn
+from transformers import KimiLinearConfig
 
 from vllm import envs
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
@@ -70,6 +71,12 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
 )
+from vllm.models.kimi_k3.common.config import (
+    get_dsa_config,
+    is_dsa_layer,
+    is_kda_layer,
+    is_linear_attn,
+)
 from vllm.models.kimi_k3.nvidia.dsa import KimiK3DSAAttention
 from vllm.models.kimi_k3.nvidia.kda import KimiK3DeltaAttention
 from vllm.models.kimi_k3.nvidia.model import (
@@ -82,7 +89,6 @@ from vllm.models.kimi_k3.nvidia.specialized_decode.runtime import (
 from vllm.models.kimi_k3.xpu.mla import KimiK3MultiHeadLatentAttentionWrapper
 from vllm.models.kimi_k3.xpu.ops.attn_res import attn_res
 from vllm.sequence import IntermediateTensors
-from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.workspace import (
     current_workspace_manager,
@@ -213,14 +219,14 @@ class KimiMoE(nn.Module):
         assert num_experts is not None
         assert num_experts_per_token is not None
         moe_renormalize = config.moe_renormalize
-        routed_expert_hidden_size = config.routed_expert_hidden_size
+        routed_expert_hidden_size = getattr(config, "routed_expert_hidden_size", None)
         self.use_latent_moe = routed_expert_hidden_size is not None
         self.moe_hidden_size = (
             routed_expert_hidden_size
             if routed_expert_hidden_size is not None
             else hidden_size
         )
-        self.latent_moe_use_norm = config.latent_moe_use_norm
+        self.latent_moe_use_norm = getattr(config, "latent_moe_use_norm", False)
         self.tp_size = get_tensor_model_parallel_world_size()
         self.routed_scaling_factor = config.routed_scaling_factor
         self.num_shared_experts = config.num_shared_experts
@@ -235,11 +241,12 @@ class KimiMoE(nn.Module):
                 self.padded_moe_intermediate_size = (
                     min_moe_intermediate_per_partition * self.tp_size
                 )
+        is_situ = config.hidden_act == "situ"
         activation_situ_beta = (
-            config.activation_situ_beta if config.hidden_act == "situ" else None
+            getattr(config, "activation_situ_beta", None) if is_situ else None
         )
         activation_situ_linear_beta = (
-            config.activation_situ_linear_beta if config.hidden_act == "situ" else None
+            getattr(config, "activation_situ_linear_beta", None) if is_situ else None
         )
 
         # Route with fp32 logits for numerically stable expert selection.
@@ -322,11 +329,11 @@ class KimiMoE(nn.Module):
             activation_situ_linear_beta=activation_situ_linear_beta,
             renormalize=moe_renormalize,
             quant_config=quant_config,
-            use_grouped_topk=config.use_grouped_topk,
+            use_grouped_topk=getattr(config, "use_grouped_topk", True),
             num_expert_group=config.num_expert_group,
             topk_group=config.topk_group,
             prefix=f"{prefix}.experts",
-            scoring_func=config.moe_router_activation_func,
+            scoring_func=getattr(config, "moe_router_activation_func", "sigmoid"),
             e_score_correction_bias=self.gate.e_score_correction_bias,
             routed_scaling_factor=self.routed_scaling_factor,
             routed_input_transform=self.routed_expert_down_proj,
@@ -382,7 +389,7 @@ class KimiMLAAttention(nn.Module):
         self.use_nope = use_nope
         assert self.use_nope is True
         assert num_heads % tp_size == 0
-        self.use_output_gate = config.mla_use_output_gate
+        self.use_output_gate = getattr(config, "mla_use_output_gate", False)
         if self.q_lora_rank is not None and self.use_output_gate:
             self.fused_qkv_a_proj = KimiK3MergedQKVGateLinear(
                 hidden_size=self.hidden_size,
@@ -518,12 +525,11 @@ class KimiDecoderLayer(nn.Module):
         self.hidden_size = config.hidden_size
         self.layer_idx = int(prefix.rsplit(".", 1)[1])
 
-        self.is_moe = config.is_moe
         layer_idx = self.layer_idx
         cache_config = vllm_config.cache_config
         quant_config = vllm_config.quant_config
 
-        if config.is_kda_layer(layer_idx):
+        if is_kda_layer(config, layer_idx):
             kda_config = config.linear_attn_config
             assert kda_config is not None
             if kda_config.get("use_full_rank_gate", False):
@@ -543,13 +549,13 @@ class KimiDecoderLayer(nn.Module):
             qk_rope_head_dim = config.qk_rope_head_dim
             v_head_dim = config.v_head_dim
             kv_lora_rank = config.kv_lora_rank
-            mla_use_nope = config.mla_use_nope
+            mla_use_nope = getattr(config, "mla_use_nope", False)
             assert qk_nope_head_dim is not None
             assert qk_rope_head_dim is not None
             assert v_head_dim is not None
             assert kv_lora_rank is not None
             assert mla_use_nope, "Kimi-K3 MLA (MultiHeadLatentAttention) is NoPE-only"
-            if config.is_dsa_layer(layer_idx):
+            if is_dsa_layer(config, layer_idx):
                 self.self_attn = KimiK3DSAAttention(
                     config=config,
                     hidden_size=self.hidden_size,
@@ -581,10 +587,8 @@ class KimiDecoderLayer(nn.Module):
                 )
 
         if (
-            self.is_moe
-            and config.num_experts is not None
-            and layer_idx >= config.first_k_dense_replace
-            and layer_idx % config.moe_layer_freq == 0
+            layer_idx >= getattr(config, "first_k_dense_replace", 0)
+            and layer_idx % getattr(config, "moe_layer_freq", 1) == 0
         ):
             self.block_sparse_moe = KimiMoE(
                 config=config,
@@ -599,15 +603,17 @@ class KimiDecoderLayer(nn.Module):
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
-                activation_situ_beta=config.activation_situ_beta,
-                activation_situ_linear_beta=config.activation_situ_linear_beta,
+                activation_situ_beta=getattr(config, "activation_situ_beta", None),
+                activation_situ_linear_beta=getattr(
+                    config, "activation_situ_linear_beta", None
+                ),
             )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
 
-        attn_res_block_size = config.attn_res_block_size
+        attn_res_block_size = getattr(config, "attn_res_block_size", None)
         self.use_attn_residuals = attn_res_block_size is not None
         if attn_res_block_size is not None:
             self.attn_res_block_size = attn_res_block_size
@@ -729,6 +735,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
 
         config = vllm_config.model_config.hf_text_config
         self.config = config
+        self.attn_res_block_size = getattr(config, "attn_res_block_size", None)
 
         self.vocab_size = config.vocab_size
 
@@ -744,15 +751,16 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
         # Single model-level top-k buffer shared by all DSA layers; required
         # by KimiK3DSAAttention.
         self.topk_indices_buffer: torch.Tensor | None = None
-        if config.dsa_config is not None and any(
-            config.is_dsa_layer(layer_idx)
+        dsa_config = get_dsa_config(config)
+        if dsa_config is not None and any(
+            is_dsa_layer(config, layer_idx)
             for layer_idx in range(config.num_hidden_layers)
         ):
             topk_buffer_device = vllm_config.device_config.device
             self.topk_indices_buffer = torch.empty(
                 (
                     vllm_config.scheduler_config.max_num_batched_tokens,
-                    config.dsa_config.index_topk,
+                    dsa_config.index_topk,
                 ),
                 dtype=torch.int32,
                 device=topk_buffer_device,
@@ -772,7 +780,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
             prefix=f"{prefix}.layers",
         )
 
-        if config.dsa_config is not None:
+        if dsa_config is not None:
             # A DSA layer silently built as dense MLA would be invisible in
             # outputs; check the wiring matches dsa_config.
             n_dsa_built = sum(
@@ -780,7 +788,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                 for layer in self.layers[self.start_layer : self.end_layer]
             )
             n_dsa_expected = sum(
-                config.is_dsa_layer(layer_idx)
+                is_dsa_layer(config, layer_idx)
                 for layer_idx in range(self.start_layer, self.end_layer)
             )
             assert n_dsa_built == n_dsa_expected, (
@@ -790,7 +798,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
 
         if get_pp_group().is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-            if config.attn_res_block_size is not None:
+            if self.attn_res_block_size is not None:
                 self.output_attn_res_norm = RMSNorm(
                     config.hidden_size, eps=config.rms_norm_eps
                 )
@@ -803,7 +811,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                 )
         else:
             self.norm = PPMissingLayer()
-            if config.attn_res_block_size is not None:
+            if self.attn_res_block_size is not None:
                 self.output_attn_res_norm = PPMissingLayer()
                 self.output_attn_res_proj = PPMissingLayer()
 
@@ -836,10 +844,10 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
         device: torch.device,
     ) -> IntermediateTensors:
         residual_shape: tuple[int, ...] = (batch_size, self.config.hidden_size)
-        if self.config.attn_res_block_size is not None:
+        if self.attn_res_block_size is not None:
             residual_shape = (
                 batch_size,
-                cdiv(self.start_layer, self.config.attn_res_block_size),
+                cdiv(self.start_layer, self.attn_res_block_size),
                 self.config.hidden_size,
             )
         return IntermediateTensors(
@@ -861,7 +869,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
     ) -> list[torch.Tensor]:
-        if self.config.attn_res_block_size is not None:
+        if self.attn_res_block_size is not None:
             # attn-res `residual` is a block-state bank, not an additive
             # residual; None makes the mixin capture the prefix sum directly.
             residual = None
@@ -892,7 +900,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
             [], self.start_layer, hidden_states, residual
         )
 
-        if self.config.attn_res_block_size is None:
+        if self.attn_res_block_size is None:
             for layer_idx, layer in enumerate(
                 self.layers[self.start_layer : self.end_layer],
                 start=self.start_layer,
@@ -918,7 +926,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                 return hidden_states, aux_hidden_states
             return hidden_states
 
-        attn_res_block_num = cdiv(self.end_layer, self.config.attn_res_block_size)
+        attn_res_block_num = cdiv(self.end_layer, self.attn_res_block_size)
         block_residual = self._new_block_residual(hidden_states, attn_res_block_num)
         if residual is not None:
             block_residual[:, : residual.size(1), :].copy_(residual)
@@ -985,27 +993,25 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
         ]
         if use_full_rank_gate:
             stacked_params_mapping.append((".in_proj_qkvgfab", ".g_proj", 3))
-        if self.config.dsa_config is not None:
+        is_dsa = get_dsa_config(self.config) is not None
+        if is_dsa:
             stacked_params_mapping += _DSA_STACKED_PARAMS_MAPPING
         if getattr(self.config, "q_lora_rank", None) is not None:
             stacked_params_mapping += [
                 (".fused_qkv_a_proj", ".q_a_proj", 0),
                 (".fused_qkv_a_proj", ".kv_a_proj_with_mqa", 1),
             ]
-            if self.config.mla_use_output_gate:
+            if getattr(self.config, "mla_use_output_gate", False):
                 stacked_params_mapping.append((".fused_qkv_a_proj", ".g_proj", 2))
-        if self.config.is_moe:
-            # Params for weights, fp8 weight scales, fp8 activation scales
-            # (param_name, weight_name, expert_id, shard_id)
-            expert_params_mapping = fused_moe_make_expert_params_mapping(
-                self,
-                ckpt_gate_proj_name="w1",
-                ckpt_down_proj_name="w2",
-                ckpt_up_proj_name="w3",
-                num_experts=self.config.num_experts,
-            )
-        else:
-            expert_params_mapping = []
+        # Params for weights, fp8 weight scales, fp8 activation scales
+        # (param_name, weight_name, expert_id, shard_id)
+        expert_params_mapping = fused_moe_make_expert_params_mapping(
+            self,
+            ckpt_gate_proj_name="w1",
+            ckpt_down_proj_name="w2",
+            ckpt_up_proj_name="w3",
+            num_experts=self.config.num_experts,
+        )
         params_dict = dict(self.named_parameters())
         # Under the MXFP4 quant interface the routed experts register unpacked
         # params (``w13_weight``), while the compressed-tensors checkpoint names
@@ -1076,7 +1082,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                     )
                     break
                 else:
-                    if self.config.dsa_config is not None:
+                    if is_dsa:
                         for param_name, weight_name in _DSA_RENAME_PARAMS_MAPPING:
                             if weight_name in name:
                                 name = name.replace(weight_name, param_name)
@@ -1102,7 +1108,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                     if (
                         name.endswith(".bias")
                         and name not in params_dict
-                        and not self.config.is_linear_attn
+                        and not is_linear_attn(self.config)
                     ):  # noqa: E501
                         continue
                     # Remapping the name of FP8 kv-scale.

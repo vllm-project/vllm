@@ -7,6 +7,7 @@ from collections.abc import Iterable
 
 import torch
 import torch.nn as nn
+from transformers import KimiLinearConfig
 
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.fused_moe import (
@@ -25,7 +26,6 @@ from vllm.model_executor.model_loader.weight_utils import (
 )
 from vllm.model_executor.models.utils import get_pp_missing_layer_names, maybe_prefix
 from vllm.sequence import IntermediateTensors
-from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
 from ..common.mtp import fused_mtp_input
 from .linear import KimiDecoderLayer, get_spec_layer_idx_from_weight_name
@@ -239,16 +239,12 @@ class KimiK3MTP(nn.Module):
             if self.config.mla_use_output_gate:
                 stacked_params_mapping.append((".fused_qkv_a_proj", ".g_proj", 2))
 
-        expert_params_mapping = (
-            fused_moe_make_expert_params_mapping(
-                self,
-                ckpt_gate_proj_name="w1",
-                ckpt_down_proj_name="w2",
-                ckpt_up_proj_name="w3",
-                num_experts=self.config.num_experts,
-            )
-            if self.config.is_moe
-            else []
+        expert_params_mapping = fused_moe_make_expert_params_mapping(
+            self,
+            ckpt_gate_proj_name="w1",
+            ckpt_down_proj_name="w2",
+            ckpt_up_proj_name="w3",
+            num_experts=self.config.num_experts,
         )
 
         pp_missing_layer_names = get_pp_missing_layer_names(self)

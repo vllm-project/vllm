@@ -2,12 +2,61 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Kimi-K3 multimodal configuration."""
 
+import inspect
+from dataclasses import dataclass
+from typing import Any
+
+from transformers import KimiLinearConfig
 from transformers.configuration_utils import PreTrainedConfig
 
 from vllm.logger import init_logger
-from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 
 logger = init_logger(__name__)
+
+
+@dataclass
+class KimiLinearDSAConfig:
+    """Configuration class for DSA (DeepSeek Sparse Attention).
+
+    Kimi-K3.1 puts DSA on every full-attention (MLA) layer; KDA layers
+    are unaffected. The converted checkpoint exports this as a nested
+    `dsa_config` sub-structure.
+    """
+
+    dsa_layers: list[int]
+    index_topk: int = 2048
+    index_head_dim: int = 64
+    index_num_heads: int = 16
+    # Leading dims of every indexer head that receive RoPE (neox/half-split
+    # after checkpoint conversion; shares the main-attention rotary cache).
+    # 0 = no indexer RoPE (Kimi-K3.1 is NoPE + index_rope_dim 0).
+    index_rope_dim: int = 0
+    # Norm on the indexer shared key: "rmsnorm" or "layernorm" (bias-full
+    # fp32 LayerNorm; the converter detects it from k_index_norm.bias).
+    index_k_norm_type: str = "rmsnorm"
+    indexer_use_fp8: bool = False
+    # Checkpoint schema parity fields; Kimi-K3.1 supports only
+    # index_topk_freq == 1 (no index share), other values fail loudly.
+    index_topk_freq: int = 1
+    index_skip_topk_offset: int = 1
+
+    @classmethod
+    def from_dict(cls, config_dict: dict[str, Any]) -> "KimiLinearDSAConfig":
+        config_dict = dict(config_dict)
+        if "dsa_layers" not in config_dict and "layers" in config_dict:
+            config_dict["dsa_layers"] = config_dict["layers"]
+        config_dict.pop("layers", None)
+        allowed_keys = inspect.signature(cls).parameters
+        for key in config_dict:
+            if key not in allowed_keys:
+                logger.warning_once("%s is set but does not support. Ignore it.", key)
+        cfg = cls(**{k: v for k, v in config_dict.items() if k in allowed_keys})
+        if cfg.index_topk_freq < 1:
+            raise ValueError(
+                f"index_topk_freq must be >= 1, got {cfg.index_topk_freq}; "
+                "0 would ZeroDivisionError in the index-share modulo check"
+            )
+        return cfg
 
 
 class KimiK3VisionConfig(PreTrainedConfig):
@@ -125,10 +174,10 @@ class KimiK3Config(PreTrainedConfig):
         self.media_placeholder_token_id = media_placeholder_token_id
         self.image_placeholder = image_placeholder
 
-        # Sparse MLA reads index_topk from the composite config.
-        dsa_config = getattr(self.text_config, "dsa_config", None)
-        if dsa_config is not None:
-            self.index_topk = dsa_config.index_topk
+        # Sparse MLA reads index_topk from the text and composite configs.
+        if (dsa_config := getattr(self.text_config, "dsa_config", None)) is not None:
+            index_topk = KimiLinearDSAConfig.from_dict(dsa_config).index_topk
+            self.index_topk = self.text_config.index_topk = index_topk
 
         if getattr(self.text_config, "quantization_config", None) is not None:
             self.quantization_config = self.text_config.quantization_config
