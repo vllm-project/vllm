@@ -882,6 +882,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             is_profiling=is_profiling,
             piecewise_capture_available=piecewise_capture_available,
         )
+        if self.cudagraph_manager is not None:
+            self.release_graphs()
         self.cudagraph_manager = ModelCudaGraphManager(
             self.vllm_config,
             self.device,
@@ -1244,6 +1246,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Runs before the KV cache exists, outside compile_or_warm_up_model.
         with self.eplb.suppress():
             return _profile_cudagraph_memory(self)
+
+    def release_graphs(self) -> None:
+        """Release graphs owned by the runner and its components.
+
+        Callers must handle compiled PIECEWISE wrappers separately.
+        """
+        torch.accelerator.synchronize()
+        if self.speculator is not None:
+            self.speculator.release_graphs()
+        if self.cudagraph_manager is not None:
+            self.cudagraph_manager.release_graphs()
+        self.model_state.release_inner_cudagraphs()
+        if self.model_state.supports_mm_inputs:
+            self.model_state.encoder_runner.clear()
+        # Live outputs can keep the old pool allocated but unusable for capture.
+        current_platform.reset_global_graph_pool()
 
     def needs_cudagraph_capture(self) -> bool:
         """Whether capture_model() has any CUDA graphs left to capture."""
@@ -2522,7 +2540,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         num_drafted_tokens_per_req, num_verified_tokens_per_req = (
-            self._get_num_drafted_and_verified(input_batch)
+            self._get_num_drafted_and_verified(input_batch, num_sampled)
         )
         # Start async output copy here so that it can overlap with speculator proposal.
         async_output = AsyncOutput(
@@ -2642,7 +2660,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return self.kv_connector.add_kv_checksums(async_output)
 
     def _get_num_drafted_and_verified(
-        self, input_batch: InputBatch
+        self, input_batch: InputBatch, num_sampled: torch.Tensor
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Drafted and verified draft tokens per request.
 
@@ -2656,11 +2674,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
         # -1 marks a draft slot without a draft token.
         num_drafted = (draft_tokens != -1).sum(dim=-1)
-        if self.draft_early_exit is not None:
-            num_drafted = self.draft_early_exit.clamp_num_drafted(
-                num_drafted, input_batch.idx_mapping
-            )
         num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
+        if self.speculator.num_drafted_per_req is not None:
+            # A slot past the drafts still counts if verification accepted it.
+            num_drafted = torch.minimum(
+                num_drafted,
+                torch.maximum(
+                    self.speculator.num_drafted_per_req[input_batch.idx_mapping],
+                    num_sampled - num_bonus_tokens,
+                ),
+            )
         num_in_forward = input_batch.cu_num_logits.diff() - num_bonus_tokens
         num_verified = torch.minimum(num_in_forward, num_drafted)
         return num_drafted, num_verified

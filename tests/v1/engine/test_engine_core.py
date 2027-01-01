@@ -554,11 +554,7 @@ def test_engine_core_tp():
     num_gpu_blocks = engine_core.collective_rpc(
         get_worker_cache_config_field, args=("num_gpu_blocks",)
     )
-    num_cpu_blocks = engine_core.collective_rpc(
-        get_worker_cache_config_field, args=("num_cpu_blocks",)
-    )
     assert all(x is not None for x in num_gpu_blocks)
-    assert all(x is not None for x in num_cpu_blocks)
 
 
 @create_new_process_for_each_test()
@@ -1175,7 +1171,7 @@ def test_checkpoint_prepare_release_weights_then_restore_run_in_order():
     core._reset_caches = MagicMock(  # type: ignore[method-assign]
         side_effect=lambda **_: events.append("reset_caches")
     )
-    scheduler.set_pause_state.side_effect = lambda st: events.append(("pause", st))
+    scheduler.set_pause_state.side_effect = lambda st, **_: events.append(("pause", st))
 
     assert core.checkpoint_prepare("wait", release_weights=True) is None
     assert core.checkpoint_prepare("wait", release_weights=True) is None

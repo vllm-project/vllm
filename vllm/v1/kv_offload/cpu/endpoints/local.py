@@ -95,6 +95,55 @@ def _canonical_tensor_layout(
     return result
 
 
+def _should_pin_worker_slots(
+    region: SharedOffloadRegion, worker_slot_only: bool
+) -> tuple[bool, str | None]:
+    """Return `(pin_worker_slots, full_region_reason)` for `region`."""
+    stride, slot, page = region.row_stride, region.cpu_page_size, region.page_size
+    min_savings = max(page, MIN_HOST_REGISTER_SAVED_BYTES)
+    if region.layer_major and region.rank is not None:
+        worker_pin_bytes = sum(length for _, length in region.iter_worker_slot_ranges())
+        saved_bytes = region.total_size_bytes - worker_pin_bytes
+    else:
+        saved_bytes = stride - slot
+    if worker_slot_only and region.rank is not None and saved_bytes >= min_savings:
+        return True, None
+    reason = (
+        "whole-region layout requested"
+        if not worker_slot_only
+        else "no worker rank"
+        if region.rank is None
+        else f"less than {min_savings} bytes saved"
+        if region.layer_major
+        else f"less than {min_savings} bytes saved per row"
+    )
+    return False, reason
+
+
+def _iter_pin_ranges(
+    region: SharedOffloadRegion,
+    *,
+    pin_worker_slots: bool,
+    max_chunk_bytes: int,
+) -> Iterator[tuple[int, int]]:
+    """Yield `(offset, length)` host-registration chunks for `region`."""
+    if region.layer_major:
+        return region.iter_layer_major_pin_ranges(
+            max_chunk_bytes, worker_slot_only=pin_worker_slots
+        )
+    if pin_worker_slots:
+        # Round each slot out to pages; the worker's next slot is a page away.
+        return region.iter_worker_slot_ranges()
+    stride = region.row_stride
+    total_size = region.total_size_bytes
+    rows_per_chunk = max(max_chunk_bytes // stride, 1)
+    chunk_size = rows_per_chunk * stride
+    return (
+        (offset, min(chunk_size, total_size - offset))
+        for offset in range(0, total_size, chunk_size)
+    )
+
+
 def pin_mmap_region(
     region: SharedOffloadRegion,
     worker_slot_only: bool = False,
@@ -111,40 +160,24 @@ def pin_mmap_region(
     """
     registrar = region.registrar
     rank = region.rank
-    base = region._base
-    assert base is not None
-    base_ptr = base.data_ptr()
+    base_ptr = region.base_tensor.data_ptr()
     total_size = region.total_size_bytes
     # Chunks end on block-row boundaries, which are page aligned, so neither the
     # driver's page rounding nor any single block transfer straddles two
     # registrations.
     max_chunk_bytes = max_chunk_bytes or MAX_HOST_REGISTER_CHUNK_BYTES
-    rows_per_chunk = max(max_chunk_bytes // region._row_stride, 1)
-    chunk_size = rows_per_chunk * region._row_stride
-    ranges: Iterator[tuple[int, int]] = (
-        (offset, min(chunk_size, total_size - offset))
-        for offset in range(0, total_size, chunk_size)
-    )
-    stride, slot, page = region._row_stride, region.cpu_page_size, region.page_size
-    min_savings = max(page, MIN_HOST_REGISTER_SAVED_BYTES)
-    if worker_slot_only and region.rank is not None and stride - slot >= min_savings:
-        # Round each slot out to pages; the worker's next slot is a page away.
-        ranges = region.iter_worker_slot_ranges()
-    else:
-        reason = (
-            "whole-region layout requested"
-            if not worker_slot_only
-            else "no worker rank"
-            if region.rank is None
-            else f"less than {min_savings} bytes saved per row"
-        )
+    pin_worker_slots, reason = _should_pin_worker_slots(region, worker_slot_only)
+    if not pin_worker_slots:
         logger.info(
             "Registering full CPU offload region rank=%s (row=%d, slot=%d bytes): %s",
             rank,
-            stride,
-            slot,
+            region.row_stride,
+            region.cpu_page_size,
             reason,
         )
+    ranges = _iter_pin_ranges(
+        region, pin_worker_slots=pin_worker_slots, max_chunk_bytes=max_chunk_bytes
+    )
 
     # Register, drain and roll back through the same helper, so a failed
     # chunk leaves neither a pending error nor a partly pinned region.
@@ -211,6 +244,7 @@ class LocalCPUEndpoint(CPUEndpoint):
         self._canonical_layout = canonical_layout
         self._worker_slot_only = not canonical_layout
         self._defer_host_setup = defer_host_setup and mmap_region is not None
+        self._deferred_pin_chunk_bytes = _DEFERRED_PIN_CHUNK_BYTES
         self._prefault_shard = prefault_shard
         self._pin_pace = pin_pace
         self._setup_stop = threading.Event()
@@ -218,6 +252,7 @@ class LocalCPUEndpoint(CPUEndpoint):
         self._setup_thread: threading.Thread | None = None
         self._cpu_tensors: list[torch.Tensor] = []
         self._cpu_rows: list[TensorRows] = []
+        self._registration_boundaries: tuple[int, ...] = ()
         try:
             assert not canonical_layout or mmap_region is not None
             self._runtime = runtime if runtime is not None else get_device_runtime()
@@ -225,16 +260,6 @@ class LocalCPUEndpoint(CPUEndpoint):
                 self._device = torch.accelerator.current_device_index()
             else:
                 self._ready.set()
-            if (
-                mmap_region is not None
-                and self._pin_memory
-                and not self._defer_host_setup
-            ):
-                pin_mmap_region(mmap_region, worker_slot_only=not canonical_layout)
-            # A deferred region is pinned before is_ready(), or never used.
-            self._host_memory_is_pinned = self._pin_memory and (
-                mmap_region is None or mmap_region.is_pinned or self._defer_host_setup
-            )
             canonical_layout_views = (
                 _canonical_tensor_layout(
                     kv_caches.group_data_refs,
@@ -308,6 +333,19 @@ class LocalCPUEndpoint(CPUEndpoint):
                     )
 
                 self._cpu_tensors.append(cpu_tensor)
+            # Pin after views are created so layer-major multi-chunk
+            # registration knows every tensor slab's block boundaries.
+            if (
+                mmap_region is not None
+                and self._pin_memory
+                and not self._defer_host_setup
+            ):
+                pin_mmap_region(mmap_region, worker_slot_only=not canonical_layout)
+            # A deferred region is pinned before is_ready(), or never used.
+            self._host_memory_is_pinned = self._pin_memory and (
+                mmap_region is None or mmap_region.is_pinned or self._defer_host_setup
+            )
+            self._registration_boundaries = self._compute_registration_boundaries()
             self._layer_refs = cpu_refs
             self._store_layer_refs = (
                 [
@@ -348,6 +386,37 @@ class LocalCPUEndpoint(CPUEndpoint):
     @property
     def store_layer_refs_per_group(self) -> list[list[CanonicalKVCacheRef]]:
         return self._store_layer_refs
+
+    @property
+    def registration_boundaries(self) -> tuple[int, ...]:
+        return self._registration_boundaries
+
+    def _compute_registration_boundaries(self) -> tuple[int, ...]:
+        """Compute immutable sorted interior host-registration boundaries."""
+        region = self._mmap_region
+        if region is None or not self._pin_memory:
+            return ()
+        if not self._defer_host_setup:
+            if not region.is_pinned or len(region.pinned_addresses) <= 1:
+                return ()
+            return tuple(sorted(region.pinned_addresses)[1:])
+        # Deferred setup registers the exact same planned ranges before
+        # is_ready() flips true (or never flips true if pinning fails).
+        pin_worker_slots, _ = _should_pin_worker_slots(region, self._worker_slot_only)
+        if not region.layer_major and pin_worker_slots:
+            # Chunk-major per-row pinning strictly separates chunk rows, so
+            # coalesced runs stay within a single row and cannot cross cuts.
+            return ()
+        base_ptr = region.base_tensor.data_ptr()
+        addrs = sorted(
+            base_ptr + offset
+            for offset, _ in _iter_pin_ranges(
+                region,
+                pin_worker_slots=pin_worker_slots,
+                max_chunk_bytes=self._deferred_pin_chunk_bytes,
+            )
+        )
+        return tuple(addrs[1:])
 
     def create_engine(self, device_to_cpu: bool) -> CopyEngine:
         return self._runtime.create_copy_engine(
@@ -410,7 +479,7 @@ class LocalCPUEndpoint(CPUEndpoint):
                     region,
                     worker_slot_only=self._worker_slot_only,
                     should_stop=self._setup_stop.is_set,
-                    max_chunk_bytes=_DEFERRED_PIN_CHUNK_BYTES,
+                    max_chunk_bytes=self._deferred_pin_chunk_bytes,
                     pace=self._pin_pace,
                 )
                 if not region.is_pinned:

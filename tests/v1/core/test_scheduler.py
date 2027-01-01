@@ -101,6 +101,7 @@ from vllm.v1.metrics.iteration_workload import (
     QueuedWorkload,
     ScheduledWorkload,
 )
+from vllm.v1.metrics.spec_decode import SpecDecodeOutputStats
 from vllm.v1.metrics.stats import SchedulerIterationDetails
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
@@ -2934,10 +2935,11 @@ def test_schedule_concurrent_batches(
     scheduler.update_from_output(scheduler_output1, model_runner_output)
 
 
-def test_full_sequence_admission_covers_the_first_decode_step():
+@pytest.mark.parametrize(("max_tokens", "waits"), [(4, True), (1, False)])
+def test_full_sequence_admission_covers_the_first_decode_step(max_tokens, waits):
     """Admission counts the first spec decode step, so a request whose step
     needs a block the pool lacks waits instead of being preempted after its
-    prefill runs."""
+    prefill runs. A request that finishes with its prefill has no such step."""
     scheduler = create_scheduler(
         block_size=16,
         num_blocks=7,  # Six usable blocks after the null block.
@@ -2977,9 +2979,11 @@ def test_full_sequence_admission_covers_the_first_decode_step():
         step()
 
     [request] = create_requests(
-        num_requests=1, num_tokens=30, max_tokens=4, req_ids=["v"]
+        num_requests=1, num_tokens=30, max_tokens=max_tokens, req_ids=["v"]
     )
     scheduler.add_request(request)
+    step()
+    assert (request in scheduler.waiting) is waits
     for _ in range(100):
         if not scheduler.requests:
             break
@@ -2987,6 +2991,46 @@ def test_full_sequence_admission_covers_the_first_decode_step():
 
     assert not scheduler.requests
     assert request.num_preemptions == 0
+
+
+@pytest.mark.parametrize(("num_tokens", "admitted"), [(29, True), (30, False)])
+def test_full_sequence_admission_keeps_lookahead_without_a_decode_step(
+    num_tokens, admitted
+):
+    """The last prefill chunk allocates the lookahead even when it ends the
+    request, so a chunked prompt is admitted only if both fit."""
+    model_config = ModelConfig(
+        model="Qwen/Qwen3-Next-80B-A3B-Instruct",
+        max_model_len=128,
+        skip_tokenizer_init=True,
+    )
+    scheduler = create_scheduler(
+        model=model_config.model,
+        max_model_len=128,
+        max_num_batched_tokens=20,
+        block_size=16,
+        num_blocks=3,  # 32 usable slots after the null block.
+        speculative_config=SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=3,
+            target_model_config=model_config,
+            target_parallel_config=ParallelConfig(),
+        ),
+    )
+    assert scheduler.num_lookahead_tokens == 3
+    [request] = create_requests(num_requests=1, num_tokens=num_tokens, max_tokens=1)
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    if not admitted:
+        assert not output.num_scheduled_tokens
+        return
+    assert output.num_scheduled_tokens == {request.request_id: 20}
+    _model_output(scheduler, output, [[]])
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {request.request_id: num_tokens - 20}
+    _model_output(scheduler, output, [[7]])
+    assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
 
 
 @pytest.mark.parametrize("enable_chunked_prefill", [True, False])
@@ -3561,36 +3605,35 @@ def test_block_drafters_cap_requests_instead_of_draft_slots(
 
 # Note - these test cases mirror some of those in test_rejection_sampler.py
 @pytest.mark.parametrize(
-    "spec_tokens,output_tokens,expected,expected_per_req",
+    "spec_tokens,output_tokens,expected,accepted_per_req",
     [
-        ([[1, 2, 3]], [[1, 2, 3, 4]], (1, 3, 3, [1, 1, 1]), [[0, 0, 0, 1]]),  # perfect
-        ([[1, 2, 3]], [[1, 5]], (1, 3, 1, [1, 0, 0]), [[0, 1, 0, 0]]),  # early mismatch
+        ([[1, 2, 3]], [[1, 2, 3, 4]], (1, 3, 3, [1, 1, 1]), [3]),  # perfect
+        ([[1, 2, 3]], [[1, 5]], (1, 3, 1, [1, 0, 0]), [1]),  # early mismatch
         (
             [[1, 2], [3]],
             [[1, 2, 5], [3, 4]],
             (2, 3, 3, [2, 1]),
-            [[0, 0, 1], [0, 1, 0]],
+            [2, 1],
         ),  # multiple sequences
-        ([[1]], [[1, 2]], (1, 1, 1, [1]), [[0, 1]]),  # single token sequence
-        ([[]], [[5]], (0, 0, 0, [0]), [[0, 0]]),  # empty sequence -> empty accumulator
+        ([[1]], [[1, 2]], (1, 1, 1, [1]), [1]),  # single token sequence
+        ([[]], [[5]], (0, 0, 0, [0]), [0]),  # no draft
         (
             [[1, 2, 3], [4, 5, 6]],
             [[1, 2, 7], [4, 8]],
             (2, 6, 3, [2, 1, 0]),
-            [[0, 0, 1, 0], [0, 1, 0, 0]],
+            [2, 1],
         ),  # multiple mismatches
     ],
 )
 def test_schedule_spec_decoding_stats(
-    spec_tokens, output_tokens, expected, expected_per_req
+    spec_tokens, output_tokens, expected, accepted_per_req
 ):
     """Test scheduling behavior with speculative decoding.
 
     This test verifies that:
     1. Speculated tokens get scheduled correctly
     2. The aggregate SpecDecodingStats count draft and accepted tokens
-    3. The per-request accumulator (enabled via per_request_spec_decode_metrics)
-       buckets the same acceptance by accepted draft count (j)
+    3. Each engine output reports the accepted count for that request.
     """
     num_spec_tokens = max(1, max(len(t) for t in spec_tokens))
     scheduler = create_scheduler(
@@ -3679,17 +3722,18 @@ def test_schedule_spec_decoding_stats(
         assert stats.num_accepted_tokens == expected[2]
         assert stats.num_accepted_tokens_per_pos == expected[3]
 
-    # Per-request accumulator: the same acceptance, bucketed by accepted draft
-    # count (j) on each request rather than summed across the batch. The
-    # accumulator is created eagerly on add_request, so every request has one
-    # (an empty histogram when it drafted nothing).
-    for i, req_id in enumerate(req_ids):
-        spec_decode_metrics = scheduler.requests[req_id].spec_decode_metrics
-        assert spec_decode_metrics is not None
-        payload = spec_decode_metrics.to_dict()
-        assert payload["acceptance_histogram"] == expected_per_req[i]
-        assert payload["num_draft_tokens"] == len(spec_tokens[i])
-        assert "per_step_accepted" not in payload  # summary level
+    # Each output carries only the counts verified for its own request.
+    for i, out in enumerate(engine_core_outputs[0].outputs):
+        assert out.request_id == req_ids[i]
+        stats = out.spec_decode_stats
+        assert isinstance(stats, SpecDecodeOutputStats)
+        assert stats.num_spec_tokens == num_spec_tokens
+        assert not stats.detailed
+        if spec_tokens[i]:
+            k = len(spec_tokens[i])
+            assert stats.steps == [(k, accepted_per_req[i], k)]
+        else:
+            assert stats.steps == []
 
 
 def _run_spec_verify_steps(
@@ -3701,7 +3745,7 @@ def _run_spec_verify_steps(
     step each. `num_drafted_per_round` and `num_verified_per_round`
     optionally set the drafted and verified draft counts the model runner
     reports.
-    Returns the request.
+    Returns the emitted outputs, starting with prefill.
     """
     [req] = create_requests(num_requests=1, num_tokens=1)
     scheduler.add_request(req)
@@ -3721,15 +3765,19 @@ def _run_spec_verify_steps(
         )
 
     # Prefill: sample one token.
-    scheduler.update_from_output(scheduler.schedule(), _mk_output([[0]]))
+    outputs = scheduler.update_from_output(scheduler.schedule(), _mk_output([[0]]))[
+        0
+    ].outputs
     drafted = num_drafted_per_round or [None] * len(rounds)
     verified = num_verified_per_round or [None] * len(rounds)
     for (spec, out), num_drafted, num_verified in zip(rounds, drafted, verified):
         scheduler.update_draft_token_ids(DraftTokenIds([rid], [spec]))
         output = scheduler.schedule()
         model_output = _mk_output([out], num_drafted, num_verified)
-        scheduler.update_from_output(output, model_output)
-    return req
+        updates = scheduler.update_from_output(output, model_output)
+        if updates:
+            outputs.extend(updates[0].outputs)
+    return outputs
 
 
 @pytest.mark.parametrize(
@@ -3746,7 +3794,7 @@ def test_per_request_spec_decode_detailed_records_per_step(
     # outputs below accept 3, 1, then 0 drafts across the steps. The model
     # runner reports how many draft tokens the drafter proposed and how many
     # of them it verified.
-    req = _run_spec_verify_steps(
+    prefill, *outputs = _run_spec_verify_steps(
         scheduler,
         [
             ([1, 2, 3], [1, 2, 3, 4]),  # accept 3
@@ -3756,13 +3804,30 @@ def test_per_request_spec_decode_detailed_records_per_step(
         num_drafted_per_round=drafted_per_step,
         num_verified_per_round=verified_per_step,
     )
-    spec_decode_metrics = scheduler.requests[req.request_id].spec_decode_metrics
-    assert spec_decode_metrics is not None
-    payload = spec_decode_metrics.to_dict()
-    assert payload["per_step_accepted"] == [3, 1, 0]
-    assert payload["per_step_drafted"] == (drafted_per_step or [3, 3, 3])
-    assert payload["per_step_verified"] == (verified_per_step or [3, 3, 3])
-    assert payload["num_spec_steps"] == 3
+    assert isinstance(prefill.spec_decode_stats, SpecDecodeOutputStats)
+    assert prefill.spec_decode_stats.steps == []
+    for output, drafted, verified, accepted in zip(
+        outputs,
+        drafted_per_step or [3, 3, 3],
+        verified_per_step or [3, 3, 3],
+        [3, 1, 0],
+        strict=True,
+    ):
+        stats = output.spec_decode_stats
+        assert isinstance(stats, SpecDecodeOutputStats) and stats.detailed
+        assert stats.steps == [(drafted, accepted, verified)]
+
+
+def test_per_request_spec_decode_preserves_verification_without_output():
+    scheduler = create_scheduler(
+        num_speculative_tokens=2, per_request_spec_decode_metrics="detailed"
+    )
+    scheduler.num_sampled_tokens_per_step = 0  # diffusion has no bonus token
+    prefill, emitted = _run_spec_verify_steps(scheduler, [([1, 2], []), ([3], [3])])
+    assert isinstance(prefill.spec_decode_stats, SpecDecodeOutputStats)
+    assert prefill.spec_decode_stats.steps == []
+    assert isinstance(emitted.spec_decode_stats, SpecDecodeOutputStats)
+    assert emitted.spec_decode_stats.steps == [(2, 0, 2), (1, 1, 1)]
 
 
 def test_spec_decode_stats_keep_batch_after_empty_draft():
@@ -3803,8 +3868,8 @@ def test_spec_decode_stats_keep_batch_after_empty_draft():
 def test_per_request_spec_decode_acceptance_disabled_by_default():
     scheduler = create_scheduler(num_speculative_tokens=3)
     assert scheduler.spec_decode_metrics_level == "none"
-    req = _run_spec_verify_steps(scheduler, [([1, 2, 3], [1, 2, 3, 4])])
-    assert scheduler.requests[req.request_id].spec_decode_metrics is None
+    outputs = _run_spec_verify_steps(scheduler, [([1, 2, 3], [1, 2, 3, 4])])
+    assert all(output.spec_decode_stats is None for output in outputs)
 
 
 def test_spec_decoding_stats_empty_output():
@@ -4325,13 +4390,12 @@ def _runner_output(
     )
 
 
-@pytest.mark.parametrize(
-    "load_done_before_pause", [False, True], ids=["load-in-flight", "load-done"]
-)
-def test_pause_new_drains_async_kv_loads(load_done_before_pause: bool):
-    """A PAUSED_NEW (pause mode="wait") drain must finish requests that hold KV
-    blocks for an async load, keep blockless queued requests queued, and leave
-    no blocks behind, so the post-drain cache reset succeeds."""
+@pytest.mark.parametrize("pause_state", [PauseState.PAUSED_NEW, PauseState.PAUSED_ALL])
+@pytest.mark.parametrize("load", ["in-flight", "done", "promoted"])
+def test_clearing_pause_drains_async_kv_loads(load: str, pause_state: PauseState):
+    """The drain of a pause that clears the KV cache must finish async loads and,
+    under PAUSED_NEW (mode="wait"), their requests; keep blockless queued requests
+    queued; and leave no blocks behind, so the post-drain cache reset succeeds."""
     block_size = 16
     scheduler = create_scheduler(
         enable_prefix_caching=True,
@@ -4349,13 +4413,20 @@ def test_pause_new_drains_async_kv_loads(load_done_before_pause: bool):
     output = scheduler.schedule()
     assert loading.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     pending_recv = {"loading"}
-    if load_done_before_pause:
+    if load == "in-flight":
+        scheduler.update_from_output(output, _runner_output([]))
+    else:
         scheduler.update_from_output(output, _runner_output([], pending_recv))
         pending_recv = None
-    else:
-        scheduler.update_from_output(output, _runner_output([]))
+    if load == "promoted":
+        assert scheduler._handle_blocked_waiting_request(loading)
 
-    scheduler.set_pause_state(PauseState.PAUSED_NEW)
+    keep = pause_state == PauseState.PAUSED_ALL
+    if keep:
+        # A keep pause that does not clear the KV cache does not wait.
+        scheduler.set_pause_state(pause_state)
+        assert not scheduler.has_requests()
+    scheduler.set_pause_state(pause_state, drain_kv_loads=True)
     scheduler.add_request(queued)
 
     num_steps = 0
@@ -4363,7 +4434,7 @@ def test_pause_new_drains_async_kv_loads(load_done_before_pause: bool):
         num_steps += 1
         assert num_steps <= 4, "pause drain did not finish"
         output = scheduler.schedule()
-        assert set(output.num_scheduled_tokens) <= {"loading"}
+        assert set(output.num_scheduled_tokens) <= (set() if keep else {"loading"})
         scheduler.update_from_output(
             output, _runner_output(list(output.num_scheduled_tokens), pending_recv)
         )
@@ -4371,14 +4442,21 @@ def test_pause_new_drains_async_kv_loads(load_done_before_pause: bool):
 
     # What pause runs once drained; it raises if the load still holds blocks.
     assert scheduler.reset_prefix_cache(reset_running_requests=True)
-    assert loading.status == RequestStatus.FINISHED_LENGTH_CAPPED
-    assert loading.request_id not in scheduler.requests
-    assert list(scheduler.waiting) == [queued]
+    if keep:
+        assert loading.status == RequestStatus.PREEMPTED
+    else:
+        assert loading.status == RequestStatus.FINISHED_LENGTH_CAPPED
+        assert loading.request_id not in scheduler.requests
+    kept = [loading, queued] if keep else [queued]
+    assert list(scheduler.waiting) == kept
     assert queued.status == RequestStatus.WAITING
+    assert not scheduler.deferred_waiting
+    assert not scheduler._parked_reserved_blocks
 
+    # The kept requests look their KV up again.
     scheduler.set_pause_state(PauseState.UNPAUSED)
     scheduler.schedule()
-    assert queued.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert all(r.status == RequestStatus.WAITING_FOR_REMOTE_KVS for r in kept)
 
 
 def test_pause_new_ignores_streaming_session_waiting_for_input():
@@ -5858,6 +5936,7 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     request.num_computed_tokens = request.num_tokens
 
     scheduler.perf_metrics = None
+    scheduler.spec_decode_metrics_level = "none"
     scheduler.prefill_hold = None
     scheduler.connector = None
     scheduler.ec_connector = None
@@ -11154,6 +11233,16 @@ def test_diffusion_prompt_logprobs_arrive_with_first_tokens(async_scheduling, tm
     assert output.new_prompt_logprobs_tensors is None
     assert output.prefill_stats is None
     assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+
+
+def test_diffusion_admission_covers_the_canvas_of_a_single_token_request():
+    """A diffusion prefill samples no token, so even `max_tokens=1` needs room
+    for a canvas step."""
+    # 32 usable slots hold the prompt but not the prompt and its canvas.
+    scheduler = _diffusion_scheduler(async_scheduling=False, num_blocks=3)
+    [request] = create_requests(num_requests=1, num_tokens=30, max_tokens=1)
+    scheduler.add_request(request)
+    assert not scheduler.schedule().num_scheduled_tokens
 
 
 def test_diffusion_scheduler_narrows_the_canvas_per_request():

@@ -786,6 +786,14 @@ class DeepseekV41ModelState(DefaultModelState):
         or None to run it whole."""
         return None
 
+    def release_inner_cudagraphs(self) -> None:
+        if self.replay_cudagraphs is not None:
+            self.replay_cudagraphs.release_graphs()
+        if self.decoder_replay_layers is not None:
+            self.decoder_replay_layers.replay_batch = None
+            self.decoder_replay_layers._break_outputs = None
+            self._replay_attn_groups = None
+
     def capture_inner_cudagraphs(
         self,
         input_buffers: InputBuffers,
@@ -809,8 +817,7 @@ class DeepseekV41ModelState(DefaultModelState):
                 capture_desc=desc,
             )
 
-        if self.decoder_replay_layers is not None:
-            # profile_only captures use pre-KV-cache groups: rebuild the copies.
+        if self.decoder_replay_layers is not None and self._replay_attn_groups is None:
             self._init_replay_attn_groups(attn_groups, kv_cache_config)
         if self.replay_cudagraphs is not None:
             self.replay_cudagraphs.capture_replay_graphs(prepare, stream)
