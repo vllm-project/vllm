@@ -15,7 +15,10 @@ import math
 import torch
 
 from vllm.triton_utils import tl, triton
-from vllm.v1.attention.ops.triton_turboquant_decode import _use_fp8_e4b15
+from vllm.v1.attention.ops.triton_turboquant_decode import (
+    _hadamard_vector,
+    _use_fp8_e4b15,
+)
 
 # ═══════════════════════════════════════════════════════════════════════
 # Shared: value uniform quantization + pack + scale/zero store
@@ -249,6 +252,11 @@ def _tq_fused_store_mse(
     MSE_BITS: tl.constexpr,
     N_CENTROIDS: tl.constexpr,
     BLOCK_GRP: tl.constexpr = 16,
+    HADAMARD_STAGES: tl.constexpr = 0,
+    stride_kt=0,
+    stride_kh=0,
+    stride_vt=0,
+    stride_vh=0,
 ):
     """Fused MSE quantize + pack + store.
 
@@ -278,7 +286,17 @@ def _tq_fused_store_mse(
     # ── 1. BINARY SEARCH BUCKETIZE ───────────────────────────────────
     # Midpoints are sorted (N_CENTROIDS-1 values); binary search finds
     # insertion point in MSE_BITS iterations vs N_CENTROIDS-1 for linear.
-    y_vec = tl.load(Y_ptr + base + d_offs, mask=d_mask, other=0.0)
+    if HADAMARD_STAGES:
+        key_base = token_idx * stride_kt + head_idx * stride_kh
+        raw_key = tl.load(Y_ptr + key_base + d_offs).to(tl.float32)
+        norm = tl.sqrt(tl.sum(raw_key * raw_key, axis=0))
+        y_vec = _hadamard_vector(raw_key, d_offs, HADAMARD_STAGES)
+        y_vec *= tl.rsqrt(float(D)) / (norm + 1e-8)
+        value_base = token_idx * stride_vt + head_idx * stride_vh
+    else:
+        y_vec = tl.load(Y_ptr + base + d_offs, mask=d_mask, other=0.0)
+        norm = tl.load(Norms_ptr + pid)
+        value_base = base
     lo = tl.zeros([BLOCK_D], dtype=tl.int32)
     hi = tl.full([BLOCK_D], N_CENTROIDS - 1, dtype=tl.int32)
     for _ in range(MSE_BITS):
@@ -317,7 +335,7 @@ def _tq_fused_store_mse(
     # ── 3. STORE vec_norm (fp16, 2 bytes) ─────────────────────────────
     norm_offset = MSE_BYTES
 
-    vn_f16 = tl.load(Norms_ptr + pid).to(tl.float16)
+    vn_f16 = norm.to(tl.float16)
     vn_u16 = vn_f16.to(tl.uint16, bitcast=True)
     tl.store(KV_cache_ptr + slot_base + norm_offset, (vn_u16 & 0xFF).to(tl.uint8))
     tl.store(
@@ -328,7 +346,7 @@ def _tq_fused_store_mse(
     _store_quantized_value(
         Value_ptr,
         KV_cache_ptr,
-        base,
+        value_base,
         slot_base,
         d_offs,
         d_mask,
@@ -358,8 +376,14 @@ def triton_turboquant_store(
     key_packed_size: int,
     value_quant_bits: int,
     key_fp8: bool = False,
+    *,
+    inline_hadamard: bool = False,
 ):
-    """Launch TQ store kernel (FP8 or MSE path)."""
+    """Launch the TQ store kernel.
+
+    Inline rotation is valid only with a normalized Sylvester Hadamard
+    transform. Callers with a different rotation use the supplied PiT matrix.
+    """
     N, H, D = key.shape
     NH = N * H
     block_size = kv_cache.shape[1]
@@ -410,19 +434,24 @@ def triton_turboquant_store(
         return
 
     # ── MSE PATH: external GEMM + fused bucketize/pack kernel ──
-    # Normalize + rotation GEMM externally (cuBLAS is faster than in-kernel)
-    k_flat = key.float().reshape(NH, D)
-    norms = k_flat.norm(dim=1, keepdim=True)
-    x_hat = k_flat / (norms + 1e-8)
-    y = x_hat @ PiT
-
-    v_flat = value.float().reshape(NH, D)
+    if inline_hadamard:
+        if D != BLOCK_D or key.stride(-1) != 1 or value.stride(-1) != 1:
+            raise ValueError(
+                "Inline Hadamard needs power-of-two contiguous head vectors"
+            )
+        y, norms, v_flat = key, None, value
+    else:
+        k_flat = key.float().reshape(NH, D)
+        norms = k_flat.norm(dim=1, keepdim=True)
+        y = (k_flat / (norms + 1e-8)) @ PiT
+        norms = norms.squeeze(1)
+        v_flat = value.float().reshape(NH, D)
 
     # Fused kernel: bucketize + MSE index pack + norm store + value pack
     grid = (NH,)
     _tq_fused_store_mse[grid](
         y,
-        norms.squeeze(1),
+        norms,
         v_flat,
         midpoints,
         kv_cache,
@@ -442,6 +471,11 @@ def triton_turboquant_store(
         MSE_BITS=mse_bits,
         N_CENTROIDS=n_centroids,
         BLOCK_GRP=block_grp,
-        num_warps=4,
+        HADAMARD_STAGES=D.bit_length() - 1 if inline_hadamard else 0,
+        stride_kt=key.stride(0),
+        stride_kh=key.stride(1),
+        stride_vt=value.stride(0),
+        stride_vh=value.stride(1),
+        num_warps=1 if inline_hadamard else 4,
         num_stages=1,
     )

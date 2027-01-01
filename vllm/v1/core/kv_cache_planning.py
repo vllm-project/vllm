@@ -1353,6 +1353,16 @@ def plan_kv_cache(
         min(chunk) for chunk in chunk_list(available_memory, workers_per_stage)
     ]
 
+    use_mixed_kv = vllm_config.attention_config.uses_rocm_mixed_kv()
+    if use_mixed_kv:
+        from vllm.v1.attention.ops.rocm_mixed_kv.integration import plan_mixed_kv
+
+        sidecar_plan = plan_mixed_kv(
+            vllm_config, global_kv_cache_groups, stage_memory[0], bytes_per_block[0]
+        )
+        # Both model-length fitting and admission use the remaining packed pool.
+        stage_memory = [sidecar_plan.packed_bytes]
+
     # If `num_gpu_blocks_override` is set, the cache size that will actually
     # be allocated is decoupled from the profiled `available_memory`. Reflect
     # that in `stage_memory` here so auto-fit, the admission check, and the
@@ -1416,7 +1426,7 @@ def plan_kv_cache(
         for block_bytes, layers in zip(bytes_per_block, stage_layers)
     )
     # Every worker receives the scheduler's new_block_ids_to_zero.
-    needs_zeroing = any(
+    needs_zeroing = use_mixed_kv or any(
         stage.has_mamba_layers or stage.has_mixed_precision_kv_cache
         for stage in stage_configs
     )
