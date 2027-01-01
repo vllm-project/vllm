@@ -13,8 +13,8 @@ use thiserror_ext::AsReport as _;
 use tokio::sync::mpsc;
 use tracing::{debug, error, warn};
 
-use crate::client::AbortRequest;
 use crate::client::state::OutputReceiver;
+use crate::client::{AbortRequest, SuffixCorpusAdmission};
 use crate::protocol::output::{EngineCoreFinishReason, EngineCoreOutput};
 use crate::{AbortCause, Error, Result};
 
@@ -137,6 +137,7 @@ pub struct EngineCoreOutputStream {
     abort_tx: mpsc::UnboundedSender<AbortRequest>,
     state: State,
     rx: OutputReceiver,
+    suffix_corpus_admission: Option<SuffixCorpusAdmission>,
 }
 
 impl EngineCoreOutputStream {
@@ -146,6 +147,7 @@ impl EngineCoreOutputStream {
         sample_logprobs_width: Option<usize>,
         abort_tx: mpsc::UnboundedSender<AbortRequest>,
         rx: OutputReceiver,
+        suffix_corpus_admission: Option<SuffixCorpusAdmission>,
     ) -> Self {
         Self {
             request_id,
@@ -154,6 +156,7 @@ impl EngineCoreOutputStream {
             abort_tx,
             state: State::Running,
             rx,
+            suffix_corpus_admission,
         }
     }
 
@@ -165,6 +168,11 @@ impl EngineCoreOutputStream {
     /// Return the index of the engine that owns this request.
     pub fn engine_index(&self) -> u32 {
         self.engine_index
+    }
+
+    /// Take the capability for approving output on this request's engine.
+    pub fn take_suffix_corpus_admission(&mut self) -> Option<SuffixCorpusAdmission> {
+        self.suffix_corpus_admission.take()
     }
 
     /// Flatten the stream into one item per raw output, for consumers that do

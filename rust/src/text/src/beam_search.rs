@@ -715,6 +715,7 @@ impl TextLlm {
                 prompt_token_ids: prompt_token_ids.clone(),
                 prompt_logprobs: None,
                 prompt_token_id_logprobs: None,
+                suffix_corpus_admission: None,
             })),
             token_ids,
             logprobs,

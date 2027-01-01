@@ -200,7 +200,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             .state
             .chat
             .text()
-            .generate(text_request)
+            .generate_for_relay(text_request)
             .instrument(request_span.clone())
             .await
             .map_err(|error| log_text_error(&request_span, started_at, "submission", error))?;
@@ -281,7 +281,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             .state
             .chat
             .text()
-            .generate(text_request)
+            .generate_for_relay(text_request)
             .instrument(request_span.clone())
             .await
             .map_err(|error| log_text_error(&request_span, started_at, "submission", error))?;
