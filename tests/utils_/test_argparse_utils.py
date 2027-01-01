@@ -300,6 +300,17 @@ def test_duplicate_dict_args(caplog_vllm, parser):
     assert "--optimization-level" in caplog_vllm.text
 
 
+@pytest.mark.parametrize("json_first", [True, False])
+def test_dotted_args_update_json_arg(caplog_vllm, parser, json_first):
+    json_arg = ["--hf-overrides", '{"a": {"b": 1, "c": 2}, "d": ["x"]}']
+    dotted_args = ["--hf-overrides.a.c", "3", "--hf-overrides.d+", "y"]
+    args = json_arg + dotted_args if json_first else dotted_args + json_arg
+
+    parsed_args = parser.parse_args(args)
+    assert parsed_args.hf_overrides == {"a": {"b": 1, "c": 3}, "d": ["x", "y"]}
+    assert "--hf-overrides.a.c" in caplog_vllm.text
+
+
 @pytest.mark.skipif(
     sys.version_info >= (3, 13), reason="argparse handles deprecated natively"
 )
