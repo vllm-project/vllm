@@ -451,7 +451,8 @@ class _SecondaryTierFacingParent(ParentManager):
         self._m.primary_tier.on_demand(keys, at)
 
     def refresh_request(self, req_id: str) -> None:
-        self._m._ready_lookups.add(req_id)
+        if self._m._offloading_parent is not None:
+            self._m._ready_lookups.add(req_id)
 
 
 class TieringOffloadingManager(OffloadingManager):
@@ -715,8 +716,10 @@ class TieringOffloadingManager(OffloadingManager):
             # Yield unconditionally, and only after release(). Python locks are
             # not fair, so a release-then-reacquire loop could starve the
             # scheduler thread; this pause is what bounds its wait to one round.
-            self._tier_poll_stop.wait(self._tier_poll_interval_s)
-            if self._tier_poll_wakeup is not None:
+            if self._tier_poll_stop.wait(self._tier_poll_interval_s):
+                break
+            # A failed round can leave work queued without another wakeup.
+            if self._tier_poll_wakeup is not None and failing_since is None:
                 self._tier_poll_wakeup.wait()
                 # Clear before the next drain so a hit during it wakes us again.
                 self._tier_poll_wakeup.clear()
