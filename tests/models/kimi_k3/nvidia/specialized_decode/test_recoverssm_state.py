@@ -5,16 +5,27 @@ the specialized decode installs it on `KimiK3ModelState` and the KDA metadata
 builders: CPU only, the hybrid state's base class mocked."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
-from vllm.models.kimi_k3.nvidia.kda_metadata import KimiK3KDAMetadataBuilder
+from tests.v1.attention.utils import create_vllm_config, register_mamba_layers
+from vllm.models.kimi_k3.nvidia.kda_metadata import (
+    KDARecoverSSMCommitMetadata,
+    KimiK3KDAMetadata,
+    KimiK3KDAMetadataBuilder,
+)
 from vllm.models.kimi_k3.nvidia.model_state import KimiK3ModelState
+from vllm.models.kimi_k3.nvidia.specialized_decode.recoverssm.context import (
+    KDARecoverSSMDeferred,
+)
 from vllm.models.kimi_k3.nvidia.specialized_decode.recoverssm.state import (
     DeferredRecoverSSMState,
+    _DeferredStepCommit,
+    install_builder,
     install_model_state,
 )
+from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
 
@@ -192,3 +203,81 @@ def test_installed_prepare_attn_binds_before_the_metadata_build() -> None:
     with patch.object(MambaHybridModelState, "prepare_attn", lambda self, *a, **k: {}):
         plain.prepare_attn(input_batch, None, (), None, groups, None)
     assert all(getattr(b, "recoverssm_pending", None) is None for b in deferring)
+
+
+def test_install_builder_uses_real_constructor_without_pp_namespace_collision():
+    config = create_vllm_config()
+    config.cache_config.use_replayssm = True
+    config.cache_config.use_kda_recoverssm = True
+    register_mamba_layers(config, ["layer.0"], None)
+    builder = KimiK3KDAMetadataBuilder(
+        MambaSpec(block_size=16, shapes=((16, 64),), dtypes=(torch.float16,)),
+        ["layer.0"],
+        config,
+        torch.device("cpu"),
+    )
+    assert not hasattr(builder, "recoverssm_record_rows")
+    pending = torch.zeros(config.scheduler_config.max_num_seqs, dtype=torch.int32)
+    install_builder(builder, pending)
+    assert "build" in vars(builder)
+    assert "_get_recoverssm_context" in vars(builder)
+    assert builder.recoverssm_record_rows.tolist() == [-1] * pending.shape[0]
+
+
+def test_pp1_commit_does_not_reject_specialized_deferred_context():
+    state = RecoverSSMState()
+    metadata = SimpleNamespace(commit_recoverssm_state=Mock(return_value=None))
+    state._step = (metadata,)
+    state.commit_step(
+        torch.tensor([2]),
+        torch.tensor([0]),
+        state_indices=None,
+        num_accepted_tokens=torch.ones(1, dtype=torch.int32),
+    )
+    metadata.commit_recoverssm_state.assert_called_once_with(
+        torch.tensor([2]), idx_mapping=None
+    )
+
+
+def test_pp1_metadata_commit_uses_deferred_record_rows_without_duplicates():
+    context = Mock()
+    deferred = KDARecoverSSMDeferred(
+        record_rows=torch.tensor([3, 5], dtype=torch.int32),
+        pending=torch.zeros(6, dtype=torch.int32),
+        eager=None,
+        context=context,
+        state_indices=torch.tensor([1, 2], dtype=torch.int32),
+    )
+    metadata = KimiK3KDAMetadata(
+        num_prefills=0,
+        num_prefill_tokens=0,
+        num_decodes=2,
+        num_decode_tokens=4,
+        num_spec_decodes=2,
+        num_spec_decode_tokens=4,
+        num_actual_tokens=4,
+        recoverssm_commit=KDARecoverSSMCommitMetadata(
+            state_indices=deferred.state_indices[:, None],
+            query_start_loc=torch.tensor([0, 2, 4], dtype=torch.int32),
+            request_indices=None,
+            align=None,
+        ),
+        recoverssm_context=_DeferredStepCommit(context, deferred),
+    )
+    accepted = torch.tensor([1, 2], dtype=torch.int32)
+    assert metadata.commit_recoverssm_state(accepted, idx_mapping=None) is None
+    context.commit.assert_called_once()
+    args, kwargs = context.commit.call_args
+    assert len(args) == 3
+    torch.testing.assert_close(args[0], accepted)
+    torch.testing.assert_close(args[1], deferred.state_indices)
+    torch.testing.assert_close(args[2], torch.tensor([0, 2, 4], dtype=torch.int32))
+    assert kwargs == {
+        "request_indices": None,
+        "block_table": None,
+        "num_computed_tokens": None,
+        "mamba_block_size": None,
+        "record_rows": deferred.record_rows,
+        "pending": deferred.pending,
+        "eager": None,
+    }
