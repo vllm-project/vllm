@@ -694,6 +694,10 @@ class SharedOffloadRegion:
         return self._registrar
 
     @property
+    def row_stride(self) -> int:
+        return self._row_stride
+
+    @property
     def base_tensor(self) -> torch.Tensor:
         if self._base is None:
             raise RuntimeError("Shared offload region has been released.")
