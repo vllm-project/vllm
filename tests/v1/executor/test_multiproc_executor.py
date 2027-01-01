@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import threading
+import traceback
 import weakref
 from collections import deque
 from types import SimpleNamespace
@@ -11,7 +12,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor, WorkerProc
-from vllm.v1.outputs import DraftTokenIds
+from vllm.v1.fault_tolerance.engine_core_sentinel import _format_fault_traceback
+from vllm.v1.outputs import (
+    AsyncModelRunnerOutput,
+    DraftTokenIds,
+    KVConnectorOutput,
+)
 
 
 class _ExitWorkerLoop(RuntimeError):
@@ -470,15 +476,24 @@ def test_collective_rpc_poll_early_raise_vs_ft_drain(
                 raise TimeoutError
             return self._q.popleft()
 
+    class FailedAsyncOutput(AsyncModelRunnerOutput):
+        def get_output(self):
+            raise ValueError("async device error")
+
+        def get_kv_connector_output(self):
+            return KVConnectorOutput(invalid_block_ids={7})
+
     def _make_worker(rank: int) -> Any:
         wp: Any = WorkerProc.__new__(WorkerProc)
         wp.rank = rank
         wp.use_async_scheduling = False
         wp.worker_response_mq = _PollFakeMQ(rank)
 
-        def rpc_fn(tag: str) -> str:
+        def rpc_fn(tag: str) -> str | AsyncModelRunnerOutput:
             if rank == 0 and state["fail_rank0"]:
                 raise RuntimeError(f"rank 0 failed on {tag}")
+            if rank == 1 and tag == "retry2":
+                return FailedAsyncOutput()
             return f"ok-{rank}-{tag}"
 
         wp.worker = SimpleNamespace(rpc_fn=rpc_fn)
@@ -521,8 +536,10 @@ def test_collective_rpc_poll_early_raise_vs_ft_drain(
         # First poll() must return True immediately and surface rank 0's error.
         assert fut.poll() is True
         assert fut.done()
-        with pytest.raises(RuntimeError, match="rank 0 failed on retry2"):
+        with pytest.raises(RuntimeError, match="rank 0 failed on retry2") as exc:
             fut.result()
+        assert type(exc.value) is RuntimeError
+        assert "Worker 0 traceback:" not in _format_fault_traceback(exc.value)
         # Rank 1's stale attempt1 reply was drained non-blockingly.
         assert len(worker_mqs[1]) == 0
 
@@ -542,10 +559,30 @@ def test_collective_rpc_poll_early_raise_vs_ft_drain(
         assert len(worker_mqs[1]) == 0
 
         workers[1]._execute_worker_rpc(deferred_rank1.pop())
+        assert worker_mqs[1][0][2].kv_connector_output.invalid_block_ids == {7}
         assert fut.poll() is True
         assert fut.done()
-        with pytest.raises(RuntimeError, match="One or more workers failed"):
+        with pytest.raises(
+            RuntimeError,
+            match="Worker 0: rank 0 failed on retry2; Worker 1: async device error",
+        ) as exc:
             fut.result()
+        logged_traceback = "".join(traceback.format_exception(exc.value))
+        assert "Worker 0 traceback:" not in logged_traceback
+        assert "Worker 1 traceback:" not in logged_traceback
+        tb = _format_fault_traceback(exc.value)
+        assert "Worker 0 traceback:" in tb
+        assert "in rpc_fn" in tb
+        assert "Worker 1 traceback:" in tb
+        assert "in get_output" in tb
+        assert "ValueError: async device error" in tb
+
+        # A timeout on rank 1 must preserve rank 0's already received failure.
+        fut = executor.collective_rpc("rpc_fn", args=("timeout",), non_block=True)
+        assert not fut.poll()
+        with pytest.raises(TimeoutError, match="rpc_fn timed out") as timeout:
+            fut.result()
+        assert "Worker 0 traceback:" in _format_fault_traceback(timeout.value)
 
 
 class _DeadDeathPipe:

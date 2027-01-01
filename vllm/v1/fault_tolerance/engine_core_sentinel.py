@@ -4,6 +4,7 @@
 
 import threading
 import time
+import traceback
 from collections.abc import Callable
 from datetime import timedelta
 from typing import TYPE_CHECKING, cast
@@ -32,6 +33,7 @@ from vllm.v1.engine import (
     EngineStatusType,
     UtilityOutput,
 )
+from vllm.v1.executor.abstract import WorkerRPCError
 from vllm.v1.fault_tolerance.utils import (
     ALLOWED_FT_INSTRUCTIONS,
     FaultToleranceRequest,
@@ -53,6 +55,48 @@ FT_UTILITY_METHOD = "handle_fault_tolerance"
 # apply POSTs are fired concurrently),.
 _ROUND_CHECKIN_TIMEOUT_SEC = 10
 
+_MAX_FAULT_INFO_MSG_LEN = 256
+_MAX_FAULT_TRACEBACK_LEN = 16384
+
+
+def _utf8_exception_message(exc: Exception) -> str:
+    return str(exc).encode(errors="backslashreplace").decode()
+
+
+def _format_fault_info(exc: Exception) -> str:
+    """Return a concise single-line summary '<ExcType>: <first-line msg>'."""
+    exc_type = type(exc).__name__
+    raw_msg = _utf8_exception_message(exc).strip()
+    if not raw_msg:
+        return exc_type
+    first_line = next(
+        (line.strip() for line in raw_msg.splitlines() if line.strip()), ""
+    )
+    if not first_line:
+        return exc_type
+    if len(first_line) > _MAX_FAULT_INFO_MSG_LEN:
+        first_line = first_line[: _MAX_FAULT_INFO_MSG_LEN - 3] + "..."
+    return f"{exc_type}: {first_line}"
+
+
+def _format_fault_traceback(exc: Exception) -> str:
+    """Format the engine and worker tracebacks for the fault status API."""
+    tb = "".join(traceback.format_exception(exc))
+    # If one worker fails and another times out, the timeout's __cause__
+    # contains the error reported by the first worker.
+    error = exc.__cause__ if isinstance(exc, TimeoutError) else exc
+    if isinstance(error, WorkerRPCError):
+        # The worker stack shows where the error originated. Keep it visible
+        # even if the engine stack gets truncated.
+        tb = "\n".join([*error.worker_tracebacks, tb])
+
+    encoded = tb.encode(errors="backslashreplace")
+    if len(encoded) > _MAX_FAULT_TRACEBACK_LEN:
+        marker = b"\n... [truncated]"
+        encoded = encoded[: _MAX_FAULT_TRACEBACK_LEN - len(marker)] + marker
+    # Drop any incomplete UTF-8 character at the cutoff.
+    return encoded.decode(errors="ignore")
+
 
 class FaultTolerancePause(Exception):
     """Controller-requested pause for fault recovery."""
@@ -73,6 +117,7 @@ class EngineCoreSentinel:
         self._status_lock = threading.Lock()
         self.status_type = EngineStatusType.HEALTHY
         self.fault_info: str | None = None
+        self.fault_traceback: str | None = None
         self.pause_requested = False
         self._initial_dp_size = parallel_config.data_parallel_size
         self._dead_dp_ranks: set[int] = set()
@@ -140,7 +185,9 @@ class EngineCoreSentinel:
                 logger.exception("%s failed", context)
                 logged_exc = True
                 result = FaultToleranceResult(
-                    request_id=ft_request.request_id, success=False, reason=str(e)
+                    request_id=ft_request.request_id,
+                    success=False,
+                    reason=_utf8_exception_message(e) or type(e).__name__,
                 )
 
         if result.success:
@@ -212,7 +259,8 @@ class EngineCoreSentinel:
             if self.status_type == EngineStatusType.DIAGNOSING:
                 self.status_type = EngineStatusType.UNHEALTHY
             self.pause_requested = False
-            self.fault_info = f"{type(exc).__name__}"
+            self.fault_info = _format_fault_info(exc)
+            self.fault_traceback = _format_fault_traceback(exc)
             logger.info(
                 "[FT] status -> %s; EP mask=%s",
                 self.status_type.name,
@@ -313,9 +361,12 @@ class EngineCoreSentinel:
     def _push_status(self, mask: list[int] | None = None):
         """Push current health to the client so it can refresh its cache."""
         payload = {"id": self.engine_index, "status": self.status_type.name.lower()}
-        if self.status_type == EngineStatusType.UNHEALTHY:
-            payload["fault_info"] = self.fault_info
-            if mask is not None:
+        if self.status_type in (EngineStatusType.UNHEALTHY, EngineStatusType.DEAD):
+            if self.fault_info is not None:
+                payload["fault_info"] = self.fault_info
+            if self.fault_traceback is not None:
+                payload["fault_traceback"] = self.fault_traceback
+            if self.status_type == EngineStatusType.UNHEALTHY and mask is not None:
                 payload["mask"] = mask
         outputs = EngineCoreOutputs(
             utility_output=UtilityOutput(
@@ -567,7 +618,6 @@ class EngineCoreSentinel:
         if terminal:
             with self._status_lock:
                 self.status_type = EngineStatusType.DEAD
-                self.fault_info = "Recovery failed; full restart required"
                 logger.error(
                     "[FT] request_id=%s status -> DEAD; "
                     "scale_down recovery failed; full restart required",
@@ -589,6 +639,8 @@ class EngineCoreSentinel:
                 self._push_status()
                 raise RuntimeError("Executor failed before recovery could complete")
             self.status_type = EngineStatusType.HEALTHY
+            self.fault_info = None
+            self.fault_traceback = None
             logger.info(
                 "[FT] request_id=%s instruction=%s status -> HEALTHY",
                 ft_request.request_id,

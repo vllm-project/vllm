@@ -64,7 +64,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-from vllm.v1.executor.abstract import Executor, FailureCallback
+from vllm.v1.executor.abstract import Executor, FailureCallback, WorkerRPCError
 from vllm.v1.executor.vllm_net_devices import set_worker_net_device
 from vllm.v1.metrics.stats import SchedulerIterationDetails
 from vllm.v1.outputs import (
@@ -78,12 +78,13 @@ from vllm.v1.worker.worker_base import WorkerWrapperBase
 logger = init_logger(__name__)
 
 
-class ExceptionWithKVConnectorOutput(Exception):
-    """Carries a worker's KV connector output along with its failure."""
+@dataclass
+class WorkerFailure:
+    """Failure response sent by a single worker to the executor."""
 
-    def __init__(self, error_msg: str, kv_connector_output: KVConnectorOutput | None):
-        super().__init__(error_msg)
-        self.kv_connector_output = kv_connector_output
+    error: str
+    traceback: str
+    kv_connector_output: KVConnectorOutput | None = None
 
 
 class FutureWrapper(Future):
@@ -553,6 +554,7 @@ class MultiprocExecutor(Executor):
         def get_response():
             responses = []
             failures = []
+            worker_tracebacks = []
 
             for i, mq in enumerate(response_mqs):
                 rank = i if output_rank is None else output_rank
@@ -570,9 +572,14 @@ class MultiprocExecutor(Executor):
                                 timeout=dequeue_timeout
                             )
                         except TimeoutError as e:
+                            cause: Exception = e
+                            if failures:
+                                cause = WorkerRPCError(
+                                    "; ".join(failures), worker_tracebacks
+                                )
                             raise TimeoutError(
                                 f"RPC call to {method} timed out."
-                            ) from e
+                            ) from cause
                         if resp_call_id < call_id:
                             continue
                         received[i] = (status, result)
@@ -582,23 +589,23 @@ class MultiprocExecutor(Executor):
                     responses.append(result)
                     continue
 
-                has_kv_output = (
-                    status == WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT
-                )
-                error, kv_output = result if has_kv_output else (result, None)
-                if (
-                    not self.vllm_config.parallel_config.enable_fault_tolerance
-                    or self.is_failed
-                ):
-                    raise RuntimeError(
+                assert isinstance(result, WorkerFailure)
+                error = result.error
+                worker_traceback = f"Worker {rank} traceback:\n{result.traceback}"
+                enable_ft = self.vllm_config.parallel_config.enable_fault_tolerance
+                if not enable_ft or self.is_failed:
+                    message = (
                         f"Worker {rank} failed with error '{error}', please check the"
                         " stack trace above for the root cause"
                     )
+                    if enable_ft:
+                        raise WorkerRPCError(message, [worker_traceback])
+                    raise RuntimeError(message)
                 failures.append(f"Worker {rank}: {error}")
+                worker_tracebacks.append(worker_traceback)
                 logger.error("RPC %s failed on worker %d: %s", method, rank, error)
-                if has_kv_output:
-                    assert isinstance(kv_output, KVConnectorOutput)
-                    responses.append(kv_output)
+                if result.kv_connector_output is not None:
+                    responses.append(result.kv_connector_output)
 
             if failures:
                 kv_connector_outputs: list[KVConnectorOutput | None] = []
@@ -615,7 +622,10 @@ class MultiprocExecutor(Executor):
                         kv_connector_outputs
                     )
 
-                raise RuntimeError("One or more workers failed: " + "; ".join(failures))
+                raise WorkerRPCError(
+                    "One or more workers failed: " + "; ".join(failures),
+                    worker_tracebacks,
+                )
 
             return responses[0] if output_rank is not None else responses
 
@@ -1186,35 +1196,33 @@ class WorkerProc:
     class ResponseStatus(Enum):
         SUCCESS = auto()
         FAILURE = auto()
-        FAILURE_WITH_KV_OUTPUT = auto()
 
     def enqueue_output(self, output: Any, call_id: int = 0):
         """Prepares output from the worker and enqueues it to the
         worker_response_mq. If the output is an Exception, it is
         converted to a FAILURE response.
         """
+        kv_connector_output = None
         if isinstance(output, AsyncModelRunnerOutput):
             try:
                 output = output.get_output()
             except Exception as e:
                 logger.exception("Error getting async model runner output")
                 kv_connector_output = output.get_kv_connector_output()
-                if (
-                    kv_connector_output is not None
-                    and not kv_connector_output.is_empty()
-                ):
-                    output = ExceptionWithKVConnectorOutput(str(e), kv_connector_output)
-                else:
-                    output = e
+                if kv_connector_output is not None and kv_connector_output.is_empty():
+                    kv_connector_output = None
+                output = e
 
-        if isinstance(output, ExceptionWithKVConnectorOutput):
+        if isinstance(output, Exception):
             result: tuple[int, WorkerProc.ResponseStatus, Any] = (
                 call_id,
-                WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT,
-                (str(output), output.kv_connector_output),
+                WorkerProc.ResponseStatus.FAILURE,
+                WorkerFailure(
+                    str(output),
+                    "".join(traceback.format_exception(output)),
+                    kv_connector_output,
+                ),
             )
-        elif isinstance(output, Exception):
-            result = (call_id, WorkerProc.ResponseStatus.FAILURE, str(output))
         else:
             result = (call_id, WorkerProc.ResponseStatus.SUCCESS, output)
         if (response_mq := self.worker_response_mq) is not None:
@@ -1290,12 +1298,7 @@ class WorkerProc:
             if output_rank is None or self.rank == output_rank:
                 self.handle_output(output, call_id)
         except Exception as e:
-            # Notes have been introduced in python 3.11
-            if hasattr(e, "add_note"):
-                e.add_note(traceback.format_exc())
             logger.exception("WorkerProc hit an exception.")
-            # enqueue_output converts the exception to a FAILURE response
-            # containing its string representation before transport.
             if output_rank is None or self.rank == output_rank:
                 self.handle_output(e, call_id)
 

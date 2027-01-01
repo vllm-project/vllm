@@ -79,7 +79,8 @@ if _SPEC:
                 if not _ARMED[0]:
                     return result
                 _ARMED[0] = False
-                raise RuntimeError("FT test fault injection (rank=%d)" % _RANK)
+                msg = "FT test fault injection (rank=%d)" % _RANK
+                raise RuntimeError(msg + chr(0xDCFF))  # Non-UTF-8 path byte.
             return result
 
         setattr(m, _ATTR, _wrapped)
