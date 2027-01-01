@@ -65,6 +65,13 @@ def to_json(value: Any) -> str:
 
 
 def tools_from_openai_format(tools):
+    if not isinstance(tools, (list, tuple)):
+        raise ValueError(f"Tools must be a list, got {type(tools).__name__}")
+    for tool in tools:
+        if not isinstance(tool, dict) or not isinstance(tool.get("function"), dict):
+            raise ValueError(
+                f"Each tool must be a dict with a 'function' dict, got {tool!r}"
+            )
     return [tool["function"] for tool in tools]
 
 
