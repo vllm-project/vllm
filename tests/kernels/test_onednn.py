@@ -213,3 +213,23 @@ def test_onednn_gemm(
             use_stride=use_stride,
             dtype=dtype,
         )
+
+
+@pytest.mark.parametrize("k", [252, 4864])
+def test_onednn_bf16_small_m_bias_and_tail(k):
+    # Small integers keep the FP32 accumulation and BF16 result exact.
+    generator = torch.Generator().manual_seed(46)
+    weight = torch.randint(-2, 3, (128, k), generator=generator).bfloat16()
+    x = torch.zeros(8, k + 1, dtype=torch.bfloat16)[:, :k]
+    x[:, :8] = torch.randint(-2, 3, (8, 8), generator=generator)
+    x[:, -12:] = torch.randint(-2, 3, (8, 12), generator=generator)
+    bias = torch.randint(-4, 5, (128,), generator=generator).bfloat16()
+
+    for w in (weight, -weight):
+        handler = ops.create_onednn_mm(w.t(), primitive_cache_size=2)
+        expected = torch.nn.functional.linear(x.float(), w.float())
+        for m in (1, 4, 2, 3, 8, 1):
+            for add in (bias, None):
+                out = ops.onednn_mm(handler, x[:m], add)
+                ref = expected[:m] if add is None else expected[:m] + add.float()
+                torch.testing.assert_close(out, ref.bfloat16(), atol=0, rtol=0)

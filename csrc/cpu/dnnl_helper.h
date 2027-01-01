@@ -6,6 +6,9 @@
 
 #include "oneapi/dnnl/dnnl.hpp"
 
+namespace at {
+class Tensor;
+}
 namespace c10 {
 struct BFloat16;
 struct Half;
@@ -203,6 +206,10 @@ class MatMulPrimitiveHandler : public DNNLMatMulPrimitiveHandler {
 
  public:
   MatMulPrimitiveHandler(const Args& args);
+#ifdef ARM_BF16_SUPPORT
+  bool try_bf16_small_m(const at::Tensor& a, const at::Tensor* bias,
+                        at::Tensor& c) const;
+#endif
 
   dnnl::memory::data_type get_output_type() const { return c_type_; }
 
