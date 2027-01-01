@@ -7,6 +7,7 @@ from typing import ClassVar
 import torch
 
 import vllm._custom_ops as ops
+from vllm.config import get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.mla_attention import (
@@ -24,6 +25,10 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+from vllm.v1.worker.workspace import (
+    current_workspace_manager,
+    is_workspace_manager_initialized,
+)
 
 logger = init_logger(__name__)
 
@@ -66,37 +71,8 @@ class CutlassMLABackend(MLACommonBackend):
         return capability.major == 10
 
 
-class SM100Workspace:
-    def __init__(self, initial_workspace_size):
-        self._workspace_buf = torch.empty(
-            initial_workspace_size, device="cuda", dtype=torch.uint8
-        )
-
-        self._block_size = 128  # Forced to 128
-
-        # Pre-compute sm_count to avoid recomputing it. Use device 0 as a proxy
-        # (assumes all devices are similar)
-        self._sm_count = num_compute_units(0)
-
-    def get_buf(self):
-        return self._workspace_buf
-
-    def ensure_size(self, attn_metadata: MLACommonMetadata, num_kv_splits: int):
-        batch_size = attn_metadata.num_reqs
-        max_seq_len = attn_metadata.max_query_len
-
-        workspace_size = ops.sm100_cutlass_mla_get_workspace_size(
-            max_seq_len * self._block_size,
-            batch_size,
-            self._sm_count,
-            num_kv_splits=num_kv_splits,
-        )
-
-        if self._workspace_buf.shape[0] < workspace_size:
-            self._workspace_buf.resize_(workspace_size)
-
-
-g_sm100_workspace = SM100Workspace(128 * 1024 * 1024)  # 128MB
+_INITIAL_WORKSPACE_BYTES = 128 * 1024 * 1024  # 128MB
+_CUTLASS_MLA_BLOCK_SIZE = 128  # Forced to 128
 
 MAX_HEADS = 128
 
@@ -160,8 +136,27 @@ class CutlassMLAImpl(MLACommonImpl[MLACommonMetadata]):
         else:
             self._num_kv_splits = -1  # => Auto-detect
 
-        # Share workspace buffer across all executions
-        self._workspace = g_sm100_workspace
+        self._block_size = _CUTLASS_MLA_BLOCK_SIZE
+        # Pre-compute sm_count to avoid recomputing it. Use device 0 as a proxy
+        # (assumes all devices are similar)
+        self._sm_count = num_compute_units(0)
+
+    def reserve_workspace(self) -> None:
+        if not is_workspace_manager_initialized():
+            return
+        max_num_seqs = get_current_vllm_config().scheduler_config.max_num_seqs
+        workspace_size = max(
+            _INITIAL_WORKSPACE_BYTES,
+            ops.sm100_cutlass_mla_get_workspace_size(
+                self._block_size,
+                max_num_seqs,
+                self._sm_count,
+                num_kv_splits=self._num_kv_splits,
+            ),
+        )
+        current_workspace_manager().get_simultaneous(
+            ((workspace_size,), torch.uint8)
+        )
 
     def _sm100_cutlass_mla_decode(
         self,
@@ -267,8 +262,23 @@ class CutlassMLAImpl(MLACommonImpl[MLACommonMetadata]):
                 q, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
             )
 
-        # Adjust workspace size (if necessary)
-        self._workspace.ensure_size(attn_metadata, self._num_kv_splits)
+        workspace_size = ops.sm100_cutlass_mla_get_workspace_size(
+            attn_metadata.max_query_len * self._block_size,
+            attn_metadata.num_reqs,
+            self._sm_count,
+            num_kv_splits=self._num_kv_splits,
+        )
+        # Share workspace across executions; locking fails loudly on growth.
+        if workspace_size <= 0:
+            workspace = torch.empty(0, device=q_nope.device, dtype=torch.uint8)
+        elif is_workspace_manager_initialized():
+            workspace = current_workspace_manager().get_simultaneous(
+                ((workspace_size,), torch.uint8)
+            )[0]
+        else:
+            workspace = torch.empty(
+                workspace_size, device=q_nope.device, dtype=torch.uint8
+            )
 
         # Run MLA
         o, lse = self._sm100_cutlass_mla_decode(
@@ -277,7 +287,7 @@ class CutlassMLAImpl(MLACommonImpl[MLACommonMetadata]):
             kv_c_and_k_pe_cache,
             attn_metadata.decode.seq_lens,
             attn_metadata.decode.block_table,
-            self._workspace.get_buf(),
+            workspace,
             self.scale,
             self._num_kv_splits,
         )
