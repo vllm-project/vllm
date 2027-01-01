@@ -60,7 +60,7 @@ def _active_comm(
     comm.runtime = runtime if runtime is not None else Mock(poisoned=lambda: False)
     comm._roce_mod = None
     comm._peer_hosts = tuple(f"node{i}" for i in range(world_size))
-    comm._plan = None
+    comm._plans = {}
     comm._ar_requires_plan = False
     comm._ag_requires_plan = False
     return comm

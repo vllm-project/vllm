@@ -203,7 +203,7 @@ class RoceOneshotCommunicator:
         self.runtime: Any | None = None
         self._roce_mod: Any | None = None
         self._peer_hosts: tuple[str, ...] = ()
-        self._plan: Any | None = None
+        self._plans: dict[str, Any] = {}
         self._ar_requires_plan = False
         self._ag_requires_plan = False
 
@@ -323,24 +323,32 @@ class RoceOneshotCommunicator:
             return bool(poisoned_fn())
         return False
 
-    def _ensure_plan(self) -> Any | None:
-        if self._plan is not None:
-            return self._plan
+    def _ensure_plan(self, surface: str = "AllReduce.all_reduce") -> Any | None:
+        if surface in self._plans:
+            return self._plans[surface]
         if self.runtime is None or self._roce_mod is None:
             return None
-        from flashinfer.experimental.b12x.preparation import prepare_default
+        from flashinfer.experimental.b12x.preparation import PreparedCall, prepare_default
 
         query = self._roce_mod.query_from_runtime(
             self.runtime,
-            surface="all_reduce",
+            surface=surface,
             call={"dtypes": ("bfloat16", "float16", "float32")},
-            topology="roce",
+            topology="roce_rdma",
             peer_hosts=self._peer_hosts,
         )
         plan = self._roce_mod.plan(query, runtime=self.runtime)
-        prepare_default(plan)
-        self._plan = plan
-        return self._plan
+        request = (
+            plan.request(
+                name="vllm:roce_oneshot",
+                prepare_call=lambda _state: PreparedCall(run=lambda: None),
+            )
+            if hasattr(plan, "request")
+            else plan
+        )
+        prepare_default(request)
+        self._plans[surface] = plan
+        return plan
 
     def should_all_reduce(self, inp: torch.Tensor) -> bool:
         if self.disabled or self.runtime is None or self._is_poisoned():
@@ -377,7 +385,7 @@ class RoceOneshotCommunicator:
     def all_gather(self, inp: torch.Tensor, dim: int = -1) -> torch.Tensor:
         assert self.runtime is not None
         if self._ag_requires_plan:
-            return self.runtime.all_gather(inp, dim=dim, plan=self._ensure_plan())
+            return self.runtime.all_gather(inp, dim=dim, plan=self._ensure_plan("AllReduce.all_gather"))
         return self.runtime.all_gather(inp, dim=dim)
 
     def should_reduce_scatter(
@@ -432,7 +440,8 @@ class RoceOneshotCommunicator:
     def destroy(self) -> None:
         runtime = self.runtime
         self.runtime = None
-        self._plan = None
+        if hasattr(self, "_plans"):
+            self._plans.clear()
         self.disabled = True
         if runtime is None:
             return
