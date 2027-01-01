@@ -19,6 +19,7 @@ from tests.v1.core.test_async_scheduler import PipelinedEngine
 from tests.v1.core.utils import (
     EOS_TOKEN_ID,
     create_scheduler,
+    mock_kv,
 )
 from tests.v1.kv_connector.unit.utils import MockKVConfig
 from vllm.config import AuxOutputConfig, CacheConfig, KVTransferConfig, ParallelConfig
@@ -585,6 +586,39 @@ def test_prefix_cache_reset_and_pause_flush_writes():
     assert done.is_set() and not err
     assert set(_keys(engine, "r")) <= set(engine.client.objects)
     engine.worker.close()
+
+
+def test_prefix_cache_reset_after_kv_load_writes_no_unheld_rows():
+    """A reset that preempts a request whose KV was loaded, but which has not run
+    since an earlier reset, must not write the loaded positions: the worker holds
+    no rows for them."""
+    engine = _Engine(
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+        max_num_batched_tokens=_BLOCK,
+    )
+    scheduler = engine.scheduler
+    req = _add(engine, "r", 4 * _BLOCK, 1)
+    engine.step(engine.schedule())
+    assert req.num_computed_tokens == _BLOCK
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+
+    # The connector now holds more of the prompt than the request computed.
+    scheduler.connector.config = mock_kv(matched_tokens=3 * _BLOCK, is_async=True)
+    out = engine.schedule()
+    assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    loaded = _model_output(out, {})
+    loaded.kv_connector_output = KVConnectorOutput(finished_recving={"r"})
+    engine.update_from_output(out, loaded)
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+
+    scheduler.connector.config = mock_kv(matched_tokens=0, is_async=False)
+    engine.close()
+    assert _spans(engine.listings["r"]) == [
+        (0, 16),
+        (16, 32),
+        (32, 48),
+        (48, 64),
+    ]
 
 
 def test_dropped_object_recomputes_through_worker_and_scheduler_output():
