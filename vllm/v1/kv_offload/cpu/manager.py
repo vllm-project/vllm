@@ -156,6 +156,10 @@ class CPUOffloadingManager(OffloadingManager):
         )
 
     @property
+    def num_chunks(self) -> int:
+        return self._num_chunks
+
+    @property
     def invalidation_epoch(self) -> int:
         """How many ready chunks were invalidated while in use. An idle chunk
         is removed at once and an invalidated pending write reads `MISS`, so
@@ -286,7 +290,7 @@ class CPUOffloadingManager(OffloadingManager):
         keys, chunks = list(keys), list(chunks)
         assert len(keys) == len(chunks)
         rank_chunk_ids = None
-        if any(chunk.num_slots > 1 for chunk in chunks):
+        if self._group_slot_layouts and any(chunk.num_slots > 1 for chunk in chunks):
             rank_slots = [
                 self._group_slot_layouts[get_offload_group_idx(key)].rank_slot_ids
                 if chunk.num_slots > 1
@@ -400,24 +404,30 @@ class CPUOffloadingManager(OffloadingManager):
             else:
                 state.reused_keys.update(reused_keys)
 
-    def _mark_demand(self, chunk: ChunkStatus, at: float) -> None:
-        if not chunk.ever_used:
-            chunk.ever_used = True
-            self._chunk_stats.observe_histogram(
-                CPUOffloadingMetrics.CPU_CHUNK_TIME_TO_FIRST_DEMAND,
-                at - chunk.ready_time,
+    def _mark_demand(self, chunks: Iterable[ChunkStatus], at: float) -> None:
+        first_demands: list[float] = []
+        for chunk in chunks:
+            if not chunk.ever_used:
+                chunk.ever_used = True
+                first_demands.append(at - chunk.ready_time)
+            chunk.last_demand_time = max(chunk.last_demand_time, at)
+        if first_demands:
+            self._chunk_stats.observe_histogram_batch(
+                CPUOffloadingMetrics.CPU_CHUNK_TIME_TO_FIRST_DEMAND, first_demands
             )
-        chunk.last_demand_time = max(chunk.last_demand_time, at)
 
     def on_demand(self, keys: Iterable[OffloadKey], at: float) -> None:
         """Record that a consumer demanded these keys at monotonic time `at`.
 
         Keys that are no longer cached, or were stored again since, are skipped.
         """
+        chunks: list[ChunkStatus] = []
         for key in keys:
             chunk = self._policy.get(key)
             if chunk is not None and chunk.is_ready and at >= chunk.ready_time:
-                self._mark_demand(chunk, at)
+                chunks.append(chunk)
+        if chunks:
+            self._mark_demand(chunks, at)
 
     # --- CPUOffloadingManager interface ---
 
@@ -519,6 +529,15 @@ class CPUOffloadingManager(OffloadingManager):
         if pins:
             self._drop_refs(pins)
 
+    def _get_ready_chunks(self, keys: Iterable[OffloadKey]) -> list[ChunkStatus]:
+        chunks: list[ChunkStatus] = []
+        for key in keys:
+            chunk = self._policy.get(key)
+            assert chunk is not None, f"Chunk {key!r} not found in cache"
+            assert chunk.is_ready, f"Chunk {key!r} is not ready for reading"
+            chunks.append(chunk)
+        return chunks
+
     @override
     def prepare_load(
         self,
@@ -526,34 +545,22 @@ class CPUOffloadingManager(OffloadingManager):
         positions: Sequence[int],
         req_context: ReqContext,
     ) -> LoadStoreSpec:
-        spec = self._prepare_load(
-            keys, key_positions(keys, positions), req_context, record_access=True
+        chunks = self._get_ready_chunks(keys)
+        if chunks:
+            self._mark_demand(chunks, monotonic())
+        # Pop after the lookups so a failing assertion leaves commit pins intact.
+        pins = self._commit_pins.pop(req_context.req_id, None)
+        for key, chunk in zip(keys, chunks):
+            if pins is not None and key in pins:
+                pins.remove(key)
+            else:
+                self._pin(key, chunk)
+        # Release any commit pins this load did not claim (e.g. a subset load).
+        if pins:
+            self._drop_refs(pins)
+        self._record_request_cache_access(
+            keys, key_positions(keys, positions), req_context, reused_keys=keys
         )
-        # The load holds its own references now, so the commit's can go.
-        self._release_commit_pins(req_context.req_id)
-        return spec
-
-    def _prepare_load(
-        self,
-        keys: Collection[OffloadKey],
-        positions: Mapping[OffloadKey, int],
-        req_context: ReqContext,
-        *,
-        record_access: bool,
-    ) -> LoadStoreSpec:
-        chunks = []
-        for key in keys:
-            chunk = self._policy.get(key)
-            assert chunk is not None, f"Chunk {key!r} not found in cache"
-            assert chunk.is_ready, f"Chunk {key!r} is not ready for reading"
-            if record_access:
-                self._mark_demand(chunk, monotonic())
-            self._pin(key, chunk)
-            chunks.append(chunk)
-        if record_access:
-            self._record_request_cache_access(
-                keys, positions, req_context, reused_keys=keys
-            )
         return self._get_load_store_spec(keys, chunks)
 
     def complete_load(
@@ -619,8 +626,7 @@ class CPUOffloadingManager(OffloadingManager):
             keys = list(keys)
         # Expire elapsed leases before eviction and re-insert, even when an idle
         # engine has not run on_schedule_end.
-        if self._retention.has_leases:
-            self._retention.sweep_expired()
+        self._retention.sweep_expired()
         state = self._get_request_cache_access(req_context)
         if self.counts is not None:
             self._record_accesses(keys, state.counted_keys)
@@ -631,8 +637,6 @@ class CPUOffloadingManager(OffloadingManager):
         keys_to_store: list[OffloadKey] = []
         ready_existing_keys: list[OffloadKey] = []
         pending_existing_keys: list[OffloadKey] = []
-        evictable_existing: set[OffloadKey] | None = None
-        evictable_existing_slots = 0
         has_invalidated = False
         for key in keys:
             chunk = policy_get(key)
@@ -643,13 +647,6 @@ class CPUOffloadingManager(OffloadingManager):
                 continue
             elif chunk.ref_cnt >= 0:
                 ready_existing_keys.append(key)
-                if chunk.ref_cnt == 0:
-                    if evictable_existing is None:
-                        evictable_existing = {key}
-                        evictable_existing_slots = chunk.num_slots
-                    elif key not in evictable_existing:
-                        evictable_existing.add(key)
-                        evictable_existing_slots += chunk.num_slots
             else:
                 pending_existing_keys.append(key)
 
@@ -701,14 +698,11 @@ class CPUOffloadingManager(OffloadingManager):
                 protected = state.seen_keys.copy()
             else:
                 protected = state.seen_keys | set(keys)
-            num_evictable_protected_slots: int | None = None
         elif ready_existing_keys or pending_existing_keys:
             protected = set(keys)
-            num_evictable_protected_slots = evictable_existing_slots
         else:
             # None of the offered keys are currently resident in the cache.
             protected = set()
-            num_evictable_protected_slots = 0
 
         has_layouts = bool(self._group_slot_layouts)
         keys_to_retry: list[OffloadKey] = []
@@ -722,20 +716,16 @@ class CPUOffloadingManager(OffloadingManager):
                 self._get_num_free_chunks() + self._num_evictable_cache_chunks
             )
             # Protected chunks are not evicted, so they are not room for the offer.
-            if num_evictable_protected_slots is None and (
+            num_evictable_protected_slots = 0
+            if protected and (
                 has_layouts or needed_slots > num_available - len(protected)
             ):
-                if has_layouts:
-                    num_evictable_protected_slots = sum(
-                        self._slots_per_key(key)
-                        for key in protected
-                        if self.is_evictable(key)
-                    )
-                else:
-                    num_evictable_protected_slots = sum(
-                        1 for key in protected if self.is_evictable(key)
-                    )
-            num_storable_slots = num_available - (num_evictable_protected_slots or 0)
+                num_evictable_protected_slots = sum(
+                    self._slots_per_key(key)
+                    for key in protected
+                    if self.is_evictable(key)
+                )
+            num_storable_slots = num_available - num_evictable_protected_slots
             if needed_slots > num_storable_slots:
                 # Store the lowest positions, so that the groups stay aligned.
                 order = {
@@ -834,11 +824,14 @@ class CPUOffloadingManager(OffloadingManager):
             "Chunk pool did not allocate the expected number of chunks"
         )
 
-        if self._retention.has_leases:
-            on_key_inserted = self._retention.on_key_inserted
-            for key, chunk in zip(keys_to_store, chunks):
+        has_leases = self._retention.has_leases
+        on_key_inserted = self._retention.on_key_inserted
+        policy_insert = policy.insert
+        positions_get = positions.get
+        for key, chunk in zip(keys_to_store, chunks):
+            if has_leases:
                 on_key_inserted(key, chunk)
-        policy.insert(keys_to_store, chunks, positions, req_context)
+            policy_insert(key, chunk, positions_get(key), req_context)
         self._num_write_pending_chunks += num_slots
         state.inserted_keys.update(keys_to_store)
         # Promotions are not recorded, so a request-scoped invalidate keeps them.

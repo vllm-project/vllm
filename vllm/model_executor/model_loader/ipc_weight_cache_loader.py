@@ -19,12 +19,12 @@ from vllm.model_executor.model_loader.utils import (
     get_draft_load_config,
 )
 from vllm.preload.daemon import VaultTarget, deposit_to_vault, vault_rpc
+from vllm.preload.fingerprint import WeightCacheKey
 from vllm.preload.ipc_backends.base import rebuild_entries, record_bytes
 from vllm.preload.protocol import (
     CacheConfigMismatchError,
     VaultEntry,
     VaultRequest,
-    WeightCacheKey,
     WeightCacheState,
     WeightCacheUnavailableError,
     check_weight_cache_loader_support,
@@ -32,7 +32,6 @@ from vllm.preload.protocol import (
     get_vault_socket_path,
 )
 from vllm.preload.utils import (
-    build_weight_cache_key,
     format_daemon_role,
     is_draft_model_cacheable,
     record_external_weight_charge,
@@ -105,7 +104,7 @@ class IpcWeightCacheLoader(BaseModelLoader):
         check_weight_cache_loader_support(
             vllm_config, model_config, is_draft=self.is_draft
         )
-        cache_key = build_weight_cache_key(
+        cache_key = WeightCacheKey.from_vllm_config(
             vllm_config, model_config, is_draft=self.is_draft
         )
         try:
@@ -145,7 +144,7 @@ class IpcWeightCacheLoader(BaseModelLoader):
         return model
 
     def _query_memory(self, vllm_config: VllmConfig, model_config: ModelConfig) -> int:
-        cache_key = build_weight_cache_key(
+        cache_key = WeightCacheKey.from_vllm_config(
             vllm_config, model_config, is_draft=self.is_draft
         )
         try:

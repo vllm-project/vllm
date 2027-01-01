@@ -146,15 +146,8 @@ class EvictionIndex(Generic[_RankT]):
                 tail[key] = rank
             return
 
-        sorted_add = self.sorted_entries.add
-        sorted_ranks = self.sorted_ranks
-        for i, entry in enumerate(entries):
-            if entry > bound:
-                for rank, key in entries[i:]:
-                    tail[key] = rank
-                return
-            sorted_add(entry)
-            sorted_ranks[entry[1]] = entry[0]
+        for rank, key in entries:
+            self.add(key, rank)
 
     def __iter__(self) -> Iterator[_IndexEntry[_RankT]]:
         if not self.sorted_ranks:
