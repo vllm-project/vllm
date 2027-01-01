@@ -6,7 +6,6 @@ MongrelKVConnector and mongrelkv_page.py.
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import importlib.util
 import json
@@ -19,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pybase64 as base64
 import pytest
 import torch
 
@@ -249,7 +249,7 @@ def _make_canonical_manifest(
 
 
 def _make_q8_0_kv_bytes(arr_f32: np.ndarray) -> bytes:
-    """Pack FP32 ``(n_pos, n_kv_heads, head_dim)`` into ggml Q8_0 blocks
+    """Pack FP32 `(n_pos, n_kv_heads, head_dim)` into ggml Q8_0 blocks
     (2 B LE FP16 scale + 32 B int8 per 32 elements)."""
     flat = np.ascontiguousarray(arr_f32, dtype=np.float32).reshape(-1)
     assert flat.size % 32 == 0
@@ -5618,16 +5618,16 @@ def test_nemotron_h_cascade3_pure_nope_ignores_partial_rotary_factor_1(
     tmp_path: Path,
 ):
     """Real Cascade 3 / Nemotron-H HF config.json ships unused legacy
-    ``partial_rotary_factor=1.0``, ``head_dim=128``, and ``rope_theta=10000``
+    `partial_rotary_factor=1.0`, `head_dim=128`, and `rope_theta=10000`
     even though NemotronHAttention is strictly pure NoPE.
 
     Verify:
-    1) Dynamic RoPE discovery returns ``("none", 0, 10_000.0)`` unconditionally
-       for ``nemotron_h`` / ``NemotronHForCausalLM``.
-    2) ``extract_chsp_page()`` emits ``rope_dim=0`` and
-       ``position_contract=b"pure_nope"`` without caller overrides.
-    3) Re-injecting the extracted ``rope_dim=0`` CHSP succeeds, while injecting
-       a non-zero ``rope_dim=128`` CHSP fails closed."""
+    1) Dynamic RoPE discovery returns `("none", 0, 10_000.0)` unconditionally
+       for `nemotron_h` / `NemotronHForCausalLM`.
+    2) `extract_chsp_page()` emits `rope_dim=0` and
+       `position_contract=b"pure_nope"` without caller overrides.
+    3) Re-injecting the extracted `rope_dim=0` CHSP succeeds, while injecting
+       a non-zero `rope_dim=128` CHSP fails closed."""
     from transformers import PreTrainedConfig
 
     n_pos = 16
@@ -9939,10 +9939,10 @@ def test_warmup_mongrelkv_kernels_cpu_noop_and_specialization_coverage(
 
 def test_kv_cache_group_draft_layer_names_preservation_and_serialization():
     """KVCacheGroup.draft_layer_names preserves draft ownership through
-    from_layers(), for_layers(), deepcopy, and pickle while leaving
+    from_layers(), for_layers(), deepcopy, replace, and asdict while leaving
     KVCacheLayerConfig equality/grouping behavior untouched."""
     import copy
-    import pickle
+    from dataclasses import asdict
 
     from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
     from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
@@ -9974,10 +9974,13 @@ def test_kv_cache_group_draft_layer_names_preservation_and_serialization():
         {"mtp.layers.40.self_attn.attn"}
     )
 
-    # Pickle + deepcopy roundtrip preserve draft_layer_names.
-    for cloned in (copy.deepcopy(mixed), pickle.loads(pickle.dumps(mixed))):
+    # deepcopy, replace, and asdict preserve draft_layer_names.
+    for cloned in (copy.deepcopy(mixed), replace(mixed)):
         assert cloned == mixed
         assert cloned.draft_layer_names == frozenset({"mtp.layers.40.self_attn.attn"})
+    assert asdict(mixed)["draft_layer_names"] == frozenset(
+        {"mtp.layers.40.self_attn.attn"}
+    )
 
     # Draft-only DFlash group & legacy positional constructor default.
     dflash_grp = KVCacheGroup.from_layers(
@@ -16661,3 +16664,92 @@ def test_cuda_triton_stat_verified_and_async_capture_bit_exact(
         c = dst_caches[f"model.layers.{lid}.self_attn.attn"]
         assert torch.equal(c[1], c[3])
         assert torch.equal(c[2], c[4])
+
+
+def test_multi_connector_can_skip_mamba_prefill_checkpoints_delegation():
+    """MultiConnector delegates can_skip_mamba_prefill_checkpoints to the
+    chosen synchronous single child and fails closed on unmapped, rejected,
+    async, offset-start, or multi-connector range-load plans."""
+    from unittest.mock import MagicMock
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVLoadRange
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        ConnectorLoad,
+        MultiConnector,
+        RequestLoadPlan,
+    )
+
+    def _child(*, skip: bool, rejected: bool = False) -> MagicMock:
+        c = MagicMock()
+        c.can_skip_mamba_prefill_checkpoints.return_value = skip
+        c.is_request_rejected.return_value = rejected
+        return c
+
+    req = create_request(num_tokens=64, max_tokens=1, block_size=16)
+
+    # 1) Standard first-hit mode
+    mc = object.__new__(MultiConnector)
+    c0 = _child(skip=True)
+    c1 = _child(skip=False)
+    mc._connectors = [c0, c1]
+    mc._range_load = False
+    mc._requests_to_connector = {}
+    mc._load_plans = {}
+
+    assert mc.can_skip_mamba_prefill_checkpoints(req) is False
+
+    mc._requests_to_connector[req.request_id] = 0
+    assert mc.can_skip_mamba_prefill_checkpoints(req) is True
+
+    mc._requests_to_connector[req.request_id] = 1
+    assert mc.can_skip_mamba_prefill_checkpoints(req) is False
+
+    # Rejected by any child -> fail closed
+    mc._requests_to_connector[req.request_id] = 0
+    c1.is_request_rejected.return_value = True
+    assert mc.can_skip_mamba_prefill_checkpoints(req) is False
+    c1.is_request_rejected.return_value = False
+
+    # 2) Range-load mode
+    mc._range_load = True
+    mc._load_plans = {}
+    assert mc.can_skip_mamba_prefill_checkpoints(req) is False
+
+    # Single sync assignment starting at token 0 -> delegates to child 0
+    mc._load_plans[req.request_id] = RequestLoadPlan(
+        assignments=(ConnectorLoad(0, KVLoadRange(0, 32), False),),
+        is_async=False,
+        fallback_index=0,
+        load_modes=(False, False),
+    )
+    assert mc.can_skip_mamba_prefill_checkpoints(req) is True
+
+    # Async plan -> fail closed
+    mc._load_plans[req.request_id] = RequestLoadPlan(
+        assignments=(ConnectorLoad(0, KVLoadRange(0, 32), False),),
+        is_async=True,
+        fallback_index=0,
+        load_modes=(True, False),
+    )
+    assert mc.can_skip_mamba_prefill_checkpoints(req) is False
+
+    # Non-zero start_token (partial local prefix) -> fail closed
+    mc._load_plans[req.request_id] = RequestLoadPlan(
+        assignments=(ConnectorLoad(0, KVLoadRange(16, 48), True),),
+        is_async=False,
+        fallback_index=0,
+        load_modes=(False, False),
+    )
+    assert mc.can_skip_mamba_prefill_checkpoints(req) is False
+
+    # Multi-connector split plan -> fail closed
+    mc._load_plans[req.request_id] = RequestLoadPlan(
+        assignments=(
+            ConnectorLoad(0, KVLoadRange(0, 16), True),
+            ConnectorLoad(1, KVLoadRange(16, 32), True),
+        ),
+        is_async=False,
+        fallback_index=1,
+        load_modes=(False, False),
+    )
+    assert mc.can_skip_mamba_prefill_checkpoints(req) is False

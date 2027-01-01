@@ -107,6 +107,7 @@ def create_mock_connector() -> Mock:
     connector.validate_resolved_match.return_value = True
     connector.is_request_rejected.return_value = False
     connector.take_rejected_requests.return_value = {}
+    connector.can_skip_mamba_prefill_checkpoints.return_value = False
     return connector
 
 

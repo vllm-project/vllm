@@ -1029,6 +1029,29 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 rejected.setdefault(req_id, err_msg)
         return rejected
 
+    def can_skip_mamba_prefill_checkpoints(self, request: "Request") -> bool:
+        req_id = request.request_id
+        if self.is_request_rejected(req_id):
+            return False
+        if self._range_load:
+            plan = self._load_plans.get(req_id)
+            if (
+                plan is None
+                or plan.is_async
+                or len(plan.assignments) != 1
+                or plan.assignments[0].load_range.start_token != 0
+            ):
+                return False
+            return self._connectors[
+                plan.assignments[0].connector_index
+            ].can_skip_mamba_prefill_checkpoints(request)
+        chosen_connector = self._requests_to_connector.get(req_id)
+        if chosen_connector is None:
+            return False
+        return self._connectors[chosen_connector].can_skip_mamba_prefill_checkpoints(
+            request
+        )
+
     def may_load_async(self, request: "Request") -> bool:
         return any(c.may_load_async(request) for c in self._connectors)
 

@@ -4,39 +4,38 @@
 
 Supports BOTH injection (load) and extraction (capture) across three canonical
 wire formats:
-1. Sparse global-only (or arbitrary-scope) ``MKKV`` v1 / v2 pages with mixed
+1. Sparse global-only (or arbitrary-scope) `MKKV` v1 / v2 pages with mixed
    per-layer BF16 / INT8-G32 / INT4-G32 quantization, RoPE position rebasing,
    and strict SWA-layer non-interference.
-2. Qwen4 ``MHSP`` v1 / v2 hybrid state pages: QSA attention KV (F16 / Q8_0),
+2. Qwen4 `MHSP` v1 / v2 hybrid state pages: QSA attention KV (F16 / Q8_0),
    QSA indexer raw circular ring + compressed pooled keys, GDN conv +
    disk-quantized recurrent state restored once to FP32, PLE short-conv state,
-   and verified ``tok_hist`` prefix binding.
-3. Cascade 3 ``CHSP`` v1 / v2 hybrid state pages: Mamba-2 conv + disk-quantized
+   and verified `tok_hist` prefix binding.
+3. Cascade 3 `CHSP` v1 / v2 hybrid state pages: Mamba-2 conv + disk-quantized
    SSM state restored once to FP32, and pure-NoPE / RoPE attention KV.
 
 Security invariants (all fail-closed):
-- Disk loading is disabled unless ``allowed_page_dirs`` is explicitly
+- Disk loading is disabled unless `allowed_page_dirs` is explicitly
   configured; every file and sidecar is opened from a single descriptor-pinned
-  parent ``dirfd`` with ``O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`` + ``S_ISREG``.
-- Disk capture is disabled unless ``allowed_capture_dirs`` is explicitly
-  configured; writes use confined ``O_NOFOLLOW`` temp-file + atomic replace.
-- Inline base64 pages are disabled unless ``allow_inline_pages=True`` is
-  explicitly configured, and are bounded by ``max_inline_bytes``.
+  parent `dirfd` with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `S_ISREG`.
+- Disk capture is disabled unless `allowed_capture_dirs` is explicitly
+  configured; writes use confined `O_NOFOLLOW` temp-file + atomic replace.
+- Inline base64 pages are disabled unless `allow_inline_pages=True` is
+  explicitly configured, and are bounded by `max_inline_bytes`.
 - Every page is validated for magic, version, bounds, CRC32/SHA-256, closed
-  25-field manifest schema & canonical HMAC-SHA256, ``system_prompt_sha256``,
-  nested ``base_fingerprint``, model/tokenizer/adapter/prefix fingerprints,
-  ``enable_thinking == 0``, finite values, and exact model geometry BEFORE any
+  25-field manifest schema & canonical HMAC-SHA256, `system_prompt_sha256`,
+  nested `base_fingerprint`, model/tokenizer/adapter/prefix fingerprints,
+  `enable_thinking == 0`, finite values, and exact model geometry BEFORE any
   KV cache mutation, with atomic rollback on Phase-2 errors.
-- Requests using MongrelKV receive a cryptographically isolated ``cache_salt``
-  matching ``spec/SECURITY.md §5`` so injected pages never collide with
+- Requests using MongrelKV receive a cryptographically isolated `cache_salt`
+  matching `spec/SECURITY.md §5` so injected pages never collide with
   standard text-prefix cache blocks or cross-tenant entries.
-- Zero overhead when disabled: standard requests without ``mongrel_kv_*``
+- Zero overhead when disabled: standard requests without `mongrel_kv_*`
   parameters bypass page decoding completely.
 """
 
 from __future__ import annotations
 
-import base64
 import binascii
 import contextlib
 import errno
@@ -56,6 +55,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 import numpy as np
+import pybase64 as base64
 import torch
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -324,8 +324,8 @@ def _compute_policy_digest(
 
 def _safe_getattr(obj: Any, name: str, default: Any = None) -> Any:
     """Safely read an attribute from potentially heterogeneous HF configs
-    (e.g., ``Gemma4TextConfig``, whose per-layer attributes raise
-    ``AmbiguousGlobalPerLayerAttributeError`` on direct access)."""
+    (e.g., `Gemma4TextConfig`, whose per-layer attributes raise
+    `AmbiguousGlobalPerLayerAttributeError` on direct access)."""
     if obj is None:
         return default
     try:
@@ -343,7 +343,7 @@ def _write_f32_chunk_to_cpu_slice(
     what: str,
 ) -> None:
     """Write a contiguous FP32 NumPy chunk directly into a CPU tensor slice in
-    ``bfloat16``, ``float16``, or ``float32`` (bit-exact IEEE-754 RNE, avoiding
+    `bfloat16`, `float16`, or `float32` (bit-exact IEEE-754 RNE, avoiding
     PyTorch CPU OpenMP overhead on strided slices)."""
     if target_dtype == torch.bfloat16:
         u32 = np.ascontiguousarray(chunk_f32, dtype=np.float32).view(np.uint32)
@@ -400,9 +400,9 @@ def _dequant_mkkv_tensor_into(
     token_start: int = 0,
     token_count: int | None = None,
 ) -> None:
-    """Dequantize MKKV K or V directly into ``out_slice`` of shape
-    ``(out_tokens, h1 - h0, head_dim)`` in ``target_dtype`` on ``target_device``
-    without materializing full-layer FP32 buffers or ``np.concatenate`` copies."""
+    """Dequantize MKKV K or V directly into `out_slice` of shape
+    `(out_tokens, h1 - h0, head_dim)` in `target_dtype` on `target_device`
+    without materializing full-layer FP32 buffers or `np.concatenate` copies."""
     n_tokens, page_heads, head_dim = shape
     exp_data, exp_scales = expected_mkkv_layer_lengths(
         quant, n_tokens, page_heads, head_dim
@@ -599,8 +599,8 @@ def _dequant_hybrid_kv_into(
     out_slice: torch.Tensor,
     what: str,
 ) -> None:
-    """Dequantize MHSP/CHSP F16 or Q8_0 K or V directly into ``out_slice`` of
-    shape ``(n_pos, h1 - h0, head_dim)`` without full-layer FP32 expansion."""
+    """Dequantize MHSP/CHSP F16 or Q8_0 K or V directly into `out_slice` of
+    shape `(n_pos, h1 - h0, head_dim)` without full-layer FP32 expansion."""
     n_pos, page_heads, head_dim = shape
     head_bytes = kv_type.head_bytes(head_dim, family=what)
     exp_bytes = n_pos * page_heads * head_bytes
@@ -714,7 +714,7 @@ def _round_up(x: int, align: int) -> int:
 
 
 def _get_tp_rank_and_size() -> tuple[int, int]:
-    """Safely return ``(tp_rank, tp_world_size)``, defaulting to ``(0, 1)``
+    """Safely return `(tp_rank, tp_world_size)`, defaulting to `(0, 1)`
     when distributed parallel state is not initialized (e.g. CPU unit tests)."""
     try:
         from vllm.distributed import parallel_state
@@ -733,7 +733,7 @@ def _tp_all_gather_numpy(local_arr: np.ndarray, *, tp_size: int) -> list[np.ndar
     """Gather contiguous numpy arrays across all TP ranks in rank order.
 
     Synchronizes rank-local tensor staging errors across TP ranks before
-    entering ``tp_group.all_gather`` so a device/staging failure on one rank
+    entering `tp_group.all_gather` so a device/staging failure on one rank
     cannot strand peers in the collective.
     """
     if tp_size <= 1:
@@ -786,7 +786,7 @@ def _tp_all_gather_numpy(local_arr: np.ndarray, *, tp_size: int) -> list[np.ndar
 
 
 def _tp_any_bool(flag: bool, *, tp_size: int) -> bool:
-    """Return True iff ANY TP rank has ``flag=True``, using the TP CPU process
+    """Return True iff ANY TP rank has `flag=True`, using the TP CPU process
     group (never passing CPU tensors to a CUDA/NCCL communicator)."""
     if tp_size <= 1:
         return bool(flag)
@@ -825,7 +825,7 @@ def _tp_sync_local_error(
 ) -> None:
     """Synchronize rank-local extraction/validation errors across all TP ranks
     before entering a dependent TP collective so no rank deadlocks waiting in
-    ``all_gather`` when a peer raised locally."""
+    `all_gather` when a peer raised locally."""
     if tp_size <= 1:
         if local_err is not None:
             raise local_err
@@ -940,12 +940,12 @@ def _check_supported_mamba_state_dtypes(
     *,
     expect_ssm: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None, tuple[torch.Tensor, ...]]:
-    """Validate MambaSpec split states and return ``(conv, ssm, replay_states)``.
+    """Validate MambaSpec split states and return `(conv, ssm, replay_states)`.
 
     Supported layouts:
-    - PLE SHORT_CONV: ``(conv,)``
-    - Mamba-2 / GDN standard: ``(conv, ssm)``
-    - Mamba-2 / GDN ReplaySSM: ``(conv, ssm, ring0, ring1, ring2, trackers)``
+    - PLE SHORT_CONV: `(conv,)`
+    - Mamba-2 / GDN standard: `(conv, ssm)`
+    - Mamba-2 / GDN ReplaySSM: `(conv, ssm, ring0, ring1, ring2, trackers)`
 
     Quantized 8-bit Mamba-2 SSM caches with per-row scale pages (3 or 7 states,
     or non-floating SSM dtype) fail closed cleanly.
@@ -1001,14 +1001,14 @@ def _adapt_conv_state_for_dst(
     num_spec: int,
     layer_name: str,
 ) -> np.ndarray:
-    """Adapt logical ``(L, C)`` conv state to runtime ``dst_shape``.
+    """Adapt logical `(L, C)` conv state to runtime `dst_shape`.
 
     Under speculative decoding, Qwen4 GDN and PLE short-conv layers allocate
-    runtime temporal capacity ``L + K`` (``K = num_speculative_tokens``) while
-    logical history at neutral offset (``num_accepted_tokens=1``, ``slot_off=0``)
-    lives in leading slots ``[0 : L]`` and speculative slots ``[L : L + K]``
-    are zero-initialized. Exact ``{L}`` (when ``num_spec == 0``) or
-    ``{L, L + num_spec}`` (when ``num_spec > 0``) is strictly enforced.
+    runtime temporal capacity `L + K` (`K = num_speculative_tokens`) while
+    logical history at neutral offset (`num_accepted_tokens=1`, `slot_off=0`)
+    lives in leading slots `[0 : L]` and speculative slots `[L : L + K]`
+    are zero-initialized. Exact `{L}` (when `num_spec == 0`) or
+    `{L, L + num_spec}` (when `num_spec > 0`) is strictly enforced.
     """
     if len(dst_shape) != 2:
         raise MongrelKVCodecError(
@@ -1051,8 +1051,8 @@ def _extract_logical_conv_state_sd(
     layer_name: str,
     expected_local_conv_dim: int | None = None,
 ) -> np.ndarray:
-    """Extract logical ``(conv_state_len, local_c)`` conv state from runtime
-    2D storage of temporal length ``L`` or ``L + num_spec``."""
+    """Extract logical `(conv_state_len, local_c)` conv state from runtime
+    2D storage of temporal length `L` or `L + num_spec`."""
     if raw_conv.ndim != 2:
         raise MongrelKVCodecError(
             f"Expected 2D conv_state for {layer_name}, got shape {raw_conv.shape}"
@@ -1087,8 +1087,8 @@ def _infer_conv_dim_from_shape(
     num_spec: int,
     layer_name: str,
 ) -> int:
-    """Infer ``local_conv_dim`` from a 2D ``MambaSpec`` conv shape allowing
-    exact temporal length ``L`` or (under spec decode) ``L + num_spec``."""
+    """Infer `local_conv_dim` from a 2D `MambaSpec` conv shape allowing
+    exact temporal length `L` or (under spec decode) `L + num_spec`."""
     if len(shape) != 2:
         raise MongrelKVCodecError(
             f"Expected 2D conv shape on {layer_name}, got {shape}"
@@ -1430,7 +1430,7 @@ def _is_stat_identity_settled(
 @dataclass(frozen=True, slots=True)
 class _StatVerifiedPathMetadata:
     """Compact TOCTOU-safe stat-verified scheduler metadata cached under
-    default ``immutable_page_cache=False``. Never retains raw page blobs."""
+    default `immutable_page_cache=False`. Never retains raw page blobs."""
 
     resolved_path: str
     file_id: FileStatIdentity
@@ -1463,7 +1463,7 @@ class _WorkerStatPathMetadata:
 @dataclass(frozen=True, slots=True)
 class _ImmutablePathSnapshot:
     """Tenant-scoped immutable file snapshot metadata registered when
-    ``immutable_page_cache=True`` is explicitly configured."""
+    `immutable_page_cache=True` is explicitly configured."""
 
     resolved_path: str
     manifest_path: str | None
@@ -1538,9 +1538,7 @@ def _parse_bounded_byte_limit(
         ):
             raise ValueError(f"{key} must be an int in [1, {hard_max}], got {raw!r}")
         return raw
-    env_candidates = (
-        (env_name, fallback_env_name) if fallback_env_name else (env_name,)
-    )
+    env_candidates = (env_name, fallback_env_name) if fallback_env_name else (env_name,)
     resolved_env: tuple[str, int] | None = None
     for cand_name in env_candidates:
         env_raw = os.environ.get(cand_name)
@@ -1597,21 +1595,21 @@ class _ReadBufferLease:
         self.adopted: bytearray | None = None
 
     def record(self, blob: bytes | bytearray | memoryview | None) -> None:
-        """Record a freshly allocated ``bytearray`` returned by ``readinto`` so
+        """Record a freshly allocated `bytearray` returned by `readinto` so
         the pool can adopt it as the pre-faulted buffer after views close."""
         if isinstance(blob, bytearray) and blob is not self.buf:
             self.adopted = blob
 
 
 class _BoundedReadBufferPool:
-    """Tenant-isolated, export-safe reusable pre-faulted ``bytearray`` pool.
+    """Tenant-isolated, export-safe reusable pre-faulted `bytearray` pool.
 
-    Eliminates repeated glibc ``mmap``/``munmap`` minor page-fault storms on
+    Eliminates repeated glibc `mmap`/`munmap` minor page-fault storms on
     large confined page reads while preserving strict fail-closed isolation:
-    - Switching ``tenant_id`` discards the previous tenant's buffer (zero
+    - Switching `tenant_id` discards the previous tenant's buffer (zero
       cross-tenant memory remanence).
-    - Releasing a buffer checks ``ob_exports == 0`` in O(1) via ``pop``/``append``
-      before returning it to the pool, so a leaked ``memoryview`` can never be
+    - Releasing a buffer checks `ob_exports == 0` in O(1) via `pop`/`append`
+      before returning it to the pool, so a leaked `memoryview` can never be
       corrupted by a subsequent read.
     """
 
@@ -1685,7 +1683,7 @@ class _CapturedHostSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class MongrelKVConnectorConfig:
-    """Strict typed configuration flags parsed from ``kv_connector_extra_config``."""
+    """Strict typed configuration flags parsed from `kv_connector_extra_config`."""
 
     allow_partial_global_scopes: bool = False
     immutable_page_cache: bool = False
@@ -1825,7 +1823,7 @@ class _PreparedCapturePlan:
 
 
 class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
-    """vLLM V1 KVConnector for sparse ``MKKV`` and hybrid ``MHSP``/``CHSP`` pages."""
+    """vLLM V1 KVConnector for sparse `MKKV` and hybrid `MHSP`/`CHSP` pages."""
 
     _cache_hit_source = CacheHitSource.DISK
 
@@ -2162,8 +2160,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
 
     @staticmethod
     def _infer_gemma4_per_layer_global_head_dim(hf_cfg: Any) -> int | None:
-        """Read global full-attention ``head_dim`` from ``Gemma4TextConfig``
-        ``per_layer_config`` without triggering heterogeneous attribute errors."""
+        """Read global full-attention `head_dim` from `Gemma4TextConfig`
+        `per_layer_config` without triggering heterogeneous attribute errors."""
         layer_types = _safe_getattr(hf_cfg, "layer_types")
         per_layer_cfg = _safe_getattr(hf_cfg, "per_layer_config")
         if isinstance(layer_types, Sequence) and isinstance(per_layer_cfg, Mapping):
@@ -2183,8 +2181,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
     def _discover_default_rope_params(
         self, vllm_config: VllmConfig
     ) -> tuple[str, int, float]:
-        """Dynamically infer default ``(rope_style, rope_dim, rope_base)`` from
-        ``hf_config`` and ``KVCacheConfig`` without hardcoding Bolt assumptions."""
+        """Dynamically infer default `(rope_style, rope_dim, rope_base)` from
+        `hf_config` and `KVCacheConfig` without hardcoding Bolt assumptions."""
         hf_cfg = self._get_hf_text_config()
         model_type = str(_safe_getattr(hf_cfg, "model_type", "") or "").lower()
         raw_archs = _safe_getattr(hf_cfg, "architectures") or ()
@@ -2339,7 +2337,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                         self._bindings_by_index.setdefault(lidx, []).append(binding)
 
     def discovered_architecture_summary(self) -> dict[str, Any]:
-        """Return dynamically discovered layer layout from ``KVCacheConfig``."""
+        """Return dynamically discovered layer layout from `KVCacheConfig`."""
         full_attn = sorted(
             b.layer_idx
             for b in self._layer_bindings.values()
@@ -2525,7 +2523,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> None:
         """Fail closed if an MKKV page omits any KV-owning global attention
         layer of the loaded model (preventing silent higher-layer zeroing)
-        unless ``allow_partial_global_scopes=True`` is explicitly enabled."""
+        unless `allow_partial_global_scopes=True` is explicitly enabled."""
         if self._allow_partial_global_scopes and not require_complete:
             return
         missing = self._find_missing_owning_global_layers(
@@ -2570,8 +2568,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
 
     def _resolve_default_capture_scope(self) -> str:
         """Select default MKKV capture scope for this model: keep
-        ``'fa_5_11_17_23'`` when owning global layers equal ``(5, 11, 17, 23)``
-        (Bolt E4B compatibility), otherwise use ``'generic_global'``."""
+        `'fa_5_11_17_23'` when owning global layers equal `(5, 11, 17, 23)`
+        (Bolt E4B compatibility), otherwise use `'generic_global'`."""
         global_ids = self._discover_owning_global_layer_ids()
         if global_ids == SCOPE_LAYERS_MAP["fa_5_11_17_23"]:
             return "fa_5_11_17_23"
@@ -2596,7 +2594,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> tuple[list[_LayerBinding], list[_LayerBinding]]:
         """Map Cascade 3 Mamba and Attention layers onto model bindings.
 
-        When ``page.header.layer_pattern`` is non-empty, every position in the
+        When `page.header.layer_pattern` is non-empty, every position in the
         pattern MUST match the configured model layer type (fail closed — never
         silently fall back to positional order).
         """
@@ -2693,9 +2691,9 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         idx_kpool: int,
         layer_id: int,
     ) -> tuple[int, bool, int]:
-        """Validate ``QSARawKeyCache`` geometry.
+        """Validate `QSARawKeyCache` geometry.
 
-        Returns ``(capacity, has_mrope_positions, rope_pos_offset)``.
+        Returns `(capacity, has_mrope_positions, rope_pos_offset)`.
         """
         spec = raw_b.spec
         assert isinstance(spec, AttentionSpec)
@@ -2741,7 +2739,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         idx_kpool: int,
         layer_id: int,
     ) -> int:
-        """Validate ``QSACompressedKeyCache`` geometry and return ``num_states``."""
+        """Validate `QSACompressedKeyCache` geometry and return `num_states`."""
         spec = comp_b.spec
         assert isinstance(spec, MLAAttentionSpec)
         if spec.num_kv_heads != 1 or spec.head_size != idx_hd:
@@ -2773,7 +2771,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         *,
         pos_offset: int,
     ) -> set[int]:
-        """Verify page layers/geometry against ``KVCacheConfig`` and return the
+        """Verify page layers/geometry against `KVCacheConfig` and return the
         exact set of KV cache group IDs that this page populates."""
         if not self._layer_bindings:
             raise MongrelKVCodecError(
@@ -3233,8 +3231,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
     def _resolve_draft_mtp_bindings(
         self,
     ) -> tuple[_LayerBinding, _LayerBinding | None, _LayerBinding | None] | None:
-        """Return ``(attn_binding, raw_idx_binding, comp_idx_binding)`` for a
-        single-module MTP draft model, or ``None`` for non-MTP / multi-layer
+        """Return `(attn_binding, raw_idx_binding, comp_idx_binding)` for a
+        single-module MTP draft model, or `None` for non-MTP / multi-layer
         draft topologies."""
         sc = getattr(self._vllm_config, "speculative_config", None)
         if sc is None or not self._draft_layer_bindings:
@@ -3271,11 +3269,11 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         context parallelism (DCP/PCP > 1).
 
         Verified speculative allowlist:
-        - Single-module non-Gemma4 MTP (``method in ('mtp', 'qwen4_exp_mtp')``,
-          exact ``MTPSpeculatorConfig`` when resolved).
-        - DFlash / DFlash2 (``method == 'dflash'``, exact
-          ``DFlashSpeculatorConfig`` or ``DFlash2SpeculatorConfig`` when
-          resolved, validated trained ``block_size == num_query_tokens``).
+        - Single-module non-Gemma4 MTP (`method in ('mtp', 'qwen4_exp_mtp')`,
+          exact `MTPSpeculatorConfig` when resolved).
+        - DFlash / DFlash2 (`method == 'dflash'`, exact
+          `DFlashSpeculatorConfig` or `DFlash2SpeculatorConfig` when
+          resolved, validated trained `block_size == num_query_tokens`).
         """
         pc = getattr(self._vllm_config, "parallel_config", None)
         target_tp = 1
@@ -3687,7 +3685,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         effective_system_prompt: str | None,
     ) -> None:
         """Re-enforce all per-request cryptographic pins, provenance overrides,
-        and authorization/temporal bounds on a cached ``_VerifiedPageSummary``."""
+        and authorization/temporal bounds on a cached `_VerifiedPageSummary`."""
         policy = self._security_policy
         checked_any = (
             summary.manifest_has_checksum
@@ -5864,7 +5862,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         *,
         decode_recurrent_states: bool = True,
     ) -> ParsedMongrelPage:
-        """Load raw bytes on the worker via pinned ``dirfd`` and re-verify
+        """Load raw bytes on the worker via pinned `dirfd` and re-verify
         cryptographic SHA-256 and IEEE CRC32 (closing TOCTOU windows) without
         redundant sidecar re-reads when scheduler policy matches."""
         policy_matched = (
@@ -5974,8 +5972,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         n_tokens: int,
         num_kernel_blocks: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Map logical positions ``[start_token, start_token + n_tokens)``
-        into ``(kernel_block_ids, token_offsets)`` with strict bounds checks."""
+        """Map logical positions `[start_token, start_token + n_tokens)`
+        into `(kernel_block_ids, token_offsets)` with strict bounds checks."""
         if group_block_size % kernel_block_size != 0:
             raise MongrelKVCodecError(
                 f"kernel_block_size ({kernel_block_size}) does not divide "
@@ -6052,14 +6050,14 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> tuple[int, ...]:
         """Resolve all physical Mamba/GDN/PLE destination block IDs for a load.
 
-        In ``GPUModelRunner.execute_model()``, ``MambaHybridModelState``
-        runs ``preprocess_state()`` BEFORE ``kv_connector.pre_forward()``
-        (``start_load_kv()``). When ``enable_prefix_caching=True`` and the
+        In `GPUModelRunner.execute_model()`, `MambaHybridModelState`
+        runs `preprocess_state()` BEFORE `kv_connector.pre_forward()`
+        (`start_load_kv()`). When `enable_prefix_caching=True` and the
         first scheduled forward step crosses a Mamba block boundary
-        (``(end_token - 1) // B != (first_step_end - 1) // B``),
-        ``preprocess_state()`` has already copied stale ``src_bid -> run_bid``
-        and the model will read ``run_bid``. Hydrating both ``src_bid`` and
-        ``run_bid`` ensures the first step and any cached prefix block both
+        (`(end_token - 1) // B != (first_step_end - 1) // B`),
+        `preprocess_state()` has already copied stale `src_bid -> run_bid`
+        and the model will read `run_bid`. Hydrating both `src_bid` and
+        `run_bid` ensures the first step and any cached prefix block both
         hold the exact injected recurrent state.
         """
         group_block_ids = task.block_ids_by_group[binding.group_id]
@@ -6243,7 +6241,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         ],
     ) -> tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Stage one MKKV layer directly into target dtype (pinned CPU or GPU)
-        avoiding full-layer FP32 expansion and ``np.concatenate`` copies."""
+        avoiding full-layer FP32 expansion and `np.concatenate` copies."""
         src_start = page_spec.source_token_start
         load_tokens = page_spec.effective_load_tokens
         if (
@@ -6374,7 +6372,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         ],
     ) -> tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Stage MHSP/CHSP F16 or Q8_0 attention KV directly into target dtype
-        without full-layer FP32 expansion or ``np.concatenate`` copies."""
+        without full-layer FP32 expansion or `np.concatenate` copies."""
         kv_cache, spec, h0, h1, kblk_ids, slot_offs = (
             self._resolve_and_validate_attn_target(
                 binding,
@@ -6434,7 +6432,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         idx_hd: int,
         idx_kpool: int,
     ) -> tuple[str, list[tuple[torch.Tensor, int, torch.Tensor]]]:
-        """Stage Qwen4 ``QSARawKeyCache`` circular ring hydration (1 block/req)."""
+        """Stage Qwen4 `QSARawKeyCache` circular ring hydration (1 block/req)."""
         assert self._kv_caches is not None
         kv_cache = self._kv_caches.get(binding.layer_name)
         if kv_cache is None:
@@ -6513,7 +6511,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         ]
         | None = None,
     ) -> tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
-        """Stage Qwen4 ``QSACompressedKeyCache`` paged pooled-key hydration."""
+        """Stage Qwen4 `QSACompressedKeyCache` paged pooled-key hydration."""
         res = self._stage_qsa_compressed_indexers_batched(
             [(binding, pooled_f32, n_pool)],
             idx_hd=idx_hd,
@@ -6536,10 +6534,10 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         | None = None,
         out_checks: list[tuple[str, torch.Tensor]] | None = None,
     ) -> list[tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
-        """Batch-stage Qwen4 ``QSACompressedKeyCache`` layers in one pinned
-        slab H2D + GPU cast (on CUDA/ROCm) with shared ``slot_idx_cache`` and
+        """Batch-stage Qwen4 `QSACompressedKeyCache` layers in one pinned
+        slab H2D + GPU cast (on CUDA/ROCm) with shared `slot_idx_cache` and
         zero duplicate H2D uploads. In Phase 2, 2-byte floating dtypes
-        (BF16/FP16) with ``n_layers > 1`` and matching strides dispatch into
+        (BF16/FP16) with `n_layers > 1` and matching strides dispatch into
         a single batched Triton scatter launch, while FP32/FP8 fall back
         cleanly to per-layer device scatter."""
         assert self._kv_caches is not None
@@ -6734,9 +6732,9 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         idx_hd: int,
         idx_kpool: int,
     ) -> tuple[str, list[tuple[torch.Tensor, int, torch.Tensor]]]:
-        """Stage Qwen4 MTP draft ``QSARawKeyCache`` restoration strictly for
-        suffix-independent open-group rows ``[open_group_start .. n_valid_tokens-1]``,
-        explicitly zeroing every other ring slot (including ``P-1``)."""
+        """Stage Qwen4 MTP draft `QSARawKeyCache` restoration strictly for
+        suffix-independent open-group rows `[open_group_start .. n_valid_tokens-1]`,
+        explicitly zeroing every other ring slot (including `P-1`)."""
         assert self._kv_caches is not None
         kv_cache = self._kv_caches.get(binding.layer_name)
         if kv_cache is None:
@@ -6819,7 +6817,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         list[tuple[str, torch.Tensor, bool]],
         list[tuple[str, str, tuple[torch.Tensor | None, ...]]],
     ]:
-        """Load and validate an optional ``.vllm_mtp`` sidecar on the worker,
+        """Load and validate an optional `.vllm_mtp` sidecar on the worker,
         returning staged draft writes and immutable GPU cache entries."""
         if (
             not self._enable_mtp_sidecar
@@ -7025,9 +7023,9 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         component_spec: tuple[str, tuple[int, ...]] | None,
         layer_name: str,
     ) -> np.ndarray:
-        """Shard a 2D ``(state_len, full_conv_dim)`` conv state across TP ranks
-        using per-component slicing matching vLLM's ``ConvComponentSpec`` and
-        ``MambaMixer2`` weight layouts."""
+        """Shard a 2D `(state_len, full_conv_dim)` conv state across TP ranks
+        using per-component slicing matching vLLM's `ConvComponentSpec` and
+        `MambaMixer2` weight layouts."""
         if tp_size <= 1:
             return conv_2d
         if component_spec is None:
@@ -7107,8 +7105,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         component_spec: tuple[str, tuple[int, ...]],
         layer_name: str,
     ) -> np.ndarray:
-        """Inverse of ``_shard_conv_state_for_tp``: reassemble per-rank
-        ``(state_len, local_conv_dim)`` conv shards into full conv_dim."""
+        """Inverse of `_shard_conv_state_for_tp`: reassemble per-rank
+        `(state_len, local_conv_dim)` conv shards into full conv_dim."""
         tp_size = len(shards)
         if tp_size == 1:
             return shards[0]
@@ -7289,12 +7287,12 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         allow_null_blocks: bool,
         layer_name: str,
     ) -> tuple[torch.Tensor | None, tuple[tuple[int, int, int], ...]]:
-        """Compute exact whole kernel blocks and bounded ``(kb, lo, hi)``
+        """Compute exact whole kernel blocks and bounded `(kb, lo, hi)`
         partial-block slot spans covering backed blocks in
-        ``[start_token, end_token)``.
+        `[start_token, end_token)`.
 
-        Physical block ``0`` (``NULL_BLOCK_ID``) is NEVER returned. When
-        ``allow_null_blocks=True`` (e.g. ``DFlashSlidingWindowManager``),
+        Physical block `0` (`NULL_BLOCK_ID`) is NEVER returned. When
+        `allow_null_blocks=True` (e.g. `DFlashSlidingWindowManager`),
         unbacked leading blocks are skipped; otherwise null or missing blocks
         fail closed.
         """
@@ -7357,7 +7355,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         tuple[torch.Tensor, torch.Tensor | None, tuple[tuple[int, int, int], ...]]
     ]:
         """Stage explicit zero-initialization for all readable draft KV caches
-        covering ``[task.start_token, task.start_token + task.num_tokens)``
+        covering `[task.start_token, task.start_token + task.num_tokens)`
         (MTP attention + QSA compressed/raw-with-MRoPE + DFlash/DFlash2 backed
         tail), while verifying zero aliasing with any target KV cache."""
         if not self._draft_layer_bindings or task.num_tokens <= 0:
@@ -7549,7 +7547,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         kernel_bs: int,
     ) -> tuple[torch.Tensor | None, tuple[tuple[int, int], ...]]:
         """Vectorized computation of whole kernel block IDs plus any partial
-        boundary ``(kb, slot_start)`` slice to zero for ``[start_token, ...)``."""
+        boundary `(kb, slot_start)` slice to zero for `[start_token, ...)`."""
         prefix_blocks = start_token // group_block_size
         if prefix_blocks >= len(group_blocks):
             return None, ()
@@ -7611,9 +7609,9 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         | tuple[Any, list[tuple[int, int]]]
     ]:
         """Collect vectorized continuation SWA block zero plans
-        ``(kv_cache, whole_blk_ids, boundary_spans)`` for unpopulated SWA groups
+        `(kv_cache, whole_blk_ids, boundary_spans)` for unpopulated SWA groups
         so Phase 2 zeroes them in one vectorized op per layer while preserving
-        warmed ``[0, start_token)`` prefix tokens."""
+        warmed `[0, start_token)` prefix tokens."""
         assert self._kv_caches is not None
         zero_targets: list[
             tuple[torch.Tensor, torch.Tensor | None, tuple[tuple[int, int], ...]]
@@ -7660,7 +7658,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         | tuple[Any, list[tuple[int, int]]]
     ]:
         """Zero allocated continuation blocks for attention layers not covered
-        by a partial MKKV scope (e.g., ``fa_plus_22``, ``donor_23_only``) while
+        by a partial MKKV scope (e.g., `fa_plus_22`, `donor_23_only`) while
         never clobbering populated or shared-KV donor tensors."""
         assert self._kv_caches is not None
         zero_targets: list[
@@ -7711,7 +7709,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         stat_out: list[FileStatIdentity | None] | None = None,
     ) -> tuple[bool, bytes | bytearray | memoryview]:
         """When scheduler policy matches, read and verify SHA-256 + CRC32 via
-        confined ``dirfd`` without decoding tensors yet (allowing worker
+        confined `dirfd` without decoding tensors yet (allowing worker
         hydrated-cache hits on mutable files to skip parsing completely)."""
         policy_matched = (
             spec.scheduler_policy_digest is not None
@@ -7769,7 +7767,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> list[tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
         """Batch-stage MKKV layers via reusable pinned slabs + batched GPU
         dequantization (1 H2D transfer + 1 batched dequant per homogeneous
-        quant/dtype group when ``delta_pos == 0``)."""
+        quant/dtype group when `delta_pos == 0`)."""
         if delta_pos != 0:
             return [
                 self._stage_mkkv_layer_write(
@@ -8250,8 +8248,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         list[tuple[str, str, tuple[torch.Tensor | None, ...]]],
     ]:
         """Batch-stage ALL Mamba/GDN layers (e.g. 30 Qwen4 GDN layers) in one
-        reusable pinned slab H2D + one batched GPU canonical ``Int8Group32``
-        dequantization (zero CPU ``decode_hybrid_int8_g32`` and zero unpinned
+        reusable pinned slab H2D + one batched GPU canonical `Int8Group32`
+        dequantization (zero CPU `decode_hybrid_int8_g32` and zero unpinned
         per-layer bounce copies)."""
         assert self._kv_caches is not None
         if not items:
@@ -8589,7 +8587,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         list[tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
         list[tuple[str, list[tuple[torch.Tensor, int, torch.Tensor]]]],
     ]:
-        """Bind immutable cached hydrated source tensors onto ``task``'s fresh
+        """Bind immutable cached hydrated source tensors onto `task`'s fresh
         destination blocks (never aliasing or mutating cached tensors)."""
         assert self._kv_caches is not None
         if entry.n_tokens != page_spec.n_tokens:
@@ -8792,8 +8790,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             page_block_sources: list[tuple[str, str, tuple[torch.Tensor | None, ...]]],
         ) -> tuple[bool, bool, bool, HybridEnvelope | None]:
             """Decode and stage one page in an isolated local frame so every
-            decoded ``memoryview`` slice is released before ``read_lease``
-            exits and returns the pre-faulted buffer to ``_read_buf_pool``."""
+            decoded `memoryview` slice is released before `read_lease`
+            exits and returns the pre-faulted buffer to `_read_buf_pool`."""
             assert self._kv_caches is not None
             local_cached_entry: _HydratedPageEntry | None = None
             verified_fast_blob: bytes | bytearray | memoryview | None = None
@@ -10236,7 +10234,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> list[tuple[int, np.ndarray, np.ndarray]]:
         """Fast single-sync GPU->pinned-host D2H batch extraction for TP=1 CUDA
         attention layers, yielding bit-exact float32 parity with
-        ``_read_attention_kv_f32``."""
+        `_read_attention_kv_f32`."""
         assert self._kv_caches is not None
         staged_pinned: list[tuple[int, str, int, torch.Tensor]] = []
         devices_to_sync: set[torch.device] = set()
@@ -10526,7 +10524,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         strict_bolt_geometry: bool = False,
         enable_thinking: bool = False,
     ) -> bytes:
-        """Atomically extract live attention KV caches into canonical ``MKKV`` v1/v2."""
+        """Atomically extract live attention KV caches into canonical `MKKV` v1/v2."""
         snap = self._snapshot_mkkv_page(
             block_ids_by_group,
             scope=scope,
@@ -10935,7 +10933,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
 
     def _encode_mhsp_snapshot(self, snap: dict[str, Any]) -> bytes:
         """Stage B (pure CPU, safe on background thread): encode detached Qwen4
-        host arrays into canonical ``MHSP`` v1 or v2 binary page bytes."""
+        host arrays into canonical `MHSP` v1 or v2 binary page bytes."""
         header: Qwen4Header = snap["header"]
         kv_t: HybridKvType = snap["kv_t"]
         rq: HybridRecurrentQuant = snap["rq"]
@@ -11034,7 +11032,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         enable_thinking: bool = False,
     ) -> bytes:
         """Atomically extract live Qwen4 QSA + Indexer + GDN + PLE caches into
-        canonical ``MHSP`` v1 or v2 binary page bytes."""
+        canonical `MHSP` v1 or v2 binary page bytes."""
         snap = self._snapshot_mhsp_page(
             block_ids_by_group,
             n_pos=n_pos,
@@ -11355,7 +11353,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
 
     def _encode_chsp_snapshot(self, snap: dict[str, Any]) -> bytes:
         """Stage B (pure CPU, safe on background thread): encode detached
-        Cascade host arrays into canonical ``CHSP`` v1 or v2 bytes."""
+        Cascade host arrays into canonical `CHSP` v1 or v2 bytes."""
         kv_t: HybridKvType = snap["kv_t"]
         rq: HybridRecurrentQuant = snap["rq"]
         mamba_layers: list[CascadeMambaLayer] = [
@@ -11421,7 +11419,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         enable_thinking: bool = False,
     ) -> bytes:
         """Atomically extract live Cascade 3 / Nemotron-H Mamba-2 + Attention
-        caches into canonical ``CHSP`` v1 or v2 binary page bytes."""
+        caches into canonical `CHSP` v1 or v2 binary page bytes."""
         snap = self._snapshot_chsp_page(
             block_ids_by_group,
             n_pos=n_pos,
@@ -11446,8 +11444,8 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         return self._encode_chsp_snapshot(snap)
 
     def _write_confined_file_atomic(self, rel_path: str, payload: bytes) -> Path:
-        """Atomically write ``payload`` inside the first configured
-        ``allowed_capture_dirs`` root via descriptor-pinned ``O_NOFOLLOW``."""
+        """Atomically write `payload` inside the first configured
+        `allowed_capture_dirs` root via descriptor-pinned `O_NOFOLLOW`."""
         if not self._allowed_capture_dirs:
             raise MongrelKVSecurityError(
                 "Disk capture disabled: configure allowed_capture_dirs"
@@ -11514,9 +11512,9 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             os.close(dir_fd)
 
     def _unlink_confined_file_if_exists(self, rel_path: str) -> bool:
-        """Unlink a regular file inside the first ``allowed_capture_dirs`` root
-        via descriptor-pinned ``O_NOFOLLOW``; refuses symlinks and returns
-        ``False`` if absent."""
+        """Unlink a regular file inside the first `allowed_capture_dirs` root
+        via descriptor-pinned `O_NOFOLLOW`; refuses symlinks and returns
+        `False` if absent."""
         if not self._allowed_capture_dirs:
             return False
         parts = self._validate_capture_output_rel(rel_path)
@@ -11889,7 +11887,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         kv_type: HybridKvType,
     ) -> dict[str, Any]:
         """Stage A (worker step thread): extract suffix-independent MTP draft
-        state ``[0 .. P-2]`` into detached host arrays."""
+        state `[0 .. P-2]` into detached host arrays."""
         if self._kv_caches is None:
             raise MongrelKVError("register_kv_caches must be called before capture")
         if task.start_token != 0 or task.n_tokens < 2:
@@ -12072,7 +12070,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         parent_page: Qwen4StatePage,
     ) -> bytes:
         """Stage B (pure CPU, safe on background thread): encode detached MTP
-        draft arrays into canonical ``.vllm_mtp`` sidecar bytes."""
+        draft arrays into canonical `.vllm_mtp` sidecar bytes."""
         kv_t: HybridKvType = snap["kv_t"]
         k_bytes = encode_hybrid_kv_tensor(snap["k_f32"], kv_t)
         v_bytes = encode_hybrid_kv_tensor(snap["v_f32"], kv_t)
@@ -12109,9 +12107,9 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         parent_blob: bytes,
         parent_page: Qwen4StatePage,
     ) -> bytes:
-        """Extract strictly suffix-independent MTP draft state ``[0 .. P-2]``
+        """Extract strictly suffix-independent MTP draft state `[0 .. P-2]`
         (KV + optional QSA compressed complete groups + open-group raw ring)
-        bound cryptographically to ``parent_blob``."""
+        bound cryptographically to `parent_blob`."""
         snap = self._snapshot_mtp_sidecar(
             task,
             n_pos=parent_page.envelope.n_pos,
@@ -12283,7 +12281,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
 
     def wait_for_async_captures(self, timeout: float | None = None) -> bool:
         """Block until all currently submitted background captures finish.
-        Returns ``True`` if drained, ``False`` if ``timeout`` elapsed."""
+        Returns `True` if drained, `False` if `timeout` elapsed."""
         deadline = None if timeout is None else (time.monotonic() + max(0.0, timeout))
         with self._async_cond:
             while self._async_inflight_tasks > 0:
@@ -12358,17 +12356,17 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                     raise
 
     def get_captured_result(self, req_id: str) -> dict[str, Any] | None:
-        """Return worker-side capture metadata for ``req_id``, if completed."""
+        """Return worker-side capture metadata for `req_id`, if completed."""
         with self._capture_state_lock:
             return self._captured_results.get(req_id)
 
     def pop_captured_result(self, req_id: str) -> dict[str, Any] | None:
-        """Pop worker-side capture metadata for ``req_id``, if present."""
+        """Pop worker-side capture metadata for `req_id`, if present."""
         with self._capture_state_lock:
             return self._captured_results.pop(req_id, None)
 
     def get_capture_failure(self, req_id: str) -> str | None:
-        """Return worker-side capture failure reason for ``req_id``, if any."""
+        """Return worker-side capture failure reason for `req_id`, if any."""
         with self._capture_state_lock:
             return self._failed_captures.get(req_id)
 

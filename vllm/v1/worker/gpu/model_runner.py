@@ -1999,11 +1999,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         scheduler_output: SchedulerOutput,
         batch_req_state: "BatchReqState | None",
     ) -> bool:
-        """Return True if an ``is_mm_prefix_lm`` model's current batch has
+        """Return True if an `is_mm_prefix_lm` model's current batch has
         active multimodal or bidirectional prefix tokens (fail-closed).
 
         Pure-text prefill and decode steps on multimodal-capable prefix-LM
-        models (e.g., Gemma 4) carry empty ``mm_prefix_ranges`` and zero
+        models (e.g., Gemma 4) carry empty `mm_prefix_ranges` and zero
         multimodal features, so they remain strictly causal and safely replay
         captured FULL & PIECEWISE CUDA/HIP graphs.
         """

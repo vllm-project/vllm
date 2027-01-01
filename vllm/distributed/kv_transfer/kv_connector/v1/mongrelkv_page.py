@@ -4,12 +4,12 @@
 for Mindfall Approach 2 MongrelKV memory pages.
 
 Supports three canonical Mindfall / MongrelKV wire formats byte-for-byte:
-1. ``MKKV`` v1 / v2 (``spec/MKKV-v2.md``): sparse global-only or arbitrary-scope
-   KV pages (e.g. Bolt E4B ``fa_5_11_17_23`` / ``fa_plus_22`` with mixed
-   ``l23q8_restq4`` per-layer BF16 / INT8-G32 / INT4-G32 quantization).
-2. ``MHSP`` v1 / v2 (``spec/MHSP-v2.md``): Qwen4 hybrid QSA + GDN + PLE state
+1. `MKKV` v1 / v2 (`spec/MKKV-v2.md`): sparse global-only or arbitrary-scope
+   KV pages (e.g. Bolt E4B `fa_5_11_17_23` / `fa_plus_22` with mixed
+   `l23q8_restq4` per-layer BF16 / INT8-G32 / INT4-G32 quantization).
+2. `MHSP` v1 / v2 (`spec/MHSP-v2.md`): Qwen4 hybrid QSA + GDN + PLE state
    pages with v2 disk-only GDN recurrent quantization restored once to FP32.
-3. ``CHSP`` v1 / v2 (``spec/CHSP-v2.md``): Cascade 3 hybrid Mamba-2 +
+3. `CHSP` v1 / v2 (`spec/CHSP-v2.md`): Cascade 3 hybrid Mamba-2 +
    Attention state pages with v2 disk-only SSM quantization restored to FP32.
 
 Every bounds check, finiteness check, checksum/CRC32/HMAC check, closed-schema
@@ -27,7 +27,6 @@ import io
 import json
 import math
 import os
-import re
 import stat
 import struct
 import threading
@@ -38,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import regex as re
 
 # ---------------------------------------------------------------------------
 # Common limits & error taxonomy (spec/SECURITY.md §3)
@@ -554,7 +554,7 @@ def verify_sha256_hex(data: bytes, expected_hex: str, *, label: str = "page") ->
 
 
 def compute_combined_page_checksum(raw_bytes: bytes, latent_blob: bytes | None) -> str:
-    """Match Mindfall Rust ``compute_combined_checksum`` byte-for-byte."""
+    """Match Mindfall Rust `compute_combined_checksum` byte-for-byte."""
     h = hashlib.sha256()
     h.update(raw_bytes)
     if latent_blob is not None:
@@ -611,7 +611,7 @@ def compute_prefix_cache_isolation_salt(
     base_fingerprint: str | None = None,
     pos_offset: int = 0,
 ) -> str:
-    """Compute the normative ``spec/SECURITY.md §5`` prefix-cache isolation salt."""
+    """Compute the normative `spec/SECURITY.md §5` prefix-cache isolation salt."""
     if not isinstance(tenant_id, str) or "\x00" in tenant_id:
         raise MongrelKVSecurityError(
             "cache salt tenant_id must be a string without NUL bytes"
@@ -659,7 +659,7 @@ def compute_prefix_cache_isolation_salt(
 
 
 def escape_standard_cache_salt(salt: str | None) -> str | None:
-    """Escape any standard request ``cache_salt`` attempting to spoof ``mongrelkv:``."""
+    """Escape any standard request `cache_salt` attempting to spoof `mongrelkv:`."""
     if salt is None:
         return None
     if salt.startswith(MONGRELKV_SALT_PREFIX):
@@ -744,12 +744,12 @@ def _extract_root_and_rel_parts(
     raw_path: str | Path,
     allowed_dirs: Sequence[str | Path],
 ) -> list[tuple[str, tuple[str, ...]]]:
-    """Map an untrusted path to ``[(canonical_root, rel_parts), ...]``.
+    """Map an untrusted path to `[(canonical_root, rel_parts), ...]`.
 
-    Rejects NUL, backslashes, leading ``~``, trailing ``/``, empty segments,
-    and ``.`` / ``..`` components. Absolute paths are accepted only when they
+    Rejects NUL, backslashes, leading `~`, trailing `/`, empty segments,
+    and `.` / `..` components. Absolute paths are accepted only when they
     lexically sit under a canonical allowed root (then traversed component-by-
-    component via ``openat(O_NOFOLLOW)`` so symlinks never escape).
+    component via `openat(O_NOFOLLOW)` so symlinks never escape).
     """
     if not allowed_dirs:
         raise MongrelKVSecurityError(
@@ -804,7 +804,7 @@ def _extract_root_and_rel_parts(
 
 FileStatIdentity = tuple[int, int, int, int, int]
 """POSIX regular-file stat identity:
-``(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)``."""
+`(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)`."""
 
 
 def _stat_identity_from_stat(st: os.stat_result) -> FileStatIdentity:
@@ -825,13 +825,13 @@ def _read_fd_bounded_regular_with_stat(
     scratch_buf: bytearray | None = None,
 ) -> tuple[bytes | bytearray | memoryview, FileStatIdentity | None]:
     """Read a regular file descriptor into a single pre-allocated buffer via
-    ``FileIO.readinto`` (zero chunk-list / ``b"".join`` amplification) with
-    pre/post ``os.fstat(fd)`` verification.
+    `FileIO.readinto` (zero chunk-list / `b"".join` amplification) with
+    pre/post `os.fstat(fd)` verification.
 
-    Enforces ``S_ISREG``, ``st_size <= max_bytes``, exact short-read
+    Enforces `S_ISREG`, `st_size <= max_bytes`, exact short-read
     truncation detection, and a 1-byte post-EOF growth probe fail-closed
     against concurrent file-size TOCTOU modifications. Returns
-    ``(data, stable_stat_id)`` where ``stable_stat_id`` is ``None`` if the file
+    `(data, stable_stat_id)` where `stable_stat_id` is `None` if the file
     changed mid-read (preventing torn reads from poisoning metadata caches).
     """
     try:
@@ -1049,8 +1049,8 @@ def stat_confined_page_path(
     *,
     max_page_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
 ) -> tuple[FileStatIdentity, Path]:
-    """Confine and ``fstatat(..., AT_SYMLINK_NOFOLLOW)`` a regular page file
-    strictly inside ``allowed_dirs`` without reading its contents."""
+    """Confine and `fstatat(..., AT_SYMLINK_NOFOLLOW)` a regular page file
+    strictly inside `allowed_dirs` without reading its contents."""
     max_page_bytes = _validate_byte_limit(
         max_page_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_page_bytes"
     )
@@ -1093,8 +1093,8 @@ def stat_confined_optional_sidecar_path(
     *,
     max_page_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
 ) -> tuple[FileStatIdentity, Path] | None:
-    """Confine and ``fstatat(..., AT_SYMLINK_NOFOLLOW)`` an optional sidecar
-    file inside ``allowed_dirs``. Returns ``None`` ONLY when absent; fails
+    """Confine and `fstatat(..., AT_SYMLINK_NOFOLLOW)` an optional sidecar
+    file inside `allowed_dirs`. Returns `None` ONLY when absent; fails
     closed on path escape, symlinks, non-regular files, or oversize."""
     max_page_bytes = _validate_byte_limit(
         max_page_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_page_bytes"
@@ -1178,9 +1178,9 @@ def stat_confined_page_bundle(
     str | None,
     FileStatIdentity | None,
 ]:
-    """Confine and ``fstatat(..., AT_SYMLINK_NOFOLLOW)`` a page blob plus
-    optional sibling ``.manifest.json`` and ``.raw`` from one pinned parent
-    ``dirfd`` without reading any file contents."""
+    """Confine and `fstatat(..., AT_SYMLINK_NOFOLLOW)` a page blob plus
+    optional sibling `.manifest.json` and `.raw` from one pinned parent
+    `dirfd` without reading any file contents."""
     max_page_bytes = _validate_byte_limit(
         max_page_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_page_bytes"
     )
@@ -1279,8 +1279,8 @@ def resolve_confined_page_path(
     raw_path: str | Path,
     allowed_dirs: Sequence[str | Path],
 ) -> Path:
-    """Resolve and verify ``raw_path`` strictly inside ``allowed_dirs`` via
-    descriptor-pinned ``openat(..., O_NOFOLLOW)`` + ``fstat(S_ISREG)``."""
+    """Resolve and verify `raw_path` strictly inside `allowed_dirs` via
+    descriptor-pinned `openat(..., O_NOFOLLOW)` + `fstat(S_ISREG)`."""
     candidates = _extract_root_and_rel_parts(raw_path, allowed_dirs)
     _, _, leaf_flags = _require_posix_confinement_flags()
     last_sec_err: MongrelKVSecurityError | None = None
@@ -1335,8 +1335,8 @@ def read_confined_page_blob(
     scratch_buf: bytearray | None = None,
     stat_out: list[FileStatIdentity | None] | None = None,
 ) -> tuple[bytes | bytearray | memoryview, Path]:
-    """Read ONLY the page blob via descriptor-pinned ``O_NOFOLLOW`` inside
-    ``allowed_dirs`` (used on worker TOCTOU re-verification when the scheduler
+    """Read ONLY the page blob via descriptor-pinned `O_NOFOLLOW` inside
+    `allowed_dirs` (used on worker TOCTOU re-verification when the scheduler
     has already authenticated sidecars under an identical policy)."""
     max_page_bytes = _validate_byte_limit(
         max_page_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_page_bytes"
@@ -1396,8 +1396,8 @@ def read_confined_optional_sidecar_blob(
     scratch_buf: bytearray | None = None,
     stat_out: list[FileStatIdentity | None] | None = None,
 ) -> tuple[bytes | bytearray | memoryview, Path] | None:
-    """Read an optional sidecar file via descriptor-pinned ``O_NOFOLLOW`` inside
-    ``allowed_dirs``. Returns ``None`` ONLY when the sidecar does not exist;
+    """Read an optional sidecar file via descriptor-pinned `O_NOFOLLOW` inside
+    `allowed_dirs`. Returns `None` ONLY when the sidecar does not exist;
     fails closed on path escape, symlinks, non-regular files, or oversize."""
     max_page_bytes = _validate_byte_limit(
         max_page_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_page_bytes"
@@ -1462,12 +1462,12 @@ def read_confined_page_bundle(
     bytes | bytearray | None,
     str | None,
 ]:
-    """Read a page blob plus optional sibling ``.manifest.json`` and ``.raw``
-    from a single pinned parent ``dirfd`` (TOCTOU-free ``O_NOFOLLOW``).
+    """Read a page blob plus optional sibling `.manifest.json` and `.raw`
+    from a single pinned parent `dirfd` (TOCTOU-free `O_NOFOLLOW`).
 
-    When ``stat_out`` is supplied, appends ``[page_stat, manifest_stat, raw_stat]``
-    where each entry is a pre/post-``fstat``-verified ``FileStatIdentity`` (or
-    ``None`` when the file is absent or modified mid-read).
+    When `stat_out` is supplied, appends `[page_stat, manifest_stat, raw_stat]`
+    where each entry is a pre/post-`fstat`-verified `FileStatIdentity` (or
+    `None` when the file is absent or modified mid-read).
     """
     max_page_bytes = _validate_byte_limit(
         max_page_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_page_bytes"
@@ -1632,8 +1632,8 @@ def read_bounded_regular_file(
     max_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
     allowed_dirs: Sequence[str | Path] | None = None,
 ) -> bytes | bytearray:
-    """Read a regular file up to ``max_bytes`` with ``O_NOFOLLOW | O_NONBLOCK`` +
-    ``fstat(S_ISREG)`` checks (via pinned ``dirfd`` when ``allowed_dirs`` is set)."""
+    """Read a regular file up to `max_bytes` with `O_NOFOLLOW | O_NONBLOCK` +
+    `fstat(S_ISREG)` checks (via pinned `dirfd` when `allowed_dirs` is set)."""
     if allowed_dirs is not None:
         data, _ = _read_confined_single_file(path, allowed_dirs, max_bytes)
         assert not isinstance(data, memoryview)
@@ -1659,7 +1659,7 @@ def read_bounded_regular_file(
 
 
 def read_hmac_key_file(path: str | Path) -> bytes:
-    """Read a manifest HMAC key from a local file with strict ``0600`` mode checks."""
+    """Read a manifest HMAC key from a local file with strict `0600` mode checks."""
     _, _, leaf_flags = _require_posix_confinement_flags()
     try:
         fd = os.open(os.fspath(path), leaf_flags)
@@ -1740,7 +1740,7 @@ def _validate_base_fingerprint_obj(
 
 
 def read_base_fingerprint_file(dir_or_file: str | Path) -> dict[str, Any]:
-    """Load and strictly validate a Mindfall ``mindfall_base_fingerprint.json`` file."""
+    """Load and strictly validate a Mindfall `mindfall_base_fingerprint.json` file."""
     p = Path(dir_or_file)
     if p.is_dir():
         p = p / BASE_FINGERPRINT_FILENAME
@@ -1779,7 +1779,7 @@ def _check_u16(val: Any, label: str) -> int:
 
 
 def validate_closed_manifest_schema(manifest: Mapping[str, Any]) -> None:
-    """Strictly validate the closed 25-field ``MemoryPageManifest`` schema."""
+    """Strictly validate the closed 25-field `MemoryPageManifest` schema."""
     if not isinstance(manifest, Mapping):
         raise MongrelKVSecurityError("Manifest must be a JSON object")
     extra = sorted(set(manifest.keys()) - _MANIFEST_ALL_ALLOWED_KEYS)
@@ -1977,8 +1977,8 @@ def validate_closed_manifest_schema(manifest: Mapping[str, Any]) -> None:
 
 
 def canonical_manifest_signing_bytes(manifest: Mapping[str, Any]) -> bytes:
-    """Serialize ``MemoryPageManifest`` matching Mindfall Rust ``serde_json::to_vec``
-    byte-for-byte with ``manifest_hmac_hex`` omitted."""
+    """Serialize `MemoryPageManifest` matching Mindfall Rust `serde_json::to_vec`
+    byte-for-byte with `manifest_hmac_hex` omitted."""
     validate_closed_manifest_schema(manifest)
     ordered: dict[str, Any] = {}
     for name, default in _MANIFEST_REQUIRED_FIELDS:
@@ -2030,7 +2030,7 @@ def sign_manifest_hmac(manifest: Mapping[str, Any], key: bytes | str) -> str:
 
 
 def verify_manifest_hmac(manifest: Mapping[str, Any], key: bytes | str) -> str:
-    """Verify ``manifest_hmac_hex`` in constant time over canonical signing bytes."""
+    """Verify `manifest_hmac_hex` in constant time over canonical signing bytes."""
     key_bytes = key.encode("utf-8") if isinstance(key, str) else bytes(key)
     if not key_bytes:
         raise MongrelKVSecurityError("Manifest HMAC key must not be empty")
@@ -2113,7 +2113,7 @@ def expected_mkkv_layer_lengths(
     n_kv_heads: int,
     head_dim: int,
 ) -> tuple[int, int]:
-    """Return exact ``(data_bytes, scales_bytes)`` matching ``spec/MKKV-v2.md``."""
+    """Return exact `(data_bytes, scales_bytes)` matching `spec/MKKV-v2.md`."""
     if n_tokens <= 0:
         raise MongrelKVCodecError(f"MKKV n_tokens must be >= 1, got {n_tokens}")
     if n_kv_heads <= 0:
@@ -2138,8 +2138,8 @@ def expected_mkkv_layer_lengths(
 
 
 def quantize_mkkv_tensor(arr: np.ndarray, quant: KvQuantKind) -> tuple[bytes, bytes]:
-    """Quantize a ``[n_tokens, n_kv_heads, head_dim]`` FP32 array matching
-    ``spec/MKKV-v2.md §5`` bit-for-bit (including FP16 subnormal clamp ``0x0001``)."""
+    """Quantize a `[n_tokens, n_kv_heads, head_dim]` FP32 array matching
+    `spec/MKKV-v2.md §5` bit-for-bit (including FP16 subnormal clamp `0x0001`)."""
     f32 = np.ascontiguousarray(arr, dtype=np.float32)
     if not np.all(np.isfinite(f32)):
         raise MongrelKVCodecError("MKKV encode input contains non-finite value")
@@ -2184,7 +2184,7 @@ def _validate_canonical_mkkv_int8_g32(
     scales_f16: bytes | bytearray | memoryview,
     what: str,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Validate canonical ``int8_g32`` invariants (``spec/MKKV-v2.md §5.2``)."""
+    """Validate canonical `int8_g32` invariants (`spec/MKKV-v2.md §5.2`)."""
     s_u16, scales = _f16_scale_bytes_to_f32(
         scales_f16, what=f"{what} int8_g32", reject_negative=True
     )
@@ -2208,7 +2208,7 @@ def dequantize_mkkv_tensor(
     *,
     layer_id: int = 0,
 ) -> np.ndarray:
-    """Dequantize an MKKV K/V tensor to FP32 ``(n_tokens, n_kv_heads, head_dim)``."""
+    """Dequantize an MKKV K/V tensor to FP32 `(n_tokens, n_kv_heads, head_dim)`."""
     n_tokens, n_kv_heads, head_dim = shape
     exp_data, exp_scales = expected_mkkv_layer_lengths(
         quant, n_tokens, n_kv_heads, head_dim
@@ -2336,7 +2336,7 @@ def decode_mkkv(
     max_blob_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
     max_decoded_bytes: int = MAX_MONGREL_KV_DECODED_BYTES,
 ) -> MkkvPage:
-    """Strictly parse and validate a canonical ``MKKV`` v1 or v2 binary page."""
+    """Strictly parse and validate a canonical `MKKV` v1 or v2 binary page."""
     max_blob_bytes = _validate_byte_limit(
         max_blob_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_blob_bytes"
     )
@@ -2633,7 +2633,7 @@ def encode_mkkv_v1(
     max_blob_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
     max_decoded_bytes: int = MAX_MONGREL_KV_DECODED_BYTES,
 ) -> bytes:
-    """Encode ``{layer_id: (k_f32, v_f32)}`` into canonical ``MKKV`` v1 bytes."""
+    """Encode `{layer_id: (k_f32, v_f32)}` into canonical `MKKV` v1 bytes."""
     max_blob_bytes = _validate_byte_limit(
         max_blob_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_blob_bytes"
     )
@@ -2756,7 +2756,7 @@ def encode_mkkv_v2(
     max_blob_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
     max_decoded_bytes: int = MAX_MONGREL_KV_DECODED_BYTES,
 ) -> bytes:
-    """Encode mixed per-layer precision KV into canonical ``MKKV`` v2 bytes."""
+    """Encode mixed per-layer precision KV into canonical `MKKV` v2 bytes."""
     max_blob_bytes = _validate_byte_limit(
         max_blob_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_blob_bytes"
     )
@@ -2915,7 +2915,7 @@ def rebase_rope_keys_f32(
     has_k_norm_after_rope: bool = False,
     ext_factor: float = 0.0,
 ) -> np.ndarray:
-    """Apply exact FP64 -> FP32 RoPE position shift by ``delta_pos`` to keys."""
+    """Apply exact FP64 -> FP32 RoPE position shift by `delta_pos` to keys."""
     if isinstance(delta_pos, bool) or not isinstance(delta_pos, int):
         raise MongrelKVCodecError(f"delta_pos must be an int, got {delta_pos!r}")
     if abs(delta_pos) > MAX_ROPE_DELTA_POS:
@@ -3235,7 +3235,7 @@ class HybridEnvelope:
 
 
 class _HybridReader:
-    """Bounds-checked little-endian binary reader matching Rust ``HybridReader``."""
+    """Bounds-checked little-endian binary reader matching Rust `HybridReader`."""
 
     __slots__ = ("_buf", "_pos", "_max_bytes")
 
@@ -3307,7 +3307,7 @@ def encode_recurrent_state(
     *,
     what: str = "recurrent state",
 ) -> bytes:
-    """Encode a 1D FP32 recurrent tensor matching Rust ``push_recurrent_state``."""
+    """Encode a 1D FP32 recurrent tensor matching Rust `push_recurrent_state`."""
     arr = np.ascontiguousarray(values, dtype=np.float32).reshape(-1)
     if not np.all(np.isfinite(arr)):
         raise MongrelKVCodecError(f"{what} contains a non-finite FP32 value")
@@ -3467,9 +3467,9 @@ def decode_hybrid_int8_g32(
 
 
 def encode_hybrid_kv_tensor(arr: np.ndarray, kv_type: HybridKvType) -> bytes:
-    """Encode ``[n_pos, n_kv_heads, head_dim]`` FP32 KV array into F16 or canonical
-    GGML ``Q8_0`` bytes (exact direct FP32 division ``x / s_eff``, subnormal clamp
-    ``0x0001``; ``spec/MHSP-v2.md §4.2``)."""
+    """Encode `[n_pos, n_kv_heads, head_dim]` FP32 KV array into F16 or canonical
+    GGML `Q8_0` bytes (exact direct FP32 division `x / s_eff`, subnormal clamp
+    `0x0001`; `spec/MHSP-v2.md §4.2`)."""
     f32 = np.ascontiguousarray(arr, dtype=np.float32)
     if f32.ndim != 3:
         raise MongrelKVCodecError(
@@ -3524,7 +3524,7 @@ def dequantize_hybrid_kv_to_f32(
     what: str = "hybrid KV",
 ) -> np.ndarray:
     """Dequantize MHSP / CHSP attention K or V bytes (F16 or Q8_0) to FP32
-    ``(n_pos, n_kv_heads, head_dim)`` with strict finiteness checks."""
+    `(n_pos, n_kv_heads, head_dim)` with strict finiteness checks."""
     head_bytes = kv_type.head_bytes(head_dim, family=what)
     exp_bytes = n_pos * n_kv_heads * head_bytes
     if len(raw) != exp_bytes:
@@ -4284,14 +4284,14 @@ def decode_mhsp(
     max_blob_bytes: int = MAX_HYBRID_PAGE_BYTES,
     max_decoded_bytes: int = MAX_HYBRID_PAGE_BYTES,
 ) -> Qwen4StatePage:
-    """Decode and validate an ``MHSP`` v1 or v2 page.
+    """Decode and validate an `MHSP` v1 or v2 page.
 
-    When ``decode_tensors=False`` (scheduler admission fast path), validates
+    When `decode_tensors=False` (scheduler admission fast path), validates
     envelope, header, layer table, exact payload framing, expanded ceiling,
-    and ``tok_hist`` SHA-256 without running CPU FP32/int8 tensor
-    dequantization (``decode_hybrid_int8_g32``).
-    When ``decode_recurrent_states=False`` (worker GPU fast path), preserves
-    raw quantized GDN state byte slices in ``gdn.raw_state_bytes`` so the
+    and `tok_hist` SHA-256 without running CPU FP32/int8 tensor
+    dequantization (`decode_hybrid_int8_g32`).
+    When `decode_recurrent_states=False` (worker GPU fast path), preserves
+    raw quantized GDN state byte slices in `gdn.raw_state_bytes` so the
     worker can transfer and dequantize all layers directly on GPU.
     """
     max_blob_bytes = _validate_byte_limit(
@@ -4981,13 +4981,13 @@ def decode_chsp(
     max_blob_bytes: int = MAX_HYBRID_PAGE_BYTES,
     max_decoded_bytes: int = MAX_HYBRID_PAGE_BYTES,
 ) -> CascadeStatePage:
-    """Decode and validate a ``CHSP`` v1 or v2 page.
+    """Decode and validate a `CHSP` v1 or v2 page.
 
-    When ``decode_tensors=False`` (scheduler admission fast path), validates
+    When `decode_tensors=False` (scheduler admission fast path), validates
     envelope, header, layer pattern, exact payload framing, and expanded
     ceiling without running CPU FP32/int8 tensor dequantization.
-    When ``decode_recurrent_states=False`` (worker GPU fast path), preserves
-    raw quantized SSM byte slices in ``raw_state_bytes`` for batched GPU
+    When `decode_recurrent_states=False` (worker GPU fast path), preserves
+    raw quantized SSM byte slices in `raw_state_bytes` for batched GPU
     dequantization.
     """
     max_blob_bytes = _validate_byte_limit(
@@ -5166,7 +5166,7 @@ def decode_any_page(
     max_blob_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
     max_decoded_bytes: int = MAX_MONGREL_KV_DECODED_BYTES,
 ) -> ParsedMongrelPage:
-    """Dispatch and strictly decode an ``MKKV``, ``MHSP``, or ``CHSP`` binary page."""
+    """Dispatch and strictly decode an `MKKV`, `MHSP`, or `CHSP` binary page."""
     magic = detect_page_magic(data)
     if magic == MONGREL_KV_MAGIC:
         return decode_mkkv(
@@ -5254,8 +5254,8 @@ def verify_page_security(
     precomputed_crc32: int | None = None,
 ) -> None:
     """Enforce checksums (CRC32/SHA-256), closed-schema manifest HMAC,
-    ``system_prompt_sha256``, nested ``base_fingerprint``, authorization scope,
-    and model/tokenizer/adapter/prefix fingerprints (``spec/SECURITY.md``)."""
+    `system_prompt_sha256`, nested `base_fingerprint`, authorization scope,
+    and model/tokenizer/adapter/prefix fingerprints (`spec/SECURITY.md`)."""
     checked_any_integrity = False
 
     # 1. Explicit CRC32 checks (policy or request) — compute CRC32 at most once.
@@ -5681,10 +5681,10 @@ def verify_page_security(
 
 
 def _estimate_parsed_page_expanded_bytes(page: ParsedMongrelPage) -> int:
-    """Return extra heap bytes retained by decoded NumPy arrays on ``page``.
+    """Return extra heap bytes retained by decoded NumPy arrays on `page`.
 
-    ``MkkvPage`` layers reference ``blob`` via zero-copy ``memoryview`` slices
-    (0 extra bytes); ``Qwen4StatePage`` and ``CascadeStatePage`` hold expanded
+    `MkkvPage` layers reference `blob` via zero-copy `memoryview` slices
+    (0 extra bytes); `Qwen4StatePage` and `CascadeStatePage` hold expanded
     FP32 recurrent / indexer / PLE arrays that MUST be accounted against memory
     budgets to prevent amplification.
     """
@@ -5914,13 +5914,13 @@ _VLLM_MTP_TRAILER_BYTES: int = 32
 @dataclass(frozen=True, slots=True)
 class VllmMtpSidecar:
     """Cryptographically bound vLLM MTP draft-state sidecar paired with a
-    normative ``has_mtp=0`` MHSP v2 page.
+    normative `has_mtp=0` MHSP v2 page.
 
-    Stores strictly suffix-independent draft state over ``[0 .. P-2]``:
-    - Attention KV for positions ``0..n_valid_tokens-1`` (``n_pos - 1``)
-    - Optional QSA compressed indexer complete groups ``0..n_complete_groups-1``
+    Stores strictly suffix-independent draft state over `[0 .. P-2]`:
+    - Attention KV for positions `0..n_valid_tokens-1` (`n_pos - 1`)
+    - Optional QSA compressed indexer complete groups `0..n_complete_groups-1`
     - Optional QSA raw indexer open-group rows
-      ``[n_complete_groups * idx_kpool .. n_valid_tokens - 1]``
+      `[n_complete_groups * idx_kpool .. n_valid_tokens - 1]`
     """
 
     parent_mhsp_sha256: bytes
@@ -5951,7 +5951,7 @@ def encode_vllm_mtp_sidecar(
     max_blob_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
     max_decoded_bytes: int = MAX_MONGREL_KV_DECODED_BYTES,
 ) -> bytes:
-    """Serialize a ``VllmMtpSidecar`` into a self-verifying ``VMTP`` v1 blob."""
+    """Serialize a `VllmMtpSidecar` into a self-verifying `VMTP` v1 blob."""
     max_blob_bytes = _validate_byte_limit(
         max_blob_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_blob_bytes"
     )
@@ -6083,12 +6083,12 @@ def decode_vllm_mtp_sidecar(
     max_blob_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
     max_decoded_bytes: int = MAX_MONGREL_KV_DECODED_BYTES,
 ) -> VllmMtpSidecar:
-    """Decode and strictly validate a ``VMTP`` v1 sidecar blob (fail closed).
+    """Decode and strictly validate a `VMTP` v1 sidecar blob (fail closed).
 
-    Computes both the trailer integrity digest ``SHA256(body)`` and the full
-    blob digest ``SHA256(body || trailer)`` (exposed on
-    ``sidecar.blob_sha256_hex``) in a single pass over the wire bytes.
-    When ``decode_tensors=False`` (scheduler admission fast path), validates
+    Computes both the trailer integrity digest `SHA256(body)` and the full
+    blob digest `SHA256(body || trailer)` (exposed on
+    `sidecar.blob_sha256_hex`) in a single pass over the wire bytes.
+    When `decode_tensors=False` (scheduler admission fast path), validates
     integrity, header, exact framing, and expanded byte bounds without copying
     KV or indexer payloads.
     """

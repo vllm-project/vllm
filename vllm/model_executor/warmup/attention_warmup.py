@@ -38,19 +38,19 @@ def build_rocm_aiter_prefix_prefill_warmup_shapes(
     max_model_len: int,
     max_num_reqs: int,
 ) -> tuple[tuple[int, int, int], ...]:
-    """Return generic ``(num_tokens, context_len, num_reqs)`` warmup shapes
+    """Return generic `(num_tokens, context_len, num_reqs)` warmup shapes
     covering ROCm AITER Triton unified-attention prefix-prefill and segmented
     3D split-KV specialization bands:
 
-    - 2D prefix-prefill (``max_seqlen_k <= 512``): ``max_seqlen_q`` bands
-      (``<= 16``, ``17..64``, ``> 64``, ``> 128``, ``>= 256``), 16-token
+    - 2D prefix-prefill (`max_seqlen_k <= 512`): `max_seqlen_q` bands
+      (`<= 16`, `17..64`, `> 64`, `> 128`, `>= 256`), 16-token
       alignment vs non-alignment, single vs multi-sequence batches.
-    - 3D split-KV + ``reduce_segments`` (``max_seqlen_k > 512``, where AITER's
-      ``use_2d_kernel`` switches to 3D when ``max_seqlen_k > USE_2D_MAX_SEQLEN_K``
-      (default 512)): ``NUM_SEGMENTS_PER_SEQ`` bands (8, 16, 32, 64, 128) across
-      cached prefix lengths (512, 1024, 2048, 4096), both ``ALL_DECODE=False``
-      (``qlen > 1``) and ``ALL_DECODE=True`` (``qlen == 1``), and Triton
-      ``num_seqs`` specialization (``num_seqs == 1`` vs ``num_seqs > 1``)."""
+    - 3D split-KV + `reduce_segments` (`max_seqlen_k > 512`, where AITER's
+      `use_2d_kernel` switches to 3D when `max_seqlen_k > USE_2D_MAX_SEQLEN_K`
+      (default 512)): `NUM_SEGMENTS_PER_SEQ` bands (8, 16, 32, 64, 128) across
+      cached prefix lengths (512, 1024, 2048, 4096), both `ALL_DECODE=False`
+      (`qlen > 1`) and `ALL_DECODE=True` (`qlen == 1`), and Triton
+      `num_seqs` specialization (`num_seqs == 1` vs `num_seqs > 1`)."""
     if max_num_batched_tokens <= 0 or max_model_len <= 1 or max_num_reqs <= 0:
         return ()
 
@@ -162,13 +162,13 @@ def build_triton_attn_prefix_prefill_warmup_shapes(
     max_num_reqs: int,
     segment_switch_thresholds: tuple[tuple[int, int], ...] = (),
 ) -> tuple[tuple[int, int, int], ...]:
-    """Return compact generic ``(num_tokens, context_len, num_reqs)`` warmup
-    shapes for ``TRITON_ATTN`` covering 2D prefix-prefill (``q > 8``),
-    short-tail 3D (``2 <= q <= 8``, ``WINDOW_SEGMENTS=False`` for both
-    ``num_seqs == 1`` and ``num_seqs > 1``), decode 3D (``q == 1``,
-    ``WINDOW_SEGMENTS=True`` on SWA), and 64-to-16 softmax-segment transitions
-    triggered by either ``max_seqs_64_segments`` (request count) or
-    ``softmax_segm_max.shape[0]`` (scratch-row token capacity)."""
+    """Return compact generic `(num_tokens, context_len, num_reqs)` warmup
+    shapes for `TRITON_ATTN` covering 2D prefix-prefill (`q > 8`),
+    short-tail 3D (`2 <= q <= 8`, `WINDOW_SEGMENTS=False` for both
+    `num_seqs == 1` and `num_seqs > 1`), decode 3D (`q == 1`,
+    `WINDOW_SEGMENTS=True` on SWA), and 64-to-16 softmax-segment transitions
+    triggered by either `max_seqs_64_segments` (request count) or
+    `softmax_segm_max.shape[0]` (scratch-row token capacity)."""
     if max_num_batched_tokens <= 0 or max_model_len <= 1 or max_num_reqs <= 0:
         return ()
 
@@ -248,8 +248,8 @@ def build_triton_attn_prefix_prefill_warmup_shapes(
 def collect_triton_attn_segment_switch_thresholds(
     worker: "Worker",
 ) -> tuple[tuple[int, int], ...]:
-    """Collect local ``(max_seqs_64_segments, scratch_rows)`` pairs from
-    ``TRITON_ATTN`` metadata builders on this worker."""
+    """Collect local `(max_seqs_64_segments, scratch_rows)` pairs from
+    `TRITON_ATTN` metadata builders on this worker."""
     runner = worker.model_runner
     thresholds: set[tuple[int, int]] = set()
     for groups in getattr(runner, "attn_groups", ()) or ():
@@ -272,7 +272,7 @@ def triton_attn_prefix_prefill_warmup(
     *,
     segment_switch_thresholds: tuple[tuple[int, int], ...] | None = None,
 ) -> None:
-    """Warm up ``TRITON_ATTN`` prefix-prefill and short-tail kernels at startup
+    """Warm up `TRITON_ATTN` prefix-prefill and short-tail kernels at startup
     using tiny dummy runs with non-zero paged KV context."""
     runner = worker.model_runner
     block_size = int(worker.vllm_config.cache_config.block_size or 16)

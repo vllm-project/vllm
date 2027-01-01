@@ -7704,6 +7704,7 @@ def test_remote_kv_promotion_drains_before_grammar_prefix():
     scheduler.connector.validate_resolved_match.return_value = True
     scheduler.connector.is_request_rejected.return_value = False
     scheduler.connector.take_rejected_requests.return_value = {}
+    scheduler.connector.can_skip_mamba_prefill_checkpoints.return_value = False
 
     requests = create_requests(num_requests=4)
     req_grammar_1, req_grammar_2, req_remote, req_tail = requests

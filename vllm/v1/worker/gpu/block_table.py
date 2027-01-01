@@ -180,7 +180,7 @@ class BlockTables:
         persistent_groups: tuple[int, ...],
         device: torch.device,
     ) -> torch.Tensor:
-        """Return a cached int32 device tensor for ``target_groups`` so steady-
+        """Return a cached int32 device tensor for `target_groups` so steady-
         state sparse batches never trigger per-step host-to-device transfers."""
         persistent_tensor = getattr(self, "_persistent_group_ids_tensor", None)
         if (
@@ -211,7 +211,7 @@ class BlockTables:
 
     def has_uncaptured_sparse_kv_skips(self) -> bool:
         """True iff any active sparse KV skip targets a group without a
-        captured persistent ``_group_seq_lens_buf``."""
+        captured persistent `_group_seq_lens_buf`."""
         if not self.has_sparse_kv_skips:
             return False
         persistent_set = getattr(self, "_persistent_group_seq_lens_set", frozenset())
@@ -252,8 +252,8 @@ class BlockTables:
         """Bind persistent per-group seq_lens views for CUDA/HIP graph capture
         and dummy runs.
 
-        Copies dummy ``seq_lens`` into ``_group_seq_lens_buf`` without
-        reallocating so FULL graph capture (including ``seq_lens.fill_(1)``)
+        Copies dummy `seq_lens` into `_group_seq_lens_buf` without
+        reallocating so FULL graph capture (including `seq_lens.fill_(1)`)
         and PIECEWISE capture record stable persistent buffer addresses.
         """
         persistent_groups = getattr(self, "_persistent_group_seq_lens_groups", ())
@@ -291,11 +291,11 @@ class BlockTables:
         *,
         max_seq_len_upper_bound: int = 0,
     ) -> dict[int, tuple[torch.Tensor, torch.Tensor | None, int]] | None:
-        """Refresh per-group adjusted ``seq_lens`` in ``_group_seq_lens_buf``.
+        """Refresh per-group adjusted `seq_lens` in `_group_seq_lens_buf`.
 
         On CUDA/ROCm, launches a single Triton kernel
-        ``_prepare_group_seq_lens_kernel`` across all target groups (zeroing
-        padding rows and avoiding CPU->GPU copies or ``.max().item()`` GPU
+        `_prepare_group_seq_lens_kernel` across all target groups (zeroing
+        padding rows and avoiding CPU->GPU copies or `.max().item()` GPU
         syncs). Refreshes EVERY step when persistent groups exist — including
         ordinary-only batches after sparse requests finish — so FULL CUDA/HIP
         graphs never read stale previous-step lengths.
@@ -601,7 +601,7 @@ class BlockTables:
 
     def warmup_sparse_kv_kernels(self) -> int:
         """Pre-compile sparse-KV Triton block-table, slot-mapping, and
-        group-seq-lens kernels (including ``HAS_KV_POS_SKIP=True``) on tiny
+        group-seq-lens kernels (including `HAS_KV_POS_SKIP=True`) on tiny
         throwaway GPU buffers so the first sparse KV connector request incurs
         zero cold-start JIT compilation stall.
 

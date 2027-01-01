@@ -3,8 +3,8 @@
 """Pure-Python / Triton GPU staging, dequantization, and batched KV scatter
 kernels for MongrelKVConnector (zero C++/HIP compilation; overlay-compatible).
 
-All kernels enforce ``spec/SECURITY.md §3.3-3.4`` finiteness and canonical
-``Int8Group32`` invariants fail-closed before any live KV cache mutation, and
+All kernels enforce `spec/SECURITY.md §3.3-3.4` finiteness and canonical
+`Int8Group32` invariants fail-closed before any live KV cache mutation, and
 provide exact PyTorch CPU fallbacks so unit tests verify identical semantics on
 CPU-only environments.
 """
@@ -32,19 +32,19 @@ def _align_up(n: int, align: int = _SLAB_ALIGN_BYTES) -> int:
 
 
 class StagingSlabPool:
-    """Bounded ring of reusable pinned host + device ``uint8`` staging slabs.
+    """Bounded ring of reusable pinned host + device `uint8` staging slabs.
 
-    Eliminates per-layer ``torch.empty(..., pin_memory=True)`` allocation storms
+    Eliminates per-layer `torch.empty(..., pin_memory=True)` allocation storms
     and synchronous unpinned H2D bounce copies. Assumes serialized per-worker
-    submission (matching vLLM V1 worker ``start_load_kv``), where each caller
+    submission (matching vLLM V1 worker `start_load_kv`), where each caller
     enqueues its device consumers on the active stream before the next slab
-    acquisition. On a single stream, FIFO ordering protects ``dev_slab`` while
+    acquisition. On a single stream, FIFO ordering protects `dev_slab` while
     a per-slot CUDA/HIP event recorded after each async H2D transfer prevents
-    overwriting ``host_slab`` while DMA is in flight. If a different stream
+    overwriting `host_slab` while DMA is in flight. If a different stream
     reuses a slot, the pool synchronizes the previous stream before recycling
-    and calls ``record_stream(cur_stream)`` on ``dev_slab`` so PyTorch's
+    and calls `record_stream(cur_stream)` on `dev_slab` so PyTorch's
     caching allocator never prematurely reclaims device memory on replacement
-    or ``clear()``.
+    or `clear()`.
     """
 
     def __init__(
@@ -176,8 +176,8 @@ class StagingSlabPool:
         device: torch.device,
     ) -> tuple[torch.Tensor, list[tuple[int, int]]]:
         """Pack raw byte buffers into one aligned contiguous host slab, issue a
-        single non-blocking H2D transfer, and return ``(dev_u8, spans)`` where
-        ``spans[i] = (offset, length)`` indexes ``dev_u8``."""
+        single non-blocking H2D transfer, and return `(dev_u8, spans)` where
+        `spans[i] = (offset, length)` indexes `dev_u8`."""
         views: list[np.ndarray] = []
         spans: list[tuple[int, int]] = []
         offset = 0
@@ -203,9 +203,9 @@ class StagingSlabPool:
         padding) at a 16-byte aligned group start offset in one host slab and
         issue a single non-blocking H2D transfer.
 
-        Returns ``(dev_u8, group_spans)`` so callers can reshape each group
-        directly into a contiguous ``(L, ...)`` device view without an extra
-        GPU ``torch.stack`` copy.
+        Returns `(dev_u8, group_spans)` so callers can reshape each group
+        directly into a contiguous `(L, ...)` device view without an extra
+        GPU `torch.stack` copy.
         """
         views: list[np.ndarray] = []
         copy_spans: list[tuple[int, int]] = []
@@ -432,7 +432,7 @@ def flush_validation_checks(
     checks: Sequence[tuple[str, torch.Tensor]],
 ) -> None:
     """Evaluate aggregated device-resident failure flags with at most one host
-    synchronization per device, raising ``MongrelKVCodecError`` on the first
+    synchronization per device, raising `MongrelKVCodecError` on the first
     violated invariant."""
     if not checks:
         return
@@ -466,9 +466,9 @@ def _check_canonical_int8_g32_device(
     *,
     out_checks: list[tuple[str, torch.Tensor]] | None = None,
 ) -> None:
-    """Validate ``spec/SECURITY.md §3.3-3.4`` canonical Int8Group32 invariants
+    """Validate `spec/SECURITY.md §3.3-3.4` canonical Int8Group32 invariants
     across a whole batch on device in a single combined reduction (or append
-    device-resident flags to ``out_checks`` for zero host syncs)."""
+    device-resident flags to `out_checks` for zero host syncs)."""
     neg_flag = (s_i16 < 0).any()
     nonfin_flag = ((s_i16 & 0x7C00) == 0x7C00).any()
     bad_q_flag = (q_i8 == -128).any()
@@ -503,8 +503,8 @@ def dequant_mkkv_bf16_kv_batched(
     *,
     out_checks: list[tuple[str, torch.Tensor]] | None = None,
 ) -> torch.Tensor:
-    """Validate and assemble batched BF16 ``(L, T, H, D)`` K+V into
-    ``(L, T, H, 2*D)`` in ``target_dtype`` on device."""
+    """Validate and assemble batched BF16 `(L, T, H, D)` K+V into
+    `(L, T, H, 2*D)` in `target_dtype` on device."""
     local_checks: list[tuple[str, torch.Tensor]] = (
         out_checks if out_checks is not None else []
     )
@@ -540,7 +540,7 @@ def dequant_mkkv_int8_g32_kv_batched(
     out_checks: list[tuple[str, torch.Tensor]] | None = None,
 ) -> torch.Tensor:
     """Validate and dequantize batched INT8-G32 K+V directly into
-    ``(L, T, H, 2*D)`` in ``target_dtype`` on device."""
+    `(L, T, H, 2*D)` in `target_dtype` on device."""
     local_checks: list[tuple[str, torch.Tensor]] = (
         out_checks if out_checks is not None else []
     )
@@ -620,7 +620,7 @@ def dequant_mkkv_int4_g32_kv_batched(
     out_checks: list[tuple[str, torch.Tensor]] | None = None,
 ) -> torch.Tensor:
     """Validate and dequantize batched INT4-G32 K+V directly into
-    ``(L, T, H, 2*D)`` in ``target_dtype`` on device."""
+    `(L, T, H, 2*D)` in `target_dtype` on device."""
     local_checks: list[tuple[str, torch.Tensor]] = (
         out_checks if out_checks is not None else []
     )
@@ -698,8 +698,8 @@ def dequant_hybrid_f16_kv_batched(
     *,
     out_checks: list[tuple[str, torch.Tensor]] | None = None,
 ) -> torch.Tensor:
-    """Validate and assemble batched F16 ``(L, T, H, D)`` K+V into
-    ``(L, T, H, 2*D)`` in ``target_dtype`` on device."""
+    """Validate and assemble batched F16 `(L, T, H, D)` K+V into
+    `(L, T, H, 2*D)` in `target_dtype` on device."""
     local_checks: list[tuple[str, torch.Tensor]] = (
         out_checks if out_checks is not None else []
     )
@@ -726,8 +726,8 @@ def dequant_hybrid_q8_0_kv_batched(
     *,
     out_checks: list[tuple[str, torch.Tensor]] | None = None,
 ) -> torch.Tensor:
-    """Validate and dequantize batched GGML ``Q8_0`` K+V blocks
-    ``(L, T, H, G, 34)`` uint8 directly into ``(L, T, H, 2*D)`` on device."""
+    """Validate and dequantize batched GGML `Q8_0` K+V blocks
+    `(L, T, H, G, 34)` uint8 directly into `(L, T, H, 2*D)` on device."""
     n_layers, n_tokens, n_heads, n_groups, _ = k_u8.shape
     head_dim = n_groups * 32
     out = torch.empty(
@@ -803,12 +803,12 @@ def dequant_hybrid_int8_g32_recurrent_batched(
     *,
     out_checks: list[tuple[str, torch.Tensor]] | None = None,
 ) -> torch.Tensor:
-    """Validate canonical ``Int8Group32`` and dequantize ``(L, encoded_len)``
+    """Validate canonical `Int8Group32` and dequantize `(L, encoded_len)`
     uint8 recurrent state bytes (e.g. 30 Qwen4 GDN layers) on device in one
-    batched pass -> ``(L, n_elements)`` in ``target_dtype``.
+    batched pass -> `(L, n_elements)` in `target_dtype`.
 
-    When ``out_checks`` is supplied, device-resident boolean failure flags are
-    appended to ``out_checks`` with zero host synchronizations so the caller
+    When `out_checks` is supplied, device-resident boolean failure flags are
+    appended to `out_checks` with zero host synchronizations so the caller
     can combine all recurrent validation checks into a single reduction.
     """
     n_layers = int(raw_u8.shape[0])
@@ -882,16 +882,16 @@ def scatter_kv_layers_batched(
     rollback_journal: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
     | None = None,
 ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-    """Scatter ``src_tensors[i]`` ``[T, H, C]`` into ``kv_caches[i]``
-    ``[B, H, N, C]`` at ``(kb_dev, so_dev)``.
+    """Scatter `src_tensors[i]` `[T, H, C]` into `kv_caches[i]`
+    `[B, H, N, C]` at `(kb_dev, so_dev)`.
 
     Uses a single batched Triton kernel launch on CUDA/ROCm when layers share
     compatible 2-byte floating dtype (BF16/FP16) and identical tensor strides;
-    falls back cleanly to per-layer ``index_put_`` otherwise.
-    Appends touched ``(dst_bn_hc, kb_dev, so_dev)`` entries to
-    ``rollback_journal`` immediately before mutating each target so partial
+    falls back cleanly to per-layer `index_put_` otherwise.
+    Appends touched `(dst_bn_hc, kb_dev, so_dev)` entries to
+    `rollback_journal` immediately before mutating each target so partial
     failures still scrub every already-written layer cleanly.
-    Returns ``[(dst_bn_hc, kb_dev, so_dev), ...]`` for Phase-2 rollback tracking.
+    Returns `[(dst_bn_hc, kb_dev, so_dev), ...]` for Phase-2 rollback tracking.
     """
     n_layers = len(kv_caches)
     if n_layers == 0:
@@ -975,17 +975,17 @@ def warmup_mongrelkv_kernels(
     include_group_seq_lens: bool = True,
 ) -> int:
     """Pre-compile MongrelKV Triton kernels on tiny 1-block dummy GPU tensors
-    for every unique attention KV cache geometry in ``kv_caches`` so the first
+    for every unique attention KV cache geometry in `kv_caches` so the first
     injected request incurs zero cold-start Triton JIT compilation stall.
 
-    Compiles ``_dequant_int8_g32_kv_kernel``, ``_dequant_int4_g32_kv_kernel``,
-    ``_dequant_q8_0_kv_kernel``, ``_scatter_kv_layers_batched_kernel`` (matching
-    each unique ``(kv_dtype, num_heads, block_size, content_dim, layout)``
-    constexpr & stride specialization), and ``_prepare_group_seq_lens_kernel``
-    (for both ``HAS_KV_POS_SKIP=False`` and ``HAS_KV_POS_SKIP=True``).
+    Compiles `_dequant_int8_g32_kv_kernel`, `_dequant_int4_g32_kv_kernel`,
+    `_dequant_q8_0_kv_kernel`, `_scatter_kv_layers_batched_kernel` (matching
+    each unique `(kv_dtype, num_heads, block_size, content_dim, layout)`
+    constexpr & stride specialization), and `_prepare_group_seq_lens_kernel`
+    (for both `HAS_KV_POS_SKIP=False` and `HAS_KV_POS_SKIP=True`).
 
-    Safely skips with ``0`` launches on CPU tensors, empty caches, or
-    non-Triton / non-CUDA environments. Never mutates ``kv_caches``.
+    Safely skips with `0` launches on CPU tensors, empty caches, or
+    non-Triton / non-CUDA environments. Never mutates `kv_caches`.
     """
     if kv_caches is None or not HAS_TRITON or not torch.cuda.is_available():
         return 0
