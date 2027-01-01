@@ -142,6 +142,51 @@ enabled.
     and query costs. Keep custom lists short, and only override the families
     you actively monitor.
 
+## Metrics availability
+
+In the Python frontend, `/metrics` is always served, including when stat
+logging is disabled. With `--disable-log-stats` (and no custom stat logger) no
+`PrometheusStatLogger` is built, so the core engine statistics it registers
+(request/queue/token metrics, `vllm:cache_config_info`, ...) are never
+registered. On a default server the response still answers `200` with the
+process/Python collectors and the HTTP duration histograms, but the `vllm:*`
+surface is empty, which is indistinguishable from an idle server.
+
+`vllm:build_info` closes that gap: it is registered by the metrics endpoint
+itself and is therefore always exposed (at minimum):
+
+```console
+$ curl -s http://0.0.0.0:8000/metrics | grep '^vllm:build_info'
+vllm:build_info{version="<vllm version>"} 1.0
+```
+
+The `version` label carries the server's `vllm.__version__`. A `vllm:*` set
+containing only `vllm:build_info` therefore means stat logging is disabled, not
+that the engine is idle: `vllm:cache_config_info` is registered by
+`PrometheusStatLogger` when the server starts. Other frontend-owned families can
+appear without stat logging (for example
+`vllm:request_render_duration_seconds`, recorded for each rendered request), so
+key on `vllm:cache_config_info` rather than counting families. For a per-target
+alert:
+
+```promql
+# vLLM targets that serve metrics but collect no engine stats.
+vllm:build_info unless on (job, instance) vllm:cache_config_info
+```
+
+`unless on (job, instance)` drops the targets that also expose
+`vllm:cache_config_info`, so a mixed fleet reports only the targets that
+disabled stat logging. It relies on both families being scraped from the same
+target with the same `job` and `instance` labels (the defaults); adjust the
+`on (...)` labels if your scrape configuration rewrites them.
+`absent(vllm:cache_config_info)` is evaluated across the whole scrape and cannot
+identify individual targets.
+
+!!! note
+    The Rust frontend serves `/metrics` from its own registry, which does not
+    expose `vllm:build_info` yet; the guarantee above applies to the Python
+    frontend.
+
 ## Deprecation Policy
 
 Note: when metrics are deprecated in version `X.Y`, they are hidden in version `X.Y+1`
