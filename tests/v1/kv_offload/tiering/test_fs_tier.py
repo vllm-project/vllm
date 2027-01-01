@@ -13,6 +13,7 @@ import os
 import signal
 import threading
 import time
+import weakref
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -270,6 +271,19 @@ def test_store_creates_file_and_lookup_succeeds(fs_tier):
     assert lookup_and_wait(tier, [key(1)]) == [LookupResult.HIT]
     dest = tier.file_mapper.get_file_name(key(1))
     assert os.path.exists(dest), f"Expected file at {dest}"
+
+
+def test_idle_worker_releases_completed_store(fs_tier):
+    """Draining a store should release its job without another task or shutdown."""
+    tier, _ = fs_tier
+    job = make_job(1, [key(1)])
+    job_ref = weakref.ref(job)
+    tier.submit_store(job)
+    del job
+
+    (result,) = drain(tier)
+    assert result.success
+    assert job_ref() is None
 
 
 def test_store_result_reports_when_the_job_finished(fs_tier):
