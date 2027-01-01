@@ -260,6 +260,7 @@ def test_mixed_batch_wide_suffix_and_neural_fallback():
     drafts = _run_propose(cascade, req_states, [0, 1, 2])
     used = cascade.used_suffix[:3].cpu().tolist()
     assert used == [1, 0, 0]
+    assert cascade.num_drafted_per_req[:3].cpu().tolist() == [32, 15, 15]
 
     # Slot 0 gets all 32 exact continuation tokens [16..48).
     assert drafts[0].cpu().tolist() == list(range(16, 48))
@@ -527,6 +528,7 @@ def test_dynamic_zero_spec_tokens_skips_suffix():
     _run_propose(cascade, req_states, [0], num_spec_tokens=0)
     assert neural.propose_calls == [0]
     assert cascade.used_suffix[0].item() == 0
+    assert cascade.num_drafted_per_req[0].item() == 0
 
 
 def test_dynamic_narrower_spec_tokens_clamps_neural_cols():
@@ -537,6 +539,7 @@ def test_dynamic_narrower_spec_tokens_clamps_neural_cols():
     drafts = _run_propose(cascade, req_states, [0], num_spec_tokens=8)
     assert neural.propose_calls == [8]
     assert cascade.used_suffix[0].item() == 0
+    assert cascade.num_drafted_per_req[0].item() == 8
     assert drafts[0, :8].cpu().tolist() == list(range(500, 508))
     assert drafts[0, 8:].cpu().tolist() == [129] * 24
     assert (cascade.draft_token_confidence_probs[0, 8:].cpu() == 0.0).all()
@@ -838,6 +841,7 @@ def test_cascade_delegated_signatures_match_draft_model_speculator():
     for name in (
         "init_cudagraph_manager",
         "capture",
+        "release_graphs",
         "load_model",
         "load_draft_model",
         "free_unused_weights",
@@ -863,3 +867,38 @@ def test_cascade_delegated_signatures_match_draft_model_speculator():
             f"{name}: SuffixCascadeSpeculator has {sub_params}, "
             f"DraftModelSpeculator has {base_params}"
         )
+
+
+def test_num_drafted_per_req_non_identity_slots_and_release_graphs():
+    """num_drafted_per_req is indexed by request slot (not batch row), tracks
+    partial suffix continuations and inner neural.num_drafted_per_req, and
+    release_graphs() delegates to the wrapped neural speculator."""
+    cascade, req_states, neural = _make_cascade(
+        w=32, k_neural=15, min_match=4, min_valid=4
+    )
+    # Slot 5 (batch row 0): 6-token match [10..15] at index 0..5 followed by
+    # 10 tokens before end of sequence -> n_valid == 10 < W == 32.
+    _set_hist(
+        req_states,
+        5,
+        [10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 10, 11, 12, 13, 14, 15],
+    )
+    # Slot 2 (batch row 1): no suffix repeat -> neural fallback.
+    _set_hist(req_states, 2, list(range(100, 130)))
+
+    drafts = _run_propose(cascade, req_states, [5, 2])
+    assert cascade.used_suffix[:2].cpu().tolist() == [1, 0]
+    assert drafts[0, :4].cpu().tolist() == [20, 21, 22, 23]
+    assert cascade.num_drafted_per_req[5].item() == 10
+    assert cascade.num_drafted_per_req[2].item() == 15
+
+    # Respect inner neural.num_drafted_per_req when present.
+    neural.num_drafted_per_req = torch.full((8,), 9, dtype=torch.int32, device=DEVICE)
+    _run_propose(cascade, req_states, [5, 2])
+    assert cascade.num_drafted_per_req[5].item() == 10
+    assert cascade.num_drafted_per_req[2].item() == 9
+
+    released: list[str] = []
+    neural.release_graphs = lambda: released.append("neural")
+    cascade.release_graphs()
+    assert released == ["neural"]

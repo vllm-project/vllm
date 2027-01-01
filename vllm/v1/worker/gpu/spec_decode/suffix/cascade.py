@@ -50,15 +50,17 @@ if TYPE_CHECKING:
 def _suffix_cascade_merge_kernel(
     suffix_drafts_ptr,  # *int64  [B, W]
     suffix_stride,
-    suffix_num_valid_ptr,  # *int32  [B]
+    suffix_num_drafted_ptr,  # *int32  [max_num_reqs]
     suffix_match_len_ptr,  # *int32  [B]
     neural_drafts_ptr,  # *int64  [B, K_NEURAL] (or int32)
     neural_stride,
+    neural_num_drafted_ptr,  # *int32  [max_num_reqs] (optional)
     last_sampled_ptr,  # *int64  [max_num_reqs]
     idx_mapping_ptr,  # *int32  [B]
     num_sampled_ptr,  # *int32  [B]
     out_drafts_ptr,  # *int64  [B, W]
     out_stride,
+    out_num_drafted_ptr,  # *int32  [max_num_reqs]
     used_suffix_ptr,  # *int8   [B]
     suffix_conf_ptr,  # *fp32   [B, W] (optional)
     neural_conf_ptr,  # *fp32   [B, K_NEURAL] (optional)
@@ -74,16 +76,24 @@ def _suffix_cascade_merge_kernel(
     W_PO2: tl.constexpr,
     ADAPTIVE: tl.constexpr,
     HAS_NEURAL_VALID: tl.constexpr,
+    HAS_NEURAL_NUM_DRAFTED: tl.constexpr,
 ):
     b = tl.program_id(0).to(tl.int64)
     req = tl.load(idx_mapping_ptr + b).to(tl.int64)
     num_sampled = tl.load(num_sampled_ptr + b)
     last_tok = tl.load(last_sampled_ptr + req).to(tl.int64)
-    n_valid = tl.load(suffix_num_valid_ptr + b)
+    n_valid = tl.load(suffix_num_drafted_ptr + req)
     m_len = tl.load(suffix_match_len_ptr + b)
 
     use_suffix = (m_len >= min_match) & (n_valid >= min_valid) & (num_sampled > 0)
     tl.store(used_suffix_ptr + b, use_suffix.to(tl.int8))
+
+    if HAS_NEURAL_NUM_DRAFTED:
+        n_neural = tl.minimum(tl.load(neural_num_drafted_ptr + req), eff_k_neural)
+    else:
+        n_neural = eff_k_neural
+    n_drafted = tl.where(use_suffix, n_valid, tl.where(num_sampled > 0, n_neural, 0))
+    tl.store(out_num_drafted_ptr + req, n_drafted.to(tl.int32))
 
     j = tl.arange(0, W_PO2).to(tl.int64)
     w_mask = j < W
@@ -329,6 +339,9 @@ class SuffixCascadeSpeculator(DraftModelSpeculator):
         self.used_suffix = torch.zeros(
             self.max_num_reqs, dtype=torch.int8, device=device
         )
+        self.num_drafted_per_req = torch.zeros(
+            self.max_num_reqs, dtype=torch.int32, device=device
+        )
         self.draft_token_confidence_probs = torch.zeros(
             (self.max_num_reqs, self.num_speculative_steps),
             dtype=torch.float32,
@@ -395,6 +408,7 @@ class SuffixCascadeSpeculator(DraftModelSpeculator):
     def reset_state(self) -> None:
         self.suffix.reset_state()
         self.neural.reset_state()
+        self.num_drafted_per_req.zero_()
         # Note: _prev_suffix_tok mirrors the physical state of
         # draft_logits.values, which reset_state() does not clear.
 
@@ -403,6 +417,10 @@ class SuffixCascadeSpeculator(DraftModelSpeculator):
 
     def capture(self) -> None:
         self.neural.capture()
+
+    def release_graphs(self) -> None:
+        self.neural.release_graphs()
+        self.suffix.release_graphs()
 
     def load_model(self, target_model: torch.nn.Module) -> None:
         # Allocate the wide W-column DraftLogitsCache once without toggling
@@ -609,6 +627,7 @@ class SuffixCascadeSpeculator(DraftModelSpeculator):
                 is_profile=is_profile,
                 num_speculative_tokens=0,
             )
+            self.num_drafted_per_req[input_batch.idx_mapping] = 0
             return self.draft_tokens[:num_reqs]
 
         neural_tokens = (
@@ -662,21 +681,29 @@ class SuffixCascadeSpeculator(DraftModelSpeculator):
             getattr(est, "valid", None) if (adaptive and est is not None) else None
         )
         has_neural_valid = neural_valid is not None
+        neural_num_drafted = self.neural.num_drafted_per_req
+        has_neural_num_drafted = neural_num_drafted is not None
         eff_k_neural = min(neural_tokens, int(neural_drafts.shape[1]))
         out = self.draft_tokens[:num_reqs]
         w_po2 = max(1, triton.next_power_of_2(self.num_speculative_steps))
         _suffix_cascade_merge_kernel[(num_reqs,)](
             suffix_drafts,
             suffix_drafts.stride(0),
-            self.suffix.num_valid,
+            self.suffix.num_drafted_per_req,
             self.suffix.match_len,
             neural_drafts,
             neural_drafts.stride(0),
+            (
+                neural_num_drafted
+                if has_neural_num_drafted
+                else self.num_drafted_per_req
+            ),
             last_sampled.view(-1),
             input_batch.idx_mapping,
             num_sampled,
             out,
             out.stride(0),
+            self.num_drafted_per_req,
             self.used_suffix,
             self.suffix.draft_token_confidence_probs if adaptive else out,
             neural_conf if adaptive else out,
@@ -692,6 +719,7 @@ class SuffixCascadeSpeculator(DraftModelSpeculator):
             W_PO2=w_po2,
             ADAPTIVE=adaptive,
             HAS_NEURAL_VALID=has_neural_valid,
+            HAS_NEURAL_NUM_DRAFTED=has_neural_num_drafted,
             num_warps=2,
         )
 
