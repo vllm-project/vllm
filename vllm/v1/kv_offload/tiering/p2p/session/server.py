@@ -20,6 +20,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from itertools import takewhile
 from typing import TYPE_CHECKING, NamedTuple
 
 import vllm.envs as envs
@@ -94,6 +95,10 @@ class _OutboundRequestState:
     demanded: dict[OffloadKey, int] = field(
         default_factory=dict
     )  # key → remote_block_idx: blocks peer wants, awaiting supply
+    # Keys of a symmetric fetch, in the peer's order.
+    fetch_keys: Sequence[OffloadKey] = ()
+    # Keys among them that a finished transfer wrote.
+    written: set[OffloadKey] = field(default_factory=set)
     remaining: int = 0  # blocks that need to be transferred to client
     finishing: bool = False  # Signal finish request ASAP
     inflight: int = 0  # transfers submitted for this round, not yet polled
@@ -135,6 +140,26 @@ class _OutboundRequestState:
             job_ids={job_id} if local_idxs else set(),
             keys=matched_keys,
         )
+
+    def add_prefix_blocks(
+        self,
+        keys: Iterable[OffloadKey],
+        block_ids: Sequence[int],
+        job_id: int,
+    ) -> _MatchResult:
+        """Add stored blocks that extend the fetch prefix. Returns matched pairs."""
+        stored = dict(zip(keys, block_ids))
+        prefix: list[OffloadKey] = []
+        for key in self.fetch_keys:
+            if key in stored:
+                prefix.append(key)
+            elif key in self.demanded:
+                break
+        return self.add_stored_blocks(prefix, [stored[k] for k in prefix], job_id)
+
+    def written_prefix_len(self) -> int:
+        """Leading keys of the fetch that a finished transfer wrote."""
+        return sum(1 for _ in takewhile(self.written.__contains__, self.fetch_keys))
 
     def add_fetch_demand(
         self,
@@ -178,6 +203,8 @@ class _InflightXfer:
     round: _OutboundRequestState = field(default_factory=_OutboundRequestState)
     round_key: int = 0
     submitted_at: float = field(default_factory=lambda: time.monotonic())
+    # Keys of the blocks this transfer writes.
+    keys: Sequence[OffloadKey] = ()
 
 
 @dataclass(slots=True)
@@ -401,6 +428,7 @@ class ServerRole:
                 self._finalize_outbound(kv_request_id, round_seq, success=False)
                 return
             req.lookup_hits.clear()
+            req.fetch_keys = keys
             # Lookup rounds get their first supply from _claim_fetch.
             assert not req.available
             req.add_fetch_demand(keys, block_indexes)
@@ -612,10 +640,18 @@ class ServerRole:
         job = claim.job
         if claim.missing_keys or claim.rejected_keys:
             if job is not None:
-                # The claim pinned this job even though we won't send it.
+                # Send only the part of this pinned job that extends the prefix.
                 self._store_jobs[job.job_id] = time.monotonic()
-                rnd.pending_job_ids.add(job.job_id)
-            self._fail_pending_fetch(kv_request_id, round_seq, rnd, parent)
+                result = rnd.add_prefix_blocks(
+                    job.keys, job.chunk_ids.tolist(), job.job_id
+                )
+                if result.keys:
+                    self._demands.append((result.keys, time.monotonic()))
+                if result.local_idxs:
+                    self._submit_transfer(kv_request_id, result, rnd, round_seq)
+            st = self._requests.get(kv_request_id)
+            if st is not None and st.outbound.get(round_seq) is rnd:
+                self._fail_pending_fetch(kv_request_id, round_seq, rnd, parent)
             return
         if job is None:
             return
@@ -869,6 +905,7 @@ class ServerRole:
             rnd = xfer.round
             st = self._requests.get(xfer.kv_request_id)
             if st is not None and st.outbound.get(xfer.round_key) is rnd:
+                rnd.written.update(xfer.keys)
                 rnd.remaining -= xfer.block_count
                 assert rnd.remaining >= 0, (
                     f"remaining went negative for kv_request_id={xfer.kv_request_id}"
@@ -1193,14 +1230,17 @@ class ServerRole:
             send_done,
         )
         if send_done and req.demand_received:
-            self._send(
-                {
-                    TYPE_KEY: TransferDoneMsg.TYPE,
-                    TransferDoneMsg.KV_REQUEST_ID: kv_request_id,
-                    TransferDoneMsg.SUCCESS: success,
-                    TransferDoneMsg.ROUND_SEQ: round_key,
-                }
-            )
+            msg = {
+                TYPE_KEY: TransferDoneMsg.TYPE,
+                TransferDoneMsg.KV_REQUEST_ID: kv_request_id,
+                TransferDoneMsg.SUCCESS: success,
+                TransferDoneMsg.ROUND_SEQ: round_key,
+            }
+            if not (success or req.cancelled) and (
+                prefix_len := req.written_prefix_len()
+            ):
+                msg[TransferDoneMsg.SUCCESSFUL_PREFIX_LEN] = prefix_len
+            self._send(msg)
         self._maybe_prune(kv_request_id)
 
     def _drain_abort(self, kv_request_id: str, round_seq: int) -> None:
@@ -1352,6 +1392,7 @@ class ServerRole:
                     job_ids=result.job_ids,
                     round=rnd,
                     round_key=round_key,
+                    keys=result.keys,
                 ),
             )
         else:

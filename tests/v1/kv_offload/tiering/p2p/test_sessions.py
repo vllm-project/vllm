@@ -2213,13 +2213,6 @@ class TestServerLookupHandling:
         _fetch(conn, "req-1", [a, b], [20, 21])
         session.poll()
         _serve(session, cb)
-        if failure in ("evicted", "rejected"):
-            assert not transport._transfers
-            assert session.poll().stores == [StoreResult(1000, False)]
-            assert self._finish_count(cb) == 2
-            assert self._done_pairs(conn) == [(0, False)]
-            return
-
         assert transport._transfers == {0: ("peer:8000", [7], [20])}
         if failure == "close":
             result = session.close()
@@ -2237,8 +2230,7 @@ class TestServerLookupHandling:
 
         if failure == "reset":
             assert session.drain_stores().stores == []
-        else:
-            assert failure == "timeout"
+        elif failure == "timeout":
             lookup_clock.now += 6
             _serve(session, cb)
             assert session.poll().stores == []
@@ -2249,6 +2241,38 @@ class TestServerLookupHandling:
         transport._poll_done.append(0)
         assert session.poll().stores == [StoreResult(1000, True)]
         assert self._done_pairs(conn) == [(0, False)]
+        assert conn._sent[-1][TransferDoneMsg.SUCCESSFUL_PREFIX_LEN] == 1
+
+    def test_failed_fetch_survives_a_failed_prefix_write(self):
+        a, b = OffloadKey(b"hA"), OffloadKey(b"hB")
+        session, conn, transport, cb = self._start_streaming_fetch(
+            {a: 7}, {b}, [a, b], serve_fetch=False
+        )
+        cb.pending.clear()
+        transport.remove_remote_peer("peer:8000")
+        _fetch(conn, "req-1", [a, b], [20, 21])
+        session.poll()
+        _serve(session, cb)
+        assert not transport._transfers
+        assert session.poll().stores == [StoreResult(1000, False)]
+        assert self._done_pairs(conn) == [(0, False)]
+        assert TransferDoneMsg.SUCCESSFUL_PREFIX_LEN not in conn._sent[-1]
+
+    def test_cancelled_fetch_reports_no_prefix(self):
+        a, b = OffloadKey(b"hA"), OffloadKey(b"hB")
+        session, conn, transport, cb = self._start_streaming_fetch({a: 7}, {b}, [a, b])
+        cb.pending.clear()
+        cb.stored[b] = 8
+        _serve(session, cb)
+        assert list(transport._transfers) == [0, 1]
+
+        transport._cancel_still_inflight.add(0)
+        transport._poll_failed.append(1)
+        session.poll()
+        transport._poll_done.append(0)
+        session.poll()
+        assert self._done_pairs(conn) == [(0, False)]
+        assert TransferDoneMsg.SUCCESSFUL_PREFIX_LEN not in conn._sent[-1]
 
     def test_streaming_fetch_out_of_order_completion(self):
         """Two inflight batches completing out of order emit one Done(True)."""
@@ -2294,6 +2318,7 @@ class TestServerLookupHandling:
         session.report_demand(cb)
         assert cb.demands == [[a]]
         assert self._done_pairs(conn) == [(0, False)]
+        assert conn._sent[-1][TransferDoneMsg.SUCCESSFUL_PREFIX_LEN] == 1
         assert not session.has_pending_work
 
     def test_streaming_fetch_second_write_submit_failure_drains_first(self):

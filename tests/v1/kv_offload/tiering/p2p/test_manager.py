@@ -4113,6 +4113,46 @@ def _peer_hits(
 
 
 @pytest.mark.cpu_test
+def test_fetch_keeps_the_prefix_before_an_evicted_peer_hit(manager_lock):
+    evicted, kept = OffloadKey(b"evicted"), OffloadKey(b"kept")
+    consumer, tiering = _producer_with_cpu_hit(
+        evicted, tier_poll_interval_s=0, manager_lock=manager_lock
+    )
+    primary = tiering.primary_tier
+    step_end = ScheduleEndContext([], (), ())
+    try:
+        seed_ctx = ReqContext(req_id="seed-kept")
+        with tiering.lock:
+            assert (
+                primary.prepare_store(
+                    [kept], [32], seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+                )
+                is not None
+            )
+            primary.complete_store(
+                [kept], [32], seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
+        ctx = _peer_hits(consumer, tiering, [kept, evicted], "req-partial")
+        replacement = primary.prepare_write(
+            [OffloadKey(bytes([i])) for i in range(3)], {}, ReqContext(req_id="new")
+        )
+        assert replacement is not None and replacement.evicted_keys == [evicted]
+        consumer.submit_load(
+            _job_metadata(
+                7, [kept, evicted], [0, 1], ctx.kv_transfer_params, req_id=ctx.req_id
+            )
+        )
+        tiering.on_schedule_end(step_end)
+        tiering.on_schedule_end(step_end)
+        assert list(consumer.get_finished_jobs()) == [
+            JobResult(7, False, successful_keys=[kept])
+        ]
+    finally:
+        tiering.shutdown()
+        consumer.shutdown()
+
+
+@pytest.mark.cpu_test
 def test_streaming_fetch_releases_resident_pin_before_pending_lands(manager_lock):
     """Streaming a resident chunk unpins it before a landing sibling arrives."""
     key_a, key_b = OffloadKey(b"resident"), OffloadKey(b"landing")
