@@ -93,12 +93,15 @@ FLASHINFER_PCIE_IPC_ALL_REDUCE_MAX_SIZES: dict[tuple[int, int], int] = {
 
 # Inclusive per-rank input limit (bytes) for cross-node one-shot RoCE
 # all-reduce on DGX Spark (GB10) ConnectX-7 200GbE fabrics, keyed by
-# world size. Measured crossover shrinks monotonically with world size:
-# >4 MiB at TP=2, >2 MiB at TP=3, ~1 MiB at TP=4, ~384 KiB at TP=8.
+# world size. Measured on a 3-node ASUS GX10 (GB10) switchless triangle
+# against tuned NCCL 2.32.3 (CUDA graph replay): one-shot RoCE wins through
+# 1 MiB at TP=2 and through 512 KiB at TP=3. TP=4 and TP=8 were not
+# re-measured; they are capped at the TP=3 value / kept as before so the
+# table stays monotonically non-increasing.
 ROCE_ONESHOT_ALL_REDUCE_MAX_SIZES: dict[int, int] = {
-    2: 4 * MiB,
-    3: 2 * MiB,
-    4: 1 * MiB,
+    2: 1 * MiB,
+    3: 512 * KiB,
+    4: 512 * KiB,
     8: 384 * KiB,
 }
 

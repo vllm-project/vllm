@@ -133,9 +133,9 @@ def test_env_defaults_and_parsing(monkeypatch):
     ("world_size", "expected"),
     [
         (1, 0),
-        (2, 4 * 1024 * 1024),
-        (3, 2 * 1024 * 1024),
-        (4, 1 * 1024 * 1024),
+        (2, 1 * 1024 * 1024),
+        (3, 512 * 1024),
+        (4, 512 * 1024),
         (6, 512 * 1024),
         (8, 384 * 1024),
         (16, 256 * 1024),
@@ -242,7 +242,7 @@ def test_init_happy_path_and_runtime_error_fallback(monkeypatch):
     comm = roce_ar.RoceOneshotCommunicator(group=object(), device="cuda:0")
     assert comm.disabled is False
     assert comm.runtime is fake_runtime
-    assert comm.max_bytes == 2 * 1024 * 1024
+    assert comm.max_bytes == 512 * 1024
     factory.assert_called_once()
 
     # Runtime init failure falls back cleanly to disabled.

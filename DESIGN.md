@@ -18,20 +18,22 @@ TPOT by 3–7% end-to-end.
 - **TP-only scope:** Enabled only for `unique_name.split(':')[0] == 'tp'` with `world_size > 1`.
   Kept completely separate from intra-node `CustomAllreduce` (`ca_comm`) and `FlashInferPcieIpcAllReduce`.
 - **Dispatch order in `CudaCommunicator`:**
-  - `all_reduce`: runs after single-node/NVLink backends (`fi_pcie_ipc_ar_comm`, `fi_ar_comm`, `ca_comm`, all of which are disabled on cross-node GB10) and **before** `all_reduce_batch_invariant` and `pynccl_comm`.
-  - `all_gather`: runs when `not self._all_gather_via_symm_mem` and `should_all_gather(input_, dim=dim)`.
-  - `reduce_scatter`: runs when `should_reduce_scatter(input_, dim=dim)` (only if the active runtime exposes shard-only `reduce_scatter`; otherwise falls back to NCCL).
+    - `all_reduce`: runs after single-node/NVLink backends (`fi_pcie_ipc_ar_comm`, `fi_ar_comm`, `ca_comm`, all of which are disabled on cross-node GB10) and **before** `all_reduce_batch_invariant` and `pynccl_comm`.
+    - `all_gather`: runs when `not self._all_gather_via_symm_mem` and `should_all_gather(input_, dim=dim)`.
+    - `reduce_scatter`: runs when `should_reduce_scatter(input_, dim=dim)` (only if the active runtime exposes shard-only `reduce_scatter`; otherwise falls back to NCCL).
 - **Batch invariance (`VLLM_BATCH_INVARIANT=1`):** Fixed rank-order (`r = 0..N-1`) FP32 accumulation is 0-ULP bit-identical across ranks and CUDA graph replays, so `use_roce_oneshot_allreduce` remains eligible when `VLLM_BATCH_INVARIANT=1`.
 
 ## 3. World-Size-Aware Cutoffs
 
-Empirically measured on 200GbE ConnectX-7 GB10 clusters (issue #72483 comments):
+TP=2 and TP=3 measured on a 3-node ASUS GX10 (GB10) switchless ConnectX-7 200GbE
+triangle against tuned NCCL 2.32.3 (CUDA graph replay; see validation results below). Earlier
+issue #72483 measurements used eager timing and a different NCCL baseline.
 
 | World Size | Default Cutoff (`ROCE_ONESHOT_ALL_REDUCE_MAX_SIZES`) | Measured Crossover vs Tuned NCCL |
-|---:|---:|---|
-| TP=2 | `4 MiB` (4,194,304 B) | Beats NCCL through >= 4 MiB (1.09× at 4 MiB, 0.93× at 8 MiB) |
-| TP=3 | `2 MiB` (2,097,152 B) | Beats NCCL through 2 MiB (1.64× at 2 MiB, 0.95× at 4 MiB) |
-| TP=4 | `1 MiB` (1,048,576 B) | Conservative cap above TP=3 |
+| ---: | ---: | --- |
+| TP=2 | `1 MiB` (1,048,576 B) | Beats NCCL through 1 MiB (1.02× at 1 MiB, 0.94× at 2 MiB, 0.90× at 4 MiB) |
+| TP=3 | `512 KiB` (524,288 B) | Beats NCCL through 512 KiB (1.11× at 512 KiB, 0.80× at 1 MiB, 0.75× at 2 MiB) |
+| TP=4 | `512 KiB` (524,288 B) | Not re-measured; capped at the TP=3 value (was 1 MiB) |
 | TP=5..7 | `512 KiB` | Conservative intermediate default |
 | TP=8 | `384 KiB` (393,216 B) | Matches `@emretoktas-openzeka` TP=8 crossover (~384–400 KiB) |
 | TP=9..16 | `256 KiB` | Conservative large-world default |
@@ -41,7 +43,7 @@ Overrides: `VLLM_ROCE_ALLREDUCE_MAX_BYTES` and `VLLM_ROCE_ALLGATHER_MAX_BYTES` (
 ## 4. Fallback Matrix (Clean Fallback to NCCL)
 
 | Condition | Behavior |
-|---|---|
+| --- | --- |
 | `VLLM_ALLREDUCE_USE_ROCE_ONESHOT=0` (default) | Complete no-op; no FlashInfer import, no `dlopen` |
 | Non-CUDA platform or elastic EP enabled | Disabled at init; NCCL used |
 | Non-SM12x GPU or discrete SM120 (`is_integrated=False`, e.g. RTX PRO 6000) | Disabled at init (all-rank vote); NCCL used |
@@ -66,8 +68,9 @@ Overrides: `VLLM_ROCE_ALLREDUCE_MAX_BYTES` and `VLLM_ROCE_ALLGATHER_MAX_BYTES` (
 ## 7. Multi-Node Validation Plan (Phase 2 — Requires Cluster Time)
 
 Script: `benchmarks/roce_oneshot_multinode_test.py` (not run during Phase 1).
+
 1. **Correctness vs NCCL** at TP=2 and TP=3 (`bf16`/`fp16`/`fp32`, `all_reduce` + `all_gather`): numerical match vs FP32 reference + `0-ULP` SHA-256 bit-identity across ranks.
 2. **CUDA Graph capture & replay** at TP=2 and TP=3: verify graph capture succeeds and replay outputs stay `0-ULP` identical.
-3. **Latency sweep** from 4 KiB to 8 MiB (TP=2 and TP=3) to confirm default cutoffs (`4 MiB` TP=2, `2 MiB` TP=3).
+3. **Latency sweep** from 4 KiB to 8 MiB (TP=2 and TP=3) to confirm default cutoffs (`1 MiB` TP=2, `512 KiB` TP=3).
 4. **End-to-end `vllm bench serve`** on `Qwen/Qwen3-8B-FP8` (`512` in / `128` out, concurrency 1/2/4/8) with greedy (`temperature=0, seed=0`) character-for-character parity vs NCCL.
 5. **Fallback verification:** flag off (`VLLM_ALLREDUCE_USE_ROCE_ONESHOT=0`), invalid HCA (`B12X_ROCE_HCA=nonexistent0`), and above-cutoff tensor sizes.

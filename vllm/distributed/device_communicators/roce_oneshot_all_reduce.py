@@ -7,14 +7,14 @@ nodes over RoCEv2 using pinned host memory that both the ConnectX-7 NIC and the
 integrated GPU can access directly.
 
 Design properties:
-- Opt-in via ``VLLM_ALLREDUCE_USE_ROCE_ONESHOT=1`` (off by default).
-- Lazy optional dependency on ``flashinfer.experimental.b12x.comm.roce``;
-  vLLM has no build-time dependency on ``libibverbs-dev`` headers and probes
-  ``libibverbs.so.1`` at runtime via ``ctypes.CDLL``.
-- World-size-aware byte cutoffs (4 MiB at TP=2, 2 MiB at TP=3, 1 MiB at TP=4,
-  384 KiB at TP=8), overridable via ``VLLM_ROCE_ALLREDUCE_MAX_BYTES``.
+- Opt-in via `VLLM_ALLREDUCE_USE_ROCE_ONESHOT=1` (off by default).
+- Lazy optional dependency on `flashinfer.experimental.b12x.comm.roce`;
+  vLLM has no build-time dependency on `libibverbs-dev` headers and probes
+  `libibverbs.so.1` at runtime via `ctypes.CDLL`.
+- World-size-aware byte cutoffs (1 MiB at TP=2, 512 KiB at TP=3/TP=4,
+  384 KiB at TP=8), overridable via `VLLM_ROCE_ALLREDUCE_MAX_BYTES`.
 - Fixed rank-order FP32 accumulation is 0-ULP bit-identical across ranks, so
-  this backend remains compatible with ``VLLM_BATCH_INVARIANT=1``.
+  this backend remains compatible with `VLLM_BATCH_INVARIANT=1`.
 - Clean fallback to NCCL whenever any hardware, RDMA, runtime, dtype, or shape
   precondition is not met.
 """
@@ -59,9 +59,9 @@ def resolve_roce_max_bytes(
 ) -> int:
     """Return the 16-byte-aligned inclusive byte cutoff for a world size.
 
-    When ``override`` is ``None``, uses the empirically tuned world-size table
-    in ``all_reduce_utils.default_roce_oneshot_max_bytes``. Passing ``0``
-    disables the cutoff (returns ``0``). Negative values raise ``ValueError``.
+    When `override` is `None`, uses the empirically tuned world-size table
+    in `all_reduce_utils.default_roce_oneshot_max_bytes`. Passing `0`
+    disables the cutoff (returns `0`). Negative values raise `ValueError`.
     """
     if override is None:
         return default_roce_oneshot_max_bytes(world_size)
@@ -74,11 +74,11 @@ def resolve_roce_max_bytes(
 
 
 def probe_libibverbs(lib_name: str = "libibverbs.so.1") -> bool:
-    """Probe ``libibverbs.so.1`` via ``dlopen`` without header dependencies.
+    """Probe `libibverbs.so.1` via `dlopen` without header dependencies.
 
     Verifies that the shared library loads and exposes the LP64 rdma-core
-    device-enumeration symbols (``ibv_get_device_list`` and
-    ``ibv_free_device_list``).
+    device-enumeration symbols (`ibv_get_device_list` and
+    `ibv_free_device_list`).
     """
     try:
         lib = ctypes.CDLL(lib_name)
@@ -116,7 +116,7 @@ def discover_active_hcas(
     gid_index: int | None = None,
     sysfs_root: Path | None = None,
 ) -> tuple[str, ...]:
-    """Return active RDMA HCA names with a populated GID at ``gid_index``."""
+    """Return active RDMA HCA names with a populated GID at `gid_index`."""
     explicit = _env_hca_list()
     if explicit:
         return explicit
@@ -328,7 +328,10 @@ class RoceOneshotCommunicator:
             return self._plans[surface]
         if self.runtime is None or self._roce_mod is None:
             return None
-        from flashinfer.experimental.b12x.preparation import PreparedCall, prepare_default
+        from flashinfer.experimental.b12x.preparation import (
+            PreparedCall,
+            prepare_default,
+        )
 
         query = self._roce_mod.query_from_runtime(
             self.runtime,
@@ -385,7 +388,9 @@ class RoceOneshotCommunicator:
     def all_gather(self, inp: torch.Tensor, dim: int = -1) -> torch.Tensor:
         assert self.runtime is not None
         if self._ag_requires_plan:
-            return self.runtime.all_gather(inp, dim=dim, plan=self._ensure_plan("AllReduce.all_gather"))
+            return self.runtime.all_gather(
+                inp, dim=dim, plan=self._ensure_plan("AllReduce.all_gather")
+            )
         return self.runtime.all_gather(inp, dim=dim)
 
     def should_reduce_scatter(

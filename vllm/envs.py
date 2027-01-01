@@ -2244,7 +2244,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.getenv("VLLM_ALLREDUCE_USE_ROCE_ONESHOT", "0"))
     ),
     # Optional byte cutoff override for one-shot RoCE all-reduce (None
-    # uses world-size-aware defaults: 4 MiB TP=2, 2 MiB TP=3, 1 MiB TP=4).
+    # uses world-size-aware defaults: 1 MiB TP=2, 512 KiB TP=3/TP=4).
     "VLLM_ROCE_ALLREDUCE_MAX_BYTES": lambda: (
         int(v) if (v := os.getenv("VLLM_ROCE_ALLREDUCE_MAX_BYTES")) else None
     ),
