@@ -218,6 +218,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] LM Eval Small Models Distributed"
   key: lm-eval-small-models-distributed-2xb200
+  gpu_memory_gib: 24
   automatic_shard: true
   timeout_in_minutes: 120
   device: b200-k8s
