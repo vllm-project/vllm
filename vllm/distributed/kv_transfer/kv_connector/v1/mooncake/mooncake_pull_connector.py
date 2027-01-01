@@ -25,27 +25,33 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
     MooncakeConnectorConfig,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
-    _PULL_HEARTBEAT_IVL_MS,
-    _PULL_HEARTBEAT_TIMEOUT_MS,
-    MooncakeBaseConnector,
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.metadata import (
     MooncakeConnectorMetadata,
-    MooncakeConnectorWorker,
-    MooncakeXferMetadata,
-    MooncakeXferResponse,
-    MooncakeXferResponseStatus,
     PullReqMeta,
     ReqId,
     SendBlockMeta,
     TransferId,
-    TransferPlan,
-    TransferRequest,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
+    _PULL_HEARTBEAT_IVL_MS,
+    _PULL_HEARTBEAT_TIMEOUT_MS,
+    MooncakeBaseConnector,
+    MooncakeConnectorWorker,
     _lost_peer_monitor,
     _recv_unless_lost,
-    plan_transfer_descriptors,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.protocol import (
+    MooncakeXferMetadata,
+    MooncakeXferResponse,
+    MooncakeXferResponseStatus,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.backend import (
     TransferOp,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_plan import (
+    TransferPlan,
+    TransferRequest,
+    plan_transfer_descriptors,
 )
 from vllm.logger import init_logger
 from vllm.utils.network_utils import make_zmq_socket
@@ -255,6 +261,8 @@ class MooncakePullConnector(MooncakeBaseConnector):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, role, kv_cache_config)
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.far.enabled = False
         if role == KVConnectorRole.WORKER:
             self.connector_worker = MooncakePullConnectorWorker(
                 vllm_config,
@@ -1059,16 +1067,39 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         reason: str,
     ) -> None:
         """Mark requests failed without reporting them to the scheduler yet."""
-        failed: list[ReqId] = []
+        failed: list[tuple[ReqId, TransferId]] = []
+        release_only: list[tuple[ReqId, TransferId]] = []
         for req_id in req_ids:
             pull_meta = pull_metas.get(req_id)
             if pull_meta is None or pull_meta.failed:
                 continue
             pull_meta.failed = True
-            failed.append(req_id)
+            if not any(pull_meta.local_block_ids):
+                # An empty pull only releases the prefiller's blocks; this
+                # decoder never entered WAITING_FOR_REMOTE_KVS, so it is not a
+                # KV transfer failure.
+                release_only.append((req_id, pull_meta.transfer_id))
+                continue
+            failed.append((req_id, pull_meta.transfer_id))
             self.xfer_stats.record_failed_recv()
+        if release_only:
+            logger.debug(
+                "Release-only KV pull for %s failed without a load: %s",
+                [
+                    f"{req_id} (transfer_id={transfer_id})"
+                    for req_id, transfer_id in release_only
+                ],
+                reason,
+            )
         if failed:
-            logger.error("pulling kv_caches for %s failed: %s", failed, reason)
+            logger.error(
+                "pulling kv_caches for %s failed: %s",
+                [
+                    f"{req_id} (transfer_id={transfer_id})"
+                    for req_id, transfer_id in failed
+                ],
+                reason,
+            )
 
     def _finish_reader_task(self, pull_meta: PullReqMeta) -> None:
         """Credit one peer's read and report the request once all peers are done."""

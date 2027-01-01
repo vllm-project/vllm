@@ -1236,23 +1236,17 @@ class Qwen4ExpForConditionalGeneration(
 
         is_multimodal = _require_is_multimodal(is_multimodal)
         if self.use_deepstack:
-            deepstack_input_embeds, multimodal_embeddings = (
-                self._compute_deepstack_embeds(
-                    inputs_embeds=inputs_embeds,
-                    multimodal_embeddings=multimodal_embeddings,
-                    is_multimodal=is_multimodal,
-                )
+            multimodal_embeddings = self._merge_deepstack_embeds(
+                inputs_embeds.size(0),
+                multimodal_embeddings,
+                is_multimodal,
             )
-        else:
-            deepstack_input_embeds = None
 
         inputs_embeds = _merge_multimodal_embeddings(
             inputs_embeds=inputs_embeds,
             multimodal_embeddings=multimodal_embeddings,
             is_multimodal=is_multimodal,
         )
-        if deepstack_input_embeds is not None:
-            self._set_deepstack_input_embeds(deepstack_input_embeds)
         return inputs_embeds
 
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:

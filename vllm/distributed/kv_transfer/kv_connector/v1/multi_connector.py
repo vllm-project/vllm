@@ -360,6 +360,17 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     @classmethod
+    def supports_replayssm(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        children = [
+            cls._build_child_config(kv_transfer_config, c)
+            for c in kv_transfer_config.kv_connector_extra_config.get("connectors", [])
+        ]
+        return bool(children) and all(
+            KVConnectorFactory.get_connector_class(c).supports_replayssm(c)
+            for c in children
+        )
+
+    @classmethod
     def requests_sliding_window_replay(
         cls, kv_transfer_config: "KVTransferConfig"
     ) -> bool:
@@ -1133,6 +1144,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
     def has_pending_block_frees(self) -> bool:
         return any(c.has_pending_block_frees() for c in self._connectors)
+
+    def can_preempt(self, request_id: str) -> bool:
+        return all(c.can_preempt(request_id) for c in self._connectors)
 
     def has_pending_push_work(self) -> bool:
         return any(c.has_pending_push_work() for c in self._connectors)

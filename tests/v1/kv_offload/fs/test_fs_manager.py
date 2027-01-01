@@ -19,9 +19,11 @@ from vllm.v1.kv_offload.base import (
     StepEndContext,
     StepResult,
     StoreTrigger,
+    SupportsChunkSelection,
     make_offload_key,
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
 from vllm.v1.kv_offload.fs.lookup import FsAsyncLookupManager
 from vllm.v1.kv_offload.fs.manager import FSOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -92,7 +94,7 @@ def _resolve(
 ) -> LookupResult:
     """Drive scheduler steps until the async disk probe for key resolves."""
     deadline = time.monotonic() + timeout
-    while (result := manager.lookup(key, ctx)) is LookupResult.RETRY:
+    while (result := manager.lookup([key], ctx)[0]) is LookupResult.RETRY:
         assert time.monotonic() < deadline, "disk lookup did not resolve"
         manager.on_schedule_end(_STEP_END)
         time.sleep(0.01)
@@ -105,9 +107,33 @@ def test_lookup_probes_disk(manager, mapper):
     on_disk, absent = _key(1), _key(2)
     _write_file(mapper, on_disk)
 
-    assert manager.lookup(on_disk, _CTX) is LookupResult.RETRY
+    assert manager.lookup([on_disk], _CTX)[0] is LookupResult.RETRY
     assert _resolve(manager, on_disk) is LookupResult.HIT
     assert _resolve(manager, absent) is LookupResult.MISS
+
+
+def test_lookup_answers_a_batch(manager, mapper):
+    """One probe answers every key in the slice, in order."""
+    on_disk, absent = _key(1), _key(2)
+    _write_file(mapper, on_disk)
+
+    assert list(manager.lookup([on_disk, absent], _CTX)) == [
+        LookupResult.RETRY,
+        LookupResult.RETRY,
+    ]
+    deadline = time.monotonic() + 10.0
+    while any(
+        result is LookupResult.RETRY
+        for result in manager.lookup([on_disk, absent], _CTX)
+    ):
+        assert time.monotonic() < deadline, "disk lookup did not resolve"
+        manager.on_schedule_end(_STEP_END)
+        time.sleep(0.01)
+
+    assert list(manager.lookup([on_disk, absent], _CTX)) == [
+        LookupResult.HIT,
+        LookupResult.MISS,
+    ]
 
 
 def test_disk_hit_is_remembered(manager, mapper):
@@ -119,7 +145,7 @@ def test_disk_hit_is_remembered(manager, mapper):
 
     os.remove(mapper.get_file_name(key))
     manager.on_request_finished(_CTX)
-    assert manager.lookup(key, _CTX) is LookupResult.HIT
+    assert manager.lookup([key], _CTX)[0] is LookupResult.HIT
 
 
 def test_in_flight_store_is_pending_and_not_restored(manager):
@@ -129,7 +155,7 @@ def test_in_flight_store_is_pending_and_not_restored(manager):
     first = manager.prepare_store([key], [16], _CTX, trigger=_TRIGGER)
     assert first is not None and first.keys_to_store == [key]
 
-    assert manager.lookup(key, _CTX) is LookupResult.HIT_PENDING
+    assert manager.lookup([key], _CTX)[0] is LookupResult.HIT_PENDING
     second = manager.prepare_store([key], [16], _CTX, trigger=_TRIGGER)
     assert second is not None and second.keys_to_store == []
 
@@ -140,7 +166,7 @@ def test_successful_store_hits_and_is_not_restored(manager):
     key = _key(1)
     _store(manager, key)
 
-    assert manager.lookup(key, _CTX) is LookupResult.HIT
+    assert manager.lookup([key], _CTX)[0] is LookupResult.HIT
     output = manager.prepare_store([key], [16], _CTX, trigger=_TRIGGER)
     assert output is not None and output.keys_to_store == []
 
@@ -162,12 +188,12 @@ def test_index_evicts_least_recently_used(manager):
     k1, k2, k3 = _key(1), _key(2), _key(3)
     _store(manager, k1)
     _store(manager, k2)
-    assert manager.lookup(k1, _CTX) is LookupResult.HIT  # k2 is now oldest
+    assert manager.lookup([k1], _CTX)[0] is LookupResult.HIT  # k2 is now oldest
 
     _store(manager, k3)
 
-    assert manager.lookup(k1, _CTX) is LookupResult.HIT
-    assert manager.lookup(k3, _CTX) is LookupResult.HIT
+    assert manager.lookup([k1], _CTX)[0] is LookupResult.HIT
+    assert manager.lookup([k3], _CTX)[0] is LookupResult.HIT
     assert _resolve(manager, k2) is LookupResult.MISS
 
 
@@ -249,7 +275,7 @@ def test_on_step_end_completes_stores_and_ignores_successful_loads(manager):
     )
 
     assert result == StepResult()
-    assert manager.lookup(stored, _CTX) is LookupResult.HIT
+    assert manager.lookup([stored], _CTX)[0] is LookupResult.HIT
     assert _resolve(manager, failed) is LookupResult.MISS
 
 
@@ -308,7 +334,7 @@ def test_single_rank_lookup_ignores_other_ranks(tmp_path):
     _write_file(mapper, key)
     lookup = FsAsyncLookupManager(mapper, tier_type="fs")
     try:
-        assert list(lookup.batch_lookup([key], _CTX)) == [True]
+        assert list(lookup.batch_lookup([key])) == [True]
     finally:
         lookup.shutdown()
 
@@ -333,7 +359,7 @@ def test_all_ranks_lookup_answers_each_key_alone(tmp_path):
     lookup = FsAsyncLookupManager(r0, tier_type="fs", all_ranks=True)
     try:
         keys = [only_r1, only_r0, both]
-        assert list(lookup.batch_lookup(keys, _CTX)) == [False, False, True]
+        assert list(lookup.batch_lookup(keys)) == [False, False, True]
         assert (only_r1, 1) not in mapped
     finally:
         lookup.shutdown()
@@ -350,3 +376,35 @@ def test_disk_hit_checks_this_engines_ranks(tmp_path):
         assert _resolve(manager, key) is LookupResult.MISS
     finally:
         manager.shutdown()
+
+
+@pytest.mark.parametrize(
+    "trigger,stored",
+    [
+        (StoreTrigger.ON_HIT, False),
+        (StoreTrigger.ON_COMPUTE, True),
+        (StoreTrigger.ON_PREEMPTION, True),
+    ],
+)
+def test_hit_chunks_are_not_rewritten(manager, trigger, stored):
+    """The bounded index forgets files, so a miss there is no reason to write
+    a hit's chunks again."""
+    output = manager.prepare_store([_key(1)], [16], _CTX, trigger=trigger)
+    assert output is not None
+    assert output.keys_to_store == ([_key(1)] if stored else [])
+    assert not output.keys_to_retry
+
+
+def test_prepare_store_deduplicates_keys_and_supports_chunk_selection(manager):
+    k1, k2 = _key(1), _key(2)
+    output = manager.prepare_store(
+        [k1, k2, k1], [16, 32, 48], _CTX, trigger=StoreTrigger.ON_PREEMPTION
+    )
+    assert output is not None
+    assert output.keys_to_store == [k1, k2]
+    assert isinstance(output.store_spec, FSLoadStoreSpec)
+    assert isinstance(output.store_spec, SupportsChunkSelection)
+    assert output.store_spec.keys == [k1, k2]
+    selected = output.store_spec.select_chunks([1])
+    assert isinstance(selected, FSLoadStoreSpec)
+    assert selected.keys == [k2]

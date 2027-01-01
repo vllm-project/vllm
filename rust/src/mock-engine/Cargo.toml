@@ -10,7 +10,6 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-asynk-strim-attr.workspace = true
 clap.workspace = true
 futures.workspace = true
 rand.workspace = true

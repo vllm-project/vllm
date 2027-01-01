@@ -12,6 +12,7 @@ import torch
 
 from tests.utils import create_new_process_for_each_test
 from vllm import LLM
+from vllm.config import ParallelConfig
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
@@ -1381,6 +1382,7 @@ def test_model_runner_load_model_scopes_weights_and_runtime_pools(monkeypatch):
         load_config=SimpleNamespace(), model_config=None
     )
     runner.load_config = runner.vllm_config.load_config
+    runner.parallel_config = ParallelConfig()
     runner.lora_config = None
     runner.use_aux_hidden_state_outputs = False
     runner.speculator = None

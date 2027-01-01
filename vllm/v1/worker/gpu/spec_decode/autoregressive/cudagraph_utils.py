@@ -58,6 +58,7 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
         specialize_spec_tokens: bool | None = None,
         slot_mappings_buffer: torch.Tensor | None = None,
     ) -> None:
+        capture_descs = None
         # Only draft decode sets this flag. False means no per-K graphs,
         # while prefill and multi-module MTP leave it unset.
         spec = (
@@ -86,7 +87,7 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
             }
             if specialize_spec_tokens:
                 widths = sorted(set(dense_schedule), reverse=True)
-                self._capture_descs = {
+                capture_descs = {
                     mode: [
                         SpeculatorBatchDescriptor(
                             **vars(desc), num_speculative_tokens=k
@@ -101,7 +102,7 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 # Prefill produces the first draft. Larger K values all
                 # replay the same single-step graph for this padded size.
                 needed = {desc for desc, _ in reachable}
-                self._capture_descs = {
+                capture_descs = {
                     mode: [desc for desc in descs if desc in needed]
                     for mode, descs in self._capture_descs.items()
                 }
@@ -146,4 +147,6 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 **forward_kwargs,
             )
 
-        super().capture(create_forward_fn, progress_bar_desc)
+        super().capture(
+            create_forward_fn, progress_bar_desc, capture_descs=capture_descs
+        )
