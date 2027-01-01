@@ -29,6 +29,8 @@ To use the above config file:
 vllm serve --config config.yaml
 ```
 
+To list argument groups without starting the server, run `vllm serve --config config.yaml --help`.
+
 ### Generate a configuration from vLLM Recipes
 
 [vLLM Recipes](https://recipes.vllm.ai/) can be converted into `config.yaml`

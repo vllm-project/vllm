@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import sys
 from argparse import ArgumentError
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
@@ -563,6 +564,20 @@ def test_enable_triton_autotune():
             enable_triton_autotune=True,
             kernel_config=KernelConfig(enable_triton_autotune=True),
         ).create_engine_config()
+
+
+def test_serve_help_with_yaml_model(monkeypatch, cli_config_file_with_model, capsys):
+    from vllm.entrypoints.common.cli_args import make_arg_parser
+
+    argv = ["vllm", "serve", "--config", cli_config_file_with_model, "--help"]
+    monkeypatch.setattr(sys, "argv", argv)
+    parser = FlexibleArgumentParser()
+    make_arg_parser(parser.add_subparsers().add_parser("serve"))
+
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args()
+    assert exc.value.code == 0
+    assert "ModelConfig" in capsys.readouterr().out
 
 
 def test_trust_request_mm_kwargs_cli():
