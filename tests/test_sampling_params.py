@@ -353,3 +353,23 @@ def test_aux_output_bounds_survive_sampling_params_serialization(start, end):
 def test_aux_output_bounds_reject_invalid_values(start, end):
     with pytest.raises(VLLMValidationError, match="aux_output_(start|end)"):
         SamplingParams(aux_output_start=start, aux_output_end=end)
+
+
+@pytest.mark.parametrize(
+    "logit_bias",
+    [
+        {7: 1.0, 5: float("nan")},
+        # Also covers the slow path taken for a non-integer key.
+        {"bad": 1.0, 5: float("nan")},
+    ],
+)
+def test_logit_bias_rejects_nan(logit_bias):
+    # NaN used to clamp to -100, silently banning the token.
+    with pytest.raises(VLLMValidationError, match="NaN") as exc_info:
+        SamplingParams.from_optional(logit_bias=logit_bias)
+    assert exc_info.value.parameter == "logit_bias"
+
+
+def test_logit_bias_clamps_infinite_values():
+    params = SamplingParams.from_optional(logit_bias={1: float("inf"), "2": -1e9})
+    assert params.logit_bias == {1: 100.0, 2: -100.0}
