@@ -9,7 +9,7 @@ MoonEP differs from DeepEP-style backends in two ways that shape this
 integration:
 
 - `dispatch` returns tokens already grouped by expert *row* (a fixed
-  `[NvS, H]` layout with `NvS = S x K` real slots plus padding) together
+  `[NvS, H]` layout with `NvS = S x K` capacity plus padding) together
   with a `cu_seqlens[E+B]` segment table and an opaque `plan`. There is
   no per-token topk id tensor after dispatch; the expert compute must be a
   grouped GEMM over `cu_seqlens` segments.
@@ -233,6 +233,7 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         self._plan: Any = None
         self._cu_seqlens: torch.Tensor | None = None
         self._num_tokens: int = 0
+        self._capacity: int = 0
         self._buffer: Any = None  # the pool buffer used by the current step
 
     def post_init_setup(self, fused_experts: mk.FusedMoEExperts) -> None:
@@ -367,32 +368,46 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         a1, topk_ids, topk_weights, self._num_tokens = self._pad_to_capacity(
             a1, topk_ids, topk_weights, capacity
         )
-        tokens_per_expert = torch.bincount(
-            topk_ids.reshape(-1).to(dtype=torch.int64),
-            minlength=num_experts,
-        ).to(dtype=torch.int32)
+
+        # Physical tensors stay at S. Only the source prefix contributes to a
+        # new plan, including zero rows when this rank only receives work.
+        dispatch_kwargs = {}
+        if getattr(self._buffer, "supports_valid_tokens", False) is True:
+            dispatch_kwargs["num_valid_tokens"] = self._num_tokens
+            routed_ids = topk_ids[: self._num_tokens]
+        else:
+            routed_ids = topk_ids
+        flat = routed_ids.reshape(-1)
+        tokens_per_expert = flat.new_zeros((num_experts,))
+        tokens_per_expert.scatter_add_(0, flat.long(), torch.ones_like(flat))
 
         hidden_nvsh, route_weights_nvs, cu_seqlens, plan = self._buffer.dispatch(
             a1,
             topk_weights,
             topk_ids,
             tokens_per_expert,
+            **dispatch_kwargs,
         )
-        self._plan = plan
-        self._cu_seqlens = cu_seqlens
+        weights = self._resolve_weight_layout()
+        if (
+            cu_seqlens.shape != (weights.full_gate_weight.size(0),)
+            or cu_seqlens.dtype != torch.int32
+            or cu_seqlens.device != a1.device
+        ):
+            raise ValueError("Expected one device int32 offset per MoonEP weight row")
 
-        weight_layout = self._resolve_weight_layout()
         self._buffer.prefetch_weight(
             plan=plan,
-            full_gate_weight=weight_layout.full_gate_weight,
-            full_up_weight=weight_layout.full_up_weight,
-            full_down_weight=weight_layout.full_down_weight,
+            full_gate_weight=weights.full_gate_weight,
+            full_up_weight=weights.full_up_weight,
+            full_down_weight=weights.full_down_weight,
         )
 
-        # Segment sizes per [E+B] weight row. NOTE: this is per *row*, not
-        # per local expert, and NvS rows are expert-grouped rather than
-        # token-major — only MoonEP-aware expert implementations can consume
-        # this activation layout.
+        self._plan = plan
+        self._cu_seqlens = cu_seqlens
+        self._capacity = capacity
+
+        # Use physical segment ends, including any per-expert alignment rows.
         expert_num_tokens = torch.diff(cu_seqlens, prepend=cu_seqlens.new_zeros(1))
         expert_tokens_meta = mk.ExpertTokensMetadata(
             expert_num_tokens=expert_num_tokens,
@@ -419,11 +434,20 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             "MoonEP requires TopKWeightAndReduceNoOP, got "
             f"{type(weight_and_reduce_impl).__name__}"
         )
-        combined, _, _ = self._buffer.combine(
-            plan=self.plan,
-            hidden_nvsh=fused_expert_output,
-            route_weights_nvs=None,
-        )
-        output.copy_(combined[: self._num_tokens])
-        self._plan = None
-        self._cu_seqlens = None
+        try:
+            combined, _, _ = self._buffer.combine(
+                plan=self.plan,
+                hidden_nvsh=fused_expert_output,
+                route_weights_nvs=None,
+            )
+            if (
+                combined.shape != (self._capacity, output.size(-1))
+                or combined[: self._num_tokens].shape != output.shape
+                or combined.dtype != output.dtype
+                or combined.device != output.device
+            ):
+                raise ValueError("Unexpected MoonEP combine output layout")
+            output.copy_(combined[: self._num_tokens])
+        finally:
+            self._plan = None
+            self._cu_seqlens = None
