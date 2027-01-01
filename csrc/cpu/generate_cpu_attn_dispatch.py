@@ -329,14 +329,18 @@ def main():
         os.path.dirname(__file__), "cpu_attn_dispatch_generated.h"
     )
 
-    header = generate_header_file()
-    # Skip unchanged writes so reconfiguring doesn't force a rebuild.
-    if os.path.exists(output_path):
+    content = generate_header_file()
+
+    # Avoid invalidating headers if there is no content change.
+    try:
         with open(output_path) as f:
-            if f.read() == header:
+            if f.read() == content:
                 return
+    except FileNotFoundError:
+        pass
+
     with open(output_path, "w") as f:
-        f.write(header)
+        f.write(content)
 
 
 if __name__ == "__main__":

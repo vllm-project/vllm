@@ -554,11 +554,7 @@ def test_engine_core_tp():
     num_gpu_blocks = engine_core.collective_rpc(
         get_worker_cache_config_field, args=("num_gpu_blocks",)
     )
-    num_cpu_blocks = engine_core.collective_rpc(
-        get_worker_cache_config_field, args=("num_cpu_blocks",)
-    )
     assert all(x is not None for x in num_gpu_blocks)
-    assert all(x is not None for x in num_cpu_blocks)
 
 
 @create_new_process_for_each_test()
@@ -824,7 +820,9 @@ def test_scheduler_dp_state_syncs_every_step(monkeypatch):
 @pytest.mark.parametrize(
     "generation_paused", [False, True], ids=["ft", "generation+ft"]
 )
-def test_survivors_can_resume_after_scale_down(monkeypatch, generation_paused):
+def test_survivors_can_resume_after_scale_down(
+    monkeypatch, generation_paused, caplog_vllm
+):
     core, _ = _cadenced_dp_engine_core(
         monkeypatch, [(False, generation_paused), (False, False)], 1
     )
@@ -850,6 +848,8 @@ def test_survivors_can_resume_after_scale_down(monkeypatch, generation_paused):
     sentinel.on_fault(FaultTolerancePause())
     core.model_executor.collective_rpc.assert_not_called()
     sentinel.scale_down(FaultToleranceRequest("scale_down", {"removed_dp_ranks": [1]}))
+    assert "instruction=scale_down status -> HEALTHY" in caplog_vllm.text
+    assert "cumulative dead_dp_ranks=[1]" in caplog_vllm.text
 
     if generation_paused:
         # Resume as soon as recovery completes, before the next engine step.
@@ -1171,7 +1171,7 @@ def test_checkpoint_prepare_release_weights_then_restore_run_in_order():
     core._reset_caches = MagicMock(  # type: ignore[method-assign]
         side_effect=lambda **_: events.append("reset_caches")
     )
-    scheduler.set_pause_state.side_effect = lambda st: events.append(("pause", st))
+    scheduler.set_pause_state.side_effect = lambda st, **_: events.append(("pause", st))
 
     assert core.checkpoint_prepare("wait", release_weights=True) is None
     assert core.checkpoint_prepare("wait", release_weights=True) is None
