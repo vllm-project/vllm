@@ -46,7 +46,7 @@ class MiniMaxM3ReasoningParser(BaseThinkingReasoningParser):
         chat_kwargs = kwargs.get("chat_template_kwargs", {}) or {}
         self._initial_in_reasoning = chat_kwargs.get("thinking_mode") == "enabled"
         self._reasoning_ended_streaming = False
-        self._reasoning_active_streaming = self._initial_in_reasoning
+        self._reasoning_active_streaming = False
         self._pending_marker_streaming = False
         self._last_streaming_delta_token_ids: tuple[int, ...] | None = None
         self._last_streaming_content_token_ids: list[int] | None = None
@@ -194,29 +194,60 @@ class MiniMaxM3ReasoningParser(BaseThinkingReasoningParser):
 
         return reasoning, (content_before + content_after) or None
 
+    def find_reasoning_end(self, token_ids: Sequence[int]) -> "ReasoningEnd | None":
+        from vllm.parser.engine.parser_engine import ReasoningEnd
+
+        close = self._end_token_ids
+        if not close or not self._initial_in_reasoning:
+            return None
+
+        num_tokens = len(token_ids)
+        for offset in range(1, len(close)):
+            remaining = len(close) - offset
+            if (
+                remaining <= num_tokens
+                and tuple(token_ids[:remaining]) == close[offset:]
+            ):
+                return None
+
+        for i in range(num_tokens - len(close) + 1):
+            if tuple(token_ids[i : i + len(close)]) == close:
+                return ReasoningEnd(i + len(close) - 1, False)
+
+        return ReasoningEnd(num_tokens, False)
+
     def is_reasoning_end_streaming(
         self, input_ids: Sequence[int], delta_ids: Iterable[int]
     ) -> bool:
         if self._reasoning_ended_streaming:
             return True
 
+        delta_ids = tuple(delta_ids)
+        last_message_ids = self._last_message_ids(input_ids)
+        if self.is_reasoning_end(last_message_ids):
+            return True
+
         if self._reasoning_active_streaming or self._pending_marker_streaming:
             return False
 
-        delta_ids = tuple(delta_ids)
-        input_ids = self._last_message_ids(input_ids)
         if self._contains_token_sequence(delta_ids, self._end_token_ids):
             return True
-        if self._contains_token_sequence(input_ids, self._end_token_ids):
+        if self._contains_token_sequence(last_message_ids, self._end_token_ids):
             return True
         if self._initial_in_reasoning:
             return False
-        if self._ends_with_token_sequence_prefix(input_ids, self._start_token_ids):
+        if self._ends_with_token_sequence_prefix(
+            last_message_ids, self._start_token_ids
+        ):
             return False
-        if self._ends_with_token_sequence_prefix(input_ids, self._end_token_ids):
+        if self._ends_with_token_sequence_prefix(
+            last_message_ids, self._end_token_ids
+        ):
             return False
-        if not self._contains_token_sequence(input_ids, self._start_token_ids):
-            return bool(input_ids)
+        if not self._contains_token_sequence(
+            last_message_ids, self._start_token_ids
+        ):
+            return bool(last_message_ids)
         return False
 
     def extract_content_ids(self, input_ids: list[int]) -> list[int]:

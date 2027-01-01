@@ -494,3 +494,39 @@ def test_streaming_end_check_ignores_prompt_markers():
     assert parser.is_reasoning_end_streaming(
         prompt_ids + open_ids + closed_ids, closed_ids
     )
+
+
+def test_find_reasoning_end_and_streaming_fallback_enabled_mode():
+    from vllm.parser.engine.parser_engine import ReasoningEnd
+
+    parser, tokenizer = make_parser(chat_template_kwargs={"thinking_mode": "enabled"})
+    ids = tokenizer.encode(PROMPT + "<mm:think>x")
+    close = tokenizer.encode("</mm:think>")
+    after = tokenizer.encode("OK")
+
+    assert not parser.is_reasoning_end(ids)
+    assert parser.is_reasoning_end(ids + close)
+    assert parser.find_reasoning_end(close) == ReasoningEnd(0, False)
+    assert parser.find_reasoning_end(tokenizer.encode("x") + close + after) == (
+        ReasoningEnd(len(tokenizer.encode("x")), False)
+    )
+    assert parser.find_reasoning_end(tokenizer.encode("xy")) == ReasoningEnd(2, False)
+    assert parser.is_reasoning_end_streaming(ids + close, close)
+
+
+def test_find_reasoning_end_split_closer_boundary_enabled_mode():
+    from vllm.parser.engine.parser_engine import ReasoningEnd
+
+    tokenizer = SplitMiniMaxM3Tokenizer()
+    parser = MiniMaxM3ReasoningParser(
+        tokenizer, chat_template_kwargs={"thinking_mode": "enabled"}
+    )
+    ids = tokenizer.encode("<mm:think>x")
+    close = tokenizer.encode("</mm:think>")
+    prefix = tokenizer.encode("</mm:")
+    suffix = tokenizer.encode("think>")
+
+    assert parser.find_reasoning_end(close) == ReasoningEnd(len(close) - 1, False)
+    assert parser.find_reasoning_end(suffix) is None
+    assert not parser.is_reasoning_end_streaming(ids + prefix, prefix)
+    assert parser.is_reasoning_end_streaming(ids + prefix + suffix, suffix)
