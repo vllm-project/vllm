@@ -1482,12 +1482,14 @@ class RunCiCommandTest(unittest.TestCase):
             "state": "failed",
             "web_url": "https://buildkite.example/builds/122",
         }
+        check = "runtime-shard-coverage-check"
+        similar = [f"{check}-more-jobs-1-test", f"other-{check}-more-jobs-1"]
         buildkite = FakeBuildkite(
             [[], [source_build]],
             [
                 [
                     {"state": "failed", "step_key": key, "type": "script"}
-                    for key in ("examples", "runtime-shard-coverage-check")
+                    for key in ("examples", check, *similar)
                 ]
             ],
         )
@@ -1496,8 +1498,41 @@ class RunCiCommandTest(unittest.TestCase):
 
         payload = buildkite.created_builds[0]
         self.assertEqual(
-            json.loads(payload["env"]["VLLM_CI_ONLY_STEP_KEYS"]), ["examples"]
+            json.loads(payload["env"]["VLLM_CI_ONLY_STEP_KEYS"]),
+            sorted(["examples", *similar]),
         )
+
+    def test_ci_retry_new_head_requires_reselecting_failed_round(self) -> None:
+        source_build = {
+            "commit": "old-commit",
+            "created_at": "2026-11-25T18:00:00Z",
+            "finished_at": "2026-11-25T20:00:00Z",
+            "number": 122,
+            "pull_request": {"id": 42},
+            "state": "failed",
+            "web_url": "https://buildkite.example/builds/122",
+        }
+        for keys in (
+            ["runtime-shard-coverage-check-more-jobs-1"],
+            ["examples", "runtime-shard-coverage-check-more-jobs-12"],
+            ["upload-more-jobs"],
+            ["upload-more-jobs-2"],
+        ):
+            with self.subTest(keys=keys):
+                github = FakeGitHub(
+                    permission="read", pr=make_pr(labels=[{"name": "ready"}])
+                )
+                jobs = [
+                    {"state": "failed", "step_key": key, "type": "script"}
+                    for key in keys
+                ]
+                buildkite = FakeBuildkite([[], [source_build]], [jobs])
+
+                run(make_event(COMMAND_RETRY_FAILED, "author"), github, buildkite)
+
+                self.assertEqual(buildkite.created_builds, [])
+                self.assertIn("Run more jobs", github.comments[0])
+                self.assertIn("`/ci run`", github.comments[0])
 
     def test_ci_retry_new_head_accepts_finished_build_left_blocked(self) -> None:
         # The "Run more tests" picker leaves a finished build in state blocked.
