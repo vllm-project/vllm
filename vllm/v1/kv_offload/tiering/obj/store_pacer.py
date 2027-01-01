@@ -64,7 +64,6 @@ class StorePacer:
             _STORE_CATCH_UP_MIN_HELD_KEYS,
             int(_STORE_CATCH_UP_HELD_FRAC * num_primary_chunks),
         )
-        self._full_catch_up_keys = 2 * self._catch_up_keys
         self._held_keys = 0
         self._queue: deque[_PacedJob] = deque()
         self._in_flight: dict[StoreSlice, _PacedJob] = {}
@@ -101,12 +100,7 @@ class StorePacer:
         elif self._held_keys <= self._catch_up_keys:
             self._starved_steps += 1
 
-        floor = (
-            int(self._starved_steps > _STORE_YIELD_MAX_STEPS)
-            if has_reads
-            else _STORE_IDLE_SLICES
-        )
-        cap = self._slice_cap(floor, has_reads)
+        cap = self._slice_cap(has_reads)
         sync_failed = 0
         while self._queue and len(self._in_flight) + sync_failed < cap:
             in_flight = len(self._in_flight)
@@ -114,22 +108,18 @@ class StorePacer:
             # A synchronous failure costs a slot and may release a whole job.
             if len(self._in_flight) == in_flight:
                 sync_failed += 1
-                cap = self._slice_cap(floor, has_reads)
+                cap = self._slice_cap(has_reads)
 
-    def _slice_cap(self, floor: int, has_reads: bool) -> int:
+    def _slice_cap(self, has_reads: bool) -> int:
         held = self._held_keys
-        if held >= self._full_catch_up_keys:
+        start = self._catch_up_keys
+        if held >= 2 * start or (not has_reads and held > start // 2):
             return _STORE_MAX_SLICES
-        if has_reads:
-            start = self._catch_up_keys
-            top = _STORE_MAX_SLICES // 2
-        else:
-            start = self._catch_up_keys // 2
-            top = _STORE_MAX_SLICES
+        if not has_reads:
+            return _STORE_IDLE_SLICES
         if held <= start:
-            return floor
-        ramp = math.ceil(top * (held - start) / (self._full_catch_up_keys - start))
-        return max(floor, ramp)
+            return int(self._starved_steps > _STORE_YIELD_MAX_STEPS)
+        return math.ceil(_STORE_MAX_SLICES // 2 * (held - start) / start)
 
     def _advance(self, paced: _PacedJob, stop: int) -> None:
         assert self._queue[0] is paced
@@ -198,4 +188,3 @@ class StorePacer:
             if paced.done:
                 self._finish(paced)
         self._lookup_retried = False
-        self._starved_steps = 0
