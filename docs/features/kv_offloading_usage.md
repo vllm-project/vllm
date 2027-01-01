@@ -98,7 +98,8 @@ With prefix caching enabled, the CPU tier can
 restore retained prompt-tail checkpoints between full-attention block
 boundaries, including with decode context parallelism (DCP). Use
 `blocks_per_chunk: 1` and a `prefix_match_unit` supported by the model's KV
-cache groups. Under DCP, each recurrent block must divide the full-attention
+cache groups. Of the sliding-window groups, only DFlash and DSpark drafters
+support this. Under DCP, each recurrent block must divide the full-attention
 block, and the hash unit must be divisible by the DCP size.
 
 Partial-tail reuse follows the hit alignment and the EAGLE/MTP hash lookahead

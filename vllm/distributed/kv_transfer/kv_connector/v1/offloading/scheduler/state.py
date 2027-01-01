@@ -88,6 +88,28 @@ class GroupOffloadConfig(NamedTuple):
             self.manager_cls, RSWAManager
         )
 
+    def partial_tail_chunk_ends(
+        self, boundary: int, num_request_tokens: int
+    ) -> list[int]:
+        """End tokens of the chunks that a partial-tail hit at `boundary` reads,
+        without the complete chunks of a full-attention group."""
+        end_chunk = cdiv(boundary, self.tokens_per_chunk)
+        start_chunk = end_chunk - 1
+        if self.reaches_from_request_end:
+            # The window can start in a complete chunk before the tail.
+            start_chunk = self.load_start_chunk(boundary, num_request_tokens)
+        return [
+            min((chunk_idx + 1) * self.tokens_per_chunk, boundary)
+            for chunk_idx in range(start_chunk, end_chunk)
+        ]
+
+    def num_unwritten_chunks(self, num_hit_tokens: int, num_tokens: int) -> int:
+        """Leading chunks a hit does not fill: it starts at the first chunk read."""
+        first_read_chunk = self.cache_hit_first_chunk(num_tokens)
+        if first_read_chunk is None:
+            return 0
+        return min(cdiv(num_hit_tokens, self.tokens_per_chunk), first_read_chunk)
+
     def cache_hit_first_chunk(self, num_tokens: int) -> int | None:
         """First chunk a DFlash hit for `num_tokens` reads; None for other groups."""
         if not self.reaches_from_request_end:
@@ -278,7 +300,7 @@ class SchedulerOffloadConfig(NamedTuple):
             and all(
                 config.sliding_window_size_in_chunks is None
                 or (
-                    config.requires_cow_source
+                    (config.requires_cow_source or config.reaches_from_request_end)
                     and alignment_tokens % config.tokens_per_block == 0
                     and config.tokens_per_block % spec.tokens_per_hash == 0
                 )
@@ -446,6 +468,8 @@ class RequestGroupState:
     # End (exclusive) of the chunks that the current complete-chunk lookup
     # confirmed as ready hits.
     lookup_hit_end_chunk_idx: int = 0
+    # Leading chunks that can hold unwritten tokens, never stored under their keys.
+    num_unwritten_chunks: int = 0
 
 
 def _parse_tier_filter(raw: Any) -> TierFilter:

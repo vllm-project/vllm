@@ -1270,7 +1270,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             for group_config, group_state in zip(
                 self.config.kv_group_configs, req_status.group_states
             )
-            if not group_config.requires_cow_source
+            if group_config.sliding_window_size_in_chunks is None
             for key in group_state.offload_keys[
                 complete_boundary // block_size : anchor_boundary // block_size
             ]
@@ -1312,7 +1312,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             for group_config, group_state in zip(
                 self.config.kv_group_configs, req_status.group_states
             ):
-                if group_config.requires_cow_source:
+                if group_config.sliding_window_size_in_chunks is not None:
                     continue
                 key = group_state.offload_keys[bridge_chunk_idx]
                 pending |= key in (self._chunks_being_loaded or ())
@@ -1336,26 +1336,30 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         def boundary_keys_for(
             boundary: int,
-        ) -> list[tuple[GroupOffloadConfig, OffloadKey]]:
-            """The keys one boundary loads, built only when it is probed."""
+        ) -> list[tuple[GroupOffloadConfig, int, OffloadKey]]:
+            """The end tokens and keys one boundary loads."""
             return [
                 (
                     group_config,
-                    req_status.boundary_key(group_config.group_idx, boundary),
+                    chunk_end,
+                    req_status.boundary_key(group_config.group_idx, chunk_end),
                 )
                 for group_config in self.config.kv_group_configs
+                for chunk_end in group_config.partial_tail_chunk_ends(
+                    boundary, req_status.req.num_tokens
+                )
             ]
 
         def apply_boundary(
             boundary: int,
-            keys_for_boundary: Sequence[tuple[GroupOffloadConfig, OffloadKey]],
+            keys_for_boundary: Sequence[tuple[GroupOffloadConfig, int, OffloadKey]],
         ) -> _TailCandidate:
             """Record one probed boundary, accepting it when every key fits."""
             outcome = self._apply_partial_tail_candidate(
                 req_status,
                 boundary,
                 keys_for_boundary,
-                [results[key] for _, key in keys_for_boundary],
+                [results[key] for _, _, key in keys_for_boundary],
                 bridge_pending=boundary >= bridge_boundary and bridge_pending,
                 probe=probe,
             )
@@ -1376,7 +1380,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 *(
                     key
                     for _, keys_for_boundary in extending
-                    for _, key in keys_for_boundary
+                    for _, _, key in keys_for_boundary
                 ),
             ],
             req_context,
@@ -1425,7 +1429,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 [
                     key
                     for _, keys_for_boundary in remaining
-                    for _, key in keys_for_boundary
+                    for _, _, key in keys_for_boundary
                 ],
                 req_context,
                 record_sync=probe.scheduling,
@@ -1445,7 +1449,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self,
         req_status: RequestOffloadState,
         boundary: int,
-        keys_for_boundary: Sequence[tuple[GroupOffloadConfig, OffloadKey]],
+        keys_for_boundary: Sequence[tuple[GroupOffloadConfig, int, OffloadKey]],
         results: Sequence[LookupResult],
         *,
         bridge_pending: bool,
@@ -1459,7 +1463,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """
         pending = bridge_pending
         req = req_status.req
-        for (group_config, key), result in zip(keys_for_boundary, results):
+        for (group_config, chunk_end, key), result in zip(keys_for_boundary, results):
             if result is LookupResult.MISS:
                 return _TailCandidate(hit=False, pending=False)
             # The offload manager can report HIT as soon as the source chunk
@@ -1469,9 +1473,18 @@ class OffloadingConnectorScheduler(OffloadingParent):
             if result in (LookupResult.HIT, LookupResult.HIT_PENDING) and (
                 probe.scheduling
             ):
-                self._events_tracker.record_partial_lookup(
-                    req, group_config, boundary, key
-                )
+                if (
+                    group_config.reaches_from_request_end
+                    and chunk_end % group_config.tokens_per_chunk == 0
+                ):
+                    chunk_idx = chunk_end // group_config.tokens_per_chunk - 1
+                    self._events_tracker.record_lookup(
+                        req, group_config, chunk_idx, key
+                    )
+                else:
+                    self._events_tracker.record_partial_lookup(
+                        req, group_config, chunk_end, key
+                    )
             if result is LookupResult.HIT:
                 probe.readable_keys.add(key)
             else:
@@ -1981,6 +1994,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         partial_tail_boundary = req_status.partial_tail_boundary
         stride = group_config.tokens_per_chunk
         num_chunks = cdiv(num_cached_tokens, stride)
+        if start_chunk_idx >= num_chunks:
+            # A window that starts past the hit reads no chunk.
+            return KeyBatch([], [])
         tail: int | None = None
         if (
             partial_tail_boundary is not None
@@ -2423,6 +2439,19 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         adopted_tokens = num_computed_tokens - local_prefix_tokens
                         if adopted_tokens < hit_tokens:
                             req_status.num_offload_hit_tokens = adopted_tokens
+                    # A replay can start before the end of the hit.
+                    admitted_tokens = max(
+                        req_status.req.num_computed_tokens,
+                        local_prefix_tokens + req_status.num_offload_hit_tokens,
+                    )
+                    for group_config, group_state in zip(
+                        self.config.kv_group_configs, req_status.group_states
+                    ):
+                        group_state.num_unwritten_chunks = (
+                            group_config.num_unwritten_chunks(
+                                admitted_tokens, req_status.req.num_tokens
+                            )
+                        )
                 for group_idx, group_blocks in enumerate(block_id_groups):
                     if group_idx not in self._groups_sharing_offload_pool:
                         continue

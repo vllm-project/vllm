@@ -454,6 +454,8 @@ def iter_store_chunks(
     # Leading nulls are safe only outside both the store mask and the reader's suffix.
     required_from = max(0, blocks_per_chunk - group_config.required_suffix_blocks)
     for chunk_idx in range(start_chunk_idx, end_chunk_idx):
+        if chunk_idx < group_state.num_unwritten_chunks:
+            continue
         start = chunk_idx * blocks_per_chunk
         if block_ids[start + blocks_per_chunk - 1] == 0:
             continue
