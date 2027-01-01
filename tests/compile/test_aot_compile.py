@@ -42,6 +42,14 @@ from vllm.utils.torch_utils import is_torch_equal_or_newer
 from ..utils import create_new_process_for_each_test
 
 
+@pytest.fixture(autouse=True)
+def enable_compile_cache(monkeypatch: pytest.MonkeyPatch):
+    """These tests save and load AOT artifacts, which the compile cache gates.
+    CI may disable it globally; tests that need it off set it themselves."""
+    monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "0")
+    disable_envs_cache()
+
+
 @pytest.fixture
 def vllm_tmp_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Fixture that sets VLLM_CACHE_ROOT to a temporary directory."""
