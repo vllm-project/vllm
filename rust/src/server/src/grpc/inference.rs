@@ -97,6 +97,21 @@ impl InferenceServiceImpl {
             let media_io_kwargs = proto_request.media_io_kwargs.take();
             let mut text_request =
                 convert::to_text_request(proto_request, stream, &self.state.base_model_names())?;
+            // NIXL can free the prefill blocks after the first sequence reads them.
+            // Later sequences may then read another request's KV data.
+            // TODO(#67065): Once NIXL keeps the blocks valid for all sequences,
+            // remove the entire `if` block below and the two `kv_transfer_params`
+            // rejection cases in `validates_parallel_sampling_for_both_rpcs`.
+            // See gRPC parallel sampling issue #65841 and the review on PR #73770.
+            // https://github.com/vllm-project/vllm/pull/73770#issuecomment-7982817812
+            if n.get() > 1
+                && let Some(args) = &text_request.sampling_params.vllm_xargs
+                && args.contains_key("kv_transfer_params")
+            {
+                return Err(Status::invalid_argument(
+                    "num_sequences > 1 is not supported with kv_transfer_params",
+                ));
+            }
             text_request.arrival_time = Some(arrival_time);
             text_request.data_parallel_rank = data_parallel_rank;
 

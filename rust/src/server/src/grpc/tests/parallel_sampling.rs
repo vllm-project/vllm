@@ -278,7 +278,7 @@ async fn streaming_prefill_progress_identifies_each_sequence() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn validates_greedy_and_server_limit_for_both_rpcs() {
+async fn validates_parallel_sampling_for_both_rpcs() {
     let (mut state, health, _engine_task) = setup_app_state_with_engine_script(
         b"engine-grpc-parallel-validation",
         default_ready_response(),
@@ -286,7 +286,7 @@ async fn validates_greedy_and_server_limit_for_both_rpcs() {
         |dealer, push| boxed_test_future(parallel_sampling_engine(dealer, push, None)),
     )
     .await;
-    Arc::get_mut(&mut state).unwrap().api_server_options.max_n_sequences = 2;
+    Arc::get_mut(&mut state).unwrap().api_server_options.max_n_sequences = 3;
     let (channel, server_task) = start_grpc_test_server(
         InferenceServer::new(InferenceServiceImpl::new(state.clone())),
         ControlServer::new(ControlServiceImpl::new(state)),
@@ -295,20 +295,38 @@ async fn validates_greedy_and_server_limit_for_both_rpcs() {
     )
     .await;
     let mut client = InferenceClient::new(channel);
-    for streaming in [false, true] {
-        for (n, temperature, message) in
-            [(2, 0.0, "greedy"), (3, 1.0, "n must be at most 2, got 3")]
-        {
-            let mut request = parallel_sampling_request(n);
-            request.temperature = Some(temperature);
-            let status = if streaming {
-                client.generate_stream(request).await.unwrap_err()
-            } else {
-                client.generate(request).await.unwrap_err()
-            };
+    let mut assert_invalid = async |request: pb::GenerateRequest, message: &str| {
+        for status in [
+            client.generate(request.clone()).await.unwrap_err(),
+            client.generate_stream(request).await.unwrap_err(),
+        ] {
             assert_eq!(status.code(), Code::InvalidArgument);
             assert!(status.message().contains(message), "{status}");
         }
+    };
+
+    let mut greedy = parallel_sampling_request(3);
+    greedy.temperature = Some(0.0);
+    assert_invalid(greedy, "greedy").await;
+    assert_invalid(parallel_sampling_request(4), "n must be at most 3, got 4").await;
+
+    // TODO(#67065): Remove this block with the NIXL guard in `prepare_request`.
+    // Both the dedicated field and extra_args_json can supply kv_transfer_params.
+    {
+        use pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParamsJson;
+
+        let mut transfer = parallel_sampling_request(3);
+        transfer.kv = Some(pb::KvCacheParameters {
+            kv_transfer_params_encoding: Some(KvTransferParamsJson(
+                r#"{"do_remote_prefill":true}"#.into(),
+            )),
+            ..Default::default()
+        });
+        assert_invalid(transfer, "kv_transfer_params").await;
+
+        let mut extra_args = parallel_sampling_request(3);
+        extra_args.extra_args_json = Some(r#"{"kv_transfer_params":{}}"#.into());
+        assert_invalid(extra_args, "kv_transfer_params").await;
     }
     server_task.abort();
 }
