@@ -27,11 +27,14 @@ order). Under decode_backend=latency_specialized only."""
 
 import functools
 import os
+from collections.abc import Callable
 
 import torch
 
 from vllm.logger import init_logger
 from vllm.models.kimi_k3.amd.specialized_decode.levers import SIDECTX, lever_on
+
+from . import query_ticket
 
 logger = init_logger(__name__)
 
@@ -68,6 +71,10 @@ class _Side:
 
         self.stream = torch.cuda.Stream(device=device)
         self.done = torch.cuda.Event()
+        self.pending = None
+        self.mailbox = None
+        self.ready_stream = None
+        self.publisher: Callable[..., bool] | None = None
         self.ready = False
         self.ag = ll_allreduce.get_side_ag()
         ib = spec.input_buffers
@@ -124,7 +131,14 @@ def setup(spec, device) -> None:
     if why is not None:
         logger.info("Drafter context side stream off: %s", why)
         return
-    spec._sd_side = _Side(spec, device)
+    side = _Side(spec, device)
+    spec._sd_side = side
+    if getattr(side.ag, "context_tiles", None) is not None and not _VERIFY:
+        from vllm.models.kimi_k3.amd.specialized_decode.levers import (
+            context_publish,
+        )
+
+        side.publisher = context_publish.prepare(spec, side)
     logger.info("Drafter context side stream on (fc + context K/V overlap the "
                 "target's sampling)")  # fmt: skip
 
@@ -142,6 +156,134 @@ def _fc(spec, x: torch.Tensor) -> torch.Tensor:
         if out is not None:
             return out
     return spec.model.combine_hidden_states(x)
+
+
+def _context_stream(runner, side, main):
+    # Only reuse the prep stream after this very target step rejoined main.
+    # Its combine and target replay are already queued there. The context
+    # work waits for both, and main joins the store before recording
+    # the ready event that lets the next input preparation begin.
+    prep = getattr(runner, "_sd_prep", None)
+    if (
+        os.getenv("K31_SHARED_PREP_STREAM") == "1"
+        and prep
+        and prep.rejoin
+        and getattr(prep, "on_main", False)
+        and not prep.active
+        and prep.kept is runner.execute_model_state
+        and prep.kept.num_spec_tokens_to_schedule == 7
+        and runner.speculator.max_num_reqs == 1
+        and runner.speculator.dp_size == 1
+        and runner.speculator.num_query_per_req == 7
+        and runner.speculator.num_speculative_steps == 7
+        and prep.forward == main
+        and prep.stream != main
+    ):
+        logger.info_once("K31_SHARED_PREP_STREAM reuses the idle input prep stream")
+        return prep.stream
+    return side.stream
+
+
+def _c1_failstop(runner, ib, main, stream):
+    """The C1 inline-head replay this prep stream may follow early, and its
+    FailStop monitor (None: not this step)."""
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import target_head
+    from vllm.models.kimi_k3.amd.specialized_decode.levers.runner import IDENTITY
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.guards import FailStop
+
+    prep = getattr(runner, "_sd_prep", None)
+    head = target_head.for_batch(runner.cudagraph_manager, ib)
+    if not (
+        head is not None
+        and head.context is not None
+        and head.model is runner.model
+        and head.linear is getattr(runner.model_state, "language_model", None)
+        and stream is getattr(prep, "stream", None)
+        and stream is not None
+        and stream != main
+        and main == torch.cuda.current_stream()
+        and stream.device == main.device
+        and runner.max_num_reqs == 1
+        and runner.batch_sharder is None
+        and runner.speculative_config is not None
+        and runner.speculative_config.use_dspark()
+        and getattr(ib, IDENTITY, False)
+        and ib.num_reqs == ib.num_reqs_after_padding == 1
+        and ib.num_tokens == ib.num_tokens_after_padding == 8
+        and ib.num_draft_tokens == 7
+        and not ib.has_prefill
+        and not ib.has_structured_output_reqs
+    ):
+        return None
+    decode = getattr(head.linear, "specialized_decode", None)
+    monitor = getattr(decode, "failstop", None)
+    if (
+        type(monitor) is not FailStop
+        or monitor.world != 8
+        or monitor.failed.device != main.device
+    ):
+        return None
+    return head, monitor
+
+
+def _wait_for_target(runner, ib, main, stream):
+    """Share only a new health-copy event ordered after this target replay.
+
+    K31_CTX_EARLY=1: wait only for the target graph's in-graph READY event
+    (the local DSpark FC and the auxiliary rows are final there) and return
+    the FailStop monitor, whose health sample the caller then stages on this
+    stream after the context store, never on main."""
+    if os.getenv("K31_CTX_EARLY") == "1" and getattr(ib, "_sd_head_token", None):
+        found = _c1_failstop(runner, ib, main, stream)
+        event = getattr(found[0], "ctx_event", None) if found is not None else None
+        if event is not None:
+            stream.wait_event(event)
+            logger.info_once("K31_CTX_EARLY released DSpark context at target READY")
+            return found[1]
+    if os.getenv("K31_HEALTH_EVENT") == "1" and getattr(ib, "_sd_head_token", None):
+        from vllm.models.kimi_k3.amd.specialized_decode.levers import target_head
+        from vllm.models.kimi_k3.amd.specialized_decode.levers.runner import IDENTITY
+        from vllm.models.kimi_k3.amd.specialized_decode.runtime.guards import FailStop
+
+        # _context_stream selects the prep stream only for this rejoined
+        # one-request replay. The dedicated context stream keeps its wait.
+        prep = getattr(runner, "_sd_prep", None)
+        head = target_head.for_batch(runner.cudagraph_manager, ib)
+        if (
+            head is not None
+            and head.context is not None
+            and head.model is runner.model
+            and head.linear is getattr(runner.model_state, "language_model", None)
+            and stream is getattr(prep, "stream", None)
+            and stream is not None
+            and stream != main
+            and main == torch.cuda.current_stream()
+            and stream.device == main.device
+            and runner.max_num_reqs == 1
+            and runner.batch_sharder is None
+            and runner.speculative_config is not None
+            and runner.speculative_config.use_dspark()
+            and getattr(ib, IDENTITY, False)
+            and ib.num_reqs == ib.num_reqs_after_padding == 1
+            and ib.num_tokens == ib.num_tokens_after_padding == 8
+            and ib.num_draft_tokens == 7
+            and not ib.has_prefill
+            and not ib.has_structured_output_reqs
+        ):
+            decode = getattr(head.linear, "specialized_decode", None)
+            monitor = getattr(decode, "failstop", None)
+            if (
+                type(monitor) is FailStop
+                and monitor.world == 8
+                and monitor.failed.device == main.device
+            ):
+                event = monitor.stage_health_sample()
+                if event is not None:
+                    stream.wait_event(event)
+                    logger.info_once("K31_HEALTH_EVENT shared the target health fence")
+                    return None
+    stream.wait_stream(main)
+    return None
 
 
 def launch(runner) -> None:
@@ -163,12 +305,37 @@ def launch(runner) -> None:
     if int(ib.num_scheduled_tokens[0]) != n:
         return
     main = torch.cuda.current_stream()
-    side.stream.wait_stream(main)
-    with torch.cuda.stream(side.stream):
-        torch.cat(
-            [h[:n] for h in st.aux_hidden_states], dim=-1, out=spec._aux_staging[:n]
-        )
-        spec.hidden_states[:n].copy_(_fc(spec, spec._aux_staging[:n]))
+    stream = _context_stream(runner, side, main)
+    ticket = query_ticket.offer(runner, side, ib, main, stream)
+    early_health = _wait_for_target(runner, ib, main, stream)
+    with torch.cuda.stream(stream):
+        projected = None
+        published = False
+        if n == 8 and getattr(ib, "_sd_head_token", None) is not None:
+            from vllm.models.kimi_k3.amd.specialized_decode.levers import context_fc
+
+            publisher = getattr(side, "publisher", None)
+            prep = getattr(runner, "_sd_prep", None)
+            if (
+                publisher is not None
+                and stream is getattr(prep, "stream", None)
+                and stream is not side.stream
+                and stream != main
+            ):
+                local = context_fc.local(runner, st)
+                if local is not None:
+                    published = publisher(runner, st, side, local)
+            if not published:
+                projected = context_fc.consume(runner, st, side)
+        if not published and projected is None:
+            torch.cat(
+                [h[:n] for h in st.aux_hidden_states],
+                dim=-1,
+                out=spec._aux_staging[:n],
+            )
+            projected = _fc(spec, spec._aux_staging[:n])
+        if not published:
+            spec.hidden_states[:n].copy_(projected)
         from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
             prepare_dflash_inputs,
         )
@@ -176,38 +343,45 @@ def launch(runner) -> None:
         bt = spec.block_tables
         slots = []
         for i, gid in enumerate(spec.draft_kv_cache_group_ids):
-            # The context rows' positions and slots, every row valid.
-            prepare_dflash_inputs(
-                side.ib,
-                side.qslots,
-                side.ctx_pos,
-                side.ctx_slots[i],
-                side.s_idx,
-                side.s_pos,
-                side.s_map,
-                side.temp,
-                side.seeds,
-                ib,
-                side.ones,
-                side.zeros,
-                runner.req_states.last_sampled_tokens,
-                runner.req_states.next_prefill_tokens,
-                runner.sampler.sampling_states.temperature.gpu,
-                runner.sampler.sampling_states.seeds.gpu,
-                bt.input_block_tables[gid],
-                bt.block_sizes[gid],
-                bt.cp_rank,
-                spec.dcp_size,
-                bt.cp_interleave,
-                spec.parallel_drafting_token_id,
-                spec.num_query_per_req,
-                spec.num_speculative_steps,
-                spec.max_num_reqs,
-                spec.max_num_tokens,
-                spec.max_model_len,
-                spec.sample_from_anchor,
-                1,
-            )
+            if not published:
+                # The context rows' positions and slots, every row valid.
+                prepare_dflash_inputs(
+                    side.ib,
+                    side.qslots,
+                    side.ctx_pos,
+                    side.ctx_slots[i],
+                    side.s_idx,
+                    side.s_pos,
+                    side.s_map,
+                    side.temp,
+                    side.seeds,
+                    ib,
+                    side.ones,
+                    side.zeros,
+                    # Only context outputs are consumed. Do not read the live
+                    # last-token buffer that main may concurrently update.
+                    side.zeros
+                    if n == 8
+                    and spec.max_num_reqs == 1
+                    and os.getenv("K31_VERIFY_QUERY") == "1"
+                    else runner.req_states.last_sampled_tokens,
+                    runner.req_states.next_prefill_tokens,
+                    runner.sampler.sampling_states.temperature.gpu,
+                    runner.sampler.sampling_states.seeds.gpu,
+                    bt.input_block_tables[gid],
+                    bt.block_sizes[gid],
+                    bt.cp_rank,
+                    spec.dcp_size,
+                    bt.cp_interleave,
+                    spec.parallel_drafting_token_id,
+                    spec.num_query_per_req,
+                    spec.num_speculative_steps,
+                    spec.max_num_reqs,
+                    spec.max_num_tokens,
+                    spec.max_model_len,
+                    spec.sample_from_anchor,
+                    1,
+                )
             s = side.ctx_slots[i][:n]
             for group in spec.attn_groups[gid]:
                 if group.kernel_slot_mapping is not None:
@@ -218,10 +392,23 @@ def launch(runner) -> None:
             ctx_slots = [slots[g] for g in spec._layer_group_idx]
         else:
             ctx_slots = slots[0]
+        positions = side.ctx_pos[:n]
+        if ticket is not None:
+            positions._sd_ctx_offer = ticket
         spec.model.precompute_and_store_context_kv(
-            spec.hidden_states[:n], side.ctx_pos[:n], ctx_slots
+            spec.hidden_states[:n], positions, ctx_slots
         )
-        side.done.record(side.stream)
+        if early_health is not None:
+            # This stream ran ahead of the vocabulary head: sample the health
+            # word here, after the store, and keep its copy off main.
+            # after_step then finds the sample staged.
+            early_health.stage_health_sample_off_main()
+        if ticket is not None and ticket.released:
+            # Defer the record until a late decline. Only replay reads done.
+            side.pending = ticket
+        else:
+            side.done.record(stream)
+    side.ready_stream = stream
     side.ready = True
 
 
@@ -239,6 +426,11 @@ def _wrap_set_attn(stock):
 def _wrap_execute_model(stock):
     @functools.wraps(stock)
     def execute_model(self, *args, **kwargs):
+        # An aborted proposal might not have reached prepare_graph_replay.
+        prev = _side(self.speculator) if self.speculator is not None else None
+        if prev is not None and getattr(prev, "pending", None) is not None:
+            query_ticket.join(prev)
+            prev.ready = False
         out = stock(self, *args, **kwargs)
         # (scheduler_output, intermediate_tensors, dummy_run, ...)
         dummy = kwargs.get("dummy_run", args[2] if len(args) > 2 else False)
@@ -281,6 +473,9 @@ def _wrap_prepare_graph_replay(stock):
     ):
         side = _side(self)
         if side is None or not lever_on(SIDECTX):
+            if getattr(side, "pending", None) is not None:
+                query_ticket.join(side)
+                side.ready = False
             return stock(
                 self,
                 input_batch,
@@ -294,13 +489,28 @@ def _wrap_prepare_graph_replay(stock):
         num_context = self._num_graph_context_tokens(num_graph_reqs)
         if side.ready and not dummy_run and n == num_context:
             side.ready = False
-            torch.cuda.current_stream().wait_event(side.done)
+            event = getattr(num_rejected, "_sd_query_release", None)
+            if getattr(side, "pending", None) is not None:
+                can_reuse = (
+                    self._num_rejected is None and not _VERIFY and num_graph_reqs == 1
+                )
+                query_ticket.join(
+                    side, input_batch, num_rejected, event if can_reuse else None
+                )
+            else:
+                torch.cuda.current_stream().wait_event(side.done)
+            if event is not None:
+                del num_rejected._sd_query_release
+                if self._num_rejected is None and not _VERIFY:
+                    num_rejected._sd_prep_release = (event, side.ready_stream)
             if self._num_rejected is not None:
                 num_reqs = input_batch.num_reqs
                 self._num_rejected[:num_reqs].copy_(num_rejected[:num_reqs])
             if _VERIFY:
                 _verify(self, side, n, aux_hidden_states, num_rejected)
             return None
+        if getattr(side, "pending", None) is not None:
+            query_ticket.join(side)
         side.ready = False
         # Stock order: the stock staging and fallbacks, then the context work
         # the captured graph leaves out.

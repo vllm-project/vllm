@@ -91,6 +91,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import (
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ranks import peer_bases
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.sync import (
     Mailbox,
+    _noted,
     poll_sent,
     preg,
     publish,
@@ -168,6 +169,9 @@ class DraftPostBuild:
     # gets the rows (the first tail launch's residual)
     embed: bool = False
     timeline: bool = False  # per-CTA stamps of the TL points into ``tl``
+    # The draft cache is BF16: the field exists for the key's callers and
+    # must stay False.
+    kv_fp8: bool = False
 
 
 def gu_tasks(inter: int) -> int:
@@ -183,6 +187,7 @@ def gu_split(s: int) -> bool:
 def check(key: DraftPostBuild) -> None:
     assert 1 <= key.tokens <= MAX_S, key.tokens
     assert key.inter % 128 == 0 and gu_tasks(key.inter) == NW, key.inter
+    assert not key.kv_fp8, "the draft cache is BF16"
     assert key.post or key.pre, "a launch with neither part"
     assert not (key.embed and key.post), "the embeddings: the first launch only"
 
@@ -309,9 +314,10 @@ def store_act(c, acc, task, inter, prefetch, nloads):
     """gate_up task ``task``'s rows (0 .. 7 gate 8 task .., 8 .. 15 their up
     rows) x S tokens -> bf16 gate / up (the GEMM's output) -> bf16(bf16(silu(
     gate)) x up) (vLLM's SiluAndMul) -> ACT [S, I] (device scope), then
-    ``prefetch()`` (``nloads`` loads a thread, returned), then the flag once
-    the ACT stores drained: ``vmcnt`` counts in order, so waiting down to the
-    prefetch's loads leaves them in flight (``publish`` would wait for them)."""
+    ``prefetch()`` (``nloads`` loads per thread, returned). The private stack
+    uses one sentinel per pair. Plain ACT rows need a separate flag
+    after draining the stores while leaving the newer prefetch in flight."""
+    tagged = c.get("tagged_qkv", False)
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()
@@ -324,19 +330,28 @@ def store_act(c, acc, task, inter, prefetch, nloads):
             u = bf16_round(row_sum(red, 8 + j0 + j, tt))
             e2 = hw_exp2(g * fx.Float32(-LOG2E))
             act.append(bf16_round(g / (fx.Float32(1.0) + e2)) * u)
-        bo.buffer_store(
-            bf16_pair(act[0], act[1]),
-            rsrc(c["act"]),
-            (tt * inter + 8 * task + j0) // 2,
-            cache_modifier=CM_DEV,
-        )
+        if const_expr(tagged):
+            bo.buffer_store(
+                sent_word(bf16_pair(act[0], act[1])),
+                rsrc(_noted(c["act"], "put")),
+                (tt * inter + 8 * task + j0) // 2,
+                cache_modifier=CM_DEV,
+            )
+        else:
+            bo.buffer_store(
+                bf16_pair(act[0], act[1]),
+                rsrc(c["act"]),
+                (tt * inter + 8 * task + j0) // 2,
+                cache_modifier=CM_DEV,
+            )
     rocdl.sched_barrier(0)
     ops = prefetch()
     rocdl.sched_barrier(0)
-    rocdl.s_waitcnt(vmcnt=nloads)
-    gpu.barrier()
-    if tid == 0:
-        c["put"](c["gurdy"], task, fx.Int32(1))
+    if const_expr(not tagged):
+        rocdl.s_waitcnt(vmcnt=nloads)
+        gpu.barrier()
+        if tid == 0:
+            c["put"](c["gurdy"], task, fx.Int32(1))
     return ops
 
 
@@ -539,7 +554,9 @@ def gu_mfmas(lane, wave, xl, s, ops, c0, c1, acc):
                 xb = fx.Vector.from_elements(
                     [live.select(xb[d], fx.Int32(0)) for d in range(4)], fx.Int32
                 )
-            acc = mfma_bf16(ops[i][q].bitcast(fx.BFloat16), xb.bitcast(fx.BFloat16), acc)
+            acc = mfma_bf16(
+                ops[i][q].bitcast(fx.BFloat16), xb.bitcast(fx.BFloat16), acc
+            )
     return acc
 
 
@@ -614,10 +631,10 @@ def finish_head(c, key, a, h):
     16 partial tasks (4 row groups x 4 K slices) summed in slice order -> bf16
     (the qkv GEMM's output); q / k: RMSNorm (bf16(bf16(x rstd) w), as vLLM's
     rms_norm) and neox RoPE (bf16(bf16(x cos) -/+ bf16(y sin)), as vLLM's
-    rotary_embedding on bf16); q -> ``q_out`` [S, 12, 64], k / v -> the bf16
+    rotary_embedding on bf16); q -> ``q_out`` [S, 12, 64], k / v -> the draft
     cache at the token's slot (none for a pad row's -1). Thread: token =
     wave (+ 8 a round), dim = lane."""
-    s, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
+    s, tid, wave = c["S"], c["tid"], c["wave"]
     if tid < 16:
         c["poll"]([(c["qkvrdy"], 16 * h + tid, 1)])
     gpu.barrier()
@@ -633,17 +650,30 @@ def finish_head_rows(c, key, a, h, tw):
     d = lane
     rg = 4 * h + d // ROWS
     r = d % ROWS
-    v = fx.Float32(0.0)
-    for q in range_constexpr(KSPLIT):
-        v = v + fx.Float32(
-            bo.buffer_load(
-                rsrc(c["qkvp"]),
-                ((rg * KSPLIT + q) * ROWS + r) * s + t,
-                vec_width=1,
-                dtype=T.f32,
-                cache_modifier=CM_DEV,
-            )
+    if const_expr(c.get("tagged_qkv", False)):
+        # One coherent (FP32, tag) pair per split. Do not reassociate the sum.
+        words = c["poll"](
+            [
+                (c["qkvp"], ((rg * KSPLIT + i) * s + t) * ROWS + r, 1)
+                for i in range(KSPLIT)
+            ],
+            batch=KSPLIT,
         )
+        v = fx.Float32(0.0)
+        for q in range_constexpr(KSPLIT):
+            v = v + words[q][0].bitcast(fx.Float32)
+    else:
+        v = fx.Float32(0.0)
+        for q in range_constexpr(KSPLIT):
+            v = v + fx.Float32(
+                bo.buffer_load(
+                    rsrc(c["qkvp"]),
+                    ((rg * KSPLIT + q) * ROWS + r) * s + t,
+                    vec_width=1,
+                    dtype=T.f32,
+                    cache_modifier=CM_DEV,
+                )
+            )
     v = bf16_round(v)
     is_q = h < Q_HEADS
     is_v = h >= Q_HEADS + KV_HEADS
@@ -651,6 +681,12 @@ def finish_head_rows(c, key, a, h, tw):
     ss = wave_sum(v * v)
     rs = hw_rsq(ss * fx.Float32(1.0 / HEAD_DIM) + fx.Float32(key.qk_eps))
     n = bf16_round(bf16_round(v * rs) * wn)
+    write_head_rows(key, a, h, t, live, d, is_q, is_v, v, n)
+
+
+@traced
+def write_head_rows(key, a, h, t, live, d, is_q, is_v, v, n):
+    """Apply this position's RoPE, then publish Q and KV."""
     pos = ld_i32(a["positions"], 2 * t)
     j = d % (HEAD_DIM // 2)
     cs = ld_bf(a["cos_sin"], pos * HEAD_DIM + j)
@@ -658,11 +694,18 @@ def finish_head_rows(c, key, a, h, tw):
     p = xshfl(n, 32)
     xc = bf16_round(n * cs)
     ys = bf16_round(p * sn)
-    o = is_v.select(v, (d < HEAD_DIM // 2).select(bf16_round(xc - ys), bf16_round(xc + ys)))
+    o = is_v.select(
+        v, (d < HEAD_DIM // 2).select(bf16_round(xc - ys), bf16_round(xc + ys))
+    )
     word = bf16_pair(o, xshfl(o, 1)).bitcast(fx.Int32)
     even = (d % 2) == 0
     if is_q & live & even:
-        bo.buffer_store(word, rsrc(a["q_out"]), ((t * Q_HEADS + h) * HEAD_DIM + d) // 2)
+        # An in-launch SWA consumer can be on another CU.
+        offset = ((t * Q_HEADS + h) * HEAD_DIM + d) // 2
+        if const_expr(a.get("in_stack") is not None):
+            bo.buffer_store(word, rsrc(a["q_out"]), offset, cache_modifier=CM_DEV)
+        else:
+            bo.buffer_store(word, rsrc(a["q_out"]), offset)
     slot = ld_i32(a["slots"], 2 * t)
     if ~is_q & live & even & (slot >= 0):
         kvh = (h - Q_HEADS) % KV_HEADS
@@ -674,7 +717,21 @@ def finish_head_rows(c, key, a, h, tw):
             + off * fx.Int64(a["kv_s2"])
             + fx.Int64(d + is_v.select(fx.Int32(HEAD_DIM), fx.Int32(0)))
         )
-        global_store(a["kv"] + e * 2, word)
+        if const_expr(a.get("in_stack") is not None):
+            # One token per wave. Rebase to its page before the 32-bit buffer
+            # offset, since the cache may extend beyond four GiB.
+            base = (
+                fx.Int64(uniform(slot) // a["kv_bs"]) * fx.Int64(a["kv_s0"])
+                + fx.Int64(kvh) * fx.Int64(a["kv_s1"])
+                + fx.Int64(uniform(slot) % a["kv_bs"]) * fx.Int64(a["kv_s2"])
+            )
+            col = d + is_v.select(fx.Int32(HEAD_DIM), fx.Int32(0))
+            # Strides count cache elements. The resource points to bytes,
+            # while buffer_store indexes the dwords in the current slot.
+            origin = a["kv"] + base * fx.Int64(2)
+            bo.buffer_store(word, rsrc(origin), col // 2, cache_modifier=CM_DEV)
+        else:
+            global_store(a["kv"] + e * 2, word)
 
 
 @traced
@@ -728,6 +785,8 @@ ABI = KernelAbi(
         "kv_s1",
         "kv_s2",
         "kv_bs",
+        "k_scale",  # unused, kept in the kernel ABI
+        "v_scale",  # unused, kept in the kernel ABI
         "q_out",
         "tl",
         "ids",
@@ -797,6 +856,8 @@ def build(key: DraftPostBuild):
         kv_s1: Int32,
         kv_s2: Int32,
         kv_bs: Int32,
+        k_scale: Int64,
+        v_scale: Int64,
         q_out: Int64,
         tl: Int64,
         ids: Int64,
@@ -825,9 +886,7 @@ def build(key: DraftPostBuild):
             peer[region] = [
                 shift(preg(b, off, region), fx.Int64(par) * half) for b in bases
             ]
-            peer[region + "_own"] = shift(
-                preg(own, off, region), fx.Int64(par) * half
-            )
+            peer[region + "_own"] = shift(preg(own, off, region), fx.Int64(par) * half)
         c = {
             "S": s,
             "tid": tid,
@@ -1029,6 +1088,8 @@ def build(key: DraftPostBuild):
         kv_s1: Int32,
         kv_s2: Int32,
         kv_bs: Int32,
+        k_scale: Int64,
+        v_scale: Int64,
         q_out: Int64,
         tl: Int64,
         ids: Int64,
@@ -1063,6 +1124,8 @@ def build(key: DraftPostBuild):
             kv_s1,
             kv_s2,
             kv_bs,
+            k_scale,
+            v_scale,
             q_out,
             tl,
             ids,
@@ -1121,9 +1184,11 @@ def draft_post_launch(
     import torch
 
     s = key.tokens
-    shapes = [(w_nn, (HIDDEN,))]
+    shapes: list[tuple[torch.Tensor, tuple[int, ...]]] = [(w_nn, (HIDDEN,))]
     if key.embed:
-        assert res_in.dim() == 2 and res_in.shape[1] == HIDDEN and res_in.is_contiguous()
+        assert (
+            res_in.dim() == 2 and res_in.shape[1] == HIDDEN and res_in.is_contiguous()
+        )
         assert res_in.numel() * 2 < 2**32 and ids.dtype == torch.int32
         shapes += [(ids, (s,)), (res_out, (s, HIDDEN))]
     else:
@@ -1151,7 +1216,9 @@ def draft_post_launch(
         ), (kv.dtype, tuple(kv.shape))
         assert kv.stride(3) == 1 and max(kv.stride(i) for i in range(3)) < 2**31
         kv_st = (kv.stride(0), kv.stride(1), kv.stride(2), kv.shape[2])
-        assert p["cos_sin"].dtype == torch.bfloat16 and p["cos_sin"].shape[1] == HEAD_DIM
+        assert (
+            p["cos_sin"].dtype == torch.bfloat16 and p["cos_sin"].shape[1] == HEAD_DIM
+        )
         assert p["positions"].dtype == torch.int64 and p["slots"].dtype == torch.int64
         shapes += [
             (p["w_qkv"], (QKV_ROWS, HIDDEN)),
@@ -1185,6 +1252,8 @@ def draft_post_launch(
         _ptr(p.get("slots")),
         _ptr(p.get("kv")),
         *kv_st,
+        0,
+        0,
         _ptr(p.get("q_out")),
         _ptr(tl),
         _ptr(ids),

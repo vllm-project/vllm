@@ -45,6 +45,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.runtime.dsa import (
 from vllm.models.kimi_k3.amd.specialized_decode.runtime.guards import (
     FailStop,
     cache_reasons,
+    dense_tail_reasons,
     mla_weight_reasons,
     weight_reasons,
 )
@@ -90,6 +91,39 @@ class Step(NamedTuple):
     width: int
     attn_metadata: Mapping[str, Any]  # by layer name
     kernels: Mapping[int, Kernel]  # by decoder layer, at this width
+
+    epoch_started: bool = False
+    dense_panel: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    def embed(self, model, ids: torch.Tensor):
+        """The local copy returned to this forward owns the epoch increment."""
+        first = self.kernels.get(0)
+        if (
+            self.width == 8
+            and not self.epoch_started
+            and isinstance(first, WholeLayer)
+            and first.first
+            and first.dense_tail is not None
+            and model.start_layer == 0
+            and first.layer is model.layers[0]
+            and os.getenv("K31_EMBED_EPOCH") == "1"
+        ):
+            from vllm.models.kimi_k3.amd.specialized_decode.runtime.embedding import (
+                try_embed,
+            )
+
+            if first.dense_lookup is not None:
+                pair = first.dense_lookup.embed(self, first, model.embed_tokens, ids)
+                if pair is not None:
+                    logger.info_once("K31_DENSE_LOOKUP fused target embedding")
+                    return pair[0], self._replace(epoch_started=True, dense_panel=pair)
+            hidden = try_embed(ids, model.embed_tokens, first.runner)
+            if hidden is not None:
+                logger.info_once(
+                    "K31_EMBED_EPOCH fused target embedding and step start"
+                )
+                return hidden, self._replace(epoch_started=True)
+        return model.embed_input_ids(ids), self
 
     def layer(self, idx: int) -> Callable | None:
         """The kernel replacing decoder layer idx in this step, or None (vLLM's)."""
@@ -163,7 +197,43 @@ class SpecializedDecode:
 
     def __init__(self, backbone, config: DecodeConfig):
         tp, dcp = get_tp_group(), get_dcp_group()
-        reasons = weight_reasons(backbone)
+        dense = tp_agree(os.environ.get("K31_DENSE_PREFIX") == "1", tp.cpu_group)
+        dense_tail = dense and tp_agree(
+            os.environ.get("K31_DENSE_TAIL") == "1", tp.cpu_group
+        )
+        if dense and (
+            tp.world_size != 8
+            or backbone.start_layer != 0
+            or backbone.config.first_k_dense_replace != 1
+            or not backbone.config.is_kda_layer(0)
+            or not dsa_model(backbone.config)
+            or dcp.world_size != 1
+            or config.q != 8
+            or config.widths != (8,)
+            or config.wide
+            or not backbone.layers[0].use_attn_residuals
+            or not backbone.layers[0].is_block_write_layer
+            or backbone.layers[0].prev_valid_blocks != 0
+            or backbone.layers[0].block_write_idx != 0
+            or backbone.layers[0].self_attn.get_input_quant_key() is not None
+            or backbone.layers[0].self_attn.use_kda_replayssm
+            or getattr(backbone.layers[0].self_attn, "use_recoverssm", False)
+            or backbone.layers[0]._akr_attn_deferred
+            or backbone.layers[0]._akr_mlp_deferred
+        ):
+            # Fail on every rank via the existing weight agreement below.
+            reasons = [
+                (
+                    "K31_DENSE_PREFIX requires K3.1 C1 K7 TP8 DCP1, BF16 inputs, "
+                    "full reductions and the standard KDA state layout"
+                )
+            ]
+        elif dense:
+            reasons = weight_reasons(backbone, dense_prefix=True)
+            if dense_tail:
+                reasons.extend(dense_tail_reasons(backbone.layers[0]))
+        else:
+            reasons = weight_reasons(backbone)
         if dcp.world_size > 1 and (
             dcp.world_size != DCP or dcp.rank_in_group != tp.rank_in_group
         ):
@@ -198,7 +268,7 @@ class SpecializedDecode:
         runner = self.runner = MonoRunner(next(backbone.parameters()).device, m1=m1)
         runner.num_spec = config.q - 1
         runner.interleave = config.interleave
-        runner.first_layer = min(kinds)
+        runner.first_layer = 0 if dense else min(kinds)
         whole = [i for i, kind in kinds.items() if kind == WHOLE]
         runner.kda_prefix = backbone.layers[whole[0]].self_attn.prefix
         if m1:
@@ -228,6 +298,14 @@ class SpecializedDecode:
             }
             for w in config.widths
         }
+        if dense:
+            # Keep layer zero outside 'kinds' so runs start on the first MoE.
+            first = WholeLayer(backbone.layers[0], runner, 8)
+            if dense_tail:
+                first.enable_dense_tail()
+                logger.info("K31_DENSE_TAIL enabled for the first KDA layer")
+            self.kernels[8][0] = first
+            logger.info("K31_DENSE_PREFIX enabled for the first KDA layer")
         self.kda: list[WholeLayer] = [
             k for k in self.kernels[config.widths[0]].values()
             if isinstance(k, WholeLayer)
@@ -262,12 +340,47 @@ class SpecializedDecode:
             k for k in self.kernels[config.widths[0]].values()
             if isinstance(k, FfnLayer)
         ]  # fmt: skip
+        from .tiled import prepare
+
+        prepare(self.kernels, config, runner.dcp, logger)
         builds = {
             b for by in self.kernels.values() for k in by.values() for b in k.builds()
         }
         for build in builds:
             compile_build(build)
+        if dense_tail and tp_agree(
+            os.environ.get("K31_DENSE_PAIR") == "1", tp.cpu_group
+        ):
+            pair_layer = self.kernels[8][0]
+            assert isinstance(pair_layer, WholeLayer)
+            pair_layer.prepare_dense_pair(tp.cpu_group)
         self.runs = install_runs(self, kinds)
+        if 8 in dsa and runner.dcp == 1 and runner.world == 8:
+            from .pull import configure
+            from .runs import configure_joins
+
+            configure(runner, self.kernels[8], tp.cpu_group)
+            configure_joins(
+                runner,
+                self.kernels[8],
+                tp.cpu_group,
+                getattr(backbone, "aux_hidden_state_layers", ()),
+            )
+            if tp_agree(
+                os.getenv("K31_DENSE_LOOKUP") == "1"
+                and os.getenv("K31_EMBED_EPOCH") == "1"
+                and dense_tail,
+                tp.cpu_group,
+            ):
+                from .dense_lookup import configure_lookup
+
+                lookup_layer = self.kernels[8][0]
+                assert isinstance(lookup_layer, WholeLayer)
+                configure_lookup(lookup_layer, backbone.embed_tokens, tp.cpu_group)
+                if lookup_layer.dense_lookup is not None:
+                    from .dense_nf12 import configure as configure_dense_nf12
+
+                    configure_dense_nf12(lookup_layer, tp.cpu_group)
         self.failstop = FailStop(
             runner.health[FAILED : FAILED + 1], runner.rank, tp.world_size, tp.cpu_group
         )
@@ -277,23 +390,23 @@ class SpecializedDecode:
         mla = f"M1 (M1c in K2 at widths {m1c})" if m1c else "M1"
         if not m1 and dsa:
             dk = self.kernels[dsa[0]][ffn[0]]
-            k = dk.key  # type: ignore[union-attr]
-            if k is None:
+            split_key = dk.key  # type: ignore[union-attr]
+            if split_key is None:
                 mla = (
                     f"DSA at DCP{runner.dcp}: the LSE combine in K2 at widths "
                     f"{dsa + wide_dsa}; else vLLM's ops"
                 )
             else:
-                how = "its own launch" if k.standalone else "in K2"
-                how += ", the top-k fold" if k.fold else ""
+                how = "its own launch" if split_key.standalone else "in K2"
+                how += ", the top-k fold" if split_key.fold else ""
                 pre = (
                     "D1a, the indexer's scoring, " if getattr(dk, "pre", False) else ""
                 )
                 if getattr(dk, "front", None) is not None:
                     pre = "dsa_front (the prologue, indexer scoring and top-k), "
                 mla = (
-                    f"{pre}DSA split-K attention ({k.splits} splits, {how}), then "
-                    f"K2, at widths {dsa + wide_dsa}; else vLLM's ops"
+                    f"{pre}DSA split-K attention ({split_key.splits} splits, {how}), "
+                    f"then K2, at widths {dsa + wide_dsa}; else vLLM's ops"
                 )
         elif not m1:
             mla = "vLLM's ops"
@@ -336,17 +449,17 @@ class SpecializedDecode:
             return []
         served = [w for w in widths if width_served(runner, w)]
         if not served:
-            why = (
+            reason = (
                 f"VLLM_KIMI_SD_DSA={mode} serves whole requests of "
                 f"{runner.num_spec + 1} rows whose slices fit the grid, none of "
                 f"the widths {list(widths)}"
             )
             if mode != AUTO:
-                raise ValueError(f"Kimi-K3 specialized decode: {why}")
+                raise ValueError(f"Kimi-K3 specialized decode: {reason}")
             logger.info(
                 "Kimi-K3 specialized decode: the DSA layers run vLLM's attention "
                 "ops (%s)",
-                why,
+                reason,
             )
         return served
 
@@ -430,6 +543,8 @@ class SpecializedDecode:
         """Before every forward, from the model state's ``prepare_attn`` (eager,
         outside any capture; also before a graph replay): writes the descriptor
         tables of the run launches captured since (``runs.RunTables``)."""
+        if getattr(self, "failstop", None) is not None:
+            self.failstop.before_step()
         if self.runs is not None:
             self.runs.tables.flush()
 

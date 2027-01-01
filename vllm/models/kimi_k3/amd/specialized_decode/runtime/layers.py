@@ -34,7 +34,15 @@ from vllm.models.kimi_k3.amd.specialized_decode.runtime.runner import MonoRunner
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.dense_pair import (
+        DensePairBuild,
+    )
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.bf16_pack import PackedInput
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.decode import Step
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.dense_lookup import (
+        DenseLookup,
+    )
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.runs import KdaRun
 
 
 def k2_opt() -> int:
@@ -49,7 +57,7 @@ def k2_opt() -> int:
     bits = int(switch("VLLM_KIMI_SD_K2_OPT_BITS"), 0)
     if bits < 0:
         return k2.K2_OPT
-    sel = k2.K2_OPT_NEW | k2.K2_OPT_MORE
+    sel = k2.K2_OPT_NEW | k2.K2_OPT_MORE | k2.K2_OPT_EXPERIMENTAL
     if bits & ~sel:
         raise ValueError(f"VLLM_KIMI_SD_K2_OPT_BITS={bits}: bits outside {sel}")
     return (k2.K2_OPT & ~k2.K2_OPT_NEW) | bits
@@ -179,6 +187,9 @@ def _k2(
     dsa=None,
     dsa_in=None,
     front=None,
+    defer_final=False,
+    join_key=None,
+    terminal_out=None,
 ):
     """K2 from ``core`` (o_proj's input): ``prefix`` updated in place (written,
     when ``reset``), the MoE output returned. ``m1b_in``: ``mla_post``'s inputs,
@@ -197,7 +208,11 @@ def _k2(
     w_up = m.routed_expert_up_proj.weight
     if not getattr(m.routed_output_transform, "row_sharded", False):
         w_up = w_up.narrow(0, runner.rank * moe.UP_N, moe.UP_N)
-    out = torch.empty_like(prefix)
+    # A regular join hands FINAL to the next layer. Only the terminal
+    # join binds a standalone BF16 delta for the model output.
+    if terminal_out is not None:
+        assert join_key is not None and join_key.terminal
+    out = torch.empty_like(prefix) if join_key is None else terminal_out
     uv_bf16 = m1b_in is not None and m1b_in["w_v_scale"] is None
     key = _k2_key(
         layer,
@@ -209,7 +224,19 @@ def _k2(
         front is None,
         uv_bf16,
     )
-    sel = k2.K2_OPT_NEW | k2.K2_OPT_MORE
+    if dsa_in is not None and "pull_metadata" in dsa_in:
+        from dataclasses import replace
+
+        assert runner.pull is not None and dsa_in["pull_metadata"] is runner.pull.words
+        key = replace(key, dsa_pull=True)
+    if defer_final:
+        from dataclasses import replace
+
+        assert key.tokens == 8 and key.dsa == 2 and key.experts
+        assert k2.k2_sent(key) and key.opt & k2.OPT_SENT_FINAL
+        assert key.opt & k2.OPT_FIN_ONE
+        key = replace(key, reduce=False)
+    sel = k2.K2_OPT_NEW | k2.K2_OPT_MORE | k2.K2_OPT_EXPERIMENTAL
     logger.info_once(
         "Kimi-K3 specialized decode: K2 opt %d (VLLM_KIMI_SD_K2_OPT_BITS: %d of %d)",
         key.opt,
@@ -232,9 +259,7 @@ def _k2(
             if not akr_k1k2.k2_launch(runner, key, **kw):
                 k2.k2_launch(key, **kw)
 
-    launch(
-        key,
-        tl=None if tl is None else tl.record(layer.layer_idx),
+    params = dict(
         core=core,
         w_o=layer.self_attn.o_proj.weight,
         prefix=prefix,
@@ -256,8 +281,18 @@ def _k2(
         out=out,
         layer=128 + layer.layer_idx,
         m1b_in=m1b_in,
-        m1c_in=m1c_in,
         dsa_in=dsa_in,
+    )
+    if join_key is not None:
+        from vllm.models.kimi_k3.amd.specialized_decode.runtime.runs import DsaEntry
+
+        assert defer_final and m1c_in is None and front is None and tl is None
+        return DsaEntry.prepare(join_key, key, params)
+    launch(
+        key,
+        tl=None if tl is None else tl.record(layer.layer_idx),
+        **params,
+        m1c_in=m1c_in,
         front=front,
         **runner.launch_args(),
         **runner.peer_args(),
@@ -272,6 +307,7 @@ def compile_build(key) -> None:
     FlyDSL's compile-only mode returns before the launch."""
     import os
 
+    from vllm.models.kimi_k3.amd.specialized_decode.mono import dense, dense_pair
     from vllm.models.kimi_k3.amd.specialized_decode.mono import layer as k2
     from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import (
         dsa_attn,
@@ -283,6 +319,8 @@ def compile_build(key) -> None:
     )
 
     mod = {
+        dense.DenseBuild: dense,
+        dense_pair.DensePairBuild: dense_pair,
         dsa_attn.DsaAttnBuild: dsa_attn,
         dsa_front.DsaFrontBuild: dsa_front,
         dsa_pre.DsaPreBuild: dsa_pre,
@@ -319,6 +357,70 @@ class _Layer:
 
 
 class WholeLayer(_Layer):
+    dense_tail: tuple[Any, dict[str, torch.Tensor]] | None = None
+
+    paired_dense: tuple["DensePairBuild", torch.Tensor, "PackedInput"] | None = None
+
+    dense_head: "KdaRun | None" = None
+    dense_lookup: "DenseLookup | None" = None
+
+    def prepare_dense_pair(self, cpu_group) -> None:
+        """Agree before capture. Every rank can still run the two launches."""
+        from vllm.models.kimi_k3.amd.specialized_decode.mono import dense_pair
+        from vllm.models.kimi_k3.amd.specialized_decode.runtime.bf16_pack import (
+            PackedInput,
+        )
+        from vllm.models.kimi_k3.amd.specialized_decode.runtime.peer import tp_agree
+
+        assert self.first and self.dense_tail is not None
+        key = dense_pair.option(self._k1_key(8, 10, False), self.dense_tail[0])
+        if not tp_agree(key is not None, cpu_group):
+            logger.info("K31_DENSE_PAIR unavailable for this KDA layout")
+            return
+        assert key is not None
+        ready = None
+        try:
+            packed = PackedInput.prepare(self.input_weight())
+            compile_build(key)
+            arena = torch.zeros(
+                dense_pair.work_bytes(key),
+                dtype=torch.uint8,
+                device=self.runner.scratch.device,
+            )
+            ready = key, arena, packed
+        except Exception as exc:
+            logger.warning("K31_DENSE_PAIR setup failed (%s)", exc)
+        if tp_agree(ready is not None, cpu_group):
+            assert ready is not None
+            self.paired_dense = ready
+            logger.info("K31_DENSE_PAIR enabled on layer zero")
+
+    def enable_dense_tail(self) -> None:
+        """Keep the ordinary dense parameters for prefill and fallback."""
+        from vllm.models.kimi_k3.amd.specialized_decode.mono.dense import DenseBuild
+        from vllm.models.kimi_k3.amd.specialized_decode.runtime.tiled import pack
+
+        layer = self.layer
+        assert layer.layer_idx == 0 and self.width == 8
+        key = DenseBuild(
+            eps=layer.mlp_res_norm.variance_epsilon,
+            out_eps=layer.post_attention_layernorm.variance_epsilon,
+        )
+        self.dense_tail = (
+            key,
+            {
+                "w_o": layer.self_attn.o_proj.weight,
+                "ares_nw": layer.mlp_res_norm.weight,
+                "ares_qk": layer.mlp_res_proj.weight.view(-1),
+                "in_nw": layer.post_attention_layernorm.weight,
+                "w_gu": pack(layer.mlp.gate_up_proj.weight),
+                "w_down": pack(layer.mlp.down_proj.weight),
+            },
+        )
+
+    def input_weight(self):
+        return self.layer.self_attn.in_proj_qkvgfab.weight
+
     def _k1_key(self, qlen: int, state_len: int, delta: bool):
         from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import kda
 
@@ -345,6 +447,9 @@ class WholeLayer(_Layer):
         from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import kda
 
         q = self.runner.num_spec + 1
+        if self.layer.layer_idx == 0:
+            k1 = self._k1_key(q, kda.CONV_W - 1 + self.runner.num_spec, False)
+            return [k1] if self.dense_tail is None else [k1, self.dense_tail[0]]
         # the conv state keeps CONV_W - 1 + num_spec entries; a layer after
         # another always has a pending delta
         k1 = self._k1_key(q, kda.CONV_W - 1 + self.runner.num_spec, True)
@@ -364,15 +469,60 @@ class WholeLayer(_Layer):
         layer, runner = self.layer, self.runner
         attn = layer.self_attn
         m: Any = step.attn_metadata[attn.prefix]
-        if self.first:
+        if self.first and not step.epoch_started:
             runner.step_begin()
         conv_state, rstate = self.caches()
         s = prefix_sum.size(0)
         # ReplaySSM keeps one state slot a request for the whole window
         qlen = runner.num_spec + 1
         key = self._k1_key(qlen, conv_state.size(-1), prefix_delta is not None)
+        if self.paired_dense is not None and self.dense_tail is not None:
+            from vllm.models.kimi_k3.amd.specialized_decode.mono import dense_pair
+
+            pair, arena, packed = self.paired_dense
+            tail, weights = self.dense_tail
+            if prefix_sum.is_contiguous() and dense_pair.option(key, tail) == pair:
+                prefix = torch.empty_like(prefix_sum)
+                out = torch.empty_like(prefix)
+                params = dict(
+                    key=pair,
+                    runner=runner,
+                    arena=arena,
+                    prefix=prefix_sum,
+                    blocks=block_residual,
+                    weights=weights,
+                    tail_prefix=prefix,
+                    tail_out=out,
+                    in_nw=layer.input_layernorm.weight,
+                    w_in=packed.for_weight(self.input_weight()),
+                    w_fb=attn.f_b_proj.weight,
+                    conv_w=attn.conv1d.weight.view(kda.QKV, 4),
+                    conv_state=conv_state,
+                    a_log=attn.A_log,
+                    dt_bias=attn.dt_bias,
+                    on_w=attn.o_norm.weight,
+                    rstate=rstate,
+                    st_idx=m.spec_state_indices_tensor,
+                    num_acc=m.num_accepted_tokens,
+                )
+                if self.dense_head is not None and self.dense_head.takes_dense(step):
+                    from .runs import DenseEntry
+
+                    panel = None
+                    if self.dense_lookup is not None and step.dense_panel is not None:
+                        hidden, candidate = step.dense_panel
+                        if hidden is prefix_sum:
+                            panel = candidate
+                    entry = DenseEntry(self.dense_head, params, panel)
+                    return prefix, block_residual, entry
+                dense_pair.launch(**params)
+                return prefix, block_residual, out
         core = None
-        if getattr(runner, "akr_k1", None) is not None and not key.ring:
+        if (
+            layer.layer_idx != 0
+            and getattr(runner, "akr_k1", None) is not None
+            and not key.ring
+        ):
             # amd_kernels K1 (VLLM_KIMI_AKR_K1=1); None: the stock launch below
             # (its qlen is the state indices' width: one slot under the ring)
             core = akr_k1k2.k1_launch(
@@ -411,7 +561,7 @@ class WholeLayer(_Layer):
                 ares_nw=layer.self_attention_res_norm.weight,
                 ares_qk=layer.self_attention_res_proj.weight.view(kda.HIDDEN),
                 in_nw=layer.input_layernorm.weight,
-                w_in=attn.in_proj_qkvgfab.weight,
+                w_in=self.input_weight(),
                 w_fb=attn.f_b_proj.weight,
                 conv_w=attn.conv1d.weight.view(kda.QKV, 4),
                 conv_state=conv_state,
@@ -426,6 +576,31 @@ class WholeLayer(_Layer):
                 ring=attn.replayssm_ring if key.ring else None,
                 **runner.launch_args(),
             )
+        if self.dense_tail is not None:
+            from vllm.models.kimi_k3.amd.specialized_decode.mono import dense
+
+            build, weights = self.dense_tail
+            prefix = torch.empty_like(prefix_sum)
+            out = torch.empty_like(prefix)
+            dense.launch(build, runner, core, block_residual, weights, prefix, out)
+            return prefix, block_residual, out
+        if layer.layer_idx == 0:
+            from vllm.models.kimi_k3.amd.linear import _apply_attn_res
+
+            # Same dense tail and reduction order as forward_attn_residual.
+            # K1 has written the original embedding to block 0. The reduced
+            # attention output starts the next prefix, with no pending delta.
+            prefix_sum = attn.o_proj(core)[0]
+            hidden = _apply_attn_res(
+                prefix_sum,
+                block_residual,
+                layer.mlp_res_proj,
+                layer.mlp_res_norm,
+                1,
+                output_norm=layer.post_attention_layernorm,
+                quant_key=layer.mlp.get_input_quant_key(),
+            )
+            return prefix_sum, block_residual, layer.mlp(hidden)
         if layer.is_block_write_layer:
             # the prefix restarts at the attention's output
             prefix_sum = torch.empty_like(prefix_sum)

@@ -328,6 +328,7 @@ class LLAllGather:
         )
 
         self.tp, self.rank = tp, rank
+        self.context_tiles: LLAllGather | None = None
         self.region = AG_CH * AG_MAX_PROGS
         self.peers = PeerBuffer(2 * tp * self.region * 8, cpu_group, rank, tp, device)
         self.peers.bytes.zero_()
@@ -340,6 +341,18 @@ class LLAllGather:
         """``x`` [..., C] -> [..., tp * C] (rank order), or None when it does
         not take it (a decision on the shape and dtype only: every rank makes
         the same one)."""
+        # Either rank may fall back locally. Keep the same physical
+        # packet layout when the side path needs a staging buffer.
+        if (
+            self.context_tiles is not None
+            and x.shape == (8, 896)
+            and x.dtype == torch.bfloat16
+        ):
+            from vllm.models.kimi_k3.amd.specialized_decode.levers import (
+                context_publish,
+            )
+
+            return context_publish.stage(self.context_tiles, x)
         row_bytes = x.shape[-1] * x.element_size()
         if x.numel() == 0 or row_bytes % 4:
             return None
@@ -400,7 +413,14 @@ def setup_side_ag(device: torch.device) -> None:
         from vllm.distributed import get_tp_group
 
         tp = get_tp_group()
-        _SIDE_AG = LLAllGather(device, tp.cpu_group, tp.rank_in_group, tp.world_size)
+        side = LLAllGather(device, tp.cpu_group, tp.rank_in_group, tp.world_size)
+        if tp.world_size == 8:
+            from vllm.models.kimi_k3.amd.specialized_decode.levers import (
+                context_publish,
+            )
+
+            context_publish.configure(side, device, tp.cpu_group)
+        _SIDE_AG = side
 
 
 def get_side_ag() -> LLAllGather | None:

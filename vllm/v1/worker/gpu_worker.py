@@ -1158,6 +1158,14 @@ class Worker(WorkerBase):
         # (model weights, KV caches, CUDA graphs) during inference.
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
+        if os.getenv("K31_GC_OFF", "0") == "1":
+            # No automatic collections in the worker after warmup (reference
+            # counting still frees most objects), to avoid collection pauses
+            # during decode.
+            import gc
+
+            gc.disable()
+            logger.info("K31_GC_OFF: automatic garbage collection disabled")
 
         # Warmup / first-compile is done — activate the `VLLM_GPU_SYNC_CHECK`
         # gate so subsequent `execute_model` / `sample_tokens` calls enforce it.

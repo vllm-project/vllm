@@ -38,6 +38,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.attention.kda import (
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.debug import stamp
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
+    CM_NT,
     bf2_f32,
     bf16_pair,
     bf16_round,
@@ -181,6 +182,77 @@ def o_loads(c, rg, live=None):
     return out
 
 
+# ---------------------------------------------------------------- NF12 O
+# K31_NF12_O (runtime/nf12moe.NF12O, kind "o"): payload [task 448][chunk 12]
+# [plane z/lo/hi][lane][4] int32, then side [task][128] int32 (width 2: lane l
+# holds side dwords 2 l, 2 l + 1; escape entries 0 .. 30, db at dword 124 =
+# lane 62 component 0). The decoded operands equal ``o_loads``' exactly.
+O_NF12_WIDTH = 2
+O_NF12_PAYLOAD = OTASKS * OKCH * 768  # dwords
+O_NF12_DWORDS = O_NF12_PAYLOAD + OTASKS * 64 * O_NF12_WIDTH
+# NF13 (nf_o = 2, kind "o13"): 832-dword chunks, plane e last
+O_NF13_PAYLOAD = OTASKS * OKCH * 832
+O_NF13_DWORDS = O_NF13_PAYLOAD + OTASKS * 64 * O_NF12_WIDTH
+
+
+def o_nf12_loads(c, rg, live=None, wide=False):
+    """``o_loads`` on the NF12 copy: (per chunk [z, lo, hi], side) of
+    task rg, this wave's chunks wave, wave + 8 (< 12). The side block is
+    issued first. A chunk past 11 or a task off ``live`` reads past the
+    buffer's end: zeros, no memory request. ``wide``: NF13, each
+    chunk's list gains the offset-bit-3 dword e (832-dword chunks)."""
+    lane, wave = c["lane"], c["wave"]
+    payload = O_NF13_PAYLOAD if wide else O_NF12_PAYLOAD
+    dwords = O_NF13_DWORDS if wide else O_NF12_DWORDS
+    chunk = 832 if wide else 768
+    r_w = rsrc(c["args"]["w_o"], dwords * 4)
+    oob = dwords
+    at = payload + rg * (64 * O_NF12_WIDTH) + lane * O_NF12_WIDTH
+    if live is not None:
+        at = live.select(at, oob)
+    side = fx.Vector(bo.buffer_load(r_w, at, vec_width=O_NF12_WIDTH, dtype=T.i32))
+    planes = []
+    for i in range(2):
+        ch = fx.min(wave + WAVES * i, OKCH - 1)
+        head = (rg * OKCH + ch) * chunk
+        base = head + lane * 4
+        if i == 1:
+            base = (wave + WAVES < OKCH).select(base, oob)
+        if live is not None:
+            base = live.select(base, oob)
+        row = [
+            fx.Vector(
+                bo.buffer_load(
+                    r_w,
+                    base + p * 256,
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=CM_NT,
+                )
+            )
+            for p in range(3)
+        ]
+        if wide:
+            eat = head + 768 + lane
+            if i == 1:
+                eat = (wave + WAVES < OKCH).select(eat, oob)
+            if live is not None:
+                eat = live.select(eat, oob)
+            row.append(
+                fx.Int32(
+                    bo.buffer_load(
+                        r_w,
+                        eat,
+                        vec_width=1,
+                        dtype=T.i32,
+                        cache_modifier=CM_NT,
+                    )
+                )
+            )
+        planes.append(row)
+    return planes, side
+
+
 @traced
 def load_core(c, t0, n, cm=0):
     """Core rows t0 .. t0 + n (of S x 1536 bf16) -> LDS, rows padded; ``cm``
@@ -223,7 +295,9 @@ def stage_o(c, rg, ops, t0, n):
         for q in range_constexpr(4):
             xb = fx.Vector(
                 fx.ptr_load(
-                    c["xl"] + (t * row + k + 32 * q) // 2,
+                    c["xl"] + (((k // 16) + 2 * q) * 64 + t * 8 + (k % 16) // 2)
+                    if const_expr(c.get("ct_panel", False))
+                    else c["xl"] + (t * row + k + 32 * q) // 2,
                     result_type=fx.Vector.make_type(4, fx.Int32),
                 )
             )
@@ -449,6 +523,9 @@ def stage_slice_pre(c, task, ld):
     bw, rs = c.get("bw"), c.get("reset_rt")
     assert bw is None or (c["vals_all"] and nb >= 2 and not c.get("reset", False))
     assert rs is None or not c.get("reset", False)
+    # A joined first KDA consumes FINAL from peers. Its otherwise
+    # unused delta field points at the auxiliary hidden-state output.
+    snapshot = c.get("snapshot")
     c0 = task * COLS
     n = s * ns * QC
     w = _f4(ld["w"])
@@ -477,7 +554,19 @@ def stage_slice_pre(c, task, ld):
                 pre = [(rs != 0).select(dl[j], pre[j]) for j in range(4)]
         if live & is_pre:
             bo.buffer_store(bf4_words(pre), rsrc(a["prefix"]), (t * HIDDEN + col) // 2)
-        if const_expr(bw is not None):  # noqa: SIM102 (traced: `and` does not combine traced values)
+        if const_expr(snapshot is not None):  # noqa: SIM102
+            if live & is_pre & snapshot:
+                bo.buffer_store(
+                    bf4_words(pre), rsrc(a["delta"]), (t * HIDDEN + col) // 2
+                )
+        if const_expr(c.get("packed5") is not None):  # noqa: SIM102
+            if live & is_pre:
+                bo.buffer_store(
+                    bf4_words(pre),
+                    rsrc(c["packed5"]),
+                    ((5 * t + 4) * HIDDEN + col) // 2,
+                )
+        if const_expr(bw is not None and not c.get("skip_block", False)):  # noqa: SIM102 (traced: `and` does not combine traced values)
             if live & is_pre & (bw != 0):
                 bo.buffer_store(
                     bf4_words(pre),

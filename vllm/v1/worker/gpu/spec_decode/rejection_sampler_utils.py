@@ -1060,6 +1060,9 @@ def _insert_resampled_kernel(
     # [max_num_reqs]
     temp_ptr,
     PADDED_RESAMPLE_NUM_BLOCKS: tl.constexpr,
+    seq_lens_ptr=None,
+    prefill_len_ptr=None,
+    num_rejected_ptr=None,
 ):
     req_idx = tl.program_id(0)
     num_sampled = tl.load(num_sampled_ptr + req_idx)
@@ -1068,8 +1071,18 @@ def _insert_resampled_kernel(
     resample_token_idx = start_idx + num_sampled
     req_state_idx = tl.load(expanded_idx_mapping_ptr + resample_token_idx)
 
-    # Increment the number of sampled tokens.
-    tl.store(num_sampled_ptr + req_idx, num_sampled + 1)
+    if num_rejected_ptr is None:
+        tl.store(num_sampled_ptr + req_idx, num_sampled + 1)
+    else:
+        # The full verification chunk owns the final counts. Publish both
+        # before the greedy return. Keep the original token slot for insertion.
+        seq_len = tl.load(seq_lens_ptr + req_idx)
+        prefill_len = tl.load(prefill_len_ptr + req_state_idx)
+        chunked = seq_len < prefill_len
+        accepted = tl.where(chunked, 0, num_sampled + 1)
+        rejected = tl.where(chunked, 0, end_idx - start_idx - accepted)
+        tl.store(num_sampled_ptr + req_idx, accepted)
+        tl.store(num_rejected_ptr + req_idx, rejected)
 
     temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
     is_bonus = resample_token_idx == end_idx - 1
@@ -1106,6 +1119,9 @@ def _insert_resampled_kernel(
     )
 
 
+RESAMPLE_BLOCK_SIZE = 1024
+
+
 def rejection_sample(
     # [num_logits, V]
     target_logits: torch.Tensor,
@@ -1138,6 +1154,9 @@ def rejection_sample(
     fly_window_size: int = 0,
     fly_entropy_threshold: float = 0.3,
     fly_entropy_top_k: int = 3,
+    # Optional whole-chunk counts. Only valid without later token overrides.
+    # (seq_lens, prefill_len, num_rejected_out)
+    count_metadata: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert target_logits.ndim == 2 and target_logits.stride(-1) == 1
     draft_logits = None
@@ -1378,7 +1397,6 @@ def rejection_sample(
     )
 
     # Resample the rejected/bonus tokens.
-    RESAMPLE_BLOCK_SIZE = 1024
     resample_num_blocks = triton.cdiv(vocab_size, RESAMPLE_BLOCK_SIZE)
     padded_resample_num_blocks = triton.next_power_of_2(resample_num_blocks)
     resampled_local_argmax = target_logits.new_empty(
@@ -1427,6 +1445,7 @@ def rejection_sample(
     )
 
     # Insert the resampled tokens into the output sampled.
+    seq_lens, prefill_len, num_rejected = count_metadata or (None, None, None)
     _insert_resampled_kernel[(num_reqs,)](
         sampled,
         sampled.stride(0),
@@ -1440,5 +1459,8 @@ def rejection_sample(
         expanded_idx_mapping,
         temperature,
         PADDED_RESAMPLE_NUM_BLOCKS=padded_resample_num_blocks,
+        seq_lens_ptr=seq_lens,
+        prefill_len_ptr=prefill_len,
+        num_rejected_ptr=num_rejected,
     )
     return sampled, num_sampled

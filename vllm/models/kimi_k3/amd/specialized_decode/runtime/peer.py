@@ -105,8 +105,13 @@ def tp_agree(ok: bool, group) -> bool:
     """True when every rank of ``group`` passed ``ok`` true. Every rank must call
     it at the same point; ``group`` is a CPU (gloo) process group, or None for a
     single rank."""
+    return bool(tp_min(int(ok), group))
+
+
+def tp_min(level: int, group) -> int:
+    """Highest common level for nested TP capabilities in one agreement."""
     if group is None:
-        return ok
-    flag = torch.tensor([int(ok)], dtype=torch.int32)
+        return level
+    flag = torch.tensor([level], dtype=torch.int32)
     dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=group)
-    return bool(flag.item())
+    return int(flag.item())

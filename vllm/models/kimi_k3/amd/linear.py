@@ -273,6 +273,7 @@ def _apply_attn_res(
     output_norm: RMSNorm | None = None,
     block_write_idx: int = -1,
     quant_key: QuantKey | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor | QuantizedActivation:
     fuse_quant = quant_key == kFp8DynamicTokenSym and not envs.VLLM_BATCH_INVARIANT
     result = attn_res(
@@ -289,6 +290,7 @@ def _apply_attn_res(
         quant_dtype=cast(torch.dtype, kFp8DynamicTokenSym.dtype)
         if fuse_quant
         else None,
+        out=out,
     )
     if fuse_quant:
         assert isinstance(result, tuple)
@@ -429,7 +431,7 @@ class KimiMoE(nn.Module):
 
         if self.num_shared_experts is not None:
             shared_intermediate_size = moe_intermediate_size * self.num_shared_experts
-            self.shared_experts = KimiMLP(
+            self.shared_experts: KimiMLP | None = KimiMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=shared_intermediate_size,
                 hidden_act=config.hidden_act,
@@ -1196,6 +1198,8 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
+            elif step is not None and input_ids is not None:
+                hidden_states, step = step.embed(self, input_ids)
             else:
                 hidden_states = self.embed_input_ids(input_ids)
             residual = None
@@ -1234,6 +1238,16 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                 return hidden_states, aux_hidden_states
             return hidden_states
 
+        outputs = None
+        if step is not None:
+            from vllm.models.kimi_k3.amd.specialized_decode.levers.runner import (
+                target_output_buffers,
+            )
+
+            outputs = target_output_buffers(
+                hidden_states, len(self.aux_hidden_state_layers)
+            )
+
         attn_res_block_num = cdiv(self.end_layer, self.config.attn_res_block_size)
         block_residual = hidden_states.new_empty(
             hidden_states.size(0), attn_res_block_num, hidden_states.size(1)
@@ -1270,12 +1284,46 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                 )
                 partial = layer._akr_mlp_deferred
             if (layer_idx + 1) in self.aux_hidden_state_layers:
+                delta = akr_attnres.reduce(prefix_delta) if partial else prefix_delta
+                if kernel is not None and not isinstance(delta, torch.Tensor):
+                    # Reserve this snapshot now. The adjacent KDA run writes
+                    # the rounded prefix as it consumes the pending FINAL.
+                    aux = (
+                        torch.empty_like(hidden_states)
+                        if outputs is None
+                        else outputs[1][len(aux_hidden_states)]
+                    )
+                    if layer_idx == 91 and hasattr(delta, "with_context"):
+                        prefix_delta = delta.with_context(
+                            self, step, outputs, hidden_states, aux, aux_hidden_states
+                        )
+                    else:
+                        prefix_delta = delta.with_snapshot(hidden_states, aux)
+                elif outputs is None:
+                    aux = hidden_states + delta
+                else:
+                    # This prefix is a snapshot, never a residual input.
+                    from vllm.models.kimi_k3.amd.specialized_decode.levers import (
+                        context_cat,
+                    )
+
+                    aux = outputs[1][len(aux_hidden_states)]
+                    if (
+                        layer_idx != 91
+                        or kernel is None
+                        or not context_cat.pack_snapshot(
+                            self,
+                            step,
+                            outputs,
+                            hidden_states,
+                            delta,
+                            residual,
+                            aux_hidden_states,
+                        )
+                    ):
+                        torch.add(hidden_states, delta, out=aux)
                 self._maybe_add_hidden_state(
-                    aux_hidden_states,
-                    layer_idx + 1,
-                    hidden_states
-                    + (akr_attnres.reduce(prefix_delta) if partial else prefix_delta),
-                    residual,
+                    aux_hidden_states, layer_idx + 1, aux, residual
                 )
 
         last_deferred = partial
@@ -1315,7 +1363,27 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
                 attn_res_block_num,
             )
         else:
-            hidden_states = _apply_attn_res(*final_args, delta=prefix_delta)
+            out = outputs[0] if outputs is not None else None
+            fused = None
+            if step is not None:
+                from vllm.models.kimi_k3.amd.specialized_decode.levers import (
+                    context_cat,
+                )
+
+                fused = context_cat.finish(
+                    hidden_states,
+                    prefix_delta,
+                    residual,
+                    self.output_attn_res_norm.weight,
+                    self.output_attn_res_proj.weight.squeeze(0),
+                    out,
+                    aux_hidden_states,
+                    attn_res_block_num,
+                    self.output_attn_res_norm.variance_epsilon,
+                )
+            if fused is None:
+                fused = _apply_attn_res(*final_args, delta=prefix_delta, out=out)
+            hidden_states = fused
         # NOTE: the final norm is applied in compute_logits instead of here
         # (unless akr_final.applied).
         if aux_hidden_states:
@@ -1702,6 +1770,10 @@ class KimiLinearForCausalLM(
     ) -> torch.Tensor | None:
         # The model's final norm is applied here, not at the end of forward.
         self.after_specialized_decode_step()
+        return self._project_target_logits(hidden_states)
+
+    def _project_target_logits(self, hidden_states: torch.Tensor):
+        """The GPU work of compute_logits, without the per-step host hook."""
         if not akr_final.applied(self.model):
             hidden_states = self.model.norm(hidden_states, None)
         logits = akr_target.compute_logits(self, hidden_states)

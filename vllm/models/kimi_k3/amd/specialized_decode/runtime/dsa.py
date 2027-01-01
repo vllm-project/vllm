@@ -43,12 +43,17 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.logger import init_logger
+from vllm.models.kimi_k3.amd.specialized_decode.runtime.final import FinalPending
 from vllm.models.kimi_k3.amd.specialized_decode.runtime.layers import (
     MlaOpsLayer,
     _k2,
     _k2_key,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.runtime.runner import MonoRunner
+from vllm.models.kimi_k3.amd.specialized_decode.runtime.runs import (
+    PendingExit,
+    PendingFinal,
+)
 
 if TYPE_CHECKING:
     from vllm.models.kimi_k3.amd.specialized_decode.runtime.decode import Step
@@ -133,7 +138,7 @@ def dsa_reasons(runner: MonoRunner, layer) -> list[str]:
         return ["VLLM_KIMI_SD_DSA=off"]
     w = getattr(layer.self_attn, "mla_attn", None)
     a = getattr(w, "mla_attn", None)
-    if a is None or w.indexer is None or not w.is_sparse:
+    if w is None or a is None or w.indexer is None or not w.is_sparse:
         return ["a layer without DSA's sparse MLA"]
     shapes = layer_shapes(layer)
     dcp = runner.dcp > 1
@@ -641,6 +646,81 @@ def prologue_reasons(layer, kv_cache=None) -> list[str]:
     return dsa_pre.check_inputs(kv_cache=kv_cache, **t)
 
 
+def _score_enabled(layer) -> bool:
+    """Only the narrow, tiled K3.1 path with one folded consumer per TP rank."""
+    import os
+
+    if os.getenv("K31_DSA_PRE_SCORE") != "1" or layer.tiled_pre is None:
+        return False
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.pull import supports
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime.tiled import DSA_PROJECTIONS
+
+    return (
+        pre_opt() == 253
+        and supports(layer, layer.runner)
+        and all(k in layer.tiled_pre for k in DSA_PROJECTIONS)
+    )
+
+
+def _score_row(ind, md, device):
+    """One full causal row per rank, matching the sharded indexer's decode tile."""
+    from vllm.distributed import get_tp_group
+    from vllm.models.kimi_k3.amd.dsa import _SHARD_INDEXER
+    from vllm.models.kimi_k3.amd.ops.fp4_indexer import decode_tile_size
+
+    dec = md.decode
+    table = md.block_table
+    if (
+        not _SHARD_INDEXER
+        or ind.dcp_scores is not None
+        or md.num_prefills
+        or not md.num_decodes
+        or md.num_decode_tokens != 8
+        or dec is None
+        or dec.requires_padding
+        or dec.query_start_loc is None
+        or dec.query_start_loc.numel() != 2
+        or dec.seq_lens.numel() != 8
+        or dec.seq_lens.dtype != torch.int32
+        or dec.seq_lens.device != device
+        or not dec.seq_lens.is_contiguous()
+        or table is None
+        or table.dtype != torch.int32
+        or table.device != device
+        or table.ndim != 2
+        or table.size(0) < 1
+        or table.size(1) not in (16384, 16400)
+        or table.stride(1) != 1
+    ):
+        return None
+    pitch = table.shape[1] * 64
+    if (
+        decode_tile_size(
+            ind.max_model_len,
+            pitch,
+            ind.topk_indices_buffer.shape[1],
+            ind.index_num_heads,
+        )
+        < 8
+    ):
+        return None
+    group = get_tp_group()
+    if group.world_size != 8:
+        return None
+    rank = group.rank_in_group
+    ends = dec.seq_lens.view(-1)
+    return (
+        group,
+        ends,
+        dict(
+            score_logits=torch.empty((1, pitch), dtype=torch.float32, device=device),
+            score_table=table[:1],
+            score_end=ends[rank : rank + 1],
+            score_row=rank,
+        ),
+    )
+
+
 def indexer_tail(w, iq, ik, iv, prep=None) -> None:
     """``KimiK3DSAIndexer.forward`` past its projections (D1a's ``iq``, ``ik``,
     ``iv``): ``kimi_fp4_indexer`` (the key store, scoring, top-k). ``prep``:
@@ -965,21 +1045,25 @@ class DsaM1Layer(MlaOpsLayer):
     ``dsa_attn``'s slices, then K2 (the slices merged, W_UV and the gate in its
     M1b, then o_proj and the MoE)."""
 
+    final_join = None
+    terminal_join = None
+
     def __init__(self, layer, runner: MonoRunner, width: int):
         super().__init__(layer, runner, width)
         self.wrapper = layer.self_attn.mla_attn
         self.q = runner.num_spec + 1
+        self.next_run = None
+        self.next_snapshot = False
         dcp = runner.dcp > 1
         # DCP8: vLLM's sparse attention on the rank's shard (no attention build)
         self.key = None if dcp else dsa_key(runner, width)
         self._w_v: torch.Tensor | None = None
+        self.tiled_pre: dict[str, torch.Tensor] | None = None
         # D1a's layouts fit the runner's scratch up to dsa_pre.max_build's rows;
         # wider (wide) steps run the front or vLLM's prologue, or D1a a chunk of
         # rows a launch (`pre_chunked`)
         rows = pre_rows()
-        self.pre = (
-            prologue_on() and not dcp and (width <= rows or self.pre_chunked())
-        )
+        self.pre = prologue_on() and not dcp and (width <= rows or self.pre_chunked())
         # (first row, rows, mailbox slot) of each D1a launch
         self.chunks = [(0, width, layer.layer_idx)]
         if self.pre and width > rows:
@@ -995,6 +1079,8 @@ class DsaM1Layer(MlaOpsLayer):
                     "not support: " + "; ".join(why)
                 )
         self.idx = self.pre and indexer_prep_on(self.wrapper)
+        self.score_ctas = 0
+        self.pair_iq = False
         if self.pre:
             logger.info_once(
                 "Kimi-K3 specialized decode: D1a runs the MXFP4 indexer prep: %s",
@@ -1089,7 +1175,7 @@ class DsaM1Layer(MlaOpsLayer):
         """D1a a chunk of rows a launch past its rows."""
         return False
 
-    def _pre_key(self, delta: bool, tokens: int | None = None):
+    def _pre_key(self, delta: bool, tokens: int | None = None, *, score=False):
         from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import dsa_pre
 
         layer, w = self.layer, self.wrapper
@@ -1109,6 +1195,9 @@ class DsaM1Layer(MlaOpsLayer):
                 else 1.0
             ),
             opt=pre_opt(),
+            tiled=self.tiled_pre is not None,
+            score_ctas=self.score_ctas if score else 0,
+            pair_iq=score and self.pair_iq,
         )
 
     def builds(self) -> list:
@@ -1120,6 +1209,14 @@ class DsaM1Layer(MlaOpsLayer):
             out = [*(self.front.key(d) for d in (True, False)), *out]
         # a layer after another always has a pending delta
         pre = [self._pre_key(True, n) for n in sorted({n for _, n, _ in self.chunks})]
+        # The tiled views were prepared after layer construction. Freeze
+        # this choice together with both the regular and fused prebuilds.
+        if _score_enabled(self):
+            import os
+
+            self.score_ctas = 256
+            self.pair_iq = os.getenv("K31_DSA_PAIR_IQ") == "1"
+            pre.append(self._pre_key(True, score=True))
         return [*pre, *out] if self.pre else out
 
     def w_v(self) -> torch.Tensor:
@@ -1150,9 +1247,16 @@ class DsaM1Layer(MlaOpsLayer):
             or md.num_actual_tokens != s
         ):
             # not a pure step of whole requests the kernels serve
+            if isinstance(prefix_delta, (PendingExit, FinalPending)):
+                prefix_delta = prefix_delta.materialize()
             return self.unserved(
                 step, positions, prefix_sum, block_residual, prefix_delta
             )
+        if (
+            isinstance(prefix_delta, (PendingExit, FinalPending))
+            and prefix_delta.consumer is not self
+        ):
+            raise RuntimeError("Kimi DSA projection consumed out of order")
         if self.first:
             runner.step_begin()
         sd_q = prefix_sum.new_empty(s, dsa_attn.NH, dsa_attn.ENTRY)
@@ -1160,6 +1264,7 @@ class DsaM1Layer(MlaOpsLayer):
         hidden_states = None
         im = None
         q_all = sg_scores = None
+        pull = None
         if self.front is not None:
             im = step.attn_metadata.get(w.indexer.k_cache.prefix)
             why = self.front.step_reasons(w.indexer, im, kv_cache, s)
@@ -1177,6 +1282,20 @@ class DsaM1Layer(MlaOpsLayer):
                 layer, runner, prefix_sum, block_residual, prefix_delta,
                 sd_q, gate, kv_cache, slots, im,
             )  # fmt: skip
+        elif (
+            self.pre
+            and s == self.width == self.q == 8
+            and runner.pull is not None
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            from .pull import capture
+
+            with capture(runner.pull, a.impl.topk_indices_buffer) as call:
+                self.launch_pre(prefix_sum, block_residual, prefix_delta, sd_q, gate,
+                                md, kv_cache, slots, call)  # fmt: skip
+            if call.published or call.pending is not None:
+                pull = call
+                logger.info_once("TP8 folded K2 reads tagged top-k rows from peers")
         elif self.pre:
             self.launch_pre(prefix_sum, block_residual, prefix_delta, sd_q, gate,
                             md, kv_cache, slots)  # fmt: skip
@@ -1201,6 +1320,10 @@ class DsaM1Layer(MlaOpsLayer):
             else:
                 idx = None if self.key.fold else convert_indices(a, md, kv_cache, s)
                 dsa_in, po, pl = dsa_inputs(w, self.key, sd_q, kv_cache, md, idx)
+                if pull is not None:
+                    dsa_in["pull_metadata"] = pull.state.words
+                    if pull.pending is not None:
+                        dsa_in["pending_pull"] = pull
                 if self.key.standalone:
                     dsa_attn.dsa_attn_launch(self.key, part_o=po, part_lse=pl, **dsa_in)
                     dsa_in = None
@@ -1217,6 +1340,8 @@ class DsaM1Layer(MlaOpsLayer):
             w_v_scale=None,
             gate=gate,
         )
+        if self.next_run is not None:
+            assert step.kernels.get(layer.layer_idx + 1) is self.next_run
         out = self.post(core, prefix_sum, block_residual, m1b_in, dsa_in)
         if (
             verify_on()
@@ -1232,10 +1357,46 @@ class DsaM1Layer(MlaOpsLayer):
 
     def post(self, core, prefix_sum, block_residual, m1b_in, dsa_in):
         """K2 from the prologue's query and top-k: the MoE output."""
-        return _k2(
+        pending = None
+        if self.next_run is not None:
+            edge = PendingFinal(self.layer.layer_idx, self.next_run)
+            if self.next_run.step_reason(prefix_sum, edge) is None:
+                pending = edge
+        key = pending.consumer.join_key if pending is not None else None
+        # An ordinary publisher (e.g. split scoring) has already advanced
+        # the generation. Never run an inline selector on that row.
+        call = dsa_in.pop("pending_pull", None) if dsa_in is not None else None
+        if call is not None and self.terminal_join is not None and not verify_on():
+            return self.terminal_join.launch(
+                self, call, core, prefix_sum, block_residual, m1b_in, dsa_in
+            )
+        if call is not None and self.final_join is not None and not verify_on():
+            return FinalPending(
+                self, call, core, prefix_sum, block_residual, m1b_in, dsa_in
+            )
+        # Pull may be active only for captured steps. Preserve the separate
+        # handoff for a different interface and for core verification.
+        if key is not None and (
+            dsa_in is None
+            or ("pull_metadata" in dsa_in) != (key.join == 2)
+            or bool(key.inline_top) != (call is not None)
+            or verify_on()
+        ):
+            key = None
+        if call is not None:
+            call.finish(dsa_in, inline=key is not None)
+        # At a capture boundary a plain handoff cannot supply the snapshot.
+        # Materialize the delta for the original add if the join is inactive.
+        if key is None and self.next_snapshot:
+            pending = None
+        out = _k2(
             self.layer, self.runner, core, prefix_sum, block_residual,
             m1b_in=m1b_in, dsa=self.key, dsa_in=dsa_in,
+            defer_final=pending is not None, join_key=key,
         )  # fmt: skip
+        if pending is not None and key is not None:
+            return pending._replace(entry=out)
+        return pending if pending is not None else out
 
     def unserved(self, step, positions, prefix_sum, block_residual, prefix_delta):
         """A step the DSA path does not serve: vLLM's attention ops, then K2."""
@@ -1243,7 +1404,9 @@ class DsaM1Layer(MlaOpsLayer):
             self, step, positions, prefix_sum, block_residual, prefix_delta
         )
 
-    def launch_pre(self, prefix, blocks, delta, sd_q, gate, md, kv_cache, slots):
+    def launch_pre(
+        self, prefix, blocks, delta, sd_q, gate, md, kv_cache, slots, call=None
+    ):
         """D1a (``dsa_pre``): AttnRes, the projections, norms and the KV write,
         writing ``sd_q`` and ``gate`` as ``prologue`` does; then the indexer's
         scoring and top-k (vLLM's op) on its projections."""
@@ -1261,10 +1424,13 @@ class DsaM1Layer(MlaOpsLayer):
         ik = prefix.new_empty(s, dsa_pre.IKD)
         iv = prefix.new_empty(s, dsa_pre.IVN)
         idx, prep = {}, None
+        scored = None
         if self.idx:
             ind = w.indexer
             ik_cache = ind.k_cache.kv_cache
             islots = get_forward_context().attn_metadata[ind.k_cache.prefix]
+            if self.score_ctas and delta is not None and s == 8:
+                scored = _score_row(ind, islots, prefix.device)
             islots = islots.slot_mapping[:s]
             why = dsa_pre.idx_reasons(ik_cache, islots, ind.topk_indices_buffer, s)
             assert not why, why
@@ -1284,7 +1450,17 @@ class DsaM1Layer(MlaOpsLayer):
                 iq_sc=prep[1],
                 iw_out=prep[2],
             )
+        extra = runner.launch_args()
+        terminal = self.terminal_join is not None and isinstance(delta, FinalPending)
+        if isinstance(delta, (PendingExit, FinalPending)):
+            if scored is None:
+                delta = delta.materialize()
+            else:
+                extra.update(emit=delta.emit, scratch=delta.head.exit_scratch)
+                delta = delta.out
         pw = pre_weights(w)
+        if self.tiled_pre is not None:
+            pw.update(self.tiled_pre)
         logger.info_once(
             "Kimi-K3 specialized decode: D1a opt %d (VLLM_KIMI_SD_DSA_PROLOGUE_OPT)",
             pre_opt(),
@@ -1292,7 +1468,7 @@ class DsaM1Layer(MlaOpsLayer):
         for r, n, slot in self.chunks:
             rs = slice(r, r + n)
             dsa_pre.dsa_pre(
-                self._pre_key(delta is not None, n),
+                self._pre_key(delta is not None, n, score=scored is not None),
                 prefix=prefix[rs],
                 delta=None if delta is None else delta[rs],
                 blocks=blocks[rs],
@@ -1308,10 +1484,32 @@ class DsaM1Layer(MlaOpsLayer):
                 ik_out=ik[rs],
                 iv_out=iv[rs],
                 layer=slot,
-                **runner.launch_args(),
+                **extra,
                 **{k: v if k == "ik_cache" else v[rs] for k, v in idx.items()},
+                **(scored[2] if scored is not None else {}),
             )
-        if not w.skip_topk:
+        if scored is not None:
+            from vllm.models.kimi_k3.amd.dsa import _consume_shard_logits
+
+            # Only defer the fresh score tensor returned by _score_row.
+            # The split indexer may reuse its own workspace before K2.
+            if call is not None and self.next_run is not None:
+                joined = self.next_run.join_key
+                call.defer = joined is not None and bool(joined.inline_top)
+            elif call is not None and (self.final_join is not None or terminal):
+                call.defer = True
+            group, ends, score = scored
+            _consume_shard_logits(
+                group,
+                score["score_logits"],
+                ends,
+                w.indexer.topk_indices_buffer[:8],
+                w.indexer.max_model_len,
+            )
+            logger.info_once("K31_DSA_PRE_SCORE fused one TP8 row into D1a")
+            if self.pair_iq:
+                logger.info_once("K31_DSA_PAIR_IQ enabled paired WQ and page prefetch")
+        elif not w.skip_topk:
             indexer_tail(w, iq, ik, iv, prep)
         a.impl.record_logical_topk_ready()
         a.prepare_kv_cache_update(md)
@@ -1429,7 +1627,10 @@ class WideDsaLayer(DsaM1Layer):
         )
         out = [self.key, k2] if self.key is not None and self.key.standalone else [k2]
         if self.pre:
-            out = [*(self._pre_key(True, n) for n in {n for _, n, _ in self.chunks}), *out]
+            out = [
+                *(self._pre_key(True, n) for n in {n for _, n, _ in self.chunks}),
+                *out,
+            ]
         return [*([] if self.front is None else [self.front.key(True)]), *out]
 
     def post(self, core, prefix_sum, block_residual, m1b_in, dsa_in):

@@ -72,6 +72,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.mx import (
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     CM_DEV,
     CM_SYS,
+    ballot,
     bf16_pair,
     bf_hi,
     bf_lo,
@@ -81,6 +82,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     ld_i32,
     load_ptr64,
     mfma_bf16,
+    readlane,
     rsrc,
     traced,
     uniform,
@@ -284,6 +286,50 @@ def ardy_poll(c, t0, h, per, sp0):
             c["poll"]([(c["ardy"], (sp0 + tid) * (NH // ht) + h // ht, 1)])
 
 
+def _partial_packet(desc, src, stride):
+    # Four splits for this token and part. Read exactly one vector per split.
+    words: list = []
+    for j in range(4):
+        v = fx.Vector(
+            bo.buffer_load(
+                desc,
+                src,
+                vec_width=4,
+                dtype=T.i32,
+                soffset_bytes=j * stride,
+                cache_modifier=CM_DEV,
+            )
+        )
+        words.extend((v[0], v[1], v[2], v[3]))
+    return fx.Vector.from_elements(words, fx.Int32)
+
+
+def _missing_word(packet):
+    missing = packet[0] == fx.Int32(-1)
+    for k in range(1, 16):
+        missing = missing | (packet[k] == fx.Int32(-1))
+    return ballot(missing) != fx.Int64(0)
+
+
+@traced
+def _split_packet(c, src, t, part):
+    desc = rsrc(c["args"]["o"])
+    # The LSE follows a complete sentinel fill of each panel. Payload
+    # words are naturally aligned. Vectors can arrive out of order, so
+    # ballot every word in every lane before accepting either raw read.
+    packet = _partial_packet(desc, src, 393216)
+    if _missing_word(packet):
+        rocdl.s_sleep(1)
+        packet = _partial_packet(desc, src, 393216)
+    if _missing_word(packet):
+        # All four ARDY words are required before any raw reload.
+        # No assumption on the bits of real negative NaNs after acquisition.
+        c["poll"]([(c["ardy"], t * 16 + part + 4 * j, 1) for j in range(4)])
+        rocdl.sched_barrier(0)
+        packet = _partial_packet(desc, src, 393216)
+    return packet
+
+
 @traced
 def combine_splits(c, t0, h):
     """``stage_combine`` at DCP1 over M1c's partials: token t's request's splits
@@ -300,21 +346,33 @@ def combine_splits(c, t0, h):
         # the producer in this launch (M1c: its VGPRs at the limit): the wave
         # index scalar
         wv = uniform(wv)
-        ardy_poll(c, t0, h, per, sp0)
-        gpu.barrier()
+        if const_expr("early_lse" not in c):
+            ardy_poll(c, t0, h, per, sp0)
+            gpu.barrier()
+        else:
+            # Both token owners will acquire all sixteen LSE headers.
+            # Their existing block barrier precedes every speculative vector.
+            assert per == 16 and tc == 2 and s == q == 8 and CB == 8
     if wv < tc:
         t = fx.min(t0 + wv, s - 1)
         lse = []
         for k in range_constexpr((per + 63) // 64):
             i = lane + 64 * k
-            v = fx.Int32(
-                bo.buffer_load(
-                    rsrc(a["lse"]),
-                    ((sp0 + fx.min(i, per - 1)) * s + t) * NH + h,
-                    vec_width=1,
-                    dtype=T.i32,
-                )
-            ).bitcast(fx.Float32)
+            if const_expr("early_lse" in c):
+                vbits = fx.Int32(0)
+                if i < 16:
+                    off = 128 + (t * 12 + h) * 16 + i
+                    vbits = c["poll"]([(c["lse_region"], off, 1)])[0][0]
+                v = vbits.bitcast(fx.Float32)
+            else:
+                v = fx.Int32(
+                    bo.buffer_load(
+                        rsrc(a["lse"]),
+                        ((sp0 + fx.min(i, per - 1)) * s + t) * NH + h,
+                        vec_width=1,
+                        dtype=T.i32,
+                    )
+                ).bitcast(fx.Float32)
             lse.append((i < per).select(sane(v), fx.Float32(float("-inf"))))
         m = lse[0]
         for k in range_constexpr(1, len(lse)):
@@ -350,7 +408,11 @@ def combine_splits(c, t0, h):
         )
 
     def batch(acc, j0, nb):
-        if const_expr(f32):
+        if const_expr("early_lse" in c):
+            assert nb == 4 and nj == 4 and not f32 and stride == 393216
+            packet = _split_packet(c, src, t, part)
+            os_ = [[packet[j * 4 + k] for k in range(4)] for j in range(4)]
+        elif const_expr(f32):
             os_ = [[load(j0 + j, src), load(j0 + j, src + 4)] for j in range(nb)]
         else:
             os_ = [load(j0 + j, src) for j in range(nb)]
@@ -369,7 +431,9 @@ def combine_splits(c, t0, h):
                     acc[2 * k + 1] = acc[2 * k + 1] + bf_hi(o[k]) * wt
         return acc
 
-    if const_expr("ardy" in c and c["src"] != "dsa"):
+    if const_expr("early_lse" in c):
+        acc = batch(acc, 0, 4)
+    elif const_expr("ardy" in c and c["src"] != "dsa"):
         # with M1c: unrolled, a load a batch (a loop, or wider batches, spill
         # M1c's Q fragment in its loop)
         for j0 in range_constexpr(nj):
@@ -559,8 +623,137 @@ def stage_uv_bf16(c, h, t0, ops):
     store_core(c, h, t0, acc)
 
 
+# ---------------------------------------------------------------- dsa_merge
 @traced
-def store_core(c, h, t0, acc):
+def combine_splits_x(c, t0, h):
+    """(``dsa_merge``) ``combine_splits`` of the DSA entry (8 tokens, 16 splits, 2
+    tokens a task, bf16 partials, flags polled), bit for
+    bit the same latents without the weight and halving exchanges through LDS. Wave w
+    (tokens t0 + w // 4) holds a bf16 pair (dims 2 d, 2 d + 1,
+    d = 64 (w % 4) + lane) of all 16 splits and the LSE of split ``lane``: every load is
+    issued at once behind the flag barrier (one memory round
+    trip, not the LSE's and then the partials'), the weights are the stock lanes' (same
+    butterflies, exp2, rcp) read back with v_readlane, and the
+    lane sums its splits in the stock tree: A_p = sum over j (split p + 4 j) in order,
+    ((A_0 + A_2) + (A_1 + A_3))."""
+    s, per, a, tid, tc = c["S"], c["splits"], c["args"], c["tid"], c["TC"]
+    assert (
+        per == 16
+        and tc == 2
+        and s == c["Q"] == 8
+        and WAVES == 8
+        and "ardy" in c
+        and c["src"] == "dsa"
+    )
+    wv, lane = uniform(tid // 64), tid % 64
+    ardy_poll(c, t0, h, per, 0)
+    gpu.barrier()
+    tt = wv // 4
+    t = fx.min(t0 + tt, s - 1)
+    d = (wv % 4) * 64 + lane
+    v = fx.Int32(
+        bo.buffer_load(
+            rsrc(a["lse"]),
+            (fx.min(lane, per - 1) * s + t) * NH + h,
+            vec_width=1,
+            dtype=T.i32,
+        )
+    ).bitcast(fx.Float32)
+    plane = s * NH * KVL * 2  # bytes between two splits' [S, 12, 512] bf16 planes
+    at = (t * NH + h) * (KVL // 2) + d
+    xs = [
+        fx.Int32(
+            bo.buffer_load(
+                rsrc(a["o"]), at, vec_width=1, dtype=T.i32, soffset_bytes=j * plane
+            )
+        )
+        for j in range_constexpr(per)
+    ]
+    lse = (lane < per).select(sane(v), fx.Float32(float("-inf")))
+    m = butterfly(lse, (32, 16, 8, 4, 2, 1), fx.max)
+    m = (m == fx.Float32(float("-inf"))).select(fx.Float32(0.0), m)
+    e = hw_exp2((lse - m) * fx.Float32(LOG2E))
+    tot = butterfly(e, (32, 16, 8, 4, 2, 1))
+    inv = (tot == fx.Float32(0.0)).select(fx.Float32(0.0), hw_rcp(tot))
+    w = e * inv
+    ws = [readlane(w, j) for j in range_constexpr(per)]
+    part = []
+    for p in range_constexpr(4):
+        a0 = fx.Float32(0.0)
+        a1 = fx.Float32(0.0)
+        for j in range_constexpr(4):
+            a0 = a0 + bf_lo(xs[p + 4 * j]) * ws[p + 4 * j]
+            a1 = a1 + bf_hi(xs[p + 4 * j]) * ws[p + 4 * j]
+        part.append((a0, a1))
+    r0 = (part[0][0] + part[2][0]) + (part[1][0] + part[3][0])
+    r1 = (part[0][1] + part[2][1]) + (part[1][1] + part[3][1])
+    live = t0 + tt < s
+    fx.ptr_store(
+        live.select(bf16_pair(r0, r1).bitcast(fx.Int32), fx.Int32(0)),
+        c["lat"] + tt * LROW + d,
+    )
+    gpu.barrier()
+
+
+def gate_loads(c, h, t0):
+    """(``dsa_merge``) ``store_core``'s gate words of this lane (2 x bf16 pairs), issued
+    at the task start: they are independent of the
+    partials, so their round trip hides behind the flag wait."""
+    s, lane, wave, a = c["S"], c["lane"], c["wave"], c["args"]
+    tl = lane % 16
+    kb = lane // 16
+    tg = fx.min(t0 + tl, s - 1)
+    col = h * VD + wave * 16 + 4 * kb
+    return fx.Vector(
+        bo.buffer_load(
+            rsrc(a["gate"]), (tg * GROWS + col) // 2, vec_width=2, dtype=T.i32
+        )
+    )
+
+
+@traced
+def stage_uv_bf16_x(c, h, t0, ops, gw):
+    """(``dsa_merge``) ``stage_uv_bf16`` with all the latents' LDS reads issued before
+    the MFMA chain (eight at a time) and no mask on the
+    unused token columns (lanes tl >= tc read token tc - 1's row; their outputs are
+    never stored); the used columns are bit for bit the
+    stock's. The gate words come from ``gate_loads``."""
+    lane, tc = c["lane"], c["TC"]
+    tl = lane % 16
+    kb = lane // 16
+    row = c["lat"] + fx.min(tl, tc - 1) * LROW
+    acc = fx.Vector.filled(4, 0.0, fx.Float32)
+    for st0 in range_constexpr(0, KB, 8):
+        xbs = [
+            fx.Vector(
+                fx.ptr_load(
+                    row + st * 16 + kb * 4,
+                    result_type=fx.Vector.make_type(4, fx.Int32),
+                )
+            )
+            for st in range(st0, st0 + 8)
+        ]
+        for i in range_constexpr(8):
+            acc = mfma_bf16(
+                ops[st0 + i].bitcast(fx.BFloat16), xbs[i].bitcast(fx.BFloat16), acc
+            )
+    store_core(c, h, t0, acc, gw)
+
+
+def _gate_words(a, gw, tg, col):
+    """The gate's two bf16-pair words of the lane (``gw`` when the caller issued them
+    early)."""
+    if gw is not None:
+        return gw
+    return fx.Vector(
+        bo.buffer_load(
+            rsrc(a["gate"]), (tg * GROWS + col) // 2, vec_width=2, dtype=T.i32
+        )
+    )
+
+
+@traced
+def store_core(c, h, t0, acc, gw=None):
     """Token t0 + lane % 16's W_UV rows 4 (lane // 16) .. of the wave's 16
     (``acc``) -> bf16, times the gate -> ``core``."""
     s, lane, wave, a, tc = c["S"], c["lane"], c["wave"], c["args"], c["TC"]
@@ -569,23 +762,28 @@ def store_core(c, h, t0, acc):
     t = t0 + tl
     v0 = wave * 16 + 4 * kb
     col = h * VD + v0
+    ct_panel = c.get("ct_panel", False)
     tg = fx.min(t, s - 1)
-    gw = fx.Vector(
-        bo.buffer_load(rsrc(a["gate"]), (tg * GROWS + col) // 2, vec_width=2,
-                       dtype=T.i32)
-    )  # fmt: skip
+    gw = _gate_words(a, gw, tg, col)
     g = [bf_lo(gw[0]), bf_hi(gw[0]), bf_lo(gw[1]), bf_hi(gw[1])]
     out = [bf16r(acc[j]) * g[j] for j in range(4)]
     if (tl < tc) & (t < s):
-        # fused into K2 (``c["core_cm"]``): read by other CTAs, device scope
-        bo.buffer_store(
-            fx.Vector.from_elements(
-                [bf16_pair(out[0], out[1]), bf16_pair(out[2], out[3])], fx.Float32
-            ),
-            rsrc(a["core"]),
-            (t * GROWS + col) // 2,
-            **({"cache_modifier": c["core_cm"]} if "core_cm" in c else {}),
-        )
+        words = [bf16_pair(out[0], out[1]), bf16_pair(out[2], out[3])]
+        if const_expr("ct" in c):
+            c["put_words"](
+                c["ct"],
+                ((col // 16) * 64 + t * 8 + (col % 16) // 2)
+                if const_expr(ct_panel)
+                else (t * GROWS + col) // 2,
+                [words[0].bitcast(fx.Int32), words[1].bitcast(fx.Int32)],
+            )
+        else:
+            bo.buffer_store(
+                fx.Vector.from_elements(words, fx.Float32),
+                rsrc(a["core"]),
+                (t * GROWS + col) // 2,
+                **({"cache_modifier": c["core_cm"]} if "core_cm" in c else {}),
+            )
     gpu.barrier()
 
 
@@ -613,7 +811,12 @@ def combine_tasks(c, ctas=BLOCKS, done=None):
     for task in range(first_task(bid, 0), tasks(s, tc), ctas):
         h = task % NH
         t0 = task // NH * tc
-        if const_expr("uv" in c and c["uv"] == "bf16"):
+        if const_expr("mgm" in c):
+            ops = wv_loads_bf16(c, h)
+            gw = gate_loads(c, h, t0)
+            combine_splits_x(c, t0, h)
+            stage_uv_bf16_x(c, h, t0, ops, gw)
+        elif const_expr("uv" in c and c["uv"] == "bf16"):
             ops = wv_loads_bf16(c, h)
             stage_combine(c, h, t0)
             stage_uv_bf16(c, h, t0, ops)

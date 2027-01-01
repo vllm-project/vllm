@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
@@ -30,6 +31,7 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     rsrc,
     traced,
     uniform,
+    unlikely,
 )
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.plan import (
     Space,
@@ -44,6 +46,21 @@ WAIT_TICKS = WAIT_SECONDS * 100_000_000  # s_memrealtime ticks at 100 MHz
 # often, not every poll: the poll loop is then the payload loads alone, and the
 # polling threads of every CTA stop hammering the one health word system-scope
 CHECK_POLLS = 64
+
+
+@traced
+def _check_first(load_all, pending, health, alarm, region_id, index, tag, initial):
+    """Keep the initial tag check outside the retry loop.
+
+    The compiler can use a partial vmcnt here. Joining the loop before
+    checking the tags makes it drain younger, independent weight reads.
+    A stale batch uses the normal bounded wait and failure reporting.
+    """
+    v = initial
+    if pending(initial):
+        rocdl.s_sleep(1)
+        v = _spin(load_all, pending, health, alarm, region_id, index, tag)
+    return v
 
 
 @traced
@@ -68,7 +85,11 @@ def _spin(load_all, pending, health, alarm, region_id, index, tag):
             failed = ld_health(health, FAILED) != 0
             late = memrealtime() - t0 > WAIT_TICKS
             why = failed.select(fx.Int32(2), late.select(fx.Int32(1), fx.Int32(0)))
-    if why == 1:
+    # The timeout record is cold: out of line when the run kernel asks.
+    timed_out = why == 1
+    if const_expr(_UNLIKELY_TIMEOUT[0]):
+        timed_out = unlikely(timed_out)
+    if timed_out:
         bid = fx.block_idx.x
         rec = (bid + 1) * RECORD_WORDS
         if ld_health(health, rec) == 0:
@@ -87,6 +108,16 @@ def _spin(load_all, pending, health, alarm, region_id, index, tag):
         rocdl.s_waitcnt(vmcnt=0)
         bo.buffer_store(fx.Int32(1), rsrc(health), FAILED, cache_modifier=CM_SYS)
     return v
+
+
+# Set by mono.run's run kernel during its trace: [spin timeout record] through
+# unlikely (layout only).
+_UNLIKELY_TIMEOUT = [False]
+
+# K31_CODE_PREWARM: callable(lane, bid) set by mono.run's run kernel while it is
+# traced (None = off); the layer loop's wave 7 calls it at the top of every layer
+# to refresh the code image's L2 residency.
+_CODE_PREWARM = [None]
 
 
 @traced
@@ -172,6 +203,36 @@ def _noted(a, kind):
     return a.value
 
 
+def _tag_triplet(words, op):
+    return fx.Int32(
+        llvm.inline_asm(
+            T.i32,
+            [fx.Int32(w).ir_value() for w in words],
+            op + " $0, $1, $2, $3",
+            "=v,v,v,v",
+            has_side_effects=False,
+        )
+    )
+
+
+def _tag_tree(words, op):
+    while len(words) > 1:
+        if len(words) == 2:
+            words = words + [words[-1]]  # min and max are idempotent
+        n = len(words) // 3 * 3
+        words = [_tag_triplet(words[i : i + 3], op) for i in range(0, n, 3)] + words[n:]
+    return words[0]
+
+
+def _tags_pending(v, nw, tag):
+    # Odd words only. Both unsigned extrema equal tag iff every tag in
+    # this lane's batch matches, including when stale tags straddle it.
+    tags = [v[i] for i in range(1, nw, 2)]
+    lo = _tag_tree(tags, "v_min3_u32")
+    hi = _tag_tree(tags, "v_max3_u32")
+    return (lo != tag) | (hi != tag)
+
+
 class Mailbox:
     """Tagged-pair hand-off between CTAs (device scope) and GPUs (system scope).
 
@@ -183,7 +244,7 @@ class Mailbox:
     carries a live tag. Every address is an ``Addr``: its space picks the scope.
     """
 
-    def __init__(self, layer, health, alarm, region_ids):
+    def __init__(self, layer, health, alarm, region_ids, *, tag_tree=False):
         """``health``: this rank's health words (FAILED, then a wait record a
         CTA); ``alarm``: this rank's flag word on the output rank;
         ``region_ids``: region name -> the id a record names it by."""
@@ -191,6 +252,7 @@ class Mailbox:
         self.health = health
         self.alarm = alarm
         self.region_ids = region_ids
+        self.tag_tree = tag_tree
 
     def put(self, a, i, v):
         bits = v.bitcast(fx.Int32) if isinstance(v, fx.Float32) else fx.Int32(v)
@@ -228,12 +290,20 @@ class Mailbox:
             cache_modifier=_SCOPE_CM[a.space],
         )
 
-    def poll(self, specs, batch=POLL_MAX):
+    def poll(self, specs, batch=POLL_MAX, *, issue=False, initial=None):
         """Batched poll of pairs ``specs`` = [(Addr, pair index, npairs in {1, 2})],
         all of one space.
 
         All pairs are re-loaded together while any tag is stale, so a batch costs
-        one round trip after its last producer lands. Returns the value words."""
+        one round trip after its last producer lands. Returns the value words.
+
+        For a single batch, issue=True returns the raw words, tags included.
+        Pass them back as initial to the identical poll in the same generation.
+        Only the completed poll may expose payloads to consumers.
+        """
+        if issue or initial is not None:
+            assert 0 < len(specs) <= batch
+            assert not (issue and initial is not None)
         if const_expr(len(specs) == 0):
             return []
         if const_expr(len(specs) > batch):
@@ -262,13 +332,29 @@ class Mailbox:
         nw = sum(2 * n for _, _, n in specs)
 
         def pending(v):
+            if self.tag_tree and nw >= 12:
+                return _tags_pending(v, nw, tag)
             bad = v[1] != tag
             for e in range_constexpr(3, nw, 2):
                 bad = bad | (v[e] != tag)
             return bad
 
         rid = self.region_ids.get(specs[0][0].region, -1)
-        v = _spin(load_all, pending, self.health, self.alarm, rid, specs[0][1], tag)
+        if issue:
+            return load_all()
+        if initial is not None:
+            v = _check_first(
+                load_all,
+                pending,
+                self.health,
+                self.alarm,
+                rid,
+                specs[0][1],
+                tag,
+                initial,
+            )
+        else:
+            v = _spin(load_all, pending, self.health, self.alarm, rid, specs[0][1], tag)
         outs, e = [], 0
         for _, _, n in specs:
             outs.append([v[e + 2 * q] for q in range(n)])
@@ -312,6 +398,42 @@ def put_sent(a, i, word):
     bo.buffer_store(
         fx.Int32(word), rsrc(_noted(a, "put")), i, cache_modifier=_SCOPE_CM[a.space]
     )
+
+
+def poll_sent4(mb, a, starts):
+    """System-scope sentinel polling for eight groups of four adjacent words."""
+    base = _noted(a, "poll")
+    cm = _SCOPE_CM[a.space]
+
+    def load_all():
+        words = []
+        for i in starts:
+            v = fx.Vector(
+                bo.buffer_load(
+                    rsrc(base), fx.Int32(i), vec_width=4, dtype=T.i32, cache_modifier=cm
+                )
+            )
+            words.extend([v[0], v[1], v[2], v[3]])
+        return fx.Vector.from_elements(words, fx.Int32)
+
+    def pending(v):
+        bad = v[0] == fx.Int32(SENT)
+        for i in range(1, len(starts) * 4):
+            bad = bad | (v[i] == fx.Int32(SENT))
+        return bad
+
+    rid = mb.region_ids.get(a.region, -1)
+    return _spin(load_all, pending, mb.health, mb.alarm, rid, fx.Int32(starts[0]), SENT)
+
+
+def rearm_sent4(a, starts):
+    """Re-arm exactly the aligned dwords this lane consumed with poll_sent4."""
+    base = _noted(a, "put")
+    zero = fx.Vector.filled(4, SENT, fx.Int32)
+    for i in starts:
+        bo.buffer_store(
+            zero, rsrc(base), fx.Int32(i), cache_modifier=_SCOPE_CM[a.space]
+        )
 
 
 def poll_sent(mb, a, idxs, lives=None, rearm=True):

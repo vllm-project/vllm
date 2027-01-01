@@ -26,6 +26,7 @@ layers. ``levers/ctxkv.py`` checks those and keeps the stock path otherwise.
 
 import torch
 
+from vllm.models.kimi_k3.amd.ops.query_handoff import release_row
 from vllm.triton_utils import tl, triton
 
 MAX_LAYERS = 8
@@ -160,6 +161,36 @@ def _ctx_kv_store_kernel(
         )  # fmt: skip
 
 
+@triton.jit(do_not_specialize=["generation"])
+def _ctx_kv_store_kernel_release(
+    words, generation,
+    kv_ptr,
+    kv_tok_stride,
+    pos_ptr,
+    knw_ptr,
+    cs_ptr,
+    cs_stride,
+    eps,
+    c0, c1, c2, c3, c4, c5, c6, c7,
+    s0, s1, s2, s3, s4, s5, s6, s7,
+    v_off,
+    c_blk,
+    c_tok,
+    c_head,
+    block_size,
+    L: tl.constexpr,
+    NKV: tl.constexpr,
+    HD: tl.constexpr,
+    NEOX: tl.constexpr,
+):  # fmt: skip
+    _ctx_kv_store_kernel(
+        kv_ptr, kv_tok_stride, pos_ptr, knw_ptr, cs_ptr, cs_stride, eps, c0, c1, c2,
+        c3, c4, c5, c6, c7, s0, s1, s2, s3, s4, s5, s6, s7, v_off, c_blk, c_tok,
+        c_head, block_size, L, NKV, HD, NEOX,
+    )  # fmt: skip
+    release_row(words, tl.program_id(0), generation)
+
+
 def cache_views(kv_cache: torch.Tensor, head_dim: int):
     """TRITON_ATTN's K / V views of a ``[blocks, kv heads, block size, 2 * hd]``
     cache: ``[blocks, block size, kv heads, hd]`` each."""
@@ -205,6 +236,9 @@ def store_context_kv(
     is_neox: bool,
     kv_caches: list[torch.Tensor],
     slot_mappings: list[torch.Tensor],
+    *,
+    release: tuple[torch.Tensor, int] | None = None,
+    warmup: bool = False,
 ) -> None:
     """``all_kv``: ``[num_ctx, L, 2, nkv, hd]`` with contiguous rows (token-major
     GEMM output); ``k_norm_weights``: ``[L, hd]``; ``cos_sin_cache``:
@@ -216,7 +250,28 @@ def store_context_kv(
     k, v = cache_views(kv_caches[0], hd)
     caches = list(kv_caches) + [kv_caches[0]] * (MAX_LAYERS - L)
     slots = list(slot_mappings) + [slot_mappings[0]] * (MAX_LAYERS - L)
-    _ctx_kv_store_kernel[(num_ctx,)](
+    if release is not None:
+        words, generation = release
+        if (
+            (num_ctx, L, nkv, hd) != (8, 5, 2, 64)
+            or all_kv.dtype != torch.bfloat16
+            or k.dtype != torch.bfloat16
+            or words.shape != (8, 64)
+            or not words.is_contiguous()
+            or words.device != all_kv.device
+            or words.dtype != torch.int32
+            or not 0 < generation <= 0x7FFFFFFF
+        ):
+            raise ValueError("Invalid C1 context handoff")
+    kernel = _ctx_kv_store_kernel if release is None else _ctx_kv_store_kernel_release
+    if warmup:
+        from functools import partial
+
+        launch = partial(kernel.warmup, grid=(num_ctx,))
+    else:
+        launch = kernel[(num_ctx,)]
+    launch(
+        *(release or ()),
         all_kv,
         all_kv.stride(0),
         positions,

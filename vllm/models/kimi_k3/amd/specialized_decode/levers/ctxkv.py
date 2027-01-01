@@ -78,6 +78,101 @@ def _why_not(model, context_slot_mapping) -> str | None:
     )
 
 
+def warmup_release(spec, words: torch.Tensor) -> None:
+    """Compile the C1 side-stream producer without a projection or a ticket."""
+    if not lever_on(CTXKV):
+        return
+    try:
+        why = _warmup_release(spec, words)
+    except Exception:
+        logger.warning("K31_VERIFY_WARMUP context release JIT failed", exc_info=True)
+        return
+    if why is not None:
+        logger.warning("K31_VERIFY_WARMUP skipped context release: %s", why)
+        return
+    logger.info("K31_VERIFY_WARMUP compiled BF16 context release")
+
+
+def _warmup_release(spec, words: torch.Tensor) -> str | None:
+    from vllm.models.kimi_k3.amd.ops import ctx_kv_store
+
+    from . import query_ticket
+
+    side = getattr(spec, "_sd_side", None)
+    if side is None or len(spec.draft_kv_cache_group_ids) != 1:
+        return "expected a single side-context group"
+    if torch.cuda.is_current_stream_capturing():
+        return "active graph capture"
+    model = spec.model.model
+    why = model_why_not(model)
+    if why is not None:
+        return why
+    layers = model._attn_layers
+    if (
+        (model._num_attn_layers, model._num_kv_heads, model._head_dim) != (5, 2, 64)
+        or len(layers) != 5
+        or spec.hidden_states.dtype != torch.bfloat16
+    ):
+        return "unsupported C1 context geometry or dtype"
+    caches = [a.kv_cache for a in layers]
+    if not query_ticket.bf16_context() or caches[0].dtype != torch.bfloat16:
+        return "unsupported context cache for the C1 ticket"
+    why = ctx_kv_store.layout_why_not(caches, 2, 64)
+    if why is not None:
+        return why
+
+    # Match sidectx.launch without running a slot remap. For a single
+    # group all five layers consume the same first eight positions/slots.
+    (gid,) = spec.draft_kv_cache_group_ids
+    slots = side.ctx_slots
+    for group in spec.attn_groups[gid]:
+        if group.kernel_slot_mapping is not None:
+            if group.kernel_block_stride:
+                slots = side.kslots
+            break
+    slots = slots[0, :8]
+    positions = side.ctx_pos[:8]
+    if any(
+        t.shape != (8,) or t.dtype != torch.int64 or not t.is_contiguous()
+        for t in (positions, slots)
+    ):
+        return "unexpected context positions or slots"
+
+    # Warm the same pointer and stride specializations as the real store.
+    # The transient GEMM output and int32 ticket are fresh aligned tensors.
+    kv = spec.hidden_states.new_empty((8, 5, 2, 2, 64))
+    norms, rope = model._k_norm_weights, model._rope_cos_sin_cache
+    if (
+        norms.dtype not in (torch.bfloat16, torch.float32)
+        or not norms.is_contiguous()
+        or rope.dtype not in (torch.bfloat16, torch.float32)
+        or rope.stride(-1) != 1
+    ):
+        return "unexpected K norm or rotary cache layout"
+    if (
+        kv.data_ptr() % 16
+        or words.data_ptr() % 16
+        or any(t.device != kv.device for t in (positions, slots, norms, rope, *caches))
+    ):
+        return "unexpected context device or alignment"
+    ctx_kv_store.store_context_kv(
+        kv,
+        positions,
+        norms,
+        rope,
+        model._rms_norm_eps,
+        model._rope_is_neox,
+        caches,
+        [slots] * 5,
+        release=(words, 17),
+        warmup=True,
+    )
+    from vllm.models.kimi_k3.amd.specialized_decode.runtime import ctx_proj
+
+    ctx_proj.prepare(kv.device)
+    return None
+
+
 def _wrap_precompute(stock):
     @functools.wraps(stock)
     def precompute_and_store_context_kv(
@@ -99,13 +194,29 @@ def _wrap_precompute(stock):
             self._num_attn_layers,
         )
         L, nkv, hd = self._num_attn_layers, self._num_kv_heads, self._head_dim
-        all_kv = self._project_context_kv_token_major(
-            context_states, context_states.shape[0], L, nkv, hd
-        )
+        from vllm.models.kimi_k3.amd.specialized_decode.runtime import ctx_proj
+
+        # K31_CTX_PROJ: the K/V projection GEMM as a latency-optimised launch.
+        all_kv = ctx_proj.project_kv(self, context_states)
+        if all_kv is None:
+            all_kv = self._project_context_kv_token_major(
+                context_states, context_states.shape[0], L, nkv, hd
+            )
         if all_kv.stride()[1:] != (2 * nkv * hd, nkv * hd, hd, 1):
             all_kv = all_kv.contiguous()
         if not isinstance(context_slot_mapping, (list, tuple)):
             context_slot_mapping = [context_slot_mapping] * L
+        ticket = None
+        if hasattr(context_positions, "_sd_ctx_offer"):
+            from . import query_ticket
+
+            # _why_not validated every cache against the first one's
+            # dtype and physical layout.
+            ticket = query_ticket.producer(
+                context_positions,
+                all_kv,
+                bf16_cache=self._attn_layers[0].kv_cache.dtype == torch.bfloat16,
+            )
         ctx_kv_store.store_context_kv(
             all_kv,
             context_positions,
@@ -115,6 +226,10 @@ def _wrap_precompute(stock):
             self._rope_is_neox,
             [a.kv_cache for a in self._attn_layers],
             list(context_slot_mapping),
+            release=ticket.args if ticket is not None else None,
         )
+        if ticket is not None:
+            # Must remain the final operation on the producer stream.
+            ticket.released = True
 
     return precompute_and_store_context_kv

@@ -135,8 +135,59 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.copy_event = torch.cuda.Event(blocking=True)
         self._has_fault: torch.Tensor | None = None
 
+        self._deferred_streams: tuple[torch.cuda.Stream, torch.cuda.Stream] | None = (
+            None
+        )
+        if (
+            getattr(sampler_output, "_copy_after_draft_prep", False) is True
+            and not check_ep_fault
+            and pending_aux_output is None
+            and not model_runner_output.prompt_logprobs_dict
+            and not model_runner_output.prompt_token_id_logprobs_dict
+            and sampler_output.num_sampled is num_sampled_tokens
+            and sampler_output.num_rejected is not None
+            and sampler_output.logprobs_tensors is None
+            and sampler_output.num_nans is None
+            and sampler_output.sampling_mask_tensors is None
+        ):
+            # The sampler requests a one-step dependency shared by the copy
+            # and next input prep. Retain all GPU buffers as usual.
+            self._deferred_streams = (main_stream, copy_stream)
+        else:
+            self._copy(main_stream, copy_stream, check_ep_fault)
+
+    def on_draft_prepared(self) -> None:
+        if self._deferred_streams is None:
+            return
+        main, copy = self._deferred_streams
+        if torch.cuda.current_stream() != main:
+            # The original samples were produced on main. Preserve the
+            # caller's stream and retain the original prep marker.
+            with torch.cuda.stream(main):
+                self._copy(main, copy, False)
+            self._deferred_streams = None
+            return
+        event = torch.cuda.Event()
+        event.record(main)
+        self._copy(main, copy, False, event)
+        self._deferred_streams = None
+        self.sampler_output.num_rejected._draft_output_recorded = event  # type: ignore[attr-defined]
+
+    def _copy(
+        self,
+        main_stream: torch.cuda.Stream,
+        copy_stream: torch.cuda.Stream,
+        check_ep_fault: bool,
+        inputs_ready: torch.cuda.Event | None = None,
+    ) -> None:
+        sampler_output = self.sampler_output
+        num_sampled_tokens = self.num_sampled_tokens
         with stream(copy_stream, main_stream):
-            copy_stream.wait_stream(main_stream)
+            # Only copy_event below signals completion of the CPU transfers.
+            if inputs_ready is None:
+                copy_stream.wait_stream(main_stream)
+            else:
+                copy_stream.wait_event(inputs_ready)
 
             self.sampled_token_ids = async_copy_to_np(sampler_output.sampled_token_ids)
             self.logprobs_tensors: LogprobsTensors | None = None
@@ -172,6 +223,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
             self.copy_event.record(copy_stream)
 
     def get_output(self) -> ModelRunnerOutput:
+        if self._deferred_streams is not None:
+            raise RuntimeError("Deferred output was never submitted")
         self.copy_event.synchronize()
 
         # NOTE(woosuk): The following code is to ensure compatibility with
