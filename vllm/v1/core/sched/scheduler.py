@@ -541,6 +541,13 @@ class Scheduler(SchedulerInterface):
         self._parked_reservations: dict[Request, int] = {}
         self._parked_reserved_blocks = 0
 
+        # Set when the waiting loop is refused by the KV pool: (free blocks,
+        # refused request). While it persists, queued requests that hold no KV
+        # are not reserved step budget, so running prefills can finish and
+        # release blocks instead of the budget being spent on admissions that
+        # cannot happen.
+        self._waiting_kv_blocked: tuple[int, Request] | None = None
+
         # Requests with an async KV load, by stage (KV_FETCH_STAGES).
         # None when not tracked (no KV connector, or no stats or load cap).
         self._kv_fetch_stages: dict[Request, str] | None = (
@@ -874,9 +881,60 @@ class Scheduler(SchedulerInterface):
             num_running + num_waiting
         )
 
+        # A running chunked prefill otherwise spends the whole step budget before
+        # the waiting loop runs. Reserve the uncached tail (capped at one fair
+        # share) so admissible requests can join mid-prefill. Nothing is reserved
+        # at the active-request cap or for queued requests under PAUSED_NEW.
+        reserved_budget = 0
+        num_active_reqs = len(self.running) + self.num_waiting_for_streaming_input
+        # Under PAUSED_NEW only KV-holding requests drain; queued ones stay put.
+        reservation_queues = (
+            (self.waiting, self.kv_holding_waiting, self.async_kv_waiting)
+            if self._pause_state == PauseState.UNPAUSED
+            else (self.kv_holding_waiting,)
+        )
+        running_loras: set[int] = set()
+        if self.lora_config:
+            running_loras = {
+                req.lora_request.lora_int_id
+                for req in self.running
+                if req.lora_request and req.lora_request.lora_int_id > 0
+            }
+        reservable_reqs = [
+            request
+            for request in itertools.chain(*reservation_queues)
+            if self._is_reservable_waiting_request(request, running_loras)
+        ]
+        # Whether the waiting budget reservation is active this step. Its
+        # waiting admissions must also account for the blocks in-flight
+        # prefills still need; otherwise they can over-admit and trigger
+        # preemptions.
+        reserve_for_waiting = (
+            bool(reservable_reqs) and num_active_reqs < self.max_num_active_reqs
+        )
+        if self._get_kv_blocked_head() is not None:
+            # The head was refused for lack of KV blocks. Don't reserve for
+            # queued requests that hold no KV until capacity or the head moves.
+            reservable_reqs = [
+                request for request in reservable_reqs if self._holds_kv_blocks(request)
+            ]
+        if reserve_for_waiting and reservable_reqs:
+            fair_share = input_budget // (num_running + len(reservable_reqs))
+            for request in reservable_reqs:
+                remaining = max(
+                    0, request.num_tokens_with_spec - request.num_computed_tokens
+                )
+                if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                    # A load that finished this step can only be promoted if the
+                    # waiting loop runs, which needs a nonzero budget.
+                    reserved_budget += max(1, min(remaining, fair_share))
+                else:
+                    reserved_budget += min(remaining, fair_share)
+            reserved_budget = min(reserved_budget, token_budget)
+
         # First, schedule the RUNNING requests.
         req_index = 0
-        while req_index < len(self.running) and token_budget > 0:
+        while req_index < len(self.running) and token_budget > reserved_budget:
             request = self.running[req_index]
             if input_budget <= draft_slots:
                 break
@@ -914,7 +972,9 @@ class Scheduler(SchedulerInterface):
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
             num_new_tokens = min(
-                num_new_tokens, token_budget, input_budget - draft_slots
+                num_new_tokens,
+                token_budget - reserved_budget,
+                input_budget - draft_slots,
             )
 
             # Make sure the input position does not exceed the max model len.
@@ -1663,6 +1723,14 @@ class Scheduler(SchedulerInterface):
                         self._inflight_prefill_reserved_blocks()
                         + num_recyclable_hit_blocks
                     )
+                elif reserve_for_waiting:
+                    # A mid-prefill waiting admission must leave room for
+                    # in-flight prefills to finish. A request resumed from a
+                    # parked async load must not count its own reservation.
+                    reserved_blocks = (
+                        self._inflight_prefill_reserved_blocks(exclude=request)
+                        + num_recyclable_hit_blocks
+                    )
 
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
@@ -1697,6 +1765,10 @@ class Scheduler(SchedulerInterface):
                     # manager. Encoder-decoder models allocate only after scheduling.
                     if request.has_encoder_inputs and not self.is_encoder_decoder:
                         self.encoder_cache_manager.free(request)
+                    self._waiting_kv_blocked = (
+                        self.kv_cache_manager.get_num_free_blocks(),
+                        request,
+                    )
                     stopped_on_kv = True
                     break
 
@@ -3264,6 +3336,31 @@ class Scheduler(SchedulerInterface):
             or request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         )
 
+    def _get_kv_blocked_head(self) -> Request | None:
+        """Request still stuck at the queue head for lack of KV blocks, if any.
+
+        Clears the blockage once free blocks increase or the head leaves the
+        front of its queue.
+        """
+        blocked = self._waiting_kv_blocked
+        if blocked is None:
+            return None
+        free_blocks, head = blocked
+        if self.kv_cache_manager.get_num_free_blocks() > free_blocks:
+            self._waiting_kv_blocked = None
+            return None
+        if not any(
+            queue and queue.peek_request() is head
+            for queue in (
+                self.kv_holding_waiting,
+                self.waiting,
+                self.async_kv_waiting,
+            )
+        ):
+            self._waiting_kv_blocked = None
+            return None
+        return head
+
     def _refresh_queued_workload(self, request: Request) -> None:
         """Recount a request whose status or token counts changed while it may
         be in a waiting queue. The queues count what enters and leaves them."""
@@ -4139,10 +4236,15 @@ class Scheduler(SchedulerInterface):
                 kv_fetch_stages[request] = stage
                 self._kv_fetch_counts[stage] += 1
 
-    def _inflight_prefill_reserved_blocks(self) -> int:
+    def _inflight_prefill_reserved_blocks(self, exclude: Request | None = None) -> int:
         """Num blocks in-flight prefills still need to finish (their reservation)."""
-        return self._parked_reserved_blocks + sum(
-            self._request_remaining_blocks(req) for req in self._inflight_prefills
+        parked = self._parked_reserved_blocks
+        if exclude is not None:
+            parked -= self._parked_reservations.get(exclude, 0)
+        return parked + sum(
+            self._request_remaining_blocks(req)
+            for req in self._inflight_prefills
+            if req is not exclude
         )
 
     def _reserve_parked(self, request: Request) -> None:
@@ -4256,6 +4358,22 @@ class Scheduler(SchedulerInterface):
             grammar = struct_output_req.grammar if struct_output_req else None
             return grammar is not None and not isinstance(grammar, Exception)
         return request.status != RequestStatus.WAITING_FOR_STREAMING_REQ
+
+    def _is_reservable_waiting_request(
+        self, request: Request, running_loras: set[int]
+    ) -> bool:
+        """Whether the waiting loop should reserve budget for this request."""
+        if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+            if request.num_stale_output_tokens and not request.drop_stale_output:
+                return False
+        elif not self._can_start_waiting(request):
+            return False
+        return not (
+            self.lora_config
+            and request.lora_request
+            and len(running_loras) == self.lora_config.max_loras
+            and request.lora_request.lora_int_id not in running_loras
+        )
 
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
         """Returns True if scheduling of this request should proceed, False if
