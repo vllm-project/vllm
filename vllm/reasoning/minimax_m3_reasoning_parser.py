@@ -11,6 +11,7 @@ from vllm.v1.token_buffer import rfind_token_sequences, rfind_tokens
 if TYPE_CHECKING:
     from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
     from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+    from vllm.parser.engine.parser_engine import ReasoningEnd
 
 
 class MiniMaxM3ReasoningParser(BaseThinkingReasoningParser):
@@ -240,13 +241,9 @@ class MiniMaxM3ReasoningParser(BaseThinkingReasoningParser):
             last_message_ids, self._start_token_ids
         ):
             return False
-        if self._ends_with_token_sequence_prefix(
-            last_message_ids, self._end_token_ids
-        ):
+        if self._ends_with_token_sequence_prefix(last_message_ids, self._end_token_ids):
             return False
-        if not self._contains_token_sequence(
-            last_message_ids, self._start_token_ids
-        ):
+        if not self._contains_token_sequence(last_message_ids, self._start_token_ids):
             return bool(last_message_ids)
         return False
 
