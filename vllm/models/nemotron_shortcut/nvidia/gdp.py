@@ -60,6 +60,7 @@ from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import refill_derived, set_weight_attrs
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.models.nemotron_shortcut.nvidia import (
+    gdp_conv_l2norm,
     gdp_front,
     gdp_pdl,
     gdp_prefill_fast,
@@ -919,6 +920,21 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             # a CUDA graph capture. A build error raises.
             device = torch.device("cuda", torch.accelerator.current_device_index())
             gdp_recur.precompile(self.num_spec + 1, device)
+        # The prefill conv, head split and q/k L2 norm as one kernel where it is
+        # built for this layer (gdp_conv_l2norm.py); built and loaded now.
+        self._conv_l2norm = gdp_conv_l2norm.supported(
+            heads=(n * self.num_heads, n * self.num_groups, self.num_groups),
+            head_dim=self.head_dim,
+            key_head_dim=self.key_head_dim,
+            kernel_size=self.conv_kernel_size,
+            row_width=self.value_dim + self.conv_dim + (n + 1) * self.num_heads,
+            dtype=self.conv1d.weight.dtype,
+            state_dtype=get_kv_cache_torch_dtype(
+                vllm_config.cache_config.mamba_cache_dtype, self.conv1d.weight.dtype
+            ),
+        )
+        if self._conv_l2norm:
+            gdp_conv_l2norm.prepare(torch.accelerator.current_device_index())
         # With prefix caching, the prefill checkpoint is exported from inside
         # the chunk that reaches it by running the recurrence in two calls cut
         # there (GdpCheckpointSplit), so the scheduler need not stop the
@@ -1591,9 +1607,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         raw_vkq = mixed_vkq
 
         num_tokens = raw_vkq.size(0)
-        front = None
+        heads = gates = None
         checkpoint = None
-        split = None
+        split = phase = None
         if prefill:
             checkpoint = attn_metadata.checkpoint if self._exports_checkpoints else None
             split = (
@@ -1604,30 +1620,55 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             phase = self._phase_ordered_split(
                 split, state_indices.size(0), num_tokens, ssm_state.size(1)
             )
-            # Conv, split-norm and gates in one launch; None keeps the three.
-            front = self._front_fused(
-                attn_metadata,
-                mixed_vkq,
-                b,
-                a,
-                conv_weights,
-                conv_state,
-                state_indices,
-                query_start_loc,
-                getattr(attn_metadata, "nums_dict", None),
-                pdl,
-                phase=phase,
-            )
-            if front is None:
-                phase = None
-                mixed_vkq = self._prefill_conv(
-                    attn_metadata,
+            if (
+                self._conv_l2norm
+                and phase is None
+                and mixed_vkq.stride(0) == gdp_conv_l2norm.ROW_STRIDE
+            ):
+                # Conv, split and q/k L2 norm in one launch on the in_proj rows
+                # (a gathered step's rows are a dense copy). A phase-ordered
+                # split takes the front kernel, which writes that order.
+                value, key, query = gdp_conv_l2norm.conv_l2norm(
                     mixed_vkq,
                     conv_weights,
                     conv_state,
                     state_indices,
+                    attn_metadata.has_initial_state,
                     query_start_loc,
                 )
+                n = self.num_householder
+                heads = (
+                    value.view(num_tokens, n, self.num_heads, self.head_dim),
+                    key.view(num_tokens, n, self.num_groups, self.key_head_dim),
+                    query,
+                )
+            else:
+                # Conv, split-norm and gates in one launch; None keeps the three.
+                front = self._front_fused(
+                    attn_metadata,
+                    mixed_vkq,
+                    b,
+                    a,
+                    conv_weights,
+                    conv_state,
+                    state_indices,
+                    query_start_loc,
+                    getattr(attn_metadata, "nums_dict", None),
+                    pdl,
+                    phase=phase,
+                )
+                if front is None:
+                    phase = None
+                    mixed_vkq = self._prefill_conv(
+                        attn_metadata,
+                        mixed_vkq,
+                        conv_weights,
+                        conv_state,
+                        state_indices,
+                        query_start_loc,
+                    )
+                else:
+                    heads, gates = front[:3], front[3]
         else:
             mixed_vkq = causal_conv1d_update(
                 mixed_vkq,
@@ -1640,17 +1681,14 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             )
         # The decode kernel L2-normalizes q/k itself (same rsqrt(sum + 1e-6) as
         # l2norm_fwd, in fp32), saving two kernels per layer and step.
-        if front is not None:
-            value, key, query = front[:3]
-        else:
-            value, key, query = self._split_heads(mixed_vkq, l2norm_qk=prefill, pdl=pdl)
+        if heads is None:
+            heads = self._split_heads(mixed_vkq, l2norm_qk=prefill, pdl=pdl)
+        value, key, query = heads
 
         if prefill:
             neg_exp_a = self._neg_exp_a()
             dt_bias = self.dt_bias.float()
-            if front is not None:
-                gates = front[3]
-            else:
+            if gates is None:
                 # g and beta in one kernel (mixed_fast.gdp_gates).
                 gates = gdp_gates(
                     a, b, dt_bias, neg_exp_a, self.num_householder, pdl=pdl

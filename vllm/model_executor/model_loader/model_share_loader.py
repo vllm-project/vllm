@@ -11,8 +11,9 @@ from vllm.model_executor.model_loader.base_loader import (
     bind_model_loader,
 )
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+from vllm.preload.fingerprint import WeightCacheKey
 from vllm.preload.model_share import ModelShareEngine
-from vllm.preload.protocol import UnsupportedQuantForIPCError, WeightCacheKey
+from vllm.preload.protocol import UnsupportedQuantForIPCError
 
 logger = init_logger(__name__)
 
