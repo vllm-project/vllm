@@ -10180,8 +10180,9 @@ def test_decode_worker_keeps_kv_without_mamba_state():
     scheduler = _create_hybrid_mamba_connector_scheduler(0, retention_interval=0)
     manager = scheduler.kv_cache_manager
     pool = manager.block_pool
-    for num_tokens, num_cached in ((56, 64), (88, 96)):
-        request = _run_decode_turn(scheduler, num_tokens, 20)
+    for num_tokens, num_cached in ((56, 48), (88, 80)):
+        # Too short to save a Mamba state of its own.
+        request = _run_decode_turn(scheduler, num_tokens, 4)
         # Everything outside the snapshot is reusable without evicting it.
         num_free = pool.free_block_queue.num_free_blocks
         assert num_free == pool.num_gpu_blocks - 1 - num_cached // 16

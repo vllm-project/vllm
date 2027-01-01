@@ -4835,6 +4835,65 @@ def test_abort_preempted_decode_request_with_output_in_flight():
     manager.free(request)
 
 
+def test_remote_prefill_keeps_decode_state_for_direct_turn():
+    """The next turn may skip the remote prefill and need the recurrent state."""
+    manager = _make_hybrid_manager(
+        ["full", "mamba"],
+        retention_interval=0,
+        cache_kv_only_after_remote_prefill=True,
+    )
+    first = make_request("first", list(range(32)), 16, sha256)
+    first.kv_transfer_params = {"do_remote_prefill": True}
+    assert manager.allocate_slots(first, 32)
+    first.num_computed_tokens = 32
+    for token in range(32, 50):
+        first.append_output_token_ids(token)
+        manager.new_step_starts()
+        assert manager.allocate_slots(first, 1)
+        first.num_computed_tokens += 1
+    # Finishing makes the first request's state more recent than this one.
+    other = make_request("other", [99] * 40, 16, sha256)
+    _run_finished_request(manager, other, [32, 40])
+    first.status = RequestStatus.FINISHED_STOPPED
+    manager.free(first)
+    _allocate_past_uncached_blocks(manager.block_pool)
+
+    next_turn = make_request("next", list(range(64)), 16, sha256)
+    assert manager.get_computed_blocks_for_connector(next_turn)[1] == 48
+    assert manager.get_computed_blocks(next_turn)[1] == 48
+
+
+def test_remote_prefill_refills_draft_window_of_decode_state():
+    manager = _make_hybrid_manager(
+        ["full", "mamba", "dflash"],
+        retention_interval=0,
+        cache_kv_only_after_remote_prefill=True,
+    )
+    first = make_request("first", list(range(32)), 16, sha256)
+    first.kv_transfer_params = {"do_remote_prefill": True}
+    assert manager.allocate_slots(first, 32)
+    first.num_computed_tokens = 32
+    for token in range(32, 50):
+        first.append_output_token_ids(token)
+        manager.new_step_starts()
+        assert manager.allocate_slots(first, 1)
+        first.num_computed_tokens += 1
+    snapshots = manager.coordinator.snapshot_cache.nodes
+    key = first.block_hashes[2]
+    assert snapshots[key].first_block[2] == 3
+
+    # A longer request caches the draft blocks that this snapshot misses.
+    longer = make_request("longer", list(range(72)), 16, sha256)
+    blocks, hit, _ = manager.get_computed_blocks(longer)
+    assert hit == 32
+    assert manager.allocate_slots(longer, 40, hit, blocks)
+    manager.cache_blocks(longer, 72)
+    first.status = RequestStatus.FINISHED_STOPPED
+    manager.free(first)
+    assert snapshots[key].first_block[2] == 1
+    assert not snapshots[key].kv_only
+
+
 def test_state_offer_expires_when_its_block_is_reused():
     """A connector must not store another state under the offered key."""
     manager = _make_hybrid_manager(["full", "mamba"])

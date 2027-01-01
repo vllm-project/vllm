@@ -201,6 +201,10 @@ class SnapshotCache:
         idx = pos // self.hash_block_size - 1
         key = request.block_hashes[idx]
         saved = self.nodes.get(key)
+        if kv_only and saved is not None and not saved.kv_only:
+            # Replacing a complete snapshot would drop its recurrent state.
+            kv_only = False
+            self.touch(key)
         same_kind = saved is not None and saved.kv_only == kv_only
         if same_kind and not self.optional_context_groups:
             return
