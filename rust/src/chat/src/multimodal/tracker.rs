@@ -22,14 +22,14 @@ use crate::error::{Result, bail_mm_uuid_reference};
 
 // The MiniMax-M3 media extension bounds `llm-multimodal` enforces.
 /// Multiple of a requested image `max_long_side_pixel`.
-const MAX_LONG_SIDE_PIXEL_FACTOR: u32 = 28;
+pub const MAX_LONG_SIDE_PIXEL_FACTOR: u32 = 28;
 /// Range of a requested video sampling rate.
 pub const MIN_SAMPLE_FPS: f64 = 0.2;
 pub const MAX_SAMPLE_FPS: f64 = 5.0;
 /// Range and multiple of a requested video `max_long_side_pixel`.
-const MIN_VIDEO_LONG_SIDE: u32 = 150;
-const MAX_VIDEO_LONG_SIDE: u32 = 3584;
-const VIDEO_LONG_SIDE_FACTOR: u32 = 28;
+pub const MIN_VIDEO_LONG_SIDE: u32 = 150;
+pub const MAX_VIDEO_LONG_SIDE: u32 = 3584;
+pub const VIDEO_LONG_SIDE_FACTOR: u32 = 28;
 
 /// Encoded media payload ready for decoding on cache miss, or a warm-UUID
 /// reference whose fetch is deferred until a miss actually occurs.

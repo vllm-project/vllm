@@ -9,7 +9,8 @@ use tonic::Status;
 use url::Url;
 use vllm_chat::MediaContentPart;
 use vllm_chat::multimodal::{
-    MAX_SAMPLE_FPS, MIN_SAMPLE_FPS, MultimodalInput, RawMedia, RawMediaAtPlaceholder,
+    MAX_LONG_SIDE_PIXEL_FACTOR, MAX_SAMPLE_FPS, MAX_VIDEO_LONG_SIDE, MIN_SAMPLE_FPS,
+    MIN_VIDEO_LONG_SIDE, MultimodalInput, RawMedia, RawMediaAtPlaceholder, VIDEO_LONG_SIDE_FACTOR,
 };
 use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmModality, PlaceholderRange};
 use vllm_engine_core_client::protocol::tensor::WireTensor;
@@ -79,6 +80,11 @@ pub(super) fn from_proto(
             }
             source => {
                 item.source = source;
+                if item.max_long_side_pixel.is_some() {
+                    return Err(Status::invalid_argument(format!(
+                        "media[{index}].max_long_side_pixel cannot change preprocessed media features"
+                    )));
+                }
                 let feature = feature_from_proto(item).map_err(|error| {
                     Status::new(error.code(), format!("media[{index}]: {}", error.message()))
                 })?;
@@ -269,6 +275,58 @@ fn mixed_media_error() -> Status {
     )
 }
 
+/// Validate `MediaItem.max_long_side_pixel` against the chat tracker bounds.
+///
+/// Only URL and data-URI image or video items accept this field.
+fn validate_max_long_side_pixel(
+    index: usize,
+    modality: pb::Modality,
+    source: &pb::media_item::Source,
+    value: Option<u32>,
+) -> Result<Option<u32>, Status> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    match (modality, source) {
+        (
+            pb::Modality::Image,
+            pb::media_item::Source::Url(_) | pb::media_item::Source::DataUri(_),
+        ) => {
+            if value == 0 || !value.is_multiple_of(MAX_LONG_SIDE_PIXEL_FACTOR) {
+                return Err(Status::invalid_argument(format!(
+                    "media[{index}].max_long_side_pixel must be a positive multiple of {MAX_LONG_SIDE_PIXEL_FACTOR}, got {value}"
+                )));
+            }
+            Ok(Some(value))
+        }
+        (
+            pb::Modality::Video,
+            pb::media_item::Source::Url(_) | pb::media_item::Source::DataUri(_),
+        ) => {
+            if !(MIN_VIDEO_LONG_SIDE..=MAX_VIDEO_LONG_SIDE).contains(&value)
+                || !value.is_multiple_of(VIDEO_LONG_SIDE_FACTOR)
+            {
+                return Err(Status::invalid_argument(format!(
+                    "media[{index}].max_long_side_pixel must be a multiple of {VIDEO_LONG_SIDE_FACTOR} in [{MIN_VIDEO_LONG_SIDE}, {MAX_VIDEO_LONG_SIDE}], got {value}"
+                )));
+            }
+            Ok(Some(value))
+        }
+        (pb::Modality::Image | pb::Modality::Video, pb::media_item::Source::RawBytes(_)) => {
+            Err(Status::invalid_argument(format!(
+                "media[{index}].max_long_side_pixel requires a url or data_uri source"
+            )))
+        }
+        (pb::Modality::Audio, _) => Err(Status::invalid_argument(format!(
+            "media[{index}].max_long_side_pixel is valid only on image or video media"
+        ))),
+        (_, pb::media_item::Source::Features(_) | pb::media_item::Source::Expanded(_)) => {
+            Err(mixed_media_error())
+        }
+        (pb::Modality::Unspecified, _) => unreachable!("modality validated above"),
+    }
+}
+
 fn raw_parts_from_proto(
     media: Vec<pb::MediaItem>,
     video_fps: Option<f64>,
@@ -308,6 +366,8 @@ fn raw_part_from_proto(
             return Err(mixed_media_error());
         }
     }
+    let max_long_side_pixel =
+        validate_max_long_side_pixel(index, modality, &source, item.max_long_side_pixel)?;
     match (modality, source) {
         (
             pb::Modality::Image,
@@ -316,7 +376,7 @@ fn raw_part_from_proto(
             url: url.into(),
             detail: None,
             uuid,
-            max_long_side_pixel: None,
+            max_long_side_pixel,
         }),
         (pb::Modality::Image, pb::media_item::Source::RawBytes(data)) => {
             Ok(MediaContentPart::ImageData {
@@ -334,7 +394,7 @@ fn raw_part_from_proto(
             detail: None,
             uuid,
             fps: video_fps,
-            max_long_side_pixel: None,
+            max_long_side_pixel,
         }),
         (pb::Modality::Video, pb::media_item::Source::RawBytes(_)) if video_fps.is_some() => {
             Err(Status::invalid_argument(format!(
@@ -668,6 +728,153 @@ mod tests {
             ]
         "#]]
         .assert_debug_eq(&parts);
+    }
+
+    #[test]
+    fn max_long_side_pixel_is_applied_to_url_and_data_uri_image_and_video() {
+        let image_url = pb::MediaItem {
+            modality: pb::Modality::Image as i32,
+            source: Some(pb::media_item::Source::Url(
+                "https://example.com/photo.png".to_owned(),
+            )),
+            max_long_side_pixel: Some(280),
+            ..Default::default()
+        };
+        let image_data_uri = pb::MediaItem {
+            modality: pb::Modality::Image as i32,
+            source: Some(pb::media_item::Source::DataUri(
+                "data:image/png;base64,AAAA".to_owned(),
+            )),
+            max_long_side_pixel: Some(56),
+            ..Default::default()
+        };
+        let video_url = pb::MediaItem {
+            max_long_side_pixel: Some(280),
+            ..video(pb::media_item::Source::Url(
+                "https://example.com/clip.mp4".to_owned(),
+            ))
+        };
+        let video_data_uri = pb::MediaItem {
+            max_long_side_pixel: Some(3584),
+            ..video(pb::media_item::Source::DataUri(
+                "data:video/mp4;base64,AAAA".to_owned(),
+            ))
+        };
+        let RawMedia::Unexpanded(parts) = from_proto(
+            vec![image_url, image_data_uri, video_url, video_data_uri],
+            None,
+        )
+        .unwrap()
+        .raw
+        else {
+            panic!("raw URL and data-URI media should be unexpanded");
+        };
+        assert_matches!(
+            parts.as_slice(),
+            [
+                MediaContentPart::ImageUrl {
+                    max_long_side_pixel: Some(280),
+                    ..
+                },
+                MediaContentPart::ImageUrl {
+                    max_long_side_pixel: Some(56),
+                    ..
+                },
+                MediaContentPart::VideoUrl {
+                    max_long_side_pixel: Some(280),
+                    ..
+                },
+                MediaContentPart::VideoUrl {
+                    max_long_side_pixel: Some(3584),
+                    ..
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn max_long_side_pixel_rejects_invalid_bounds() {
+        for bad in [0, 29] {
+            let image = pb::MediaItem {
+                modality: pb::Modality::Image as i32,
+                source: Some(pb::media_item::Source::Url(
+                    "https://example.com/photo.png".to_owned(),
+                )),
+                max_long_side_pixel: Some(bad),
+                ..Default::default()
+            };
+            let error = from_proto(vec![image], None).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert_eq!(
+                error.message(),
+                format!(
+                    "media[0].max_long_side_pixel must be a positive multiple of 28, got {bad}"
+                )
+            );
+        }
+        for bad in [28, 151, 28_000] {
+            let item = pb::MediaItem {
+                max_long_side_pixel: Some(bad),
+                ..video(pb::media_item::Source::Url(
+                    "https://example.com/clip.mp4".to_owned(),
+                ))
+            };
+            let error = from_proto(vec![item], None).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert_eq!(
+                error.message(),
+                format!(
+                    "media[0].max_long_side_pixel must be a multiple of 28 in [150, 3584], got {bad}"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn max_long_side_pixel_is_rejected_when_it_cannot_apply() {
+        let image_raw = pb::MediaItem {
+            modality: pb::Modality::Image as i32,
+            source: Some(pb::media_item::Source::RawBytes(vec![1])),
+            max_long_side_pixel: Some(280),
+            ..Default::default()
+        };
+        let video_raw = pb::MediaItem {
+            max_long_side_pixel: Some(280),
+            ..video(pb::media_item::Source::RawBytes(vec![1]))
+        };
+        let audio_url = pb::MediaItem {
+            modality: pb::Modality::Audio as i32,
+            source: Some(pb::media_item::Source::Url(
+                "https://example.com/clip.wav".to_owned(),
+            )),
+            max_long_side_pixel: Some(280),
+            ..Default::default()
+        };
+        let mut features = preprocessed();
+        features.max_long_side_pixel = Some(280);
+
+        for (item, expected) in [
+            (
+                image_raw,
+                "media[0].max_long_side_pixel requires a url or data_uri source",
+            ),
+            (
+                video_raw,
+                "media[0].max_long_side_pixel requires a url or data_uri source",
+            ),
+            (
+                audio_url,
+                "media[0].max_long_side_pixel is valid only on image or video media",
+            ),
+            (
+                features,
+                "media[0].max_long_side_pixel cannot change preprocessed media features",
+            ),
+        ] {
+            let error = from_proto(vec![item], None).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert_eq!(error.message(), expected);
+        }
     }
 
     #[test]

@@ -440,6 +440,10 @@ message MediaItem {
   }
   string mime_type = 5;
   string uuid = 6;
+  // Optional per-item long-side pixel cap for URL or data-URI image and
+  // video media. Image values must be positive multiples of 28; video values
+  // must be multiples of 28 in [150, 3584].
+  optional uint32 max_long_side_pixel = 10;
 }
 
 // Engine-ready multimodal features produced by a version-compatible frontend.
