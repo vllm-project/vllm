@@ -598,14 +598,16 @@ def _is_local_attention(layer_config: KVCacheLayerConfig) -> bool:
 def _promote_local_kv_cache_specs(
     layer_configs: dict[str, KVCacheLayerConfig],
 ) -> dict[str, KVCacheLayerConfig]:
-    """Use full-attention allocation for local-attention cache specs.
+    """Unify local-attention cache specs so all layers share one block table.
 
     The returned specs affect KV cache management only. Attention modules keep
     their original sliding-window or chunked-local compute behavior.
 
-    Promoted layers also take the full-attention block size when there is
-    exactly one, so they can share its block table, and their page padding is
-    raised to cover the resized page (#48776).
+    When full-attention layers are present, local-attention layers switch to
+    full-attention allocation and take the unique full-attention block size.
+    When all layers already share one local-attention policy and differ only in
+    block size, they keep that policy and align to the largest block size. Page
+    padding is raised to cover any resized page (#48776).
     """
     promoted_specs = layer_configs.copy()
 
@@ -617,19 +619,30 @@ def _promote_local_kv_cache_specs(
         for lc in promoted_specs.values()
         if issubclass(lc.manager_cls, FullAttentionManager)
     }
-    has_local_attention = any(_is_local_attention(lc) for lc in promoted_specs.values())
-    full_attention_block_size = (
-        next(iter(full_block_sizes)) if len(full_block_sizes) == 1 else None
-    )
+    local_flags = [_is_local_attention(lc) for lc in promoted_specs.values()]
+    manager_configs = {lc.manager_config for lc in promoted_specs.values()}
 
-    if full_block_sizes and has_local_attention:
+    target_manager_config = None
+    target_block_size = None
+    if full_block_sizes and any(local_flags):
+        # Full allocation holds blocks for all tokens and never frees below
+        # the window, so the window, trailing-edge extension and replay
+        # bound are dropped.
+        target_manager_config = FullAttentionManager.config()
+        if len(full_block_sizes) == 1:
+            target_block_size = next(iter(full_block_sizes))
+    elif not full_block_sizes and all(local_flags) and len(manager_configs) == 1:
+        target_manager_config = next(iter(manager_configs))
+        target_block_size = max(lc.spec.block_size for lc in promoted_specs.values())
+
+    if target_manager_config is not None:
         for layer_name, layer_config in layer_configs.items():
             if not _is_local_attention(layer_config):
                 continue
             spec = layer_config.spec
             assert isinstance(spec, AttentionSpec)
             promoted_spec = replace(
-                spec, block_size=full_attention_block_size or spec.block_size
+                spec, block_size=target_block_size or spec.block_size
             )
             if spec.page_size_padded is not None:
                 promoted_spec = replace(
@@ -638,12 +651,9 @@ def _promote_local_kv_cache_specs(
                         spec.page_size_padded, promoted_spec.unpadded_page_size_bytes
                     ),
                 )
-            # Full allocation holds blocks for all tokens and never frees below
-            # the window, so the window, trailing-edge extension and replay
-            # bound are dropped.
             promoted_specs[layer_name] = replace(
                 layer_config,
-                manager_config=FullAttentionManager.config(),
+                manager_config=target_manager_config,
                 spec=promoted_spec,
             )
 
@@ -710,12 +720,16 @@ def unify_hybrid_kv_cache_specs(layer_configs: dict[str, KVCacheLayerConfig]):
         promoted_specs = _promote_local_kv_cache_specs(specs)
         if promoted_specs == specs:
             continue
-        logger.warning(
-            "Hybrid KV cache manager is disabled for this hybrid model, "
-            "This means we do not enable any optimizations for saving KV cache "
-            "memory (e.g., dropping the KV cache outside the sliding window). "
-            "The compute of layers like sliding window is still saved."
-        )
+        if any(
+            promoted_specs[name].manager_config != specs[name].manager_config
+            for name in specs
+        ):
+            logger.warning(
+                "Hybrid KV cache manager is disabled for this hybrid model, "
+                "This means we do not enable any optimizations for saving KV cache "
+                "memory (e.g., dropping the KV cache outside the sliding window). "
+                "The compute of layers like sliding window is still saved."
+            )
         layer_configs.update(promoted_specs)
 
 

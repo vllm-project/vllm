@@ -64,6 +64,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheLayerConfig,
     KVCacheTensor,
+    KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
@@ -2131,6 +2132,77 @@ def test_unify_hybrid_rejects_same_step_hits_false():
     assert groups[0].manager_cls is SlidingWindowManager
     assert isinstance(groups[0].manager_config.params, SlidingWindowManager.Params)
     assert groups[0].manager_config.params.same_step_hits is False
+
+
+def test_unify_all_sliding_window_mixed_block_sizes(caplog_vllm):
+    """All-sliding-window models whose layers differ only in block size (e.g.
+    skipped vs. quantized layers under `skip_page_size_padded`) align to the
+    largest block size into one `SlidingWindowManager` group when HMA is off."""
+    quant = new_sliding_window_layer(
+        sliding_window=128,
+        block_size=48,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.int8,
+        kv_quant_mode=KVQuantMode.INT8_PER_TOKEN_HEAD,
+    )
+    shared_page = quant.spec.page_size_bytes
+    skipped_padded = new_sliding_window_layer(
+        sliding_window=128,
+        block_size=16,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.bfloat16,
+        page_size_padded=shared_page,
+    )
+    skipped_unpadded = new_sliding_window_layer(
+        sliding_window=128,
+        block_size=32,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.bfloat16,
+    )
+    layers = {
+        "layer.0": skipped_padded,
+        "layer.1": quant,
+        "layer.2": skipped_unpadded,
+    }
+
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=512))
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = True
+
+    caplog_vllm.clear()
+    scheduler_cfg, [worker_cfg] = plan_kv_cache(vllm_config, [layers], [64 << 20])
+
+    assert len(scheduler_cfg.kv_cache_groups) == 1
+    group = scheduler_cfg.kv_cache_groups[0]
+    assert group.manager_cls is SlidingWindowManager
+    assert group.manager_config == quant.manager_config
+    assert group.block_size == 48
+    resized_padded = group.kv_cache_specs["layer.0"]
+    assert resized_padded.block_size == 48
+    assert resized_padded.page_size_padded == resized_padded.unpadded_page_size_bytes
+    assert group.kv_cache_specs["layer.1"] == quant.spec
+    resized_unpadded = group.kv_cache_specs["layer.2"]
+    assert resized_unpadded.block_size == 48
+    assert resized_unpadded.page_size_padded is None
+    tensors = worker_cfg.kv_cache_tensors
+    assert [t.layers for t in tensors] == [["layer.0"], ["layer.1"], ["layer.2"]]
+    assert [t.block_stride for t in tensors] == [
+        resized_padded.page_size_bytes,
+        quant.spec.page_size_bytes,
+        resized_unpadded.page_size_bytes,
+    ]
+    assert [t.offset for t in tensors] == [
+        0,
+        tensors[0].layer_stride,
+        tensors[0].layer_stride + tensors[1].layer_stride,
+    ]
+    assert tensors[2].offset + tensors[2].layer_stride == tensors[0].size
+    assert "Hybrid KV cache manager is disabled for this hybrid model" not in (
+        caplog_vllm.text
+    )
 
 
 def test_unify_kv_cache_spec_page_size_mamba():
