@@ -118,6 +118,21 @@ class TestEmbeddingPoolerHead:
         assert out[0].shape[-1] == 4
         assert torch.equal(out[1], x[1])
 
+    def test_matryoshka_normalizes_mixed_dimensions_in_order(self):
+        projector = _linear(_HIDDEN, 8)
+        head = EmbeddingPoolerHead(projector=projector, activation=PoolerNormalize())
+        dims = [4, None, 3, 4, 8]
+        params = [
+            PoolingParams(task="embed", dimensions=d, use_activation=True) for d in dims
+        ]
+        x = torch.randn(len(dims), _HIDDEN)
+        x[0].zero_()
+        out = head(x, _make_metadata(params))
+
+        assert isinstance(out, list)
+        for row, d, actual in zip(projector(x), dims, out, strict=True):
+            torch.testing.assert_close(actual, nn.functional.normalize(row[:d], dim=0))
+
     def test_activation_uniform_true(self):
         head = EmbeddingPoolerHead(activation=PoolerNormalize())
         x = torch.randn(_BATCH, _HIDDEN)
