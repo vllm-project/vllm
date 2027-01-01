@@ -174,6 +174,20 @@ For multimodal vision attention, `VLLM_BATCH_INVARIANT=1` disables Split-KV when
 the `FLASH_ATTN` encoder backend uses FlashAttention 3 on Hopper. On B200,
 the FlashAttention version selector uses FlashAttention 2 in this mode.
 
+### KV Offloading and KV Connectors
+
+With `VLLM_BATCH_INVARIANT=1`, KV-offload namespaces include batch-invariant
+mode, the resolved attention backend(s), and the device architecture. This
+isolates file, object-store, direct-FS, and P2P offload data across instances
+that differ in any of those properties. NIXL handshake compatibility checks
+include the same mode and device architecture alongside the attention backend.
+
+Determinism across offloaded or transferred KV blocks holds only between
+producers and consumers using the same batch-invariant mode, attention backend,
+and device architecture. Connectors that do not verify these properties during
+their handshake emit a warning on the scheduler side so deployments can ensure
+compatibility manually.
+
 !!! note
     Enabling batch invariance may impact performance compared to the default non-deterministic mode. This trade-off is intentional to guarantee reproducibility.
 

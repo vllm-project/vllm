@@ -161,6 +161,14 @@ class OffloadingParallelConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class OffloadingBatchInvarianceConfig:
+    # Resolved attention backend names for non-indexer attention layers.
+    attn_backends: tuple[str, ...] = ()
+    # Platform and device architecture (e.g. "cuda:8.9").
+    device_identity: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class OffloadingConfig:
     groups: tuple[OffloadingGroupConfig, ...]
     # CPU bytes reserved for each worker per block, the same on every pipeline
@@ -192,3 +200,6 @@ class OffloadingConfig:
     canonical_kv_replicas: int = 1
     # Capacity in offloaded blocks to use when cpu_bytes_to_use is unset.
     default_num_blocks: int | None = None
+    # Numerical provenance for namespaces and P2P fingerprints when
+    # VLLM_BATCH_INVARIANT is enabled; None disables the opt-in isolation.
+    batch_invariance: OffloadingBatchInvarianceConfig | None = None

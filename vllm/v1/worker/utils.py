@@ -510,6 +510,7 @@ def customize_layer_config(
     return replace(
         layer_config,
         spec=customize_attention_spec(backend, layer_config.spec, layer_name),
+        attn_backend_name=backend.get_name(),
     )
 
 

@@ -5,6 +5,7 @@ import importlib
 from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
 
+import vllm.envs as envs
 from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.base import (
     KVConnectorBase,
@@ -65,6 +66,19 @@ class KVConnectorFactory:
         ):
             logger.warning(
                 "%s does not support hash lookahead; spec decode acceptance may drop.",
+                connector_cls.__name__,
+            )
+        if (
+            role == KVConnectorRole.SCHEDULER
+            and envs.VLLM_BATCH_INVARIANT
+            and not connector_cls.supports_batch_invariant_compat_check(
+                kv_transfer_config
+            )
+        ):
+            logger.warning_once(
+                "%s does not verify VLLM_BATCH_INVARIANT compatibility across "
+                "instances. Match batch-invariance mode, attention backend, and "
+                "device architecture across instances.",
                 connector_cls.__name__,
             )
 

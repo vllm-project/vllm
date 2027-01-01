@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+import vllm.envs as envs
 from tests.v1.kv_connector.umbp_test_utils import _hybrid_kv_cache_config
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from tests.v1.kv_connector.unit.utils import (
@@ -53,6 +54,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiKVConnectorWorkerMetadata,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+    NixlConnector,
     NixlKVConnectorStats,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
@@ -61,6 +63,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (
+    SimpleCPUOffloadConnector,
 )
 from vllm.distributed.kv_transfer.kv_transfer_state import get_kv_transfer_group
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -149,6 +154,14 @@ class MockConnector(KVConnectorBase_V1):
 
     def update_state_after_alloc(self, request, blocks, num_tokens) -> None:
         pass
+
+
+class BatchInvariantSupportedConnector(MockConnector):
+    @classmethod
+    def supports_batch_invariant_compat_check(
+        cls, kv_transfer_config: KVTransferConfig
+    ) -> bool:
+        return True
 
 
 class MockHMAConnector(KVConnectorBase_V1, SupportsHMA):
@@ -247,6 +260,11 @@ class LastHandshakeMultiConnector(MultiConnector):
 
 # Register mock connectors
 KVConnectorFactory.register_connector("MockConnector", __name__, MockConnector.__name__)
+KVConnectorFactory.register_connector(
+    "BatchInvariantSupportedConnector",
+    __name__,
+    BatchInvariantSupportedConnector.__name__,
+)
 KVConnectorFactory.register_connector(
     "MockHMAConnector", __name__, MockHMAConnector.__name__
 )
@@ -3049,6 +3067,100 @@ def test_multi_connector_children_use_configured_lookahead_hashes(
                 leaf._vllm_config.num_hash_lookahead_tokens == expected
                 for leaf in child.sub_connectors
             )
+
+
+def test_supports_batch_invariant_compat_check_for_connectors():
+    base = KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_both")
+    nixl_without_handshake = KVTransferConfig(
+        kv_connector="NixlConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"enforce_handshake_compat": False},
+    )
+    cpu = KVTransferConfig(kv_connector="SimpleCPUOffloadConnector", kv_role="kv_both")
+    disk = KVTransferConfig(
+        kv_connector="SimpleCPUOffloadConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"kv_offload_backend": "disk"},
+    )
+    supported_child = {
+        "kv_connector": "BatchInvariantSupportedConnector",
+        "kv_role": "kv_both",
+    }
+    unsupported_child = {"kv_connector": "ExampleConnector", "kv_role": "kv_both"}
+
+    assert OffloadingConnector.supports_batch_invariant_compat_check(base)
+    assert NixlConnector.supports_batch_invariant_compat_check(base)
+    assert not NixlConnector.supports_batch_invariant_compat_check(
+        nixl_without_handshake
+    )
+    assert SimpleCPUOffloadConnector.supports_batch_invariant_compat_check(cpu)
+    assert not SimpleCPUOffloadConnector.supports_batch_invariant_compat_check(disk)
+    assert MultiConnector.supports_batch_invariant_compat_check(
+        KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"connectors": [supported_child]},
+        )
+    )
+    assert not MultiConnector.supports_batch_invariant_compat_check(
+        KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "connectors": [supported_child, unsupported_child]
+            },
+        )
+    )
+    assert not MultiConnector.supports_batch_invariant_compat_check(
+        KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"connectors": []},
+        )
+    )
+
+
+def test_factory_warns_for_unsupported_batch_invariant_compat_check(
+    monkeypatch, caplog_vllm
+):
+    kv_cache_config = KVCacheConfig(
+        num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]
+    )
+    config = create_vllm_config(
+        kv_connector="ExampleConnector",
+        kv_role="kv_both",
+        disable_hybrid_kv_cache_manager=True,
+    )
+
+    # Check non-warning paths before firing warning_once so caching cannot
+    # hide a missing guard.
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    KVConnectorFactory.create_connector(
+        config, KVConnectorRole.SCHEDULER, kv_cache_config
+    )
+    assert "does not verify VLLM_BATCH_INVARIANT compatibility" not in caplog_vllm.text
+
+    caplog_vllm.clear()
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    KVConnectorFactory.create_connector(config, KVConnectorRole.WORKER, kv_cache_config)
+    assert "does not verify VLLM_BATCH_INVARIANT compatibility" not in caplog_vllm.text
+
+    caplog_vllm.clear()
+    supported_config = create_vllm_config(
+        kv_connector="BatchInvariantSupportedConnector",
+        kv_role="kv_both",
+        disable_hybrid_kv_cache_manager=True,
+    )
+    KVConnectorFactory.create_connector(
+        supported_config, KVConnectorRole.SCHEDULER, kv_cache_config
+    )
+    assert "does not verify VLLM_BATCH_INVARIANT compatibility" not in caplog_vllm.text
+
+    caplog_vllm.clear()
+    KVConnectorFactory.create_connector(
+        config, KVConnectorRole.SCHEDULER, kv_cache_config
+    )
+    assert "does not verify VLLM_BATCH_INVARIANT compatibility" in caplog_vllm.text
 
 
 def test_multi_connector_worker_metadata(mc):

@@ -7,11 +7,13 @@ from typing import Any
 
 from huggingface_hub import ResolvedRevision
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
     EngineId,
     SerializedLayerMetaTensors,
+    get_batch_invariant_device_identity,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
@@ -195,6 +197,7 @@ def get_nixl_compatibility_factors(
     - Model architecture (dtype, KV heads, layers)
     - KV cache format (dtype, sliding window)
     - Attention backend
+    - Batch-invariant mode and device architecture, when enabled
     - EAGLE/MTP configuration that affects transferred state
     - Transfer mode (push vs pull)
     - Push mode: the Mamba checkpoint backoff, when enabled
@@ -242,6 +245,9 @@ def get_nixl_compatibility_factors(
     }
     if per_layer := cache_config.resolved_kv_cache_dtype_per_layer:
         factors["cache_dtype_per_layer"] = per_layer
+    if envs.VLLM_BATCH_INVARIANT:
+        factors["batch_invariant"] = True
+        factors["device_identity"] = get_batch_invariant_device_identity()
     # Push mode registers the decoder's blocks at the cut it mirrors before the
     # prefiller computes, so both must agree on the Mamba checkpoint backoff
     # (pull mode follows the prefiller's count). Off, the hash is unchanged.

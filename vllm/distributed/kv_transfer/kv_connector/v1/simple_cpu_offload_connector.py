@@ -67,6 +67,14 @@ _DISK_ONLY_KEYS = (
 class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
     """CPU KV cache offloading with custom kernel transfers and BlockPool LRU."""
 
+    @classmethod
+    def supports_batch_invariant_compat_check(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        return (kv_transfer_config.kv_connector_extra_config or {}).get(
+            "kv_offload_backend", "cpu"
+        ) == "cpu"
+
     @property
     def requires_kv_delivery(self) -> bool:
         # Runs as kv_both, but is a best-effort cache: a dropped save is just a

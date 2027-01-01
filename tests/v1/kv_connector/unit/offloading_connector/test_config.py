@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 import torch
 
+import vllm.envs as envs
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     MockOffloadingSpec,
     make_kv_cache_group,
@@ -46,6 +47,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.platforms import current_platform
+from vllm.platforms.interface import DeviceCapability
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.core.kv_cache_planning import (
@@ -89,7 +91,7 @@ from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
 from vllm.v1.kv_offload.fs.worker import FSOffloadingWorker
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
-from vllm.v1.worker.utils import allocate_kv_cache
+from vllm.v1.worker.utils import allocate_kv_cache, customize_layer_config
 
 
 def _make_vllm_config(
@@ -108,6 +110,7 @@ def _make_vllm_config(
     config.cache_config.prefix_match_unit = None
     config.cache_config.cache_dtype = torch.float16
     config.cache_config.prefix_cache_retention_interval = None
+    config.attention_config.backend = None
     config.model_config.model = "test-model"
     config.model_config.max_model_len = 4096
     config.model_config.use_mla = use_mla
@@ -2599,3 +2602,110 @@ def test_build_offloading_config_resolves_canonical_format(layout, expected):
         build_offloading_config(direct_cfg, as_single_stage(kv_cfg)).canonical_format
         is None
     )
+
+
+def test_batch_invariant_offloading_config_matches_scheduler_and_worker(
+    monkeypatch,
+):
+    config = _make_vllm_config()
+    config.cache_config.kv_cache_layout = "LBNHC"
+    main_spec = _full_attention_spec()
+    indexer_spec = replace(
+        _full_attention_spec(),
+        cache_role=SparseCacheRole.INDEXER,
+    )
+    group = replace(
+        make_kv_cache_group_from_specs({"main": main_spec, "indexer": indexer_spec}),
+        attn_backend_names={"main": "FLASH_ATTN", "indexer": "INDEXER_BACKEND"},
+    )
+    kv_cache_config = as_single_stage(
+        KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[group])
+    )
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    disabled = build_offloading_config(config, kv_cache_config)
+    assert disabled.batch_invariance is None
+
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    with patch.object(
+        current_platform,
+        "get_device_capability",
+        return_value=DeviceCapability(8, 9),
+    ):
+        scheduler = build_offloading_config(config, kv_cache_config)
+        worker = build_offloading_config(config, replace(kv_cache_config))
+
+    expected_device = f"{current_platform.device_type}:8.9"
+    assert scheduler.batch_invariance is not None
+    assert scheduler.batch_invariance.attn_backends == ("FLASH_ATTN",)
+    assert scheduler.batch_invariance.device_identity == expected_device
+    assert scheduler.batch_invariance == worker.batch_invariance
+
+    scheduler_spec = MagicMock(spec=OffloadingSpec)
+    scheduler_spec.config = scheduler
+    worker_spec = MagicMock(spec=OffloadingSpec)
+    worker_spec.config = worker
+    disabled_spec = MagicMock(spec=OffloadingSpec)
+    disabled_spec.config = disabled
+    assert (
+        FileMapper.from_offloading_spec("/tmp/cache", scheduler_spec).base_path
+        == FileMapper.from_offloading_spec("/tmp/cache", worker_spec).base_path
+    )
+    assert (
+        FileMapper.from_offloading_spec("/tmp/cache", scheduler_spec).base_path
+        != FileMapper.from_offloading_spec("/tmp/cache", disabled_spec).base_path
+    )
+
+
+def test_batch_invariant_offloading_config_falls_back_to_explicit_backend(
+    monkeypatch,
+):
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    config = _make_vllm_config()
+    config.attention_config.backend = "TRITON_ATTN"
+    spec = _full_attention_spec()
+    group = make_kv_cache_group(["layer"], spec)
+
+    with patch.object(current_platform, "get_device_capability", return_value=None):
+        result = build_offloading_config(
+            config,
+            as_single_stage(
+                KVCacheConfig(
+                    num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[group]
+                )
+            ),
+        )
+
+    assert result.batch_invariance is not None
+    assert result.batch_invariance.attn_backends == ("TRITON_ATTN",)
+    assert result.batch_invariance.device_identity == current_platform.device_type
+
+
+def test_customize_layer_config_stamps_backend_without_changing_identity():
+    class TestBackend:
+        @classmethod
+        def get_name(cls):
+            return "TEST_BACKEND"
+
+        @classmethod
+        def customize_spec(cls, spec):
+            return spec
+
+        @classmethod
+        def get_supported_kernel_block_sizes_for_layers(cls, spec, layer_names):
+            return []
+
+    spec = _full_attention_spec()
+    layer_cfg = KVCacheLayerConfig(
+        make_kv_cache_group(["layer"], spec).manager_config, spec
+    )
+    customized = customize_layer_config(TestBackend, layer_cfg, "layer")
+
+    assert customized.attn_backend_name == "TEST_BACKEND"
+    assert customized == layer_cfg
+    assert hash(customized) == hash(layer_cfg)
+
+    group = KVCacheGroup.from_layers({"layer": customized})
+    assert group.attn_backend_names == {"layer": "TEST_BACKEND"}
+    assert group.for_layers({"layer"}).attn_backend_names == {"layer": "TEST_BACKEND"}
+    assert group.for_layers(set()).attn_backend_names == {}

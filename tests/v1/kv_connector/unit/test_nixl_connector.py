@@ -28,6 +28,7 @@ import torch
 from huggingface_hub import ResolvedRevision
 from transformers import DeepseekV2Config
 
+import vllm.envs as envs
 from tests.v1.core.utils import element_byte_addrs, new_kv_cache_group, uniform_spec
 from tests.v1.kv_connector.unit.utils import (
     KVCacheGroupSpec,
@@ -73,6 +74,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     RemoteMeta,
     ReqMeta,
     compute_nixl_compatibility_hash,
+    get_nixl_compatibility_factors,
 )
 from vllm.distributed.kv_transfer.kv_transfer_state import (
     ensure_kv_transfer_shutdown,
@@ -81,7 +83,7 @@ from vllm.distributed.kv_transfer.kv_transfer_state import (
 from vllm.forward_context import ForwardContext
 from vllm.outputs import RequestOutput
 from vllm.platforms import current_platform
-from vllm.platforms.interface import Platform
+from vllm.platforms.interface import DeviceCapability, Platform
 from vllm.sampling_params import SamplingParams
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -5095,6 +5097,60 @@ def test_mamba_checkpoint_backoff_compatibility_hash(mode):
 
     assert off_hash == default_hash
     assert (on_hash == default_hash) is (mode == "pull")
+
+
+@pytest.mark.skip_global_cleanup
+def test_batch_invariant_disabled_preserves_nixl_hash_factors(monkeypatch):
+    config = create_vllm_config()
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+
+    factors = get_nixl_compatibility_factors(config, "FLASH_ATTN")
+    compatibility_hash = compute_nixl_compatibility_hash(config, "FLASH_ATTN")
+
+    assert "batch_invariant" not in factors
+    assert "device_identity" not in factors
+    assert compatibility_hash == compute_nixl_compatibility_hash(config, "FLASH_ATTN")
+
+
+@pytest.mark.skip_global_cleanup
+def test_batch_invariant_enabled_hashes_device_identity(monkeypatch):
+    config = create_vllm_config()
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    disabled_hash = compute_nixl_compatibility_hash(config, "FLASH_ATTN")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+
+    with patch.object(
+        current_platform,
+        "get_device_capability",
+        return_value=DeviceCapability(8, 0),
+    ):
+        first_hash = compute_nixl_compatibility_hash(config, "FLASH_ATTN")
+        first_factors = get_nixl_compatibility_factors(config, "FLASH_ATTN")
+    with patch.object(
+        current_platform,
+        "get_device_capability",
+        return_value=DeviceCapability(9, 0),
+    ):
+        second_hash = compute_nixl_compatibility_hash(config, "FLASH_ATTN")
+    with patch.object(
+        current_platform,
+        "get_device_capability",
+        return_value=None,
+    ):
+        no_cap_factors = get_nixl_compatibility_factors(config, "FLASH_ATTN")
+    with patch.object(
+        current_platform,
+        "get_device_capability",
+        return_value=DeviceCapability(8, 0),
+    ):
+        matching_hash = compute_nixl_compatibility_hash(config, "FLASH_ATTN")
+
+    assert first_factors["batch_invariant"] is True
+    assert first_factors["device_identity"] == f"{current_platform.device_type}:8.0"
+    assert no_cap_factors["device_identity"] == current_platform.device_type
+    assert first_hash != disabled_hash
+    assert first_hash != second_hash
+    assert first_hash == matching_hash
 
 
 @pytest.mark.skip_global_cleanup

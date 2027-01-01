@@ -789,6 +789,9 @@ class KVCacheLayerConfig:
     is_draft: bool = field(default=False, kw_only=True, compare=False)
     """Whether a draft model owns this layer; excluded from equality so it never
     affects grouping."""
+    attn_backend_name: str | None = field(default=None, kw_only=True, compare=False)
+    """Resolved attention backend name; excluded from equality so it never
+    affects grouping."""
 
     @property
     def manager_cls(self) -> type[SingleTypeKVCacheManager]:
@@ -825,6 +828,7 @@ class KVCacheGroup:
     # source group after a connector load.
     enable_kv_transfer: bool = True
     role: KVCacheGroupRole = KVCacheGroupRole.DEFAULT
+    attn_backend_names: dict[str, str] = field(default_factory=dict, compare=False)
 
     @classmethod
     def from_layers(
@@ -840,11 +844,17 @@ class KVCacheGroup:
             and lc.spec.dcp_sharded == first.spec.dcp_sharded
             for lc in layer_configs.values()
         ), "Layers in a KV cache group must share a manager policy and block size."
+        attn_backend_names = {
+            name: lc.attn_backend_name
+            for name, lc in layer_configs.items()
+            if lc.attn_backend_name is not None
+        }
         return cls(
             {name: lc.spec for name, lc in layer_configs.items()},
             first.manager_config,
             first.spec.block_size,
             first.spec.dcp_sharded,
+            attn_backend_names=attn_backend_names,
             **kwargs,
         )
 
@@ -859,6 +869,11 @@ class KVCacheGroup:
             kv_cache_specs={
                 name: spec
                 for name, spec in self.kv_cache_specs.items()
+                if name in layers
+            },
+            attn_backend_names={
+                name: backend
+                for name, backend in self.attn_backend_names.items()
                 if name in layers
             },
         )

@@ -42,6 +42,15 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+
+def get_batch_invariant_device_identity() -> str:
+    """Return the device type and architecture used by batch-invariant kernels."""
+    cap = current_platform.get_device_capability()
+    if cap is not None:
+        return f"{current_platform.device_type}:{cap.major}.{cap.minor}"
+    return current_platform.device_type
+
+
 EngineId = str
 # block ids as returned by the hybrid KV cache manager. list[list[int]] are allow
 # mutability and are for connector internal use only.
