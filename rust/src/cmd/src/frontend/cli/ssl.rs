@@ -47,14 +47,15 @@ pub struct SslArgs {
 }
 
 impl SslArgs {
-    /// Build the TLS config: `Some` when any `ssl_*` argument is set, else
+    /// Build the TLS config: `Some` when any TLS option is set, else
     /// `None` (plaintext). The combination is validated in [`TlsConfig::validate`].
     pub fn tls_config(&self) -> Option<TlsConfig> {
         let tls_requested = self.ssl_certfile.is_some()
             || self.ssl_keyfile.is_some()
             || self.ssl_ca_certs.is_some()
             || self.ssl_cert_reqs != 0
-            || self.ssl_ciphers.is_some();
+            || self.ssl_ciphers.is_some()
+            || self.enable_ssl_refresh;
         tls_requested.then(|| TlsConfig {
             cert_file: self.ssl_certfile.clone(),
             key_file: self.ssl_keyfile.clone(),

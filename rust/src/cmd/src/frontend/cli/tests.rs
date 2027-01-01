@@ -2341,6 +2341,63 @@ fn serve_ssl_keyfile_without_certfile_fails_validation() {
 }
 
 #[test]
+fn enable_ssl_refresh_without_certfile_fails_validation() {
+    let serve_cli = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "Qwen/Qwen3-0.6B",
+        "--enable-ssl-refresh",
+    ])
+    .unwrap();
+    let Command::Serve(serve_args) = serve_cli.command else {
+        panic!("expected serve args");
+    };
+    let serve_config = frontend_config(
+        &serve_args,
+        "tcp://127.0.0.1:62100".to_string(),
+        &topology(&serve_args),
+    );
+    assert!(serve_config.server.tls.as_ref().expect("tls requested").enable_ssl_refresh);
+    let err = serve_config.validate().unwrap_err().to_string();
+    assert!(err.contains("--ssl-certfile is required"), "{err}");
+    assert!(err.contains("--enable-ssl-refresh"), "{err}");
+
+    let json_cli = Cli::try_parse_from([
+        "vllm-rs",
+        "frontend",
+        "--listen-fd",
+        "3",
+        "--input-listener-fd",
+        "999999",
+        "--output-listener-fd",
+        "999998",
+        "--args-json",
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","enable_ssl_refresh":true}"#,
+    ])
+    .unwrap();
+    let Command::Frontend(frontend_args) = json_cli.command else {
+        panic!("expected frontend args");
+    };
+    let err = frontend_args.into_config().unwrap().validate().unwrap_err().to_string();
+    assert!(err.contains("--ssl-certfile is required"), "{err}");
+
+    let render_cli = Cli::try_parse_from([
+        "vllm-rs",
+        "render",
+        "Qwen/Qwen2.5-0.5B-Instruct",
+        "--max-model-len",
+        "32768",
+        "--enable-ssl-refresh",
+    ])
+    .unwrap();
+    let Command::Render(render_args) = render_cli.command else {
+        panic!("expected render args");
+    };
+    let err = render_args.into_config().validate(&model_registry()).unwrap_err().to_string();
+    assert!(err.contains("--ssl-certfile is required"), "{err}");
+}
+
+#[test]
 fn serve_mtls_without_ca_certs_fails_validation() {
     let cli = Cli::try_parse_from([
         "vllm-rs",
