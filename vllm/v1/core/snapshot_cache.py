@@ -30,7 +30,8 @@ class SnapshotNode:
     blocks: list[list[KVCacheBlock]]
     block_hashes: Sequence[BlockHash] = ()
     children: list[SnapshotNode] = field(default_factory=list)
-    completed_prompt: bool = False
+    # Consecutive completed prompts up to this one, 0 if this is not one.
+    num_prompts: int = 0
     # Attention KV without recurrent state, for a connector to complete.
     kv_only: bool = False
 
@@ -118,20 +119,42 @@ class SnapshotCache:
         return node.num_tokens
 
     def finish_request(self, key: BlockHash) -> None:
-        """Mark this prompt complete and keep the last two prompts in LRU order."""
+        """Mark this prompt complete and evict prompts it supersedes first."""
         node = self.nodes.get(key)
-        if node is None or node.completed_prompt:
+        if node is None or node.num_prompts:
             return
-        node.completed_prompt = True
+        # Intermediate prefill chunks and decode snapshots break the chain.
+        previous = node.parent
+        assert previous is not None
+        node.num_prompts = previous.num_prompts + 1
+        if not previous.num_prompts:
+            return
 
-        # For consecutive prompts A → B → C, evict A first. Intermediate
-        # prefill chunks and decode snapshots break the chain.
-        for _ in range(2):
-            node = node.parent
-            if node is None or not node.completed_prompt:
-                return
-        if len(node.children) == 1:
-            self._deprioritize(node.key)
+        # For consecutive prompts A → B → C, evict A first.
+        oldest = previous.parent
+        if oldest and oldest.num_prompts and len(oldest.children) == 1:
+            self._deprioritize(oldest.key)
+        # B only helps if C's last message is rewritten.
+        if (
+            node.num_prompts >= 3
+            and len(previous.children) == 1
+            and self._is_large(previous, node)
+        ):
+            self._deprioritize(previous.key)
+
+    def _is_large(self, node: SnapshotNode, child: SnapshotNode) -> bool:
+        """Whether evicting a snapshot frees much next to what a rewrite recomputes.
+
+        The threshold, one block per 16 full attention blocks, is a heuristic.
+        """
+        full = sum(
+            node.num_tokens // self.block_sizes[i] for i in self.full_context_ids
+        )
+        freed = sum(
+            min(child.first_block[i], cdiv(node.num_tokens, size)) - node.first_block[i]
+            for i, size in self.block_sizes.items()
+        )
+        return 16 * freed >= full
 
     def _deprioritize(self, key: BlockHash) -> None:
         if key in self.lru:
@@ -215,7 +238,7 @@ class SnapshotCache:
             # Replace a saved snapshot only to fill in its draft window.
             if same_kind and sum(first_block) >= sum(saved.first_block):
                 return
-            node.completed_prompt = saved.completed_prompt
+            node.num_prompts = saved.num_prompts
             self.remove(key)
         self.nodes[key] = node
         self.max_tokens = max(self.max_tokens, pos)

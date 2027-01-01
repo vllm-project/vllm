@@ -8954,21 +8954,90 @@ def test_prompt_eviction_after_three_requests(group, interval, status, expected_
     assert manager.get_computed_blocks(third)[1] == 64
 
 
-@pytest.mark.parametrize("reuse", [False, True])
-def test_evict_superseded_prompts_in_order(reuse):
+@pytest.mark.parametrize(
+    "case, expected_hits",
+    [
+        ("in_order", [0, 48, 64, 80]),
+        ("reuse_first", [32, 32, 64, 80]),
+        ("second_completes_late", [32, 32, 64, 80]),
+    ],
+)
+def test_evict_superseded_prompts_in_order(case, expected_hits):
     """Keep the last two turns. Reusing an older prompt returns it to LRU."""
     manager = _make_hybrid_manager(["full", "mamba"], retention_interval=0)
     turns = [make_request(str(n), list(range(n)), 16, sha256) for n in (40, 56, 72, 88)]
-    for turn in turns:
+    runs = [(turn, RequestStatus.FINISHED_STOPPED) for turn in turns]
+    if case == "second_completes_late":
+        retry = make_request("retry", list(range(56)), 16, sha256)
+        runs[1] = (turns[1], RequestStatus.FINISHED_ABORTED)
+        runs.insert(3, (retry, RequestStatus.FINISHED_STOPPED))
+    for turn, status in runs:
         end = turn.num_prompt_tokens
-        _run_finished_request(manager, turn, [end - 8, end])
-    if reuse:
+        _run_finished_request(manager, turn, [end - 8, end], status)
+    if case == "reuse_first":
         again = make_request("again", list(range(40)), 16, sha256)
         assert _run_finished_request(manager, again, [40]) == 32
 
     _allocate_past_uncached_blocks(manager.block_pool)
     hits = [manager.get_computed_blocks(turn)[1] for turn in turns]
-    assert hits == ([32, 32, 64, 80] if reuse else [0, 48, 64, 80])
+    assert hits == expected_hits
+
+
+@pytest.mark.parametrize("start, keeps_previous", [(40, False), (296, True)])
+def test_evict_large_previous_prompt_first(start, keeps_previous):
+    """One state frees little next to a long prefix, so keep that prompt."""
+    manager = _make_hybrid_manager(["full", "mamba"], retention_interval=0)
+    other = make_request("other", [999] * 40, 16, sha256)
+    _run_finished_request(manager, other, [32, 40])
+    ends = [start + 16 * i for i in range(3)]
+    turns = [make_request(str(n), list(range(n)), 16, sha256) for n in ends]
+    for turn, end in zip(turns, ends):
+        _run_finished_request(manager, turn, [end - 8, end])
+
+    _allocate_past_uncached_blocks(manager.block_pool, 2)
+    hits = [manager.get_computed_blocks(r)[1] for r in (other, *turns)]
+    if keeps_previous:
+        assert hits == [0, 0, ends[1] - 8, ends[2] - 8]
+    else:
+        assert hits == [32, 0, 0, ends[2] - 8]
+
+
+def test_evict_large_previous_prompt_every_turn():
+    """Each turn replaces the previous one, also after that one was evicted."""
+    manager = _make_hybrid_manager(["full", "mamba"], retention_interval=0)
+    other = make_request("other", [999] * 40, 16, sha256)
+    _run_finished_request(manager, other, [32, 40])
+    for i, end in enumerate(range(40, 168, 16)):
+        turn = make_request(str(end), list(range(end)), 16, sha256)
+        _run_finished_request(manager, turn, [end - 8, end])
+        if i >= 2:
+            # The first round evicts two old prompts, later rounds one.
+            _allocate_past_uncached_blocks(manager.block_pool, 2 if i == 2 else 1)
+    assert manager.get_computed_blocks(other)[1] == 32
+    assert manager.get_computed_blocks(turn)[1] == end - 8
+
+
+def test_keep_previous_prompt_if_next_shares_its_window():
+    """Evicting a prompt frees no window blocks that the next one still needs."""
+    manager = _make_hybrid_manager(
+        ["full", "sliding_window_large"], retention_interval=0
+    )
+    first, second, third, rewritten = [
+        make_request(str(i), list(range(n)) + tail, 16, sha256)
+        for i, (n, tail) in enumerate([(280, []), (296, []), (312, []), (296, [999])])
+    ]
+    _run_finished_request(manager, first, [272, 280])
+    _run_finished_request(manager, second, [288, 296])
+    # The second prompt takes over the window blocks of the first.
+    _allocate_past_uncached_blocks(manager.block_pool)
+    assert manager.get_computed_blocks(first)[1] == 0
+
+    other = make_request("other", [999] * 40, 16, sha256)
+    _run_finished_request(manager, other, [32, 40])
+    _run_finished_request(manager, third, [304, 312])
+    _allocate_past_uncached_blocks(manager.block_pool)
+    assert manager.get_computed_blocks(other)[1] == 0
+    assert manager.get_computed_blocks(rewritten)[1] == 288
 
 
 def test_sparse_decode_tail_eviction():
