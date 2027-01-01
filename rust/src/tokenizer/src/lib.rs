@@ -128,18 +128,19 @@ pub trait Tokenizer: Send + Sync {
     /// tokens.
     ///
     /// The prompt tokens provide left context for the first generated token;
-    /// the decoder does not re-emit prompt text.
+    /// the decoder does not re-emit prompt text. `min_chars_to_buffer` holds
+    /// back Unicode scalar values between chunks. Attribution offsets stay in bytes.
     fn create_decode_stream(
         &self,
         prompt_token_ids: &[u32],
         skip_special_tokens: bool,
-        min_bytes_to_buffer: usize,
+        min_chars_to_buffer: usize,
     ) -> Box<dyn IncrementalDecoder + '_> {
         Box::new(DecodeStream::new(
             self,
             prompt_token_ids,
             skip_special_tokens,
-            min_bytes_to_buffer,
+            min_chars_to_buffer,
         ))
     }
 }

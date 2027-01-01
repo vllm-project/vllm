@@ -20,7 +20,7 @@ const MAX_INCOMPLETE_LEN: usize = 3;
 pub(crate) struct ByteDecodeStream<'a, T: Tokenizer + ?Sized> {
     tokenizer: &'a T,
     skip_special_tokens: bool,
-    min_bytes_to_buffer: usize,
+    min_chars_to_buffer: usize,
     /// The bytes of a character not yet complete, then those of the token being
     /// pushed.
     bytes: Vec<u8>,
@@ -35,12 +35,12 @@ impl<'a, T: Tokenizer + ?Sized> ByteDecodeStream<'a, T> {
         tokenizer: &'a T,
         prompt_token_ids: &[u32],
         skip_special_tokens: bool,
-        min_bytes_to_buffer: usize,
+        min_chars_to_buffer: usize,
     ) -> Self {
         let mut this = Self {
             tokenizer,
             skip_special_tokens,
-            min_bytes_to_buffer,
+            min_chars_to_buffer,
             bytes: Vec::new(),
             prompt_tail_only: true,
             decoded: AttributedTextBuffer::default(),
@@ -173,10 +173,7 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for ByteDecodeStream<'_, T> {
     }
 
     fn next_chunk(&mut self) -> Option<DecodedText> {
-        let cutoff = self.decoded.len().saturating_sub(self.min_bytes_to_buffer);
-        // Ensure we split at a utf-8 char boundary.
-        let cutoff = self.decoded.text().floor_char_boundary(cutoff);
-        self.decoded.take_ready(cutoff)
+        self.decoded.take_chunk(self.min_chars_to_buffer)
     }
 
     fn flush(
