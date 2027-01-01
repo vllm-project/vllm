@@ -137,6 +137,28 @@ CHECK_STRINGS = {
         allowed_files={"vllm/transformers_utils/repo_utils.py"},
         allowed_dirs={"examples/"},
     ),
+    # A test that downloads to its own directory fetches the files on every CI run.
+    "Hub download outside the cache": ForbiddenString(
+        pattern=(
+            r"\bsnapshot_download\([^)]*\blocal_dir\s*="
+            r"|"
+            r"\bdownload_weights_from_hf\([^)]*\bcache_dir\s*=\s*(?!None\b)"
+        ),
+        tip=(
+            "Load Hub files through the shared cache: leave out local_dir, pass "
+            "cache_dir=None, and copy from the returned snapshot if the test "
+            "needs a writable directory. If the download must skip the cache, "
+            "add this file to tools/pre_commit/check_forbidden_strings.py."
+        ),
+        allowed_files={
+            # Small config and tokenizer files only.
+            "tests/conftest.py",
+            "tests/entrypoints/openai/completion/test_token_in_token_out.py",
+            # Tests the download into an empty cache.
+            "tests/model_executor/test_weight_utils.py",
+        },
+        allowed_dirs={"vllm/", "examples/", "benchmarks/", "tools/"},
+    ),
     "transformers legacy names": ForbiddenString(
         pattern=(
             r"^\s*from\s+transformers(?:\.[\w.]+)?\s+import\s*\([^)]*\b(?:"
@@ -318,6 +340,25 @@ def test_regex():
         result = matches("huggingface_hub repo API", content)
         assert result == should_match, (
             f"huggingface_hub case {i} failed: {content!r} "
+            f"(expected {should_match}, got {result})"
+        )
+
+    hub_cache_cases = [
+        # Should match
+        ('hf_api().snapshot_download(repo_id="a/b", local_dir=tmp)', True),
+        ('snapshot_download(\n    repo_id="a/b",\n    local_dir=str(tmp),\n)', True),
+        ('download_weights_from_hf("a/b", allow_patterns=p, cache_dir=tmpdir)', True),
+        ('download_weights_from_hf(\n    "a/b",\n    cache_dir=tmpdir,\n)', True),
+        # Should not match
+        ('hf_api().snapshot_download(repo_id="a/b", allow_patterns=p)', False),
+        ('download_weights_from_hf("a/b", allow_patterns=p, cache_dir=None)', False),
+        ('download_weights_from_hf(\n    "a/b",\n    cache_dir=None,\n)', False),
+        ("local_dir = hf_api().snapshot_download(repo_id=repo)", False),
+    ]
+    for i, (content, should_match) in enumerate(hub_cache_cases):
+        result = matches("Hub download outside the cache", content)
+        assert result == should_match, (
+            f"Hub cache case {i} failed: {content!r} "
             f"(expected {should_match}, got {result})"
         )
 

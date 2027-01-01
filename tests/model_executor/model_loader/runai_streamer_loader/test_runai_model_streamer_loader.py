@@ -3,6 +3,7 @@
 
 import json
 import os
+import shutil
 import types
 from datetime import timedelta
 from pathlib import Path
@@ -98,14 +99,16 @@ def test_runai_mtp_real_checkpoint(vllm_runner, tmp_path, monkeypatch):
     if not current_platform.is_cuda_alike():
         pytest.skip("MTP serving requires CUDA or ROCm")
 
+    # Read the weights from the Hub cache, so CI does not download them again.
+    snapshot = Path(hf_api().snapshot_download(repo_id="Qwen/Qwen3.5-0.8B-Base"))
     checkpoint = tmp_path / "checkpoint"
-    hf_api().snapshot_download(
-        repo_id="Qwen/Qwen3.5-0.8B-Base", local_dir=str(checkpoint)
-    )
-    original_files = list(checkpoint.glob("*.safetensors"))
+    checkpoint.mkdir()
     tensors = {}
-    for path in original_files:
-        tensors.update(load_file(path))
+    for path in snapshot.iterdir():
+        if path.suffix == ".safetensors":
+            tensors.update(load_file(path))
+        elif path.is_file():
+            shutil.copy(path, checkpoint / path.name)
     # Reshard real, unmodified weights so selection cannot pass vacuously on
     # the published single mixed file. This predicate needs no model state.
     selector = Qwen3_5MTP.__new__(Qwen3_5MTP)  # type: ignore[type-abstract]
@@ -117,8 +120,6 @@ def test_runai_mtp_real_checkpoint(vllm_runner, tmp_path, monkeypatch):
     files = [checkpoint / "main.safetensors", checkpoint / "draft.safetensors"]
     for path, contents in zip(files, (main, draft)):
         save_file(contents, path, metadata={"format": "pt"})
-    for path in original_files:
-        path.unlink()
     (checkpoint / "model.safetensors.index.json").write_text(
         json.dumps(
             {
