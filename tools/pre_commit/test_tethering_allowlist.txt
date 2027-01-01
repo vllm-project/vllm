@@ -70,6 +70,9 @@ tests/models/flint/test_flint_ops.py  # CI jobs disabled pending locked gguf ins
 tests/models/flint/test_gguf_nvfp4.py  # CI jobs disabled pending locked gguf installation
 tests/models/flint/test_qk_norm_rope.py  # CI jobs disabled pending locked gguf installation
 tests/models/flint/test_qkv_fused.py  # CI jobs disabled pending locked gguf installation
+
+# tests/models/deepseek_v41/ - lightweight CPU config regression tests.
+tests/models/deepseek_v41/test_rope.py  # CPU-only RoPE config regression; no existing directory-level job
 tests/parser/cohere/test_citations.py  # CI jobs disabled pending locked cmake installation
 tests/parser/cohere/test_reasoning.py  # CI jobs disabled pending locked cmake installation
 tests/parser/cohere/test_structural_tags.py  # CI jobs disabled pending locked cmake installation

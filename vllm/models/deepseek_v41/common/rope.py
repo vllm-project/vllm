@@ -25,9 +25,13 @@ def build_deepseek_v4_rope(
     else:
         rope_parameters = dict(rope_parameters)
 
-    rope_parameters["rope_theta"] = (
-        config.compress_rope_theta if compress_ratio > 0 else config.rope_theta
+    base_theta = getattr(config, "rope_theta", rope_parameters.get("rope_theta", 10000))
+    compress_theta = getattr(
+        config,
+        "compress_rope_theta",
+        rope_parameters.get("rope_theta", base_theta),
     )
+    rope_parameters["rope_theta"] = compress_theta if compress_ratio > 0 else base_theta
     if compress_ratio > 0 and rope_parameters["rope_type"] != "default":
         # YaRN applies to all compressed-KV layers (compress_ratio > 0); only
         # pure sliding-window layers (compress_ratio == 0) use plain RoPE.
