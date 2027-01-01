@@ -25,9 +25,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 _SLAB_ALIGN_BYTES: int = 16
-# Conservative FP16 scale thresholds below which |q * scale| < 65504 (max FP16).
-_FP16_SAFE_SCALE_INT8: float = 511.0
-_FP16_SAFE_SCALE_INT4: float = 8187.0
 
 
 def _align_up(n: int, align: int = _SLAB_ALIGN_BYTES) -> int:
@@ -38,10 +35,16 @@ class StagingSlabPool:
     """Bounded ring of reusable pinned host + device ``uint8`` staging slabs.
 
     Eliminates per-layer ``torch.empty(..., pin_memory=True)`` allocation storms
-    and synchronous unpinned H2D bounce copies. Each slot is guarded by a CUDA /
-    HIP event recorded immediately after its async H2D transfer so host bytes
-    are never overwritten while DMA is still in flight, without blocking on
-    unrelated compute unless the ring wraps around before DMA finishes.
+    and synchronous unpinned H2D bounce copies. Assumes serialized per-worker
+    submission (matching vLLM V1 worker ``start_load_kv``), where each caller
+    enqueues its device consumers on the active stream before the next slab
+    acquisition. On a single stream, FIFO ordering protects ``dev_slab`` while
+    a per-slot CUDA/HIP event recorded after each async H2D transfer prevents
+    overwriting ``host_slab`` while DMA is in flight. If a different stream
+    reuses a slot, the pool synchronizes the previous stream before recycling
+    and calls ``record_stream(cur_stream)`` on ``dev_slab`` so PyTorch's
+    caching allocator never prematurely reclaims device memory on replacement
+    or ``clear()``.
     """
 
     def __init__(
@@ -62,51 +65,50 @@ class StagingSlabPool:
         self._dev_slabs: list[torch.Tensor | None] = [None] * num_slabs
         self._dev_slab_devices: list[torch.device | None] = [None] * num_slabs
         self._events: list[Any] = [None] * num_slabs
+        self._streams: list[Any] = [None] * num_slabs
         self.reuse_hits: int = 0
         self.alloc_count: int = 0
 
     def clear(self) -> None:
         with self._lock:
             for i in range(self._num_slabs):
+                ev = self._events[i]
+                if ev is not None and not ev.query():
+                    ev.synchronize()
                 self._host_slabs[i] = None
                 self._dev_slabs[i] = None
                 self._dev_slab_devices[i] = None
                 self._events[i] = None
+                self._streams[i] = None
             self._cursor = 0
 
-    def copy_chunks_to_device(
+    def _transfer_views_to_device(
         self,
-        chunks: Sequence[bytes | bytearray | memoryview | np.ndarray],
+        views: Sequence[np.ndarray],
+        copy_spans: Sequence[tuple[int, int]],
+        total_bytes: int,
         device: torch.device,
-    ) -> tuple[torch.Tensor, list[tuple[int, int]]]:
-        """Pack raw byte buffers into one aligned contiguous host slab, issue a
-        single non-blocking H2D transfer, and return ``(dev_u8, spans)`` where
-        ``spans[i] = (offset, length)`` indexes ``dev_u8``."""
-        views: list[np.ndarray] = []
-        spans: list[tuple[int, int]] = []
-        offset = 0
-        for chunk in chunks:
-            if isinstance(chunk, np.ndarray):
-                arr = np.ascontiguousarray(chunk).view(np.uint8).reshape(-1)
-            else:
-                arr = np.frombuffer(chunk, dtype=np.uint8)
-            nbytes = int(arr.size)
-            spans.append((offset, nbytes))
-            views.append(arr)
-            offset = _align_up(offset + nbytes)
-
-        total_bytes = offset
+    ) -> torch.Tensor:
         if total_bytes == 0:
-            return torch.empty(0, dtype=torch.uint8, device=device), spans
+            return torch.empty(0, dtype=torch.uint8, device=device)
 
         use_cuda = device.type == "cuda"
         with self._lock:
             if total_bytes <= self._max_slab_bytes and self._max_slab_bytes > 0:
                 slot = self._cursor
                 self._cursor = (self._cursor + 1) % self._num_slabs
-                ev = self._events[slot]
-                if ev is not None and use_cuda and not ev.query():
-                    ev.synchronize()
+                cur_stream = torch.cuda.current_stream(device) if use_cuda else None
+                prev_stream = self._streams[slot]
+                if (
+                    use_cuda
+                    and prev_stream is not None
+                    and prev_stream != cur_stream
+                ):
+                    prev_stream.synchronize()
+                else:
+                    ev = self._events[slot]
+                    if ev is not None and use_cuda and not ev.query():
+                        ev.synchronize()
 
                 host_slab = self._host_slabs[slot]
                 dev_slab = self._dev_slabs[slot]
@@ -139,9 +141,15 @@ class StagingSlabPool:
                     self.alloc_count += 1
                 else:
                     self.reuse_hits += 1
+                    if (
+                        use_cuda
+                        and cur_stream is not None
+                        and prev_stream != cur_stream
+                    ):
+                        dev_slab.record_stream(cur_stream)
 
                 host_np = host_slab[:total_bytes].numpy()
-                for arr, (off, nbytes) in zip(views, spans, strict=True):
+                for arr, (off, nbytes) in zip(views, copy_spans, strict=True):
                     if nbytes > 0:
                         host_np[off : off + nbytes] = arr
                 dev_view = dev_slab[:total_bytes]
@@ -151,19 +159,78 @@ class StagingSlabPool:
                     if ev is None:
                         ev = torch.cuda.Event()
                         self._events[slot] = ev
-                    ev.record()
-                return dev_view, spans
+                    ev.record(cur_stream)
+                    self._streams[slot] = cur_stream
+                return dev_view
 
         # Oversized single transfer fallback: bounded pool does not retain it.
         host_tmp = torch.empty(total_bytes, dtype=torch.uint8, pin_memory=use_cuda)
         host_np = host_tmp.numpy()
-        for arr, (off, nbytes) in zip(views, spans, strict=True):
+        for arr, (off, nbytes) in zip(views, copy_spans, strict=True):
             if nbytes > 0:
                 host_np[off : off + nbytes] = arr
         dev_tmp = torch.empty(total_bytes, dtype=torch.uint8, device=device)
         dev_tmp.copy_(host_tmp, non_blocking=use_cuda)
         self.alloc_count += 1
-        return dev_tmp, spans
+        return dev_tmp
+
+    def copy_chunks_to_device(
+        self,
+        chunks: Sequence[bytes | bytearray | memoryview | np.ndarray],
+        device: torch.device,
+    ) -> tuple[torch.Tensor, list[tuple[int, int]]]:
+        """Pack raw byte buffers into one aligned contiguous host slab, issue a
+        single non-blocking H2D transfer, and return ``(dev_u8, spans)`` where
+        ``spans[i] = (offset, length)`` indexes ``dev_u8``."""
+        views: list[np.ndarray] = []
+        spans: list[tuple[int, int]] = []
+        offset = 0
+        for chunk in chunks:
+            if isinstance(chunk, np.ndarray):
+                arr = np.ascontiguousarray(chunk).view(np.uint8).reshape(-1)
+            else:
+                arr = np.frombuffer(chunk, dtype=np.uint8)
+            nbytes = int(arr.size)
+            spans.append((offset, nbytes))
+            views.append(arr)
+            offset = _align_up(offset + nbytes)
+
+        dev_u8 = self._transfer_views_to_device(views, spans, offset, device)
+        return dev_u8, spans
+
+    def copy_grouped_chunks_to_device(
+        self,
+        groups: Sequence[Sequence[bytes | bytearray | memoryview | np.ndarray]],
+        device: torch.device,
+    ) -> tuple[torch.Tensor, list[tuple[int, int]]]:
+        """Pack each group of chunks tightly back-to-back (zero inter-chunk
+        padding) at a 16-byte aligned group start offset in one host slab and
+        issue a single non-blocking H2D transfer.
+
+        Returns ``(dev_u8, group_spans)`` so callers can reshape each group
+        directly into a contiguous ``(L, ...)`` device view without an extra
+        GPU ``torch.stack`` copy.
+        """
+        views: list[np.ndarray] = []
+        copy_spans: list[tuple[int, int]] = []
+        group_spans: list[tuple[int, int]] = []
+        offset = 0
+        for group in groups:
+            grp_start = offset
+            for chunk in group:
+                if isinstance(chunk, np.ndarray):
+                    arr = np.ascontiguousarray(chunk).view(np.uint8).reshape(-1)
+                else:
+                    arr = np.frombuffer(chunk, dtype=np.uint8)
+                nbytes = int(arr.size)
+                copy_spans.append((offset, nbytes))
+                views.append(arr)
+                offset += nbytes
+            group_spans.append((grp_start, offset - grp_start))
+            offset = _align_up(offset)
+
+        dev_u8 = self._transfer_views_to_device(views, copy_spans, offset, device)
+        return dev_u8, group_spans
 
 
 # ---------------------------------------------------------------------------
@@ -262,6 +329,7 @@ def _dequant_q8_0_kv_kernel(
     k_u8_ptr,  # [N_GROUPS, 34] uint8 (2B f16 scale + 32B int8)
     v_u8_ptr,  # [N_GROUPS, 34] uint8
     out_ptr,  # [N_ROWS, 2 * HEAD_DIM] target dtype
+    bad_flag_ptr,  # [1] int32 set to 1 if any FP16 scale is NaN/Inf
     n_rows,
     HEAD_DIM: tl.constexpr,
     GROUPS_PER_HEAD: tl.constexpr,
@@ -276,7 +344,8 @@ def _dequant_q8_0_kv_kernel(
     g_in_head = g_offs % GROUPS_PER_HEAD
     base_byte = g_offs * 34
 
-    # Read 2-byte little-endian IEEE-754 binary16 scale via bitcast.
+    # Read 2-byte little-endian IEEE-754 binary16 scale via bitcast and fuse
+    # non-finite (exponent bits 0x7C in high byte) check into bad_flag_ptr.
     k_b0 = tl.load(k_u8_ptr + base_byte, mask=g_mask, other=0).to(tl.uint16)
     k_b1 = tl.load(k_u8_ptr + base_byte + 1, mask=g_mask, other=0).to(tl.uint16)
     ks = tl.cast(k_b0 | (k_b1 << 8), tl.float16, bitcast=True).to(tl.float32)
@@ -284,6 +353,11 @@ def _dequant_q8_0_kv_kernel(
     v_b0 = tl.load(v_u8_ptr + base_byte, mask=g_mask, other=0).to(tl.uint16)
     v_b1 = tl.load(v_u8_ptr + base_byte + 1, mask=g_mask, other=0).to(tl.uint16)
     vs = tl.cast(v_b0 | (v_b1 << 8), tl.float16, bitcast=True).to(tl.float32)
+
+    k_bad = g_mask & ((k_b1 & 0x7C) == 0x7C)
+    v_bad = g_mask & ((v_b1 & 0x7C) == 0x7C)
+    if tl.sum((k_bad | v_bad).to(tl.int32), axis=0) != 0:
+        tl.atomic_or(bad_flag_ptr, 1)
 
     elem = tl.arange(0, 32)
     q_byte_idx = base_byte[:, None] + 2 + elem[None, :]
@@ -358,6 +432,37 @@ def _scatter_kv_layers_batched_kernel(
 # ---------------------------------------------------------------------------
 
 
+def flush_validation_checks(
+    checks: Sequence[tuple[str, torch.Tensor]],
+) -> None:
+    """Evaluate aggregated device-resident failure flags with at most one host
+    synchronization per device, raising ``MongrelKVCodecError`` on the first
+    violated invariant."""
+    if not checks:
+        return
+    if len(checks) == 1:
+        err_msg, flag = checks[0]
+        if bool(flag):
+            raise MongrelKVCodecError(err_msg)
+        return
+    by_dev: dict[torch.device, list[tuple[str, torch.Tensor]]] = {}
+    for item in checks:
+        by_dev.setdefault(item[1].device, []).append(item)
+    for dev, dev_checks in by_dev.items():
+        if len(dev_checks) == 1:
+            err_msg, flag = dev_checks[0]
+            if bool(flag):
+                raise MongrelKVCodecError(err_msg)
+            continue
+        any_bad = torch.stack(
+            [flag.to(device=dev, dtype=torch.bool) for _, flag in dev_checks]
+        ).any()
+        if bool(any_bad):
+            for err_msg, flag in dev_checks:
+                if bool(flag):
+                    raise MongrelKVCodecError(err_msg)
+
+
 def _check_canonical_int8_g32_device(
     q_i8: torch.Tensor,
     s_i16: torch.Tensor,
@@ -399,18 +504,23 @@ def dequant_mkkv_bf16_kv_batched(
     v_i16: torch.Tensor,
     target_dtype: torch.dtype,
     what: str = "MKKV BF16",
+    *,
+    out_checks: list[tuple[str, torch.Tensor]] | None = None,
 ) -> torch.Tensor:
     """Validate and assemble batched BF16 ``(L, T, H, D)`` K+V into
     ``(L, T, H, 2*D)`` in ``target_dtype`` on device."""
+    local_checks: list[tuple[str, torch.Tensor]] = (
+        out_checks if out_checks is not None else []
+    )
     nonfin = ((k_i16 & 0x7F80) == 0x7F80).any() | ((v_i16 & 0x7F80) == 0x7F80).any()
-    if bool(nonfin):
-        raise MongrelKVCodecError(f"{what} contains non-finite BF16 value")
+    local_checks.append((f"{what} contains non-finite BF16 value", nonfin))
     if target_dtype == torch.float16:
         ovf = ((k_i16 & 0x7FFF) >= 0x4780).any() | ((v_i16 & 0x7FFF) >= 0x4780).any()
-        if bool(ovf):
-            raise MongrelKVCodecError(
-                f"{what} BF16 cast to {target_dtype} produced non-finite value"
-            )
+        local_checks.append(
+            (f"{what} BF16 cast to {target_dtype} produced non-finite value", ovf)
+        )
+    if out_checks is None:
+        flush_validation_checks(local_checks)
     k_bf16 = k_i16.view(torch.bfloat16)
     v_bf16 = v_i16.view(torch.bfloat16)
     if target_dtype != torch.bfloat16:
@@ -431,12 +541,20 @@ def dequant_mkkv_int8_g32_kv_batched(
     *,
     validate_canonical: bool = True,
     what: str = "MKKV INT8_G32",
+    out_checks: list[tuple[str, torch.Tensor]] | None = None,
 ) -> torch.Tensor:
     """Validate and dequantize batched INT8-G32 K+V directly into
     ``(L, T, H, 2*D)`` in ``target_dtype`` on device."""
+    local_checks: list[tuple[str, torch.Tensor]] = (
+        out_checks if out_checks is not None else []
+    )
     if validate_canonical:
-        _check_canonical_int8_g32_device(k_q_i8, k_s_i16, f"{what} K")
-        _check_canonical_int8_g32_device(v_q_i8, v_s_i16, f"{what} V")
+        _check_canonical_int8_g32_device(
+            k_q_i8, k_s_i16, f"{what} K", out_checks=local_checks
+        )
+        _check_canonical_int8_g32_device(
+            v_q_i8, v_s_i16, f"{what} V", out_checks=local_checks
+        )
 
     n_layers, n_tokens, n_heads, n_groups, _ = k_q_i8.shape
     head_dim = n_groups * 32
@@ -446,6 +564,8 @@ def dequant_mkkv_int8_g32_kv_batched(
         device=k_q_i8.device,
     )
     if out.numel() == 0:
+        if out_checks is None:
+            flush_validation_checks(local_checks)
         return out
 
     k_s_f16 = k_s_i16.view(torch.float16)
@@ -482,14 +602,14 @@ def dequant_mkkv_int8_g32_kv_batched(
         out[..., head_dim:].copy_(v_res)
 
     if target_dtype == torch.float16:
-        max_s = max(
-            float(k_s_f16.abs().max().item()),
-            float(v_s_f16.abs().max().item()),
-        )
-        if max_s > _FP16_SAFE_SCALE_INT8 and not bool(torch.all(torch.isfinite(out))):
-            raise MongrelKVCodecError(
-                f"{what} cast to {target_dtype} produced non-finite value"
+        local_checks.append(
+            (
+                f"{what} cast to {target_dtype} produced non-finite value",
+                ~torch.all(torch.isfinite(out)),
             )
+        )
+    if out_checks is None:
+        flush_validation_checks(local_checks)
     return out
 
 
@@ -500,12 +620,16 @@ def dequant_mkkv_int4_g32_kv_batched(
     v_s_i16: torch.Tensor,
     target_dtype: torch.dtype,
     what: str = "MKKV INT4_G32",
+    *,
+    out_checks: list[tuple[str, torch.Tensor]] | None = None,
 ) -> torch.Tensor:
     """Validate and dequantize batched INT4-G32 K+V directly into
     ``(L, T, H, 2*D)`` in ``target_dtype`` on device."""
+    local_checks: list[tuple[str, torch.Tensor]] = (
+        out_checks if out_checks is not None else []
+    )
     nonfin = ((k_s_i16 & 0x7C00) == 0x7C00).any() | ((v_s_i16 & 0x7C00) == 0x7C00).any()
-    if bool(nonfin):
-        raise MongrelKVCodecError(f"{what} contains non-finite FP16 scale")
+    local_checks.append((f"{what} contains non-finite FP16 scale", nonfin))
 
     n_layers, n_tokens, n_heads, n_groups = k_s_i16.shape
     head_dim = n_groups * 32
@@ -515,6 +639,8 @@ def dequant_mkkv_int4_g32_kv_batched(
         device=k_p_i8.device,
     )
     if out.numel() == 0:
+        if out_checks is None:
+            flush_validation_checks(local_checks)
         return out
 
     k_s_f16 = k_s_i16.view(torch.float16)
@@ -557,14 +683,14 @@ def dequant_mkkv_int4_g32_kv_batched(
             dst_slice.copy_(res)
 
     if target_dtype == torch.float16:
-        max_s = max(
-            float(k_s_f16.abs().max().item()),
-            float(v_s_f16.abs().max().item()),
-        )
-        if max_s > _FP16_SAFE_SCALE_INT4 and not bool(torch.all(torch.isfinite(out))):
-            raise MongrelKVCodecError(
-                f"{what} cast to {target_dtype} produced non-finite value"
+        local_checks.append(
+            (
+                f"{what} cast to {target_dtype} produced non-finite value",
+                ~torch.all(torch.isfinite(out)),
             )
+        )
+    if out_checks is None:
+        flush_validation_checks(local_checks)
     return out
 
 
@@ -573,12 +699,18 @@ def dequant_hybrid_f16_kv_batched(
     v_i16: torch.Tensor,
     target_dtype: torch.dtype,
     what: str = "Hybrid F16 KV",
+    *,
+    out_checks: list[tuple[str, torch.Tensor]] | None = None,
 ) -> torch.Tensor:
     """Validate and assemble batched F16 ``(L, T, H, D)`` K+V into
     ``(L, T, H, 2*D)`` in ``target_dtype`` on device."""
+    local_checks: list[tuple[str, torch.Tensor]] = (
+        out_checks if out_checks is not None else []
+    )
     nonfin = ((k_i16 & 0x7C00) == 0x7C00).any() | ((v_i16 & 0x7C00) == 0x7C00).any()
-    if bool(nonfin):
-        raise MongrelKVCodecError(f"{what} contains non-finite FP16 value")
+    local_checks.append((f"{what} contains non-finite FP16 value", nonfin))
+    if out_checks is None:
+        flush_validation_checks(local_checks)
     k_f16 = k_i16.view(torch.float16)
     v_f16 = v_i16.view(torch.float16)
     if target_dtype != torch.float16:
@@ -595,15 +727,11 @@ def dequant_hybrid_q8_0_kv_batched(
     v_u8: torch.Tensor,
     target_dtype: torch.dtype,
     what: str = "Hybrid Q8_0 KV",
+    *,
+    out_checks: list[tuple[str, torch.Tensor]] | None = None,
 ) -> torch.Tensor:
     """Validate and dequantize batched GGML ``Q8_0`` K+V blocks
     ``(L, T, H, G, 34)`` uint8 directly into ``(L, T, H, 2*D)`` on device."""
-    nonfin = ((k_u8[..., 1] & 0x7C) == 0x7C).any() | (
-        (v_u8[..., 1] & 0x7C) == 0x7C
-    ).any()
-    if bool(nonfin):
-        raise MongrelKVCodecError(f"{what} Q8_0 contains non-finite FP16 scale")
-
     n_layers, n_tokens, n_heads, n_groups, _ = k_u8.shape
     head_dim = n_groups * 32
     out = torch.empty(
@@ -614,21 +742,33 @@ def dequant_hybrid_q8_0_kv_batched(
     if out.numel() == 0:
         return out
 
+    local_checks: list[tuple[str, torch.Tensor]] = (
+        out_checks if out_checks is not None else []
+    )
     if HAS_TRITON and k_u8.is_cuda:
         n_rows = n_layers * n_tokens * n_heads
         total_groups = n_rows * n_groups
         groups_per_block = 32
         grid = (triton.cdiv(total_groups, groups_per_block),)
+        bad_flag = torch.zeros((1,), dtype=torch.int32, device=k_u8.device)
         _dequant_q8_0_kv_kernel[grid](
             k_u8.contiguous(),
             v_u8.contiguous(),
             out,
+            bad_flag,
             n_rows,
             HEAD_DIM=head_dim,
             GROUPS_PER_HEAD=n_groups,
             GROUPS_PER_BLOCK=groups_per_block,
         )
+        local_checks.append(
+            (f"{what} Q8_0 contains non-finite FP16 scale", bad_flag[0] != 0)
+        )
     else:
+        nonfin = ((k_u8[..., 1] & 0x7C) == 0x7C).any() | (
+            (v_u8[..., 1] & 0x7C) == 0x7C
+        ).any()
+        local_checks.append((f"{what} Q8_0 contains non-finite FP16 scale", nonfin))
         for blk_u8, dst_slice in (
             (k_u8, out[..., :head_dim]),
             (v_u8, out[..., head_dim:]),
@@ -647,10 +787,15 @@ def dequant_hybrid_q8_0_kv_batched(
             )
             dst_slice.copy_(res)
 
-    if target_dtype == torch.float16 and not bool(torch.all(torch.isfinite(out))):
-        raise MongrelKVCodecError(
-            f"{what} Q8_0 cast to {target_dtype} produced non-finite value"
+    if target_dtype == torch.float16:
+        local_checks.append(
+            (
+                f"{what} Q8_0 cast to {target_dtype} produced non-finite value",
+                ~torch.all(torch.isfinite(out)),
+            )
         )
+    if out_checks is None:
+        flush_validation_checks(local_checks)
     return out
 
 
@@ -728,16 +873,7 @@ def dequant_hybrid_int8_g32_recurrent_batched(
         )
 
     if out_checks is None and local_checks:
-        any_bad = torch.stack(
-            [
-                flag.to(device=raw_u8.device, dtype=torch.bool)
-                for _, flag in local_checks
-            ]
-        ).any()
-        if bool(any_bad):
-            for err_msg, flag in local_checks:
-                if bool(flag):
-                    raise MongrelKVCodecError(err_msg)
+        flush_validation_checks(local_checks)
     return out
 
 
@@ -955,10 +1091,12 @@ def warmup_mongrelkv_kernels(
 
         k_u8 = torch.zeros((n_groups, 34), dtype=torch.uint8, device=device)
         v_u8 = torch.zeros((n_groups, 34), dtype=torch.uint8, device=device)
+        bad_flag = torch.zeros((1,), dtype=torch.int32, device=device)
         _dequant_q8_0_kv_kernel[grid](
             k_u8,
             v_u8,
             out,
+            bad_flag,
             1,
             HEAD_DIM=head_dim,
             GROUPS_PER_HEAD=n_groups,

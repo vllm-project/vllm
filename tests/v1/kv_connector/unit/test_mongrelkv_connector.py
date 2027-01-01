@@ -13486,3 +13486,1863 @@ def test_worker_hydrated_cache_2gib_default_and_lru_stats():
     assert disabled.misses == 1
     assert disabled.hits == 0
     assert disabled.evictions == 0
+
+
+def test_readinto_confined_disk_reads_and_toctou_size_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify single-allocation readinto(bytearray) confined reads, pre-faulted
+    tenant-isolated scratch reuse, zero-copy memoryview codec parsing, and
+    fail-closed TOCTOU handling (file grew, shrunk, oversize, symlink, FIFO)."""
+    import io
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector import (
+        _BoundedReadBufferPool,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
+        read_bounded_regular_file,
+        read_confined_page_blob,
+    )
+
+    dir1 = tmp_path / "dir1"
+    dir2 = tmp_path / "dir2"
+    dir1.mkdir()
+    dir2.mkdir()
+
+    # 1) Normal reads: empty, small, and multi-MiB via readinto(bytearray)
+    empty_p = dir1 / "empty.bin"
+    empty_p.write_bytes(b"")
+    data_empty, _ = read_confined_page_blob("empty.bin", [dir1])
+    assert data_empty == b""
+
+    payload = (b"MongrelKV-readinto-block!" * 100_000)[: 2 * 1024 * 1024 + 137]
+    big_p = dir1 / "big.bin"
+    big_p.write_bytes(payload)
+    got_big, _ = read_confined_page_blob("big.bin", [dir1])
+    assert isinstance(got_big, bytearray)
+    assert bytes(got_big) == payload
+
+    # 2) Pre-faulted scratch_buf reuse + tenant isolation + active-export safety
+    pool = _BoundedReadBufferPool(max_bytes=4 * 1024 * 1024)
+    with pool.lease("tenant_a") as lease1:
+        assert lease1.buf is None
+        b1, _ = read_confined_page_blob("big.bin", [dir1], scratch_buf=lease1.buf)
+        lease1.record(b1)
+        assert isinstance(b1, bytearray)
+        b1 = b""
+    assert pool._buf is not None and len(pool._buf) == len(payload)
+
+    with pool.lease("tenant_a") as lease2:
+        assert lease2.buf is not None
+        b2, _ = read_confined_page_blob("big.bin", [dir1], scratch_buf=lease2.buf)
+        assert isinstance(b2, memoryview) and b2.readonly
+        assert b2 == payload
+        b2.release()
+
+    # Switching tenant discards tenant_a's buffer (zero cross-tenant remanence).
+    with pool.lease("tenant_b") as lease_b:
+        assert lease_b.buf is None
+
+    # Active exported memoryview prevents returning buffer to pool on release.
+    leaked_mv: memoryview | None = None
+    with pool.lease("tenant_c") as lease_c:
+        b3, _ = read_confined_page_blob("big.bin", [dir1], scratch_buf=lease_c.buf)
+        lease_c.record(b3)
+        leaked_mv = memoryview(b3)[:16]
+    assert pool._buf is None
+    leaked_mv.release()
+
+    # 3) Zero-copy memoryview decoding across MKKV, MHSP, CHSP, and VMTP
+    #    (verify decoded payload views share exact backing buffer memory!)
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
+        VllmMtpSidecar,
+        decode_vllm_mtp_sidecar,
+        encode_hybrid_kv_tensor,
+        encode_vllm_mtp_sidecar,
+    )
+
+    mkkv_ba = bytearray(
+        encode_mkkv_v1(
+            scope="donor_23_only",
+            quant=KvQuantKind.BF16,
+            n_tokens=4,
+            layers_kv=_make_bolt_synthetic_kv(
+                scope="donor_23_only", n_tokens=4, seed=7
+            ),
+        )
+    )
+    mkkv_dec = decode_mkkv(memoryview(mkkv_ba).toreadonly())
+    assert mkkv_dec.n_tokens == 4
+    assert np.shares_memory(
+        np.frombuffer(mkkv_ba, dtype=np.uint8),
+        np.frombuffer(mkkv_dec.layers[0].k_data, dtype=np.uint8),
+    )
+
+    mhsp_ba = bytearray(
+        _make_qwen4_page(n_pos=8, kv_type=HybridKvType.Q8_0, has_mtp=0).encode(
+            HybridRecurrentQuant.INT8_G32
+        )
+    )
+    mhsp_dec = decode_mhsp(
+        memoryview(mhsp_ba).toreadonly(), decode_recurrent_states=False
+    )
+    assert mhsp_dec.envelope.n_pos == 8
+    assert mhsp_dec.layers[0].k_bytes is not None
+    assert np.shares_memory(
+        np.frombuffer(mhsp_ba, dtype=np.uint8),
+        np.frombuffer(mhsp_dec.layers[0].k_bytes, dtype=np.uint8),
+    )
+    assert (
+        mhsp_dec.layers[1].gdn is not None
+        and mhsp_dec.layers[1].gdn.raw_state_bytes is not None
+    )
+    assert np.shares_memory(
+        np.frombuffer(mhsp_ba, dtype=np.uint8),
+        np.frombuffer(mhsp_dec.layers[1].gdn.raw_state_bytes, dtype=np.uint8),
+    )
+
+    chsp_ba = bytearray(
+        _make_cascade_page(
+            n_pos=8, kv_type=HybridKvType.F16, n_mamba=1, n_attn=1
+        ).encode(HybridRecurrentQuant.INT8_G32)
+    )
+    chsp_dec = decode_chsp(
+        memoryview(chsp_ba).toreadonly(), decode_recurrent_states=False
+    )
+    assert chsp_dec.envelope.n_pos == 8
+    assert np.shares_memory(
+        np.frombuffer(chsp_ba, dtype=np.uint8),
+        np.frombuffer(chsp_dec.attn_layers[0].k_bytes, dtype=np.uint8),
+    )
+    assert chsp_dec.mamba_layers[0].raw_state_bytes is not None
+    assert np.shares_memory(
+        np.frombuffer(chsp_ba, dtype=np.uint8),
+        np.frombuffer(chsp_dec.mamba_layers[0].raw_state_bytes, dtype=np.uint8),
+    )
+
+    vmtp_kv_z = encode_hybrid_kv_tensor(
+        np.zeros((7, 2, 32), dtype=np.float32), HybridKvType.Q8_0
+    )
+    vmtp_ba = bytearray(
+        encode_vllm_mtp_sidecar(
+            VllmMtpSidecar(
+                parent_mhsp_sha256=b"\x11" * 32,
+                prefix_token_sha256=b"\x22" * 32,
+                model_fingerprint=b"\x33" * 32,
+                adapter_fingerprint=b"\x00" * 32,
+                n_pos=8,
+                n_valid_tokens=7,
+                n_kv_heads=2,
+                head_dim=32,
+                kv_type=HybridKvType.Q8_0,
+                has_indexer=False,
+                idx_hd=0,
+                idx_kpool=0,
+                n_complete_groups=0,
+                n_open_raw=0,
+                k_bytes=vmtp_kv_z,
+                v_bytes=vmtp_kv_z,
+            )
+        )
+    )
+    vmtp_dec = decode_vllm_mtp_sidecar(memoryview(vmtp_ba).toreadonly())
+    assert np.shares_memory(
+        np.frombuffer(vmtp_ba, dtype=np.uint8),
+        np.frombuffer(vmtp_dec.k_bytes, dtype=np.uint8),
+    )
+    assert np.shares_memory(
+        np.frombuffer(vmtp_ba, dtype=np.uint8),
+        np.frombuffer(vmtp_dec.v_bytes, dtype=np.uint8),
+    )
+    del mkkv_dec, mhsp_dec, chsp_dec, vmtp_dec
+
+    # 4) Oversize, symlink, and non-regular (directory/FIFO) fail closed
+    with pytest.raises(MongrelKVCodecError, match="exceeds"):
+        read_confined_page_blob("big.bin", [dir1], max_page_bytes=len(payload) - 1)
+
+    sym_p = dir1 / "link.bin"
+    sym_p.symlink_to(big_p)
+    with pytest.raises(MongrelKVSecurityError, match="symlink"):
+        read_confined_page_blob("link.bin", [dir1])
+
+    sub_dir = dir1 / "subdir"
+    sub_dir.mkdir()
+    with pytest.raises(MongrelKVSecurityError, match="regular file"):
+        read_bounded_regular_file(sub_dir)
+
+    fifo_p = dir1 / "pipe.bin"
+    os.mkfifo(fifo_p)
+    with pytest.raises(MongrelKVSecurityError, match="regular file"):
+        read_confined_page_blob("pipe.bin", [dir1])
+
+    # 5) TOCTOU file-shrunk during read fails closed and NEVER falls back to dir2
+    import vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page as mp_mod
+
+    race_p = dir1 / "race.bin"
+    race_p.write_bytes(b"0123456789ABCDEF")
+    (dir2 / "race.bin").write_bytes(b"fallback-must-not-be-used")
+
+    orig_fileio = io.FileIO
+
+    class _ShrunkFileIO(orig_fileio):
+        def readinto(self, buf):
+            # Simulate concurrent truncation between fstat() and readinto()
+            os.truncate(race_p, 4)
+            return super().readinto(buf)
+
+    monkeypatch.setattr(mp_mod.io, "FileIO", _ShrunkFileIO)
+    with pytest.raises(MongrelKVSecurityError, match="truncated during read"):
+        read_confined_page_blob("race.bin", [dir1, dir2])
+
+    # 6) TOCTOU file-grew during read (within max_bytes -> SecurityError;
+    #    exceeding max_bytes -> CodecError; empty file growing -> SecurityError)
+    class _GrewFileIO(orig_fileio):
+        def __init__(self, fd, *args, **kwargs):
+            super().__init__(fd, *args, **kwargs)
+            self._grew = False
+
+        def read(self, size=-1):
+            if size == 1 and not self._grew:
+                self._grew = True
+                return b"X"
+            return super().read(size)
+
+    race_p.write_bytes(b"0123456789ABCDEF")
+    monkeypatch.setattr(mp_mod.io, "FileIO", _GrewFileIO)
+    with pytest.raises(MongrelKVSecurityError, match="grew during read"):
+        read_confined_page_blob("race.bin", [dir1, dir2], max_page_bytes=1024)
+    with pytest.raises(MongrelKVCodecError, match="exceeds"):
+        read_confined_page_blob("race.bin", [dir1], max_page_bytes=16)
+    with pytest.raises(MongrelKVSecurityError, match="grew during read"):
+        read_confined_page_blob("empty.bin", [dir1], max_page_bytes=1024)
+    monkeypatch.setattr(mp_mod.io, "FileIO", orig_fileio)
+
+
+def test_long_context_320mib_staging_slab_default_and_override(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify staging_slab_max_bytes defaults to 64 MiB normally and 320 MiB
+    when long_context=True (unless explicitly overridden by user config)."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector import (
+        DEFAULT_STAGING_SLAB_MAX_BYTES,
+        LONG_CONTEXT_STAGING_SLAB_MAX_BYTES,
+        MongrelKVConnectorConfig,
+    )
+
+    monkeypatch.delenv("VLLM_MONGRELKV_LONG_CONTEXT", raising=False)
+
+    def_cfg = MongrelKVConnectorConfig.from_extra_config({})
+    assert def_cfg.long_context is False
+    assert def_cfg.staging_slab_max_bytes == DEFAULT_STAGING_SLAB_MAX_BYTES == (
+        64 * 1024 * 1024
+    )
+
+    lc_cfg = MongrelKVConnectorConfig.from_extra_config({"long_context": True})
+    assert lc_cfg.long_context is True
+    assert lc_cfg.staging_slab_max_bytes == LONG_CONTEXT_STAGING_SLAB_MAX_BYTES == (
+        320 * 1024 * 1024
+    )
+
+    monkeypatch.setenv("VLLM_MONGRELKV_LONG_CONTEXT", "1")
+    lc_env_cfg = MongrelKVConnectorConfig.from_extra_config({})
+    assert lc_env_cfg.staging_slab_max_bytes == 320 * 1024 * 1024
+    monkeypatch.delenv("VLLM_MONGRELKV_LONG_CONTEXT")
+
+    # Explicit user values override both defaults cleanly (including 0).
+    ovr_lc = MongrelKVConnectorConfig.from_extra_config(
+        {"long_context": True, "staging_slab_max_bytes": 128 * 1024 * 1024}
+    )
+    assert ovr_lc.staging_slab_max_bytes == 128 * 1024 * 1024
+
+    ovr_zero = MongrelKVConnectorConfig.from_extra_config(
+        {"long_context": True, "staging_slab_max_bytes": 0}
+    )
+    assert ovr_zero.staging_slab_max_bytes == 0
+
+    ovr_def = MongrelKVConnectorConfig.from_extra_config(
+        {"long_context": False, "staging_slab_max_bytes": 320 * 1024 * 1024}
+    )
+    assert ovr_def.staging_slab_max_bytes == 320 * 1024 * 1024
+
+
+@pytest.mark.parametrize("kv_type", [HybridKvType.Q8_0, HybridKvType.F16])
+def test_vmtp_single_pass_sha256_metadata_decode_and_batched_dequant_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kv_type: HybridKvType
+):
+    """Verify VMTP single-pass SHA-256 (1x sched + 1x worker, 0 payload copies
+    on scheduler), batched slab+dequant parity vs legacy _dequant_hybrid_kv_into,
+    and fail-closed NaN/Inf rejection without corrupting live draft KV."""
+    import hashlib
+
+    import vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector as mc_mod
+    import vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page as mp_mod
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
+        VLLM_MTP_SIDECAR_SUFFIX,
+        VllmMtpSidecar,
+        decode_vllm_mtp_sidecar,
+        encode_hybrid_kv_tensor,
+        encode_vllm_mtp_sidecar,
+    )
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
+
+    n_pos = 14
+    n_valid = n_pos - 1
+    block_size = 8
+    head_dim = 64
+    n_kv_heads = 2
+    idx_hd = 16
+    idx_kpool = 4
+    raw_cap = 8
+    num_spec = 3
+
+    page = _make_qwen4_page(
+        n_pos=n_pos,
+        kv_type=kv_type,
+        head_dim=head_dim,
+        n_kv_heads=n_kv_heads,
+        idx_hd=idx_hd,
+        idx_kpool=idx_kpool,
+        has_mtp=0,
+    )
+    hdr = page.header
+    mhsp_blob = page.encode(HybridRecurrentQuant.INT8_G32)
+    mhsp_path = tmp_path / "draft_batched.mhsp"
+    mhsp_path.write_bytes(mhsp_blob)
+    mhsp_sha_bytes = hashlib.sha256(mhsp_blob).digest()
+
+    rng = np.random.default_rng(2027)
+    dk_f32 = rng.normal(0.0, 0.5, size=(n_valid, n_kv_heads, head_dim)).astype(
+        np.float32
+    )
+    dv_f32 = rng.normal(0.0, 0.5, size=(n_valid, n_kv_heads, head_dim)).astype(
+        np.float32
+    )
+    k_wire = encode_hybrid_kv_tensor(dk_f32, kv_type)
+    v_wire = encode_hybrid_kv_tensor(dv_f32, kv_type)
+    n_groups = n_valid // idx_kpool
+    n_open = n_valid - n_groups * idx_kpool
+    comp = rng.normal(0.0, 0.25, size=(n_groups, idx_hd)).astype(np.float32)
+    open_raw = rng.normal(0.0, 0.25, size=(n_open, idx_hd)).astype(np.float32)
+
+    sc = VllmMtpSidecar(
+        parent_mhsp_sha256=mhsp_sha_bytes,
+        prefix_token_sha256=page.envelope.prefix_token_sha256,
+        model_fingerprint=page.envelope.model_fingerprint,
+        adapter_fingerprint=page.envelope.adapter_fingerprint,
+        n_pos=n_pos,
+        n_valid_tokens=n_valid,
+        n_kv_heads=n_kv_heads,
+        head_dim=head_dim,
+        kv_type=kv_type,
+        has_indexer=True,
+        idx_hd=idx_hd,
+        idx_kpool=idx_kpool,
+        n_complete_groups=n_groups,
+        n_open_raw=n_open,
+        k_bytes=k_wire,
+        v_bytes=v_wire,
+        compressed_f32=comp,
+        open_raw_f32=open_raw,
+    )
+    vmtp_blob = encode_vllm_mtp_sidecar(sc)
+    vmtp_path = tmp_path / f"draft_batched.mhsp{VLLM_MTP_SIDECAR_SUFFIX}"
+    vmtp_path.write_bytes(vmtp_blob)
+
+    # 1) Metadata-only decode checks framing + returns exact full blob SHA-256
+    meta_sc = decode_vllm_mtp_sidecar(
+        vmtp_blob, validate_numeric=False, decode_tensors=False
+    )
+    assert meta_sc.tensors_decoded is False
+    assert meta_sc.k_bytes == b"" and meta_sc.v_bytes == b""
+    assert meta_sc.compressed_f32 is None and meta_sc.open_raw_f32 is None
+    assert meta_sc.blob_sha256_hex == compute_sha256_hex(vmtp_blob)
+
+    # 2) Build scheduler + worker and verify 1x SHA-256 on scheduler + 1x on
+    #    worker, batched dequant path used (legacy _stage_hybrid_kv_write NOT
+    #    called), and exact bitwise parity vs _dequant_hybrid_kv_into!
+    cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=block_size,
+    )
+    cfg.speculative_config = _make_real_mtp_spec_config(
+        method="mtp", num_speculative_tokens=num_spec
+    )
+    attn_spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=n_kv_heads,
+        head_size=head_dim,
+        dtype=torch.bfloat16,
+    )
+    comp_spec = MLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=idx_hd,
+        dtype=torch.bfloat16,
+        tokens_per_state=idx_kpool,
+        cache_role=SparseCacheRole.INDEXER,
+    )
+    rope_off = ((idx_hd + 3) // 4) * 4
+    raw_spec = AttentionSpec(
+        block_size=raw_cap,
+        num_kv_heads=1,
+        head_size=rope_off + 12,
+        head_size_v=0,
+        dtype=torch.bfloat16,
+    )
+    gdn_spec = MambaSpec(
+        block_size=block_size,
+        shapes=(
+            (hdr.gdn_dconv - 1 + num_spec, hdr.gdn_c),
+            (hdr.gdn_nv, hdr.gdn_dv, hdr.gdn_dk),
+        ),
+        dtypes=(torch.float32, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    max_p = max(
+        attn_spec.page_size_bytes,
+        comp_spec.page_size_bytes,
+        raw_spec.page_size_bytes,
+        gdn_spec.page_size_bytes,
+    )
+    attn_spec = replace(attn_spec, page_size_padded=max_p)
+    comp_spec = replace(comp_spec, page_size_padded=max_p)
+    raw_spec = replace(raw_spec, page_size_padded=max_p)
+    gdn_spec = replace(gdn_spec, page_size_padded=max_p)
+    full_mgr = FullAttentionManager.config()
+    circ_mgr = CircularBufferManager.config()
+    groups = [
+        KVCacheGroup.from_layers(
+            {
+                "model.layers.0.self_attn": KVCacheLayerConfig(
+                    full_mgr, attn_spec, is_draft=False
+                ),
+                "mtp.layers.0.self_attn": KVCacheLayerConfig(
+                    full_mgr, attn_spec, is_draft=True
+                ),
+            }
+        ),
+        KVCacheGroup.from_layers(
+            {
+                "model.layers.0.self_attn.indexer.compressed_k_cache": (
+                    KVCacheLayerConfig(full_mgr, comp_spec, is_draft=False)
+                ),
+                "mtp.layers.0.self_attn.indexer.compressed_k_cache": (
+                    KVCacheLayerConfig(full_mgr, comp_spec, is_draft=True)
+                ),
+            }
+        ),
+        KVCacheGroup.from_layers(
+            {
+                "model.layers.0.self_attn.indexer.raw_k_cache": KVCacheLayerConfig(
+                    circ_mgr, raw_spec, is_draft=False
+                ),
+                "mtp.layers.0.self_attn.indexer.raw_k_cache": KVCacheLayerConfig(
+                    circ_mgr, raw_spec, is_draft=True
+                ),
+            }
+        ),
+        make_kv_cache_group(
+            ["model.layers.1.linear_attn"],
+            gdn_spec,
+            manager_config=MambaManager.config(enable_prefix_caching=True),
+        ),
+    ]
+    kv_cfg, kv_caches = allocate_kv_caches(cfg, groups, num_blocks=32, device="cpu")
+    sched = _make_hybrid_scheduler(cfg, kv_cfg)
+    worker = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(kv_caches)
+
+    # Count SHA-256 passes over the VMTP payload (body_len == len(vmtp_blob) - 32)
+    vmtp_hash_calls = 0
+    orig_sha256 = mp_mod.hashlib.sha256
+
+    def _counting_sha256(data=b"", *args, **kwargs):
+        nonlocal vmtp_hash_calls
+        if len(data) in (len(vmtp_blob), len(vmtp_blob) - 32):
+            vmtp_hash_calls += 1
+        return orig_sha256(data, *args, **kwargs)
+
+    monkeypatch.setattr(mp_mod.hashlib, "sha256", _counting_sha256)
+    # Fail if legacy unbatched _stage_hybrid_kv_write is invoked on worker
+    monkeypatch.setattr(
+        worker,
+        "_stage_hybrid_kv_write",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("Legacy _stage_hybrid_kv_write must not run for VMTP")
+        ),
+    )
+
+    req = _create_request_with_tokens(
+        page.tok_hist.tolist() + [41, 42], max_tokens=1, block_size=block_size
+    )
+    req.kv_transfer_params = {
+        "mongrel_kv_page": "draft_batched.mhsp",
+        "mtp_sidecar_sha256": meta_sc.blob_sha256_hex,
+    }
+    sched.add_request(req)
+    assert vmtp_hash_calls == 1, (
+        f"Expected 1 scheduler VMTP SHA-256, got {vmtp_hash_calls}"
+    )
+
+    sched_out = sched.schedule()
+    dst_blks = sched_out.scheduled_new_reqs[0].block_ids
+    worker.bind_connector_metadata(sched_out.kv_connector_metadata)
+    worker.start_load_kv(_make_dummy_forward_context())
+    xfer = worker.get_transfer_results(set())
+    worker.clear_connector_metadata()
+    assert xfer.failed_sync_recving == set()
+    assert vmtp_hash_calls == 2, (
+        f"Expected 2 total VMTP SHA-256 (1 sched + 1 worker), got {vmtp_hash_calls}"
+    )
+
+    # Bit-exact parity against legacy _dequant_hybrid_kv_into reference
+    ref_kv = torch.empty((n_valid, n_kv_heads, 2 * head_dim), dtype=torch.bfloat16)
+    mc_mod._dequant_hybrid_kv_into(
+        k_wire,
+        kv_type,
+        (n_valid, n_kv_heads, head_dim),
+        h0=0,
+        h1=n_kv_heads,
+        target_dtype=torch.bfloat16,
+        target_device=torch.device("cpu"),
+        out_slice=ref_kv[:, :, :head_dim],
+        what="ref K",
+    )
+    mc_mod._dequant_hybrid_kv_into(
+        v_wire,
+        kv_type,
+        (n_valid, n_kv_heads, head_dim),
+        h0=0,
+        h1=n_kv_heads,
+        target_dtype=torch.bfloat16,
+        target_device=torch.device("cpu"),
+        out_slice=ref_kv[:, :, head_dim:],
+        what="ref V",
+    )
+    draft_kv = kv_caches["mtp.layers.0.self_attn"]
+    for p in range(n_pos):
+        b = dst_blks[0][p // block_size]
+        s = p % block_size
+        if p < n_valid:
+            assert torch.equal(draft_kv[b, :, s, :], ref_kv[p])
+        else:
+            assert torch.all(draft_kv[b, :, s, :] == 0)
+    sched.finish_requests(req.request_id, RequestStatus.FINISHED_STOPPED)
+
+    # 3) NaN/Inf in VMTP K payload MUST fail closed with ZERO live draft KV
+    #    writes and ZERO worker hydrated-cache pollution!
+    bad_k = bytearray(k_wire)
+    if kv_type is HybridKvType.Q8_0:
+        # Poison Q8_0 FP16 scale of block 0 to +Inf (0x7C00 LE -> 0x00, 0x7C)
+        bad_k[0] = 0x00
+        bad_k[1] = 0x7C
+    else:
+        # Poison FP16 element 0 to NaN (0x7E00 LE -> 0x00, 0x7E)
+        bad_k[0] = 0x00
+        bad_k[1] = 0x7E
+    bad_vmtp = encode_vllm_mtp_sidecar(replace(sc, k_bytes=bytes(bad_k)))
+    vmtp_path.write_bytes(bad_vmtp)
+    monkeypatch.setattr(mp_mod.hashlib, "sha256", orig_sha256)
+
+    worker_poison = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker_poison.register_kv_caches(kv_caches)
+    sentinel = 123.0
+    for blk_i in range(1, 32):
+        draft_kv[blk_i].fill_(sentinel)
+
+    req_bad = _create_request_with_tokens(
+        page.tok_hist.tolist() + [41, 42], max_tokens=1, block_size=block_size
+    )
+    req_bad.kv_transfer_params = {"mongrel_kv_page": "draft_batched.mhsp"}
+    sched.add_request(req_bad)
+    out_bad = sched.schedule()
+    bad_blks = out_bad.scheduled_new_reqs[0].block_ids
+    worker_poison.bind_connector_metadata(out_bad.kv_connector_metadata)
+    worker_poison.start_load_kv(_make_dummy_forward_context())
+    xfer_bad = worker_poison.get_transfer_results(set())
+    worker_poison.clear_connector_metadata()
+    assert req_bad.request_id in xfer_bad.failed_sync_recving
+    assert worker_poison._worker_hydrated_cache.entry_count == 0
+    for b in bad_blks[0]:
+        assert torch.all(draft_kv[b] == sentinel)
+
+
+def test_qsa_indexer_single_pass_h2d_shared_slot_cache_and_single_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify 2+ QSA layers share slot_idx_cache on cold & hydrated loads so
+    compressed indexers batch into ONE scatter_kv_layers_batched call, stage
+    each tensor once (zero duplicate H2D), execute at most 1 aggregated Phase-1
+    host sync across QSA KV + indexers + GDN, and record 1 cache miss on cold."""
+    import vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector as mc_mod
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_kernels import (
+        StagingSlabPool,
+    )
+
+    n_pos = 16
+    block_size = 8
+    head_dim = 64
+    n_kv_heads = 2
+    idx_hd = 16
+    idx_kpool = 4
+    raw_cap = 8
+
+    # Construct a 4-layer MHSP v2 page: 2 QSA layers (0, 2) + 2 GDN layers (1, 3)
+    hdr = Qwen4Header(
+        hidden=8,
+        n_layers=4,
+        n_qsa=2,
+        n_gdn=2,
+        n_kv_heads=n_kv_heads,
+        head_dim=head_dim,
+        idx_hd=idx_hd,
+        idx_kpool=idx_kpool,
+        ple_index=0,
+        hc=2,
+        gdn_nk=2,
+        gdn_nv=4,
+        gdn_dk=8,
+        gdn_dv=8,
+        gdn_dconv=3,
+        ple_conv_k=2,
+        ple_ngram=2,
+        vocab=100,
+        kv_type=HybridKvType.Q8_0,
+        has_mtp=0,
+    )
+    rng = np.random.default_rng(314)
+    n_pool = n_pos // idx_kpool
+    ring_el = hdr.indexer_ring_elements()
+    pooled_el = n_pool * idx_hd
+    conv_el = hdr.gdn_conv_elements()
+    state_el = hdr.gdn_state_elements()
+    layers: list[Qwen4LayerState] = []
+    for lid in range(4):
+        if lid in (0, 2):
+            kf = rng.normal(0.0, 0.4, size=(n_pos, n_kv_heads, head_dim)).astype(
+                np.float32
+            )
+            vf = rng.normal(0.0, 0.4, size=(n_pos, n_kv_heads, head_dim)).astype(
+                np.float32
+            )
+            layers.append(
+                Qwen4LayerState(
+                    row=Qwen4LayerRow(
+                        layer_id=lid,
+                        layer_type=MHSP_LAYER_TYPE_QSA,
+                        presence=MHSP_PRESENCE_KV | MHSP_PRESENCE_INDEXER,
+                        pool_stride=idx_kpool,
+                        n_pool=n_pool,
+                    ),
+                    k_bytes=_make_q8_0_kv_bytes(kf),
+                    v_bytes=_make_q8_0_kv_bytes(vf),
+                    indexer=Qwen4IndexerState(
+                        ring=rng.normal(0.0, 0.3, size=ring_el).astype(np.float32),
+                        pooled_keys=rng.normal(0.0, 0.3, size=pooled_el).astype(
+                            np.float32
+                        ),
+                    ),
+                )
+            )
+        else:
+            layers.append(
+                Qwen4LayerState(
+                    row=Qwen4LayerRow(
+                        layer_id=lid,
+                        layer_type=MHSP_LAYER_TYPE_GDN,
+                        presence=MHSP_PRESENCE_CONV | MHSP_PRESENCE_GDN,
+                        pool_stride=1,
+                        n_pool=n_pos,
+                    ),
+                    gdn=Qwen4GdnState(
+                        conv_state=rng.normal(0.0, 0.2, size=conv_el).astype(
+                            np.float32
+                        ),
+                        state=rng.normal(0.0, 0.5, size=state_el).astype(np.float32),
+                    ),
+                )
+            )
+    tok_hist = np.arange(1, n_pos + 1, dtype=np.int32)
+    env = HybridEnvelope(
+        magic=MHSP_MAGIC,
+        version=HybridRecurrentQuant.INT8_G32.wire_version,
+        flags=HybridRecurrentQuant.INT8_G32.wire_flags,
+        header_bytes=HYBRID_ENVELOPE_BYTES + len(hdr.encode()),
+        payload_bytes=0,
+        n_pos=n_pos,
+        tmax=64,
+        model_fingerprint=b"\x11" * 32,
+        tokenizer_fingerprint=b"\x22" * 32,
+        adapter_fingerprint=b"\x00" * 32,
+        prefix_token_sha256=hashlib.sha256(
+            np.ascontiguousarray(tok_hist, dtype="<u4").tobytes()
+        ).digest(),
+    )
+    page = Qwen4StatePage(
+        envelope=env,
+        header=hdr,
+        layers=tuple(layers),
+        ple_conv=np.zeros(hdr.ple_conv_elements(), dtype=np.float32),
+        tok_hist=tok_hist,
+        last_h_nextn=np.zeros(hdr.nextn_elements(), dtype=np.float32),
+    )
+    mhsp_path = tmp_path / "multi_qsa.mhsp"
+    mhsp_path.write_bytes(page.encode(HybridRecurrentQuant.INT8_G32))
+
+    cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "immutable_page_cache": True,
+        },
+        block_size=block_size,
+    )
+    attn_spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=n_kv_heads,
+        head_size=head_dim,
+        dtype=torch.bfloat16,
+    )
+    comp_spec = MLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=idx_hd,
+        dtype=torch.bfloat16,
+        tokens_per_state=idx_kpool,
+        cache_role=SparseCacheRole.INDEXER,
+    )
+    rope_off = ((idx_hd + 3) // 4) * 4
+    raw_spec = AttentionSpec(
+        block_size=raw_cap,
+        num_kv_heads=1,
+        head_size=rope_off + 12,
+        head_size_v=0,
+        dtype=torch.bfloat16,
+    )
+    gdn_spec = MambaSpec(
+        block_size=block_size,
+        shapes=((hdr.gdn_dconv - 1, hdr.gdn_c), (hdr.gdn_nv, hdr.gdn_dv, hdr.gdn_dk)),
+        dtypes=(torch.float32, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    max_p = max(
+        attn_spec.page_size_bytes,
+        comp_spec.page_size_bytes,
+        raw_spec.page_size_bytes,
+        gdn_spec.page_size_bytes,
+    )
+    attn_spec = replace(attn_spec, page_size_padded=max_p)
+    comp_spec = replace(comp_spec, page_size_padded=max_p)
+    raw_spec = replace(raw_spec, page_size_padded=max_p)
+    gdn_spec = replace(gdn_spec, page_size_padded=max_p)
+
+    kv_cfg, kv_caches = allocate_kv_caches(
+        cfg,
+        [
+            make_kv_cache_group(
+                ["model.layers.0.self_attn", "model.layers.2.self_attn"],
+                attn_spec,
+            ),
+            make_kv_cache_group(
+                [
+                    "model.layers.0.self_attn.indexer.compressed_k_cache",
+                    "model.layers.2.self_attn.indexer.compressed_k_cache",
+                ],
+                comp_spec,
+            ),
+            make_kv_cache_group(
+                [
+                    "model.layers.0.self_attn.indexer.raw_k_cache",
+                    "model.layers.2.self_attn.indexer.raw_k_cache",
+                ],
+                raw_spec,
+                manager_config=CircularBufferManager.config(),
+            ),
+            make_kv_cache_group(
+                ["model.layers.1.linear_attn", "model.layers.3.linear_attn"],
+                gdn_spec,
+                manager_config=MambaManager.config(enable_prefix_caching=True),
+            ),
+        ],
+        num_blocks=40,
+        device="cpu",
+    )
+    sched = _make_hybrid_scheduler(cfg, kv_cfg)
+    worker = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(kv_caches)
+
+    # Record scatter_kv_layers_batched batches + Tensor.__bool__ host syncs
+    scatter_groups: list[tuple[int, int, list[int]]] = []
+    orig_scatter = mc_mod.scatter_kv_layers_batched
+
+    def _recording_scatter(caches_arg, srcs_arg, kb_arg, so_arg, **kw):
+        scatter_groups.append(
+            (len(caches_arg), int(kb_arg.numel()), [id(s) for s in srcs_arg])
+        )
+        return orig_scatter(caches_arg, srcs_arg, kb_arg, so_arg, **kw)
+
+    monkeypatch.setattr(mc_mod, "scatter_kv_layers_batched", _recording_scatter)
+
+    # Verify grouped slab packing produces exact contiguous views (0 torch.stack)
+    pool_test = StagingSlabPool(max_slab_bytes=1024 * 1024)
+    a0 = np.arange(12, dtype=np.uint8)
+    a1 = np.arange(12, 24, dtype=np.uint8)
+    b0 = np.arange(100, 106, dtype=np.uint8)
+    dev_u8, g_spans = pool_test.copy_grouped_chunks_to_device(
+        [[a0, a1], [b0]], torch.device("cpu")
+    )
+    assert g_spans[0] == (0, 24)
+    assert g_spans[1][0] % 16 == 0 and g_spans[1][1] == 6
+    assert torch.equal(
+        dev_u8[g_spans[0][0] : g_spans[0][0] + g_spans[0][1]].reshape(2, 12),
+        torch.tensor([a0.tolist(), a1.tolist()], dtype=torch.uint8),
+    )
+
+    # Cold load: expect 1 miss (not 2!), 2 batched scatter calls (2L QSA KV +
+    # 2L QSA compressed indexers), and single-pass shared tensors with cache.
+    req1 = _create_request_with_tokens(
+        tok_hist.tolist() + [41, 42], max_tokens=1, block_size=block_size
+    )
+    req1.kv_transfer_params = {"mongrel_kv_page": "multi_qsa.mhsp"}
+    sched.add_request(req1)
+    out1 = sched.schedule()
+
+    orig_bool = torch.Tensor.__bool__
+    bool_calls = 0
+
+    def _counting_bool(self):
+        nonlocal bool_calls
+        bool_calls += 1
+        return orig_bool(self)
+
+    # Count only Phase-1 flush + non-raw-ring syncs AND verify zero torch.stack
+    # on large KV/GDN payload tensors (only tiny 1D bool flag stack allowed!).
+    orig_stack = torch.stack
+    non_bool_stacks: list[tuple[torch.dtype, tuple[int, ...]]] = []
+
+    def _checking_stack(tensors, *args, **kwargs):
+        if tensors and tensors[0].dtype != torch.bool:
+            non_bool_stacks.append((tensors[0].dtype, tuple(tensors[0].shape)))
+        return orig_stack(tensors, *args, **kwargs)
+
+    worker.bind_connector_metadata(out1.kv_connector_metadata)
+    monkeypatch.setattr(torch.Tensor, "__bool__", _counting_bool)
+    monkeypatch.setattr(torch, "stack", _checking_stack)
+    try:
+        worker.start_load_kv(_make_dummy_forward_context())
+    finally:
+        monkeypatch.setattr(torch.Tensor, "__bool__", orig_bool)
+        monkeypatch.setattr(torch, "stack", orig_stack)
+    assert worker.get_transfer_results(set()).failed_sync_recving == set()
+    assert non_bool_stacks == [], f"Unexpected payload torch.stack: {non_bool_stacks}"
+    worker.clear_connector_metadata()
+
+    # Worker hydrated cache must record exactly 1 miss (no double-counting!)
+    stats_after_cold = worker.get_cache_stats()["worker_hydrated_cache"]
+    assert stats_after_cold["misses"] == 1
+    assert stats_after_cold["entries"] == 1
+
+    # Both QSA KV (2 layers, 16 tokens) AND compressed indexers (2 layers,
+    # 4 pooled groups) MUST batch into 2-layer scatter calls!
+    assert len(scatter_groups) == 2
+    assert {(n_l, n_t) for n_l, n_t, _ in scatter_groups} == {(2, n_pos), (2, n_pool)}
+
+    # Cached attn_sources tensors must be the EXACT same objects passed to
+    # Phase-2 scatter (zero duplicate device uploads!).
+    cached_entry = next(iter(worker._worker_hydrated_cache._entries.values()))[0]
+    cached_src_ids = {id(t) for _, t, _ in cached_entry.attn_sources}
+    scattered_src_ids = {tid for _, _, ids in scatter_groups for tid in ids}
+    assert scattered_src_ids == cached_src_ids
+
+    # 2 raw indexer CPU finite checks + 1 aggregated Phase-1 check across all
+    # 2 QSA Q8_0 KV + 2 QSA compressed indexers + 2 GDN INT8_G32 + convs!
+    assert bool_calls <= 3, f"Expected <=3 Tensor.__bool__ calls, got {bool_calls}"
+
+    sched.finish_requests(req1.request_id, RequestStatus.FINISHED_STOPPED)
+
+    # Warm hydrated cache hit (fresh scheduler bypasses HBM APC to exercise
+    # worker hydrated-cache materialization): compressed indexers MUST ALSO
+    # batch into 1 call!
+    scatter_groups.clear()
+    sched2 = _make_hybrid_scheduler(cfg, kv_cfg)
+    req2 = _create_request_with_tokens(
+        tok_hist.tolist() + [43, 44], max_tokens=1, block_size=block_size
+    )
+    req2.kv_transfer_params = {"mongrel_kv_page": "multi_qsa.mhsp"}
+    sched2.add_request(req2)
+    out2 = sched2.schedule()
+    worker.bind_connector_metadata(out2.kv_connector_metadata)
+    worker.start_load_kv(_make_dummy_forward_context())
+    assert worker.get_transfer_results(set()).failed_sync_recving == set()
+    worker.clear_connector_metadata()
+
+    assert len(scatter_groups) == 2
+    assert {(n_l, n_t) for n_l, n_t, _ in scatter_groups} == {(2, n_pos), (2, n_pool)}
+    assert worker.get_cache_stats()["worker_hydrated_cache"]["hits"] == 1
+    sched2.finish_requests(req2.request_id, RequestStatus.FINISHED_STOPPED)
+
+
+def test_worker_and_scheduler_read_buf_pool_reuse_across_cold_loads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """M1 regression test: verify pre-faulted _BoundedReadBufferPool actually
+    retains and reuses the exact bytearray across consecutive cold MHSP (+VMTP),
+    CHSP, and MKKV loads with hydrated-cache disabled (no leaked memoryviews)."""
+    import hashlib
+
+    import vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector as mc_mod
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
+        VLLM_MTP_SIDECAR_SUFFIX,
+        VllmMtpSidecar,
+        encode_hybrid_kv_tensor,
+        encode_vllm_mtp_sidecar,
+    )
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig
+
+    # 1) MHSP + VMTP: 2 consecutive cold loads with hydrated cache disabled
+    n_pos = 12
+    block_size = 8
+    head_dim = 64
+    n_kv_heads = 2
+    idx_hd = 16
+    idx_kpool = 4
+    raw_cap = 8
+    num_spec = 2
+    page = _make_qwen4_page(
+        n_pos=n_pos,
+        kv_type=HybridKvType.Q8_0,
+        head_dim=head_dim,
+        n_kv_heads=n_kv_heads,
+        idx_hd=idx_hd,
+        idx_kpool=idx_kpool,
+        has_mtp=0,
+    )
+    hdr = page.header
+    mhsp_bytes = page.encode(HybridRecurrentQuant.INT8_G32)
+    (tmp_path / "reuse.mhsp").write_bytes(mhsp_bytes)
+
+    nv = n_pos - 1
+    kv_w = encode_hybrid_kv_tensor(
+        np.zeros((nv, n_kv_heads, head_dim), dtype=np.float32), HybridKvType.Q8_0
+    )
+    ng = nv // idx_kpool
+    no = nv - ng * idx_kpool
+    vmtp_bytes = encode_vllm_mtp_sidecar(
+        VllmMtpSidecar(
+            parent_mhsp_sha256=hashlib.sha256(mhsp_bytes).digest(),
+            prefix_token_sha256=page.envelope.prefix_token_sha256,
+            model_fingerprint=page.envelope.model_fingerprint,
+            adapter_fingerprint=page.envelope.adapter_fingerprint,
+            n_pos=n_pos,
+            n_valid_tokens=nv,
+            n_kv_heads=n_kv_heads,
+            head_dim=head_dim,
+            kv_type=HybridKvType.Q8_0,
+            has_indexer=True,
+            idx_hd=idx_hd,
+            idx_kpool=idx_kpool,
+            n_complete_groups=ng,
+            n_open_raw=no,
+            k_bytes=kv_w,
+            v_bytes=kv_w,
+            compressed_f32=np.zeros((ng, idx_hd), dtype=np.float32),
+            open_raw_f32=np.zeros((no, idx_hd), dtype=np.float32),
+        )
+    )
+    (tmp_path / f"reuse.mhsp{VLLM_MTP_SIDECAR_SUFFIX}").write_bytes(vmtp_bytes)
+
+    cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "worker_hydrated_cache_max_bytes": 0,
+            "worker_hydrated_cache_max_entries": 0,
+        },
+        block_size=block_size,
+    )
+    cfg.speculative_config = _make_real_mtp_spec_config(
+        method="mtp", num_speculative_tokens=num_spec
+    )
+    attn_spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=n_kv_heads,
+        head_size=head_dim,
+        dtype=torch.bfloat16,
+    )
+    comp_spec = MLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=idx_hd,
+        dtype=torch.bfloat16,
+        tokens_per_state=idx_kpool,
+        cache_role=SparseCacheRole.INDEXER,
+    )
+    rope_off = ((idx_hd + 3) // 4) * 4
+    raw_spec = AttentionSpec(
+        block_size=raw_cap,
+        num_kv_heads=1,
+        head_size=rope_off + 12,
+        head_size_v=0,
+        dtype=torch.bfloat16,
+    )
+    gdn_spec = MambaSpec(
+        block_size=block_size,
+        shapes=(
+            (hdr.gdn_dconv - 1 + num_spec, hdr.gdn_c),
+            (hdr.gdn_nv, hdr.gdn_dv, hdr.gdn_dk),
+        ),
+        dtypes=(torch.float32, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    max_p = max(
+        attn_spec.page_size_bytes,
+        comp_spec.page_size_bytes,
+        raw_spec.page_size_bytes,
+        gdn_spec.page_size_bytes,
+    )
+    attn_spec = replace(attn_spec, page_size_padded=max_p)
+    comp_spec = replace(comp_spec, page_size_padded=max_p)
+    raw_spec = replace(raw_spec, page_size_padded=max_p)
+    gdn_spec = replace(gdn_spec, page_size_padded=max_p)
+    full_mgr = FullAttentionManager.config()
+    circ_mgr = CircularBufferManager.config()
+    groups = [
+        KVCacheGroup.from_layers(
+            {
+                "model.layers.0.self_attn": KVCacheLayerConfig(
+                    full_mgr, attn_spec, is_draft=False
+                ),
+                "mtp.layers.0.self_attn": KVCacheLayerConfig(
+                    full_mgr, attn_spec, is_draft=True
+                ),
+            }
+        ),
+        KVCacheGroup.from_layers(
+            {
+                "model.layers.0.self_attn.indexer.compressed_k_cache": (
+                    KVCacheLayerConfig(full_mgr, comp_spec, is_draft=False)
+                ),
+                "mtp.layers.0.self_attn.indexer.compressed_k_cache": (
+                    KVCacheLayerConfig(full_mgr, comp_spec, is_draft=True)
+                ),
+            }
+        ),
+        KVCacheGroup.from_layers(
+            {
+                "model.layers.0.self_attn.indexer.raw_k_cache": KVCacheLayerConfig(
+                    circ_mgr, raw_spec, is_draft=False
+                ),
+                "mtp.layers.0.self_attn.indexer.raw_k_cache": KVCacheLayerConfig(
+                    circ_mgr, raw_spec, is_draft=True
+                ),
+            }
+        ),
+        make_kv_cache_group(
+            ["model.layers.1.linear_attn"],
+            gdn_spec,
+            manager_config=MambaManager.config(enable_prefix_caching=True),
+        ),
+    ]
+    kv_cfg, kv_caches = allocate_kv_caches(cfg, groups, num_blocks=32, device="cpu")
+    worker = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(kv_caches)
+
+    blob_reads: list[tuple[int | None, bool, int]] = []
+    sidecar_reads: list[tuple[int | None, bool]] = []
+    orig_read_blob = mc_mod.read_confined_page_blob
+    orig_read_opt = mc_mod.read_confined_optional_sidecar_blob
+
+    def _spy_blob(*args, **kwargs):
+        sb = kwargs.get("scratch_buf")
+        data, path = orig_read_blob(*args, **kwargs)
+        blob_reads.append(
+            (id(sb) if sb is not None else None, isinstance(data, memoryview), id(data))
+        )
+        return data, path
+
+    def _spy_opt(*args, **kwargs):
+        sb = kwargs.get("scratch_buf")
+        out = orig_read_opt(*args, **kwargs)
+        if out is not None:
+            sidecar_reads.append(
+                (id(sb) if sb is not None else None, isinstance(out[0], memoryview))
+            )
+        return out
+
+    monkeypatch.setattr(mc_mod, "read_confined_page_blob", _spy_blob)
+    monkeypatch.setattr(mc_mod, "read_confined_optional_sidecar_blob", _spy_opt)
+
+    for run_idx in range(2):
+        sched = _make_hybrid_scheduler(cfg, kv_cfg)
+        req = _create_request_with_tokens(
+            page.tok_hist.tolist() + [41, 42 + run_idx],
+            max_tokens=1,
+            block_size=block_size,
+        )
+        req.kv_transfer_params = {
+            "tenant_id": "t_reuse",
+            "mongrel_kv_page": "reuse.mhsp",
+        }
+        sched.add_request(req)
+        out = sched.schedule()
+        worker.bind_connector_metadata(out.kv_connector_metadata)
+        worker.start_load_kv(_make_dummy_forward_context())
+        assert worker.get_transfer_results(set()).failed_sync_recving == set()
+        worker.clear_connector_metadata()
+        assert worker._read_buf_pool._buf is not None
+        sched.finish_requests(req.request_id, RequestStatus.FINISHED_STOPPED)
+
+    # 1st MHSP read allocated bytearray; 2nd MHSP read reused that EXACT buffer
+    # as a readonly memoryview (zero surviving exports from qsa_kv_items/gdn!).
+    assert len(blob_reads) == 2
+    first_buf_id = blob_reads[0][2]
+    assert blob_reads[0][0] is None and blob_reads[0][1] is False
+    assert blob_reads[1][0] == first_buf_id and blob_reads[1][1] is True
+    # Both scheduler and worker VMTP reads reused their pool buffers too!
+    worker_sidecar_reads = [r for r in sidecar_reads if r[0] == first_buf_id]
+    assert len(worker_sidecar_reads) == 2
+    assert all(is_mv for _, is_mv in worker_sidecar_reads)
+
+    # 2) CHSP: 2 consecutive cold loads reuse exact same scratch bytearray
+    cpage = _make_cascade_page(n_pos=8, kv_type=HybridKvType.F16, n_mamba=1, n_attn=1)
+    chdr = cpage.header
+    (tmp_path / "reuse.chsp").write_bytes(cpage.encode(HybridRecurrentQuant.INT8_G32))
+    cfg_c = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "worker_hydrated_cache_max_bytes": 0,
+            "worker_hydrated_cache_max_entries": 0,
+        },
+        block_size=8,
+    )
+    c_attn_spec = AttentionSpec(
+        block_size=8,
+        num_kv_heads=chdr.n_kv_heads,
+        head_size=chdr.head_dim,
+        dtype=torch.bfloat16,
+    )
+    c_mamba_spec = MambaSpec(
+        block_size=8,
+        shapes=(
+            (chdr.ssm_conv_kernel - 1, chdr.conv_dim),
+            (chdr.ssm_n_heads, chdr.ssm_head_dim, chdr.ssm_state_size),
+        ),
+        dtypes=(torch.float32, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.MAMBA2,
+    )
+    c_max_p = max(c_attn_spec.page_size_bytes, c_mamba_spec.page_size_bytes)
+    c_attn_spec = replace(c_attn_spec, page_size_padded=c_max_p)
+    c_mamba_spec = replace(c_mamba_spec, page_size_padded=c_max_p)
+    c_kv_cfg, c_caches = allocate_kv_caches(
+        cfg_c,
+        [
+            make_kv_cache_group(
+                ["model.layers.0.mixer"],
+                c_mamba_spec,
+                manager_config=MambaManager.config(enable_prefix_caching=True),
+            ),
+            make_kv_cache_group(["model.layers.1.self_attn"], c_attn_spec),
+        ],
+        num_blocks=16,
+        device="cpu",
+    )
+    c_worker = MongrelKVConnector(cfg_c, KVConnectorRole.WORKER, c_kv_cfg)
+    c_worker.register_kv_caches(c_caches)
+    blob_reads.clear()
+    for run_idx in range(2):
+        c_sched = _make_hybrid_scheduler(cfg_c, c_kv_cfg)
+        creq = _create_request_with_tokens(
+            list(range(1, 12 + run_idx)), max_tokens=1, block_size=8
+        )
+        creq.kv_transfer_params = {
+            "tenant_id": "t_chsp",
+            "mongrel_kv_page": "reuse.chsp",
+        }
+        c_sched.add_request(creq)
+        cout = c_sched.schedule()
+        c_worker.bind_connector_metadata(cout.kv_connector_metadata)
+        c_worker.start_load_kv(_make_dummy_forward_context())
+        assert c_worker.get_transfer_results(set()).failed_sync_recving == set()
+        c_worker.clear_connector_metadata()
+        c_sched.finish_requests(creq.request_id, RequestStatus.FINISHED_STOPPED)
+    assert len(blob_reads) == 2
+    assert blob_reads[1][0] == blob_reads[0][2] and blob_reads[1][1] is True
+
+    # 3) MKKV: 2 consecutive cold loads reuse exact same scratch bytearray
+    mkkv_bytes = encode_mkkv_v1(
+        scope="fa_5_11_17_23",
+        quant=KvQuantKind.INT8_G32,
+        n_tokens=16,
+        layers_kv=_make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=16, seed=11),
+    )
+    (tmp_path / "reuse.mkkv").write_bytes(mkkv_bytes)
+    cfg_m = create_vllm_config(
+        kv_connector="MongrelKVConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "worker_hydrated_cache_max_bytes": 0,
+            "worker_hydrated_cache_max_entries": 0,
+        },
+        block_size=16,
+    )
+    m_kv_cfg, m_caches = _make_bolt_hybrid_kv_cache_config(
+        cfg_m, num_blocks=16, dtype=torch.bfloat16
+    )
+    m_worker = MongrelKVConnector(cfg_m, KVConnectorRole.WORKER, m_kv_cfg)
+    m_worker.register_kv_caches(m_caches)
+    blob_reads.clear()
+    bundle_reads: list[tuple[int | None, bool, int]] = []
+    orig_read_bundle = mc_mod.read_confined_page_bundle
+
+    def _spy_bundle(*args, **kwargs):
+        sb = kwargs.get("scratch_buf")
+        out = orig_read_bundle(*args, **kwargs)
+        bundle_reads.append(
+            (
+                id(sb) if sb is not None else None,
+                isinstance(out[0], memoryview),
+                id(out[0]),
+            )
+        )
+        return out
+
+    monkeypatch.setattr(mc_mod, "read_confined_page_bundle", _spy_bundle)
+    m_sched = _make_hybrid_scheduler(cfg_m, m_kv_cfg)
+    for run_idx in range(2):
+        # Different continuation prompt & reset prefix cache -> 2 cold scheduler
+        # reads + 2 cold worker reads on the exact same scheduler & worker!
+        m_sched.reset_prefix_cache()
+        mreq = _create_request_with_tokens(
+            list(range(1, 21 + run_idx)), max_tokens=1, block_size=16
+        )
+        mreq.kv_transfer_params = {
+            "tenant_id": "t_mkkv",
+            "mongrel_kv_page": "reuse.mkkv",
+        }
+        m_sched.add_request(mreq)
+        mout = m_sched.schedule()
+        m_worker.bind_connector_metadata(mout.kv_connector_metadata)
+        m_worker.start_load_kv(_make_dummy_forward_context())
+        assert m_worker.get_transfer_results(set()).failed_sync_recving == set()
+        m_worker.clear_connector_metadata()
+        m_sched.finish_requests(mreq.request_id, RequestStatus.FINISHED_STOPPED)
+    assert len(blob_reads) == 2
+    assert blob_reads[1][0] == blob_reads[0][2] and blob_reads[1][1] is True
+    assert len(bundle_reads) == 2
+    assert bundle_reads[1][0] == bundle_reads[0][2] and bundle_reads[1][1] is True
+
+
+def test_staging_slab_grouped_packing_boundaries_and_stream_safety(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """M2 + L3 regression tests: boundary coverage for copy_grouped_chunks_to_device
+    and cross-stream synchronization guard in StagingSlabPool."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_kernels import (
+        StagingSlabPool,
+    )
+
+    cpu = torch.device("cpu")
+    pool = StagingSlabPool(max_slab_bytes=1024, num_slabs=2)
+
+    # 1) Empty input and empty-only groups
+    dev_empty, sp_empty = pool.copy_grouped_chunks_to_device([], cpu)
+    assert dev_empty.numel() == 0 and sp_empty == []
+    dev_eg, sp_eg = pool.copy_grouped_chunks_to_device([[], []], cpu)
+    assert dev_eg.numel() == 0 and sp_eg == [(0, 0), (0, 0)]
+
+    # 2) Leading, middle, and trailing empty groups + mixed uint8/int16/float32
+    u8_a = np.array([1, 2, 3, 4, 5], dtype=np.uint8)
+    u8_b = np.array([6, 7, 8], dtype=np.uint8)
+    i16_a = np.array([-3, 17, 4096], dtype="<i2")
+    i16_b = np.array([100, -200, 300], dtype="<i2")
+    f32_a = np.array([1.25, -2.5], dtype="<f4")
+    f32_b = np.array([3.75, 0.5], dtype="<f4")
+
+    groups = [[], [u8_a, u8_b], [], [i16_a, i16_b], [f32_a, f32_b], []]
+    dev_u8, spans = pool.copy_grouped_chunks_to_device(groups, cpu)
+    assert len(spans) == len(groups)
+    for off, _ln in spans:
+        assert off % 16 == 0
+    assert spans[0][1] == 0 and spans[2][1] == 0 and spans[5][1] == 0
+
+    g_u8 = dev_u8[spans[1][0] : spans[1][0] + spans[1][1]].numpy()
+    assert np.array_equal(g_u8, np.concatenate([u8_a, u8_b]))
+    g_i16 = (
+        dev_u8[spans[3][0] : spans[3][0] + spans[3][1]]
+        .view(torch.int16)
+        .reshape(2, 3)
+        .numpy()
+    )
+    assert np.array_equal(g_i16, np.stack([i16_a, i16_b], axis=0))
+    g_f32 = (
+        dev_u8[spans[4][0] : spans[4][0] + spans[4][1]]
+        .view(torch.float32)
+        .reshape(2, 2)
+        .numpy()
+    )
+    assert np.array_equal(g_f32, np.stack([f32_a, f32_b], axis=0))
+
+    # 3) Oversized fallback & zero-capacity pool + ring wraparound
+    big_chunk = np.arange(2048, dtype=np.uint8)
+    alloc_before = pool.alloc_count
+    dev_big, sp_big = pool.copy_grouped_chunks_to_device([[big_chunk]], cpu)
+    assert pool.alloc_count == alloc_before + 1
+    assert np.array_equal(
+        dev_big[sp_big[0][0] : sp_big[0][0] + sp_big[0][1]].numpy(), big_chunk
+    )
+
+    pool_zero = StagingSlabPool(max_slab_bytes=0, num_slabs=1)
+    dev_z, sp_z = pool_zero.copy_grouped_chunks_to_device([[u8_a, u8_b]], cpu)
+    assert np.array_equal(
+        dev_z[sp_z[0][0] : sp_z[0][0] + sp_z[0][1]].numpy(),
+        np.concatenate([u8_a, u8_b]),
+    )
+
+    # 1-slot wraparound: independently cloned outputs survive overwrite
+    pool_1 = StagingSlabPool(max_slab_bytes=256, num_slabs=1)
+    d1, s1 = pool_1.copy_grouped_chunks_to_device([[u8_a]], cpu)
+    owned1 = d1[s1[0][0] : s1[0][0] + s1[0][1]].clone()
+    d2, s2 = pool_1.copy_grouped_chunks_to_device([[u8_b]], cpu)
+    assert pool_1.reuse_hits == 1
+    assert np.array_equal(owned1.numpy(), u8_a)
+    assert np.array_equal(d2[s2[0][0] : s2[0][0] + s2[0][1]].numpy(), u8_b)
+
+    # 4) Cross-stream synchronization guard in StagingSlabPool (mocked CUDA)
+    class _FakeEvent:
+        def __init__(self) -> None:
+            self.recorded: list[Any] = []
+            self.synced = 0
+
+        def query(self) -> bool:
+            return True
+
+        def synchronize(self) -> None:
+            self.synced += 1
+
+        def record(self, stream=None) -> None:
+            self.recorded.append(stream)
+
+    class _FakeStream:
+        def __init__(self, sid: int) -> None:
+            self.sid = sid
+            self.synced = 0
+
+        def synchronize(self) -> None:
+            self.synced += 1
+
+    stream_a = _FakeStream(1)
+    stream_b = _FakeStream(2)
+    cur_stream = [stream_a]
+    orig_empty = torch.empty
+
+    def _fake_empty(*size, **kwargs):
+        kwargs = dict(kwargs)
+        kwargs.pop("pin_memory", None)
+        if kwargs.get("device") is not None and kwargs["device"].type == "cuda":
+            kwargs["device"] = torch.device("cpu")
+        return orig_empty(*size, **kwargs)
+
+    recorded_streams: list[Any] = []
+    monkeypatch.setattr(torch, "empty", _fake_empty)
+    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda _dev=None: cur_stream[0]
+    )
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    monkeypatch.setattr(
+        torch.Tensor, "record_stream", lambda self, s: recorded_streams.append(s)
+    )
+
+    pool_s = StagingSlabPool(max_slab_bytes=256, num_slabs=1)
+    fake_cuda = torch.device("cuda:0")
+    pool_s.copy_grouped_chunks_to_device([[u8_a]], fake_cuda)
+    assert stream_a.synced == 0
+    assert recorded_streams == []
+    # Same-stream reuse: does NOT synchronize stream_a (FIFO stream ordering).
+    pool_s.copy_grouped_chunks_to_device([[u8_b]], fake_cuda)
+    assert stream_a.synced == 0
+    assert recorded_streams == []
+    # Different-stream reuse: MUST synchronize stream_a and record_stream(stream_b)!
+    cur_stream[0] = stream_b
+    pool_s.copy_grouped_chunks_to_device([[u8_a]], fake_cuda)
+    assert stream_a.synced == 1
+    assert recorded_streams == [stream_b]
+
+
+def test_qsa_compressed_indexer_cuda_grouped_fp32_fp8_and_q8_triton_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """M3 + L1 regression tests:
+    - Mocked-CUDA grouped compressed-indexer staging (1 copy_grouped_chunks_to_device
+      call, deferred out_checks, NaN/Inf fail-closed).
+    - FP32 and FP8 compressed-indexer fallback scatter + NaN/Inf fail-closed.
+    - Triton _dequant_q8_0_kv_kernel fused bad_flag rejection (standalone &
+      deferred)."""
+    import vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_kernels as mk_mod
+
+    # 1) FP32 and (when available) FP8 compressed-indexer staging & scatter
+    idx_dtypes: list[torch.dtype] = [torch.float32]
+    if hasattr(torch, "float8_e4m3fn"):
+        idx_dtypes.append(torch.float8_e4m3fn)
+
+    for dt in idx_dtypes:
+        cfg = _make_hybrid_vllm_config(
+            kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+            block_size=8,
+        )
+        comp_spec = MLAAttentionSpec(
+            block_size=8,
+            num_kv_heads=1,
+            head_size=16,
+            dtype=dt,
+            tokens_per_state=4,
+            cache_role=SparseCacheRole.INDEXER,
+        )
+        kv_cfg, caches = allocate_kv_caches(
+            cfg,
+            [
+                make_kv_cache_group(
+                    [
+                        "model.layers.0.self_attn.indexer.compressed_k_cache",
+                        "model.layers.2.self_attn.indexer.compressed_k_cache",
+                    ],
+                    comp_spec,
+                )
+            ],
+            num_blocks=8,
+            device="cpu",
+        )
+        w = MongrelKVConnector(cfg, KVConnectorRole.WORKER, kv_cfg)
+        w.register_kv_caches(caches)
+        b0 = w._layer_bindings["model.layers.0.self_attn.indexer.compressed_k_cache"]
+        b2 = w._layer_bindings["model.layers.2.self_attn.indexer.compressed_k_cache"]
+        task = MongrelKVLoadTask(
+            req_id=f"idx-{dt}",
+            start_token=0,
+            num_tokens=16,
+            block_ids_by_group=((1, 2),),
+            pages=(),
+            loaded_group_ids=(0,),
+        )
+        arr0 = np.full((4, 16), 0.25, dtype=np.float32)
+        arr2 = np.full((4, 16), -0.5, dtype=np.float32)
+        slot_cache: dict[
+            tuple[int, int, int, int, int, int], tuple[torch.Tensor, torch.Tensor]
+        ] = {}
+        staged = w._stage_qsa_compressed_indexers_batched(
+            [(b0, arr0, 4), (b2, arr2, 4)],
+            idx_hd=16,
+            idx_kpool=4,
+            task=task,
+            slot_idx_cache=slot_cache,
+        )
+        assert len(staged) == 2
+        assert staged[0][2] is staged[1][2] and staged[0][3] is staged[1][3]
+        assert staged[0][4].dtype == dt and staged[1][4].dtype == dt
+        mk_mod.scatter_kv_layers_batched(
+            [staged[0][1], staged[1][1]],
+            [staged[0][4], staged[1][4]],
+            staged[0][2],
+            staged[0][3],
+        )
+        # Non-finite input fails closed
+        bad_arr = arr0.copy()
+        bad_arr[0, 0] = np.nan
+        with pytest.raises(MongrelKVCodecError, match="non-finite"):
+            w._stage_qsa_compressed_indexers_batched(
+                [(b0, bad_arr, 4)],
+                idx_hd=16,
+                idx_kpool=4,
+                task=task,
+            )
+
+    # 2) Mocked-CUDA grouped compressed-indexer staging path
+    class _FakeCudaDevice:
+        type = "cuda"
+
+    fake_cuda_dev = _FakeCudaDevice()
+
+    class _FakeCudaCache(torch.Tensor):
+        @property
+        def device(self):  # type: ignore[override]
+            return fake_cuda_dev
+
+        @property
+        def is_cuda(self) -> bool:  # type: ignore[override]
+            return True
+
+    cfg_g = _make_hybrid_vllm_config(
+        kv_connector_extra_config={"allowed_page_dirs": [str(tmp_path)]},
+        block_size=8,
+    )
+    comp_bf16 = MLAAttentionSpec(
+        block_size=8,
+        num_kv_heads=1,
+        head_size=16,
+        dtype=torch.bfloat16,
+        tokens_per_state=4,
+        cache_role=SparseCacheRole.INDEXER,
+    )
+    kv_cfg_g, caches_g = allocate_kv_caches(
+        cfg_g,
+        [
+            make_kv_cache_group(
+                [
+                    "model.layers.0.self_attn.indexer.compressed_k_cache",
+                    "model.layers.2.self_attn.indexer.compressed_k_cache",
+                ],
+                comp_bf16,
+            )
+        ],
+        num_blocks=8,
+        device="cpu",
+    )
+    w_g = MongrelKVConnector(cfg_g, KVConnectorRole.WORKER, kv_cfg_g)
+    fake_caches = {
+        k: v.as_subclass(_FakeCudaCache) for k, v in caches_g.items()
+    }
+    w_g._kv_caches = fake_caches
+    grouped_calls: list[int] = []
+    orig_grouped = w_g._staging_pool.copy_grouped_chunks_to_device
+
+    def _spy_grouped(groups_arg, _dev_arg):
+        grouped_calls.append(len(groups_arg[0]))
+        return orig_grouped(groups_arg, torch.device("cpu"))
+
+    monkeypatch.setattr(
+        w_g._staging_pool, "copy_grouped_chunks_to_device", _spy_grouped
+    )
+    b0_g = w_g._layer_bindings["model.layers.0.self_attn.indexer.compressed_k_cache"]
+    b2_g = w_g._layer_bindings["model.layers.2.self_attn.indexer.compressed_k_cache"]
+    task_g = MongrelKVLoadTask(
+        req_id="idx-cuda-mock",
+        start_token=0,
+        num_tokens=16,
+        block_ids_by_group=((1, 2),),
+        pages=(),
+        loaded_group_ids=(0,),
+    )
+    deferred_checks: list[tuple[str, torch.Tensor]] = []
+    staged_g = w_g._stage_qsa_compressed_indexers_batched(
+        [
+            (b0_g, np.full((4, 16), 0.5, dtype=np.float32), 4),
+            (b2_g, np.full((4, 16), 1.5, dtype=np.float32), 4),
+        ],
+        idx_hd=16,
+        idx_kpool=4,
+        task=task_g,
+        out_checks=deferred_checks,
+    )
+    assert grouped_calls == [2]
+    assert len(staged_g) == 2 and len(deferred_checks) == 2
+    mk_mod.flush_validation_checks(deferred_checks)
+
+    # 3) Triton fused Q8_0 bad_flag detection (standalone + deferred out_checks)
+    class _FakeCudaU8(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:  # type: ignore[override]
+            return True
+
+    def _make_q8_stub(*, set_bad: bool):
+        class _Stub:
+            def __getitem__(self, _grid):
+                def _call(_k, _v, out_t, bad_flag_t, _n_rows, **_kw):
+                    out_t.zero_()
+                    if set_bad:
+                        bad_flag_t[0] = 1
+
+                return _call
+
+        return _Stub()
+
+    k_u8 = torch.zeros((1, 2, 2, 2, 34), dtype=torch.uint8).as_subclass(_FakeCudaU8)
+    v_u8 = torch.zeros((1, 2, 2, 2, 34), dtype=torch.uint8).as_subclass(_FakeCudaU8)
+    monkeypatch.setattr(mk_mod, "HAS_TRITON", True)
+    monkeypatch.setattr(
+        mk_mod, "_dequant_q8_0_kv_kernel", _make_q8_stub(set_bad=False)
+    )
+    ok_out = mk_mod.dequant_hybrid_q8_0_kv_batched(k_u8, v_u8, torch.bfloat16)
+    assert ok_out.shape == (1, 2, 2, 128)
+
+    monkeypatch.setattr(mk_mod, "_dequant_q8_0_kv_kernel", _make_q8_stub(set_bad=True))
+    with pytest.raises(MongrelKVCodecError, match="non-finite FP16 scale"):
+        mk_mod.dequant_hybrid_q8_0_kv_batched(k_u8, v_u8, torch.bfloat16)
+
+    q8_checks: list[tuple[str, torch.Tensor]] = []
+    mk_mod.dequant_hybrid_q8_0_kv_batched(
+        k_u8, v_u8, torch.bfloat16, out_checks=q8_checks
+    )
+    assert len(q8_checks) == 1
+    with pytest.raises(MongrelKVCodecError, match="non-finite FP16 scale"):
+        mk_mod.flush_validation_checks(q8_checks)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA/ROCm GPU required")
+def test_gpu_cold_load_grouped_staging_triton_q8_bad_flag_and_cross_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Live GPU verification (executed on MI325X / CUDA GPUs):
+    - Fused Triton Q8_0 bad_flag parity & fail-closed rejection on NaN/Inf scale.
+    - 1-slot StagingSlabPool cross-stream parity across two CUDA/HIP streams.
+    - Real GPU 2-layer QSA compressed-indexer grouped staging, batched Triton
+      scatter dispatch, cold-vs-warm parity, and NaN fail-closed."""
+    import vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_kernels as mk_mod
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector import (
+        _HydratedPageEntry,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_kernels import (
+        StagingSlabPool,
+        dequant_hybrid_q8_0_kv_batched,
+        flush_validation_checks,
+        scatter_kv_layers_batched,
+    )
+
+    dev = torch.device("cuda")
+    rng = np.random.default_rng(99)
+    k_f32 = rng.normal(0.0, 0.5, size=(16, 2, 64)).astype(np.float32)
+    v_f32 = rng.normal(0.0, 0.5, size=(16, 2, 64)).astype(np.float32)
+    k_raw = np.frombuffer(_make_q8_0_kv_bytes(k_f32), dtype=np.uint8).reshape(
+        1, 16, 2, 2, 34
+    )
+    v_raw = np.frombuffer(_make_q8_0_kv_bytes(v_f32), dtype=np.uint8).reshape(
+        1, 16, 2, 2, 34
+    )
+    k_cpu = torch.from_numpy(k_raw.copy())
+    v_cpu = torch.from_numpy(v_raw.copy())
+    ref = dequant_hybrid_q8_0_kv_batched(k_cpu, v_cpu, torch.bfloat16)
+
+    q8_triton_launches = 0
+    if mk_mod.HAS_TRITON:
+        orig_q8_kernel = mk_mod._dequant_q8_0_kv_kernel
+
+        class _CountingQ8Kernel:
+            def __getitem__(self, grid):
+                launcher = orig_q8_kernel[grid]
+
+                def _call(*args, **kwargs):
+                    nonlocal q8_triton_launches
+                    q8_triton_launches += 1
+                    return launcher(*args, **kwargs)
+
+                return _call
+
+        monkeypatch.setattr(mk_mod, "_dequant_q8_0_kv_kernel", _CountingQ8Kernel())
+
+    checks: list[tuple[str, torch.Tensor]] = []
+    got = dequant_hybrid_q8_0_kv_batched(
+        k_cpu.to(dev), v_cpu.to(dev), torch.bfloat16, out_checks=checks
+    )
+    flush_validation_checks(checks)
+    assert torch.equal(got.cpu(), ref)
+    if mk_mod.HAS_TRITON:
+        assert q8_triton_launches == 1
+
+    bad_k = k_cpu.clone()
+    bad_k[0, 5, 1, 1, 0] = 0x00
+    bad_k[0, 5, 1, 1, 1] = 0x7C  # +Inf FP16 scale
+    with pytest.raises(MongrelKVCodecError, match="non-finite FP16 scale"):
+        dequant_hybrid_q8_0_kv_batched(bad_k.to(dev), v_cpu.to(dev), torch.bfloat16)
+
+    # 1-slot StagingSlabPool across two independent GPU streams
+    pool = StagingSlabPool(max_slab_bytes=64 * 1024, num_slabs=1)
+    s1 = torch.cuda.Stream(device=dev)
+    s2 = torch.cuda.Stream(device=dev)
+    arr1 = np.full(4096, 0x33, dtype=np.uint8)
+    arr2 = np.full(4096, 0x55, dtype=np.uint8)
+    with torch.cuda.stream(s1):
+        d1, sp1 = pool.copy_grouped_chunks_to_device([[arr1]], dev)
+        out1 = d1[sp1[0][0] : sp1[0][0] + sp1[0][1]].clone()
+    with torch.cuda.stream(s2):
+        d2, sp2 = pool.copy_grouped_chunks_to_device([[arr2]], dev)
+        out2 = d2[sp2[0][0] : sp2[0][0] + sp2[0][1]].clone()
+    pool.clear()
+    torch.accelerator.synchronize()
+    assert np.array_equal(out1.cpu().numpy(), arr1)
+    assert np.array_equal(out2.cpu().numpy(), arr2)
+
+    # Real GPU 2-layer QSA compressed-indexer grouped staging + batched Triton
+    # scatter dispatch + warm-cache materialization parity + NaN fail-closed!
+    cfg_g = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(tmp_path)],
+            "immutable_page_cache": True,
+        },
+        block_size=8,
+    )
+    comp_bf16 = MLAAttentionSpec(
+        block_size=8,
+        num_kv_heads=1,
+        head_size=32,
+        dtype=torch.bfloat16,
+        tokens_per_state=4,
+        cache_role=SparseCacheRole.INDEXER,
+    )
+    kv_cfg_g, caches_g = allocate_kv_caches(
+        cfg_g,
+        [
+            make_kv_cache_group(
+                [
+                    "model.layers.0.self_attn.indexer.compressed_k_cache",
+                    "model.layers.2.self_attn.indexer.compressed_k_cache",
+                ],
+                comp_bf16,
+            )
+        ],
+        num_blocks=8,
+        device=str(dev),
+    )
+    w_g = MongrelKVConnector(cfg_g, KVConnectorRole.WORKER, kv_cfg_g)
+    w_g.register_kv_caches(caches_g)
+    b0 = w_g._layer_bindings["model.layers.0.self_attn.indexer.compressed_k_cache"]
+    b2 = w_g._layer_bindings["model.layers.2.self_attn.indexer.compressed_k_cache"]
+
+    grouped_sizes: list[int] = []
+    orig_grouped = w_g._staging_pool.copy_grouped_chunks_to_device
+
+    def _spy_grouped(groups_arg, dev_arg):
+        grouped_sizes.append(len(groups_arg[0]))
+        return orig_grouped(groups_arg, dev_arg)
+
+    monkeypatch.setattr(
+        w_g._staging_pool, "copy_grouped_chunks_to_device", _spy_grouped
+    )
+
+    scatter_triton_launches = 0
+    if mk_mod.HAS_TRITON:
+        orig_sc_kernel = mk_mod._scatter_kv_layers_batched_kernel
+
+        class _CountingScatterKernel:
+            def __getitem__(self, grid):
+                launcher = orig_sc_kernel[grid]
+
+                def _call(*args, **kwargs):
+                    nonlocal scatter_triton_launches
+                    scatter_triton_launches += 1
+                    return launcher(*args, **kwargs)
+
+                return _call
+
+        monkeypatch.setattr(
+            mk_mod, "_scatter_kv_layers_batched_kernel", _CountingScatterKernel()
+        )
+
+    arr0 = rng.normal(0.0, 0.5, size=(4, 32)).astype(np.float32)
+    arr2 = rng.normal(0.0, 0.5, size=(4, 32)).astype(np.float32)
+    task_cold = MongrelKVLoadTask(
+        req_id="gpu-idx-cold",
+        start_token=0,
+        num_tokens=16,
+        block_ids_by_group=((1, 2),),
+        pages=(),
+        loaded_group_ids=(0,),
+    )
+    slot_cache: dict[
+        tuple[int, int, int, int, int, int], tuple[torch.Tensor, torch.Tensor]
+    ] = {}
+    gpu_checks: list[tuple[str, torch.Tensor]] = []
+    staged_gpu = w_g._stage_qsa_compressed_indexers_batched(
+        [(b0, arr0, 4), (b2, arr2, 4)],
+        idx_hd=32,
+        idx_kpool=4,
+        task=task_cold,
+        slot_idx_cache=slot_cache,
+        out_checks=gpu_checks,
+    )
+    flush_validation_checks(gpu_checks)
+    assert grouped_sizes == [2]
+    assert len(staged_gpu) == 2
+    assert staged_gpu[0][2] is staged_gpu[1][2] and staged_gpu[0][3] is staged_gpu[1][3]
+    assert staged_gpu[0][4].is_cuda and staged_gpu[1][4].is_cuda
+
+    kb_dev = staged_gpu[0][2].to(dev)
+    so_dev = staged_gpu[0][3].to(dev)
+    scatter_kv_layers_batched(
+        [staged_gpu[0][1], staged_gpu[1][1]],
+        [staged_gpu[0][4], staged_gpu[1][4]],
+        kb_dev,
+        so_dev,
+    )
+    if mk_mod.HAS_TRITON:
+        assert scatter_triton_launches == 1
+
+    # Warm-hit load through the real _worker_hydrated_cache ->
+    # _materialize_hydrated_cache_hit() -> Phase-2 scatter grouping path into
+    # blocks (3, 4) must share slot_idx_cache across layers, dispatch 1 batched
+    # Triton scatter, and match cold output bit-for-bit.
+    warm_page_spec = MongrelKVPageLoadSpec(
+        source_kind="file",
+        token_offset=0,
+        n_tokens=16,
+        expected_sha256="a" * 64,
+        expected_crc32=0x12345678,
+        magic=MHSP_MAGIC,
+        path=str(tmp_path / "cached_gpu_idx.mhsp"),
+        scheduler_policy_digest=w_g._policy_digest,
+        immutable_snapshot=True,
+    )
+    entry_bytes = sum(t.numel() * t.element_size() for _, _, _, _, t in staged_gpu)
+    cache_key = w_g._build_worker_hydrated_cache_key(
+        tenant_id="default",
+        spec=warm_page_spec,
+        tp_rank=0,
+        tp_size=1,
+    )
+    w_g._worker_hydrated_cache.put(
+        cache_key,
+        _HydratedPageEntry(
+            magic=MHSP_MAGIC,
+            n_tokens=16,
+            mkkv_has_local_layers=False,
+            attn_sources=tuple((ln, src_t, True) for ln, _, _, _, src_t in staged_gpu),
+            block_sources=(),
+            total_bytes=entry_bytes,
+        ),
+        entry_bytes,
+    )
+
+    materialize_calls = 0
+    orig_materialize = w_g._materialize_hydrated_cache_hit
+
+    def _spy_materialize(*args, **kwargs):
+        nonlocal materialize_calls
+        materialize_calls += 1
+        hit_attn, hit_blocks = orig_materialize(*args, **kwargs)
+        assert hit_blocks == []
+        assert len(hit_attn) == 2
+        assert hit_attn[0][2] is hit_attn[1][2]
+        assert hit_attn[0][3] is hit_attn[1][3]
+        return hit_attn, hit_blocks
+
+    monkeypatch.setattr(w_g, "_materialize_hydrated_cache_hit", _spy_materialize)
+
+    task_warm = MongrelKVLoadTask(
+        req_id="gpu-idx-warm",
+        start_token=0,
+        num_tokens=16,
+        block_ids_by_group=((3, 4),),
+        pages=(warm_page_spec,),
+        loaded_group_ids=(0,),
+    )
+    w_g._execute_load_task(task_warm)
+    torch.accelerator.synchronize()
+    assert materialize_calls == 1
+    assert w_g._worker_hydrated_cache.stats()["hits"] == 1
+    assert grouped_sizes == [2]
+    if mk_mod.HAS_TRITON:
+        assert scatter_triton_launches == 2
+    for c_t in caches_g.values():
+        assert torch.equal(c_t[1], c_t[3])
+        assert torch.equal(c_t[2], c_t[4])
+
+    # NaN in GPU grouped staging fails closed via flush_validation_checks
+    bad_arr = arr0.copy()
+    bad_arr[1, 3] = np.nan
+    bad_checks: list[tuple[str, torch.Tensor]] = []
+    w_g._stage_qsa_compressed_indexers_batched(
+        [(b0, bad_arr, 4), (b2, arr2, 4)],
+        idx_hd=32,
+        idx_kpool=4,
+        task=task_warm,
+        out_checks=bad_checks,
+    )
+    with pytest.raises(MongrelKVCodecError, match="non-finite"):
+        flush_validation_checks(bad_checks)

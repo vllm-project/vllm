@@ -23,6 +23,7 @@ import enum
 import errno
 import hashlib
 import hmac
+import io
 import json
 import math
 import os
@@ -480,7 +481,7 @@ def _checked_byte_len(
 # ---------------------------------------------------------------------------
 
 
-def compute_sha256_hex(data: bytes) -> str:
+def compute_sha256_hex(data: bytes | bytearray | memoryview) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
@@ -488,7 +489,7 @@ def compute_system_prompt_sha256(system_prompt: str | None) -> str:
     return hashlib.sha256((system_prompt or "").encode("utf-8")).hexdigest()
 
 
-def compute_crc32(data: bytes) -> int:
+def compute_crc32(data: bytes | bytearray | memoryview) -> int:
     return zlib.crc32(data) & 0xFFFFFFFF
 
 
@@ -511,7 +512,9 @@ def parse_crc32(value: int | str) -> int:
     raise MongrelKVSecurityError(f"Unsupported CRC32 type: {type(value).__name__}")
 
 
-def verify_crc32(data: bytes, expected_crc32: int | str) -> None:
+def verify_crc32(
+    data: bytes | bytearray | memoryview, expected_crc32: int | str
+) -> None:
     expected = parse_crc32(expected_crc32)
     actual = compute_crc32(data)
     if not hmac.compare_digest(format_crc32_hex(actual), format_crc32_hex(expected)):
@@ -655,15 +658,18 @@ def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
-def parse_strict_json_object(raw: bytes, label: str = "JSON") -> dict[str, Any]:
+def parse_strict_json_object(
+    raw: bytes | bytearray | memoryview, label: str = "JSON"
+) -> dict[str, Any]:
     """Parse UTF-8 JSON object <= 4 MiB rejecting duplicate keys and NaN/Infinity."""
     if len(raw) > MAX_MANIFEST_BYTES:
         raise MongrelKVSecurityError(
             f"{label} size {len(raw)} exceeds MAX_MANIFEST_BYTES={MAX_MANIFEST_BYTES}"
         )
     try:
+        raw_bytes = bytes(raw) if isinstance(raw, memoryview) else raw
         obj = json.loads(
-            raw.decode("utf-8"),
+            raw_bytes.decode("utf-8"),
             object_pairs_hook=_strict_object_pairs_hook,
             parse_constant=lambda c: (_ for _ in ()).throw(
                 MongrelKVSecurityError(f"Non-standard JSON constant {c!r} in {label}")
@@ -778,31 +784,78 @@ def _extract_root_and_rel_parts(
     return [(root, rel_parts) for root in canonical_roots]
 
 
-def _read_fd_bounded_regular(fd: int, max_bytes: int, label: str) -> bytes:
+def _read_fd_bounded_regular(
+    fd: int,
+    max_bytes: int,
+    label: str,
+    *,
+    scratch_buf: bytearray | None = None,
+) -> bytes | bytearray | memoryview:
+    """Read a regular file descriptor into a single pre-allocated buffer via
+    ``FileIO.readinto`` (zero chunk-list / ``b"".join`` amplification).
+
+    Enforces ``S_ISREG``, ``st_size <= max_bytes``, exact short-read
+    truncation detection, and a 1-byte post-EOF growth probe fail-closed
+    against concurrent file-size TOCTOU modifications.
+    """
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise MongrelKVSecurityError(
                 f"MongrelKV page path {label} is not a regular file"
             )
-        if st.st_size > max_bytes:
+        size = int(st.st_size)
+        if size < 0 or size > max_bytes:
             raise MongrelKVCodecError(
-                f"MongrelKV file {label} ({st.st_size} B) exceeds {max_bytes} B limit"
+                f"MongrelKV file {label} ({size} B) exceeds {max_bytes} B limit"
             )
-        chunks: list[bytes] = []
-        remaining = max_bytes + 1
-        while remaining > 0:
-            chunk = os.read(fd, min(1024 * 1024, remaining))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        data = b"".join(chunks)
-        if len(data) > max_bytes:
-            raise MongrelKVCodecError(
-                f"MongrelKV file {label} exceeds {max_bytes} B limit"
-            )
-        return data
+        with io.FileIO(fd, mode="rb", closefd=False) as fh:
+            if size == 0:
+                extra = fh.read(1)
+                if extra:
+                    if max_bytes == 0 or os.fstat(fd).st_size > max_bytes:
+                        raise MongrelKVCodecError(
+                            f"MongrelKV file {label} exceeds {max_bytes} B limit"
+                        )
+                    raise MongrelKVSecurityError(
+                        f"MongrelKV file {label} grew during read "
+                        "(> 0 bytes; concurrent modification)"
+                    )
+                return b""
+
+            reuse_scratch = scratch_buf is not None and len(scratch_buf) >= size
+            buf = scratch_buf if reuse_scratch else bytearray(size)
+            assert buf is not None
+            with memoryview(buf) as mv:
+                pos = 0
+                while pos < size:
+                    n = fh.readinto(mv[pos:size])
+                    if n is None:
+                        raise MongrelKVSecurityError(
+                            f"MongrelKV file {label} returned non-blocking EAGAIN"
+                        )
+                    if n == 0:
+                        raise MongrelKVSecurityError(
+                            f"MongrelKV file {label} truncated during read "
+                            f"({pos} < {size} bytes; concurrent modification)"
+                        )
+                    pos += n
+                extra = fh.read(1)
+                if extra:
+                    if (
+                        size + len(extra) > max_bytes
+                        or os.fstat(fd).st_size > max_bytes
+                    ):
+                        raise MongrelKVCodecError(
+                            f"MongrelKV file {label} exceeds {max_bytes} B limit"
+                        )
+                    raise MongrelKVSecurityError(
+                        f"MongrelKV file {label} grew during read "
+                        f"(> {size} bytes; concurrent modification)"
+                    )
+            if reuse_scratch:
+                return memoryview(buf)[:size].toreadonly()
+            return buf
     finally:
         os.close(fd)
 
@@ -853,7 +906,8 @@ def _read_confined_leaf(
     label: str,
     *,
     optional: bool = False,
-) -> bytes | None:
+    scratch_buf: bytearray | None = None,
+) -> bytes | bytearray | memoryview | None:
     _, _, leaf_flags = _require_posix_confinement_flags()
     try:
         fd = os.open(leaf_name, leaf_flags, dir_fd=parent_fd)
@@ -871,7 +925,7 @@ def _read_confined_leaf(
                 f"Path is not a readable regular file: {label}"
             ) from exc
         raise MongrelKVSecurityError(f"Failed to open {label}: {exc}") from exc
-    return _read_fd_bounded_regular(fd, max_bytes, label)
+    return _read_fd_bounded_regular(fd, max_bytes, label, scratch_buf=scratch_buf)
 
 
 def resolve_confined_page_path(
@@ -931,7 +985,8 @@ def read_confined_page_blob(
     allowed_dirs: Sequence[str | Path],
     *,
     max_page_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
-) -> tuple[bytes, Path]:
+    scratch_buf: bytearray | None = None,
+) -> tuple[bytes | bytearray | memoryview, Path]:
     """Read ONLY the page blob via descriptor-pinned ``O_NOFOLLOW`` inside
     ``allowed_dirs`` (used on worker TOCTOU re-verification when the scheduler
     has already authenticated sidecars under an identical policy)."""
@@ -948,7 +1003,12 @@ def read_confined_page_blob(
             )
             try:
                 page_bytes = _read_confined_leaf(
-                    parent_fd, leaf, max_page_bytes, str(raw_path), optional=False
+                    parent_fd,
+                    leaf,
+                    max_page_bytes,
+                    str(raw_path),
+                    optional=False,
+                    scratch_buf=scratch_buf,
                 )
             except FileNotFoundError:
                 continue
@@ -958,7 +1018,13 @@ def read_confined_page_blob(
             continue
         except MongrelKVSecurityError as exc:
             last_sec_err = exc
-            if "symlink" in str(exc).lower() or "regular file" in str(exc).lower():
+            msg = str(exc).lower()
+            if (
+                "symlink" in msg
+                or "regular file" in msg
+                or "concurrent modification" in msg
+                or "eagain" in msg
+            ):
                 raise
             continue
         finally:
@@ -976,7 +1042,8 @@ def read_confined_optional_sidecar_blob(
     allowed_dirs: Sequence[str | Path],
     *,
     max_page_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
-) -> tuple[bytes, Path] | None:
+    scratch_buf: bytearray | None = None,
+) -> tuple[bytes | bytearray | memoryview, Path] | None:
     """Read an optional sidecar file via descriptor-pinned ``O_NOFOLLOW`` inside
     ``allowed_dirs``. Returns ``None`` ONLY when the sidecar does not exist;
     fails closed on path escape, symlinks, non-regular files, or oversize."""
@@ -992,7 +1059,12 @@ def read_confined_optional_sidecar_blob(
                 root, parts, str(raw_path)
             )
             data = _read_confined_leaf(
-                parent_fd, leaf, max_page_bytes, str(raw_path), optional=True
+                parent_fd,
+                leaf,
+                max_page_bytes,
+                str(raw_path),
+                optional=True,
+                scratch_buf=scratch_buf,
             )
             if data is None:
                 continue
@@ -1001,7 +1073,13 @@ def read_confined_optional_sidecar_blob(
             continue
         except MongrelKVSecurityError as exc:
             last_sec_err = exc
-            if "symlink" in str(exc).lower() or "regular file" in str(exc).lower():
+            msg = str(exc).lower()
+            if (
+                "symlink" in msg
+                or "regular file" in msg
+                or "concurrent modification" in msg
+                or "eagain" in msg
+            ):
                 raise
             continue
         finally:
@@ -1019,7 +1097,15 @@ def read_confined_page_bundle(
     explicit_manifest_path: str | Path | None = None,
     explicit_raw_path: str | Path | None = None,
     max_page_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
-) -> tuple[bytes, Path, dict[str, Any] | None, str | None, bytes | None, str | None]:
+    scratch_buf: bytearray | None = None,
+) -> tuple[
+    bytes | bytearray | memoryview,
+    Path,
+    dict[str, Any] | None,
+    str | None,
+    bytes | bytearray | None,
+    str | None,
+]:
     """Read a page blob plus optional sibling ``.manifest.json`` and ``.raw``
     from a single pinned parent ``dirfd`` (TOCTOU-free ``O_NOFOLLOW``)."""
     max_page_bytes = _validate_byte_limit(
@@ -1036,7 +1122,12 @@ def read_confined_page_bundle(
             )
             try:
                 page_bytes = _read_confined_leaf(
-                    parent_fd, leaf, max_page_bytes, str(raw_path), optional=False
+                    parent_fd,
+                    leaf,
+                    max_page_bytes,
+                    str(raw_path),
+                    optional=False,
+                    scratch_buf=scratch_buf,
                 )
             except FileNotFoundError:
                 continue
@@ -1044,7 +1135,7 @@ def read_confined_page_bundle(
 
             manifest_obj: dict[str, Any] | None = None
             manifest_path_str: str | None = None
-            raw_sidecar: bytes | None = None
+            raw_sidecar: bytes | bytearray | None = None
             raw_path_str: str | None = None
             stem = Path(leaf).stem
 
@@ -1072,6 +1163,7 @@ def read_confined_page_bundle(
                         optional=True,
                     )
                     if r_bytes is not None:
+                        assert not isinstance(r_bytes, memoryview)
                         raw_sidecar = r_bytes
                         raw_path_str = str(display_path.parent / r_leaf)
                         break
@@ -1079,7 +1171,13 @@ def read_confined_page_bundle(
             continue
         except MongrelKVSecurityError as exc:
             last_sec_err = exc
-            if "symlink" in str(exc).lower() or "regular file" in str(exc).lower():
+            msg = str(exc).lower()
+            if (
+                "symlink" in msg
+                or "regular file" in msg
+                or "concurrent modification" in msg
+                or "eagain" in msg
+            ):
                 raise
             continue
         finally:
@@ -1097,6 +1195,7 @@ def read_confined_page_bundle(
             r_bytes, r_disp = _read_confined_single_file(
                 explicit_raw_path, allowed_dirs, max_page_bytes
             )
+            assert not isinstance(r_bytes, memoryview)
             raw_sidecar = r_bytes
             raw_path_str = str(r_disp)
 
@@ -1120,7 +1219,7 @@ def _read_confined_single_file(
     raw_path: str | Path,
     allowed_dirs: Sequence[str | Path],
     max_bytes: int,
-) -> tuple[bytes, Path]:
+) -> tuple[bytes | bytearray | memoryview, Path]:
     candidates = _extract_root_and_rel_parts(raw_path, allowed_dirs)
     for root, parts in candidates:
         parent_fd = -1
@@ -1148,11 +1247,12 @@ def read_bounded_regular_file(
     *,
     max_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
     allowed_dirs: Sequence[str | Path] | None = None,
-) -> bytes:
+) -> bytes | bytearray:
     """Read a regular file up to ``max_bytes`` with ``O_NOFOLLOW | O_NONBLOCK`` +
     ``fstat(S_ISREG)`` checks (via pinned ``dirfd`` when ``allowed_dirs`` is set)."""
     if allowed_dirs is not None:
         data, _ = _read_confined_single_file(path, allowed_dirs, max_bytes)
+        assert not isinstance(data, memoryview)
         return data
     _, _, leaf_flags = _require_posix_confinement_flags()
     try:
@@ -1169,7 +1269,9 @@ def read_bounded_regular_file(
         raise MongrelKVSecurityError(
             f"Failed to open MongrelKV page file {path}: {exc}"
         ) from exc
-    return _read_fd_bounded_regular(fd, max_bytes, str(path))
+    out = _read_fd_bounded_regular(fd, max_bytes, str(path))
+    assert not isinstance(out, memoryview)
+    return out
 
 
 def read_hmac_key_file(path: str | Path) -> bytes:
@@ -1857,7 +1959,7 @@ def decode_mkkv(
     max_decoded_bytes = _validate_byte_limit(
         max_decoded_bytes, HARD_MAX_MONGREL_KV_DECODED_BYTES, "max_decoded_bytes"
     )
-    raw = bytes(blob) if not isinstance(blob, bytes) else blob
+    raw = memoryview(blob).cast("B")
     total_len = len(raw)
     if total_len > max_blob_bytes:
         raise MongrelKVCodecError(
@@ -2090,7 +2192,7 @@ def decode_mkkv(
         )
 
     # Pass 2: zero-copy memoryview slices over verified layer buffers.
-    raw_mv = memoryview(raw)
+    raw_mv = raw
     layers = tuple(
         MkkvLayerBlob(
             layer_id=lid,
@@ -2716,7 +2818,7 @@ class HybridEnvelope:
     @classmethod
     def decode(
         cls,
-        data: bytes,
+        data: bytes | bytearray | memoryview,
         *,
         max_blob_bytes: int = MAX_HYBRID_PAGE_BYTES,
     ) -> HybridEnvelope:
@@ -3809,14 +3911,13 @@ def decode_mhsp(
         max_decoded_bytes, HARD_MAX_MONGREL_KV_DECODED_BYTES, "max_decoded_bytes"
     )
     max_elem_bytes = max(max_blob_bytes, max_decoded_bytes)
-    raw = bytes(data) if not isinstance(data, bytes) else data
-    if len(raw) < 4 or raw[:4] != MHSP_MAGIC:
+    raw_mv = memoryview(data).cast("B")
+    if len(raw_mv) < 4 or bytes(raw_mv[:4]) != MHSP_MAGIC:
         raise MongrelKVCodecError(
-            f"Expected MHSP magic {MHSP_MAGIC!r}, got {raw[:4]!r}"
+            f"Expected MHSP magic {MHSP_MAGIC!r}, got {bytes(raw_mv[:4])!r}"
         )
-    env = HybridEnvelope.decode(raw, max_blob_bytes=max_blob_bytes)
+    env = HybridEnvelope.decode(raw_mv, max_blob_bytes=max_blob_bytes)
     quant = env.recurrent_quant
-    raw_mv = memoryview(raw)
     family_header = raw_mv[HYBRID_ENVELOPE_BYTES : env.header_bytes]
     payload = raw_mv[env.header_bytes :]
     header = Qwen4Header.decode(family_header, max_bytes=max_elem_bytes)
@@ -4506,14 +4607,13 @@ def decode_chsp(
         max_decoded_bytes, HARD_MAX_MONGREL_KV_DECODED_BYTES, "max_decoded_bytes"
     )
     max_elem_bytes = max(max_blob_bytes, max_decoded_bytes)
-    raw = bytes(data) if not isinstance(data, bytes) else data
-    if len(raw) < 4 or raw[:4] != CHSP_MAGIC:
+    raw_mv = memoryview(data).cast("B")
+    if len(raw_mv) < 4 or bytes(raw_mv[:4]) != CHSP_MAGIC:
         raise MongrelKVCodecError(
-            f"Expected CHSP magic {CHSP_MAGIC!r}, got {raw[:4]!r}"
+            f"Expected CHSP magic {CHSP_MAGIC!r}, got {bytes(raw_mv[:4])!r}"
         )
-    env = HybridEnvelope.decode(raw, max_blob_bytes=max_blob_bytes)
+    env = HybridEnvelope.decode(raw_mv, max_blob_bytes=max_blob_bytes)
     quant = env.recurrent_quant
-    raw_mv = memoryview(raw)
     family_header = raw_mv[HYBRID_ENVELOPE_BYTES : env.header_bytes]
     payload = raw_mv[env.header_bytes :]
     header = CascadeHeader.decode(family_header, max_bytes=max_elem_bytes)
@@ -4749,12 +4849,12 @@ class PageSecurityPolicy:
 
 
 def verify_page_security(
-    blob: bytes,
+    blob: bytes | bytearray | memoryview,
     page: ParsedMongrelPage,
     policy: PageSecurityPolicy,
     *,
     manifest: Mapping[str, Any] | None = None,
-    raw_sidecar_bytes: bytes | None = None,
+    raw_sidecar_bytes: bytes | bytearray | memoryview | None = None,
     request_system_prompt_sha256: str | None = None,
     request_base_fingerprint: str | None = None,
     request_crc32: int | str | None = None,
@@ -5447,10 +5547,12 @@ class VllmMtpSidecar:
     idx_kpool: int
     n_complete_groups: int
     n_open_raw: int
-    k_bytes: bytes
-    v_bytes: bytes
+    k_bytes: bytes | memoryview
+    v_bytes: bytes | memoryview
     compressed_f32: np.ndarray | None = None
     open_raw_f32: np.ndarray | None = None
+    tensors_decoded: bool = True
+    blob_sha256_hex: str | None = None
 
 
 def encode_vllm_mtp_sidecar(
@@ -5587,17 +5689,26 @@ def decode_vllm_mtp_sidecar(
     blob: bytes | bytearray | memoryview,
     *,
     validate_numeric: bool = True,
+    decode_tensors: bool = True,
     max_blob_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
     max_decoded_bytes: int = MAX_MONGREL_KV_DECODED_BYTES,
 ) -> VllmMtpSidecar:
-    """Decode and strictly validate a ``VMTP`` v1 sidecar blob (fail closed)."""
+    """Decode and strictly validate a ``VMTP`` v1 sidecar blob (fail closed).
+
+    Computes both the trailer integrity digest ``SHA256(body)`` and the full
+    blob digest ``SHA256(body || trailer)`` (exposed on
+    ``sidecar.blob_sha256_hex``) in a single pass over the wire bytes.
+    When ``decode_tensors=False`` (scheduler admission fast path), validates
+    integrity, header, exact framing, and expanded byte bounds without copying
+    KV or indexer payloads.
+    """
     max_blob_bytes = _validate_byte_limit(
         max_blob_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_blob_bytes"
     )
     max_decoded_bytes = _validate_byte_limit(
         max_decoded_bytes, HARD_MAX_MONGREL_KV_DECODED_BYTES, "max_decoded_bytes"
     )
-    mv = memoryview(blob)
+    mv = memoryview(blob).cast("B")
     if len(mv) < _VLLM_MTP_HEADER_BYTES + _VLLM_MTP_TRAILER_BYTES:
         raise MongrelKVCodecError("VMTP sidecar truncated before header/trailer")
     if len(mv) > max_blob_bytes:
@@ -5605,10 +5716,14 @@ def decode_vllm_mtp_sidecar(
             f"VMTP sidecar size {len(mv)} exceeds limit {max_blob_bytes}"
         )
     body_mv = mv[:-_VLLM_MTP_TRAILER_BYTES]
-    want_digest = bytes(mv[-_VLLM_MTP_TRAILER_BYTES:])
-    got_digest = hashlib.sha256(body_mv).digest()
+    trailer_mv = mv[-_VLLM_MTP_TRAILER_BYTES:]
+    want_digest = bytes(trailer_mv)
+    h = hashlib.sha256(body_mv)
+    got_digest = h.digest()
     if not hmac.compare_digest(got_digest, want_digest):
         raise MongrelKVSecurityError("VMTP sidecar integrity SHA-256 mismatch")
+    h.update(trailer_mv)
+    full_blob_sha256_hex = h.hexdigest()
 
     (
         magic,
@@ -5682,10 +5797,34 @@ def decode_vllm_mtp_sidecar(
             f"VMTP decoded size {materialized} exceeds limit {max_decoded_bytes}"
         )
 
+    if not decode_tensors:
+        return VllmMtpSidecar(
+            parent_mhsp_sha256=parent_sha,
+            prefix_token_sha256=prefix_sha,
+            model_fingerprint=model_fp,
+            adapter_fingerprint=adapter_fp,
+            n_pos=n_pos,
+            n_valid_tokens=n_valid_tokens,
+            n_kv_heads=n_kv_heads,
+            head_dim=head_dim,
+            kv_type=kv_t,
+            has_indexer=has_indexer,
+            idx_hd=idx_hd,
+            idx_kpool=idx_kpool,
+            n_complete_groups=n_complete_groups,
+            n_open_raw=n_open_raw,
+            k_bytes=b"",
+            v_bytes=b"",
+            compressed_f32=None,
+            open_raw_f32=None,
+            tensors_decoded=False,
+            blob_sha256_hex=full_blob_sha256_hex,
+        )
+
     off = _VLLM_MTP_HEADER_BYTES
-    k_bytes = bytes(body_mv[off : off + kv_tensor_bytes])
+    k_bytes = body_mv[off : off + kv_tensor_bytes]
     off += kv_tensor_bytes
-    v_bytes = bytes(body_mv[off : off + kv_tensor_bytes])
+    v_bytes = body_mv[off : off + kv_tensor_bytes]
     off += kv_tensor_bytes
     if validate_numeric:
         _validate_hybrid_kv_bytes_finite(k_bytes, kv_t, "VMTP K")
@@ -5730,4 +5869,6 @@ def decode_vllm_mtp_sidecar(
         v_bytes=v_bytes,
         compressed_f32=compressed_f32,
         open_raw_f32=open_raw_f32,
+        tensors_decoded=True,
+        blob_sha256_hex=full_blob_sha256_hex,
     )
