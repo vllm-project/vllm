@@ -17,6 +17,7 @@ from vllm.utils.argparse_utils import FlexibleArgumentParser
 from ..utils import RemoteOpenAIServer
 
 MODEL_NAME = "meta-llama/Llama-3.2-1B-Instruct"
+SERVED_MODEL_NAME = "benchmark-model"
 
 
 @pytest.mark.cpu_test
@@ -120,7 +121,15 @@ class RemoteOpenAIServerSSL(RemoteOpenAIServer):
 
 @pytest.fixture(scope="function")
 def server():
-    args = ["--max-model-len", "1024", "--enforce-eager", "--load-format", "dummy"]
+    args = [
+        "--max-model-len",
+        "1024",
+        "--enforce-eager",
+        "--load-format",
+        "dummy",
+        "--served-model-name",
+        SERVED_MODEL_NAME,
+    ]
 
     with RemoteOpenAIServer(MODEL_NAME, args) as remote_server:
         yield remote_server
@@ -170,6 +179,7 @@ def test_bench_serve(server):
     print(result.stderr)
 
     assert result.returncode == 0, f"Benchmark failed: {result.stderr}"
+    assert "/tokenize unavailable" not in result.stdout
 
 
 @pytest.mark.benchmark
@@ -250,6 +260,8 @@ def test_bench_serve_chat(server):
         "serve",
         "--model",
         MODEL_NAME,
+        "--served-model-name",
+        SERVED_MODEL_NAME,
         "--host",
         server.host,
         "--port",
@@ -272,6 +284,7 @@ def test_bench_serve_chat(server):
     print(result.stderr)
 
     assert result.returncode == 0, f"Benchmark failed: {result.stderr}"
+    assert "/tokenize unavailable" not in result.stdout
 
 
 def test_parse_spec_decode_metrics_per_position_drafts():
