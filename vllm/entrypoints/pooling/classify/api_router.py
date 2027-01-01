@@ -10,7 +10,7 @@ from vllm.entrypoints.serve.utils.api_utils import (
     with_cancellation,
 )
 
-from .protocol import ClassificationRequest
+from .protocol import ClassificationRequest, ClassificationResponse
 from .serving import ServingClassification
 
 router = APIRouter()
@@ -23,7 +23,11 @@ def classify(request: Request) -> ServingClassification:
     return handler
 
 
-@router.post("/classify", dependencies=[Depends(validate_json_request)])
+@router.post(
+    "/classify",
+    dependencies=[Depends(validate_json_request)],
+    response_model=ClassificationResponse,
+)
 @with_cancellation
 @load_aware_call
 async def create_classify(

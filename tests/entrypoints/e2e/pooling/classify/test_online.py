@@ -458,3 +458,11 @@ async def test_pooling_not_supported(
     else:
         err_msg = f"Unsupported task: {task!r}"
     assert response.json()["error"]["message"].startswith(err_msg)
+
+
+def test_classify_publishes_response_model(server: RemoteOpenAIServer):
+    """/classify must publish its response model as the 200 schema."""
+    document = requests.get(server.url_for("openapi.json")).json()
+    content = document["paths"]["/classify"]["post"]["responses"]["200"]["content"]
+    ref = "#/components/schemas/ClassificationResponse"
+    assert content == {"application/json": {"schema": {"$ref": ref}}}

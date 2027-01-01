@@ -90,6 +90,27 @@ def test_out_of_range_int_is_a_client_error(server, path, body, field):
     assert rejected.status_code == 400, rejected.text
 
 
+@pytest.mark.skip_rust_frontend("serves no /openapi.json")
+@pytest.mark.parametrize(
+    ("method", "path", "model"),
+    [
+        ("post", "/v1/systemone", "StructuredDecisionResponse"),
+        ("post", "/generative_scoring", "GenerativeScoringResponse"),
+        ("post", "/tokenize", "TokenizeResponse"),
+        ("post", "/detokenize", "DetokenizeResponse"),
+        ("get", "/v1/models", "ModelList"),
+        ("post", "/v1/chat/completions/batch", "ChatCompletionResponse"),
+    ],
+)
+def test_json_route_publishes_response_model(server, method, path, model):
+    """A JSON-only route must publish its response model as the 200 schema, so
+    that clients get a type and schema checks can catch a wrong body."""
+    document = requests.get(server.url_for("openapi.json"), timeout=60).json()
+    content = document["paths"][path][method]["responses"]["200"]["content"]
+    ref = f"#/components/schemas/{model}"
+    assert content == {"application/json": {"schema": {"$ref": ref}}}
+
+
 @pytest.fixture(scope="module")
 def get_schema(server):
     # avoid generating null (\x00) bytes in strings during test case generation

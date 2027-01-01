@@ -32,6 +32,7 @@ router = APIRouter()
 @router.post(
     "/tokenize",
     dependencies=[Depends(validate_json_request)],
+    response_model=TokenizeResponse,
     responses={
         HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
         HTTPStatus.NOT_FOUND.value: {"model": ErrorResponse},
@@ -58,6 +59,7 @@ async def tokenize(request: TokenizeRequest, raw_request: Request):
 @router.post(
     "/detokenize",
     dependencies=[Depends(validate_json_request)],
+    response_model=DetokenizeResponse,
     responses={
         HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
         HTTPStatus.NOT_FOUND.value: {"model": ErrorResponse},

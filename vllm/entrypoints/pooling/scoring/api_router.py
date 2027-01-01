@@ -12,7 +12,7 @@ from vllm.entrypoints.serve.utils.api_utils import (
 )
 from vllm.logger import init_logger
 
-from .protocol import RerankRequest, ScoreRequest
+from .protocol import RerankRequest, ScoreRequest, ScoreResponse
 from .serving import ServingScores
 
 router = APIRouter()
@@ -37,6 +37,7 @@ def rerank(request: Request) -> ServingScores:
 @router.post(
     "/score",
     dependencies=[Depends(validate_json_request)],
+    response_model=ScoreResponse,
     responses={
         HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
         HTTPStatus.INTERNAL_SERVER_ERROR.value: {"model": ErrorResponse},
@@ -52,6 +53,7 @@ async def create_score(request: ScoreRequest, raw_request: Request):
 @router.post(
     "/v1/score",
     dependencies=[Depends(validate_json_request)],
+    response_model=ScoreResponse,
     responses={
         HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
         HTTPStatus.INTERNAL_SERVER_ERROR.value: {"model": ErrorResponse},

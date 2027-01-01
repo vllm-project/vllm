@@ -264,3 +264,12 @@ async def test_late_chunking_concurrent_requests_do_not_share_ranges(server):
             name_0="concurrent",
             name_1="serial",
         )
+
+
+def test_embeddings_publishes_response_model(server: RemoteOpenAIServer):
+    """/v1/embeddings of a token embedding model must publish its response
+    model as the 200 schema."""
+    document = requests.get(server.url_for("openapi.json")).json()
+    content = document["paths"]["/v1/embeddings"]["post"]["responses"]["200"]["content"]
+    ref = "#/components/schemas/TokenEmbeddingResponse"
+    assert content == {"application/json": {"schema": {"$ref": ref}}}
