@@ -505,10 +505,11 @@ class CompletionRequest(OpenAIBaseModel):
     def check_structured_outputs_count(cls, data):
         if not isinstance(data, dict):
             return data
-        if data.get("structured_outputs", None) is None:
+
+        structured_outputs_kwargs = data.get("structured_outputs")
+        if not isinstance(structured_outputs_kwargs, (dict, StructuredOutputsParams)):
             return data
 
-        structured_outputs_kwargs = data["structured_outputs"]
         # structured_outputs may arrive as a dict (from JSON/raw kwargs) or
         # as a StructuredOutputsParams dataclass instance.
         is_dataclass = isinstance(structured_outputs_kwargs, StructuredOutputsParams)
