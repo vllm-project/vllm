@@ -39,6 +39,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.mamba.abstract import (
     ReplaySSMPlan,
+    RequestReplayState,
     get_mamba_prefill_checkpoint_alignment,
     get_mamba_prefill_checkpoint_grid,
 )
@@ -938,7 +939,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.head_v_dim,
             self.conv_kernel_size,
             self.num_spec,
-            None if self.use_request_local_replay_ring else self.replayssm_buffer_len,
+            self._paged_replay_len,
         )
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
@@ -946,7 +947,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.model_config.dtype,
             self.cache_config.mamba_cache_dtype,
             self.cache_config.mamba_ssm_cache_dtype,
-            self.use_replayssm and not self.use_request_local_replay_ring,
+            self._paged_replay_len is not None,
         )
 
     def __init__(
@@ -969,11 +970,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # the trackers in the runner after rejection sampling.
         self.use_replayssm = self.cache_config.use_replayssm
         self.use_replayssm_trackers = vllm_config.use_replayssm_trackers
-        self.use_request_local_replay_ring = vllm_config.use_request_local_replay_ring
         self.replayssm_buffer_len = (
             self.cache_config.replayssm_buffer_len if self.use_replayssm else None
         )
 
+        request_local = vllm_config.use_request_local_replay_ring
+        self._paged_replay_len = None if request_local else self.replayssm_buffer_len
         self.beta_scale = (
             2.0 if getattr(config, "linear_allow_neg_eigval", False) else 1.0
         )
@@ -1204,8 +1206,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
-        if self.use_request_local_replay_ring:
-            self.replay_ring = ReplayRingBuffer(
+        if request_local:
+            ring = ReplayRingBuffer(
                 vllm_config,
                 prefix,
                 "dkg",
@@ -1217,6 +1219,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 ),
                 MambaStateDtypeCalculator.gdn_replay_dtypes(self.get_state_dtype()[1]),
             )
+            self.request_replay = RequestReplayState(ring)
 
     @staticmethod
     def _replayssm_unsupported_reason(
@@ -1240,17 +1243,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # Per layer: the state's and the d, k and g rings' base pointers and
         # slot strides.
         tables: list[torch.Tensor] = []
-        buffers = [
-            (layer.kv_cache[1], *layer.replayssm_buffers[:3]) for layer in layers
-        ]
+        buffers = [(layer.kv_cache[1], *layer.replay_rings) for layer in layers]
         for column in zip(*buffers, strict=True):
             states = list(column)
             tables += [_cuda_i64_ptrs(states), _cuda_i64_slot_strides(states)]
-        ring_tables = (
-            _cuda_i64_ptrs([layer.replay_indices.batch_ring_blocks for layer in layers])
-            if self.use_request_local_replay_ring
-            else None
-        )
+        ring_tables = None
+        if self.request_replay is not None:
+            batch_blocks = []
+            for layer in layers:
+                assert layer.request_replay is not None
+                batch_blocks.append(layer.request_replay.indices.batch_ring_blocks)
+            ring_tables = _cuda_i64_ptrs(batch_blocks)
         state, d_ring, k_ring, _ = buffers[0]
         state_dtype, ring_dtype = state.dtype, d_ring.dtype
         num_v_heads, head_v_dim, head_k_dim = state.shape[1:]
@@ -1323,8 +1326,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
     @property
     def _checkpoint_trackers(self) -> torch.Tensor | None:
-        if self.use_replayssm and not self.use_request_local_replay_ring:
-            return self.kv_cache[-1]
+        if self._paged_replay_len is not None:
+            return self.replay_counters
         return None
 
     def get_prefill_chunk_alignment(self) -> int:
@@ -2787,13 +2790,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 )
             )
             num_spec_decodes = attn_metadata.num_spec_decodes
-            d_cache, k_cache, g_cache, _ = self.replayssm_buffers
+            d_cache, k_cache, g_cache = self.replay_rings
             # Column 0 holds the live checkpoint slot. The runner advances the
             # ring trackers after rejection sampling.
             tracker = self._replayssm_tracker
-            indices = (
-                self.replay_indices if self.use_request_local_replay_ring else None
-            )
+            indices = self.replay_indices
             gdn_replayssm_verify(
                 mixed_qkv_spec,
                 a_spec,
@@ -3006,12 +3007,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 and self._plans_replayssm_decode
             ):
                 # Cached decode appends to the ring that prefill leaves empty.
-                if self.use_request_local_replay_ring:
+                if (indices := self.replay_indices) is not None:
                     start = attn_metadata.num_decodes
                     end = start + attn_metadata.num_prefills
                     reset_replayssm_requests(
                         self._replayssm_ring_start,
-                        self.replay_indices.request_slots[start:end],
+                        indices.request_slots[start:end],
                     )
                 else:
                     self._replayssm_ring_start.index_fill_(
@@ -3484,8 +3485,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         first fills this step's `write_pos`/`is_flush` rows.
         """
         ssm_state = self.kv_cache[1]
-        d_cache, k_cache, g_cache, _ = self.replayssm_buffers
-        indices = self.replay_indices if self.use_request_local_replay_ring else None
+        d_cache, k_cache, g_cache = self.replay_rings
+        indices = self.replay_indices
         ring_blocks = indices.ring_blocks if indices is not None else None
         plan = attn_metadata.replay_decode_plan
         assert plan is not None and self.replayssm_buffer_len is not None

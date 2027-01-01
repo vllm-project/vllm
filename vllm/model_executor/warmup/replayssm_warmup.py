@@ -78,10 +78,10 @@ def _temporary_replayssm_autotune_state(
             continue
         assert module.replayssm_buffer_len is not None
         pages = module.kv_cache
-        if module.use_request_local_replay_ring:
+        if module.request_replay is not None:
             # Dummy requests use zero-based indices, unlike physical pages.
-            reset_tensors.append(module.request_replay_tracker[:max_num_reqs])
-            pages = (*pages, *module.replayssm_buffers[:3])
+            reset_tensors.append(module.replay_counters[:max_num_reqs])
+            pages = (*pages, *module.replay_rings)
         for tensor in pages:
             if tensor.numel():
                 # Overlaid groups may start at the same address with different
@@ -203,7 +203,7 @@ def replayssm_lifecycle_warmup(runner: "GPUModelRunner") -> None:
             )
         if context.request_slots:
             for layer in context.mixers:
-                layer.replay_indices.batch_ring_blocks[:1].fill_(num_slots + 1)
+                layer.request_replay.indices.batch_ring_blocks[:1].fill_(num_slots + 1)
         context.postprocess(
             idx_mapping=idx_mapping,
             query_metadata=torch.tensor(

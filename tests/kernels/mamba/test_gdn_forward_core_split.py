@@ -443,15 +443,15 @@ def test_qwen35_moe_replay_layout_with_mtp(dist_init):
     assert cfg.use_request_local_replay_ring and cfg.use_replayssm_trackers
     layer = _new_layer(cfg)
     _check_qwen35_spec(cfg, layer)
-    assert layer.replay_ring.spec.block_size == 1
-    assert {s[1] for s in layer.replay_ring.shapes} == {20}
+    assert layer.request_replay.ring.spec.block_size == 1
+    assert {s[1] for s in layer.request_replay.ring.shapes} == {20}
     cfg.scheduler_config.disable_hybrid_kv_cache_manager = True
     assert cfg.model_config.supports_request_local_replay_ring
     assert not cfg.use_request_local_replay_ring
     cfg.scheduler_config.disable_hybrid_kv_cache_manager = False
     cfg.cache_config.use_replayssm = False
     assert not cfg.use_request_local_replay_ring and not cfg.use_replayssm_trackers
-    assert not hasattr(_new_layer(cfg), "replay_ring")
+    assert _new_layer(cfg).request_replay is None
 
 
 def _request_ring_stack(prefix, window=16, drafts=0):
@@ -527,8 +527,8 @@ def test_qwen35_request_replay_decode(dist_init, prefix):
 
     device = torch.device("cuda")
     cfg, layers, _, state, spec = _request_ring_stack(prefix, window=3)
-    tracker = layers[0].request_replay_tracker
-    assert tracker is layers[1].request_replay_tracker
+    tracker = layers[0].replay_counters
+    assert tracker is layers[1].replay_counters
     tracker[:3, 0] = 2
     state.add_request(
         0,
@@ -559,7 +559,7 @@ def test_qwen35_request_replay_decode(dist_init, prefix):
     ref.dt_bias.zero_()
     for layer in layers:
         layer.load_state_dict(ref.state_dict())
-        for buf in layer.replay_ring.kv_cache:
+        for buf in layer.replay_rings:
             buf[[13, 7]] = float("nan")
     builder = GDNAttentionMetadataBuilder(
         spec, [layer.prefix for layer in layers], cfg, device
@@ -614,14 +614,14 @@ def test_request_ring_single_token_chunk(dist_init):
     layer = layers[0]
     builder, x, b, a = _ring_inputs(cfg, layer, spec, 2)
     runner = _make_runner({"A": (3, 10), "B": (8, 8)}, 1)
-    runner.decode_only_prompt_tails = state.decode_only_prompt_tails
-    tracker = layer.request_replay_tracker
+    runner.one_token_prefill_mask = state.one_token_prefill_mask
+    tracker = layer.replay_counters
 
     def run(order):
-        for buf in (*layer.kv_cache, *layer.replay_ring.kv_cache):
+        for buf in (*layer.kv_cache, *layer.replay_rings):
             buf.zero_()
-        layer.replay_ring.kv_cache[0][7, :, :4].fill_(0.1)
-        layer.replay_ring.kv_cache[1][7, :, :4].fill_(0.2)
+        layer.replay_rings[0][7, :, :4].fill_(0.1)
+        layer.replay_rings[1][7, :, :4].fill_(0.2)
         tracker[1, 0] = 4
         output = SchedulerOutput.make_empty()
         output.num_scheduled_tokens = dict.fromkeys(order, 1)
@@ -673,7 +673,7 @@ def test_request_ring_streaming(dist_init, prefix, generated):
         + list(update.prompt_token_ids)
     )
     layer = layers[0]
-    tracker = layer.request_replay_tracker
+    tracker = layer.replay_counters
     builder, x, b, a = _ring_inputs(cfg, layer, spec, len(tokens))
 
     def run(block, ring, start, end):

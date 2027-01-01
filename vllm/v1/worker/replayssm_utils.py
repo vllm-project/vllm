@@ -60,11 +60,13 @@ class ReplayRingContext:
         device: torch.device,
     ) -> "ReplayRingContext":
         group_ids = kv_cache_config.group_id_by_layer
-        ring_groups = dict.fromkeys(
-            group_ids[layer.replay_ring.prefix]
-            for layers in groups
-            for layer in layers.values()
-        )
+        ring_groups = {}
+        for i, layers in enumerate(groups):
+            for layer in layers.values():
+                replay = layer.request_replay
+                assert replay is not None
+                gid = group_ids[replay.ring.prefix]
+                ring_groups.setdefault(gid, []).append((i, replay))
         if not ring_groups:
             raise ValueError("Request replay requires both state and ring groups")
         trackers = torch.zeros(
@@ -75,15 +77,12 @@ class ReplayRingContext:
             dtype=torch.int32,
             device=device,
         )
-        indices = {
-            gid: ReplayIndices(*views.unbind())
-            for gid, views in zip(ring_groups, storage, strict=True)
-        }
-        for layers, tracker in zip(groups, trackers.unbind(1), strict=True):
-            for layer in layers.values():
-                gid = group_ids[layer.replay_ring.prefix]
-                layer.request_replay_tracker = tracker
-                layer.replay_indices = indices[gid]
+        indices = {}
+        group_trackers = trackers.unbind(1)
+        for (gid, members), views in zip(ring_groups.items(), storage, strict=True):
+            indices[gid] = ReplayIndices(*views.unbind())
+            for i, replay in members:
+                replay.bind(group_trackers[i], indices[gid])
         return cls(trackers, indices, next(iter(groups[0])))
 
     def prepare(
@@ -500,33 +499,33 @@ class ReplaySSMModelContext:
         assert all(spec == first_spec for _, spec, _ in grouped), (
             "ReplaySSM trackers require equal Mamba cache specs"
         )
-        request_slots = first.use_request_local_replay_ring
+        request_slots = first.request_replay is not None
 
         def geometry(mixer: MambaBase):
             states = mixer.kv_cache[1:]
             if request_slots:
-                states = (*states, *mixer.replayssm_buffers)
+                states = (*states, *mixer.replay_rings, mixer.replay_counters)
             return [(state.shape[1:], state.dtype) for state in states]
 
         expected = geometry(first)
         assert all(
-            mixer.use_request_local_replay_ring == request_slots
+            (mixer.request_replay is not None) == request_slots
             and geometry(mixer) == expected
             and mixer.replayssm_buffer_len == first.replayssm_buffer_len
             for mixer in mixers
         ), "ReplaySSM trackers require equal materialization geometry"
         if request_slots:
+            assert all(m.replay_counters.shape == (max_num_reqs, 2) for m in mixers), (
+                "ReplaySSM buffers must match request capacity"
+            )
+            trackers = [group[0].replay_counters for group, _, _ in grouped]
             assert all(
-                m.replayssm_buffers[-1].shape == (max_num_reqs, 2) for m in mixers
-            ), "ReplaySSM buffers must match request capacity"
-            trackers = [group[0].replayssm_buffers[-1] for group, _, _ in grouped]
-            assert all(
-                m.replayssm_buffers[-1] is tracker
+                m.replay_counters is tracker
                 for (group, _, _), tracker in zip(grouped, trackers, strict=True)
                 for m in group
             ), "ReplaySSM request trackers must be shared within a cache group"
         else:
-            trackers = [m.replayssm_buffers[-1] for m in mixers]
+            trackers = [m.replay_counters for m in mixers]
 
         device = first.kv_cache[1].device
         block_tables = [table for _, _, table in grouped]
@@ -589,7 +588,7 @@ class ReplaySSMModelContext:
             max_num_reqs=max_num_reqs,
             mamba_block_size=first_spec.block_size,
             logical_window=int(first.replayssm_buffer_len),
-            ring_buffer_len=first.replayssm_buffers[0].size(2),
+            ring_buffer_len=first.replay_rings[0].size(2),
             request_slots=request_slots,
             materialize_prefixes=materialize_prefixes,
             materialize=materialize,

@@ -27,8 +27,12 @@ from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
-from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
+from vllm.v1.worker.gpu.model_states.interface import (
+    ModelSpecificAttnMetadata,
+    OneTokenPrefillMask,
+)
 from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
+from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.mamba_utils import (
     MambaSpecDecodeGPUContext,
     get_mamba_groups,
@@ -40,6 +44,13 @@ from vllm.v1.worker.replayssm_utils import (
     assign_replayssm_decode_planners,
 )
 from vllm.v1.worker.utils import AttentionGroup
+
+
+def prompt_tail_prefill_mask(req_states: RequestState) -> OneTokenPrefillMask:
+    # A later prompt chunk reads canonical state without pending replay records.
+    computed = req_states.num_computed_prefill_tokens
+    needs_prefill = (computed == 0) | (computed + 1 < req_states.prefill_len.np)
+    return OneTokenPrefillMask(needs_prefill, req_states.req_id_to_index)
 
 
 @dataclass
@@ -98,8 +109,8 @@ class MambaHybridModelState(DefaultModelState):
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
         self.cache_config = vllm_config.cache_config
-        # The next chunk consumes canonical state without pending replay records.
-        self.decode_only_prompt_tails = vllm_config.use_request_local_replay_ring
+        if vllm_config.use_request_local_replay_ring:
+            self.one_token_prefill_mask = prompt_tail_prefill_mask
         self.num_accepted_tokens_gpu = torch.ones(
             self.max_num_reqs, dtype=torch.int32, device=self.device
         )

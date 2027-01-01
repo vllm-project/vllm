@@ -137,8 +137,7 @@ def _qwen_gdn_warmup_config(
         norm = layer.norm
         replayssm_cache = None
         if getattr(layer, "use_replayssm", False):
-            d_cache, k_cache, g_cache, _ = layer.replayssm_buffers
-            replayssm_cache = (ssm_state, d_cache, k_cache, g_cache)
+            replayssm_cache = (ssm_state, *layer.replay_rings)
 
         return _QwenGDNWarmupConfig(
             h=h,
@@ -166,9 +165,8 @@ def _qwen_gdn_warmup_config(
                 and getattr(layer, "use_replayssm_trackers", False)
                 else None
             ),
-            use_request_local_replay_ring=getattr(
-                layer, "use_request_local_replay_ring", False
-            ),
+            use_request_local_replay_ring=getattr(layer, "request_replay", None)
+            is not None,
             replayssm_buffer_len=int(getattr(layer, "replayssm_buffer_len", 0) or 0),
             conv_weight=layer.conv1d.weight.view(
                 layer.conv1d.weight.size(0), layer.conv1d.weight.size(2)

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import abstractmethod
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
 from math import lcm
 from typing import TYPE_CHECKING, NamedTuple, Self
 
@@ -26,6 +27,19 @@ class ReplayIndices(NamedTuple):
     request_slots: torch.Tensor
     ring_blocks: torch.Tensor
     batch_ring_blocks: torch.Tensor
+
+
+@dataclass(slots=True)
+class RequestReplayState:
+    """Private ring storage with worker-bound request and batch views."""
+
+    ring: "ReplayRingBuffer"
+    tracker: torch.Tensor = field(init=False, repr=False)
+    indices: ReplayIndices = field(init=False, repr=False)
+
+    def bind(self, tracker: torch.Tensor, indices: ReplayIndices) -> None:
+        self.tracker = tracker
+        self.indices = indices
 
 
 class ReplaySSMPlan(NamedTuple):
@@ -55,10 +69,7 @@ class MambaBase(AttentionLayerBase):
     use_flashinfer_replayssm: bool = False
     use_replayssm_trackers: bool = False
     replayssm_buffer_len: int | None = None
-    replay_ring: "ReplayRingBuffer"
-    use_request_local_replay_ring: bool = False
-    request_replay_tracker: torch.Tensor
-    replay_indices: ReplayIndices
+    request_replay: RequestReplayState | None = None
     requires_grid_checkpoint_alignment: bool = False
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
@@ -72,19 +83,28 @@ class MambaBase(AttentionLayerBase):
         self.kv_cache = spec.split_states(kv_cache)
 
     @property
-    def replayssm_buffers(self) -> tuple[torch.Tensor, ...]:
-        """Three replay rings and their tracker view."""
-        if self.use_request_local_replay_ring:
-            return (*self.replay_ring.kv_cache, self.request_replay_tracker)
-        return self.kv_cache[-4:]
+    def replay_rings(self) -> tuple[torch.Tensor, ...]:
+        if self.request_replay is not None:
+            return self.request_replay.ring.kv_cache
+        return self.kv_cache[-4:-1]
+
+    @property
+    def replay_counters(self) -> torch.Tensor:
+        if self.request_replay is not None:
+            return self.request_replay.tracker
+        return self.kv_cache[-1]
+
+    @property
+    def replay_indices(self) -> ReplayIndices | None:
+        return self.request_replay.indices if self.request_replay is not None else None
 
     @property
     def _replayssm_ring_start(self) -> torch.Tensor:
-        return self.replayssm_buffers[-1][:, 0]
+        return self.replay_counters[:, 0]
 
     @property
     def _replayssm_prev_num_accepted(self) -> torch.Tensor:
-        return self.replayssm_buffers[-1][:, 1]
+        return self.replay_counters[:, 1]
 
     @property
     def _replayssm_cursor(self) -> torch.Tensor | None:

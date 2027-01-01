@@ -322,7 +322,7 @@ def test_request_replay_mtp3_publish(dist_init):
 
     _, layers, _, state, spec = _request_ring_stack(True, drafts=3)
     ctx = state._mamba_ctx.replayssm
-    tracker = layers[0].request_replay_tracker
+    tracker = layers[0].replay_counters
     ids = tracker.new_tensor
     # Both rows cross the block after two accepted tokens. Only the second
     # continues in another block, with a third accepted row still live.
@@ -332,7 +332,7 @@ def test_request_replay_mtp3_publish(dist_init):
     expected = []
     for layer in layers:
         s = layer.kv_cache[1]
-        d, k, g = layer.replay_ring.kv_cache
+        d, k, g = layer.replay_rings
         for slot, ring in ((3, 7), (6, 9)):
             s[slot].normal_(0, 0.1)
             for buf in (d, k, g):
