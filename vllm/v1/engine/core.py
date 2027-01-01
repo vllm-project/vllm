@@ -2497,7 +2497,13 @@ class EngineCoreProc(EngineCore):
             "[shutdown] EngineCore: rejecting utility call method=%s",
             method_name,
         )
-        output = UtilityOutput(call_id, failure_message="Server shutting down")
+        if method_name == "admit_stream":
+            # A refusal the client may retry, as for an ADD in `_reject_add`.
+            output = UtilityOutput(
+                call_id, result=UtilityResult(ENGINE_SHUTTING_DOWN_ERROR.code)
+            )
+        else:
+            output = UtilityOutput(call_id, failure_message="Server shutting down")
         self.output_queue.put_nowait(
             (client_idx, EngineCoreOutputs(utility_output=output))
         )

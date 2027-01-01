@@ -60,20 +60,20 @@ A refusal raises `VLLMValidationError` with the message `<field> is not supporte
 
 ## Errors
 
-A parameter refused in the arguments of `generate` raises before core admits the stream. If the engine is paused or already holds `max_num_active_seqs` active requests, `generate` raises `StreamAdmissionError`.
+A parameter refused in the arguments of `generate` raises before core admits the stream. If the engine is paused, is shutting down or already holds `max_num_active_seqs` active requests, `generate` raises `StreamAdmissionError`.
 
 After admission, four errors end the stream after the inputs sent before them: an input that `AsyncLLM` refuses; an input that core cannot apply, such as one too large for one step; an input whose multimodal items core's multimodal processor cache no longer holds, an error the client may retry; and an exception that the input generator raises. Core applies the earlier inputs, `generate` yields their completion reports and then raises the error, unless core ends the stream first at a stop, a failed row, an abort or an earlier input that ends the stream. A failed row ends the stream after the completion reports of the inputs before it, and its input and every later input get none. A failed KV cache allocation, which core logs as an error, ends the stream at once: the inputs whose rows are still in flight get no completion report. An input that core fails to preprocess ends the stream with a final output whose `finish_reason` is `"error"`.
 
 | Cause | Code | `generate` raises |
 | ----- | ---- | ----------------- |
 | A refused or changed parameter, or an input that does not fit one step | `validation_error` | `VLLMValidationError` |
-| Engine paused, or the active-request limit reached | `engine_paused`, `active_limit` | `StreamAdmissionError` |
+| Engine paused or shutting down, or the active-request limit reached | `engine_paused`, `engine_shutting_down`, `active_limit` | `StreamAdmissionError` |
 | An input's multimodal items are missing from core's multimodal processor cache | `multimodal_cache_miss` | `RetryableRequestError` |
 | The model reports a row failed | `model_failure` | `GenerationError` |
 | A row returns more than `persistent_state_max_row_output_tokens` tokens | `row_bound_exceeded` | `GenerationError` |
 | The KV cache cannot allocate the slots of an input that fits one step | `kv_allocation_failed` | `GenerationError` |
 
-`engine_paused` and `active_limit` are the reasons that `StreamAdmissionError.reason` carries; the other codes are `RequestError.code` values on the engine-core output. A `GenerationError`, `RetryableRequestError` included, carries the message only. For `row_bound_exceeded` the message names `persistent_state_max_row_output_tokens` and its value, and core logs a warning that names the request. A cancelled consumer aborts the stream at once, and completion reports that it has not received are lost.
+`engine_paused`, `engine_shutting_down` and `active_limit` are the reasons that `StreamAdmissionError.reason` carries; the other codes are `RequestError.code` values on the engine-core output. A `GenerationError`, `RetryableRequestError` included, carries the message only. For `row_bound_exceeded` the message names `persistent_state_max_row_output_tokens` and its value, and core logs a warning that names the request. A cancelled consumer aborts the stream at once, and completion reports that it has not received are lost.
 
 ## Requests without streaming input
 

@@ -14,8 +14,8 @@ class EngineGenerateError(VLLMServerError):
 
 class StreamAdmissionError(GracefulHTTPError):
     """The engine refused to admit a persistent-state stream, with `reason`
-    `engine_paused` or `active_limit`. Returns HTTP 503 (Service Unavailable)
-    so that clients retry, as for a full request queue."""
+    `engine_paused`, `engine_shutting_down` or `active_limit`. Returns HTTP 503
+    (Service Unavailable) so that clients retry, as for a full request queue."""
 
     def __init__(self, reason: str):
         super().__init__(

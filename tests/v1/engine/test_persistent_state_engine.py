@@ -78,7 +78,8 @@ from vllm.v1.engine.core import (
     EngineCoreProc,
     EngineShutdownState,
 )
-from vllm.v1.engine.core_client import InprocClient
+from vllm.v1.engine.core_client import InprocClient, _process_utility_output
+from vllm.v1.engine.exceptions import StreamAdmissionError
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec
 from vllm.v1.outputs import ModelRunnerOutput
@@ -1046,6 +1047,36 @@ def test_admit_stream_admits_or_returns_the_refusal_reason(
 
     assert core.scheduler.has_request("s") is (reason is None)
     assert core.output_queue.published == []
+
+
+@pytest.mark.asyncio
+async def test_generate_raises_the_shutdown_refusal_of_a_new_stream(monkeypatch):
+    """A draining core refuses the admission call itself, and the caller gets
+    the same typed, retryable error as for the other admission refusals."""
+    core, _ = _live_core(monkeypatch)
+    core.shutdown_state = EngineShutdownState.SHUTTING_DOWN
+    llm = _state_llm(monkeypatch)
+
+    async def admit(request):
+        future = asyncio.get_running_loop().create_future()
+        core._handle_client_request(
+            EngineCoreRequestType.UTILITY, (1, 0, "admit_stream", (request,))
+        )
+        _, outputs = core.output_queue.get_nowait()
+        _process_utility_output(outputs.utility_output, {0: future})
+        return await future
+
+    llm.engine_core.admit_stream_async.side_effect = admit
+
+    async def chunks():
+        yield StreamingInput(prompt=TokensPrompt(prompt_token_ids=[1]))
+
+    with pytest.raises(StreamAdmissionError) as excinfo:
+        await _consume(llm, chunks())
+
+    assert excinfo.value.reason == "engine_shutting_down"
+    assert not core.scheduler.requests
+    assert not llm.output_processor.has_unfinished_requests()
 
 
 def test_admit_stream_is_refused_for_an_ordinary_model():
