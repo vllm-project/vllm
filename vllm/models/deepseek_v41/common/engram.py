@@ -1400,6 +1400,7 @@ def _fused_engram_post_wkv_kernel(
     HC_MULT: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     HAS_MASK: tl.constexpr,
+    SMOOTH: tl.constexpr,
 ):
     program_idx = tl.program_id(0)
     token_idx = program_idx // HC_MULT
@@ -1438,8 +1439,11 @@ def _fused_engram_post_wkv_kernel(
     key_rms = tl.rsqrt(tl.sum(key * key, axis=0) / DIM + eps)
     dot = tl.sum(hidden * q * k * key, axis=0)
     dot *= hidden_rms * key_rms * tl.rsqrt(DIM * 1.0)
-    gate_input = tl.sqrt(tl.maximum(tl.abs(dot), clamp_value))
-    gate_input = tl.where(dot < 0.0, -gate_input, gate_input)
+    if SMOOTH:
+        gate_input = dot * tl.rsqrt(tl.sqrt(dot * dot + clamp_value))
+    else:
+        gate_input = tl.sqrt(tl.maximum(tl.abs(dot), clamp_value))
+        gate_input = tl.where(dot < 0.0, -gate_input, gate_input)
     gate = tl.sigmoid(gate_input)
     if HAS_MASK:
         active = tl.load(
@@ -1462,6 +1466,72 @@ def _fused_engram_post_wkv_kernel(
         hidden + gate * value,
         mask=dim_valid,
     )
+
+
+def engram_gated_update(
+    hidden_states: torch.Tensor,
+    kv: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    eps: float,
+    clamp_value: float,
+    token_mask: torch.Tensor | None = None,
+    num_kv_tokens: int | None = None,
+    smooth: bool = False,
+) -> torch.Tensor:
+    """Add each hc copy's gated value to the `[T, hc_mult, dim]` stream.
+
+    Args:
+        hidden_states: The hyper-connection stream.
+        kv: `[num_kv_tokens, (hc_mult + 1) * dim]` keys, then the shared value.
+        q_weight: `[hc_mult, dim]` query gains.
+        k_weight: `[hc_mult, dim]` key gains.
+        eps: RMS epsilon of the normalized dot product.
+        clamp_value: Floor of the signed square root, or of `dot**2` if `smooth`.
+        token_mask: `[T]`, False leaves a token's stream unchanged.
+        num_kv_tokens: Tokens `kv` covers, if fewer than `T`.
+        smooth: Gate with `dot / (dot**2 + clamp_value) ** 0.25` instead of the
+            clamped signed square root.
+
+    """
+    num_tokens, hc_mult, dim = hidden_states.shape
+    output = torch.empty_like(hidden_states)
+    if num_tokens == 0:
+        return output
+
+    block_size = triton.next_power_of_2(dim)
+    mask = token_mask if token_mask is not None else hidden_states
+    _fused_engram_post_wkv_kernel[(num_tokens * hc_mult,)](
+        hidden_states,
+        kv,
+        q_weight,
+        k_weight,
+        mask,
+        output,
+        num_tokens if num_kv_tokens is None else num_kv_tokens,
+        hidden_states.stride(0),
+        hidden_states.stride(1),
+        hidden_states.stride(2),
+        kv.stride(0),
+        kv.stride(1),
+        q_weight.stride(0),
+        q_weight.stride(1),
+        k_weight.stride(0),
+        k_weight.stride(1),
+        token_mask.stride(0) if token_mask is not None else 0,
+        output.stride(0),
+        output.stride(1),
+        output.stride(2),
+        eps,
+        clamp_value,
+        DIM=dim,
+        HC_MULT=hc_mult,
+        BLOCK_SIZE=block_size,
+        HAS_MASK=token_mask is not None,
+        SMOOTH=smooth,
+        num_warps=8 if block_size >= 2048 else 4,
+    )
+    return output
 
 
 @triton.jit(do_not_specialize=["num_tokens", "token_start", "num_elements"])
@@ -1926,40 +1996,13 @@ class Engram(nn.Module):
         num_tokens, hc_mult, dim = hidden_states.shape
         assert hc_mult == self.hc_mult and dim == self.dim
         assert kv.ndim == 2 and kv.shape[1] == (hc_mult + 1) * dim
-        output = torch.empty_like(hidden_states)
-        if num_tokens == 0:
-            return output
-
-        block_size = triton.next_power_of_2(dim)
-        num_warps = 8 if block_size >= 2048 else 4
-        mask = token_mask if token_mask is not None else hidden_states
-        _fused_engram_post_wkv_kernel[(num_tokens * hc_mult,)](
+        return engram_gated_update(
             hidden_states,
             kv,
             self.q_weight,
             self.k_weight,
-            mask,
-            output,
-            num_kv_tokens,
-            hidden_states.stride(0),
-            hidden_states.stride(1),
-            hidden_states.stride(2),
-            kv.stride(0),
-            kv.stride(1),
-            self.q_weight.stride(0),
-            self.q_weight.stride(1),
-            self.k_weight.stride(0),
-            self.k_weight.stride(1),
-            token_mask.stride(0) if token_mask is not None else 0,
-            output.stride(0),
-            output.stride(1),
-            output.stride(2),
             self.eps,
             self.clamp_value,
-            DIM=dim,
-            HC_MULT=hc_mult,
-            BLOCK_SIZE=block_size,
-            HAS_MASK=token_mask is not None,
-            num_warps=num_warps,
+            token_mask,
+            num_kv_tokens,
         )
-        return output
