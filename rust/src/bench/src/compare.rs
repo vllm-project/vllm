@@ -34,6 +34,11 @@ const METRICS: &[MetricDef] = &[
         lower_is_better: false,
     },
     MetricDef {
+        label: "Prefix cache hit rate (%)",
+        key: "prefix_cache_hit_rate_percent",
+        lower_is_better: false,
+    },
+    MetricDef {
         label: "Peak output tokens/s",
         key: "max_output_tokens_per_s",
         lower_is_better: false,
