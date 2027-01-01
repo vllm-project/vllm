@@ -592,8 +592,8 @@ class DeepseekV41XPUModel(nn.Module, EagleModelMixin):
                 "the pipeline stage holding the last KV source layer must also "
                 "hold every layer after it"
             )
-        elif self.use_hc_sequence_parallel:
-            reason = "HC sequence parallelism shards every layer's rows"
+        elif self.use_sequence_parallel:
+            reason = "MoE sequence parallelism requires sharded replay rows"
         elif parallel_config.use_ubatching:
             reason = (
                 "the replay-layer batch shrinks per rank, which microbatching "
@@ -762,6 +762,15 @@ class DeepseekV41XPUModel(nn.Module, EagleModelMixin):
         late_aux: list[torch.Tensor] = []
         replay_layers = self.decoder_replay_layers
         if replay_layers is not None:
+            if sp_sharded and replay_layers.uses_replay_batch():
+                # KV writes and replay indices address the full batch. The
+                # replay context runs the retained rows with plain TP.
+                hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+                residual = sp_all_gather(residual)[:full_num_tokens]
+                pre_mix = sp_all_gather(pre_mix)[:full_num_tokens]
+                post_mix = sp_all_gather(post_mix)[:full_num_tokens]
+                res_mix = sp_all_gather(res_mix)[:full_num_tokens]
+                sp_sharded = False
             hidden_states, pre_mix, *late_aux = replay_layers(
                 hidden_states,
                 positions,

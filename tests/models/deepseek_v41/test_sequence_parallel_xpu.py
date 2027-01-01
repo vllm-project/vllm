@@ -24,7 +24,7 @@ def _save_tiny_deepseek_v41_config(tmp_path) -> None:
     # - SWA-only layers (fused AgGemm on fused_wqa_wkv + GemmRs on wo_b)
     # - the KV-source layer with compressor+indexer (one sp_all_gather)
     # - an Engram layer (full-token Engram between sharded layers)
-    # - decoder replay layers, which HC-SP turns off
+    # - decoder replay layers after the last KV source
     text_config = {
         "attention_bias": False,
         "attention_dropout": 0.0,
@@ -119,6 +119,10 @@ def _extract_logprob_outputs(request_outputs):
     return results
 
 
+def _sp_and_replay(model):
+    return model.model.use_hc_sequence_parallel, model.decoder_replay_layers is not None
+
+
 @multi_gpu_test(num_gpus=2)
 def test_xpu_v41_hc_sp_matches_tp_generation(tmp_path, vllm_runner, monkeypatch):
     """TP=2 + HC-SP matches plain TP across SP-active chunks (even and odd
@@ -127,9 +131,11 @@ def test_xpu_v41_hc_sp_matches_tp_generation(tmp_path, vllm_runner, monkeypatch)
 
     _save_tiny_deepseek_v41_config(tmp_path)
     monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", "64")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
 
+    # After the first chunk, 67 + 171 + 17 rows need both padding and replay.
     prompts = [
-        {"prompt_token_ids": [2 + (i % 200) for i in range(n)]} for n in (195, 17)
+        {"prompt_token_ids": [2 + (i % 200) for i in range(n)]} for n in (323, 171, 17)
     ]
     params = SamplingParams(
         temperature=0,
@@ -156,10 +162,11 @@ def test_xpu_v41_hc_sp_matches_tp_generation(tmp_path, vllm_runner, monkeypatch)
             block_size=128,
             max_model_len=512,
             max_num_seqs=4,
-            max_num_batched_tokens=128,
+            max_num_batched_tokens=256,
             kv_cache_memory_bytes=128 * 1024**2,
             seed=0,
         ) as runner:
+            assert runner.apply_model(_sp_and_replay) == [(enable_hc_sp, True)] * 2
             outputs_by_mode[enable_hc_sp] = _extract_logprob_outputs(
                 runner.llm.generate(prompts, params)
             )
