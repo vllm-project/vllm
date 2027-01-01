@@ -17,6 +17,7 @@ def test_default_pixels_match_hf_processor():
     ctx = build_model_context(
         "xlangai/OpenCUA-7B",
         limit_mm_per_prompt={"image": 1},
+        model_config_kwargs={"mm_device_do_normalize": False},
     )
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
     hf_processor = processor.info.get_hf_processor()

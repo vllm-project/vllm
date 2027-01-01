@@ -15,7 +15,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers import (
-    ChatParams,
+    RawChatParams,
     ReasoningEffort,
     TokenizeParams,
     merge_kwargs,
@@ -141,7 +141,7 @@ class TokenizeChatRequest(OpenAIBaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def check_generation_prompt(cls, data):
+    def _normalize_messages_before(cls, data: Any) -> Any:
         if not isinstance(data, dict):
             return data
         if data.get("continue_final_message") and data.get("add_generation_prompt"):
@@ -149,6 +149,18 @@ class TokenizeChatRequest(OpenAIBaseModel):
                 "Cannot set both `continue_final_message` and "
                 "`add_generation_prompt` to True.",
             )
+        messages = data.get("messages")
+        if not isinstance(messages, list):
+            return data
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            tool_calls = msg.get("tool_calls")
+            if tool_calls is not None and not isinstance(tool_calls, list):
+                msg["tool_calls"] = list(tool_calls)
+            reasoning_content = msg.pop("reasoning_content", None)
+            if reasoning_content is not None and msg.get("reasoning") is None:
+                msg["reasoning"] = reasoning_content
         return data
 
     @model_validator(mode="before")
@@ -159,20 +171,42 @@ class TokenizeChatRequest(OpenAIBaseModel):
             data = {**data, "tools": None}
         return data
 
-    def build_chat_params(self) -> ChatParams:
+    @model_validator(mode="after")
+    def _materialize_tool_calls_after(self) -> "TokenizeChatRequest":
+        """Convert Pydantic ValidatorIterator wrappers back to lists.
+
+        Even after the "before" validator converts iterables to lists,
+        Pydantic re-wraps them in a ValidatorIterator when validating
+        against ChatCompletionAssistantMessageParam's Iterable[...] type.
+        This "after" pass materialises those wrappers so downstream code
+        (tokenizers, model_dump_json) always sees plain lists.
+        """
+        for msg in self.messages:
+            if not isinstance(msg, dict):
+                continue
+            tool_calls = msg.get("tool_calls")
+            if tool_calls is not None and not isinstance(tool_calls, list):
+                msg["tool_calls"] = list(tool_calls)
+        return self
+
+    def build_chat_params(
+        self, *, tools: list[dict[str, Any]] | None = None
+    ) -> RawChatParams:
         extra_kwargs: dict[str, Any] = dict(
             add_generation_prompt=self.add_generation_prompt,
             continue_final_message=self.continue_final_message,
             documents=self.documents,
         )
 
-        return ChatParams(
+        return RawChatParams(
             chat_template=self.chat_template,
             chat_template_kwargs=merge_kwargs(
                 self.chat_template_kwargs,
                 extra_kwargs,
             ),
+            tools=tools,
             media_io_kwargs=self.media_io_kwargs,
+            mm_processor_kwargs=self.mm_processor_kwargs,
             reasoning_effort=self.reasoning_effort,
             response_format=self.response_format,
         )

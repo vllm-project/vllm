@@ -26,6 +26,7 @@ and boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Components
 
+- CPU endpoints own host row layouts and per-direction group refs.
 - One component, one role. When a change adds substantial complexity, extract it
   into a new component behind a clear boundary instead of growing the existing
   one.
@@ -54,14 +55,16 @@ and boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
 ## Boundaries
 
 - Carry state through an opaque slot handed back unchanged; a generic
-  component must not import the caller's domain types. The FS thread pool
-  currently violates this with `JobId`; do not copy it.
+  component must not import the caller's domain types.
 - Return only what the caller needs; do not make it derive state the owner
   already has.
 - No budgets, capacities, or algorithm constraints across a boundary; no
   boolean mode flags or anonymous boolean returns.
 - Cross a boundary through public accessors only; never read another
   component's private fields. Per-deployment choice is config, not a new API.
+- Keep reuse ordering in the adapter. A compute-stream wait covers forward
+  writes. A peer that can write independently needs its source reads to
+  finish before any participating rank can publish a destination.
 - Do not bind core to a concrete implementation when a state or positional
   check expresses the same fix.
 
@@ -71,11 +74,13 @@ and boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
   No compatibility machinery (dual paths, deprecation shims, feature flags).
 - Wire protocols are the exception: version them and keep compatibility (the
   p2p tier's control and data protocols).
-- The manager boundary is the API surface: the target is small and serializable.
-  `ReqContext` is the current exception (ARCHITECTURE **API stability**).
+- The manager boundary is the API surface: the target is small and serializable
+  (ARCHITECTURE **API stability**).
 
 ## State
 
+- A CPU key owns all its physical slots through one lifetime; admission and
+  atomic eviction account for slot counts, while policy ordering stays over keys.
 - One typed holder per layer. Which layer owns `ReqContext` and which owns
   `RequestOffloadState` is ARCHITECTURE **Ownership**.
 - `ReqContext` is a frozen value built per call; keep per-request state with

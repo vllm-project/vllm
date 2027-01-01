@@ -1,18 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Worker-owned FlashInfer ReplaySSM state and request lifecycle."""
+"""Worker-owned ReplaySSM state and request lifecycle."""
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from functools import cache
-from typing import Any, NamedTuple
+from typing import Any
 
 import torch
 
-from vllm.model_executor.layers.mamba.abstract import MambaBase
-from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_spec import (  # noqa: E501
-    replayssm_materialize,
-)
+from vllm.model_executor.layers.mamba.abstract import MambaBase, ReplaySSMPlan
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -21,59 +17,21 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 
 def assign_replayssm_decode_planners(
     kv_cache_config: KVCacheConfig,
-    forward_context: Mapping[str, Any],
+    forward_context: Mapping[str, object],
 ) -> None:
-    """Pick, per cache group, the layer that plans each Triton decode step, and
-    bind the stochastic-rounding seed slots of the FlashInfer ReplaySSM layers.
-
-    The ring trackers live in each layer's Mamba page (the last state), so block copies,
-    the align pre-copy and KV cache accounting handle them like the rings.
-    """
-    seeded: list[str] = []
+    """Select the first ReplaySSM layer in each cache group as its planner."""
     for group in kv_cache_config.kv_cache_groups:
-        names = [
-            name
+        layers = {
+            name: layer
             for name in group.layer_names
             if isinstance(layer := forward_context.get(name), MambaBase)
             and layer.use_replayssm
-        ]
-        if not names:
+        }
+        if not layers:
             continue
-        layers = [forward_context[name] for name in names]
-        for layer in layers:
-            layer._plans_replayssm_decode = False
-        # Triton plans each decode step in the group's first executed layer.
-        planner = min(names, key=extract_layer_index)
-        forward_context[planner]._plans_replayssm_decode = True
-        seeded.extend(
-            name
-            for name, layer in zip(names, layers)
-            if layer.use_flashinfer_replayssm
-            and layer.mamba_config.enable_stochastic_rounding
-        )
-    _bind_replayssm_rand_seeds(forward_context, seeded)
-
-
-def _bind_replayssm_rand_seeds(
-    forward_context: Mapping[str, Any], names: list[str]
-) -> None:
-    """Give each layer one slot of a shared Philox seed buffer.
-
-    The first executed layer refreshes the whole buffer with one launch per
-    step instead of every layer drawing its own seed.
-    """
-    if not names:
-        return
-    layers = [forward_context[name] for name in sorted(names, key=extract_layer_index)]
-    device = layers[0].kv_cache[1].device
-    seeds = layers[0]._replayssm_rand_seeds
-    # Extensible caches rebind after capture. Keep the captured address.
-    if seeds is None or seeds.numel() != len(layers) or seeds.device != device:
-        seeds = torch.zeros(len(layers), dtype=torch.int64, device=device)
-    for slot, layer in enumerate(layers):
-        layer._replayssm_rand_seed = seeds[slot : slot + 1]
-        layer._replayssm_rand_seeds = None
-    layers[0]._replayssm_rand_seeds = seeds
+        planner = min(layers, key=extract_layer_index)
+        for name, layer in layers.items():
+            layer._plans_replayssm_decode = name == planner
 
 
 def _reinterpret_u64_as_i64(value: int) -> int:
@@ -406,20 +364,6 @@ def _compact_replayssm_requests_kernel(
     )
 
 
-class _ReplaySSMMaterializeTables(NamedTuple):
-    state_ptrs: torch.Tensor
-    state_slot_strides: torch.Tensor
-    x_cache_ptrs: torch.Tensor
-    x_cache_slot_strides: torch.Tensor
-    B_cache_ptrs: torch.Tensor
-    B_cache_slot_strides: torch.Tensor
-    dt_cache_ptrs: torch.Tensor
-    dt_cache_slot_strides: torch.Tensor
-    A_ptrs: torch.Tensor
-    state_scale_ptrs: torch.Tensor
-    state_scale_slot_strides: torch.Tensor
-
-
 @dataclass(slots=True)
 class ReplaySSMModelContext:
     """Shared replay plans with independent physical slots for each cache group."""
@@ -436,7 +380,6 @@ class ReplaySSMModelContext:
     src_slots_ptrs: torch.Tensor
     dst_slots_ptrs: torch.Tensor
     num_layers: torch.Tensor
-    materialize_tables: _ReplaySSMMaterializeTables
     src_slots: torch.Tensor
     dst_slots: torch.Tensor
     plan_ring_start: torch.Tensor
@@ -447,6 +390,8 @@ class ReplaySSMModelContext:
     logical_window: int
     ring_buffer_len: int
     materialize_prefixes: bool
+    # Publishes all canonical prefix states in one launch; takes num_reqs.
+    materialize: Callable[[int], None]
 
     @classmethod
     def create(
@@ -466,28 +411,9 @@ class ReplaySSMModelContext:
         geometry = [(state.shape[1:], state.dtype) for state in first.kv_cache[1:]]
         assert all(
             [(state.shape[1:], state.dtype) for state in mixer.kv_cache[1:]] == geometry
-            and mixer.A.dtype == first.A.dtype
             and mixer.replayssm_buffer_len == first.replayssm_buffer_len
             for mixer in mixers
         ), "ReplaySSM trackers require equal materialization geometry"
-        # FlashInfer reads the SSM state and the x and B rings with 16-byte
-        # copies. The page layout makes them aligned for supported models;
-        # fail clearly instead of faulting inside the kernel otherwise.
-        for mixer in mixers:
-            if not mixer.use_flashinfer_replayssm:
-                continue
-            for name, state in zip(
-                ("ssm state", "x ring", "B ring"),
-                (mixer.kv_cache[1], *mixer.kv_cache[-4:-2]),
-            ):
-                slot_stride = state.stride(0) * state.element_size()
-                if state.data_ptr() % 16 or slot_stride % 16:
-                    raise ValueError(
-                        f"FlashInfer ReplaySSM needs a 16-byte-aligned {name}, "
-                        f"but layer {mixer.prefix} has base address "
-                        f"{state.data_ptr():#x} and slot stride {slot_stride} "
-                        "bytes: this model's Mamba page layout is not aligned."
-                    )
 
         device = first.kv_cache[1].device
         block_tables = [table for _, _, table in grouped]
@@ -498,12 +424,25 @@ class ReplaySSMModelContext:
             device=device,
         )
         dst_slots = torch.full_like(src_slots, NULL_BLOCK_ID)
+        plan = ReplaySSMPlan(
+            src_slots,
+            dst_slots,
+            ring_start=torch.zeros(max_num_reqs, dtype=torch.int32, device=device),
+            replay_prefix_len=torch.full(
+                (max_num_reqs,), -1, dtype=torch.int32, device=device
+            ),
+            active_request_indices=torch.full(
+                (max_num_reqs,), -1, dtype=torch.int32, device=device
+            ),
+        )
+        # Equal specs mean one layer type, which checks its layers' page layout
+        # and supplies the launch.
+        materialize = first.make_replayssm_materializer(mixers, plan)
         layer_offsets = [0]
         for group, _, _ in grouped:
             layer_offsets.append(layer_offsets[-1] + len(group))
         # Each pointer selects a group's first row in the flat [layer, batch]
         # allocation. Different group sizes need no padding or per-step concat.
-        zero_table = torch.zeros(len(mixers), dtype=torch.int64, device=device)
         return cls(
             mixers=mixers,
             block_tables=block_tables,
@@ -527,103 +466,31 @@ class ReplaySSMModelContext:
                 dtype=torch.int32,
                 device=device,
             ),
-            materialize_tables=_ReplaySSMMaterializeTables(
-                state_ptrs=_cuda_i64_ptrs([m.kv_cache[1] for m in mixers]),
-                state_slot_strides=_cuda_i64_slot_strides(
-                    [m.kv_cache[1] for m in mixers]
-                ),
-                x_cache_ptrs=_cuda_i64_ptrs([m.kv_cache[-4] for m in mixers]),
-                x_cache_slot_strides=_cuda_i64_slot_strides(
-                    [m.kv_cache[-4] for m in mixers]
-                ),
-                B_cache_ptrs=_cuda_i64_ptrs([m.kv_cache[-3] for m in mixers]),
-                B_cache_slot_strides=_cuda_i64_slot_strides(
-                    [m.kv_cache[-3] for m in mixers]
-                ),
-                dt_cache_ptrs=_cuda_i64_ptrs([m.kv_cache[-2] for m in mixers]),
-                dt_cache_slot_strides=_cuda_i64_slot_strides(
-                    [m.kv_cache[-2] for m in mixers]
-                ),
-                A_ptrs=_cuda_i64_ptrs([m.A for m in mixers]),
-                state_scale_ptrs=(
-                    _cuda_i64_ptrs([m.ssm_state_scale for m in mixers])
-                    if first.ssm_state_quantized
-                    else zero_table
-                ),
-                state_scale_slot_strides=(
-                    _cuda_i64_slot_strides([m.ssm_state_scale for m in mixers])
-                    if first.ssm_state_quantized
-                    else zero_table
-                ),
-            ),
             src_slots=src_slots,
             dst_slots=dst_slots,
-            plan_ring_start=torch.zeros(max_num_reqs, dtype=torch.int32, device=device),
-            plan_flush_count=torch.full(
-                (max_num_reqs,), -1, dtype=torch.int32, device=device
-            ),
-            active_request_indices=torch.full(
-                (max_num_reqs,), -1, dtype=torch.int32, device=device
-            ),
+            plan_ring_start=plan.ring_start,
+            plan_flush_count=plan.replay_prefix_len,
+            active_request_indices=plan.active_request_indices,
             max_num_reqs=max_num_reqs,
             mamba_block_size=first_spec.block_size,
             logical_window=int(first.replayssm_buffer_len),
+            # Every ReplaySSM layer's state ends with three rings and the ring
+            # trackers; the first ring is [slots, heads, R, dim].
             ring_buffer_len=first.kv_cache[-4].size(2),
             materialize_prefixes=materialize_prefixes,
+            materialize=materialize,
         )
 
-    def _materialize(self, num_reqs: int) -> None:
-        """Publish all canonical prefix snapshots in one kernel launch."""
-        first = self.mixers[0]
-        mamba_config = first.mamba_config
-        if not first.use_flashinfer_replayssm:
-            replayssm_materialize(
-                *self.materialize_tables[:9],
-                self.src_slots,
-                self.dst_slots,
-                self.plan_ring_start,
-                self.plan_flush_count,
-                self.active_request_indices,
-                num_reqs=num_reqs,
-                state_dtype=first.kv_cache[1].dtype,
-                input_dtype=first.kv_cache[-4].dtype,
-                matrixA_dtype=first.A.dtype,
-                num_heads=first.kv_cache[1].size(1),
-                dim=first.kv_cache[1].size(2),
-                dstate=first.kv_cache[1].size(3),
-                heads_per_group=(
-                    first.kv_cache[1].size(1) // first.kv_cache[-3].size(1)
-                ),
-                ring_buffer_len=self.ring_buffer_len,
-            )
-            return
-        rand_seed = None
-        philox_rounds = 0
-        if mamba_config.enable_stochastic_rounding:
-            rand_seed = torch.randint(
-                0, 2**32, (1,), device=self.src_slots.device, dtype=torch.int64
-            )
-            philox_rounds = mamba_config.stochastic_rounding_philox_rounds or 10
-        _load_replayssm_materialize()(
-            *self.materialize_tables,
-            self.src_slots,
-            self.dst_slots,
-            self.plan_ring_start,
-            self.plan_flush_count,
-            self.active_request_indices,
-            state_dtype=first.kv_cache[1].dtype,
-            input_dtype=first.kv_cache[-4].dtype,
-            matrixA_dtype=first.A.dtype,
-            dim=first.kv_cache[1].size(2),
-            dstate=first.kv_cache[1].size(3),
-            num_heads=first.kv_cache[1].size(1),
-            heads_per_group=(first.kv_cache[1].size(1) // first.kv_cache[-3].size(1)),
-            max_window=self.logical_window,
-            ring_buffer_len=self.ring_buffer_len,
-            pad_slot_id=NULL_BLOCK_ID,
-            rand_seed=rand_seed,
-            philox_rounds=philox_rounds,
-        )
+    def prefilling_rows(
+        self, attn_metadata: Mapping[str, object], num_reqs: int
+    ) -> torch.Tensor | None:
+        """CPU bool mask of the rows whose forward rewrote the canonical state,
+        or None if `attn_metadata` has no metadata for these layers."""
+        layer = self.mixers[0]
+        metadata = attn_metadata.get(layer.prefix)
+        if metadata is None:
+            return None
+        return layer.replayssm_prefilling_rows(metadata, num_reqs)
 
     def reset_new_slots(
         self,
@@ -706,7 +573,7 @@ class ReplaySSMModelContext:
             MAX_NUM_REQS=self.max_num_reqs,
             BLOCK_SIZE=triton.next_power_of_2(self.max_num_reqs),
         )
-        self._materialize(num_reqs)
+        self.materialize(num_reqs)
 
 
 def _cuda_i64_ptrs(tensors: list[torch.Tensor]) -> torch.Tensor:
@@ -723,17 +590,3 @@ def _cuda_i64_slot_strides(tensors: list[torch.Tensor]) -> torch.Tensor:
         dtype=torch.int64,
         device=tensors[0].device,
     )
-
-
-@cache
-def _load_replayssm_materialize() -> Callable[..., None]:
-    try:
-        from flashinfer.mamba.replayssm_materialize import (
-            replayssm_materialize,
-        )
-    except ImportError as e:
-        raise ImportError(
-            "FlashInfer ReplaySSM prefix caching requires "
-            "flashinfer.mamba.replayssm_materialize"
-        ) from e
-    return replayssm_materialize

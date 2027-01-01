@@ -448,13 +448,12 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             sorted_ids = None
             num_tokens_post_pad = None
         else:
-            max_num_tokens_padded = topk_ids.numel() + kernel_num_experts * (
-                block_size - 1
-            )
+            # Only non-empty local experts are padded to a block boundary.
+            max_num_tokens_padded = topk_ids.numel() + min(
+                topk_ids.numel(), num_experts
+            ) * (block_size - 1)
             if pad_sorted_ids:
                 max_num_tokens_padded = round_up(max_num_tokens_padded, block_size)
-            if topk_ids.numel() < kernel_num_experts:
-                max_num_tokens_padded = topk_ids.numel() * block_size
             sorted_ids = torch.empty(
                 (max_loras * max_num_tokens_padded,),
                 dtype=torch.int32,
@@ -565,8 +564,6 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         expert_map: torch.Tensor | None,
-        w1: torch.Tensor,
-        w2: torch.Tensor,
         num_tokens: int,
         top_k_num: int,
         max_loras: int,
@@ -623,12 +620,15 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         else:
             get_config = functools.partial(
                 try_get_optimal_moe_lora_config,
-                w1_shape=w1.shape,
-                w2_shape=w2.shape,
+                num_experts=lora_a_stacked[0].shape[1],
+                hidden_size=x.shape[-1],
+                moe_intermediate_size=lora_b_stacked[0].shape[-2],
                 rank=max_lora_rank,
                 top_k=top_k,
                 dtype=config_dtype,
                 M=num_tokens,
+                num_slices=num_slices,
+                max_loras=max_loras,
             )
             shrink_config = get_config(op_type="fused_moe_lora_w13_shrink")
             expand_config = get_config(op_type="fused_moe_lora_w13_expand")
@@ -704,8 +704,6 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         num_tokens_post_padded_lora: torch.Tensor | None,
         token_lora_mapping: torch.Tensor | None,
         num_tokens: int,
-        w1: torch.Tensor,
-        w2: torch.Tensor,
         top_k_num: int,
         max_loras: int,
         adapter_enabled: torch.Tensor,
@@ -754,12 +752,14 @@ class PunicaWrapperGPU(PunicaWrapperBase):
         else:
             get_config = functools.partial(
                 try_get_optimal_moe_lora_config,
-                w1_shape=w1.shape,
-                w2_shape=w2.shape,
+                num_experts=lora_a_stacked[0].shape[1],
+                hidden_size=y.shape[-1],
+                moe_intermediate_size=lora_a_stacked[0].shape[-1],
                 rank=max_lora_rank,
                 top_k=top_k,
                 dtype=config_dtype,
                 M=num_tokens,
+                max_loras=max_loras,
             )
             shrink_config = get_config(op_type="fused_moe_lora_w2_shrink")
             expand_config = get_config(op_type="fused_moe_lora_w2_expand")

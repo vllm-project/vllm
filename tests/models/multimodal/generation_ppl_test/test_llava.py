@@ -9,7 +9,7 @@ from .ppl_utils import vqa_ppl_test
 
 MODELS = [
     (
-        GenerateModelInfo("llava-hf/llava-1.5-7b-hf", hf_ppl=8.54703426361084),
+        GenerateModelInfo("llava-hf/llava-1.5-7b-hf", hf_ppl=6.858606815338135),
         None,
         False,
     ),

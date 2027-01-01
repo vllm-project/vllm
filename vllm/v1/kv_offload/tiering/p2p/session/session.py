@@ -89,18 +89,20 @@ class SessionPollResult(NamedTuple):
 class SessionCloseResult(NamedTuple):
     """Result of tearing down a P2PSession.
 
-    `failed_jobs`/`failed_stores` are the in-flight jobs (client loads /
-    server stores) the manager must mark failed. `failed_req_ids` is every
-    client-side kv_request_id whose lookup() must fail (in-flight loads plus
-    unresolved probes); `failed_serves` is the server-side lookup state the
-    dead peer can no longer resolve. `retained` maps each server transfer
-    that may still be writing to the store jobs it reads: they are not in
-    `failed_stores`, and stay pinned until the transport reports it stopped.
+    `failed_jobs`/`stores` are the server/client job outcomes the manager
+    must finish (`failed_jobs` are client load job_ids; `stores` preserves
+    each uncollected server `StoreResult` outcome and marks remaining
+    unheld store jobs failed). `failed_req_ids` is every client-side
+    kv_request_id whose lookup() must fail (in-flight loads plus unresolved
+    probes); `failed_serves` is the server-side lookup state the dead peer
+    can no longer resolve. `retained` maps each server transfer that may
+    still be writing to the store jobs it reads: they are omitted from
+    `stores`, and stay pinned until the transport reports it stopped.
     """
 
     failed_jobs: list[int]  # client load job_ids
     failed_req_ids: list[str]  # client kv_request_ids (loads + probes)
-    failed_stores: list[int]  # server store job_ids
+    stores: list[StoreResult]  # server store outcomes
     failed_serves: list[ReqContext]  # server-side lookup ctxs needing release
     # transfer_id → store job_ids it still reads
     retained: dict[int, frozenset[int]]
@@ -131,6 +133,7 @@ class P2PSession:
         transport: DataTransport,
         local_block_len: int,
         local_hash_seed: str,
+        local_reference_hash: bytes,
         conn: ControlConnection | None = None,
     ) -> None:
         self.peer_id = peer_id
@@ -138,6 +141,7 @@ class P2PSession:
         self._transport = transport
         self._local_block_len = local_block_len
         self._local_hash_seed = local_hash_seed
+        self._local_reference_hash = local_reference_hash
         self._conn: ControlConnection | None = None
 
         self._send_ready = False  # True after the peer acked our ConnectMsg
@@ -208,8 +212,15 @@ class P2PSession:
             self._pending_registration is not None
             or self._client.has_active_loads
             or self._client.has_pending_results
+            or self._server.has_pending_fetches
+            or self._server.has_pending_results
             or self._server.has_inflight_transfers
         )
+
+    @property
+    def inflight_transfer_ids(self) -> tuple[int, ...]:
+        """Snapshot of outbound server transfer IDs currently in flight."""
+        return self._server.inflight_transfer_ids
 
     @property
     def death_reason(self) -> str:
@@ -320,6 +331,10 @@ class P2PSession:
         """
         self._client.flush_pending_lookups(send_ready=self._send_ready)
 
+    def take_resolved_lookups(self) -> list[str]:
+        """Drain kv_request_ids whose outbound probes just resolved."""
+        return self._client.take_resolved_lookups()
+
     def serve_external_requests(self, parent: ParentManager) -> None:
         """Resolve inbound peer lookups against the tiering manager.
 
@@ -377,11 +392,11 @@ class P2PSession:
                 self.peer_id,
                 envs.VLLM_P2P_HANDSHAKE_TIMEOUT_S,
             )
-            self._mark_dead("handshake timed out")
+            self._disconnect("handshake timed out")
 
         loads = self._client.collect_results()
         stores = self._server.collect_results()
-        self._server.drain_pending_aborts()
+        stores.extend(self._server.drain_pending_aborts())
         self._escalate_peer_fault()
         self._escalate_abort_ack_timeout()
 
@@ -418,7 +433,7 @@ class P2PSession:
             now-dead peer. The manager fails these so the consumer's lookup()
             falls back to local prefill instead of deferring forever on an
             answer that can never arrive.
-        failed_stores: server store job_ids to fail.
+        stores: server store job outcomes (`StoreResult`) to finish.
         failed_serves: synthetic lookup ctxs still owing
             `parent.on_request_finished` (the manager flushes these on
             its next `serve_external_requests`).
@@ -434,7 +449,7 @@ class P2PSession:
             self._pending_registration = None
 
         client_result = self._client.close()
-        failed_stores, failed_serves, retained = self._server.close()
+        stores, failed_serves, retained = self._server.close()
 
         if self._conn is not None:
             with contextlib.suppress(Exception):
@@ -445,7 +460,7 @@ class P2PSession:
         return SessionCloseResult(
             failed_jobs=client_result.failed_jobs,
             failed_req_ids=client_result.failed_req_ids,
-            failed_stores=failed_stores,
+            stores=stores,
             failed_serves=failed_serves,
             retained=retained,
         )
@@ -616,6 +631,7 @@ class P2PSession:
                 msg[TransferDoneMsg.KV_REQUEST_ID],
                 msg[TransferDoneMsg.SUCCESS],
                 msg[TransferDoneMsg.ROUND_SEQ],
+                msg.get(TransferDoneMsg.SUCCESSFUL_PREFIX_LEN, 0),
             )
         elif msg_type == AbortAckMsg.TYPE:
             AbortAckMsg.validate(msg)
@@ -653,8 +669,8 @@ class P2PSession:
 
     def _on_connect(self, msg: dict) -> None:
         # Validation failures here mean an incompatible or malicious peer.
-        # Mark the connection dead so the manager reaps the session;
-        # don't call add_remote_peer or send connect_ack.
+        # Disconnect so the manager reaps the session and the peer learns at
+        # once; don't call add_remote_peer or send connect_ack.
         if self._send_ready or self._pending_registration is not None:
             # Either the handshake completed (we hold the peer's ack) or a
             # registration for this peer is already in flight. A second
@@ -677,12 +693,42 @@ class P2PSession:
                     f"config fingerprint mismatch from {self.peer_id}: "
                     f"remote={remote_fp!r}, local={local_fp!r}"
                 )
+            # Before the seed: with other algorithms the seeds can differ too,
+            # and the seed error names only PYTHONHASHSEED.
+            remote_hash = msg.get(ConnectMsg.REFERENCE_HASH)
+            if remote_hash is not None and remote_hash != self._local_reference_hash:
+                raise ValueError(
+                    f"hash algorithm mismatch from {self.peer_id}: reference "
+                    f"block hash remote={remote_hash.hex()}, "
+                    f"local={self._local_reference_hash.hex()}. Set the same "
+                    "--prefix-caching-hash-algo on all P2P peers."
+                )
             if msg[ConnectMsg.HASH_SEED] != self._local_hash_seed:
                 raise ValueError(
                     f"hash seed mismatch from {self.peer_id}: "
                     f"remote={msg[ConnectMsg.HASH_SEED]!r}, "
                     f"local={self._local_hash_seed!r}. Ensure PYTHONHASHSEED "
                     "(if set) matches on all P2P peers."
+                )
+            # Values the transport requires peers to agree on. A key the
+            # peer omits is assumed to run its absent_default.
+            remote_compat = msg.get(ConnectMsg.TRANSPORT_COMPAT, {})
+            for key, field in self._transport.connect_compat_fields.items():
+                remote_value = remote_compat.get(key, field.absent_default)
+                if remote_value != field.value:
+                    raise ValueError(
+                        f"connect compatibility mismatch from "
+                        f"{self.peer_id}: {key}: remote={remote_value!r}, "
+                        f"local={field.value!r}. Configure the same value "
+                        "on all P2P peers, or remove the key everywhere."
+                    )
+            if remote_hash is None:
+                logger.warning(
+                    "P2PSession %s: peer does not advertise a reference block "
+                    "hash, so its hash algorithm cannot be verified. If lookups "
+                    "between the two peers never hit or loads time out, check "
+                    "that --prefix-caching-hash-algo is the same on both.",
+                    self.peer_id,
                 )
             registration = self._transport.add_remote_peer_async(
                 self.peer_id,
@@ -693,7 +739,7 @@ class P2PSession:
             )
         except ValueError as exc:
             logger.error("P2PSession %s: rejecting peer connect: %s", self.peer_id, exc)
-            self._mark_dead(f"rejected peer connect: {exc}")
+            self._disconnect(f"rejected peer connect: {exc}")
             return
 
         # ConnectAckMsg is deferred to _poll_registration once the
@@ -755,18 +801,24 @@ class P2PSession:
     def _send_connect(self) -> None:
         """Send our ConnectMsg announcing local NIXL metadata."""
         assert self._conn is not None
-        self._conn.send(
-            {
-                TYPE_KEY: ConnectMsg.TYPE,
-                ConnectMsg.PEER_ID: self._local_id,
-                ConnectMsg.AGENT_METADATA: self._transport.get_agent_metadata(),
-                ConnectMsg.BASE_ADDR: self._transport.base_addr,
-                ConnectMsg.NUM_BLOCKS: self._transport.num_blocks,
-                ConnectMsg.BLOCK_LEN: self._transport.block_len,
-                ConnectMsg.CONFIG_FINGERPRINT: self._transport.config_fingerprint,
-                ConnectMsg.HASH_SEED: self._local_hash_seed,
-            }
-        )
+        connect_msg = {
+            TYPE_KEY: ConnectMsg.TYPE,
+            ConnectMsg.PEER_ID: self._local_id,
+            ConnectMsg.AGENT_METADATA: self._transport.get_agent_metadata(),
+            ConnectMsg.BASE_ADDR: self._transport.base_addr,
+            ConnectMsg.NUM_BLOCKS: self._transport.num_blocks,
+            ConnectMsg.BLOCK_LEN: self._transport.block_len,
+            ConnectMsg.CONFIG_FINGERPRINT: self._transport.config_fingerprint,
+            ConnectMsg.HASH_SEED: self._local_hash_seed,
+            ConnectMsg.REFERENCE_HASH: self._local_reference_hash,
+        }
+        compat = {
+            key: field.value
+            for key, field in self._transport.connect_compat_fields.items()
+        }
+        if compat:
+            connect_msg[ConnectMsg.TRANSPORT_COMPAT] = compat
+        self._conn.send(connect_msg)
 
     def _send(self, msg: dict) -> None:
         if self._conn is None or not self._send_ready:

@@ -19,6 +19,7 @@ from vllm.model_executor.kernels.linear import (
     _POSSIBLE_KERNELS,
     _POSSIBLE_NVFP4_KERNELS,
     AiterInt8LinearKernel,
+    ChannelWiseTorchFp8LinearKernel,
     CPUInt8LinearKernel,
     CutlassFp8BlockLinearKernel,
     Fp8BlockLinearKernel,
@@ -27,6 +28,8 @@ from vllm.model_executor.kernels.linear import (
     HummingFp8LinearKernel,
     Int8LinearKernel,
     Int8LinearLayerConfig,
+    PerTensorTorchFp8LinearKernel,
+    RowWiseTorchFp8LinearKernel,
     TritonInt8LinearKernel,
     XPUFp8BlockLinearKernel,
     XPUFp8W8A16BlockLinearKernel,
@@ -41,7 +44,9 @@ from vllm.model_executor.kernels.linear import (
 from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
+    kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
+    kFp8StaticChannelSym,
     kFp8StaticTensorSym,
 )
 from vllm.platforms import PlatformEnum, current_platform
@@ -318,17 +323,18 @@ def test_aiter_int8_per_tensor_weight_selection_and_loading(
     ids=["fbgemm", "modelopt", "online_reload"],
 )
 @pytest.mark.parametrize(
-    "target_kernel_name",
+    ("target_kernel_name", "k_in"),
     [
-        "AiterHipbMMPerTokenFp8LinearKernel",
-        "AiterPreshuffledPerTokenFp8LinearKernel",
-        "AiterPerTokenFp8LinearKernel",
+        pytest.param("AiterHipbMMPerTokenFp8LinearKernel", 128, id="hipb_mm"),
+        pytest.param("AiterHipbMMPerTokenFp8LinearKernel", 144, id="hipb_mm-k144"),
+        pytest.param("AiterPreshuffledPerTokenFp8LinearKernel", 128, id="preshuffled"),
+        pytest.param("AiterPerTokenFp8LinearKernel", 128, id="per_token"),
     ],
-    ids=["hipb_mm", "preshuffled", "per_token"],
 )
 def test_fbgemm_and_modelopt_fp8_select_aiter_ptpc_kernels_and_canonicalize_scales(
     scheme_kind: str,
     target_kernel_name: str,
+    k_in: int,
     default_vllm_config,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -364,7 +370,7 @@ def test_fbgemm_and_modelopt_fp8_select_aiter_ptpc_kernels_and_canonicalize_scal
     target_kernel = getattr(aiter_mod, target_kernel_name)
     is_hipb_mm = target_kernel is aiter_mod.AiterHipbMMPerTokenFp8LinearKernel
     device = torch.device("cuda")
-    n_out, k_in = 128, 128
+    n_out = 128
 
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_LINEAR", "1")
@@ -474,13 +480,14 @@ def test_fbgemm_and_modelopt_fp8_select_aiter_ptpc_kernels_and_canonicalize_scal
             atol=0,
         )
         if is_hipb_mm:
-            assert layer.weight.shape == (k_in, n_out)
+            assert layer.weight.shape == (k_in + (-k_in % 64), n_out)
             assert not layer.weight.is_contiguous()
 
         seen_bs_shapes: list[tuple[int, ...]] = []
 
         def _make_fake_gemm(n_dim: int):
             def _gemm(a, b, _as, bs, _bias, dt):
+                assert b.shape[1 - n_dim] == a.shape[1] == k_in
                 seen_bs_shapes.append(tuple(bs.shape))
                 return torch.zeros(
                     (a.shape[0], b.shape[n_dim]), dtype=dt, device=a.device
@@ -794,6 +801,45 @@ def test_xpu_fp8_fallback_to_w8a8(platform_mock, xpu_platform_mock, monkeypatch,
                 weight_shape=(128, 128),
             )
             assert type(kernel) is XPUFp8BlockLinearKernel
+
+
+@pytest.mark.skipif(
+    kFp8StaticTensorSym.dtype != torch.float8_e4m3fn,
+    reason="XPU FP8 linear kernels require float8_e4m3fn QuantKeys",
+)
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    ("act_key", "w_key", "expected"),
+    [
+        (kFp8DynamicTokenSym, kFp8StaticChannelSym, RowWiseTorchFp8LinearKernel),
+        (kFp8StaticTensorSym, kFp8StaticTensorSym, PerTensorTorchFp8LinearKernel),
+        (kFp8StaticTensorSym, kFp8StaticChannelSym, ChannelWiseTorchFp8LinearKernel),
+    ],
+)
+@patch("vllm.model_executor.kernels.linear.fp8.pytorch.current_platform")
+@patch("vllm.model_executor.kernels.linear.current_platform")
+def test_xpu_fp8_torch_backend_selection(
+    platform_mock, pytorch_platform_mock, out_dtype, act_key, w_key, expected
+):
+    """XPU with --linear-backend=torch uses fused RowWiseTorchFp8LinearKernel
+    for per-token x per-channel FP8 in both bf16 and fp16."""
+    for mock_p in (platform_mock, pytorch_platform_mock):
+        mock_p._enum = PlatformEnum.XPU
+        mock_p.is_xpu.return_value = True
+        mock_p.is_rocm.return_value = False
+        mock_p.is_cpu.return_value = False
+        mock_p.is_cuda_alike.return_value = False
+
+    config = VllmConfig(kernel_config=KernelConfig(linear_backend="torch"))
+    with set_current_vllm_config(config):
+        kernel = init_fp8_linear_kernel(
+            activation_quant_key=act_key,
+            weight_quant_key=w_key,
+            input_dtype=out_dtype,
+            out_dtype=out_dtype,
+            weight_shape=(128, 128),
+        )
+    assert type(kernel) is expected
 
 
 @pytest.mark.parametrize(

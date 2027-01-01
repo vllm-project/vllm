@@ -5,11 +5,13 @@
 import inspect
 import time
 import warnings
+from collections.abc import Collection
 from contextlib import contextmanager, nullcontext
 from typing import Any, assert_never
 
 import torch
 from torch import nn
+from torch.nn.parameter import UninitializedParameter
 
 import vllm.envs as envs
 from vllm.config import (
@@ -28,15 +30,17 @@ from vllm.model_executor.model_loader.reload import record_metadata_for_reloadin
 from vllm.model_executor.model_loader.weight_tying import maybe_retie_word_embeddings
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.models.interfaces import SupportsQuant
+from vllm.model_executor.parameter import SharedWeightParameter
 from vllm.model_executor.utils import (
     is_weights_pre_processed,
+    runtime_scratch_device,
     weights_already_processed,
 )
 from vllm.platforms import current_platform
 from vllm.preload.protocol import check_ipc_quant_support
-from vllm.preload.utils import is_draft_model_cacheable
+from vllm.preload.utils import apply_exported_model_attrs, is_draft_model_cacheable
 from vllm.tracing import instrument
-from vllm.utils.mem_utils import release_device_memory_under_pressure
+from vllm.utils.mem_utils import format_gib, release_device_memory_under_pressure
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import (
     set_default_torch_dtype,
@@ -54,7 +58,10 @@ def get_draft_load_config(vllm_config: VllmConfig) -> LoadConfig:
     ):
         return speculative_config.draft_load_config
     load_config = vllm_config.load_config
-    if load_config is not None and load_config.load_format != "ipc_cache":
+    if load_config is None or load_config.load_format not in (
+        "ipc_cache",
+        "model_share",
+    ):
         return load_config
     kwargs = (
         # Route the draft to the daemon's draft group.
@@ -64,7 +71,8 @@ def get_draft_load_config(vllm_config: VllmConfig) -> LoadConfig:
                 "is_draft": True,
             }
         }
-        if is_draft_model_cacheable(speculative_config)
+        if load_config.load_format == "ipc_cache"
+        and is_draft_model_cacheable(speculative_config)
         # No daemon draft group for this method; load from disk instead of
         # hitting the target daemon with a mismatching fingerprint.
         else {"load_format": "auto", "model_loader_extra_config": {}}
@@ -89,6 +97,7 @@ def initialize_model(
     from vllm.model_executor.models.expert_substitution import (
         as_expert_substitution_model,
     )
+    from vllm.model_executor.models.utils import build_target_embed_for_drafter
 
     model_class = as_expert_substitution_model(model_class, model_config)
 
@@ -97,11 +106,18 @@ def initialize_model(
 
     signatures = inspect.signature(model_class.__init__)
     all_params = [param.name for param in signatures.parameters.values()]
+    restore_device = (
+        resolve_load_device(vllm_config.load_config, vllm_config)
+        if torch.get_default_device().type == "meta"
+        else None
+    )
     if "vllm_config" in all_params and "prefix" in all_params:
         # new-style model class
         with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
             model = model_class(vllm_config=vllm_config, prefix=prefix)
-            record_metadata_for_reloading(model)
+            build_target_embed_for_drafter(model, vllm_config, prefix)
+            maybe_offload_embeddings(model, prefix)
+            record_metadata_for_reloading(model, restore_device=restore_device)
             return model
 
     msg = (
@@ -133,13 +149,83 @@ def initialize_model(
         kwargs["scheduler_config"] = vllm_config.scheduler_config
     with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
         model = model_class(**kwargs)
-        record_metadata_for_reloading(model)
+        maybe_offload_embeddings(model, prefix)
+        record_metadata_for_reloading(model, restore_device=restore_device)
 
     return model
 
 
+def maybe_offload_embeddings(model: nn.Module, prefix: str) -> None:
+    """Offload the input embeddings `cpu_offload_params` selects through UVA.
+
+    Models build their embeddings directly, so `make_layers` never routes them
+    through the offloader. Output heads are never offloaded; a selected table
+    a registered head also reads (tied embeddings) is offloaded with a warning.
+    """
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
+        VocabParallelEmbedding,
+    )
+    from vllm.model_executor.offloader import UVAOffloader, get_offloader
+
+    offloader = get_offloader()
+    # The non-UVA fallback only onloads inside the module's own forward, which
+    # a tied head bypasses.
+    if not (
+        isinstance(offloader, UVAOffloader)
+        and offloader.uva_offloading
+        and offloader.cpu_offload_params
+    ):
+        return
+
+    def is_head(name: str, module: nn.Module) -> bool:
+        return (
+            isinstance(module, ParallelLMHead) or name.rpartition(".")[2] == "lm_head"
+        )
+
+    # Keep aliases: some models assign `lm_head = embed_tokens`.
+    modules = list(model.named_modules(prefix=prefix, remove_duplicate=False))
+    head_params = {p for n, m in modules if is_head(n, m) for p in m.parameters()}
+    for name, module in modules:
+        if not isinstance(module, VocabParallelEmbedding) or is_head(name, module):
+            continue
+        params = [
+            p
+            for n, p in module.named_parameters()
+            if offloader.targets(f"{name}.{n}")
+            and p.device.type not in ("cpu", "meta")
+            and not getattr(p, "_vllm_is_uva_offloaded", False)
+        ]
+        if not params:
+            continue
+        size = sum(p.nbytes for p in params)
+        remaining = offloader.cpu_offload_max_bytes - offloader.cpu_offload_bytes
+        if size > remaining:
+            # A table can be several GiB: never overshoot the budget with it.
+            logger.warning(
+                "Not offloading %s (%s): %s left in the CPU offload budget.",
+                name,
+                format_gib(size),
+                format_gib(max(remaining, 0)),
+            )
+            continue
+        offloader.wrap_modules((m for m in [module]), prefix=name)
+        if any(
+            p in head_params and getattr(p, "_vllm_is_uva_offloaded", False)
+            for p in params
+        ):
+            logger.warning(
+                "Offloaded %s is shared with the output head, which now reads "
+                "it from CPU memory on every decode step.",
+                name,
+            )
+
+
 def process_weights_after_loading(
-    model: nn.Module, model_config: ModelConfig, target_device: torch.device
+    model: nn.Module,
+    model_config: ModelConfig,
+    target_device: torch.device,
+    skip: Collection[int] = (),
 ) -> None:
     """Post-process loaded weights into runtime format.
 
@@ -166,6 +252,8 @@ def process_weights_after_loading(
     ckpt_modules = model.__dict__.get("_ckpt_modules")
     for name, module in ckpt_modules.items() if ckpt_modules else model.named_modules():
         quant_method = getattr(module, "quant_method", None)
+        if id(module) in skip:  # a direct reload left its weights out whole
+            continue
         if isinstance(quant_method, QuantizeMethodBase):
             if (
                 is_weights_pre_processed()
@@ -437,42 +525,57 @@ def build_model_from_processed_weights(
     load_config: LoadConfig,
 ) -> nn.Module:
     """Build a model on meta and install already post-processed weights."""
-    target_device, device_index = _load_device(load_config, vllm_config)
-    with set_default_torch_dtype(model_config.dtype):
-        with torch.device("meta"):
+    from vllm.model_executor.model_loader.reload.direct import (
+        direct_reload_enabled,
+        record_checkpoint_layout,
+    )
+
+    resolved_device = resolve_load_device(load_config, vllm_config)
+    with set_default_torch_dtype(model_config.dtype), weights_already_processed():
+        with torch.device("meta"), runtime_scratch_device(resolved_device):
             model = initialize_model(
                 vllm_config=vllm_config,
                 model_config=model_config,
                 prefix=prefix,
             )
         check_ipc_quant_support(model)
+        # Shared WeightVault VMM mappings (`ipc_cache`) must not be mutated in
+        # place; peer-copied models (`model_share`) own their storages.
+        if load_config.load_format != "ipc_cache":
+            with set_current_vllm_config(vllm_config):
+                if direct_reload_enabled():
+                    record_checkpoint_layout(model, from_meta=True)
         _register_processed_tensors(model, tensors, manifest, aliases)
         # Flags that load_weights would have set (e.g. EAGLE ownership of
         # embed_tokens / lm_head); the source ran it, this process did not.
-        for name, value in attrs.items():
-            setattr(model, name, value)
-        with weights_already_processed():
-            process_weights_after_loading(model, model_config, target_device)
-        _materialize_remaining_meta_tensors(
-            model, torch.device(target_device.type, device_index)
-        )
+        apply_exported_model_attrs(model, attrs)
+        process_weights_after_loading(model, model_config, resolved_device)
+        _materialize_remaining_meta_tensors(model, resolved_device)
     return model.eval()
 
 
-def _load_device(
+def resolve_load_device(
     load_config: LoadConfig, vllm_config: VllmConfig
-) -> tuple[torch.device, int]:
-    device_config = vllm_config.device_config
+) -> torch.device:
     load_device = (
-        device_config.device if load_config.device is None else load_config.device
+        vllm_config.device_config.device
+        if load_config.device is None
+        else load_config.device
     )
     target_device = torch.device(load_device)
-    device_index = (
-        target_device.index
-        if target_device.index is not None
-        else torch.accelerator.current_device_index()
-    )
-    return target_device, device_index
+    if target_device.type == "cpu":
+        return torch.device("cpu")
+    if target_device.index is not None:
+        return target_device
+    return torch.device(target_device.type, torch.accelerator.current_device_index())
+
+
+def _copy_meta_param_attrs(old_param: nn.Parameter, new_param: nn.Parameter) -> None:
+    if not isinstance(
+        old_param, (UninitializedParameter, SharedWeightParameter)
+    ) and not getattr(old_param, "requantization_source", False):
+        new_param.__class__ = old_param.__class__
+        new_param.__dict__ = old_param.__dict__.copy()
 
 
 def _register_processed_tensors(
@@ -493,18 +596,24 @@ def _register_processed_tensors(
         module = modules.get(module_name)
         if module is None:
             raise RuntimeError(f"Cached tensor {name} has no matching module")
-        module._parameters.pop(leaf, None)
-        module._buffers.pop(leaf, None)
+        persistent = leaf not in module._non_persistent_buffers_set
+        old_param = module._parameters.pop(leaf, None)
+        old_buffer = module._buffers.pop(leaf, None)
         if is_param:
-            obj: torch.Tensor = (
-                tensor
-                if isinstance(tensor, nn.Parameter)
-                else nn.Parameter(tensor, requires_grad=False)
-            )
+            if isinstance(tensor, nn.Parameter):
+                obj: torch.Tensor = tensor
+                if old_param is not None and not hasattr(obj, "_ckpt"):
+                    _copy_meta_param_attrs(old_param, obj)
+            else:
+                obj = nn.Parameter(tensor, requires_grad=False)
+                if old_param is not None:
+                    _copy_meta_param_attrs(old_param, obj)
             module.register_parameter(leaf, obj)
         else:
             obj = tensor
-            module.register_buffer(leaf, obj)
+            if (ckpt := getattr(old_buffer, "_ckpt", None)) is not None:
+                obj._ckpt = ckpt
+            module.register_buffer(leaf, obj, persistent=persistent)
         registered[name] = obj
 
     for name, tensor in tensors.items():
@@ -532,9 +641,14 @@ def _materialize_remaining_meta_tensors(model: nn.Module, device: torch.device) 
                     module_name,
                     leaf,
                 )
-                module._parameters[leaf] = nn.Parameter(
+                new_param = nn.Parameter(
                     torch.empty_like(param, device=device), requires_grad=False
                 )
+                _copy_meta_param_attrs(param, new_param)
+                module._parameters[leaf] = new_param
         for leaf, buffer in list(module._buffers.items()):
             if buffer is not None and buffer.device.type == "meta":
-                module._buffers[leaf] = torch.empty_like(buffer, device=device)
+                new_buffer = torch.empty_like(buffer, device=device)
+                if (ckpt := getattr(buffer, "_ckpt", None)) is not None:
+                    new_buffer._ckpt = ckpt
+                module._buffers[leaf] = new_buffer

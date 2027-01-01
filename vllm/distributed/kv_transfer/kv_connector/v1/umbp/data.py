@@ -87,10 +87,10 @@ def tp_replicated_group_ids(
     return frozenset(
         group_id
         for group_id in config.prefix_cacheable_group_ids
-        if (group := config.kv_cache_groups[group_id]).distinct_specs
+        if (specs := config.global_kv_cache_groups[group_id].kv_cache_specs)
         and all(
             isinstance(spec, AttentionSpec) and spec.max_tp_shards == 1
-            for spec in group.distinct_specs
+            for spec in specs.values()
         )
     )
 
@@ -158,7 +158,7 @@ class RankTopology:
         # (initialize_model_parallel).
         rank = getattr(parallel, "rank", 0)
         tp_rank = rank % tp_size
-        dcp_size = getattr(parallel, "decode_context_parallel_size", 1)
+        dcp_size = getattr(parallel, "max_dcp_size", 1)
         return cls(
             tp_rank=tp_rank,
             tp_size=tp_size,
@@ -286,7 +286,7 @@ class UMBPNamespace:
             "tp": parallel_config.tensor_parallel_size,
             "pp": parallel_config.pipeline_parallel_size,
             "pcp": getattr(parallel_config, "prefill_context_parallel_size", 1),
-            "dcp": getattr(parallel_config, "decode_context_parallel_size", 1),
+            "dcp": getattr(parallel_config, "max_dcp_size", 1),
             "layout_version": 2,
         }
         if speculative is not None:
