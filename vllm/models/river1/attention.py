@@ -10,7 +10,7 @@ import torch
 from torch import nn
 
 from vllm.config import VllmConfig
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import divide, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -18,35 +18,11 @@ from vllm.model_executor.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
-from vllm.models.inkling.nvidia.sconv_swa_attn import PagedConvState
+from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.models.inkling.nvidia.sconv_swa_attn import _K, InklingConvState
 from vllm.transformers_utils.configs.river1 import River1Config
 
 from .layers import River1GatedNorm, River1ShortConv
-
-KV_STREAM = 0
-
-
-class River1RotaryEmbedding(RotaryEmbedding):
-    """Partial RoPE over adjacent channel pairs, with angles computed in fp64:
-    fp32 ones are off by up to 0.03 rad near the 1M-token context limit."""
-
-    def __init__(self, config: River1Config, max_position: int) -> None:
-        super().__init__(
-            head_size=config.head_dim,
-            rotary_dim=config.rotary_dim,
-            max_position_embeddings=max_position,
-            base=config.rope_theta,
-            is_neox_style=False,
-            dtype=torch.float32,
-        )
-
-    def _compute_cos_sin_cache(self) -> torch.Tensor:
-        exponents = torch.arange(0, self.rotary_dim, 2, dtype=torch.float64)
-        inv_freq = self.base ** (-exponents / self.rotary_dim)
-        positions = torch.arange(self.max_position_embeddings, dtype=torch.float64)
-        angles = torch.outer(positions, inv_freq)
-        return torch.cat((angles.cos(), angles.sin()), dim=-1).float()
 
 
 def ssmax_scale(positions: torch.Tensor) -> torch.Tensor:
@@ -60,8 +36,7 @@ class River1Attention(nn.Module):
         self,
         vllm_config: VllmConfig,
         layer_idx: int,
-        conv_state: PagedConvState,
-        rotary_emb: River1RotaryEmbedding,
+        conv_state: InklingConvState,
         prefix: str,
     ) -> None:
         super().__init__()
@@ -77,12 +52,7 @@ class River1Attention(nn.Module):
             self.head_dim = config.head_dim
             num_heads, num_kv_heads = config.num_attention_heads, config.local_kv_heads
         tp_size = get_tensor_model_parallel_world_size()
-        if num_kv_heads % tp_size:
-            raise ValueError(
-                f"River-1 needs a tensor parallel size that divides its "
-                f"{num_kv_heads} KV heads, got {tp_size}"
-            )
-        self.num_kv_heads = num_kv_heads // tp_size
+        self.num_kv_heads = divide(num_kv_heads, tp_size)
         self.xsa_eps = config.exclusive_self_attention_eps
 
         def column_linear(name: str, input_size: int, size: int):
@@ -109,15 +79,13 @@ class River1Attention(nn.Module):
                 return_bias=False,
                 prefix=f"{prefix}.w_c",
             )
-            self.sconv_c = River1ShortConv(
-                latent_dim, kernel_size, conv_state, KV_STREAM
-            )
+            self.sconv_c = River1ShortConv(latent_dim, kernel_size, conv_state, _K)
             self.w_k = column_linear("w_k", latent_dim, kv_size)
             self.w_v = column_linear("w_v", latent_dim, kv_size)
         else:
             self.w_k = column_linear("w_k", hidden_size, kv_size)
             self.sconv_k = River1ShortConv(
-                kv_size // tp_size, kernel_size, conv_state, KV_STREAM
+                kv_size // tp_size, kernel_size, conv_state, _K
             )
             self.w_v = column_linear("w_v", hidden_size, kv_size)
         self.attn_gate = column_linear("attn_gate", hidden_size, num_heads)
@@ -130,7 +98,17 @@ class River1Attention(nn.Module):
             prefix=f"{prefix}.w_o",
         )
         self.qk_norm = RMSNorm(self.head_dim, eps=config.qk_norm_eps, has_weight=False)
-        self.rotary_emb = None if self.is_global else rotary_emb
+        if not self.is_global:
+            self.rotary_emb = get_rope(
+                self.head_dim,
+                max_position=config.max_position_embeddings,
+                is_neox_style=False,
+                rope_parameters={
+                    "rope_theta": config.rope_theta,
+                    "rope_dim": config.rotary_dim,
+                },
+                dtype=torch.float32,
+            )
         self.attn = Attention(
             num_heads // tp_size,
             self.head_dim,
@@ -150,11 +128,12 @@ class River1Attention(nn.Module):
             k, v = self.w_k(latent), self.w_v(latent)
         else:
             k, v = self.sconv_k(self.w_k(x), positions), self.w_v(x)
-        q, k = (self.qk_norm(t.view(-1, self.head_dim)).view_as(t) for t in (q, k))
-        if self.rotary_emb is not None:
-            q, k = self.rotary_emb(positions, q, k)
-        else:
+        q = self.qk_norm(q.view(-1, self.head_dim)).view_as(q)
+        k = self.qk_norm(k.view(-1, self.head_dim)).view_as(k)
+        if self.is_global:
             q = (q.float() * ssmax_scale(positions)[:, None]).to(q.dtype)
+        else:
+            q, k = self.rotary_emb(positions, q, k)
         y = self.attn(q, k, v)
         return self.w_o(self._exclude_self(y, v, self.attn_gate(x)))
 

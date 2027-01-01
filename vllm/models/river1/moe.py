@@ -91,22 +91,24 @@ class River1MoE(nn.Module):
         self.router_bias = nn.Parameter(
             torch.empty(config.num_experts, dtype=torch.float32), requires_grad=False
         )
-
-        def latent_linear(name: str, input_size: int, output_size: int):
-            return ReplicatedLinear(
-                input_size,
-                output_size,
-                bias=False,
-                quant_config=quant_config,
-                return_bias=False,
-                prefix=f"{prefix}.{name}",
-            )
-
         # Registered before `experts`, whose runner loads only expert weights.
-        sizes = (config.hidden_size, config.latent_dim)
-        self.w_latent_down = latent_linear("w_latent_down", *sizes)
+        self.w_latent_down = ReplicatedLinear(
+            config.hidden_size,
+            config.latent_dim,
+            bias=False,
+            quant_config=quant_config,
+            return_bias=False,
+            prefix=f"{prefix}.w_latent_down",
+        )
         self.latent_norm = RMSNorm(config.latent_dim, eps=config.layer_norm_eps)
-        self.w_latent_up = latent_linear("w_latent_up", *reversed(sizes))
+        self.w_latent_up = ReplicatedLinear(
+            config.latent_dim,
+            config.hidden_size,
+            bias=False,
+            quant_config=quant_config,
+            return_bias=False,
+            prefix=f"{prefix}.w_latent_up",
+        )
         self.experts = FusedMoEFactory(
             num_experts=config.num_experts,
             top_k=config.num_experts_per_token,

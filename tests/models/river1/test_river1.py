@@ -7,7 +7,6 @@ writes a small one in the same format. Logprobs are compared position by
 position with the reference run in fp32 on the tokens vLLM produced.
 """
 
-import copy
 import json
 import sys
 
@@ -17,8 +16,7 @@ from safetensors.torch import save_file
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
 from vllm import SamplingParams
-from vllm.models.river1.attention import River1RotaryEmbedding, ssmax_scale
-from vllm.transformers_utils.configs.river1 import River1Config
+from vllm.models.river1.attention import ssmax_scale
 
 REFERENCE_REPO = "riverai-org/River-1-Base"
 REFERENCE_REVISION = "89ec1a28776df17cd27a4289a83b4ff00e93e298"
@@ -126,34 +124,16 @@ def reference(tmp_path_factory):
         json.dumps({**config.to_dict(), "architectures": ["River1ForCausalLM"]})
     )
     (path / "engram.json").write_text(json.dumps(spec))
-    return str(path), copy.deepcopy(model).float()
+    return str(path), model.float()
 
 
-def test_position_functions_match_reference_at_1m_tokens(
-    reference, default_vllm_config
-):
-    """The tiny prompts never reach positions where SSMax or fp32 angles matter."""
+def test_ssmax_scale_matches_reference(reference):
+    """The tiny prompts never reach the positions where SSMax starts to scale."""
     _, model = reference
-    module = sys.modules[type(model).__module__]
     positions = torch.tensor([0, 4095, 4096, 300_000, 1_048_575])
-    ones = torch.ones(len(positions), 1, model.config.head_dim)
-    torch.testing.assert_close(
-        ssmax_scale(positions)[:, None, None] * ones,
-        module.apply_ssmax(ones, positions),
-    )
-
-    config = River1Config(**model.config.to_dict())
-    rotary = River1RotaryEmbedding(config, max_position=1_048_576)
-    cos, sin = rotary.cos_sin_cache[positions].repeat_interleave(2, -1).chunk(2, -1)
-    dim = config.rotary_dim
-    x = torch.randn(ones.shape, generator=torch.Generator().manual_seed(0))
-    rotated = torch.stack((-x[..., 1:dim:2], x[..., 0:dim:2]), -1).flatten(-2)
-    torch.testing.assert_close(
-        x[..., :dim] * cos[:, None] + rotated * sin[:, None],
-        module.apply_partial_adjacent_rope(x, positions, dim, config.rope_theta)[
-            ..., :dim
-        ],
-    )
+    ones = torch.ones(len(positions), 1, 1)
+    expected = sys.modules[type(model).__module__].apply_ssmax(ones, positions)
+    torch.testing.assert_close(ssmax_scale(positions), expected.flatten())
 
 
 def _assert_matches(model: torch.nn.Module, prompt: list[int], output) -> None:

@@ -30,16 +30,13 @@ _NGRAM_LAYER_FIELDS = {
 }
 # Fields of models whose tables an Engram pool can split (`peer_group_size`).
 _PEER_GROUP_FIELDS = {"engram_layer_ids", "ple_layer_ids"}
-# Fields of models that store their tables in Qwen4Exp's PLE embeddings.
-_PLE_TABLE_FIELDS = {"ple_layer_ids", "engram_layers"}
 
 
 def is_ple_engram_model(model_config: "ModelConfig | None") -> bool:
-    """Whether the model stores its n-gram layers in Qwen4Exp PLE tables."""
-    return (
-        model_config is not None
-        and _NGRAM_LAYER_FIELDS.get(model_config.architecture) in _PLE_TABLE_FIELDS
-    )
+    """Whether the model stores its n-gram layers in Qwen4 PLE tables."""
+    return model_config is not None and _NGRAM_LAYER_FIELDS.get(
+        model_config.architecture
+    ) in ("ple_layer_ids", "engram_layers")
 
 
 def model_has_engram_layers(model_config: "ModelConfig | None") -> bool:

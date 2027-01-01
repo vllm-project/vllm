@@ -5,7 +5,7 @@ import torch
 from vllm.utils.torch_utils import direct_register_custom_op
 
 
-def hc_prenorm_gemm(
+def _hc_prenorm_gemm_outputs(
     x: torch.Tensor,
     fn: torch.Tensor,
     *,
@@ -603,7 +603,7 @@ def mhc_pre_tilelang(
         num_tokens, hidden_size, dtype=torch.bfloat16, device=residual.device
     )
 
-    gemm_out_mul, gemm_out_sqrsum = hc_prenorm_gemm(
+    gemm_out_mul, gemm_out_sqrsum = _hc_prenorm_gemm_outputs(
         residual_flat.view(num_tokens, hc_mult * hidden_size),
         fn,
         hidden_size=hidden_size,
@@ -737,7 +737,7 @@ def mhc_pre_broadcast_tilelang(
         num_tokens, hidden_size, dtype=torch.bfloat16, device=residual.device
     )
 
-    gemm_out_mul, gemm_out_sqrsum = hc_prenorm_gemm(
+    gemm_out_mul, gemm_out_sqrsum = _hc_prenorm_gemm_outputs(
         residual_flat,
         fn_broadcast,
         hidden_size=hidden_size,
@@ -940,7 +940,7 @@ def _mhc_fused_post_pre_tilelang_impl(
             residual.shape[-2],
             residual.shape[-1],
         )
-        gemm_out_mul, gemm_out_sqrsum = hc_prenorm_gemm(
+        gemm_out_mul, gemm_out_sqrsum = _hc_prenorm_gemm_outputs(
             residual_cur.view(num_tokens, hc_mult * hidden_size),
             fn,
             hidden_size=hidden_size,

@@ -22,8 +22,9 @@ from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
 )
 from vllm.models.deepseek_v41.common.engram import (
     Engram,
-    engram_gated_update,
+    _fused_engram_post_wkv_kernel,
 )
+from vllm.triton_utils import triton
 
 logger = init_logger(__name__)
 
@@ -108,15 +109,42 @@ class EngramPrefetch:
         out, done = self._buffers[engram]
         torch.cuda.current_stream().wait_event(done)
 
-        num_tokens, hc_mult, _ = hidden_states.shape
+        # Engram.forward launches the post kernel inline after its own WKV,
+        # with no wrapper to call, so this repeats that launch (without
+        # sequence parallelism) on the WKV output.
+        num_tokens, hc_mult, dim = hidden_states.shape
         assert hash_ids.shape[0] == num_tokens and hc_mult == engram.hc_mult
         assert token_mask is None or token_mask.shape == (num_tokens,)
-        return engram_gated_update(
+        kv = out[:num_tokens]
+        output = torch.empty_like(hidden_states)
+        block_size = triton.next_power_of_2(dim)
+        _fused_engram_post_wkv_kernel[(num_tokens * hc_mult,)](
             hidden_states,
-            out[:num_tokens],
+            kv,
             engram.q_weight,
             engram.k_weight,
+            token_mask if token_mask is not None else hidden_states,
+            output,
+            num_tokens,
+            hidden_states.stride(0),
+            hidden_states.stride(1),
+            hidden_states.stride(2),
+            kv.stride(0),
+            kv.stride(1),
+            engram.q_weight.stride(0),
+            engram.q_weight.stride(1),
+            engram.k_weight.stride(0),
+            engram.k_weight.stride(1),
+            token_mask.stride(0) if token_mask is not None else 0,
+            output.stride(0),
+            output.stride(1),
+            output.stride(2),
             engram.eps,
             engram.clamp_value,
-            token_mask,
+            DIM=dim,
+            HC_MULT=hc_mult,
+            BLOCK_SIZE=block_size,
+            HAS_MASK=token_mask is not None,
+            num_warps=8 if block_size >= 2048 else 4,
         )
+        return output

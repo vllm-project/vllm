@@ -10,11 +10,11 @@ GEMM and the post block are shared with it.
 import torch
 from torch import nn
 
-from vllm.model_executor.kernels.mhc.tilelang import hc_prenorm_gemm
+from vllm.model_executor.kernels.mhc.tilelang import _hc_prenorm_gemm_outputs
 from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
-from vllm.model_executor.layers.mhc import HAS_TILELANG_MHC, MHCPostOp
+from vllm.model_executor.layers.mhc import MHCPostOp
 from vllm.transformers_utils.configs.river1 import River1Config
-from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.triton_utils import tl, triton
 
 
 def normalized_projection(
@@ -22,23 +22,11 @@ def normalized_projection(
 ) -> torch.Tensor:
     """`[T, rows]` fp32 projection of the flattened streams over their RMS."""
     _, streams, hidden_size = x.shape
-    flat = x.flatten(1)
-    if HAS_TILELANG_MHC:
-        split_out, split_sqrsum = hc_prenorm_gemm(
-            flat, weight, hidden_size=hidden_size, hc_mult=streams
-        )
-        out, mean_square = split_out.sum(0), split_sqrsum.sum(0) / flat.shape[1]
-    else:
-        flat = flat.float()
-        out, mean_square = flat @ weight.t(), flat.square().mean(-1)
-    return out * torch.rsqrt(mean_square + eps)[:, None]
-
-
-def collapse_streams(x: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:
-    """`[T, hidden]` mix of the `[T, streams, hidden]` residual streams."""
-    if HAS_TRITON:
-        return hc_collapse_triton(x, pre)
-    return (x.float() * pre[:, :, None]).sum(1).to(x.dtype)
+    split_out, split_sqrsum = _hc_prenorm_gemm_outputs(
+        x.flatten(1), weight, hidden_size=hidden_size, hc_mult=streams
+    )
+    mean_square = split_sqrsum.sum(0) / (streams * hidden_size)
+    return split_out.sum(0) * torch.rsqrt(mean_square + eps)[:, None]
 
 
 @triton.jit
@@ -82,6 +70,10 @@ def _mix_gates_kernel(
     tl.store(comb_ptr + token * N * N + cell, comb)
 
 
+def _fp32_param(*shape: int) -> nn.Parameter:
+    return nn.Parameter(torch.empty(shape, dtype=torch.float32), requires_grad=False)
+
+
 class River1HyperConnection(nn.Module):
     """Reads one sublayer's input from the residual streams and writes its
     output back."""
@@ -93,65 +85,36 @@ class River1HyperConnection(nn.Module):
         self.eps = config.mhc_eps
         self.post_softcap = config.mhc_post_softcap
         self.sinkhorn_iters = config.mhc_sinkhorn_iters
-        for name, shape in {
-            "projection": (n * (n + 2), n * config.hidden_size),
-            "scale": (3,),
-            "pre_bias": (n,),
-            "post_bias": (n,),
-            "residual_bias": (n, n),
-        }.items():
-            param = nn.Parameter(
-                torch.empty(shape, dtype=torch.float32), requires_grad=False
-            )
-            self.register_parameter(name, param)
+        self.projection = _fp32_param(n * (n + 2), n * config.hidden_size)
+        self.scale = _fp32_param(3)
+        self.pre_bias = _fp32_param(n)
+        self.post_bias = _fp32_param(n)
+        self.residual_bias = _fp32_param(n, n)
         self.post = MHCPostOp()
 
     def pre(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return the sublayer input and the `post` gates `[T, n, 1]` / `[T, n, n]`."""
+        num_tokens, n = x.shape[0], self.streams
         mixes = normalized_projection(x, self.projection, self.norm_eps)
-        pre, post, comb = (self._gates if HAS_TRITON else self._gates_torch)(mixes)
-        return collapse_streams(x, pre), post[:, :, None], comb
-
-    def _gates(
-        self, mixes: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        num_tokens, n = mixes.shape[0], self.streams
-        pre, post = mixes.new_empty(2, num_tokens, n).unbind()
+        pre = mixes.new_empty(num_tokens, n)
+        post = mixes.new_empty(num_tokens, n, 1)
         comb = mixes.new_empty(num_tokens, n, n)
-        if num_tokens:
-            _mix_gates_kernel[(num_tokens,)](
-                mixes.contiguous(),
-                self.scale,
-                self.pre_bias,
-                self.post_bias,
-                self.residual_bias,
-                pre,
-                post,
-                comb,
-                self.post_softcap,
-                self.eps,
-                N=n,
-                SINKHORN_ITERS=self.sinkhorn_iters,
-                num_warps=1,
-            )
-        return pre, post, comb
-
-    def _gates_torch(
-        self, mixes: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Reference for `_mix_gates_kernel`."""
-        n = self.streams
-        pre, post, comb = mixes.split([n, n, n * n], dim=-1)
-        pre = torch.softmax(pre * self.scale[0] + self.pre_bias, dim=-1)
-        post = post * self.scale[1] + self.post_bias
-        post = post * torch.rsqrt((post / self.post_softcap).square() + 1.0)
-        comb = comb.reshape(-1, n, n) * self.scale[2] + self.residual_bias
-        comb = torch.softmax(comb, dim=-1) + self.eps
-        comb = comb / (comb.sum(1, keepdim=True) + self.eps)
-        for _ in range(self.sinkhorn_iters - 1):
-            comb = comb / (comb.sum(2, keepdim=True) + self.eps)
-            comb = comb / (comb.sum(1, keepdim=True) + self.eps)
-        return pre, 2.0 * torch.sigmoid(post), comb
+        _mix_gates_kernel[(num_tokens,)](
+            mixes,
+            self.scale,
+            self.pre_bias,
+            self.post_bias,
+            self.residual_bias,
+            pre,
+            post,
+            comb,
+            self.post_softcap,
+            self.eps,
+            N=n,
+            SINKHORN_ITERS=self.sinkhorn_iters,
+            num_warps=1,
+        )
+        return hc_collapse_triton(x, pre), post, comb
 
 
 class River1StreamReadout(nn.Module):
@@ -161,17 +124,11 @@ class River1StreamReadout(nn.Module):
         super().__init__()
         n = config.mhc_streams
         self.norm_eps = config.layer_norm_eps
-        for name, shape in {
-            "projection": (n, n * config.hidden_size),
-            "scale": (1,),
-            "bias": (n,),
-        }.items():
-            param = nn.Parameter(
-                torch.empty(shape, dtype=torch.float32), requires_grad=False
-            )
-            self.register_parameter(name, param)
+        self.projection = _fp32_param(n, n * config.hidden_size)
+        self.scale = _fp32_param(1)
+        self.bias = _fp32_param(n)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         logits = normalized_projection(x, self.projection, self.norm_eps)
         pre = torch.softmax(logits * self.scale + self.bias, dim=-1)
-        return collapse_streams(x, pre)
+        return hc_collapse_triton(x, pre)

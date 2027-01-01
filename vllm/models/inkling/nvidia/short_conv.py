@@ -28,10 +28,11 @@ from torch import nn
 from torch.nn.parameter import Parameter
 
 from vllm.distributed import get_tensor_model_parallel_rank
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.utils import set_weight_attrs
 
 from .ops import fused_sconv
-from .sconv_swa_attn import PagedConvState
+from .sconv_swa_attn import InklingConvState, InklingSconvMetadata
 
 
 class InklingShortConv(nn.Module):
@@ -39,7 +40,7 @@ class InklingShortConv(nn.Module):
         self,
         dim: int,
         kernel_size: int,
-        owner: PagedConvState,
+        owner: InklingConvState,
         stream_idx: int,
         use_residual: bool = True,
     ) -> None:
@@ -63,9 +64,17 @@ class InklingShortConv(nn.Module):
 
     def forward(self, x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         # x: (num_tokens, dim); positions: (num_tokens,) absolute positions.
-        m = self.owner.get_metadata()
+        attn_metadata = get_forward_context().attn_metadata
+        if not isinstance(attn_metadata, dict):
+            # Memory-profiling / no metadata: identity (residual).
+            return x
+        m = attn_metadata.get(self.owner.prefix)
         if m is None:
-            # Memory profiling, before the cache is bound: identity.
+            return x
+        assert isinstance(m, InklingSconvMetadata)
+        cache = self.owner.kv_cache
+        if cache.numel() == 0:
+            # Cache not yet bound (profiling before KV alloc): identity.
             return x
 
         off_s, ws = self.owner.stream_ranges[self.stream_idx]
@@ -82,7 +91,7 @@ class InklingShortConv(nn.Module):
         return fused_sconv(
             x,
             weight,
-            self.owner.kv_cache,
+            cache,
             positions,
             m.block_table,
             m.seq_idx,
