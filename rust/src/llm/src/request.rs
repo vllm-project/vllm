@@ -102,11 +102,17 @@ impl GeneratePrompt {
 /// Prompt embeddings for a request, one row per prompt position.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PromptEmbeds {
-    /// Floating-point tensor of shape `[num_tokens, hidden_size]`, including
-    /// rows that `is_token_ids` replaces with a token lookup. Accepts float32,
-    /// float16 or bfloat16 and is converted to the model dtype on submission.
+    /// Dense `[num_tokens, hidden_size]` tensor. Rows where `lookup.is_token_ids`
+    /// is true are ignored in favor of token lookups. Accepts float32, float16
+    /// or bfloat16 and is converted to the model dtype on submission.
     tensor: WireTensor,
-    lookup: Option<(Vec<u32>, Vec<bool>)>,
+    lookup: Option<TokenLookup>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct TokenLookup {
+    token_ids: Vec<u32>,
+    is_token_ids: Vec<bool>,
 }
 
 impl PromptEmbeds {
@@ -120,12 +126,18 @@ impl PromptEmbeds {
         token_ids: Vec<u32>,
         is_token_ids: Vec<bool>,
     ) -> vllm_engine_core_client::Result<Self> {
-        Self::new(tensor, Some((token_ids, is_token_ids)))
+        Self::new(
+            tensor,
+            Some(TokenLookup {
+                token_ids,
+                is_token_ids,
+            }),
+        )
     }
 
     fn new(
         tensor: WireTensor,
-        mut lookup: Option<(Vec<u32>, Vec<bool>)>,
+        mut lookup: Option<TokenLookup>,
     ) -> vllm_engine_core_client::Result<Self> {
         let [rows, width] = tensor.shape[..] else {
             return Err(invalid_prompt_embeds("expected a rank-2 tensor"));
@@ -142,14 +154,21 @@ impl PromptEmbeds {
             ));
         }
         tensor.validate_inline().map_err(invalid_prompt_embeds)?;
-        if let Some((ids, mask)) = &mut lookup {
-            if ids.len() != rows || mask.len() != rows || !mask.contains(&false) {
+        if let Some(TokenLookup {
+            token_ids,
+            is_token_ids,
+        }) = &mut lookup
+        {
+            if token_ids.len() != rows
+                || is_token_ids.len() != rows
+                || !is_token_ids.contains(&false)
+            {
                 return Err(invalid_prompt_embeds(
                     "token IDs and mask must have one entry per row, with at least one embedding row",
                 ));
             }
-            for (id, &lookup) in ids.iter_mut().zip(mask.iter()) {
-                if !lookup {
+            for (id, &is_token) in token_ids.iter_mut().zip(is_token_ids.iter()) {
+                if !is_token {
                     *id = 0;
                 }
             }
@@ -162,7 +181,7 @@ impl PromptEmbeds {
     }
 
     pub fn token_ids(&self) -> Option<&[u32]> {
-        self.lookup.as_ref().map(|(ids, _)| ids.as_slice())
+        self.lookup.as_ref().map(|lookup| lookup.token_ids.as_slice())
     }
 }
 
@@ -289,10 +308,16 @@ impl GenerateRequest {
                 }
                 let num_tokens = embeds.num_tokens();
                 let (ids, mask, decode_suffix) = match embeds.lookup {
-                    Some((ids, mask)) => {
-                        let start = mask.iter().rposition(|&lookup| !lookup).map_or(0, |i| i + 1);
-                        let decode_suffix = Arc::from(&ids[start..]);
-                        (Some(ids.into()), Some(mask), decode_suffix)
+                    Some(TokenLookup {
+                        token_ids,
+                        is_token_ids,
+                    }) => {
+                        let start = is_token_ids
+                            .iter()
+                            .rposition(|&is_token| !is_token)
+                            .map_or(0, |i| i + 1);
+                        let decode_suffix = Arc::from(&token_ids[start..]);
+                        (Some(token_ids.into()), Some(is_token_ids), decode_suffix)
                     }
                     None => (None, None, Arc::default()),
                 };
