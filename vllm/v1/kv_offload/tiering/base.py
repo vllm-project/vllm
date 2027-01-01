@@ -307,6 +307,10 @@ class SecondaryTierManager(ABC):
     ParentManager fan-out. Keep per-thread assumptions out of tier state.
     """
 
+    # Subclasses inherit their parent's backpressure defaults. With no
+    # profile, the detector looks up defaults by the configured tier name.
+    backpressure_profile: ClassVar[str | None] = None
+
     medium: ClassVar[Medium | None] = None
     # Cache tier reported for hits served from this tier. Derived from
     # ``medium`` unless a subclass sets it; ``None`` medium means unknown.
