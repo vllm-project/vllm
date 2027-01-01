@@ -123,13 +123,13 @@ redistributed to retained experts. For example:
 ```
 
 Both paths store only `R` MLPs and add novice output once, on TP rank 0 before
-scaling and reduction. Novice calculation uses dense weights in the vectors'
-dtype even when no novices are selected, with temporary memory proportional
-to `num_tokens * (E - R)`.
+scaling and reduction.
 
 * **Decomposed execution** changes novice selections into zero-weight routes
   to retained expert 0. The backend still receives `top_k` slots per token,
-  so those selections can schedule redundant expert GEMMs.
+  so those selections can schedule redundant expert GEMMs. Novice calculation
+  uses dense weights in the vectors' dtype even when no novices are selected,
+  with temporary memory proportional to `num_tokens * (E - R)`.
 * **Monolithic execution** routes over all `E` experts but executes only
   `[0, R)`, capturing selected IDs through the existing `routing_sink` to
   reconstruct novice weights. Novice selections require no expert GEMMs or
