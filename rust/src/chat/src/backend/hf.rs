@@ -597,6 +597,7 @@ mod tests {
                     let prompt = match prepared.prompt {
                         Prompt::Text(text) => text,
                         Prompt::TokenIds(ids) => test_tokenizer().decode(&ids, false).unwrap(),
+                        Prompt::Embeddings(_) => panic!("test renderer produced embeddings"),
                     };
                     prompt.lines().find(|line| line.starts_with("Reasoning:")).unwrap().to_string()
                 }

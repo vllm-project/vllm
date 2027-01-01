@@ -283,9 +283,17 @@ impl ChatRequestProcessor {
             let rendered = renderer.render(&request)?;
             // Taken before media placeholders are expanded, like Python.
             let prompt_text = prompt_text_tokenizer
-                .map(|tokenizer| match &rendered.prompt {
-                    Prompt::Text(text) => Ok(text.clone()),
-                    Prompt::TokenIds(token_ids) => tokenizer.decode(token_ids, false),
+                .map(|tokenizer| -> Result<_> {
+                    match &rendered.prompt {
+                        Prompt::Text(text) => Ok(text.clone()),
+                        Prompt::TokenIds(token_ids) => Ok(tokenizer.decode(token_ids, false)?),
+                        Prompt::Embeddings(_) => Err(Error::Text(
+                            vllm_llm::Error::Unsupported {
+                                field: "prompt_embeds",
+                            }
+                            .into(),
+                        )),
+                    }
                 })
                 .transpose()?;
             Ok::<_, Error>((rendered, prompt_text, request))

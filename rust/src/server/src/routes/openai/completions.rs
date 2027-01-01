@@ -479,12 +479,13 @@ async fn completion_chunk_stream(
     while let Some(next) = stream.next().await {
         match next {
             Ok(DecodedTextEvent::Start {
+                prompt_token_count,
                 prompt_token_ids,
                 prompt_logprobs,
                 ..
             }) => {
                 debug!("completion stream started");
-                continuous_usage.set_prompt_tokens(prompt_token_ids.len());
+                continuous_usage.set_prompt_tokens(prompt_token_count);
                 if let Some(prompt) = echo.as_ref() {
                     // Like Python, the echoed prompt carries its own logprobs, and
                     // generated tokens continue from the offsets they report.
@@ -935,6 +936,7 @@ mod tests {
         let make_stream = |spec_decode_metrics| {
             stream::iter(vec![
                 Ok(DecodedTextEvent::Start {
+                    prompt_token_count: 1,
                     prompt_token_ids: vec![1].into(),
                     prompt_cache_usage: Default::default(),
                     prompt_logprobs: None,
@@ -1030,6 +1032,7 @@ mod tests {
     async fn completion_chunk_stream_maps_streaming_logprobs() {
         let mut outputs = vec![
             Ok(DecodedTextEvent::Start {
+                prompt_token_count: 5,
                 prompt_token_ids: vec![1, 2, 3, 4, 5].into(),
                 prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
@@ -1231,6 +1234,7 @@ mod tests {
         for (deltas, expected_offsets) in cases {
             let last = deltas.len() - 1;
             let events = std::iter::once(Ok(DecodedTextEvent::Start {
+                prompt_token_count: 1,
                 prompt_token_ids: vec![9].into(),
                 prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
@@ -1287,6 +1291,7 @@ mod tests {
     async fn completion_stream_puts_kv_transfer_params_on_finish_chunk_only() {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
+                prompt_token_count: 2,
                 prompt_token_ids: vec![1, 2].into(),
                 prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
@@ -1359,6 +1364,7 @@ mod tests {
     async fn completion_stream_serializes_requested_token_ids_on_every_choice() {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
+                prompt_token_count: 2,
                 prompt_token_ids: vec![1, 2].into(),
                 prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
@@ -1432,6 +1438,7 @@ mod tests {
     async fn collect_completion_hides_internal_prompt_only_token() {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
+                prompt_token_count: 2,
                 prompt_token_ids: vec![1, 2].into(),
                 prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
@@ -1500,6 +1507,7 @@ mod tests {
     async fn collect_completion_maps_prompt_logprobs_for_single_token_prompt() {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
+                prompt_token_count: 1,
                 prompt_token_ids: vec![9707].into(),
                 prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
@@ -1564,6 +1572,7 @@ mod tests {
     async fn completion_chunk_stream_hides_internal_prompt_only_token() {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
+                prompt_token_count: 2,
                 prompt_token_ids: vec![1, 2].into(),
                 prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
@@ -1675,6 +1684,7 @@ mod tests {
     async fn completion_chunk_stream_maps_prompt_logprobs_for_single_token_prompt() {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
+                prompt_token_count: 1,
                 prompt_token_ids: vec![9707].into(),
                 prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
@@ -1772,6 +1782,7 @@ mod tests {
         let prompt_token_ids: Vec<u32> = prompt.bytes().map(u32::from).collect();
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
+                prompt_token_count: prompt_token_ids.len(),
                 prompt_token_ids: prompt_token_ids.clone().into(),
                 prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
@@ -1824,6 +1835,7 @@ mod tests {
         let prompt_token_ids = [9, 1, 2, 3];
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
+                prompt_token_count: prompt_token_ids.len(),
                 prompt_token_ids: prompt_token_ids.into(),
                 prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
@@ -1883,6 +1895,7 @@ mod tests {
     async fn collect_completion_echo_return_token_ids_leaves_single_token_prompt_out_of_logprobs() {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
+                prompt_token_count: 1,
                 prompt_token_ids: vec![9707].into(),
                 prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
@@ -1940,6 +1953,7 @@ mod tests {
     async fn completion_chunk_stream_echo_return_token_ids_leaves_prompt_out_of_logprobs() {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
+                prompt_token_count: 2,
                 prompt_token_ids: vec![b'H'.into(), b'i'.into()].into(),
                 prompt_cache_usage: Default::default(),
                 prompt_logprobs: Some(DecodedPromptLogprobs {
@@ -2013,6 +2027,7 @@ mod tests {
     async fn collect_completion_echo_return_token_ids_keeps_prompt_scores_in_prompt_logprobs() {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
+                prompt_token_count: 2,
                 prompt_token_ids: vec![b'H'.into(), b'i'.into()].into(),
                 prompt_cache_usage: Default::default(),
                 prompt_logprobs: Some(DecodedPromptLogprobs {
@@ -2077,6 +2092,7 @@ mod tests {
     async fn collect_completion_prompt_only_return_token_ids_has_empty_logprobs() {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
+                prompt_token_count: 2,
                 prompt_token_ids: vec![1, 2].into(),
                 prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
@@ -2137,6 +2153,7 @@ mod tests {
     async fn collect_completion_rejects_echoed_generated_tokens_without_logprobs() {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
+                prompt_token_count: 2,
                 prompt_token_ids: vec![b'H'.into(), b'i'.into()].into(),
                 prompt_cache_usage: Default::default(),
                 prompt_logprobs: Some(DecodedPromptLogprobs {
@@ -2180,6 +2197,7 @@ mod tests {
     async fn completion_chunk_stream_ends_with_terminal_error_before_its_text() {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
+                prompt_token_count: 2,
                 prompt_token_ids: vec![1, 2].into(),
                 prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
@@ -2228,6 +2246,7 @@ mod tests {
     async fn completion_chunk_stream_maps_prompt_only_logprobs() {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
+                prompt_token_count: 2,
                 prompt_token_ids: vec![1, 2].into(),
                 prompt_cache_usage: Default::default(),
                 prompt_logprobs: Some(DecodedPromptLogprobs {

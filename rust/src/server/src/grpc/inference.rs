@@ -213,6 +213,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             .map_err(|error| log_text_error(&request_span, started_at, "collection", error))?;
         // Build the single aggregated response.
         let prompt_info = convert::to_prompt_info(
+            collected.usage.prompt_token_count,
             &collected.prompt_token_ids,
             collected.prompt_logprobs.as_ref(),
             collected.usage.prompt_cache_usage,
@@ -320,12 +321,14 @@ async fn generate_stream_responses(
         let response = match event {
             Err(error) => Err(log_text_error(&request_span, started_at, "stream", error)),
             Ok(DecodedTextEvent::Start {
+                prompt_token_count,
                 prompt_token_ids,
                 prompt_cache_usage,
                 prompt_logprobs,
                 ..
             }) => {
                 let prompt_info = convert::to_prompt_info(
+                    prompt_token_count,
                     &prompt_token_ids,
                     prompt_logprobs.as_ref(),
                     prompt_cache_usage,
