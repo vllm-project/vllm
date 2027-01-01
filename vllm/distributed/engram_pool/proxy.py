@@ -91,8 +91,8 @@ class Owner:
             message, fds, _, _ = socket.recv_fds(self.sock, 1 << 20, 4)
             if not message:
                 return
-            command, *args = json.loads(message)
             try:
+                command, *args = json.loads(message)
                 if command == "register":
                     args.append(fds)
                 result = ("ok", getattr(self, command)(*args))
