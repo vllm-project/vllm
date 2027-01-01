@@ -1171,3 +1171,73 @@ def test_eplb_map_num_unpadded_tokens(
 
     exp_load = torch.tensor(expected_load, dtype=torch.int32, device=DEVICE)
     torch.testing.assert_close(load, exp_load)
+
+
+@pytest.mark.parametrize("top_k", [1, 4, 8])
+def test_eplb_map_local_replica_count_none_is_unchanged(top_k):
+    """Passing no local replica counts must keep today's hash-over-all mapping."""
+    num_tokens, num_logical, R = 1024, 8, 4
+    l2p = torch.arange(num_logical * R, dtype=torch.int64, device=DEVICE).view(
+        num_logical, R
+    )
+    rc = torch.full((num_logical,), R, dtype=torch.int64, device=DEVICE)
+    rec = torch.tensor(False, dtype=torch.bool, device=DEVICE)
+    torch.manual_seed(0)
+    ids = torch.randint(
+        0, num_logical, (num_tokens, top_k), dtype=torch.int32, device=DEVICE
+    )
+
+    def run(**kwargs):
+        load = torch.zeros(num_logical * R, dtype=torch.int32, device=DEVICE)
+        return eplb_map_to_physical_and_record(
+            topk_ids=ids,
+            expert_load_view=load,
+            logical_to_physical_map=l2p,
+            logical_replica_count=rc,
+            record_enabled=rec,
+            **kwargs,
+        )
+
+    torch.testing.assert_close(run(), run(logical_local_replica_count=None))
+
+
+@pytest.mark.parametrize("top_k", [2, 8])
+def test_eplb_map_prefers_local_replicas(top_k):
+    """With local replica counts, experts with nearby replicas only map to the
+    leading (nearby) entries of their row, spread evenly across them; experts
+    without nearby replicas still hash over every replica."""
+    num_tokens, R = 8192, 4
+    # Expert 0: 2 of its 4 replicas are nearby. Expert 1: 1 nearby.
+    # Expert 2: none nearby. Expert 3: all 4 nearby.
+    local_counts = [2, 1, 0, 4]
+    num_logical = len(local_counts)
+    l2p = torch.arange(num_logical * R, dtype=torch.int64, device=DEVICE).view(
+        num_logical, R
+    )
+    rc = torch.full((num_logical,), R, dtype=torch.int64, device=DEVICE)
+    local = torch.tensor(local_counts, dtype=torch.int64, device=DEVICE)
+    load = torch.zeros(num_logical * R, dtype=torch.int32, device=DEVICE)
+    rec = torch.tensor(True, dtype=torch.bool, device=DEVICE)
+    torch.manual_seed(0)
+    ids = torch.randint(
+        0, num_logical, (num_tokens, top_k), dtype=torch.int32, device=DEVICE
+    )
+
+    out = eplb_map_to_physical_and_record(
+        topk_ids=ids,
+        expert_load_view=load,
+        logical_to_physical_map=l2p,
+        logical_replica_count=rc,
+        record_enabled=rec,
+        logical_local_replica_count=local,
+    )
+
+    for expert, n_local in enumerate(local_counts):
+        chosen = out[ids == expert] - expert * R  # replica slot in the row
+        allowed = n_local if n_local > 0 else R
+        assert int(chosen.min()) >= 0 and int(chosen.max()) < allowed
+        slot_load = load[expert * R : expert * R + allowed].float()
+        assert slot_load.min() > 0, f"expert {expert}: {slot_load.tolist()}"
+        max_mean = (slot_load.max() / slot_load.mean()).item()
+        assert max_mean < 1.15, f"expert {expert}: {slot_load.tolist()}"
+        assert int(load[expert * R + allowed : (expert + 1) * R].sum()) == 0
