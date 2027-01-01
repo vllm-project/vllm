@@ -2,12 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """FlashInfer autotune cache helpers."""
 
+import functools
+import hashlib
+import json
 import os
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import vllm.envs as envs
 from vllm.config import (
@@ -354,3 +357,200 @@ def write_flashinfer_autotune_cache(cache_path: Path, contents: bytes) -> None:
         with suppress(OSError):
             os.unlink(tmp_path)
         raise
+
+
+def shard_flashinfer_tuning_buckets(
+    tuning_buckets: Iterable[int],
+    rank: int,
+    world_size: int,
+) -> tuple[int, ...]:
+    """Stride-partition sorted tuning buckets across ranks (`[rank::world_size]`).
+
+    Striding keeps each bucket on the same rank across multi-pass dummy runs
+    (where deferred-finalize passes use a prefix of the full bucket list) and
+    balances large-M token load evenly across ranks. Overflow ranks receive
+    the smallest bucket so every rank passes a non-empty `tuning_buckets`.
+    """
+    unique_buckets = tuple(sorted(set(tuning_buckets)))
+    if world_size <= 1 or not unique_buckets:
+        return unique_buckets
+    return unique_buckets[rank::world_size] or (unique_buckets[0],)
+
+
+def _model_param_shape_digest(model: Any) -> str:
+    digest = hashlib.sha256()
+    has_tensors = False
+    for accessor in ("named_parameters", "named_buffers"):
+        fn = getattr(model, accessor, None)
+        if not callable(fn):
+            continue
+        for name, tensor in fn():
+            has_tensors = True
+            digest.update(
+                f"{accessor}:{name}:{tuple(tensor.shape)}:{tensor.dtype}\n".encode()
+            )
+    return digest.hexdigest() if has_tensors else ""
+
+
+def can_shard_flashinfer_autotune(
+    runner: "GPUModelRunner",
+    tune_group: "GroupCoordinator",
+) -> bool:
+    """True iff ranks in `tune_group` can safely shard legacy autotune buckets.
+
+    Requires FlashInfer >= 0.7.6 with rank-independent cache keys (checked via
+    `has_flashinfer_rank_independent_autotune()`) and identical hardware /
+    software identity and model tensor shapes across every rank in `tune_group`.
+    """
+    if tune_group.world_size <= 1:
+        return False
+    from vllm.utils.flashinfer import has_flashinfer_rank_independent_autotune
+
+    if not has_flashinfer_rank_independent_autotune():
+        return False
+
+    import torch
+
+    signature = (
+        _flashinfer_identity(),
+        _model_param_shape_digest(runner.get_model()),
+        _model_param_shape_digest(
+            runner.get_draft_model() if hasattr(runner, "get_draft_model") else None
+        ),
+    )
+    gathered: list[Any] = [None] * tune_group.world_size
+    torch.distributed.all_gather_object(gathered, signature, group=tune_group.cpu_group)
+    return all(sig == gathered[0] for sig in gathered)
+
+
+def merge_flashinfer_autotune_configs(
+    gathered: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """Deterministically merge per-rank FlashInfer autotune config dicts."""
+    metadata: Any = None
+    records: dict[str, Any] = {}
+    entries: dict[str, Any] = {}
+    for cfg in gathered:
+        if not isinstance(cfg, dict):
+            continue
+        if metadata is None and "_metadata" in cfg:
+            metadata = cfg["_metadata"]
+        cfg_records = cfg.get("_records")
+        if isinstance(cfg_records, dict):
+            for namespace, ns_records in cfg_records.items():
+                if isinstance(ns_records, dict):
+                    if not ns_records:
+                        continue
+                    merged_ns = records.setdefault(namespace, {})
+                    if isinstance(merged_ns, dict):
+                        for rk, rv in ns_records.items():
+                            merged_ns.setdefault(rk, rv)
+                else:
+                    records.setdefault(namespace, ns_records)
+        for key, value in cfg.items():
+            # FlashInfer reserves underscore-prefixed top-level keys (e.g.
+            # "_metadata", "_records", "_generation") for file-level metadata.
+            if key.startswith("_"):
+                continue
+            entries.setdefault(key, value)
+
+    merged: dict[str, Any] = {}
+    if metadata is not None:
+        merged["_metadata"] = metadata
+    if records:
+        merged["_records"] = {
+            ns: (
+                {k: ns_val[k] for k in sorted(ns_val)}
+                if isinstance(ns_val, dict)
+                else ns_val
+            )
+            for ns, ns_val in sorted(records.items())
+        }
+    for key in sorted(entries):
+        merged[key] = entries[key]
+    return merged
+
+
+@functools.cache
+def _get_solo_flashinfer_autotune_group(_pid: int) -> Any:
+    from datetime import timedelta
+
+    from torch.distributed import HashStore, PrefixStore
+
+    from vllm.distributed.utils import init_gloo_process_group
+
+    return init_gloo_process_group(
+        PrefixStore("flashinfer_autotune_solo", HashStore()),
+        group_rank=0,
+        group_size=1,
+        timeout=timedelta(seconds=60),
+    )
+
+
+def get_solo_flashinfer_autotune_group() -> Any:
+    """Return a cached rank-local size-1 Gloo ProcessGroup for sharded tuning.
+
+    Using a singleton Gloo group instead of `None` keeps FlashInfer's
+    group-mode per-tactic OOM handling (`autotuner.py:3786`, skipping only
+    the OOMing tactic rather than early-returning from the op) and
+    `cake_group_tuning()` parity without cross-rank sync or world-wide
+    `new_group()` collectives (safe under asymmetric PP stages). Keyed by
+    PID so forked child processes never reuse a parent's Gloo group.
+    """
+    return _get_solo_flashinfer_autotune_group(os.getpid())
+
+
+def merge_sharded_flashinfer_autotune_configs(
+    tuner: Any,
+    tune_group: "GroupCoordinator",
+) -> bool | None:
+    """Gather each rank's sharded autotune results and load the merged table.
+
+    Returns:
+        `True` if merged entries were loaded unanimously across `tune_group`,
+        `None` if no rank produced any entries (nothing to merge or retry), or
+        `False` if loading the merged table failed on at least one rank.
+
+    """
+    import torch
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        local_path = Path(tmp_dir) / "local.json"
+        tuner.save_configs(str(local_path))
+        try:
+            local_cfg = (
+                json.loads(local_path.read_text()) if local_path.is_file() else {}
+            )
+        except (OSError, ValueError):
+            local_cfg = {}
+
+        gathered: list[dict[str, Any]] = [{}] * tune_group.world_size
+        torch.distributed.all_gather_object(
+            gathered, local_cfg, group=tune_group.cpu_group
+        )
+        merged = merge_flashinfer_autotune_configs(gathered)
+        has_entries = any(not k.startswith("_") for k in merged) or bool(
+            merged.get("_records")
+        )
+        if not has_entries:
+            return None
+
+        merged_path = Path(tmp_dir) / "merged.json"
+        merged_path.write_text(json.dumps(merged, indent=2))
+        tuner.clear_cache()
+        loaded = bool(tuner.load_configs(str(merged_path)))
+        loaded_by_rank: list[bool | None] = [None] * tune_group.world_size
+        torch.distributed.all_gather_object(
+            loaded_by_rank, loaded, group=tune_group.cpu_group
+        )
+        if not all(loaded_by_rank):
+            logger.warning(
+                "Failed to load merged FlashInfer autotune configs across ranks."
+            )
+            tuner.clear_cache()
+            # FlashInfer's clear_cache() resets _dirty = False, but clear it
+            # explicitly so a failed merge never persists an empty file that
+            # would match _all_ranks_have_matching_cache on the next startup.
+            tuner._dirty = False
+            return False
+        return True
