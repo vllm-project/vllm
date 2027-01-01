@@ -604,9 +604,10 @@ class VllmConfig:
     """Shutdown grace period for in-flight requests. Shutdown will be delayed for
     up to this amount of time to allow already-running requests to complete. Any
     remaining requests fail with a retryable error once the timeout is reached.
-    The process can take several more seconds to exit, so set any external kill
-    timeout (such as Kubernetes `terminationGracePeriodSeconds`) at least 10
-    seconds higher.
+    Endpoint plugin drains run during the first `--endpoint-plugin-drain-timeout`
+    seconds of it (default half). The process can take several more seconds to
+    exit, so set any external kill timeout (such as Kubernetes
+    `terminationGracePeriodSeconds`) at least 10 seconds higher.
     """
 
     def compile_factors(self, include_version: bool = True) -> CompileFactors:

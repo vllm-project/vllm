@@ -146,6 +146,13 @@ class EngineClient(ABC):
         """
         ...
 
+    async def abort_all(self, error: Exception) -> None:  # noqa: B027
+        """Abort every unfinished request of this client. Each request raises
+        `error` once its pending output is read.
+
+        Clients that do not track their requests do nothing.
+        """
+
     @abstractmethod
     async def notify_kv_transfer_request_rejected(
         self,

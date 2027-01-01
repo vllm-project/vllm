@@ -1794,6 +1794,25 @@ async def test_streaming_input_collector_preserves_chunk_boundary():
     assert not collector.ready.is_set()
 
 
+@pytest.mark.asyncio
+async def test_streaming_input_collector_raises_error_after_held_outputs():
+    """A final output that follows an error, as in an abort at shutdown, must
+    not end the request in place of the error."""
+    collector = StreamingInputOutputCollector(
+        RequestOutputKind.DELTA, request_id="my-request-id-int"
+    )
+
+    collector.put(_make_boundary_output(0, "stop"))
+    collector.put(_make_boundary_output(1, None))
+    collector.put(ValueError("shutting down"))
+    collector.put(_make_boundary_output(2, "abort", finished=True))
+
+    assert (await collector.get()).outputs[0].token_ids == [0]
+    assert (await collector.get()).outputs[0].token_ids == [1]
+    with pytest.raises(ValueError, match="shutting down"):
+        await collector.get()
+
+
 def _make_streaming_input_request(
     request_id: str, prompt_token_ids: list[int], detokenize: bool = False
 ) -> EngineCoreRequest:

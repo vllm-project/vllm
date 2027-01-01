@@ -77,7 +77,10 @@ class _DrainingEngineClient:
     """Engine stand-in whose drain lasts until the test releases it."""
 
     def __init__(self):
-        self.vllm_config = SimpleNamespace(shutdown_timeout=30)
+        self.vllm_config = SimpleNamespace(
+            shutdown_timeout=30,
+            parallel_config=SimpleNamespace(_api_process_count=1),
+        )
         self.errored = False
         self.is_running = True
         self.should_keep_api_server_alive = False

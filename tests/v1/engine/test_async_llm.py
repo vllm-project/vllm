@@ -38,7 +38,12 @@ from vllm.profiler.wrapper import (
 )
 from vllm.sampling_params import RequestOutputKind
 from vllm.utils.torch_utils import set_default_torch_num_threads
+from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.engine.async_llm import AsyncLLM
+from vllm.v1.engine.output_processor import (
+    OutputProcessor,
+    RequestOutputCollector,
+)
 from vllm.v1.metrics.loggers import (
     AggregatedLoggingStatLogger,
     LoggingStatLogger,
@@ -168,6 +173,48 @@ def test_retryable_request_error_reaches_caller(
 
     with pytest.raises(RetryableRequestError):
         asyncio.run(run())
+
+
+def test_abort_all_raises_the_error_in_each_request(monkeypatch: pytest.MonkeyPatch):
+    """`abort_all` ends each unfinished request with the given error, not with
+    the final output of an abort, and aborts it in the engine."""
+    vllm_config = _mock_vllm_config()
+    vllm_config.profiler_config.should_profile_frontend = False
+    engine_core = _mock_async_llm_dependencies(monkeypatch)
+    engine_core.abort_requests_async = AsyncMock()
+    engine = AsyncLLM(vllm_config, MagicMock(), log_stats=False)
+    engine.output_processor = OutputProcessor(None, collect_stats=False)
+
+    async def run():
+        queues = {}
+        for request_id in ("a", "b"):
+            request = EngineCoreRequest(
+                request_id=f"{request_id}-internal",
+                external_req_id=request_id,
+                prompt_token_ids=[1],
+                mm_features=None,
+                sampling_params=SamplingParams(detokenize=False),
+                pooling_params=None,
+                arrival_time=0,
+                lora_request=None,
+                cache_salt=None,
+                data_parallel_rank=None,
+            )
+            queue = RequestOutputCollector(RequestOutputKind.DELTA, request_id)
+            engine.output_processor.add_request(request, None, queue=queue)
+            queues[request_id] = queue
+
+        await engine.abort_all(RetryableRequestError("shutting down"))
+
+        for queue in queues.values():
+            with pytest.raises(RetryableRequestError, match="shutting down"):
+                await queue.get()
+
+    asyncio.run(run())
+    assert not engine.output_processor.request_states
+    engine_core.abort_requests_async.assert_awaited_once_with(
+        ["a-internal", "b-internal"]
+    )
 
 
 def test_cuda_profiler_requests_reach_engine_core(monkeypatch: pytest.MonkeyPatch):

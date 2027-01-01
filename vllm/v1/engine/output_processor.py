@@ -145,6 +145,9 @@ class StreamingInputOutputCollector(RequestOutputCollector):
         self._backlog: deque[RequestOutput] = deque()
 
     def put(self, output: RequestOutput | PoolingRequestOutput | Exception) -> None:
+        if self.error is not None:
+            # The error ends the request behind the outputs already held.
+            return
         if not isinstance(output, Exception) and (
             self._backlog or _is_chunk_boundary(self.output)
         ):
