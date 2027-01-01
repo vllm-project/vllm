@@ -293,7 +293,6 @@ class BreakableCUDAGraphWrapper:
         self.runtime_mode = runtime_mode
         self.key_fn = key_fn
         self.compilation_config = vllm_config.compilation_config
-        self.graph_pool = current_platform.get_global_graph_pool()
         self.is_debugging_mode = logger.isEnabledFor(logging.DEBUG)
 
         self.entries: dict[Hashable, _BreakableEntry] = {}
@@ -388,7 +387,9 @@ class BreakableCUDAGraphWrapper:
         get_offloader().sync_prev_onload()
 
         with (
-            capture_pool(self.graph_pool, self.vllm_config) as pool,
+            capture_pool(
+                current_platform.get_global_graph_pool(), self.vllm_config
+            ) as pool,
             BreakableCUDAGraphCapture(pool=pool) as capture,
         ):
             output = self.runnable(*args, **kwargs)

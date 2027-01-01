@@ -43,9 +43,10 @@ from .warmup import warm_up
 def padded_decode_batch(
     key: GraphKey, input_buffers: InputBuffers, max_model_len: int
 ) -> InputBatch:
-    """A dummy uniform decode batch padded like a runtime step of `key`. Like
-    a capture, it takes worst-case sequence lengths, which bound host values
-    only, so its recorded build serves every step of the key."""
+    """A dummy decode batch, its tokens spread evenly over its requests, padded
+    like a runtime step of `key`. Like a capture, it takes worst-case sequence
+    lengths, which bound host values only, so its recorded build serves every
+    step of the key."""
     num_reqs, num_reqs_padded, num_tokens, num_tokens_padded = key
     input_batch = InputBatch.make_dummy(num_reqs, num_tokens, input_buffers)
     # The padded requests are empty.
@@ -96,12 +97,9 @@ class DeepseekV41MetadataGraphModelState(DeepseekV41ModelState):
         # and the event that ends it.
         self._staged_lookback: tuple[InputBatch, torch.cuda.Event] | None = None
 
-    def initialize_kv_cache(
-        self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
-    ) -> None:
-        super().initialize_kv_cache(kv_cache_config, block_tables)
-        # Memory profiling's recordings wrote the builders of its KV cache.
+    def release_inner_cudagraphs(self) -> None:
         self.graphs.release()
+        super().release_inner_cudagraphs()
 
     def _upload_replay_start(self, values: np.ndarray, num_reqs: int) -> torch.Tensor:
         # Decode steps upload only zeros; the capture's zeroing is the only

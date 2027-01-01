@@ -68,6 +68,8 @@ class GroupOffloadConfig(NamedTuple):
     requires_cow_source: bool = False
     # Blocks at the end of each stored chunk that must be readable by a hit.
     required_suffix_blocks: int = 0
+    # Tokens a sliding-window group attends back to; 0 for other groups.
+    sliding_window_reach: int = 0
     # Tokens before the end of a hit that it reads. A recurrent state is one.
     load_reach: int = 1
     # Whether that reach is before the end of the request instead (DFlash).
@@ -213,12 +215,14 @@ class SchedulerOffloadConfig(NamedTuple):
             manager_cls = kv_cache_group.manager_cls
             manager_params = kv_cache_group.manager_config.params
             required_suffix_blocks = 0
+            sliding_window_reach = 0
             if issubclass(manager_cls, SlidingWindowManager):
                 # A shorter hit can end in any chunk, one token early for
                 # logits or at another group's chunk boundary.
                 max_hit_shift = max(1, tokens_per_chunk - chunk_size_gcd)
+                sliding_window_reach = kv_cache_group.sliding_window_reach
                 required_suffix_blocks = cdiv(
-                    kv_cache_group.sliding_window_reach + max_hit_shift,
+                    sliding_window_reach + max_hit_shift,
                     tokens_per_block,
                 )
             kv_group_configs_list.append(
@@ -228,6 +232,7 @@ class SchedulerOffloadConfig(NamedTuple):
                     tokens_per_chunk=tokens_per_chunk,
                     hashes_per_chunk=tokens_per_chunk // spec.tokens_per_hash,
                     required_suffix_blocks=required_suffix_blocks,
+                    sliding_window_reach=sliding_window_reach,
                     load_reach=max(kv_cache_group.sliding_window_reach, 1),
                     reaches_from_request_end=issubclass(
                         manager_cls, DFlashSlidingWindowManager
@@ -352,16 +357,22 @@ class SchedulerOffloadConfig(NamedTuple):
 
 
 class _ChunkKeys(Sequence[OffloadKey]):
+    __slots__ = ("hashes", "group_idx_bytes", "stride", "indices", "built")
+
     def __init__(
         self,
         hashes: Sequence[bytes],
-        group_idx: int,
+        group_idx: int | bytes,
         stride: int,
         indices: range | None = None,
         built: dict[bytes, OffloadKey] | None = None,
     ):
         self.hashes = hashes
-        self.group_idx = group_idx
+        self.group_idx_bytes = (
+            group_idx
+            if isinstance(group_idx, bytes)
+            else group_idx.to_bytes(4, "big", signed=False)
+        )
         self.stride = stride
         self.indices = indices
         # Keys built so far, shared by every slice of the sequence. Keyed by
@@ -380,7 +391,7 @@ class _ChunkKeys(Sequence[OffloadKey]):
         block_hash = self.hashes[i]
         key = self.built.get(block_hash)
         if key is None:
-            key = make_offload_key(block_hash, self.group_idx)
+            key = OffloadKey(block_hash + self.group_idx_bytes)
             self.built[block_hash] = key
         return key
 
@@ -396,7 +407,7 @@ class _ChunkKeys(Sequence[OffloadKey]):
         index = self._range()[idx]
         if isinstance(index, range):
             return _ChunkKeys(
-                self.hashes, self.group_idx, self.stride, index, self.built
+                self.hashes, self.group_idx_bytes, self.stride, index, self.built
             )
         return self._key(index)
 
@@ -557,6 +568,9 @@ class RequestOffloadState:
     num_reported_hashes: int = 0
     last_reported_hash: BlockHash | None = None
     num_reported_boundary_keys: int = 0
+    # Monotonic insertion order in scheduler._req_status so same-step
+    # finalization preserves dict order without scanning all active requests.
+    order: int = 0
 
     def __post_init__(self) -> None:
         hashes = self.req.block_hashes
@@ -567,10 +581,13 @@ class RequestOffloadState:
             for group in self.config.kv_group_configs
         )
         params = self.req.kv_transfer_params
+        if not params:
+            self.load_tier_filter = TierFilter.ALL
+            return
         self.load_tier_filter = parse_load_tier_filter(params)
 
         # NOTE: This field is experimental and subject to change in the future.
-        raw = params.get("max_load_tokens") if params else None
+        raw = params.get("max_load_tokens")
         if type(raw) is int and raw >= 0:
             self.max_load_tokens = raw
             logger.debug(

@@ -109,6 +109,7 @@ def _run_engine_core_handshake(
             runner_type="generate",
             is_diffusion=False,
             supports_multimodal_inputs=False,
+            enable_prompt_embeds=False,
         ),
         cache_config=SimpleNamespace(
             enable_prefix_caching=False,
