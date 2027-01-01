@@ -234,7 +234,26 @@ class _Transfers:
 def test_unordered_load_starts_after_overlapping_stores(
     kind, store_trigger, async_scheduling, request
 ):
-    rng = random.Random(f"peer {kind} {store_trigger} {async_scheduling}")
+    # Every run checks that no load overlaps a pending store. Which seed makes a
+    # load start next to a store (and a store wait) depends on the scheduler's
+    # exact admission and preemption order, so try a few until one does.
+    for attempt in range(4):
+        seed = f"peer {kind} {store_trigger} {async_scheduling}"
+        num_waits, num_loads_next_to_a_store = _run_traffic(
+            seed if not attempt else f"{seed} #{attempt}",
+            kind,
+            store_trigger,
+            async_scheduling,
+            request,
+        )
+        if num_waits and num_loads_next_to_a_store:
+            return
+    pytest.fail("no run started a load next to a pending store")
+
+
+def _run_traffic(seed, kind, store_trigger, async_scheduling, request):
+    """One seeded run; returns (store waits, loads started next to a store)."""
+    rng = random.Random(seed)
     offload_idx = rng.randrange(2)
     scheduler = _create_scheduler(
         rng, kind, store_trigger, async_scheduling, offload_idx
@@ -274,7 +293,7 @@ def test_unordered_load_starts_after_overlapping_stores(
             break
     else:
         pytest.fail(f"{len(scheduler.requests)} requests are stuck")
-    assert num_waits and num_loads_next_to_a_store
+    return num_waits, num_loads_next_to_a_store
 
 
 def _update(
