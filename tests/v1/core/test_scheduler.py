@@ -2972,6 +2972,47 @@ def test_full_sequence_admission_covers_the_first_decode_step(max_tokens, waits)
     assert request.num_preemptions == 0
 
 
+@pytest.mark.parametrize(("num_tokens", "admitted"), [(29, True), (30, False)])
+def test_full_sequence_admission_keeps_lookahead_without_a_decode_step(
+    num_tokens, admitted
+):
+    """The last prefill chunk allocates the lookahead even when it ends the
+    request, so a chunked prompt is admitted only if both fit."""
+    model_config = ModelConfig(
+        model="Qwen/Qwen3-Next-80B-A3B-Instruct",
+        max_model_len=128,
+        skip_tokenizer_init=True,
+    )
+    scheduler = create_scheduler(
+        model=model_config.model,
+        max_model_len=128,
+        max_num_batched_tokens=128,
+        long_prefill_token_threshold=20,
+        block_size=16,
+        num_blocks=3,  # 32 usable slots after the null block.
+        speculative_config=SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=3,
+            target_model_config=model_config,
+            target_parallel_config=ParallelConfig(),
+        ),
+    )
+    assert scheduler.num_lookahead_tokens == 3
+    [request] = create_requests(num_requests=1, num_tokens=num_tokens, max_tokens=1)
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    if not admitted:
+        assert not output.num_scheduled_tokens
+        return
+    assert output.num_scheduled_tokens == {request.request_id: 20}
+    _model_output(scheduler, output, [[]])
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {request.request_id: num_tokens - 20}
+    _model_output(scheduler, output, [[7]])
+    assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+
+
 @pytest.mark.parametrize("enable_chunked_prefill", [True, False])
 def test_schedule_order(enable_chunked_prefill: bool):
     scheduler = create_scheduler(
@@ -11079,6 +11120,16 @@ def test_diffusion_prompt_logprobs_arrive_with_first_tokens(async_scheduling, tm
     assert output.new_prompt_logprobs_tensors is None
     assert output.prefill_stats is None
     assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+
+
+def test_diffusion_admission_covers_the_canvas_of_a_single_token_request():
+    """A diffusion prefill samples no token, so even `max_tokens=1` needs room
+    for a canvas step."""
+    # 32 usable slots hold the prompt but not the prompt and its canvas.
+    scheduler = _diffusion_scheduler(async_scheduling=False, num_blocks=3)
+    [request] = create_requests(num_requests=1, num_tokens=30, max_tokens=1)
+    scheduler.add_request(request)
+    assert not scheduler.schedule().num_scheduled_tokens
 
 
 def test_diffusion_scheduler_narrows_the_canvas_per_request():

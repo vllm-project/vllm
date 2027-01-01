@@ -1652,6 +1652,7 @@ class Scheduler(SchedulerInterface):
                 )
                 reserved_blocks = 0
                 num_decode_step_tokens = self._decode_step_tokens
+                num_sampled = self.num_sampled_tokens_per_step
                 if load_kv_async:
                     # An async load can't be preempted, so its full sequence
                     # must fit beside the other in-flight prefills' reservations.
@@ -1659,7 +1660,7 @@ class Scheduler(SchedulerInterface):
                         self._inflight_prefill_reserved_blocks()
                         + num_recyclable_hit_blocks
                     )
-                elif request.num_output_tokens + 1 >= request.max_tokens:
+                elif request.num_output_tokens + num_sampled >= request.max_tokens:
                     # The prefill samples the last token: no decode step follows.
                     num_decode_step_tokens = self.num_lookahead_tokens
 
