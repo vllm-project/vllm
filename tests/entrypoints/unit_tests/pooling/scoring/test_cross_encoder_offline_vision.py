@@ -441,6 +441,21 @@ class TestMediaIoKwargs:
 @pytest.mark.parametrize("llm", _LLM_PARAMS, indirect=True)
 @pytest.mark.skip_global_cleanup
 class TestInputValidation:
+    def test_video_audio_rejected_before_video_loading(self, llm):
+        engine, _ = llm
+        video = {
+            "type": "video_url",
+            "video_url": {"url": "data:video/mp4;base64,AA=="},
+        }
+        with pytest.raises(VLLMValidationError) as exc:
+            _score(
+                engine,
+                QUERY,
+                {"content": [video]},
+                mm_processor_kwargs={"load_audio_from_video": True},
+            )
+        assert exc.value.parameter == "audio"
+
     @pytest.mark.parametrize("invalid_salt", ["", "bad/salt"])
     def test_blank_or_pathlike_salt_rejected(self, llm, invalid_salt):
         engine, _ = llm

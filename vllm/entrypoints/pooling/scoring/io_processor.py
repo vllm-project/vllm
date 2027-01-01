@@ -7,11 +7,10 @@ from typing import Any, TypeAlias, cast
 
 import torch.nn.functional as F
 
-from vllm import PoolingParams, PoolingRequestOutput, TokensPrompt
+from vllm import PoolingParams, PoolingRequestOutput, PromptType, TokensPrompt
 from vllm.exceptions import ChatTemplateResolutionError, VLLMValidationError
 from vllm.logger import init_logger
-from vllm.multimodal.media.connector import merge_media_io_kwargs
-from vllm.renderers import RawChatParams, TokenizeParams, merge_kwargs
+from vllm.renderers import RawChatParams, RawMMParams, TokenizeParams, merge_kwargs
 from vllm.renderers.chat_utils import (
     ChatTemplateContentFormat,
     ChatTemplateContentFormatOption,
@@ -26,6 +25,7 @@ from vllm.renderers.inputs.preprocess import (
     parse_model_prompt,
     prompt_to_seq,
 )
+from vllm.renderers.params import EMPTY_MM_PARAMS, MMParams
 from vllm.tasks import PoolingTask
 from vllm.transformers_utils.config import (
     get_sentence_transformers_chat_template_kwargs,
@@ -280,26 +280,9 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
                 scoring_data, max_tokens_per_query, max_tokens_per_doc
             )
 
-        media_io_kwargs = merge_media_io_kwargs(
-            getattr(self.model_config.multimodal_config, "media_io_kwargs", None),
-            (ctx.prompt_extras or {}).get("media_io_kwargs"),
+        prompts, ctx.n_queries = self._build_score_prompts(
+            scoring_data, ctx.raw_mm_params
         )
-        data_1 = score_data_to_prompts(
-            scoring_data.data_1,
-            "query",
-            self.model_config,
-            media_io_kwargs,
-            self.renderer.mm_processor,
-        )
-        data_2 = score_data_to_prompts(
-            scoring_data.data_2,
-            "document",
-            self.model_config,
-            media_io_kwargs,
-            self.renderer.mm_processor,
-        )
-        prompts = data_1 + data_2
-        ctx.n_queries = len(data_1)
 
         prompts_seq = prompt_to_seq(prompts)
         parsed_prompts = [
@@ -317,6 +300,7 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
         requests = [
             EncodeCMPLRenderParams(
                 prompts=parsed_prompts[i],
+                mm_params=ctx.raw_mm_params,
                 tok_params=tok_params,
                 prompt_extras=ctx.prompt_extras,
                 params=params_seq[i],
@@ -356,26 +340,11 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
                 scoring_data, max_tokens_per_query, max_tokens_per_doc
             )
 
-        prompt_extras = ctx.build_prompt_extras(ctx.pooling_params)
-        media_io_kwargs = merge_media_io_kwargs(
-            getattr(self.model_config.multimodal_config, "media_io_kwargs", None),
-            prompt_extras.get("media_io_kwargs"),
+        # Validate the effective cache salt before loading query or document media.
+        ctx.build_prompt_extras(ctx.pooling_params)
+        prompts, _ = self._build_score_prompts(
+            scoring_data, ctx.build_mm_params(ctx.pooling_params)
         )
-        data_1 = score_data_to_prompts(
-            scoring_data.data_1,
-            "query",
-            self.model_config,
-            media_io_kwargs,
-            self.renderer.mm_processor,
-        )
-        data_2 = score_data_to_prompts(
-            scoring_data.data_2,
-            "document",
-            self.model_config,
-            media_io_kwargs,
-            self.renderer.mm_processor,
-        )
-        prompts = data_1 + data_2
 
         return super().get_request_factory_offline(
             OfflineEncodeInputsContext(
@@ -400,6 +369,19 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
 
     #######################################
     # helpers
+
+    def _build_score_prompts(
+        self, data: ScoringData, raw_mm_params: RawMMParams
+    ) -> tuple[list[PromptType], int]:
+        mm_params = self.renderer.resolve_mm_params(raw_mm_params)
+        mm_processor = self.renderer.mm_processor
+        queries = score_data_to_prompts(
+            data.data_1, "query", self.model_config, mm_params, mm_processor
+        )
+        documents = score_data_to_prompts(
+            data.data_2, "document", self.model_config, mm_params, mm_processor
+        )
+        return queries + documents, len(queries)
 
     def _post_process(self, outputs: list[PoolingRequestOutput], n_queries: int):
         emb_data_1 = outputs[:n_queries]
@@ -640,9 +622,11 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         )
         self.renderer.validate_request_chat_template_kwargs(kwargs)
         prompt_extras = base_prompt_extras or None
+        mm_params = self.renderer.resolve_mm_params(ctx.raw_mm_params)
 
         requests = [
             ScoringRenderParams(
+                mm_params=mm_params,
                 data_1=data_1[i],
                 data_2=data_2[i],
                 tok_params=chat_tok_params
@@ -700,12 +684,17 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         ):
             prompt_extras["chat_template_kwargs"] = fallback_chat_template_kwargs
 
+        mm_params = self.renderer.resolve_mm_params(
+            ctx.build_mm_params(ctx.pooling_params)
+        )
+
         seq_lora_requests = self._lora_request_to_seq(ctx.lora_request, num_requests)
         seq_priority = self._priority_to_seq(ctx.priorities, num_requests)
 
         def request_factory() -> RequestGenerator:
             for i in range(num_requests):
                 yield ScoringRenderParams(
+                    mm_params=mm_params,
                     data_1=data_1[i],
                     data_2=data_2[i],
                     chat_template=ctx.chat_template,
@@ -757,16 +746,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         if self.num_post_process_tokens:
             tok_params = reserve_tokens(tok_params, self.num_post_process_tokens)
 
-        # Scoring parses media before calling process_for_engine directly,
-        # bypassing the renderer's media-kwargs default merge.
-        default_media_io_kwargs = getattr(
-            self.model_config.multimodal_config, "media_io_kwargs", None
-        )
-        merged_media_io_kwargs = merge_media_io_kwargs(
-            default_media_io_kwargs,
-            prompt_extras.get("media_io_kwargs"),
-        )
-
+        mm_params = render_params["mm_params"]
         _, engine_prompt = self.get_score_prompt(
             data_1=render_params["data_1"],
             data_2=render_params["data_2"],
@@ -776,7 +756,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
             max_tokens_per_query=render_params["max_tokens_per_query"],
             max_tokens_per_doc=render_params["max_tokens_per_doc"],
             chat_template_kwargs=prompt_extras.get("chat_template_kwargs"),
-            media_io_kwargs=merged_media_io_kwargs,
+            mm_params=mm_params,
         )
 
         tok_params.apply_post_tokenization(self.tokenizer, engine_prompt)
@@ -797,11 +777,12 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
             }
 
         engine_prompt_extras: dict[str, Any] = {}
-        for k in ("mm_processor_kwargs", "cache_salt"):
-            if (v := prompt_extras.get(k)) is not None:
-                engine_prompt_extras[k] = v
-        if merged_media_io_kwargs is not None:
-            engine_prompt_extras["media_io_kwargs"] = merged_media_io_kwargs
+        if (cache_salt := prompt_extras.get("cache_salt")) is not None:
+            engine_prompt_extras["cache_salt"] = cache_salt
+        if mm_params.mm_processor_kwargs is not None:
+            engine_prompt_extras["mm_processor_kwargs"] = mm_params.mm_processor_kwargs
+        if mm_params.media_io_kwargs is not None:
+            engine_prompt_extras["media_io_kwargs"] = mm_params.media_io_kwargs
 
         if engine_prompt_extras:
             target_prompt = extract_target_prompt(self.model_config, engine_prompt)
@@ -826,7 +807,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         max_tokens_per_doc: int = 0,
         chat_template_kwargs: dict[str, Any] | None = None,
         chat_template_content_format: ChatTemplateContentFormatOption | None = None,
-        media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+        mm_params: MMParams = EMPTY_MM_PARAMS,
     ):
         model_config = self.model_config
         tokenizer = self.tokenizer
@@ -867,7 +848,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
             data_2,
             model_config,
             content_format,
-            media_io_kwargs,
+            mm_params,
             self.renderer.mm_processor,
         )
 
@@ -966,7 +947,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                     data_1,
                     data_2,
                     model_config,
-                    media_io_kwargs=media_io_kwargs,
+                    mm_params=mm_params,
                     mm_processor=self.renderer.mm_processor,
                 )
                 prompt_1, prompt_2 = (message["content"] for message in conversation)

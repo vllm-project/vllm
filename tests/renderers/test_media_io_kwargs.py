@@ -2,30 +2,25 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
-import dataclasses
-import sys
 
 import pytest
 
-from vllm.assets.video import VideoAsset
-from vllm.config import ModelConfig, VllmConfig
+from vllm.config import ModelConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import TokensPrompt
-from vllm.multimodal.media.connector import merge_media_io_kwargs
-from vllm.multimodal.utils import encode_video_url
 from vllm.renderers.base import BaseRenderer
-from vllm.renderers.chat_utils import ChatCompletionMessageParam
-from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
-from vllm.renderers.params import ChatParams
+from vllm.renderers.params import (
+    EMPTY_MM_PARAMS,
+    ChatParams,
+    MMParams,
+    RawMMParams,
+    TokenizeParams,
+)
 from vllm.renderers.types import MultiModalRequestPolicy
-from vllm.tokenizers.registry import cached_tokenizer_from_config
-
-# Sentinel distinguishing "key absent" from an explicit `None`/`{}`.
-_UNSET = object()
 
 DEFAULT_KW = {"image": {"num_frames": 32, "fps": 2}}
 REQ_KW = {"image": {"num_frames": 16}}
@@ -60,8 +55,8 @@ class _StubRenderer(BaseRenderer):
     def __init__(self, rendered_prompt=None, model_config=None):
         # Deliberately no super().__init__: none of the tested paths touch
         # the resources, tokenizer, or cache created there.
-        self._applied_extras: list[dict] = []
         self._chat_params_seen: list[ChatParams] = []
+        self._mm_params_seen: list[MMParams] = []
         self._eng_prompts: list = []
         self.tokenizer = None
         if model_config is not None:
@@ -74,8 +69,9 @@ class _StubRenderer(BaseRenderer):
         )
 
     # -- chat downstream stages --------------------------------------
-    def render_messages(self, messages, params):
+    def render_messages(self, messages, params, mm_params=EMPTY_MM_PARAMS):
         self._chat_params_seen.append(params)
+        self._mm_params_seen.append(mm_params)
         # Shallow copy so the caller's fixture dict is never mutated by the
         # chat merge helper.
         return [], dict(self._rendered_prompt)
@@ -99,41 +95,107 @@ class _StubRenderer(BaseRenderer):
         self._eng_prompts.append(prompt)
         return prompt
 
-    def _apply_prompt_extras(self, prompts, prompt_extras):
-        self._applied_extras.append(dict(prompt_extras or {}))
+
+# =========================================================================
+# Render helpers
+# =========================================================================
+def _call_chat(renderer, is_async, mm_params, prompt_extras=None):
+    conversations = [[{"role": "user", "content": "hi"}]]
+    kwargs = dict(mm_params=mm_params, prompt_extras=prompt_extras)
+    if is_async:
+        asyncio.run(
+            renderer.render_chat_async(conversations, ChatParams(), object(), **kwargs)
+        )
+    else:
+        renderer.render_chat(conversations, ChatParams(), object(), **kwargs)
+
+
+def _call_cmpl(renderer, prompts, is_async, **kwargs):
+    if is_async:
+        asyncio.run(renderer.render_cmpl_async(prompts, object(), **kwargs))
+    else:
+        renderer.render_cmpl(prompts, object(), **kwargs)
 
 
 # =========================================================================
-# Builders / spies
+# Prepared prompts
 # =========================================================================
-def _make_chat_params(media_io_kwargs=None) -> ChatParams:
-    kwargs = {}
-    for f in dataclasses.fields(ChatParams):
-        if f.default is not dataclasses.MISSING:
-            kwargs[f.name] = f.default
-        elif f.default_factory is not dataclasses.MISSING:
-            kwargs[f.name] = f.default_factory()
-    kwargs["media_io_kwargs"] = media_io_kwargs
-    return ChatParams(**kwargs)
+class TestPreparedPrompts:
+    """Prepared prompts retain final media options and obey token limits."""
+
+    @pytest.mark.asyncio
+    async def test_truncation_preserves_metadata(self, make_renderer):
+        renderer = make_renderer()
+        prompt = TokensPrompt(prompt_token_ids=[1, 2, 3])
+        params = TokenizeParams(max_total_tokens=2)
+        with pytest.raises(VLLMValidationError, match="maximum context length"):
+            await renderer.render_prepared_prompts_async(
+                [prompt], params, arrival_time=1.0
+            )
+
+        (result,) = await renderer.render_prepared_prompts_async(
+            [prompt],
+            params.with_kwargs(truncate_prompt_tokens=2, truncation_side="right"),
+            arrival_time=1.0,
+            prompt_extras={"cache_salt": "salt"},
+        )
+        assert result["type"] == "token"
+        assert result["prompt_token_ids"] == [1, 2]
+        assert result["arrival_time"] == 1.0
+        assert result["cache_salt"] == "salt"
+        assert prompt == {"prompt_token_ids": [1, 2, 3]}
+
+    @pytest.mark.asyncio
+    async def test_prepared_video_keeps_startup_options(self):
+        media = {"video": {"device": "cuda", "num_frames": 8}}
+        prompt = {"multi_modal_data": {"video": "<video>"}, "media_io_kwargs": media}
+        (result,) = await _StubRenderer().render_prepared_prompts_async(
+            [prompt], TokenizeParams(max_total_tokens=None), arrival_time=1.0
+        )
+        options = result["media_io_kwargs"]
+        assert options is not None
+        assert options["video"] == {"device": "cuda", "num_frames": 8}
 
 
-def _make_extras(media_io_kwargs):
-    if media_io_kwargs is _UNSET:
-        return {}
-    return {"media_io_kwargs": media_io_kwargs}
+# =========================================================================
+# Prompt media options
+# =========================================================================
+def _call_prompt_media_options(prompt, path, is_async, overrides):
+    renderer = _StubRenderer(prompt)
+    params = RawMMParams(media_io_kwargs=overrides)
+    if path == "chat":
+        _call_chat(renderer, is_async, params)
+    else:
+        _call_cmpl(renderer, [prompt], is_async, mm_params=params)
+    return renderer._eng_prompts[0]["media_io_kwargs"]
 
 
-def _install_merge_spy(monkeypatch):
-    """Record `(defaults, overrides)` passed to `merge_media_io_kwargs`."""
-    calls = []
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("path", ["chat", "completion"])
+class TestPromptMediaOptions:
+    """Chat favors rendered options, completion favors requests. Both filter video."""
 
-    def spy(defaults, overrides):
-        calls.append((defaults, overrides))
-        return merge_media_io_kwargs(defaults, overrides)
+    @pytest.mark.parametrize("overrides", [None, {}, {"audio": {"sample_rate": 16000}}])
+    def test_video_prompt_filters_startup_options(self, path, is_async, overrides):
+        video = {"device": "cuda", "max_width": 1280, "num_frames": 8}
+        prompt = {
+            "multi_modal_data": {"video": "<video>"},
+            "media_io_kwargs": {"video": video.copy()},
+        }
+        assert _call_prompt_media_options(prompt, path, is_async, overrides) == {
+            **(overrides or {}),
+            "video": {"num_frames": 8},
+        }
+        assert prompt["media_io_kwargs"] == {"video": video}
 
-    base_mod = sys.modules[BaseRenderer.__module__]
-    monkeypatch.setattr(base_mod, "merge_media_io_kwargs", spy)
-    return calls
+    def test_conflicting_sampling_options_follow_path_priority(self, path, is_async):
+        prompt = {
+            "multi_modal_data": {"video": "<video>"},
+            "media_io_kwargs": {"video": {"num_frames": 8}},
+        }
+        overrides = {"video": {"fps": 2}}
+        expected = prompt["media_io_kwargs"] if path == "chat" else overrides
+        assert _call_prompt_media_options(prompt, path, is_async, overrides) == expected
 
 
 # =========================================================================
@@ -148,16 +210,10 @@ class TestCmplPath:
     """
 
     @staticmethod
-    def _run(prompts, media_io_kwargs=_UNSET, is_async=False):
+    def _run(prompts, media_io_kwargs=None, is_async=False):
         renderer = _StubRenderer()
-        extras = _make_extras(media_io_kwargs)
-        tok_params = object()  # never inspected: all stages are stubbed
-        if is_async:
-            asyncio.run(
-                renderer.render_cmpl_async(prompts, tok_params, prompt_extras=extras)
-            )
-        else:
-            renderer.render_cmpl(prompts, tok_params, prompt_extras=extras)
+        params = RawMMParams(media_io_kwargs=media_io_kwargs)
+        _call_cmpl(renderer, prompts, is_async, mm_params=params)
         return renderer
 
     @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
@@ -181,8 +237,7 @@ class TestCmplPath:
         assert "media_io_kwargs" not in r._eng_prompts[0]
 
     @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-    def test_request_overrides_prompt_defaults(self, monkeypatch, is_async):
-        calls = _install_merge_spy(monkeypatch)
+    def test_request_overrides_prompt_defaults(self, is_async):
         prompt = {
             "multi_modal_data": {"image": "<img>"},
             "media_io_kwargs": DEFAULT_KW,
@@ -190,37 +245,16 @@ class TestCmplPath:
         r = self._run([prompt], REQ_KW, is_async)
 
         assert r._eng_prompts[0]["media_io_kwargs"] == MERGED_KW
-        # (defaults=prompt-level, overrides=request-level)
-        assert calls[-1] == (DEFAULT_KW, REQ_KW)
 
     @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-    def test_unset_request_keeps_prompt_defaults(self, is_async):
+    @pytest.mark.parametrize("media_io_kwargs", [None, {}])
+    def test_empty_request_keeps_prompt_defaults(self, is_async, media_io_kwargs):
         prompt = {
             "multi_modal_data": {"image": "<img>"},
             "media_io_kwargs": DEFAULT_KW,
         }
-        r = self._run([prompt], _UNSET, is_async)
+        r = self._run([prompt], media_io_kwargs, is_async)
         assert r._eng_prompts[0]["media_io_kwargs"] == DEFAULT_KW
-
-    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-    def test_empty_dict_is_noop(self, is_async):
-        prompt = {
-            "multi_modal_data": {"image": "<img>"},
-            "media_io_kwargs": DEFAULT_KW,
-        }
-        r = self._run([prompt], {}, is_async)
-        assert r._eng_prompts[0]["media_io_kwargs"] == DEFAULT_KW
-
-    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-    def test_enc_dec_targets_merged_independently(self, is_async):
-        enc = {"multi_modal_data": {"image": "<img>"}}
-        dec = {"multi_modal_uuids": {"image": ["uuid-0"]}}
-        prompt = {"encoder_prompt": enc, "decoder_prompt": dec}
-        r = self._run([prompt], REQ_KW, is_async)
-
-        out = r._eng_prompts[0]
-        assert out["encoder_prompt"]["media_io_kwargs"] == REQ_KW
-        assert out["decoder_prompt"]["media_io_kwargs"] == REQ_KW
 
     @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
     def test_mixed_batch(self, is_async):
@@ -235,39 +269,78 @@ class TestCmplPath:
         assert "media_io_kwargs" not in r._eng_prompts[2]
 
     @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-    def test_media_io_kwargs_not_forwarded_to_extras(self, is_async):
-        r = self._run([{"multi_modal_data": {"image": "<img>"}}], REQ_KW, is_async)
-        assert "media_io_kwargs" not in r._applied_extras[-1]
+    @pytest.mark.parametrize("decoder", [None, {"prompt_token_ids": [1]}])
+    def test_skips_missing_or_text_only_decoder(self, is_async, decoder):
+        prompt = {
+            "encoder_prompt": {"multi_modal_data": {"image": "<img>"}},
+            "decoder_prompt": decoder,
+        }
+        r = self._run([prompt], REQ_KW, is_async)
+        out = r._eng_prompts[0]
+        assert out["encoder_prompt"]["media_io_kwargs"] == REQ_KW
+        assert out["decoder_prompt"] == decoder
 
     @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-    def test_prompt_extras_is_not_mutated(self, is_async):
-        renderer = _StubRenderer()
+    def test_request_preserves_per_prompt_overrides(self, make_renderer, is_async):
+        config = make_renderer().model_config
+        config.multimodal_config = MultiModalConfig(
+            media_io_kwargs={"image": {"image_mode": "RGB", "timeout": 1}}
+        )
+        renderer = _StubRenderer(model_config=config)
+        prompts = [
+            {
+                "multi_modal_data": {"image": "<img>"},
+                "media_io_kwargs": {"image": {"image_mode": None}},
+                "mm_processor_kwargs": {"num_crops": 2},
+            },
+            {"multi_modal_uuids": {"image": ["uuid-0"]}},
+        ]
+        mm_params = RawMMParams(media_io_kwargs={"image": {"timeout": 2}})
+        _call_cmpl(renderer, prompts, is_async, mm_params=mm_params)
+
+        first, second = renderer._eng_prompts
+        assert first["media_io_kwargs"]["image"] == {"image_mode": None, "timeout": 2}
+        assert second["media_io_kwargs"]["image"] == {"image_mode": "RGB", "timeout": 2}
+        assert first["mm_processor_kwargs"] == {"num_crops": 2}
+        assert "mm_processor_kwargs" not in second
+
+    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+    def test_rejects_resolved_request_overrides(self, make_renderer, is_async):
+        renderer = make_renderer()
+        with pytest.raises(TypeError, match="RawMMParams"):
+            _call_cmpl(renderer, [], is_async, mm_params=MMParams())
+
+    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+    @pytest.mark.parametrize("key", ["media_io_kwargs", "mm_processor_kwargs"])
+    def test_rejects_mm_extras_before_rendering_prompts(
+        self, make_renderer, key, is_async
+    ):
+        renderer = make_renderer()
+        extras = {key: REQ_KW}
+        # The invalid extras must be rejected before the empty prompt batch.
+        with pytest.raises(ValueError, match="mm_params"):
+            _call_cmpl(renderer, [], is_async, prompt_extras=extras)
+
+    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+    def test_prompt_extras_is_not_mutated(self, is_async, make_renderer):
+        renderer = _StubRenderer(model_config=make_renderer().model_config)
         prompt: TokensPrompt = {
             "prompt_token_ids": [1],
             "multi_modal_data": {"image": "<img>"},
+            "mm_processor_kwargs": {"num_crops": 2},
         }
-        prompt_extras = {"media_io_kwargs": REQ_KW, "cache_salt": "request-1"}
+        prompt_extras = {"cache_salt": "request-1"}
+        params = RawMMParams(media_io_kwargs=REQ_KW, mm_processor_kwargs={})
 
-        if is_async:
-            asyncio.run(
-                renderer.render_cmpl_async(
-                    [prompt],
-                    object(),
-                    prompt_extras=prompt_extras,
-                )
-            )
-        else:
-            renderer.render_cmpl(
-                [prompt],
-                object(),
-                prompt_extras=prompt_extras,
-            )
+        _call_cmpl(
+            renderer, [prompt], is_async, mm_params=params, prompt_extras=prompt_extras
+        )
 
-        assert prompt_extras == {
-            "media_io_kwargs": REQ_KW,
-            "cache_salt": "request-1",
-        }
-        assert renderer._applied_extras[-1] == {"cache_salt": "request-1"}
+        assert prompt_extras == {"cache_salt": "request-1"}
+        assert renderer._eng_prompts[0]["mm_processor_kwargs"] == {}
+        assert renderer._eng_prompts[0]["media_io_kwargs"] == REQ_KW
+        assert renderer._eng_prompts[0]["cache_salt"] == "request-1"
+        assert prompt["mm_processor_kwargs"] == {"num_crops": 2}
 
     def test_empty_prompts_raises(self):
         with pytest.raises(VLLMValidationError):
@@ -275,17 +348,12 @@ class TestCmplPath:
         with pytest.raises(VLLMValidationError):
             self._run([], REQ_KW, is_async=True)
 
-    def test_sync_async_parity(self):
-        prompt = {
-            "multi_modal_data": {"image": "<img>"},
-            "media_io_kwargs": DEFAULT_KW,
-        }
-        sync_r = self._run([prompt], REQ_KW, is_async=False)
-        async_r = self._run([{**prompt}], REQ_KW, is_async=True)
-        assert (
-            sync_r._eng_prompts[0]["media_io_kwargs"]
-            == async_r._eng_prompts[0]["media_io_kwargs"]
-        )
+
+# =========================================================================
+# Online and offline rendering
+# =========================================================================
+class TestRendererDefaults:
+    """Both entrypoints preserve model defaults unless the request overrides them."""
 
     def test_model_defaults_applied_by_offline_renderer(
         self, model_config_with_media_io_defaults
@@ -370,7 +438,7 @@ class TestCmplPath:
         )
         renderer.render_chat(
             [[{"role": "user", "content": "hello"}]],
-            _make_chat_params(),
+            ChatParams(),
             object(),
         )
 
@@ -389,31 +457,33 @@ class TestPromptDictIsolation:
     second request would pick up the first request's keys.
     """
 
-    @staticmethod
-    def _run(prompts, media_io_kwargs=_UNSET, is_async=False):
-        renderer = _StubRenderer()
-        extras = _make_extras(media_io_kwargs)
-        tok_params = object()
-        if is_async:
-            asyncio.run(
-                renderer.render_cmpl_async(prompts, tok_params, prompt_extras=extras)
-            )
-        else:
-            renderer.render_cmpl(prompts, tok_params, prompt_extras=extras)
-        return renderer
+    def test_reused_prompt_does_not_carry_mm_processor_kwargs(self, make_renderer):
+        renderer = _StubRenderer(model_config=make_renderer().model_config)
+        prompt = {"prompt_token_ids": [11, 12, 13]}
+        params = RawMMParams(mm_processor_kwargs={"do_rescale": False})
+
+        (first,) = renderer.render_cmpl([prompt], object(), mm_params=params)
+        (second,) = renderer.render_cmpl([prompt], object())
+
+        assert first["mm_processor_kwargs"] == {"do_rescale": False}
+        assert "mm_processor_kwargs" not in prompt
+        assert "mm_processor_kwargs" not in second
 
     @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
     def test_reused_prompt_dict_not_polluted(self, is_async):
         prompt = {"multi_modal_data": {"image": "<img>"}}
 
-        r1 = self._run([prompt], REQ_KW, is_async)
+        r1 = _StubRenderer()
+        params = RawMMParams(media_io_kwargs=REQ_KW)
+        _call_cmpl(r1, [prompt], is_async, mm_params=params)
         # The caller's dict must be left alone.
         assert "media_io_kwargs" not in prompt
         assert r1._eng_prompts[-1]["media_io_kwargs"] == REQ_KW
 
         # A second request on the same dict, without request-level kwargs,
         # must not inherit the first request's media_io_kwargs.
-        r2 = self._run([prompt], _UNSET, is_async)
+        r2 = _StubRenderer()
+        _call_cmpl(r2, [prompt], is_async)
         assert "media_io_kwargs" not in prompt
         assert "media_io_kwargs" not in r2._eng_prompts[-1]
 
@@ -423,7 +493,9 @@ class TestPromptDictIsolation:
         dec = {"multi_modal_uuids": {"image": ["uuid-0"]}}
         prompt = {"encoder_prompt": enc, "decoder_prompt": dec}
 
-        r1 = self._run([prompt], REQ_KW, is_async)
+        r1 = _StubRenderer()
+        params = RawMMParams(media_io_kwargs=REQ_KW)
+        _call_cmpl(r1, [prompt], is_async, mm_params=params)
         # Nested prompt dicts must not be mutated either.
         assert "media_io_kwargs" not in prompt
         assert "media_io_kwargs" not in enc
@@ -431,7 +503,8 @@ class TestPromptDictIsolation:
         assert r1._eng_prompts[-1]["encoder_prompt"]["media_io_kwargs"] == REQ_KW
         assert r1._eng_prompts[-1]["decoder_prompt"]["media_io_kwargs"] == REQ_KW
 
-        r2 = self._run([prompt], _UNSET, is_async)
+        r2 = _StubRenderer()
+        _call_cmpl(r2, [prompt], is_async)
         assert "media_io_kwargs" not in r2._eng_prompts[-1]["encoder_prompt"]
         assert "media_io_kwargs" not in r2._eng_prompts[-1]["decoder_prompt"]
 
@@ -439,259 +512,135 @@ class TestPromptDictIsolation:
 # =========================================================================
 # Chat path
 # =========================================================================
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 class TestChatPath:
-    """`render_chat` / `render_chat_async` contract.
+    """Chat resolves request over model defaults before applying prompt overrides."""
 
-    Request-level `media_io_kwargs` are merged into `ChatParams` before
-    `render_messages` runs; the popped key must not reach
-    `_apply_prompt_extras`.  Priority is request > chat-params default.
-    """
-
-    @staticmethod
-    def _run(media_io_kwargs=_UNSET, chat_media_io_kwargs=None, is_async=False):
+    @pytest.mark.parametrize("key", ["media_io_kwargs", "mm_processor_kwargs"])
+    def test_rejects_mm_extras_before_rendering_messages(self, key, is_async):
         renderer = _StubRenderer()
-        chat_params = _make_chat_params(chat_media_io_kwargs)
-        extras = _make_extras(media_io_kwargs)
-        conversations = [[{"role": "user", "content": "hi"}]]
-        tok_params = object()
-        if is_async:
-            asyncio.run(
-                renderer.render_chat_async(
-                    conversations,
-                    chat_params,
-                    tok_params,
-                    prompt_extras=extras,
-                )
-            )
-        else:
-            renderer.render_chat(
-                conversations, chat_params, tok_params, prompt_extras=extras
-            )
-        return renderer
+        with pytest.raises(ValueError, match="mm_params"):
+            _call_chat(renderer, is_async, None, prompt_extras={key: REQ_KW})
+        assert renderer._chat_params_seen == []
 
-    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-    def test_request_kwargs_merged_into_chat_params(self, is_async):
-        r = self._run(REQ_KW, is_async=is_async)
-        params = r._chat_params_seen[-1]
-        assert params.media_io_kwargs == REQ_KW
-        assert params.chat_template_kwargs == {"tokenize": False}
+    @pytest.mark.parametrize(
+        ("override", "expected"), [(None, {"num_crops": 2}), ({}, {})]
+    )
+    def test_processor_kwargs_preserve_or_replace_prompt_defaults(
+        self, make_renderer, is_async, override, expected
+    ):
+        prompt = {"prompt_token_ids": [1], "mm_processor_kwargs": {"num_crops": 2}}
+        renderer = _StubRenderer(prompt, make_renderer().model_config)
+        _call_chat(renderer, is_async, RawMMParams(mm_processor_kwargs=override))
+        assert renderer._eng_prompts[0]["mm_processor_kwargs"] == expected
 
-    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-    def test_request_overrides_chat_defaults(self, monkeypatch, is_async):
-        calls = _install_merge_spy(monkeypatch)
-        r = self._run(REQ_KW, chat_media_io_kwargs=DEFAULT_KW, is_async=is_async)
+    @pytest.mark.parametrize("has_image", [False, True], ids=["text", "image"])
+    @pytest.mark.parametrize(
+        ("media", "expected"),
+        [
+            (None, MODEL_DEFAULT_KW),
+            ({}, MODEL_DEFAULT_KW),
+            (MODEL_REQUEST_KW, MODEL_MERGED_KW),
+        ],
+    )
+    def test_chat_media_defaults_reach_multimodal_prompts(
+        self, make_renderer, is_async, has_image, media, expected
+    ):
+        config = make_renderer().model_config
+        config.multimodal_config = MultiModalConfig(media_io_kwargs=MODEL_DEFAULT_KW)
+        prompt = TokensPrompt(prompt_token_ids=[1])
+        if has_image:
+            prompt["multi_modal_data"] = {"image": "<img>"}
+        renderer = _StubRenderer(rendered_prompt=prompt, model_config=config)
+        processor = {"num_crops": 2} if has_image else None
+        mm_params = RawMMParams(media_io_kwargs=media, mm_processor_kwargs=processor)
+        _call_chat(renderer, is_async, mm_params)
 
-        assert r._chat_params_seen[-1].media_io_kwargs == MERGED_KW
-        assert calls[-1] == (DEFAULT_KW, REQ_KW)
-
-    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-    def test_unset_request_keeps_chat_defaults(self, is_async):
-        r = self._run(_UNSET, chat_media_io_kwargs=DEFAULT_KW, is_async=is_async)
-        assert r._chat_params_seen[-1].media_io_kwargs == DEFAULT_KW
-
-    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-    def test_empty_dict_is_noop(self, is_async):
-        r = self._run({}, chat_media_io_kwargs=DEFAULT_KW, is_async=is_async)
-        assert r._chat_params_seen[-1].media_io_kwargs == DEFAULT_KW
-
-    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-    def test_media_io_kwargs_not_forwarded_to_extras(self, is_async):
-        r = self._run(REQ_KW, is_async=is_async)
-        assert "media_io_kwargs" not in r._applied_extras[-1]
-
-    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-    def test_prompt_extras_is_not_mutated(self, is_async):
-        renderer = _StubRenderer()
-        chat_params = ChatParams(mm_processor_kwargs={"num_crops": 8})
-        prompt_extras = {"media_io_kwargs": REQ_KW, "cache_salt": "request-1"}
-        conversations = [[{"role": "user", "content": "hi"}]]
-
-        if is_async:
-            asyncio.run(
-                renderer.render_chat_async(
-                    conversations,
-                    chat_params,
-                    object(),
-                    prompt_extras=prompt_extras,
-                )
-            )
-        else:
-            renderer.render_chat(
-                conversations,
-                chat_params,
-                object(),
-                prompt_extras=prompt_extras,
-            )
-
-        assert prompt_extras == {
-            "media_io_kwargs": REQ_KW,
-            "cache_salt": "request-1",
-        }
-        assert renderer._applied_extras[-1] == {
-            "cache_salt": "request-1",
-            "mm_processor_kwargs": {"num_crops": 8},
-        }
-
-    def test_sync_async_parity(self):
-        sync_r = self._run(REQ_KW, chat_media_io_kwargs=DEFAULT_KW, is_async=False)
-        async_r = self._run(REQ_KW, chat_media_io_kwargs=DEFAULT_KW, is_async=True)
-        assert (
-            sync_r._chat_params_seen[-1].media_io_kwargs
-            == async_r._chat_params_seen[-1].media_io_kwargs
+        assert renderer._mm_params_seen[-1] == MMParams(
+            media_io_kwargs=expected, mm_processor_kwargs=processor
         )
-
-    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-    def test_resolved_kwargs_used_as_base(self, monkeypatch, is_async):
-        """`chat_params.media_io_kwargs` is already server+request merged.
-
-        It must be passed as the *base* (defaults) side of
-        `merge_media_io_kwargs`, with prompt-level kwargs as overrides.
-        Passing it as the request side would make `VideoMediaIO.merge_kwargs`
-        strip server-only keys (`device`, `max_width`, `backend`) and log a
-        bogus "Stripping request-level ..." warning; the prompt would then
-        carry only the request-level keys, diverging from the engine's view
-        and corrupting the mm cache hash.
-        """
-        calls = _install_merge_spy(monkeypatch)
-        resolved = {
-            "video": {
-                "device": "cuda",
-                "max_width": 1280,
-                "backend": "pynvvideocodec",
-                "num_frames": 8,
-            }
-        }
-        prompt = {"multi_modal_data": {"video": "<video>"}}
-        renderer = _StubRenderer(rendered_prompt=prompt)
-        chat_params = _make_chat_params(resolved)
-
-        if is_async:
-            asyncio.run(
-                renderer.render_chat_async(
-                    [[{"role": "user", "content": "hi"}]], chat_params, object()
-                )
-            )
+        rendered = renderer._eng_prompts[0]
+        if has_image:
+            assert rendered["media_io_kwargs"] == expected
+            assert rendered["mm_processor_kwargs"] == processor
         else:
-            renderer.render_chat(
-                [[{"role": "user", "content": "hi"}]], chat_params, object()
-            )
+            assert "media_io_kwargs" not in rendered
 
-        # Base = resolved chat params, overrides = prompt-level (absent here).
-        assert calls[-1] == (resolved, None)
+    def test_request_kwargs_merged_into_mm_params(self, is_async):
+        renderer = _StubRenderer()
+        _call_chat(renderer, is_async, RawMMParams(media_io_kwargs=REQ_KW))
+        assert renderer._mm_params_seen[-1] == MMParams(media_io_kwargs=REQ_KW)
+        assert renderer._chat_params_seen[-1].chat_template_kwargs == {
+            "tokenize": False
+        }
 
-        out = renderer._eng_prompts[-1]["media_io_kwargs"]["video"]
-        # Server-only keys must survive; the request-side key stays.
-        assert out["device"] == "cuda"
-        assert out["max_width"] == 1280
-        assert out["backend"] == "pynvvideocodec"
-        assert out["num_frames"] == 8
+    def test_prompt_extras_is_not_mutated(self, is_async, make_renderer):
+        renderer = _StubRenderer(model_config=make_renderer().model_config)
+        mm_params = RawMMParams(
+            media_io_kwargs=REQ_KW, mm_processor_kwargs={"num_crops": 8}
+        )
+        prompt_extras = {"cache_salt": "request-1"}
+        _call_chat(renderer, is_async, mm_params, prompt_extras)
 
-    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-    def test_prompt_level_kwargs_are_overrides(self, monkeypatch, is_async):
+        assert prompt_extras == {"cache_salt": "request-1"}
+        assert "media_io_kwargs" not in renderer._eng_prompts[0]
+        assert renderer._mm_params_seen[-1] == renderer.resolve_mm_params(mm_params)
+        assert renderer._eng_prompts[0]["mm_processor_kwargs"] == {"num_crops": 8}
+        assert renderer._eng_prompts[0]["cache_salt"] == "request-1"
+
+    @pytest.mark.parametrize("defaults", [{}, MODEL_DEFAULT_KW])
+    def test_video_request_filters_startup_options_independently_of_image_defaults(
+        self, make_renderer, is_async, defaults
+    ):
+        config = make_renderer().model_config
+        config.multimodal_config = MultiModalConfig(media_io_kwargs=defaults)
+        renderer = _StubRenderer(
+            rendered_prompt={"multi_modal_data": {"video": "<video>"}},
+            model_config=config,
+        )
+        video = {"device": "cuda", "max_width": 1280, "num_frames": 8}
+        raw = RawMMParams(media_io_kwargs={"video": video})
+        _call_chat(renderer, is_async, raw)
+        expected = {**defaults, "video": {"num_frames": 8}}
+        assert renderer._mm_params_seen[-1] == MMParams(media_io_kwargs=expected)
+        assert renderer._eng_prompts[-1]["media_io_kwargs"] == expected
+
+        with pytest.raises(TypeError, match="RawMMParams"):
+            _call_chat(renderer, is_async, MMParams(media_io_kwargs={"video": video}))
+
+    def test_resolved_kwargs_used_as_base(self, make_renderer, is_async):
+        config = make_renderer().model_config
+        startup = {
+            "device": "cuda",
+            "max_width": 1280,
+            "backend": "pynvvideocodec",
+        }
+        config.multimodal_config = MultiModalConfig(media_io_kwargs={"video": startup})
+        prompt = {"multi_modal_data": {"video": "<video>"}}
+        renderer = _StubRenderer(rendered_prompt=prompt, model_config=config)
+        raw = RawMMParams(media_io_kwargs={"video": {"num_frames": 8}})
+        _call_chat(renderer, is_async, raw)
+        expected = {"video": {**startup, "num_frames": 8}}
+        assert renderer._mm_params_seen[-1] == MMParams(media_io_kwargs=expected)
+
+        assert renderer._eng_prompts[-1]["media_io_kwargs"] == expected
+
+    def test_prompt_level_kwargs_are_overrides(self, make_renderer, is_async):
         """Prompt-level `media_io_kwargs` override the resolved chat config."""
-        calls = _install_merge_spy(monkeypatch)
-        resolved = {"video": {"device": "cuda", "num_frames": 8}}
+        config = make_renderer().model_config
+        config.multimodal_config = MultiModalConfig(
+            media_io_kwargs={"video": {"device": "cuda"}}
+        )
         prompt_kw = {"video": {"num_frames": 16}}
         prompt = {
             "multi_modal_data": {"video": "<video>"},
             "media_io_kwargs": prompt_kw,
         }
-        renderer = _StubRenderer(rendered_prompt=prompt)
-        chat_params = _make_chat_params(resolved)
-
-        if is_async:
-            asyncio.run(
-                renderer.render_chat_async(
-                    [[{"role": "user", "content": "hi"}]], chat_params, object()
-                )
-            )
-        else:
-            renderer.render_chat(
-                [[{"role": "user", "content": "hi"}]], chat_params, object()
-            )
-
-        # (defaults=resolved chat kwargs, overrides=prompt-level)
-        assert calls[-1] == (resolved, prompt_kw)
+        renderer = _StubRenderer(rendered_prompt=prompt, model_config=config)
+        raw = RawMMParams(media_io_kwargs={"video": {"num_frames": 8}})
+        _call_chat(renderer, is_async, raw)
 
         out = renderer._eng_prompts[-1]["media_io_kwargs"]["video"]
         assert out == {"device": "cuda", "num_frames": 16}
         # Prompt-level dict itself must not be mutated.
         assert prompt_kw == {"video": {"num_frames": 16}}
-
-
-# =========================================================================
-# Chat media I/O cache keys
-# =========================================================================
-class TestChatMediaIOCacheKey:
-    """Chat media I/O kwargs contribute to UUID-backed multimodal cache keys.
-
-    Changing a video frame count must produce a different hash even when the
-    request reuses the same video UUID. The behavior is identical for sync and
-    async rendering.
-    """
-
-    @staticmethod
-    def _make_renderer() -> HfRenderer:
-        model_config = ModelConfig(
-            model="llava-hf/llava-onevision-qwen2-0.5b-ov-hf",
-            max_model_len=4096,
-            mm_processor_cache_gb=4.0,
-        )
-        return HfRenderer(
-            VllmConfig(model_config=model_config),
-            cached_tokenizer_from_config(model_config),
-        )
-
-    @staticmethod
-    def _make_messages() -> list[ChatCompletionMessageParam]:
-        video_data_url = encode_video_url(VideoAsset("baby_reading").np_ndarrays)
-        return [
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "video_url",
-                        "video_url": {"url": video_data_url},
-                        "uuid": "shared-video-uuid",
-                    },
-                    {"type": "text", "text": "Describe the video."},
-                ],
-            }
-        ]
-
-    @staticmethod
-    async def _get_hash_async(
-        renderer: HfRenderer,
-        messages: list[ChatCompletionMessageParam],
-        chat_params: ChatParams,
-    ) -> str:
-        _, inputs = await renderer.render_chat_async([[*messages]], chat_params)
-        return inputs[0]["mm_hashes"]["video"][0]
-
-    @classmethod
-    def _get_hash(
-        cls,
-        renderer: HfRenderer,
-        messages: list[ChatCompletionMessageParam],
-        chat_params: ChatParams,
-        is_async: bool,
-    ) -> str:
-        if is_async:
-            return asyncio.run(cls._get_hash_async(renderer, messages, chat_params))
-
-        _, inputs = renderer.render_chat([[*messages]], chat_params)
-        return inputs[0]["mm_hashes"]["video"][0]
-
-    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-    def test_same_video_uuid_different_frame_counts_produce_distinct_hashes(
-        self, is_async
-    ):
-        renderer = self._make_renderer()
-        messages = self._make_messages()
-        chat_params_8 = ChatParams(media_io_kwargs={"video": {"num_frames": 8}})
-        chat_params_16 = ChatParams(media_io_kwargs={"video": {"num_frames": 16}})
-
-        hash_8 = self._get_hash(renderer, messages, chat_params_8, is_async)
-        hash_16 = self._get_hash(renderer, messages, chat_params_16, is_async)
-
-        assert hash_8 != hash_16

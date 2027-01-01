@@ -25,6 +25,7 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     PlaceholderRange,
 )
+from vllm.renderers import MMParams
 from vllm.sampling_params import SamplingParams
 from vllm.utils.mem_constants import GiB_bytes
 
@@ -108,7 +109,7 @@ def _make_serving_for_build_input() -> tuple[
     serving._tracker = tracker
 
     renderer = MagicMock()
-    renderer.render_cmpl_async = AsyncMock(
+    renderer.render_prepared_prompts_async = AsyncMock(
         return_value=[
             {
                 "prompt_token_ids": [901, 902, 903, 904],
@@ -329,7 +330,7 @@ class TestBuildEngineInputSkipMmCache:
     async def test_mixed_rendered_features_and_content_parts_keep_skip_per_feature(
         self,
     ):
-        serving, _, tracker, _ = _make_serving_for_build_input()
+        serving, _, tracker, online_renderer = _make_serving_for_build_input()
         # Feature range ends at offset 2 + length 8 = 10 -> start should be 10.
         features = _make_features(
             mm_hashes={"image": ["hash-rendered-1"]},
@@ -351,6 +352,10 @@ class TestBuildEngineInputSkipMmCache:
         feature_elem = _FakeElem(data={"tensor": [4, 5, 6]}, skip_mm_cache=False)
         fake_mm_kwargs = {"image": [{"pixel_values": feature_elem}]}
         fake_placeholders = {"image": [_FakePlaceholder(offset=2, length=8)]}
+        mm_params = MMParams(
+            media_io_kwargs={"image": {"image_mode": "RGB"}},
+            mm_processor_kwargs={"num_crops": 2},
+        )
 
         with (
             patch(
@@ -375,9 +380,14 @@ class TestBuildEngineInputSkipMmCache:
             ),
         ):
             engine_input = cast(
-                MultiModalInput, await serving.build_engine_input(request)
+                MultiModalInput,
+                await serving.build_engine_input(request, mm_params=mm_params),
             )
 
+        render = online_renderer.renderer.render_prepared_prompts_async
+        (prompt,) = render.await_args.args[0]
+        assert prompt["media_io_kwargs"] is mm_params.media_io_kwargs
+        assert render.await_args.kwargs["mm_processor_kwargs"] == {"num_crops": 2}
         # Tokens before start=10 preserved, followed by rendered content_parts tokens.
         assert engine_input["prompt_token_ids"] == list(range(10)) + [
             901,

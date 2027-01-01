@@ -21,7 +21,13 @@ from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EngineInput
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
-from vllm.renderers import BaseRenderer, ChatParams, RawChatParams, merge_kwargs
+from vllm.renderers import (
+    BaseRenderer,
+    ChatParams,
+    RawChatParams,
+    RawMMParams,
+    merge_kwargs,
+)
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ChatTemplateContentFormatOption,
@@ -123,7 +129,8 @@ class OfflineInferenceMixin:
         self,
         prompts: Sequence[PromptType],
         tokenization_kwargs: dict[str, Any] | None = None,
-        mm_processor_kwargs: dict[str, Any] | None = None,
+        *,
+        mm_params: RawMMParams | None = None,
     ) -> Sequence[EngineInput]:
         """Convert prompt inputs from LLM APIs (other than [LLM.chat][]) into
         a format that can be passed to `_add_request`.
@@ -143,30 +150,7 @@ class OfflineInferenceMixin:
         tok_params = renderer.default_cmpl_tok_params.with_kwargs(
             **(tokenization_kwargs or {})
         )
-        prompt_extras = (
-            None
-            if mm_processor_kwargs is None
-            else {"mm_processor_kwargs": mm_processor_kwargs}
-        )
-
-        return renderer.render_cmpl(
-            parsed_prompts,
-            tok_params,
-            prompt_extras=prompt_extras,
-        )
-
-    def _preprocess_cmpl_one(
-        self,
-        prompt: PromptType,
-        tokenization_kwargs: dict[str, Any] | None = None,
-        mm_processor_kwargs: dict[str, Any] | None = None,
-    ) -> EngineInput:
-        (engine_input,) = self._preprocess_cmpl(
-            [prompt],
-            tokenization_kwargs,
-            mm_processor_kwargs=mm_processor_kwargs,
-        )
-        return engine_input
+        return renderer.render_cmpl(parsed_prompts, tok_params, mm_params=mm_params)
 
     def _resolve_chat_params(
         self,
@@ -177,7 +161,6 @@ class OfflineInferenceMixin:
         add_generation_prompt: bool = True,
         continue_final_message: bool = False,
         tools: list[dict[str, Any]] | None = None,
-        mm_processor_kwargs: dict[str, Any] | None = None,
     ) -> ChatParams:
         kwargs = merge_kwargs(
             chat_template_kwargs,
@@ -196,7 +179,6 @@ class OfflineInferenceMixin:
                 chat_template_content_format=chat_template_content_format,
                 chat_template_kwargs=kwargs,
                 tools=tools,
-                mm_processor_kwargs=mm_processor_kwargs,
             )
         )
 
@@ -205,6 +187,8 @@ class OfflineInferenceMixin:
         conversations: Sequence[list[ChatCompletionMessageParam]],
         chat_params: ChatParams | None = None,
         tokenization_kwargs: dict[str, Any] | None = None,
+        *,
+        mm_params: RawMMParams | None = None,
     ) -> Sequence[EngineInput]:
         """Render conversations with the resolved chat parameters."""
         renderer = self.renderer
@@ -220,7 +204,9 @@ class OfflineInferenceMixin:
             **(tokenization_kwargs or {}),
         }
         tok_params = renderer.default_chat_tok_params.with_kwargs(**tokenization_kwargs)
-        _, engine_inputs = renderer.render_chat(conversations, chat_params, tok_params)
+        _, engine_inputs = renderer.render_chat(
+            conversations, chat_params, tok_params, mm_params=mm_params
+        )
         return engine_inputs
 
     def _params_to_seq(
@@ -282,14 +268,13 @@ class OfflineInferenceMixin:
         seq_params = self._params_to_seq(params, len(seq_prompts))
         seq_lora_requests = self._lora_request_to_seq(lora_request, len(seq_prompts))
         seq_priority = self._priority_to_seq(priority, len(seq_prompts))
+        mm_params = RawMMParams(mm_processor_kwargs=mm_processor_kwargs)
 
         return self._render_and_add_requests(
             prompts=(
-                self._preprocess_cmpl_one(
-                    prompt,
-                    tokenization_kwargs,
-                    mm_processor_kwargs=mm_processor_kwargs,
-                )
+                self._preprocess_cmpl(
+                    [prompt], tokenization_kwargs, mm_params=mm_params
+                )[0]
                 for prompt in maybe_tqdm(
                     seq_prompts,
                     use_tqdm=use_tqdm,
@@ -396,8 +381,8 @@ class OfflineInferenceMixin:
             tools=tools,
             add_generation_prompt=add_generation_prompt,
             continue_final_message=continue_final_message,
-            mm_processor_kwargs=mm_processor_kwargs,
         )
+        mm_params = RawMMParams(mm_processor_kwargs=mm_processor_kwargs)
 
         # When thinking is enabled or tools are provided, and the model
         # uses special tokens for structured output (e.g. Gemma4's
@@ -410,7 +395,9 @@ class OfflineInferenceMixin:
 
         return self._render_and_add_requests(
             prompts=(
-                self._preprocess_chat([conv], chat_params, tokenization_kwargs)[0]
+                self._preprocess_chat(
+                    [conv], chat_params, tokenization_kwargs, mm_params=mm_params
+                )[0]
                 for conv in maybe_tqdm(
                     seq_convs,
                     use_tqdm=use_tqdm,

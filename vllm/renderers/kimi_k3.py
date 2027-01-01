@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import replace
 from typing import Any, cast
 
 from openai.types.chat import ChatCompletionFunctionToolParam
@@ -9,7 +8,6 @@ from transformers import PreTrainedTokenizerBase
 from vllm.config import VllmConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import TextPrompt, TokensPrompt
-from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
@@ -26,26 +24,10 @@ from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 from .hf import BaseHfRenderer
 from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
-from .params import ChatParams, TokenizeParams
+from .params import ChatParams, MMParams, TokenizeParams
 
-# Keep the original image mode (including the alpha channel) for K3 instead of
-# flattening images onto a background color. Server-level (--media-io-kwargs)
-# and request-level media_io_kwargs still take precedence over this default.
-_K3_MEDIA_IO_DEFAULTS: dict[str, dict[str, Any]] = {"image": {"image_mode": None}}
 _K3_THINKING_EFFORTS = ("low", "high", "max")
 _K31_THINKING_EFFORTS = ("low", "medium", "high", "max")
-
-
-def _merge_k3_media_io_kwargs(
-    media_io_kwargs: dict[str, dict[str, Any]] | None,
-) -> dict[str, dict[str, Any]] | None:
-    return merge_media_io_kwargs(_K3_MEDIA_IO_DEFAULTS, media_io_kwargs)
-
-
-def _with_k3_media_io_defaults(params: ChatParams) -> ChatParams:
-    return replace(
-        params, media_io_kwargs=_merge_k3_media_io_kwargs(params.media_io_kwargs)
-    )
 
 
 def _dump_k3_template_value(value: Any) -> Any:
@@ -274,6 +256,14 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
             self._apply_chat_template, executor=self._executor
         )
 
+    def _get_default_media_io_kwargs(self) -> dict[str, dict[str, Any]]:
+        defaults = super()._get_default_media_io_kwargs() or {}
+        # Preserve alpha so K3's vision processor can apply its own background.
+        return {
+            **defaults,
+            "image": {"image_mode": None, **defaults.get("image", {})},
+        }
+
     def continues_chat_message(
         self, messages: list[ChatCompletionMessageParam], params: ChatParams
     ) -> bool:
@@ -341,10 +331,13 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
+        mm_params: MMParams | None = None,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
+        if mm_params is None:
+            mm_params = self.resolve_mm_params(None)
         messages, tool_attrs = _order_k3_tool_messages(messages)
         conversation, mm_data, mm_uuids = self._parse_chat_messages(
-            messages, _with_k3_media_io_defaults(params), content_format="openai"
+            messages, mm_params, content_format="openai"
         )
 
         _prepare_k3_conversation(messages, conversation, tool_attrs)
@@ -361,10 +354,13 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
+        mm_params: MMParams | None = None,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
+        if mm_params is None:
+            mm_params = self.resolve_mm_params(None)
         messages, tool_attrs = _order_k3_tool_messages(messages)
         conversation, mm_data, mm_uuids = await self._parse_chat_messages_async(
-            messages, _with_k3_media_io_defaults(params), content_format="openai"
+            messages, mm_params, content_format="openai"
         )
 
         _prepare_k3_conversation(messages, conversation, tool_attrs)

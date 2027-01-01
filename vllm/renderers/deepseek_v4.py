@@ -15,7 +15,7 @@ from .base import SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 from .hf import BaseHfRenderer
 from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
-from .params import ChatParams
+from .params import EMPTY_MM_PARAMS, ChatParams, MMParams
 from .prefix_token_cache import PrefixTokenCache
 
 _FIM_BEGIN = "<｜fim▁begin｜>"
@@ -82,9 +82,10 @@ class DeepseekV4Renderer(BaseHfRenderer[DeepseekV4Tokenizer]):
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
+        mm_params: MMParams = EMPTY_MM_PARAMS,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         conversation, mm_data, mm_uuids = self._parse_chat_messages(
-            messages, params, content_format="openai"
+            messages, mm_params, content_format="openai"
         )
 
         rendered = self._apply_chat_template(
@@ -99,9 +100,10 @@ class DeepseekV4Renderer(BaseHfRenderer[DeepseekV4Tokenizer]):
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
+        mm_params: MMParams = EMPTY_MM_PARAMS,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         conversation, mm_data, mm_uuids = await self._parse_chat_messages_async(
-            messages, params, content_format="openai"
+            messages, mm_params, content_format="openai"
         )
 
         rendered = await self._apply_chat_template_async(

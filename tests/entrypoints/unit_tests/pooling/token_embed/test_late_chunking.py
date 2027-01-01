@@ -44,7 +44,7 @@ from vllm.outputs import (
     RequestError,
 )
 from vllm.pooling_params import LateChunkingParams
-from vllm.renderers import TokenizeParams
+from vllm.renderers import RawMMParams, TokenizeParams
 from vllm.renderers.chat_utils import ChatTemplateConfig
 from vllm.renderers.hf import HfRenderer
 from vllm.v1.engine.input_processor import InputProcessor
@@ -344,6 +344,7 @@ def _online_chunk_context(texts, chunk_size=2):
     )
     return PoolingServeContext(
         request=request,
+        raw_mm_params=RawMMParams.from_request(request),
         model_name="model",
         request_id="same-client-id",
         pooling_params=request.to_pooling_params(),

@@ -68,7 +68,16 @@ from .inputs import (
     TokPrompt,
 )
 from .inputs.preprocess import extract_target_prompt
-from .params import ChatParams, RawChatParams, TokenizeParams
+from .params import (
+    EMPTY_MM_PARAMS,
+    ChatParams,
+    MMParams,
+    RawChatParams,
+    RawMMParams,
+    TokenizeParams,
+    require_raw_mm_params,
+    validate_prompt_extras,
+)
 from .prefix_token_cache import PrefixTokenCache
 from .types import ChatTemplateConfig, MultiModalRequestPolicy
 
@@ -410,7 +419,7 @@ class BaseRenderer(ABC, Generic[_T]):
     def _parse_chat_messages(
         self,
         messages: list["ChatCompletionMessageParam"],
-        params: ChatParams,
+        params: MMParams,
         *,
         content_format: "ChatTemplateContentFormat",
         normalize_for_jinja: bool = True,
@@ -439,7 +448,7 @@ class BaseRenderer(ABC, Generic[_T]):
     async def _parse_chat_messages_async(
         self,
         messages: list["ChatCompletionMessageParam"],
-        params: ChatParams,
+        params: MMParams,
         *,
         content_format: "ChatTemplateContentFormat",
         normalize_for_jinja: bool = True,
@@ -773,16 +782,12 @@ class BaseRenderer(ABC, Generic[_T]):
         *,
         template_config: "ChatTemplateConfig | None" = None,
     ) -> ChatParams:
-        """Apply the template config and model-specific media I/O defaults."""
-        params = chat_params.resolve(template_config or self.chat_template_config)
-        if not params.media_io_kwargs:
-            return params
-        return replace(
-            params,
-            media_io_kwargs=merge_media_io_kwargs(
-                self._get_default_media_io_kwargs(), params.media_io_kwargs
-            ),
-        )
+        return chat_params.resolve(template_config or self.chat_template_config)
+
+    def resolve_mm_params(self, mm_params: RawMMParams | None) -> MMParams:
+        """Resolve media defaults before parsing multimodal content."""
+        mm_params = require_raw_mm_params(mm_params)
+        return mm_params.resolve(self._get_default_media_io_kwargs())
 
     def validate_chat_template(
         self,
@@ -812,16 +817,11 @@ class BaseRenderer(ABC, Generic[_T]):
             )
         self.validate_request_chat_template()
 
-    def validate_request_mm_kwargs(
-        self,
-        *,
-        mm_processor_kwargs: dict[str, Any] | None,
-        media_io_kwargs: dict[str, dict[str, Any]] | None,
-    ) -> None:
-        """Reject untrusted per-request multimodal kwarg overrides."""
-        self.mm_request_policy.validate(
-            mm_processor_kwargs=mm_processor_kwargs, media_io_kwargs=media_io_kwargs
-        )
+    def build_mm_params(self, request: object) -> RawMMParams:
+        """Extract and validate request overrides before applying model defaults."""
+        mm_params = RawMMParams.from_request(request)
+        self.mm_request_policy.validate(mm_params)
+        return mm_params
 
     def validate_request_chat_template(self) -> None:
         """Check whether this renderer accepts template source from a request."""
@@ -897,6 +897,7 @@ class BaseRenderer(ABC, Generic[_T]):
         self,
         messages: list["ChatCompletionMessageParam"],
         params: ChatParams,
+        mm_params: MMParams = EMPTY_MM_PARAMS,
     ) -> tuple[list["ConversationMessage"], DictPrompt]:
         raise NotImplementedError
 
@@ -904,8 +905,9 @@ class BaseRenderer(ABC, Generic[_T]):
         self,
         messages: list["ChatCompletionMessageParam"],
         params: ChatParams,
+        mm_params: MMParams = EMPTY_MM_PARAMS,
     ) -> tuple[list["ConversationMessage"], DictPrompt]:
-        return self.render_messages(messages, params)
+        return self.render_messages(messages, params, mm_params)
 
     # Step 2: Tokenize prompts if necessary
     def _can_produce_offsets(self) -> bool:
@@ -1247,17 +1249,21 @@ class BaseRenderer(ABC, Generic[_T]):
         )
 
     # Step 3: Add extra keys to the prompts
-    def _apply_prompt_extras(
+    def _apply_prompt_params(
         self,
         prompts: Sequence[TokPrompt],
+        mm_processor_kwargs: dict[str, Any] | None,
         prompt_extras: dict[str, Any] | None,
     ):
-        if not prompt_extras:
+        if mm_processor_kwargs is None and not prompt_extras:
             return
 
         for prompt in prompts:
             target_prompt = extract_target_prompt(self.model_config, prompt)
-            target_prompt.update(prompt_extras)  # type: ignore[arg-type]
+            if prompt_extras:
+                target_prompt.update(prompt_extras)  # type: ignore[arg-type]
+            if mm_processor_kwargs is not None:
+                target_prompt["mm_processor_kwargs"] = mm_processor_kwargs
 
     # Step 4: Convert to engine inputs
     def _validate_mm_uuids(
@@ -1646,47 +1652,24 @@ class BaseRenderer(ABC, Generic[_T]):
     def _apply_prompt_media_io_kwargs(
         self,
         prompts: Sequence[DictPrompt],
-        req_media_io_kwargs: dict[str, dict[str, Any]] | None,
+        defaults: dict[str, dict[str, Any]] | None,
+        overrides: dict[str, dict[str, Any]] | None = None,
     ) -> None:
-        """Apply model defaults and request kwargs to prompts."""
-        default_media_io_kwargs = self._get_default_media_io_kwargs()
-        if not default_media_io_kwargs and not req_media_io_kwargs:
-            return
-
+        """Merge per-prompt media options over defaults, then apply overrides."""
         for target in self._iter_media_io_targets(prompts):
-            # Merge media_io_kwargs only when the target has multimodal data or UUIDs.
-            if "multi_modal_data" in target or "multi_modal_uuids" in target:
-                media_io_kwargs = merge_media_io_kwargs(
-                    default_media_io_kwargs,
-                    target.get("media_io_kwargs"),
-                )
-                if req_media_io_kwargs:
-                    media_io_kwargs = merge_media_io_kwargs(
-                        media_io_kwargs,
-                        req_media_io_kwargs,
-                    )
-                target["media_io_kwargs"] = media_io_kwargs
+            if "multi_modal_data" not in target and "multi_modal_uuids" not in target:
+                continue
+
+            kwargs = merge_media_io_kwargs(defaults, target.get("media_io_kwargs"))
+            if overrides:
+                kwargs = merge_media_io_kwargs(kwargs, overrides)
+            if kwargs is not None:
+                target["media_io_kwargs"] = kwargs
 
     def _get_default_media_io_kwargs(self) -> dict[str, dict[str, Any]] | None:
         model_config = getattr(self, "model_config", None)
         mm_config = getattr(model_config, "multimodal_config", None)
         return getattr(mm_config, "media_io_kwargs", None)
-
-    def _apply_chat_media_io_kwargs(
-        self,
-        prompts: Sequence[DictPrompt],
-        resolved_media_io_kwargs: dict[str, dict[str, Any]] | None,
-    ) -> None:
-        """Attach the fully-resolved chat `media_io_kwargs` to the prompts."""
-        if not resolved_media_io_kwargs:
-            return
-
-        for target in self._iter_media_io_targets(prompts):
-            if "multi_modal_data" in target or "multi_modal_uuids" in target:
-                target["media_io_kwargs"] = merge_media_io_kwargs(
-                    resolved_media_io_kwargs,
-                    target.get("media_io_kwargs"),
-                )
 
     async def _process_enc_dec_async(
         self,
@@ -1764,23 +1747,27 @@ class BaseRenderer(ABC, Generic[_T]):
         prompts: Sequence[DictPrompt | bytes],
         tok_params: TokenizeParams | None = None,
         *,
+        mm_params: RawMMParams | None = None,
         prompt_extras: dict[str, Any] | None = None,
         skip_mm_cache: bool = False,
     ):
         arrival_time = time.time()
+        validate_prompt_extras(prompt_extras)
 
         if tok_params is None:
             tok_params = self.default_cmpl_tok_params
 
-        prompt_extras = dict(prompt_extras or {})
-        req_media_io_kwargs = prompt_extras.pop("media_io_kwargs", None)
-
+        mm_params = require_raw_mm_params(mm_params)
         dict_prompts = self.render_prompts(prompts)
-        self._apply_prompt_media_io_kwargs(dict_prompts, req_media_io_kwargs)
+        self._apply_prompt_media_io_kwargs(
+            dict_prompts, self._get_default_media_io_kwargs(), mm_params.media_io_kwargs
+        )
 
         tok_prompts = self.tokenize_prompts(dict_prompts, tok_params)
 
-        self._apply_prompt_extras(tok_prompts, prompt_extras)
+        self._apply_prompt_params(
+            tok_prompts, mm_params.mm_processor_kwargs, prompt_extras
+        )
 
         return [
             self.process_for_engine(
@@ -1794,23 +1781,45 @@ class BaseRenderer(ABC, Generic[_T]):
         prompts: Sequence[DictPrompt | bytes],
         tok_params: TokenizeParams | None = None,
         *,
+        mm_params: RawMMParams | None = None,
         prompt_extras: dict[str, Any] | None = None,
         skip_mm_cache: bool = False,
     ):
         arrival_time = time.time()
+        validate_prompt_extras(prompt_extras)
 
         if tok_params is None:
             tok_params = self.default_cmpl_tok_params
 
-        prompt_extras = dict(prompt_extras or {})
-        req_media_io_kwargs = prompt_extras.pop("media_io_kwargs", None)
-
+        mm_params = require_raw_mm_params(mm_params)
         dict_prompts = await self.render_prompts_async(prompts)
-        self._apply_prompt_media_io_kwargs(dict_prompts, req_media_io_kwargs)
+        self._apply_prompt_media_io_kwargs(
+            dict_prompts, self._get_default_media_io_kwargs(), mm_params.media_io_kwargs
+        )
 
-        tok_prompts = await self.tokenize_prompts_async(dict_prompts, tok_params)
+        return await self.render_prepared_prompts_async(
+            dict_prompts,
+            tok_params,
+            arrival_time=arrival_time,
+            mm_processor_kwargs=mm_params.mm_processor_kwargs,
+            prompt_extras=prompt_extras,
+            skip_mm_cache=skip_mm_cache,
+        )
 
-        self._apply_prompt_extras(tok_prompts, prompt_extras)
+    async def render_prepared_prompts_async(
+        self,
+        prompts: Sequence[DictPrompt],
+        tok_params: TokenizeParams,
+        *,
+        arrival_time: float,
+        mm_processor_kwargs: dict[str, Any] | None = None,
+        prompt_extras: dict[str, Any] | None = None,
+        skip_mm_cache: bool = False,
+    ) -> list[EngineInput]:
+        """Tokenize and process prompts with final per-prompt media I/O options."""
+        validate_prompt_extras(prompt_extras)
+        tok_prompts = await self.tokenize_prompts_async(prompts, tok_params)
+        self._apply_prompt_params(tok_prompts, mm_processor_kwargs, prompt_extras)
 
         return await asyncio.gather(
             *(
@@ -1821,27 +1830,13 @@ class BaseRenderer(ABC, Generic[_T]):
             )
         )
 
-    def _prepare_chat_params(
-        self, chat_params: ChatParams, prompt_extras: dict[str, Any]
-    ) -> ChatParams:
-        if chat_params.mm_processor_kwargs is not None:
-            prompt_extras.setdefault(
-                "mm_processor_kwargs", chat_params.mm_processor_kwargs
-            )
-
-        media_io_kwargs = chat_params.media_io_kwargs
-        if defaults := self._get_default_media_io_kwargs():
-            media_io_kwargs = merge_media_io_kwargs(defaults, media_io_kwargs)
-        if overrides := prompt_extras.pop("media_io_kwargs", None):
-            media_io_kwargs = merge_media_io_kwargs(media_io_kwargs, overrides)
-
+    def _prepare_chat_params(self, chat_params: ChatParams) -> ChatParams:
         return replace(
             chat_params,
             chat_template_kwargs={
                 **chat_params.chat_template_kwargs,
                 "tokenize": self.tokenize_in_chat_template,
             },
-            media_io_kwargs=media_io_kwargs,
         )
 
     def render_chat(
@@ -1850,19 +1845,21 @@ class BaseRenderer(ABC, Generic[_T]):
         chat_params: ChatParams,
         tok_params: TokenizeParams | None = None,
         *,
+        mm_params: RawMMParams | None = None,
         prompt_extras: dict[str, Any] | None = None,
         skip_mm_cache: bool = False,
     ):
         arrival_time = time.time()
+        validate_prompt_extras(prompt_extras)
 
         if tok_params is None:
             tok_params = self.default_chat_tok_params
 
-        prompt_extras = dict(prompt_extras or {})
-        chat_params = self._prepare_chat_params(chat_params, prompt_extras)
+        chat_params = self._prepare_chat_params(chat_params)
+        resolved_mm = self.resolve_mm_params(mm_params)
 
         rendered = [
-            self.render_messages(conversation, chat_params)
+            self.render_messages(conversation, chat_params, resolved_mm)
             for conversation in conversations
         ]
 
@@ -1872,10 +1869,12 @@ class BaseRenderer(ABC, Generic[_T]):
             out_conversations.append(conv)
             dict_prompts.append(prompt)
 
-        self._apply_chat_media_io_kwargs(dict_prompts, chat_params.media_io_kwargs)
+        self._apply_prompt_media_io_kwargs(dict_prompts, resolved_mm.media_io_kwargs)
 
         tok_prompts = self.tokenize_prompts(dict_prompts, tok_params)
-        self._apply_prompt_extras(tok_prompts, prompt_extras)
+        self._apply_prompt_params(
+            tok_prompts, resolved_mm.mm_processor_kwargs, prompt_extras
+        )
 
         eng_prompts = [
             self.process_for_engine(
@@ -1892,19 +1891,21 @@ class BaseRenderer(ABC, Generic[_T]):
         chat_params: ChatParams,
         tok_params: TokenizeParams | None = None,
         *,
+        mm_params: RawMMParams | None = None,
         prompt_extras: dict[str, Any] | None = None,
         skip_mm_cache: bool = False,
     ):
         arrival_time = time.time()
+        validate_prompt_extras(prompt_extras)
 
         if tok_params is None:
             tok_params = self.default_chat_tok_params
 
-        prompt_extras = dict(prompt_extras or {})
-        chat_params = self._prepare_chat_params(chat_params, prompt_extras)
+        chat_params = self._prepare_chat_params(chat_params)
+        resolved_mm = self.resolve_mm_params(mm_params)
 
         rendered = [
-            self.render_messages_async(conversation, chat_params)
+            self.render_messages_async(conversation, chat_params, resolved_mm)
             for conversation in conversations
         ]
 
@@ -1914,19 +1915,15 @@ class BaseRenderer(ABC, Generic[_T]):
             out_conversations.append(conv)
             dict_prompts.append(prompt)
 
-        self._apply_chat_media_io_kwargs(dict_prompts, chat_params.media_io_kwargs)
+        self._apply_prompt_media_io_kwargs(dict_prompts, resolved_mm.media_io_kwargs)
 
-        tok_prompts = await self.tokenize_prompts_async(dict_prompts, tok_params)
-
-        self._apply_prompt_extras(tok_prompts, prompt_extras)
-
-        eng_prompts = await asyncio.gather(
-            *(
-                self.process_for_engine_async(
-                    p, arrival_time, skip_mm_cache=skip_mm_cache, tok_params=tok_params
-                )
-                for p in tok_prompts
-            )
+        eng_prompts = await self.render_prepared_prompts_async(
+            dict_prompts,
+            tok_params,
+            arrival_time=arrival_time,
+            mm_processor_kwargs=resolved_mm.mm_processor_kwargs,
+            prompt_extras=prompt_extras,
+            skip_mm_cache=skip_mm_cache,
         )
 
         return out_conversations, eng_prompts

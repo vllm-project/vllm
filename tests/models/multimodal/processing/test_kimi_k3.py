@@ -26,7 +26,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.multimodal.utils import encode_image_url
 from vllm.platforms import current_platform
-from vllm.renderers import ChatParams, renderer_from_config
+from vllm.renderers import ChatParams, RawMMParams, renderer_from_config
 from vllm.renderers.chat_utils.item_tracker import _get_embeds_data
 from vllm.transformers_utils.processors.kimi_k25_vision_fused import (
     KimiK25FusedVisionProcessor,
@@ -184,6 +184,32 @@ def _two_image_config() -> VllmConfig:
         cache_config=CacheConfig(enable_prefix_caching=False),
         device_config=DeviceConfig(device="cpu"),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_render_messages_preserves_alpha_unless_overridden(use_async):
+    image = Image.new("RGBA", (32, 32), (255, 0, 0, 128))
+    url = encode_image_url(image, image_mode=None)
+    part = {"type": "image_url", "image_url": {"url": url}}
+    messages = [{"role": "user", "content": [part]}]
+    renderer = renderer_from_config(_two_image_config())
+    try:
+        rgb = renderer.resolve_mm_params(
+            RawMMParams(media_io_kwargs={"image": {"image_mode": "RGB"}})
+        )
+        if use_async:
+            render = renderer.render_messages_async
+            _, default = await render(messages, ChatParams())
+            _, override = await render(messages, ChatParams(), rgb)
+        else:
+            _, default = renderer.render_messages(messages, ChatParams())
+            _, override = renderer.render_messages(messages, ChatParams(), rgb)
+    finally:
+        renderer.shutdown()
+
+    assert default["multi_modal_data"]["image"][0].mode == "RGBA"
+    assert override["multi_modal_data"]["image"][0].mode == "RGB"
 
 
 @pytest.mark.asyncio

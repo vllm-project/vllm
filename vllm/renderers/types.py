@@ -9,6 +9,7 @@ from vllm.exceptions import VLLMValidationError
 from vllm.renderers.params import (
     ChatParams,
     RawChatParams,
+    RawMMParams,
     map_reasoning_effort,
     validate_chat_template_type,
     validate_reasoning_effort_map,
@@ -125,16 +126,11 @@ class ChatTemplateConfig:
 class MultiModalRequestPolicy:
     trust_request_mm_kwargs: bool = False
 
-    def validate(
-        self,
-        *,
-        mm_processor_kwargs: dict[str, Any] | None,
-        media_io_kwargs: dict[str, dict[str, Any]] | None,
-    ) -> None:
+    def validate(self, params: RawMMParams) -> None:
         if self.trust_request_mm_kwargs:
             return
 
-        if mm_processor_kwargs:
+        if params.mm_processor_kwargs:
             raise VLLMValidationError(
                 "Per-request mm_processor_kwargs are disabled by default because "
                 "they can change multimodal preprocessing resource usage. Start "
@@ -142,7 +138,7 @@ class MultiModalRequestPolicy:
                 "are trusted.",
                 parameter="mm_processor_kwargs",
             )
-        if media_io_kwargs:
+        if params.media_io_kwargs:
             raise VLLMValidationError(
                 "Per-request media_io_kwargs are disabled by default because "
                 "they can change multimodal media loading resource usage. Start "

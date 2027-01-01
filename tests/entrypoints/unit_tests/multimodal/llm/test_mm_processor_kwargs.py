@@ -6,11 +6,14 @@ from unittest.mock import Mock
 
 import pytest
 
+from tests.config_utils import create_test_vllm_config
 from vllm import LLM, SamplingParams
-from vllm.inputs import TextPrompt
+from vllm.entrypoints.common.offline import OfflineInferenceMixin
+from vllm.inputs import TextPrompt, tokens_input
 from vllm.outputs import RequestOutput
-from vllm.renderers import ChatParams
+from vllm.renderers import ChatParams, RawMMParams
 from vllm.renderers.chat_utils import ChatCompletionMessageParam, ChatTemplateConfig
+from vllm.renderers.hf import HfRenderer
 
 
 def _make_mock_llm() -> LLM:
@@ -158,47 +161,85 @@ def test_run_completion_forwards_mm_processor_kwargs(
     )
 
 
-def test_add_completion_requests_forwards_mm_processor_kwargs(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    llm = _make_mock_llm()
-    mm_processor_kwargs = {"max_dynamic_patch": 4}
-    sampling_params = SamplingParams(max_tokens=1)
+# =========================================================================
+# Offline request batches
+# =========================================================================
+class _BatchRecorder(OfflineInferenceMixin):
+    def __init__(self, renderer: HfRenderer):
+        self.renderer = renderer
+        self.llm_engine = Mock(spec_set=["abort_request"])
+        self.mm_params: list[RawMMParams | None] = []
 
-    _params_to_seq = Mock(return_value=[sampling_params])
-    monkeypatch.setattr(llm, "_params_to_seq", _params_to_seq)
-    _lora_request_to_seq = Mock(return_value=[None])
-    monkeypatch.setattr(llm, "_lora_request_to_seq", _lora_request_to_seq)
-    _priority_to_seq = Mock(return_value=[0])
-    monkeypatch.setattr(llm, "_priority_to_seq", _priority_to_seq)
-    _preprocess_cmpl_one = Mock(return_value={"prompt_token_ids": [1]})
-    monkeypatch.setattr(llm, "_preprocess_cmpl_one", _preprocess_cmpl_one)
+    def _record_prompt(self, text, mm_params):
+        self.mm_params.append(mm_params)
+        return [tokens_input([1], prompt=text)]
 
-    captured_prompts = []
+    def _preprocess_cmpl(self, prompts, tokenization_kwargs=None, *, mm_params=None):
+        (prompt,) = prompts
+        return self._record_prompt(prompt, mm_params)
 
-    def fake_render_and_add_requests(*, prompts, **_kwargs):
-        captured_prompts.extend(prompts)
-        return ["req-0"]
+    def _preprocess_chat(
+        self,
+        conversations,
+        chat_params=None,
+        tokenization_kwargs=None,
+        *,
+        mm_params=None,
+    ):
+        (conversation,) = conversations
+        return self._record_prompt(conversation[0]["content"], mm_params)
 
-    _render_and_add_requests = Mock(side_effect=fake_render_and_add_requests)
-    monkeypatch.setattr(llm, "_render_and_add_requests", _render_and_add_requests)
+    def _add_request(self, prompt, params, lora_request=None, priority=0):
+        return prompt["prompt"]
 
-    request_ids = llm._add_completion_requests(
-        prompts=["prompt"],
-        params=sampling_params,
+
+def _call_add_requests(recorder, chat, processor):
+    prompts = ["first", "second"]
+    kwargs = dict(
+        params=SamplingParams(max_tokens=1),
         use_tqdm=False,
-        mm_processor_kwargs=mm_processor_kwargs,
+        mm_processor_kwargs=processor,
     )
+    if chat:
+        messages = [[{"role": "user", "content": text}] for text in prompts]
+        return recorder._add_chat_requests(messages, **kwargs)
+    return recorder._add_completion_requests(prompts, **kwargs)
 
-    assert request_ids == ["req-0"]
-    _preprocess_cmpl_one.assert_called_once_with(
-        "prompt",
-        None,
-        mm_processor_kwargs=mm_processor_kwargs,
+
+class TestOfflineRequestBatch:
+    """Chat and completion share one set of processor overrides per batch."""
+
+    @pytest.fixture(scope="class")
+    def batch_renderer(self):
+        renderer = HfRenderer(create_test_vllm_config(), tokenizer=None)
+        yield renderer
+        renderer.shutdown()
+
+    @pytest.mark.parametrize("chat", [False, True], ids=["completion", "chat"])
+    @pytest.mark.parametrize(
+        "processor",
+        [None, {}, {"do_resize": False, "max_dynamic_patch": 4}],
+        ids=["unset", "empty", "explicit"],
     )
-    assert captured_prompts == [{"prompt_token_ids": [1]}]
+    def test_batch_preserves_order_and_reuses_mm_params(
+        self, batch_renderer, chat, processor
+    ):
+        recorder = _BatchRecorder(batch_renderer)
+        expected = RawMMParams(
+            mm_processor_kwargs=None if processor is None else processor.copy()
+        )
+        request_ids = _call_add_requests(recorder, chat, processor)
+
+        assert request_ids == ["first", "second"]
+        assert processor == expected.mm_processor_kwargs
+        first, second = recorder.mm_params
+        assert first == expected
+        assert first is second
 
 
+# =========================================================================
+# Prompt preprocessing
+# =========================================================================
 def test_preprocess_cmpl_applies_mm_processor_kwargs_to_renderer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -219,14 +260,14 @@ def test_preprocess_cmpl_applies_mm_processor_kwargs_to_renderer(
 
     outputs = llm._preprocess_cmpl(
         [prompt],
-        mm_processor_kwargs=mm_processor_kwargs,
+        mm_params=RawMMParams(mm_processor_kwargs=mm_processor_kwargs),
     )
 
     assert outputs == ["engine-input"]
     renderer.render_cmpl.assert_called_once_with(
         [prompt],
         "tok-params",
-        prompt_extras={"mm_processor_kwargs": mm_processor_kwargs},
+        mm_params=RawMMParams(mm_processor_kwargs=mm_processor_kwargs),
     )
 
 
@@ -257,12 +298,12 @@ def test_preprocess_cmpl_keeps_prompt_mm_processor_kwargs_when_no_override(
     renderer.render_cmpl.assert_called_once_with(
         [prompt],
         "tok-params",
-        prompt_extras=None,
+        mm_params=None,
     )
 
 
 @pytest.mark.parametrize("mm_processor_kwargs", [None, {"num_crops": 8}])
-def test_preprocess_chat_passes_processor_kwargs_in_chat_params(mm_processor_kwargs):
+def test_preprocess_chat_passes_processor_kwargs_in_mm_params(mm_processor_kwargs):
     llm = _make_mock_llm()
     messages: list[list[ChatCompletionMessageParam]] = [
         [{"role": "user", "content": "Describe this image."}]
@@ -271,10 +312,14 @@ def test_preprocess_chat_passes_processor_kwargs_in_chat_params(mm_processor_kwa
     renderer.default_chat_tok_params.with_kwargs.return_value = "tok-params"
     renderer.render_chat.return_value = (messages, ["engine-input"])
     llm.renderer = renderer
-    params = ChatParams(mm_processor_kwargs=mm_processor_kwargs)
+    params = ChatParams()
+    mm_params = RawMMParams(mm_processor_kwargs=mm_processor_kwargs)
 
-    assert llm._preprocess_chat(messages, params) == ["engine-input"]
-    renderer.render_chat.assert_called_once_with(messages, params, "tok-params")
+    inputs = llm._preprocess_chat(messages, params, mm_params=mm_params)
+    assert inputs == ["engine-input"]
+    renderer.render_chat.assert_called_once_with(
+        messages, params, "tok-params", mm_params=mm_params
+    )
 
 
 def test_preprocess_chat_defaults_add_special_tokens_to_false() -> None:
@@ -324,7 +369,6 @@ def test_preprocess_chat_tokenization_kwargs_override_add_special_tokens() -> No
 @pytest.fixture(scope="module")
 def llava_llm():
     from vllm.config import ModelConfig, VllmConfig
-    from vllm.renderers.hf import HfRenderer
     from vllm.tokenizers import cached_tokenizer_from_config
 
     # A real multimodal model (Llama tokenizer, BOS=1) so that the real

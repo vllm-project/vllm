@@ -23,6 +23,7 @@ from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.params import RawMMParams
 from vllm.renderers.types import MultiModalRequestPolicy
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.v1.engine.async_llm import AsyncLLM
@@ -622,7 +623,13 @@ def test_trust_request_mm_kwargs_opt_in_allows_overrides(mm_policy_renderer):
     mm_policy_renderer.set_mm_request_policy(
         MultiModalRequestPolicy(trust_request_mm_kwargs=True)
     )
-    mm_policy_renderer.validate_request_mm_kwargs(
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hello"}],
+        mm_processor_kwargs={"use_audio_in_video": True},
+        media_io_kwargs={"video": {"num_frames": 4}},
+    )
+    assert mm_policy_renderer.build_mm_params(request) == RawMMParams(
         mm_processor_kwargs={"use_audio_in_video": True},
         media_io_kwargs={"video": {"num_frames": 4}},
     )

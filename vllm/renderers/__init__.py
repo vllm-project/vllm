@@ -4,7 +4,9 @@
 from .base import BaseRenderer
 from .params import (
     ChatParams,
+    MMParams,
     RawChatParams,
+    RawMMParams,
     ReasoningEffort,
     TokenizeParams,
     apply_max_tokenize_tokens,
@@ -21,6 +23,8 @@ __all__ = [
     "renderer_from_config",
     "ChatParams",
     "RawChatParams",
+    "MMParams",
+    "RawMMParams",
     "TokenizeParams",
     "resolve_max_tokenize_tokens",
     "filter_unset_kwargs",

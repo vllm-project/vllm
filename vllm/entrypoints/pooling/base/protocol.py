@@ -56,19 +56,8 @@ class MultimodalRequestMixin(OpenAIBaseModel):
         validate_cache_salt(data.get("cache_salt"))
         return data
 
-    def build_prompt_extras(self):
-        merged: dict[str, Any] = {}
-
-        if self.cache_salt is not None:
-            merged["cache_salt"] = self.cache_salt
-
-        if self.media_io_kwargs is not None:
-            merged["media_io_kwargs"] = self.media_io_kwargs
-
-        if self.mm_processor_kwargs is not None:
-            merged["mm_processor_kwargs"] = self.mm_processor_kwargs
-
-        return merged
+    def build_prompt_extras(self) -> dict[str, Any]:
+        return {"cache_salt": self.cache_salt} if self.cache_salt is not None else {}
 
 
 class PoolingBasicRequestMixin(MultimodalRequestMixin):

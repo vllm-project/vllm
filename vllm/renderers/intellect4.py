@@ -32,7 +32,7 @@ from .intellect4_encoding import (
     render_intellect4_messages,
     resolve_depth,
 )
-from .params import ChatParams
+from .params import EMPTY_MM_PARAMS, ChatParams, MMParams
 
 NO_DEPTH = "none"
 """The `chat_template_kwargs.depth` that renders no depth budget. A `None`
@@ -148,9 +148,10 @@ class Intellect4Renderer(BaseRenderer[HfTokenizer]):
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
+        mm_params: MMParams = EMPTY_MM_PARAMS,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         conversation, _, _ = self._parse_chat_messages(
-            messages, params, content_format="string"
+            messages, mm_params, content_format="string"
         )
         token_ids = self._render(messages, params)
         return conversation, parse_dec_only_prompt(token_ids)
@@ -159,9 +160,10 @@ class Intellect4Renderer(BaseRenderer[HfTokenizer]):
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
+        mm_params: MMParams = EMPTY_MM_PARAMS,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         conversation, _, _ = await self._parse_chat_messages_async(
-            messages, params, content_format="string"
+            messages, mm_params, content_format="string"
         )
         token_ids = await self._render_async(messages, params)
         return conversation, parse_dec_only_prompt(token_ids)

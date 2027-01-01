@@ -97,6 +97,7 @@ class PluginWithIOProcessorPlugins(PoolingIOProcessor):
         requests = [
             EncodeCMPLRenderParams(
                 prompts=parsed_prompts[i],
+                mm_params=ctx.raw_mm_params,
                 tok_params=tok_params,
                 prompt_extras=ctx.prompt_extras,
                 params=params_seq[i],

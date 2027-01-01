@@ -63,6 +63,7 @@ from vllm.utils.func_utils import supports_kw
 
 from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS, BaseRenderer
 from .inputs.preprocess import parse_dec_only_prompt
+from .params import EMPTY_MM_PARAMS
 from .prefix_token_cache import PrefixTokenCache
 from .types import LiteralChatTemplate
 
@@ -88,7 +89,7 @@ if TYPE_CHECKING:
     )
 
     from .inputs import DictPrompt
-    from .params import ChatParams, TokenizeParams
+    from .params import ChatParams, MMParams, TokenizeParams
 
 logger = init_logger(__name__)
 
@@ -1334,6 +1335,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
+        mm_params: MMParams = EMPTY_MM_PARAMS,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         model_config = self.model_config
         tokenizer = self.get_tokenizer()
@@ -1345,7 +1347,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             )
 
         conversation, mm_data, mm_uuids = self._parse_chat_messages(
-            messages, params, content_format=self._resolve_content_format(params)
+            messages, mm_params, content_format=self._resolve_content_format(params)
         )
 
         # prompt_embeds tensors are carried by the tracker through mm_data,
@@ -1426,8 +1428,6 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 prompt_embeds_tensors,
                 prompt_embeds_placeholder_token_id,
             )
-            if params.mm_processor_kwargs:
-                cast(dict, prompt)["mm_processor_kwargs"] = params.mm_processor_kwargs
         elif prompt_embeds_tensors:
             # Pure mode: no other MM data, mutate prompt to EmbedsPrompt shape.
             assert prompt_embeds_placeholder_token_id is not None
@@ -1448,6 +1448,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
+        mm_params: MMParams = EMPTY_MM_PARAMS,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
         model_config = self.model_config
         tokenizer = self.get_tokenizer()
@@ -1459,7 +1460,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             )
 
         conversation, mm_data, mm_uuids = await self._parse_chat_messages_async(
-            messages, params, content_format=self._resolve_content_format(params)
+            messages, mm_params, content_format=self._resolve_content_format(params)
         )
 
         prompt_embeds_tensors: list[torch.Tensor] | None = None
@@ -1530,8 +1531,6 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 prompt_embeds_tensors,
                 prompt_embeds_placeholder_token_id,
             )
-            if params.mm_processor_kwargs:
-                cast(dict, prompt)["mm_processor_kwargs"] = params.mm_processor_kwargs
         elif prompt_embeds_tensors:
             assert prompt_embeds_placeholder_token_id is not None
             self._apply_prompt_embeds_to_prompt(

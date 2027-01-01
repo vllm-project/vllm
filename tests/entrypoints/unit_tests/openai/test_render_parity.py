@@ -7,9 +7,8 @@ arguments each passes to `BaseRenderer.render_chat_async` (via shared
 `OnlineRenderer.preprocess_chat`):
 
   - conversation messages
-  - ChatParams fields that affect the HF template / media path
-    (template, content format, template kwargs including tools,
-     media_io_kwargs, mm_processor_kwargs)
+  - ChatParams fields that affect the HF template, including tools
+  - RawMMParams for media loading and processing
 
 `TokenizeParams`, `prompt_extras`, Harmony / GPT-OSS, prefill / continue,
 prompt cache salt, and truncation are out of scope for this file.
@@ -32,7 +31,7 @@ from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.inputs import tokens_input
 from vllm.renderers import BaseRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
-from vllm.renderers.params import ChatParams
+from vllm.renderers.params import ChatParams, RawMMParams
 from vllm.renderers.types import ChatTemplateConfig, MultiModalRequestPolicy
 
 _MODEL = "test-model"
@@ -105,6 +104,7 @@ class CapturedRenderInputs:
 
     messages: list[Any]
     chat_params: ChatParams
+    mm_params: RawMMParams
 
 
 class RenderCapture:
@@ -121,6 +121,7 @@ class RenderCapture:
             chat_params,
             tok_params=None,
             *,
+            mm_params,
             prompt_extras=None,
             skip_mm_cache=False,
         ):
@@ -128,6 +129,7 @@ class RenderCapture:
             self.captured = CapturedRenderInputs(
                 messages=list(conversations[0]),
                 chat_params=chat_params,
+                mm_params=mm_params,
             )
             return [list(conversations[0])], [
                 tokens_input(prompt_token_ids=[0]),
@@ -189,8 +191,11 @@ async def _assert_parity(
         chat_params.chat_template_content_format
         == responses_params.chat_template_content_format
     )
-    assert chat_params.media_io_kwargs == responses_params.media_io_kwargs
-    assert chat_params.mm_processor_kwargs == responses_params.mm_processor_kwargs
+    expected_mm_params = RawMMParams(
+        media_io_kwargs=chat_kwargs.get("media_io_kwargs"),
+        mm_processor_kwargs=chat_kwargs.get("mm_processor_kwargs"),
+    )
+    assert chat.mm_params == responses.mm_params == expected_mm_params
     assert dict(chat_params.chat_template_kwargs) == dict(
         responses_params.chat_template_kwargs
     )

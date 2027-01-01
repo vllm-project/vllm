@@ -12,9 +12,10 @@ from transformers import LlamaConfig, TokenizersBackend
 
 from tests.utils import RemoteLaunchRenderServer
 from vllm.config import DeviceConfig, ModelConfig, VllmConfig
+from vllm.config.multimodal import MultiModalConfig
 from vllm.exceptions import VLLMValidationError
-from vllm.renderers import ChatParams
-from vllm.renderers.kimi_k3 import KimiK3Renderer, _merge_k3_media_io_kwargs
+from vllm.renderers import ChatParams, RawMMParams
+from vllm.renderers.kimi_k3 import KimiK3Renderer
 from vllm.renderers.registry import RENDERER_REGISTRY, renderer_from_config
 from vllm.tokenizers.registry import TokenizerRegistry
 
@@ -129,18 +130,31 @@ def test_kimi_k3_render_server_rejects_jinja_fallback(model_with_jinja_template)
 
 
 def test_k3_media_io_defaults_preserve_original_mode():
-    # Default: K3 keeps the original image mode (no background flattening).
-    assert _merge_k3_media_io_kwargs(None) == {"image": {"image_mode": None}}
+    renderer = _make_renderer(StubTokenizer([]))
+    defaults = renderer.resolve_mm_params(None)
+    assert defaults.media_io_kwargs == {"image": {"image_mode": None}}
+    explicit = RawMMParams(media_io_kwargs={"image": {"image_mode": None}})
+    assert renderer.resolve_mm_params(explicit) == defaults
 
-    # Server-/request-level values take precedence over the K3 default.
-    assert _merge_k3_media_io_kwargs({"image": {"image_mode": "RGB"}}) == {
-        "image": {"image_mode": "RGB"}
+
+@pytest.mark.parametrize(
+    ("server", "default_mode", "request_mode"),
+    [({}, None, "RGB"), ({"image_mode": "RGB"}, "RGB", None)],
+)
+def test_k3_media_io_overrides_are_request_local(server, default_mode, request_mode):
+    renderer = _make_renderer(StubTokenizer([]))
+    background = {"rgba_background_color": (0, 0, 0)}
+    config = MultiModalConfig(media_io_kwargs={"image": {**background, **server}})
+    renderer.model_config.multimodal_config = config
+
+    raw = RawMMParams(media_io_kwargs={"image": {"image_mode": request_mode}})
+    assert renderer.resolve_mm_params(raw).media_io_kwargs == {
+        "image": {**background, "image_mode": request_mode}
     }
-
-    # Unrelated image kwargs are merged with the default.
-    assert _merge_k3_media_io_kwargs(
-        {"image": {"rgba_background_color": (0, 0, 0)}}
-    ) == {"image": {"image_mode": None, "rgba_background_color": (0, 0, 0)}}
+    assert renderer.resolve_mm_params(None).media_io_kwargs == {
+        "image": {**background, "image_mode": default_mode}
+    }
+    assert config.media_io_kwargs == {"image": {**background, **server}}
 
 
 def test_apply_chat_template_forces_tokenize_and_pins_return_dict():

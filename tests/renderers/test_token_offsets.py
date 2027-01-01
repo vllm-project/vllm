@@ -13,7 +13,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from vllm.renderers.params import TokenizeParams
+from vllm.renderers.params import EMPTY_MM_PARAMS, TokenizeParams
 
 
 @pytest.fixture
@@ -49,7 +49,9 @@ def _make_base_renderer_with(tokenizer):
             # Mirror HfRenderer: offsets only for fast tokenizers.
             return self.tokenizer is not None and self.tokenizer.is_fast
 
-        def render_messages(self, messages, params):  # pragma: no cover
+        def render_messages(
+            self, messages, params, mm_params=EMPTY_MM_PARAMS
+        ):  # pragma: no cover
             raise NotImplementedError
 
     return _StubRenderer(tokenizer)
@@ -114,7 +116,9 @@ class TestTokenizePromptOffsets:
             def get_tokenizer(self):
                 return self.tokenizer
 
-            def render_messages(self, messages, params):  # pragma: no cover
+            def render_messages(
+                self, messages, params, mm_params=EMPTY_MM_PARAMS
+            ):  # pragma: no cover
                 raise NotImplementedError
 
         renderer = _BareRenderer(fast_tokenizer)

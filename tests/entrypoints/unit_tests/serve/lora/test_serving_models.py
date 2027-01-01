@@ -22,6 +22,7 @@ from vllm.entrypoints.serve.lora.protocol import (
 )
 from vllm.exceptions import VLLMNotFoundError
 from vllm.lora.request import LoRARequest
+from vllm.renderers.params import RawMMParams
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 BASE_MODEL_PATHS = [BaseModelPath(name=MODEL_NAME, model_path=MODEL_NAME)]
@@ -194,6 +195,7 @@ def _make_pooling_ctx(
     mock_request.model = model_name
     return PoolingServeContext(
         request=mock_request,
+        raw_mm_params=RawMMParams(),
         model_name=MODEL_NAME,
         request_id="test-id",
         pooling_params=PoolingParams(),

@@ -53,7 +53,13 @@ from vllm.inputs import (
 )
 from vllm.logger import init_logger
 from vllm.parser import Parser, ParserManager
-from vllm.renderers import BaseRenderer, ChatParams, RawChatParams, TokenizeParams
+from vllm.renderers import (
+    BaseRenderer,
+    ChatParams,
+    RawChatParams,
+    RawMMParams,
+    TokenizeParams,
+)
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
@@ -468,7 +474,9 @@ class OnlineRenderer:
                 self.exclude_tools_when_tool_choice_none
             ),
         )
-        chat_params = self._validate_and_resolve_chat_params(request, tool_dicts)
+        chat_params, mm_params = self._validate_and_resolve_render_params(
+            request, tool_dicts
+        )
         messages = construct_input_messages(
             request_instructions=request.instructions,
             request_input=request.input,
@@ -481,7 +489,7 @@ class OnlineRenderer:
             ),
         )
         _, engine_inputs = await self._preprocess_chat(
-            request, messages, chat_params, skip_mm_cache=skip_mm_cache
+            request, messages, chat_params, mm_params, skip_mm_cache=skip_mm_cache
         )
         return self._responses_render_result(messages, engine_inputs)
 
@@ -853,10 +861,7 @@ class OnlineRenderer:
         """Copied from GenerateBaseServing._preprocess_cmpl."""
         renderer = self.renderer
         model_config = self.model_config
-        renderer.validate_request_mm_kwargs(
-            mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
-            media_io_kwargs=getattr(request, "media_io_kwargs", None),
-        )
+        mm_params = renderer.build_mm_params(request)
 
         parsed_prompts = [
             (
@@ -869,28 +874,25 @@ class OnlineRenderer:
         if tok_params is None:
             tok_params = request.build_tok_params(self.model_config)
 
+        cache_salt = getattr(request, "cache_salt", None)
         return await renderer.render_cmpl_async(
             parsed_prompts,
             tok_params,
-            prompt_extras={
-                k: v
-                for k in ("mm_processor_kwargs", "media_io_kwargs", "cache_salt")
-                if (v := getattr(request, k, None)) is not None
-            },
+            mm_params=mm_params,
+            prompt_extras=(
+                {"cache_salt": cache_salt} if cache_salt is not None else None
+            ),
             skip_mm_cache=skip_mm_cache,
         )
 
-    def _validate_and_resolve_chat_params(
+    def _validate_and_resolve_render_params(
         self, request: _ChatRequest, tool_dicts: list[dict[str, Any]] | None
-    ) -> ChatParams:
+    ) -> tuple[ChatParams, RawMMParams]:
         self.renderer.validate_request_chat_template_kwargs(
             getattr(request, "chat_template_kwargs", None)
         )
-        self.renderer.validate_request_mm_kwargs(
-            mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
-            media_io_kwargs=getattr(request, "media_io_kwargs", None),
-        )
-        return self.effective_chat_params(request, tool_dicts)
+        mm_params = self.renderer.build_mm_params(request)
+        return self.effective_chat_params(request, tool_dicts), mm_params
 
     async def preprocess_chat(
         self,
@@ -901,11 +903,14 @@ class OnlineRenderer:
         skip_mm_cache: bool = False,
         tok_params: TokenizeParams | None = None,
     ) -> tuple[list[ConversationMessage], list[EngineInput]]:
-        chat_params = self._validate_and_resolve_chat_params(request, tool_dicts)
+        chat_params, mm_params = self._validate_and_resolve_render_params(
+            request, tool_dicts
+        )
         return await self._preprocess_chat(
             request,
             messages,
             chat_params,
+            mm_params,
             skip_mm_cache=skip_mm_cache,
             tok_params=tok_params,
         )
@@ -915,6 +920,7 @@ class OnlineRenderer:
         request: _ChatRequest,
         messages: list[Any],
         chat_params: ChatParams,
+        mm_params: RawMMParams,
         *,
         skip_mm_cache: bool,
         tok_params: TokenizeParams | None = None,
@@ -943,6 +949,7 @@ class OnlineRenderer:
                 [messages],
                 chat_params,
                 tok_params,
+                mm_params=mm_params,
                 prompt_extras=(
                     {"cache_salt": cache_salt} if cache_salt is not None else None
                 ),
