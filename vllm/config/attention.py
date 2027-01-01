@@ -97,6 +97,16 @@ class AttentionConfig:
     disable_flashinfer_q_quantization: bool = False
     """If set, when using fp8 kv, do not quantize Q to fp8."""
 
+    trtllm_gen_split_kv_prefill: bool = False
+    """Run causal chunked prefills over a long cached prefix on the FlashInfer
+    trtllm-gen generation kernel with a split KV instead of its context kernel,
+    when a cost model predicts a gain. Requires a FlashInfer build whose
+    `trtllm_batch_decode_with_kv_cache` accepts `sm_count`. Only on SM107 with
+    FP8 queries and FP8 KV cache, head size 256, 8 query heads per KV head,
+    `flashinfer_paged_backend="trtllm-gen"`, and without decode context
+    parallelism. Split launches change the floating-point reduction order, so
+    outputs are not bitwise identical to the context kernel."""
+
     mla_prefill_backend: MLAPrefillBackendEnum | None = None
     """MLA prefill backend to use. If None, will be selected automatically.
     Valid options: FLASH_ATTN (FA3/FA4), FLASHINFER, TRTLLM_RAGGED; on ROCm,
