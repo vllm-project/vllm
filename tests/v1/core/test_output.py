@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
 import gc
+import pickle
 from array import array
 
 import torch
@@ -18,6 +19,7 @@ from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.request import Request
+from vllm.v1.token_buffer import TokenBuffer
 from vllm.v1.worker.cpu.states import CPURequestState
 
 
@@ -245,9 +247,39 @@ def test_from_request_trims_prompt_tail() -> None:
         prompt_tail_window=64,
     )
     assert new_req.prompt_token_ids_offset == 116
+    assert isinstance(new_req.prompt_token_ids, TokenBuffer)
     assert new_req.prompt_token_ids == prompt[116:]
     assert new_req.prefill_token_ids is new_req.prompt_token_ids
     assert new_req.prompt_len == 200
+
+    # Original TokenBuffer must remain resizable (no dangling memoryview).
+    assert isinstance(request.prompt_token_ids, TokenBuffer)
+    request.prompt_token_ids.append(999)
+    request.prompt_token_ids.pop()
+
+    # Pickle protocol 5 should send the trimmed TokenBuffer out-of-band once.
+    buffers: list[pickle.PickleBuffer] = []
+    payload = pickle.dumps(new_req, protocol=5, buffer_callback=buffers.append)
+    assert len(buffers) == 1
+    unpickled = pickle.loads(payload, buffers=buffers)
+    assert isinstance(unpickled.prompt_token_ids, TokenBuffer)
+    assert unpickled.prefill_token_ids is unpickled.prompt_token_ids
+    assert unpickled.prompt_token_ids == prompt[116:]
+    assert unpickled.prompt_token_ids_offset == 116
+    assert unpickled.prompt_len == 200
+
+    # Trimming to an empty tail still preserves TokenBuffer.
+    request.num_computed_tokens = len(prompt) + 64
+    new_empty = NewRequestData.from_request(
+        request,
+        (array("i"),),
+        request.prefill_token_ids,
+        prompt_tail_window=64,
+    )
+    assert new_empty.prompt_token_ids_offset == len(prompt)
+    assert isinstance(new_empty.prompt_token_ids, TokenBuffer)
+    assert len(new_empty.prompt_token_ids) == 0
+    assert new_empty.prompt_len == len(prompt)
 
 
 def test_from_request_keeps_full_prompt_when_ineligible() -> None:

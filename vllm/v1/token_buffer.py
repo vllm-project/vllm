@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     # Type-checked as the list it reads like.
     class TokenBuffer(list[int]):
         def __init__(self, tokens: Iterable[int] = ()) -> None: ...
+        def slice(self, start: int = 0, stop: int | None = None) -> "TokenBuffer": ...
 
 else:
 
@@ -56,6 +57,17 @@ else:
 
         def copy(self) -> list[int]:
             return self.tolist()
+
+        def slice(self, start: int = 0, stop: int | None = None) -> "TokenBuffer":
+            """Return a TokenBuffer copy of `self[start:stop]` without boxing ints."""
+            buf = TokenBuffer()
+            with (
+                memoryview(self) as mv,
+                mv[start:stop] as sliced,
+                sliced.cast("B") as view,
+            ):
+                buf.frombytes(view)
+            return buf
 
         def __reduce_ex__(self, protocol):
             # A PickleBuffer lets MessageQueue send large ids out of band. It wraps

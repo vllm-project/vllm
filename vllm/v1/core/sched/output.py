@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from vllm.multimodal.utils import strip_covered_mm_data
 from vllm.utils.gc_utils import untrack_long_lists
 from vllm.v1.metrics.iteration_workload import ScheduledWorkload
+from vllm.v1.token_buffer import TokenBuffer
 
 if TYPE_CHECKING:
     import numpy as np
@@ -120,7 +121,11 @@ class NewRequestData:
             )
             if candidate > 0:
                 token_offset = candidate
-                prompt_token_ids = prompt_token_ids[token_offset:]
+                prompt_token_ids = (
+                    prompt_token_ids.slice(token_offset)
+                    if isinstance(prompt_token_ids, TokenBuffer)
+                    else prompt_token_ids[token_offset:]
+                )
                 prefill_token_ids = prompt_token_ids
         return cls(
             req_id=request.request_id,
