@@ -299,7 +299,10 @@ ttft ≈ server_queue_time + server_ttft + frontend/network overhead
 Frontend/network overhead includes tokenization, chat-template application,
 multimodal preprocessing, detokenization, and transport. Client-side
 `queue_times` measures waiting for a benchmark concurrency slot before the
-request is sent, separately from the TTFT decomposition above.
+request is sent, separately from the TTFT decomposition above. In the Python
+client, a burst (`--request-rate=inf` with `--max-concurrency`) shares one
+arrival time at the start of the measured run. Ramp-up and timed trace replay
+use each request's own arrival time.
 
 Enabling per-request metrics adds server CPU overhead, especially at high
 concurrency. Treat these as diagnostic runs rather than headline performance
