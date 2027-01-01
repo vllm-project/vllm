@@ -555,14 +555,22 @@ class BatchDCPPrefillWrapper:
         dcp_a2a: bool = False,
         use_trtllm_context: bool = False,
         paged_backend: str = "trtllm-gen",
+        is_kvcache_nvfp4: bool = False,
     ):
         if dcp_a2a:
             self._dcp_combine = partial(dcp_a2a_lse_reduce, is_lse_base_on_e=False)
         else:
             self._dcp_combine = partial(cp_lse_ag_out_rs, is_lse_base_on_e=False)
+        self._is_kvcache_nvfp4 = is_kvcache_nvfp4
+        # Only the trtllm-gen backend reads an NVFP4 cache here.
         self._native_context = BatchPrefillWithPagedKVCacheWrapper(
-            workspace_buffer, kv_layout
+            workspace_buffer,
+            kv_layout,
+            backend="trtllm-gen" if is_kvcache_nvfp4 else "auto",
         )
+        self._context_max_kv_len = 0
+        self._context_seq_lens: torch.Tensor
+        self._context_qo_indptr: torch.Tensor
         self._trtllm_context = (
             TrtllmDCPContextWrapper(paged_backend) if use_trtllm_context else None
         )
@@ -593,6 +601,11 @@ class BatchDCPPrefillWrapper:
         block_tables: torch.Tensor,
     ):
         """Plan the prefill operation with given parameters."""
+        if self._is_kvcache_nvfp4:
+            device = block_tables.device
+            self._context_max_kv_len = int(kv_lens_cpu.max())
+            self._context_seq_lens = kv_lens_cpu.to(device, non_blocking=True)
+            self._context_qo_indptr = qo_indptr_cpu.to(device, non_blocking=True)
         self._context = self._native_context
         if self._trtllm_context is not None and (
             TrtllmDCPContextWrapper.fits_workspace(
@@ -615,8 +628,9 @@ class BatchDCPPrefillWrapper:
             window_left=window_left,
             logits_soft_cap=logits_soft_cap,
             q_data_type=q_data_type,
-            kv_data_type=kv_cache_dtype,
-            o_data_type=model_dtype,
+            # NVFP4 is packed as uint8 and the kernel only writes FP8.
+            kv_data_type=torch.uint8 if self._is_kvcache_nvfp4 else kv_cache_dtype,
+            o_data_type=FP8_DTYPE if self._is_kvcache_nvfp4 else model_dtype,
             fixed_split_size=prefill_fixed_split_size,
             disable_split_kv=disable_split_kv,
             block_tables=block_tables,
@@ -641,22 +655,33 @@ class BatchDCPPrefillWrapper:
         context_query: torch.Tensor,
         new_token_query: torch.Tensor,
         q_scale: float,
-        kv_cache_tuple: tuple[torch.Tensor, torch.Tensor],
+        kv_cache_tuple: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         key: torch.Tensor,
         value: torch.Tensor,
         out: torch.Tensor,
+        kv_cache_sf: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
         prefill_query_across_dcp = get_dcp_group().all_gather(
             context_query.contiguous(), dim=1
         )
-        output_context_tmp, lse_context_tmp = self._context.run(
-            prefill_query_across_dcp,
-            kv_cache_tuple,
-            q_scale=q_scale,
-            k_scale=layer._k_scale_float,
-            v_scale=layer._v_scale_float,
-            return_lse=True,
-        )
+        if self._is_kvcache_nvfp4:
+            output_context_tmp, lse_context_tmp = self._run_nvfp4_context(
+                layer,
+                prefill_query_across_dcp,
+                q_scale,
+                kv_cache_tuple,
+                kv_cache_sf,
+                out.dtype,
+            )
+        else:
+            output_context_tmp, lse_context_tmp = self._context.run(
+                prefill_query_across_dcp,
+                kv_cache_tuple,
+                q_scale=q_scale,
+                k_scale=layer._k_scale_float,
+                v_scale=layer._v_scale_float,
+                return_lse=True,
+            )
         output_context, lse_context = self._dcp_combine(
             output_context_tmp,
             lse_context_tmp,
@@ -681,6 +706,38 @@ class BatchDCPPrefillWrapper:
             lse_query,
         )
         return out
+
+    def _run_nvfp4_context(
+        self,
+        layer: torch.nn.Module,
+        query: torch.Tensor,
+        q_scale: float,
+        kv_cache: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_cache_sf: tuple[torch.Tensor, torch.Tensor] | None,
+        out_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert query.dtype == FP8_DTYPE, "NVFP4 KV cache requires FP8 queries"
+        assert kv_cache_sf is not None
+        query = canonicalize_singleton_dim_strides(query.contiguous())
+        # trtllm-gen writes neither the output nor the LSE of requests without
+        # local context; the combine weights them by 0, so the output must be
+        # finite and the LSE -inf.
+        out = torch.zeros_like(query)
+        lse = torch.empty(query.shape[:2], dtype=torch.float32, device=query.device)
+        if self._context_max_kv_len > 0:
+            self._native_context.run(
+                query,
+                kv_cache,
+                q_scale=q_scale,
+                k_scale=layer._k_scale_float,
+                v_scale=layer._v_scale_float,
+                out=out,
+                lse=lse,
+                return_lse=True,
+                kv_cache_sf=kv_cache_sf,
+            )
+        mask_dcp_empty_shards_(lse, self._context_seq_lens, self._context_qo_indptr)
+        return out.to(out_dtype), lse
 
 
 def _kernel_block_sizes(
@@ -1758,6 +1815,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     dcp_a2a=self.dcp_a2a,
                     use_trtllm_context=self.use_trtllm_dcp_prefill,
                     paged_backend=self.attention_config.flashinfer_paged_backend,
+                    is_kvcache_nvfp4=self.is_kvcache_nvfp4,
                 )
             else:
                 if self.has_sinks and (
@@ -2949,10 +3007,13 @@ class FlashInferImpl(AttentionImpl):
                         prefill_query,
                         new_token_query,
                         self.get_q_scale(layer, prefill_query.dtype),
-                        kv_cache_tuple,
+                        nvfp4_kv_data if self.is_kvcache_nvfp4 else kv_cache_tuple,
                         key[num_decode_tokens:num_actual_tokens],
                         value[num_decode_tokens:num_actual_tokens],
                         out=output[num_decode_tokens:],
+                        kv_cache_sf=(
+                            nvfp4_kv_block_scales if self.is_kvcache_nvfp4 else None
+                        ),
                     )
                 else:
                     assert isinstance(
@@ -3216,7 +3277,11 @@ class FlashInferImpl(AttentionImpl):
                     decode_query = get_dcp_group().all_gather(
                         decode_query.contiguous(), dim=-2
                     )
-                    output_tmp = torch.empty_like(decode_query, dtype=output.dtype)
+                    # NVFP4 trtllm kernel only supports FP8 output.
+                    output_tmp = torch.empty_like(
+                        decode_query,
+                        dtype=FP8_DTYPE if self.nvfp4_trtllm else output.dtype,
+                    )
                     lse = torch.empty(
                         (decode_query.size(0), decode_query.size(1)),
                         dtype=torch.float32,
@@ -3235,7 +3300,7 @@ class FlashInferImpl(AttentionImpl):
                         sinks=self.sinks,
                     )
                     output[:num_decode_tokens] = self.dcp_combine(
-                        output_tmp,
+                        output_tmp.to(output.dtype),
                         lse,
                         get_dcp_group(),
                     )
@@ -3250,9 +3315,8 @@ class FlashInferImpl(AttentionImpl):
                         kv_cache_sf=kv_cache_sf,
                         sinks=self.sinks,
                     )
-
-                if needs_fp8_out:
-                    output[:num_decode_tokens].copy_(out_decode)
+                    if needs_fp8_out:
+                        output[:num_decode_tokens].copy_(out_decode)
             else:
                 assert isinstance(attn_metadata.decode, FlashInferTrtllmAPIDecode)
                 # decode_query may be non-contiguous or have degenerate strides
@@ -3358,7 +3422,7 @@ class FlashInferImpl(AttentionImpl):
                 if use_dcp:
                     out = torch.empty(
                         decode_query.shape,
-                        dtype=output.dtype,
+                        dtype=FP8_DTYPE if self.is_kvcache_nvfp4 else output.dtype,
                         device=decode_query.device,
                     )
                     lse = torch.empty(
@@ -3399,7 +3463,7 @@ class FlashInferImpl(AttentionImpl):
                     assert isinstance(out, torch.Tensor)
                     assert lse is not None
                     output[:num_decode_tokens] = self.dcp_combine(
-                        out,
+                        out.to(output.dtype),
                         lse,
                         get_dcp_group(),
                         seq_lens=seq_lens_decode,
