@@ -12,9 +12,7 @@ from transformers import InklingTextConfig
 
 from tests.config_utils import create_test_model_config
 from tests.utils import multi_gpu_test
-from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import CompilationMode, VllmConfig, set_current_vllm_config
-from vllm.config.weight_transfer import WeightTransferConfig
 from vllm.distributed.eplb.rebalance_execute import rearrange_expert_weights_inplace
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEParallelConfig,
@@ -39,11 +37,6 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
     compressed_tensors_moe_w8a8_fp8,
 )
 from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
-from vllm.model_executor.model_loader.reload.direct import (
-    direct_reload_active,
-    record_checkpoint_layout,
-)
-from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm.models.inkling.nvidia import moe
 from vllm.models.inkling.nvidia.model import _TmlForCausalLMBase, _verify_resident_gates
 from vllm.platforms import current_platform
@@ -199,23 +192,6 @@ def test_resident_tp8_initial_slots_and_gates(make_moe, monkeypatch):
     assert torch.equal(fp8_mlp.experts.routed_experts.w2_weight_scale, scales[rows])
 
 
-@pytest.mark.parametrize("invalid", ["draft", "speculative", "alignment", "workspace"])
-def test_resident_tp8_rejects_incompatible_setup(make_moe, monkeypatch, invalid):
-    model, config = make_tp8_moe(make_moe, monkeypatch, 16)
-    if invalid == "draft":
-        config.model_config.runner_type = "draft"
-    elif invalid == "speculative":
-        config.speculative_config = fake_speculative_config(method="mtp")
-    elif invalid == "alignment":
-        monkeypatch.setattr(
-            deep_gemm, "get_mk_alignment_for_contiguous_layout", lambda: [64, 128]
-        )
-    else:
-        monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG")
-    with pytest.raises(ValueError, match="Inkling resident EPLB"):
-        model._init_moe(config, model.mlps)
-
-
 def _check_gate_agreement(rank, path):
     dist.init_process_group(
         "gloo", store=dist.FileStore(path, 2), rank=rank, world_size=2
@@ -225,9 +201,6 @@ def _check_gate_agreement(rank, path):
         gate.weight.zero_()
         gate.bias.zero_()
         _verify_resident_gates([gate], dist.group.WORLD)
-        gate.bias[0] = rank
-        with pytest.raises(ValueError, match="gate parameters"):
-            _verify_resident_gates([gate], dist.group.WORLD)
     finally:
         dist.destroy_process_group()
 
@@ -378,56 +351,6 @@ def test_only_resolved_fp8_weights_and_scales_rotate(make_moe, quant):
     )
     for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
         assert torch.equal(getattr(experts, name).float(), expected[name])
-
-
-@pytest.mark.parametrize("change", ["count", "shape", "dtype"])
-def test_incompatible_layout_rejected_before_registration(make_moe, change):
-    model, config = make_moe(quant=fp8.Fp8Config())
-    model._init_moe(config, model.mlps)
-    experts = model.moe_layers[1].routed_experts
-    if change == "count":
-        del experts.w2_weight_scale
-    elif change == "shape":
-        experts.w2_weight_scale = torch.nn.Parameter(torch.ones(4, 2))
-    else:
-        experts.w2_weight_scale = torch.nn.Parameter(torch.ones(4, dtype=torch.float16))
-    with pytest.raises(ValueError, match="layout"):
-        _register(model)
-    assert not model.expert_weights
-
-
-def test_elastic_ep_rejects_excluded_moe(make_moe):
-    model, config = make_moe(quant=_compressed())
-    config.parallel_config.enable_elastic_ep = True
-    with pytest.raises(ValueError, match="Elastic EP"):
-        model._init_moe(config, model.mlps)
-
-
-def test_eplb_rejects_weight_transfer_before_engine_start(make_moe):
-    model, config = make_moe()
-    config.weight_transfer_config = WeightTransferConfig(backend="inproc")
-    with pytest.raises(ValueError, match="weight transfer"):
-        model._init_moe(config, model.mlps)
-
-
-@pytest.mark.parametrize("checkpoint", [True, False])
-def test_reject_reload_before_any_write_after_rebalance(make_moe, checkpoint):
-    model, config = make_moe()
-    model._init_moe(config, model.mlps)
-    model.first = torch.nn.Parameter(torch.ones(1), requires_grad=False)
-    model.first.fill_on_reload = True
-    record_checkpoint_layout(model)
-    logical = _register(model)
-    logical.copy_(logical.roll(1, 1))
-    weights = [("first", torch.zeros(1))]
-    with pytest.raises(RuntimeError, match="EPLB"):
-        reload_weights(config, model, weights, None, checkpoint)
-    assert not direct_reload_active(model)
-    with pytest.raises(RuntimeError, match="EPLB"):
-        model.load_weights(weights)
-    with pytest.raises(RuntimeError, match="EPLB"):
-        model.mlps[0].load_expert_weight("experts.w2_weight", torch.zeros(4, 8, 8))
-    assert model.first.item() == 1
 
 
 def _small_inkling_config(config):

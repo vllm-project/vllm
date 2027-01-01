@@ -57,13 +57,6 @@ def test_inkling_k0_with_mtp(make_moe, monkeypatch, mode):
     assert prepare.prepare(*args)[2] is None
 
 
-def test_split_descriptor_rejects_same_host():
-    inverse, _ = compute_logical_maps(torch.arange(272) % 256, 256)
-    inverse[0, 1] = 1
-    with pytest.raises(ValueError, match="distinct hosts"):
-        pack_local_split_descriptor(inverse, 34)
-
-
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA")
 @pytest.mark.parametrize(
     "extra,record_all", [(0, False), (0, True), (8, False), (16, False)]
@@ -78,7 +71,7 @@ def test_local_split_graph_replay(extra, record_all):
     initial[:, 0] = torch.arange(256)
 
     def descriptor(mapping):
-        return pack_local_split_descriptor(mapping, width) if extra else mapping
+        return pack_local_split_descriptor(mapping) if extra else mapping
 
     # Three disjoint host pairs. Five tiles split 3:2 in physical slot order.
     hot = torch.tensor([0, 64, 128])

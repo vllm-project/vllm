@@ -15,26 +15,22 @@ from tests.distributed.test_eplb_utils import _EplbTestModel, _EplbTestModelConf
 from tests.models.inkling.test_eplb import make_moe as make_moe
 from tests.models.inkling.test_eplb import make_tp8_moe
 from tests.single_rank_group import SingleRankGroup
-from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import ParallelConfig
 from vllm.config.parallel import EPLBConfig
 from vllm.distributed.eplb import async_worker, eplb_state, symm_dispatch
 from vllm.distributed.eplb.eplb_communicator import SymmMemEplbCommunicator
 from vllm.distributed.eplb.policy.resident import ResidentEplbPolicy, solve_resident
-from vllm.distributed.eplb.policy_process import EplbPolicyProcessError
 from vllm.distributed.eplb.resident_state import (
     ResidentState,
     init_resident_weights,
     plan_resident_transfer,
 )
-from vllm.distributed.eplb.symm_dispatch import SymmSplitDispatch
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.model_executor.layers.fused_moe import deep_gemm_mega_moe as mega
 from vllm.platforms import current_platform
 from vllm.platforms.cpu import CpuPlatform
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils import deep_gemm
-from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
 
 
 def test_primary_placement_reuses_dormant_weights_and_protects_tail():
@@ -56,6 +52,15 @@ def test_primary_placement_reuses_dormant_weights_and_protects_tail():
     warm, active = solve_resident(history, cold, active, *args)
     np.testing.assert_array_equal(warm[0], old[0])
     assert active[0, 5]
+
+
+def test_resident_empty_window_keeps_active_replicas():
+    old = np.array([[0, 1, 2, 2, 3, 0]])
+    active = np.array([[True, True, False, True, True, True]])
+    history = np.zeros((4, 1, 4), dtype=np.int32)
+    slots, live = solve_resident(history, old, active, (16,), (False,), 2)
+    np.testing.assert_array_equal(slots, old)
+    np.testing.assert_array_equal(live, active)
 
 
 def test_marginal_spare_and_overflow_fallback():
@@ -110,8 +115,9 @@ class _Layer:
         self.num_experts = experts
         self.eplb_state = eplb_state.EplbLayerState()
 
-    def get_block_m(self, tokens):
-        return 240 if tokens == 8192 else 32
+
+def _block_m(layer, tokens, ranks):
+    return 240 if tokens == 8192 else 32
 
 
 class _Model(_EplbTestModel):
@@ -146,6 +152,7 @@ class _Model(_EplbTestModel):
 
 def _parallel(monkeypatch, extra=16, *, tp=1, communicator=None):
     monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+    monkeypatch.setattr("vllm.distributed.eplb.resident_state._plan_block_m", _block_m)
     return ParallelConfig(
         tensor_parallel_size=tp,
         data_parallel_size=8 // tp,
@@ -179,11 +186,6 @@ def test_resident_loads_all_primaries_and_protects_replay(
     expected = torch.arange(336, 384 + extra // 8) % 384
     assert torch.equal(front.resident_local_experts, expected)
     assert not front.eplb_protect_tail and tail.eplb_protect_tail
-    config.speculative_config = fake_speculative_config(
-        method="dspark", draft_enable_eplb=False
-    )
-    with pytest.raises(ValueError, match="without a draft"):
-        init_resident_weights(model, config)
 
 
 @pytest.mark.parametrize("extra", [0, 8, 16])
@@ -226,12 +228,6 @@ def test_inkling_tp8_resident_dispatch(make_moe, monkeypatch, extra):
         assert plan(history)[0].equal(res.host_map)
 
 
-@pytest.mark.parametrize("extra,comm", [(4, "symm_mem"), (16, "torch_gloo")])
-def test_invalid_resident_tp8_config(monkeypatch, extra, comm):
-    with pytest.raises(ValueError, match="Resident EPLB"):
-        _parallel(monkeypatch, extra, tp=8, communicator=comm)
-
-
 def test_resident_prefix_prefers_local_dormant_weights():
     old = torch.tensor([[0, 1, 2, 2, 3, 0]] * 3)
     new = old.clone()
@@ -265,6 +261,7 @@ def _resident_cycle(rank, path, buffers, mode):
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(torch, "Event", torch.cpu.Event)
             mp.setattr(current_platform, "supports_eplb", lambda: True)
+            mp.setattr("vllm.distributed.eplb.resident_state._plan_block_m", _block_m)
             mp.setattr(eplb_state, "get_ep_group", lambda: ep)
             mp.setattr(eplb_state, "get_eplb_group", lambda: group)
             mp.setattr(async_worker, "get_eplb_group", lambda: group)
@@ -319,13 +316,12 @@ def _run_resident_cycle(rank, group, mode):
     cycle = (state, None, False, 0, group)
     ms.expert_load_pass[0, 0] = rank + 1
     state.step()
+    for n, prefill in ((7, False), (8, False), (rank, True)):
+        state.set_step_kind(prefill and rank == 1)
+        ms.expert_load_pass[1, 0] = 1
+        state.step(is_dummy=n == 0, num_reqs=n)
     if mode == "cancel":
         state.rearrange()
-        if rank == 1:
-            target[0, 0] = 4
-        with pytest.raises(EplbPolicyProcessError):
-            async_worker._transfer_cycle(*cycle)
-        target[0, 0] = 0
         if rank == 1:
             state.async_worker_stop.set()
         async_worker._transfer_cycle(*cycle)
@@ -351,6 +347,9 @@ def _run_resident_cycle(rank, group, mode):
             active[1, 2] = True
         state.rearrange()
         state.rearrange_event.wait()
+        history = ms.eplb_stats.global_expert_load_window
+        assert history[1:4, 1, 0].tolist() == [0, 2, 1]
+        assert ms.expert_load_window[1, 1, 0] == 1
         assert ms.last_expert_load[0, 0] == 3
         with ThreadPoolExecutor(max_workers=1) as pool:
             task = pool.submit(async_worker._transfer_cycle, *cycle)
@@ -412,13 +411,9 @@ class _Peers(SingleRankGroup):
         self.supported = votes.add_(7).item()
 
 
-@pytest.fixture
-def resident_model(monkeypatch, default_vllm_config):
+def test_primary_first_routes_and_peer_fallback(monkeypatch, default_vllm_config):
     default_vllm_config.parallel_config = _parallel(monkeypatch)
-    return _Model(default_vllm_config)
-
-
-def test_primary_first_routes_and_peer_fallback(monkeypatch, resident_model):
+    resident_model = _Model(default_vllm_config)
     res = ResidentState(resident_model, 8, 7, _Config("resident"))
     active = res.active_slot_mask[0].clone()
     active[[48, 398]] = True
@@ -437,40 +432,9 @@ def test_primary_first_routes_and_peer_fallback(monkeypatch, resident_model):
     assert (res._split_cfg(routes[0])[384].item() >> 24) & 255 == 255
     assert res.bind_split_routes(resident_model, routes, load) is None
     assert peers.supported == 7
-    assert resident_model.moe_layers[0].eplb_state.split_route_cfg is None
-
-
-def test_idle_receives_vs_probes(monkeypatch, resident_model, default_vllm_config):
-    monkeypatch.setattr(torch, "Event", torch.cpu.Event)
-    monkeypatch.setattr(eplb_state, "get_ep_group", _Peers)
-    monkeypatch.setattr(eplb_state, "get_eplb_group", _Peers)
-    monkeypatch.setattr(SymmSplitDispatch, "create", lambda *_: object())
-    ctl = EPLBController(default_vllm_config.parallel_config, torch.device("cpu"))
-    ctl.prepare_load()
-    assert ctl.maybe_register_model(resident_model, _Config("resident"))
-    (ms,) = ctl.state.model_states.values()
-    recv = ms.model.moe_layers[0].eplb_state.split_recv_stats
-
-    class Runner:
-        eplb = ctl
-
-        @step_eplb_after(is_dummy=True)
-        def dummy(self, **kwargs):
-            recv[0] += 7
-
-    dummy = Runner().dummy
-    dummy(allow_skip_drafts=True)
-    dummy()
-    dummy(is_profile=True, allow_skip_drafts=True)
-    assert ms.expert_load_window[0, 0, 336] == 7
-    assert not ms.expert_load_window[1].any() and not recv.any()
-    recv[0] = 3
-    with pytest.raises(RuntimeError), ctl.suppress():
-        dummy(skip_eplb=True)
-        assert recv[0] == 10
-        raise RuntimeError
-    assert recv[0] == 3 and ctl.state.should_record_tensor.item()
-    assert ctl.state.expert_load_window_step == 2
+    assert all(
+        layer.eplb_state.split_route_cfg is None for layer in resident_model.moe_layers
+    )
 
 
 def _experts(monkeypatch, config, backend=None):

@@ -18,12 +18,9 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.utils.math_utils import cdiv
 
 
-def pack_local_split_descriptor(inverse: torch.Tensor, width: int) -> torch.Tensor:
-    """Pack the two active slots and both directions of the split index on CPU."""
-    first, second = inverse.T
-    (split,) = torch.where(second >= 0)
-    if (first[split] // width >= second[split] // width).any():
-        raise ValueError("Split experts must have two distinct hosts in rank order")
+def pack_local_split_descriptor(inverse: torch.Tensor) -> torch.Tensor:
+    """Pack both slots and the forward and reverse split indices."""
+    (split,) = torch.where(inverse[:, 1] >= 0)
     desc = torch.full((801,), -1, dtype=torch.int32, device="cpu")
     desc[:512].view(2, 256).copy_(inverse.T)
     desc[512 + split] = torch.arange(len(split), dtype=torch.int32, device="cpu")
@@ -52,7 +49,7 @@ class LocalDispatch(MoEPrepareAndFinalizeNoDPEPModular):
         self.counts = self.out.new_empty(width)
         self.record_all = record_all
         self.metadata = ExpertTokensMetadata(self.counts, None)
-        self.pending: torch.Tensor | None = None
+        self.pending = False
 
     def __call__(
         self,
@@ -74,17 +71,15 @@ class LocalDispatch(MoEPrepareAndFinalizeNoDPEPModular):
             self.q0,
             out,
         )
-        self.pending = out
+        self.pending = True
         return out
 
     def prepare(self, a1, topk_weights, topk_ids, *args, **kwargs) -> PrepareResultType:
         x, scale, _, ids, weights = super().prepare(
             a1, topk_weights, topk_ids, *args, **kwargs
         )
-        pending, self.pending = self.pending, None
-        if pending is not None and pending is not topk_ids:
-            raise RuntimeError("Expert IDs changed before DeepGEMM prepare")
-        return x, scale, self.metadata if pending is not None else None, ids, weights
+        pending, self.pending = self.pending, False
+        return x, scale, self.metadata if pending else None, ids, weights
 
 
 class _LocalDispatchRouter(CustomRoutingRouter):
@@ -119,7 +114,6 @@ def bind_local_dispatch(
     if (
         state is None
         or state.logical_to_physical_map is None
-        or cfg.ep_size != 8
         or not hasattr(torch.ops._moe_C, "eplb_local_split_dispatch")
         or not isinstance(layer.router, CustomRoutingRouter)
         or kernel is None
@@ -130,7 +124,7 @@ def bind_local_dispatch(
         raise ValueError("Inkling TP8 requires local modular expert dispatch")
     mapping = state.logical_to_physical_map
     if resident_inverse is not None and cfg.num_local_experts > 32:
-        desc = pack_local_split_descriptor(resident_inverse, cfg.num_local_experts)
+        desc = pack_local_split_descriptor(resident_inverse)
         mapping = state.split_route_cfg = desc.to(mapping.device)
     dispatch = LocalDispatch(
         mapping,

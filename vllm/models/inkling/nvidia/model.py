@@ -485,9 +485,7 @@ class _TmlForCausalLMBase(nn.Module, SupportsPP, SupportsLoRA, MixtureOfExperts)
             if not parallel.enable_eplb or mlp.experts.eplb_state is not None
         ]
         if parallel.enable_elastic_ep and len(self.moe_layers) != len(mlps):
-            raise ValueError(
-                "Inkling Elastic EP requires every routed MoE layer in EPLB"
-            )
+            raise ValueError("Inkling Elastic EP requires all routed layers")
         # Weight transfer engines can start direct reload before model.load_weights.
         if parallel.enable_eplb and vllm_config.weight_transfer_config is not None:
             raise ValueError("Inkling EPLB does not support weight transfer")
@@ -559,25 +557,16 @@ class _TmlForCausalLMBase(nn.Module, SupportsPP, SupportsLoRA, MixtureOfExperts)
         if not resident:
             self._local_k0 = compatible
             return
-        if not compatible:
-            raise ValueError(
-                "Inkling resident EPLB requires a BF16 TP8 target, 256 experts, "
-                "top-6, hidden size 6144, FP8 DeepGEMM E8M0 with M=128, "
-                "compilation mode 0 and no LoRA"
-            )
         mm = config.multimodal_config
         if (
-            (mm is not None and not mm.language_model_only)
+            not compatible
+            or (mm is not None and not mm.language_model_only)
             or vllm_config.speculative_config is not None
             or vllm_config.scheduler_config.max_num_batched_tokens > 8192
             or not envs.VLLM_MOE_SKIP_PADDING
             or os.getenv("CUBLAS_WORKSPACE_CONFIG") != ":4096:8"
         ):
-            raise ValueError(
-                "Inkling resident EPLB requires text-only prefill without a draft, "
-                "<=8192 tokens, VLLM_MOE_SKIP_PADDING=1 and "
-                "CUBLAS_WORKSPACE_CONFIG=:4096:8"
-            )
+            raise ValueError("Inkling resident EPLB requires the TP8 FP8 prefill setup")
 
         from vllm.distributed.eplb.eplb_state import EplbState
 
@@ -597,18 +586,16 @@ class _TmlForCausalLMBase(nn.Module, SupportsPP, SupportsLoRA, MixtureOfExperts)
         logical_to_physical_map: torch.Tensor,
         logical_replica_count: torch.Tensor,
     ) -> None:
-        # All layers reuse the first layer's transfer buffer. Check the runtime
-        # weights and scales before registration reinterprets byte dtypes.
-        layout = None
-        for layer in self.moe_layers:
-            tensors = [(w.shape, w.dtype) for w in layer.get_expert_weights()]
-            current = (type(layer.routed_experts.quant_method), tensors)
-            if not tensors or (layout is not None and current != layout):
-                raise ValueError(
-                    f"Incompatible Inkling EPLB layout at {layer.layer_name}: "
-                    f"expected {layout}, got {current}"
-                )
-            layout = current
+        # All layers share the first layer's transfer buffer.
+        layouts = {
+            (
+                type(layer.routed_experts.quant_method),
+                tuple((w.shape, w.dtype) for w in layer.get_expert_weights()),
+            )
+            for layer in self.moe_layers
+        }
+        if len(layouts) > 1:
+            raise ValueError("Incompatible Inkling EPLB weight layouts")
         super().set_eplb_state(
             expert_load_view, logical_to_physical_map, logical_replica_count
         )

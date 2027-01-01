@@ -349,6 +349,11 @@ divide evenly across ranks with at most one spare per expert. Disable initial
 placement plans, speculation, elastic EP, fault tolerance, microbatching and
 migration batching. Loading all primaries disables EP filtering and can increase I/O.
 
+During decode, the planner excludes steps with fewer than eight global
+requests per EP rank using the existing window reduction. Any prefill or
+unknown count keeps the step. If no load remains, the current placement
+and active replicas stay in place.
+
 Current-batch dynamic split routing requires E400 on eight 148-SM B200s with
 native peer atomics, the vLLM split operator, padding skipping and masked
 8192-token launches with 240-row tiles. Splitting must save at least one tile
