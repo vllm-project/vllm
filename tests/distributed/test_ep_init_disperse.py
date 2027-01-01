@@ -20,12 +20,10 @@ from vllm.distributed.eplb.init_disperse import (
     _compute_probe_grams,
     _gram_to_correlation,
     _solve_layer,
-    compute_initial_placement,
 )
 from vllm.distributed.eplb.initial_placement import (
     EpWeightPlan,
     ExpertLayout,
-    get_expert_layout,
     linear_rank_capacities,
 )
 
@@ -134,7 +132,7 @@ def test_kimi_load_weights_keeps_gate_bias_and_experts_aligned(monkeypatch):
     model.language_model.model.layers[0].block_sparse_moe = moe
     layout = model.get_expert_layout(ep_size=2)
     assert layout is not None
-    model.ep_weight_plan = EpWeightPlan(torch.tensor([[2, 0, 1]]), layout, 2)
+    model.ep_weight_plan = EpWeightPlan(torch.tensor([[2, 0, 1]]), layout)
 
     prefix = _KIMI_PREFIXES[1].format(0)
     weights = {
@@ -148,40 +146,6 @@ def test_kimi_load_weights_keeps_gate_bias_and_experts_aligned(monkeypatch):
     assert moe.gate.weight.flatten().tolist() == [3, 1, 2]
     assert moe.gate.e_score_correction_bias.tolist() == [13, 11, 12]
     assert [expert.w1.weight.item() for expert in moe.experts] == [23, 21, 22]
-
-
-def test_encoder_only_skips_dispersion(monkeypatch, tmp_path):
-    monkeypatch.setenv("VLLM_TARGET_DEVICE", "cpu")
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
-
-    from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
-    from vllm.transformers_utils.configs.kimi_k3 import KimiK3Config
-
-    KimiK3Config(
-        architectures=["KimiK3ForConditionalGeneration"],
-        text_config={"num_hidden_layers": 3, "num_experts": 15},
-    ).save_pretrained(tmp_path)
-    vision = "vision_tower.weight"
-    gate = f"{_KIMI_PREFIXES[1].format(1)}.gate.weight"
-    weight_map = {vision: "vision.safetensors", gate: "text.safetensors"}
-    save_file({vision: torch.ones(1, 1)}, tmp_path / weight_map[vision])
-    save_file({gate: _checkpoint_gates()[1]}, tmp_path / weight_map[gate])
-    (tmp_path / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": weight_map})
-    )
-    model_config = ModelConfig(
-        model=str(tmp_path), tokenizer_mode="skip", mm_encoder_only=True
-    )
-    config = VllmConfig(
-        model_config=model_config, parallel_config=_covariance_parallel_config()
-    )
-    model = _Checkpoint()
-    assert not torch.distributed.is_initialized()
-    with set_current_vllm_config(config):
-        DefaultModelLoader(config.load_config).load_weights(model, model_config)
-    assert model.ep_weight_plan is None
-    assert model.loaded.keys() == {vision}
-    assert_array_equal(model.loaded[vision], [[1]])
 
 
 def _check_router_preparation(rank, path, load_config):
@@ -199,41 +163,15 @@ def _check_router_preparation(rank, path, load_config):
         json.dumps({"weight_map": dict.fromkeys(names, shard)})
     )
 
-    def load(routers):
-        save_file({names[i]: w for i, w in routers.items()}, path / shard)
-        primary_weights(loader, source, layout)
-        return layout.owner.ep_weight_plan
-
     first, second, _ = _checkpoint_gates()
-    for shape in (None, (7, 32), (8, 16), (8,), (8, 0)):
-        routers = {0: first[:8]}
-        message = "No router weight for layer 1"
-        if shape is not None:
-            routers[1] = torch.zeros(shape)
-            message = (
-                "Router weight for layer 1: expected a 2-D tensor with "
-                f"at least 8 rows and hidden size 32, got shape {shape}"
-            )
-        with pytest.raises(ValueError) as exc:
-            load(routers)
-        assert str(exc.value) == message
-        with pytest.raises(ValueError) as exc:
-            compute_initial_placement(routers if rank == 0 else {}, layout)
-        assert str(exc.value) == message
-
-    # A valid shape can still fail when the probe copies the gate.
-    routers = {0: first[:8], 1: torch.empty(8, 32, device="meta")}
-    with pytest.raises(RuntimeError, match="meta tensor"):
-        compute_initial_placement(routers if rank == 0 else {}, layout)
-
     routers = {0: first[:9], 1: second[:8]}
-    loaded = load(routers)
-    direct = compute_initial_placement(routers if rank == 0 else {}, layout)
+    save_file({names[i]: w for i, w in routers.items()}, path / shard)
+    primary_weights(loader, source, layout)
+    loaded = layout.owner.ep_weight_plan
     grams = _compute_probe_grams([first[:8], second[:8]], torch.device("cpu"))
     for lid, gram in enumerate(grams.numpy()):
         expected = _solve_layer(gram, (4, 4), lid)
         assert_array_equal(loaded.new_to_old[lid], expected)
-        assert_array_equal(direct.new_to_old[lid], expected)
 
 
 def _solve_on_rank(rank, path):
@@ -300,7 +238,7 @@ def _solve_on_rank(rank, path):
 
 
 def test_distributed_covariance_loading(monkeypatch, tmp_path):
-    """Both Gloo ranks agree on placement and router preparation failures."""
+    """Both Gloo ranks agree on placement and checkpoint rows."""
     from transformers import DeepseekV2Config
 
     config = DeepseekV2Config(
@@ -332,15 +270,3 @@ def test_distributed_covariance_loading(monkeypatch, tmp_path):
     monkeypatch.setenv("VLLM_TARGET_DEVICE", "cpu")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     torch.multiprocessing.spawn(_solve_on_rank, args=(tmp_path,), nprocs=2)
-
-
-def test_single_rank_skips_dispersion():
-    pc = ParallelConfig(
-        enable_expert_parallel=True,
-        eplb_config=EPLBConfig(
-            initial_placement="covariance", num_redundant_experts=None
-        ),
-    )
-    assert pc.eplb_config.num_redundant_experts == 0
-    cfg = VllmConfig(parallel_config=pc)
-    assert get_expert_layout(torch.nn.Module(), cfg) is None

@@ -150,7 +150,7 @@ def _solve_layer(
 
 
 def compute_initial_placement(
-    router_weights: dict[int, torch.Tensor] | Callable[[], dict[int, torch.Tensor]],
+    router_weights: Callable[[], dict[int, torch.Tensor]],
     layout: ExpertLayout,
 ) -> EpWeightPlan:
     """Broadcast FP32 probe products, solve layers on their owners and gather."""
@@ -161,23 +161,23 @@ def compute_initial_placement(
     layer_ids = sorted(layout.layer_ids)
     n_layers = len(layer_ids)
     width = layout.num_routed_experts
-    grams_dev = None
-    error = None
     if rank == 0:
+        # Notify peers even if reading the checkpoint fails before broadcast.
+        grams_dev = None
         try:
-            if not isinstance(router_weights, dict):
-                router_weights = router_weights()
-            gates = layout.routed_weights(router_weights)
-            grams_dev = _compute_probe_grams([gates[lid] for lid in layer_ids], device)
-        except Exception as exc:
-            error = (isinstance(exc, ValueError), str(exc))
-
-    # Peers must learn of a failed read or probe before entering the broadcast.
-    error = ep_group.broadcast_object(error, src=0)
-    if error is not None:
-        is_value_error, message = error
-        raise (ValueError if is_value_error else RuntimeError)(message)
-    if grams_dev is None:
+            weights = router_weights()
+            gates = [weights[lid][:width] for lid in layer_ids]
+            if any(
+                g.ndim != 2 or g.shape != (width, gates[0].shape[-1]) or not g.shape[1]
+                for g in gates
+            ):
+                raise ValueError("Inconsistent routed gate dimensions")
+            grams_dev = _compute_probe_grams(gates, device)
+        finally:
+            ep_group.broadcast_object(grams_dev is not None, src=0)
+    else:
+        if not ep_group.broadcast_object(None, src=0):
+            raise RuntimeError("EP rank 0 failed to prepare router weights")
         grams_dev = torch.empty(
             (n_layers, width, width), dtype=torch.float32, device=device
         )
@@ -205,4 +205,4 @@ def compute_initial_placement(
             hashlib.sha256(table.numpy().tobytes()).hexdigest()[:12],
             time.perf_counter() - t0,
         )
-    return EpWeightPlan(table, layout, ep_size)
+    return EpWeightPlan(table, layout)
