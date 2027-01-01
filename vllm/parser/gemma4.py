@@ -72,7 +72,7 @@ def _parse_gemma4_args(args_str: str, *, partial: bool = False) -> dict:
 
 def _parse_gemma4_fields(
     args_str: str, *, partial: bool = False
-) -> tuple[dict, str | None]:
+) -> tuple[dict, str | None, int | None]:
     """Parse Gemma4's custom key:value format into a Python dict.
 
     Format examples::
@@ -89,15 +89,18 @@ def _parse_gemma4_fields(
             omitted because they may be incomplete and type-unstable
             (e.g. partial boolean parsed as bare string).
 
-    Returns a dict ready for `json.dumps()` and the key of the trailing
-    top-level `STRING_DELIM` value left unterminated, if any.
+    Returns:
+        The dict, ready for `json.dumps()`; the key of the trailing top-level
+        `STRING_DELIM` value, object or array left unterminated, if any; and
+        for an object or array, the offset of its opening bracket.
 
     """
     if not args_str or not args_str.strip():
-        return {}, None
+        return {}, None, None
 
     result: dict = {}
     open_key: str | None = None
+    open_at: int | None = None
     i = 0
     n = len(args_str)
 
@@ -164,6 +167,7 @@ def _parse_gemma4_fields(
                 # Incomplete nested object — use i (not i-1) to avoid
                 # dropping the last char, and recurse as partial.
                 result[key] = _parse_gemma4_args(args_str[obj_start:i], partial=True)
+                open_key, open_at = key, obj_start - 1
             else:
                 result[key] = _parse_gemma4_args(args_str[obj_start : i - 1])
 
@@ -184,6 +188,7 @@ def _parse_gemma4_fields(
                 i += 1
             if depth > 0:
                 result[key] = _parse_gemma4_array(args_str[arr_start:i], partial=True)
+                open_key, open_at = key, arr_start - 1
             else:
                 result[key] = _parse_gemma4_array(args_str[arr_start : i - 1])
 
@@ -209,7 +214,7 @@ def _parse_gemma4_fields(
                 break
             result[key] = raw_val
 
-    return result, open_key
+    return result, open_key, open_at
 
 
 def _parse_gemma4_array(arr_str: str, *, partial: bool = False) -> list:
@@ -312,9 +317,49 @@ def _gemma4_arg_converter(raw_args: str, partial: bool) -> str:
     return json.dumps(parsed, ensure_ascii=False)
 
 
+def _gemma4_container_holder(text: str, start: int) -> ArgValueExtender | None:
+    """Hold every delta until the object or array opened at `text[start]`
+    closes; `None` if *text* already closes it.
+
+    The engine withholds a trailing object or array, so until it closes a
+    conversion emits nothing new. Brackets are matched as in
+    `_parse_gemma4_fields`: only the container's own kind, outside
+    `STRING_DELIM` spans.
+    """
+    opener = text[start]
+    closer = "}" if opener == "{" else "]"
+    depth = 0
+    in_string = False
+    held = ""
+
+    def hold(delta: str) -> str | None:
+        nonlocal depth, in_string, held
+        chunk = held + delta
+        end = len(_strip_partial_delim(chunk))
+        held = chunk[end:]
+        i = 0
+        while i < end:
+            if chunk.startswith(STRING_DELIM, i):
+                in_string = not in_string
+                i += _DELIM_LEN
+                continue
+            if not in_string:
+                if chunk[i] == opener:
+                    depth += 1
+                elif chunk[i] == closer:
+                    depth -= 1
+                    if depth == 0:
+                        return None
+            i += 1
+        return ""
+
+    return None if hold(text[start:]) is None else hold
+
+
 def _gemma4_arg_value_extender(raw_args: str) -> ArgValueExtender | None:
     """Extend the open top-level `STRING_DELIM` value at the end of
-    *raw_args*, if it is the last value in the converted JSON.
+    *raw_args*, if it is the last value in the converted JSON. An open
+    object or array there is held until it closes instead.
 
     The extender streams exactly what `_gemma4_arg_converter` would, so it
     holds back the same tail: trailing whitespace, a dropped closer and a
@@ -325,9 +370,14 @@ def _gemma4_arg_value_extender(raw_args: str) -> ArgValueExtender | None:
     text = raw_args.strip()
     opens, closes = text.count("("), text.count(")")
     body = _drop_call_closer(text, opens < closes)
-    params, open_key = _parse_gemma4_fields(body, partial=True)
+    params, open_key, open_at = _parse_gemma4_fields(body, partial=True)
     if open_key is None or next(reversed(params)) != open_key:
         return None
+    if open_at is not None:
+        # Scan the raw text, not `body`: a closer dropped above is still
+        # part of the container once the next delta arrives.
+        lead = len(raw_args) - len(raw_args.lstrip())
+        return _gemma4_container_holder(raw_args, lead + open_at)
 
     held_len = (
         len(raw_args)
