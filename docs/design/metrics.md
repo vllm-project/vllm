@@ -377,7 +377,7 @@ vllm:time_to_first_token_seconds_count{model_name="meta-llama/Llama-3.1-8B-Instr
     across a broad set of use cases is not straightforward and will
     require refinement over time.
 
-### Cache Config Info
+### Cache and Parallel Config Info
 
 `prometheus_client` has support for
 [Info metrics](https://prometheus.github.io/client_python/instrumenting/info/)
@@ -400,6 +400,30 @@ However, `prometheus_client` has
 for [unclear reasons](gh-pr:7279#discussion_r1710417152). We
 simply use a `Gauge` metric set to 1 and
 `multiprocess_mode="mostrecent"` instead.
+
+`vllm:parallel_config_info` publishes the parallel configuration in the same
+way, so that other metrics can be grouped or filtered by it with a join on
+`engine` and the scrape target labels:
+
+```text
+# HELP vllm:parallel_config_info Information of the LLMEngine ParallelConfig
+# TYPE vllm:parallel_config_info gauge
+vllm:parallel_config_info{data_parallel_size="1",decode_context_parallel_size="1",enable_expert_parallel="False",engine="0",nnodes="1",pipeline_parallel_size="1",prefill_context_parallel_size="1",tensor_parallel_size="4",world_size="4"} 1.0
+```
+
+For example, generation throughput by tensor parallel size:
+
+```promql
+sum by (tensor_parallel_size) (
+  rate(vllm:generation_tokens_total[5m])
+  * on (instance, engine) group_left (tensor_parallel_size)
+    vllm:parallel_config_info
+)
+```
+
+The labels are the values at startup: `data_parallel_size` does not follow
+elastic expert parallelism scaling. The experimental Rust frontend does not
+export this metric.
 
 ### LoRA Metrics
 

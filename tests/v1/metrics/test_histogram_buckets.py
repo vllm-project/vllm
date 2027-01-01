@@ -9,7 +9,7 @@ any change to a default bucket boundary must show up as a failing test here.
 import prometheus_client
 import pytest
 
-from vllm.config import ModelConfig, VllmConfig
+from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.observability import ObservabilityConfig
 from vllm.config.watermarking import WatermarkConfig
 from vllm.v1.metrics.buckets import (
@@ -330,5 +330,46 @@ def test_watermark_requests_counter_registration(with_config: bool):
         PrometheusStatLogger(config)
         names = {m.name for m in prometheus_client.REGISTRY.collect()}
         assert ("vllm:watermark_requests" in names) == with_config
+    finally:
+        unregister_vllm_metrics()
+
+
+def test_parallel_config_info():
+    """Each engine exposes the parallel layout, without addresses or ports."""
+    config = VllmConfig(
+        model_config=ModelConfig(model=TEST_MODEL),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=4,
+            pipeline_parallel_size=2,
+            data_parallel_size=2,
+            nnodes=2,
+            distributed_executor_backend="mp",
+        ),
+    )
+    try:
+        PrometheusStatLogger(config, engine_indexes=[0, 1]).log_engine_initialized()
+        samples = [
+            (sample.labels, sample.value)
+            for metric in prometheus_client.REGISTRY.collect()
+            if metric.name == "vllm:parallel_config_info"
+            for sample in metric.samples
+        ]
+        assert samples == [
+            (
+                {
+                    "engine": engine,
+                    "tensor_parallel_size": "4",
+                    "pipeline_parallel_size": "2",
+                    "data_parallel_size": "2",
+                    "enable_expert_parallel": "False",
+                    "prefill_context_parallel_size": "1",
+                    "decode_context_parallel_size": "1",
+                    "world_size": "8",
+                    "nnodes": "2",
+                },
+                1.0,
+            )
+            for engine in ("0", "1")
+        ]
     finally:
         unregister_vllm_metrics()

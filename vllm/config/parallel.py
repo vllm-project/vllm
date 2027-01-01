@@ -1440,6 +1440,20 @@ class ParallelConfig:
 
         return get_compile_factors(self, ignored_factors)
 
+    def metrics_info(self) -> dict[str, str]:
+        # An explicit list, as other fields hold addresses, ports and objects.
+        keys = (
+            "tensor_parallel_size",
+            "pipeline_parallel_size",
+            "data_parallel_size",
+            "enable_expert_parallel",
+            "prefill_context_parallel_size",
+            "decode_context_parallel_size",
+            "world_size",
+            "nnodes",
+        )
+        return {key: str(getattr(self, key)) for key in keys}
+
     def __post_init__(self) -> None:
         # Continue with the rest of the initialization
         self.world_size = (
