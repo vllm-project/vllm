@@ -4,6 +4,11 @@
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.distributed import get_ep_group
+from vllm.model_executor.layers.fused_moe.batched_xpu_utils import (
+    batched_xpu_combine,
+    batched_xpu_pack,
+)
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceDelegate,
@@ -183,3 +188,83 @@ class BatchedPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             topk_ids=topk_ids,
             apply_router_weight_on_input=apply_router_weight_on_input,
         )
+
+
+class BatchedPrepareAndFinalizeDPEP(BatchedPrepareAndFinalize):
+    """Gather DP tokens, batch local experts, then combine rank-local results."""
+
+    def __init__(
+        self, max_num_tokens: int, num_local_experts: int, dp_size: int
+    ) -> None:
+        super().__init__(
+            max_num_tokens=max_num_tokens * dp_size,
+            num_local_experts=num_local_experts,
+            num_dispatchers=dp_size,
+            rank=0,
+        )
+        self.max_tokens_per_rank = max_num_tokens
+        self.dp_size = dp_size
+
+    def max_num_tokens_per_rank(self) -> int:
+        return self.max_tokens_per_rank
+
+    def prepare(
+        self,
+        a1: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        num_experts: int,
+        expert_map: torch.Tensor | None,
+        apply_router_weight_on_input: bool,
+        quant_config: FusedMoEQuantConfig,
+        defer_input_quant: bool = False,
+    ) -> mk.PrepareResultType:
+        if quant_config.is_quantized or defer_input_quant:
+            raise NotImplementedError("Batched DP/EP requires unquantized inputs")
+        if self.dp_size > 1:
+            dispatched = get_ep_group().dispatch(a1, topk_weights, topk_ids)
+            assert len(dispatched) == 3
+            a1, topk_weights, topk_ids = dispatched
+        if expert_map is not None:
+            # Nonlocal experts map to -1 and do not contribute on this rank.
+            topk_ids = expert_map[topk_ids.long()]
+        if a1.size(0) > self.max_num_tokens:
+            raise ValueError("Gathered tokens exceed batched DP/EP capacity")
+        if apply_router_weight_on_input:
+            assert topk_ids.size(1) == 1, (
+                "apply_router_weight_on_input is only implemented for topk=1"
+            )
+            a1.mul_(topk_weights.to(a1.dtype))
+        batched, counts = batched_xpu_pack(a1, topk_ids, self.num_local_experts)
+        metadata = mk.ExpertTokensMetadata(
+            expert_num_tokens=counts, expert_num_tokens_cpu=None
+        )
+        return batched, None, metadata, topk_ids, topk_weights
+
+    def finalize(
+        self,
+        output: torch.Tensor,
+        fused_expert_output: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        apply_router_weight_on_input: bool,
+        weight_and_reduce_impl: mk.TopKWeightAndReduce,
+    ) -> None:
+        combined = (
+            torch.empty(
+                (topk_ids.size(0), output.size(-1)),
+                dtype=output.dtype,
+                device=output.device,
+            )
+            if self.dp_size > 1
+            else output
+        )
+        batched_xpu_combine(
+            combined,
+            fused_expert_output,
+            topk_ids,
+            topk_weights,
+            apply_router_weight_on_input,
+        )
+        if self.dp_size > 1:
+            get_ep_group().combine_into_output(combined, output)
