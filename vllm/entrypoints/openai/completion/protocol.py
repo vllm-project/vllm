@@ -398,7 +398,13 @@ class CompletionRequest(OpenAIBaseModel):
                 )
 
         prompt_logprobs = self.prompt_logprobs
-        if prompt_logprobs is None and self.echo:
+        # Streaming ID echoes return the prompt IDs separately. Only generated
+        # tokens have logprobs, so requesting prompt scores would bypass the cache.
+        if (
+            prompt_logprobs is None
+            and self.echo
+            and not (self.stream and self.return_token_ids)
+        ):
             prompt_logprobs = self.logprobs
 
         echo_without_generation = self.echo and self.max_tokens == 0

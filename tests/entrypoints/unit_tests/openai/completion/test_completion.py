@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import pytest
+
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 from vllm.sampling_params import SamplingParams
 
@@ -55,3 +57,30 @@ def test_completion_request_forwards_routed_experts_prompt_start():
     )
 
     assert sampling_params.routed_experts_prompt_start == 3
+
+
+@pytest.mark.parametrize(
+    "stream,return_token_ids,prompt_logprobs,expected",
+    [
+        (True, True, None, None),
+        (True, True, 0, 0),
+        (True, False, None, 2),
+        (False, True, None, 2),
+        (False, False, None, 2),
+    ],
+)
+def test_echo_prompt_logprobs(stream, return_token_ids, prompt_logprobs, expected):
+    request = CompletionRequest(
+        prompt=[1, 2, 3],
+        echo=True,
+        logprobs=2,
+        stream=stream,
+        return_token_ids=return_token_ids,
+        prompt_logprobs=prompt_logprobs,
+    )
+
+    params = request.to_sampling_params(max_tokens=4, default_sampling_params={})
+
+    assert params.logprobs == 2
+    assert params.prompt_logprobs == expected
+    assert params.skip_reading_prefix_cache == (expected is not None)
