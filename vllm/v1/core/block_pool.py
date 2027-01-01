@@ -369,20 +369,32 @@ class BlockPool:
             if stored_indices is not None:
                 stored_indices.append(num_cached_blocks + i)
 
-        if stored_indices is not None:
-            self.kv_event_queue.append(
-                build_block_stored_event(
-                    request,
-                    block_size,
-                    kv_cache_group_id,
-                    num_cached_blocks,
-                    num_full_blocks,
-                    stored_indices,
-                    hash_block_size=self.hash_block_size,
-                    num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
-                    medium=self.medium,
+        if stored_indices:
+            run_pos = 0
+            while run_pos < len(stored_indices):
+                run_end_pos = run_pos + 1
+                while (
+                    run_end_pos < len(stored_indices)
+                    and stored_indices[run_end_pos]
+                    == stored_indices[run_end_pos - 1] + 1
+                ):
+                    run_end_pos += 1
+
+                first_idx = stored_indices[run_pos]
+                last_idx = stored_indices[run_end_pos - 1]
+                self.kv_event_queue.append(
+                    build_block_stored_event(
+                        request,
+                        block_size,
+                        kv_cache_group_id,
+                        first_idx,
+                        last_idx + 1,
+                        hash_block_size=self.hash_block_size,
+                        num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
+                        medium=self.medium,
+                    )
                 )
-            )
+                run_pos = run_end_pos
 
     def generate_event_extra_keys(
         self, request: Request, start: int, end: int, start_mm_idx: int
