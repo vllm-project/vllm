@@ -344,6 +344,11 @@ impl EngineCoreLlm {
         mut req: GenerateRequest,
         n: NonZeroU32,
     ) -> Result<Vec<GenerateOutputStream>> {
+        if req.sampling_params.trace_decode_token_ids.is_some()
+            && !self.client.trace_replay_enabled()
+        {
+            return Err(Error::TraceReplayDisabled);
+        }
         self.check_prompt_logprobs_supported(&req.sampling_params)?;
 
         // Clamp the request's stream interval to the frontend-level one, like

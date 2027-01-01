@@ -205,6 +205,7 @@ pub(super) fn prepare_chat_request(
                 ),
                 request.kv_transfer_params.as_ref(),
             ),
+            trace_decode_token_ids: None,
             stream_interval: request.stream_interval,
         },
         chat_options: ChatOptions {

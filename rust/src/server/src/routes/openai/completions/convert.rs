@@ -198,6 +198,7 @@ pub(super) fn prepare_completion_request(
                 ),
                 request.kv_transfer_params.as_ref(),
             ),
+            trace_decode_token_ids: None,
             stream_interval: request.stream_interval,
         },
         decode_options: TextDecodeOptions {

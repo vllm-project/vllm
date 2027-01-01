@@ -341,6 +341,10 @@ impl TextLlm {
         }: PreparedTextRequest,
         n: NonZeroU32,
     ) -> Result<Vec<impl TextOutputStream + use<>>> {
+        if n > NonZeroU32::MIN && generate_request.sampling_params.trace_decode_token_ids.is_some()
+        {
+            return Err(SamplingParamsError::TraceRequiresSingleSample.into());
+        }
         // Like Python's `SamplingParams`, checked against the resolved
         // temperature, after model generation-config defaults. Python raises a
         // positive temperature below 0.01 to 0.01 first, so only zero is greedy.

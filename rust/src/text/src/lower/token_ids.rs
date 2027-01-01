@@ -163,6 +163,14 @@ pub(crate) fn validate_vocab_range(
         limits.model_vocab_size,
     )?;
 
+    if let Some(ids) = &params.trace_decode_token_ids {
+        validate_param(
+            "trace_decode_token_ids",
+            ids.iter().copied(),
+            limits.model_vocab_size,
+        )?;
+    }
+
     if let Some(token_ids) = params.allowed_token_ids.as_deref() {
         if token_ids.is_empty() {
             return Err(TokenIdsError::EmptyAllowedTokenIds);
