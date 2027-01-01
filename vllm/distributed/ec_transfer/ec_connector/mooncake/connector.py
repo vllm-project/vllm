@@ -105,6 +105,10 @@ class ECMooncakeConnector(ECConnectorBase):
         assert self._scheduler is not None
         self._scheduler.on_new_request(request)
 
+    def on_streaming_inputs_added(self, request: Request, start_index: int) -> None:
+        assert self._scheduler is not None
+        self._scheduler.on_new_request(request, start_index)
+
     def ensure_cache_available(
         self, request: Request, num_computed_tokens: int
     ) -> bool:

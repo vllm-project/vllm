@@ -16,6 +16,7 @@ from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     finalize_model_weights,
 )
+from vllm.model_executor.utils import is_weights_pre_processed
 
 from .meta import (
     SKIP_LOAD_TENSORS,
@@ -71,16 +72,20 @@ def get_layerwise_info(layer: torch.nn.Module) -> LayerReloadingInfo:
     return LAYERWISE_INFO[layer]
 
 
-def record_metadata_for_reloading(model: torch.nn.Module):
+def record_metadata_for_reloading(
+    model: torch.nn.Module,
+    restore_device: torch.device | None = None,
+):
     """Record layer metadata needed for later reloading.
 
     Stores parameter and buffer metadata as meta tensors for restoration.
     Must be called before `initialize_layerwise_reload`.
     """
+    device = restore_device or torch.get_default_device()
     for layer in model.modules():
         info = get_layerwise_info(layer)
         info.restore_metadata = capture_layer_to_meta(layer)
-        info.restore_device = torch.get_default_device()
+        info.restore_device = device
 
 
 def max_layer_reload_bytes(model: torch.nn.Module) -> int:
@@ -149,6 +154,8 @@ def initialize_online_processing(layer: torch.nn.Module):
         layer: layer whose parameter weight loaders will be wrapped
 
     """
+    if is_weights_pre_processed():
+        return
     info = get_layerwise_info(layer)
 
     # Track loading progress to determine when to process/copy
