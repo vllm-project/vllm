@@ -149,13 +149,15 @@ class Mamba2AttentionMetadataBuilder(
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        if torch.device(device).type == "cuda":
+            self.mamba_aligned_state_indices: torch.Tensor | None = None
         chunk_size = vllm_config.model_config.get_mamba_chunk_size()
         assert chunk_size is not None, (
             "chunk_size needs to be set in the model config for Mamba2 models"
         )
         self.chunk_size: int = chunk_size
         self.checkpoint_builder = MambaPrefillCheckpointBuilder(
-            vllm_config, kv_cache_spec
+            vllm_config, kv_cache_spec, self.checkpoint_alignment
         )
 
     def build(

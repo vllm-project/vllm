@@ -10,8 +10,10 @@ use llm_multimodal::{ImageFrame, Modality, PreprocessedEncoderInputs, VisionPrep
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
 use super::timing::MM_STAGE_TARGET;
-use super::{MultimodalModelInfo, PreparedMedia, VisionModalitySupport, item};
-use crate::error::{Error, Result, bail_multimodal, multimodal};
+use super::{
+    MmModality, MmProcessorCache, MultimodalModelInfo, PreparedMedia, VisionModalitySupport,
+};
+use crate::error::{Result, multimodal};
 
 /// Forward-kwargs name of the primary image encoder input.
 pub(super) const IMAGE_PRIMARY_KEY: &str = "pixel_values";
@@ -31,29 +33,27 @@ impl MultimodalModelInfo {
         uuids: Vec<Option<String>>,
         model_dtype: ModelDtype,
         preprocessing_context: VisionPreprocessingContext,
+        mm_cache: Option<&MmProcessorCache>,
     ) -> Result<PreparedMedia> {
-        let support = self.image.as_ref().ok_or_else(|| Error::UnsupportedModality {
-            modality: Modality::Image.to_string(),
-        })?;
-        let preprocessed = self.preprocess_images(support, &frames, preprocessing_context).await?;
-        let replacements = support.spec.prompt_replacements_for(&self.context, &preprocessed)?;
-        if replacements.len() != frames.len() {
-            bail_multimodal!(
-                "number of image prompt replacements {} does not match number of images {}",
-                replacements.len(),
-                frames.len()
-            );
-        }
-        let hashes = frames.iter().map(|frame| frame.hash.clone()).collect();
-        let items =
-            item::build_batched_items(&support.spec, preprocessed, hashes, uuids, model_dtype)?;
+        let support = self
+            .image
+            .as_ref()
+            .ok_or_else(|| self.unsupported_modality(MmModality::Image))?;
 
-        Ok(PreparedMedia {
-            modality: Modality::Image,
-            placeholder: support.placeholder.clone(),
-            replacements,
-            items,
-        })
+        let sources = super::keyed_sources(frames, uuids, |media| &media.hash);
+        self.prepare_media(
+            Modality::Image,
+            &support.placeholder,
+            sources,
+            mm_cache,
+            async |misses| {
+                let (frames, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
+                let preprocessed =
+                    self.preprocess_images(support, &frames, preprocessing_context).await?;
+                support.spec.build_batch(&self.context, preprocessed, hashes, model_dtype)
+            },
+        )
+        .await
     }
 
     /// Preprocess fetched image frames with the model's resolved vision
@@ -76,6 +76,7 @@ impl MultimodalModelInfo {
 
         // TODO: is it still necessary given that we've already in a dedicated runtime?
         tokio::task::spawn_blocking(move || {
+            let images = images.iter().collect::<Vec<_>>();
             Ok(processor.preprocess_with_context(&images, &preprocessing_context)?)
         })
         .await

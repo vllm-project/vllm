@@ -2,10 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """End-to-end tests for the vLLM RL pause/resume lifecycle."""
 
-import os
 import threading
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 import requests
@@ -24,26 +22,14 @@ from tests.entrypoints.rl.conftest import (
 )
 
 
-@pytest.fixture(scope="module", params=[False, True], ids=["MRV1", "MRV2"])
-def use_v2(request):
-    return request.param
-
-
 @pytest.fixture(scope="module")
-def server_url(use_v2):
-    env_vars = {
-        "VLLM_USE_V2_MODEL_RUNNER": "1" if use_v2 else "0",
-    }
-
-    with (
-        patch.dict(os.environ, env_vars),
-        server(
-            extra_args=[
-                "--enable-prefix-caching",
-                "--enable-prompt-tokens-details",
-            ]
-        ) as url,
-    ):
+def server_url():
+    with server(
+        extra_args=[
+            "--enable-prefix-caching",
+            "--enable-prompt-tokens-details",
+        ]
+    ) as url:
         yield url
 
 
@@ -154,12 +140,15 @@ class TestPauseResume:
             # Rejected while paused; a retry after resume succeeds.
             assert ok(gen(server_url, max_tokens=4, timeout=60))
 
-    def test_clear_cache_preserves_output_and_controls_prefix_cache(self, server_url):
+    @pytest.mark.parametrize("mode", ["abort", "keep"])
+    def test_clear_cache_preserves_output_and_controls_prefix_cache(
+        self, server_url, mode
+    ):
         prompt = (
             "Paris is the capital of France. Berlin is the capital of Germany. "
         ) * 20
 
-        assert pause(server_url, clear_cache=True) == 200
+        assert pause(server_url, mode=mode, clear_cache=True) == 200
         assert resume(server_url) == 200
         baseline = completion_with_cache_details(server_url, prompt)
         warmed = completion_with_cache_details(server_url, prompt)
@@ -167,13 +156,13 @@ class TestPauseResume:
         assert cached_tokens(baseline) == 0
         assert cached_tokens(warmed) > 0
 
-        assert pause(server_url, clear_cache=False) == 200
+        assert pause(server_url, mode=mode, clear_cache=False) == 200
         assert resume(server_url) == 200
         preserved = completion_with_cache_details(server_url, prompt)
         assert golden_output(preserved) == golden_output(baseline)
         assert cached_tokens(preserved) > 0
 
-        assert pause(server_url, clear_cache=True) == 200
+        assert pause(server_url, mode=mode, clear_cache=True) == 200
         assert resume(server_url) == 200
         cleared = completion_with_cache_details(server_url, prompt)
         assert golden_output(cleared) == golden_output(baseline)
