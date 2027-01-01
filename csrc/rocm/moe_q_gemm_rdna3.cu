@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 //
-// Fused MoE W4A16 GPTQ kernel for RDNA3 (gfx1100).
+// Fused MoE W4A16 GPTQ kernel for RDNA3 (gfx110x).
 //
 // Combines expert routing (sorted_token_ids / expert_ids) with the RDNA3
 // W4A16 dequant+dot from q_gemm_rdna3.cu into a single kernel launch.
@@ -30,7 +30,8 @@
 #include "qdq_4_rdna3.cuh"
 #include "torch_utils.h"
 
-#if defined(__HIPCC__) && defined(__gfx1100__)
+#if defined(__HIPCC__) && (defined(__gfx1100__) || defined(__gfx1101__) || \
+                           defined(__gfx1102__) || defined(__gfx1103__))
   #define __HIP__RDNA3__
 #endif
 

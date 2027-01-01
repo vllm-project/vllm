@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 //
-// W4A16 GPTQ kernel for RDNA3 (gfx1100 / RX 7900 XTX class), templated on the
+// W4A16 GPTQ kernel for RDNA3 (gfx110x / RX 7900 XTX class), templated on the
 // activation dtype (half or __hip_bfloat16). Adapted from exllamav2's 4-bit
 // kernel with the following changes:
 //
@@ -61,7 +61,8 @@
 #include "qdq_4_rdna3.cuh"
 #include "torch_utils.h"
 
-#if defined(__HIPCC__) && defined(__gfx1100__)
+#if defined(__HIPCC__) && (defined(__gfx1100__) || defined(__gfx1101__) || \
+                           defined(__gfx1102__) || defined(__gfx1103__))
   #define __HIP__RDNA3__
 #endif
 

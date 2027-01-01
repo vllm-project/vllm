@@ -82,19 +82,19 @@ from vllm.model_executor.parameter import (  # noqa: E402
     GroupQuantScaleParameter,
     PackedvLLMParameter,
 )
-from vllm.platforms.rocm import on_gfx1100  # noqa: E402
+from vllm.platforms.rocm import on_gfx110x  # noqa: E402
 from vllm.scalar_type import scalar_types  # noqa: E402
 
 device = "cuda"
 WEIGHT_TYPE = scalar_types.uint4b8
 
-gfx1100_only = pytest.mark.skipif(
+rdna3_only = pytest.mark.skipif(
     not (
-        on_gfx1100()
+        on_gfx110x()
         and hasattr(torch.ops, "_rocm_C")
         and hasattr(torch.ops._rocm_C, "gptq_gemm_rdna3")
     ),
-    reason="requires gfx1100 with the _rocm_C.gptq_gemm_rdna3 op built in",
+    reason="requires gfx110x with the _rocm_C.gptq_gemm_rdna3 op built in",
 )
 
 REPEATS = 20
@@ -215,7 +215,7 @@ def _assert_close_to_ref(out, ref, path, dtype):
 # ---------------------------------------------------------------------------
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_scalar_splitk_bit_repeatable(dist_init, dtype):
     """Scalar path at production-like contention: K=4096 splits into
@@ -228,7 +228,7 @@ def test_scalar_splitk_bit_repeatable(dist_init, dtype):
     _assert_repeatable(outs)
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_scalar_small_m_bit_repeatable(dist_init, dtype):
     """Scalar M>1 tiles share the same deterministic epilogue."""
@@ -238,7 +238,7 @@ def test_scalar_small_m_bit_repeatable(dist_init, dtype):
     _assert_repeatable(outs)
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_scalar_single_split_bit_repeatable(dist_init, dtype):
     """z_count == 1 (K=256 < BLOCK_KN_SIZE): direct-store epilogue, no
@@ -249,7 +249,7 @@ def test_scalar_single_split_bit_repeatable(dist_init, dtype):
     _assert_repeatable(outs)
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_wmma_splitk_bit_repeatable(dist_init, dtype):
     """WMMA path (both dtypes M >= 12), split-K active.
@@ -264,7 +264,7 @@ def test_wmma_splitk_bit_repeatable(dist_init, dtype):
     _assert_repeatable(outs)
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_wmma_large_m_bit_repeatable(dist_init, dtype):
     """Large-M WMMA tiles (128x64 kernels) with the deterministic epilogue."""
@@ -279,7 +279,7 @@ def test_wmma_large_m_bit_repeatable(dist_init, dtype):
 # ---------------------------------------------------------------------------
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_scalar_matches_fp32_reference(dist_init, dtype):
     """Scalar split-K (K=4096, 16 writers) vs the FP32 reference."""
@@ -288,7 +288,7 @@ def test_scalar_matches_fp32_reference(dist_init, dtype):
     _assert_close_to_ref(outs[0], ref, _path_for(dtype, m), dtype)
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("m", [2, 3, 4, 5, 8])
 def test_scalar_multi_m_matches_fp32_reference(dist_init, m, dtype):
@@ -301,7 +301,7 @@ def test_scalar_multi_m_matches_fp32_reference(dist_init, m, dtype):
     _assert_close_to_ref(outs[0], ref, _path_for(dtype, m), dtype)
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_scalar_single_split_matches_fp32_reference(dist_init, dtype):
     """Scalar z_count == 1 direct-store path vs the FP32 reference."""
@@ -310,7 +310,7 @@ def test_scalar_single_split_matches_fp32_reference(dist_init, dtype):
     _assert_close_to_ref(outs[0], ref, _path_for(dtype, m), dtype)
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_wmma_matches_fp32_reference(dist_init, dtype):
     """WMMA split-K path (16x16_1w at the M=12 boundary) vs FP32 reference."""
@@ -319,7 +319,7 @@ def test_wmma_matches_fp32_reference(dist_init, dtype):
     _assert_close_to_ref(outs[0], ref, _path_for(dtype, m), dtype)
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_wmma_single_split_matches_fp32_reference(dist_init, dtype):
     """WMMA k_split == 1 direct-store path (K=256 -> compute_wmma_k_split
@@ -329,7 +329,7 @@ def test_wmma_single_split_matches_fp32_reference(dist_init, dtype):
     _assert_close_to_ref(outs[0], ref, _path_for(dtype, m), dtype)
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_wmma_large_m_matches_fp32_reference(dist_init, dtype):
     """Large-M WMMA (128x64_k32, row-tiled scratch + reduce) vs FP32."""
@@ -380,7 +380,7 @@ def _assert_v7v8_no_split_routing(dtype, m, n, k):
     )
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_wmma_v7v8_no_split_bit_repeatable(dist_init, dtype):
     """V7/V8 128x64_k32 with k_split == 1: single direct writer per output
@@ -391,7 +391,7 @@ def test_wmma_v7v8_no_split_bit_repeatable(dist_init, dtype):
     _assert_repeatable(outs)
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_wmma_v7v8_no_split_matches_fp32_reference(dist_init, dtype):
     """V7/V8 128x64_k32 no-split direct-store path vs the FP32 reference."""
@@ -424,7 +424,7 @@ def _launched_kernel_names(fn) -> set:
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
-@gfx1100_only
+@rdna3_only
 def test_dispatch_boundary(dist_init, dtype):
     """The scalar/WMMA crossover sits between M=11 and M=12 for both
     dtypes; the boundary must be exact (see the WMMA_MIN_M table)."""
@@ -459,7 +459,7 @@ def test_dispatch_boundary(dist_init, dtype):
 # ---------------------------------------------------------------------------
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_scalar_splitk_100x_bit_repeatable(dist_init, dtype):
     """100 back-to-back calls (no intermediate sync) on the split-K path."""
@@ -467,7 +467,7 @@ def test_scalar_splitk_100x_bit_repeatable(dist_init, dtype):
     _assert_repeatable(outs)
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_scalar_multistream_concurrent(dist_init, dtype):
     """Two concurrent invocations on separate streams, distinct weights and
@@ -497,7 +497,7 @@ def test_scalar_multistream_concurrent(dist_init, dtype):
     assert torch.equal(out_b, serial_b), "concurrent stream B corrupted"
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_scalar_graph_capture_replay(dist_init, dtype):
     """The op must survive CUDA-graph capture: the replayed output must be
@@ -524,7 +524,7 @@ def test_scalar_graph_capture_replay(dist_init, dtype):
     assert torch.equal(captured, eager), "repeated replay not repeatable"
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_scalar_multi_row_tile_bit_repeatable(dist_init, dtype):
     """Row tiling with ticket reuse: N % 16 == 8 bypasses the WMMA
@@ -545,7 +545,7 @@ def test_scalar_multi_row_tile_bit_repeatable(dist_init, dtype):
 # ---------------------------------------------------------------------------
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("k,group", [(4224, 128), (2112, 32)])
 def test_scalar_clipped_tail_splitk(dist_init, dtype, k, group):
@@ -559,7 +559,7 @@ def test_scalar_clipped_tail_splitk(dist_init, dtype, k, group):
     _assert_close_to_ref(outs[0], ref, "scalar", dtype)
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("group", [32, 64])
 def test_scalar_small_group_matches_fp32_reference(dist_init, dtype, group):
@@ -574,7 +574,7 @@ def test_scalar_small_group_matches_fp32_reference(dist_init, dtype, group):
     _assert_close_to_ref(outs[0], ref, "scalar", dtype)
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_scalar_two_way_split_bit_repeatable(dist_init, dtype):
     """z_count == 2 (K=512): the minimal split-K configuration — the old

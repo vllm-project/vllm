@@ -208,9 +208,15 @@ def _get_gcn_arch() -> str:
 # These are plain Python bools — fully torch.compile/Dynamo safe.
 _GCN_ARCH = _get_gcn_arch()
 
+
+def _is_gfx110x(gcn_arch: str) -> bool:
+    return any(a in gcn_arch for a in ("gfx1100", "gfx1101", "gfx1102", "gfx1103"))
+
+
 _ON_GFX1X = any(arch in _GCN_ARCH for arch in ["gfx11", "gfx12"])
 _ON_GFX11 = "gfx11" in _GCN_ARCH
 _ON_GFX1100 = "gfx1100" in _GCN_ARCH
+_ON_GFX110X = _is_gfx110x(_GCN_ARCH)
 _ON_GFX1151 = "gfx1151" in _GCN_ARCH
 _ON_GFX115X = "gfx115" in _GCN_ARCH
 _ON_GFX117X = any(arch in _GCN_ARCH for arch in ["gfx1170", "gfx1171"])
@@ -310,6 +316,12 @@ def on_gfx11() -> bool:
 
 def on_gfx1100() -> bool:
     return _ON_GFX1100
+
+
+def on_gfx110x() -> bool:
+    # RDNA3 (gfx1100-gfx1103). The RDNA3 W4A16 HIP kernels need only
+    # wave32 16x16x16 WMMA and v_dot2, which all of these parts have.
+    return _ON_GFX110X
 
 
 def on_gfx1151() -> bool:

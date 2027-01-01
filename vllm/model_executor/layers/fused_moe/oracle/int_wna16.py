@@ -178,7 +178,7 @@ def _get_priority_backends() -> list[WNA16MoEBackend]:
         return [WNA16MoEBackend.XPU]
 
     backends = [
-        # Native HIP kernels, gated on gfx11 / gfx1100 by
+        # Native HIP kernels, gated on gfx11 / gfx110x by
         # _supports_current_device(). RDNA3_INT4_INT8 is only tried for a
         # kInt8Dynamic32Sym activation request (see _filter_by_activation).
         WNA16MoEBackend.RDNA3_INT4_INT8,
@@ -1021,7 +1021,7 @@ def _process_weights_rdna3(
     torch.Tensor | None,  # w13_bias
     torch.Tensor | None,  # w2_bias
 ]:
-    """RDNA3 (gfx1100) W4A16 weight post-processing.
+    """RDNA3 (gfx110x) W4A16 weight post-processing.
 
     Transposes the canonical N-first inputs to the K-first layout of
     `moe_gptq_gemm_rdna3` (weights `[E, K // 8, N]`, scales

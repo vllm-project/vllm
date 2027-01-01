@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Fused MoE W4A16 experts on the RDNA3 (gfx1100) HIP kernel.
+"""Fused MoE W4A16 experts on the RDNA3 (gfx110x) HIP kernel.
 
 `moe_gptq_gemm_rdna3` is a single HIP kernel launch per GEMM that handles
 expert routing + W4A16 dequant + dot product with atomic output accumulation.
@@ -43,10 +43,10 @@ def rdna3_moe_kernel_available() -> bool:
     if not current_platform.is_rocm():
         return False
 
-    from vllm.platforms.rocm import on_gfx1100
+    from vllm.platforms.rocm import on_gfx110x
 
     return (
-        on_gfx1100()
+        on_gfx110x()
         and hasattr(torch.ops, "_rocm_C")
         and hasattr(torch.ops._rocm_C, "moe_gptq_gemm_rdna3")
     )
@@ -65,7 +65,7 @@ def rdna3_moe_wmma_available() -> bool:
 
 
 class Rdna3WNA16Experts(mk.FusedMoEExpertsModular):
-    """W4A16 experts backed by `moe_gptq_gemm_rdna3` (gfx1100).
+    """W4A16 experts backed by `moe_gptq_gemm_rdna3` (gfx110x).
 
     Both GEMMs accumulate atomically, so their destinations are zeroed first.
     The second GEMM is given `output_topk`, which makes it reduce over the

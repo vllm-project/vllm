@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 //
-// W4A16 GPTQ WMMA prefill kernel for AMD RDNA3 (gfx1100). This is the
+// W4A16 GPTQ WMMA prefill kernel for AMD RDNA3 (gfx110x). This is the
 // matrix-instruction path for M >= 16; small-M decode lives in the sibling
 // file q_gemm_rdna3.cu and is exposed via a different op
 // (`gptq_gemm_rdna3`). Keeping the two paths in separate translation units
@@ -52,7 +52,8 @@
 #include "qdq_4_rdna3.cuh"
 #include "torch_utils.h"
 
-#if defined(__HIPCC__) && defined(__gfx1100__)
+#if defined(__HIPCC__) && (defined(__gfx1100__) || defined(__gfx1101__) || \
+                           defined(__gfx1102__) || defined(__gfx1103__))
   #define __HIP__RDNA3__
 #endif
 

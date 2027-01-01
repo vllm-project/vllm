@@ -76,13 +76,13 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
       "                str mfma_type,"
       "                bool use_interleaved_v_cache=False) -> ()");
 
-#ifdef VLLM_ROCM_GFX1100
+#ifdef VLLM_ROCM_GFX110X
   // MXFP4 weights x int8 activations GEMV for RDNA3/RDNA3.5 (gfx11) decode,
   // 1 <= M <= 8. Weights [N, K/2] uint8 E2M1, scales [N, K/32] uint8 E8M0.
   rocm_ops.def(
       "mxfp4_w4a8_gemv_rdna3(Tensor a, Tensor b_q, Tensor b_scale) -> Tensor");
 
-  // W4A16 GPTQ kernels for AMD RDNA3 (gfx1100).
+  // W4A16 GPTQ kernels for AMD RDNA3 (gfx110x).
   rocm_ops.def(
       "gptq_gemm_rdna3(Tensor a, Tensor b_q_weight, Tensor b_qzeros, "
       "Tensor b_scales, bool use_v2_format) -> Tensor");
@@ -99,7 +99,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
       "int top_k, int block_size_m, bool mul_topk_weight, "
       "int output_topk) -> ()");
 
-  // W4A16 MoE GEMM with WMMA for prefill-sized row counts (gfx1100).
+  // W4A16 MoE GEMM with WMMA for prefill-sized row counts (gfx110x).
   rocm_ops.def(
       "moe_q4_wmma_gemm_rdna3(Tensor a, Tensor! c, Tensor w, Tensor scales, "
       "Tensor qzeros, Tensor topk_weights, Tensor sorted_token_ids, "
@@ -158,7 +158,7 @@ STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
   rocm_ops.impl("swmmacGEMM", TORCH_BOX(&swmmacGEMM));
 #endif  // VLLM_SKIP_SKINNY_GEMMS
   rocm_ops.impl("paged_attention", TORCH_BOX(&paged_attention));
-#ifdef VLLM_ROCM_GFX1100
+#ifdef VLLM_ROCM_GFX110X
   rocm_ops.impl("mxfp4_w4a8_gemv_rdna3", TORCH_BOX(&mxfp4_w4a8_gemv_rdna3));
   rocm_ops.impl("gptq_gemm_rdna3", TORCH_BOX(&gptq_gemm_rdna3));
   rocm_ops.impl("gptq_gemm_rdna3_wmma", TORCH_BOX(&gptq_gemm_rdna3_wmma));

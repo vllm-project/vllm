@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Correctness tests for the ROCm RDNA3 fused MoE W4A16 HIP kernel (gfx1100).
+"""Correctness tests for the ROCm RDNA3 fused MoE W4A16 HIP kernel (gfx110x).
 
 Tests `moe_gptq_gemm_rdna3` against the dense `gptq_gemm_rdna3` as
 reference: builds RDNA3-format weights (shuffled int32, synthesized qzeros),
@@ -39,18 +39,18 @@ from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (  # noqa: E40
 from vllm.model_executor.layers.quantization.utils.quant_utils import (  # noqa: E402
     pack_quantized_values_into_int32,
 )
-from vllm.platforms.rocm import on_gfx1100  # noqa: E402
+from vllm.platforms.rocm import on_gfx110x  # noqa: E402
 from vllm.scalar_type import scalar_types  # noqa: E402
 
 device = "cuda"
 
-gfx1100_only = pytest.mark.skipif(
+rdna3_only = pytest.mark.skipif(
     not (
-        on_gfx1100()
+        on_gfx110x()
         and hasattr(torch.ops, "_rocm_C")
         and hasattr(torch.ops._rocm_C, "moe_gptq_gemm_rdna3")
     ),
-    reason="Requires gfx1100 with moe_gptq_gemm_rdna3 op",
+    reason="Requires gfx110x with moe_gptq_gemm_rdna3 op",
 )
 
 # Model configurations: real K/N/top_k/group_size dims, E capped at 16 to
@@ -109,7 +109,7 @@ def _make_ct_weights(E, N, K, group_size, dtype):
     return packed.contiguous(), s, w
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("E, K, N_inter, top_k, group_size", MODEL_CONFIGS)
 @pytest.mark.parametrize("M", NUM_TOKENS)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -171,7 +171,7 @@ def test_fused_moe_w1_matches_dense(
     )
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("E, K, N_inter, top_k, group_size", MODEL_CONFIGS)
 @pytest.mark.parametrize("M", NUM_TOKENS)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -237,7 +237,7 @@ def test_fused_moe_output_topk_reduces(E, K, N_inter, top_k, group_size, M, dtyp
     )
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("E, K, N_inter, top_k, group_size", MODEL_CONFIGS)
 @pytest.mark.parametrize("M", NUM_TOKENS)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -336,7 +336,7 @@ def test_full_moe_e2e(E, K, N_inter, top_k, group_size, M, dtype):
     )
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.skipif(
     not hasattr(torch.ops._rocm_C, "moe_q4_wmma_gemm_rdna3"),
     reason="Requires the moe_q4_wmma_gemm_rdna3 op",
@@ -389,7 +389,7 @@ def test_wmma_prefill_matches_fdot2(E, K, N_inter, top_k, group_size, M):
     assert rel_l2 < 0.02, f"rel L2 = {rel_l2:.4f}"
 
 
-@gfx1100_only
+@rdna3_only
 def test_expert_id_minus_one():
     """Kernel handles expert_id == -1 (expert parallelism) without crash."""
     # Qwen3-30B-A3B dims (E capped for memory)
@@ -428,7 +428,7 @@ def test_expert_id_minus_one():
     assert torch.equal(out, torch.zeros_like(out))
 
 
-@gfx1100_only
+@rdna3_only
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_process_weights_from_compressed_tensors_layout(dtype):
     """Weights in the layout compressed-tensors hands to the oracle go through
