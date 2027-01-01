@@ -68,8 +68,9 @@ def _pack_bytes(values, NUM_BYTES: tl.constexpr):
 @triton.jit
 def _shared_sf_row(token_id, SHARED_BLOCK_M: tl.constexpr):
     """Row of `token_id` in the shared-expert MN-major UTCCP scale pages."""
-    m_block_id = token_id // SHARED_BLOCK_M
-    m_in_block = token_id % SHARED_BLOCK_M
+    token_id64 = token_id.to(tl.int64)
+    m_block_id = token_id64 // SHARED_BLOCK_M
+    m_in_block = token_id64 % SHARED_BLOCK_M
     aligned_block_m: tl.constexpr = triton.cdiv(SHARED_BLOCK_M, 128) * 128
     transposed_m = (
         (m_in_block // 128) * 128 + (m_in_block % 32) * 4 + (m_in_block % 128) // 32
@@ -108,19 +109,20 @@ def _store_topk(
     BLOCK_TOPK: tl.constexpr,
 ) -> None:
     """Repack top-k routing as int64 ids and fp32 weights; padding is unrouted."""
-    topk_offsets = tl.arange(0, BLOCK_TOPK)
+    token_id64 = token_id.to(tl.int64)
+    topk_offsets = tl.arange(0, BLOCK_TOPK).to(tl.int64)
     topk_mask = token_mask[:, None] & (topk_offsets[None, :] < top_k)
     token_is_padding = tl.full((BLOCK_M,), False, tl.int1)
     if is_padding is not None:
         token_is_padding = tl.load(
-            is_padding + token_id * is_padding_stride_m,
+            is_padding + token_id64 * is_padding_stride_m,
             mask=token_mask,
             other=True,
         )
 
     ids = tl.load(
         topk_ids
-        + token_id[:, None] * topk_ids_stride_m
+        + token_id64[:, None] * topk_ids_stride_m
         + topk_offsets[None, :] * topk_ids_stride_k,
         mask=topk_mask,
         other=0,
@@ -142,7 +144,7 @@ def _store_topk(
         )
     tl.store(
         topk_idx_out
-        + token_id[:, None] * topk_idx_stride_m
+        + token_id64[:, None] * topk_idx_stride_m
         + topk_offsets[None, :] * topk_idx_stride_k,
         ids,
         mask=topk_mask,
@@ -150,7 +152,7 @@ def _store_topk(
 
     weights = tl.load(
         topk_weights
-        + token_id[:, None] * topk_weights_stride_m
+        + token_id64[:, None] * topk_weights_stride_m
         + topk_offsets[None, :] * topk_weights_stride_k,
         mask=topk_mask,
         other=0.0,
@@ -158,7 +160,7 @@ def _store_topk(
     weights = tl.where(token_is_padding[:, None], 0.0, weights)
     tl.store(
         topk_weights_out
-        + token_id[:, None] * topk_weights_out_stride_m
+        + token_id64[:, None] * topk_weights_out_stride_m
         + topk_offsets[None, :] * topk_weights_out_stride_k,
         weights,
         mask=topk_mask,
@@ -212,15 +214,18 @@ def _prepare_megamoe_inputs_kernel(
     QUANTIZE: tl.constexpr,
     USE_UE8M0: tl.constexpr,
 ) -> None:
-    token_id = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
-    token_mask = token_id < num_tokens
+    token_id64 = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M).to(
+        tl.int64
+    )
+    token_mask = token_id64 < num_tokens
     k_block_id = tl.program_id(1)
+    k_block_id64 = k_block_id.to(tl.int64)
 
-    k_offsets = k_block_id * BLOCK_K + tl.arange(0, BLOCK_K)
+    k_offsets = k_block_id64 * BLOCK_K + tl.arange(0, BLOCK_K).to(tl.int64)
     k_mask = token_mask[:, None] & (k_offsets[None, :] < hidden_size)
     hidden = tl.load(
         hidden_states
-        + token_id[:, None] * hidden_stride_m
+        + token_id64[:, None] * hidden_stride_m
         + k_offsets[None, :] * hidden_stride_k,
         mask=k_mask,
         other=0.0,
@@ -228,7 +233,7 @@ def _prepare_megamoe_inputs_kernel(
 
     if not QUANTIZE:
         tl.store(
-            x_out + token_id[:, None] * x_stride_m + k_offsets[None, :] * x_stride_k,
+            x_out + token_id64[:, None] * x_stride_m + k_offsets[None, :] * x_stride_k,
             hidden.to(x_out.dtype.element_ty),
             mask=k_mask,
         )
@@ -238,7 +243,7 @@ def _prepare_megamoe_inputs_kernel(
             hidden, BLOCK_M, BLOCK_K, GROUP_K, USE_UE8M0
         )
         tl.store(
-            x_out + token_id[:, None] * x_stride_m + k_offsets[None, :] * x_stride_k,
+            x_out + token_id64[:, None] * x_stride_m + k_offsets[None, :] * x_stride_k,
             fp8,
             mask=k_mask,
         )
@@ -246,7 +251,7 @@ def _prepare_megamoe_inputs_kernel(
         if USE_UE8M0:
             packed_scale = _pack_bytes(scale_exp, num_groups)
             tl.store(
-                x_sf + token_id * x_sf_stride_m + k_block_id * x_sf_stride_k,
+                x_sf + token_id64 * x_sf_stride_m + k_block_id64 * x_sf_stride_k,
                 packed_scale,
                 mask=token_mask,
             )
@@ -255,8 +260,8 @@ def _prepare_megamoe_inputs_kernel(
             sf_offset = tl.arange(0, num_groups)
             tl.store(
                 x_sf
-                + token_id[:, None] * x_sf_stride_m
-                + k_block_id * x_sf_stride_k
+                + token_id64[:, None] * x_sf_stride_m
+                + k_block_id64 * x_sf_stride_k
                 + sf_offset[None, :],
                 quant_scale.to(x_sf.dtype.element_ty, bitcast=True),
                 mask=token_mask[:, None],
@@ -271,18 +276,18 @@ def _prepare_megamoe_inputs_kernel(
                 shared_scale = tl.reshape(quant_scale, [BLOCK_M]).to(
                     shared_x_sf.dtype.element_ty, bitcast=True
                 )
-            shared_row = _shared_sf_row(token_id, SHARED_BLOCK_M)
+            shared_row = _shared_sf_row(token_id64, SHARED_BLOCK_M)
             tl.store(
                 shared_x_sf
                 + shared_row * shared_x_sf_stride_m
-                + k_block_id * shared_x_sf_stride_k,
+                + k_block_id64 * shared_x_sf_stride_k,
                 shared_scale,
                 mask=token_mask,
             )
 
     if k_block_id == 0:
         _store_topk(
-            token_id,
+            token_id64,
             token_mask,
             topk_ids,
             topk_weights,
@@ -367,17 +372,18 @@ def _prepare_megamoe_nvfp4_inputs_kernel(
     # Grid (token, split): each program quantizes the BLOCK_K chunks split,
     # split + NUM_SPLITS, ... of one token's row.
     token = tl.program_id(0)
+    token64 = token.to(tl.int64)
     split = tl.program_id(1)
     if l2_alpha is not None:
         experts = tl.arange(0, BLOCK_E)
         expert_mask = (experts < num_local_experts) & (token == 0) & (split == 0)
         alpha = tl.load(w2_global_scale + experts, mask=expert_mask)
         tl.store(l2_alpha + experts, alpha * l2_activation_scale, mask=expert_mask)
-    if token >= num_tokens:
+    if token64 >= num_tokens:
         return
 
     if split == 0:
-        token_ids = token + tl.zeros([1], dtype=tl.int32)
+        token_ids = token64 + tl.zeros([1], dtype=tl.int64)
         _store_topk(
             token_ids,
             token_ids < num_tokens,
@@ -409,19 +415,19 @@ def _prepare_megamoe_nvfp4_inputs_kernel(
         )
 
     # Every program reads the whole row for the token scale.
-    row = hidden_states + token.to(tl.int64) * hidden_stride_m
-    cols = tl.arange(0, BLOCK_H)
+    row = hidden_states + token64 * hidden_stride_m
+    cols = tl.arange(0, BLOCK_H).to(tl.int64)
     hidden_row = tl.load(
         row + cols * hidden_stride_k, mask=cols < hidden_size, other=0.0
     )
     amax = tl.max(tl.abs(hidden_row.to(tl.float32)), axis=0)
     x_scale = tl.maximum(amax, 1.0e-12) * _INV_NVFP4_MAX
     if split == 0:
-        tl.store(x_scales + token, x_scale)
+        tl.store(x_scales + token64, x_scale)
 
-    shared_sf_row = _shared_sf_row(token, SHARED_BLOCK_M)
+    shared_sf_row64 = _shared_sf_row(token64, SHARED_BLOCK_M)
     for k0 in tl.range(split * BLOCK_K, hidden_size, NUM_SPLITS * BLOCK_K):
-        k_ids = k0 + tl.arange(0, BLOCK_K)
+        k_ids = tl.arange(0, BLOCK_K).to(tl.int64) + k0
         k_mask = k_ids < hidden_size
         hidden = tl.load(row + k_ids * hidden_stride_k, mask=k_mask, other=0.0)
 
@@ -448,7 +454,7 @@ def _prepare_megamoe_nvfp4_inputs_kernel(
         low, high = tl.split(tl.reshape(code, [BLOCK_K // 2, 2]))
         packed_ids = k0 // 2 + tl.arange(0, BLOCK_K // 2)
         tl.store(
-            x_out + token * x_stride_m + packed_ids,
+            x_out + token64 * x_stride_m + packed_ids,
             (low | (high << 4)).to(tl.uint8),
             mask=packed_ids < hidden_size // 2,
         )
@@ -458,13 +464,13 @@ def _prepare_megamoe_nvfp4_inputs_kernel(
             block_scale.to(tl.uint8, bitcast=True), [BLOCK_K // 64, 4]
         )
         tl.store(
-            x_sf + token * x_sf_stride_m + sf_ids,
+            x_sf + token64 * x_sf_stride_m + sf_ids,
             _pack_bytes(sf_bytes, 4),
             mask=sf_ids < hidden_size // 64,
         )
 
         if shared_x is not None:
-            shared_ptrs = shared_x + token * shared_x_stride_m + k_ids
+            shared_ptrs = shared_x + token64 * shared_x_stride_m + k_ids
             if SHARED_MXFP8:
                 fp8, _, scale_exp = _quantize_fp8_groups(
                     tl.reshape(hidden.to(tl.float32), (1, BLOCK_K)),
@@ -474,10 +480,10 @@ def _prepare_megamoe_nvfp4_inputs_kernel(
                     True,
                 )
                 tl.store(shared_ptrs, tl.reshape(fp8, [BLOCK_K]), mask=k_mask)
-                word_ids = k0 // 128 + tl.arange(0, BLOCK_K // 128)
+                word_ids = tl.arange(0, BLOCK_K // 128).to(tl.int64) + (k0 // 128)
                 tl.store(
                     shared_x_sf
-                    + shared_sf_row * shared_x_sf_stride_m
+                    + shared_sf_row64 * shared_x_sf_stride_m
                     + word_ids * shared_x_sf_stride_k,
                     _pack_bytes(tl.reshape(scale_exp, [BLOCK_K // 128, 4]), 4),
                     mask=word_ids < hidden_size // 128,

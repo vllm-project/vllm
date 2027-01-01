@@ -475,8 +475,8 @@ def _masked_amax_scale_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    pid = tl.program_id(0)
-    rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+    pid = tl.program_id(0).to(tl.int64)
+    rows = pid * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
     rows_valid = rows < num_rows
     if HAS_MASK:
         rows_valid = rows_valid & tl.load(
@@ -494,7 +494,7 @@ def _masked_amax_scale_kernel(
         rows_valid = rows_valid & (rows < tl.load(bound_ptr))
     amax = 0.0
     for col_start in range(0, num_cols, BLOCK_K):
-        cols = col_start + tl.arange(0, BLOCK_K)
+        cols = tl.arange(0, BLOCK_K).to(tl.int64) + col_start
         mask = rows_valid[:, None] & (cols[None, :] < num_cols)
         vals = tl.load(
             x_ptr + rows[:, None] * stride_row + cols[None, :] * stride_col,

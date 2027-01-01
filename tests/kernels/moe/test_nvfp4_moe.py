@@ -287,5 +287,38 @@ def test_cutlass_fp4_moe_swiglustep(
         torch.testing.assert_close(torch_output, cutlass_output, atol=1e-1, rtol=1e-1)
 
 
+@pytest.mark.parametrize("fuse_silu_mul", [False, True])
+@torch.inference_mode()
+def test_nvfp4_experts_quant_shared_mem_expert_boundary(fuse_silu_mul: bool) -> None:
+    """Grouped NVFP4 quant must succeed on both sides of the smem expert limit."""
+    set_random_seed(0)
+    dev = "cuda:0"
+    props = torch.cuda.get_device_properties(dev)
+    max_shared_experts = props.shared_memory_per_block // 4 - 1
+    max_threads = props.multi_processor_count * props.max_threads_per_multi_processor
+    m_topk = max(4096, ((2 * max_threads // 256 + 255) // 256) * 256)
+    half, w = m_topk // 2, 8192 if fuse_silu_mul else 4096
+
+    x = torch.randn((m_topk, w), dtype=torch.bfloat16, device=dev)
+    quant = (
+        ops.silu_and_mul_scaled_fp4_experts_quant
+        if fuse_silu_mul
+        else ops.scaled_fp4_experts_quant
+    )
+    ref_off = torch.tensor([0, half, m_topk], dtype=torch.int32, device=dev)
+    ref_out, ref_sf = quant(
+        x, torch.tensor([1.0, 0.5], device=dev), ref_off, ref_off, topk=1
+    )
+
+    for n_experts in (max_shared_experts, max_shared_experts + 1):
+        off = torch.full((n_experts + 1,), half, dtype=torch.int32, device=dev)
+        off[0], off[-1] = 0, m_topk
+        gscale = torch.ones((n_experts,), device=dev)
+        gscale[-1] = 0.5
+        out, sf = quant(x, gscale, off, off, topk=1)
+        assert torch.equal(out, ref_out)
+        assert torch.equal(sf[:m_topk], ref_sf[:m_topk])
+
+
 if __name__ == "__main__":
     test_cutlass_fp4_moe_no_graph((2, 1024, 1024), 40, 1, torch.half)

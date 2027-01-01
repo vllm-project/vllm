@@ -324,6 +324,28 @@ def test_quantize_to_fp4_padded(pad_shape: tuple[int, int]) -> None:
     torch.testing.assert_close(scale_ans, scale_ref)
 
 
+@pytest.mark.parametrize("is_sf_swizzled_layout", [True, False])
+@torch.inference_mode()
+def test_quantize_to_fp4_rejects_oversized_grid_y(
+    is_sf_swizzled_layout: bool,
+) -> None:
+    """Widths requiring grid.y > 65535 must fail with a host shape guard."""
+    cols = 1 << 29  # 33,554,432 packs / 512 threads = 65,536 blocks
+    free, _ = torch.accelerator.get_memory_info()
+    if free < 4 * (1024**3):
+        pytest.skip("not enough free device memory")
+
+    device = "cuda:0"
+    x = torch.empty((1, cols), dtype=torch.bfloat16, device=device)
+    out = torch.empty((1, cols // 2), dtype=torch.uint8, device=device)
+    sf = torch.empty((128, 1), dtype=torch.int32, device=device)
+    gscale = torch.ones((1,), dtype=torch.float32, device=device)
+    with pytest.raises(RuntimeError, match=r"grid\.y"):
+        torch.ops._C.scaled_fp4_quant.out(
+            x, gscale, is_sf_swizzled_layout, output=out, output_scale=sf
+        )
+
+
 @pytest.mark.parametrize("pad_shape", PAD_SHAPES)
 @torch.inference_mode()
 def test_quantize_to_fp4_padded_no_sf_swizzled(pad_shape: tuple[int, int]) -> None:
