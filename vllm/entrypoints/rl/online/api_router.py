@@ -128,6 +128,8 @@ async def abort_requests(raw_request: Request) -> JSONResponse:
             from vllm.v1.engine.async_llm import AsyncLLM
 
             assert isinstance(engine, AsyncLLM)
+            for search in engine.beam_searches:
+                search.aborted = True
             op = engine.output_processor
             request_ids = [
                 *op.request_states.keys(),

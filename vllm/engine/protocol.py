@@ -4,6 +4,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Iterable, Mapping
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 from vllm.config import ModelConfig, VllmConfig
@@ -46,6 +47,15 @@ class StreamingInput:
     sampling_params: SamplingParams | None = None
 
 
+@dataclass(eq=False)
+class RunningBeamSearch:
+    """An online beam search, which sends new engine requests in every step."""
+
+    request_id: str
+    step_request_ids: list[str]
+    aborted: bool = False
+
+
 class EngineClient(ABC):
     """Protocol class for Clients to Engine."""
 
@@ -73,6 +83,11 @@ class EngineClient(ABC):
     @property
     @abstractmethod
     def dead_error(self) -> BaseException: ...
+
+    @cached_property
+    def beam_searches(self) -> set[RunningBeamSearch]:
+        """The online beam searches in progress, so that an abort can find them."""
+        return set()
 
     def get_kv_event_sources(self) -> dict[int, KVEventsConfig]:
         """KV-event publisher config of each engine, keyed by DP rank."""

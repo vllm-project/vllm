@@ -9,7 +9,7 @@ from collections.abc import AsyncGenerator, Mapping
 import numpy as np
 
 from vllm import CompletionOutput, RequestOutput
-from vllm.engine.protocol import EngineClient
+from vllm.engine.protocol import EngineClient, RunningBeamSearch
 from vllm.inputs import EngineInput
 from vllm.lora.request import LoRARequest
 from vllm.renderers import BaseRenderer
@@ -90,15 +90,18 @@ class BeamSearchOnlineMixin(ABC):
             )
         ]
         completed = []
+        search = RunningBeamSearch(request_id, step_request_ids=[])
 
         for _ in range(max_tokens):
             tasks = []
+            search.step_request_ids.clear()
             request_id_batch = f"{request_id}-{random_uuid()}"
 
             for i, beam in enumerate(all_beams):
                 prompt_item = beam.get_prompt()
                 lora_request_item = beam.lora_request
                 request_id_item = f"{request_id_batch}-beam-{i}"
+                search.step_request_ids.append(request_id_item)
                 task = asyncio.create_task(
                     collect_from_async_generator(
                         self.engine_client.generate(
@@ -115,6 +118,8 @@ class BeamSearchOnlineMixin(ABC):
                 )
                 tasks.append(task)
 
+            # Every await is in this block, so an abort always finds the search.
+            self.engine_client.beam_searches.add(search)
             try:
                 output = [x[0] for x in await asyncio.gather(*tasks)]
             except BaseException:
@@ -124,6 +129,8 @@ class BeamSearchOnlineMixin(ABC):
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
                 raise
+            finally:
+                self.engine_client.beam_searches.discard(search)
 
             for result in output:
                 # check for error finish reason and abort beam search
@@ -148,7 +155,9 @@ class BeamSearchOnlineMixin(ABC):
                     )
                     return
 
-            if any(result.outputs[0].finish_reason == "abort" for result in output):
+            if search.aborted or any(
+                result.outputs[0].finish_reason == "abort" for result in output
+            ):
                 for beam in all_beams:
                     beam.finish_reason = "abort"
                 break
