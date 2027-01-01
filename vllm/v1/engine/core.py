@@ -715,15 +715,19 @@ class EngineCore:
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
             return {}, False
+        self._trace_host_batch("schedule_begin")
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+        self._trace_host_batch("selected", scheduler_output)
         if scheduler_output.total_num_scheduled_tokens > 0:
             self.num_executed_steps += 1
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
+        self._trace_host_batch("result_wait_begin", scheduler_output)
         with self.log_error_detail(scheduler_output):
             model_output = self._wait_for_output(future)
             if model_output is None:
                 model_output = self.model_executor.sample_tokens(grammar_output)
+        self._trace_host_batch("result_ready", scheduler_output)
         iteration_details = self._untimed_iteration_details(scheduler_output)
 
         # Before processing the model output, process any aborts that happened
@@ -732,10 +736,29 @@ class EngineCore:
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
+        self._trace_host_batch("applied", scheduler_output)
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
 
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
+
+    def _trace_host_batch(
+        self, phase: str, output: SchedulerOutput | None = None
+    ) -> None:
+        if not logger.isEnabledFor(DEBUG):
+            return
+        ts_ns = time.monotonic_ns()
+        running, waiting = self.scheduler.get_request_counts()
+        logger.debug(
+            "host_sched phase=%s ts_ns=%d running=%d waiting=%d "
+            "queued_results=%d req_tokens=%s",
+            phase,
+            ts_ns,
+            running,
+            waiting,
+            len(self.batch_queue or ()),
+            output.num_scheduled_tokens if output is not None else {},
+        )
 
     def _wait_for_new_request(self, batch_queue: deque) -> bool:
         """PP, with a free batch slot: wait on the oldest batch, but return True
@@ -794,7 +817,9 @@ class EngineCore:
         model_executed = False
         # Workers need a deferred step's sample_tokens() before the next step.
         if self.deferred_step is None and self.scheduler.should_schedule():
+            self._trace_host_batch("schedule_begin")
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+            self._trace_host_batch("selected", scheduler_output)
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True
@@ -850,6 +875,7 @@ class EngineCore:
 
         # Block until the next result is available.
         future, scheduler_output, exec_model_fut = batch_queue.pop()
+        self._trace_host_batch("result_wait_begin", scheduler_output)
         with self.log_error_detail(scheduler_output):
             model_output = self._wait_for_output(future)
             if model_output is None:
@@ -857,6 +883,7 @@ class EngineCore:
                 # call failed - raise that exception.
                 exec_model_fut.result()
                 raise RuntimeError("unexpected error")
+        self._trace_host_batch("result_ready", scheduler_output)
         iteration_details = self._untimed_iteration_details(scheduler_output)
 
         # Before processing the model output, process any aborts that happened
@@ -865,6 +892,7 @@ class EngineCore:
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
+        self._trace_host_batch("applied", scheduler_output)
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
 
@@ -2108,6 +2136,12 @@ class EngineCoreProc(EngineCore):
             req, request_wave = request
             if self._reject_add(req):
                 return
+            if logger.isEnabledFor(DEBUG):
+                logger.debug(
+                    "host_sched phase=admit ts_ns=%d req_id=%s",
+                    time.monotonic_ns(),
+                    req.request_id,
+                )
             self.add_request(req, request_wave)
         elif request_type == EngineCoreRequestType.ABORT:
             self.abort_requests(request)
@@ -2449,7 +2483,19 @@ class EngineCoreProc(EngineCore):
                             self.aborts_queue.put_nowait(request)
 
                     # Push to input queue for core busy loop.
+                    enqueued_ns = (
+                        time.monotonic_ns()
+                        if request_type == EngineCoreRequestType.ADD
+                        and logger.isEnabledFor(DEBUG)
+                        else None
+                    )
                     self.input_queue.put_nowait((request_type, request))
+                    if enqueued_ns is not None:
+                        logger.debug(
+                            "host_sched phase=enqueued ts_ns=%d req_id=%s",
+                            enqueued_ns,
+                            request[0].request_id,
+                        )
 
     def process_output_sockets(
         self, output_paths: list[str], coord_output_path: str | None, engine_index: int
