@@ -97,7 +97,7 @@ class HYV3ToolParser(ToolParser):
                 if not isinstance(properties, dict):
                     return {}
                 return properties.get(arg_key, {})
-        logger.warning("No tool named '%s'.", function_name)
+        logger.warning("Parsed tool name is not in the tools list.")
         return {}
 
     @staticmethod

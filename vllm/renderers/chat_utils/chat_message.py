@@ -463,9 +463,7 @@ def parse_chat_message_content_part(
     # content is None, log a warning and skip
     if part_type in PART_TYPES_TO_SKIP_NONE_CONTENT and content is None:
         logger.warning(
-            "Skipping multimodal part '%s' (type: '%s') "
-            "with empty / unparsable content.",
-            part,
+            "Skipping multimodal part (type: '%s') with empty / unparsable content.",
             part_type,
         )
         return None

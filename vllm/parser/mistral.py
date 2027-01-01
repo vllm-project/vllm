@@ -496,9 +496,8 @@ class MistralParser(ParserEngine):
             applicable_tools = [t for t in tools if t.function.name == chosen_name]
             if not applicable_tools:
                 logger.warning(
-                    "Named tool %r not found in tools list; "
-                    "skipping guided schema injection.",
-                    chosen_name,
+                    "Named tool not found in tools list; "
+                    "skipping guided schema injection."
                 )
                 return None
             extra["maxItems"] = 1
