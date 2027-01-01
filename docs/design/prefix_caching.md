@@ -1,6 +1,9 @@
 # Automatic Prefix Caching
 
-Prefix caching kv-cache blocks is a popular optimization in LLM inference to avoid redundant prompt computations. The core idea is simple – we cache the kv-cache blocks of processed requests, and reuse these blocks when a new request comes in with the same prefix as previous requests. Since prefix caching is almost a free lunch and won’t change model outputs, it has been widely used by many public endpoints (e.g., OpenAI, Anthropic, etc.) and most open source LLM inference frameworks (e.g., SGLang).
+Prefix caching kv-cache blocks is a popular optimization in LLM inference to avoid redundant prompt computations. The core idea is simple – we cache the kv-cache blocks of processed requests, and reuse these blocks when a new request comes in with the same prefix as previous requests. Since prefix caching saves this work at almost no cost, it has been widely used by many public endpoints (e.g., OpenAI, Anthropic, etc.) and most open source LLM inference frameworks (e.g., SGLang).
+
+!!! note
+    A cache hit reuses KV blocks and computes only the rest of the prompt, so the same tokens are processed in different steps than in a cold prefill. Floating-point results can depend on those steps, so the two are not guaranteed to produce identical outputs, even at `temperature=0` with one request at a time. [Batch invariance](../features/batch_invariance.md) is designed to remove this dependence on supported models and hardware. See [Reproducibility](../usage/reproducibility.md#prefix-cache-state).
 
 While there are many ways to implement prefix caching, vLLM chooses a hash-based approach. Specifically, we hash each kv-cache block by the tokens in the block and the tokens in the prefix before the block:
 
