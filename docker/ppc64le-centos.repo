@@ -1,0 +1,15 @@
+[cs9-appstream]
+name=CentOS Stream 9 AppStream
+baseurl=https://mirror.stream.centos.org/9-stream/AppStream/$basearch/os/
+enabled=0
+gpgcheck=1
+gpgkey=https://www.centos.org/keys/RPM-GPG-KEY-CentOS-Official
+includepkgs=protobuf*,numactl-devel
+
+[cs9-crb]
+name=CentOS Stream 9 CRB
+baseurl=https://mirror.stream.centos.org/9-stream/CRB/$basearch/os/
+enabled=0
+gpgcheck=1
+gpgkey=https://www.centos.org/keys/RPM-GPG-KEY-CentOS-Official
+includepkgs=protobuf*,numactl-devel

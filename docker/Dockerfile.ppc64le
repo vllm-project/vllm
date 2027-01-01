@@ -38,6 +38,7 @@ COPY pyproject.toml ./
 # The script is expected to install whatever python dependencies are missing
 # as well as whatever system libraries need to be installed from source
 COPY docker/build_vllm_*.sh docker/
+COPY docker/ppc64le-centos.repo /etc/yum.repos.d/ppc64le-centos.repo
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     sh ./docker/build_vllm_$(uname -m).sh
@@ -98,17 +99,19 @@ ENV UV_LINK_MODE=copy
 ARG UV_EXTRA_INDEX_URL="https://wheels.developerfirst.ibm.com/ppc64le/linux/+simple/"
 ENV UV_EXTRA_INDEX_URL=${UV_EXTRA_INDEX_URL}
 ENV UV_INDEX_STRATEGY=first-match
+COPY docker/ppc64le-centos.repo /etc/yum.repos.d/ppc64le-centos.repo
 
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     rpm -ivh https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm && \
     microdnf install --nodocs -y \
-    libomp libicu tar autoconf automake libtool findutils openssl openblas-devel numactl numactl-devel \
+    libomp libicu tar autoconf automake libtool findutils openssl openblas-devel numactl \
     pkgconfig xsimd gcc-toolset-14 libsndfile \
     libtiff libjpeg openjpeg2 zlib zeromq \
     freetype lcms2 libwebp tcl tk utf8proc \
     harfbuzz fribidi libraqm libimagequant libxcb util-linux gperftools-libs \
     python${PYTHON_VERSION}-devel python${PYTHON_VERSION}-pip \
+    && microdnf install -y --enablerepo=cs9-appstream numactl-devel \
     && source /opt/rh/gcc-toolset-14/enable \
     && microdnf update -y \
     && microdnf clean all

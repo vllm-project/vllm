@@ -105,11 +105,8 @@ echo "XGRAMMAR_VERSION=${XGRAMMAR_VERSION}"
 
 rpm -ivh https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm || true
 
-# Dynamically match openssl-devel version with installed openssl-libs
-OPENSSL_DEVEL="openssl-devel-$(rpm -q --queryformat '%{VERSION}-%{RELEASE}' openssl-libs 2>/dev/null || echo 'openssl-devel')"
-
 microdnf install -y \
-    "${OPENSSL_DEVEL}" \
+    openssl-devel \
     "python${PYTHON_VERSION}" "python${PYTHON_VERSION}-devel" "python${PYTHON_VERSION}-pip" gcc \
     git jq gcc-toolset-14 gcc-toolset-14-libatomic-devel \
     automake libtool clang-devel \
@@ -117,16 +114,11 @@ microdnf install -y \
     llvm15-devel libraqm-devel libtiff-devel libwebp-devel libxcb-devel \
     ninja-build openjpeg2-devel pkgconfig \
     tcl-devel tk-devel xsimd-devel zeromq-devel zlib-devel patchelf file \
-    openblas openblas-devel protobuf numactl numactl-devel openmpi openmpi-devel
+    openblas openblas-devel numactl
 
-rpm -ivh --nodeps \
-    https://mirror.stream.centos.org/9-stream/CRB/ppc64le/os/Packages/protobuf-lite-devel-3.14.0-17.el9.ppc64le.rpm
-
-rpm -ivh --nodeps \
-    https://mirror.stream.centos.org/9-stream/CRB/ppc64le/os/Packages/protobuf-devel-3.14.0-17.el9.ppc64le.rpm
-
-rpm -ivh --nodeps \
-    https://mirror.stream.centos.org/9-stream/CRB/ppc64le/os/Packages/protobuf-compiler-3.14.0-17.el9.ppc64le.rpm
+microdnf install -y \
+    --enablerepo=cs9-appstream --enablerepo=cs9-crb \
+    protobuf protobuf-devel protobuf-lite-devel protobuf-compiler numactl-devel
 
 ########################################
 # Python virtual environment
@@ -258,6 +250,7 @@ else
 
     export BLAS=OpenBLAS
     export USE_OPENMP=1
+    export USE_MPI=0
     export USE_MKLDNN=OFF
     export USE_MKLDNN_CBLAS=OFF
     export _GLIBCXX_USE_CXX11_ABI=1
