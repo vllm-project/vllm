@@ -63,8 +63,18 @@ from .common.ops import (
     uniform,
     xshfl,
 )
-from .common.plan import FAST_CTAS, first_task, key_tuple
-from .common.sync import Mailbox, dense_put, preg, publish, sreg
+from .common.plan import DUAL_IOD, FAST_CTAS, first_task, key_tuple
+from .common.sync import (
+    PEER_FINE,
+    SHARED_FLUSH,
+    Mailbox,
+    dense_put,
+    peer_flush,
+    peer_flush_shared,
+    preg,
+    publish,
+    sreg,
+)
 from .sources import SOURCES
 from .stages import gemv as stages_gemv
 from .stages import moe, seam
@@ -80,7 +90,22 @@ from .stages.moe_shape import (
 )
 
 _STREAM = fx.Stream(None)
-MAX_TOKENS = 48
+# a layer's step rows: on 128 CTAs as many as K2's seam has CTA pairs for
+MAX_TOKENS = 64 if BLOCKS < 256 else 48
+# the FFN launch's step rows: past MAX_TOKENS on 128 CTAs at TP4 (vLLM runs the
+# attention of those steps), its seam in token groups of at most SEAM_TOKENS
+SEAM_TOKENS = 48
+FFN_MAX_TOKENS = 192 if BLOCKS < 256 else MAX_TOKENS
+
+
+def ffn_token_groups(s: int) -> int:
+    """The FFN seam's equal token groups of a step."""
+    n = -(-s // SEAM_TOKENS)
+    while s % n:
+        n += 1
+    return n
+
+
 # routed experts and top-k of the DSpark draft's layers, on the tuned paths at
 # TP4 / TP8
 DRAFT_ROUTING = (128, 3)
@@ -97,11 +122,14 @@ SLICES = seam.SLICES  # 160
 SHARED_REGIONS = ("x8", "x8s")
 # the MoE's ug queue, down arrival count and down unit queue, a word a slot
 COUNTERS = ("ugq", "dq") if GFX942 else ("ugq", "dq", "dnq")
+if SHARED_FLUSH:  # the arrivals at the attention and FFN pushes' L2 writebacks
+    COUNTERS += ("afq", "ffq")
+    COUNTERS += ("arq", "frq")  # and at their sums' (`two_stage`)
 COUNTER_WORDS = len(COUNTERS) * 256
 # the epoch buffer, in words: the epoch, a mark a CTA (back.EPOCH_MARKS), then on
 # lines of their own the MoE's counters
 EPOCH_COUNTERS = -(-(mb_back.EPOCH_MARKS + BLOCKS) // 64) * 64
-assert mb_back.EPOCH_MARKS + FAST_CTAS <= EPOCH_COUNTERS
+assert not GFX942 or mb_back.EPOCH_MARKS + FAST_CTAS <= EPOCH_COUNTERS
 EPOCH_WORDS = EPOCH_COUNTERS + COUNTER_WORDS
 # A timeline build of K2 stamps the clock into one record of K2_POINTS i64 a
 # CTA. The attention back uses points 0 .. BACK_POINTS - 1. The FFN seam's
@@ -231,15 +259,31 @@ class MonoBuild:
     @property
     def dense_seam(self) -> bool:
         """The FFN seam's peer all-gather moves tag-free words: every layer's K2
-        and the FFN launch at TP4 / TP8, for steps of up to `TP4_TUNED_MAX_ROWS`
-        rows. Not gfx942's `fast` build: its attention all-reduce's RS and AG
-        regions sit where the tag-free ones would (`rsag_shift`)."""
+        and the FFN launch at `TAG_FREE_TPS`, for steps of up to
+        `TP4_TUNED_MAX_ROWS` rows (every width on 128 CTAs, whose peers are
+        across PCIe). Not gfx942's `fast` build: its attention all-reduce's RS
+        and AG regions sit where the tag-free ones would (`rsag_shift`)."""
+        rows = FFN_MAX_TOKENS if BLOCKS < 256 else TP4_TUNED_MAX_ROWS
         return (
             self.tuned_seam
             and not self.fast
             and self.tp in TAG_FREE_TPS
-            and self.tokens <= TP4_TUNED_MAX_ROWS
+            and self.tokens <= rows
         )
+
+    @property
+    def two_stage(self) -> bool:
+        """The exchanges reduce at each column quarter's owner, which pushes the
+        sums (`seam.stage_share`): half the bytes of every rank's partials to
+        every rank, for one more hop. For peers across PCIe (128 CTAs)."""
+        return self.dense_seam and BLOCKS < 256
+
+    def dense_ffn(self, fuse: bool) -> bool:
+        """The MoE's peer all-gather moves tag-free words (`fuse`: the next
+        layer's K1, merged into this launch, reads them)."""
+        if BLOCKS < 256:
+            return self.dense_seam
+        return self.tp4_tuned and not fuse
 
     @property
     def tuned_front(self) -> bool:
@@ -450,8 +494,9 @@ def peer_half_bytes(tp: int) -> int:
 
 def dense_bytes(tp: int) -> int:
     """One parity's tag-free ATTN (and, the same size, FFN) region: the tagged
-    region's pairs as single words."""
-    return seam.attn_peer_bytes(MAX_TOKENS, tp) // 2
+    region's pairs as single words (with room for the sums: `two_stage`)."""
+    ranks = tp + 1 if BLOCKS < 256 else tp
+    return seam.attn_peer_bytes(FFN_MAX_TOKENS, tp) // 2 // tp * ranks
 
 
 def rsag_bytes() -> int:
@@ -503,10 +548,7 @@ def _late_gates(key: MonoBuild) -> bool:
     """K1's FFN-seam gates (read by K2 only) run on their CTAs after the wqkv part
     where they do not fit on CTAs without one (`_k1_tasks`: past 16 rows): ahead
     of the part they held up its partials, and the norms and wq_b behind them."""
-    return (
-        key.tp4_tuned
-        and mb_front.WQKV_TASKS * mb_front.WQKV_KPARTS + 2 * key.tokens > BLOCKS
-    )
+    return key.tp4_tuned and mb_front.wqkv_ctas() + 2 * key.tokens > BLOCKS
 
 
 def attn_rsag(key: MonoBuild) -> bool:
@@ -670,12 +712,15 @@ def _k1_tasks(key: MonoBuild):
     s = key.tokens
     NORM0 = SLICES  # the norms on the CTAs past the slices: the wqkv waits on them
     GATE0 = SLICES + s
-    n_wqkv = mb_front.WQKV_TASKS * mb_front.WQKV_KPARTS
+    n_wqkv = mb_front.wqkv_ctas()
     if key.tuned_front and n_wqkv + 2 * s <= BLOCKS:
         # the gates on CTAs without a wqkv part (past the front's key-table /
         # qkv CTAs) while they fit: on a wqkv CTA a gate holds up its partials
         GATE0 = n_wqkv + s
-    assert GATE0 + s <= BLOCKS
+    # a CTA runs its norms before its gates, and a norm waits on its gate: no CTA
+    # may hold both (placements past the grid wrap, `first_task`)
+    norms = {(NORM0 + t) % BLOCKS for t in range(s)}
+    assert 2 * s <= BLOCKS and not norms & {(GATE0 + t) % BLOCKS for t in range(s)}
     return NORM0, GATE0
 
 
@@ -1277,8 +1322,8 @@ def _seam_task(key: MonoBuild, b, base):
 # reads the one homed on its CTA's die (XCD = bid % 8; dies = XCDs 0-3 / 4-7). Which
 # copy is homed on which die depends on the page: the runner calibrates it once
 # (`common.numa.numa_k`) into the word past the layout; a wrong value costs speed only.
-# MI355X only: gfx942's fast build keeps single copies.
-DUAL = not GFX942
+# MI355X only: gfx942's fast build and other CU counts keep single copies.
+DUAL = DUAL_IOD and not GFX942
 # The TPs the dual-copy mailbox serves.
 DUAL_TPS = (4, 8)
 DUAL_REGIONS = (
@@ -1506,12 +1551,13 @@ def run_ffn(
         # bounded tag-free waits flag this rank's sticky error word
         start = own - fx.Int64(ep & 1) * fx.Int64(peer_half_bytes(tp))
         ca["dense_err"] = cb["dense_err"] = preg(start, dense_err_offset(tp), "err")
-        if const_expr(part is not None):
+        if const_expr(part is not None or key.two_stage):
             ca["dense_peers"] = [preg(b + dshift, 0, "attn") for b in bases]
-        if const_expr(key.tp4_tuned and not fuse):
+        if const_expr(key.dense_ffn(fuse)):
             ffn = dense_bytes(tp)
             cb["dense_own"] = preg(own + dshift, ffn, "ffn")
             cb["dense_peers"] = [preg(b + dshift, ffn, "ffn") for b in bases]
+        ca["two_stage"] = cb["two_stage"] = key.two_stage
     # In K2 the attention back half stamps point 0. The FFN launch has no
     # attention, so it stamps its own start here.
     if const_expr(part is not None):
@@ -1535,17 +1581,38 @@ def run_ffn(
         j = bid - BLOCKS
         if (j >= 0) & (j < seam.RS_TASKS // tp):
             seam.stage_rs_owner(ca, j)
+    push_first = part is not None and PEER_FINE
+    if const_expr(push_first):
+        # every push ahead of the first reduce, so one writeback carries them all
+        for task in range(first_task(bid, 0), SLICES, BLOCKS):
+            seam.stage_push(ca, task, part)
+        if const_expr(SHARED_FLUSH):
+            peer_flush_shared(cb["afq"].value + fx.Int64(cb["tag"] * 4))
+        else:
+            peer_flush()
+    if const_expr(key.two_stage):
+        seam.stage_share(ca)
+        if const_expr(SHARED_FLUSH):
+            peer_flush_shared(cb["arq"].value + fx.Int64(cb["tag"] * 4))
+        else:
+            peer_flush()
     if const_expr(key.tuned_seam):
         # reduce and slice fused, then the norms (the MoE waits on them), then
         # the gates, whose outputs nothing in this launch waits on: past one
         # router group on the route CTAs after the route (``after_route``)
-        for task in range(first_task(bid, 0), SLICES, BLOCKS):
-            if const_expr(part is not None):
-                seam.stage_push(ca, task, part)
-            if const_expr(sq):
-                seam.stage_reduce_slice_sq(ca, task)
+        groups = ffn_token_groups(s)
+        for u in range(first_task(bid, 0), SLICES * groups, BLOCKS):
+            if const_expr(groups == 1):
+                if const_expr(part is not None and not push_first):
+                    seam.stage_push(ca, u, part)
+                if const_expr(sq):
+                    seam.stage_reduce_slice_sq(ca, u)
+                else:
+                    seam.stage_reduce_slice(ca, u)
             else:
-                seam.stage_reduce_slice(ca, task)
+                assert part is None or push_first
+                cg = dict(ca, sn=s // groups, t0=u // SLICES * (s // groups))
+                seam.stage_reduce_slice(cg, u % SLICES)
         mark(K2_SEAM_POINT)
         for t in range(first_task(bid, NORM0), s, BLOCKS):
             if const_expr(sq):
@@ -1578,7 +1645,7 @@ def run_ffn(
                     seam.stage_gate(ca, t)
     else:
         for task in range(first_task(bid, 0), SLICES, BLOCKS):
-            if const_expr(part is not None):
+            if const_expr(part is not None and not push_first):
                 seam.stage_push(ca, task, part)
             seam.stage_reduce(ca, task)
             seam.stage_slice(ca, task)
@@ -1713,7 +1780,11 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep_of, fuse=False):
             # this rank's bf16 partial pair to every rank's ATTN region
             w = bf16_pair(v0, v1).bitcast(fx.Int32)
             for p in range_constexpr(tp):
-                dense_put(dense_dst[p], seam.dense_pair(rank, t, s, col), [w])
+                if const_expr(key.two_stage):
+                    if seam.owner_of(col, tp) == p:
+                        dense_put(dense_dst[p], seam.dense_pair(rank, t, s, col), [w])
+                else:
+                    dense_put(dense_dst[p], seam.dense_pair(rank, t, s, col), [w])
         elif const_expr(rsag):
             # this rank's bf16 partial pair to its wo_b task's owner only (the
             # reduce-scatter, `seam.stage_rs_owner`). The owner, task % tp, is
@@ -1733,6 +1804,13 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep_of, fuse=False):
                 amb.put_bf(dst, 2 * seam.attn_region_pair(rank, t, s, col), [v0, v1])
 
     c["wob_out"] = push
+    if const_expr(SHARED_FLUSH):
+        # the arrival count of the push's shared L2 writeback, this launch's word
+        c["push_count"] = (
+            A["epoch"]
+            + fx.Int64(4 * (EPOCH_COUNTERS + COUNTERS.index("afq") * moe.TAGS))
+            + fx.Int64((ep & 255) * 4)
+        )
     if const_expr(key.timeline):
         c["tl"], c["tl_points"] = tl, K2_POINTS
     if const_expr(not ahead):
@@ -1834,7 +1912,8 @@ def build_mono_k2(key: MonoBuild):
     BackM = mb_back.back_lds_members(s, Dims(tp))
     SplitLds, GemvLds = BackM["split"], BackM["gemv"]
     MoeLds = moe.moe_smem(s, rs, False)
-    assert SLICES + 2 * s <= BLOCKS
+    # the FFN seam's gates and norms on CTAs of their own (past the grid: wrapped)
+    assert 2 * s <= BLOCKS
     SeamLds = _seam_lds(s, key.tuned_seam, _rls(key.tp), _k2_sq(key))
 
     @fx.union
@@ -2107,13 +2186,17 @@ def build_mono_ffn(key: MonoBuild):
     unreduced wo_b output, bf16 [S, HIDDEN]): K2's FFN half, the partial pushed
     to every rank first. It takes a launch pair's epoch, as K2 does."""
     s, tp = key.tokens, key.tp
-    assert 1 <= s <= MAX_TOKENS
+    assert 1 <= s <= FFN_MAX_TOKENS
+    assert s <= MAX_TOKENS or (key.dense_seam and key.tuned_seam)
     rs = route_shape(_moe_key(key))
     assert rs.experts // 64 in SORT_NETS
     MoeLds = moe.moe_smem(s, rs, False)
     half = peer_half_bytes(tp)
-    assert SLICES + 2 * s <= BLOCKS
-    SeamLds = _seam_lds(s, key.tuned_seam, _rls(key.tp))
+    # the FFN seam's gates and norms on CTAs of their own (past the grid: wrapped)
+    assert 2 * s <= BLOCKS or s > MAX_TOKENS
+    # (the generic seam takes a step's tokens in one go)
+    seam_tokens = s // ffn_token_groups(s) if key.tuned_seam else s
+    SeamLds = _seam_lds(seam_tokens, key.tuned_seam, _rls(key.tp))
 
     @fx.union
     class FfnLds:
@@ -2353,7 +2436,8 @@ def build_mono_k2k1(key: MonoBuild, nkey: MonoBuild):
     BackM = mb_back.back_lds_members(s, Dims(tp))
     SplitLds, GemvLds = BackM["split"], BackM["gemv"]
     MoeLds = moe.moe_smem(s, rs, False)
-    assert SLICES + 2 * s <= BLOCKS
+    # the FFN seam's gates and norms on CTAs of their own (past the grid: wrapped)
+    assert 2 * s <= BLOCKS
     SeamLds = _seam_lds(s, key.tuned_seam, _rls(key.tp))
     Seam1Lds, FrontLds = _k1_lds(nkey)
     _k1_tasks(nkey)
@@ -2515,6 +2599,11 @@ def build_mono_k2k1(key: MonoBuild, nkey: MonoBuild):
             "poll": k2mb.poll,
             "out": B["pend"],
         }
+        if const_expr(key.dense_ffn(True)):
+            dense = par + dense_shift(tp, ep)
+            fused["dense"] = preg(B["sym"] + dense, dense_bytes(tp), "ffn")
+            fused["dense_err"] = preg(B["sym"], dense_err_offset(tp), "err")
+            fused["rows"] = [tp] if key.two_stage else list(range(tp))
         _k1_body(
             nkey,
             lambda: lds.seam1.peek(),

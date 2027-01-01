@@ -27,7 +27,7 @@ from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
 
 logger = init_logger(__name__)
 
-MAX_ROWS = 48
+MAX_ROWS = merged.ROWCAP
 # Rows with a smaller top_p fall back to vLLM's sampler: the nucleus is small
 # enough that the R rejection draws may all miss it.
 MIN_TOP_P = 0.8
@@ -214,11 +214,15 @@ class MonoLmHead:
     def _warm_up_merged(self, stops) -> None:
         """Compile the kernels of `merged` (greedy and temperature, every stop
         width) without running them."""
-        sampler, dev, rows = self.sampler, self.device, self.width
-        states = sampler.sampling_states
-        req_states = sampler.req_states
         m = self.merged
         assert m is not None
+        for rows in merged.warm_rows(self.local_cols, self.width):
+            self._warm_up_rows(m, rows, stops)
+
+    def _warm_up_rows(self, m, rows: int, stops) -> None:
+        sampler, dev = self.sampler, self.device
+        states = sampler.sampling_states
+        req_states = sampler.req_states
         logits = torch.empty(rows, self.local_cols, dtype=self.logits_dtype, device=dev)
         i32 = torch.zeros(rows + 1, dtype=torch.int32, device=dev)
         i64 = torch.zeros(rows + 1, dtype=torch.int64, device=dev)
@@ -232,7 +236,7 @@ class MonoLmHead:
                 )  # fmt: skip
         sampled = torch.empty(1, self.width, dtype=torch.int64, device=dev)
         m.final(
-            0, sampled, i32[:1], i32[:1], i32[:2], i64[:1], i32[:rows], i64,
+            0, rows, sampled, i32[:1], i32[:1], i32[:2], i64[:1], i32[:rows], i64,
             i32[:rows], i64, i32[:1], req_states.prefill_len.gpu, states.seeds.gpu,
             self.synthetic, self._post_args(i32), self._count_args(i64[:1], i64[:1]),
             compile_only=True,
@@ -396,7 +400,8 @@ class MonoLmHead:
                 torch.empty(num_reqs, dtype=torch.int64, device=self.device),
             )
         m.final(
-            tag, sampled, num_sampled, num_rejected, ib.cu_num_logits, ib.idx_mapping,
+            tag, local.shape[0], sampled, num_sampled, num_rejected,
+            ib.cu_num_logits, ib.idx_mapping,
             ib.expanded_local_pos, ib.logits_indices, ib.input_ids, ib.positions,
             ib.seq_lens, sampler.req_states.prefill_len.gpu, states.seeds.gpu,
             self.synthetic, self._post_args(ib.query_start_loc),

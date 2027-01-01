@@ -371,6 +371,10 @@ def test_k1_index_projections_match(monkeypatch: pytest.MonkeyPatch, tp: int):
     if torch.accelerator.device_count() < tp:
         pytest.skip(f"needs {tp} GPUs")
     pytest.importorskip("flydsl")
+    from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
+
+    if BLOCKS < 256:
+        pytest.skip("K1 takes the index projections on 256 CTAs only")
     multi_process_parallel(monkeypatch, tp, 1, _ixp_worker)
 
 
@@ -448,6 +452,10 @@ def test_tag_free_peer_words_tp8_match_generic(monkeypatch: pytest.MonkeyPatch):
     if torch.accelerator.device_count() < 8:
         pytest.skip("needs 8 GPUs")
     pytest.importorskip("flydsl")
+    from vllm.models.deepseek_v41.amd.mono.stages.moe_shape import TAG_FREE_TPS
+
+    if 8 not in TAG_FREE_TPS:
+        pytest.skip("no tag-free peer words at TP8 on this GPU")
     multi_process_parallel(monkeypatch, 8, 1, _tag_free_worker)
 
 
@@ -539,4 +547,8 @@ def test_each_runner_asserts_its_sticky_word(monkeypatch: pytest.MonkeyPatch, tp
     if torch.accelerator.device_count() < tp:
         pytest.skip(f"needs {tp} GPUs")
     pytest.importorskip("flydsl")
+    from vllm.models.deepseek_v41.amd.mono.layer import has_err_word
+
+    if not has_err_word(tp):
+        pytest.skip(f"no tag-free peer words at TP{tp} on this GPU")
     multi_process_parallel(monkeypatch, tp, 1, _err_word_worker)

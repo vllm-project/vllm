@@ -46,6 +46,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import init_logger
 from vllm.models.deepseek_v41.amd import index_select
 from vllm.models.deepseek_v41.amd.mono.stages.dims import Dims
+from vllm.models.deepseek_v41.amd.ops import mono_on_128_ctas
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
@@ -95,6 +96,17 @@ MERGE_WIDTHS: dict[tuple[int, bool], tuple[int, ...]] = {
     (tp, draft): _merge_widths(draft) for tp in (4, 8) for draft in (False, True)
 }
 MERGE_WIDTHS[(2, False)] = (6, 12, 18, 24)
+
+
+def _target_merge_widths(tp: int) -> tuple[int, ...]:
+    """The target's merge widths; on 128 CTAs every width, as adaptive
+    verification trims the drafts to any number of rows."""
+    from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
+
+    if BLOCKS < 256 and tp in (4, 8) and not _on_gfx942():
+        return tuple(range(1, _max_rows() + 1))
+    return MERGE_WIDTHS.get((tp, False), ())
+
 
 _runner = None
 _draft_runner = None
@@ -155,7 +167,7 @@ def _mono_runner(
             get_tp_group().cpu_group,
             device,
             plain_fp8_kv=plain_fp8_kv,
-            merge_widths=MERGE_WIDTHS.get((tp, False), ()),
+            merge_widths=_target_merge_widths(tp),
         )
     return _runner
 
@@ -227,7 +239,26 @@ def _on_gfx942() -> bool:
 
 @functools.cache
 def _max_rows() -> int:
-    return MAX_ROWS_GFX942 if _on_gfx942() else MAX_ROWS
+    if _on_gfx942():
+        return MAX_ROWS_GFX942
+    from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
+
+    if BLOCKS < 256:
+        # 128 CTAs: the rows whose launches are tested on such a GPU
+        tp = get_tensor_model_parallel_world_size()
+        return {4: 64, 8: 48}.get(tp, MAX_ROWS)
+    return MAX_ROWS
+
+
+@functools.cache
+def _ffn_max_rows() -> int:
+    """The FFN launch's step rows: past `_max_rows` on 128 CTAs at TP4."""
+    from vllm.models.deepseek_v41.amd.mono.layer import FFN_MAX_TOKENS
+
+    rows = _max_rows()
+    if _on_gfx942() or rows >= FFN_MAX_TOKENS:
+        return rows
+    return FFN_MAX_TOKENS if get_tensor_model_parallel_world_size() == 4 else rows
 
 
 def _capture_plain_experts(experts, ffn_only: bool = False) -> None:
@@ -568,6 +599,9 @@ class MonoDecodeLayer:
                 target, gpu = target_arch(), _gpu_arch()
                 if cus < BLOCKS:
                     why = f"needs {BLOCKS} compute units, the GPU has {cus}"
+                elif BLOCKS < 256 and get_tensor_model_parallel_world_size() == 2:
+                    # the window-only layers' attention is wrong there
+                    why = f"needs tensor parallel size 4 or 8 on {BLOCKS} CTAs"
                 elif target != gpu:
                     # FlyDSL compiles the kernels for the ARCH environment
                     # variable when it is set, while the choice of the gfx942
@@ -650,7 +684,10 @@ class MonoDecodeLayer:
 
         # The indexer that _select drives. The MXFP4 indexer cache needs CDNA4,
         # so gfx942 has vLLM's FP8 indexer, whose wq_b also reads K1's bf16 qr.
-        indexer_cls = DeepseekV4Indexer if gfx942 else DeepseekV41RocmMxfp4Indexer
+        # A 128-CTA gfx950 (MI350P) takes either: `index_select.select` calls only
+        # what the two share.
+        fp8_indexer = gfx942 or BLOCKS < 256
+        indexer_cls = DeepseekV4Indexer if fp8_indexer else DeepseekV41RocmMxfp4Indexer
         if attn.compressor is not None and attn.indexer is None:
             why = "a compressor without an indexer"
         elif attn.indexer is not None and not isinstance(attn.indexer, indexer_cls):
@@ -919,6 +956,15 @@ class MonoDecodeLayer:
         layer returns before its amd_kernels seam."""
         return not self.ffn_only and self._whole_step(layer, rows)[0] is None
 
+    def takes_ffn_step(self, layer: "DeepseekV4DecoderLayer", rows: int) -> bool:
+        """Whether a whole layer's step, past the rows its attention takes, runs
+        vLLM's attention and the FFN launch: `wo_b`'s output stays unreduced."""
+        return (
+            not self.ffn_only
+            and _max_rows() < rows <= _ffn_max_rows()
+            and self._decode_step(layer, rows, _ffn_max_rows())[0] is None
+        )
+
     def _defers(self, layer: "DeepseekV4DecoderLayer", runner, rows: int) -> bool:
         nxt = self.next_layer
         if nxt is None or not runner.merges(rows) or _hooked(layer, nxt):
@@ -991,10 +1037,10 @@ class MonoDecodeLayer:
             fold = False
         kw: dict[str, Any] = {}
         if attn.indexer is not None:
-            # measured at TP8; other TP sizes keep the separate projections
+            # measured at TP8 on 256 CTAs; the others keep the separate projections
             ixp = (
                 _ixp_weights(layer)
-                if self.plain_fp8_kv and runner.tp == IXP_TP
+                if self.plain_fp8_kv and runner.tp == IXP_TP and not mono_on_128_ctas()
                 else None
             )
             if ixp is not None:
@@ -1051,7 +1097,7 @@ class MonoDecodeLayer:
         """The layer's outputs by the FFN launch from `part`, wo_b's unreduced
         output, and the attention seam's outputs; None when this step takes the
         original path (the caller then reduces `part` itself)."""
-        why, _, _ = self._decode_step(layer, part.shape[0])
+        why, _, _ = self._decode_step(layer, part.shape[0], _ffn_max_rows())
         tensors = (part, residual, post_mix, res_mix, pre_mix)
         if why is None and not all(t.is_contiguous() for t in tensors):
             why = "non-contiguous layer inputs"
@@ -1060,6 +1106,6 @@ class MonoDecodeLayer:
         runner = _mono_runner(part.device, plain_fp8_kv=self.plain_fp8_kv)
         logger.info_once(
             "DSv4.1 mono decode FFN launch active (decode steps of <= %d rows)",
-            _max_rows(),
+            _ffn_max_rows(),
         )
         return runner.ffn(self.weights(layer), *tensors, topk=self.topk)

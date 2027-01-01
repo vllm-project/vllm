@@ -19,7 +19,25 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 
 # ---------------------------------------------------------------- execution model
-BLOCKS = 256
+
+
+def _grid_ctas() -> int:
+    """CTAs of a launch, one a CU: 256 (MI355X, MI300X), or 128 on an MI350P,
+    where K2's registers and LDS leave room for one CTA a CU. By name too: a
+    128-CU partition of an MI355X has xGMI peers, and stays turned down."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            if props.multi_processor_count == 128 and "MI350P" in props.name:
+                return 128
+    except Exception:  # noqa: BLE001
+        pass
+    return 256
+
+
+BLOCKS = _grid_ctas()
 THREADS = 512
 WAVES = THREADS // 64
 # An MI300X's compute units: K2's CTAs of a gfx942 TP8 build on that GPU
@@ -161,9 +179,22 @@ def source_digest(*paths: str) -> str:
     return h.hexdigest()[:16]
 
 
+# The peer buffers' memory: fine-grained on MI350P, whose peers are across PCIe,
+# where whole L2 lines (`sync.peer_flush`) beat small uncached stores.
+PEER_FINE = BLOCKS == 128
+# CTAs of an XCD that share one L2 writeback (`sync.peer_flush_shared`), a divisor
+# of the XCD_CTAS an XCD runs.
+XCD_CTAS = 32
+FLUSH_GROUP = 8
+assert XCD_CTAS % FLUSH_GROUP == 0
+# Two copies of the hand-off regions, one an I/O die (`layer.DUAL`): MI355X only
+DUAL_IOD = BLOCKS >= 256
+
+
 def key_tuple(key, sources: str) -> tuple:
     """`key`'s (field name, value) pairs, every value a scalar, then
-    ("sources", `sources`): the model's `source_digest`."""
+    ("sources", `sources`): the model's `source_digest`, and the grid, which the
+    kernels' code depends on."""
     out = []
     for f in fields(key):
         value = getattr(key, f.name)
@@ -174,4 +205,5 @@ def key_tuple(key, sources: str) -> tuple:
             )
         out.append((f.name, value))
     out.append(("sources", sources))
+    out.append(("blocks", BLOCKS))
     return tuple(out)

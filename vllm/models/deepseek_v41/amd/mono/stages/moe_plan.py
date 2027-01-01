@@ -16,7 +16,7 @@ by the kernel on traced Int32 and by the CPU property test on Python ints.
 """
 
 from vllm.models.deepseek_v41.amd.mono.common.arch import GFX942
-from vllm.models.deepseek_v41.amd.mono.common.plan import cdiv, imin
+from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS, cdiv, imin
 
 # The picks a pick tile takes: a token tile's (``stages.gemv.TILE``), whose x
 # rows the ug task of the tile gathers into LDS. 6 on gfx942, 16 elsewhere.
@@ -62,6 +62,8 @@ def down_y(tp, tokens, experts):
     MID and each pick's contribution as tagged pairs, no UGF flags. gfx950 only."""
     if GFX942:
         return False
+    if BLOCKS < 256:
+        return True  # the other down stage needs DOWN_TASKS <= 2 BLOCKS
     if experts > 128:
         return tp < 4 or tokens <= (24 if tp == 4 else 12)
     return (tp < 8 and tokens <= 20) or (tp == 8 and tokens == 10)

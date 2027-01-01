@@ -29,10 +29,11 @@ from .attention.front import FRONT_POINTS
 from .attention.plan import HEAD_DIM, HIDDEN, KEYS, PLAIN_ROW, Q_RANK, WINDOW, Dims
 from .common.arch import GFX942, k2_ctas
 from .common.numa import numa_k
-from .common.plan import BLOCKS
+from .common.plan import BLOCKS, DUAL_IOD
 from .layer import (
     DUAL_EXTRA,
     EPOCH_WORDS,
+    FFN_MAX_TOKENS,
     K2_POINTS,
     MAX_TOKENS,
     ZONE_ALIGN,
@@ -461,7 +462,8 @@ class DSV41MonoLayer:
                 tokens, self.tp, self.experts, self.topk, ug, tuned, front, ctas
             )
             buf = torch.zeros(n + DUAL_EXTRA, dtype=torch.uint8, device=self.device)
-            _calibrate_numa(buf, n)
+            if DUAL_IOD:
+                _calibrate_numa(buf, n)
             self._scratch[key] = buf
         return buf
 
@@ -906,7 +908,7 @@ class DSV41MonoLayer:
         weight's row count, and `topk` is the layer's picks a token: 384 / 6
         for the target, 128 / 3 for a DSpark draft layer."""
         M = part.shape[0]
-        assert self.supports(M), M
+        assert 1 <= M <= FFN_MAX_TOKENS, M
         self.flush()
         self._check_waits(w)
         for t_ in (part, residual, post_mix, res_mix, pre_mix):
