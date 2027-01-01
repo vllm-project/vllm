@@ -242,6 +242,8 @@ class KVCacheManager:
         self.block_pool = self.coordinator.block_pool
         # Called when an allocation is short; returns True only if it can now proceed.
         self.reclaim_blocks: Callable[[str, int, int], bool] | None = None
+        # The blocks that the last refused allocation lacked.
+        self.num_blocks_short = 0
         self.retained_hit_group_ids = tuple(
             manager.kv_cache_group_id
             for manager in self.coordinator.single_type_managers
@@ -732,6 +734,7 @@ class KVCacheManager:
         if num_new_computed_tokens > 0 and self.coordinator.has_unmaterialized_hit(
             new_computed_block_list, num_local_computed_tokens
         ):
+            self.num_blocks_short = 0
             return None
         total_computed_tokens = min(
             num_local_computed_tokens + num_external_computed_tokens,
@@ -781,6 +784,7 @@ class KVCacheManager:
                 self.block_pool.get_num_free_blocks() - reserved_blocks
             )
             if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
+                self.num_blocks_short = full_sequence_shortfall
                 return None
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
@@ -834,6 +838,7 @@ class KVCacheManager:
                 available_blocks - watermark_blocks,
             )
         ):
+            self.num_blocks_short = deficit
             return None
 
         if (

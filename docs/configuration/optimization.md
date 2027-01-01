@@ -92,6 +92,18 @@ You can monitor the number of preemption requests through Prometheus metrics exp
 
 In vLLM V1, the default preemption mode is `RECOMPUTE` rather than `SWAP`, as recomputation has lower overhead in the V1 architecture.
 
+### Preemption for Higher-Priority Requests
+
+With `--scheduling-policy priority`, a waiting request does not preempt running requests by default: while the KV cache is full, even one of the highest priority waits until running requests free enough of it.
+
+With `--max-priority-preemptions-per-step N`, the step after one in which the KV cache had no room for a waiting request preempts up to `N` running requests of a lower priority (a higher `priority` value) for it: the lowest priority first, then the latest arrival, until the blocks that it lacked are free, and none if `N` would not be enough. It is off by default (`0`).
+
+Use it when latency-sensitive requests share an engine with requests that fill the KV cache. The preempted requests pay for it: they are recomputed unless prefix caching or KV offloading keeps their KV, so start with a small `N`. It makes KV cache room only: a request that waits for a running slot (`--max-num-seqs`) preempts none.
+
+```bash
+vllm serve <model> --scheduling-policy priority --max-priority-preemptions-per-step 2
+```
+
 ## Chunked Prefill
 
 Chunked prefill allows vLLM to process large prefills in smaller chunks and batch them together with decode requests. This feature helps improve both throughput and latency by better balancing compute-bound (prefill) and memory-bound (decode) operations.
@@ -128,6 +140,18 @@ llm = LLM(model="meta-llama/Llama-3.1-8B-Instruct", max_num_batched_tokens=16384
 ```
 
 See related papers for more details (<https://arxiv.org/pdf/2401.08671> or <https://arxiv.org/pdf/2308.16369>).
+
+### Prefill Hold for Higher-Priority Requests
+
+The steps that compute a request's first tokens also carry prefill chunks of other requests, which make those steps longer. With `--scheduling-policy priority`, `--priority-prefill-hold-tokens N` holds lower-priority prefills back while the first `N` output tokens of a higher-priority request are due. Decodes are never held back, and neither are waiting requests that already hold KV cache (a finished KV load, the next turn of a session). Nothing is held back while another request of that priority or a higher one waits for a running slot (`--max-num-seqs`) or KV cache space, since a held prefill would keep its own. For the same reason, no prefill that has a LoRA slot (`--max-loras`) is held back while one waits for such a slot. A request that makes no progress for another reason soon holds prefills back only in every second step. It is off by default (`0`).
+
+Use it when the first tokens of some requests matter more than the throughput of the others, and set `N` to the output that your application acts on first: `1` for the time to first token (TTFT) alone, a few dozen for the first sentence of a voice agent. The lower-priority requests pay for it with a longer TTFT, and their prefill makes no progress while higher-priority requests arrive back to back.
+
+```bash
+vllm serve <model> --scheduling-policy priority --priority-prefill-hold-tokens 48
+```
+
+If higher-priority requests also wait for KV cache space, combine it with [`--max-priority-preemptions-per-step`](#preemption-for-higher-priority-requests). The [cross-DP prefill hold](../serving/data_parallel_deployment.md#cross-dp-prefill-hold) is a separate feature: it aligns prefills across data-parallel ranks.
 
 ## Prefill Progress
 
