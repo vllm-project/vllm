@@ -90,7 +90,6 @@ from vllm.v1.metrics.stats import (
     KV_FETCH_STAGES,
     KV_FETCH_WAITING_TO_START,
     PrefixCacheStats,
-    RequestSpecDecodeMetrics,
     SchedulerStats,
 )
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
@@ -534,6 +533,7 @@ class Scheduler(SchedulerInterface):
         self.return_sampling_mask = vllm_config.model_config.return_sampling_mask
 
         self._pause_state: PauseState = PauseState.UNPAUSED
+        self._drain_kv_loads = False
 
         # Remaining-block reservations of in-flight prefills gate async loads.
         # Parked async KV loads can number thousands, so theirs are cached until
@@ -1657,6 +1657,8 @@ class Scheduler(SchedulerInterface):
                     self.kv_cache_manager.num_recyclable_hit_blocks(new_computed_blocks)
                 )
                 reserved_blocks = 0
+                num_decode_step_tokens = self._decode_step_tokens
+                num_sampled = self.num_sampled_tokens_per_step
                 if load_kv_async:
                     # An async load can't be preempted, so its full sequence
                     # must fit beside the other in-flight prefills' reservations.
@@ -1664,6 +1666,9 @@ class Scheduler(SchedulerInterface):
                         self._inflight_prefill_reserved_blocks()
                         + num_recyclable_hit_blocks
                     )
+                elif request.num_output_tokens + num_sampled >= request.max_tokens:
+                    # The prefill samples the last token: no decode step follows.
+                    num_decode_step_tokens = self.num_lookahead_tokens
 
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
@@ -1688,7 +1693,7 @@ class Scheduler(SchedulerInterface):
                     or load_kv_async,
                     reserved_blocks=reserved_blocks,
                     has_scheduled_reqs=bool(self.running),
-                    num_decode_step_tokens=self._decode_step_tokens,
+                    num_decode_step_tokens=num_decode_step_tokens,
                 )
 
                 if new_blocks is None:
@@ -2114,6 +2119,8 @@ class Scheduler(SchedulerInterface):
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
         self._inflight_prefills.discard(request)
+        self._unreserve_parked(request)
+        self._set_kv_fetch_stage(request, None)
         request.num_computed_tokens = 0
         if request.spec_token_ids:
             request.spec_token_ids = []
@@ -2237,7 +2244,11 @@ class Scheduler(SchedulerInterface):
                 mm_feature.mm_position = replace(
                     mm_feature.mm_position, offset=mm_feature.mm_position.offset + base
                 )
+            start_index = len(session.mm_features)
             session.mm_features.extend(update.mm_features)
+            # Another request sharing the push can finish before we schedule.
+            if self.ec_connector is not None:
+                self.ec_connector.on_streaming_inputs_added(session, start_index)
 
         session._all_token_ids.extend(update.prompt_token_ids or ())
         session.prompt_token_ids.extend(update.prompt_token_ids or ())
@@ -2877,12 +2888,9 @@ class Scheduler(SchedulerInterface):
                     num_accepted_tokens=num_accepted,
                     num_verified_tokens=num_verified,
                 )
-                if request.spec_decode_metrics is not None:
-                    request.spec_decode_metrics.observe(
-                        num_draft_tokens=num_draft_tokens,
-                        num_accepted=num_accepted,
-                        detailed=self.spec_decode_metrics_level == "detailed",
-                        num_verified_tokens=num_verified,
+                if request.pending_spec_decode_steps is not None:
+                    request.pending_spec_decode_steps.append(
+                        (num_draft_tokens, num_accepted, num_verified)
                     )
 
             # Frees inputs held back by pending output placeholders.
@@ -3047,10 +3055,9 @@ class Scheduler(SchedulerInterface):
                         stop_reason=request.stop_reason,
                         events=request.take_events(),
                         prefill_stats=prefill_stats,
-                        spec_decode_metrics=(
-                            request.spec_decode_metrics
-                            if finish_reason is not None
-                            else None
+                        spec_decode_stats=request.take_spec_decode_stats(
+                            self.num_spec_tokens,
+                            self.spec_decode_metrics_level == "detailed",
                         ),
                         kv_transfer_params=kv_transfer_params,
                         ec_transfer_params=ec_transfer_params,
@@ -3589,9 +3596,7 @@ class Scheduler(SchedulerInterface):
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
             if self.spec_decode_metrics_level != "none":
-                request.spec_decode_metrics = RequestSpecDecodeMetrics.new(
-                    self.num_spec_tokens
-                )
+                request.pending_spec_decode_steps = []
             if self.connector is not None:
                 kv_transfer_params = request.kv_transfer_params
                 if kv_transfer_params and kv_transfer_params.get("do_remote_prefill"):
@@ -3741,9 +3746,12 @@ class Scheduler(SchedulerInterface):
     def pause_state(self) -> PauseState:
         return self._pause_state
 
-    def set_pause_state(self, pause_state: PauseState) -> None:
+    def set_pause_state(
+        self, pause_state: PauseState, drain_kv_loads: bool = False
+    ) -> None:
         logger.info("setting pause state to %s", pause_state.name)
         self._pause_state = pause_state
+        self._drain_kv_loads = drain_kv_loads
 
     def _request_blocks_can_be_freed(self, request: Request) -> bool:
         # We must defer freeing blocks if an async kv connector may
@@ -3817,7 +3825,13 @@ class Scheduler(SchedulerInterface):
 
     def get_num_unfinished_requests(self) -> int:
         if self._pause_state == PauseState.PAUSED_ALL:
-            return 0
+            if not self._drain_kv_loads:
+                return 0
+            return sum(
+                request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+                and request.request_id not in self.finished_recving_kv_req_ids
+                for request in self.kv_holding_waiting
+            )
         num_running, num_waiting = self.get_request_counts()
         if self._pause_state == PauseState.PAUSED_NEW:
             # Requests holding KV blocks still drain; queued ones stay queued.
@@ -3916,6 +3930,13 @@ class Scheduler(SchedulerInterface):
                 )
             # For logging.
             timestamp = time.monotonic()
+            # Admit the waiting requests whose KV loads are done, to preempt them too.
+            for request in list(self.kv_holding_waiting):
+                if self._handle_blocked_waiting_request(request):
+                    self.kv_holding_waiting.remove_request(request)
+                    self.deferred_waiting.discard(request)
+                    request.status = RequestStatus.RUNNING
+                    self.running.append(request)
             # Preempt in reverse order so the requests will be added back to the
             # running queue in FIFO order.
             while self.running:

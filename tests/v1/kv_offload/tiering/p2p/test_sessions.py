@@ -306,8 +306,6 @@ class FakeParent:
         self.retry: set[OffloadKey] = set(retry or ())
         # Keys the primary refuses to take when claimed.
         self.rejected: set[OffloadKey] = set(rejected or ())
-        # Pending keys whose promotion stopped landing (a failed transfer).
-        self.not_landing: set[OffloadKey] = set()
         self._next_job_id: int = 1000
         self.calls: list[tuple] = []
         self.demands: list[list[OffloadKey]] = []
@@ -360,9 +358,6 @@ class FakeParent:
                 req_context=ctx,
             )
         return ClaimResult(job, pending, missing, rejected)
-
-    def is_landing(self, key: OffloadKey, ctx: ReqContext) -> bool:
-        return key in self.pending and key not in self.not_landing
 
     def on_request_finished(self, ctx: ReqContext) -> None:
         self.calls.append(("on_request_finished", ctx.req_id))
@@ -2180,7 +2175,7 @@ class TestServerLookupHandling:
         )
         assert _lookup_resps(conn)[0][LookupRespMsg.HITS] == [True, True, True]
         _serve(session, cb)
-        assert self._claim_calls(cb) == [(a, b, c)]
+        assert self._claim_calls(cb) == [(a, b, c), (b,)]
         assert transport._transfers == {0: ("peer:8000", [7, 9], [30, 20])}
 
         # Batch 1 settles early without emitting TransferDoneMsg.
@@ -2193,7 +2188,7 @@ class TestServerLookupHandling:
         cb.pending.clear()
         cb.stored[b] = 8
         _serve(session, cb)
-        assert self._claim_calls(cb) == [(a, b, c), (b,)]
+        assert self._claim_calls(cb) == [(a, b, c), (b,), (b,)]
         assert transport._transfers[1] == ("peer:8000", [8], [10])
         assert self._finish_count(cb) == 2
 
@@ -2320,7 +2315,7 @@ class TestServerLookupHandling:
         cb.pending.clear()
         cb.stored[c] = 9
         _serve(session, cb)
-        assert self._claim_calls(cb) == [(a, b, c), (b,)]
+        assert self._claim_calls(cb) == [(a, b, c), (b, c)]
 
         transport._poll_done.append(0)
         assert session.poll().stores == [StoreResult(1000, True)]
@@ -2349,7 +2344,7 @@ class TestServerLookupHandling:
         cb.stored[c] = 9
         _serve(session, cb)
         assert self._finish_count(cb) == 2
-        assert self._claim_calls(cb) == [(a, b, c), (b,)]
+        assert self._claim_calls(cb) == [(a, b, c), (b, c)]
         assert session.poll().stores == []
         assert not self._done_pairs(conn)
 
@@ -2524,10 +2519,10 @@ class TestServerLookupHandling:
         assert len(result.failed_serves) == 1
         assert ":req-1:" in result.failed_serves[0].req_id
 
-    def test_pending_key_is_claimed_again_once_it_stops_landing(self):
+    def test_pending_key_is_claimed_each_round_until_ready(self):
         key = OffloadKey(b"hA")
         cb = FakeParent(pending={key})
-        session, conn, _ = _make_session()
+        session, conn, transport = _make_session()
         _activate(session, conn)
         _send_lookup(conn, "req-1", [key])
         session.poll()
@@ -2536,11 +2531,14 @@ class TestServerLookupHandling:
         session.poll()
         _serve(session, cb)
         _serve(session, cb)
-        assert [c[1] for c in cb.calls if c[0] == "claim_hits"] == [(key,)]
+        assert self._claim_calls(cb) == [(key,), (key,)]
+        assert not transport._transfers
 
-        cb.not_landing.add(key)
+        cb.pending.clear()
+        cb.stored[key] = 7
         _serve(session, cb)
-        assert [c[1] for c in cb.calls if c[0] == "claim_hits"] == [(key,), (key,)]
+        assert self._claim_calls(cb) == [(key,), (key,), (key,)]
+        assert transport._transfers == {0: ("peer:8000", [7], [20])}
 
     def test_finish_request_called_per_lookup_msg_not_per_kv_request_id(self):
         """Two LookupMsgs for the same kv_request_id get distinct ctxs

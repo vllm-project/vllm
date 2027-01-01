@@ -15,7 +15,6 @@ import pytest
 import torch
 import zmq
 
-import vllm.platforms as platforms
 from vllm.config import ParallelConfig, WatchdogConfig
 from vllm.config.utils import hash_config
 from vllm.utils import torch_utils
@@ -242,42 +241,23 @@ def test_engine_core_process_shutdown_timeout(
 
 
 @pytest.mark.parametrize(
-    (
-        "is_rocm",
-        "shutdown_state",
-        "has_work",
-        "shutdown_timeout",
-        "exit_code",
-        "expected_calls",
-    ),
+    ("shutdown_state", "has_work", "exit_code", "expected_calls"),
     [
-        (
-            True,
-            EngineShutdownState.SHUTTING_DOWN,
-            False,
-            0,
-            None,
-            ["shutdown", "freeze"],
-        ),
-        (False, EngineShutdownState.SHUTTING_DOWN, False, 0, None, ["shutdown"]),
-        (True, EngineShutdownState.RUNNING, False, 0, None, ["shutdown"]),
-        (True, EngineShutdownState.SHUTTING_DOWN, True, 0, None, ["shutdown"]),
-        (True, EngineShutdownState.SHUTTING_DOWN, False, 7, None, ["shutdown"]),
-        (True, EngineShutdownState.SHUTTING_DOWN, False, 0, 1, ["shutdown"]),
+        (EngineShutdownState.SHUTTING_DOWN, False, None, ["shutdown", "freeze"]),
+        (EngineShutdownState.RUNNING, False, None, ["shutdown"]),
+        (EngineShutdownState.SHUTTING_DOWN, True, None, ["shutdown"]),
+        (EngineShutdownState.SHUTTING_DOWN, False, 1, ["shutdown"]),
     ],
 )
-def test_freeze_gc_after_clean_rocm_engine_core_shutdown(
+def test_freeze_gc_after_clean_engine_core_shutdown(
     monkeypatch: pytest.MonkeyPatch,
-    is_rocm: bool,
     shutdown_state: EngineShutdownState,
     has_work: bool,
-    shutdown_timeout: int,
     exit_code: int | None,
     expected_calls: list[str],
 ):
     calls: list[str] = []
     vllm_config = SimpleNamespace(
-        shutdown_timeout=shutdown_timeout,
         # run_engine_core starts the watchdog from this field. The default
         # config has no dump_dir, so start_watch_dog returns immediately.
         watchdog_config=WatchdogConfig(),
@@ -285,7 +265,6 @@ def test_freeze_gc_after_clean_rocm_engine_core_shutdown(
     proc = SimpleNamespace(
         shutdown_state=EngineShutdownState.RUNNING,
         has_work=lambda: has_work,
-        vllm_config=vllm_config,
         # Mirrors EngineCore._send_engine_dead, which run_engine_core calls
         # from its fatal-error handler.
         _send_engine_dead=lambda: None,
@@ -318,9 +297,6 @@ def test_freeze_gc_after_clean_rocm_engine_core_shutdown(
         lambda callback: SimpleNamespace(trigger=lambda: None, stop=lambda: None),
     )
     monkeypatch.setattr(core_module.signal, "signal", lambda *args: None)
-    monkeypatch.setattr(
-        platforms, "current_platform", SimpleNamespace(is_rocm=lambda: is_rocm)
-    )
     monkeypatch.setattr(core_module.gc, "freeze", lambda: calls.append("freeze"))
 
     with pytest.raises(SystemExit):
