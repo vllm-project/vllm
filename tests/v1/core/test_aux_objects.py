@@ -13,7 +13,7 @@ import regex as re
 import torch
 from safetensors.numpy import save
 
-from tests.config_utils import create_test_vllm_config
+from tests.config_utils import create_test_model_config, create_test_vllm_config
 from tests.distributed.aux_output_connector.utils import fake_store, wait_for_writer
 from tests.v1.core.test_async_scheduler import PipelinedEngine
 from tests.v1.core.utils import (
@@ -850,6 +850,7 @@ def test_engine_core_checks_and_salts_object_requests(
     init_none_hash(sha256)
     core = object.__new__(EngineCore)
     core.vllm_config = SimpleNamespace(
+        model_config=create_test_model_config(),
         aux_output_config=AuxOutputConfig(
             enable_return_routed_experts=enabled, object_key_prefix=key_prefix
         ),

@@ -274,6 +274,13 @@ def test_extrapolate_full_graph_memory():
     assert cgu._extrapolate_full_graph_memory([], 0) == 0
     # A single graph costs exactly its sample.
     assert cgu._extrapolate_full_graph_memory([100 * mib], 1) == 100 * mib
+    # One descriptor per variant: both samples are first captures.
+    assert cgu._extrapolate_full_graph_memory([100 * mib, 30 * mib], 1) == 130 * mib
+    # Each variant has its own first capture and incremental cost.
+    assert (
+        cgu._extrapolate_full_graph_memory([100 * mib, 20 * mib, 30 * mib, 5 * mib], 3)
+        == (100 + 2 * 20 + 30 + 2 * 5) * mib
+    )
     # First capture + per-graph cost for the rest.
     assert (
         cgu._extrapolate_full_graph_memory([100 * mib, 20 * mib], 5)
