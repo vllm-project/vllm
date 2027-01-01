@@ -1265,7 +1265,7 @@ def test_malformed_chat_template_raises_validation_error():
     tokenizer = MagicMock()
     tokenizer.get_chat_template = lambda template, tools=None: template
     with pytest.raises(VLLMValidationError, match="unexpected 'end of template'"):
-        safe_apply_chat_template(
+        safe_apply_chat_template(  # ty: ignore[no-matching-overload]
             None,  # type: ignore[arg-type]
             tokenizer,
             [{"role": "user", "content": "hello"}],
