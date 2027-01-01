@@ -4267,6 +4267,55 @@ def test_ct_w4a8_mxfp4_auto_emulation_on_gfx942(
     torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
 
 
+@pytest.mark.skipif(
+    not ROCM_GFX942 or not has_quark(), reason="Requires MI300 with amd-quark"
+)
+def test_quark_w4a8_mxfp4_emulation_keeps_the_input_range(
+    default_vllm_config, dist_init, workspace_init
+):
+    """Quark maps the calibrated maximum to 448, which e4m3fnuz cannot hold."""
+    from tests.quantization.reference_mxfp4 import dq_mxfp4_torch
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+    from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
+
+    default_vllm_config.model_config = types.SimpleNamespace(
+        hf_config=types.SimpleNamespace(model_type="gpt_oss"),
+        quantization_config=None,
+    )
+    block = {"dtype": "fp4", "qscheme": "per_group", "group_size": 32, "ch_axis": -1}
+    tensor = {"dtype": "fp8_e4m3", "qscheme": "per_tensor", "symmetric": True}
+    spec = {
+        "weight": block | {"scale_format": "e8m0", "is_dynamic": False},
+        "input_tensors": tensor | {"is_dynamic": False},
+    }
+    config = QuarkConfig(
+        {"global_quant_config": spec, "layer_type_quant_config": {}}
+        | {"layer_quant_config": {}, "exclude": []}
+    )
+    torch.manual_seed(0)
+    with torch.device("cuda"):
+        layer = _make_packed_mxfp4_layer(config, "auto")
+        x = torch.randn(4, 256, dtype=torch.bfloat16)
+        ids = torch.tensor([[0], [1], [0], [1]], dtype=torch.int32)
+        weights = torch.ones(4, 1, dtype=torch.float32)
+    method = layer.quant_method
+    assert method.mxfp4_backend is Mxfp4MoeBackend.EMULATION
+    for name in ("w13_weight", "w2_weight"):
+        getattr(layer, name).data.random_(0, 256)
+        getattr(layer, name + "_scale").data.fill_(120)
+    w13 = dq_mxfp4_torch(layer.w13_weight, layer.w13_weight_scale, x.dtype)[ids[:, 0]]
+    w2 = dq_mxfp4_torch(layer.w2_weight, layer.w2_weight_scale, x.dtype)[ids[:, 0]]
+    gate, up = (w13 @ x[..., None]).squeeze(-1).chunk(2, dim=-1)
+    hidden = torch.nn.functional.silu(gate) * up
+    expected = (w2 @ hidden[..., None]).squeeze(-1)
+    layer.w13_input_scale.data.fill_(x.abs().max() / 448)
+    layer.w2_input_scale.data.fill_(hidden.abs().max() / 448)
+
+    method.process_weights_after_loading(layer)
+    error = layer.forward_modular(x, weights, ids) - expected
+    assert error.norm() / expected.norm() < 0.1
+
+
 @pytest.mark.skipif(not current_platform.is_xpu(), reason="Requires XPU MXFP4 MoE")
 @pytest.mark.parametrize("packed_mxfp4_quant_config", ["inc"], indirect=True)
 def test_packed_mxfp4_xpu_strict_activation(
