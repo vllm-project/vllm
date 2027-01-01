@@ -36,7 +36,7 @@ from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.model_states import mamba_hybrid
+from vllm.v1.worker.gpu.model_states import default
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
     MambaHybridModelState,
 )
@@ -141,6 +141,7 @@ def test_prepare_attn_binds_mrv2_inputs_per_mamba2_group(
     ctx.is_initialized = True
 
     state = object.__new__(MambaHybridModelState)
+    state.mm_prefix_ranges = None
     state.vllm_config = config
     state.num_speculative_tokens = config.num_spec_tokens_for_verification
     state.prefix_caching = True
@@ -271,6 +272,7 @@ def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> Non
     state = object.__new__(MambaHybridModelState)
     state.num_speculative_tokens = 0
     state.model_config = SimpleNamespace(max_model_len=8192)
+    state.mm_prefix_ranges = None
     state.prefix_caching = False
     state._use_replayssm_trackers = False
     state.recoverssm = None
@@ -293,11 +295,13 @@ def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> Non
         positions=positions,
         prompt_lens=torch.tensor([1024], dtype=torch.int32),
         pcp=None,
+        idx_mapping_np=None,
+        fast_prefill=None,
         mamba_prefill_checkpoints=None,
     )
     expected_metadata = {"layer": object()}
     build_attn_metadata = Mock(return_value=expected_metadata)
-    monkeypatch.setattr(mamba_hybrid, "build_attn_metadata", build_attn_metadata)
+    monkeypatch.setattr(default, "build_attn_metadata", build_attn_metadata)
 
     metadata = state.prepare_attn(
         input_batch=input_batch,
@@ -341,6 +345,7 @@ def test_padded_prompt_tail_builds_as_spec_decode(
     state = object.__new__(MambaHybridModelState)
     state.num_speculative_tokens = k
     state.model_config = SimpleNamespace(max_model_len=8192)
+    state.mm_prefix_ranges = None
     state.prefix_caching = False
     state._use_replayssm_trackers = False
     state.recoverssm = None
@@ -372,10 +377,12 @@ def test_padded_prompt_tail_builds_as_spec_decode(
         positions=torch.zeros(12, dtype=torch.int64),
         prompt_lens=None,
         pcp=None,
+        idx_mapping_np=None,
+        fast_prefill=None,
         mamba_prefill_checkpoints=None,
     )
     build_attn_metadata = Mock(return_value={})
-    monkeypatch.setattr(mamba_hybrid, "build_attn_metadata", build_attn_metadata)
+    monkeypatch.setattr(default, "build_attn_metadata", build_attn_metadata)
     state.prepare_attn(
         input_batch=input_batch,
         cudagraph_mode=CUDAGraphMode.NONE,
@@ -409,6 +416,7 @@ def _mamba_hybrid_state(num_speculative_tokens: int) -> MambaHybridModelState:
     state = object.__new__(MambaHybridModelState)
     state.num_speculative_tokens = num_speculative_tokens
     state.model_config = SimpleNamespace(max_model_len=8192)
+    state.mm_prefix_ranges = None
     state.prefix_caching = False
     state._use_replayssm_trackers = False
     state.recoverssm = None
@@ -453,6 +461,8 @@ def _input_batch(
         positions=torch.zeros(num_tokens, dtype=torch.int64),
         prompt_lens=None,
         pcp=None,
+        idx_mapping_np=None,
+        fast_prefill=None,
         mamba_prefill_checkpoints=None,
     )
 
@@ -628,7 +638,8 @@ def _prepare_attn_metadata(
         return Mock()
 
     monkeypatch.setattr(
-        "vllm.v1.worker.gpu.model_states.mamba_hybrid.build_attn_metadata",
+        default,
+        "build_attn_metadata",
         fake_build_attn_metadata,
     )
 

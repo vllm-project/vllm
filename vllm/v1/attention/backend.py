@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.linear import ColumnParallelLinear
     from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
     from vllm.platforms.interface import DeviceCapability
+    from vllm.v1.attention.ops.pcp import PCPTokenLayout
     from vllm.v1.kv_cache_interface import (
         KVCacheLayout,
         KVCacheSpec,
@@ -452,6 +453,9 @@ class CommonAttentionMetadata:
     rank-local forwards, including draft decodes on PCP workers. This
     describes the runtime forward layout only; the physical PCP topology lives
     in ParallelConfig."""
+
+    pcp: "PCPTokenLayout | None" = None
+    """Token order for causal PCP updates."""
 
     # Needed by FastPrefillAttentionBuilder
     logits_indices_padded: torch.Tensor | None = None

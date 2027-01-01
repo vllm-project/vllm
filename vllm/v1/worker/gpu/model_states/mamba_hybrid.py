@@ -21,7 +21,6 @@ from vllm.v1.attention.backends.short_conv_attn import (
 )
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
@@ -203,7 +202,8 @@ class MambaHybridModelState(DefaultModelState):
         """
         if not self.prefix_caching:
             return
-        num_reqs = input_batch.num_reqs
+        rows = (input_batch.pcp.requests if input_batch.pcp else None) or input_batch
+        num_reqs = rows.num_reqs
         if num_reqs == 0:
             return
         ctx = self._mamba_ctx
@@ -216,10 +216,10 @@ class MambaHybridModelState(DefaultModelState):
         block = 256
         grid = (triton.cdiv(num_reqs, block),)
         preprocess_mamba_align_fused_kernel[grid](
-            input_batch.idx_mapping,
+            rows.idx_mapping,
             self._mamba_state_idx_gpu,
             num_computed_tokens,
-            input_batch.query_start_loc,
+            rows.query_start_loc,
             self.num_accepted_tokens_gpu,
             self._mamba_src_col_gpu,
             self._mamba_src_off_gpu,
@@ -233,13 +233,13 @@ class MambaHybridModelState(DefaultModelState):
             self._mamba_state_idx_gpu,
             self._mamba_src_col_gpu,
             self._mamba_src_off_gpu,
-            input_batch.idx_mapping,
+            rows.idx_mapping,
         )
         if replayssm is not None:
             # After the pre-copy, which also reads the null block for a missing
             # source: resetting fresh slots last wins.
             replayssm.reset_new_slots(
-                idx_mapping=input_batch.idx_mapping,
+                idx_mapping=rows.idx_mapping,
                 src_cols=self._mamba_src_col_gpu,
                 dst_cols=self._mamba_state_idx_gpu,
                 num_reqs=num_reqs,
@@ -259,32 +259,19 @@ class MambaHybridModelState(DefaultModelState):
     ) -> dict[str, Any]:
         assert ubatch_idx == 0, "DBO is not supported"
         assert model_specific_attn_metadata is None
-        if cudagraph_mode == CUDAGraphMode.FULL:
-            num_reqs = input_batch.num_reqs_after_padding
-            num_tokens = input_batch.num_tokens_after_padding
-        else:
-            num_reqs = input_batch.num_reqs
-            num_tokens = input_batch.num_tokens
-        query_start_loc_cpu = torch.from_numpy(input_batch.query_start_loc_np)
-        # Prefer the promised bound: a capture dummy's measured max is its even
-        # split, not the length the graph must replay.
-        max_query_len = input_batch.max_query_len
-        if max_query_len is None:
-            max_query_len = input_batch.num_scheduled_tokens.max().item()
-        seq_lens_cpu_upper_bound = input_batch.seq_lens_cpu_upper_bound
-        if for_capture:
-            # Capture with worst-case max_seq_len so the graph is valid at any replay.
-            max_seq_len = self.max_model_len
-        else:
-            max_seq_len = seq_lens_cpu_upper_bound[:num_reqs].max().item()
-
-        is_prefilling_np = input_batch.is_prefilling_np
-        if input_batch.prefill_runs_as_decode_np is not None:
+        rows = (input_batch.pcp.requests if input_batch.pcp else None) or input_batch
+        num_reqs = (
+            input_batch.num_reqs_after_padding
+            if cudagraph_mode == CUDAGraphMode.FULL
+            else rows.num_reqs
+        )
+        is_prefilling_np = rows.is_prefilling_np
+        if rows.prefill_runs_as_decode_np is not None:
             # A prompt tail the scheduler padded with placeholder drafts must run
             # as a spec-decode row: the prefill kernels can't roll them back.
-            is_prefilling_np = is_prefilling_np & ~input_batch.prefill_runs_as_decode_np
+            is_prefilling_np = is_prefilling_np & ~rows.prefill_runs_as_decode_np
         is_prefilling = torch.zeros(num_reqs, dtype=torch.bool, device="cpu")
-        is_prefilling[: input_batch.num_reqs] = torch.from_numpy(is_prefilling_np)
+        is_prefilling[: rows.num_reqs] = torch.from_numpy(is_prefilling_np)
         # During CUDAGraph capture, num_decode_draft_tokens_cpu and num_accepted_tokens
         # are created by attn_metadata_builder.build_for_cudagraph_capture, so we only
         # compute them during actual (non-capture) forward execution.
@@ -296,9 +283,9 @@ class MambaHybridModelState(DefaultModelState):
                 num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
             else:
                 num_accepted_tokens = accepted_batch[:num_reqs]
-                num_accepted_tokens[input_batch.num_reqs :].fill_(1)
-            num_accepted_tokens[: input_batch.num_reqs] = self.num_accepted_tokens_gpu[
-                input_batch.idx_mapping
+                num_accepted_tokens[rows.num_reqs :].fill_(1)
+            num_accepted_tokens[: rows.num_reqs] = self.num_accepted_tokens_gpu[
+                rows.idx_mapping
             ]
 
             # GDN uses >= 0 to select spec-decode rows, so non-decode rows
@@ -307,16 +294,16 @@ class MambaHybridModelState(DefaultModelState):
             num_decode_draft_tokens_np = np.full(num_reqs, -1, dtype=np.int32)
             num_draft_tokens_per_req = input_batch.num_draft_tokens_per_req
             if num_draft_tokens_per_req is None:
-                num_draft_tokens_per_req = np.zeros(input_batch.num_reqs, np.int32)
+                num_draft_tokens_per_req = np.zeros(rows.num_reqs, np.int32)
             # Test request state, not num_scheduled_tokens == draft_count+1:
             # adaptive rewrites num_scheduled_tokens to an even split, so that
             # equality rarely holds and would demote every verify row to decode.
             is_decode = (
                 ~is_prefilling_np
-                & (input_batch.num_scheduled_tokens > 0)
-                & (input_batch.num_scheduled_tokens <= self.num_speculative_tokens + 1)
+                & (rows.num_scheduled_tokens > 0)
+                & (rows.num_scheduled_tokens <= self.num_speculative_tokens + 1)
             )
-            num_decode_draft_tokens_np[: input_batch.num_reqs] = np.where(
+            num_decode_draft_tokens_np[: rows.num_reqs] = np.where(
                 is_decode, num_draft_tokens_per_req, -1
             )
             num_decode_draft_tokens_cpu = torch.from_numpy(num_decode_draft_tokens_np)
@@ -332,7 +319,7 @@ class MambaHybridModelState(DefaultModelState):
                         aligned_index_builders.append((group_idx, builder))
             if aligned_index_builders:
                 all_group_indices = ctx.compute_aligned_state_indices(
-                    input_batch.seq_lens, num_reqs
+                    rows.seq_lens, num_reqs
                 )
                 assert ctx.aligned_state_indices is not None
                 for group_idx, builder in aligned_index_builders:
@@ -352,25 +339,15 @@ class MambaHybridModelState(DefaultModelState):
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
             mamba_prefill_checkpoints=input_batch.mamba_prefill_checkpoints,
         )
-        attn_metadata = build_attn_metadata(
-            attn_groups=attn_groups,
-            num_reqs=num_reqs,
-            num_tokens=num_tokens,
-            query_start_loc_gpu=input_batch.query_start_loc,
-            query_start_loc_cpu=query_start_loc_cpu,
-            max_query_len=max_query_len,
-            seq_lens=input_batch.seq_lens,
-            max_seq_len=max_seq_len,
-            block_tables=block_tables,
-            slot_mappings=slot_mappings,
-            kv_cache_config=kv_cache_config,
-            seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-            dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
-            positions=input_batch.positions,
+        attn_metadata = super().prepare_attn(
+            input_batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            attn_groups,
+            kv_cache_config,
+            for_capture=for_capture,
             model_specific_attn_metadata=mamba_attn_metadata,
-            for_cudagraph_capture=for_capture,
-            rswa_prefix_lens=input_batch.prompt_lens,
-            pcp_partitioned=input_batch.pcp is not None,
         )
         if self._use_replayssm_trackers:
             self._replayssm_query_start_loc = None
@@ -383,7 +360,7 @@ class MambaHybridModelState(DefaultModelState):
                 else replayssm.prefilling_rows(attn_metadata, num_reqs)
             )
             if replayssm_prefilling is not None:
-                self._replayssm_query_start_loc = input_batch.query_start_loc
+                self._replayssm_query_start_loc = rows.query_start_loc
                 async_tensor_h2d(
                     replayssm_prefilling, out=self._is_prefilling_gpu[:num_reqs]
                 )
