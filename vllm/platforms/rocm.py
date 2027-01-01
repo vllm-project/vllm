@@ -510,7 +510,6 @@ def use_rocm_custom_paged_attention(
 def _get_backend_priorities(
     use_mla: bool,
     use_sparse: bool,
-    use_kv_connector: bool = False,
 ) -> list[AttentionBackendEnum]:
     from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
 
@@ -532,10 +531,13 @@ def _get_backend_priorities(
     backends = []
     if on_gfx115x():
         backends.append(AttentionBackendEnum.ROCM_RDNA_ATTN)
-    # Keep ROCM_ATTN disabled for KV connectors until connector transfer
-    # semantics are validated for its asymmetric native K/V cache views.
-    if not use_kv_connector:
-        backends.append(AttentionBackendEnum.ROCM_ATTN)
+    # With a connector and the extensible KV cache enabled, layout
+    # negotiation resolves to the connector-compatible blocks-first
+    # layout (LBHNC), which ROCM_ATTN serves through its stride-aware
+    # fallback path. Connector support is scoped to the CPU offload
+    # connector in the backend; other connectors are unvalidated
+    # with this backend.
+    backends.append(AttentionBackendEnum.ROCM_ATTN)
     if rocm_aiter_ops.is_mha_enabled():
         if rocm_aiter_ops.is_shuffle_kv_cache_enabled():
             backends.insert(0, AttentionBackendEnum.ROCM_AITER_FA_GLUON)
@@ -738,7 +740,6 @@ class RocmPlatform(Platform):
         backend_priorities = _get_backend_priorities(
             attn_selector_config.use_mla,
             attn_selector_config.use_sparse,
-            attn_selector_config.use_kv_connector,
         )
         from vllm.config import get_current_vllm_config_or_none
 
