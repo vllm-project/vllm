@@ -2238,10 +2238,14 @@ def test_aux_objects_reach_the_final_output(output_kind: RequestOutputKind):
 
 
 @pytest.mark.parametrize(
-    "lora_request, expected_model",
-    [(None, "base-model"), (LoRARequest("adapter", 1, "/adapter"), "adapter")],
+    "lora_request, model_name, expected_model",
+    [
+        (None, "base-model", "base-model"),
+        (LoRARequest("adapter", 1, "/adapter"), "base-model", "adapter"),
+        (None, None, None),
+    ],
 )
-def test_tracing_response_model(monkeypatch, lora_request, expected_model):
+def test_tracing_response_model(monkeypatch, lora_request, model_name, expected_model):
     """The request span names the LoRA adapter if used, else the served model."""
     spans = []
     monkeypatch.setattr(
@@ -2249,7 +2253,7 @@ def test_tracing_response_model(monkeypatch, lora_request, expected_model):
         lambda **span: spans.append(span),
     )
     output_processor = OutputProcessor(
-        None, collect_stats=True, tracing_enabled=True, model_name="base-model"
+        None, collect_stats=True, tracing_enabled=True, model_name=model_name
     )
     request = EngineCoreRequest(
         request_id="request-0",
@@ -2273,4 +2277,7 @@ def test_tracing_response_model(monkeypatch, lora_request, expected_model):
     )
 
     attributes = spans[0]["attributes"]
-    assert attributes[SpanAttributes.GEN_AI_RESPONSE_MODEL] == expected_model
+    if expected_model is None:
+        assert SpanAttributes.GEN_AI_RESPONSE_MODEL not in attributes
+    else:
+        assert attributes[SpanAttributes.GEN_AI_RESPONSE_MODEL] == expected_model

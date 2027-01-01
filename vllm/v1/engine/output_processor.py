@@ -1025,10 +1025,11 @@ class OutputProcessor:
             SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_DECODE: decode_time,
             SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_INFERENCE: inference_time,
             SpanAttributes.GEN_AI_REQUEST_ID: req_state.external_req_id,
-            SpanAttributes.GEN_AI_RESPONSE_MODEL: (
-                req_state.lora_name or self.model_name
-            ),
         }
+
+        response_model = req_state.lora_name or self.model_name
+        if response_model is not None:
+            attributes[SpanAttributes.GEN_AI_RESPONSE_MODEL] = response_model
 
         # Add optional request parameters
         if req_state.top_p:
