@@ -268,11 +268,16 @@ class HiSparseCoordinator:
     # GPU copies of published host pages
     # ------------------------------------------------------------------
 
+    def _import_block_budget(self) -> int:
+        free = self.gpu_pool.get_num_free_blocks()
+        return max(0, free - self.read_from_host_watermark)
+
     def _revive_gpu_copies(
         self,
         request_id: str,
         state: _HiSparseRequestState,
         host_blocks: Sequence[KVCacheBlock],
+        budget: int | None,
     ) -> None:
         """Point null prefix pages at readable GPU copies of their contents.
 
@@ -286,8 +291,15 @@ class HiSparseCoordinator:
             if host_block.is_null or host_block.block_hash is None:
                 continue
             blocks = self.gpu_copies.get(host_block.block_hash)
-            if blocks is not None:
-                gpu_copies[page_idx] = blocks
+            if blocks is None:
+                continue
+            if budget is not None:
+                # Only the first reference removes a block from the free queue.
+                cost = sum(block.ref_cnt == 0 for block in blocks)
+                if cost > budget:
+                    continue
+                budget -= cost
+            gpu_copies[page_idx] = blocks
         if not gpu_copies:
             return
         page_indices = list(gpu_copies)
@@ -303,13 +315,13 @@ class HiSparseCoordinator:
         self.gpu_pool.touch(revived)
 
     def _revive_pending_gpu_copies(
-        self, request_id: str, state: _HiSparseRequestState
+        self, request_id: str, state: _HiSparseRequestState, budget: int | None = None
     ) -> None:
         if state.pages_to_revive:
             assert self.host_manager is not None
             host_blocks = self.host_manager.req_to_blocks.get(request_id, ())
             self._revive_gpu_copies(
-                request_id, state, host_blocks[: state.pages_to_revive]
+                request_id, state, host_blocks[: state.pages_to_revive], budget
             )
             state.pages_to_revive = 0
 
@@ -718,9 +730,11 @@ class HiSparseCoordinator:
                 state.gpu_copies_recorded_up_to, num_pages
             )
         elif num_computed_tokens:
-            # A local prefix hit's surviving GPU copies cost no copy, so revive
-            # them before promoting the rest.
-            self._revive_pending_gpu_copies(request_id, state)
+            # Unlike a scheduled hit, an import pins revived copies until the
+            # next scheduling pass. Give them first claim on the spare blocks.
+            self._revive_pending_gpu_copies(
+                request_id, state, budget=self._import_block_budget()
+            )
             tail_page = (num_computed_tokens - 1) // block_size
             pages = (tail_page, *self._promote_imported_pages(request_id, tail_page))
             self._plan_page_transfers(
@@ -761,10 +775,10 @@ class HiSparseCoordinator:
             if all(block.is_null for block in blocks)
         ]
         spare = min(
-            self.gpu_pool.get_num_free_blocks() - self.read_from_host_watermark,
+            self._import_block_budget(),
             self.gpu_pool.get_num_uncached_free_blocks(len(pages) * num_managers),
         )
-        pages = pages[: max(spare, 0) // num_managers]
+        pages = pages[: spare // num_managers]
         if not pages:
             return []
         blocks = self.gpu_pool.get_new_blocks(len(pages) * num_managers)
