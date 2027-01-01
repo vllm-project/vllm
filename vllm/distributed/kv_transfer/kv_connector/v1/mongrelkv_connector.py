@@ -1269,6 +1269,9 @@ class _BoundedLruCache(Generic[_CacheKeyT, _CacheValT]):
         self._max_bytes = max_bytes
         self._lock = threading.Lock()
         self._cur_bytes = 0
+        self._hits = 0
+        self._misses = 0
+        self._evictions = 0
         self._entries: OrderedDict[_CacheKeyT, tuple[_CacheValT, int]] = OrderedDict()
 
     @property
@@ -1281,13 +1284,44 @@ class _BoundedLruCache(Generic[_CacheKeyT, _CacheValT]):
         with self._lock:
             return len(self._entries)
 
+    @property
+    def hits(self) -> int:
+        with self._lock:
+            return self._hits
+
+    @property
+    def misses(self) -> int:
+        with self._lock:
+            return self._misses
+
+    @property
+    def evictions(self) -> int:
+        with self._lock:
+            return self._evictions
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "entries": len(self._entries),
+                "resident_bytes": self._cur_bytes,
+                "max_entries": self._max_entries,
+                "max_bytes": self._max_bytes,
+                "hits": self._hits,
+                "misses": self._misses,
+                "evictions": self._evictions,
+            }
+
     def get(self, key: _CacheKeyT) -> _CacheValT | None:
         if self._max_entries == 0 or self._max_bytes == 0:
+            with self._lock:
+                self._misses += 1
             return None
         with self._lock:
             item = self._entries.get(key)
             if item is None:
+                self._misses += 1
                 return None
+            self._hits += 1
             self._entries.move_to_end(key)
             return item[0]
 
@@ -1309,6 +1343,7 @@ class _BoundedLruCache(Generic[_CacheKeyT, _CacheValT]):
             ):
                 _, (_, ev_bytes) = self._entries.popitem(last=False)
                 self._cur_bytes -= ev_bytes
+                self._evictions += 1
             self._entries[key] = (value, nbytes)
             self._cur_bytes += nbytes
             return True
@@ -1446,7 +1481,7 @@ class MongrelKVConnectorConfig:
     immutable_page_cache_max_bytes: int = 64 * 1024 * 1024
     scheduler_digest_cache_max_entries: int = 512
     scheduler_digest_cache_max_bytes: int = 64 * 1024 * 1024
-    worker_hydrated_cache_max_bytes: int = 256 * 1024 * 1024
+    worker_hydrated_cache_max_bytes: int = 2 * 1024 * 1024 * 1024
     worker_hydrated_cache_max_entries: int = 16
     staging_slab_max_bytes: int = 64 * 1024 * 1024
     long_context: bool = False
@@ -1504,7 +1539,7 @@ class MongrelKVConnectorConfig:
                 extra, "scheduler_digest_cache_max_bytes", 64 * 1024 * 1024
             ),
             worker_hydrated_cache_max_bytes=_parse_nonneg_int_extra(
-                extra, "worker_hydrated_cache_max_bytes", 256 * 1024 * 1024
+                extra, "worker_hydrated_cache_max_bytes", 2 * 1024 * 1024 * 1024
             ),
             worker_hydrated_cache_max_entries=_parse_nonneg_int_extra(
                 extra, "worker_hydrated_cache_max_entries", 16
@@ -5145,6 +5180,14 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         """Clear all worker hydrated-source tensors and bump cache generation."""
         self._worker_cache_generation += 1
         self._worker_hydrated_cache.clear()
+
+    def get_cache_stats(self) -> dict[str, dict[str, int]]:
+        """Return bounded LRU hit/miss/eviction/byte telemetry for caches."""
+        return {
+            "worker_hydrated_cache": self._worker_hydrated_cache.stats(),
+            "immutable_path_cache": self._immutable_path_cache.stats(),
+            "scheduler_digest_cache": self._scheduler_digest_cache.stats(),
+        }
 
     def _build_worker_hydrated_cache_key(
         self,

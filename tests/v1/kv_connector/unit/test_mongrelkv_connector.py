@@ -13447,3 +13447,42 @@ def test_amd_qsa_sparse_config_and_cdna3_beta_warmup_dtype(monkeypatch):
         assert "def _recompute_w_u_warmup_inputs" in cdna3_src
         assert "TritonWarmupTensor(torch.float32, shape=(1, BT, H))" in cdna3_src
         assert inspect.isfunction(_select_amd_qsa_sparse_config)
+
+
+def test_worker_hydrated_cache_2gib_default_and_lru_stats():
+    """Verify default worker hydrated cache fits 16 x ~100 MiB hybrid pages (2 GiB)
+    and _BoundedLruCache tracks exact hits, misses, evictions, and resident bytes."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector import (
+        MongrelKVConnectorConfig,
+        _BoundedLruCache,
+    )
+
+    cfg = MongrelKVConnectorConfig.from_extra_config({})
+    assert cfg.worker_hydrated_cache_max_bytes == 2 * 1024 * 1024 * 1024
+    assert cfg.worker_hydrated_cache_max_entries == 16
+
+    cache: _BoundedLruCache[str, str] = _BoundedLruCache(max_entries=2, max_bytes=100)
+    assert cache.get("a") is None
+    assert cache.put("a", "va", 60) is True
+    assert cache.get("a") == "va"
+    assert cache.put("b", "vb", 60) is True  # evicts "a" due to byte cap
+    assert cache.get("a") is None
+    assert cache.get("b") == "vb"
+
+    st = cache.stats()
+    assert st == {
+        "entries": 1,
+        "resident_bytes": 60,
+        "max_entries": 2,
+        "max_bytes": 100,
+        "hits": 2,
+        "misses": 2,
+        "evictions": 1,
+    }
+
+    disabled: _BoundedLruCache[str, str] = _BoundedLruCache(max_entries=0, max_bytes=0)
+    assert disabled.get("x") is None
+    assert disabled.put("x", "vx", 10) is False
+    assert disabled.misses == 1
+    assert disabled.hits == 0
+    assert disabled.evictions == 0
