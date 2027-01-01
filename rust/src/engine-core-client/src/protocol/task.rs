@@ -99,7 +99,7 @@ mod tests {
     #[test]
     fn unknown_engine_task_is_rejected() {
         let encoded = rmp_serde::to_vec(&["render"]).unwrap();
-        assert!(rmp_serde::from_slice::<Vec<EngineTask>>(&encoded).is_err());
+        rmp_serde::from_slice::<Vec<EngineTask>>(&encoded).unwrap_err();
     }
 
     #[test]

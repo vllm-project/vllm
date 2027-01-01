@@ -1179,3 +1179,53 @@ def test_make_compute_wait_does_not_raise_for_a_failed_job() -> None:
 
     with pytest.raises(RuntimeError, match="transfer failed"):
         stream.done()
+
+
+@pytest.mark.parametrize("device_to_cpu", [True, False])
+def test_handler_with_nixl_engine_keeps_per_entry_descriptors(
+    device_to_cpu: bool,
+) -> None:
+    """SingleDirectionOffloadingHandler must not coalesce descriptors when
+    paired with NixlCopyEngine, whose prepped dlists require exact entry_size."""
+    from vllm.v1.kv_offload.base import CanonicalKVCacheRef, DevicePointers
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+    from vllm.v1.kv_offload.cpu.rows import TensorRows
+    from vllm.v1.kv_offload.cpu.worker import SingleDirectionOffloadingHandler
+
+    entry_size = 4096
+    count = 2
+    agent = FakeAgent()
+    device = np.arange(count * entry_size, dtype=np.uint8)
+    host = np.zeros(count * entry_size, dtype=np.uint8)
+    if not device_to_cpu:
+        device, host = host, device
+    agent.register(device)
+    agent.register(host)
+
+    engine = _engine(
+        agent,
+        [_local(device, count=count), _remote(host, "peer", PEER_A_BASE, count=count)],
+        device_to_cpu=device_to_cpu,
+    )
+    rows = [TensorRows(base=PEER_A_BASE, stride=entry_size, size=entry_size)]
+    refs = [[CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=entry_size)]]
+    handler = SingleDirectionOffloadingHandler(
+        rows, 1, refs, device_to_cpu=device_to_cpu, engine=engine
+    )
+    dev_ptrs = DevicePointers(
+        ptrs=np.array(
+            [device.ctypes.data, device.ctypes.data + entry_size], dtype=np.uint64
+        ),
+        sizes=np.full(count, entry_size, dtype=np.uint64),
+        group_block_counts=(count,),
+        group_data_ref_counts=(1,),
+        block_indices=(0,),
+    )
+    try:
+        assert handler.transfer_async(1, dev_ptrs, CPULoadStoreSpec([0, 1]))
+        handler.wait({1})
+        finished = handler.get_finished()
+        assert [(r.job_id, r.success) for r in finished] == [(1, True)]
+        np.testing.assert_array_equal(device, host)
+    finally:
+        handler.shutdown()
