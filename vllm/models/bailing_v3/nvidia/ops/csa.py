@@ -8,6 +8,7 @@ cache operations for full CUDA graph replay.
 """
 
 import copy
+import os
 from dataclasses import dataclass
 from functools import cached_property
 from typing import cast
@@ -185,6 +186,18 @@ def store_csa_index_keys(cache, slots, keys, scales) -> None:
         valid = slots >= 0
         pages, offsets = slots[valid] // cache.shape[1], slots[valid] % cache.shape[1]
         cache[pages, offsets, 0] = rows[valid]
+
+
+# Upper bound on the compressed-block count the fused CSA select/prefill kernels
+# may see. The kernels index blocks with int32, so a 1M-token context
+# (max_model_len / index_compress_ratio = 262144 blocks) is in range. The previous
+# 65536 cap silently disabled BOTH fused paths for any model whose max_model_len
+# exceeds 262144: every decode step fell back to csa_select_tokens (a stable sort
+# over max_decode_blocks columns per row, per CSA layer) and every prefill chunk
+# ran the Python tile loop over the whole block range with a 16-row tile, which
+# made a ~487K-token prompt take longer than any client timeout. Override with
+# VLLM_LING_CSA_MAX_FUSED_BLOCKS.
+_MAX_FUSED_DECODE_BLOCKS = int(os.environ.get("VLLM_LING_CSA_MAX_FUSED_BLOCKS", "262144"))
 
 
 @dataclass
@@ -395,7 +408,7 @@ class LingCSAIndexer(nn.Module):
             self.use_fused_csa
             and (self.n_heads, self.head_dim, self.ratio, self.budget)
             == (32, 128, 4, 2048)
-            and self.max_decode_blocks <= 65536
+            and self.max_decode_blocks <= _MAX_FUSED_DECODE_BLOCKS
             and is_deep_gemm_supported()
         )
         if self.ratio <= 1 or self.budget <= 0 or self.budget % self.ratio:
@@ -597,7 +610,7 @@ class LingCSAIndexer(nn.Module):
             self.use_fused_csa
             and (k & (k - 1)) == 0
             and k <= 2048
-            and k <= self.max_decode_blocks <= 65536
+            and k <= self.max_decode_blocks <= _MAX_FUSED_DECODE_BLOCKS
             and self.budget + self.ratio - 1 <= 8192
         )
         # Mixed batches can have thousands of query rows. Bound the FP32
