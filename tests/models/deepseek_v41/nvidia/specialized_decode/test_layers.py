@@ -40,6 +40,7 @@ import torch
 from vllm.model_executor.model_loader import register_model_loader
 from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.platforms import current_platform
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
@@ -349,7 +350,8 @@ class StepRecorder:
             output = execute_model(*args, **kwargs)
             state = runner.execute_model_state
             if not kwargs.get("dummy_run") and state is not None:
-                self._record(state.input_batch)
+                with gpu_sync_allowed():
+                    self._record(state.input_batch)
             return output
 
         runner.execute_model = execute_and_record
