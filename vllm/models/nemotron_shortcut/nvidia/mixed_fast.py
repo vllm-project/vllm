@@ -240,6 +240,7 @@ class CakeMtpLauncher:
             "heads": int(v.shape[3]),
             "num_tokens": int(T),
             "scale": float(K**-0.5),
+            "lower_bound": float("-inf"),
             "disable_state_update": 0,
             "use_ssm_state_indices": 1,
         }
@@ -262,6 +263,7 @@ class CakeMtpLauncher:
         output=None,
         scale=None,
         output_state_indices=None,
+        lower_bound=None,
     ):
         kwargs = dict(
             q=q,
@@ -280,11 +282,14 @@ class CakeMtpLauncher:
             use_qk_l2norm=use_qk_l2norm,
             output_state_indices=output_state_indices,
         )
+        if lower_bound is not None:
+            kwargs["lower_bound"] = lower_bound
         bf16, fp32, i32 = torch.bfloat16, torch.float32, torch.int32
         if (
             output is None
             or scale is not None
             or output_state_indices is not None
+            or lower_bound is not None
             or disable_state_update
             or ssm_state_indices is None
             or q.dim() != 4

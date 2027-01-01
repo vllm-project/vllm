@@ -36,11 +36,12 @@ class _FakeCudaGraphManager(cgu.CudaGraphManager):
         self._needs_capture = needs_capture
         self.graphs = {}
         self.breakable_cg_runner = None
-        descs: list[Any] = [object() for _ in range(num_full_descs)]
-        if piecewise_only:
-            self._capture_descs = {CUDAGraphMode.PIECEWISE: descs}
-        else:
-            self._capture_descs = {CUDAGraphMode.FULL: descs} if needs_capture else {}
+        mode = CUDAGraphMode.PIECEWISE if piecewise_only else CUDAGraphMode.FULL
+        descs = [
+            cgu.BatchExecutionDescriptor(mode, n, None if piecewise_only else n)
+            for n in range(1, num_full_descs + 1)
+        ]
+        self.plan = cgu.CudaGraphPlan([], descs if needs_capture else [], [0])
         # Profiling hooks set by profile_cudagraph_memory.
         self._max_full_descs_to_capture: int | None = None
         self._capture_mem_samples: list[int] | None = None
