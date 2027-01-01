@@ -18,7 +18,11 @@ from vllm.entrypoints.generate.base.protocol import (
     PRIORITY_MIN,
     DeltaMessage,
 )
-from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
+from vllm.entrypoints.serve.engine.protocol import (
+    OpenAIBaseModel,
+    OpenAIResponseModel,
+    UsageInfo,
+)
 from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import (
     BeamSearchParams,
@@ -35,13 +39,13 @@ if TYPE_CHECKING:
     from vllm.config import ModelConfig, SpeechToTextConfig
 
 
-class TranscriptionResponseStreamChoice(OpenAIBaseModel):
+class TranscriptionResponseStreamChoice(OpenAIResponseModel):
     delta: DeltaMessage
     finish_reason: str | None = None
     stop_reason: int | str | None = None
 
 
-class TranscriptionStreamResponse(OpenAIBaseModel):
+class TranscriptionStreamResponse(OpenAIResponseModel):
     id: str = Field(default_factory=lambda: f"trsc-{random_uuid()}")
     object: Literal["transcription.chunk"] = "transcription.chunk"
     created: int = Field(default_factory=lambda: int(time.time()))

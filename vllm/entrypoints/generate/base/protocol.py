@@ -15,7 +15,11 @@ from pydantic import (
 
 import vllm.envs as envs
 from vllm.config.utils import replace
-from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
+from vllm.entrypoints.serve.engine.protocol import (
+    OpenAIBaseModel,
+    OpenAIResponseModel,
+    UsageInfo,
+)
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.chat_utils import make_tool_call_id
 from vllm.sampling_params import StructuredOutputsParams
@@ -354,7 +358,7 @@ class ExtractedToolCallInformation(BaseModel):
     content: str | None = None
 
 
-class DeltaMessage(OpenAIBaseModel):
+class DeltaMessage(OpenAIResponseModel):
     role: str | None = None
     content: str | None = None
     reasoning: str | None = None

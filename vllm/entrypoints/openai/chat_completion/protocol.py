@@ -44,7 +44,11 @@ from vllm.entrypoints.generate.base.protocol import (
     validate_structured_outputs_structural_tag,
 )
 from vllm.entrypoints.openai.utils import validate_integer_input
-from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
+from vllm.entrypoints.serve.engine.protocol import (
+    OpenAIBaseModel,
+    OpenAIResponseModel,
+    UsageInfo,
+)
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.logprobs import Logprob
@@ -192,7 +196,7 @@ class ChatCompletionResponse(OpenAIBaseModel):
     metrics: PerRequestMetrics | None = None
 
 
-class ChatCompletionResponseStreamChoice(OpenAIBaseModel):
+class ChatCompletionResponseStreamChoice(OpenAIResponseModel):
     index: int
     # ``SerializeAsAny`` lets pydantic honor subclasses of ``DeltaMessage``
     # (e.g. ``vllm.entrypoints.cohere.cohere_chat_message.CohereDeltaMessage``)
@@ -208,7 +212,7 @@ class ChatCompletionResponseStreamChoice(OpenAIBaseModel):
     weight_versions: list[WeightVersionSpan] | None = None
 
 
-class ChatCompletionStreamResponse(OpenAIBaseModel):
+class ChatCompletionStreamResponse(OpenAIResponseModel):
     id: str = Field(default_factory=lambda: f"chatcmpl-{random_uuid()}")
     object: Literal["chat.completion.chunk"] = "chat.completion.chunk"
     created: int = Field(default_factory=lambda: int(time.time()))
