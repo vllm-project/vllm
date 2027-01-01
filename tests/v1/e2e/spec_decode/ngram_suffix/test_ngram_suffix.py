@@ -6,7 +6,7 @@ import math
 import pytest
 
 from tests.utils import single_gpu_only
-from vllm import SamplingParams
+from vllm import SamplingParams, TokensPrompt
 from vllm.config import CompilationConfig
 from vllm.platforms import current_platform
 
@@ -279,6 +279,34 @@ def test_synthetic_rejection_keeps_only_top_p_token(
     assert num_drafts > 0
     assert num_accepted == 0
     assert list(output.outputs[0].token_ids) == [token] * 64
+
+
+@single_gpu_only
+def test_ngram_prefix_hit_below_padding_budget(vllm_runner, monkeypatch):
+    """A cache hit leaving one token must not block later requests."""
+    # Step in-process so a stalled scheduler fails the test without hanging.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        enforce_eager=True,
+        async_scheduling=False,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        block_size=16,
+        max_num_scheduled_tokens=4,
+        speculative_config={"method": "ngram", "num_speculative_tokens": 5},
+    ) as runner:
+        llm = runner.llm
+        params = SamplingParams(temperature=0, max_tokens=1)
+        prompt = TokensPrompt(prompt_token_ids=list(range(100, 117)))
+        llm.generate(prompt, params)
+
+        other = TokensPrompt(prompt_token_ids=[200, 201])
+        llm.enqueue([prompt, other], params)
+        outputs = llm.llm_engine.step()
+        assert len(outputs) == 2
+        assert all(o.finished for o in outputs)
+        assert {o.num_cached_tokens for o in outputs} == {0, 16}
 
 
 @single_gpu_only
