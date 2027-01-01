@@ -2717,18 +2717,20 @@ def test_store_threshold_does_not_count_retries_of_a_failed_offer(
     assert flatten_stats(stats)[CPUOffloadingMetrics.STORES_SKIPPED] == 1
 
 
-def test_store_threshold_admits_a_preemption_spill():
-    """A preempted request's own KV is stored on its first offer."""
+@pytest.mark.parametrize(
+    "exempt", [StoreTrigger.ON_PREEMPTION, StoreTrigger.ON_HANDOFF]
+)
+def test_store_threshold_admits_and_counts_an_exempt_offer(exempt):
+    """An exempt trigger stores on its first offer, and that offer counts for
+    the next request."""
     manager = make_cpu_manager(num_chunks=2, store_threshold=2)
     keys = to_keys([1, 2])
-    ctx = make_req_context("req")
-    for trigger, stored in (
-        (StoreTrigger.ON_COMPUTE, []),
-        (StoreTrigger.ON_PREEMPTION, keys),
-    ):
+    for req_id, trigger in (("first", exempt), ("second", StoreTrigger.ON_COMPUTE)):
+        ctx = make_req_context(req_id)
         output = manager.prepare_store(keys, [16, 32], ctx, trigger=trigger)
         assert output is not None
-        assert output.keys_to_store == stored
+        assert output.keys_to_store == keys
+        manager.complete_store(keys, [16, 32], ctx, trigger=trigger, success=False)
 
 
 def test_store_threshold_retries_a_declined_key_after_the_cut():

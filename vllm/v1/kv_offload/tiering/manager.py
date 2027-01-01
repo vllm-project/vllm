@@ -295,6 +295,33 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
             else memoryview(b"")
         )
 
+    @override
+    def prepare_store(
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
+        *,
+        trigger: StoreTrigger,
+        drain: bool = False,
+        request_level: bool = False,
+    ) -> PrepareStoreOutput | None:
+        """With `request_level`, a tier needs every chunk of the request, so
+        the offer passes the store threshold."""
+        if not request_level:
+            return super().prepare_store(
+                keys, positions, req_context, trigger=trigger, drain=drain
+            )
+        return self._prepare_store(
+            keys,
+            key_positions(keys, positions),
+            req_context,
+            apply_threshold=False,
+            allow_partial=True,
+            record_stored=True,
+            drain=drain,
+        )
+
     def prepare_write(
         self,
         keys: Collection[OffloadKey],
@@ -309,7 +336,11 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         keys in `extra_protected`, unless the write would fail without them.
         """
         return self._prepare_store(
-            keys, positions, req_context, extra_protected=extra_protected
+            keys,
+            positions,
+            req_context,
+            apply_threshold=False,
+            extra_protected=extra_protected,
         )
 
     def complete_write(

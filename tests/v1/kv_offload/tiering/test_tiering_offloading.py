@@ -5450,9 +5450,9 @@ def test_store_threshold_applies_to_stores_and_not_to_promotions():
     assert list(job.keys) == [promoted]
 
 
-@pytest.mark.parametrize("trigger", [StoreTrigger.ON_COMPUTE, StoreTrigger.ON_HANDOFF])
-def test_store_threshold_admits_a_request_level_store(monkeypatch, trigger):
+def test_store_threshold_admits_a_request_level_store(monkeypatch):
     """A request-level tier gets the resident and the new chunks."""
+    trigger = StoreTrigger.ON_COMPUTE
     mgr, sec = _make_hint_tiering(4, store_threshold=2)
     keys = to_keys([1, 2])
     ctx = ReqContext("resident")
@@ -5478,15 +5478,20 @@ def test_store_threshold_admits_a_request_level_store(monkeypatch, trigger):
     assert [list(job.keys) for job in sec.submitted_stores] == [keys[:1], keys[1:]]
 
 
+@pytest.mark.parametrize(
+    ("access_mode", "receives_stores"),
+    [(OffloadAccessMode.READ, True), (OffloadAccessMode.READWRITE, False)],
+)
 def test_store_threshold_declines_when_no_request_level_tier_takes_stores(
-    monkeypatch,
+    monkeypatch, access_mode, receives_stores
 ):
     mgr, sec = _make_hint_tiering(2, store_threshold=2)
+    sec.access_mode = access_mode
     monkeypatch.setattr(
         sec,
         "on_new_request",
         lambda req_context: SecondaryTierRequestContext(
-            policy=OffloadPolicy.REQUEST_LEVEL, receives_stores=False
+            policy=OffloadPolicy.REQUEST_LEVEL, receives_stores=receives_stores
         ),
     )
     ctx = ReqContext("producer")

@@ -594,12 +594,10 @@ class CPUOffloadingManager(OffloadingManager):
         *,
         trigger: StoreTrigger,
         drain: bool = False,
-        request_level: bool = False,
     ) -> PrepareStoreOutput | None:
-        """`request_level` is not part of the base contract. The tiering
-        manager sets it when a tier needs every chunk of the request, so the
-        offer passes the store threshold. A preemption spill passes it too:
-        the request loads its own KV on resume.
+        """A preemption spill and a hand-off pass the store threshold: the
+        request loads its own KV on resume, and the source of a hand-off is
+        short-lived.
         """
         return self._prepare_store(
             keys,
@@ -608,8 +606,8 @@ class CPUOffloadingManager(OffloadingManager):
             allow_partial=True,
             record_stored=True,
             drain=drain,
-            apply_threshold=trigger is not StoreTrigger.ON_PREEMPTION
-            and not request_level,
+            apply_threshold=trigger
+            not in (StoreTrigger.ON_PREEMPTION, StoreTrigger.ON_HANDOFF),
         )
 
     def _prepare_store(
@@ -618,11 +616,11 @@ class CPUOffloadingManager(OffloadingManager):
         positions: Mapping[OffloadKey, int],
         req_context: ReqContext,
         *,
+        apply_threshold: bool,
         allow_partial: bool = False,
         drain: bool = False,
         record_stored: bool = False,
         extra_protected: Iterable[OffloadKey] = (),
-        apply_threshold: bool = False,
     ) -> PrepareStoreOutput | None:
         if not isinstance(keys, list):
             keys = list(keys)
@@ -631,7 +629,7 @@ class CPUOffloadingManager(OffloadingManager):
         if self._retention.has_leases:
             self._retention.sweep_expired()
         state = self._get_request_cache_access(req_context)
-        if apply_threshold and self.counts is not None:
+        if self.counts is not None:
             self._record_accesses(keys, state.counted_keys)
         # Partition the original offer before admission filtering. Ready
         # resident chunks are request reuses even if their tracker entry was
@@ -662,14 +660,15 @@ class CPUOffloadingManager(OffloadingManager):
             else:
                 pending_existing_keys.append(key)
 
-        if apply_threshold and self.counts is not None:
-            admitted_keys: list[OffloadKey] = []
-            for key in keys_to_store:
-                if self.counts.get(key, 0) >= self.store_threshold:
-                    admitted_keys.append(key)
-                elif key not in state.counted_keys:
-                    self.stores_skipped_in_current_batch += 1
-            keys_to_store = admitted_keys
+        if self.counts is not None:
+            if apply_threshold:
+                admitted_keys: list[OffloadKey] = []
+                for key in keys_to_store:
+                    if self.counts.get(key, 0) >= self.store_threshold:
+                        admitted_keys.append(key)
+                    elif key not in state.counted_keys:
+                        self.stores_skipped_in_current_batch += 1
+                keys_to_store = admitted_keys
             state.counted_keys.update(keys)
 
         policy = self._policy
