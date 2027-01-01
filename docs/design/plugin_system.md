@@ -110,6 +110,8 @@ Every plugin has three parts:
 
     Override `supports_non_gated_moe()` to return `True` if the platform supports non-gated MoE activations (`is_act_and_mul=False`, such as `relu2_no_mul`). The default enables CUDA, ROCm, XPU, and CPU; individual MoE backends and quantization methods continue to validate the specific activations they support.
 
+    During post-load weight processing, call `retain_checkpoint_storage(param)` from `vllm.model_executor.utils` before rebinding a parameter to a separate runtime allocation, such as a packed device format. Direct weight reload writes into the retained storage using the original checkpoint layout. Keep both allocations on the same device and refill the runtime allocation in place after each reload to preserve addresses used by captured graphs.
+
     For out-of-tree EPLB, implement `supports_eplb()` and `check_and_update_eplb_config(parallel_config)` to select and validate policy and communicator names. An unset policy is `None` until this hook selects the platform default; preserve explicitly configured names. When EPLB is enabled, this hook selects the default communicator and validates names and configuration combinations; `EPLBConfig` enforces field types and numeric bounds. Built-in names retain their existing defaults and async communicator restrictions; a platform override owns validation of its custom names and combinations.
 
     To use an `EplbState` subclass, construct it in the plugin's worker or controller. The platform configuration hooks do not select the state class; the upstream `EPLBController` constructs the base `EplbState`.
