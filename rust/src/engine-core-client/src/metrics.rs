@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+use parking_lot::Mutex;
+use serde::Serialize;
 use tracing::info;
 use vllm_metrics::{
     EngineLabels, HistogramMetric, METRICS, RequestMetrics, SchedulerMetrics,
@@ -54,10 +56,75 @@ impl IterationMetricHandles {
     }
 }
 
+/// The latest load reported in scheduler stats, for load reports to routers
+/// such as ORCA response headers. Serialized with the names those reports use.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct EngineLoadReport {
+    /// Requests in model execution batches, as `vllm:num_requests_running`.
+    pub num_requests_running: u64,
+    /// Requests in the waiting queues, deferred ones included, as
+    /// `vllm:num_requests_waiting`.
+    pub num_requests_waiting: u64,
+    /// KV-cache usage. `1.0` means 100% usage.
+    #[serde(rename = "kv_cache_usage_perc")]
+    pub kv_cache_usage: f64,
+    /// GPU time of the latest timed iteration that was not a DP dummy batch.
+    /// Only with `--enable-logging-iteration-details` and GPU iteration timing.
+    pub step_latency_ms: Option<f64>,
+    /// All tokens of the requests queued for prefill. Only with
+    /// `--enable-logging-iteration-details`.
+    pub prefill_tokens_queued: Option<u64>,
+}
+
+impl EngineLoadReport {
+    /// Build the engine's report from one scheduler-stats payload. A timed
+    /// iteration reaches the frontend some steps late and not in every
+    /// payload, so a payload without one keeps the previous step latency.
+    fn next(previous: Option<&Self>, stats: &SchedulerStats) -> Self {
+        let step_latency_ms = (stats.iteration_records.iter().rev())
+            .filter(|record| !record.is_dummy)
+            .find_map(|record| record.elapsed_ms)
+            .or_else(|| previous.and_then(|previous| previous.step_latency_ms));
+        Self {
+            num_requests_waiting: stats.num_waiting_reqs + stats.num_skipped_waiting_reqs,
+            num_requests_running: stats.num_running_reqs,
+            kv_cache_usage: stats.kv_cache_usage,
+            step_latency_ms,
+            prefill_tokens_queued: (stats.queued_workload.as_ref())
+                .map(|workload| workload.sum_prefill_tokens),
+        }
+    }
+
+    /// Combine the reports of data-parallel engines into one for the whole
+    /// client: counts are summed, KV-cache usage is averaged, and the step
+    /// latency is the slowest engine's, since the engines step together. A
+    /// metric no engine reported stays `None`.
+    fn combine(reports: &[Self]) -> Option<Self> {
+        if reports.is_empty() {
+            return None;
+        }
+        Some(Self {
+            num_requests_running: reports.iter().map(|report| report.num_requests_running).sum(),
+            num_requests_waiting: reports.iter().map(|report| report.num_requests_waiting).sum(),
+            kv_cache_usage: reports.iter().map(|report| report.kv_cache_usage).sum::<f64>()
+                / reports.len() as f64,
+            step_latency_ms: (reports.iter())
+                .filter_map(|report| report.step_latency_ms)
+                .reduce(f64::max),
+            prefill_tokens_queued: (reports.iter())
+                .filter_map(|report| report.prefill_tokens_queued)
+                .reduce(|a, b| a + b),
+        })
+    }
+}
+
 /// Cached scheduler-stats metric handles for all engines connected to one
-/// frontend client.
+/// frontend client, and the latest load report of each engine.
 pub(crate) struct SchedulerStatsRecorder {
     engines: BTreeMap<u32, SchedulerStatsHandles>,
+    /// `None` until the engine sends its first scheduler stats.
+    load_reports: BTreeMap<u32, Mutex<Option<EngineLoadReport>>>,
 }
 
 impl SchedulerStatsRecorder {
@@ -82,9 +149,13 @@ impl SchedulerStatsRecorder {
                 let engine = engine.engine_id.engine_index()?;
                 Some((engine, metrics.resolve_handles(model_name, engine, config)))
             })
-            .collect();
+            .collect::<BTreeMap<_, _>>();
+        let load_reports = engines.keys().map(|&engine| (engine, Mutex::new(None))).collect();
 
-        let recorder = Self { engines };
+        let recorder = Self {
+            engines,
+            load_reports,
+        };
         // Engines start awake, as Python sets when it creates the stat logger.
         recorder.record_sleep_state(EngineSleepState::Awake);
         recorder
@@ -113,12 +184,25 @@ impl SchedulerStatsRecorder {
         }
     }
 
+    /// The combined latest load reports of the engines that have sent
+    /// scheduler stats, `None` if none has.
+    pub(crate) fn load_report(&self) -> Option<EngineLoadReport> {
+        let reports = (self.load_reports.values())
+            .filter_map(|report| *report.lock())
+            .collect::<Vec<_>>();
+        EngineLoadReport::combine(&reports)
+    }
+
     /// Record one scheduler-stats payload for the given engine index, handing
     /// each metric group its part.
     pub(crate) fn record(&self, engine_index: u32, stats: &SchedulerStats) {
         let Some(handles) = self.engines.get(&engine_index) else {
             return;
         };
+        if let Some(report) = self.load_reports.get(&engine_index) {
+            let mut report = report.lock();
+            *report = Some(EngineLoadReport::next(report.as_ref(), stats));
+        }
 
         handles.state.record(
             stats.num_running_reqs,
@@ -142,7 +226,7 @@ impl SchedulerStatsRecorder {
         if let Some(spec_decoding_stats) = &stats.spec_decoding_stats {
             handles.spec_decode.record(spec_decoding_stats);
             handles.log_stats.observe_spec_decode(
-                spec_decoding_stats.num_drafts,
+                &spec_decoding_stats.num_draft_tokens_per_pos,
                 &spec_decoding_stats.num_accepted_tokens_per_pos,
             );
         }
@@ -152,12 +236,7 @@ impl SchedulerStatsRecorder {
         }
 
         if let Some(cudagraph_stats) = &stats.cudagraph_stats {
-            handles.log_stats.observe_cudagraph(
-                cudagraph_stats.num_unpadded_tokens,
-                cudagraph_stats.num_padded_tokens,
-                cudagraph_stats.num_paddings,
-                &cudagraph_stats.runtime_mode,
-            );
+            handles.cudagraph.record(cudagraph_stats);
         }
 
         if let Some(kv_cache_residency) = &handles.kv_cache_residency {
@@ -220,10 +299,10 @@ mod tests {
 
     use itertools::Itertools as _;
 
-    use super::SchedulerStatsRecorder;
+    use super::{EngineLoadReport, SchedulerStatsRecorder};
     use crate::mock_engine::default_ready_response;
     use crate::protocol::handshake::EngineCoreReadyResponse;
-    use crate::protocol::stats::{SchedulerIterationDetails, SchedulerStats};
+    use crate::protocol::stats::{QueuedWorkload, SchedulerIterationDetails, SchedulerStats};
     use crate::transport::{ConnectedEngine, EngineId};
 
     /// Captures formatted log output in memory.
@@ -277,6 +356,89 @@ mod tests {
         .assert_eq(&series);
     }
 
+    /// A load report takes the step latency of the latest timed iteration that
+    /// served requests, and keeps the previous one while payloads carry none.
+    #[test]
+    fn load_report_keeps_step_latency_until_a_newer_timed_iteration() {
+        let timed = |elapsed_ms, is_dummy| SchedulerIterationDetails {
+            elapsed_ms: Some(elapsed_ms),
+            is_dummy,
+            ..Default::default()
+        };
+        let stats = |iteration_records| SchedulerStats {
+            num_running_reqs: 4,
+            num_waiting_reqs: 2,
+            num_skipped_waiting_reqs: 1,
+            kv_cache_usage: 0.5,
+            iteration_records,
+            queued_workload: Some(QueuedWorkload {
+                sum_prefill_tokens: 300,
+            }),
+            ..Default::default()
+        };
+
+        let first = EngineLoadReport::next(None, &stats(vec![timed(3.0, false), timed(9.0, true)]));
+        assert_eq!(
+            first,
+            EngineLoadReport {
+                num_requests_waiting: 3,
+                num_requests_running: 4,
+                kv_cache_usage: 0.5,
+                step_latency_ms: Some(3.0),
+                prefill_tokens_queued: Some(300),
+            }
+        );
+        // An untimed record, as EngineCore sends without GPU iteration timing.
+        let untimed = SchedulerIterationDetails::default();
+        let second = EngineLoadReport::next(Some(&first), &stats(vec![untimed]));
+        assert_eq!(second.step_latency_ms, Some(3.0));
+        let third = EngineLoadReport::next(Some(&second), &stats(vec![timed(5.0, false)]));
+        assert_eq!(third.step_latency_ms, Some(5.0));
+
+        // Without `--enable-logging-iteration-details`.
+        let plain = SchedulerStats {
+            queued_workload: None,
+            ..stats(vec![])
+        };
+        let report = EngineLoadReport::next(None, &plain);
+        assert_eq!(report.step_latency_ms, None);
+        assert_eq!(report.prefill_tokens_queued, None);
+    }
+
+    /// Data-parallel engines report as one client; metrics that need
+    /// `--enable-logging-iteration-details` stay out until an engine has them.
+    #[test]
+    fn load_reports_combine_engines_and_serialize_reported_metrics() {
+        let report = |running, waiting, kv_cache_usage| EngineLoadReport {
+            num_requests_running: running,
+            num_requests_waiting: waiting,
+            kv_cache_usage,
+            step_latency_ms: None,
+            prefill_tokens_queued: None,
+        };
+        let plain = [report(4, 1, 0.5), report(2, 0, 0.25)];
+        let detailed = [
+            EngineLoadReport {
+                step_latency_ms: Some(12.5),
+                prefill_tokens_queued: Some(300),
+                ..plain[0]
+            },
+            EngineLoadReport {
+                step_latency_ms: Some(20.0),
+                prefill_tokens_queued: Some(0),
+                ..plain[1]
+            },
+        ];
+
+        assert_eq!(EngineLoadReport::combine(&[]), None);
+        let combined = [&plain[..], &detailed[..]]
+            .map(|reports| serde_json::to_string(&EngineLoadReport::combine(reports)).unwrap())
+            .join("\n");
+        expect![[r#"
+            {"num_requests_running":6,"num_requests_waiting":1,"kv_cache_usage_perc":0.375}
+            {"num_requests_running":6,"num_requests_waiting":1,"kv_cache_usage_perc":0.375,"step_latency_ms":20.0,"prefill_tokens_queued":300}"#]].assert_eq(&combined);
+    }
+
     #[test]
     fn scheduler_stats_log_one_line_per_iteration_record_like_python() {
         let record =
@@ -321,6 +483,7 @@ mod tests {
                 METRICS.scheduler.resolve_handles("iteration-log-test", 3, Default::default()),
             )]
             .into(),
+            load_reports: Default::default(),
         };
 
         let buffer = LogBuffer::default();

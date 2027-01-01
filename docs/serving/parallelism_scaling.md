@@ -5,22 +5,30 @@
 To choose a distributed inference strategy for a single-model replica, use the following guidelines:
 
 - **Single GPU (no distributed inference):** if the model fits on a single GPU, distributed inference is probably unnecessary. Run inference on that GPU.
-- **Single-node multi-GPU using tensor parallel inference:** if the model is too large for a single GPU but fits on a single node with multiple GPUs, use *tensor parallelism*. For example, set `tensor_parallel_size=4` when using a node with 4 GPUs.
+- **Single-node multi-GPU using tensor parallel inference:** if the model is too large for a single GPU but fits on a single node with multiple GPUs, start with *tensor parallelism* (TP). For example, set `tensor_parallel_size=4` when using a node with 4 GPUs.
 - **Multi-node multi-GPU using tensor parallel and pipeline parallel inference:** if the model is too large for a single node, combine *tensor parallelism* with *pipeline parallelism*. Set `tensor_parallel_size` to the number of GPUs per node and `pipeline_parallel_size` to the number of nodes. For example, set `tensor_parallel_size=8` and `pipeline_parallel_size=2` when using 2 nodes with 8 GPUs per node.
 
-Increase the number of GPUs and nodes until there is enough GPU memory for the model. Set `tensor_parallel_size` to the number of GPUs per node and `pipeline_parallel_size` to the number of nodes.
-
-After you provision sufficient resources to fit the model, run `vllm`. Look for log messages like:
+When you start vLLM, look for the KV cache capacity in the startup log.
 
 ```text
-INFO 07-23 13:56:04 [kv_cache_utils.py:775] GPU KV cache size: 643,232 tokens
-INFO 07-23 13:56:04 [kv_cache_utils.py:779] Maximum concurrency for 40,960 tokens per request: 15.70x
+GPU KV cache size: 643,232 tokens, Maximum concurrency for 40,960 tokens per request: 15.70x
 ```
 
-The `GPU KV cache size` line reports the total number of tokens that can be stored in the GPU KV cache at once. The `Maximum concurrency` line provides an estimate of how many requests can be served concurrently if each request requires the specified number of tokens (40,960 in the example above). The tokens-per-request number is taken from the model configuration's maximum sequence length, `ModelConfig.max_model_len`. If these numbers are lower than your throughput requirements, add more GPUs or nodes to your cluster.
+`GPU KV cache size` reports how many tokens the GPU KV cache can hold.
+`Maximum concurrency` estimates how many concurrent requests fit in that cache
+if each uses `ModelConfig.max_model_len` tokens (40,960 in this example).
+To measure throughput, benchmark your workload with `vllm bench serve`.
 
-!!! note "Edge case: uneven GPU splits"
-    If the model fits within a single node but the GPU count doesn't evenly divide the model size, enable pipeline parallelism, which splits the model along layers and supports uneven splits. In this scenario, set `tensor_parallel_size=1` and `pipeline_parallel_size` to the number of GPUs. Furthermore, if the GPUs on the node do not have NVLINK interconnect (e.g. L40S), leverage pipeline parallelism instead of tensor parallelism for higher throughput and lower communication overhead.
+!!! tip "When to try pipeline parallelism on a single node"
+    The number of attention heads must be divisible by the tensor parallel size.
+    For example, a model with 32 attention heads cannot use TP across three GPUs.
+    If the model supports pipeline parallelism (PP), try `--tensor-parallel-size 1`
+    and `--pipeline-parallel-size 3`. PP allows stages to have different layer counts.
+
+    On GPUs without NVLink, frequent tensor parallel collectives can be expensive.
+    Compare TP and PP throughput and latency at your target concurrency.
+    See [Pipeline Parallelism](../configuration/optimization.md#pipeline-parallelism-pp)
+    for tips on balancing stages and sizing prefill chunks.
 
 ### Distributed serving of *Mixture of Experts* (*MoE*) models
 
@@ -55,6 +63,14 @@ vllm serve gpt2 \
      --tensor-parallel-size 4 \
      --pipeline-parallel-size 2
 ```
+
+## Pipeline transport on ROCm
+
+Set `VLLM_PP_TRANSPORT=mori_io` to send pipeline intermediate tensors with
+[MoRI-IO](https://github.com/ROCm/mori) (requires ROCm and MoRI): over xGMI on
+one node, over RDMA across nodes. Each pipeline boundary reserves three slots
+sized for the largest intermediate tensors on both stages; reducing
+`--max-num-batched-tokens` reduces this memory.
 
 ## Multi-node deployment
 

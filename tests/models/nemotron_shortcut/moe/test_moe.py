@@ -200,6 +200,27 @@ def test_loads_nvfp4_expert_scales_without_folding_twice():
         )
 
 
+def test_padding_rows_get_no_experts():
+    """Rows the runner marks as CUDA graph or DP padding run no experts; the
+    other rows come out exactly as without the mask."""
+    config = make_config(
+        moe_router_bias_space="logit", moe_shared_expert_intermediate_size=None
+    )
+    with set_default_torch_dtype(torch.bfloat16):
+        moe = build(lambda: NemotronShortcutMoE(config))
+    routed = torch.randn(40, config.hidden_size, device="cuda", dtype=torch.bfloat16)
+    shared = torch.randn_like(routed)
+    unmasked = moe(routed, shared)
+    is_padding = torch.zeros(routed.size(0), dtype=torch.bool, device="cuda")
+    is_padding[29:] = True
+    is_padding[3] = True
+    with set_forward_context(None, get_current_vllm_config(), is_padding=is_padding):
+        masked = moe(routed, shared)
+    real = ~is_padding
+    assert torch.equal(masked[real], unmasked[real])
+    assert not torch.equal(masked[is_padding], unmasked[is_padding])
+
+
 @pytest.mark.parametrize("compiled", [False, True])
 def test_graph_replay_routes_the_new_inputs(compiled):
     """A replayed capture routes the new inputs, not the captured ones."""

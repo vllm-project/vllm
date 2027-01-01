@@ -1,48 +1,49 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""WeightCacheKey fingerprinting and socket protocol for the weight cache daemon.
+"""Socket protocol for the weight vault.
 
 The protocol uses pickle over a Unix domain socket and is only intended for
 communication between trusted local processes owned by the same user. The
-sockets live in a per-user private directory (mode 0700) and the daemon
-restricts the socket file permissions to the owner (0600). Both the daemon and
+sockets live in a per-user private directory (mode 0700) and the vault
+restricts the socket file permissions to the owner (0600). Both the vault and
 the engine verify that the directory and socket are owned by the current user
 and are not group/world accessible before trusting them, so a different local
 user cannot pre-plant a malicious socket at a predictable path.
 """
 
-import glob
 import json
 import os
 import socket
 import stat
 import struct
 import tempfile
-from dataclasses import dataclass, fields
-from typing import Any, NamedTuple
+from contextlib import suppress
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import torch
-from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
-import vllm.version
-from vllm.config import CacheConfig, KernelConfig, ModelConfig, VllmConfig
-from vllm.config.utils import normalize_value
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.platforms import current_platform
-from vllm.preload.ipc_backends.base import StorageRecord
-from vllm.preload.ipc_backends.serial_utils import _LEN_STRUCT, _recv_exact
-from vllm.preload.utils import format_socket_role_suffix
-from vllm.utils.hashing import safe_hash
-from vllm.utils.network_utils import split_host_port
+from vllm.preload.fingerprint import WeightCacheKey
+from vllm.preload.ipc_backends.base import StorageEntry, StorageRecord
+from vllm.preload.ipc_backends.serial_utils import (
+    _LEN_STRUCT,
+    SharedFileDescriptor,
+    _recv_exact,
+)
 
-SOCKET_NAME_TEMPLATE = "vllm_weight_cache_{gpu_uuid}{role}.sock"
+if TYPE_CHECKING:
+    from vllm.config import ModelConfig, VllmConfig
+
 SOCKET_DIR_TEMPLATE = "vllm_weight_cache_{uid}"
+VAULT_SOCKET_NAME = "vllm_weight_vault.sock"
 
 # Bound for one JSON message on the remote D2D control plane. A remote peer
 # is authenticated before any payload is decoded, so that plane must not be
 # pickle: recv_msg would deserialize attacker-controlled bytes before the
 # token is ever compared. JSON carries everything a cross-host seed needs:
-# warmup cache tables, the flat cache-key dataclass, storage manifests, and
+# warmup cache tables, the cache-key dataclass, storage manifests, and
 # an RDMA seed (a session string plus integer regions).
 MAX_JSON_MSG_SIZE = 1 << 26
 
@@ -89,12 +90,19 @@ def check_ipc_platform_support() -> None:
 
 
 def check_weight_cache_loader_support(
-    vllm_config: VllmConfig, model_config: ModelConfig, *, is_draft: bool
+    vllm_config: "VllmConfig", model_config: "ModelConfig", *, is_draft: bool
 ) -> None:
     """Reject deployments a weight cache loader cannot serve (platform, EPLB, role)."""
     check_ipc_platform_support()
     if vllm_config.parallel_config.enable_eplb:
         raise ValueError("The weight cache loader does not support EPLB.")
+    if (
+        vllm_config.engram_config is not None
+        and vllm_config.engram_config.peer_group_size > 0
+    ):
+        raise ValueError(
+            "The weight cache loader does not support Engram peer_group_size."
+        )
     spec = vllm_config.speculative_config
     inferred = spec is not None and model_config is spec.draft_model_config
     if inferred != is_draft:
@@ -148,23 +156,9 @@ def get_socket_dir(socket_dir: str | None = None) -> str:
     )
 
 
-def get_socket_path(
-    gpu_uuid: str,
-    socket_dir: str | None = None,
-    *,
-    is_draft: bool = False,
-) -> str:
-    """Socket path of a daemon group; `is_draft=False` is the target.
-
-    The GPU uuid is hashed to keep the name well under the AF_UNIX path
-    limit (~108 bytes) even with the draft role suffix.
-    """
-    gpu_id = safe_hash(gpu_uuid.encode()).hexdigest()
-    name = SOCKET_NAME_TEMPLATE.format(
-        gpu_uuid=gpu_id,
-        role=format_socket_role_suffix(is_draft),
-    )
-    return os.path.join(get_socket_dir(socket_dir), name)
+def get_vault_socket_path(socket_dir: str | None = None) -> str:
+    """Return the Unix socket path for the local WeightVault."""
+    return os.path.join(get_socket_dir(socket_dir), VAULT_SOCKET_NAME)
 
 
 def ensure_private_socket_dir(directory: str, strict_perms: bool = True) -> None:
@@ -244,216 +238,6 @@ def verify_peer_is_owner(conn: socket.socket) -> None:
         raise PermissionError(f"Rejecting weight cache connection from uid {peer_uid}")
 
 
-def _hash_quant_config(quant_config: Any, runtime_quant_config: Any = None) -> str:
-    if hasattr(quant_config, "to_dict"):
-        quant_config = quant_config.to_dict()
-    payload = json.dumps(
-        {
-            "checkpoint": quant_config,
-            "runtime": normalize_value(runtime_quant_config),
-        },
-        sort_keys=True,
-        default=str,
-    )
-    return safe_hash(payload.encode(), usedforsecurity=False).hexdigest()
-
-
-def hash_rope_parameters(model_config: ModelConfig) -> str:
-    """Fingerprint the text RoPE parameters used to construct cached buffers."""
-
-    def normalize_numbers(value: Any) -> Any:
-        if isinstance(value, dict):
-            return {key: normalize_numbers(item) for key, item in value.items()}
-        if isinstance(value, (list, tuple)):
-            return [normalize_numbers(item) for item in value]
-        # JSON distinguishes 10000 from 10000.0, but RoPE does not.
-        return int(value) if isinstance(value, float) and value.is_integer() else value
-
-    text_config = model_config.hf_text_config
-    parameters = {
-        "rope_parameters": getattr(text_config, "rope_parameters", None),
-        "max_position_embeddings": getattr(
-            text_config, "max_position_embeddings", None
-        ),
-    }
-    payload = json.dumps(normalize_numbers(parameters), sort_keys=True)
-    return safe_hash(payload.encode(), usedforsecurity=False).hexdigest()
-
-
-def _safetensors_header(path: str) -> bytes:
-    """Return the raw safetensors header (length prefix + JSON) of a file.
-
-    The header carries tensor names, dtypes, shapes and byte offsets, so it is
-    a content fingerprint of the shard without reading any weight bytes.
-    """
-    with open(path, "rb") as f:
-        size_bytes = f.read(8)
-        (header_len,) = struct.unpack("<Q", size_bytes)
-        return size_bytes + f.read(header_len)
-
-
-def hash_checkpoint(model: str) -> str | None:
-    """Fingerprint checkpoint content from local safetensors metadata.
-
-    Hashes each shard's safetensors header so a daemon and an engine pointing
-    at identical weights in different directories produce the same key. Returns
-    None when local safetensors files can't be located (e.g. an undownloaded
-    Hugging Face repo id), leaving the caller to fall back to the model path.
-    """
-    if not os.path.isdir(model):
-        return None
-    files = glob.glob(os.path.join(model, "*.safetensors"))
-    if os.path.isfile(os.path.join(model, SAFE_WEIGHTS_INDEX_NAME)):
-        from vllm.model_executor.model_loader.weight_utils import (
-            filter_duplicate_safetensors_files,
-        )
-
-        files = filter_duplicate_safetensors_files(
-            files, model, SAFE_WEIGHTS_INDEX_NAME
-        )
-    if not files:
-        return None
-    hasher = safe_hash(b"", usedforsecurity=False)
-    for path in sorted(files, key=os.path.basename):
-        hasher.update(os.path.basename(path).encode())
-        hasher.update(_safetensors_header(path))
-    return hasher.hexdigest()
-
-
-@dataclass(frozen=True, slots=True)
-class WeightCacheKey:
-    """Fingerprint of the cached weights.
-
-    Any mismatch between the daemon's and the engine's fingerprint means the
-    cached weights cannot be reused and the engine must load from disk.
-    """
-
-    checkpoint: str
-    model_arch: str
-    tp_size: int
-    tp_rank: int
-    dtype: str
-    quantization: str | None
-    quant_config_hash: str
-    rope_parameters_hash: str
-    kv_cache_dtype: str
-    kv_cache_dtype_skip_layers: tuple[str, ...]
-    revision: str | None
-    vllm_version: str
-    pp_size: int = 1
-    pp_rank: int = 0
-    is_draft: bool = False
-    """Daemon group the weights come from; False is the target model."""
-    dp_size: int = 1
-    dp_rank: int = 0
-    enable_expert_parallel: bool = False
-    expert_placement_strategy: str = "linear"
-    moe_backend: str = "auto"
-    """Kernel backends pick the processed weight layout (e.g. shuffled or
-    repacked), so weights processed for one backend are wrong for another."""
-    linear_backend: str = "auto"
-    linear_backend_per_quant: tuple[tuple[str, str], ...] = ()
-    sliding_window_cache_dtype: str | None = None
-    language_model_only: bool = False
-    mm_encoder_only: bool = False
-    mm_disabled_modalities: tuple[str, ...] = ()
-    """With the two flags above, decides which components (e.g. the vision
-    tower) are built; skipped ones are absent from the daemon's export."""
-    engram_cpu_offload: bool = False
-    engram_dp_shared_memory: bool = False
-    engram_embedding_across_dp: bool = False
-    indexer_kv_dtype: str = "auto"
-
-    @classmethod
-    def from_model_config(
-        cls,
-        model_config: ModelConfig,
-        tp_size: int,
-        tp_rank: int,
-        *,
-        cache_config: CacheConfig,
-        pp_size: int = 1,
-        pp_rank: int = 0,
-        is_draft: bool = False,
-        dp_size: int = 1,
-        dp_rank: int = 0,
-        enable_expert_parallel: bool = False,
-        expert_placement_strategy: str = "linear",
-        kernel_config: KernelConfig | None = None,
-        engram_cpu_offload: bool = False,
-        engram_dp_shared_memory: bool = False,
-        engram_embedding_across_dp: bool = False,
-        indexer_kv_dtype: str = "auto",
-    ) -> "WeightCacheKey":
-        """Build the fingerprint for a model configuration.
-
-        Must be called before weight loading: process_weights_after_loading
-        may mutate hf_config.quantization_config, which would change the hash
-        between the daemon and the engine.
-
-        The checkpoint is identified by a hash of its safetensors metadata when
-        the weights are available locally, so a daemon and engine referencing
-        identical weights in different directories still match; otherwise it
-        falls back to the model path.
-        """
-        hf_config = model_config.hf_config
-        arch = ",".join(getattr(hf_config, "architectures", None) or [])
-        quant_config = getattr(hf_config, "quantization_config", None)
-        checkpoint = hash_checkpoint(model_config.model) or model_config.model
-        kernel_config = kernel_config or KernelConfig()
-        linear_backend_per_quant = tuple(
-            sorted((kernel_config.linear_backend_per_quant or {}).items())
-        )
-        mm_config = model_config.multimodal_config
-        mm_limits = mm_config.limit_per_prompt if mm_config else {}
-        return cls(
-            checkpoint=checkpoint,
-            model_arch=arch,
-            tp_size=tp_size,
-            tp_rank=tp_rank,
-            pp_size=pp_size,
-            pp_rank=pp_rank,
-            dtype=str(model_config.dtype),
-            quantization=model_config.quantization,
-            quant_config_hash=_hash_quant_config(
-                quant_config=quant_config,
-                runtime_quant_config=model_config.quantization_config,
-            ),
-            rope_parameters_hash=hash_rope_parameters(model_config),
-            kv_cache_dtype=cache_config.cache_dtype,
-            kv_cache_dtype_skip_layers=tuple(
-                sorted(set(cache_config.kv_cache_dtype_skip_layers))
-            ),
-            sliding_window_cache_dtype=cache_config.sliding_window_cache_dtype,
-            revision=model_config.revision,
-            vllm_version=vllm.version.__version__,
-            is_draft=is_draft,
-            dp_size=dp_size,
-            dp_rank=dp_rank,
-            enable_expert_parallel=enable_expert_parallel,
-            expert_placement_strategy=expert_placement_strategy,
-            moe_backend=kernel_config.moe_backend,
-            linear_backend=kernel_config.linear_backend,
-            linear_backend_per_quant=linear_backend_per_quant,
-            language_model_only=bool(mm_config and mm_config.language_model_only),
-            mm_encoder_only=bool(mm_config and mm_config.mm_encoder_only),
-            mm_disabled_modalities=tuple(
-                sorted(m for m, opts in mm_limits.items() if opts.count == 0)
-            ),
-            engram_cpu_offload=engram_cpu_offload,
-            engram_dp_shared_memory=engram_dp_shared_memory,
-            engram_embedding_across_dp=engram_embedding_across_dp,
-            indexer_kv_dtype=indexer_kv_dtype,
-        )
-
-    def mismatched_fields(self, other: "WeightCacheKey") -> list[str]:
-        return [
-            f.name
-            for f in fields(self)
-            if getattr(self, f.name) != getattr(other, f.name)
-        ]
-
-
 class WeightCacheState(NamedTuple):
     """Consumer-side DTO decoded from a daemon's get_state response."""
 
@@ -467,11 +251,35 @@ class WeightCacheState(NamedTuple):
     """Python-side flags set by load_weights, e.g. EAGLE ownership flags."""
 
 
-def parse_seed_address(address: str) -> str | tuple[str, int]:
-    """Split a seed address into a Unix socket path or a `(host, port)`."""
-    if "/" in address or ":" not in address:
-        return os.path.expanduser(address)
-    return split_host_port(address)
+VaultSlot = tuple[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class VaultEntry:
+    cache_key: WeightCacheKey
+    manifest: dict[str, Any]
+    storages: list[StorageEntry]
+    aliases: dict[str, str]
+    attrs: dict[str, bool]
+    memory_bytes: int
+
+    def close(self) -> None:
+        for storage in self.storages:
+            if isinstance(fd := getattr(storage, "fd", None), SharedFileDescriptor):
+                with suppress(OSError):
+                    fd.close()
+
+
+@dataclass(frozen=True, slots=True)
+class VaultRequest:
+    op: Literal["put", "get", "memory"]
+    slot: VaultSlot
+    entry: VaultEntry | None = None
+    cache_key: WeightCacheKey | None = None
+    evict_on_mismatch: bool = False
+
+
+VaultResponse = VaultEntry | WeightCacheKey | int | None | Exception
 
 
 def send_json(sock: socket.socket, obj: Any) -> None:

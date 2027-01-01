@@ -51,55 +51,6 @@ from vllm.v1.worker.workspace import current_workspace_manager
 _GFX950_KPOOL_AITER_MAX_POOLS = 256 * 1024  # (1M ctx)
 _GFX950_KPOOL_AITER_MIN_POOLS = 16 * 1024
 
-# kpool write helper: form pools from the current token batch and compress them
-# into the index K cache via the fused Triton kernel.
-
-
-def _kpool_compress_insert(
-    k: torch.Tensor,
-    gate_score: torch.Tensor,
-    ape: torch.Tensor,
-    kv_cache: torch.Tensor,
-    slot_mapping: torch.Tensor,
-    kpool: int,
-    head_dim: int,
-    round_scale: bool,
-) -> None:
-    """Pool `kpool` consecutive tokens into one fp8 K and write at pool slots.
-
-    `slot_mapping` is pool-granular (compress_ratio == kpool on the spec):
-    only the *last* token of each complete pool carries a valid (>=0) slot;
-    intra-pool tokens are -1. Every position is treated as a pool-completion
-    candidate and non-completions are masked off inside the kernel. Compacting
-    the valid rows first costs two device syncs on the eager prefill path and
-    buys nothing numerically. Assumes pool-aligned chunk starts.
-    """
-    n = slot_mapping.shape[0]
-    # No pool can complete in a batch smaller than one pool; also keeps the
-    # clamped gather indices below in bounds.
-    if n < kpool:
-        return
-    pos = torch.arange(n, device=k.device)
-    valid = slot_mapping >= 0
-    # Drop pools whose start falls before the batch (leading padding); their
-    # gate/k data is undefined anyway.
-    write_mask = valid & (pos >= kpool - 1)
-    offs = torch.arange(kpool, device=k.device)
-    idx = (pos - (kpool - 1)).clamp_min(0)[:, None] + offs[None, :]
-    kpool_ops.kpool_compress_and_write_cache(
-        kv_cache,
-        k[idx],  # [n, kpool, head_dim]
-        gate_score[idx],
-        ape,
-        slot_mapping.to(torch.int64),
-        pool_size=kpool,
-        head_dim=head_dim,
-        write_mask=write_mask,
-        round_scale=round_scale,
-        write_cache=True,
-        return_compressed=False,
-    )
-
 
 def _kpool_decode_topk_backend(
     configured: str,
@@ -248,35 +199,32 @@ def sparse_attn_indexer_kpool(
             # compress_ratio == index_kpool makes slot_mapping pool-granular.
             n_prefill = num_tokens - num_decode_tokens
             if n_prefill > 0:
-                # decode tokens are batched first; prefill tokens follow.
-                prefill_slice = slice(num_decode_tokens, num_tokens)
-                _kpool_compress_insert(
-                    k[prefill_slice],
-                    gate_score[prefill_slice],
-                    compress_ape,
+                assert tail_kv_cache is not None and tail_prefix is not None
+                tail_meta = attn_metadata[_resolve_layer_name(tail_prefix)]
+                assert isinstance(tail_meta, DeepseekV32IndexerMetadata)
+                prefill = slice(num_decode_tokens, num_tokens)
+                tail_slots = tail_meta.slot_mapping[prefill]
+                kpool_ops.kpool_compress_and_write_cache(
                     kv_cache,
-                    slot_mapping[prefill_slice],
+                    k[prefill],
+                    gate_score[prefill],
+                    compress_ape,
+                    slot_mapping[prefill],
                     index_kpool,
                     head_dim,
-                    round_scale=(scale_fmt is not None),
+                    tail_kv_cache=tail_kv_cache,
+                    tail_slot_mapping=tail_slots,
+                    round_scale=scale_fmt is not None,
                 )
-                # Persist each request's incomplete prefill pool so decode can
-                # finish it, including after PD transfer. Tail slots use
-                # ``pos % kpool`` within the request's tail block. Processing
-                # only the batch's trailing tokens would miss all but the last
-                # request in a multi-request prefill.
-                if tail_kv_cache is not None and tail_prefix is not None:
-                    tail_meta = attn_metadata.get(_resolve_layer_name(tail_prefix))
-                    if tail_meta is not None:
-                        assert isinstance(tail_meta, DeepseekV32IndexerMetadata)
-                        kpool_ops.kpool_seed_tail_cache(
-                            tail_kv_cache,
-                            k[prefill_slice],
-                            gate_score[prefill_slice],
-                            tail_meta.slot_mapping[prefill_slice],
-                            index_kpool,
-                            head_dim,
-                        )
+                # Consume the previous chunk's tail before overwriting its ring.
+                kpool_ops.kpool_seed_tail_cache(
+                    tail_kv_cache,
+                    k[prefill],
+                    gate_score[prefill],
+                    tail_slots,
+                    index_kpool,
+                    head_dim,
+                )
         else:
             # standard: per-token fp8 quant + scatter (all tokens).
             assert scale_fmt is not None
@@ -462,6 +410,8 @@ def sparse_attn_indexer_kpool(
                     topk_indices_buffer[
                         chunk.token_start : chunk.token_end, : expanded.shape[-1]
                     ] = expanded
+            # Free this chunk's logits before the next chunk allocates its own.
+            del logits
 
     if has_decode:
         decode_metadata = attn_metadata_narrowed.decode
@@ -770,19 +720,19 @@ class SparseAttnIndexerKpool(CustomOp):
         model_config = cfg.model_config if cfg is not None else None
         hf_config = model_config.hf_text_config if model_config is not None else None
         index_kpool = getattr(hf_config, "index_kpool", None) or 1
-        if index_kpool > 1:
+        if index_kpool > 1 and tail_cache is not None:
             kpool_ops.kpool_compress_dispatch.register_warmup(
+                tail_cache=tail_cache,
                 k_cache=k_cache,
                 pool_size=index_kpool,
                 head_dim=head_dim,
                 round_scale=scale_fmt is not None,
             )
-            if tail_cache is not None:
-                kpool_ops.kpool_tail_seed_dispatch.register_warmup(
-                    tail_cache=tail_cache,
-                    kpool=index_kpool,
-                    head_dim=head_dim,
-                )
+            kpool_ops.kpool_tail_seed_dispatch.register_warmup(
+                tail_cache=tail_cache,
+                kpool=index_kpool,
+                head_dim=head_dim,
+            )
 
     def forward_hip(
         self,

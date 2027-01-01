@@ -5,9 +5,12 @@ vllm/v1/attention/ops/rocm_octave.py."""
 
 import math
 import struct
+import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+import regex as re
 import torch
 
 from tests.v1.attention.utils import dense_kv_cache_views
@@ -162,40 +165,62 @@ def _kernel_scratch(elf: bytes, target: str, keep: str) -> dict[str, int]:
     return out
 
 
+def _offload_bundles(data: bytes) -> Iterator[tuple[str, bytes]]:
+    """(target, code object) of each clang offload bundle in `data`. A bundle
+    compressed by --offload-compress is one zstd frame after a header: "CCOB",
+    version, method (1: zstd), total size (4 bytes in v2, 8 in v3), uncompressed
+    size and hash."""
+    magic = re.compile(rb"__CLANG_OFFLOAD_BUNDLE__|CCOB")
+    pos = 0
+    while m := magic.search(data, pos):
+        pos = m.start()
+        if m[0] == b"CCOB":
+            version, method = struct.unpack_from("<HH", data, pos + 4)
+            if version not in (2, 3) or method != 1:
+                pos += 1
+                continue
+            if sys.version_info < (3, 14):
+                pytest.skip("compressed offload bundles need compression.zstd")
+            from compression import zstd
+
+            size_fmt, header = ("<I", 24) if version == 2 else ("<Q", 32)
+            (total,) = struct.unpack_from(size_fmt, data, pos + 8)
+            yield from _offload_bundles(
+                zstd.decompress(data[pos + header : pos + total])
+            )
+            pos += total
+            continue
+        num = struct.unpack_from("<Q", data, pos + len(m[0]))[0]
+        p = pos + len(m[0]) + 8
+        for _ in range(num if num < 64 else 0):
+            off, size, id_len = struct.unpack_from("<QQQ", data, p)
+            target = data[p + 24 : p + 24 + id_len].decode()
+            yield target, data[pos + off : pos + off + size]
+            p += 24 + id_len
+        pos += 1
+
+
 def test_kernels_have_no_scratch():
     """A spill to scratch has produced NaN output on gfx11, and it only shows
     up per target and compiler, so check the Octave kernels of every built
     target that ROCM_OCTAVE runs on. Other targets of a multi-arch build carry
     them unused."""
-    import vllm._C_stable_libtorch
+    import vllm._C
 
-    data = Path(vllm._C_stable_libtorch.__file__).read_bytes()
-    magic = b"__CLANG_OFFLOAD_BUNDLE__"
+    data = Path(vllm._C.__file__).read_bytes()
     scratch: dict[str, int] = {}
-    pos = data.find(magic)
-    while pos >= 0:
-        num = struct.unpack_from("<Q", data, pos + len(magic))[0]
-        p = pos + len(magic) + 8
-        for _ in range(num if num < 64 else 0):
-            off, size, id_len = struct.unpack_from("<QQQ", data, p)
-            target = data[p + 24 : p + 24 + id_len].decode()
-            p += 24 + id_len
-            if not target.startswith("hip"):
-                continue
-            arch = target.split("--")[-1].split(":")[0]
-            if arch.startswith("gfx11") or arch == "gfx942":
-                keep = "octave"
-            elif arch.startswith("gfx12"):
-                keep = "octave_rdna4"
-            else:
-                continue
-            elf = data[pos + off : pos + off + size]
-            scratch.update(_kernel_scratch(elf, target, keep))
-        pos = data.find(magic, pos + 1)
-    assert scratch, (
-        "no Octave kernels found in vllm/_C_stable_libtorch; compressed "
-        "offload bundles (--offload-compress) are not supported by this check"
-    )
+    for target, elf in _offload_bundles(data):
+        if not target.startswith("hip"):
+            continue
+        arch = target.split("--")[-1].split(":")[0]
+        if arch.startswith("gfx11") or arch == "gfx942":
+            keep = "octave"
+        elif arch.startswith("gfx12"):
+            keep = "octave_rdna4"
+        else:
+            continue
+        scratch.update(_kernel_scratch(elf, target, keep))
+    assert scratch, "no Octave kernels found in vllm/_C"
     spills = {k: v for k, v in scratch.items() if v}
     assert not spills, f"Octave kernels with scratch (bytes/lane): {spills}"
 

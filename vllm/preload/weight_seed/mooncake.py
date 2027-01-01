@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The Mooncake weight mover: pull storages through the TransferEngine."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
 import torch
@@ -31,6 +31,7 @@ class MooncakeMover(WeightMover):
     """Pull storages through the Mooncake TransferEngine."""
 
     name = MOONCAKE_BACKEND
+    supports_async = True
 
     def __init__(self, protocol: str = "rdma"):
         self.protocol = protocol
@@ -79,6 +80,9 @@ class MooncakeMover(WeightMover):
             "regions": regions,
         }
 
+    def slice_seed(self, seed: Mapping, indices: Sequence[int]) -> dict:
+        return {**seed, "regions": [seed["regions"][i] for i in indices]}
+
     def copy_into(
         self,
         storages: list[Mapping],
@@ -91,32 +95,44 @@ class MooncakeMover(WeightMover):
         regions = seed.get("regions")
         if not isinstance(regions, list) or len(regions) != len(storages):
             raise RuntimeError("Source daemon published no region per storage")
-        transfers = [
-            (buffer.data_ptr(), remote_pointer, buffer.nbytes)
-            for buffer, (remote_pointer, _) in zip(buffers, regions)
-            if buffer.nbytes
-        ]
+        transfers: list[tuple[int, int, int]] = []
+        for buffer, (remote_pointer, remote_nbytes) in zip(
+            buffers, regions, strict=True
+        ):
+            if buffer.nbytes > remote_nbytes:
+                raise RuntimeError("Source Mooncake region is smaller than target")
+            if buffer.nbytes:
+                transfers.append((buffer.data_ptr(), remote_pointer, buffer.nbytes))
         if not transfers:
             return
         local_pointers, remote_pointers, lengths = (
             list(column) for column in zip(*transfers)
         )
         engine, _ = self._initialize_engine()
-        if engine.batch_register_memory(local_pointers, lengths) != 0:
-            raise RuntimeError("Mooncake failed to register mirror storages")
-
+        unregistered = False
         try:
+            if engine.batch_register_memory(local_pointers, lengths) != 0:
+                raise RuntimeError("Mooncake failed to register mirror storages")
             ret = engine.batch_transfer_sync_read(
                 session, local_pointers, remote_pointers, lengths
             )
             if ret != 0:
+                # Best-effort unregister on synchronous read failure so live
+                # in-place storages do not keep dangling NIC MRs across
+                # fallback disk reload or a later sleep(level=2) unmap.
+                try:
+                    unregistered = engine.batch_unregister_memory(local_pointers) == 0
+                except Exception:
+                    unregistered = False
                 raise RuntimeError(f"Mooncake weight-cache read failed: {ret}")
             ret = engine.batch_unregister_memory(local_pointers)
             if ret != 0:
                 raise RuntimeError(f"Mooncake mirror unregistration failed: {ret}")
-        except Exception:
-            # A failed call may leave tasks or registrations using the buffers.
-            _retained_copies.append((engine, buffers))
+            unregistered = True
+        except BaseException:
+            if not unregistered:
+                # A failed call may leave tasks or registrations using the buffers.
+                _retained_copies.append((engine, buffers))
             raise
 
     def release(self) -> None:

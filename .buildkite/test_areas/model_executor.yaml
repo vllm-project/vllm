@@ -72,6 +72,7 @@ steps:
   - vllm/models/nemotron_h/
   - vllm/models/ergo/amd/
   - tests/model_executor
+  - tests/config_utils.py
   - tests/single_rank_group.py
   - tests/model_executor/test_jit_warmup.py
   - tests/model_executor/test_jit_warmup_cutedsl_launcher.py
@@ -83,7 +84,16 @@ steps:
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - export PYTHONFAULTHANDLER=1
-  - pytest -v -s tests/model_executor -m '(not slow_test) and (not distributed)' --timeout=900 --timeout-method=thread -o faulthandler_timeout=600
+  - >-
+    pytest -v -s
+    tests/model_executor
+    -m '(not slow_test) and (not distributed)'
+    --ignore=tests/model_executor/model_loader/test_direct_reload.py
+    --ignore=tests/model_executor/model_loader/test_load_plan.py
+    --ignore=tests/model_executor/model_loader/test_expert_substitution.py
+    --ignore=tests/model_executor/model_loader/test_reload_refit.py
+    --ignore=tests/model_executor/model_loader/test_weight_checksum.py
+    --timeout=900 --timeout-method=thread -o faulthandler_timeout=600
   - pytest -v -s tests/entrypoints/e2e/openai/completion/test_tensorizer_entrypoint.py --timeout=900 --timeout-method=thread
   dind: false
   depends_on:
@@ -111,6 +121,7 @@ steps:
   - vllm/model_executor/parameter.py
   - vllm/v1/worker/extensible_kv_cache.py
   - vllm/v1/worker/gpu_worker.py
+  - vllm/v1/worker/weight_checker.py
   - tests/conftest.py
   - tests/utils.py
   - tests/model_executor/model_loader/test_direct_reload.py
@@ -131,6 +142,41 @@ steps:
   - >-
     pytest -v -s tests/model_executor/model_loader/test_reload_refit.py
     -m "not distributed and not slow_test" --timeout=900 --timeout-method=thread
+  mirror:
+    amd:
+      label: ":amd: (MI355) Model Loading and Weight Reload"
+      dind: false
+      device: mi355_1
+      automatic_shard: true
+      timeout_in_minutes: 60
+      depends_on:
+      - image-build-amd
+      source_file_dependencies:
+      - vllm/config/
+      - vllm/device_allocator/
+      - vllm/model_executor/layers/fused_moe/
+      - vllm/model_executor/layers/quantization/
+      - vllm/model_executor/models/gpt_oss.py
+      - vllm/model_executor/models/qwen3_moe.py
+      - vllm/model_executor/models/utils.py
+      - vllm/model_executor/models/expert_substitution.py
+      - vllm/model_executor/model_loader/
+      - vllm/distributed/device_communicators/
+      - vllm/distributed/weight_transfer/
+      - vllm/model_executor/utils.py
+      - vllm/model_executor/parameter.py
+      - vllm/v1/worker/extensible_kv_cache.py
+      - vllm/v1/worker/gpu_worker.py
+      - vllm/v1/worker/weight_checker.py
+      - tests/conftest.py
+      - tests/utils.py
+      - tests/model_executor/model_loader/test_direct_reload.py
+      - tests/model_executor/model_loader/test_load_plan.py
+      - tests/model_executor/model_loader/test_expert_substitution.py
+      - tests/model_executor/model_loader/test_reload_refit.py
+      - tests/model_executor/model_loader/test_weight_checksum.py
+      - vllm/_aiter_ops.py
+      - vllm/platforms/rocm.py
 
 - label: ":nvidia: (B200) [Nightly] Weight Reload Refit Extra Cases"
   device: b200-k8s
@@ -165,6 +211,7 @@ steps:
   - vllm/v1/attention/backends/flashinfer.py
   - vllm/v1/worker/extensible_kv_cache.py
   - vllm/v1/worker/gpu_worker.py
+  - vllm/v1/worker/weight_checker.py
   - tests/model_executor/model_loader/test_reload_refit.py
   working_dir: "/vllm-workspace/"
   commands:
@@ -173,6 +220,15 @@ steps:
   - >-
     pytest -v -s tests/model_executor/model_loader/test_reload_refit.py
     -m "slow_test and not distributed" --timeout=900 --timeout-method=thread
+  mirror:
+    amd:
+      label: ":amd: (MI355) [Nightly] Weight Reload Refit Extra Cases"
+      dind: false
+      device: mi355_1
+      automatic_shard: true
+      timeout_in_minutes: 45
+      depends_on:
+      - image-build-amd
 
 - label: ":nvidia: (2xB200) [Nightly] Weight Reload Refit"
   device: b200-k8s
@@ -187,5 +243,18 @@ steps:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - export PYTHONFAULTHANDLER=1
   - >-
+    pytest -v -s
+    tests/model_executor/model_loader/test_weight_checksum.py::test_digests_multi_device_and_non_default_device
+  - >-
     pytest -v -s tests/model_executor/model_loader/test_reload_refit.py
     -m distributed --timeout=1500 --timeout-method=thread
+  mirror:
+    amd:
+      label: ":amd: (MI355) [Nightly] Weight Reload Refit"
+      dind: false
+      device: mi355_2
+      num_devices: 2
+      automatic_shard: true
+      timeout_in_minutes: 60
+      depends_on:
+      - image-build-amd

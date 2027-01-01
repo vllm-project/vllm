@@ -29,6 +29,8 @@ class TorchNvFp4LinearKernel(NvFp4LinearKernel):
     including NVGEMM on supported Blackwell systems.
     """
 
+    backend = "torch"
+
     def input_quant_key(self) -> QuantKey:
         return kNvfp4Dynamic
 
