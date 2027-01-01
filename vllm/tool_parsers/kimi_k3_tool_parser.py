@@ -562,12 +562,15 @@ class KimiK3ToolParser(ToolParser):
         delta_token_ids: Sequence[int],
         request: ChatCompletionRequest,
     ) -> DeltaMessage | None:
-        content = self._extract_response_content(current_text)
-        m_tools = self._tools_open_re.search(current_text)
-        if m_tools is None:
-            return DeltaMessage(content=content) if content else None
+        # The first complete tools opener fixes the response boundary.
+        content = None
+        if self._stream_tool_idx == 0:
+            content = self._extract_response_content(current_text)
+            m_tools = self._tools_open_re.search(current_text)
+            if m_tools is None:
+                return DeltaMessage(content=content) if content else None
+            self._stream_tool_idx = m_tools.end()
 
-        self._stream_tool_idx = max(self._stream_tool_idx, m_tools.end())
         deltas = self._stream_tool_calls(current_text)
         if not deltas:
             return DeltaMessage(content=content) if content else None
