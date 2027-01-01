@@ -1455,9 +1455,9 @@ class TieringOffloadingManager(OffloadingManager):
         num_promotions: int,
         residents: Collection[OffloadKey] = (),
     ) -> int:
-        """Bound the evictable residents that pending plans will pin. Count
-        distinct evictable keys only if plan lengths alone cannot prove that
-        all promotions fit. is_pending_alloc excludes cancelled and failed jobs."""
+        """Bound the evictable chunks that `residents` and pending plans will
+        pin. Count distinct evictable keys only if plan lengths alone cannot
+        prove that a batch of `num_promotions` fits."""
         plans: list[Collection[OffloadKey]] = [residents]
         for state in self._pending_promotion_plans():
             plans.append(state.plan_sources)
@@ -2132,9 +2132,8 @@ class TieringOffloadingManager(OffloadingManager):
 
         rejected: list[OffloadKey] = []
         # A key the primary tier cannot fit is rejected.
-        num_pending_residents = (
-            self._pending_resident_bound(len(to_promote)) if to_promote else 0
-        )
+        if to_promote:
+            num_pending_residents = self._pending_resident_bound(len(to_promote))
         for source_tier, key in to_promote:
             if self._initiate_promotion(
                 source_tier,
