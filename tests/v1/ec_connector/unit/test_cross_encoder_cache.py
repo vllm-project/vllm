@@ -1517,6 +1517,28 @@ def test_producer_submission_failure_retries_once(thread_start_failure):
     assert not manager.pending
 
 
+@pytest.mark.parametrize("then", ["encoded", "cancelled"])
+def test_reserved_push_waiting_for_its_image_is_not_pending(then):
+    """A paused engine never encodes the image, so the push must let it go idle."""
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.producer import (
+        ProducerPushManager,
+    )
+
+    manager = ProducerPushManager()
+    record, _ = manager.reserve(
+        ECMooncakePushSpec("a", 16, (2, 2), "float32", "tcp://pd", "T", "R"), Future
+    )
+    assert manager.pending
+    record.reservation_future.set_result([])
+    assert not manager.pending
+
+    if then == "encoded":
+        manager.bind_source("a", torch.ones(2, 2), None)
+    else:
+        manager.cancel_requests({"R"})
+    assert manager.pending
+
+
 def test_producer_pool_orders_each_copy_stream_after_initial_allocation(monkeypatch):
     """CPU tensors emulate CUDA storage; assert ordering before real copies."""
     from contextlib import contextmanager

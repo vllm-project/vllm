@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""WeightCacheKey fingerprinting and socket protocol for the weight vault.
+"""Socket protocol for the weight vault.
 
 The protocol uses pickle over a Unix domain socket and is only intended for
 communication between trusted local processes owned by the same user. The
@@ -11,33 +11,30 @@ and are not group/world accessible before trusting them, so a different local
 user cannot pre-plant a malicious socket at a predictable path.
 """
 
-import glob
 import json
 import os
 import socket
 import stat
 import struct
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from dataclasses import dataclass, fields
-from typing import Any, Literal, NamedTuple
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import torch
-from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
-import vllm.version
-from vllm.config import CacheConfig, KernelConfig, ModelConfig, VllmConfig
-from vllm.config.utils import normalize_value
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.platforms import current_platform
+from vllm.preload.fingerprint import WeightCacheKey
 from vllm.preload.ipc_backends.base import StorageEntry, StorageRecord
 from vllm.preload.ipc_backends.serial_utils import (
     _LEN_STRUCT,
     SharedFileDescriptor,
     _recv_exact,
 )
-from vllm.utils.hashing import safe_hash
+
+if TYPE_CHECKING:
+    from vllm.config import ModelConfig, VllmConfig
 
 SOCKET_DIR_TEMPLATE = "vllm_weight_cache_{uid}"
 VAULT_SOCKET_NAME = "vllm_weight_vault.sock"
@@ -46,7 +43,7 @@ VAULT_SOCKET_NAME = "vllm_weight_vault.sock"
 # is authenticated before any payload is decoded, so that plane must not be
 # pickle: recv_msg would deserialize attacker-controlled bytes before the
 # token is ever compared. JSON carries everything a cross-host seed needs:
-# warmup cache tables, the flat cache-key dataclass, storage manifests, and
+# warmup cache tables, the cache-key dataclass, storage manifests, and
 # an RDMA seed (a session string plus integer regions).
 MAX_JSON_MSG_SIZE = 1 << 26
 
@@ -93,7 +90,7 @@ def check_ipc_platform_support() -> None:
 
 
 def check_weight_cache_loader_support(
-    vllm_config: VllmConfig, model_config: ModelConfig, *, is_draft: bool
+    vllm_config: "VllmConfig", model_config: "ModelConfig", *, is_draft: bool
 ) -> None:
     """Reject deployments a weight cache loader cannot serve (platform, EPLB, role)."""
     check_ipc_platform_support()
@@ -239,263 +236,6 @@ def verify_peer_is_owner(conn: socket.socket) -> None:
     uid = _current_uid()
     if uid != -1 and peer_uid != uid:
         raise PermissionError(f"Rejecting weight cache connection from uid {peer_uid}")
-
-
-def _hash_quant_config(quant_config: Any, runtime_quant_config: Any = None) -> str:
-    if hasattr(quant_config, "to_dict"):
-        quant_config = quant_config.to_dict()
-    payload = json.dumps(
-        {
-            "checkpoint": quant_config,
-            "runtime": normalize_value(runtime_quant_config),
-        },
-        sort_keys=True,
-        default=str,
-    )
-    return safe_hash(payload.encode(), usedforsecurity=False).hexdigest()
-
-
-def hash_rope_parameters(model_config: ModelConfig) -> str:
-    """Fingerprint the text RoPE parameters used to construct cached buffers."""
-
-    def normalize_numbers(value: Any) -> Any:
-        if isinstance(value, dict):
-            return {key: normalize_numbers(item) for key, item in value.items()}
-        if isinstance(value, (list, tuple)):
-            return [normalize_numbers(item) for item in value]
-        # JSON distinguishes 10000 from 10000.0, but RoPE does not.
-        return int(value) if isinstance(value, float) and value.is_integer() else value
-
-    text_config = model_config.hf_text_config
-    parameters = {
-        "rope_parameters": getattr(text_config, "rope_parameters", None),
-        "max_position_embeddings": getattr(
-            text_config, "max_position_embeddings", None
-        ),
-    }
-    payload = json.dumps(normalize_numbers(parameters), sort_keys=True)
-    return safe_hash(payload.encode(), usedforsecurity=False).hexdigest()
-
-
-_TENSOR_HEAD_BYTES = 1024
-# Bounded concurrency for the sampled reads. On NFS each pread costs one RPC
-# RTT, so sequential sampling of a K3-scale checkpoint (~70k tensors) would
-# take over a minute at 1 ms RTT; 32 in-flight reads keep that at a few
-# seconds without hammering the server.
-_FINGERPRINT_READ_WORKERS = 32
-
-
-def _mix_safetensors_fingerprint(
-    path: str, hasher: Any, pool: ThreadPoolExecutor
-) -> None:
-    """Mix one shard's layout and sampled weight bytes into `hasher`.
-
-    The header carries tensor names, dtypes, shapes and offsets but no weight
-    values, so hashing it alone gives a base model and its fine-tune the same
-    key (#59647). Sampling the head of every tensor's data region catches
-    value-only changes within that region at the cost of one small read per
-    tensor, and stays stable for byte-identical copies in different
-    directories. The reads go
-    through `pool` but are mixed in sorted-name order, so the digest is
-    identical to sequential sampling.
-    """
-    hasher.update(str(os.path.getsize(path)).encode())
-    with open(path, "rb") as f:
-        size_bytes = f.read(8)
-        (header_len,) = struct.unpack("<Q", size_bytes)
-        header = f.read(header_len)
-        hasher.update(size_bytes)
-        hasher.update(header)
-        try:
-            entries = json.loads(header)
-        except json.JSONDecodeError:
-            return
-        data_start = 8 + header_len
-        plan = []
-        for name in sorted(entries):
-            offsets = entries[name].get("data_offsets")
-            if not offsets:
-                continue
-            plan.append(
-                (
-                    data_start + offsets[0],
-                    min(_TENSOR_HEAD_BYTES, offsets[1] - offsets[0]),
-                )
-            )
-        fd = f.fileno()
-        samples = pool.map(lambda spec: os.pread(fd, spec[1], spec[0]), plan)
-        for sample in samples:
-            hasher.update(sample)
-
-
-def hash_checkpoint(model: str) -> str | None:
-    """Fingerprint checkpoint content from local safetensors files.
-
-    Hashes each shard's metadata plus sampled tensor bytes so a daemon and an
-    engine pointing at identical weights in different directories produce the
-    same key, while a difference within any tensor's sampled head produces a
-    different key.
-    Returns None when local safetensors files can't be located (e.g. an
-    undownloaded Hugging Face repo id), leaving the caller to fall back to the
-    model path.
-    """
-    if not os.path.isdir(model):
-        return None
-    files = glob.glob(os.path.join(model, "*.safetensors"))
-    if os.path.isfile(os.path.join(model, SAFE_WEIGHTS_INDEX_NAME)):
-        from vllm.model_executor.model_loader.weight_utils import (
-            filter_duplicate_safetensors_files,
-        )
-
-        files = filter_duplicate_safetensors_files(
-            files, model, SAFE_WEIGHTS_INDEX_NAME
-        )
-    if not files:
-        return None
-    hasher = safe_hash(b"", usedforsecurity=False)
-    with ThreadPoolExecutor(max_workers=_FINGERPRINT_READ_WORKERS) as pool:
-        for path in sorted(files, key=os.path.basename):
-            hasher.update(os.path.basename(path).encode())
-            _mix_safetensors_fingerprint(path, hasher, pool)
-    return hasher.hexdigest()
-
-
-@dataclass(frozen=True, slots=True)
-class WeightCacheKey:
-    """Fingerprint of the cached weights.
-
-    Any mismatch between the daemon's and the engine's fingerprint means the
-    cached weights cannot be reused and the engine must load from disk.
-    """
-
-    checkpoint: str
-    model_arch: str
-    tp_size: int
-    tp_rank: int
-    dtype: str
-    quantization: str | None
-    quant_config_hash: str
-    rope_parameters_hash: str
-    kv_cache_dtype: str
-    kv_cache_dtype_skip_layers: tuple[str, ...]
-    revision: str | None
-    vllm_version: str
-    pp_size: int = 1
-    pp_rank: int = 0
-    is_draft: bool = False
-    """Daemon group the weights come from; False is the target model."""
-    dp_size: int = 1
-    dp_rank: int = 0
-    enable_expert_parallel: bool = False
-    expert_placement_strategy: str = "linear"
-    moe_backend: str = "auto"
-    """Kernel backends pick the processed weight layout (e.g. shuffled or
-    repacked), so weights processed for one backend are wrong for another."""
-    linear_backend: str = "auto"
-    linear_backend_per_quant: tuple[tuple[str, str], ...] = ()
-    sliding_window_cache_dtype: str | None = None
-    language_model_only: bool = False
-    mm_encoder_only: bool = False
-    mm_disabled_modalities: tuple[str, ...] = ()
-    """With the two flags above, decides which components (e.g. the vision
-    tower) are built; skipped ones are absent from the daemon's export."""
-    engram_cpu_offload: bool = False
-    engram_dp_shared_memory: bool = False
-    engram_embedding_across_dp: bool = False
-    indexer_kv_dtype: str = "auto"
-    kv_cache_dtype_per_layer: tuple[tuple[int, str], ...] = ()
-
-    @classmethod
-    def from_model_config(
-        cls,
-        model_config: ModelConfig,
-        tp_size: int,
-        tp_rank: int,
-        *,
-        cache_config: CacheConfig,
-        pp_size: int = 1,
-        pp_rank: int = 0,
-        is_draft: bool = False,
-        dp_size: int = 1,
-        dp_rank: int = 0,
-        enable_expert_parallel: bool = False,
-        expert_placement_strategy: str = "linear",
-        kernel_config: KernelConfig | None = None,
-        engram_cpu_offload: bool = False,
-        engram_dp_shared_memory: bool = False,
-        engram_embedding_across_dp: bool = False,
-        indexer_kv_dtype: str = "auto",
-    ) -> "WeightCacheKey":
-        """Build the fingerprint for a model configuration.
-
-        Must be called before weight loading: process_weights_after_loading
-        may mutate hf_config.quantization_config, which would change the hash
-        between the daemon and the engine.
-
-        The checkpoint is identified by a hash of its safetensors files when
-        the weights are available locally, so a daemon and engine referencing
-        identical weights in different directories still match; otherwise it
-        falls back to the model path.
-        """
-        hf_config = model_config.hf_config
-        arch = ",".join(getattr(hf_config, "architectures", None) or [])
-        quant_config = getattr(hf_config, "quantization_config", None)
-        checkpoint = hash_checkpoint(model_config.model) or model_config.model
-        kernel_config = kernel_config or KernelConfig()
-        linear_backend_per_quant = tuple(
-            sorted((kernel_config.linear_backend_per_quant or {}).items())
-        )
-        mm_config = model_config.multimodal_config
-        mm_limits = mm_config.limit_per_prompt if mm_config else {}
-        return cls(
-            checkpoint=checkpoint,
-            model_arch=arch,
-            tp_size=tp_size,
-            tp_rank=tp_rank,
-            pp_size=pp_size,
-            pp_rank=pp_rank,
-            dtype=str(model_config.dtype),
-            quantization=model_config.quantization,
-            quant_config_hash=_hash_quant_config(
-                quant_config=quant_config,
-                runtime_quant_config=model_config.quantization_config,
-            ),
-            rope_parameters_hash=hash_rope_parameters(model_config),
-            kv_cache_dtype=cache_config.cache_dtype,
-            kv_cache_dtype_skip_layers=tuple(
-                sorted(set(cache_config.kv_cache_dtype_skip_layers))
-            ),
-            sliding_window_cache_dtype=cache_config.sliding_window_cache_dtype,
-            revision=model_config.revision,
-            vllm_version=vllm.version.__version__,
-            is_draft=is_draft,
-            dp_size=dp_size,
-            dp_rank=dp_rank,
-            enable_expert_parallel=enable_expert_parallel,
-            expert_placement_strategy=expert_placement_strategy,
-            moe_backend=kernel_config.moe_backend,
-            linear_backend=kernel_config.linear_backend,
-            linear_backend_per_quant=linear_backend_per_quant,
-            language_model_only=bool(mm_config and mm_config.language_model_only),
-            mm_encoder_only=bool(mm_config and mm_config.mm_encoder_only),
-            mm_disabled_modalities=tuple(
-                sorted(m for m, opts in mm_limits.items() if opts.count == 0)
-            ),
-            engram_cpu_offload=engram_cpu_offload,
-            engram_dp_shared_memory=engram_dp_shared_memory,
-            engram_embedding_across_dp=engram_embedding_across_dp,
-            indexer_kv_dtype=indexer_kv_dtype,
-            kv_cache_dtype_per_layer=tuple(
-                sorted(cache_config.resolved_kv_cache_dtype_per_layer.items())
-            ),
-        )
-
-    def mismatched_fields(self, other: "WeightCacheKey") -> list[str]:
-        return [
-            f.name
-            for f in fields(self)
-            if getattr(self, f.name) != getattr(other, f.name)
-        ]
 
 
 class WeightCacheState(NamedTuple):
