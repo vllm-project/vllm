@@ -165,6 +165,7 @@ impl UnifiedParser for CombinedParser {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::sync::Arc;
 
     use vllm_tokenizer::test_utils::{TestTokenizer, decode_chunks};
@@ -253,6 +254,7 @@ mod tests {
                     tool_strict_level: Default::default(),
                     parallel_tool_calls: true,
                     answer: None,
+                    commentary: None,
                 };
                 let tool = create_tool(ToolParserContext {
                     tools: &tools,
@@ -444,7 +446,7 @@ mod tests {
             output.events,
             vec![
                 UnifiedParserEvent::Reasoning(pieces[1].clone()),
-                UnifiedParserEvent::Text(pieces[3].clone()),
+                UnifiedParserEvent::text(pieces[3].clone()),
             ]
         );
     }
@@ -503,7 +505,7 @@ mod tests {
                     .into_iter()
                     .collect(),
                 }),
-                UnifiedParserEvent::Text(chunk(4, "answer")),
+                UnifiedParserEvent::text(chunk(4, "answer")),
             ]
         );
     }
@@ -575,7 +577,7 @@ mod tests {
                     name = name.or(call.name);
                     arguments.push_str(&call.arguments);
                 }
-                UnifiedParserEvent::Text(text) => panic!("unexpected text {text:?}"),
+                UnifiedParserEvent::Text { text, .. } => panic!("unexpected text {text:?}"),
             }
         }
         assert_eq!(reasoning, "reason");
@@ -590,10 +592,10 @@ mod tests {
 
         let error = parser.parse_into(DecodedText::unattributed("bad"), &mut output).unwrap_err();
 
-        assert!(matches!(error, crate::unified::UnifiedParserError::Tool(_)));
+        assert_matches!(error, crate::unified::UnifiedParserError::Tool(_));
         assert_eq!(
             output.events,
-            vec![UnifiedParserEvent::Text(DecodedText::unattributed(
+            vec![UnifiedParserEvent::text(DecodedText::unattributed(
                 "committed"
             ))]
         );
@@ -676,6 +678,7 @@ mod tests {
             tool_strict_level: Default::default(),
             parallel_tool_calls: true,
             answer: None,
+            commentary: None,
         };
         let reasoning = Qwen3ReasoningParser::create(ReasoningParserContext {
             tokenizer: Arc::new(tokenizer()),
@@ -715,6 +718,7 @@ mod tests {
             tool_strict_level: Default::default(),
             parallel_tool_calls: true,
             answer: None,
+            commentary: None,
         };
         let visible = Format::const_string("answer");
 
@@ -758,6 +762,7 @@ mod tests {
             tool_strict_level: Default::default(),
             parallel_tool_calls: true,
             answer: None,
+            commentary: None,
         };
         let visible = Format::const_string("visible");
 
@@ -796,6 +801,7 @@ mod tests {
             tool_strict_level: Default::default(),
             parallel_tool_calls: true,
             answer: None,
+            commentary: None,
         };
         let tokenizer = Arc::new(tokenizer());
         let reasoning = Qwen3ReasoningParser::create(ReasoningParserContext {
@@ -874,6 +880,7 @@ mod tests {
             tool_strict_level: Default::default(),
             parallel_tool_calls: true,
             answer,
+            commentary: None,
         }
     }
 
@@ -968,11 +975,9 @@ mod tests {
             ToolChoice::function("get_weather"),
         ] {
             let ctx = grammar_ctx(&tools, &tool_choice, Some(&answer));
-            assert!(
-                matches!(
-                    parser.build_output_grammar(&ctx),
-                    Err(OutputGrammarError::UnsupportedRequest(_))
-                ),
+            assert_matches!(
+                parser.build_output_grammar(&ctx),
+                Err(OutputGrammarError::UnsupportedRequest(_)),
                 "{tool_choice:?}"
             );
         }
@@ -1029,6 +1034,6 @@ mod tests {
         let ctx = grammar_ctx(&tools, &auto, Some(&answer));
         let composed = parser.build_output_grammar(&ctx).unwrap().unwrap();
         assert_eq!(composed.coverage, GrammarCoverage::FinalOutputOnly);
-        assert!(matches!(composed.format, Format::Or(_)));
+        assert_matches!(composed.format, Format::Or(_));
     }
 }

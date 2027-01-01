@@ -89,6 +89,7 @@ fn reference_conversation_token_sequence() {
             },
             AssistantContentBlock::Text {
                 text: "now".to_string(),
+                phase: None,
             },
             tool_call("a", "f", r#"{"x": 1}"#),
             tool_call("b", "g", "{}"),
@@ -346,9 +347,11 @@ fn text_parts_render_as_plain_strings() {
         ChatMessage::assistant_blocks(vec![
             AssistantContentBlock::Text {
                 text: "the quick".to_string(),
+                phase: None,
             },
             AssistantContentBlock::Text {
                 text: " no".to_string(),
+                phase: None,
             },
         ]),
         ChatMessage::user(vec![
@@ -391,6 +394,18 @@ fn invalid_messages_are_request_errors() {
         let error = renderer.render(&request(vec![message.clone()])).unwrap_err();
         assert!(error.kind().is_invalid_request(), "{message:?}: {error}");
     }
+}
+
+#[test]
+fn replayed_tool_arguments_spell_floats_like_python() {
+    let request = request(vec![ChatMessage::assistant_blocks(vec![tool_call(
+        "a",
+        "f",
+        r#"{"rate": 1e-05}"#,
+    )])]);
+    assert!(
+        render_text(&request).contains(r#"<ctrl3>{"name":"f","arguments":{"rate":1e-05}}<ctrl4>"#)
+    );
 }
 
 /// Replayed tool-call arguments that are empty, not an object, or not JSON
