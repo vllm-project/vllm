@@ -7,7 +7,7 @@ mailbox (DSV4.1's `AllReduceMHC` protocol). One cluster of CTAs per token
 then
 
 1. polls its fragments of every rank's contribution (lane `r` of each
-   four-lane group reads ranks `r, r + 4, ...`) and sums them,
+   four-lane group reads rank `r % tp` and also `r + 4` at TP8) and sums them,
 2. post-mixes the four residual streams (lane `j` owns stream `j`),
 3. reduces the 24-way prenorm GEMV and the sum of squares over the cluster
    through distributed shared memory,
@@ -162,15 +162,17 @@ class _BoundaryDeviceKernel:
         norm_eps: float,
         fp32_post_max_tokens: int = 0,
     ) -> None:
-        if tp not in (HC, 2 * HC):
-            raise ValueError("TP must be 4 or 8")
+        if tp not in (2, 4, 8):
+            raise ValueError("TP must be 2, 4 or 8")
         fragments = hidden // VEC_BF16
         if fragments % cluster_size:
             raise ValueError("hidden fragments must split evenly over the cluster")
         self.hidden = hidden
         self.tp = tp
-        self.rank_groups = tp // HC
-        self.rank_stride = HC * capacity_m * hidden
+        self.rank_lanes = min(tp, HC)
+        self.rank_groups = tp // self.rank_lanes
+        self.rank_stride = self.rank_lanes * capacity_m * hidden
+        self.rank_reduce_steps = self.rank_lanes.bit_length() - 1
         self.capacity_m = capacity_m
         self.cluster_size = cluster_size
         self.threads = fragments // cluster_size * HC
@@ -271,7 +273,6 @@ class _BoundaryDeviceKernel:
     def _load_partials(self, mailbox: cute.Tensor, slot: Int64, packed: cute.Tensor):
         dirty = False
         for group in cutlass.range_constexpr(self.rank_groups):
-            # TP4 one time, TP8 two times
             ptr = _gmem_ptr(mailbox, slot + group * self.rank_stride, 16)
             loaded = load_global_u32x4(ptr, volatile=True)
             dirty = dirty | fragment_has_negative_zero(loaded)
@@ -279,25 +280,23 @@ class _BoundaryDeviceKernel:
         return dirty
 
     @cute.jit
-    def _reset_partials(self, mailbox: cute.Tensor, slot: Int64) -> None:
-        # clear mailbox
-        for group in cutlass.range_constexpr(self.rank_groups):
-            ptr = mailbox.iterator + slot + group * self.rank_stride
-            store_lamport_sentinel_u32x4(Int64(ptr.toint()))
+    def _reset_partials(self, mailbox: cute.Tensor, slot: Int64, lane: Int32) -> None:
+        if lane < self.rank_lanes:
+            for group in cutlass.range_constexpr(self.rank_groups):
+                ptr = mailbox.iterator + slot + group * self.rank_stride
+                store_lamport_sentinel_u32x4(Int64(ptr.toint()))
 
     @cute.jit
     def _reduce_tp(self, packed: cute.Tensor):
         partial = packed_u32x4_to_bf16x8(packed[0, None].load()).to(Float32)
         for rank_group in cutlass.range_constexpr(1, self.rank_groups):
-            # tp4 do nothing, tp8 add second partial to the first
             partial = partial + packed_u32x4_to_bf16x8(
                 packed[rank_group, None].load()
             ).to(Float32)
         reduced = cute.make_rmem_tensor(cute.make_layout((VEC_BF16,)), Float32)
         reduced.store(partial)
-        for offset in cutlass.range_constexpr(2):
+        for offset in cutlass.range_constexpr(self.rank_reduce_steps):
             for k in cutlass.range_constexpr(VEC_BF16):
-                # warp shuffle, 0+1 2+3 at first round, then warp shuffle again
                 reduced[k] = reduced[k] + cute.arch.shuffle_sync_bfly(
                     reduced[k], offset=1 << offset, mask=-1, mask_and_clamp=31
                 )
@@ -323,7 +322,8 @@ class _BoundaryDeviceKernel:
         tidx, _, _ = cute.arch.thread_idx()
         token, _, _ = cute.arch.block_idx()
         cluster_rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
-        lane = tidx % HC  # source rank while polling, hc stream afterwards
+        lane = tidx % HC
+        rank = lane % self.rank_lanes
         fragment = cluster_rank * self.groups_per_cta + tidx // HC
         column = Int64(fragment) * VEC_BF16
 
@@ -362,7 +362,7 @@ class _BoundaryDeviceKernel:
 
         active_stage = load_volatile_u32(stage_state.iterator + ACTIVE_STAGE)
         slot = (
-            (Int64(active_stage) * self.tp + Int64(lane)) * self.capacity_m
+            (Int64(active_stage) * self.tp + Int64(rank)) * self.capacity_m
             + Int64(token)
         ) * hidden + column
         packed = cute.make_rmem_tensor(
@@ -379,7 +379,7 @@ class _BoundaryDeviceKernel:
                 (active_stage + Uint32(1)) % Uint32(LAMPORT_GENERATIONS),
             )
         cute.arch.griddepcontrol_launch_dependents()
-        self._reset_partials(mailbox, slot)
+        self._reset_partials(mailbox, slot, lane)
 
         # The all-reduced sublayer output is BF16, as the collective returns it.
         x = reduced.to(Float32)
@@ -650,7 +650,8 @@ class _GroupBoundaryDeviceKernel(_BoundaryDeviceKernel):
         group, _, _ = cute.arch.block_idx()
         cluster_rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
         warp = cute.arch.warp_idx()
-        lane = tidx % HC  # source rank while polling, hc stream afterwards
+        lane = tidx % HC
+        rank = lane % self.rank_lanes
         local = tidx // HC
         fragment = cluster_rank * groups + local
         column = Int64(fragment) * VEC_BF16
@@ -714,7 +715,7 @@ class _GroupBoundaryDeviceKernel(_BoundaryDeviceKernel):
         # Poll every token at once: a repeated token reads its slot again
         # before the reset below.
         active_stage = load_volatile_u32(stage_state.iterator + ACTIVE_STAGE)
-        stage_base = Int64(active_stage) * self.tp + Int64(lane)
+        stage_base = Int64(active_stage) * self.tp + Int64(rank)
         partials = cute.make_rmem_tensor(
             cute.make_layout(
                 (tokens, self.rank_groups, 4), stride=(4 * self.rank_groups, 4, 1)
@@ -749,7 +750,7 @@ class _GroupBoundaryDeviceKernel(_BoundaryDeviceKernel):
         for t in cutlass.range_constexpr(tokens):
             token = cutlass.min(first + t, last)
             slot = (stage_base * self.capacity_m + Int64(token)) * hidden + column
-            self._reset_partials(mailbox, slot)
+            self._reset_partials(mailbox, slot, lane)
 
         for t in cutlass.range_constexpr(tokens):
             token = cutlass.min(first + t, last)

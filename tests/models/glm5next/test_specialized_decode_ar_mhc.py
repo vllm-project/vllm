@@ -18,19 +18,20 @@ from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.model_executor.model_loader.weight_utils import initialize_single_dummy_weight
 from vllm.platforms import current_platform
 
-from .tp4 import TP, run_tp4
+from .tp4 import TP, run_tp
 
 HIDDEN, HC, SINKHORN, EPS, TOP_K = 4096, 4, 20, 1e-6, 8
 BLACKWELL = current_platform.is_device_capability_family(100)
-HOPPER_LOAD_FORMAT = "glm5next_hopper_dummy"
+DUMMY_LOAD_FORMAT = "glm5next_decode_dummy"
 
 
-def _reference(peers, i):
+def _reference(peers, i, fused_residual):
     # The fused kernel sums the ranks in FP32 and rounds once, as one-shot
     # all-reduces do.
-    x = (
-        (peers[0].float() + peers[1].float()) + (peers[2].float() + peers[3].float())
-    ).bfloat16()
+    x = peers[0].float() + peers[1].float()
+    if peers.shape[0] == 4:
+        x += peers[2].float() + peers[3].float()
+    x = x.bfloat16()
     if current_platform.is_device_capability_family(90):
         from vllm.model_executor.kernels.mhc.tilelang import (
             mhc_fused_post_pre_tilelang,
@@ -44,8 +45,9 @@ def _reference(peers, i):
             norm_weight=i["norm"], norm_eps=EPS,
         )  # fmt: skip
     residual = mhc_post_torch(x, i["residual"], i["post"], i["comb"])
+    # Isolate the pre-mix comparison from rounding in the post output.
     post, comb, collapsed = mhc_pre_torch(
-        residual, i["fn"].float(), i["scale"], i["base"],
+        fused_residual, i["fn"].float(), i["scale"], i["base"],
         EPS, EPS, EPS, 2.0, SINKHORN,
     )  # fmt: skip
     v = collapsed.float()
@@ -89,8 +91,9 @@ def _boundary(rank, device):
     )  # fmt: skip
 
     def check(outputs, i):
-        peers = get_tp_group().all_gather(i["x"], dim=0).view(TP, -1, HIDDEN)
-        ref = _reference(peers, i)
+        tp = get_tp_group().world_size
+        peers = get_tp_group().all_gather(i["x"], dim=0).view(tp, -1, HIDDEN)
+        ref = _reference(peers, i, outputs[0])
         # BF16 outputs are one rounding apart at most; the mixes are FP32
         # and differ only in summation order.
         torch.testing.assert_close(outputs[0], ref[0], atol=2**-6, rtol=2**-7)
@@ -187,7 +190,19 @@ def _boundary(rank, device):
         assert torch.equal(actual, want)
 
 
-@pytest.mark.distributed(num_gpus=4)
+@pytest.mark.parametrize(
+    "tp",
+    [
+        pytest.param(
+            2,
+            marks=[
+                pytest.mark.distributed(num_gpus=2),
+                pytest.mark.skipif(not BLACKWELL, reason="Requires Blackwell"),
+            ],
+        ),
+        pytest.param(TP, marks=pytest.mark.distributed(num_gpus=TP)),
+    ],
+)
 @pytest.mark.skipif(
     not current_platform.is_cuda()
     or not (
@@ -196,15 +211,15 @@ def _boundary(rank, device):
     ),
     reason="Requires SM90 or SM100 with NVLink multicast",
 )
-def test_all_reduce_mhc_boundary_matches_reference():
-    run_tp4(_boundary)
+def test_all_reduce_mhc_boundary_matches_reference(tp):
+    run_tp(_boundary, tp)
 
 
-@register_model_loader(HOPPER_LOAD_FORMAT)
-class _HopperDummyModelLoader(DummyModelLoader):
+@register_model_loader(DUMMY_LOAD_FORMAT)
+class _Glm5NextDummyModelLoader(DummyModelLoader):
     def load_weights(self, model, model_config) -> None:
         super().load_weights(model, model_config)
-        # Identical dummy LM-head shards give each score four copies in the
+        # Identical dummy LM-head shards give each score multiple copies in the
         # global vocabulary, crowding distinct candidates out of the top five.
         seed = 1234 + get_tensor_model_parallel_rank()
         for layer in model.modules():
@@ -212,12 +227,12 @@ class _HopperDummyModelLoader(DummyModelLoader):
                 initialize_single_dummy_weight(layer.weight, seed=seed)
 
 
-class _HopperLoaderInWorkers:
+class _Glm5NextLoaderInWorkers:
     """Import this module in workers to register the test loader."""
 
 
 @pytest.fixture
-def hopper_model_config(tmp_path):
+def glm5next_model_config(tmp_path):
     from transformers import Glm5NextConfig, Glm5NextTextConfig
 
     from vllm.models.glm5next.nvidia.specialized_decode.runtime import GEOMETRY
@@ -285,7 +300,7 @@ def hopper_model_config(tmp_path):
     ],
 )
 @pytest.mark.parametrize("tp", [4, 8])
-def test_default_dispatch(hopper_model_config, mode, tp):
+def test_default_dispatch(glm5next_model_config, mode, tp):
     """Check default dispatch and stage-specific fallbacks at TP4 and TP8."""
     from vllm.engine.arg_utils import EngineArgs
     from vllm.models.glm5next.nvidia.specialized_decode.policy import Policy
@@ -302,7 +317,7 @@ def test_default_dispatch(hopper_model_config, mode, tp):
     if mode == "stock_moe":
         extra["policy"] = {"moe": ""}
     config = EngineArgs(
-        model=hopper_model_config,
+        model=glm5next_model_config,
         skip_tokenizer_init=True,
         tensor_parallel_size=tp,
         distributed_executor_backend="mp",
@@ -347,30 +362,46 @@ def test_default_dispatch(hopper_model_config, mode, tp):
 def _specialized_decode_stages(worker):
     runner = worker.model_runner
     decode = runner.model.specialized_decode
-    target = bool(decode and decode.kda and decode.dense and decode.moe)
+    target = bool(decode and decode.kda and decode.dense and decode.ar_mhc)
+    fused_moe = bool(decode and decode.moe)
     speculator = runner.speculator
     if speculator is None:
-        return target, None
+        return target, fused_moe, None
     assert speculator.share_mtp_topk_indices
     draft = speculator.model.model.specialized_decode
-    return target, bool(draft and draft.ar_norm)
+    return target, fused_moe, bool(draft and draft.ar_norm)
 
 
-@pytest.mark.distributed(num_gpus=4)
-@pytest.mark.skipif(
-    not current_platform.is_cuda()
-    or not current_platform.is_device_capability_family(90)
-    or torch.accelerator.device_count() < TP,
-    reason="Requires four Hopper GPUs with NVLink multicast",
+@pytest.mark.parametrize(
+    ("tp", "mtp"),
+    [
+        pytest.param(
+            TP, False, marks=pytest.mark.distributed(num_gpus=TP), id="hopper"
+        ),
+        pytest.param(
+            TP, True, marks=pytest.mark.distributed(num_gpus=TP), id="hopper-mtp"
+        ),
+        pytest.param(
+            2, False, marks=pytest.mark.distributed(num_gpus=2), id="blackwell-tp2"
+        ),
+    ],
 )
-@pytest.mark.parametrize("mtp", [False, True], ids=["decode", "mtp5-long"])
-def test_hopper_default_preserves_generation(
-    vllm_runner, hopper_model_config, enable_pickle, mtp
+def test_specialized_decode_preserves_generation(
+    vllm_runner, glm5next_model_config, enable_pickle, tp, mtp
 ):
-    """Exercise Hopper dispatch and graph replay through LLM.generate."""
+    """Exercise specialized dispatch and graph replay through LLM.generate."""
     from tests.models.utils import check_logprobs_close
     from vllm import SamplingParams
 
+    family = 100 if tp == 2 else 90
+    if (
+        not current_platform.is_device_capability_family(family)
+        or torch.accelerator.device_count() < tp
+    ):
+        pytest.skip(f"Requires {tp} SM{family} family GPUs with NVLink multicast")
+    baseline, selected = (
+        ("auto", "latency_specialized") if tp == 2 else ("stock", "auto")
+    )
     sampling = SamplingParams(
         temperature=0, max_tokens=8, ignore_eos=True, logprobs=5, detokenize=False
     )
@@ -380,13 +411,13 @@ def test_hopper_default_preserves_generation(
     spec = {"method": "mtp", "num_speculative_tokens": 5} if mtp else None
     capture_sizes = [1, 2, 4, 6, 12, 24] if mtp else [1, 2, 4]
     outputs = []
-    for backend in ("stock", "auto"):
+    for backend in (baseline, selected):
         with vllm_runner(
-            hopper_model_config,
-            load_format=HOPPER_LOAD_FORMAT,
-            worker_extension_cls=f"{__name__}._HopperLoaderInWorkers",
+            glm5next_model_config,
+            load_format=DUMMY_LOAD_FORMAT,
+            worker_extension_cls=f"{__name__}._Glm5NextLoaderInWorkers",
             skip_tokenizer_init=True,
-            tensor_parallel_size=TP,
+            tensor_parallel_size=tp,
             block_size=64,
             dtype="bfloat16",
             max_model_len=2304 if mtp else 128,
@@ -400,15 +431,15 @@ def test_hopper_default_preserves_generation(
             additional_config={"decode_backend": backend},
             seed=256,
         ) as runner:
-            enabled = backend == "auto"
-            expected = (enabled, enabled if mtp else None)
-            assert runner.collective_rpc(_specialized_decode_stages) == [expected] * TP
+            enabled = backend == selected
+            expected = (enabled, enabled and tp != 2, enabled if mtp else None)
+            assert runner.collective_rpc(_specialized_decode_stages) == [expected] * tp
             outputs.append(
                 runner.generate_w_logprobs(prompts, sampling, use_tqdm=False)
             )
     check_logprobs_close(
         outputs_0_lst=outputs[0],
         outputs_1_lst=outputs[1],
-        name_0="stock",
-        name_1="Hopper default",
+        name_0=baseline,
+        name_1=selected,
     )
