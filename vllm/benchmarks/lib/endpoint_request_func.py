@@ -965,7 +965,7 @@ async def async_request_openai_embeddings(
         payload=payload,
         headers=headers,
         pbar=pbar,
-        num_input_sequences=_get_num_input_sequences(request_func_input.prompt),
+        num_input_sequences=_get_num_input_sequences(payload.get("input")),
         prompt_len=request_func_input.prompt_len,
     )
 
@@ -1143,7 +1143,7 @@ async def async_request_infinity_embeddings(
         payload=payload,
         headers=headers,
         pbar=pbar,
-        num_input_sequences=_get_num_input_sequences(request_func_input.prompt),
+        num_input_sequences=_get_num_input_sequences(payload.get("input")),
         prompt_len=request_func_input.prompt_len,
     )
 
@@ -1193,7 +1193,7 @@ async def async_request_vllm_pooling(
         payload=payload,
         headers=headers,
         pbar=pbar,
-        num_input_sequences=_get_num_input_sequences(request_func_input.prompt),
+        num_input_sequences=_get_num_input_sequences(payload.get("input")),
         prompt_len=request_func_input.prompt_len,
     )
 
