@@ -438,7 +438,10 @@ If you use triton kernels with cuda 13, you might see an error like `ptxas fatal
 vllm.v1.engine.exceptions.EngineDeadError: EngineCore encountered an issue. See stack trace (above) for the root cause.
 ```
 
-It means that the ptxas in the triton bundle is not compatible with your device. You need to set `TRITON_PTXAS_PATH` environment variable to use cuda toolkit's ptxas manually instead:
+Check the `Repro command` line in the error. If it points to an executable bundled with Triton, set `CUDA_HOME` to a CUDA Toolkit installation whose `ptxas` supports `sm_110a`.
+
+- For `ptxas`, use the commands below as shown.
+- For `ptxas-blackwell`, replace `TRITON_PTXAS_PATH` with `TRITON_PTXAS_BLACKWELL_PATH` in the second command.
 
 ```shell
 export CUDA_HOME=/usr/local/cuda
