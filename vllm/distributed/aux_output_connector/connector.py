@@ -866,9 +866,11 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             return
         num_computed = request.num_computed_tokens
         if not request.is_finished():
-            self._write_blocks(state, num_computed)
-            state.running = False
-            state.computed = num_computed
+            # A preempted request that only loaded KV has no run to end.
+            if state.running:
+                self._write_blocks(state, num_computed)
+                state.running = False
+                state.computed = num_computed
             return
         del self._requests[request_id]
         if state.in_worker:
