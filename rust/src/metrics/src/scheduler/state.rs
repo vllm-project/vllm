@@ -84,8 +84,11 @@ impl SchedulerStateMetrics {
             "vllm:num_requests_waiting_by_reason",
             "Number of waiting requests by reason. \
              Reason labels: 'capacity' = waiting for scheduling capacity; \
-             'deferred' = deferred by transient constraints (LoRA budget, KV transfer, \
-             blocked status). Sum of all reasons equals vllm:num_requests_waiting.",
+             'deferred' = skipped by the scheduling scan or enqueued in a blocked status \
+             earlier in the current wait (LoRA budget, KV transfer, grammar compilation). \
+             The deferred label is retained until admission or exit and does not necessarily \
+             identify the current bottleneck; the request may now be waiting only for capacity. \
+             Sum of all reasons equals vllm:num_requests_waiting.",
             waiting_by_reason.clone(),
         );
 
