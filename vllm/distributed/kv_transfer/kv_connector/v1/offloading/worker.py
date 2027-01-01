@@ -139,7 +139,7 @@ class OffloadingConnectorWorker:
         memory = kv_caches.memory
         selected_group_ids = get_offloading_group_ids(kv_cache_config)
         mappings = derive_canonical_mappings(
-            self.vllm_config, kv_cache_config, kv_caches
+            self.vllm_config, kv_cache_config, kv_caches, selected_group_ids
         )
 
         # layer_name -> each span of its page, as a (num_blocks, bytes) tensor
@@ -280,7 +280,6 @@ class OffloadingConnectorWorker:
         canonical_kv_caches = CanonicalKVCaches(
             tensors=block_tensors,
             group_data_refs=group_data_refs,
-            packed=is_packed,
         )
 
         self._init_worker(canonical_kv_caches)

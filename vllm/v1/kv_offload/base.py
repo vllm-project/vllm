@@ -806,6 +806,8 @@ class CanonicalPageMapping:
     writer_index: int
     # Canonical bytes identical under any parallel config with this block span
     parallelism_agnostic: bool
+    # Slot of the CPU chunk row that holds the canonical page
+    slot: int = 0
 
     def is_writer(self, block_id: int) -> bool:
         """Whether this worker stores the canonical page of the given block.
@@ -845,9 +847,6 @@ class CanonicalKVCaches:
     # Per-KV-cache-group list of data references that map each layer
     # in the group to the appropriate entry in the tensors list.
     group_data_refs: list[list[CanonicalKVCacheRef]]
-    # True when layers are packed into one shared block segment (e.g. BLHNC /
-    # BLNHC) and each group's canonical tensors are disjoint per-layer slices.
-    packed: bool = False
 
 
 @dataclass(slots=True)

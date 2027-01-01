@@ -47,8 +47,9 @@ _CHUNK_AGE_BUCKETS = (1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 14400, 86400)
 _TRACKER_ENTRIES_PER_CHUNK = 4
 
 
-def _all_workers_barrier() -> None:
-    """Wait for the workers sharing an offload region during startup."""
+def _region_barrier_groups() -> tuple[Any, ...]:
+    """Process groups whose workers synchronize on startup for this offload
+    region."""
     from vllm.distributed.parallel_state import (
         get_inner_dp_world_group,
         get_pcp_group,
@@ -59,16 +60,19 @@ def _all_workers_barrier() -> None:
     if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
         # Serving replicas never enter this barrier. With PP=1, TP x PCP
         # covers every worker in the joining replica.
-        for group in (get_tp_group(), get_pcp_group()):
-            if group.world_size > 1:
-                group.barrier()
-        return
+        return (get_tp_group(), get_pcp_group())
 
     try:
-        group = get_inner_dp_world_group()
+        return (get_inner_dp_world_group(),)
     except AssertionError:
-        group = get_world_group()
-    group.barrier()
+        return (get_world_group(),)
+
+
+def _all_workers_barrier() -> None:
+    """Wait for the workers sharing an offload region during startup."""
+    for group in _region_barrier_groups():
+        if group.world_size > 1:
+            group.barrier()
 
 
 class CPUOffloadingSpec(OffloadingSpec):
@@ -280,10 +284,18 @@ class CPUOffloadingSpec(OffloadingSpec):
             if self.replicated_layout:
                 region_copies = world_size // config.parallel.local_world_size
             region_budget = cpu_bytes_to_use // region_copies
-            num_copies = self._num_kv_copies()
-            kv_bytes_per_block = config.worker_kv_bytes_per_block * num_copies
-            if self.replicated_layout and not config.replicated_layout:
+            num_copies = (
+                1 if self.replicated_layout or config.canonical_layout else world_size
+            )
+            # A canonical row holds every layer's canonical page once.
+            if config.canonical_layout:
+                kv_bytes_per_block = max(
+                    offset + size for offset, size in config.canonical_slots
+                )
+            elif self.replicated_layout and not config.replicated_layout:
                 kv_bytes_per_block = max(g.kv_bytes_per_block for g in config.groups)
+            else:
+                kv_bytes_per_block = config.worker_kv_bytes_per_block * num_copies
             kv_bytes_per_chunk = kv_bytes_per_block * self.blocks_per_chunk
 
             # calculate cpu_page_size_per_worker
@@ -326,6 +338,8 @@ class CPUOffloadingSpec(OffloadingSpec):
             # some padding. i.e. each offloaded chunk is of the form,
             # |--- W0-C0---|---- W1-C0---| ... |---- Wn-C0---| *** maybe-pad *** |
             # or |--- C0 (single copy) ---| *** maybe-pad *** |
+            # or |--- S0-C0 ---| ... |--- Sm-C0 ---| *** maybe-pad *** |
+            # (canonical layout: one cell per slot, shared by all workers)
             self.kv_bytes_per_chunk = aligned_kv_bytes_per_chunk
             if self.replicated_layout and not config.replicated_layout:
                 # Split slices can use the padding of the aligned slot.
@@ -404,9 +418,6 @@ class CPUOffloadingSpec(OffloadingSpec):
             )
         return self._manager
 
-    def _num_kv_copies(self) -> int:
-        return 1 if self.replicated_layout else self.config.parallel.world_size
-
     def _uses_shared_region(self) -> bool:
         """Whether the worker CPU buffer is the shared mmap region (vs a private
         per-rank tensor); replicated-layout dedup is gated on this being True."""
@@ -430,9 +441,7 @@ class CPUOffloadingSpec(OffloadingSpec):
 
     @property
     def _replicated_prefault_shard(self) -> tuple[int, int] | None:
-        if (self.SHARED_REGION_PER_RANK and not self.replicated_layout) or (
-            self._num_kv_copies() != 1
-        ):
+        if not (self.replicated_layout or self.config.canonical_layout):
             return None
         local_size = min(
             self.config.parallel.local_world_size, self._workers_per_engine

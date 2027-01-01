@@ -104,7 +104,8 @@ class CopyPlanner:
         """Initialize a CopyPlanner.
 
         Args:
-            cpu_rows: rows of each CPU KV cache tensor, one CPU chunk each.
+            cpu_rows: rows of each CPU KV cache tensor (canonical layout: of
+                each row slot), one CPU chunk each.
             blocks_per_chunk: number of device blocks per CPU chunk.
             layer_refs_per_group: list of CanonicalKVCacheRef per group.
             device_to_cpu: if True, transfer from device to CPU; otherwise CPU
@@ -140,11 +141,6 @@ class CopyPlanner:
             [(r.base, r.stride, r.size // blocks_per_chunk) for r in cpu_rows],
             dtype=np.uint64,
         )
-        # Per group: address, row stride and page size, each of shape (refs, 1)
-        self._cpu_columns = [
-            rows[[ref.tensor_idx for ref in layer_refs]].T[:, :, None]
-            for layer_refs in layer_refs_per_group
-        ]
         # Per (group, ref) static copy plans for the canonical layout
         self._canonical_copy_plans: list[list[CopyPlan]] | None = (
             [
@@ -154,6 +150,18 @@ class CopyPlanner:
             if canonical_layout
             else None
         )
+        # Per group: address, row stride and page size, each of shape (refs, 1)
+        self._cpu_columns = [
+            rows[
+                [
+                    ref.mapping.slot
+                    if canonical_layout and ref.mapping is not None
+                    else ref.tensor_idx
+                    for ref in layer_refs
+                ]
+            ].T[:, :, None]
+            for layer_refs in layer_refs_per_group
+        ]
         self._coalesce = coalesce
         self._direct_group_bytes: list[int] = (
             []
@@ -208,7 +216,6 @@ class CopyPlanner:
         ):
             if plan.num_frags == 0:
                 continue
-
             # 1. On store, keep only the blocks this rank is elected to write
             mapping = data_ref.mapping
             assert mapping is not None
@@ -345,8 +352,9 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         """Initialize a SingleDirectionOffloadingHandler.
 
         Args:
-            cpu_rows: rows of each CPU KV cache tensor, one CPU chunk each.
-                The caller keeps the memory they address alive.
+            cpu_rows: rows of each CPU KV cache tensor (canonical layout: of
+                each row slot), one CPU chunk each. The caller keeps the
+                memory they address alive.
             blocks_per_chunk: number of device blocks per CPU chunk.
             layer_refs_per_group: list of CanonicalKVCacheRef per group.
             device_to_cpu: if True, transfer from device to CPU; otherwise CPU

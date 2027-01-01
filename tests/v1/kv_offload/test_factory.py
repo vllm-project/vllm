@@ -5,7 +5,6 @@
 import logging
 import os
 import uuid
-from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -24,6 +23,8 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
+    CanonicalPageMapping,
+    CopyRun,
     OffloadingHistogramMetadata,
     OffloadingManager,
     OffloadingSpec,
@@ -71,6 +72,55 @@ def restore_registry():
     original = dict(OffloadingSpecFactory._registry)
     yield
     OffloadingSpecFactory._registry = original
+
+
+def _patch_single_node_groups(
+    monkeypatch,
+    *,
+    local_rank: int = 0,
+    world_size: int = 4,
+    spanning_group: str | None = None,
+    peer_error: Exception | None = None,
+) -> list[str]:
+    """Patch parallel groups for single-process create_worker node/error checks."""
+    import torch.distributed as dist
+
+    import vllm.distributed.parallel_state as parallel_state
+
+    groups = {
+        name: SimpleNamespace(world_size=2, cpu_group=name)
+        for name in ("tp", "pp", "pcp")
+    }
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: groups["tp"])
+    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: groups["pp"])
+    monkeypatch.setattr(parallel_state, "get_pcp_group", lambda: groups["pcp"])
+    monkeypatch.setattr(
+        parallel_state,
+        "get_world_group",
+        lambda: SimpleNamespace(
+            local_rank=local_rank, world_size=world_size, cpu_group="world"
+        ),
+    )
+
+    def _no_inner_dp():
+        raise AssertionError("inner_dp_world not initialized")
+
+    monkeypatch.setattr(parallel_state, "get_inner_dp_world_group", _no_inner_dp)
+    queried: list[str] = []
+
+    def same_node_as(group, source_rank):
+        queried.append(group)
+        return [True, group != spanning_group]
+
+    monkeypatch.setattr(parallel_state, "in_the_same_node_as", same_node_as)
+
+    def fake_all_gather_object(gathered, obj, group=None):
+        gathered[0] = obj
+        if len(gathered) > 1:
+            gathered[1] = peer_error
+
+    monkeypatch.setattr(dist, "all_gather_object", fake_all_gather_object)
+    return queried
 
 
 def _patch_local_rank(monkeypatch, local_rank: int) -> None:
@@ -643,14 +693,14 @@ def test_tiering_spec_create_worker_uses_single_slot_for_replicated_layout(monke
 
 
 @pytest.mark.parametrize(
-    "rank,local_rank,world_size,per_rank_engine,replicas,expected_slot,unlink_owner,expected_populate_shard",
+    "rank,local_rank,world_size,per_rank_engine,canonical_layout,expected_slot,unlink_owner,expected_populate_shard",
     [
-        (1, 0, 4, False, 1, 1, True, None),  # first worker on a second Ray host
-        (2, 1, 4, False, 1, 2, False, None),
-        (2, 0, 4, True, 1, 0, False, None),  # per-rank scheduler unlinks
-        (2, 0, 4, False, 2, 1, True, None),  # two canonical KV heads
-        (3, 3, 4, False, 4, 0, False, (3, 4)),  # single canonical copy shards prefault
-        (0, 0, 1, False, 1, 0, True, None),  # single local worker needs no shard split
+        (1, 0, 4, False, False, 1, True, None),  # first worker on a second Ray host
+        (2, 1, 4, False, False, 2, False, None),
+        (2, 0, 4, True, False, 0, False, None),  # per-rank scheduler unlinks
+        (3, 3, 4, False, True, 0, False, (3, 4)),  # canonical row shards prefault
+        (0, 0, 1, False, False, 0, True, None),  # single local worker needs no shard
+        (0, 0, 1, False, True, 0, True, None),  # single canonical worker needs no shard
     ],
 )
 def test_tiering_spec_create_sharded_worker(
@@ -659,11 +709,12 @@ def test_tiering_spec_create_sharded_worker(
     local_rank,
     world_size,
     per_rank_engine,
-    replicas,
+    canonical_layout,
     expected_slot,
     unlink_owner,
     expected_populate_shard,
 ):
+    """Each worker pre-faults its own share of the row."""
     import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
 
     config = make_offloading_config(
@@ -673,15 +724,20 @@ def test_tiering_spec_create_sharded_worker(
         world_size=world_size,
         tp_size=2 if per_rank_engine else world_size,
         per_rank_engine=per_rank_engine,
-        canonical_layout=replicas > 1,
+        canonical_layout=canonical_layout,
     )
-    spec = TieringOffloadingSpec(replace(config, canonical_kv_replicas=replicas))
+    spec = TieringOffloadingSpec(config)
 
     region = MagicMock()
     monkeypatch.setattr(tiering_spec_module, "SharedOffloadRegion", region)
     monkeypatch.setattr(tiering_spec_module, "CPUOffloadingWorker", MagicMock())
     monkeypatch.setattr(tiering_spec_module, "LocalCPUEndpoint", MagicMock())
-    _patch_local_rank(monkeypatch, local_rank)
+    if canonical_layout and world_size > 1:
+        _patch_single_node_groups(
+            monkeypatch, local_rank=local_rank, world_size=world_size
+        )
+    else:
+        _patch_local_rank(monkeypatch, local_rank)
 
     spec.create_worker(CanonicalKVCaches(tensors=[], group_data_refs=[]))
 
@@ -1367,19 +1423,37 @@ def test_build_metric_definitions_returns_counter_at_threshold():
 
 
 @pytest.mark.parametrize(
-    ("secondary_tiers", "spanning_group", "rejected"),
+    (
+        "secondary_tiers",
+        "canonical_layout",
+        "spanning_group",
+        "peer_error",
+        "expected_exc",
+    ),
     [
-        ([], "tp", False),
-        ([{"type": "example"}], None, False),
-        ([{"type": "example"}], "tp", True),
-        ([{"type": "example"}], "pp", True),
-        ([{"type": "example"}], "pcp", True),
+        ([], False, "tp", None, None),
+        ([{"type": "example"}], False, None, None, None),
+        ([{"type": "example"}], False, "tp", None, NotImplementedError),
+        ([{"type": "example"}], False, "pp", None, NotImplementedError),
+        ([{"type": "example"}], False, "pcp", None, NotImplementedError),
+        ([], True, None, None, None),
+        ([], True, "tp", None, NotImplementedError),
+        ([], True, "pp", None, NotImplementedError),
+        ([], True, "pcp", None, NotImplementedError),
+        ([], True, None, NotImplementedError("peer spans"), NotImplementedError),
+        ([], True, None, RuntimeError("peer uncertified"), RuntimeError),
     ],
 )
-def test_tiering_spec_rejects_secondary_tiers_across_nodes(
-    monkeypatch, secondary_tiers, spanning_group, rejected
+def test_tiering_spec_rejects_workers_across_nodes(
+    monkeypatch,
+    secondary_tiers,
+    canonical_layout,
+    spanning_group,
+    peer_error,
+    expected_exc,
 ):
-    import vllm.distributed.parallel_state as parallel_state
+    """Secondary tiers and canonical_layout require all workers on one node
+    and propagate startup refusals across the engine before SharedOffloadRegion."""
     import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
 
     spec = _create_spec(
@@ -1389,23 +1463,34 @@ def test_tiering_spec_rejects_secondary_tiers_across_nodes(
         world_size=4,
         tp_size=2,
         pp_size=2,
+        canonical_layout=canonical_layout,
         extra_config={"secondary_tiers": secondary_tiers},
     )
     assert isinstance(spec, TieringOffloadingSpec)
 
-    groups = {
-        name: MagicMock(world_size=2, cpu_group=name) for name in ("tp", "pp", "pcp")
-    }
-    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: groups["tp"])
-    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: groups["pp"])
-    monkeypatch.setattr(parallel_state, "get_pcp_group", lambda: groups["pcp"])
-    queried: list[str] = []
+    if not canonical_layout:
+        kv_caches = MagicMock()
+    else:
+        mapping = CanonicalPageMapping(
+            canonical_page_size_bytes=4096,
+            local_page_size_bytes=4096,
+            runs=(CopyRun(0, 0, 4096, 1, 4096, 4096),),
+            num_writers=1,
+            writer_index=0,
+            parallelism_agnostic=True,
+        )
+        kv_caches = CanonicalKVCaches(
+            tensors=[],
+            group_data_refs=[[CanonicalKVCacheRef(0, 4096, mapping=mapping)]],
+        )
 
-    def same_node_as(group, source_rank):
-        queried.append(group)
-        return [True, group != spanning_group]
-
-    monkeypatch.setattr(parallel_state, "in_the_same_node_as", same_node_as)
+    queried = _patch_single_node_groups(
+        monkeypatch,
+        local_rank=1,
+        world_size=4,
+        spanning_group=spanning_group,
+        peer_error=peer_error,
+    )
     region_ctor = MagicMock()
     worker_ctor = MagicMock()
     endpoint_ctor = MagicMock()
@@ -1413,22 +1498,23 @@ def test_tiering_spec_rejects_secondary_tiers_across_nodes(
     monkeypatch.setattr(tiering_spec_module, "CPUOffloadingWorker", worker_ctor)
     monkeypatch.setattr(tiering_spec_module, "LocalCPUEndpoint", endpoint_ctor)
 
-    if rejected:
-        with pytest.raises(NotImplementedError, match="span several nodes"):
-            spec.create_worker(MagicMock())
+    if expected_exc is not None:
+        with pytest.raises(expected_exc):
+            spec.create_worker(kv_caches)
         # Rejected before any CPU memory is allocated.
         region_ctor.assert_not_called()
         worker_ctor.assert_not_called()
         endpoint_ctor.assert_not_called()
     else:
-        spec.create_worker(MagicMock())
+        spec.create_worker(kv_caches)
         region_ctor.assert_called_once()
         worker_ctor.assert_called_once()
         endpoint_ctor.assert_called_once()
-    # Without secondary tiers each node's region serves its own workers. With
-    # them every group is queried, even after one spans nodes, since each
-    # query is a collective that the group's other ranks also join.
-    assert sorted(queried) == (["pcp", "pp", "tp"] if secondary_tiers else [])
+    # Every group in the check is queried even after one spans nodes, since
+    # each query is a collective that the group's other ranks also join.
+    assert sorted(queried) == (
+        ["pcp", "pp", "tp"] if secondary_tiers or canonical_layout else []
+    )
 
 
 @pytest.mark.parametrize("mixed_groups", [False, True])

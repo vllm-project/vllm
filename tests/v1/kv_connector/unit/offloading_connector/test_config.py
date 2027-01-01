@@ -551,6 +551,44 @@ def test_fs_ranks_write_the_files_the_scheduler_probes(
         ] == [rank_mapper.get_file_name(key) for rank_mapper in rank_mappers]
 
 
+@pytest.mark.parametrize("use_mla", [False, True], ids=["gqa", "mla"])
+def test_canonical_rows_match_across_pipeline_partitions(use_mla: bool):
+    """The scheduler and the workers of every pipeline stage size the same
+    canonical row as a single-stage engine, under one storage namespace."""
+    layers = [f"layer.{i}" for i in range(8)]
+    group = make_kv_cache_group(
+        layers, _mla_spec() if use_mla else _full_attention_spec()
+    )
+    rows, namespaces = set(), set()
+    for stage_layers in ([layers], [layers[:3], layers[3:]]):
+        config = _make_vllm_config(
+            extra_config={"canonical_layout": True, "cpu_bytes_to_use": 1 << 30},
+            use_mla=use_mla,
+            pipeline_parallel_size=len(stage_layers),
+        )
+        config.cache_config.kv_cache_layout = "LBNHC"
+        scheduler_config = as_pipeline_stage(
+            KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[group]),
+            [group],
+            stage_layers,
+        )
+        for kv_cache_config in (
+            scheduler_config,
+            *make_stage_configs(scheduler_config),
+        ):
+            offloading_config = build_offloading_config(config, kv_cache_config)
+            assert offloading_config.parallel.is_parallelism_agnostic
+            spec = TieringOffloadingSpec(offloading_config)
+            rows.add((spec.kv_bytes_per_chunk, spec.num_chunks))
+            if kv_cache_config is scheduler_config:
+                mapper = FileMapper.from_offloading_spec(
+                    "/cache", spec, parallel_agnostic=True
+                )
+                namespaces.add(mapper.base_path)
+    assert len(rows) == 1
+    assert len(namespaces) == 1
+
+
 def test_offloading_skips_scratch_group():
     kv_cache_config = _make_mamba_hybrid_kv_cache_config()
     kv_cache_config.kv_cache_groups.insert(
@@ -1523,7 +1561,6 @@ def test_canonical_mla_rows_are_tp_and_dcp_independent(tp_size, dcp_size, backen
     )
     assert offloading_config.parallel.is_parallelism_agnostic
     assert not offloading_config.replicated_layout
-    assert offloading_config.canonical_kv_replicas == tp_size // dcp_size
     spec = TieringOffloadingSpec(offloading_config)
     assert spec.kv_bytes_per_chunk == expected_row
     assert spec.num_chunks == 8
@@ -1603,7 +1640,6 @@ def test_canonical_dsa_indexer_portable_across_tp_at_dcp1_and_isolated_at_dcp2()
 
     dcp2_cfg, _, dcp2_mapper = build_dsa_spec(2, 2, "mp")
     assert not dcp2_cfg.parallel.is_parallelism_agnostic
-    assert dcp2_cfg.canonical_kv_replicas == 1
     assert dcp2_mapper.base_path != tp1_mapper.base_path
     assert dcp2_mapper.fields["tp_size"] == 2
     assert dcp2_mapper.fields["dcp_size"] == 2
@@ -1660,8 +1696,6 @@ def test_canonical_gqa_file_size_matches_across_tp_and_dcp(
     )
     off_config = build_offloading_config(config, as_single_stage(kv_config))
     off = TieringOffloadingSpec(off_config)
-    replicas = max(1, tp_size // total_kv_heads) // dcp_size if canonical else 1
-    assert off_config.canonical_kv_replicas == replicas
     assert off_config.parallel.is_parallelism_agnostic is canonical
     expected_bytes = 8192 * (
         total_kv_heads
@@ -1671,7 +1705,8 @@ def test_canonical_gqa_file_size_matches_across_tp_and_dcp(
     expected_bytes = round_up(expected_bytes, off.BLOCK_SIZE_ALIGNMENT)
     assert off.kv_bytes_per_chunk == expected_bytes
     assert off.num_chunks == (1 << 20) // expected_bytes
-    assert off.cpu_page_size_per_worker == cache_spec.page_size_bytes
+    if not canonical:
+        assert off.cpu_page_size_per_worker == cache_spec.page_size_bytes
     if canonical and total_kv_heads == 1:
         ref_config = _make_vllm_config(
             tensor_parallel_size=1,
@@ -1715,8 +1750,7 @@ def test_canonical_gqa_file_size_matches_across_tp_and_dcp(
 
 def test_canonical_dcp_certification_gates():
     """Static certification fails closed on unsharded DCP layers, bad interleave,
-    PCP, mixed layer replica counts, unsupported page layouts, or
-    per-worker padded pages under DCP > 1."""
+    PCP, unsupported page layouts, or per-worker padded pages under DCP > 1."""
 
     def _certifies(
         specs: list[KVCacheSpec | KVCacheLayerConfig],
@@ -1758,13 +1792,12 @@ def test_canonical_dcp_certification_gates():
     assert _certifies([replace(attn_1h, dcp_sharded=False)], tp=2, dcp=1)
     assert not _certifies([attn_1h], tp=2, dcp=2, interleave=3)
     assert not _certifies([attn_1h], tp=2, dcp=1, pcp=2)
-    # Mixed MLA (num_writers=2) + head-sharded GQA (num_writers=1) at TP=2, DCP=1
+    # Mixed MLA (num_writers=2) + head-sharded GQA (num_writers=1) certifies
+    # because canonical_slots sizes each layer's slot independently.
     attn_2h = AttentionSpec(
         block_size=8, num_kv_heads=2, head_size=128, dtype=torch.float16
     )
-    assert not _certifies(
-        [_mla_spec(block_size=8), attn_2h], tp=2, dcp=1, total_kv_heads=4
-    )
+    assert _certifies([_mla_spec(block_size=8), attn_2h], tp=2, dcp=1, total_kv_heads=4)
     # Padded MLA page stays portable across TP at DCP=1, rejected under DCP > 1
     padded_mla = MLAAttentionSpec(
         block_size=8,

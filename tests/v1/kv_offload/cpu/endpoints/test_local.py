@@ -13,22 +13,13 @@ import torch
 from tests.v1.kv_offload.cpu.helpers import (
     PAGE_SIZE,
     _cleanup_file,
-    _nhd_mapping,
-    _ref,
     _region,
 )
-from vllm.v1.kv_offload.base import (
-    CanonicalKVCaches,
-    CanonicalKVCacheTensor,
-    CanonicalPageMapping,
-    CopyRun,
-)
+from vllm.v1.kv_offload.base import CanonicalKVCaches, CanonicalKVCacheTensor
 from vllm.v1.kv_offload.cpu import shared_offload_region as region_module
 from vllm.v1.kv_offload.cpu.endpoints import local as endpoint_module
 from vllm.v1.kv_offload.cpu.endpoints.local import (
     LocalCPUEndpoint,
-    _canonical_block_sizes,
-    _canonical_tensor_layout,
     pin_mmap_region,
 )
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
@@ -197,32 +188,27 @@ def test_stop_joins_deferred_setup(iid, monkeypatch):
         endpoint.cleanup()
 
 
-def test_canonical_block_sizes_take_max_per_tensor():
-    identity = CopyRun(0, 0, 512, 1, 512, 512)
-    small = CanonicalPageMapping(2048, 512, (identity,), 1, 0, False)
-    refs = [[_ref(_nhd_mapping(), 0), _ref(small, 0)], [_ref(small, 1)]]
-    assert _canonical_block_sizes(refs, 2) == [4096, 2048]
+def test_canonical_endpoint_slices_rows_per_slot(iid):
+    """Under the canonical layout, rows are sliced into the row's slots at
+    explicit offsets, not per device tensor."""
+    with _region(iid, num_chunks=4, cpu_page_size=2 * PAGE_SIZE) as region:
+        endpoint = LocalCPUEndpoint(
+            kv_caches=CanonicalKVCaches(tensors=[], group_data_refs=[]),
+            blocks_per_chunk=1,
+            num_cpu_chunks=4,
+            mmap_region=region,
+            canonical_slots=((0, 4096), (4096, 2048), (0, 6144)),
+            runtime=MagicMock(spec=DeviceRuntime),
+        )
 
-
-def test_canonical_tensor_layout_resets_offsets_only_for_packed():
-    """Non-packed layouts keep consecutive offsets across disjoint groups;
-    packed layouts start each group at byte 0."""
-    r4k = _ref(_nhd_mapping(), 0)
-    r4k_b = _ref(_nhd_mapping(), 1)
-    big_map = CanonicalPageMapping(
-        8192, 8192, (CopyRun(0, 0, 8192, 1, 8192, 8192),), 1, 0, True
-    )
-    r8k = _ref(big_map, 2)
-    assert _canonical_tensor_layout([[r4k, r4k_b], [r8k]], 3) == [
-        (0, 4096),
-        (4096, 4096),
-        (8192, 8192),
-    ]
-    assert _canonical_tensor_layout([[r4k, r4k_b], [r8k]], 3, packed=True) == [
-        (0, 4096),
-        (4096, 4096),
-        (0, 8192),
-    ]
+        assert endpoint.canonical_layout
+        base = region._base.data_ptr()
+        assert [(rows.base - base, rows.size) for rows in endpoint.cpu_rows] == [
+            (0, 4096),
+            (4096, 2048),
+            (0, 6144),
+        ]
+        endpoint.cleanup()
 
 
 @pytest.mark.parametrize("worker_slot_only", [False, True])

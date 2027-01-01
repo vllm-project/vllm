@@ -65,9 +65,9 @@ def make_mapper_from_offloading_spec(**kwargs) -> FileMapper:
             is_parallelism_agnostic=kwargs.get("is_parallelism_agnostic", False),
         ),
         replicated_layout=kwargs.get("replicated_layout", False),
-        canonical_layout=kwargs.get("canonical_layout", False),
         canonical_format=kwargs.get("canonical_format"),
         kv_cache_layout=kwargs.get("kv_cache_layout", "LBNHC"),
+        canonical_slots=((0, 1),) if kwargs.get("canonical_layout") else (),
     )
     spec = MagicMock(spec=OffloadingSpec)
     spec.config = config

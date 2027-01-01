@@ -765,7 +765,7 @@ class SharedOffloadRegion:
         self._views.append(worker_layer_view)
         return worker_layer_view
 
-    def create_canonical_view(self, offset: int, tensor_page_size: int) -> torch.Tensor:
+    def create_canonical_view(self, offset: int, slot_size: int) -> torch.Tensor:
         """Allocate a strided int8 view shared by all workers at an explicit
         byte offset within each chunk row (canonical layout).
 
@@ -775,25 +775,22 @@ class SharedOffloadRegion:
             |<-------- canonical area ------->|<-------- unused ------->|
             |  all workers share this area    |                         |
             |                                 |                         |
-            | [ canonical_t0 | canonical_t1 ] |                         |
-            | [ canonical_t0 | canonical_t1 ] |                         |
-            | [ canonical_t0 | canonical_t1 ] |                         |
+            | [ canonical_s0 | canonical_s1 ] |                         |
+            | [ canonical_s0 | canonical_s1 ] |                         |
+            | [ canonical_s0 | canonical_s1 ] |                         |
 
-        Each `canonical_t{i}` cell is that tensor's canonical page for the
-        chunk; consecutive rows are separated by `row_stride`. Every worker
-        gets the identical byte ranges and writes only its disjoint bytes
-        within them, as described by its canonical mappings, unlike
+        Each `canonical_s{i}` cell holds the canonical pages of slot i's layers
+        for the chunk; consecutive rows are separated by `row_stride`. Every
+        worker gets the identical byte ranges and writes only its disjoint
+        bytes within them, as described by its canonical mappings, unlike
         `create_next_worker_view`, which gives each worker a private
         `cpu_page_size` slot per row.
 
-        The trailing unused bytes exist only when the canonical pages sum to
-        less than `row_stride`: page-alignment padding of the row, or
-        deduplication of KV replicated across workers (e.g. the MLA latent),
-        where one canonical copy replaces `world_size` worker copies.
+        The trailing unused bytes are the page-alignment padding of the row.
 
         Args:
-            offset: Byte offset within each chunk row where this tensor starts.
-            tensor_page_size: Canonical bytes per chunk for this tensor.
+            offset: Byte offset within each chunk row where this slot starts.
+            slot_size: Canonical bytes per chunk for this slot.
 
         """
         if self.layer_major:
@@ -802,10 +799,10 @@ class SharedOffloadRegion:
                 "(layer_major=False)"
             )
         assert offset >= 0
-        assert offset + tensor_page_size <= self._row_stride
+        assert offset + slot_size <= self._row_stride
         view = torch.as_strided(
             self._base,
-            size=(self.num_chunks, tensor_page_size),
+            size=(self.num_chunks, slot_size),
             stride=(self._row_stride, 1),
             storage_offset=offset,
         )

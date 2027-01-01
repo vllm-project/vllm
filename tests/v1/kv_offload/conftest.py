@@ -80,6 +80,7 @@ def make_offloading_config(
     extra_config: dict[str, Any] | None = None,
     default_num_blocks: int | None = None,
 ) -> OffloadingConfig:
+    """A canonical row has one slot holding every worker's bytes."""
     normalized_extra_config = dict(extra_config or {})
     if spec_name is not None:
         normalized_extra_config["spec_name"] = spec_name
@@ -120,12 +121,14 @@ def make_offloading_config(
             per_rank_engine=per_rank_engine,
         ),
         replicated_layout=replicated_layout,
-        canonical_layout=canonical_layout,
         canonical_format=(
             canonical_format
             if canonical_format is not None
             else ("v3-nhd" if canonical_layout else None)
         ),
         kv_cache_layout="LBNHC",
+        canonical_slots=(
+            ((0, worker_kv_bytes_per_block * world_size),) if canonical_layout else ()
+        ),
         default_num_blocks=default_num_blocks,
     )

@@ -13,6 +13,9 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group_from_specs,
 )
 from tests.v1.kv_offload.conftest import TEST_HASH_ALGO
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
+    canonical_row,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     TransferJob,
@@ -100,6 +103,7 @@ def _single_rank_vllm_config(total_kv_heads: int):
     parallel_config.max_dcp_size = 1
     parallel_config.prefill_context_parallel_size = 1
     parallel_config.cp_kv_cache_interleave_size = 1
+    parallel_config.pipeline_parallel_size = 1
     parallel_config.world_size = 1
     parallel_config.rank = 0
     vllm_config.model_config.get_total_num_kv_heads.return_value = total_kv_heads
@@ -1466,6 +1470,7 @@ def _register_packed_canonical(
         kv_cache_config, rank=rank, canonical_layout=canonical_layout
     )
     cfg = _single_rank_vllm_config(total_kv_heads)
+    cfg.cache_config.kv_cache_layout = layout.name
     cfg.parallel_config.tensor_parallel_size = cfg.parallel_config.world_size = tp_size
     cfg.parallel_config.rank = rank
     worker.vllm_config = cfg
@@ -1501,7 +1506,11 @@ def _run_copy_planner(
 
 
 @contextmanager
-def _canonical_endpoint(canonical: CanonicalKVCaches, row_bytes: int, mmap_path):
+def _canonical_endpoint(
+    canonical: CanonicalKVCaches,
+    canonical_slots: tuple[tuple[int, int], ...],
+    mmap_path,
+):
     from tests.v1.kv_offload.cpu.helpers import _cleanup_file, _make_region
     from vllm.utils.math_utils import round_up
     from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
@@ -1509,6 +1518,7 @@ def _canonical_endpoint(canonical: CanonicalKVCaches, row_bytes: int, mmap_path)
     from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
     num_chunks = canonical.tensors[0].tensor.shape[0]
+    row_bytes = max((offset + size for offset, size in canonical_slots), default=0)
     row_stride = round_up(row_bytes, SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT)
     region = _make_region(
         "packed-canonical-test",
@@ -1524,7 +1534,7 @@ def _canonical_endpoint(canonical: CanonicalKVCaches, row_bytes: int, mmap_path)
             blocks_per_chunk=1,
             num_cpu_chunks=num_chunks,
             mmap_region=region,
-            canonical_layout=True,
+            canonical_slots=canonical_slots,
             runtime=MagicMock(spec=DeviceRuntime),
         )
         yield region, endpoint
@@ -1546,7 +1556,7 @@ def _validate_tiering_canonical(
         replace(
             cfg,
             extra_config={"cpu_bytes_to_use": 1 << 20},
-            canonical_layout=True,
+            canonical_slots=((0, 4096),),
             parallel=replace(
                 cfg.parallel, is_parallelism_agnostic=is_parallelism_agnostic
             ),
@@ -1605,9 +1615,11 @@ def test_register_packed_canonical_cross_tp_roundtrip(layout: KVCacheLayout, tmp
         )
         for r in range(2)
     ]
+    page = tp1_spec.page_size_bytes
+    slots = ((0, page), (page, page))
     with (
-        _canonical_endpoint(tp1_canon, slot_bytes, tmp_path / "w.mmap") as (rw, ew),
-        _canonical_endpoint(tp2_ranks[0][1], slot_bytes, tmp_path / "r.mmap") as (
+        _canonical_endpoint(tp1_canon, slots, tmp_path / "w.mmap") as (rw, ew),
+        _canonical_endpoint(tp2_ranks[0][1], slots, tmp_path / "r.mmap") as (
             rr,
             er,
         ),
@@ -1649,7 +1661,10 @@ def test_register_packed_canonical_mixed_groups(tmp_path):
         cfg, KVCacheLayout.BLHNC, total_kv_heads=2
     )
     assert _validate_tiering_canonical(canonical) is True
-    with _canonical_endpoint(canonical, page_b, tmp_path / "m.mmap") as (region, ep):
+    assert [r.mapping.slot for r in canonical.group_data_refs[0] if r.mapping] == [0, 1]
+    assert [r.mapping.slot for r in canonical.group_data_refs[1] if r.mapping] == [2]
+    slots = ((0, page_a), (page_a, page_a), (0, page_b))
+    with _canonical_endpoint(canonical, slots, tmp_path / "m.mmap") as (region, ep):
         base = region.base_tensor.data_ptr()
         assert [row.base - base for row in ep.cpu_rows] == [0, page_a, 0]
 
@@ -1730,13 +1745,14 @@ def test_canonical_lbnhc_preserves_legacy_aliased_row_offsets(
     assert [r.tensor_idx for r in canonical.group_data_refs[0]] == [0, 1, 2]
     assert [r.tensor_idx for r in canonical.group_data_refs[1]] == [0, 2, 1]
     assert _validate_tiering_canonical(canonical) is True
-    with _canonical_endpoint(canonical, 3 * page, tmp_path / "l.mmap") as (region, ep):
+    slots = ((0, page), (page, page), (2 * page, page))
+    with _canonical_endpoint(canonical, slots, tmp_path / "l.mmap") as (region, ep):
         base = region.base_tensor.data_ptr()
         assert [row.base - base for row in ep.cpu_rows] == [0, page, 2 * page]
 
 
-def test_canonical_lbnhc_disjoint_groups_keep_consecutive_offsets(tmp_path):
-    """Disjoint LBNHC groups keep consecutive v2-nhd row offsets."""
+def test_canonical_lbnhc_disjoint_groups_share_row_slots(tmp_path):
+    """A CPU chunk holds one group, so disjoint LBNHC groups share slots."""
     spec = AttentionSpec(block_size=4, num_kv_heads=2, head_size=16, dtype=torch.int8)
     page = spec.page_size_bytes
     cfg = KVCacheConfig(
@@ -1753,9 +1769,19 @@ def test_canonical_lbnhc_disjoint_groups_keep_consecutive_offsets(tmp_path):
     _, canonical = _register_packed_canonical(
         cfg, KVCacheLayout.LBNHC, total_kv_heads=2
     )
-    with _canonical_endpoint(canonical, 2 * page, tmp_path / "d.mmap") as (region, ep):
+    vllm_cfg = _single_rank_vllm_config(2)
+    vllm_cfg.cache_config.kv_cache_layout = KVCacheLayout.LBNHC.name
+    slots = canonical_row(vllm_cfg, cfg.kv_cache_groups)
+    assert slots == ((0, page),)
+    assert [
+        r.mapping.slot
+        for refs in canonical.group_data_refs
+        for r in refs
+        if r.mapping is not None
+    ] == [0, 0]
+    with _canonical_endpoint(canonical, slots, tmp_path / "d.mmap") as (region, ep):
         base = region.base_tensor.data_ptr()
-        assert [row.base - base for row in ep.cpu_rows] == [0, page]
+        assert [row.base - base for row in ep.cpu_rows] == [0]
 
 
 def test_register_packed_canonical_layout_boundaries():

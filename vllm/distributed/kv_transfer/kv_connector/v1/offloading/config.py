@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     canonical_format_id,
+    canonical_row,
     certify_canonical_layer,
 )
 from vllm.utils.math_utils import cdiv, round_up
@@ -310,7 +311,7 @@ def build_offloading_config(
     # group, qualifies; certification happens per layer at registration and
     # create_worker fails closed on this flag.
     is_parallelism_agnostic = False
-    canonical_kv_replicas = 1
+    canonical_slots: tuple[tuple[int, int], ...] = ()
     canonical_format: str | None = None
     if canonical_layout:
         replicated_layout = False
@@ -324,9 +325,8 @@ def build_offloading_config(
         if kv_cache_layout is not None:
             canonical_format = canonical_format_id(kv_cache_layout)
 
-        # Certify per layer, as the mapping derivation does. Shared CPU rows
-        # use one canonical_kv_replicas divisor and need uniform writer counts
-        # across layers.
+        # Certify per layer, as the mapping derivation does, over the whole
+        # model's groups so that the scheduler and every pipeline stage agree.
         writers_per_layer = [
             certify_canonical_layer(
                 spec,
@@ -338,21 +338,18 @@ def build_offloading_config(
                 total_kv_heads=total_kv_heads,
                 kv_cache_layout=kv_cache_layout,
             )
-            for group in kv_cache_config.kv_cache_groups
+            for group in global_groups
             for spec in group.kv_cache_specs.values()
         ]
-        unique_writers = set(writers_per_layer)
         is_parallelism_agnostic = (
             len(writers_per_layer) > 0
-            and None not in unique_writers
-            and len(unique_writers) == 1
+            and all(w is not None for w in writers_per_layer)
             and pcp_size == 1
-            and parallel_config.world_size == tp_size
+            and parallel_config.world_size
+            == tp_size * parallel_config.pipeline_parallel_size
         )
-        if is_parallelism_agnostic:
-            (num_writers,) = unique_writers
-            assert num_writers is not None
-            canonical_kv_replicas = num_writers
+        offloaded_groups = [global_groups[group_id] for group_id, _ in selected_groups]
+        canonical_slots = canonical_row(vllm_config, offloaded_groups)
 
     kv_events_config = vllm_config.kv_events_config
     # MLA workers normalize cache_config.cache_dtype in place (e.g. fp8 ->
@@ -431,9 +428,8 @@ def build_offloading_config(
             ),
         ),
         replicated_layout=replicated_layout,
-        canonical_layout=canonical_layout,
         canonical_format=canonical_format,
-        canonical_kv_replicas=canonical_kv_replicas,
         kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
+        canonical_slots=canonical_slots,
         default_num_blocks=default_num_blocks,
     )
