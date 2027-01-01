@@ -133,6 +133,7 @@ steps:
   - tests/models/ergo/test_strict_thinking.py
   - tests/models/ergo/test_compressed_tensors_naming.py
   - tests/models/ergo/nvidia/test_moe.py
+  - tests/models/river1/
   - tests/kernels/moe/test_moe_weight_loading_padded.py
   working_dir: "/vllm-workspace/"
   commands:
@@ -167,6 +168,7 @@ steps:
       tests/models/ergo/test_strict_thinking.py
       tests/models/ergo/test_compressed_tensors_naming.py
       tests/models/ergo/nvidia/test_moe.py
+      tests/models/river1/test_river1.py
   mirror:
     amd:
       label: ":amd: (MI355) Basic Models (Other)"

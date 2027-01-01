@@ -593,6 +593,13 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
         "ricursiveAI/Ripple-65B-Preview",
         extras={"nvfp4": "ricursiveAI/Ripple-65B-Preview-NVFP4"},
     ),
+    "River1ForCausalLM": _HfExamplesInfo(
+        "riverai-org/River-1-Base",
+        use_original_num_layers=True,
+        # CI only, to fit random weights on one GPU: one period of the layer
+        # pattern, and no Engram (test_river1.py covers it with small tables).
+        hf_overrides={"num_hidden_layers": 4, "engram_config": None},
+    ),
     "Rnj1ForCausalLM": _HfExamplesInfo(
         "EssentialAI/rnj-1-instruct",
         is_available_online=False,
