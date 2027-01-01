@@ -176,6 +176,19 @@ INPUT_COMPLETIONS_BATCH = "\n".join(
     ]
 )
 
+
+def _responses_line(custom_id: str, **body) -> str:
+    body = {"model": REASONING_MODEL_NAME, "max_output_tokens": 5} | body
+    return json.dumps(
+        {
+            "custom_id": custom_id,
+            "method": "POST",
+            "url": "/v1/responses",
+            "body": body,
+        }
+    )
+
+
 INVALID_INPUT_BATCH = "\n".join(
     json.dumps(req)
     for req in [
@@ -613,6 +626,59 @@ def test_completions_endpoint():
         assert len(completion.choices) == 2
         chat = outputs["chat-1"].response
         assert chat is not None and isinstance(chat.body, ChatCompletionResponse)
+
+
+def test_responses_endpoint(tmp_path):
+    """Responses lines run beside chat lines, and one that a batch cannot serve
+    fails alone, even with the response store enabled."""
+    tool_output = {"type": "function_call_output", "call_id": "c1", "output": "42"}
+    text_format = {"type": "json_schema", "name": "n", "schema": {"type": "object"}}
+    lines = [
+        INPUT_REASONING_BATCH.split("\n")[0],
+        _responses_line("text", input="Hello world!", text={"format": text_format}),
+        _responses_line("items", input=[tool_output]),
+        _responses_line("background", input="Hello world!", background=True),
+        _responses_line("stream", input="Hello world!", stream=True),
+        _responses_line("first", input="Hello world!", request_id="resp_1"),
+        _responses_line("chained", input="Hello!", previous_response_id="resp_1"),
+    ]
+    input_path = _write_batch(tmp_path, lines)
+    output_path = tmp_path / "output.jsonl"
+
+    subprocess.run(
+        [
+            "vllm",
+            "run-batch",
+            "-i",
+            str(input_path),
+            "-o",
+            str(output_path),
+            "--model",
+            REASONING_MODEL_NAME,
+            # Finish "first" before "chained" looks its response up.
+            "--max-inflight",
+            "1",
+        ],
+        env=os.environ | {"VLLM_ENABLE_RESPONSES_API_STORE": "1"},
+        check=True,
+    )
+
+    outputs = [json.loads(line) for line in output_path.read_text().splitlines()]
+    assert [o["response"]["status_code"] for o in outputs] == [
+        *[200] * 3,
+        *[400] * 2,
+        200,
+        404,
+    ]
+    for output in (outputs[1], outputs[2], outputs[5]):
+        BatchRequestOutput.model_validate(output)
+        assert output["error"] is None
+        assert output["response"]["body"]["object"] == "response"
+        assert output["response"]["body"]["usage"]["output_tokens"] > 0
+    # Fields keep their API names, as over HTTP.
+    body_format = outputs[1]["response"]["body"]["text"]["format"]
+    assert body_format["schema"] == text_format["schema"]
+    assert outputs[3]["error"]["error"]["param"] == "background"
 
 
 def test_completions_invalid_input():

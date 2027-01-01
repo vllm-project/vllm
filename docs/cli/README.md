@@ -287,6 +287,12 @@ vllm run-batch \
     --model meta-llama/Meta-Llama-3-8B-Instruct
 ```
 
+Requests can also use the Responses API, one per line:
+
+```json
+{"custom_id":"response-1","method":"POST","url":"/v1/responses","body":{"model":"meta-llama/Meta-Llama-3-8B-Instruct","input":"What is vLLM?","max_output_tokens":100}}
+```
+
 For batch embeddings, create an `embeddings.jsonl` file with one request per line:
 
 ```json
