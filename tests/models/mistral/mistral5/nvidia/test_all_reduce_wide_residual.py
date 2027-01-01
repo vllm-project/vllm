@@ -23,16 +23,13 @@ from vllm.utils.network_utils import get_open_port
 TP, HIDDEN, STREAMS, MAX_FORGET, EPS = 4, 5632, 3, 0.1, 1e-5
 pytestmark = [
     pytest.mark.skipif(
-        not (
-            current_platform.is_cuda()
-            and current_platform.is_device_capability_family(100)
-        ),
-        reason="needs Blackwell GPUs",
+        not (current_platform.is_cuda() and current_platform.has_device_capability(90)),
+        reason="needs Hopper or newer GPUs",
     ),
     *multi_gpu_marks(num_gpus=TP),
 ]
-# Both protocols and every kernel geometry.
-ROWS = (1, 3, 16, 32, 33, 64, 65, 200)
+# Both protocols and every Hopper / Blackwell kernel geometry.
+ROWS = (1, 3, 8, 9, 16, 17, 32, 33, 64, 65, 200)
 
 
 def _randn(*shape: int, seed: int) -> torch.Tensor:
@@ -71,11 +68,16 @@ def _check_outputs(dtype: torch.dtype) -> None:
     gamma = [(1 + 0.1 * _randn(HIDDEN, seed=s)).bfloat16() for s in (1, 2)]
     reads = list(zip(read, gamma, strict=True))
     unit = torch.finfo(dtype).eps / 2
+    variants = (
+        fused._MISTRAL5_BF16_VARIANTS + fused._MISTRAL5_MXFP8_VARIANTS
+        if current_platform.has_device_capability(100)
+        else fused._MISTRAL5_BF16_VARIANTS
+    )
     for rows in ROWS:
         streams = _randn(rows, STREAMS, HIDDEN, seed=rows).to(dtype)
         partial, extra = _partial(rows, rows), _randn(rows, HIDDEN, seed=3).bfloat16()
         update = _all_reduced(partial).double()
-        for flags in fused._MISTRAL5_BF16_VARIANTS + fused._MISTRAL5_MXFP8_VARIANTS:
+        for flags in variants:
             inputs = streams.flatten(1), partial, extra if flags[0] else None
             weights = write, retention, MAX_FORGET, reads
             stored_flags = (flags[0], True, *flags[2:4], flags[3], flags[5])

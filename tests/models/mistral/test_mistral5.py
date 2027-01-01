@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for vLLM-native Mistral 5 config, pattern, and weight mapping."""
 
+import contextlib
 import copy
 from types import SimpleNamespace
 from typing import Any
@@ -560,6 +561,65 @@ def test_mistral5_fused_ar_wide_residual_needs_symmetric_memory(
     # Later steps reuse the decision without another collective.
     assert fused._get_or_create_workspace(5632, 3) is None
     assert classified == [group.cpu_group]
+
+
+def test_mistral5_fused_ar_wide_residual_falls_back_on_symm_mem_error(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Intra-node PCIe or non-NVSwitch Hopper hosts fail symm_mem rendezvous
+    and must fall back cleanly instead of crashing engine startup."""
+    from vllm.distributed.device_communicators.nvlink_fabric import (
+        SymmetricMemoryTopology,
+    )
+    from vllm.models.mistral.mistral5.nvidia import all_reduce_wide_residual as fused
+
+    if not fused._cutedsl_deps_available():
+        pytest.skip("requires CuTe DSL and FlashInfer dependencies")
+
+    from vllm.models.mistral.mistral5.nvidia import (
+        _all_reduce_wide_residual_cutedsl as cutedsl,
+    )
+
+    group = SimpleNamespace(world_size=4, device_group=object(), cpu_group=object())
+    monkeypatch.setattr(fused, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(fused, "get_tp_group", lambda: group)
+    monkeypatch.setattr(fused, "get_dcp_world_size_and_rank", lambda: (1, 0))
+    monkeypatch.setattr(
+        fused, "is_fused_allreduce_wide_residual_enabled", lambda *a, **k: True
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        fused,
+        "get_symmetric_memory_topology",
+        lambda _cpu_group: SymmetricMemoryTopology.INTRA_NODE,
+    )
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(
+        torch.accelerator,
+        "device_index",
+        lambda _idx: contextlib.nullcontext(),
+    )
+    monkeypatch.setattr(fused, "_WORKSPACE_CACHE", {})
+    monkeypatch.setattr(cutedsl.dist, "get_world_size", lambda _g: 4)
+    monkeypatch.setattr(cutedsl.dist, "get_rank", lambda _g: 0)
+    monkeypatch.setattr(
+        cutedsl.symm_mem,
+        "empty",
+        lambda *a, **k: (_ for _ in ()).throw(
+            RuntimeError("CUDA symmetric memory requires NVLink/P2P")
+        ),
+    )
+
+    assert (
+        fused.warmup_fused_allreduce_wide_residual(
+            hidden_size=5632,
+            num_streams=3,
+            stream_dtype=torch.float32,
+            has_mxfp8=False,
+        )
+        is False
+    )
+    assert fused._WORKSPACE_CACHE[(id(group.device_group), 5632, 3)] is None
 
 
 # Model-variant coverage: behavior that differs between Mistral 5 nano and flash, and

@@ -3,9 +3,9 @@
 """Fused TP all-reduce + wide-residual write/read + RMSNorm + MXFP8 custom op.
 
 Provides `torch.ops.vllm.mistral5_fused_allreduce_wide_write_read_rms_norm`
-plus lazy workspace initialization and warmup for Blackwell MNNVL GPUs. Whenever
-an invocation is ineligible at run time (large prefill `M > max_tokens`, missing
-MNNVL multicast, or non-Blackwell GPU), it falls back to
+plus lazy workspace initialization and warmup for Hopper and Blackwell MNNVL GPUs.
+Whenever an invocation is ineligible at run time (large prefill `M > max_tokens`,
+missing MNNVL multicast, or pre-Hopper GPU), it falls back to
 `get_tp_group().all_reduce(update)` followed by the existing Triton
 `mistral5_fused_wide_write_read_rms_norm` kernel.
 """
@@ -53,11 +53,18 @@ def _align_up(value: int, multiple: int) -> int:
 
 
 def pick_geometry(hidden_size: int, num_tokens: int) -> tuple[bool, int, int]:
-    """Return `(reduced_input, cluster_size, threads)` tuned for 4xGB300.
+    """Return `(reduced_input, cluster_size, threads)` tuned per SM family.
 
+    Blackwell (SM100+, 4xGB300):
     - `M <= 32`: one-shot LL with largest feasible cluster (8x96 for H=5632).
     - `32 < M <= 64`: two-shot BT with mid cluster (4x192 for H=5632).
     - `M > 64`: two-shot BT with 1 CTA/token where possible (1x704 for H=5632).
+
+    Hopper (SM90, 4xH200 NVLink 4.0):
+    - `M <= 8`: one-shot LL (8x96 for H=5632).
+    - `8 < M <= 16`: two-shot BT (4x192 for H=5632).
+    - `16 < M <= 32`: two-shot BT (2x352 for H=5632).
+    - `M > 32`: two-shot BT with 1 CTA/token where possible (1x704 for H=5632).
     """
     if hidden_size <= 0 or hidden_size % _VEC_BF16 != 0:
         raise ValueError(
@@ -65,12 +72,27 @@ def pick_geometry(hidden_size: int, num_tokens: int) -> tuple[bool, int, int]:
         )
     fragments = hidden_size // _VEC_BF16
     cluster_sizes: tuple[int, ...]
-    if num_tokens <= 32:
-        reduced_input, cluster_sizes, min_threads = False, (8, 4, 2, 1), 64
-    elif num_tokens <= 64:
-        reduced_input, cluster_sizes, min_threads = True, (4, 2, 1), 64
+    is_hopper = (
+        current_platform.is_cuda()
+        and current_platform.has_device_capability(90)
+        and not current_platform.has_device_capability(100)
+    )
+    if is_hopper:
+        if num_tokens <= 8:
+            reduced_input, cluster_sizes, min_threads = False, (8, 4, 2, 1), 64
+        elif num_tokens <= 16:
+            reduced_input, cluster_sizes, min_threads = True, (4, 2, 1), 64
+        elif num_tokens <= 32:
+            reduced_input, cluster_sizes, min_threads = True, (2, 1), 64
+        else:
+            reduced_input, cluster_sizes, min_threads = True, (1, 2, 4, 8), 32
     else:
-        reduced_input, cluster_sizes, min_threads = True, (1, 2, 4, 8), 32
+        if num_tokens <= 32:
+            reduced_input, cluster_sizes, min_threads = False, (8, 4, 2, 1), 64
+        elif num_tokens <= 64:
+            reduced_input, cluster_sizes, min_threads = True, (4, 2, 1), 64
+        else:
+            reduced_input, cluster_sizes, min_threads = True, (1, 2, 4, 8), 32
     for cs in cluster_sizes:
         threads = _align_up((fragments + cs - 1) // cs, _WARP_SIZE)
         if min_threads <= threads <= _MAX_THREADS_PER_BLOCK:
@@ -84,7 +106,7 @@ def pick_geometry(hidden_size: int, num_tokens: int) -> tuple[bool, int, int]:
 def geometries_for_hidden(hidden_size: int) -> tuple[tuple[bool, int, int], ...]:
     """Distinct `(reduced_input, cluster_size, threads)` regimes for `hidden_size`."""
     seen: list[tuple[bool, int, int]] = []
-    for sample_m in (1, 64, 128):
+    for sample_m in (1, 16, 32, 64, 128):
         geom = pick_geometry(hidden_size, sample_m)
         if geom not in seen:
             seen.append(geom)
@@ -151,7 +173,7 @@ def is_fused_allreduce_wide_residual_enabled(
         return False
     if not torch.cuda.is_available():
         return False
-    if torch.cuda.get_device_capability()[0] < 10:
+    if not current_platform.has_device_capability(90):
         return False
     return _cutedsl_deps_available()
 
@@ -229,9 +251,10 @@ def warmup_fused_allreduce_wide_residual(
     op = _get_or_create_workspace(hidden_size, num_streams)
     if op is None:
         return False
+    supports_mxfp8 = current_platform.has_device_capability(100)
     combos = (
         _MISTRAL5_BF16_VARIANTS + _MISTRAL5_MXFP8_VARIANTS
-        if has_mxfp8 and hidden_size % 128 == 0
+        if has_mxfp8 and supports_mxfp8 and hidden_size % 128 == 0
         else _MISTRAL5_BF16_VARIANTS
     )
     op.warmup_variants(combos, bf16_streams=stream_dtype == torch.bfloat16)
@@ -311,6 +334,10 @@ def _fused_allreduce_wide_write_read_rms_norm(
             and update.is_contiguous()
             and (extra_update is None or extra_update.is_contiguous())
             and width == num_streams * hidden_size
+            and (
+                not (quantize or quantize2)
+                or current_platform.has_device_capability(100)
+            )
         )
         else None
     )
