@@ -66,6 +66,11 @@ class SingleTypeKVCacheManager(ABC):
     # Whether worker-side KV cache zeroing applies to this manager's blocks.
     zeroes_new_blocks: ClassVar[bool] = True
 
+    # Whether req_to_blocks may contain null blocks after the leading null
+    # prefix (e.g. Mamba recurrent gaps, R-SWA gaps, tail-backed SWA holes).
+    # Subclasses whose tables only ever have a leading null prefix set False.
+    has_interior_null_blocks: ClassVar[bool] = True
+
     # Keep this group's longer prefix until external cache lookup completes.
     retains_longer_hit: bool = False
 
@@ -906,6 +911,7 @@ class SingleTypeKVCacheManager(ABC):
 
 class FullAttentionManager(SingleTypeKVCacheManager):
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
+    has_interior_null_blocks: ClassVar[bool] = False
 
     @classmethod
     def find_longest_cache_hit(
@@ -1055,6 +1061,8 @@ class RSWAManager(FullAttentionManager):
     growing linearly with decode length.
     """
 
+    has_interior_null_blocks: ClassVar[bool] = True
+
     @dataclass(frozen=True, kw_only=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
         rswa_window: int
@@ -1098,6 +1106,8 @@ class RSWAManager(FullAttentionManager):
 
 
 class SlidingWindowManager(SingleTypeKVCacheManager):
+    has_interior_null_blocks: ClassVar[bool] = False
+
     @dataclass(frozen=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
         sliding_window: int
@@ -1452,6 +1462,8 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
 class _TailBackedSlidingWindowManager(SlidingWindowManager):
     """Sliding-window manager whose writers skip null block 0 and back step tails."""
 
+    has_interior_null_blocks: ClassVar[bool] = True
+
     @dataclass(frozen=True, slots=True)
     class Params(SlidingWindowManager.Params):
         num_speculative_tokens: int = 0
@@ -1794,6 +1806,7 @@ class CircularBufferManager(SingleTypeKVCacheManager):
 
     uses_slot_mapping: ClassVar[bool] = False
     block_table_token_alignment: ClassVar[int | None] = None
+    has_interior_null_blocks: ClassVar[bool] = False
 
     @classmethod
     def prefix_cacheable(cls, config: ManagerConfig) -> bool:
@@ -1908,6 +1921,8 @@ class CircularBufferManager(SingleTypeKVCacheManager):
 
 
 class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
+    has_interior_null_blocks: ClassVar[bool] = False
+
     @dataclass(frozen=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
         attention_chunk_size: int
@@ -3068,6 +3083,8 @@ class MambaManager(SingleTypeKVCacheManager):
 
 class CrossAttentionManager(SingleTypeKVCacheManager):
     """Manager for cross-attention KV cache in encoder-decoder models."""
+
+    has_interior_null_blocks: ClassVar[bool] = False
 
     @classmethod
     def max_allocated_blocks_per_request(

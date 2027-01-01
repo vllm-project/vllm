@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import random
+from operator import itemgetter
 
 import pytest
 import torch
@@ -10,25 +11,34 @@ from tests.v1.core.utils import new_kv_cache_group
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
     get_request_block_hasher,
     init_none_hash,
     make_block_hash_with_group_id,
+    null_head_len,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     CircularBufferManager,
+    CrossAttentionManager,
     DFlashSlidingWindowManager,
     FullAttentionManager,
+    HiSparseDeviceManager,
+    HiSparseHostManager,
     MambaManager,
     RSWAManager,
+    SingleTypeKVCacheManager,
+    SinkFullAttentionManager,
     SlidingWindowManager,
     SparseSlidingWindowManager,
+    _TailBackedSlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheConfig,
     MambaSpec,
 )
 from vllm.v1.request import Request
@@ -1360,3 +1370,143 @@ def test_null_block_is_never_pooled():
     block_pool.free_blocks([null])
     assert null.ref_cnt == null_ref_cnt
     assert block_pool.get_num_free_blocks() == num_free_blocks
+
+
+def _reference_order_blocks_for_free(
+    tables: list[list[KVCacheBlock]],
+    group_block_sizes: tuple[int, ...],
+) -> list[KVCacheBlock]:
+    starts = [null_head_len(table) for table in tables]
+    base = max(range(len(tables)), key=lambda i: len(tables[i]) - starts[i])
+    base_table, base_start = tables[base], starts[base]
+    base_size = group_block_sizes[base]
+    inserts = [
+        ((i + 1) * group_block_sizes[group], table[i])
+        for group, table in enumerate(tables)
+        if group != base
+        for i in range(starts[group], len(table))
+        if not table[i].is_null
+    ]
+    inserts.sort(key=itemgetter(0), reverse=True)
+    ordered: list[KVCacheBlock] = []
+    hi = len(base_table)
+    for end, block in inserts:
+        lo = max(base_start, end // base_size)
+        if lo < hi:
+            ordered.extend(reversed(base_table[lo:hi]))
+            hi = lo
+        ordered.append(block)
+    ordered.extend(reversed(base_table[base_start:hi]))
+    return ordered
+
+
+def test_manager_has_interior_null_blocks_flags():
+    for cls in (
+        FullAttentionManager,
+        SinkFullAttentionManager,
+        HiSparseHostManager,
+        SlidingWindowManager,
+        ChunkedLocalAttentionManager,
+        CircularBufferManager,
+        CrossAttentionManager,
+    ):
+        assert cls.has_interior_null_blocks is False
+
+    for cls in (
+        SingleTypeKVCacheManager,
+        RSWAManager,
+        _TailBackedSlidingWindowManager,
+        SparseSlidingWindowManager,
+        DFlashSlidingWindowManager,
+        MambaManager,
+        HiSparseDeviceManager,
+    ):
+        assert cls.has_interior_null_blocks is True
+
+
+@pytest.mark.parametrize("equal_size_contiguous", [True, False])
+def test_hybrid_order_blocks_for_free_matches_reference(equal_size_contiguous: bool):
+    rng = random.Random(42 if equal_size_contiguous else 1337)
+    null_block = KVCacheBlock(block_id=0, is_null=True)
+    next_id = 1
+
+    def mk_block() -> KVCacheBlock:
+        nonlocal next_id
+        blk = KVCacheBlock(block_id=next_id)
+        next_id += 1
+        return blk
+
+    for _ in range(300):
+        num_groups = rng.choice([2, 3, 4, 6])
+        if equal_size_contiguous:
+            group_sizes = (16,) * num_groups
+        else:
+            group_sizes = tuple(rng.choice([16, 32, 64]) for _ in range(num_groups))
+
+        tables: list[list[KVCacheBlock]] = []
+        for _g in range(num_groups):
+            length = rng.randint(0, 12)
+            start = rng.randint(0, length)
+            table = [null_block] * start
+            for _i in range(start, length):
+                if not equal_size_contiguous and rng.random() < 0.25:
+                    table.append(null_block)
+                else:
+                    table.append(mk_block())
+            tables.append(table)
+
+        coord = object.__new__(HybridKVCacheCoordinator)
+        coord.group_block_sizes = group_sizes
+        coord._equal_size_contiguous_tables = equal_size_contiguous
+
+        expected = _reference_order_blocks_for_free(tables, group_sizes)
+        actual = coord._order_blocks_for_free(tables)
+        assert [b.block_id for b in actual] == [b.block_id for b in expected]
+
+
+def test_hybrid_coordinator_equal_size_fast_path_and_fallback_flag():
+    full_spec = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    swa_layer = SlidingWindowManager.layer_config(full_spec, sliding_window=32)
+    rswa_layer = RSWAManager.layer_config(full_spec, rswa_window=32)
+
+    fast_cfg = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["l0"], full_spec),
+            new_kv_cache_group(["l1"], swa_layer),
+        ],
+    )
+    fast_coord = HybridKVCacheCoordinator(
+        kv_cache_config=fast_cfg,
+        max_model_len=256,
+        max_in_flight_tokens=256,
+        enable_caching=True,
+        enable_kv_cache_events=False,
+        dcp_world_size=1,
+        scheduler_block_size=16,
+        hash_block_size=16,
+    )
+    assert fast_coord._equal_size_contiguous_tables is True
+
+    fallback_cfg = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["l0"], full_spec),
+            new_kv_cache_group(["l1"], rswa_layer),
+        ],
+    )
+    fallback_coord = HybridKVCacheCoordinator(
+        kv_cache_config=fallback_cfg,
+        max_model_len=256,
+        max_in_flight_tokens=256,
+        enable_caching=True,
+        enable_kv_cache_events=False,
+        dcp_world_size=1,
+        scheduler_block_size=16,
+        hash_block_size=16,
+    )
+    assert fallback_coord._equal_size_contiguous_tables is False

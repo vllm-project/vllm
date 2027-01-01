@@ -721,6 +721,11 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         cache_hit_alignment_tokens = self._cache_hit_alignment_tokens
         for manager in self.single_type_managers:
             manager.cache_hit_alignment_tokens = cache_hit_alignment_tokens
+        self._equal_size_contiguous_tables = len(
+            set(self.group_block_sizes)
+        ) == 1 and not any(
+            manager.has_interior_null_blocks for manager in self.single_type_managers
+        )
         self.verify_and_split_kv_cache_groups()
 
     @property
@@ -783,28 +788,109 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         # Merge into the longest table in slices so we only sort the others.
         # Keep original indices: a sliding window can have a long null prefix.
         starts = [null_head_len(table) for table in tables]
-        base = max(range(len(tables)), key=lambda i: len(tables[i]) - starts[i])
+        active = [g for g, table in enumerate(tables) if starts[g] < len(table)]
+        if not active:
+            return []
+        if len(active) == 1:
+            g = active[0]
+            table = tables[g]
+            start = starts[g]
+            return (
+                list(reversed(table)) if start == 0 else list(reversed(table[start:]))
+            )
+
+        base = max(active, key=lambda i: len(tables[i]) - starts[i])
+        non_base = [g for g in active if g != base]
+
+        if self._equal_size_contiguous_tables:
+            # Every group shares one block size and has no interior nulls, so
+            # active blocks at each index i end at the same token position.
+            # Interleave descending segments directly in C without building or
+            # sorting per-block (end_token, block) tuples.
+            ordered_groups = [*non_base, base]
+            first_start = starts[ordered_groups[0]]
+            first_len = len(tables[ordered_groups[0]])
+            if all(
+                starts[g] == first_start and len(tables[g]) == first_len
+                for g in ordered_groups[1:]
+            ):
+                cols = (
+                    reversed(tables[g])
+                    if first_start == 0
+                    else reversed(tables[g][first_start:])
+                    for g in ordered_groups
+                )
+                return list(chain.from_iterable(zip(*cols)))
+
+            bounds = sorted(
+                {pt for g in ordered_groups for pt in (starts[g], len(tables[g]))},
+                reverse=True,
+            )
+            ordered: list[KVCacheBlock] = []
+            for hi, lo in zip(bounds, bounds[1:]):
+                seg_groups = [
+                    g
+                    for g in ordered_groups
+                    if starts[g] <= lo and hi <= len(tables[g])
+                ]
+                if not seg_groups:
+                    continue
+                if len(seg_groups) == 1:
+                    t = tables[seg_groups[0]]
+                    ordered.extend(
+                        reversed(t) if lo == 0 and hi == len(t) else reversed(t[lo:hi])
+                    )
+                else:
+                    cols = (
+                        reversed(tables[g])
+                        if lo == 0 and hi == len(tables[g])
+                        else reversed(tables[g][lo:hi])
+                        for g in seg_groups
+                    )
+                    ordered.extend(chain.from_iterable(zip(*cols)))
+            return ordered
+
         base_table, base_start = tables[base], starts[base]
         base_size = self.group_block_sizes[base]
-        inserts = [
-            ((i + 1) * self.group_block_sizes[group], table[i])
-            for group, table in enumerate(tables)
-            if group != base
-            for i in range(starts[group], len(table))
-            if not table[i].is_null
-        ]
-        inserts.sort(key=itemgetter(0), reverse=True)
-
-        ordered: list[KVCacheBlock] = []
+        ordered = []
         hi = len(base_table)
-        for end, block in inserts:
-            # Emit base blocks ending strictly after this block.
-            lo = max(base_start, end // base_size)
-            if lo < hi:
-                ordered.extend(reversed(base_table[lo:hi]))
-                hi = lo
-            ordered.append(block)
-        ordered.extend(reversed(base_table[base_start:hi]))
+        if len(non_base) == 1:
+            other = non_base[0]
+            other_table = tables[other]
+            other_size = self.group_block_sizes[other]
+            for i in range(len(other_table) - 1, starts[other] - 1, -1):
+                block = other_table[i]
+                if block.is_null:
+                    continue
+                # Emit base blocks ending strictly after this block.
+                lo = max(base_start, (i + 1) * other_size // base_size)
+                if lo < hi:
+                    if hi - lo == 1:
+                        ordered.append(base_table[lo])
+                    else:
+                        ordered.extend(reversed(base_table[lo:hi]))
+                    hi = lo
+                ordered.append(block)
+        else:
+            inserts = [
+                ((i + 1) * self.group_block_sizes[group], tables[group][i])
+                for group in non_base
+                for i in range(starts[group], len(tables[group]))
+                if not tables[group][i].is_null
+            ]
+            inserts.sort(key=itemgetter(0), reverse=True)
+            for end, block in inserts:
+                # Emit base blocks ending strictly after this block.
+                lo = max(base_start, end // base_size)
+                if lo < hi:
+                    if hi - lo == 1:
+                        ordered.append(base_table[lo])
+                    else:
+                        ordered.extend(reversed(base_table[lo:hi]))
+                    hi = lo
+                ordered.append(block)
+        if base_start < hi:
+            ordered.extend(reversed(base_table[base_start:hi]))
         return ordered
 
     def find_longest_cache_hit(
