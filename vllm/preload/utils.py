@@ -19,9 +19,7 @@ from vllm.model_executor.models.interfaces import SupportsEagleBase
 from vllm.v1.worker.gpu.spec_decode.eagle.config import EagleSpeculatorConfig
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig
     from vllm.preload.ipc_backends.base import StorageRecord, TensorKind
-    from vllm.preload.protocol import WeightCacheKey
 
 
 @dataclass(slots=True)
@@ -106,49 +104,6 @@ def get_engine_dp_placement(vllm_config: VllmConfig, dp_rank: int) -> tuple[int,
     if vllm_config.model_config.is_moe:
         return vllm_config.parallel_config.data_parallel_size, dp_rank
     return 1, 0
-
-
-def build_weight_cache_key(
-    vllm_config: VllmConfig,
-    model_config: "ModelConfig",
-    *,
-    is_draft: bool = False,
-) -> "WeightCacheKey":
-    """Fingerprint this rank's shard for the weight vault and peer sharing.
-
-    TP/PP ranks come from `parallel_config.rank`, and the DP placement follows
-    the engine's per-worker view. Draft models always use a single pipeline
-    stage.
-    """
-    from vllm.preload.protocol import WeightCacheKey
-
-    parallel_config = vllm_config.parallel_config
-    tp_size = parallel_config.tensor_parallel_size
-    rank = parallel_config.rank
-    dp_size, dp_rank = get_engine_dp_placement(
-        vllm_config, parallel_config.data_parallel_rank
-    )
-    engram_config = vllm_config.engram_config
-    return WeightCacheKey.from_model_config(
-        model_config,
-        cache_config=vllm_config.cache_config,
-        tp_size=tp_size,
-        tp_rank=rank % tp_size,
-        pp_size=1 if is_draft else parallel_config.pipeline_parallel_size,
-        pp_rank=0 if is_draft else rank // tp_size,
-        dp_size=dp_size,
-        dp_rank=dp_rank,
-        is_draft=is_draft,
-        enable_expert_parallel=parallel_config.enable_expert_parallel,
-        expert_placement_strategy=parallel_config.expert_placement_strategy,
-        kernel_config=vllm_config.kernel_config,
-        engram_cpu_offload=bool(engram_config and engram_config.cpu_offload),
-        engram_dp_shared_memory=bool(engram_config and engram_config.dp_shared_memory),
-        engram_embedding_across_dp=bool(
-            engram_config and engram_config.embedding_across_dp
-        ),
-        indexer_kv_dtype=vllm_config.attention_config.indexer_kv_dtype,
-    )
 
 
 def collect_tensors(

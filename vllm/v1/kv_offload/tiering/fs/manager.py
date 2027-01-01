@@ -91,6 +91,7 @@ class FileSystemTierManager(SecondaryTierManager):
 
     allows_deferred_primary: ClassVar[bool] = True
     medium: ClassVar[Medium] = Medium.STORAGE
+    backpressure_profile: ClassVar[str | None] = "fs"
 
     def __init__(
         self,

@@ -276,6 +276,10 @@ class OnComputeStoreHandler(StoreTriggerHandler):
     def draining_req_ids(self) -> Collection[ReqId]:
         return self._draining
 
+    @override
+    def needs_write_candidates(self, scheduler_output: SchedulerOutput) -> bool:
+        return bool(scheduler_output.finished_req_ids or self._draining)
+
     def _offer(
         self,
         req_status: RequestOffloadState,

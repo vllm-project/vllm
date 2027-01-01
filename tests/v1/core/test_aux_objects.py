@@ -21,6 +21,7 @@ from tests.v1.core.utils import (
     create_scheduler,
     mock_kv,
 )
+from tests.v1.kv_connector.unit.utils import MockKVConfig
 from vllm.config import AuxOutputConfig, CacheConfig, KVTransferConfig, ParallelConfig
 from vllm.distributed.aux_output_connector import worker as aux_worker
 from vllm.distributed.aux_output_connector.connector import (
@@ -70,7 +71,7 @@ from vllm.v1.engine import (
 )
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
 from vllm.v1.engine.input_processor import InputProcessor
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.worker_base import WorkerBase
@@ -678,6 +679,39 @@ def test_failed_reset_delivers_inline_terminal_events(entry):
     worker.close()
 
 
+def test_prefix_cache_reset_after_kv_load_writes_no_unheld_rows():
+    """A reset that preempts a request whose KV was loaded, but which has not run
+    since an earlier reset, must not write the loaded positions: the worker holds
+    no rows for them."""
+    engine = _Engine(
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+        max_num_batched_tokens=_BLOCK,
+    )
+    scheduler = engine.scheduler
+    req = _add(engine, "r", 4 * _BLOCK, 1)
+    engine.step(engine.schedule())
+    assert req.num_computed_tokens == _BLOCK
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+
+    # The connector now holds more of the prompt than the request computed.
+    scheduler.connector.config = mock_kv(matched_tokens=3 * _BLOCK, is_async=True)
+    out = engine.schedule()
+    assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    loaded = _model_output(out, {})
+    loaded.kv_connector_output = KVConnectorOutput(finished_recving={"r"})
+    engine.update_from_output(out, loaded)
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+
+    scheduler.connector.config = mock_kv(matched_tokens=0, is_async=False)
+    engine.close()
+    assert _spans(engine.listings["r"]) == [
+        (0, 16),
+        (16, 32),
+        (32, 48),
+        (48, 64),
+    ]
+
+
 def test_dropped_object_recomputes_through_worker_and_scheduler_output():
     engine = _Engine(max_num_batched_tokens=16)
     (probe,) = _requests(["probe"], 40, 1)
@@ -1221,6 +1255,45 @@ def test_open_start_keeps_external_hits():
         assert hits == [64, 64]
     assert engine.connector.cap_external_hit(remote[1], 0, 63) == 0
     engine.close()
+
+
+def test_window_past_the_prompt_keeps_whole_prompt_external_hits():
+    """A P/D load of the whole prompt serves a window on generated rows only."""
+    engine = _Engine(num_blocks=10, max_model_len=128)
+    decode_only, last_prompt_row, straddling = (
+        _requests([name], 64, 8, aux_output_start=start, aux_output_end=start + 8)[0]
+        for name, start in (
+            ("decode-only", 64),
+            ("last-prompt-row", 63),
+            ("straddling", 60),
+        )
+    )
+    assert engine.connector.cap_external_hit(decode_only, 0, 64) == 64
+    assert engine.connector.cap_external_hit(last_prompt_row, 0, 64) == 64
+    assert engine.connector.cap_external_hit(straddling, 0, 64) == 0
+    assert engine.connector.cap_external_hit(straddling, 0, 48) == 48
+    engine.close()
+
+
+def test_window_past_the_prompt_loads_the_whole_prompt_through_the_scheduler():
+    """The decode side recomputes only the last prompt token and lists the window."""
+    engine = _Engine(
+        num_blocks=10,
+        max_model_len=128,
+        use_kv_connector=MockKVConfig(matched_tokens=64, is_async=True),
+    )
+    req = _add(engine, "pd", 64, 8, aux_output_start=64, aux_output_end=72)
+    out = engine.schedule()
+    assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    loaded = _model_output(out, {})
+    loaded.kv_connector_output = KVConnectorOutput(finished_recving={"pd"})
+    engine.update_from_output(out, loaded)
+    out = engine.schedule()
+    assert out.num_scheduled_tokens == {"pd": 1}
+    assert engine.hits["pd"] == 63
+    engine.step(out, {"pd": [0]})
+    engine.close()
+    assert _spans(engine.listings["pd"])[0][0] == 64
 
 
 def test_open_start_past_the_end_stores_every_span():

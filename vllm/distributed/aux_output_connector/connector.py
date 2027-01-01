@@ -433,7 +433,8 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         self, request: Request, num_local: int, num_external: int
     ) -> int:
         num_hit = num_local + num_external
-        if num_hit <= self._emit_start(request):
+        # A whole-prompt load (P/D) still recomputes the last prompt token.
+        if min(num_hit, request.num_tokens - 1) <= self._emit_start(request):
             for block, keys in islice(
                 self._kv_blocks(request.block_hashes),
                 num_local // self._block_size,
@@ -816,7 +817,9 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
     ) -> int:
         num_hit = num_local + num_external
         if aux_output_window(request.sampling_params) is not None:
-            return num_external if num_hit <= self.max_cache_hit(request) else 0
+            # A whole-prompt load (P/D) still recomputes the last prompt token.
+            skipped = min(num_hit, request.num_tokens - 1)
+            return num_external if skipped <= self.max_cache_hit(request) else 0
         hashed = len(request.block_hashes) * self._hash_block_size
         usable = num_hit % self._object_size == 0 and num_hit <= min(
             hashed, self._before_dropped(request)
@@ -871,9 +874,11 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             return
         num_computed = request.num_computed_tokens
         if not request.is_finished():
-            self._write_blocks(state, num_computed)
-            state.running = False
-            state.computed = num_computed
+            # A preempted request that only loaded KV has no run to end.
+            if state.running:
+                self._write_blocks(state, num_computed)
+                state.running = False
+                state.computed = num_computed
             return
         del self._requests[request_id]
         if state.in_worker:
