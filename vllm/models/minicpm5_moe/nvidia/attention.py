@@ -10,12 +10,12 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["N"])
 def _attention_gate_kernel(
     OUT,
     GATE,
     RESULT,
-    N: tl.constexpr,
+    N,
     WIDTH: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     OUT_STRIDE_0: tl.constexpr,
