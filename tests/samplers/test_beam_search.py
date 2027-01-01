@@ -16,6 +16,7 @@ from transformers import AutoModelForSeq2SeqLM
 from vllm import CompletionOutput, RequestOutput
 from vllm.assets.audio import AudioAsset
 from vllm.entrypoints.llm import LLM
+from vllm.exceptions import VLLMValidationError
 from vllm.inputs import TokensInput
 from vllm.logprobs import Logprob, SampleLogprobs
 from vllm.platforms import current_platform
@@ -48,6 +49,20 @@ MAX_TOKENS = [64]
 BEAM_WIDTHS = [4]
 MM_BEAM_WIDTHS = [2]
 MODELS = ["TinyLlama/TinyLlama-1.1B-Chat-v1.0"]
+
+
+@pytest.mark.parametrize("mode", ["raw_logits", "processed_logits"])
+def test_beam_search_rejects_unnormalized_scores(vllm_runner, mode):
+    with vllm_runner(
+        "HuggingFaceTB/SmolLM2-135M-Instruct",
+        logprobs_mode=mode,
+        max_model_len=128,
+        enforce_eager=True,
+        gpu_memory_utilization=0.2,
+    ) as runner:
+        params = BeamSearchParams(beam_width=3, max_tokens=4)
+        with pytest.raises(VLLMValidationError, match="logprobs_mode"):
+            runner.llm.beam_search(["1, 2, 3,"], params)
 
 
 @pytest.mark.parametrize("model", MODELS)
