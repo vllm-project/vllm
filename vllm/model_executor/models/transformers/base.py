@@ -799,6 +799,10 @@ class Base(
                 new_module = replace_layernorm_class(child_module)
             elif child_module_fusers := fusers[child_module]:
                 for fuser in child_module_fusers:
+                    if self.tp_group.world_size > 1 and not fuser.shards_uniformly(
+                        qual_name, tp_plan
+                    ):
+                        continue
                     register_fusion(fuser, qual_name, child_module)
                     new_module = fuser.fuse(
                         new_module, qual_name, self.vllm_config, tp_plan=tp_plan
@@ -937,6 +941,9 @@ class Base(
                         isinstance(proj, QKVParallelLinear)
                         and not proj.disable_tp
                         and proj.tp_size != self.tp_group.world_size
+                        # Not if a gate is merged with the queries
+                        and proj.total_num_heads
+                        == arch_config.total_num_attention_heads
                     ):
                         kwargs.update(
                             num_heads=proj.num_heads,

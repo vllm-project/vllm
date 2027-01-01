@@ -1790,6 +1790,47 @@ def test_merged_linear_is_sharded_only_if_its_consumer_is(
     assert merged.tp_size == (2 if sharded else 1)
 
 
+def test_projections_follow_a_mixed_tp_plan(default_vllm_config, monkeypatch):
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers import linear
+    from vllm.model_executor.models.transformers.base import Base
+    from vllm.model_executor.models.utils import WeightsMapper
+    from vllm.model_executor.offloader import NoopOffloader
+
+    for mod in (linear, parameter):
+        monkeypatch.setattr(mod, "get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: 2)
+    root = nn.Module()
+    root.attn, root.mlp = PlainQKV(), FourParallelLinears()
+    tp_plan = {
+        # MiniCPM5's plan shards q/k/v, so they are merged
+        "attn.q_proj": "colwise",
+        "attn.k_proj": "unit_colwise",
+        "attn.v_proj": "unit_colwise",
+        # `proj_c` and `proj_d` are replicated, so nothing is merged
+        "mlp.proj_a": "colwise",
+        "mlp.proj_b": "unit_colwise",
+    }
+    backend = SimpleNamespace(
+        vllm_config=default_vllm_config,
+        quant_config=None,
+        tp_group=SimpleNamespace(world_size=2),
+        _tp_plan=lambda: tp_plan,
+        _vocab_embeddings=lambda: set(),
+        _offloader=NoopOffloader,
+        _decoder_layers=None,
+        _tower_model_names=(),
+        fusers={},
+        packed_modules_mapping={},
+        hf_to_vllm_mapper=WeightsMapper(),
+    )
+    Base.recursive_replace(backend, root, "model")
+
+    assert root.attn.qkv_proj.weight.shape[0] == 96 // 2
+    assert [m.weight.shape[0] for m in root.mlp.children()] == [4 // 2, 6 // 2, 8, 10]
+    assert list(backend.fusers) == ["model.attn"]
+
+
 def test_unmatched_output_projection_gets_a_replicated_input(
     default_vllm_config, monkeypatch
 ):

@@ -47,11 +47,6 @@ class MergedColumnParallelFuser(StackedFuser):
     def shards(self) -> list[tuple[str, ShardId]]:
         return [(name, index) for index, name in enumerate(self.linear_names)]
 
-    @property
-    def closing_name(self) -> str | None:
-        """The projection consuming the merged one, made rowwise if detected."""
-        return None
-
     @staticmethod
     def _names(group: list[fx.Node]) -> tuple[str, ...] | None:
         names = tuple(str(node.target) for node in group)

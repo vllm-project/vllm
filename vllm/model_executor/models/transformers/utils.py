@@ -114,6 +114,8 @@ def init_on_device_without_buffers(device: torch.device):
 Style = Literal[
     "colwise",
     "rowwise",
+    "unit_colwise",
+    "unit_rowwise",
     "replicate",
     "colwise_gather_output",
     "rowwise_split_input",
@@ -153,6 +155,9 @@ def replace_linear_class(
     vllm_linear_cls, vllm_linear_kwargs = {
         "colwise": (ColumnParallelLinear, {}),
         "rowwise": (RowParallelLinear, {}),
+        # With fewer heads than ranks, only `QKVParallelLinear` keeps heads whole
+        "unit_colwise": (ColumnParallelLinear, {}),
+        "unit_rowwise": (RowParallelLinear, {}),
         "replicate": (ReplicatedLinear, {}),
         "colwise_gather_output": (ColumnParallelLinear, {"gather_output": True}),
         "rowwise_split_input": (RowParallelLinear, {"input_is_parallel": False}),

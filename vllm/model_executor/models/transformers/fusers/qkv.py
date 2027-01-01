@@ -52,6 +52,10 @@ class QKVFuser(StackedFuser):
     def shards(self) -> list[tuple[str, ShardId]]:
         return [(self.q_name, "q"), (self.k_name, "k"), (self.v_name, "v")]
 
+    @property
+    def closing_name(self) -> str | None:
+        return self.o_name
+
     @classmethod
     def _get_qkv_nodes(
         cls, graph: fx.Graph, module: nn.Module
@@ -196,7 +200,7 @@ class QKVFuser(StackedFuser):
             prefix=maybe_prefix(prefix, self.merged_name),
             return_bias=False,
             parallel_group=qkv_parallel_group(module),
-            disable_tp=not shard_merged(prefix, names, self.o_name, tp_plan),
+            disable_tp=not shard_merged(prefix, names, self.closing_name, tp_plan),
         )
         logger.debug(
             "%s: %s, %s: %s, %s: %s -> %s: %s",
