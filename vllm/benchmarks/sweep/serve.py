@@ -411,6 +411,10 @@ class SweepServeArgs:
     def from_cli_args(cls, args: argparse.Namespace):
         serve_cmd = shlex.split(args.serve_cmd)
         bench_cmd = shlex.split(args.bench_cmd)
+        if not serve_cmd or not serve_cmd[0]:
+            raise ValueError("--serve-cmd must specify a server command")
+        if not bench_cmd or not bench_cmd[0]:
+            raise ValueError("--bench-cmd must specify a benchmark command")
         after_bench_cmd = (
             [] if args.after_bench_cmd is None else shlex.split(args.after_bench_cmd)
         )
@@ -584,7 +588,12 @@ class SweepServeArgs:
             return []
         pairs = []
         for item in s.split(","):
-            a, b = item.split("=")
+            a, sep, b = item.partition("=")
+            if not sep or "=" in b or not a.strip() or not b.strip():
+                raise ValueError(
+                    "Expected --link-vars entries of the form serve_key=bench_key, "
+                    f"got {item!r}"
+                )
             pairs.append((a.strip(), b.strip()))
         return pairs
 
