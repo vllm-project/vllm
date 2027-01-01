@@ -2867,6 +2867,92 @@ def test_shortest_prefill_first_follows_a_hit_that_grows_while_queued():
     assert admitted == ["a", "b"]
 
 
+def test_shortest_prefill_first_follows_a_hit_lost_while_queued():
+    """The opposite of a hit that grows: `warm` shares the 512-token prompt the
+    finished `a` left in the prefix cache, and waits with the shorter `cold`
+    behind `busy` for the only slot. The cached prefix is evicted while they
+    wait, so once `busy` frees the slot `cold` has fewer tokens left to prefill
+    than `warm`."""
+    scheduler = create_scheduler(
+        scheduling_policy="shortest_prefill_first",
+        enable_prefix_caching=True,
+        max_num_seqs=1,
+    )
+    (a,) = create_requests(num_requests=1, num_tokens=512, max_tokens=1, req_ids=["a"])
+    (warm,) = create_requests(num_requests=1, num_tokens=513, req_ids=["warm"])
+    cold = create_requests(num_requests=2, num_tokens=128, req_ids=["unused", "cold"])[
+        1
+    ]
+    busy = create_requests(
+        num_requests=3, num_tokens=64, max_tokens=4, req_ids=["u0", "u1", "busy"]
+    )[2]
+    cold.arrival_time = warm.arrival_time + 1
+
+    scheduler.add_request(a)
+    while scheduler.requests:
+        _step(scheduler)
+    scheduler.add_request(busy)
+    _step(scheduler)
+    scheduler.add_request(warm)
+    scheduler.add_request(cold)
+    estimator = scheduler.prefill_estimator
+    assert estimator.num_prefill_tokens(warm) == 1  # 512 of 513 tokens cached
+
+    # Evict every cached block, as allocations under memory pressure do.
+    block_pool = scheduler.kv_cache_manager.block_pool
+    block_pool.free_blocks(block_pool.get_new_blocks(block_pool.get_num_free_blocks()))
+    assert estimator.num_prefill_tokens(warm) == 513
+
+    admitted = []
+    while len(admitted) < 2:
+        output = scheduler.schedule()
+        admitted += [r.req_id for r in output.scheduled_new_reqs]
+        sampled = [
+            [] if scheduler.requests[req_id].is_prefill_chunk else [0]
+            for req_id in output.num_scheduled_tokens
+        ]
+        _model_output(scheduler, output, sampled)
+    assert admitted == ["cold", "warm"]
+
+
+@pytest.mark.parametrize("loss", ["evict", "reset"])
+def test_prefill_estimator_notices_a_lost_prefix_hit(loss, monkeypatch):
+    """A memoized prefix-cache hit is looked up again once the prefix cache has
+    lost it, by eviction or reset. After other invalidations it is kept, checked
+    by its last block alone."""
+    scheduler = create_scheduler(enable_prefix_caching=True)
+    (seed,) = create_requests(
+        num_requests=1, num_tokens=64, max_tokens=1, req_ids=["seed"]
+    )
+    (request,) = create_requests(num_requests=1, num_tokens=65, req_ids=["request"])
+    scheduler.add_request(seed)
+    while scheduler.requests:
+        _step(scheduler)
+    estimator = scheduler.prefill_estimator
+    kv_cache_manager = scheduler.kv_cache_manager
+    block_pool = kv_cache_manager.block_pool
+    lookups: list[str] = []
+    lookup = kv_cache_manager.get_num_cached_tokens
+    monkeypatch.setattr(
+        kv_cache_manager,
+        "get_num_cached_tokens",
+        lambda r: lookups.append(r.request_id) or lookup(r),
+    )
+    assert estimator.num_prefill_tokens(request) == 1
+    block_pool.prefix_cache_invalidation_count += 1
+    assert estimator.num_prefill_tokens(request) == 1
+    assert lookups == ["request"]
+
+    if loss == "evict":
+        block_pool.free_blocks(
+            block_pool.get_new_blocks(block_pool.get_num_free_blocks())
+        )
+    else:
+        assert kv_cache_manager.reset_prefix_cache()
+    assert estimator.num_prefill_tokens(request) == 65
+    assert lookups == ["request", "request"]
+
+
 def test_shortest_prefill_first_orders_preempted_request_by_tokens_left():
     """A preempted request does not go ahead of a running prefill chunk that
     has fewer tokens left."""
