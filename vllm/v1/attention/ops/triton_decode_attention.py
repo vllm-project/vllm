@@ -30,6 +30,7 @@ It supports page size >= 1.
 
 import logging
 import math
+from functools import cache
 from typing import Any
 
 import torch
@@ -48,6 +49,7 @@ from vllm.triton_utils import (
     triton,
     use_tensor_descriptor,
 )
+from vllm.utils.mem_utils import get_max_shared_memory_bytes
 
 is_hip_ = current_platform.is_rocm()
 
@@ -572,6 +574,16 @@ def _use_q_tensor_descriptor(q, k_buffer, is_mla: bool) -> bool:
     )
 
 
+# Shared memory the MLA decode tile needs with two pipeline stages.
+_MLA_DECODE_TWO_STAGE_SMEM_BYTES = 102400
+
+
+@cache
+def _mla_two_stage_fits() -> bool:
+    """Whether the MLA decode tile fits in shared memory with two stages."""
+    return get_max_shared_memory_bytes() >= _MLA_DECODE_TWO_STAGE_SMEM_BYTES
+
+
 @triton_kernel_dispatcher_with_warmup(
     kernel=_fwd_grouped_kernel_stage1,
     warmup_inputs=_decode_grouped_att_m_fwd_warmup_inputs,
@@ -635,10 +647,20 @@ def _decode_grouped_att_m_fwd(
         # https://github.com/triton-lang/triton/blob/main/third_party/amd/backend/compiler.py
         extra_kargs = {"waves_per_eu": 1, "matrix_instr_nonkdim": 16, "kpack": 2}
         num_stages = 1
-    elif not is_hip_ and BLOCK_DMODEL >= 1024:
-        # Avoid shared memory overflow on NVIDIA when BLOCK_DMODEL is large
-        # like non-MLA D_QK=576, BLOCK_DMODEL=1024, BLOCK_H=16
-        # exceeds 101376 bytes limit
+    elif not is_hip_ and (
+        BLOCK_DMODEL >= 1024
+        # The 576-wide MLA tile needs 102400 B with two stages, more than
+        # the per-block limit of L4, L40S, sm_12x and GB10.
+        or (
+            current_platform.is_cuda()
+            and is_mla
+            and BLOCK_DMODEL >= 512
+            and not _mla_two_stage_fits()
+        )
+    ):
+        # Avoid shared memory overflow on NVIDIA: either BLOCK_DMODEL is large
+        # (non-MLA D_QK=576 gives BLOCK_DMODEL=1024, BLOCK_H=16) or the device
+        # cannot host the two-stage MLA tile.
         num_stages = 1
 
     use_td = _use_q_tensor_descriptor(q, k_buffer, is_mla)
