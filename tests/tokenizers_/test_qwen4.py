@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
 import json
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
@@ -696,3 +698,16 @@ def test_hub_parity_with_upstream_remote_code(
     assert xgr_ours.special_token_ids == xgr_theirs.special_token_ids
     assert xgr_ours.stop_token_ids == xgr_theirs.stop_token_ids
     assert xgr_ours.decoded_vocab == xgr_theirs.decoded_vocab
+
+
+def test_hub_dense_cjk_encode_avoids_tiktoken_012_stall(qwen4_hub_tokenizer):
+    # tiktoken 0.12.0 takes ~2s to encode this much dense CJK; 0.13.0+ is ~20ms.
+    installed = tuple(int(part) for part in version("tiktoken").split(".")[:2])
+    assert installed >= (0, 13)
+
+    text = "汉字编码性能测试" * 2700
+    start = time.perf_counter()
+    ids = qwen4_hub_tokenizer.encode(text, allow_special_tokens=False)
+    elapsed = time.perf_counter() - start
+    assert ids
+    assert elapsed < 1.0
