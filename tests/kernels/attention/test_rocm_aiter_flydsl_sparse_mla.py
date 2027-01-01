@@ -358,3 +358,78 @@ def test_flydsl_min_tokens_gate(flydsl_ops, monkeypatch) -> None:
     ops.refresh_env_variables()
     _run(ops, q, cache.unsqueeze(1), indptr, indices, False, True, 0.04)
     assert launches == [(12, False, True)]
+
+
+def _dcp_prefill_call(num_tokens: int, num_heads: int, empty_rows: list[int]):
+    """A DCP prefill call: gathered heads, ~1/8 of each row's keys local."""
+    gen = torch.Generator().manual_seed(num_heads)
+    num_slots = 3 * TOPK
+    kv = _fp8_ds_mla_cache(num_slots, gen).unsqueeze(1)
+    indices = torch.randint(
+        0, num_slots, (num_tokens, TOPK), generator=gen, dtype=torch.int32
+    )
+    indices[torch.rand(num_tokens, TOPK, generator=gen) >= 1 / 8] = -1
+    indices[empty_rows] = -1
+    q = (
+        torch.randn(num_tokens, num_heads, KV_LORA_RANK + ROPE_DIM, generator=gen) * 0.5
+    ).to("cuda", torch.bfloat16)
+    out = torch.empty(
+        (num_tokens, num_heads, KV_LORA_RANK), dtype=torch.bfloat16, device="cuda"
+    )
+    return q, kv, indices.cuda(), out
+
+
+@torch.inference_mode()
+def test_flydsl_split_heads_dcp_prefill(flydsl_ops) -> None:
+    """96 gathered heads on compacted rows run as six 16-head launches and match
+    Triton on the uncompacted rows; a row with no local key gives 0 and -inf."""
+    from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+        _compact_dcp_indices,
+    )
+
+    ops, launches = flydsl_ops
+    num_tokens, num_heads, empty_rows = 256, 96, [0, 77, 255]
+    q, kv, indices, out = _dcp_prefill_call(num_tokens, num_heads, empty_rows)
+    scale = (KV_LORA_RANK + ROPE_DIM) ** -0.5
+
+    handled, lse = ops.flydsl_sparse_mla_fwd(
+        q,
+        kv,
+        out,
+        scale,
+        *_compact_dcp_indices(indices),
+        kv_lora_rank=KV_LORA_RANK,
+        qk_rope_head_dim=ROPE_DIM,
+        has_invalid=False,
+        return_lse=True,
+        split_heads=True,
+    )
+    assert handled
+    assert launches == [(16, False, True)] * 6
+    assert lse is not None and lse.shape == (num_tokens, num_heads)
+
+    ops._FLYDSL_SPARSE_MLA = False
+    indptr = torch.arange(num_tokens + 1, dtype=torch.int32, device="cuda") * TOPK
+    ref_out, ref_lse = _run(ops, q, kv, indptr, indices.flatten(), True, True, scale)
+    assert ref_lse is not None
+    rows = torch.ones(num_tokens, dtype=torch.bool, device="cuda")
+    rows[empty_rows] = False
+    torch.testing.assert_close(out[rows], ref_out[rows], atol=3e-2, rtol=2e-2)
+    torch.testing.assert_close(
+        lse[rows], ref_lse.view_as(lse)[rows], atol=1e-3, rtol=1e-4
+    )
+    assert not out[empty_rows].any()
+    assert torch.isneginf(lse[empty_rows]).all()
+
+
+@torch.inference_mode()
+def test_flydsl_more_heads_needs_split(flydsl_ops) -> None:
+    """Without split_heads, a call above the kernel's 16 heads is not taken."""
+    ops, launches = flydsl_ops
+    q, kv, indices, out = _dcp_prefill_call(64, 32, [])
+    indptr = torch.arange(65, dtype=torch.int32, device="cuda") * TOPK
+    handled, _ = ops.flydsl_sparse_mla_fwd(
+        q, kv, out, 0.04, indptr, indices.flatten(), return_lse=True
+    )
+    assert not handled
+    assert not launches
