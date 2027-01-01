@@ -245,14 +245,19 @@ def physical_to_logical_mapping(
 
 
 def _valid_block_entries(
-    block_table: torch.Tensor, seq_lens: torch.Tensor, block_size: int
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_size: int,
+    kv_start: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Physical page and logical block index of each block_table entry, both
-    int64. Entries past a request's seq_len (garbage) map to page 0, logical 0.
+    int64. Entries past a request's seq_len (garbage) or wholly before its
+    kv_start token map to page 0, logical 0.
     """
     logical = torch.arange(block_table.shape[1], device=block_table.device)[None, :]
-    num_blocks_per_seq: torch.Tensor = cdiv(seq_lens, block_size)
-    mask = logical < num_blocks_per_seq[:, None]
+    mask = logical * block_size < seq_lens[:, None]
+    if kv_start is not None:
+        mask &= (logical + 1) * block_size > kv_start[:, None]
     pages = torch.where(mask, block_table, 0).to(torch.int64)
     return pages, torch.where(mask, logical, 0)
 
@@ -266,6 +271,7 @@ def page_ownership_tables(
     block_size: int,
     num_pages: int,
     num_words: int,
+    kv_start: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Request-independent page tables for the batch-invariant mask.
 
@@ -287,6 +293,9 @@ def page_ownership_tables(
         block_size: Tokens per block.
         num_pages: Number of physical pages.
         num_words: Number of 64-bit words; must cover `num_reqs`.
+        kv_start: `[num_reqs]` first token any query of the step can attend
+            (sliding window). Earlier blocks may have been freed and reused
+            without being nulled in the block table, so they are skipped.
 
     Returns:
         `page_to_logical` of shape `[num_pages]` and `page_owner_bits` of
@@ -295,7 +304,7 @@ def page_ownership_tables(
     """
     num_reqs = block_table.shape[0]
     assert num_reqs <= num_words * PAGE_OWNER_BITS
-    pages, logical = _valid_block_entries(block_table, seq_lens, block_size)
+    pages, logical = _valid_block_entries(block_table, seq_lens, block_size, kv_start)
     page_to_logical = torch.full(
         (num_pages,), -1, dtype=torch.int64, device=pages.device
     )
@@ -1166,6 +1175,7 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         direct_build = self.direct_build and uses_paged_kv
         max_num_seqs = self.vllm_config.scheduler_config.max_num_seqs
         page_to_logical = page_owner_bits = None
+        offset_tensor = common_attn_metadata.compute_num_computed_tokens()
         # R-SWA leaves freed gap blocks in the block table; a reused page would
         # then be listed by its old owner too and corrupt page_to_logical.
         if (
@@ -1180,6 +1190,9 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
                 block_size,
                 num_gpu_blocks,
                 cdiv(max_num_seqs, PAGE_OWNER_BITS),
+                None
+                if self.sliding_window is None
+                else offset_tensor - (self.sliding_window - 1),
             )
             if self.persistent_page_to_logical is None:
                 self.persistent_page_to_logical = torch.empty_like(page_to_logical)
@@ -1201,7 +1214,6 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
                 )
             copy_to_persistent(self.persistent_physical_to_logical, inverse_block_table)
 
-        offset_tensor = common_attn_metadata.compute_num_computed_tokens()
         copy_to_persistent(self.persistent_offset_tensor, offset_tensor)
         copy_to_persistent(self.persistent_query_start_loc, query_start_loc)
         copy_to_persistent(self.persistent_seq_lens, seq_lens)

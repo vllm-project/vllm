@@ -678,6 +678,35 @@ def test_rswa_batch_invariant_uses_physical_to_logical(monkeypatch):
 
 
 @pytest.mark.skipif(
+    not current_platform.is_rocm(), reason="Page tables are only built on ROCm"
+)
+def test_sliding_window_page_tables_skip_out_of_window_blocks(monkeypatch):
+    """With sliding_window=1 the worker does not null freed blocks, so request 0
+    still lists page 7 at logical 5 after request 1 reused it at logical 0.
+    The stale entry is out of request 0's window and must not take page 7."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    device = torch.device("cuda")
+    config = create_vllm_config(max_model_len=512, num_gpu_blocks=16)
+    with registered_attention_layers(config, ["layer"], sliding_window=1):
+        builder = FlexAttentionMetadataBuilder(
+            create_standard_kv_cache_spec(config), ["layer"], config, device
+        )
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[113, 1], query_lens=[1, 1]), 16, device
+    )
+    common.block_table_tensor[:, :8] = torch.tensor(
+        [[1, 2, 3, 4, 5, 7, 8, 9], [7, 0, 0, 0, 0, 0, 0, 0]]
+    )
+
+    metadata = builder.build(0, common)
+
+    assert metadata.page_to_logical is not None
+    assert metadata.page_owner_bits is not None
+    assert metadata.page_to_logical[7] == 0
+    assert metadata.page_owner_bits[0, 7] == 0b10
+
+
+@pytest.mark.skipif(
     not torch.cuda.is_available(),
     reason="CUDA not available",
 )
