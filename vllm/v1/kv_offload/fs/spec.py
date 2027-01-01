@@ -16,6 +16,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingParent,
     OffloadingSpec,
     OffloadingWorker,
+    StoreTrigger,
 )
 from vllm.v1.kv_offload.config import (
     OffloadingConfig,
@@ -33,6 +34,10 @@ class FSOffloadingSpec(OffloadingSpec):
     """Offloads KV directly between device memory and files, with the worker
     backend picked by the fs_backend key (see FSWorkerFactory)."""
 
+    STORE_TRIGGERS_ALLOWED = (
+        StoreTrigger.ON_COMPUTE,
+        StoreTrigger.ON_PREEMPTION,
+    )
     extra_config_keys = OffloadingSpec.extra_config_keys | {
         "root_dir",
         "fs_index_size",
@@ -93,6 +98,8 @@ class FSOffloadingSpec(OffloadingSpec):
             blocks_per_file=self.blocks_per_chunk,
             parallel_agnostic=True,
         )
+        # Replicated ranks share one file.
+        self.replicated_layout = self.file_mapper.ranks_share_one_file
 
         self._manager: OffloadingManager | None = None
         self._worker: OffloadingWorker | None = None
