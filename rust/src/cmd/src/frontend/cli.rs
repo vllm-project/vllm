@@ -617,6 +617,11 @@ pub struct ServerArgs {
     #[serde(default)]
     pub enable_force_include_usage: bool,
 
+    /// The role name to return if `request.add_generation_prompt=true`.
+    #[arg(long, default_value = "assistant")]
+    #[serde(default = "default_response_role")]
+    pub response_role: String,
+
     /// If specified, API server will add X-Request-Id header to responses.
     #[arg(
         long,
@@ -1001,6 +1006,7 @@ impl ServerArgs {
             max_logprobs: self.max_logprobs,
             api_server_options: self.api_server_options(),
             fingerprint_mode: self.fingerprint_mode_config(),
+            response_role: self.response_role.clone(),
             cors: self.cors_config(),
             access_log: self.access_log_config(),
             tls: self.ssl.tls_config(),
@@ -1124,6 +1130,10 @@ pub enum FingerprintModeArg {
 
 fn default_enable_log_deltas() -> bool {
     true
+}
+
+fn default_response_role() -> String {
+    "assistant".to_string()
 }
 
 fn default_cors_wildcard() -> JsonStringList {
