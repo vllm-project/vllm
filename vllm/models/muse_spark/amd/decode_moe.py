@@ -47,6 +47,7 @@ from .ops.decode_moe import (
     supports_decode_moe_prep,
     supports_sort_quant,
 )
+from .split_projections import pooled_rows, unpool_rows
 
 if TYPE_CHECKING:
     from .model import MuseSparkMoE, TokenShard
@@ -162,7 +163,16 @@ class MuseSparkDecodeMoE:
         norm, post_norm = moe.pre_expert_norm, moe.post_expert_norm
         assert pooler is not None and unpooler is not None
         assert norm is not None and post_norm is not None
-        pooled = moe.pool_projection(hidden_states, fp8_act)
+        split = moe.split_projections
+        if split:
+            if fp8_act is not None or shard is not None:
+                raise RuntimeError(
+                    "Split expert projections take BF16 rows and no token shard."
+                )
+            logger.info_once("Muse Spark decode MoE runs with split projections.")
+            pooled = pooled_rows(pooler, hidden_states)
+        else:
+            pooled = moe.pool_projection(hidden_states, fp8_act)
         if shard is not None:
             router_logits = shard.gather(moe._router_logits(hidden_states))
             pooled = shard.gather(pooled)
@@ -203,7 +213,8 @@ class MuseSparkDecodeMoE:
             out = shard.reduce_scatter(out)
         else:
             out = tensor_model_parallel_all_reduce(out)
-        return unpooler(out)[0]
+        # The split unpooler takes this rank's columns of the complete rows.
+        return unpool_rows(unpooler, out) if split else unpooler(out)[0]
 
 
 def _stage_kernels(

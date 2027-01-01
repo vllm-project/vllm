@@ -392,9 +392,8 @@ class MuseSparkMoE(nn.Module):
         # each at TP4, which frees 5.81 GiB per card over 62 layers (calculated).
         # The pooler's columns are gathered before the expert norm, and the
         # unpooler's partial outputs are summed by its all-reduce. Sequence
-        # parallel MoE is refused with the split. The decode stages of the experts
-        # need the whole weights, so they are off. Quantized projections are
-        # refused here, when the layer is built.
+        # parallel MoE is refused with the split. Quantized projections are refused
+        # here, when the layer is built.
         split_requested = (
             envs.VLLM_ROCM_MUSE_SPLIT_PROJECTIONS and self.pooler is not None
         )
@@ -484,9 +483,7 @@ class MuseSparkMoE(nn.Module):
             # deferred to a later boundary.
             reduce_results=not self.defer_reduce or self.split_projections,
         )
-        self.decode_moe = (
-            None if self.split_projections else MuseSparkDecodeMoE.create(self)
-        )
+        self.decode_moe = MuseSparkDecodeMoE.create(self)
 
     def _load_router_weight(
         self, param: nn.Parameter, loaded_weight: torch.Tensor

@@ -902,8 +902,8 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     expert projections of Muse Spark over the ranks instead of keeping them whole on
     every rank. At `--tensor-parallel-size 4` this frees 5.81 GiB per GPU (calculated from
     the weight shapes). It is off by default. It turns off the token-sharded residual
-    stream and the fused decode stages of the experts, and it cannot be combined with
-    sequence parallel MoE or quantized projections.
+    stream, and it cannot be combined with sequence parallel MoE or quantized
+    projections.
 
 !!! note
     On ROCm gfx950 (MI355X), `MuseSparkForConditionalGeneration` runs the
