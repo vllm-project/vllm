@@ -37,6 +37,7 @@ from vllm.v1.kv_offload.base import (
     ConfigInfoMapping,
     LoadStoreSpec,
     LookupResult,
+    NoSpace,
     OffloadingEvent,
     OffloadingManager,
     OffloadingParent,
@@ -1192,15 +1193,15 @@ class TieringOffloadingManager(OffloadingManager):
         keys: Sequence[OffloadKey],
         positions: Sequence[int],
         req_context: ReqContext,
-    ) -> CommittedHits | None:
+    ) -> CommittedHits | NoSpace | None:
         """Record the set a request will read and return its provenance.
 
         Promotes every key held only by a secondary tier, all or nothing: if
         a key is not present, or the primary tier cannot fit every promotion
-        the set needs, the whole set is released, nothing is queued, and None
-        is returned. Readable keys are pinned now if nothing is promoted;
-        otherwise the promotion pins them as it claims primary slots, so the
-        request holds both or neither. A promoted key is pinned when it lands.
+        the set needs, the whole set is released and nothing is queued.
+        Readable keys are pinned now if nothing is promoted; otherwise the
+        promotion pins them as it claims primary slots, so the request holds
+        both or neither. A promoted key is pinned when it lands.
 
         Runs while the request is considered for scheduling, or right before
         `prepare_load` for a set that was readable then; an unscheduled
@@ -1216,8 +1217,9 @@ class TieringOffloadingManager(OffloadingManager):
             req_context: Per-request context.
 
         Returns:
-            The committed set, readable once every key is pinned, or None if
-            part of it cannot be served from offloaded cache.
+            The committed set, readable once every key is pinned, NoSpace if
+            the primary tier cannot fit it, or None if part of it cannot be
+            served from offloaded cache.
 
         """
         self._maybe_process_finished_jobs()
@@ -1239,15 +1241,17 @@ class TieringOffloadingManager(OffloadingManager):
         # Deduplicate once, retaining each key's position for promotion.
         position_of = key_positions(keys, positions)
         wanted = position_of.keys()
-        if not wanted or len(wanted) > self.primary_tier.num_chunks:
+        if not wanted:
+            self._release_plan(req_id)
+            return None
+        if len(wanted) > self.primary_tier.num_chunks:
             if not self._metrics.has_promotion_without_space(req_context) and any(
                 source_tier is not None
                 for _, _, source_tier in self._locate(list(wanted), req_context)
             ):
                 # The set needs a promotion of its own, besides any it waits on.
                 self._metrics.on_promotion_without_space(req_context)
-            self._release_plan(req_id)
-            return None
+            return self._refuse_for_space(req_id, position_of)
         for key in [k for k in state.plan_sources if k not in wanted]:
             del state.plan_sources[key]
         # A key the re-commit dropped needs no protection or promotion.
@@ -1278,15 +1282,17 @@ class TieringOffloadingManager(OffloadingManager):
                 self._release_plan(req_id)
                 return None
 
-        if (
-            to_promote or adds_keys_among_pending_promotions
-        ) and not self._admit_promotions(
-            state,
-            [key for _, key in to_promote],
-            self._count_pending_evictable_residents(to_pin),
-        ):
+        if not self._may_promote(state, [key for _, key in to_promote]):
             self._release_plan(req_id)
             return None
+        if (
+            to_promote or adds_keys_among_pending_promotions
+        ) and not self._has_promotion_space(
+            len(to_promote), len(self._pending_evictable_residents(to_pin))
+        ):
+            if to_promote:
+                self._metrics.on_promotion_without_space(req_context)
+            return self._refuse_for_space(req_id, position_of)
         for tier_idx, key in to_promote:
             self._queue_promotion(tier_idx, key, position_of[key], req_context)
             state.plan_sources[key] = self.secondary_tiers[tier_idx].cache_hit_source
@@ -1304,6 +1310,41 @@ class TieringOffloadingManager(OffloadingManager):
         return CommittedHits(
             {key: state.plan_sources[key] for key in wanted},
             readable=len(state.commit_pins) == len(wanted),
+        )
+
+    def _refuse_for_space(
+        self, req_id: str, position_of: Mapping[OffloadKey, int]
+    ) -> NoSpace:
+        """Release the request's plan and find its first key that has no space.
+
+        Any load that reaches that key also reads the ones before it, so it
+        does not fit either. Without a key to promote, a load always fits.
+        """
+        self._release_plan(req_id)
+        others = self._pending_evictable_residents()
+        num_free = (
+            self.primary_tier.get_num_available_chunks()
+            - len(self._unallocated_promotion_keys)
+            - len(others)
+        )
+        num_needed = 0
+        promotes = False
+        for key in sorted(position_of, key=position_of.__getitem__):
+            evictable = self.primary_tier.is_evictable(key)
+            if evictable is None:
+                promotes = True
+                num_needed += self.is_new_key(key)
+            else:
+                num_needed += evictable and key not in others
+            if promotes and num_needed > num_free:
+                break
+        return NoSpace(position_of[key] - 1, max_num_new_keys=max(num_free, 0))
+
+    @override
+    def is_new_key(self, key: OffloadKey) -> bool:
+        return (
+            self.primary_tier.is_evictable(key) is None
+            and key not in self._unallocated_promotion_keys
         )
 
     def _pin_readable(self, state: RequestState, keys: Collection[OffloadKey]) -> None:
@@ -1445,11 +1486,11 @@ class TieringOffloadingManager(OffloadingManager):
             return False
         if key in self._inflight_promotion_keys:
             return True
-        if not self._admit_promotions(
-            self._req_state[req_context.req_id],
-            [key],
-            num_pending_residents,
-        ):
+        state = self._req_state[req_context.req_id]
+        if not self._may_promote(state, [key]):
+            return False
+        if not self._has_promotion_space(1, num_pending_residents):
+            self._metrics.on_promotion_without_space(req_context)
             return False
         self._queue_promotion(tier_idx, key, position, req_context)
         return True
@@ -1481,42 +1522,38 @@ class TieringOffloadingManager(OffloadingManager):
             if (state := self._promotion_req_state(req_id, offload_keys)) is not None:
                 yield state
 
-    def _count_pending_evictable_residents(
+    def _pending_evictable_residents(
         self,
         residents: Collection[OffloadKey] = (),
-    ) -> int:
-        """Count evictable primary chunks that `residents` and plans with
+    ) -> set[OffloadKey]:
+        """The evictable primary chunks that `residents` and plans with
         unmaterialized promotions will pin before allocating."""
         pending_residents = set(residents)
         for state in self._pending_promotion_plans():
             pending_residents.update(state.plan_sources)
-        return sum(
-            bool(self.primary_tier.is_evictable(key)) for key in pending_residents
-        )
+        return {key for key in pending_residents if self.primary_tier.is_evictable(key)}
 
-    def _admit_promotions(
-        self,
-        state: RequestState,
-        keys: Collection[OffloadKey],
-        num_pending_residents: int,
-    ) -> bool:
-        """Whether the request may promote every one of `keys` and the primary
-        tier fits them besides the promotions yet to claim a slot.
-        `num_pending_residents` counts the evictable residents of this request
-        and other plans with unmaterialized promotions, since each claim pins
-        its plan's residents before allocating. An earlier failed promotion
-        refuses the request only if `keys` is non-empty."""
+    def _may_promote(self, state: RequestState, keys: Collection[OffloadKey]) -> bool:
+        """Whether the request may promote every one of `keys`, if they fit. An
+        earlier failed promotion refuses it only if `keys` is non-empty."""
         if keys and state.req_context.req_id in self._promotion_failed_requests:
             return False
-        if any(self._promotion_cannot_hit(key) for key in keys):
-            return False
+        return not any(self._promotion_cannot_hit(key) for key in keys)
+
+    def _has_promotion_space(
+        self, num_promotions: int, num_pending_residents: int
+    ) -> bool:
+        """Whether the primary tier fits `num_promotions` more promotions besides
+        those yet to claim a slot. `num_pending_residents` counts the evictable
+        residents of this request and other plans with unmaterialized
+        promotions, since each claim pins its plan's residents before
+        allocating."""
         num_needed = (
-            len(keys) + num_pending_residents + len(self._unallocated_promotion_keys)
+            num_promotions
+            + num_pending_residents
+            + len(self._unallocated_promotion_keys)
         )
-        has_space = num_needed <= self.primary_tier.get_num_available_chunks()
-        if keys and not has_space:
-            self._metrics.on_promotion_without_space(state.req_context)
-        return has_space
+        return num_needed <= self.primary_tier.get_num_available_chunks()
 
     def _queue_promotion(
         self,
@@ -2170,7 +2207,7 @@ class TieringOffloadingManager(OffloadingManager):
         rejected: list[OffloadKey] = []
         # A key the primary tier cannot fit is rejected.
         num_pending_residents = (
-            self._count_pending_evictable_residents() if to_promote else 0
+            len(self._pending_evictable_residents()) if to_promote else 0
         )
         for source_tier, key in to_promote:
             if self._initiate_promotion(

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import math
 import time
 from collections import Counter
 from collections.abc import (
@@ -15,7 +14,7 @@ from collections.abc import (
 from collections.abc import Set as AbstractSet
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
-from itertools import chain
+from itertools import accumulate, chain
 from typing import Any, NamedTuple
 
 from vllm.config import VllmConfig
@@ -72,10 +71,12 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
 from vllm.v1.kv_offload.base import (
+    CommittedHits,
     CompletedTransfer,
     GPULoadStoreSpec,
     LoadStoreSpec,
     LookupResult,
+    NoSpace,
     OffloadingEvent,
     OffloadingManager,
     OffloadingParent,
@@ -88,7 +89,6 @@ from vllm.v1.kv_offload.base import (
     StepEndContext,
     StepResult,
     StoreTrigger,
-    TierFilter,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.stats import OffloadingStats
@@ -100,8 +100,6 @@ logger = init_logger(__name__)
 
 # A cache reset fence held this long is reported once.
 _RESET_FENCE_WARN_S = 60
-# Admits no secondary tier, so a load reads only primary-tier chunks.
-_PRIMARY_ONLY = TierFilter(matchers=())
 _EMPTY_STEP_END_CONTEXT = StepEndContext()
 
 _STORE_HANDLER_CLASSES: dict[StoreTrigger, type[StoreTriggerHandler]] = {
@@ -116,8 +114,9 @@ class _LookupProbe:
     # Whether this walk belongs to a scheduling attempt. Off-step walks
     # suppress events, metrics and junction pinning.
     scheduling: bool = True
-    # The tiers the walk may read; None reads every tier the request allows.
-    load_tier_filter: TierFilter | None = None
+    # What the manager answered for each key. A plan that walks more than once
+    # asks for a key only once.
+    results: dict[OffloadKey, LookupResult] = field(default_factory=dict)
     # Keys the walk saw readable.
     readable_keys: set[OffloadKey] = field(default_factory=set)
     # Leading readable chunks of the last full-attention scan.
@@ -1215,9 +1214,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         *,
         probe: _LookupProbe,
     ) -> int | None:
-        """Plan and walk one admission in at most seven manager calls."""
-        req_context = req_status.make_req_context(probe.load_tier_filter)
-        results: dict[OffloadKey, LookupResult] = {}
+        """Plan one admission in a single walk of at most seven manager calls."""
+        req_context = req_status.make_req_context()
+        results = probe.results
         self._prefetch_lookup(
             req_status, max_num_new_tokens, req_context, results, probe=probe
         )
@@ -1676,6 +1675,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
     ) -> int | None:
         """Commit a waiting plan again while its keys are pending; otherwise
         walk and commit a new one, as the tiers may have changed meanwhile.
+        A hit the manager has no space for is walked again with fewer chunks.
 
         Returns the hit count once the committed set is readable, None while
         pending, and 0 if nothing can be committed. Unless
@@ -1693,26 +1693,37 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 self._release_plan(req_status)
             elif self._recommit_pending_plan(req_status, plan):
                 return None
-        num_hit_tokens = self._lookup(req_status, max_num_new_tokens, probe=probe)
-        if not num_hit_tokens:
-            return num_hit_tokens
-        batch = self._keys_to_commit(
-            req_status, req_status.num_locally_computed_tokens + num_hit_tokens
-        )
-        if (
-            not commit_readable_hits
-            and batch.keys
-            and probe.readable_keys.issuperset(batch.keys)
-        ):
-            # A plan that became readable is not committed again, so its
-            # pins go at the end of the step.
-            req_status.committed_plan = None
-            return num_hit_tokens
-        if inputs is None:
-            inputs = req_status.load_plan_inputs(max_num_new_tokens)
-        return self._commit_load(
-            req_status, num_hit_tokens, batch, max_num_new_tokens, probe, inputs
-        )
+        start = req_status.num_locally_computed_tokens
+        while True:
+            num_hit_tokens = self._lookup(req_status, max_num_new_tokens, probe=probe)
+            if not num_hit_tokens:
+                return num_hit_tokens
+            end = start + num_hit_tokens
+            batch = self._keys_to_commit(req_status, end)
+            if (
+                not commit_readable_hits
+                and batch.keys
+                and probe.readable_keys.issuperset(batch.keys)
+            ):
+                # A plan that became readable is not committed again, so its
+                # pins go at the end of the step.
+                req_status.committed_plan = None
+                return num_hit_tokens
+            if inputs is None:
+                inputs = req_status.load_plan_inputs(max_num_new_tokens)
+            result = self._commit_load(req_status, num_hit_tokens, batch, probe, inputs)
+            if not isinstance(result, NoSpace):
+                return result
+            # Walk again below the first chunk without space, which may end past
+            # this hit. Only a partial tail can end inside it without reading it.
+            # Another request may have pinned that tail, so no key limit applies.
+            end = min(result.max_position, end - 1)
+            if not self.config.supports_partial_tail:
+                groups = self.config.kv_group_configs
+                end = round_down(end, min(group.tokens_per_chunk for group in groups))
+                # The windows below that chunk need space too.
+                end = self._skip_loads_without_space(req_status, end, result)
+            max_num_new_tokens = end - start
 
     def _recommit_pending_plan(
         self, req_status: RequestOffloadState, plan: CommittedLoadPlan
@@ -1727,26 +1738,28 @@ class OffloadingConnectorScheduler(OffloadingParent):
         committed = self.manager.commit_hits(
             plan.keys, plan.positions, req_status.make_req_context()
         )
-        self._set_load_sources(req_status, dict(committed.sources) if committed else {})
-        if committed is None or committed.readable:
-            req_status.committed_plan = None
-            return False
-        return True
+        if isinstance(committed, CommittedHits):
+            self._set_load_sources(req_status, dict(committed.sources))
+            if not committed.readable:
+                return True
+        else:
+            self._set_load_sources(req_status, {})
+        req_status.committed_plan = None
+        return False
 
     def _commit_load(
         self,
         req_status: RequestOffloadState,
         num_hit_tokens: int,
         batch: KeyBatch,
-        max_num_new_tokens: int | None,
         probe: _LookupProbe,
         inputs: LoadPlanInputs,
-    ) -> int | None:
+    ) -> int | NoSpace | None:
         """Commit `batch`, the keys the load will read.
 
         Returns the hit count once the committed set is readable, None while
-        pending, and 0 if the set cannot be committed. A refused set falls
-        back to the largest load below it that commits.
+        pending, 0 if a key cannot be served, and NoSpace if the set does not
+        fit.
         """
         keys, positions = batch
         if not keys:
@@ -1754,29 +1767,21 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return 0
 
         self._report_request_keys(req_status)
-        # Commit to the keys this load reads; None means they cannot all be served.
         committed = self.manager.commit_hits(
-            keys, positions, req_status.make_req_context(probe.load_tier_filter)
+            keys, positions, req_status.make_req_context()
         )
-        if committed is None and probe.load_tier_filter is not _PRIMARY_ONLY:
+        if not isinstance(committed, CommittedHits):
             logger.debug(
-                "Offloading manager refused to commit %d keys for %s; "
-                "planning the largest load that commits",
+                "Offloading manager refused to commit %d keys for %s: %s",
                 len(keys),
                 req_status.req.request_id,
-            )
-            return self._plan_largest_load(
-                req_status, num_hit_tokens, max_num_new_tokens, probe, inputs
-            )
-        if committed is None:
-            logger.debug(
-                "Offloading manager refused to commit %d keys for %s; "
-                "recomputing instead of waiting",
-                len(keys),
-                req_status.req.request_id,
+                "a key cannot be served" if committed is None else committed,
             )
             req_status.partial_tail_boundary = None
+            req_status.committed_plan = None
             self._set_load_sources(req_status, {})
+            if committed is not None:
+                return committed
             if probe.scheduling:
                 self._pin_junction_for_recompute(req_status)
             return 0
@@ -1798,130 +1803,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
             )
             return None
         return num_hit_tokens
-
-    def _plan_largest_load(
-        self,
-        req_status: RequestOffloadState,
-        refused_hit_tokens: int,
-        max_num_new_tokens: int | None,
-        probe: _LookupProbe,
-        inputs: LoadPlanInputs,
-    ) -> int | None:
-        """Plan the largest load below a refused hit that the manager commits.
-
-        The floor is the hit primary-tier chunks give, whose commit needs no
-        promotion. Boundaries every group can load, between the floor and the
-        refused hit, are bisected with `commit_hits` as the oracle. Exact while
-        smaller boundaries keep committing; a sparse group's holes can stop it
-        short.
-        """
-        primary_only = _LookupProbe(
-            scheduling=probe.scheduling, load_tier_filter=_PRIMARY_ONLY
-        )
-        commit_readable_hits = req_status.last_commit_readable_hits
-        floor = self._plan_load(
-            req_status, max_num_new_tokens, primary_only, commit_readable_hits
-        )
-        if floor is None:
-            return None
-        probe.readable_keys |= primary_only.readable_keys
-        local_tokens = req_status.num_locally_computed_tokens
-        unit = math.lcm(
-            self._mamba_align_size or 1,
-            *(group.tokens_per_chunk for group in self.config.kv_group_configs),
-        )
-        # Boundary indices: `lo` commits; `hi` is refused or past the hit.
-        lo = floor_idx = (local_tokens + floor) // unit
-        hi = cdiv(local_tokens + refused_hit_tokens, unit)
-        if hi - lo <= 1:
-            return floor
-
-        floor_tail = req_status.partial_tail_boundary
-        req_status.partial_tail_boundary = None
-        req_context = req_status.make_req_context()
-        committed = None
-        while hi - lo > 1:
-            mid = (lo + hi) // 2
-            keys, positions = self._keys_to_commit(req_status, mid * unit)
-            committed = self.manager.commit_hits(keys, positions, req_context)
-            if committed is None:
-                hi = mid
-            else:
-                lo = mid
-
-        if lo > floor_idx:
-            num_cached_tokens = lo * unit
-        else:
-            req_status.partial_tail_boundary = floor_tail
-            num_cached_tokens = local_tokens + floor
-        if (
-            committed is None
-            and num_cached_tokens > local_tokens
-            and (commit_readable_hits or lo > floor_idx)
-        ):
-            # The refused probe released the plan; commit the winner again.
-            keys, positions = self._keys_to_commit(req_status, num_cached_tokens)
-            committed = self.manager.commit_hits(keys, positions, req_context)
-            if committed is None:
-                req_status.partial_tail_boundary = None
-                self._set_load_sources(req_status, {})
-                return 0
-        self._set_load_sources(req_status, dict(committed.sources) if committed else {})
-        if lo == floor_idx:
-            return floor
-        # The winner holds a commit: its own probe or the re-commit above.
-        assert committed is not None
-        num_hit_tokens = num_cached_tokens - local_tokens
-        readable = self._confirm_readable(req_status, num_cached_tokens, probe)
-        if not (readable and committed.readable):
-            req_status.committed_plan = CommittedLoadPlan(
-                tuple(keys), tuple(positions), inputs
-            )
-            return None
-        return num_hit_tokens
-
-    def _confirm_readable(
-        self,
-        req_status: RequestOffloadState,
-        num_cached_tokens: int,
-        probe: _LookupProbe,
-    ) -> bool:
-        """Return whether every key a load to the chunk-aligned
-        `num_cached_tokens` reads is readable, looking up the keys the walks
-        have not seen readable."""
-        req_context = req_status.make_req_context(probe.load_tier_filter)
-        missing: list[tuple[GroupOffloadConfig, int, OffloadKey]] = []
-        for group_config, group_state, start_chunk_idx in self._load_ranges(
-            req_status, num_cached_tokens
-        ):
-            end_chunk_idx = num_cached_tokens // group_config.tokens_per_chunk
-            for chunk_idx in range(start_chunk_idx, end_chunk_idx):
-                key = group_state.offload_keys[chunk_idx]
-                if key not in probe.readable_keys:
-                    missing.append((group_config, chunk_idx, key))
-        results: dict[OffloadKey, LookupResult] = {}
-        _ensure_results(
-            self.manager,
-            results,
-            [key for _, _, key in missing],
-            req_context,
-            record_sync=probe.scheduling,
-        )
-        readable = True
-        for group_config, chunk_idx, key in missing:
-            result = results[key]
-            if probe.scheduling and result in (
-                LookupResult.HIT,
-                LookupResult.HIT_PENDING,
-            ):
-                self._events_tracker.record_lookup(
-                    req_status.req, group_config, chunk_idx, key
-                )
-            if result is LookupResult.HIT:
-                probe.readable_keys.add(key)
-            else:
-                readable = False
-        return readable
 
     def _load_ranges(
         self, req_status: RequestOffloadState, num_cached_tokens: int
@@ -1956,6 +1837,37 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 req_status, num_cached_tokens
             )
         )
+
+    def _skip_loads_without_space(
+        self, req_status: RequestOffloadState, boundary: int, no_space: NoSpace
+    ) -> int:
+        """Return the largest end up to `boundary` that reads few enough new keys
+        to fit, or the local prefix if there is none."""
+        start = req_status.num_locally_computed_tokens
+        groups = self.config.kv_group_configs
+        chunk_size = min(group.tokens_per_chunk for group in groups)
+        # For each group, the number of new keys before each chunk up to `boundary`.
+        num_new_before = []
+        for group, state in zip(groups, req_status.group_states):
+            keys = state.offload_keys[: cdiv(boundary, group.tokens_per_chunk)]
+            num_new = accumulate(map(self.manager.is_new_key, keys), initial=0)
+            num_new_before.append(list(num_new))
+        end = boundary
+        # A bisect does not work here: a longer load can read fewer keys, as
+        # chunked local attention reads none at the end of an attention chunk.
+        while end > start:
+            num_extra = -no_space.max_num_new_keys
+            for (group, _, start_chunk_idx), num_new in zip(
+                self._load_ranges(req_status, end), num_new_before
+            ):
+                end_chunk_idx = cdiv(end, group.tokens_per_chunk)
+                if start_chunk_idx < end_chunk_idx:
+                    num_extra += num_new[end_chunk_idx] - num_new[start_chunk_idx]
+            if num_extra <= 0:
+                return end
+            # Each chunk less drops at most one key per group.
+            end = (cdiv(end, chunk_size) - cdiv(num_extra, len(groups))) * chunk_size
+        return start
 
     def _keys_to_commit(
         self, req_status: RequestOffloadState, num_cached_tokens: int
@@ -2355,7 +2267,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             # load below takes over the pins.
             self._report_request_keys(req_status)
             committed = self.manager.commit_hits(keys_to_load, positions, req_context)
-            assert committed is not None
+            assert isinstance(committed, CommittedHits)
             self._set_load_sources(req_status, dict(committed.sources))
         src_spec = self.manager.prepare_load(keys_to_load, positions, req_context)
         dst_spec = GPULoadStoreSpec(

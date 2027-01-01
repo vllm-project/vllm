@@ -206,6 +206,16 @@ class CommittedHits(NamedTuple):
     readable: bool
 
 
+class NoSpace(NamedTuple):
+    """A set that OffloadingManager.commit_hits() refused because it does not
+    fit. Nothing is committed."""
+
+    # No shorter load that ends past this token position fits now.
+    max_position: int
+    # No load fits that reads more new keys than this (`is_new_key`).
+    max_num_new_keys: int
+
+
 class LoadStoreSpec:
     """Metadata that encapsulates information allowing a worker
     to load, and optionally also to store, blocks of KV data.
@@ -471,7 +481,7 @@ class OffloadingManager(ABC):
         keys: Sequence[OffloadKey],
         positions: Sequence[int],
         req_context: ReqContext,
-    ) -> CommittedHits | None:
+    ) -> CommittedHits | NoSpace | None:
         """Commit to reading `keys` after a converged `lookup`.
 
         The caller looks keys up first, then commits to the set it will read.
@@ -497,12 +507,21 @@ class OffloadingManager(ABC):
             req_context: per-request context (e.g. kv_transfer_params).
 
         Returns:
-            The committed set, or None if it cannot be committed. None means
-            the caller prefills; a committed set is never empty, so an empty
-            `keys` returns None.
+            The committed set, or NoSpace if the manager cannot make space for
+            all of it, so the caller may look for a smaller one. None means
+            that a key cannot be served and the caller prefills; a committed
+            set is never empty, so an empty `keys` returns None.
 
         """
         pass
+
+    def is_new_key(self, key: OffloadKey) -> bool:
+        """Whether a commit of `key` needs a slot that nothing holds for it yet.
+
+        The caller asks after NoSpace: a shorter load can read earlier window
+        keys that another request already pins or promotes.
+        """
+        return True
 
     @abstractmethod
     def prepare_load(

@@ -163,7 +163,7 @@ def _lookup_and_promote(
             ), f"Unexpected lookup results during promotion: {results}"
             # Lookup only discovers; commit_hits() starts the promotion.
             if LookupResult.RETRY not in results:
-                assert manager.commit_hits(keys, positions, req_ctx) is not None
+                assert manager.commit_hits(keys, positions, req_ctx).sources
             manager.on_schedule_end(sched_ctx)
         time.sleep(0.01)
     raise AssertionError(f"Timed out promoting keys {keys}")

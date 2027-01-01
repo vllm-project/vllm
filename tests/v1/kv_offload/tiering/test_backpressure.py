@@ -746,7 +746,7 @@ class TestBackpressure:
         for b in blocks:
             result = self.manager.lookup([b], _CTX)[0]
             assert result is LookupResult.HIT_PENDING
-        assert self.manager.commit_hits(blocks, positions_for(blocks), _CTX) is not None
+        assert self.manager.commit_hits(blocks, positions_for(blocks), _CTX).sources
         assert self.manager._inflight_promotion_keys == set(blocks)
 
     def _store_and_complete(self, keys):
