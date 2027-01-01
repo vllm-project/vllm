@@ -4425,6 +4425,15 @@ def test_mxfp4_dequant_matches_reference(reference) -> None:
     assert torch.equal(out, ref)
 
 
+def test_mxfp4_dequant_all_bytes() -> None:
+    # Exercise a strided input and compare bits to distinguish signed zeros.
+    weight = torch.arange(256, dtype=torch.uint8, device=DEVICE).view(16, 16).T
+    scale = torch.full((16, 1), 127, dtype=torch.uint8, device=DEVICE)
+    out = dequantize_mxfp4_e8m0(weight, scale, torch.bfloat16)
+    ref = _ocp_mxfp4_to_bf16(weight, scale)
+    assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
+
+
 @pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
 def test_mxfp4_dequant_rejects_nan_scale_and_overflow(out_dtype) -> None:
     # 0.5 everywhere at the largest finite E8M0 scale still fits.

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Iterator
+from functools import cache
 from typing import Any
 
 import torch
@@ -253,6 +254,13 @@ _MXFP4_BLOCK_SIZE = 32
 _DEQUANT_CHUNK_BYTES = 1 << 30
 
 
+@cache
+def _e2m1_byte_pairs(device: torch.device) -> torch.Tensor:
+    # Each packed byte indexes two consecutive weights, low nibble first.
+    pairs = [(_E2M1_VALUES[b & 0xF], _E2M1_VALUES[b >> 4]) for b in range(256)]
+    return torch.tensor(pairs, dtype=torch.float32, device=device)
+
+
 def dequantize_mxfp4_e8m0(
     weight: torch.Tensor, scale: torch.Tensor, out_dtype: torch.dtype
 ) -> torch.Tensor:
@@ -267,8 +275,8 @@ def dequantize_mxfp4_e8m0(
     if max_exponent == 0xFF:
         raise ValueError("MXFP4 weights have NaN (0xFF) E8M0 scales.")
     raw = weight.view(torch.uint8)
-    lut = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=raw.device)
-    values = torch.stack((lut[(raw & 0xF).int()], lut[(raw >> 4).int()]), dim=-1).view(
+    pairs = _e2m1_byte_pairs(raw.device)
+    values = pairs.index_select(0, raw.flatten().int()).view(
         *scale.shape, _MXFP4_BLOCK_SIZE
     )
     values *= scale.view(torch.float8_e8m0fnu).float().unsqueeze(-1)
@@ -305,7 +313,7 @@ def dequantize_mxfp4_moe_weights(
 
     """
     num_experts = w13_weight.shape[0]
-    # The fp32 nibble lookups and their stacked copy, plus the `out_dtype` result.
+    # Conservatively budget for indices, fp32 values and the `out_dtype` result.
     expert_values = 2 * (w13_weight[0].numel() + w2_weight[0].numel())
     expert_bytes = expert_values * (4 + 4 + out_dtype.itemsize)
     experts_per_chunk = max(1, _DEQUANT_CHUNK_BYTES // expert_bytes)
