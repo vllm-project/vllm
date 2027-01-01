@@ -125,10 +125,14 @@ class CopyEngine(ABC):
 
     Attributes:
         device_to_cpu: True for a device->CPU engine, False for CPU->device.
+        supports_coalescing: True if adjacent copies can be merged into one
+            larger descriptor. Engines that address fixed-size descriptor slots
+            set this to False.
 
     """
 
     device_to_cpu: bool
+    supports_coalescing: bool = True
 
     @abstractmethod
     def new_stream(self) -> CopyStream:

@@ -1034,21 +1034,25 @@ def _skip_unless_moe_td_supported() -> None:
         pytest.skip("tensor_descriptor.gather requires XPU or NVIDIA sm100+")
 
 
-def _record_wn16_use_td(monkeypatch) -> list[bool]:
-    """Record USE_TD of every fused_moe_kernel_gptq_awq launch."""
+def _record_wn16_flag(monkeypatch, flag: str) -> list[bool]:
+    """Record a keyword argument of every fused_moe_kernel_gptq_awq launch."""
     kernel = fused_moe_module.fused_moe_kernel_gptq_awq
     launches: list[bool] = []
 
     class Spy:
         def __getitem__(self, grid):
             def launch(*args, **kwargs):
-                launches.append(kwargs["USE_TD"])
+                launches.append(kwargs[flag])
                 return kernel[grid](*args, **kwargs)
 
             return launch
 
     monkeypatch.setattr(fused_moe_module, "fused_moe_kernel_gptq_awq", Spy())
     return launches
+
+
+def _record_wn16_use_td(monkeypatch) -> list[bool]:
+    return _record_wn16_flag(monkeypatch, "USE_TD")
 
 
 @pytest.mark.parametrize("m,n,k", FUSED_MOE_WN16_MNK_FACTORS)
@@ -1350,6 +1354,185 @@ def test_wna16_triton_launcher_td_gate(
         num_input_tokens=num_input_tokens,
     )
     assert captured["USE_TD"] is (expected and not batch_invariant)
+
+
+def _on_awq_fast_path_gpu() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx12x, on_gfx1100
+
+    return on_gfx12x() or on_gfx1100()
+
+
+def _set_rocm_arch(monkeypatch, arch: str) -> None:
+    import vllm.platforms.rocm as rocm_platform
+
+    monkeypatch.setattr(rocm_platform, "on_gfx12x", lambda: arch == "gfx12x")
+    monkeypatch.setattr(rocm_platform, "on_gfx1100", lambda: arch == "gfx1100")
+
+
+@pytest.mark.skipif(
+    not _on_awq_fast_path_gpu(),
+    reason="the group-aligned AWQ fast path runs on gfx12x and gfx1100",
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    "m,group_size,config",
+    [
+        # Default tiles, one batch size per regime.
+        (1, 64, None),
+        (32, 128, None),
+        (222, 128, None),
+        # The gfx1100 N tile, on every GPU.
+        (32, 64, {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64}),
+    ],
+)
+def test_fused_moe_wn16_awq_fast_path(
+    m: int,
+    group_size: int,
+    config: dict[str, int] | None,
+    dtype: torch.dtype,
+    monkeypatch,
+):
+    e, topk, n, k = 8, 2, 256, 512
+    a = torch.randn((m, k), device=DEVICE_TYPE, dtype=dtype) / 10
+    score = torch.randn((m, e), device=DEVICE_TYPE, dtype=dtype)
+    (
+        w1_ref,
+        w2_ref,
+        w1_qweight,
+        w2_qweight,
+        w1_scales,
+        w2_scales,
+        w1_qzeros,
+        w2_qzeros,
+    ) = _make_wn16_weights(e, n, k, group_size, True, 4, dtype)
+    quant_config = int4_w4a16_moe_quant_config(
+        w1_scale=w1_scales,
+        w2_scale=w2_scales,
+        w1_zp=w1_qzeros,
+        w2_zp=w2_qzeros,
+        block_shape=[0, group_size],
+    )
+
+    launches = _record_wn16_flag(monkeypatch, "USE_RDNA_AWQ_FAST_PATH")
+    if config is not None:
+        config = {**config, "GROUP_SIZE_M": 1, "SPLIT_K": 1}
+    with set_current_vllm_config(vllm_config), override_config(config):
+        output = fused_moe(
+            a,
+            w1_qweight,
+            w2_qweight,
+            score,
+            topk,
+            global_num_experts=e,
+            quant_config=quant_config,
+        )
+        ref = torch_moe(a.float(), w1_ref.float(), w2_ref.float(), score, topk)
+
+    assert launches == [True, True]
+    # About three times the measured error, for outputs up to ~0.13.
+    torch.testing.assert_close(
+        output.float(), ref, atol=0.25 * torch.finfo(dtype).eps, rtol=0
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm tile selection only")
+@pytest.mark.parametrize(
+    "arch,m,k,group_size,has_zp,tiles",
+    [
+        ("gfx12x", 16, 256, 128, True, (16, 128, 128, 1)),
+        ("gfx12x", 64, 256, 128, True, (16, 256, 128, 1)),
+        ("gfx12x", 2048, 256, 128, True, (32, 128, 128, 2)),
+        ("gfx1100", 16, 256, 64, True, (16, 64, 64, 1)),
+        ("gfx1100", 32, 256, 128, True, (16, 64, 128, 1)),
+        ("gfx1100", 512, 256, 128, True, (16, 128, 128, 1)),
+        ("gfx1100", 2048, 256, 128, True, None),
+        ("other", 64, 256, 128, True, None),
+        # Symmetric weights, K not a multiple of the group size, and group 32.
+        ("gfx12x", 64, 256, 128, False, None),
+        ("gfx12x", 64, 192, 128, True, None),
+        ("gfx12x", 64, 256, 32, True, None),
+    ],
+)
+def test_wna16_awq_fast_path_default_config(
+    arch: str,
+    m: int,
+    k: int,
+    group_size: int,
+    has_zp: bool,
+    tiles: tuple[int, int, int, int] | None,
+    monkeypatch,
+):
+    _set_rocm_arch(monkeypatch, arch)
+    config = fused_moe_module.get_default_config(
+        M=m,
+        E=8,
+        N=192,
+        K=k,
+        topk=2,
+        dtype="int4_w4a16",
+        block_shape=[0, group_size],
+        has_zp=has_zp,
+    )
+    if tiles is None:
+        assert config.keys() == {"BLOCK_SIZE_M", "GROUP_SIZE_M", "SPLIT_K"}
+        return
+    keys = ("BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K", "num_stages")
+    assert tuple(config[key] for key in keys) == tiles
+    assert config["num_warps"] == 4
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm launch flags only")
+@pytest.mark.parametrize(
+    "arch,block_m,group_size,fast_path,use_a32",
+    [
+        ("gfx12x", 32, 128, True, True),
+        ("gfx12x", 16, 128, True, False),
+        ("gfx12x", 32, 32, False, False),
+        # gfx1100 is slower than the generic path with taller tiles.
+        ("gfx1100", 16, 128, True, False),
+        ("gfx1100", 32, 128, False, False),
+        ("other", 16, 128, False, False),
+    ],
+)
+def test_wna16_triton_launcher_awq_fast_path_gate(
+    arch: str,
+    block_m: int,
+    group_size: int,
+    fast_path: bool,
+    use_a32: bool,
+    monkeypatch,
+):
+    _set_rocm_arch(monkeypatch, arch)
+    captured: dict[str, Any] = {}
+
+    class FakeKernel:
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: captured.update(kwargs)
+
+    monkeypatch.setattr(fused_moe_module, "fused_moe_kernel_gptq_awq", FakeKernel())
+    m, e, n, k = 32, 4, 128, 256
+    fused_moe_module.invoke_fused_moe_wna16_triton_kernel(
+        A=torch.empty((m, k), dtype=torch.bfloat16),
+        B=torch.empty((e, n, k // 2), dtype=torch.uint8),
+        C=torch.empty((m, 1, n), dtype=torch.bfloat16),
+        B_scale=torch.empty((e, n, k // group_size)),
+        B_zp=torch.empty((e, n // 2, k // group_size), dtype=torch.uint8),
+        topk_weights=None,
+        sorted_token_ids=torch.zeros(block_m, dtype=torch.int32),
+        expert_ids=torch.zeros(1, dtype=torch.int32),
+        num_tokens_post_padded=torch.ones(1, dtype=torch.int32),
+        mul_routed_weight=False,
+        top_k=1,
+        config={"BLOCK_SIZE_M": block_m, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 128},
+        compute_type=tl.bfloat16,
+        use_int8_w8a16=False,
+        use_int4_w4a16=True,
+        block_shape=[0, group_size],
+    )
+    assert captured["USE_RDNA_AWQ_FAST_PATH"] is fast_path
+    assert captured["USE_A32"] is use_a32
 
 
 MARLIN_MOE_SCENARIOS = [
