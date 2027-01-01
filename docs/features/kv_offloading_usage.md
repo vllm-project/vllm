@@ -358,6 +358,79 @@ kv_hints = KvHintsEnvelope(
 
 `vllm:kv_offload_cpu_cache_retained_perc` reports the share of the tier that live leases hold (see [CPU cache occupancy metrics](#cpu-cache-occupancy-metrics)).
 
+### When to send the hints
+
+A `cpu.retain` on every request gains little over sending no hints, and a large tier can even lose hits, unless a `cpu.invalidate` or `cpu.release` ends the leases of finished sessions. Retained chunks are evicted after all others, and in the usual order among themselves. A chunk joins its lease only when its request finishes, so a tier full of leased chunks evicts the new chunks of running requests first. Most of the gain comes from telling the tier which sessions are over:
+
+- Send `cpu.retain` with every turn of a session, under the session's `lease_id`.
+- Send `cpu.invalidate` with that `lease_id` once the session has ended or has compacted its context. You often know that only from its last response, so any later request can carry it. With data parallelism, it has to be a request to the engine that served the session, because each engine has its own leases.
+- Put the `cpu.invalidate` first in the envelope. It cancels an earlier `cpu.retain` of the same lease, which matters for the first request after a compaction.
+- The tier applies a `cpu.invalidate` when its request arrives, before it looks up the prompt of that request. A prefix that both sessions share is dropped too, unless another live lease retains it.
+- Only the CPU copies are dropped. Copies in secondary tiers are kept, so a session that comes back after all can be loaded from there. They are best effort: a store to a secondary tier can fail or be skipped. If there is no secondary tier and the session may come back, send `cpu.release`, and its chunks stay until a store needs the space.
+- If you cannot tell when a session ends, send `cpu.retain` only with follow-up turns. The gain is smaller, and there is none once the tier is large.
+- Set `ttl_s` longer than the wait for the next turn.
+
+### Retaining a session across a tool call
+
+Send `cpu.retain` with the request that precedes the tool call. If you wait until you submit the tool result, nothing protects the prefix during the call.
+
+This script simulates a weather lookup between two turns of the session `trip`. Without a `lease_id`, each `cpu.retain` uses the `session_id` of its request. The first request of the next session, `recipe`, carries the `cpu.invalidate` that ends the lease of `trip` and drops its chunks from the CPU tier.
+
+Run it on a supported accelerator with 1 GiB of host memory available for KV.
+
+```python
+import asyncio
+
+from vllm import AsyncEngineArgs, SamplingParams
+from vllm.renderers import ChatParams
+from vllm.v1.engine.async_llm import AsyncLLM
+from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
+
+
+async def turn(engine, session, request_id, messages, *, ended=None):
+    actions = [KvHintAction("retain", "cpu.retain", "1.0", {})]
+    if ended is not None:
+        end = KvHintAction("end", "cpu.invalidate", "1.0", {"lease_id": ended})
+        actions.insert(0, end)
+    hints = KvHintsEnvelope("0.1", request_id, actions)
+    params = SamplingParams(temperature=0, max_tokens=32)
+    chat = ChatParams(chat_template_kwargs={"add_generation_prompt": True})
+    _, (prompt,) = await engine.renderer.render_chat_async([messages], chat)
+    text = ""
+    async for output in engine.generate(
+        prompt, params, request_id, session_id=session, kv_hints=hints
+    ):
+        text = output.outputs[0].text
+    print(request_id, text)
+    return text
+
+
+async def main():
+    args = AsyncEngineArgs(
+        model="Qwen/Qwen2.5-0.5B-Instruct", block_size=16, kv_offloading_size=1
+    )
+    engine = AsyncLLM.from_engine_args(args)
+    try:
+        question = "Name one outdoor activity in Seattle in five words."
+        trip = [{"role": "user", "content": question}]
+        idea = await turn(engine, "trip", "trip-1", trip)
+        # The sleep stands in for the tool call.
+        weather = await asyncio.sleep(2, result="Heavy rain")
+        trip.append({"role": "assistant", "content": idea})
+        update = f"Forecast: {weather}. Name one indoor alternative in five words."
+        trip.append({"role": "user", "content": update})
+        await turn(engine, "trip", "trip-2", trip)
+
+        recipe = [{"role": "user", "content": "List the ingredients for sourdough."}]
+        await turn(engine, "recipe", "recipe-1", recipe, ended="trip")
+    finally:
+        engine.shutdown()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
 ## CPU cache occupancy metrics
 
 The CPU tier publishes five gauges, and they answer different questions. The `usage` family counts chunks that an unfinished transfer pins, so it drops back to 0.0 once the tier is full of KV that nobody is reading. The resident family counts what the pool holds at all. The retained gauge counts the part of it that a `cpu.retain` lease keeps out of eviction.
