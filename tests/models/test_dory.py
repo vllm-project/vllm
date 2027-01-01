@@ -3,6 +3,8 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 """CPU checks of Dory math and loading, with a reference attention backend."""
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -386,3 +388,349 @@ def test_quantized_loader_rejects_oversized_shards(quantized_model, suffix):
         quantized_model.load_weights(
             [(f"backbone.layers.0.mixer.q_proj.{suffix}", oversized)]
         )
+
+
+class _ThreadLocalTPGroup:
+    """In-process multi-rank TP group for deterministic CPU parity checks."""
+
+    def __init__(self, world_size: int) -> None:
+        self.world_size = world_size
+        self._local = threading.local()
+        self._barrier = threading.Barrier(world_size)
+        self._buf: list[torch.Tensor | None] = [None] * world_size
+
+    def set_rank(self, rank: int) -> None:
+        self._local.rank = rank
+
+    @property
+    def rank_in_group(self) -> int:
+        return self._local.rank
+
+    def all_reduce(self, tensor: torch.Tensor) -> torch.Tensor:
+        rank = self._local.rank
+        self._buf[rank] = tensor.clone()
+        self._barrier.wait()
+        out = torch.stack(self._buf).sum(dim=0)  # type: ignore[arg-type]
+        self._barrier.wait()
+        return out
+
+    def all_gather(self, tensor: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        rank = self._local.rank
+        self._buf[rank] = tensor.clone()
+        self._barrier.wait()
+        out = torch.cat(self._buf, dim=dim)  # type: ignore[arg-type]
+        self._barrier.wait()
+        return out
+
+    def gather(
+        self, tensor: torch.Tensor, dst: int = 0, dim: int = -1
+    ) -> torch.Tensor | None:
+        rank = self._local.rank
+        self._buf[rank] = tensor.clone()
+        self._barrier.wait()
+        out = torch.cat(self._buf, dim=dim) if rank == dst else None  # type: ignore[arg-type]
+        self._barrier.wait()
+        return out
+
+
+def _export_hf_weights(model: dory.DoryForCausalLM) -> list[tuple[str, torch.Tensor]]:
+    """Unpack fused TP=1 weights back into checkpoint-format weight tuples."""
+    cfg = model.config
+    q_size = cfg.num_attention_heads * cfg.head_dim
+    kv_size = cfg.num_key_value_heads * cfg.head_dim
+    exported: list[tuple[str, torch.Tensor]] = []
+    for name, param in model.named_parameters():
+        w = param.detach().clone()
+        if name in ("backbone.embeddings.weight", "lm_head.weight"):
+            exported.append((name, w[: cfg.vocab_size]))
+        elif ".qkv_proj.weight" in name:
+            q, k, v = w.split([q_size, kv_size, kv_size], dim=0)
+            exported.append((name.replace(".qkv_proj.", ".q_proj."), q))
+            exported.append((name.replace(".qkv_proj.", ".k_proj."), k))
+            exported.append((name.replace(".qkv_proj.", ".v_proj."), v))
+        elif ".gate_up_proj.weight" in name:
+            gate, up = w.chunk(2, dim=0)
+            exported.append((name.replace(".gate_up_proj.", ".gate_proj."), gate))
+            exported.append((name.replace(".gate_up_proj.", ".up_proj."), up))
+        else:
+            exported.append((name, w))
+    return exported
+
+
+@pytest.mark.parametrize(
+    "tp_size,num_heads,num_kv_heads",
+    [(2, 4, 2), (4, 4, 2)],
+)
+@torch.inference_mode()
+def test_tensor_parallel_matches_single_rank(
+    model_factory, monkeypatch, tp_size, num_heads, num_kv_heads
+):
+    """End-to-end TP>1 forward and logits match TP=1 (including KV replication)."""
+    ref = model_factory(
+        num_attention_heads=num_heads,
+        num_key_value_heads=num_kv_heads,
+        hidden_size=32,
+        intermediate_size=48,
+        head_dim=8,
+        n_recurrent_loops=3,
+    )
+    torch.manual_seed(42)
+    for param in ref.parameters():
+        param.normal_(std=0.02)
+    weights = _export_hf_weights(ref)
+    _prepare_for_inference(ref)
+    monkeypatch.setattr(ref.logits_processor, "_gather_logits", lambda logits: logits)
+
+    tokens = torch.arange(6)
+    positions = torch.arange(6)
+    ref_hidden = ref(tokens, positions)
+    ref_logits = ref.compute_logits(ref_hidden)
+
+    tp_group = _ThreadLocalTPGroup(tp_size)
+    monkeypatch.setattr(parallel_state, "_TP", tp_group)
+
+    rank_models = []
+    for rank in range(tp_size):
+        tp_group.set_rank(rank)
+        m = model_factory(
+            num_attention_heads=num_heads,
+            num_key_value_heads=num_kv_heads,
+            hidden_size=32,
+            intermediate_size=48,
+            head_dim=8,
+            n_recurrent_loops=3,
+        )
+        loaded = m.load_weights(weights)
+        assert loaded == {name for name, _ in m.named_parameters()}
+        m.backbone.embeddings.use_fused_embedding = False
+        _prepare_for_inference(m)
+        rank_models.append(m)
+
+    def _run_rank(rank: int):
+        tp_group.set_rank(rank)
+        m = rank_models[rank]
+        with torch.inference_mode():
+            hidden = m(tokens, positions)
+            logits = m.compute_logits(hidden)
+        return hidden, logits
+
+    with ThreadPoolExecutor(max_workers=tp_size) as pool:
+        results = list(pool.map(_run_rank, range(tp_size)))
+
+    for hidden, logits in results:
+        torch.testing.assert_close(hidden, ref_hidden, atol=2e-5, rtol=2e-4)
+        torch.testing.assert_close(logits, ref_logits, atol=2e-5, rtol=2e-4)
+
+
+def test_tensor_parallel_rejects_indivisible_dimensions(model_factory, monkeypatch):
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(world_size=4, rank_in_group=0)
+    )
+    with pytest.raises(ValueError, match="num_attention_heads"):
+        model_factory(num_attention_heads=6, num_key_value_heads=2)
+    with pytest.raises(ValueError, match="num_key_value_heads"):
+        model_factory(num_attention_heads=12, num_key_value_heads=6)
+    with pytest.raises(ValueError, match="intermediate_size"):
+        model_factory(
+            num_attention_heads=4, num_key_value_heads=2, intermediate_size=26
+        )
+
+
+@torch.inference_mode()
+def test_quantized_tp2_weight_loading(monkeypatch, model_factory):
+    """TP=2 weight shape checks and sharding work for MXFP8 quantized Dory."""
+    from vllm.model_executor.layers.quantization.compressed_tensors import (
+        compressed_tensors,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
+        compressed_tensors_w8a8_mxfp8,
+    )
+
+    kernel = SimpleNamespace(input_quant_key=lambda: None)
+    monkeypatch.setattr(
+        compressed_tensors_w8a8_mxfp8,
+        "init_mxfp8_linear_kernel",
+        lambda **kw: kernel,
+    )
+    CompressedTensorsConfig = compressed_tensors.CompressedTensorsConfig
+    monkeypatch.setattr(
+        CompressedTensorsConfig, "_check_scheme_supported", lambda *a, **kw: True
+    )
+    quant = CompressedTensorsConfig.from_config(
+        {
+            "format": "mxfp8-quantized",
+            "config_groups": {
+                "weights": {
+                    "targets": ["Linear"],
+                    "weights": {
+                        "num_bits": 8,
+                        "type": "float",
+                        "strategy": "group",
+                        "group_size": 32,
+                        "symmetric": True,
+                        "dynamic": False,
+                        "scale_dtype": "torch.uint8",
+                    },
+                }
+            },
+        }
+    )
+    quant.packed_modules_mapping = dory.DoryForCausalLM.packed_modules_mapping
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(world_size=2, rank_in_group=1)
+    )
+    model = model_factory(
+        quant_config=quant,
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+    )
+    attn = "backbone.layers.0.mixer"
+    mlp = "backbone.layers.1.mixer"
+    g_dtype = model.backbone.layers[0].mixer.g_proj.weight.dtype
+    o_dtype = model.backbone.layers[0].mixer.o_proj.weight.dtype
+    d_dtype = model.backbone.layers[1].mixer.down_proj.weight.dtype
+    full_g = (torch.arange(128 * 64) % 7).reshape(128, 64).to(g_dtype)
+    full_g_scale = (torch.arange(128 * 2) % 251).reshape(128, 2).to(torch.uint8)
+    full_o = (torch.arange(64 * 128) % 7).reshape(64, 128).to(o_dtype)
+    full_o_scale = (torch.arange(64 * 4) % 251).reshape(64, 4).to(torch.uint8)
+    full_down = (torch.arange(64 * 128) % 7).reshape(64, 128).to(d_dtype)
+    full_down_scale = (torch.arange(64 * 4) % 251).reshape(64, 4).to(torch.uint8)
+    full_sqk = torch.arange(128.0)
+
+    loaded = model.load_weights(
+        [
+            (f"{attn}.g_proj.weight", full_g),
+            (f"{attn}.g_proj.weight_scale", full_g_scale),
+            (f"{attn}.o_proj.weight", full_o),
+            (f"{attn}.o_proj.weight_scale", full_o_scale),
+            (f"{attn}.sqk", full_sqk),
+            (f"{mlp}.down_proj.weight", full_down),
+            (f"{mlp}.down_proj.weight_scale", full_down_scale),
+        ]
+    )
+    assert loaded == {
+        f"{attn}.g_proj.weight",
+        f"{attn}.g_proj.weight_scale",
+        f"{attn}.o_proj.weight",
+        f"{attn}.o_proj.weight_scale",
+        f"{attn}.sqk",
+        f"{mlp}.down_proj.weight",
+        f"{mlp}.down_proj.weight_scale",
+    }
+    torch.testing.assert_close(model.backbone.layers[0].mixer.sqk, full_sqk[64:])
+    torch.testing.assert_close(
+        model.backbone.layers[0].mixer.g_proj.weight.float(), full_g[64:].float()
+    )
+    torch.testing.assert_close(
+        model.backbone.layers[0].mixer.g_proj.weight_scale, full_g_scale[64:]
+    )
+    torch.testing.assert_close(
+        model.backbone.layers[0].mixer.o_proj.weight.float(), full_o[:, 64:].float()
+    )
+    torch.testing.assert_close(
+        model.backbone.layers[0].mixer.o_proj.weight_scale, full_o_scale[:, 2:]
+    )
+    torch.testing.assert_close(
+        model.backbone.layers[1].mixer.down_proj.weight.float(),
+        full_down[:, 64:].float(),
+    )
+    torch.testing.assert_close(
+        model.backbone.layers[1].mixer.down_proj.weight_scale, full_down_scale[:, 2:]
+    )
+
+
+@torch.inference_mode()
+def test_per_channel_fp8_tp2_weight_loading(monkeypatch, model_factory):
+    """Per-channel FP8 weight_scale on row-parallel layers stays unsharded at TP>1."""
+    from vllm.model_executor.layers.quantization.compressed_tensors import (
+        compressed_tensors,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
+        compressed_tensors_w8a8_fp8,
+    )
+
+    kernel = SimpleNamespace(input_quant_key=lambda: None)
+    monkeypatch.setattr(
+        compressed_tensors_w8a8_fp8,
+        "init_fp8_linear_kernel",
+        lambda **kw: kernel,
+    )
+    CompressedTensorsConfig = compressed_tensors.CompressedTensorsConfig
+    monkeypatch.setattr(
+        CompressedTensorsConfig, "_check_scheme_supported", lambda *a, **kw: True
+    )
+    quant = CompressedTensorsConfig.from_config(
+        {
+            "format": "float-quantized",
+            "config_groups": {
+                "group_0": {
+                    "targets": ["Linear"],
+                    "weights": {
+                        "num_bits": 8,
+                        "type": "float",
+                        "strategy": "channel",
+                        "symmetric": True,
+                        "dynamic": False,
+                    },
+                    "input_activations": {
+                        "num_bits": 8,
+                        "type": "float",
+                        "strategy": "token",
+                        "symmetric": True,
+                        "dynamic": True,
+                    },
+                }
+            },
+        }
+    )
+    quant.packed_modules_mapping = dory.DoryForCausalLM.packed_modules_mapping
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(world_size=2, rank_in_group=1)
+    )
+    model = model_factory(
+        quant_config=quant,
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+    )
+    attn = "backbone.layers.0.mixer"
+    mlp = "backbone.layers.1.mixer"
+    o_scale = torch.linspace(0.1, 1.0, 64).reshape(64, 1)
+    down_scale = torch.linspace(1.1, 2.0, 64).reshape(64, 1)
+    g_scale = torch.linspace(2.1, 3.0, 128).reshape(128, 1)
+    q_scale = torch.linspace(3.1, 4.0, 128).reshape(128, 1)
+    k_scale = torch.linspace(4.1, 5.0, 64).reshape(64, 1)
+    v_scale = torch.linspace(5.1, 6.0, 64).reshape(64, 1)
+
+    loaded = model.load_weights(
+        [
+            (f"{attn}.q_proj.weight_scale", q_scale),
+            (f"{attn}.k_proj.weight_scale", k_scale),
+            (f"{attn}.v_proj.weight_scale", v_scale),
+            (f"{attn}.g_proj.weight_scale", g_scale),
+            (f"{attn}.o_proj.weight_scale", o_scale),
+            (f"{mlp}.down_proj.weight_scale", down_scale),
+        ]
+    )
+    assert loaded == {
+        f"{attn}.qkv_proj.weight_scale",
+        f"{attn}.g_proj.weight_scale",
+        f"{attn}.o_proj.weight_scale",
+        f"{mlp}.down_proj.weight_scale",
+    }
+    torch.testing.assert_close(
+        model.backbone.layers[0].mixer.g_proj.weight_scale, g_scale[64:]
+    )
+    torch.testing.assert_close(
+        model.backbone.layers[0].mixer.o_proj.weight_scale, o_scale
+    )
+    torch.testing.assert_close(
+        model.backbone.layers[1].mixer.down_proj.weight_scale, down_scale
+    )
+    with pytest.raises(ValueError, match="expected shape"):
+        model.load_weights([(f"{attn}.o_proj.weight_scale", torch.zeros(64, 2))])
