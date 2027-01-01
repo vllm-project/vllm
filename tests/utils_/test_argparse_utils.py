@@ -205,6 +205,31 @@ def test_no_model_tag(parser_with_config, cli_config_file):
         parser_with_config.parse_args(["serve", "--config", cli_config_file])
 
 
+@pytest.mark.parametrize("subcommand", [[], ["serve"], ["bench", "latency"]])
+def test_dotted_argument_aliases(subcommand):
+    parser = FlexibleArgumentParser()
+    command = parser
+    for name in subcommand:
+        command = command.add_subparsers().add_parser(name)
+    command.add_argument("--compilation-config", "-cc", type=json.loads)
+
+    args = parser.parse_args(
+        [
+            *subcommand,
+            "-cc.mode=3",
+            "--compilation-config.backend",
+            "inductor",
+            "--compilation-config.custom_ops+=+silu_mul",
+            "-cc.custom_ops+=-quant_fp8",
+        ]
+    )
+    assert args.compilation_config == {
+        "mode": 3,
+        "backend": "inductor",
+        "custom_ops": ["+silu_mul", "-quant_fp8"],
+    }
+
+
 def test_dict_args(parser):
     args = [
         "--model-name=something.something",
