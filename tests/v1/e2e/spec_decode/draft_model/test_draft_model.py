@@ -11,6 +11,7 @@ from tests.utils import multi_gpu_only, single_gpu_only
 from vllm import SamplingParams
 from vllm.config import CompilationConfig, VllmConfig, replace
 from vllm.engine.arg_utils import EngineArgs
+from vllm.platforms import current_platform
 
 from ..utils import (
     compute_acceptance_len,
@@ -58,6 +59,45 @@ def some_high_acceptance_metrics() -> dict:
         "expected_acceptance_len": 3.4,  # ref: 3.75
         "expected_acceptance_rate": 0.8,  # ref: 0.9
     }
+
+
+@single_gpu_only
+def test_draft_decode_padding_after_skipped_drafts(vllm_runner, monkeypatch):
+    """A smaller batch can reuse a draft graph after a step that skipped drafts."""
+    # Queue each whole batch before the scheduler takes its first step.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    model = "Qwen/Qwen3-0.6B"
+    with vllm_runner(
+        model,
+        max_model_len=256,
+        max_num_seqs=8,
+        enable_prefix_caching=False,
+        disable_log_stats=False,
+        compilation_config={
+            "mode": 0,
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "decode_cudagraph_capture_request_sizes": [1, 2, 4, 8],
+        },
+        speculative_config={
+            "method": "draft_model",
+            "model": model,
+            "num_speculative_tokens": 2,
+            "draft_sample_method": "greedy",
+            "enable_adaptive_verification": False,
+        },
+    ) as runner:
+        # Skipping drafts leaves -1 in all eight rows. The next draft prefill
+        # updates seven rows before decode replays the eight-request graph.
+        for size, limit in [(8, 1), (7, 4)]:
+            outputs = runner.llm.generate(
+                ["The capital of France is"] * size,
+                SamplingParams(temperature=0, max_tokens=limit, ignore_eos=True),
+            )
+            assert len(outputs) == size
+            for output in outputs:
+                assert output.outputs[0].finish_reason == "length"
+                assert len(output.outputs[0].token_ids) == limit
+        assert compute_acceptance_rate(runner.llm.get_metrics()) > 0
 
 
 @single_gpu_only
@@ -244,6 +284,10 @@ def test_draft_model_tensor_parallelism(vllm_runner):
     assert_draft_model_correctness(sd_case, vllm_runner)
 
 
+@pytest.mark.skipif(
+    current_platform.is_xpu(),
+    reason="The fastsafetensors GPU loader isn't supported on XPU.",
+)
 @multi_gpu_only(num_gpus=2)
 def test_draft_model_pipeline_parallelism(vllm_runner):
     """Ensure the draft model runs whole on the last stage when PP > 1.

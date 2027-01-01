@@ -1481,6 +1481,9 @@ async def test_cancelled_render_resends_mm_items(
             release.set()
             renderer._mm_executor.submit(lambda: None).result(timeout=10)
         cancelled.cancel()
+        if finished:
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
         # Queued before the worker finishes the cancelled request, unless `finished`.
         resend = renderer._process_multimodal_async(
             renderer.get_tokenizer().encode(prompt["prompt"]),
@@ -1488,8 +1491,9 @@ async def test_cancelled_render_resends_mm_items(
             mm_uuids=None,
             mm_processor_kwargs=None,
         )
-        with pytest.raises(asyncio.CancelledError):
-            await cancelled
+        if not finished:
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
     finally:
         release.set()
     resent = await resend

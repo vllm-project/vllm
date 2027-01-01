@@ -9,11 +9,20 @@ heads, all block_size * dcp * pcp tokens, in the worker's page encoding.
 Uncertifiable layers get an opaque fallback mapping (fail closed).
 """
 
+import math
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import torch
 
+from vllm.config.cache import _layout_from_name
+from vllm.v1.attention.backend import MultipleOf
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SingleTypeKVCacheManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -21,6 +30,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
 )
 from vllm.v1.kv_offload.base import CanonicalPageMapping, CopyRun
 
@@ -28,7 +38,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 # Version of the canonical byte format; bump on any layout change
-CANONICAL_FORMAT_VERSION = 2
+CANONICAL_FORMAT_VERSION = 3
 
 
 def canonical_format_id(kv_cache_layout: str) -> str:
@@ -66,6 +76,12 @@ class _RankContext:
     def total_cp_rank(self) -> int:
         pcp_rank = self.rank // self.tp_size
         return pcp_rank * self.dcp_size + self.tp_rank % self.dcp_size
+
+    @property
+    def portable(self) -> bool:
+        # Under PCP > 1, KV tokens remain replicated across PCP-only ranks and
+        # shard by dcp_size rather than cp_size, so pages are not topology-free.
+        return self.pcp_size == 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,56 +280,150 @@ def _attention_byte_regions(
     return None
 
 
+def certify_canonical_layer(
+    spec: KVCacheSpec,
+    manager_cls: type[SingleTypeKVCacheManager] = FullAttentionManager,
+    *,
+    tp_size: int,
+    dcp_size: int,
+    pcp_size: int = 1,
+    interleave: int = 1,
+    total_kv_heads: int = 0,
+    kv_cache_layout: str | None = None,
+) -> int | None:
+    """Certified writer count for one canonical layer, or None (fail closed)."""
+    if not isinstance(spec, AttentionSpec):
+        return None
+    if kv_cache_layout is not None:
+        layout = _layout_from_name(kv_cache_layout)
+        # A single MLA head stays contiguous even when H precedes L or B.
+        if not layout.is_block_compact and not (
+            type(spec) is MLAAttentionSpec and spec.num_kv_heads == 1
+        ):
+            return None
+    if spec.kv_quant_mode.is_per_token_head or spec.tokens_per_state != 1:
+        return None
+    alignment = spec.block_stride_alignment
+    if (
+        isinstance(alignment, MultipleOf)
+        and math.gcd(alignment.base, spec.block_size) != spec.block_size
+        and (
+            type(spec) is not MLAAttentionSpec
+            or spec.page_size_bytes != spec.real_page_size_bytes
+        )
+    ):
+        return None
+    cp_size = dcp_size * pcp_size
+    bs = spec.block_size
+    page = spec.real_page_size_bytes
+    if dcp_size > 1 and (not spec.dcp_sharded or spec.page_size_bytes != page):
+        return None
+    if cp_size > 1 and (interleave > bs or bs % interleave != 0):
+        return None
+
+    if type(spec) is MLAAttentionSpec:
+        # TP-replicated latent; CP shards its tokens across the DCP groups.
+        # Sparse indexer pages pack all tokens' keys before their scales
+        # ([K_0..K_{bs-1}][S_0..S_{bs-1}]), so they are not uniform token rows
+        # and cannot be token-interleaved across CP ranks yet.
+        if (
+            not issubclass(manager_cls, FullAttentionManager)
+            or spec.num_head_slots is not None
+            or page % bs != 0
+            or tp_size % dcp_size != 0
+            or (
+                cp_size > 1
+                and (
+                    spec.cache_role is SparseCacheRole.INDEXER
+                    or spec.alignment is not None
+                )
+            )
+        ):
+            return None
+        return tp_size // dcp_size
+    if isinstance(spec, MLAAttentionSpec):
+        return None
+
+    if not issubclass(manager_cls, (FullAttentionManager, SlidingWindowManager)):
+        return None
+    if (
+        spec.num_head_slots is not None
+        or spec.state_content_bytes is not None
+        or spec.head_size_v != spec.head_size
+    ):
+        return None
+    if total_kv_heads <= 0 or spec.num_kv_heads != max(1, total_kv_heads // tp_size):
+        return None
+    if total_kv_heads >= tp_size:
+        if total_kv_heads % tp_size != 0:
+            return None
+        replication = 1
+    else:
+        if tp_size % total_kv_heads != 0:
+            return None
+        replication = tp_size // total_kv_heads
+    # DCP shards tokens across ranks holding replicated KV.
+    if replication % dcp_size != 0:
+        return None
+    return replication // dcp_size
+
+
 def _layer_mapping(
     spec: KVCacheSpec,
     kv_cache: torch.Tensor | list[torch.Tensor] | None,
     num_blocks: int,
     ctx: _RankContext,
+    manager_cls: type[SingleTypeKVCacheManager] = FullAttentionManager,
+    kv_cache_layout: str | None = None,
 ) -> CanonicalPageMapping | None:
     """Certified mapping for one layer at one rank, or None (fail closed)."""
-    if not isinstance(spec, AttentionSpec):
+    num_writers = certify_canonical_layer(
+        spec,
+        manager_cls,
+        tp_size=ctx.tp_size,
+        dcp_size=ctx.dcp_size,
+        pcp_size=ctx.pcp_size,
+        interleave=ctx.interleave,
+        total_kv_heads=ctx.total_kv_heads,
+        kv_cache_layout=kv_cache_layout,
+    )
+    if num_writers is None:
         return None
+    assert isinstance(spec, AttentionSpec)
     bs = spec.block_size
     page = spec.real_page_size_bytes
-    if ctx.cp_size > 1 and (ctx.interleave > bs or bs % ctx.interleave):
-        return None
 
     if isinstance(spec, MLAAttentionSpec):
-        # TP-replicated latent; CP shards its tokens across the DCP groups
-        if (
-            spec.tokens_per_state != 1
-            or page % bs
-            or ctx.tp_size % ctx.dcp_size
-            or spec.kv_quant_mode.is_per_token_head
-        ):
-            return None
         row = page // bs
+        if kv_cache is not None:
+            if not isinstance(kv_cache, torch.Tensor) or kv_cache.ndim != 4:
+                return None
+            elem = kv_cache.element_size()
+            kbs = kv_cache.shape[2]
+            if (
+                row % elem
+                or kbs <= 0
+                or bs % kbs
+                or tuple(kv_cache.shape)
+                != (num_blocks * (bs // kbs), 1, kbs, row // elem)
+                or kv_cache.stride(3) != 1
+                or (kbs > 1 and kv_cache.stride(2) * elem != row)
+                or (kbs < bs and kv_cache.stride(0) * elem != kbs * row)
+            ):
+                return None
         return CanonicalPageMapping(
             canonical_page_size_bytes=ctx.cp_size * page,
             local_page_size_bytes=page,
             runs=_interleave_cp_tokens([ByteRegion(0, 0, row, row)], bs, ctx),
-            num_writers=ctx.tp_size // ctx.dcp_size,
+            num_writers=num_writers,
             writer_index=ctx.tp_rank // ctx.dcp_size,
-            parallelism_agnostic=ctx.cp_size == 1,
+            parallelism_agnostic=ctx.portable,
         )
 
-    if spec.kv_quant_mode.is_per_token_head or not isinstance(kv_cache, torch.Tensor):
+    if not isinstance(kv_cache, torch.Tensor):
         return None
-    total, tp = ctx.total_kv_heads, ctx.tp_size
-    if spec.num_kv_heads != max(1, total // tp):
-        return None
-    if total >= tp:
-        if total % tp:
-            return None
-        num_head_shards, replication = tp, 1
-    else:
-        if tp % total:
-            return None
-        num_head_shards, replication = total, tp // total
-    # DCP shards tokens across ranks holding replicated KV
-    if replication % ctx.dcp_size:
-        return None
-
+    replication = num_writers * ctx.dcp_size
+    num_head_shards = ctx.tp_size // replication
     head_shard = ctx.tp_rank // replication
     regions = _attention_byte_regions(
         kv_cache, spec, num_blocks, head_shard, num_head_shards, ctx.cp_size
@@ -324,9 +434,9 @@ def _layer_mapping(
         canonical_page_size_bytes=ctx.cp_size * num_head_shards * page,
         local_page_size_bytes=page,
         runs=_interleave_cp_tokens(regions, bs, ctx),
-        num_writers=replication // ctx.dcp_size,
+        num_writers=num_writers,
         writer_index=(ctx.tp_rank % replication) // ctx.dcp_size,
-        parallelism_agnostic=ctx.cp_size == 1,
+        parallelism_agnostic=ctx.portable,
     )
 
 
@@ -402,7 +512,7 @@ def _unpadded_page_size(spec: KVCacheSpec) -> int | None:
 def derive_canonical_mappings(
     vllm_config: "VllmConfig",
     kv_cache_config: KVCacheConfig,
-    kv_caches: dict[str, torch.Tensor | list[torch.Tensor]],
+    kv_caches: Mapping[str, torch.Tensor | list[torch.Tensor]],
 ) -> dict[str, CanonicalPageMapping]:
     """Per-layer canonical page mappings for this worker.
 
@@ -419,7 +529,7 @@ def derive_canonical_mappings(
     def ctx(rank: int) -> _RankContext:
         return _RankContext(
             tp_size=tp_size,
-            dcp_size=parallel_config.decode_context_parallel_size,
+            dcp_size=parallel_config.max_dcp_size,
             pcp_size=pcp_size,
             interleave=parallel_config.cp_kv_cache_interleave_size,
             total_kv_heads=vllm_config.model_config.get_total_num_kv_heads(),
@@ -428,6 +538,8 @@ def derive_canonical_mappings(
 
     my_rank = parallel_config.rank
     num_blocks = kv_cache_config.num_blocks
+    raw_layout = vllm_config.cache_config.kv_cache_layout
+    kv_cache_layout = raw_layout if isinstance(raw_layout, str) else None
 
     mappings: dict[str, CanonicalPageMapping] = {}
     for kv_cache_group in kv_cache_config.kv_cache_groups:
@@ -435,7 +547,12 @@ def derive_canonical_mappings(
             per_rank: list[CanonicalPageMapping] = []
             for rank in range(group_size):
                 mapping = _layer_mapping(
-                    spec, kv_caches.get(layer_name), num_blocks, ctx(rank)
+                    spec,
+                    kv_caches.get(layer_name),
+                    num_blocks,
+                    ctx(rank),
+                    kv_cache_group.manager_cls,
+                    kv_cache_layout,
                 )
                 if mapping is None:
                     break
