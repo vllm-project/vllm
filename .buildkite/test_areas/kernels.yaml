@@ -1088,6 +1088,8 @@ steps:
   - tests/models/glm_loop/test_loop.py
   - tests/models/glm_loop/test_ep_mega_moe.py
   - csrc/attention/dsa/fused_mqa_topk/
+  - vllm/model_executor/kernels/attention/dsa/fused_mqa_topk.py
+  - vllm/model_executor/kernels/attention/dsa/flashtopk.py
   - tests/kernels/attention/test_fused_mqa_topk.py
   - tests/kernels/quantization/test_silu_mul_nvfp4_quant.py
   - tests/kernels/quantization/test_block_fp8.py
@@ -1126,6 +1128,7 @@ steps:
       tests/models/glm_loop/test_loop.py::test_loop_ll_mxfp8_projections_pad_least_past_64_rows
       tests/models/glm_loop/test_loop.py::test_loop_ll_mxfp8_projections_match_fp64_product
     - pytest -v -s tests/kernels/attention/test_fused_mqa_topk.py
+    - VLLM_FUSED_MQA_TOPK_BACKEND=flashtopk pytest -v -s tests/kernels/attention/test_fused_mqa_topk.py
     - pytest -v -s tests/kernels/quantization/test_silu_mul_nvfp4_quant.py
     - pytest -v -s tests/kernels/quantization/test_flashinfer_scaled_mm.py
     - pytest -v -s tests/kernels/moe/test_nvfp4_moe.py
