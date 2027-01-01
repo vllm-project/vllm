@@ -270,6 +270,9 @@ def test_sequence_parallel_matches_all_reduce(vllm_runner, tmp_path: Path, monke
     # `apply_model` sends a function to the workers.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    # In-process engine: every prompt is queued before the first step, so the
+    # servers compared split the prompts into the same prefill steps.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", "NONE")
     prompts = [
         TokensPrompt(prompt_token_ids=p) for p in _write_mxfp4_grid_checkpoint(tmp_path)
