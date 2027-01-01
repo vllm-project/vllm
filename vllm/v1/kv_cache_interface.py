@@ -414,16 +414,6 @@ class MultiComponentSpec(KVCacheSpec):
         }
 
 
-class ReplayRingSpec(MultiComponentSpec):
-    @property
-    def component_alignment(self) -> int:
-        return 16
-
-
-class ReplayPageSpec(ReplayRingSpec):
-    """Whole GDN or Mamba rings packed into a layer-major page."""
-
-
 def get_block_table_width(
     max_num_blocks: int,
     block_size: int,
@@ -567,7 +557,9 @@ def create_kv_cache_views(
         raw,
         size=logical_shape,
         stride=strides,
-        storage_offset=raw.storage_offset() + kv_cache_tensor.offset,
+        storage_offset=raw.storage_offset()
+        + kv_cache_tensor.offset
+        + kv_cache_tensor.page_offset,
     )
 
     views = []
@@ -766,7 +758,7 @@ class KVCacheTensor:
 
     Placement of a set of same-shaped layers in the KV cache allocation.
     Layer `layers[l]`'s page for block `b` starts at
-    `offset + l * layer_stride + b * block_stride` bytes into the backing
+    `offset + l * layer_stride + b * block_stride + page_offset` bytes into the backing
     allocation of `size` bytes. Layer-outermost layouts give each layer a
     contiguous region (`layer_stride = page * num_blocks`,
     `block_stride = page`); block-outermost layouts make each block a
@@ -782,6 +774,8 @@ class KVCacheTensor:
     block_stride: int
     offset: int = 0  # byte offset of layers[0]'s block 0
     host_resident: bool = False
+    # Offset within each block slot when several layers share a physical page.
+    page_offset: int = 0
 
 
 class KVCacheGroupRole(StrEnum):
@@ -835,6 +829,8 @@ class KVCacheGroup:
     # source group after a connector load.
     enable_kv_transfer: bool = True
     role: KVCacheGroupRole = KVCacheGroupRole.DEFAULT
+    # Layer-major packing keeps whole layers within each page of this size.
+    packed_page_size: int | None = None
 
     @classmethod
     def from_layers(
@@ -1145,7 +1141,9 @@ class KVCacheConfig:
             )
             stride = tensor.block_stride
             for layer_idx, layer_name in enumerate(tensor.layers):
-                start = tensor.offset + layer_idx * tensor.layer_stride
+                start = (
+                    tensor.offset + layer_idx * tensor.layer_stride + tensor.page_offset
+                )
                 spans[layer_name] = tuple(
                     KVCacheBlockSpan(pool, start + offset, stride, length)
                     for offset, length in page_spans
@@ -1178,7 +1176,10 @@ class KVCacheConfig:
             in_block = stride > tensor.layer_stride
             for layer_name in tensor.layers:
                 segs.update(
-                    span._replace(offset=0 if in_block else span.offset, length=stride)
+                    span._replace(
+                        offset=0 if in_block else span.offset - tensor.page_offset,
+                        length=stride,
+                    )
                     for span in spans_by_layer[layer_name]
                 )
         return tuple(sorted(segs))

@@ -20,6 +20,14 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.mamba.replay_ring import ReplayRingBuffer
 
 
+class ReplayIndices(NamedTuple):
+    """Verify can compact the first two views. Publication keeps batch order."""
+
+    request_slots: torch.Tensor
+    ring_blocks: torch.Tensor
+    batch_ring_blocks: torch.Tensor
+
+
 class ReplaySSMPlan(NamedTuple):
     """The canonical prefix states a ReplaySSM step publishes, as the runner
     plans them: `[layers, max_num_reqs]` source and destination slots, and
@@ -48,7 +56,9 @@ class MambaBase(AttentionLayerBase):
     use_replayssm_trackers: bool = False
     replayssm_buffer_len: int | None = None
     replay_ring: "ReplayRingBuffer"
-    request_replay_tracker: torch.Tensor | None = None
+    use_request_local_replay_ring: bool = False
+    request_replay_tracker: torch.Tensor
+    replay_indices: ReplayIndices
     requires_grid_checkpoint_alignment: bool = False
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
@@ -64,7 +74,7 @@ class MambaBase(AttentionLayerBase):
     @property
     def replayssm_buffers(self) -> tuple[torch.Tensor, ...]:
         """Three replay rings and their tracker view."""
-        if self.request_replay_tracker is not None:
+        if self.use_request_local_replay_ring:
             return (*self.replay_ring.kv_cache, self.request_replay_tracker)
         return self.kv_cache[-4:]
 

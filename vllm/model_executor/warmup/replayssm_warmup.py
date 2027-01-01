@@ -78,7 +78,7 @@ def _temporary_replayssm_autotune_state(
             continue
         assert module.replayssm_buffer_len is not None
         pages = module.kv_cache
-        if module.request_replay_tracker is not None:
+        if module.use_request_local_replay_ring:
             # Dummy requests use zero-based indices, unlike physical pages.
             reset_tensors.append(module.request_replay_tracker[:max_num_reqs])
             pages = (*pages, *module.replayssm_buffers[:3])
@@ -203,7 +203,7 @@ def replayssm_lifecycle_warmup(runner: "GPUModelRunner") -> None:
             )
         if context.request_slots:
             for layer in context.mixers:
-                layer.replay_ring.indices[2, :1].fill_(num_slots + 1)
+                layer.replay_indices.batch_ring_blocks[:1].fill_(num_slots + 1)
         context.postprocess(
             idx_mapping=idx_mapping,
             query_metadata=torch.tensor(

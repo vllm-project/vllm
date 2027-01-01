@@ -996,24 +996,29 @@ class TestSWABoundedReplayGrouping:
             )
 
 
-@pytest.mark.parametrize("layout", ["BLNHC", "LBNHC"])
-def test_replay_groups_preserve_placement_and_own_one_block_per_request(layout):
+@pytest.mark.parametrize(
+    ("layout", "rings_per_group"),
+    [("BLNHC", 7), ("BLHNC", 7), ("LBNHC", 6), ("LBHNC", 6)],
+)
+def test_replay_groups_preserve_placement_and_own_one_block_per_request(
+    layout, rings_per_group
+):
     from tests.config_utils import create_test_vllm_config
     from vllm.config import DeviceConfig
-    from vllm.model_executor.layers.mamba.replay_ring import ReplayRingBuffer
-    from vllm.v1.core.block_pool import BlockPool
-    from vllm.v1.core.kv_cache_planning import (
-        append_replay_groups,
-        get_global_kv_cache_groups,
+    from vllm.model_executor.layers.mamba.replay_ring import (
+        ReplayRingBuffer,
+        ReplayRingGrouping,
     )
-    from vllm.v1.kv_cache_interface import ReplayPageSpec
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.worker.extensible_kv_cache import pad_kv_cache_segments
     from vllm.v1.worker.gpu.attn_utils import bind_kv_caches
     from vllm.v1.worker.utils import clear_layer_kv_caches
 
     config = create_test_vllm_config(device_config=DeviceConfig(device="cpu"))
     config.cache_config.kv_cache_layout = layout
     config.scheduler_config.disable_hybrid_kv_cache_manager = False
-    base = [_uniform_group({"attn": _full()})]
+    target = {"attn.0": _full(), "attn.1": _full()}
+    base = [_uniform_group(target)]
     before = get_kv_cache_config_from_groups(config, base, NUM_BLOCKS)
     rings = [
         ReplayRingBuffer(
@@ -1023,31 +1028,28 @@ def test_replay_groups_preserve_placement_and_own_one_block_per_request(layout):
             ((2, 20, 8), (1, 20, 8), (2, 20)),
             (torch.float32,) * 3,
         )
-        for i in range(5)
+        for i in range(9)
     ]
     layers = {r.prefix: r.get_kv_cache_config(config) for r in rings}
-    with pytest.raises(ValueError, match="requires 2080 bytes, available 2064 bytes"):
-        append_replay_groups([], layers, 2064)
-    layers["attn"] = full_layer(_full())
-    workers = [layers, layers.copy()]
-    groups = get_global_kv_cache_groups(config, workers)
+    small = full_layer(replace(_full(), head_size=8, head_size_v=8))
+    with pytest.raises(ValueError, match="requires 2080 bytes"):
+        ReplayRingGrouping.get_kv_cache_groups(config, dict(layers, attn=small))
+    layers.update({n: full_layer(spec) for n, spec in target.items()})
+    groups = ReplayRingGrouping.get_kv_cache_groups(config, layers)
     after = get_kv_cache_config_from_groups(config, groups, NUM_BLOCKS)
     assert after.kv_cache_tensors[0] == before.kv_cache_tensors[0]
     assert after.transfer_group_ids == after.prefix_cacheable_group_ids == (0,)
-    assert [len(g.layer_names) for g in groups[1:]] == (
-        [1, 1] if layout == "LBNHC" else [3, 2]
-    )
+    # Layer-major pages fit three rings each. Block-major can use both pages.
+    assert [len(g.layer_names) for g in groups[1:]] == [
+        rings_per_group,
+        len(rings) - rings_per_group,
+    ]
+    assert [n for g in groups[1:] for n in g.layer_names] == [r.prefix for r in rings]
+    resolved = KVCacheLayout[layout]
+    assert after.segments(resolved) == before.segments(resolved)
+    after = pad_kv_cache_segments(after, resolved, 2**20)
     pages = _bind(after, layout)
     context = config.compilation_config.static_forward_context
-    members = []
-    for group in groups[1:]:
-        for name, spec in group.kv_cache_specs.items():
-            assert all(worker[name].spec == spec for worker in workers)
-            if isinstance(spec, ReplayPageSpec):
-                members.extend(spec.components)
-            else:
-                members.append(name)
-    assert members == [ring.prefix for ring in rings]
     bind_kv_caches(pages, context, after, config)
     old_storage = weakref.ref(pages[rings[0].prefix].untyped_storage())
     del pages
@@ -1056,15 +1058,20 @@ def test_replay_groups_preserve_placement_and_own_one_block_per_request(layout):
     pages = _bind(after, layout)
     bind_kv_caches(pages, context, after, config)
     storage = pages[rings[0].prefix].untyped_storage()
-    # Three rings fit per physical block. Groups share the pool, not block IDs.
+    stride = _full().page_size_bytes * (2 if resolved.is_block_outermost else 1)
+    spans = after.layer_spans(resolved)
     for i, ring in enumerate(rings):
+        (span,) = spans[ring.prefix]
+        assert pages[ring.prefix].data_ptr() == storage.data_ptr() + span.offset
         for tensor in ring.kv_cache:
-            assert tensor.stride(0) * tensor.element_size() == _full().page_size_bytes
+            assert tensor.stride(0) * tensor.element_size() == stride
             assert tensor.data_ptr() % 16 == 0
             assert tensor.untyped_storage() is storage
-            tensor[i // 3 + 1].fill_(i + 1)
+            tensor[i // rings_per_group + 1].fill_(i + 1)
     for i, ring in enumerate(rings):
-        assert all(torch.all(t[i // 3 + 1] == i + 1) for t in ring.kv_cache)
+        assert all(
+            torch.all(t[i // rings_per_group + 1] == i + 1) for t in ring.kv_cache
+        )
 
     pool = BlockPool(5, True, 16)
     managers = [

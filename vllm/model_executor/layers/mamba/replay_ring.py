@@ -8,35 +8,71 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.v1.attention.backend import (
-    AttentionBackend,
-    AttentionCGSupport,
-    AttentionMetadataBuilder,
-    CommonAttentionMetadata,
-)
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import (
     ComponentSpec,
+    KVCacheGroup,
     KVCacheLayerConfig,
-    ReplayRingSpec,
+    MultiComponentSpec,
 )
 
 
-class _RingMetadataBuilder(AttentionMetadataBuilder[torch.Tensor]):
-    _cudagraph_support = AttentionCGSupport.ALWAYS
+class ReplayRingSpec(MultiComponentSpec):
+    @property
+    def component_alignment(self) -> int:
+        return 16
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
 
-    def build(
-        self,
-        common_prefix_len: int,
-        common_attn_metadata: CommonAttentionMetadata,
-        fast_build: bool = False,
-    ) -> torch.Tensor:
-        table = common_attn_metadata.block_table_tensor
-        assert table.shape[1] == 1
-        return table[:, 0]
+class ReplayRingGrouping:
+    """Keep the target groups intact and fit private rings in their block width."""
+
+    @classmethod
+    def get_kv_cache_groups(
+        cls,
+        vllm_config: VllmConfig,
+        layer_configs: dict[str, KVCacheLayerConfig],
+    ) -> list[KVCacheGroup]:
+        from vllm.v1.core.kv_cache_planning import (
+            _get_kv_cache_bytes_per_block,
+            get_kv_cache_groups,
+            pack_layers,
+        )
+
+        rings = {
+            n: lc
+            for n, lc in layer_configs.items()
+            if isinstance(lc.spec, ReplayRingSpec)
+        }
+        if not rings:
+            return get_kv_cache_groups(vllm_config, layer_configs)
+        target = {n: lc for n, lc in layer_configs.items() if n not in rings}
+        groups = get_kv_cache_groups(vllm_config, target)
+        layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+        width = _get_kv_cache_bytes_per_block(groups, layout)
+        page_size = width
+        if not layout.is_block_outermost:
+            sizes = {
+                s.page_size_bytes for g in groups for s in g.kv_cache_specs.values()
+            }
+            if len(sizes) != 1:
+                raise ValueError("Packing replay rings requires uniform target pages")
+            page_size = sizes.pop()
+        if not layout.is_block_compact or page_size % 16:
+            raise ValueError("Replay rings require compact, 16-byte aligned pages")
+
+        pages = pack_layers({n: lc.spec for n, lc in rings.items()}, page_size)
+        per_group = width // page_size
+        for start in range(0, len(pages), per_group):
+            batch = pages[start : start + per_group]
+            groups.append(
+                KVCacheGroup.from_layers(
+                    {n: rings[n] for page in batch for n in page},
+                    enable_kv_transfer=False,
+                    packed_page_size=None if layout.is_block_outermost else page_size,
+                )
+            )
+        return groups
 
 
 class _RingBackend(AttentionBackend):
@@ -45,8 +81,8 @@ class _RingBackend(AttentionBackend):
         return "REPLAY_RING"
 
     @staticmethod
-    def get_builder_cls() -> type[_RingMetadataBuilder]:
-        return _RingMetadataBuilder
+    def get_builder_cls() -> None:
+        return None
 
     @classmethod
     def is_ssm(cls) -> bool:
@@ -62,8 +98,6 @@ class ReplayRingBuffer(AttentionLayerBase):
 
     CircularBufferManager allocates and releases the physical blocks.
     """
-
-    indices: torch.Tensor
 
     def __init__(
         self,
@@ -93,7 +127,6 @@ class ReplayRingBuffer(AttentionLayerBase):
                 )
             ),
         )
-        self.owner = prefix
         self.prefix = f"{prefix}.replay_ring"
         context = config.compilation_config.static_forward_context
         if self.prefix in context:

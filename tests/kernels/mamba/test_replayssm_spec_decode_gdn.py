@@ -262,10 +262,9 @@ def test_request_replay_mtp3_matches_recurrence(state_dtype):
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA graphs")
 def test_replay_indices_follow_batch_order_on_graph_replay():
-    from tests.config_utils import create_test_vllm_config
-    from vllm.model_executor.layers.mamba.replay_ring import ReplayRingBuffer
+    from vllm.model_executor.layers.mamba.abstract import ReplayIndices
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
-    from vllm.v1.worker.replayssm_utils import prepare_replay_indices
+    from vllm.v1.worker.replayssm_utils import ReplayRingContext
 
     opts = dict(device="cuda", dtype=torch.int32)
     mapping = torch.tensor([5, 2, 7, 3], **opts)
@@ -281,19 +280,16 @@ def test_replay_indices_follow_batch_order_on_graph_replay():
         num_actual_tokens=24,
         spec_sequence_masks=mask,
     )
-    cfg = create_test_vllm_config()
-    leaders = tuple(
-        ReplayRingBuffer(cfg, name, "d", ((1, 1),), (torch.float32,))
-        for name in ("a", "b")
+    context = ReplayRingContext(
+        torch.zeros(8, 1, 2, **opts),
+        {i: ReplayIndices(*views.unbind()) for i, views in enumerate(indices)},
+        "gdn",
     )
     blocks = torch.tensor([[13, 9, 4, 1], [3, 8, 2, 6]], **opts)
-    metadata = {"a": state, "b": state}
-    for ring, views, table in zip(leaders, indices, blocks, strict=True):
-        ring.indices = views
-        metadata[ring.prefix] = table
+    tables = tuple(blocks.unsqueeze(-1).unbind())
 
     def stage():
-        prepare_replay_indices(leaders, metadata, mapping, 4)
+        context.prepare(tables, {"gdn": state}, mapping, 4)
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -331,7 +327,7 @@ def test_request_replay_mtp3_publish(dist_init):
     # Both rows cross the block after two accepted tokens. Only the second
     # continues in another block, with a third accepted row still live.
     ctx.block_tables[0][:2, :2] = ids([[3, 4], [5, 6]])
-    layers[0].replay_ring.indices[2, :2] = ids([7, 9])
+    layers[0].replay_indices.batch_ring_blocks[:2] = ids([7, 9])
     tracker[:2] = ids([[0, 4], [0, 4]])
     expected = []
     for layer in layers:

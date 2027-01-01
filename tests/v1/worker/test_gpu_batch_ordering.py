@@ -57,7 +57,7 @@ def _make_runner(
     runner.decode_query_len = decode_query_len
     runner.adaptive_verification = None
     runner.pcp_manager = None
-    runner.use_request_local_replay_ring = False
+    runner.decode_only_prompt_tails = False
     runner.use_pp = False
     runner.req_states = SimpleNamespace(
         req_id_to_index={req_id: i for i, req_id in enumerate(req_states)},
@@ -153,7 +153,7 @@ def test_one_new_prompt_token_over_context_runs_as_decode():
         "fresh": False,
         "chunk": False,
     }
-    runner.use_request_local_replay_ring = True
+    runner.decode_only_prompt_tails = True
     state, _ = runner.gather_batch_req_state(scheduler_output, False)
     runs_as_decode["mid"] = False
     assert dict(zip(state.req_ids, state.prefill_runs_as_decode_np)) == runs_as_decode
@@ -163,7 +163,7 @@ def test_request_ring_orders_single_token_chunks_after_decodes():
     from vllm.v1.core.sched.output import SchedulerOutput
 
     runner = _make_runner({"mid": (3, 10), "decode": (8, 8), "tail": (9, 10)}, 1)
-    runner.use_request_local_replay_ring = True
+    runner.decode_only_prompt_tails = True
     output = SchedulerOutput.make_empty()
     output.total_num_scheduled_tokens = 3
     for order in (["mid", "decode", "tail"], ["decode", "mid", "tail"]):
@@ -269,7 +269,7 @@ def test_uniform_decode_uses_state_index_not_batch_position():
     runner.decode_query_len = 8
     runner.adaptive_verification = None
     runner.pcp_manager = None
-    runner.use_request_local_replay_ring = False
+    runner.decode_only_prompt_tails = False
     runner.use_pp = False
     # State arrays in state-index order: a prefilling request, then two decodes.
     runner.req_states = SimpleNamespace(

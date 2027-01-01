@@ -737,7 +737,7 @@ def _get_mamba_gpu_state_copy_funcs(
     if (
         isinstance(layer, MambaBase)
         and layer.use_replayssm_trackers
-        and layer.request_replay_tracker is None
+        and not layer.use_request_local_replay_ring
     ):
         if (
             len(spec.shapes) != 6 + scale_pages

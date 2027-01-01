@@ -50,6 +50,9 @@ class ModelState(ABC):
     Only the first PP stage runs the encoder, so later stages take the
     positions from it."""
 
+    decode_only_prompt_tails: bool = False
+    """Only the final one-token prompt extension can use decode kernels."""
+
     postprocess_writes_kv: bool = False
     """Whether `postprocess_state` writes to KV cache pages."""
 

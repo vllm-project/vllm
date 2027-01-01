@@ -461,7 +461,7 @@ def _request_ring_stack(prefix, window=16, drafts=0):
         get_kv_cache_config_from_groups,
     )
     from vllm.v1.kv_cache_interface import KVCacheLayout
-    from vllm.v1.worker.gpu.attn_utils import bind_kv_caches
+    from vllm.v1.worker.gpu.attn_utils import bind_kv_caches, init_attn_backend
     from vllm.v1.worker.gpu.block_table import BlockTables
     from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
     from vllm.v1.worker.utils import allocate_kv_cache
@@ -481,10 +481,13 @@ def _request_ring_stack(prefix, window=16, drafts=0):
     layers = GDNStack([_new_layer(cfg) for _ in range(2)])
     spec = _check_qwen35_spec(cfg, layers[0])
     ctx = cfg.compilation_config.static_forward_context
-    groups = get_global_kv_cache_groups(
-        cfg, [{n: layer.get_kv_cache_config(cfg) for n, layer in ctx.items()}]
-    )
+    configs = {n: layer.get_kv_cache_config(cfg) for n, layer in ctx.items()}
+    workers = [configs.copy(), configs.copy()]
+    groups = get_global_kv_cache_groups(cfg, workers)
+    assert workers == [configs, configs]
     kv = get_kv_cache_config_from_groups(cfg, groups, 60)
+    attn_groups, _, _ = init_attn_backend(kv, cfg, device)
+    assert not attn_groups[1][0].metadata_builders
     pages = allocate_kv_cache(kv, device, KVCacheLayout.LBNHC)
     bind_kv_caches(pages, ctx, kv, cfg)
     state = MambaHybridModelState(cfg, layers, None, device)
@@ -496,8 +499,6 @@ def _request_ring_stack(prefix, window=16, drafts=0):
 
 
 def _ring_metadata(builder, state, batch, slots, blocks, rings, prefilling):
-    from vllm.v1.worker.replayssm_utils import prepare_replay_indices
-
     common = create_common_attn_metadata(batch, BLOCK_SIZE, torch.device("cuda"))
     ids = common.seq_lens.new_tensor
     meta = builder.build(
@@ -507,10 +508,10 @@ def _ring_metadata(builder, state, batch, slots, blocks, rings, prefilling):
             is_prefilling=torch.as_tensor(prefilling, device="cpu"),
         ),
     )
-    (leader,) = state._ring_leaders
-    prepare_replay_indices(
-        state._ring_leaders,
-        {leader.prefix: ids(rings), leader.owner: meta},
+    context = state._replay_rings
+    context.prepare(
+        (common.block_table_tensor, ids(rings)[:, None]),
+        {context.metadata_layer: meta},
         ids(slots),
         len(blocks),
     )
@@ -613,7 +614,7 @@ def test_request_ring_single_token_chunk(dist_init):
     layer = layers[0]
     builder, x, b, a = _ring_inputs(cfg, layer, spec, 2)
     runner = _make_runner({"A": (3, 10), "B": (8, 8)}, 1)
-    runner.use_request_local_replay_ring = True
+    runner.decode_only_prompt_tails = state.decode_only_prompt_tails
     tracker = layer.request_replay_tracker
 
     def run(order):

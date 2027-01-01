@@ -62,6 +62,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
 )
+from vllm.model_executor.layers.mamba.replay_ring import ReplayRingGrouping
 from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
     nvfp4_weight_padding_bytes,
 )
@@ -923,7 +924,9 @@ class Qwen3_5ForCausalLM(Qwen3_5ForCausalLMBase):
     pass
 
 
-class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLMBase, QwenNextMixtureOfExperts):
+class Qwen3_5MoeForCausalLM(
+    Qwen3_5ForCausalLMBase, QwenNextMixtureOfExperts, ReplayRingGrouping
+):
     supports_request_local_replay_ring: ClassVar[bool] = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
@@ -1137,7 +1140,7 @@ class Qwen3_5_MoeMixtureOfExperts(MixtureOfExperts):
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
 class Qwen3_5MoeForConditionalGeneration(
-    Qwen3_5ForConditionalGeneration, Qwen3_5_MoeMixtureOfExperts
+    Qwen3_5ForConditionalGeneration, Qwen3_5_MoeMixtureOfExperts, ReplayRingGrouping
 ):
     supports_request_local_replay_ring: ClassVar[bool] = True
 

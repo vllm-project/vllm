@@ -32,7 +32,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     KVCacheViews,
     MambaSpec,
-    ReplayPageSpec,
 )
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.ubatch_utils import get_num_ubatches
@@ -479,11 +478,6 @@ def bind_kv_caches(
         {name: cache for name, cache in kv_caches.items() if name in forward_context},
         attn_groups,
     )
-    # Expand virtual pages only for binding. The allocator keeps the packed views.
-    for group in kv_cache_config.kv_cache_groups:
-        for name, spec in group.kv_cache_specs.items():
-            if isinstance(spec, ReplayPageSpec) and name in bindable_caches:
-                bindable_caches.update(spec.split(bindable_caches[name]))
     bind_kv_cache_to_layers(bindable_caches, forward_context)
     return kv_caches
 
