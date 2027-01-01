@@ -557,6 +557,36 @@ def test_hyv4_full_decode_graphs_match_eager(
     )
 
 
+def _small_hyv4_flash_long_config(config):
+    config = _small_hyv4_flash_dfly_config(config)
+    # Few heads keep the attention workspace below the indexer's.
+    config.get_text_config().update(
+        {"num_attention_heads": 16, "swa_num_attention_heads": 16}
+    )
+    return config
+
+
+@requires_gfx950
+def test_hyv4_flash_long_prompt_fits_workspace(vllm_runner, hyv4_recipe_env) -> None:
+    """A prompt near `max_model_len` runs in the workspace locked at startup."""
+    with vllm_runner(
+        HY4_FLASH_FP8,
+        load_format="dummy",
+        dtype="bfloat16",
+        hf_overrides=_small_hyv4_flash_long_config,
+        enable_chunked_prefill=True,
+        max_model_len=4096,
+        max_num_batched_tokens=64,
+        max_num_seqs=1,
+        kv_cache_memory_bytes=512 * 1024 * 1024,
+        limit_mm_per_prompt={"image": 0, "video": 0},
+        enforce_eager=False,
+    ) as model:
+        prompt = {"prompt_token_ids": [1000 + i % 500 for i in range(4000)]}
+        params = SamplingParams(temperature=0, max_tokens=2, ignore_eos=True)
+        assert len(model.llm.generate([prompt], params)[0].outputs[0].token_ids) == 2
+
+
 def _small_hyv4_flash_vl_config(config):
     config = _small_hyv4_flash_dfly_config(config)
     if hasattr(config, "vision_config"):
