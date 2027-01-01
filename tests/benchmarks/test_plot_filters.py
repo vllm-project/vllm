@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
+
 import pandas as pd
 import pytest
 
 from vllm.benchmarks.sweep.plot import (
     PlotBinner,
+    PlotBinners,
     PlotEqualTo,
     PlotFilterBase,
     PlotFilters,
@@ -13,6 +16,7 @@ from vllm.benchmarks.sweep.plot import (
     PlotLessThan,
     PlotLessThanOrEqualTo,
     PlotNotEqualTo,
+    plot,
 )
 
 
@@ -237,3 +241,35 @@ class TestPlotFilters:
 
         assert binner.var == "request_rate"
         assert binner.bin_size == 5
+
+
+@pytest.mark.parametrize(
+    ("filters", "bins", "expected"),
+    [
+        ("", "", "Grid: 2 rows x 2 cols"),
+        ("tp==1", "", "Grid: 1 rows x 1 cols"),
+        ("", "tp%4", "Grid: 1 rows x 2 cols"),
+        ("tp>2", "", "No data to plot"),
+    ],
+)
+def test_sweep_grid_preview(tmp_path, capsys, filters, bins, expected):
+    # Each row has a different column, but the figure shares columns across rows.
+    records = [{"tp": n, "pp": n, "x": 1, "y": 2} for n in (1, 2)]
+    (tmp_path / "summary.json").write_text(json.dumps(records))
+    plot(
+        tmp_path,
+        tmp_path / "figures",
+        fig_by=[],
+        row_by=["tp"],
+        col_by=["pp"],
+        curve_by=[],
+        var_x="x",
+        var_y="y",
+        filter_by=PlotFilters.parse_str(filters),
+        bin_by=PlotBinners.parse_str(bins),
+        scale_x=None,
+        scale_y=None,
+        dry_run=True,
+    )
+    assert expected in capsys.readouterr().out
+    assert not list(tmp_path.rglob("*.png"))

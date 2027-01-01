@@ -246,7 +246,8 @@ vllm bench sweep plot $EXPERIMENT_DIR \
 ```
 
 !!! tip
-    You can use `--dry-run` to preview the figures to be plotted.
+    Use `--dry-run` to preview each figure's grid dimensions after filtering and binning.
+    The preview uses pandas and does not require Matplotlib or Seaborn.
 
 ### Pareto chart
 
