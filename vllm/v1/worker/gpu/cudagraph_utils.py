@@ -188,6 +188,7 @@ class CudaGraphManager:
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
         decode_request_sizes: Sequence[int] | None = None,
+        min_query_len: int = 1,
     ):
         self.vllm_config = vllm_config
         self.decode_request_sizes = decode_request_sizes
@@ -201,8 +202,9 @@ class CudaGraphManager:
             q: min(max_reqs, self.max_num_reqs)
             for q, max_reqs in sorted(decode_query_lens.items())
         }
-        # Widest decode query; varlen decode graphs take 1..this many per request.
+        # Widest decode query for varlen decode graphs.
         self.decode_query_len = max(self.decode_max_reqs)
+        self.min_query_len = min_query_len
         self.varlen_decode = varlen_decode
         # DBO supports FULL CUDA graphs only.
         self.ubatch_runner = ubatch_runner
@@ -340,19 +342,26 @@ class CudaGraphManager:
         # With one routine for every batch, decode batches take token-keyed graphs.
         capture_decode = separate_decode_routine and decode_mode != CUDAGraphMode.NONE
         if capture_decode and self.varlen_decode:
-            # Varlen decode graphs take any mix of 1..decode_query_len tokens per
-            # request, worst case 1 token per request (or max_num_reqs).
+            # A draft query can be wider than the target's recorded token cap.
             varlen_sizes = self.vllm_config.get_varlen_decode_cudagraph_token_sizes(
-                self.decode_query_len
+                self.decode_query_len,
+                max_capture_tokens=decode_cudagraph_capture_max_tokens(
+                    compilation_config
+                ),
             )
             for num_tokens, num_active_loras in product(
                 varlen_sizes, self.lora_capture_cases
             ):
+                # Avoid padding to one request per token when every request
+                # includes a correction token. Padding can change the kernel.
+                num_reqs = num_tokens // self.min_query_len
+                if not num_reqs:
+                    continue
                 token_keyed_descs.append(
                     BatchExecutionDescriptor(
                         cg_mode=decode_mode,
                         num_tokens=num_tokens,
-                        num_reqs=min(num_tokens, self.max_num_reqs),
+                        num_reqs=min(num_reqs, self.max_num_reqs),
                         max_query_len=self.decode_query_len,
                         num_active_loras=num_active_loras,
                     )
