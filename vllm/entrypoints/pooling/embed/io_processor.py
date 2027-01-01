@@ -730,14 +730,25 @@ class JinaRankingTokenEmbedIOProcessor(
             )
         return super().render(render_params)
 
+    @staticmethod
+    def _validate_ranking_prompts(prompts: Any) -> None:
+        # A scalar string/bytes is itself a Sequence, so without the
+        # explicit check its characters/bytes would be counted as
+        # separate document/query prompts.
+        if (
+            isinstance(prompts, (str, bytes, bytearray))
+            or not isinstance(prompts, Sequence)
+            or len(prompts) < 2
+        ):
+            raise ValueError("The JinaForRanking model requires at least 2 inputs.")
+
     def get_request_factory_online(
         self, ctx: PoolingServeContext
     ) -> Sequence[AnyRenderParam]:
         request = ctx.request
         if isinstance(request, PoolingCompletionLikeRequest):
             prompts = request.input
-            if not isinstance(prompts, Sequence) or len(prompts) < 2:
-                raise ValueError("The JinaForRanking model requires at least 2 inputs.")
+            self._validate_ranking_prompts(prompts)
 
             text_prompts = self.ensure_str(prompts)
 
@@ -758,8 +769,7 @@ class JinaRankingTokenEmbedIOProcessor(
         self, ctx: AnyOfflineInputsContext
     ) -> tuple[RequestFactory, int]:
         assert isinstance(ctx, OfflineEncodeInputsContext)
-        if not isinstance(ctx.prompts, Sequence) or len(ctx.prompts) < 2:
-            raise ValueError("The JinaForRanking model requires at least 2 inputs.")
+        self._validate_ranking_prompts(ctx.prompts)
 
         text_prompts = self.ensure_str(ctx.prompts)
 

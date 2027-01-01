@@ -142,6 +142,50 @@ def test_jina_ranking_rejects_chunking_before_tokenization(
         assert not request["tok_params"].return_token_offsets
 
 
+@pytest.mark.parametrize("prompts", ["ab", b"ab", bytearray(b"ab")])
+def test_jina_ranking_offline_rejects_scalar_prompts(prompts):
+    # A scalar string/bytes is a Sequence of characters/bytes; it must not
+    # be split into document and query prompts.
+    processor = object.__new__(JinaRankingTokenEmbedIOProcessor)
+    ctx = _late_chunk_context(prompts=prompts)
+    with pytest.raises(ValueError, match="requires at least 2 inputs"):
+        processor.get_request_factory_offline(ctx)
+
+
+def _jina_ranking_online_context(request):
+    return PoolingServeContext(
+        request=request,
+        model_name="model",
+        request_id="jina-ranking-test",
+        pooling_params=request.to_pooling_params(),
+        lora_request=None,
+        priorities=0,
+        prompt_extras=None,
+    )
+
+
+def test_jina_ranking_online_rejects_scalar_string():
+    processor = object.__new__(JinaRankingTokenEmbedIOProcessor)
+    ctx = _jina_ranking_online_context(TokenEmbeddingRequest(input="ab"))
+    with pytest.raises(ValueError, match="requires at least 2 inputs"):
+        processor.get_request_factory_online(ctx)
+
+
+def test_jina_ranking_online_accepts_two_prompts(monkeypatch):
+    processor = object.__new__(JinaRankingTokenEmbedIOProcessor)
+    monkeypatch.setattr(
+        TokenEmbedIOProcessor,
+        "get_request_factory_online",
+        lambda self, ctx: ["render-param"],
+    )
+    request = TokenEmbeddingRequest(input=["document", "query"])
+    ctx = _jina_ranking_online_context(request)
+
+    assert processor.get_request_factory_online(ctx) == ["render-param"]
+    assert "document" in request.input
+    assert "query" in request.input
+
+
 @pytest.mark.parametrize(
     "prompts, kwargs, error",
     [
