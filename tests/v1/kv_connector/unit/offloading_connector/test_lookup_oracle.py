@@ -29,6 +29,9 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     DFlashSlidingWindowManager,
+    FullAttentionManager,
+    RSWAManager,
+    SinkFullAttentionManager,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.kv_offload.base import LookupResult, make_offload_key
@@ -54,6 +57,8 @@ class Group(NamedTuple):
     # Chunked local attention: a token attends only to tokens in the same
     # `window`-sized part of the request.
     local: bool = False
+    # A hit reads what full attention reads, but another class manages the group.
+    manager: tuple[type[FullAttentionManager], dict[str, int]] | None = None
 
 
 STATES = Group(16, window=2, recurrent=True)
@@ -62,6 +67,11 @@ LAYOUTS = {
     "window": [Group(4, 9)],
     "two_windows": [Group(4, 5), Group(4, 13)],
     "full_and_window": [Group(4), Group(4, 9)],
+    "reference_window": [Group(4, manager=(RSWAManager, {"rswa_window": 8}))],
+    "sink_and_window": [
+        Group(4, manager=(SinkFullAttentionManager, {"sink_len": 8})),
+        Group(4, 9),
+    ],
     "full_and_two_windows": [Group(4), Group(4, 6), Group(4, 16)],
     "large_full_chunks": [Group(16), Group(4, 9)],
     "large_window_chunks": [Group(4), Group(16, 24)],
@@ -83,16 +93,16 @@ def longest_hit(
     num_tokens: int,
     num_computed: int,
     present: set[LookupResult],
-) -> tuple[int, set[LookupResult]]:
+) -> tuple[int, set[tuple[int, int]]]:
     """Try every boundary. Return the most tokens that can be loaded, and the
-    statuses of the chunks this takes."""
+    chunks this takes, each as its group and its index."""
     window_chunks = [group.chunk for group in layout if group.window]
     # With a window the last prompt token is always computed again.
     cap = min(
         num_tokens - bool(window_chunks),
         *(num_tokens // g.chunk * g.chunk for g in layout),
     )
-    best: tuple[int, set[LookupResult]] = 0, set()
+    best: tuple[int, set[tuple[int, int]]] = 0, set()
     if cap - num_computed < max(group.chunk for group in layout):
         return best
     # A window may cut a larger full-attention chunk, not the other way round.
@@ -103,7 +113,7 @@ def longest_hit(
         if any(group.recurrent and end % group.chunk for group in layout):
             continue
         needed = set()
-        for group_statuses, group in zip(statuses, layout):
+        for idx, group in enumerate(layout):
             if not group.window:
                 first = 0
             elif group.local:
@@ -112,8 +122,8 @@ def longest_hit(
                 # A token attends to the `window - 1` tokens before it.
                 first = (num_tokens if group.draft else end) - group.window + 1
             start = max(num_computed, first) // group.chunk
-            needed.update(group_statuses[start : cdiv(end, group.chunk)])
-        if needed <= present:
+            needed.update((idx, i) for i in range(start, cdiv(end, group.chunk)))
+        if all(statuses[idx][i] in present for idx, i in needed):
             best = end - num_computed, needed
     return best
 
@@ -122,7 +132,7 @@ def longest_hit(
 def test_walk_finds_the_longest_hit(request_runner, name):
     layout = LAYOUTS[name]
     groups = []
-    for idx, (chunk, window, draft, recurrent, local) in enumerate(layout):
+    for idx, (chunk, window, draft, recurrent, local, manager) in enumerate(layout):
         spec = AttentionSpec(block_size=chunk, **SHAPE)
         if recurrent:
             layer = mamba_layer(
@@ -146,6 +156,9 @@ def test_walk_finds_the_longest_hit(request_runner, name):
             layer = sliding_window_layer(
                 block_size=chunk, sliding_window=window, **SHAPE
             )
+        elif manager:
+            manager_cls, params = manager
+            layer = manager_cls.layer_config(spec, **params)
         else:
             layer = spec
         groups.append(make_kv_cache_group([f"layer{idx}"], layer))
@@ -179,19 +192,25 @@ def test_walk_finds_the_longest_hit(request_runner, name):
 
         request = runner.scheduler.requests[str(case)]
         hit, _ = connector.get_num_new_matched_tokens(request, num_computed)
+        connector._release_step()
 
         args = layout, statuses, num_tokens, num_computed
         found, needed = longest_hit(*args, present={HIT, PENDING})
         possible, _ = longest_hit(*args, present={HIT, PENDING, RETRY})
         # A request may wait on a deferred lookup, and it has to if the answer can
         # change the hit. It also waits for a chunk that is still being written.
-        allowed = {found} if found == possible and PENDING not in needed else {None}
+        is_pending = any(statuses[idx][i] is PENDING for idx, i in needed)
+        allowed = {found} if found == possible and not is_pending else {None}
         if any(RETRY in group for group in statuses):
             allowed.add(None)
             if possible < layout[0].chunk:
                 # It does not wait for a hit shorter than a full-attention chunk.
                 allowed.add(0)
         assert hit in allowed, (args, found, possible)
+        if hit:
+            keys = runner.manager.commit_hits.call_args.args[0]
+            expected = [states[idx].offload_keys[i] for idx, i in needed]
+            assert sorted(keys) == sorted(expected), args
         outcomes.add(None if hit is None else hit > 0)
     assert outcomes == {None, True, False}
 
@@ -250,32 +269,44 @@ def test_walk_finds_the_longest_mamba_hit(num_full, num_mamba):
         ]
         request = create_request(case, num_tokens=num_tokens, block_size=step)
         connector.on_new_request(request)
-        results = {
-            make_offload_key(request.block_hashes[end // step - 1], group): status
-            for group, group_statuses in enumerate(statuses)
-            for end, status in group_statuses.items()
+        keys = {
+            (group, end): make_offload_key(request.block_hashes[end // step - 1], group)
+            for group in range(len(layers))
+            for end in ends
         }
+        results = {key: statuses[group][end] for (group, end), key in keys.items()}
         spec.manager.lookup.side_effect = lambda keys, *_, results=results, **__: [
             results[key] for key in keys
         ]
 
         hit, _ = connector.get_num_new_matched_tokens(request, num_computed)
+        connector._release_step()
 
-        # The statuses of what each possible hit takes. The last prompt token is
-        # always computed again.
-        needed = {0: set()}
+        # The chunks that each possible hit takes, and their statuses. The last
+        # prompt token is always computed again.
+        chunks: dict[int, set[tuple[int, int]]] = {0: set()}
         for end in range(num_computed + step, num_tokens, step):
-            taken = {end, *range(num_computed + block, end, block)}
-            needed[end - num_computed] = {
-                *(chunks[at] for chunks in statuses[:num_full] for at in taken),
-                *(states[end] for states in statuses[num_full:]),
+            ends_taken = {end, *range(num_computed + block, end, block)}
+            chunks[end - num_computed] = {
+                *((group, at) for group in range(num_full) for at in ends_taken),
+                *((group, end) for group in range(num_full, len(layers))),
             }
+        needed = {
+            size: {statuses[group][at] for group, at in taken}
+            for size, taken in chunks.items()
+        }
         args = statuses, num_tokens, num_computed
-        if any(RETRY in group.values() for group in statuses):
+        possible = max(size for size, taken in needed.items() if MISS not in taken)
+        if RETRY in needed[possible]:
             # A shorter hit may be taken instead of waiting for the answer.
             assert hit is None or needed[hit] <= {HIT}, args
+        elif any(RETRY in group.values() for group in statuses):
+            # The answer cannot make the hit longer, but the request may wait for it.
+            assert hit in (None, possible), args
         else:
-            found = max(size for size, taken in needed.items() if MISS not in taken)
-            assert hit == (None if PENDING in needed[found] else found), args
+            assert hit == (None if PENDING in needed[possible] else possible), args
+        if hit:
+            committed = spec.manager.commit_hits.call_args.args[0]
+            assert sorted(committed) == sorted(keys[at] for at in chunks[hit]), args
         outcomes.add(None if hit is None else hit % block > 0)
     assert outcomes == {None, True, False}
