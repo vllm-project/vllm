@@ -49,6 +49,11 @@ request. You may also choose a specific backend, along with
 some options. A full set of options is available in the `vllm serve --help`
 text.
 
+For generation engines, explicitly setting `--structured-outputs-config.backend xgrammar`
+initializes XGrammar before the engine is ready. This adds startup work and
+avoids backend initialization on the first structured request. Schemas are
+still compiled on request, and `auto` initializes backends on demand.
+
 Now let's see an example for each of the cases, starting with the `choice`, as it's the easiest one:
 
 ??? code
