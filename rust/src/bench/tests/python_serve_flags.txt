@@ -79,6 +79,7 @@
 --request-rate
 --result-dir
 --result-filename
+--result-json-indent
 --save-detailed
 --save-result
 --seed

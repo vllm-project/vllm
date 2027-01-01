@@ -45,6 +45,7 @@ const PYTHON_ONLY: &[&str] = &[
     // result post-processing and plotting
     "--plot-dataset-stats",
     "--plot-timeline",
+    "--result-json-indent",
     "--timeline-itl-thresholds",
     // misc python-side controls
     "--hf-name",

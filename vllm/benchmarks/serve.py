@@ -1950,6 +1950,13 @@ def add_cli_args(parser: FlexibleArgumentParser):
         help="Specify to save benchmark results to a json file",
     )
     parser.add_argument(
+        "--result-json-indent",
+        type=int,
+        default=None,
+        help="Indent saved JSON by this many spaces (default: compact). "
+        "Not allowed with --append-result, which writes one line per result.",
+    )
+    parser.add_argument(
         "--save-detailed",
         action="store_true",
         help="When saving the results, whether to include per request "
@@ -2214,8 +2221,23 @@ def main(args: argparse.Namespace) -> dict[str, Any]:
     return asyncio.run(main_async(args))
 
 
+def _write_result_json(
+    file_name: str, result_json: dict[str, Any], *, append: bool, indent: int | None
+) -> None:
+    with open(file_name, mode="a+" if append else "w", encoding="utf-8") as outfile:
+        # Append a newline.
+        if append and outfile.tell() != 0:
+            outfile.write("\n")
+        json.dump(result_json, outfile, indent=indent)
+
+
 async def main_async(args: argparse.Namespace) -> dict[str, Any]:
     print(redact_sensitive_namespace(args, _SENSITIVE_ARG_FIELDS))
+    result_json_indent = getattr(args, "result_json_indent", None)
+    if result_json_indent is not None and result_json_indent < 0:
+        raise ValueError("--result-json-indent must be non-negative")
+    if result_json_indent is not None and args.append_result:
+        raise ValueError("--result-json-indent cannot be used with --append-result")
     if args.max_concurrency is not None and args.max_concurrency <= 0:
         raise ValueError("--max-concurrency must be greater than 0")
 
@@ -2624,13 +2646,9 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         assert file_name is not None, (
             "file_name must be set when save_result or append_result is enabled"
         )
-        with open(
-            file_name, mode="a+" if args.append_result else "w", encoding="utf-8"
-        ) as outfile:
-            # Append a newline.
-            if args.append_result and outfile.tell() != 0:
-                outfile.write("\n")
-            json.dump(result_json, outfile)
+        _write_result_json(
+            file_name, result_json, append=args.append_result, indent=result_json_indent
+        )
         save_to_pytorch_benchmark_format(args, result_json, file_name)
 
     return result_json
