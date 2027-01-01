@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
-import deep_ep
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -23,7 +23,8 @@ from vllm.v1.worker.ubatching import (
     dbo_maybe_run_recv_hook,
 )
 
-logger = init_logger(__name__)
+if TYPE_CHECKING:
+    import deep_ep
 
 # DeepEP kernels quantize dispatch inputs in 128 element chunks.
 DEEPEP_QUANT_BLOCK_SIZE = 128
@@ -81,7 +82,7 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
     def __init__(
         self,
-        buffer: deep_ep.Buffer,
+        buffer: "deep_ep.Buffer",
         max_tokens_per_rank: int,
         num_dispatchers: int,
         use_fp8_dispatch: bool = False,
@@ -152,7 +153,7 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     def _map_global_to_physical_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
         if self.global_to_physical is None:
             return topk_ids
-        return self.global_to_physical[topk_ids]
+        return torch.where(topk_ids >= 0, self.global_to_physical[topk_ids], -1)
 
     def _do_quant(
         self,
@@ -301,12 +302,18 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             a1 = a1 * topk_weights.to(a1.dtype)
 
         # Dispatch
+        async_ll = (
+            envs.VLLM_XPU_DBO_ASYNC_LL
+            and a1.is_xpu
+            and dbo_enabled()
+            and torch.xpu.is_current_stream_capturing()
+        )
         dispatch_topk_ids = self._map_global_to_physical_ids(topk_ids)
         (
             expert_x,
             expert_num_tokens,
             handle,
-            _,
+            event,
             hook,
         ) = self.buffer.low_latency_dispatch(
             a1,
@@ -322,13 +329,13 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 if qc_a1_gscale_or_scale is not None and nvfp4_dispatch
                 else dict()
             ),
-            async_finish=False,
-            return_recv_hook=True,
+            async_finish=async_ll,
+            return_recv_hook=not async_ll,
         )
         self.handles[a2a_idx] = handle
 
         return (
-            hook,
+            event.current_stream_wait if async_ll else hook,
             lambda: self._receiver(
                 expert_x,
                 expert_num_tokens,
@@ -411,18 +418,25 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
         combine_topk_ids = self._map_global_to_physical_ids(topk_ids)
         # TODO (varun) : Enable zero copy mode
         dbo_maybe_run_recv_hook()
-        _, _, recv_hook = self.buffer.low_latency_combine(
+        async_ll = (
+            envs.VLLM_XPU_DBO_ASYNC_LL
+            and output.is_xpu
+            and dbo_enabled()
+            and do_async
+            and torch.xpu.is_current_stream_capturing()
+        )
+        _, event, recv_hook = self.buffer.low_latency_combine(
             fused_expert_output,
             combine_topk_ids,
             combine_topk_weights,
             handle,
-            async_finish=False,
+            async_finish=async_ll,
             zero_copy=False,
-            return_recv_hook=do_recv_hook,
+            return_recv_hook=do_recv_hook and not async_ll,
             out=output,
         )
 
-        return recv_hook, lambda: None
+        return (event.current_stream_wait if async_ll else recv_hook), lambda: None
 
     def finalize_async(
         self,

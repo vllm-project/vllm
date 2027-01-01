@@ -43,6 +43,7 @@ class UnquantizedMoeBackend(Enum):
     AITER = "ROCm AITER"
     TRITON = "TRITON"
     BATCHED_TRITON = "BATCHED_TRITON"
+    BATCHED_XPU = "BATCHED_XPU"
     MOONEP = "MOONEP"
     CPU = "CPU"
     XPU = "XPU"
@@ -104,10 +105,9 @@ def _get_priority_backends(moe_config: FusedMoEConfig) -> list[UnquantizedMoeBac
         # fallback so VLLM_BATCH_INVARIANT=1 still resolves to a valid
         # (batch-invariant) backend on XPU.
         #
-        # XPUExperts cannot consume the batched activation format, so prefer
-        # BATCHED_TRITON when the dispatch emits it.
         if moe_config.use_batched_activation_format:
             _AVAILABLE_BACKENDS = [
+                UnquantizedMoeBackend.BATCHED_XPU,
                 UnquantizedMoeBackend.BATCHED_TRITON,
                 UnquantizedMoeBackend.XPU,
             ]
@@ -181,6 +181,12 @@ def backend_to_kernel_cls(
 
         return [MoonEPExperts]
 
+    elif backend == UnquantizedMoeBackend.BATCHED_XPU:
+        from vllm.model_executor.layers.fused_moe.experts.cri_batched_moe import (
+            CRIBatchedXPUExperts,
+        )
+
+        return [CRIBatchedXPUExperts]
     elif backend == UnquantizedMoeBackend.XPU:
         from vllm.model_executor.layers.fused_moe.experts.xpu_moe import XPUExperts
 
@@ -447,6 +453,13 @@ def convert_to_unquantized_kernel_format(
     w2_weight: torch.Tensor,
     layer: torch.nn.Module | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if unquantized_backend == UnquantizedMoeBackend.BATCHED_XPU:
+        from vllm_xpu_kernels.batched_moe import prepare_batched_moe_weight
+
+        return tuple(
+            prepare_batched_moe_weight(weight.transpose(1, 2)).transpose(1, 2)
+            for weight in (w13_weight, w2_weight)
+        )
     if unquantized_backend == UnquantizedMoeBackend.MOONEP:
         if layer is None:
             raise ValueError(

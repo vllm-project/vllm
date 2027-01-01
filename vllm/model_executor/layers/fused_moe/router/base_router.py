@@ -5,6 +5,7 @@ from collections.abc import Callable
 
 import torch
 
+import vllm.distributed as distributed
 import vllm.envs as envs
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -130,7 +131,7 @@ else:
 
 
 def get_moe_padding_mask(num_tokens: int) -> torch.Tensor | None:
-    """Rows of the current batch that are CUDA graph or DP padding.
+    """Rows of the current batch that are graph, DP or SP padding.
 
     Routers set these rows' expert ids to -1 so the dispatch and experts skip
     them; None when VLLM_MOE_SKIP_PADDING is off, the runner does not mark
@@ -138,8 +139,20 @@ def get_moe_padding_mask(num_tokens: int) -> torch.Tensor | None:
     dispatch all-gathers rows from every DP rank before routing).
     """
     if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
-        is_padding = get_forward_context().is_padding
+        ctx = get_forward_context()
+        is_padding = ctx.is_padding
         if is_padding is not None and is_padding.shape[0] >= num_tokens:
+            sp_size = ctx.dp_metadata.sp_size if ctx.dp_metadata else 1
+            # The mask predates sequence_parallel_chunk. Slice it by TP rank
+            # and mark any rows added to equalize shard sizes as padding.
+            if sp_size > 1 and num_tokens == (len(is_padding) + sp_size - 1) // sp_size:
+                start = distributed.get_tensor_model_parallel_rank() * num_tokens
+                local = is_padding[start : start + num_tokens]
+                if len(local) < num_tokens:
+                    return torch.nn.functional.pad(
+                        local, (0, num_tokens - len(local)), value=True
+                    )
+                return local
             return is_padding[:num_tokens]
     return None
 
