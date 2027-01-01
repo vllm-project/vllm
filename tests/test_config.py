@@ -56,7 +56,7 @@ from vllm.config.load import LoadConfig
 from vllm.config.mamba import MambaBackendEnum
 from vllm.config.parallel import GroupParallelConfig
 from vllm.config.profiler import ProfilerConfig
-from vllm.config.quantization import QuantizationConfigArgs
+from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.config.speculative import _validate_qwen3_omni_dspark
 from vllm.config.utils import get_field, hash_config, is_runtime_default
 from vllm.config.vllm import OPTIMIZATION_LEVEL_TO_CONFIG, OptimizationLevel
@@ -2502,6 +2502,138 @@ def test_parallel_group_sizes_override_model_wide_sizes(sizes, group, expected):
 def test_parallel_group_sizes_validation(sizes, error):
     with pytest.raises(ValueError, match=error):
         _group_config(**sizes)
+
+
+def test_vocab_parallel_group_sizes_override_model_wide_sizes():
+    config = _parallel_config(
+        tensor_parallel_size=2,
+        prefill_context_parallel_size=2,
+        data_parallel_size=4,
+        tensor_parallel_group_sizes={"embed_tokens": 16, "lm_head": 8},
+    )
+    assert config.for_group(ParallelGroup.EMBED_TOKENS).tensor_parallel_size == 16
+    assert config.for_group(ParallelGroup.LM_HEAD).tensor_parallel_size == 8
+    assert config.for_group(None).tensor_parallel_size == 2
+    assert config.tensor_parallel_size == 2
+    assert config.lm_head_dp_size == 2
+    assert config.embedding_dp_size == 4
+    assert config.has_cross_dp_tp
+    assert not config.supports_prompt_logprobs
+
+    pcp_only = _parallel_config(
+        tensor_parallel_size=2,
+        prefill_context_parallel_size=2,
+        data_parallel_size=4,
+        tensor_parallel_group_sizes={"embed_tokens": 16, "lm_head": 4},
+    )
+    assert pcp_only.lm_head_dp_size == 1
+    assert pcp_only.supports_prompt_logprobs
+
+
+def test_async_pipeline_with_cross_dp_lm_head():
+    cfg = VllmConfig(
+        parallel_config=_parallel_config(
+            pipeline_parallel_size=2,
+            data_parallel_size=2,
+            tensor_parallel_group_sizes={"lm_head": 2},
+        ),
+    )
+    # The CPU platform disables async scheduling during config initialization.
+    cfg.scheduler_config.async_scheduling = True
+    cfg.validate_fine_grained_tp()
+    assert cfg.parallel_config.lm_head_dp_size == 2
+    assert cfg.max_concurrent_batches == 3
+
+
+def test_vocab_parallel_group_sizes_pcp_only():
+    assert not _parallel_config(
+        prefill_context_parallel_size=2,
+        tensor_parallel_group_sizes={"embed_tokens": 2, "lm_head": 2},
+    ).has_cross_dp_tp
+
+
+@pytest.mark.parametrize("load_format", ["sharded_state", "runai_streamer_sharded"])
+def test_vocab_parallel_group_sizes_reject_pre_sharded_weights(load_format):
+    # Both DP ranks have TP rank zero, but hold different vocabulary shards.
+    pc = _parallel_config(
+        data_parallel_size=2, tensor_parallel_group_sizes={"lm_head": 2}
+    )
+    with pytest.raises(ValueError, match="per-layer TP"):
+        VllmConfig(parallel_config=pc, load_config=LoadConfig(load_format=load_format))
+
+
+def test_vocab_parallel_group_sizes_validate_platform_overrides():
+    # Platform hooks can add per-layer overrides after ParallelConfig init.
+    pc = _parallel_config(data_parallel_size=4)
+    model = create_test_model_config(
+        hf_overrides={"num_local_experts": 4, "tie_word_embeddings": True}
+    )
+    cfg = VllmConfig(model_config=model, parallel_config=pc)
+    pc.tensor_parallel_group_sizes = {"lm_head": 3}
+    with pytest.raises(ValueError, match="tp.lm_head=3"):
+        cfg.validate_fine_grained_tp()
+    pc.tensor_parallel_group_sizes = {"lm_head": 2}
+    with pytest.raises(ValueError, match="Tied word embeddings"):
+        cfg.validate_fine_grained_tp()
+    pc.tensor_parallel_group_sizes["embed_tokens"] = 2
+    cfg.validate_fine_grained_tp()
+    cfg.model_config = create_test_model_config()
+    with pytest.raises(ValueError, match="MoE model"):
+        cfg.validate_fine_grained_tp()
+    cfg.model_config = model
+    cfg.speculative_config = SpeculativeConfig(
+        method="ngram",
+        num_speculative_tokens=2,
+        target_model_config=model,
+        target_parallel_config=pc,
+    )
+    cfg.validate_fine_grained_tp()
+    draft = create_test_model_config()
+    cfg.speculative_config.draft_model_config = draft
+    for architecture in ("DSpineDraftModel", "LiLiCorrDraftModel"):
+        draft.hf_config.architectures = [architecture]
+        with pytest.raises(ValueError, match=architecture):
+            cfg.validate_fine_grained_tp()
+    cfg.speculative_config.draft_model_config = None
+    cfg.speculative_config.draft_lm_head_quantization = QuantSpec()
+    with pytest.raises(ValueError, match="Draft head quantization"):
+        cfg.validate_fine_grained_tp()
+    cfg.speculative_config.draft_lm_head_quantization = None
+    cfg.speculative_config.draft_tensor_parallel_size = 2
+    with pytest.raises(ValueError, match="matching draft TP"):
+        cfg.validate_fine_grained_tp()
+
+
+@pytest.mark.parametrize(
+    ("sizes", "error"),
+    [
+        ({"prefill_context_parallel_group_sizes": {"lm_head": 2}}, "only supports"),
+        ({"decode_context_parallel_group_sizes": {"embed_tokens": 2}}, "only supports"),
+        ({"tensor_parallel_group_sizes": {"unknown": 2}}, "unknown"),
+        ({"tensor_parallel_group_sizes": {"embed_tokens": 6}}, r"tp.embed_tokens=6"),
+        ({"tensor_parallel_group_sizes": {"lm_head": 12}}, r"tp.lm_head=12"),
+        ({"tensor_parallel_group_sizes": {"embed_tokens": 1}}, r"tp.embed_tokens=1"),
+    ],
+)
+def test_vocab_parallel_group_sizes_validation(sizes, error):
+    with pytest.raises(ValueError, match=error):
+        _parallel_config(
+            tensor_parallel_size=2,
+            prefill_context_parallel_size=2,
+            data_parallel_size=4,
+            **sizes,
+        )
+
+
+def test_vocab_parallel_group_sizes_with_q_proj():
+    config = _parallel_config(
+        tensor_parallel_size=4,
+        decode_context_parallel_size=2,
+        data_parallel_size=2,
+        tensor_parallel_group_sizes={"q_proj": 2, "embed_tokens": 8, "lm_head": 8},
+    )
+    assert config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size == 2
+    assert config.embedding_dp_size == config.lm_head_dp_size == 2
 
 
 @pytest.fixture
