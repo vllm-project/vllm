@@ -16,6 +16,7 @@ from collections import Counter, deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from itertools import accumulate
+from typing import Any
 
 import pytest
 import torch
@@ -28,6 +29,7 @@ from vllm.config import (
     DeviceConfig,
     KVTransferConfig,
     SchedulerConfig,
+    VllmConfig,
     set_current_vllm_config,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
@@ -43,7 +45,7 @@ from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
-from vllm.v1.kv_offload.base import GPULoadStoreSpec
+from vllm.v1.kv_offload.base import GPULoadStoreSpec, OffloadingManager
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
@@ -53,6 +55,7 @@ from vllm.v1.request import Request, RequestStatus
 BLOCK_SIZE = 4
 SLIDING_WINDOW = 12
 NUM_REQUESTS = 100
+STOP_TOKEN = 5000
 MAX_STEPS = 2000
 
 # What the slots of one KV block hold: a number that stands for all tokens up to the
@@ -131,13 +134,16 @@ class Setup:
         return 2 if self.async_scheduling else 1
 
 
-def _make_scheduler(setup: Setup, rng: random.Random):
+def make_configs(
+    setup: Setup, rng: random.Random, **extra_options: Any
+) -> tuple[VllmConfig, KVCacheConfig]:
     options = {
         "cpu_bytes_to_use": setup.cpu_chunks * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
         "blocks_per_chunk": setup.blocks_per_chunk,
         "store_trigger": setup.store_trigger,
         # A block takes 32 bytes per group, so some loads fit and others don't.
         "sync_load_budget_bytes": rng.choice([0, 128]),
+        **extra_options,
     }
     if setup.store_trigger == "on_compute":
         options["offload_prompt_only"] = rng.random() < 0.5
@@ -174,16 +180,9 @@ def _make_scheduler(setup: Setup, rng: random.Random):
     num_blocks = 26
     if setup.window:
         num_blocks = 42 if setup.async_scheduling else 36
-    caches = KVCacheConfig(
+    return config, KVCacheConfig(
         num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=groups
     )
-    with set_current_vllm_config(config):
-        return create_scheduler(
-            config,
-            num_blocks=num_blocks,
-            kv_cache_config=caches,
-            hash_block_size=BLOCK_SIZE,
-        )
 
 
 class Traffic:
@@ -191,7 +190,14 @@ class Traffic:
         self.setup = setup
         self.rng = random.Random(repr(setup))
         self.kv = KVModel(setup.blocks_per_chunk)
-        self.scheduler = _make_scheduler(setup, self.rng)
+        config, caches = self.make_configs()
+        with set_current_vllm_config(config):
+            self.scheduler = create_scheduler(
+                config,
+                num_blocks=caches.num_blocks,
+                kv_cache_config=caches,
+                hash_block_size=BLOCK_SIZE,
+            )
         init_none_hash(sha256)
         self.block_hasher = get_request_block_hasher(BLOCK_SIZE, sha256)
         self.prefixes = [self._tokens(8, 48) for _ in range(4)]
@@ -202,6 +208,9 @@ class Traffic:
             deque()
         )
         self.seen: Counter[str] = Counter()
+
+    def make_configs(self) -> tuple[VllmConfig, KVCacheConfig]:
+        return make_configs(self.setup, self.rng)
 
     def _tokens(self, low: int, high: int) -> list[int]:
         return [
@@ -215,8 +224,20 @@ class Traffic:
             self.prefixes[rng.randrange(4)] = self._tokens(8, 48)
         prefix = rng.choice(self.prefixes)
         prompt = prefix[: rng.randrange(5, len(prefix) + 1)] + self._tokens(1, 24)
+        finished = [r for r in self.requests.values() if r.is_finished()][-4:]
+        if finished and rng.random() < 0.4:
+            # The next turn of a conversation.
+            last = list(rng.choice(finished).all_token_ids)
+            if len(last) < 64:
+                prompt = last + self._tokens(1, 8)
         output = self._tokens(1, 14)
-        params = SamplingParams(max_tokens=len(output), ignore_eos=True)
+        max_tokens = len(output)
+        if rng.random() < 0.5:
+            # The scheduler learns of a stop token only after it has scheduled the
+            # next step, if two steps are in flight.
+            output[-1:] = [STOP_TOKEN, *self._tokens(2, 3)]
+            max_tokens += 2
+        params = SamplingParams(max_tokens=max_tokens, stop_token_ids=[STOP_TOKEN])
         params.update_from_generation_config({}, 50256)
         request = Request(
             request_id=f"req-{num}",
@@ -346,19 +367,30 @@ class Traffic:
                 break
         else:
             pytest.fail(f"{len(self.scheduler.requests)} requests are stuck")
-        while self.kv.transfers:
+        while not self.is_idle():
             now += 1
+            assert now < 2 * MAX_STEPS, "the transfers never end"
             self.step(now)
+
+    def is_idle(self) -> bool:
+        return not self.kv.transfers
+
+    @property
+    def manager(self) -> OffloadingManager:
+        connector = self.scheduler.connector
+        assert isinstance(connector, OffloadingConnector)
+        assert connector.connector_scheduler is not None
+        return connector.connector_scheduler.manager
+
+    @property
+    def cpu_tier(self) -> OffloadingManager:
+        return self.manager
 
     def check_nothing_is_pinned(self) -> None:
         """Once every request and transfer is done, each CPU chunk is free or
         evictable."""
-        connector = self.scheduler.connector
-        assert isinstance(connector, OffloadingConnector)
-        assert connector.connector_scheduler is not None
-        manager = connector.connector_scheduler.manager
-        assert isinstance(manager, CPUOffloadingManager)
-        assert manager.get_num_available_chunks() == self.setup.cpu_chunks
+        assert isinstance(self.cpu_tier, CPUOffloadingManager)
+        assert self.cpu_tier.get_num_available_chunks() == self.setup.cpu_chunks
 
 
 @pytest.mark.cpu_test
