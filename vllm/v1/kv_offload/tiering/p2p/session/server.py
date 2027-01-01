@@ -1031,6 +1031,11 @@ class ServerRole:
         """True if any outbound store transfer is still in flight."""
         return bool(self._inflight)
 
+    @property
+    def inflight_transfer_ids(self) -> tuple[int, ...]:
+        """Snapshot of transfer IDs currently in flight."""
+        return tuple(self._inflight)
+
     # ------------------------------------------------------------------
     # Internal — inflight bookkeeping
     # ------------------------------------------------------------------
