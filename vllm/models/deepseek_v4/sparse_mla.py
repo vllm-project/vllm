@@ -240,6 +240,7 @@ class DeepseekV4SparseMLAMetadataBuilder(
             split_decodes_and_prefills(
                 cm,
                 decode_threshold=self.reorder_batch_threshold or 1,
+                treat_short_extends_as_decodes=not cm.pcp_partitioned,
             )
         )
 
