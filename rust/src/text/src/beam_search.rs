@@ -33,7 +33,7 @@ use vllm_metrics::{METRICS, RenderRequestType};
 use crate::error::{Error, Result};
 use crate::lower::{EffectiveSampling, PreparedTextRequest, resolve_max_tokens};
 use crate::output::{TextDecodeOptions, decoded_text_event_stream};
-use crate::request::{Prompt, SamplingParams, TextRequest};
+use crate::request::{SamplingParams, TextRequest};
 use crate::{TextLlm, TextOutputStream};
 
 /// Parameters that only beam search reads; the rest come from the request.
@@ -559,11 +559,6 @@ impl TextLlm {
         mut request: TextRequest,
         params: BeamSearchParams,
     ) -> Result<PreparedBeamSearch> {
-        if matches!(request.prompt, Prompt::Embeddings(_)) {
-            return Err(Error::UnsupportedWithBeamSearch {
-                param: "prompt_embeds",
-            });
-        }
         validate_beam_search_request(&request.sampling_params, &request.decode_options)?;
         let BeamSearchParams {
             beam_width,
@@ -734,7 +729,7 @@ impl TextLlm {
             kv_transfer_params: None,
             ec_transfer_params: None,
             sampling_mask: None,
-            spec_decode_metrics: None,
+            spec_decode_chunks: Default::default(),
             weight_versions: Default::default(),
             routed_experts: Default::default(),
             aux_objects: None,

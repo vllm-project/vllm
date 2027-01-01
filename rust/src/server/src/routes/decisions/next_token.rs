@@ -83,7 +83,6 @@ impl NextTokenReads {
                 tokenizer.encode(&text, false).map_err(|e| e.to_report_string())?
             }
             Prompt::TokenIds(token_ids) => token_ids,
-            Prompt::Embeddings(_) => return Err("Cannot probe an embedding prompt".to_string()),
         };
         let tail = prompt_tail(&*tokenizer, &prompt);
         let text = tokenizer.decode(&tail, false).map_err(|e| e.to_report_string())?;

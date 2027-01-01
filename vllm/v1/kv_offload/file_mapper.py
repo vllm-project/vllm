@@ -5,9 +5,6 @@ import hashlib
 import json
 from collections.abc import Iterable
 
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
-    canonical_format_id,
-)
 from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadKey,
@@ -50,6 +47,8 @@ class FileMapper:
             tp_size = pp_size = pcp_size = dcp_size = 1
             rank = 0
         self.rank: int = rank
+        # Rank was forced to 0, so every worker of this layout names one file.
+        self.ranks_share_one_file: bool = parallel_agnostic
         self.fields: dict = {
             "model_name": model_name,
             "tokens_per_hash": tokens_per_hash,
@@ -114,8 +113,12 @@ class FileMapper:
         ]
         canonical_format = None
         if config.canonical_layout:
-            assert config.kv_cache_layout is not None
-            canonical_format = canonical_format_id(config.kv_cache_layout)
+            if config.canonical_format is None:
+                raise ValueError(
+                    "Canonical format has not been resolved; canonical_layout "
+                    "requires canonical_format in OffloadingConfig."
+                )
+            canonical_format = config.canonical_format
         return cls(
             root_dir=root_dir,
             model_name=config.model.name,

@@ -153,6 +153,10 @@ class XPUPlatformBase(Platform):
         return "vllm.v1.hisparse.backend.XPUHiSparseBackend"
 
     @classmethod
+    def get_vmm_driver_cls(cls) -> str | None:
+        return "vllm.utils.vmm_driver.XpuVmmDriver"
+
+    @classmethod
     def import_kernels(cls) -> None:
         # vllm_xpu_kernels registers XPU ops at module import.
         pass

@@ -168,7 +168,6 @@ mod tests {
     async fn collect_output_retains_prompt_and_sample_logprobs() {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
-                prompt_token_count: 2,
                 prompt_token_ids: vec![10, 11].into(),
                 prompt_cache_usage: Default::default(),
                 prompt_logprobs: Some(DecodedPromptLogprobs {
@@ -248,7 +247,6 @@ mod tests {
     async fn collect_output_accumulates_intermediate_deltas() {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
-                prompt_token_count: 2,
                 prompt_token_ids: vec![10, 11].into(),
                 prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,

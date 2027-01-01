@@ -12,7 +12,7 @@ use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
-use vllm_llm::{MmInputs, PromptEmbeds};
+use vllm_llm::MmInputs;
 
 use crate::error::{Error, Result};
 use crate::output::TextDecodeOptions;
@@ -38,8 +38,9 @@ pub fn normalize_top_k(value: i64) -> std::result::Result<Option<u32>, String> {
 
 /// One raw text-generation prompt.
 ///
-/// Already-tokenized IDs and embeddings bypass prompt tokenization.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, EnumAsInner)]
+/// This supports either ordinary text that still needs tokenization or
+/// already-tokenized prompt IDs that should bypass tokenizer work entirely.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, EnumAsInner)]
 #[serde(untagged)]
 pub enum Prompt {
     /// Untokenized prompt text that still needs tokenizer work before
@@ -48,9 +49,6 @@ pub enum Prompt {
     /// Pre-tokenized prompt IDs that should be forwarded southbound without
     /// re-encoding.
     TokenIds(Vec<u32>),
-    /// In-process embedding prompt; not part of the HTTP JSON schema.
-    #[serde(skip)]
-    Embeddings(PromptEmbeds),
 }
 
 impl Default for Prompt {
@@ -345,22 +343,6 @@ impl TextRequest {
                 request_id: self.request_id.clone(),
             });
         }
-        if matches!(self.prompt, Prompt::Embeddings(_)) {
-            if self.prompt_truncation.is_some() {
-                return Err(invalid_prompt_embeds(
-                    "truncate_prompt_tokens is not supported",
-                ));
-            }
-            if self.mm_inputs.is_some() {
-                return Err(invalid_prompt_embeds("multimodal inputs are not supported"));
-            }
-            if self.sampling_params.prompt_logprobs.is_some()
-                || self.sampling_params.prompt_logprob_token_ids.is_some()
-                || self.sampling_params.prompt_logprob_start.is_some()
-            {
-                return Err(invalid_prompt_embeds("prompt logprobs are not supported"));
-            }
-        }
         self.sampling_params.validate()?;
         self.decode_options.validate(&self.request_id)?;
         if let Some(salt) = self.cache_salt.as_deref() {
@@ -371,13 +353,6 @@ impl TextRequest {
         }
         Ok(())
     }
-}
-
-pub(crate) fn invalid_prompt_embeds(message: &str) -> Error {
-    vllm_engine_core_client::Error::InvalidPromptEmbeds {
-        message: message.to_string(),
-    }
-    .into()
 }
 
 /// Validate a prefix-cache salt before handing it to downstream cache
@@ -397,38 +372,6 @@ pub fn validate_cache_salt(salt: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vllm_engine_core_client::protocol::tensor::WireTensor;
-
-    #[test]
-    fn prompt_embeds_reject_id_only_options() {
-        let embeds =
-            PromptEmbeds::pure(WireTensor::from_f32(vec![1, 2], vec![0.; 2]).unwrap()).unwrap();
-        let cases: [fn(&mut TextRequest); 5] = [
-            |r| r.sampling_params.prompt_logprobs = Some(1),
-            |r| r.sampling_params.prompt_logprob_token_ids = Some(vec![vec![1]]),
-            |r| r.sampling_params.prompt_logprob_start = Some(1),
-            |r| r.mm_inputs = Some(MmInputs::Features(vec![])),
-            |r| {
-                r.prompt_truncation = Some(PromptTruncation {
-                    limit: crate::PromptTruncationLimit::Fixed(1),
-                    side: crate::TruncationSide::Left,
-                });
-            },
-        ];
-        for set_option in cases {
-            let mut request = TextRequest {
-                prompt: Prompt::Embeddings(embeds.clone()),
-                ..TextRequest::for_test()
-            };
-            set_option(&mut request);
-            assert!(matches!(
-                request.validate(),
-                Err(Error::EngineCore(
-                    vllm_engine_core_client::Error::InvalidPromptEmbeds { .. }
-                ))
-            ));
-        }
-    }
 
     #[test]
     fn validate_rejects_unsafe_cache_salt() {
