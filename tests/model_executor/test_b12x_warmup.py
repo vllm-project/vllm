@@ -270,8 +270,7 @@ def test_b12x_warmup_deduplicates_registered_signatures(monkeypatch) -> None:
         ),
     )
     platform = SimpleNamespace(
-        is_cuda=lambda: True,
-        is_device_capability_family=lambda family: family == 120,
+        is_cuda_capability_family=lambda family: family == 120,
     )
     synchronized = []
     monkeypatch.setattr(warmup_mod, "current_platform", platform)
