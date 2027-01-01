@@ -111,6 +111,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheViews,
     MambaSpec,
     MLAAttentionSpec,
+    MultiComponentSpec,
     SparseCacheRole,
     compute_layer_kv_cache_shape_bytes,
 )
@@ -1314,32 +1315,57 @@ class NixlBaseConnectorWorker:
         """Initialize transfer buffer in CPU mem for accelerators
         NOT directly supported by NIXL (e.g., tpu)
         """
+        inv_order = (0, 2, 1, 3)
+        is_nhd = (
+            not self.use_mla
+            and KVCacheLayout[self.kv_cache_layout].layer_view_order == inv_order
+        )
+        permute_host_to_hnd = (
+            is_nhd
+            and self.kv_cache_layout == "LBNHC"
+            and self.kv_transfer_config.enable_permute_local_kv
+        )
+        if permute_host_to_hnd and any(
+            isinstance(self._layer_specs.get(name), MultiComponentSpec)
+            and kv_cache.ndim == 4
+            and kv_cache.shape[1] > 1
+            and kv_cache.shape[2] > 1
+            for name, kv_cache in kv_caches.items()
+        ):
+            raise NotImplementedError(
+                "NIXL host-buffer layout permutation "
+                "(kv_buffer_device='cpu' with kv_cache_layout='LBNHC' and "
+                "enable_permute_local_kv=True) is not supported for "
+                "multi-component KV caches (e.g., NVFP4): 4D NHD<->HND "
+                "element copies corrupt sequential component regions. "
+                "Use kv_cache_layout='LBHNC' or disable "
+                "enable_permute_local_kv."
+            )
         xfer_buffers: dict[str, torch.Tensor] = {}
         try:
             for layer_name, kv_cache in kv_caches.items():
                 kv_shape = kv_cache.shape
                 kv_dtype = kv_cache.dtype
                 permute_shape = False
-                inv_order = (0, 2, 1, 3)
                 if not self.use_mla:
                     assert kv_cache.ndim == 4
 
-                    if self.kv_cache_layout == "LBNHC":
-                        if self.kv_transfer_config.enable_permute_local_kv:
-                            logger.info_once(
-                                "'enable_permute_local_kv' flag is enabled while "
-                                "device KV Layout is LBNHC. Init host buffer with"
-                                " LBHNC to better support Decode/Prefill TP_ratio > 1."
-                            )
-                            # Since LBNHC will not support Decode/Prefill TP_ratio > 1,
-                            # we can leverage host_buffer for permute.
-                            self.host_buffer_kv_cache_layout = "LBHNC"
-                        else:
-                            # Packed KV layout is logical (B, H, N, 2*D). Allocate
-                            # (B, N, H, 2*D) and view it as logical (B, H, N, 2*D)
-                            # so raw NIXL transfers see NHD physical strides.
-                            kv_shape = tuple(kv_shape[i] for i in inv_order)
-                            permute_shape = True
+                    if permute_host_to_hnd:
+                        logger.info_once(
+                            "'enable_permute_local_kv' flag is enabled while "
+                            "device KV Layout is LBNHC. Init host buffer with"
+                            " LBHNC to better support Decode/Prefill TP_ratio > 1."
+                        )
+                        # Since LBNHC will not support Decode/Prefill TP_ratio > 1,
+                        # we can leverage host_buffer for permute.
+                        self.host_buffer_kv_cache_layout = "LBHNC"
+                    elif is_nhd:
+                        # Preserve intra-page NHD physical strides (LBNHC and
+                        # BLNHC) by allocating (B, N, H, C) and viewing it as
+                        # logical (B, H, N, C), so 4D host copies and NIXL
+                        # transfers keep each page's physical byte order intact.
+                        kv_shape = tuple(kv_shape[i] for i in inv_order)
+                        permute_shape = True
 
                 xfer_buffers[layer_name] = torch.empty(
                     kv_shape, dtype=kv_dtype, device="cpu"
