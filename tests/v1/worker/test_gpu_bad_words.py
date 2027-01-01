@@ -34,7 +34,11 @@ INPUT_IDS = [11, 12, 13]
 LOCAL_POS = [0, 1, 2]
 
 
-def _make_state(bad_words_token_ids: list[list[int]]) -> tuple[BadWordsState, int]:
+def _make_state(
+    bad_words_token_ids: list[list[int]], committed: list[int] | None = None
+) -> tuple[BadWordsState, int]:
+    if committed is None:
+        committed = COMMITTED
     req_states = RequestState(
         max_num_reqs=4,
         max_model_len=64,
@@ -46,8 +50,8 @@ def _make_state(bad_words_token_ids: list[list[int]]) -> tuple[BadWordsState, in
     req_states.add_request(
         req_id="req",
         prompt_len=PROMPT_LEN,
-        all_token_ids=COMMITTED,
-        num_computed_tokens=len(COMMITTED),
+        all_token_ids=committed,
+        num_computed_tokens=len(committed),
         max_tokens=32,
     )
     req_states.apply_staged_writes()
@@ -59,8 +63,10 @@ def _make_state(bad_words_token_ids: list[list[int]]) -> tuple[BadWordsState, in
     return state, req_idx
 
 
-def _apply(bad_words_token_ids: list[list[int]]) -> torch.Tensor:
-    state, req_idx = _make_state(bad_words_token_ids)
+def _apply(
+    bad_words_token_ids: list[list[int]], committed: list[int] | None = None
+) -> torch.Tensor:
+    state, req_idx = _make_state(bad_words_token_ids, committed)
     num_logits = len(INPUT_IDS)
     logits = torch.zeros((num_logits, VOCAB_SIZE), device=DEVICE)
     idx_mapping_np = np.array([req_idx], dtype=np.intp)
@@ -147,4 +153,24 @@ def test_v2_bad_words_committed_prefix():
     out = _apply([[10, 11, 60]])
     expected = torch.zeros_like(out)
     expected[0, 60] = -float("inf")
+    torch.testing.assert_close(out, expected)
+
+
+def test_v2_bad_words_mixed_prefixes(monkeypatch):
+    monkeypatch.setenv("VLLM_MAX_NUM_BAD_WORDS", "160")
+    # The three rows end in 11, 12 and 13 respectively. The last two are drafts.
+    history = list(range(24, 40)) + [10, 11]
+    words = [[99, 60]] * 127 + [
+        [70],
+        history + [71],
+        [99] + history[1:] + [72],
+        history[-8:] + [12, 73],
+        [12, 13, 74],
+    ]
+    out = _apply(words, committed=[5] + history)
+    expected = torch.zeros_like(out)
+    expected[:, 70] = -float("inf")
+    expected[0, 71] = -float("inf")
+    expected[1, 73] = -float("inf")
+    expected[2, 74] = -float("inf")
     torch.testing.assert_close(out, expected)
