@@ -64,6 +64,7 @@ def tokenizer():
         (1, 2),
         (5, 7),
         (6, 20),
+        (10_000, 10_000),
     ],
 )
 def test_tool_call_parser_complex(min_chunk: int, max_chunk: int, tokenizer):
