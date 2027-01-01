@@ -735,29 +735,20 @@ def calculate_metrics(
         else:
             actual_output_lens.append(0)
 
+    successful_outputs = [output for output in outputs if output.success]
     if goodput_config_dict:
-        valid_metrics = []
-        slo_values = []
+        measurements = {"ttft": ttfts, "tpot": all_tpots, "e2el": e2els}
+        if "max_itl" in goodput_config_dict:
+            measurements["max_itl"] = [
+                max(output.itl, default=0.0) for output in successful_outputs
+            ]
 
-        if "ttft" in goodput_config_dict:
-            valid_metrics.append(ttfts)
-            slo_values.append(
-                goodput_config_dict["ttft"] / MILLISECONDS_TO_SECONDS_CONVERSION
-            )
-        if "tpot" in goodput_config_dict:
-            valid_metrics.append(all_tpots)
-            slo_values.append(
-                goodput_config_dict["tpot"] / MILLISECONDS_TO_SECONDS_CONVERSION
-            )
-        if "e2el" in goodput_config_dict:
-            valid_metrics.append(e2els)
-            slo_values.append(
-                goodput_config_dict["e2el"] / MILLISECONDS_TO_SECONDS_CONVERSION
-            )
-
-        for req_metric in zip(*valid_metrics):
-            is_good_req = all([s >= r for s, r in zip(slo_values, req_metric)])
-            if is_good_req:
+        limits = [
+            value / MILLISECONDS_TO_SECONDS_CONVERSION
+            for value in goodput_config_dict.values()
+        ]
+        for values in zip(*(measurements[name] for name in goodput_config_dict)):
+            if all(value <= limit for value, limit in zip(values, limits)):
                 good_completed += 1
 
     if completed == 0:
@@ -772,7 +763,6 @@ def calculate_metrics(
     max_concurrent_requests = 0
 
     # Find the time range across all successful requests
-    successful_outputs = [output for output in outputs if output.success]
     failed_outputs = [output for output in outputs if not output.success]
 
     if len(failed_outputs) > 0:
@@ -1662,9 +1652,11 @@ async def benchmark(
 def check_goodput_args(args):
     # Check and parse goodput arguments
     goodput_config_dict = {}
-    VALID_NAMES = ["ttft", "tpot", "e2el"]
+    VALID_NAMES = ["ttft", "tpot", "e2el", "max_itl"]
     if args.goodput:
         goodput_config_dict = parse_goodput(args.goodput)
+        if "max_itl" in goodput_config_dict and args.backend in POOLING_BACKENDS:
+            raise ValueError("max_itl requires a streaming generation backend.")
         for slo_name, slo_val in goodput_config_dict.items():
             if slo_name not in VALID_NAMES:
                 raise ValueError(
@@ -2028,7 +2020,9 @@ def add_cli_args(parser: FlexibleArgumentParser):
         "pairs, where the key is a metric name, and the value is in "
         'milliseconds. Multiple "KEY:VALUE" pairs can be provided, '
         "separated by spaces. Allowed request level metric names are "
-        '"ttft", "tpot", "e2el". For more context on the definition of '
+        '"ttft", "tpot", "e2el", "max_itl". For streaming generation, '
+        '"max_itl" limits the longest gap between consecutive streamed '
+        "outputs per request. For more context on the definition of "
         "goodput, refer to DistServe paper: https://arxiv.org/pdf/2401.09670 "
         "and the blog: https://hao-ai-lab.github.io/blogs/distserve",
     )

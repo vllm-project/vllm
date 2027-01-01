@@ -15,6 +15,7 @@ Driven against a fake session and a scripted clock: no GPU, model, or socket.
 import asyncio
 import importlib.util
 import json
+from argparse import Namespace
 from pathlib import Path
 from typing import Any
 
@@ -32,11 +33,46 @@ from vllm.benchmarks.lib.endpoint_request_func import (
     async_request_openai_chat_completions,
     async_request_openai_completions,
 )
-from vllm.benchmarks.serve import _get_server_metrics_results
+from vllm.benchmarks.serve import (
+    _get_server_metrics_results,
+    calculate_metrics,
+    check_goodput_args,
+)
 
 pytestmark = pytest.mark.skip_global_cleanup
 
 AUDIO_SAMPLE_RATE = 16_000
+
+
+def test_goodput_limits_each_stream_gap():
+    # Equal TPOT, but only the first stream stays within the gap limit.
+    outputs = [
+        RequestFuncOutput(success=True, latency=0.25, output_tokens=3, itl=gaps)
+        for gaps in ([0.125, 0.125], [0.0625, 0.1875])
+    ]
+    outputs.extend(
+        [
+            RequestFuncOutput(),
+            RequestFuncOutput(success=True, latency=0.25, ttft=0.25, output_tokens=1),
+        ]
+    )
+
+    def goodput(*objectives: str) -> float:
+        args = Namespace(backend="openai", goodput=objectives)
+        metrics, _ = calculate_metrics(
+            [], outputs, 2.0, None, [], check_goodput_args(args)
+        )
+        return metrics.request_goodput
+
+    assert goodput("tpot:125") == 1.5
+    assert goodput("max_itl:125") == 1.0
+    assert goodput("max_itl:125", "ttft:100") == 0.5
+
+
+def test_max_itl_requires_streaming():
+    args = Namespace(backend="openai-embeddings", goodput=["max_itl:100"])
+    with pytest.raises(ValueError, match="max_itl.*generation"):
+        check_goodput_args(args)
 
 
 class _ScriptedClock:
