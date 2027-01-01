@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 from typing import Literal, get_args
 
 from pydantic import model_validator
@@ -136,8 +137,17 @@ class PoolerConfig:
         return data
 
     def __post_init__(self) -> None:
-        if self.logit_sigma is not None and self.logit_sigma == 0:
-            raise ValueError("logit_sigma cannot be 0 (division by zero)")
+        if self.logit_mean is not None and not math.isfinite(self.logit_mean):
+            raise ValueError(
+                f"logit_mean must be a finite number, got {self.logit_mean}."
+            )
+        if self.logit_sigma is not None and (
+            not math.isfinite(self.logit_sigma) or self.logit_sigma <= 0
+        ):
+            raise ValueError(
+                "logit_sigma must be a finite number greater than zero, "
+                f"got {self.logit_sigma}."
+            )
 
         if pooling_type := self.pooling_type:
             if self.seq_pooling_type is not None:
