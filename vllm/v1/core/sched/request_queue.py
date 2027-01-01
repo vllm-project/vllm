@@ -6,9 +6,13 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Iterable, Iterator
 from enum import Enum
+from itertools import count
 
+from vllm.logger import init_logger
 from vllm.v1.metrics.iteration_workload import QueuedWorkloadTally
 from vllm.v1.request import Request
+
+logger = init_logger(__name__)
 
 
 class SchedulingPolicy(Enum):
@@ -16,6 +20,7 @@ class SchedulingPolicy(Enum):
 
     FCFS = "fcfs"
     PRIORITY = "priority"
+    SJF = "sjf"
 
 
 class RequestQueue(ABC):
@@ -198,6 +203,99 @@ class PriorityRequestQueue(RequestQueue):
             yield heapq.heappop(heap_copy)
 
 
+_SJFEntry = tuple[int, float, int, Request]
+
+
+class SJFRequestQueue(RequestQueue):
+    """Order by token count at enqueue, including any output before preemption."""
+
+    # Both waiting queues must break exact ties in the same order.
+    _sequence = count()
+
+    def __init__(self) -> None:
+        self._heap: list[_SJFEntry] = []
+
+    def add_request(self, request: Request) -> None:
+        entry = (
+            request.num_tokens,
+            request.arrival_time,
+            next(self._sequence),
+            request,
+        )
+        heapq.heappush(self._heap, entry)
+
+    def pop_request(self) -> Request:
+        size, arrival, _, request = heapq.heappop(self._heap)
+        logger.debug(
+            "SJF pop request_id=%.128r num_tokens=%d arrival_time=%s",
+            request.request_id,
+            size,
+            arrival,
+        )
+        return request
+
+    def peek_request(self) -> Request:
+        return self._heap[0][-1]
+
+    # Preemption and deferral both reinsert at the current size.
+    prepend_request = add_request
+
+    def prepend_requests(self, requests: Iterable[Request]) -> None:
+        # The scheduler collects skipped requests with appendleft.
+        for request in reversed(list(requests)):
+            self.add_request(request)
+
+    def remove_request(self, request: Request) -> None:
+        for i, entry in enumerate(self._heap):
+            if entry[-1] is request:
+                del self._heap[i]
+                heapq.heapify(self._heap)
+                return
+        raise ValueError("Request is not in the queue")
+
+    def remove_requests(self, requests: Iterable[Request]) -> None:
+        removed = set(requests)
+        self._heap = [entry for entry in self._heap if entry[-1] not in removed]
+        heapq.heapify(self._heap)
+
+    def __bool__(self) -> bool:
+        return bool(self._heap)
+
+    def __len__(self) -> int:
+        return len(self._heap)
+
+    def __iter__(self) -> Iterator[Request]:
+        return (entry[-1] for entry in self._ordered_entries())
+
+    def __reversed__(self) -> Iterator[Request]:
+        return reversed(list(self))
+
+    def _ordered_entries(self) -> Iterator[_SJFEntry]:
+        # The DP prefill scan only needs the first few entries.
+        heap = self._heap.copy()
+        while heap:
+            yield heapq.heappop(heap)
+
+    @staticmethod
+    def _unwrap(queue: RequestQueue) -> "SJFRequestQueue":
+        # Use the original snapshots even if a waiting streaming input changed.
+        if isinstance(queue, TalliedRequestQueue):
+            queue = queue._queue
+        assert isinstance(queue, SJFRequestQueue)
+        return queue
+
+    @classmethod
+    def first(cls, a: RequestQueue, b: RequestQueue) -> RequestQueue:
+        return a if cls._unwrap(a)._heap[0] < cls._unwrap(b)._heap[0] else b
+
+    @classmethod
+    def merge(cls, a: RequestQueue, b: RequestQueue) -> Iterator[Request]:
+        left = cls._unwrap(a)._ordered_entries()
+        right = cls._unwrap(b)._ordered_entries()
+        for entry in heapq.merge(left, right):
+            yield entry[-1]
+
+
 class TalliedRequestQueue(RequestQueue):
     """A queue that reports the requests entering and leaving it to a tally."""
 
@@ -257,6 +355,8 @@ def create_request_queue(
     queue: RequestQueue
     if policy == SchedulingPolicy.PRIORITY:
         queue = PriorityRequestQueue()
+    elif policy == SchedulingPolicy.SJF:
+        queue = SJFRequestQueue()
     elif policy == SchedulingPolicy.FCFS:
         queue = FCFSRequestQueue()
     else:
