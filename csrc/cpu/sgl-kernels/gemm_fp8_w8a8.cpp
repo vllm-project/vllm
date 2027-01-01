@@ -457,6 +457,10 @@ std::tuple<at::Tensor, at::Tensor> float8_linear_prepack_impl(const at::Tensor& 
   int N = weight.size(0);
   int K = weight.size(1);
   int G = scales.size(1);
+  TORCH_CHECK(K > 0, "Float8 linear CPU: Weight should have a positive number of columns, got K = ", K);
+  TORCH_CHECK(G > 0, "Float8 linear CPU: Scales should have a positive number of groups, got G = ", G);
+  TORCH_CHECK(
+      G <= K, "Float8 linear CPU: Number of scale groups (", G, ") should not exceed weight columns (", K, ")");
   int group_size = K / G;
   int block_k = group_size > 128 ? 128 : group_size;
   while (K % block_k != 0) {
