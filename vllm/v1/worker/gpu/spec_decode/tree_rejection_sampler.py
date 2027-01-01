@@ -99,7 +99,9 @@ class TreeRejectionSampler(RejectionSampler):
     the row's (depth) position. From the root, the child whose draft is its
     parent's sample is accepted, down to a row with no such child. Every output
     token is then the target's own sample, so this is lossless for any drafts,
-    and seeded requests reproduce non-speculative output.
+    and seeded requests reproduce non-speculative output. Requests that verify
+    as chains (`verifies_as_chain`) arrive with chain parents, which
+    `SpecTreeInputs` sets whatever the speculator drafted.
 
     Outputs the accepted path as a chain, and leaves its rows in
     `InputBatch.spec_tree_path` for the speculator. Logprobs are computed at

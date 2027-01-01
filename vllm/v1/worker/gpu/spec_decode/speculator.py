@@ -529,6 +529,7 @@ class DraftModelSpeculator(BaseSpeculator):
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         """Overrides must call super().add_request()."""
+        super().add_request(req_index, new_req_data)
         if self.spec_tree is not None:
             self.spec_tree.add_request(req_index, new_req_data.sampling_params)
 
