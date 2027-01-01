@@ -448,6 +448,42 @@ def test_drop_checkpoint_cache_releases_local_weight_files(
     assert fadvise.call_count == calls
 
 
+@pytest.mark.parametrize("name", ["{outside}/x.weight", "../../x.weight"])
+def test_np_cache_rejects_tensor_names_outside_the_cache(tmp_path, name):
+    """A checkpoint must not choose where the npcache files are written."""
+    model = tmp_path / "model"
+    model.mkdir()
+    bin_file = model / "pytorch_model.bin"
+    torch.save({name.format(outside=tmp_path): torch.ones(2)}, bin_file)
+
+    with pytest.raises(ValueError, match="is not a valid file name"):
+        list(
+            weight_utils.np_cache_weights_iterator(
+                "model", str(tmp_path / "locks"), str(model), [str(bin_file)], False
+            )
+        )
+
+    assert not list(tmp_path.rglob("x.weight"))
+
+
+def test_np_cache_round_trips_weights(tmp_path):
+    weights = {
+        "model.layers.0.mlp.weight": torch.arange(4.0),
+        "lm_head.bias": torch.ones(1),
+    }
+    bin_file = tmp_path / "pytorch_model.bin"
+    torch.save(weights, bin_file)
+
+    for _ in range(2):  # the second pass reads the cache
+        loaded = dict(
+            weight_utils.np_cache_weights_iterator(
+                "model", str(tmp_path / "locks"), str(tmp_path), [str(bin_file)], False
+            )
+        )
+        assert loaded.keys() == weights.keys()
+        assert all(torch.equal(loaded[k], weights[k]) for k in weights)
+
+
 @pytest.mark.parametrize(
     "dtype",
     [
