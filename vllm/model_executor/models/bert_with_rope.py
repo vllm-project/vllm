@@ -765,12 +765,14 @@ class GteNewForSequenceClassification(nn.Module, SupportsCrossEncoding, Supports
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
+        token_type_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self.new(
             input_ids=input_ids,
             positions=positions,
             inputs_embeds=inputs_embeds,
             intermediate_tensors=intermediate_tensors,
+            token_type_ids=token_type_ids,
         )
 
 

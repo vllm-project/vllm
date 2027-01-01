@@ -11,7 +11,7 @@ import zmq
 from tqdm import tqdm
 from transformers import Qwen3MoeConfig
 
-from vllm import LLM, SamplingParams, TokensPrompt
+from vllm import LLM, RequestOutput, SamplingParams, TokensPrompt
 from vllm.config import KVEventsConfig, KVTransferConfig
 from vllm.distributed.kv_events import BlockStored, KVEventBatch
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
@@ -177,6 +177,46 @@ def _wait_for_prefix_cache_reset(llm: LLM, reset_connector: bool = False) -> Non
             _dummy_params,
             use_tqdm=False,
         )
+
+
+def test_swa_decode_window_offloaded_at_finish(vllm_runner):
+    """The next turn can load a boundary reached during decode from CPU."""
+    with vllm_runner(
+        "vllm/tiny-random-Gemma2ForCausalLM",
+        hf_overrides={"sliding_window": 32},
+        max_model_len=128,
+        block_size=16,
+        enforce_eager=True,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        prefix_cache_retention_interval=0,
+        disable_hybrid_kv_cache_manager=False,
+        kv_cache_memory_bytes=64 << 20,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "cpu_bytes_to_use": 64 << 20,
+                "offload_prompt_only": False,
+            },
+        ),
+    ) as runner:
+        llm = runner.get_llm()
+        prompt = list(range(100, 110))
+        [first] = llm.generate(
+            TokensPrompt(prompt_token_ids=prompt),
+            SamplingParams(temperature=0, max_tokens=40, ignore_eos=True),
+            use_tqdm=False,
+        )
+        _wait_for_prefix_cache_reset(llm)
+        continuation = prompt + list(first.outputs[0].token_ids) + [123]
+        [second] = llm.generate(
+            TokensPrompt(prompt_token_ids=continuation),
+            SamplingParams(temperature=0, max_tokens=1),
+            use_tqdm=False,
+        )
+        # 49 computed tokens, three full blocks. No local prefix survived.
+        assert second.num_cached_tokens == 48
 
 
 def _latency_test(llm: LLM, subscriber: MockSubscriber | None):
@@ -954,7 +994,8 @@ def test_sleep_keeps_offloaded_blocks_unless_reset(
     monkeypatch: pytest.MonkeyPatch, multiprocessing: bool
 ) -> None:
     """A sleep that keeps the connector's cache serves the prompt from CPU
-    after the wake-up; a sleep that resets it does not."""
+    after the wake-up, also if it interrupts that load; a sleep that resets it
+    does not."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", str(int(multiprocessing)))
     kv_transfer_config = KVTransferConfig(
         kv_connector="OffloadingConnector",
@@ -984,7 +1025,12 @@ def test_sleep_keeps_offloaded_blocks_unless_reset(
         for reset_connector, num_cached in ((False, len(prefix)), (True, 0)):
             llm.sleep(level=1, reset_connector=reset_connector)
             llm.wake_up()
-            output = llm.generate(prompt, sampling_params, use_tqdm=False)[0]
+            llm.enqueue(prompt, sampling_params, use_tqdm=False)
+            if not multiprocessing and not reset_connector:
+                llm.llm_engine.step()  # Starts the KV load.
+                llm.sleep(level=1, mode="keep", reset_connector=False)
+                llm.wake_up()
+            (output,) = llm.wait_for_completion(RequestOutput, use_tqdm=False)
             assert output.num_cached_tokens == num_cached
             assert output.outputs[0].token_ids == expected.outputs[0].token_ids
     finally:
@@ -1435,9 +1481,10 @@ def test_tiering_cache_reset_resumes_promotions_on_idle_engine(
         del llm
 
 
-def test_p2p_cache_reset_with_absent_decoder(monkeypatch):
+def test_p2p_cache_reset_with_absent_decoder(monkeypatch, reserve_ports):
     """A real prefill engine can reset while its decoder never fetches KV."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    (port,) = reserve_ports(1)
     llm = LLM(
         model="facebook/opt-125m",
         max_model_len=256,
@@ -1455,7 +1502,7 @@ def test_p2p_cache_reset_with_absent_decoder(monkeypatch):
                 "cpu_bytes_to_use": 8 << 20,
                 "block_size": 16,
                 "spec_name": "TieringOffloadingSpec",
-                "secondary_tiers": [{"type": "p2p", "host": "127.0.0.1", "port": 0}],
+                "secondary_tiers": [{"type": "p2p", "host": "127.0.0.1", "port": port}],
             },
         ),
     )
