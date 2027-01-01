@@ -1261,6 +1261,7 @@ async def benchmark(
             - spec_decode_metrics_before.num_verified_tokens
         )
         per_pos_rates: list[float] = []
+        invalid_position = False
         if delta_drafts > 0:
             positions = sorted(
                 set(spec_decode_metrics_before.accepted_per_pos.keys())
@@ -1273,15 +1274,31 @@ async def benchmark(
                 # over the drafts that reached this position
                 before_drafted = before_m.draft_per_pos.get(pos, 0)
                 drafted = after_m.draft_per_pos.get(pos, 0) - before_drafted
-                per_pos_rates.append(
-                    (after_val - before_val) / drafted if drafted > 0 else math.nan
-                )
+                accepted = after_val - before_val
+                if (
+                    accepted < 0
+                    or drafted < 0
+                    or (pos in after_m.draft_per_pos and accepted > drafted)
+                ):
+                    invalid_position = True
+                    break
+                per_pos_rates.append(accepted / drafted if drafted else math.nan)
 
-        if delta_draft_tokens > 0:
-            acceptance_rate = (delta_accepted / delta_draft_tokens) * 100
-            acceptance_length = (
-                1 + delta_accepted / delta_drafts if delta_drafts > 0 else 0.0
+        if (
+            invalid_position
+            or min(delta_drafts, delta_draft_tokens, delta_accepted, delta_verified) < 0
+            or delta_accepted > delta_draft_tokens
+            or (delta_draft_tokens > 0 and delta_drafts == 0)
+        ):
+            warnings.warn(
+                "Skipping speculative decoding metrics due to inconsistent "
+                "counter deltas. Check that both /metrics snapshots came "
+                "from the same server without a counter reset.",
+                stacklevel=2,
             )
+        elif delta_draft_tokens > 0:
+            acceptance_rate = (delta_accepted / delta_draft_tokens) * 100
+            acceptance_length = 1 + delta_accepted / delta_drafts
             spec_decode_stats = {
                 "num_drafts": delta_drafts,
                 "draft_tokens": delta_draft_tokens,

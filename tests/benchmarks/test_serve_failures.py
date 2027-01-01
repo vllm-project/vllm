@@ -109,3 +109,55 @@ async def test_profile_cleanup_after_start(start_status, expected, tmp_path: Pat
 
     assert result["completed"] == 1
     assert calls == expected
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "after,expected_rate",
+    [
+        ((60, 120, 40, 120, 30), None),
+        ((60, 120, 100, 120, 55), None),
+        ((50, 120, 80, 120, 45), None),
+        ((60, 120, 80, 90, 50), None),
+        ((60, 120, 80, 120, 44), None),
+        ((60, 120, 80, 120, 56), None),
+        ((60, 120, 80, 120, 50), 50.0),
+    ],
+)
+async def test_spec_decode_counter_deltas(tmp_path: Path, after, expected_rate):
+    counters = (50, 100, 70, 100, 45)
+
+    async def metrics(request: web.Request) -> web.Response:
+        drafts, drafted, accepted, verified, accepted_first = counters
+        return web.Response(
+            text=f"""vllm:spec_decode_num_drafts_total {drafts}
+vllm:spec_decode_num_draft_tokens_total {drafted}
+vllm:spec_decode_num_accepted_tokens_total {accepted}
+vllm:spec_decode_num_verified_tokens_total {verified}
+vllm:spec_decode_num_draft_tokens_per_pos_total{{position="0"}} {drafts}
+vllm:spec_decode_num_accepted_tokens_per_pos_total{{position="0"}} {accepted_first}
+"""
+        )
+
+    async def completions(request: web.Request) -> web.Response:
+        nonlocal counters
+        counters = after
+        return web.Response(
+            text='data: {"choices":[{"text":"hi"}]}\n\ndata: [DONE]\n\n'
+        )
+
+    app = web.Application()
+    app.router.add_get("/metrics", metrics)
+    app.router.add_post("/v1/completions", completions)
+    if expected_rate is None:
+        with pytest.warns(UserWarning, match="inconsistent counter deltas"):
+            result = await _run_benchmark(app, tmp_path, ["hello"])
+        assert not any(key.startswith("spec_decode_") for key in result)
+    else:
+        result = await _run_benchmark(app, tmp_path, ["hello"])
+        assert result["spec_decode_acceptance_rate"] == expected_rate
+        assert result["spec_decode_acceptance_length"] == 2.0
+        assert result["spec_decode_per_position_acceptance_rates"] == [0.5]
+    assert result["completed"] == 1
+    assert result["request_throughput"] > 0
