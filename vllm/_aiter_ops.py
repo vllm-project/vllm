@@ -2383,8 +2383,6 @@ def _sync_aiter_situv2_moe_env() -> None:
             os.environ.pop(name, None)
 
 
-_GFX950_C4A_AITER_MAX_COMPRESSED_SEQ_LEN = 64 * 1024
-_GFX950_C4A_NATIVE_MAX_ROWS = 256
 _GFX950_DSV4_NATIVE_MAX_COLUMNS = 1024 * 1024
 _GFX950_DSA_AITER_MIN_PREFILL_SEQ_LEN = 32 * 1024
 # gfx942 at 304 CUs is MI300X and MI325X. The DSA decode bounds below were
@@ -3522,17 +3520,6 @@ class rocm_aiter_ops:
                 max_valid_seq_len is not None
                 and max_valid_seq_len >= _GFX950_DSA_AITER_MIN_PREFILL_SEQ_LEN
             )
-
-        if not is_prefill:
-            assert max_valid_seq_len is not None
-            # AITER v0.1.19 decode is one-block only. This measured gfx950
-            # FP32/k=1024 compressed-row boundary is independent of the native
-            # split-count boundary in csrc/attention/dsa/topk/top_k_per_row.cu.
-            if (
-                num_rows <= _GFX950_C4A_NATIVE_MAX_ROWS
-                and max_valid_seq_len > _GFX950_C4A_AITER_MAX_COMPRESSED_SEQ_LEN
-            ):
-                return False
 
         return True
 
