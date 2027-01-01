@@ -1,8 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import functools
+from types import ModuleType
+
 import torch
 
+from vllm import envs
+from vllm.config import CompilationMode, get_current_vllm_config_or_none
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
     MXFP8_SCALE_DTYPE,
@@ -13,9 +18,27 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
     kMxfp8Static,
 )
-from vllm.model_executor.utils import replace_parameter
+from vllm.model_executor.utils import refill_derived, replace_parameter
 
 from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
+
+
+@functools.cache
+def _gemm_small_m_op() -> ModuleType | None:
+    """AITER's BF16 GEMM of up to 16 rows on MI300X, None if absent or off."""
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    if envs.VLLM_BATCH_INVARIANT or not rocm_aiter_ops.is_linear_enabled():
+        return None
+    from vllm.platforms.rocm import on_mi300x
+
+    if not on_mi300x():
+        return None
+    try:
+        from aiter.ops.asm import gemm_bf16_small_m
+    except ImportError:
+        return None
+    return gemm_bf16_small_m
 
 
 class EmulationMxfp8LinearKernel(Mxfp8LinearKernel):
@@ -72,6 +95,12 @@ class EmulationMxfp8LinearKernel(Mxfp8LinearKernel):
             weight = dequant_mxfp8_to_bf16(weight.contiguous(), weight_scale)
         replace_parameter(layer, "weight", weight.contiguous())
         replace_parameter(layer, "weight_scale", weight_scale)
+        # A compiled model never calls AITER's kernels, so it keeps no copy for them.
+        config = get_current_vllm_config_or_none()
+        compiled = config and config.compilation_config.mode != CompilationMode.NONE
+        op = None if compiled else _gemm_small_m_op()
+        packed = op and op.gemm_bf16_small_m_pack(layer.weight.data)
+        refill_derived(layer, "_small_m_weight", packed)
 
     def apply_weights(
         self,
@@ -83,10 +112,19 @@ class EmulationMxfp8LinearKernel(Mxfp8LinearKernel):
         # Load-time dequant path: weights are already BF16/FP16 (>= 2-byte), so
         # run a plain linear -- no per-step dequant. (MXFP8 weights are 1-byte.)
         if weight.element_size() >= 2:
-            # F.linear requires x and weight share a dtype; .to() is a no-op when
-            # they already match (e.g. both BF16).
-            output = torch.nn.functional.linear(x, weight.to(x.dtype), bias)
-            return output.to(x.dtype)
+            if weight.dtype != x.dtype:  # F.linear requires them to match.
+                weight = weight.to(x.dtype)
+            elif (
+                (packed := getattr(layer, "_small_m_weight", None)) is not None
+                and 0 < x.shape[0] <= 16
+                and x.dim() == 2
+                and x.is_contiguous()
+                and bias is None
+                and not torch.compiler.is_compiling()
+                and (op := _gemm_small_m_op()) is not None
+            ):
+                return op.gemm_bf16_small_m(x, packed, weight.shape[0])
+            return torch.nn.functional.linear(x, weight, bias)
 
         # Fallback: weights still in MXFP8 -- dequant on the fly (other archs /
         # if a future caller skips the load-time conversion above).
