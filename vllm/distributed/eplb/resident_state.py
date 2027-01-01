@@ -16,7 +16,6 @@ from vllm.utils.torch_utils import PIN_MEMORY
 from .eplb_communicator import SymmMemEplbCommunicator
 from .policy.resident import (
     _MIN_FULL_STEPS,
-    _MIN_TILE_GAIN,
     ResidentStats,
     primary_mask,
 )
@@ -31,6 +30,7 @@ from .rebalance_execute import (
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig, VllmConfig
     from vllm.model_executor.models.interfaces import MixtureOfExperts
+    from vllm.models.deepseek_v41.nvidia.model import DeepseekV41LLMForCausalLM
 
     from .eplb_state import EplbModelState
     from .eplb_utils import CpuGpuEvent
@@ -73,7 +73,7 @@ def supports_split_route(layer: Any) -> bool:
     )
 
     return (
-        getattr(layer, "weight_format", None) == MEGA_MOE_MXFP4
+        layer.weight_format == MEGA_MOE_MXFP4
         and layer.activation.name == "swiglu"
         and layer.shared_spec == _MXFP8_WEIGHT
         and layer.num_shared_experts == 1
@@ -87,12 +87,6 @@ def supports_split_route(layer: Any) -> bool:
 
 def _plan_block_m(layer: Any, num_tokens: int, ep_size: int) -> int:
     """Compute MegaMoE planning BLOCK_M before symmetric buffer allocation."""
-    from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
-        DeepGemmMegaMoEExperts,
-    )
-
-    if not isinstance(layer, DeepGemmMegaMoEExperts):
-        return layer.get_block_m(num_tokens)
     from vllm.utils.deep_gemm import _import_deep_gemm
 
     deep_gemm = _import_deep_gemm()
@@ -144,9 +138,6 @@ def plan_resident_transfer(
         missing = src == size
         if missing.any():
             src[missing] = local.min(axis=0)[wanted[missing]]
-        if (src == size).any():
-            raise ValueError(f"Layer {layer} target expert has no resident source")
-
         rows = []
         first = slots[rank]
         for i, j in zip(src.tolist(), dst.tolist()):
@@ -163,15 +154,11 @@ def plan_resident_transfer(
 
 
 def init_resident_weights(
-    model: "MixtureOfExperts", config: "VllmConfig"
+    model: "DeepseekV41LLMForCausalLM", config: "VllmConfig"
 ) -> torch.Tensor:
     """Load contiguous primaries followed by weights from the next rank."""
-    inner = getattr(model, "model", None)
-    if (
-        inner is None
-        or not getattr(inner, "use_native_mega_moe", False)
-        or config.speculative_config is not None
-    ):
+    inner = model.model
+    if not inner.use_native_mega_moe or config.speculative_config is not None:
         raise ValueError("Resident EPLB needs native MegaMoE without a draft")
     ranks = config.parallel_config.data_parallel_size
     width, extra = divmod(model.num_logical_experts, ranks)
@@ -200,10 +187,8 @@ class ResidentState:
         self.num_logical = model.num_logical_experts
         layers = model.moe_layers
         slots = getattr(model, "resident_initial", None)
-        if slots is None or not all(
-            hasattr(layer, "eplb_protect_tail") for layer in layers
-        ):
-            raise ValueError("Resident EPLB requires DeepSeek-V4.1 with native MegaMoE")
+        if slots is None:
+            raise ValueError("Model does not supply resident expert slots")
         if self.max_splits > self.num_logical:
             raise ValueError("Resident EPLB allows at most one spare per expert")
 
@@ -238,10 +223,7 @@ class ResidentState:
 
         swap = (inverse[:, 1] >= 0) & ~self.primary[inverse[:, 0]]
         pairs = torch.where(swap[:, None], inverse.flip(1), inverse)
-        gain = 255 if (pairs[:, 1] < 0).all().item() else _MIN_TILE_GAIN
-        return pack_split_route_cfg(
-            pairs, self.ranks, self.rank, self.max_splits, min_tile_gain=gain
-        )
+        return pack_split_route_cfg(pairs, self.max_splits)
 
     def bind_split_routes(
         self, model: "MixtureOfExperts", inverse: torch.Tensor, load: torch.Tensor
@@ -318,8 +300,6 @@ class ResidentState:
         *,
         is_profile: bool,
     ) -> tuple[torch.Tensor, torch.Tensor, Callable[..., ResidentTransfer] | None]:
-        if raw_output.shape != (old_map.shape[0], 2 * old_map.shape[1]):
-            raise EplbPolicyProcessError("Invalid resident output shape")
         new_map, mask = raw_output.chunk(2, dim=1)
         active = mask.bool()
         communicator = ms.communicator
@@ -328,9 +308,7 @@ class ResidentState:
 
         # Reject bad policy output before any peer enters the transfer vote.
         num_local = ms.expert_buffer[0].shape[0]
-        if old_map.shape[1] != num_local * self.ranks or not old_map.numel():
-            raise EplbPolicyProcessError("Invalid packed transfer dimensions")
-        if any(m.min() < 0 or m.max() >= self.num_logical for m in (old_map, new_map)):
+        if new_map.min() < 0 or new_map.max() >= self.num_logical:
             raise EplbPolicyProcessError("Invalid resident expert ID")
 
         def transfer(*, layer_idx: int, **_kwargs: Any) -> ResidentTransfer:

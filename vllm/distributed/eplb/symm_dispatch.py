@@ -8,15 +8,10 @@ import vllm.envs as envs
 from vllm.distributed import get_dp_group, get_ep_group, get_tp_group
 from vllm.platforms import current_platform
 
+from .policy.resident import _MIN_TILE_GAIN
 
-def pack_split_route_cfg(
-    pairs: torch.Tensor,
-    num_ranks: int,
-    rank_idx: int,
-    max_splits: int,
-    *,
-    min_tile_gain: int = 0,
-) -> torch.Tensor:
+
+def pack_split_route_cfg(pairs: torch.Tensor, max_splits: int) -> torch.Tensor:
     """Pack identical routes and primary-first split metadata on every rank."""
     routes, edges = [], []
     free = set(range(len(pairs) + max_splits))
@@ -31,8 +26,9 @@ def pack_split_route_cfg(
             # Routes carry a one-based split index, edges the primary side.
             routes.append(edge | ((len(edges) + 1) << 18))
             edges.append(edge | ((primary == right) << 18))
+    gain = _MIN_TILE_GAIN if edges else 255
     edges.extend(slot | (511 << 9) for slot in sorted(free))
-    edges[0] |= min_tile_gain << 24
+    edges[0] |= gain << 24
     return torch.tensor(routes + edges, device="cpu", dtype=torch.uint32).view(
         torch.int32
     )

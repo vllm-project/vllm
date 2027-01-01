@@ -444,4 +444,5 @@ def solve_resident(
             chosen,
             x.sum(0),
         )
-    return out, live
+    # An empty window supplies no evidence to deactivate resident replicas.
+    return (out, live) if history.any() else (prev, active)

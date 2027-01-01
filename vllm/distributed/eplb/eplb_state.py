@@ -50,7 +50,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import MixtureOfExperts
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
-from vllm.utils.torch_utils import PIN_MEMORY
+from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 
 from .async_worker import start_async_worker
 from .eplb_communicator import EplbCommunicator, create_eplb_communicator
@@ -466,6 +466,13 @@ class EplbState:
         """
         self._should_record_value: bool | None = None
         """Last value written to `should_record_tensor`."""
+        self.window_num_reqs = (
+            [-1] * self.expert_load_window_size
+            if eplb_config.policy == "resident"
+            and parallel_config.prefill_context_parallel_size == 1
+            and not parallel_config.use_attention_pcp
+            else None
+        )
         self.step_has_prefill: bool = False
         """Whether the coming step schedules prefill tokens on this rank."""
         self.expert_load_window_has_prefill = torch.zeros(
@@ -836,11 +843,24 @@ class EplbState:
         """Record whether the coming step schedules prefill tokens on this rank."""
         self.step_has_prefill = has_prefill
 
+    def _request_margin(self, ep_size: int) -> torch.Tensor | None:
+        if self.window_num_reqs is None:
+            return None
+        # TP peers count the same requests. Any prefill or missing count
+        # must keep the whole step, even if every other rank was idle.
+        floor = 8 * self.parallel_config.tensor_parallel_size
+        reqs = torch.tensor(self.window_num_reqs, device="cpu", dtype=torch.int32)
+        reqs.masked_fill_(
+            self.expert_load_window_has_prefill | (reqs < 0), floor * ep_size
+        )
+        return reqs.sub_(floor)
+
     def step(
         self,
         is_dummy: bool = False,
         is_profile: bool = False,
         log_stats: bool = False,
+        num_reqs: int = -1,
     ) -> None:
         """Step the EPLB state.
 
@@ -853,6 +873,7 @@ class EplbState:
                 `profile_run` to reserve enough memory
                 for the communication buffer.
             log_stats (bool): If `True`, log the expert load metrics.
+            num_reqs: Unpadded local request count, or -1 if unknown.
 
         # Stats
             The metrics are all summed up across layers.
@@ -957,6 +978,8 @@ class EplbState:
                 self.expert_load_window_has_prefill[self.expert_load_window_step] = (
                     self.step_has_prefill
                 )
+                if self.window_num_reqs is not None:
+                    self.window_num_reqs[self.expert_load_window_step] = num_reqs
                 self.expert_load_window_step += 1
                 if self.expert_load_window_step >= self.expert_load_window_size:
                     self.expert_load_window_step = 0
@@ -1179,8 +1202,17 @@ class EplbState:
                 continue
             expert_load_window = eplb_model_state.expert_load_window
             if eplb_model_state.resident is not None:
-                # The all-reduce mutates its input. Keep the local ring intact.
-                global_expert_load_windows.append(expert_load_window.clone())
+                # The combined reduction packs both inputs, preserving the live ring.
+                margin = self._request_margin(ep_group.size())
+                if margin is not None:
+                    global_expert_load_windows.extend(
+                        (
+                            expert_load_window,
+                            async_tensor_h2d(margin, device=self.device),
+                        )
+                    )
+                else:
+                    global_expert_load_windows.append(expert_load_window.clone())
                 continue
             physical_to_logical = eplb_model_state.physical_to_logical_map
             invalid_idx = eplb_model_state.model.num_logical_experts
@@ -1242,9 +1274,9 @@ class EplbState:
             )
 
         # Get new expert mappings
-        for i, (eplb_model_state, global_expert_load_window) in enumerate(
-            zip(self.model_states.values(), global_expert_load_windows)
-        ):
+        totals = iter(global_expert_load_windows)
+        for i, eplb_model_state in enumerate(self.model_states.values()):
+            total = next(totals)
             model = eplb_model_state.model
             num_replicas = model.num_physical_experts
             num_groups = model.num_expert_groups
@@ -1254,14 +1286,16 @@ class EplbState:
             topology = (num_replicas, num_groups, num_nodes, num_gpus)
             resident = eplb_model_state.resident
             if resident is not None:
-                eplb_model_state.last_expert_load = global_expert_load_window.sum(0)
+                if self.window_num_reqs is not None:
+                    total.masked_fill_(next(totals)[:, None, None] < 0, 0)
+                eplb_model_state.last_expert_load = total.sum(0)
             elif not is_profile:
-                eplb_model_state.last_expert_load = global_expert_load_window
+                eplb_model_state.last_expert_load = total
             if not self.is_async or is_profile:
                 # Get new expert mappings for the model. The policy runs on the
                 # host, so the load window and current map have to come back.
                 with gpu_sync_allowed():
-                    load_window_cpu = global_expert_load_window.cpu()
+                    load_window_cpu = total.cpu()
                     prefill_cpu = (
                         prefill_expert_load_windows[i].cpu() if phased else None
                     )
@@ -1344,12 +1378,10 @@ class EplbState:
                 # Snapshot the windows on the main thread so that the async
                 # worker can read them safely while the main thread runs.
                 if resident is not None:
-                    eplb_model_state.eplb_stats = resident.stats(
-                        global_expert_load_window, topology
-                    )
+                    eplb_model_state.eplb_stats = resident.stats(total, topology)
                 else:
                     eplb_model_state.eplb_stats = _planning_stats(
-                        global_expert_load_window.clone(),
+                        total.clone(),
                         topology,
                         prefill_expert_load_windows[i].clone() if phased else None,
                     )
