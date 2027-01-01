@@ -95,7 +95,10 @@ class BatchExecutionDescriptor:
 
 
 def make_cudagraph_stats(
-    batch_desc: BatchExecutionDescriptor, num_tokens: int, is_decode: bool
+    batch_desc: BatchExecutionDescriptor,
+    num_tokens: int,
+    is_decode: bool,
+    max_prefill_tokens: int | None = None,
 ) -> CUDAGraphStat:
     return CUDAGraphStat(
         num_unpadded_tokens=num_tokens,
@@ -103,6 +106,7 @@ def make_cudagraph_stats(
         num_paddings=batch_desc.num_tokens - num_tokens,
         runtime_mode=str(batch_desc.cg_mode),
         is_decode=is_decode,
+        max_prefill_tokens=max_prefill_tokens,
     )
 
 
@@ -222,6 +226,7 @@ class CudaGraphManager:
         self.capture_stream: torch.cuda.Stream | None = None
 
         self._graphs_captured = False
+        self.max_prefill_tokens = 0
 
         # Profiling hooks, set only by profile_cudagraph_memory() below: cap
         # FULL-mode capture at the N largest descriptors and record each
@@ -449,6 +454,8 @@ class CudaGraphManager:
                         key = (i, num_active_loras)
                         self._candidates.setdefault(key, []).extend(matching)
                     current_range_start = num_tokens + 1
+        if mixed_mode != CUDAGraphMode.NONE:
+            self.max_prefill_tokens = max(prefill_sizes, default=0)
 
     @property
     def dp_size(self) -> int:
