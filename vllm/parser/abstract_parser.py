@@ -50,6 +50,7 @@ from vllm.sampling_params import (
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.abstract_tool_parser import Tool, ToolParser
 from vllm.tool_parsers.streaming import (
+    NamedToolCallScanner,
     RequiredToolCallScanner,
     extract_named_tool_call_streaming,
     extract_required_tool_call_streaming,
@@ -79,6 +80,9 @@ class StreamState:
     # only used for "required" and "named tool" choices,
     # tracks whether function name has been fully returned in the stream yet
     function_name_returned: bool = False
+    named_tool_call_scanner: NamedToolCallScanner = field(
+        default_factory=NamedToolCallScanner
+    )
     required_tool_call_scanner: RequiredToolCallScanner = field(
         default_factory=RequiredToolCallScanner
     )
@@ -750,6 +754,7 @@ class DelegatingParser(Parser):
                 tool_call_idx=tool_call_idx,
                 tool_call_id_type=tool_call_id_type,
                 tokenizer=self.model_tokenizer,
+                scanner=self._stream_state.named_tool_call_scanner,
             )
             return delta_message, function_name_returned
 

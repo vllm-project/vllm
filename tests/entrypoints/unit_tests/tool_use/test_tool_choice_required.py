@@ -23,7 +23,9 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.tool_parsers.streaming import (
+    NamedToolCallScanner,
     RequiredToolCallScanner,
+    extract_named_tool_call_streaming,
     extract_required_tool_call_streaming,
 )
 from vllm.tool_parsers.utils import (
@@ -394,6 +396,49 @@ def test_streaming_output_valid_with_braces_in_string(city, delta_len):
         {"name": "get_forecast", "parameters": {"city": city, "days": 1}},
     ]
     _assert_streams_to(output, _fixed_len_deltas(json.dumps(output), delta_len))
+
+
+@pytest.mark.parametrize(
+    ("args_json", "trailing"),
+    [
+        ('{"city": "Paris"}', "<|end_of_text|>"),
+        ('{\n  "city": "Paris"\n}', "<|end_of_text|>"),
+        ("{}", "<|end_of_text|>"),
+        ('  \n{"nested": {"arr": [1, "a } \\" b\\\\"]}}', "STOP"),
+        ('{"city": "Paris}STOP"}', "STOP"),
+    ],
+)
+@pytest.mark.parametrize("delta_len", [1, 2, 3, 7, 9999])
+def test_streaming_named_tool_call_drops_trailing_suffix(
+    args_json, trailing, delta_len
+):
+    scanner = NamedToolCallScanner()
+    function_name_returned = False
+    collected: list[str] = []
+    id_count = 0
+    for delta_text in _fixed_len_deltas(args_json + trailing, delta_len):
+        delta_message, function_name_returned = extract_named_tool_call_streaming(
+            delta_text=delta_text,
+            function_name="get_weather",
+            function_name_returned=function_name_returned,
+            tool_call_idx=0,
+            tool_call_id_type="random",
+            tokenizer=None,
+            scanner=scanner,
+        )
+        if delta_message is None:
+            continue
+        assert delta_message.tool_calls
+        tc = delta_message.tool_calls[0]
+        if tc.id is not None:
+            id_count += 1
+            assert tc.function.name == "get_weather"
+        if tc.function and tc.function.arguments:
+            collected.append(tc.function.arguments)
+
+    assert id_count == 1
+    assert "".join(collected) == args_json
+    assert json.loads("".join(collected)) == json.loads(args_json)
 
 
 def test_streaming_output_valid_with_trailing_extra_data():

@@ -8,12 +8,22 @@ import pytest
 
 from vllm.entrypoints.generate.base.protocol import DeltaMessage
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.openai.chat_completion.stream_processor import (
+    ChatStreamProcessor,
+)
+from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.entrypoints.openai.responses.streaming_events import (
+    SimpleStreamingEventProcessor,
+    _StateType,
+    split_delta,
+)
 from vllm.parser.abstract_parser import DelegatingParser
 from vllm.parser.engine.registered_adapters import (
     GraniteParserToolAdapter,
     Qwen3ParserReasoningAdapter,
 )
 from vllm.reasoning.basic_parsers import BaseThinkingReasoningParser
+from vllm.tool_parsers.granite4_tool_parser import Granite4ToolParser
 from vllm.tool_parsers.hermes_tool_parser import Hermes2ProToolParser
 
 
@@ -895,3 +905,228 @@ def test_engine_reasoning_hermes_tool_multibyte_holdback(tokenizer, request_obj)
     )
     assert json.loads(tool_args) == {"city": city}
     assert content == ""
+
+
+# ── Forced named tool choice with included stop/EOS suffix (#79588) ──
+
+
+class Granite4NamedToolParser(DelegatingParser):
+    tool_parser_cls = Granite4ToolParser
+
+
+class Qwen3ReasoningGranite4ToolParser(DelegatingParser):
+    reasoning_parser_cls = Qwen3ParserReasoningAdapter
+    tool_parser_cls = Granite4ToolParser
+
+
+@pytest.mark.parametrize("use_stop_string", [False, True], ids=["eos", "stop_str"])
+@pytest.mark.parametrize("merge_tail", [False, True], ids=["separate", "merged"])
+def test_parse_delta_named_tool_choice_drops_trailing_stop_suffix(
+    tokenizer, use_stop_string, merge_tail
+):
+    """Regression test for vllm-project/vllm#79588.
+
+    With `include_stop_str_in_output=True` and a parser that keeps special
+    tokens (such as `granite4`), the trailing EOS token or stop string must
+    not be appended to the streamed arguments of a forced named tool call.
+    """
+    parser = Granite4NamedToolParser(tokenizer)
+    suffix = "STOP" if use_stop_string else tokenizer.eos_token
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+        tools=TOOLS,
+        tool_choice={"type": "function", "function": {"name": "get_weather"}},
+        stop=["STOP"] if use_stop_string else [],
+        include_stop_str_in_output=True,
+    )
+    request = parser.adjust_request(request)
+    assert request.skip_special_tokens is False
+    processor = ChatStreamProcessor(
+        request,
+        parser,
+        enable_auto_tools=True,
+        parser_cls=Granite4NamedToolParser,
+    )
+
+    args_json = '{\n  "city": "Paris"\n}'
+    if merge_tail:
+        text_chunks = ['{\n  "city": "Paris"\n', "}" + suffix]
+    else:
+        text_chunks = ['{\n  "city": ', '"Paris"\n}', suffix]
+
+    deltas: list[DeltaMessage | None] = []
+    finish_reason = None
+    prompt_token_ids: list[int] | None = []
+    for i, chunk in enumerate(text_chunks):
+        is_last = i == len(text_chunks) - 1
+        step = processor.step(
+            delta_text=chunk,
+            delta_token_ids=tokenizer.encode(chunk, add_special_tokens=False),
+            finish_reason="stop" if is_last else None,
+            prompt_token_ids=prompt_token_ids,
+        )
+        prompt_token_ids = None
+        deltas.append(step.delta)
+        finish_reason = step.finish_reason
+
+    _, content, tool_calls = collect_fields(deltas)
+    assert content == ""
+    assert finish_reason == "stop"
+    assert tool_calls[0].function.name == "get_weather"
+    streamed_args = "".join(
+        tc.function.arguments for tc in tool_calls if tc.function.arguments
+    )
+    assert streamed_args == args_json
+    assert json.loads(streamed_args) == {"city": "Paris"}
+
+
+@pytest.mark.parametrize(
+    ("args_json", "stop", "trailing"),
+    [
+        # A custom stop string matching the closing brace must stay in args.
+        ('{"city": "Paris"}', ["}"], ""),
+        # Stop text and braces inside a JSON string value must be preserved.
+        ('{"city": "Paris}STOP"}', ["STOP"], "STOP"),
+    ],
+    ids=["closing_brace_stop", "stop_inside_string_value"],
+)
+def test_parse_delta_named_tool_choice_preserves_stop_string_in_json(
+    tokenizer, args_json, stop, trailing
+):
+    parser = Granite4NamedToolParser(tokenizer)
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=TOOLS,
+        tool_choice={"type": "function", "function": {"name": "get_weather"}},
+        stop=stop,
+        include_stop_str_in_output=True,
+    )
+    request = parser.adjust_request(request)
+
+    full = args_json + trailing
+    chunks = [full[i : i + 4] for i in range(0, len(full), 4)]
+    results: list[DeltaMessage | None] = []
+    prompt_token_ids: list[int] | None = []
+    for i, chunk in enumerate(chunks):
+        results.append(
+            parser.parse_delta(
+                chunk,
+                tokenizer.encode(chunk, add_special_tokens=False),
+                request,
+                prompt_token_ids=prompt_token_ids,
+                finished=i == len(chunks) - 1,
+            )
+        )
+        prompt_token_ids = None
+
+    _, content, tool_calls = collect_fields(results)
+    assert content == ""
+    streamed_args = "".join(
+        tc.function.arguments for tc in tool_calls if tc.function.arguments
+    )
+    assert streamed_args == args_json
+    assert json.loads(streamed_args) == json.loads(args_json)
+
+
+def test_parse_delta_named_tool_choice_responses_drops_eos_suffix(tokenizer):
+    """Streaming `/v1/responses` with a named `tool_choice` and
+    `include_stop_str_in_output=True` must emit valid JSON in both
+    `response.function_call_arguments.delta` and `.done` events."""
+    parser = Granite4NamedToolParser(tokenizer)
+    request = ResponsesRequest.model_validate(
+        {
+            "model": "test-model",
+            "input": "What is the weather in Paris?",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                }
+            ],
+            "tool_choice": {"type": "function", "name": "get_weather"},
+            "include_stop_str_in_output": True,
+        }
+    )
+    request = parser.adjust_request(request)
+
+    args_json = '{\n  "city": "Paris"\n}'
+    text_chunks = ['{\n  "city": ', '"Paris"\n}', tokenizer.eos_token]
+    event_processor = SimpleStreamingEventProcessor(tools=request.tools)
+    events = []
+    prompt_token_ids: list[int] | None = []
+    for i, chunk in enumerate(text_chunks):
+        delta_message = parser.parse_delta(
+            chunk,
+            tokenizer.encode(chunk, add_special_tokens=False),
+            request,
+            prompt_token_ids=prompt_token_ids,
+            finished=i == len(text_chunks) - 1,
+        )
+        prompt_token_ids = None
+        if not delta_message:
+            continue
+        for dm in split_delta(delta_message):
+            target_state, tool_call = event_processor.resolve_target_state(dm)
+            if target_state == _StateType.NONE:
+                continue
+            if event_processor.needs_transition(target_state, tool_call):
+                events.extend(event_processor.close_current())
+                events.extend(event_processor.open(target_state, tool_call))
+            events.extend(event_processor.emit_delta(dm, None))
+    events.extend(event_processor.close_current())
+
+    arg_deltas = "".join(
+        e.delta for e in events if e.type == "response.function_call_arguments.delta"
+    )
+    done_events = [
+        e for e in events if e.type == "response.function_call_arguments.done"
+    ]
+    assert len(done_events) == 1
+    assert arg_deltas == args_json
+    assert done_events[0].arguments == args_json
+    assert json.loads(done_events[0].arguments) == {"city": "Paris"}
+
+
+def test_parse_delta_named_tool_choice_with_reasoning_drops_eos_suffix(tokenizer):
+    """Named tool choice after a reasoning block must still drop a trailing
+    EOS token."""
+    parser = Qwen3ReasoningGranite4ToolParser(tokenizer)
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=TOOLS,
+        tool_choice={"type": "function", "function": {"name": "get_weather"}},
+        include_stop_str_in_output=True,
+    )
+    request = parser.adjust_request(request)
+    full = '<think>need weather</think>{"city": "Paris"}' + tokenizer.eos_token
+    token_ids = tokenizer.encode(full, add_special_tokens=False)
+
+    results: list[DeltaMessage | None] = []
+    prompt_token_ids: list[int] | None = []
+    for i, tid in enumerate(token_ids):
+        results.append(
+            parser.parse_delta(
+                tokenizer.decode([tid]),
+                [tid],
+                request,
+                prompt_token_ids=prompt_token_ids,
+                finished=i == len(token_ids) - 1,
+            )
+        )
+        prompt_token_ids = None
+
+    reasoning, content, tool_calls = collect_fields(results)
+    assert reasoning == "need weather"
+    assert content == ""
+    streamed_args = "".join(
+        tc.function.arguments for tc in tool_calls if tc.function.arguments
+    )
+    assert streamed_args == '{"city": "Paris"}'
+    assert json.loads(streamed_args) == {"city": "Paris"}
