@@ -12,6 +12,7 @@ from vllm.entrypoints.serve.sagemaker.api_router import sagemaker_standards_boot
 from vllm.plugins.endpoint_plugins.interface import attach_endpoint_plugins
 from vllm.tasks import FALLBACK_SUPPORTED_TASKS, SupportedTask
 
+from .api_server.route_audience import RouteAudience
 from .api_server.routers import register_api_routers
 from .utils.server_utils import lifespan
 
@@ -39,6 +40,9 @@ def build_app(
         app = FastAPI(docs_url=None, redoc_url=None, lifespan=lifespan)
     else:
         app = FastAPI(lifespan=lifespan)
+    # FastAPI installs its OpenAPI and documentation routes at construction.
+    for route in app.routes:
+        RouteAudience.PUBLIC.mark(route)
     app.state.args = args
     app.root_path = args.root_path
 
