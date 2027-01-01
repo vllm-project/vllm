@@ -85,7 +85,7 @@ impl AssistantEvent {
     fn record_first_content_token(&self, timestamp: f64, first: &mut Option<f64>) {
         if first.is_none()
             && timestamp > 0.0
-            && matches!(self, Self::TextDelta { kind: AssistantBlockKind::Text, delta, .. } if !delta.is_empty())
+            && matches!(self, Self::TextDelta { kind: AssistantBlockKind::Text { .. }, delta, .. } if !delta.is_empty())
         {
             *first = Some(timestamp);
         }

@@ -16,7 +16,6 @@
 
 import math
 from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
-from functools import partial
 from typing import Annotated, Any, Literal
 
 import numpy as np
@@ -25,7 +24,6 @@ import torch.nn as nn
 from einops import rearrange
 from transformers import (
     AutoModel,
-    BaseImageProcessor,
     BatchFeature,
     PaddleOCRTextConfig,
     PaddleOCRTextModel,
@@ -63,7 +61,6 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItems,
 )
 from vllm.multimodal.parse import (
-    ImageProcessorItems,
     ImageSize,
     MultiModalDataItems,
 )
@@ -112,6 +109,7 @@ _CUDAGRAPH_ATTN_BACKENDS = {
 }
 # Matches the shipped PaddleOCR-VL image processor default (188 tokens at 28x28).
 _DEFAULT_MIN_PIXELS = 147384
+_MAX_ASPECT_RATIO = 200
 
 
 def smart_resize(
@@ -138,9 +136,9 @@ def smart_resize(
         height = round((height * factor) / width)
         width = factor
 
-    if max(height, width) / min(height, width) > 200:
+    if max(height, width) / min(height, width) > _MAX_ASPECT_RATIO:
         raise ValueError(
-            f"absolute aspect ratio must be smaller than 200, "
+            f"absolute aspect ratio must be smaller than {_MAX_ASPECT_RATIO}, "
             f"got {max(height, width) / min(height, width)}"
         )
     h_bar = round(height / factor) * factor
@@ -169,55 +167,6 @@ class PaddleOCRVLProcessingInfo(BaseProcessingInfo):
     def get_supported_mm_limits(self):
         return {"image": None}
 
-    def get_num_image_tokens(
-        self,
-        *,
-        image_width: int,
-        image_height: int,
-        image_processor: BaseImageProcessor,
-        mm_kwargs: Mapping[str, object],
-    ) -> int:
-        hf_config = self.get_hf_config()
-        vision_config = hf_config.vision_config
-        patch_size = vision_config.patch_size
-        merge_size = vision_config.spatial_merge_size
-
-        if self.ctx.model_config.trust_remote_code:
-            # Defined in HF Hub repo
-            min_pixels_key = "min_pixels"
-            max_pixels_key = "max_pixels"
-        else:
-            # Defined in Transformers library (requires v5.0 or above)
-            min_pixels_key = "shortest_edge"
-            max_pixels_key = "longest_edge"
-
-        mm_kwargs = self.ctx.get_merged_mm_kwargs(mm_kwargs)
-        size = image_processor.size
-        if override_size := mm_kwargs.get("size"):
-            size = size | override_size
-        if (override_min_pixels := mm_kwargs.get("min_pixels")) is not None:
-            size = size | {min_pixels_key: override_min_pixels}
-        if (override_max_pixels := mm_kwargs.get("max_pixels")) is not None:
-            size = size | {max_pixels_key: override_max_pixels}
-
-        resized_height, resized_width = smart_resize(
-            height=image_height,
-            width=image_width,
-            factor=patch_size * merge_size,
-            min_pixels=size[min_pixels_key],
-            max_pixels=size[max_pixels_key],
-        )
-        preprocessed_size = ImageSize(width=resized_width, height=resized_height)
-
-        grid_t = 1
-        grid_h = preprocessed_size.height // patch_size
-        grid_w = preprocessed_size.width // patch_size
-
-        num_patches = grid_t * grid_h * grid_w
-        num_image_tokens = num_patches // (merge_size**2)
-
-        return num_image_tokens
-
     def get_image_size_with_most_features(self) -> ImageSize:
         hf_config = self.get_hf_config()
         image_processor = self.get_image_processor()
@@ -227,18 +176,62 @@ class PaddleOCRVLProcessingInfo(BaseProcessingInfo):
         patch_size = hf_config.vision_config.patch_size
         factor = merge_size * patch_size
         if self.ctx.model_config.trust_remote_code:
-            # Defined in HF Hub repo
+            # The Hub processor doesn't forward images_kwargs to its image processor.
+            min_pixels = image_processor.min_pixels
             max_pixels = image_processor.max_pixels
+            resize = image_processor.do_resize
         else:
-            # Defined in Transformers library (requires v5.0 or above)
-            max_pixels = image_processor.size.longest_edge
-        max_num_tokens = max_pixels // (factor**2)
-        # Find factors of max_num_tokens close to its square root
-        # to create a dummy image with a reasonable aspect ratio.
-        h_patches = int(math.sqrt(max_num_tokens))
-        max_num_tokens -= max_num_tokens % h_patches
-        w_patches = max_num_tokens // h_patches
-        return ImageSize(height=h_patches * factor, width=w_patches * factor)
+            options = self._merge_and_resolve_mm_processor_kwargs({})
+            kwargs = options.get("images_kwargs", {})
+            size = kwargs.get("size") or {}
+            min_pixels = (
+                kwargs.get("min_pixels")
+                or size.get("shortest_edge")
+                or image_processor.size.shortest_edge
+            )
+            max_pixels = (
+                kwargs.get("max_pixels")
+                or size.get("longest_edge")
+                or image_processor.size.longest_edge
+            )
+            resize = kwargs.get("do_resize", image_processor.do_resize)
+
+        budget = max(1, max_pixels // factor**2)
+        to_grid = round if resize else math.floor
+        hints = self.ctx.get_mm_config().limit_per_prompt.get("image")
+        width = (hints and hints.width) or budget * factor
+        height = (hints and hints.height) or budget * factor
+        short, long = sorted((width, height))
+
+        # Maximize grid area, preferring the most square grid on ties.
+        best = (0, 0, 0)
+        max_rows = min(math.isqrt(budget), max(1, to_grid(short / factor)))
+        for rows in range(1, max_rows + 1):
+            # The 200:1 check precedes rounding, which breaks ties to even.
+            extra = (factor - rows % 2) // 2 if resize else 0
+            max_h = min(short, rows * factor + extra)
+            w = min(long, budget // rows * factor, _MAX_ASPECT_RATIO * max_h)
+            cols = to_grid(w / factor)
+            best = max(best, (rows * cols, rows, min(w, max(1, cols) * factor)))
+
+        _, rows, w = best
+        h = min(short, max(rows * factor, math.ceil(w / _MAX_ASPECT_RATIO)))
+        if width < height:
+            h, w = w, h
+
+        if resize and min_pixels > factor**2:
+            # A single row just below min_pixels can round up to two rows
+            # during upscaling and exceed the largest unscaled grid.
+            ratio = min(long, _MAX_ASPECT_RATIO, (min_pixels - 1) // factor**2)
+            side = min(short, factor, long // ratio)
+            strip = (side * ratio, side) if width < height else (side, side * ratio)
+
+            def resized_area(hw: tuple[int, int]) -> int:
+                return math.prod(smart_resize(*hw, factor, min_pixels, max_pixels))
+
+            h, w = max((h, w), strip, key=resized_area)
+
+        return ImageSize(height=h, width=w)
 
 
 class PaddleOCRVLDummyInputsBuilder(BaseDummyInputsBuilder[PaddleOCRVLProcessingInfo]):
@@ -271,8 +264,11 @@ class PaddleOCRVLDummyInputsBuilder(BaseDummyInputsBuilder[PaddleOCRVLProcessing
 class PaddleOCRVLMultiModalProcessor(
     BaseMultiModalProcessor[PaddleOCRVLProcessingInfo]
 ):
-    def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
-        return self.dummy_inputs.get_dummy_text(mm_counts)
+    def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str | None:
+        # Only the Hub processor requires matching image placeholders.
+        if self.info.ctx.model_config.trust_remote_code:
+            return self.dummy_inputs.get_dummy_text(mm_counts)
+        return None
 
     def _call_hf_processor(
         self,
@@ -310,28 +306,21 @@ class PaddleOCRVLMultiModalProcessor(
         hf_processor_mm_kwargs: Mapping[str, object],
         out_mm_kwargs: MultiModalKwargsItems,
     ) -> Sequence[PromptUpdate]:
-        image_processor = self.info.get_image_processor(**hf_processor_mm_kwargs)
         hf_config = self.info.get_hf_config()
         image_token_id = hf_config.image_token_id
+        merge_length = hf_config.vision_config.spatial_merge_size**2
 
-        def get_replacement(item_idx: int, image_processor):
-            images = mm_items.get_items("image", ImageProcessorItems)
-
-            image_size = images.get_image_size(item_idx)
-            num_image_tokens = self.info.get_num_image_tokens(
-                image_width=image_size.width,
-                image_height=image_size.height,
-                image_processor=image_processor,
-                mm_kwargs=hf_processor_mm_kwargs,
-            )
-
+        def get_replacement(item_idx: int):
+            grid_thw = out_mm_kwargs["image"][item_idx]["image_grid_thw"].data
+            assert isinstance(grid_thw, torch.Tensor)
+            num_image_tokens = int(grid_thw.prod()) // merge_length
             return [image_token_id] * num_image_tokens
 
         return [
             PromptReplacement(
                 modality="image",
                 target=[image_token_id],
-                replacement=partial(get_replacement, image_processor=image_processor),
+                replacement=get_replacement,
             ),
         ]
 
@@ -1275,8 +1264,8 @@ class PaddleOCRVLForConditionalGeneration(
         del max_frames_per_batch, path, axis_keys
         vision_cfg = self.config.vision_config
         m = self.visual.spatial_merge_size
-        per_item_output = (token_budget + max_batch_size - 1) // max_batch_size
-        grid_config = [(1, m, per_item_output * m) for _ in range(max_batch_size)]
+        # Capture the exact token budget; cu_seqlens is padded separately.
+        grid_config = [(1, m, token_budget * m)]
         total_patches = sum(t * h * w for t, h, w in grid_config)
 
         dummy_pixel_values = torch.zeros(
