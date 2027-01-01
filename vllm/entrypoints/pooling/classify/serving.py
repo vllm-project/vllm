@@ -40,6 +40,9 @@ class ServingClassification(PoolingServing):
             probs = classify_res.probs
             predicted_index = int(np.argmax(probs))
             label = id2label.get(predicted_index)
+            if label is not None:
+                # Some checkpoints label their classes with numbers or booleans
+                label = str(label)
 
             item = ClassificationData(
                 index=idx,
