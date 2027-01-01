@@ -58,7 +58,7 @@ class ExampleSecondaryTierManager(SecondaryTierManager):
     """
 
     allows_deferred_primary: ClassVar[bool] = True
-    medium: ClassVar[Medium] = Medium.CPU
+    medium: ClassVar[Medium | None] = Medium.CPU
 
     def __init__(
         self,

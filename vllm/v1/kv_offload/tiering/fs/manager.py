@@ -90,7 +90,7 @@ class FileSystemTierManager(SecondaryTierManager):
     """
 
     allows_deferred_primary: ClassVar[bool] = True
-    medium: ClassVar[Medium] = Medium.STORAGE
+    medium: ClassVar[Medium | None] = Medium.STORAGE
 
     def __init__(
         self,

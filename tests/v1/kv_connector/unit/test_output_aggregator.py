@@ -63,7 +63,7 @@ def lmcache_published(events: LMCacheKVEvents) -> list[KVCacheEvent]:
 
 
 class DummyModelRunnerOutput(ModelRunnerOutput):
-    kv_connector_output: KVConnectorOutput
+    kv_connector_output: KVConnectorOutput | None
 
     def __init__(
         self,

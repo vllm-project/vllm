@@ -2548,7 +2548,7 @@ class CustomDataset(BenchmarkDataset):
         # This will be the standardized format which load_data()
         # has to convert into depending on the filetype of dataset_path.
         # sample() will assume this standardized format of self.data
-        self.data: list[dict] = []
+        self.data: list[dict[str, Any]] | None = []
 
         # Load the JSONL file
         if self.dataset_path.endswith(".jsonl"):
@@ -2596,6 +2596,7 @@ class CustomDataset(BenchmarkDataset):
         **kwargs,
     ) -> list[SampleRequest]:
         # load all data if needed
+        assert self.data is not None, "Dataset must be loaded before sampling"
         self.num_available_samples = len(self.data)
         if num_requests <= 0:
             num_requests = self.num_available_samples
@@ -2643,6 +2644,7 @@ class CustomDataset(BenchmarkDataset):
                         **(chat_template_kwargs or {}),
                     )
 
+                assert isinstance(prompt, str)
                 prompt_len = len(tokenizer(prompt).input_ids)
             sampled_requests.append(
                 SampleRequest(
@@ -2690,7 +2692,7 @@ class CustomImageDataset(CustomDataset):
         if self.dataset_path is None:
             raise ValueError("dataset_path must be provided for loading data.")
 
-        self.data: list[dict] = []
+        self.data: list[dict[str, Any]] | None = []
 
         if not self.dataset_path.endswith(".jsonl"):
             raise NotImplementedError(
@@ -2873,6 +2875,7 @@ class CustomImageDataset(CustomDataset):
         **kwargs,
     ) -> list[SampleRequest]:
         # load all data if needed
+        assert self.data is not None, "Dataset must be loaded before sampling"
         self.num_available_samples = len(self.data)
         if num_requests <= 0:
             num_requests = self.num_available_samples
@@ -2968,6 +2971,7 @@ class CustomAudioDataset(CustomDataset):
         chat_template_kwargs: dict | None = None,
         **kwargs,
     ) -> list[SampleRequest]:
+        assert self.data is not None, "Dataset must be loaded before sampling"
         self.num_available_samples = len(self.data)
         if num_requests <= 0:
             num_requests = self.num_available_samples
