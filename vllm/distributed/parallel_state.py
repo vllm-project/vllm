@@ -2820,29 +2820,35 @@ def in_the_same_node_as(
     shm = None
 
     try:
-        with contextlib.suppress(OSError):
-            if rank == source_rank:
-                # create a shared memory segment
+        if rank == source_rank:
+            # create a shared memory segment
+            try:
                 shm = shared_memory.SharedMemory(create=True, size=128)
                 assert shm.buf is not None, "Buffer was not created"
                 shm.buf[: len(magic_message)] = magic_message
-                if isinstance(pg, ProcessGroup):
-                    torch.distributed.broadcast_object_list(
-                        [shm.name], src=ranks[source_rank], group=pg
-                    )
-                else:
-                    pg.broadcast_obj(shm.name, src=source_rank)
-                is_in_the_same_node[rank] = 1
+            except OSError as e:
+                logger.error("Failed to create shared memory segment: %s", e)
+            # Broadcast even on failure so peer ranks don't deadlock.
+            name = shm.name if shm is not None else None
+            if isinstance(pg, ProcessGroup):
+                torch.distributed.broadcast_object_list(
+                    [name], src=ranks[source_rank], group=pg
+                )
             else:
-                # try to open the shared memory segment
-                if isinstance(pg, ProcessGroup):
-                    recv = [None]
-                    torch.distributed.broadcast_object_list(
-                        recv, src=ranks[source_rank], group=pg
-                    )
-                    name = recv[0]
-                else:
-                    name = pg.broadcast_obj(None, src=source_rank)
+                pg.broadcast_obj(name, src=source_rank)
+            if shm is not None:
+                is_in_the_same_node[rank] = 1
+        else:
+            # try to open the shared memory segment
+            if isinstance(pg, ProcessGroup):
+                recv = [None]
+                torch.distributed.broadcast_object_list(
+                    recv, src=ranks[source_rank], group=pg
+                )
+                name = recv[0]
+            else:
+                name = pg.broadcast_obj(None, src=source_rank)
+            if name is not None:
                 # fix to https://stackoverflow.com/q/62748654/9191338
                 # Python incorrectly tracks shared memory even if it is not
                 # created by the process. The following patch is a workaround.
