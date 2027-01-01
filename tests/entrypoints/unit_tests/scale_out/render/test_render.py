@@ -19,6 +19,7 @@ from tests.entrypoints.unit_tests.openai.chat_completion.test_serving_chat impor
     MockParallelConfig,
     MockVllmConfig,
 )
+from tests.parser.test_beam_parser import PROMPT_TOKEN_IDS, BeamTokenizer
 from vllm.entrypoints.anthropic.protocol import (
     AnthropicCountTokensRequest,
     AnthropicCountTokensResponse,
@@ -523,3 +524,64 @@ def test_completions_render_rejects_out_of_vocab_token_ids_over_http(
     error = response.json()["error"]
     assert error["type"] == "BadRequestError"
     assert "out of vocabulary" in error["message"]
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("prompt_token_ids", "expected_reasoning_ended"),
+    [
+        (PROMPT_TOKEN_IDS, True),
+        (PROMPT_TOKEN_IDS + [201, 101, 202, 103], None),
+    ],
+)
+def test_responses_render_forwards_parser_grammar_reasoning_ended(
+    monkeypatch: pytest.MonkeyPatch,
+    prompt_token_ids: list[int],
+    expected_reasoning_ended: bool | None,
+):
+    """A parser grammar that already covers reasoning sets `_grammar_from_parser`
+    during `render_responses`, so `/v1/responses/render` must forward
+    `reasoning_ended=True` to `/inference/v1/generate` like `/v1/responses`."""
+    serving = _build_serving_render(monkeypatch)
+    config = MockVllmConfig(serving.model_config, MockParallelConfig())
+    renderer = HfRenderer(config, tokenizer=BeamTokenizer())
+    renderer.set_chat_template_config(
+        ChatTemplateConfig(trust_request_chat_template=True)
+    )
+    monkeypatch.setattr(
+        renderer,
+        "render_chat_async",
+        AsyncMock(return_value=([[]], [{"prompt_token_ids": list(prompt_token_ids)}])),
+    )
+    serving.online_renderer = OnlineRenderer(
+        serving.model_config,
+        renderer,
+        request_logger=None,
+        reasoning_parser="beam",
+        tool_parser="beam",
+        enable_auto_tools=True,
+    )
+
+    response = _render_http_client(serving).post(
+        "/v1/responses/render",
+        json={
+            "model": MODEL_NAME,
+            "input": "Weather?",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                }
+            ],
+            "tool_choice": "required",
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["sampling_params"]["structured_outputs"]["structural_tag"] is not None
+    assert data.get("reasoning_ended") is expected_reasoning_ended
