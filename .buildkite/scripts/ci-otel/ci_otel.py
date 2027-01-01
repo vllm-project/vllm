@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ import secrets
 import struct
 import sys
 import time
+import urllib.error
 import urllib.request
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
@@ -508,12 +510,38 @@ def _batches(spans: list[Span]) -> list[list[Span]]:
     return batches
 
 
+def _export_error_summary(stage: str, error: Exception) -> str:
+    """Summarize an export failure by stage and HTTP status without bodies."""
+    if isinstance(error, urllib.error.HTTPError):
+        if stage == "oidc" and error.code == 403:
+            missing = "unknown"
+            try:
+                raw = error.read(4097)
+                body = raw[:4096].decode("utf-8", errors="ignore")
+                if "request_oidc_tokens" in body:
+                    missing = "yes"
+                elif len(raw) <= 4096:
+                    missing = "no"
+            except Exception:
+                # Best-effort body inspection; report unknown if unreadable.
+                missing = "unknown"
+            finally:
+                with contextlib.suppress(Exception):
+                    # Closing an error response is best-effort cleanup.
+                    error.close()
+            return f"oidc HTTP 403 (missing_request_oidc_tokens={missing})"
+        return f"{stage} HTTP {error.code}"
+    return f"{stage}: {error}"
+
+
 def export_spans(spans: list[Span], timeout_seconds: float = 3.0) -> bool:
     if not spans or os.getenv("BUILDKITE") != "true":
         return False
+    stage = "oidc"
     try:
         deadline = time.monotonic() + max(timeout_seconds, 0.1)
         token = _oidc_token(deadline)
+        stage = "otlp"
         for batch in _batches(spans):
             request = urllib.request.Request(
                 ENDPOINT,
@@ -532,7 +560,10 @@ def export_spans(spans: list[Span], timeout_seconds: float = 3.0) -> bool:
                     raise RuntimeError(f"OTLP endpoint returned {response.status}")
         return True
     except Exception as error:
-        print(f"CI timing upload skipped: {error}", file=sys.stderr)
+        print(
+            f"CI timing upload skipped: {_export_error_summary(stage, error)}",
+            file=sys.stderr,
+        )
         return False
 
 

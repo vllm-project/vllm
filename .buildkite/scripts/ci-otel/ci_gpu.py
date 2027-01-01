@@ -16,6 +16,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 import uuid as uuid_module
@@ -45,10 +46,10 @@ def _number(value: str, scale: int = 1, maximum: int | None = None) -> int | Non
 def parse_samples(output: str, timestamp_ns: int) -> list[dict]:
     events = []
     quota = os.getenv("VLLM_CI_HAMI_GPUMEM_MIB")
-    hami = (
-        quota is not None
-        or os.getenv("BUILDKITE_AGENT_META_DATA_QUEUE") == "b200-k8s-hami"
-    )
+    hami = quota is not None or os.getenv("BUILDKITE_AGENT_META_DATA_QUEUE") in {
+        "b200-k8s-hami",
+        "h100-k8s-hami",
+    }
     quota_mib = int(quota) if quota and quota.isdecimal() else 0
     for row in csv.reader(io.StringIO(output)):
         if len(row) != 7 or len(events) >= MAX_DEVICES:
@@ -106,14 +107,40 @@ def visible_mig_devices() -> list[str]:
     return list(dict.fromkeys(devices))[:MAX_DEVICES]
 
 
+def _trusted_nvml_path() -> Path | None:
+    """Find bundled pynvml in trusted sysconfig install dirs under -S."""
+    schemes: list[str | None] = [None]
+    available = set(sysconfig.get_scheme_names())
+    for scheme in ("posix_local", "deb_system", "posix_prefix"):
+        if scheme in available:
+            schemes.append(scheme)
+    seen: set[str] = set()
+    for scheme in schemes:
+        paths = sysconfig.get_paths() if scheme is None else sysconfig.get_paths(scheme)
+        for key in ("purelib", "platlib"):
+            lib_dir = paths.get(key)
+            if not lib_dir or lib_dir in seen:
+                continue
+            seen.add(lib_dir)
+            candidate = Path(lib_dir) / "vllm" / "third_party" / "pynvml.py"
+            if candidate.is_file():
+                return candidate
+    return None
+
+
 def load_nvml():
     """Load the standalone bundled binding without importing vLLM or Torch."""
     # Test images install vLLM as a wheel and keep only tests/helpers in the
     # checkout. Finding the top-level package does not execute its __init__.
-    package = importlib.util.find_spec("vllm")
-    if package is None or package.origin is None:
-        raise ImportError("Installed vLLM package unavailable")
-    path = Path(package.origin).parent / "third_party/pynvml.py"
+    if sys.flags.no_site:
+        path = _trusted_nvml_path()
+        if path is None:
+            raise ImportError("Installed vLLM package unavailable")
+    else:
+        package = importlib.util.find_spec("vllm")
+        if package is None or package.origin is None:
+            raise ImportError("Installed vLLM package unavailable")
+        path = Path(package.origin).parent / "third_party/pynvml.py"
     spec = importlib.util.spec_from_file_location("ci_nvml", path)
     if spec is None or spec.loader is None:
         raise ImportError("Bundled NVML binding unavailable")
@@ -217,14 +244,26 @@ def sample_span(events: list[dict]) -> Span:
     )
 
 
+def _python_flags() -> list[str]:
+    flags = []
+    if sys.flags.dont_write_bytecode:
+        flags.append("-B")
+    if sys.flags.ignore_environment:
+        flags.append("-E")
+    if sys.flags.no_site:
+        flags.append("-S")
+    return flags
+
+
 def collect(parent_pid: int, stop: threading.Event) -> None:
     events: list[dict] = []
     batch_started = time.monotonic()
     failures = 0
     discovery_attempted = False
+    python_cmd = [sys.executable, *_python_flags(), __file__]
     mig_devices = visible_mig_devices()
     query = (
-        [sys.executable, __file__, "--query-mig", *mig_devices]
+        [*python_cmd, "--query-mig", *mig_devices]
         if mig_devices
         else [
             "nvidia-smi",
@@ -263,7 +302,7 @@ def collect(parent_pid: int, stop: threading.Event) -> None:
                     # Only CUDA-visible devices are inspected, never NVML siblings.
                     try:
                         discovered = subprocess.run(
-                            [sys.executable, __file__, "--discover-mig"],
+                            [*python_cmd, "--discover-mig"],
                             capture_output=True,
                             text=True,
                             timeout=QUERY_TIMEOUT_SECONDS,
@@ -273,7 +312,7 @@ def collect(parent_pid: int, stop: threading.Event) -> None:
                     except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
                         mig_devices = []
                     if mig_devices:
-                        query = [sys.executable, __file__, "--query-mig", *mig_devices]
+                        query = [*python_cmd, "--query-mig", *mig_devices]
                         continue  # Do not create an extra parent-device series.
                 if not samples:
                     break
