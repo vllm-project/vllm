@@ -1,32 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::assert_matches;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use expect_test::{ExpectFile, expect_file};
+use expect_test::{ExpectFile, expect, expect_file};
 use serde_json::json;
 use thiserror_ext::AsReport;
-use vllm_text::tokenizer::Tokenizer;
+use vllm_text::tokenizer::{AddedTokens, Tokenizer};
 
-use crate::renderer::test_utils::{FixtureRequestOptions, fixture_chat_request};
+use crate::EffortValue;
+use crate::renderer::test_utils::{
+    FixtureRequestOptions, assert_tool_declaration_lists_tools_up_front, fixture_chat_request,
+    tool_search_request,
+};
 
 use super::{
-    AUDIO_END, CONTENT_AUDIO_INPUT, CONTENT_IMAGE, CONTENT_INVOKE_TOOL_JSON, CONTENT_TEXT,
-    CONTENT_THINKING, CONTENT_XML, END_MESSAGE, InklingChatRenderer, MESSAGE_MODEL, MESSAGE_SYSTEM,
-    MESSAGE_TOOL, MESSAGE_USER,
+    AUDIO_END, AUDIO_SOFT_PLACEHOLDER, CONTENT_AUDIO_INPUT, CONTENT_IMAGE,
+    CONTENT_INVOKE_TOOL_JSON, CONTENT_TEXT, CONTENT_THINKING, CONTENT_XML, END_MESSAGE,
+    IMAGE_SOFT_PLACEHOLDER, InklingChatRenderer, MESSAGE_MODEL, MESSAGE_SYSTEM, MESSAGE_TOOL,
+    MESSAGE_USER,
 };
 use crate::event::{AssistantContentBlock, AssistantToolCall};
-use crate::request::{ChatMessage, ChatRequest, GenerationPromptMode, ReasoningEffort};
+use crate::request::{ChatContentPart, ChatMessage, ChatRequest, GenerationPromptMode};
 use crate::{ChatRenderer, Error};
 
-struct FixtureTokenizer;
+pub(super) struct FixtureTokenizer;
 
 impl Tokenizer for FixtureTokenizer {
-    fn encode(
+    fn encode_with(
         &self,
         text: &str,
         _add_special_tokens: bool,
+        _added_tokens: AddedTokens,
     ) -> vllm_text::tokenizer::Result<Vec<u32>> {
         Ok(text.bytes().map(u32::from).collect())
     }
@@ -57,6 +64,8 @@ impl Tokenizer for FixtureTokenizer {
             CONTENT_XML => Some(200024),
             "<|audio_end|>" => Some(200043),
             "<|content_invoke_tool_json|>" => Some(200049),
+            AUDIO_SOFT_PLACEHOLDER => Some(200053),
+            IMAGE_SOFT_PLACEHOLDER => Some(200054),
             _ => None,
         }
     }
@@ -76,6 +85,8 @@ impl Tokenizer for FixtureTokenizer {
             200024 => CONTENT_XML,
             200043 => "<|audio_end|>",
             200049 => "<|content_invoke_tool_json|>",
+            200053 => AUDIO_SOFT_PLACEHOLDER,
+            200054 => IMAGE_SOFT_PLACEHOLDER,
             _ => return None,
         };
         Some(token.to_string())
@@ -83,7 +94,7 @@ impl Tokenizer for FixtureTokenizer {
 }
 
 fn renderer() -> InklingChatRenderer {
-    InklingChatRenderer::new(Arc::new(FixtureTokenizer)).unwrap()
+    InklingChatRenderer::new(Arc::new(FixtureTokenizer), Default::default()).unwrap()
 }
 
 fn render_token_ids(request: &ChatRequest) -> Vec<u32> {
@@ -101,7 +112,7 @@ fn fixture_request(name: &str) -> ChatRequest {
 
 fn inkling_fixture_options() -> FixtureRequestOptions {
     FixtureRequestOptions {
-        enable_thinking: false,
+        enable_thinking: None,
         no_generation_prompt_when_last_assistant: false,
     }
 }
@@ -120,7 +131,7 @@ fn assert_fixture(input_name: &str, expected: ExpectFile) {
     expected.assert_eq(&rendered);
 }
 
-fn render_symbolic_tokens(token_ids: &[u32]) -> String {
+pub(super) fn render_symbolic_tokens(token_ids: &[u32]) -> String {
     let mut out = String::new();
     let mut text_bytes = Vec::new();
     for token_id in token_ids {
@@ -149,7 +160,7 @@ fn flush_text_bytes(out: &mut String, text_bytes: &mut Vec<u8>) {
     text_bytes.clear();
 }
 
-fn symbolic_tokens() -> [(&'static str, u32); 13] {
+fn symbolic_tokens() -> [(&'static str, u32); 15] {
     [
         (MESSAGE_USER, 200000),
         (MESSAGE_MODEL, 200001),
@@ -164,6 +175,8 @@ fn symbolic_tokens() -> [(&'static str, u32); 13] {
         (CONTENT_XML, 200024),
         (AUDIO_END, 200043),
         (CONTENT_INVOKE_TOOL_JSON, 200049),
+        (AUDIO_SOFT_PLACEHOLDER, 200053),
+        (IMAGE_SOFT_PLACEHOLDER, 200054),
     ]
 }
 
@@ -176,7 +189,7 @@ fn renders_text_and_image_as_inkling_tokens() {
 }
 
 #[test]
-fn renders_audio_marker_only_blocks() {
+fn renders_audio_blocks_with_soft_placeholder() {
     assert_fixture(
         "text_audio_input.json",
         expect_file!["fixtures/text_audio_output.txt"],
@@ -192,6 +205,32 @@ fn renders_reasoning_text_tool_call_and_tool_response() {
 }
 
 #[test]
+fn renders_tool_response_media_and_coalesces_text_parts() {
+    assert_fixture(
+        "tool_media_input.json",
+        expect_file!["fixtures/tool_media_output.txt"],
+    );
+}
+
+#[test]
+fn rejects_tool_response_video() {
+    let request = ChatRequest {
+        messages: vec![ChatMessage::tool_response(
+            vec![ChatContentPart::video_url("data:video/mp4;base64,")],
+            "call_1",
+        )],
+        ..ChatRequest::for_test()
+    };
+    let error = renderer().render(&request).unwrap_err();
+    assert_matches!(
+        error,
+        Error::UnsupportedMultimodalContent("video_url"),
+        "{}",
+        error.as_report()
+    );
+}
+
+#[test]
 fn renders_request_and_developer_tools_as_tool_declare() {
     assert_fixture(
         "tool_declare_input.json",
@@ -202,13 +241,13 @@ fn renders_request_and_developer_tools_as_tool_declare() {
 #[test]
 fn renders_named_reasoning_effort_after_tool_declarations() {
     for (effort, expected) in [
-        (ReasoningEffort::None, "0.0"),
-        (ReasoningEffort::Minimal, "0.1"),
-        (ReasoningEffort::Low, "0.2"),
-        (ReasoningEffort::Medium, "0.7"),
-        (ReasoningEffort::High, "0.9"),
-        (ReasoningEffort::XHigh, "0.99"),
-        (ReasoningEffort::Max, "0.99"),
+        (EffortValue::from("none"), "0.0"),
+        (EffortValue::from("minimal"), "0.1"),
+        (EffortValue::from("low"), "0.2"),
+        (EffortValue::from("medium"), "0.7"),
+        (EffortValue::from("high"), "0.9"),
+        (EffortValue::from("xhigh"), "0.99"),
+        (EffortValue::from("max"), "0.99"),
     ] {
         let mut request = fixture_request("tool_declare_input.json");
         request.chat_options.reasoning_effort = Some(effort);
@@ -281,6 +320,43 @@ fn defaults_reasoning_effort_to_high() {
 }
 
 #[test]
+fn normalized_mode_and_scalar_are_reflected_in_prompt_and_kwargs() {
+    for (kwargs, expected, enabled) in [
+        (
+            json!({"enable_thinking": true, "reasoning_effort": "none"}),
+            "0.9",
+            true,
+        ),
+        (
+            json!({"thinking": false, "reasoning_effort": 10}),
+            "0.0",
+            false,
+        ),
+        (json!({"reasoning_effort": 0}), "0.0", false),
+        (json!({"reasoning_effort": null}), "0.9", true),
+        (json!({"reasoning_effort": 0.37}), "0.37", true),
+    ] {
+        let mut request = ChatRequest::for_test();
+        request.chat_options.template_kwargs = serde_json::from_value(kwargs).unwrap();
+        let rendered = renderer().render(&request).unwrap();
+        let prompt = render_symbolic_tokens(&rendered.prompt.into_token_ids().unwrap());
+        assert!(prompt.contains(&format!("Thinking effort level: {expected}<|end_message|>")));
+        assert_eq!(
+            rendered.effective_template_kwargs["enable_thinking"],
+            enabled
+        );
+        assert_eq!(
+            rendered.effective_template_kwargs["reasoning_effort"],
+            if enabled {
+                json!(expected.parse::<f64>().unwrap())
+            } else {
+                json!("none")
+            }
+        );
+    }
+}
+
+#[test]
 fn renders_numeric_reasoning_effort_template_kwarg() {
     let mut request = ChatRequest::for_test();
     request
@@ -297,19 +373,17 @@ fn renders_numeric_reasoning_effort_template_kwarg() {
 }
 
 #[test]
-fn ignores_unsupported_reasoning_effort_values() {
-    for value in [json!(true), json!("invalid"), json!(null)] {
-        let mut request = ChatRequest::for_test();
-        request
-            .chat_options
-            .template_kwargs
-            .insert("reasoning_effort".to_string(), value);
+fn ignores_unsupported_reasoning_effort_names() {
+    let mut request = ChatRequest::for_test();
+    request
+        .chat_options
+        .template_kwargs
+        .insert("reasoning_effort".to_string(), json!("invalid"));
 
-        assert_eq!(
-            render_symbolic_tokens(&render_token_ids(&request)),
-            "<|message_user|><|content_text|>test<|end_message|><|message_model|>"
-        );
-    }
+    assert_eq!(
+        render_symbolic_tokens(&render_token_ids(&request)),
+        "<|message_user|><|content_text|>test<|end_message|><|message_model|>"
+    );
 }
 
 #[test]
@@ -338,14 +412,28 @@ fn rejects_continue_final_message() {
     };
 
     let error = renderer().render(&request).unwrap_err();
-    assert!(matches!(error, Error::ChatTemplate(_)));
+    assert_matches!(
+        error,
+        Error::UnsupportedContinueFinalMessage {
+            renderer: "Inkling"
+        }
+    );
+    assert_eq!(
+        error.kind(),
+        crate::ErrorKind::invalid_param("continue_final_message")
+    );
     assert!(error.as_report().to_string().contains("continue_final_message"));
+}
+
+#[test]
+fn tool_declaration_text_renders_as_its_message() {
+    assert_tool_declaration_lists_tools_up_front(render_token_ids);
 }
 
 #[test]
 fn renders_developer_messages_as_system() {
     let request = ChatRequest {
-        messages: vec![ChatMessage::developer("rules", None)],
+        messages: vec![ChatMessage::developer("rules")],
         ..ChatRequest::for_test()
     };
 
@@ -358,18 +446,66 @@ fn renders_developer_messages_as_system() {
 }
 
 #[test]
-fn rejects_non_object_tool_call_arguments() {
+fn coerces_tool_call_arguments_that_are_not_an_object_to_empty() {
+    let render_arguments = |arguments: &str| {
+        let request = ChatRequest {
+            messages: vec![ChatMessage::assistant_blocks(vec![
+                AssistantContentBlock::ToolCall(AssistantToolCall {
+                    id: "call_1".to_string(),
+                    name: "get_weather".to_string(),
+                    arguments: arguments.to_string(),
+                }),
+            ])],
+            ..ChatRequest::for_test()
+        };
+        renderer().render(&request).unwrap().prompt
+    };
+
+    let empty = render_arguments("{}");
+    for arguments in [
+        r#"{"city": "Par"#,
+        "   ",
+        "[]",
+        "42",
+        "true",
+        r#""hello""#,
+        "null",
+    ] {
+        assert_eq!(render_arguments(arguments), empty, "{arguments:?}");
+    }
+    assert_ne!(render_arguments(r#"{"city":"Paris"}"#), empty);
+}
+
+#[test]
+fn replayed_tool_arguments_spell_floats_like_python() {
     let request = ChatRequest {
         messages: vec![ChatMessage::assistant_blocks(vec![
             AssistantContentBlock::ToolCall(AssistantToolCall {
                 id: "call_1".to_string(),
-                name: "get_weather".to_string(),
-                arguments: "[]".to_string(),
+                name: "tune".to_string(),
+                arguments: r#"{"rate": 1e-05, "count": 6.02e+23}"#.to_string(),
             }),
         ])],
         ..ChatRequest::for_test()
     };
+    let prompt = render_symbolic_tokens(&render_token_ids(&request));
+    assert!(
+        prompt.contains(r#"{"name":"tune","args":{"count":6.02e+23,"rate":1e-05}}"#),
+        "{prompt}"
+    );
+}
 
-    let error = renderer().render(&request).unwrap_err();
-    assert!(error.as_report().to_string().contains("JSON object"));
+/// Inkling has no form of a tool reference: a tool search result is one text
+/// block of the referenced tools' schema lines.
+#[test]
+fn tool_references_render_as_schema_lines() {
+    let prompt = render_symbolic_tokens(&render_token_ids(&tool_search_request(&[
+        "get_weather",
+        "get_time",
+    ])));
+    let result = prompt.split_once(MESSAGE_TOOL).unwrap().1;
+    let result = result.split_once(END_MESSAGE).unwrap().0;
+    expect![[r#"
+        tool_search<|content_text|>{"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
+        {"name": "get_time", "parameters": {"type": "object"}, "type": "function", "description": "Time"}"#]].assert_eq(result);
 }

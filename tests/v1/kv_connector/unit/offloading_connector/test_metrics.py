@@ -2,17 +2,21 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from prometheus_client import Counter, Gauge, Histogram
 
+from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorLogging
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    OffloadingWorkerMetadata,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
+    INFO_KEY,
+    KV_OFFLOAD_CONFIG_INFO,
     OffloadingConnectorStats,
     OffloadPromMetrics,
     _ConnectorMetricName,
-    _MetricType,
-    _StatsKey,
     _TransferMetricName,
     get_connector_metric_definitions,
 )
@@ -25,6 +29,9 @@ from vllm.v1.kv_offload.base import (
     OffloadingHistogramMetadata,
 )
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
+from vllm.v1.kv_offload.stats import MetricType, StatsKey
+from vllm.v1.kv_offload.tiering.base import TieringOffloadingMetrics
+from vllm.v1.outputs import KVConnectorOutput
 
 LOAD_BYTES = _TransferMetricName.LOAD_BYTES
 LOAD_TIME = _TransferMetricName.LOAD_TIME
@@ -35,6 +42,7 @@ STORE_SIZE = _TransferMetricName.STORE_SIZE
 STORES_SKIPPED = "vllm:kv_offload_stores_skipped"
 PENDING_STORES = "vllm:kv_offload_pending_stores"
 LOOKUP_LATENCY = "vllm:kv_offload_lookup_latency_seconds"
+READY = "vllm:kv_offload_ready"
 MY_COUNTER = "my_counter"
 MY_LABEL = "my_label"
 
@@ -101,22 +109,33 @@ class _FakeMetric:
 
 
 class _FakeVllmConfig:
-    def __init__(self, store_threshold: int = 2):
-        self.kv_transfer_config = SimpleNamespace(
-            kv_connector_extra_config={"store_threshold": store_threshold}
-        )
+    def __init__(
+        self,
+        store_threshold: int = 2,
+        extra_config: dict[str, Any] | None = None,
+    ):
+        config = {"store_threshold": store_threshold}
+        if extra_config is not None:
+            config.update(extra_config)
+        self.kv_transfer_config = SimpleNamespace(kv_connector_extra_config=config)
 
 
 def _spec_cls_with_metric_definitions(
     metric_definitions: dict[str, Any],
+    info_keys: tuple[str, ...] = (),
 ) -> type:
     """Build a fake offloading spec class reporting the given metric
-    definitions, so tests don't need to patch the real CPU spec."""
+    definitions and info label names, so tests don't need to patch the real
+    CPU spec."""
 
     class _FakeOffloadingSpec:
         @staticmethod
         def build_metric_definitions(extra_config):
             return metric_definitions
+
+        @staticmethod
+        def config_info_keys(extra_config):
+            return info_keys
 
     return _FakeOffloadingSpec
 
@@ -183,16 +202,16 @@ def test_build_kv_connector_stats_reconstructs_offload_stats():
     """Test that OffloadingConnector stats are properly reconstructed with
     correct data."""
     serialized_data = {
-        _StatsKey.TYPES: {
-            LOAD_BYTES: _MetricType.COUNTER,
-            LOAD_TIME: _MetricType.COUNTER,
-            LOAD_SIZE: _MetricType.HISTOGRAM,
-            STORE_BYTES: _MetricType.COUNTER,
-            STORE_TIME: _MetricType.COUNTER,
-            STORE_SIZE: _MetricType.HISTOGRAM,
-            STORES_SKIPPED: _MetricType.COUNTER,
+        StatsKey.TYPES: {
+            LOAD_BYTES: MetricType.COUNTER,
+            LOAD_TIME: MetricType.COUNTER,
+            LOAD_SIZE: MetricType.HISTOGRAM,
+            STORE_BYTES: MetricType.COUNTER,
+            STORE_TIME: MetricType.COUNTER,
+            STORE_SIZE: MetricType.HISTOGRAM,
+            STORES_SKIPPED: MetricType.COUNTER,
         },
-        _StatsKey.DATA: {
+        StatsKey.DATA: {
             LOAD_BYTES: {(): 24},
             LOAD_TIME: {(): 1.5},
             LOAD_SIZE: {(): [16, 8]},
@@ -206,7 +225,7 @@ def test_build_kv_connector_stats_reconstructs_offload_stats():
     stats = OffloadingConnector.build_kv_connector_stats(data=serialized_data)
 
     assert isinstance(stats, OffloadingConnectorStats)
-    values = stats.data[_StatsKey.DATA]
+    values = stats.data[StatsKey.DATA]
     assert _unlabeled(values, LOAD_BYTES) == 24
     assert _unlabeled(values, LOAD_TIME) == 1.5
     assert _unlabeled(values, LOAD_SIZE) == [16, 8]
@@ -224,22 +243,22 @@ def _make_stats_data(
 
     Values for unlabeled metrics may be passed flat (wrapped here under the
     empty label tuple); values for labeled metrics must already be passed as
-    a ``{labelvalues: value}`` map.
+    a `{labelvalues: value}` map.
     """
     metric_types = {}
     data = {}
     for key, value in metric_data.items():
         md = metric_metadata[key]
         if isinstance(md, OffloadingCounterMetadata):
-            metric_types[key] = _MetricType.COUNTER
+            metric_types[key] = MetricType.COUNTER
         elif isinstance(md, OffloadingGaugeMetadata):
-            metric_types[key] = _MetricType.GAUGE
+            metric_types[key] = MetricType.GAUGE
         elif isinstance(md, OffloadingHistogramMetadata):
-            metric_types[key] = _MetricType.HISTOGRAM
+            metric_types[key] = MetricType.HISTOGRAM
         data[key] = value if md.labelnames else {(): value}
     return {
-        _StatsKey.TYPES: metric_types,
-        _StatsKey.DATA: data,
+        StatsKey.TYPES: metric_types,
+        StatsKey.DATA: data,
     }
 
 
@@ -283,7 +302,7 @@ def test_aggregate_same_connector():
     result = stats1.aggregate(stats2)
 
     assert result is stats1  # Should return self
-    values = result.data[_StatsKey.DATA]
+    values = result.data[StatsKey.DATA]
     assert _unlabeled(values, LOAD_BYTES) == 34
     assert _unlabeled(values, LOAD_TIME) == 2.6
     assert _unlabeled(values, LOAD_SIZE) == [16, 8, 3, 7]
@@ -322,7 +341,7 @@ def test_aggregate_labeled_metrics():
 
     stats1.aggregate(stats2)
 
-    values = stats1.data[_StatsKey.DATA][MY_COUNTER]
+    values = stats1.data[StatsKey.DATA][MY_COUNTER]
     assert values[("a",)] == 17
     assert values[("b",)] == 3
     assert values[("c",)] == 5
@@ -346,10 +365,10 @@ def test_aggregate_labeled_metric_missing_from_self():
 
     stats1.aggregate(stats2)
 
-    values = stats1.data[_StatsKey.DATA][MY_COUNTER]
+    values = stats1.data[StatsKey.DATA][MY_COUNTER]
     assert values[("a",)] == 7
     assert values[("b",)] == 5
-    assert stats1.data[_StatsKey.TYPES][MY_COUNTER] == _MetricType.COUNTER
+    assert stats1.data[StatsKey.TYPES][MY_COUNTER] == MetricType.COUNTER
 
 
 def test_helper_methods_accept_labeled_metrics():
@@ -360,31 +379,33 @@ def test_helper_methods_accept_labeled_metrics():
     stats.set_gauge(PENDING_STORES, 2, ("b",))
     stats.observe_histogram(LOOKUP_LATENCY, 0.1, ("b",))
     stats.observe_histogram(LOOKUP_LATENCY, 0.2, ("b",))
+    stats.observe_histogram_batch(LOOKUP_LATENCY, [0.3, 0.4], ("b",))
+    stats.observe_histogram_batch(LOOKUP_LATENCY, [], ("a",))
 
-    values = stats.data[_StatsKey.DATA]
+    values = stats.data[StatsKey.DATA]
     assert values[MY_COUNTER][("a",)] == 7
     assert values[PENDING_STORES][("b",)] == 2
-    assert values[LOOKUP_LATENCY][("b",)] == [0.1, 0.2]
+    assert values[LOOKUP_LATENCY] == {("b",): [0.1, 0.2, 0.3, 0.4]}
 
 
 def test_aggregate_merges_types():
     stats1 = OffloadingConnectorStats(
         data={
-            _StatsKey.TYPES: {LOAD_BYTES: _MetricType.COUNTER},
-            _StatsKey.DATA: {LOAD_BYTES: {(): 1}},
+            StatsKey.TYPES: {LOAD_BYTES: MetricType.COUNTER},
+            StatsKey.DATA: {LOAD_BYTES: {(): 1}},
         },
     )
     stats2 = OffloadingConnectorStats(
         data={
-            _StatsKey.TYPES: {PENDING_STORES: _MetricType.GAUGE},
-            _StatsKey.DATA: {PENDING_STORES: {(): 2}},
+            StatsKey.TYPES: {PENDING_STORES: MetricType.GAUGE},
+            StatsKey.DATA: {PENDING_STORES: {(): 2}},
         },
     )
 
     result = stats1.aggregate(stats2)
 
-    assert _unlabeled(result.data[_StatsKey.DATA], PENDING_STORES) == 2
-    assert result.data[_StatsKey.TYPES][PENDING_STORES] == _MetricType.GAUGE
+    assert _unlabeled(result.data[StatsKey.DATA], PENDING_STORES) == 2
+    assert result.data[StatsKey.TYPES][PENDING_STORES] == MetricType.GAUGE
 
 
 def test_reduce():
@@ -474,7 +495,7 @@ def test_reset():
 
 def test_prom_metrics_observes_manager_counter():
     prom_metrics = OffloadPromMetrics(
-        vllm_config=_FakeVllmConfig(),  # type: ignore[arg-type]
+        vllm_config=_FakeVllmConfig(),
         metric_types={
             Gauge: _FakeMetric,
             Counter: _FakeMetric,
@@ -486,8 +507,8 @@ def test_prom_metrics_observes_manager_counter():
 
     prom_metrics.observe(
         {
-            _StatsKey.TYPES: {STORES_SKIPPED: _MetricType.COUNTER},
-            _StatsKey.DATA: {STORES_SKIPPED: {(): 7}},
+            StatsKey.TYPES: {STORES_SKIPPED: MetricType.COUNTER},
+            StatsKey.DATA: {STORES_SKIPPED: {(): 7}},
         }
     )
 
@@ -500,7 +521,7 @@ def test_prom_metrics_observes_manager_counter():
 
 def test_prom_metrics_observes_flat_transfer_metrics_and_legacy_metrics():
     prom_metrics = OffloadPromMetrics(
-        vllm_config=_FakeVllmConfig(),  # type: ignore[arg-type]
+        vllm_config=_FakeVllmConfig(),
         metric_types={
             Gauge: _FakeMetric,
             Counter: _FakeMetric,
@@ -512,15 +533,15 @@ def test_prom_metrics_observes_flat_transfer_metrics_and_legacy_metrics():
 
     prom_metrics.observe(
         {
-            _StatsKey.TYPES: {
-                LOAD_BYTES: _MetricType.COUNTER,
-                LOAD_TIME: _MetricType.COUNTER,
-                LOAD_SIZE: _MetricType.HISTOGRAM,
-                STORE_BYTES: _MetricType.COUNTER,
-                STORE_TIME: _MetricType.COUNTER,
-                STORE_SIZE: _MetricType.HISTOGRAM,
+            StatsKey.TYPES: {
+                LOAD_BYTES: MetricType.COUNTER,
+                LOAD_TIME: MetricType.COUNTER,
+                LOAD_SIZE: MetricType.HISTOGRAM,
+                STORE_BYTES: MetricType.COUNTER,
+                STORE_TIME: MetricType.COUNTER,
+                STORE_SIZE: MetricType.HISTOGRAM,
             },
-            _StatsKey.DATA: {
+            StatsKey.DATA: {
                 LOAD_BYTES: {(): 24},
                 LOAD_TIME: {(): 1.5},
                 LOAD_SIZE: {(): [16, 8]},
@@ -562,7 +583,7 @@ def test_prom_metrics_observes_manager_gauge_and_histogram():
         return_value=_spec_cls_with_metric_definitions(metric_definitions),
     ):
         prom_metrics = OffloadPromMetrics(
-            vllm_config=_FakeVllmConfig(store_threshold=0),  # type: ignore[arg-type]
+            vllm_config=_FakeVllmConfig(store_threshold=0),
             metric_types={
                 Gauge: _FakeMetric,
                 Counter: _FakeMetric,
@@ -574,11 +595,11 @@ def test_prom_metrics_observes_manager_gauge_and_histogram():
 
     prom_metrics.observe(
         {
-            _StatsKey.TYPES: {
-                PENDING_STORES: _MetricType.GAUGE,
-                LOOKUP_LATENCY: _MetricType.HISTOGRAM,
+            StatsKey.TYPES: {
+                PENDING_STORES: MetricType.GAUGE,
+                LOOKUP_LATENCY: MetricType.HISTOGRAM,
             },
-            _StatsKey.DATA: {
+            StatsKey.DATA: {
                 PENDING_STORES: {(): 5},
                 LOOKUP_LATENCY: {(): [0.2, 0.4]},
             },
@@ -606,7 +627,7 @@ def test_prom_metrics_lazily_observes_labeled_metric():
         return_value=_spec_cls_with_metric_definitions(metric_definitions),
     ):
         prom_metrics = OffloadPromMetrics(
-            vllm_config=_FakeVllmConfig(store_threshold=0),  # type: ignore[arg-type]
+            vllm_config=_FakeVllmConfig(store_threshold=0),
             metric_types={
                 Gauge: _FakeMetric,
                 Counter: _FakeMetric,
@@ -620,8 +641,8 @@ def test_prom_metrics_lazily_observes_labeled_metric():
 
     prom_metrics.observe(
         {
-            _StatsKey.TYPES: {MY_COUNTER: _MetricType.COUNTER},
-            _StatsKey.DATA: {MY_COUNTER: {("a",): 7}},
+            StatsKey.TYPES: {MY_COUNTER: MetricType.COUNTER},
+            StatsKey.DATA: {MY_COUNTER: {("a",): 7}},
         }
     )
 
@@ -645,7 +666,7 @@ def test_prom_metrics_rejects_wrong_label_count():
         return_value=_spec_cls_with_metric_definitions(metric_definitions),
     ):
         prom_metrics = OffloadPromMetrics(
-            vllm_config=_FakeVllmConfig(store_threshold=0),  # type: ignore[arg-type]
+            vllm_config=_FakeVllmConfig(store_threshold=0),
             metric_types={
                 Gauge: _FakeMetric,
                 Counter: _FakeMetric,
@@ -658,15 +679,15 @@ def test_prom_metrics_rejects_wrong_label_count():
     with pytest.raises(AssertionError, match="expects 1 labels"):
         prom_metrics.observe(
             {
-                _StatsKey.TYPES: {MY_COUNTER: _MetricType.COUNTER},
-                _StatsKey.DATA: {MY_COUNTER: {("a", "extra"): 7}},
+                StatsKey.TYPES: {MY_COUNTER: MetricType.COUNTER},
+                StatsKey.DATA: {MY_COUNTER: {("a", "extra"): 7}},
             }
         )
 
 
 def test_prom_metrics_uses_configured_manager_metrics():
     prom_metrics = OffloadPromMetrics(
-        vllm_config=_FakeVllmConfig(store_threshold=0),  # type: ignore[arg-type]
+        vllm_config=_FakeVllmConfig(store_threshold=0),
         metric_types={
             Gauge: _FakeMetric,
             Counter: _FakeMetric,
@@ -679,6 +700,30 @@ def test_prom_metrics_uses_configured_manager_metrics():
     assert STORES_SKIPPED not in prom_metrics._offloading_metric_metadata
 
 
+def test_prom_metrics_registers_tiering_metrics_from_spec():
+    prom_metrics = OffloadPromMetrics(
+        vllm_config=_FakeVllmConfig(
+            store_threshold=0,
+            extra_config={
+                "spec_name": "TieringOffloadingSpec",
+                "secondary_tiers": [],
+            },
+        ),
+        metric_types={
+            Gauge: _FakeMetric,
+            Counter: _FakeMetric,
+            Histogram: _FakeMetric,
+        },
+        labelnames=["model_name", "engine"],
+        per_engine_labelvalues={0: ["model", "0"]},
+    )
+
+    metric = prom_metrics._offloading_metric_defs[
+        TieringOffloadingMetrics.CHUNK_QUERIES
+    ]
+    assert metric.kwargs["labelnames"] == ["model_name", "engine", "tier"]
+
+
 def test_aggregate_into_empty_stats():
     """Aggregating non-empty stats into a fresh (empty) stats object works."""
     empty = OffloadingConnectorStats()
@@ -686,12 +731,12 @@ def test_aggregate_into_empty_stats():
 
     non_empty = OffloadingConnectorStats(
         data={
-            _StatsKey.TYPES: {
-                LOAD_BYTES: _MetricType.COUNTER,
-                LOAD_SIZE: _MetricType.HISTOGRAM,
-                PENDING_STORES: _MetricType.GAUGE,
+            StatsKey.TYPES: {
+                LOAD_BYTES: MetricType.COUNTER,
+                LOAD_SIZE: MetricType.HISTOGRAM,
+                PENDING_STORES: MetricType.GAUGE,
             },
-            _StatsKey.DATA: {
+            StatsKey.DATA: {
                 LOAD_BYTES: {(): 42},
                 LOAD_SIZE: {(): [10, 20]},
                 PENDING_STORES: {(): 3},
@@ -702,7 +747,7 @@ def test_aggregate_into_empty_stats():
     result = empty.aggregate(non_empty)
 
     assert result is empty
-    values = result.data[_StatsKey.DATA]
+    values = result.data[StatsKey.DATA]
     assert _unlabeled(values, LOAD_BYTES) == 42
     assert _unlabeled(values, LOAD_SIZE) == [10, 20]
     assert _unlabeled(values, PENDING_STORES) == 3
@@ -711,7 +756,7 @@ def test_aggregate_into_empty_stats():
 def test_prom_metrics_multi_engine_routing():
     """Metrics are routed to the correct engine index."""
     prom_metrics = OffloadPromMetrics(
-        vllm_config=_FakeVllmConfig(),  # type: ignore[arg-type]
+        vllm_config=_FakeVllmConfig(),
         metric_types={
             Gauge: _FakeMetric,
             Counter: _FakeMetric,
@@ -723,8 +768,8 @@ def test_prom_metrics_multi_engine_routing():
 
     prom_metrics.observe(
         {
-            _StatsKey.TYPES: {LOAD_BYTES: _MetricType.COUNTER},
-            _StatsKey.DATA: {LOAD_BYTES: {(): 100}},
+            StatsKey.TYPES: {LOAD_BYTES: MetricType.COUNTER},
+            StatsKey.DATA: {LOAD_BYTES: {(): 100}},
         },
         engine_idx=1,
     )
@@ -734,23 +779,377 @@ def test_prom_metrics_multi_engine_routing():
     assert engine1.increments == [100]
 
 
-def test_prom_metrics_rejects_undeclared_metric():
-    """observe() asserts if a metric was never declared in metadata."""
-    prom_metrics = OffloadPromMetrics(
-        vllm_config=_FakeVllmConfig(store_threshold=0),  # type: ignore[arg-type]
-        metric_types={
-            Gauge: _FakeMetric,
-            Counter: _FakeMetric,
-            Histogram: _FakeMetric,
-        },
-        labelnames=["model_name", "engine"],
-        per_engine_labelvalues={0: ["model", "0"]},
+def test_prom_metrics_skips_undeclared_metric_and_warns_once(caplog_vllm):
+    prom_metrics = _prom_metrics()
+    stats = OffloadingConnectorStats()
+    unknown = "vllm:undeclared_offload_counter"
+    stats.increase_counter(unknown, 1)
+    stats.increase_counter(LOAD_BYTES, 7)
+
+    for _ in range(2):
+        prom_metrics.observe(stats.data)
+
+    assert caplog_vllm.text.count(unknown) == 1
+    assert (0, unknown, ()) not in prom_metrics.offloading_metrics
+    assert prom_metrics.offloading_metrics[(0, LOAD_BYTES, ())].increments == [7, 7]
+
+
+def _prom_metrics(
+    metric_definitions: dict[str, Any] | None = None,
+    info_keys: tuple[str, ...] = (),
+):
+    """Build OffloadPromMetrics over fake metric classes, with one engine."""
+    spec_cls = _spec_cls_with_metric_definitions(metric_definitions or {}, info_keys)
+    with patch.object(OffloadingSpecFactory, "get_spec_cls", return_value=spec_cls):
+        return OffloadPromMetrics(
+            vllm_config=_FakeVllmConfig(store_threshold=0),
+            metric_types={
+                Gauge: _FakeMetric,
+                Counter: _FakeMetric,
+                Histogram: _FakeMetric,
+            },
+            labelnames=["model_name", "engine"],
+            per_engine_labelvalues={0: ["model", "0"], 1: ["model", "1"]},
+        )
+
+
+def test_prom_metrics_keeps_a_gauge_declared_multiprocess_mode():
+    """A gauge that declares its own multiprocess_mode keeps it.
+
+    The value on OffloadingGaugeMetadata must stay a default. A hardcoded
+    "mostrecent" in _create_metric passes the info-gauge test below and
+    silently overrides a gauge that needs another merge, for example a real
+    cross-frontend sum.
+    """
+    prom_metrics = _prom_metrics(
+        {
+            PENDING_STORES: OffloadingGaugeMetadata(
+                documentation="gauge declaring a non-default multiprocess mode.",
+                multiprocess_mode="sum",
+            ),
+        }
     )
 
-    with pytest.raises(AssertionError):
+    gauge_def = prom_metrics._offloading_metric_defs[PENDING_STORES]
+    assert gauge_def.kwargs["multiprocess_mode"] == "sum"
+
+
+def test_prom_metrics_omits_multiprocess_mode_outside_a_gauge():
+    """multiprocess_mode reaches a gauge only.
+
+    prometheus_client accepts the argument on Gauge alone, so hoisting the
+    kwarg out of the gauge branch breaks construction of a real Counter or
+    Histogram.
+    """
+    prom_metrics = _prom_metrics(
+        {
+            MY_COUNTER: OffloadingCounterMetadata(documentation="a counter."),
+            LOOKUP_LATENCY: OffloadingHistogramMetadata(
+                documentation="a histogram.",
+                buckets=(0.1, 1),
+            ),
+        }
+    )
+
+    counter_def = prom_metrics._offloading_metric_defs[MY_COUNTER]
+    histogram_def = prom_metrics._offloading_metric_defs[LOOKUP_LATENCY]
+    assert "multiprocess_mode" not in counter_def.kwargs
+    assert "multiprocess_mode" not in histogram_def.kwargs
+
+
+def test_prom_metrics_declares_the_info_gauge_from_the_spec_keys():
+    """The API-server process holds no manager, but it does hold the spec, so
+    it declares the gauge at startup, before any payload."""
+    prom_metrics = _prom_metrics(info_keys=("cpu_num_chunks", "root_dir_name"))
+
+    gauge_def = prom_metrics._offloading_metric_defs[KV_OFFLOAD_CONFIG_INFO]
+    assert gauge_def.kwargs["name"] == KV_OFFLOAD_CONFIG_INFO
+    assert gauge_def.kwargs["labelnames"] == [
+        "model_name",
+        "engine",
+        "cpu_num_chunks",
+        "root_dir_name",
+    ]
+    # The frontend declares the metric and binds no label values, so an engine
+    # that never reports exposes no series.
+    assert gauge_def.children == []
+
+    prom_metrics.observe({INFO_KEY: [{"cpu_num_chunks": 512, "root_dir_name": "a"}]})
+
+    # Every value renders as a label value, and the metric itself is pinned
+    # to 1.
+    (gauge,) = gauge_def.children
+    assert gauge.labelvalues == ("model", "0", "512", "a")
+    assert gauge.set_values == [1]
+
+
+def test_prom_metrics_reads_the_info_payload_by_label_name():
+    """A manager orders config_info() as it likes, and msgpack keeps that
+    order, so the frontend must key on the name rather than on the position."""
+    prom_metrics = _prom_metrics(info_keys=("first", "second"))
+
+    prom_metrics.observe({INFO_KEY: [{"second": 2, "first": 1}]})
+
+    gauge_def = prom_metrics._offloading_metric_defs[KV_OFFLOAD_CONFIG_INFO]
+    (gauge,) = gauge_def.children
+    assert gauge.labelvalues == ("model", "0", "1", "2")
+
+
+def test_prom_metrics_reports_one_info_series_for_each_mapping():
+    """A manager reports one mapping for each series, and a label of its own
+    tells the series apart. Two mappings of one kind agree on every other value,
+    so without that label they collapse into one series."""
+    prom_metrics = _prom_metrics(info_keys=("source", "root_dir_name"))
+
+    prom_metrics.observe(
+        {
+            INFO_KEY: [
+                {"source": "1", "root_dir_name": "a"},
+                {"source": "2", "root_dir_name": "b"},
+            ]
+        }
+    )
+
+    gauge_def = prom_metrics._offloading_metric_defs[KV_OFFLOAD_CONFIG_INFO]
+    assert [child.labelvalues for child in gauge_def.children] == [
+        ("model", "0", "1", "a"),
+        ("model", "0", "2", "b"),
+    ]
+    assert [child.set_values for child in gauge_def.children] == [[1], [1]]
+
+
+def test_prom_metrics_declares_the_info_gauge_as_most_recent():
+    """The info gauge must merge across frontends by freshest write.
+
+    Offloading stats reach one frontend per step as complete per-engine
+    snapshots, so summing would report the number of participating API-server
+    processes instead of the 1 an info gauge is pinned to -- wrong only under
+    multiprocess deployment, and silently, since the facts ride the labels.
+    """
+    prom_metrics = _prom_metrics(info_keys=("cpu_num_chunks",))
+
+    gauge_def = prom_metrics._offloading_metric_defs[KV_OFFLOAD_CONFIG_INFO]
+    assert gauge_def.kwargs["multiprocess_mode"] == "mostrecent"
+
+
+def test_prom_metrics_reports_the_info_gauge_without_manager_labels():
+    """A spec that declares no fact still yields the metric, so its presence
+    alone answers whether offloading runs."""
+    prom_metrics = _prom_metrics()
+
+    prom_metrics.observe({INFO_KEY: [{}]})
+
+    gauge_def = prom_metrics._offloading_metric_defs[KV_OFFLOAD_CONFIG_INFO]
+    assert gauge_def.kwargs["labelnames"] == ["model_name", "engine"]
+    (gauge,) = gauge_def.children
+    assert gauge.labelvalues == ("model", "0")
+
+
+def test_prom_metrics_empties_a_declared_info_label_no_manager_fills():
+    """A name the spec declares and the manager skips must publish empty.
+
+    PromQL reads an empty label value as an absent label, so the series still
+    matches both shapes. This code runs on the engine output path of the API
+    server, where an exception ends the output handler, so it warns and goes
+    on rather than drop the whole series.
+    """
+    prom_metrics = _prom_metrics(info_keys=("filled", "skipped"))
+
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics.logger"
+    ) as mock_logger:
+        prom_metrics.observe({INFO_KEY: [{"filled": 512}]})
+
+    assert mock_logger.warning_once.call_count == 1
+    gauge_def = prom_metrics._offloading_metric_defs[KV_OFFLOAD_CONFIG_INFO]
+    (gauge,) = gauge_def.children
+    assert gauge.labelvalues == ("model", "0", "512", "")
+
+
+def test_prom_metrics_keeps_quiet_when_a_name_belongs_to_another_series():
+    """A name that one series owns reads empty on the other series by design.
+
+    The declaration holds the names of every series, so the frontend checks the
+    payload as a whole. A per-series check would read this normal shape as a
+    disagreement, and warn at every start of a server that reports several
+    series.
+    """
+    prom_metrics = _prom_metrics(info_keys=("source", "root_dir_name", "bucket"))
+
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics.logger"
+    ) as mock_logger:
         prom_metrics.observe(
             {
-                _StatsKey.TYPES: {"unknown:metric": _MetricType.COUNTER},
-                _StatsKey.DATA: {"unknown:metric": {(): 1}},
+                INFO_KEY: [
+                    {"source": "1", "root_dir_name": "kv_a"},
+                    {"source": "2", "bucket": "kv_bucket"},
+                ]
             }
         )
+
+    mock_logger.warning_once.assert_not_called()
+    gauge_def = prom_metrics._offloading_metric_defs[KV_OFFLOAD_CONFIG_INFO]
+    assert [child.labelvalues for child in gauge_def.children] == [
+        ("model", "0", "1", "kv_a", ""),
+        ("model", "0", "2", "", "kv_bucket"),
+    ]
+
+
+def test_prom_metrics_drops_an_info_label_the_spec_did_not_declare():
+    """A Prometheus metric binds its label names once, so a name that the spec
+    did not declare cannot join the gauge. It warns and publishes the rest."""
+    prom_metrics = _prom_metrics(info_keys=("declared",))
+
+    with patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics.logger"
+    ) as mock_logger:
+        prom_metrics.observe({INFO_KEY: [{"declared": 512, "undeclared": 1}]})
+
+    assert mock_logger.warning_once.call_count == 1
+    gauge_def = prom_metrics._offloading_metric_defs[KV_OFFLOAD_CONFIG_INFO]
+    assert gauge_def.kwargs["labelnames"] == ["model_name", "engine", "declared"]
+    (gauge,) = gauge_def.children
+    assert gauge.labelvalues == ("model", "0", "512")
+
+
+def test_prom_metrics_reports_the_info_of_every_engine():
+    """Every engine of one instance runs one offloading config, so they share
+    the gauge and differ by the engine label alone."""
+    prom_metrics = _prom_metrics(info_keys=("cpu_num_chunks",))
+
+    prom_metrics.observe({INFO_KEY: [{"cpu_num_chunks": 512}]}, engine_idx=0)
+    prom_metrics.observe({INFO_KEY: [{"cpu_num_chunks": 512}]}, engine_idx=1)
+
+    gauge_def = prom_metrics._offloading_metric_defs[KV_OFFLOAD_CONFIG_INFO]
+    assert [child.labelvalues for child in gauge_def.children] == [
+        ("model", "0", "512"),
+        ("model", "1", "512"),
+    ]
+
+
+def test_stats_hold_the_config_info_without_an_observation():
+    """An info-only payload must survive the scheduler gate, which drops an
+    empty payload, and must add no line to the interval log."""
+    stats = OffloadingConnectorStats()
+    assert stats.is_empty()
+
+    stats.set_info([{"cpu_num_chunks": 512}])
+
+    assert not stats.is_empty()
+    assert stats.reduce() == {}
+
+
+def test_aggregate_keeps_the_config_info_of_the_other_payload():
+    """The scheduler payload holds the info and merges into the worker payload
+    (v1/core/sched/scheduler.py), so a dropped info would hide the metric on
+    every step that also transfers, which is every step that matters."""
+    worker_stats = OffloadingConnectorStats()
+    worker_stats.increase_counter(LOAD_BYTES, 100)
+    scheduler_stats = OffloadingConnectorStats()
+    scheduler_stats.set_info([{"cpu_num_chunks": 512}])
+
+    worker_stats.aggregate(scheduler_stats)
+
+    assert worker_stats.data[INFO_KEY] == [{"cpu_num_chunks": "512"}]
+    assert worker_stats.data[StatsKey.DATA][LOAD_BYTES] == {(): 100}
+
+
+def test_aggregate_keeps_the_config_info_of_a_later_payload():
+    """The scheduler sends the info once, so a later payload must not clear
+    it."""
+    stats = OffloadingConnectorStats()
+    stats.set_info([{"cpu_num_chunks": 512}])
+    later_stats = OffloadingConnectorStats()
+    later_stats.increase_counter(LOAD_BYTES, 100)
+
+    stats.aggregate(later_stats)
+
+    assert stats.data[INFO_KEY] == [{"cpu_num_chunks": "512"}]
+
+
+def test_logging_writes_no_line_for_an_info_only_payload():
+    """An info-only payload reaches the logging path, and reduce() drops the info.
+
+    The info belongs to the Prometheus frontend only. Without the guard in
+    KVConnectorLogging.log(), such a payload writes "KV Transfer metrics: "
+    with an empty body.
+    """
+    stats = OffloadingConnectorStats()
+    stats.set_info([{"info_label": "local"}])
+    assert not stats.is_empty()
+    assert stats.reduce() == {}
+
+    kv_logging = KVConnectorLogging(None)
+    kv_logging.transfer_stats_accumulator = stats
+    log_fn = MagicMock()
+
+    kv_logging.log(log_fn=log_fn)
+
+    log_fn.assert_not_called()
+    assert kv_logging.transfer_stats_accumulator is None
+
+
+def test_scheduler_sends_the_config_info_once(request_runner):
+    """MockOffloadingSpec publishes no fact, so the payload holds one empty
+    mapping, which still yields the metric."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+    )
+
+    stats = runner.connector_scheduler.get_stats()
+
+    assert stats is not None
+    assert stats.data[INFO_KEY] == [{}]
+    stats = runner.connector_scheduler.get_stats()
+    assert stats is not None
+    assert stats.data.get(INFO_KEY) is None
+
+
+def test_scheduler_reports_ready_on_every_payload_without_async_init(
+    request_runner,
+):
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+    )
+
+    for _ in range(2):
+        stats = runner.connector_scheduler.get_stats()
+        assert stats is not None
+        assert stats.data[StatsKey.DATA][READY] == {(): 1}
+
+
+def test_scheduler_reports_ready_once_every_worker_is(request_runner):
+    """Under async_init the gauge reads 0 until every worker has reported
+    ready, and every payload carries it."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+        worker_count=2,
+        extra_config_overrides={"async_init": True},
+    )
+    scheduler = runner.connector_scheduler
+
+    def report_ready(rank: int) -> None:
+        scheduler.update_connector_output(
+            KVConnectorOutput(
+                kv_connector_worker_meta=OffloadingWorkerMetadata(ready_ranks={rank})
+            )
+        )
+
+    def ready() -> dict[tuple[str, ...], int | float]:
+        stats = scheduler.get_stats()
+        assert stats is not None
+        return stats.data[StatsKey.DATA][READY]
+
+    assert ready() == {(): 0}
+    report_ready(0)
+    assert ready() == {(): 0}
+    report_ready(1)
+    assert ready() == {(): 1}
+    assert ready() == {(): 1}

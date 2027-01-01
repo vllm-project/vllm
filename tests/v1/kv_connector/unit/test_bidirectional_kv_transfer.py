@@ -35,6 +35,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlConnector,
     NixlConnectorMetadata,
+    NixlPushConnector,
 )
 from vllm.forward_context import ForwardContext
 from vllm.v1.outputs import (
@@ -51,6 +52,7 @@ from .utils import (
     create_scheduler,
     create_vllm_config,
     make_kv_cache_config,
+    maybe_update_block_size,
 )
 
 pytestmark = pytest.mark.cpu_test
@@ -59,11 +61,37 @@ pytestmark = pytest.mark.cpu_test
 BIDIR_KV_EXTRA_CONFIG = {"bidirectional_kv_xfer": True, "kv_recompute_threshold": 0}
 
 
+@pytest.mark.parametrize("connector_cls", [NixlConnector, NixlPushConnector])
+@pytest.mark.parametrize("connector_role", list(KVConnectorRole))
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_pp_producer_rejects_bidirectional_reads(
+    default_vllm_config, dist_init, connector_cls, connector_role
+):
+    """A PP producer cannot become a receiver on the second turn either."""
+    block_size = maybe_update_block_size(16)
+    config = create_vllm_config(
+        kv_role="kv_producer",
+        kv_connector_extra_config=BIDIR_KV_EXTRA_CONFIG,
+        block_size=block_size,
+    )
+    config.parallel_config.pipeline_parallel_size = 2
+
+    with pytest.raises(NotImplementedError, match="NIXL connectors.*bidirectional"):
+        connector_cls(
+            config,
+            connector_role,
+            make_kv_cache_config(block_size=block_size),
+        )
+
+
 # Helpers
 
 
 def _make_p_node_turn2_request(
-    request_id, block_size, num_tokens, num_remote_blocks=3, remote_num_tokens=None
+    request_id, block_size, num_tokens, num_remote_blocks=2, remote_num_tokens=None
 ):
     """Create a P-node Turn 2 request with remote_block_ids from D."""
     request = create_request(
@@ -74,6 +102,7 @@ def _make_p_node_turn2_request(
     )
     if remote_num_tokens is None:
         remote_num_tokens = num_remote_blocks * block_size
+    assert request.kv_transfer_params is not None
     request.kv_transfer_params["remote_block_ids"] = [list(range(num_remote_blocks))]
     request.kv_transfer_params["remote_num_tokens"] = remote_num_tokens
     request.kv_transfer_params["remote_engine_id"] = "decode-engine"
@@ -87,8 +116,11 @@ def _make_connector_with_fake_worker(
     hand_shake_latency=0, cycles_before_done=0, do_handshake=True
 ):
     """Create a NixlConnector with FakeNixlConnectorWorker."""
-    vllm_config = create_vllm_config(kv_connector_extra_config=BIDIR_KV_EXTRA_CONFIG)
-    kv_cache_config = make_kv_cache_config(block_size=16, num_blocks=2)
+    block_size = maybe_update_block_size(32)
+    vllm_config = create_vllm_config(
+        kv_connector_extra_config=BIDIR_KV_EXTRA_CONFIG, block_size=block_size
+    )
+    kv_cache_config = make_kv_cache_config(block_size=block_size, num_blocks=2)
     connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
     connector.connector_worker = FakeNixlConnectorWorker(
         vllm_config,
@@ -98,7 +130,7 @@ def _make_connector_with_fake_worker(
     )
     worker = connector.connector_worker
     assert isinstance(worker.nixl_wrapper, FakeNixlWrapper)
-    worker.kv_cache_layout = "HND"
+    worker.kv_cache_layout = "LBHNC"
     if do_handshake:
         remote_agents, _ = worker._nixl_handshake(
             host="localhost",
@@ -254,6 +286,7 @@ def test_abort_p_side_non_length_capped():
     req = create_request(
         request_id=44, block_size=BS, num_tokens=int(BS * 2.5), do_remote_decode=True
     )
+    assert req.sampling_params is not None
     req.sampling_params.max_tokens = 100
     req.max_tokens = 100
     scheduler.add_request(req)
@@ -262,7 +295,9 @@ def test_abort_p_side_non_length_capped():
     mro = create_model_runner_output(reqs=[req])
     scheduler.update_from_output(so, mro)
     scheduler.finish_requests([req_id], RequestStatus.FINISHED_ABORTED)
+    assert isinstance(scheduler.connector, NixlConnector)
     conn = scheduler.connector.connector_scheduler
+    assert conn is not None
     assert req_id in conn._reqs_not_processed
     assert req_id not in scheduler.requests
     so = scheduler.schedule()
@@ -271,28 +306,19 @@ def test_abort_p_side_non_length_capped():
 
 
 def test_remote_blocks_exceed_prompt_tokens():
-    """D provides more remote tokens than P's prompt needs.
-    P caps external tokens to prompt length."""
+    """P skips the pull if the previous turn's KV extends past its prompt."""
     vllm_config = create_vllm_config(
         kv_connector_extra_config=BIDIR_KV_EXTRA_CONFIG,
     )
     scheduler = create_scheduler(vllm_config)
     BS = vllm_config.cache_config.block_size
-    NUM_TOKENS = int(BS * 2.5)
-    req = _make_p_node_turn2_request(
-        300, BS, NUM_TOKENS, num_remote_blocks=5, remote_num_tokens=5 * BS
-    )
+    NUM_TOKENS = BS * 3
+    req = _make_p_node_turn2_request(300, BS, NUM_TOKENS, num_remote_blocks=5)
     scheduler.add_request(req)
     req_id = req.request_id
     so = scheduler.schedule()
-    assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-    assert req.num_computed_tokens == NUM_TOKENS
-    scheduler.update_from_output(so, EMPTY_MODEL_RUNNER_OUTPUT)
-    so = scheduler.schedule()
-    mro = copy.deepcopy(EMPTY_MODEL_RUNNER_OUTPUT)
-    mro.kv_connector_output = KVConnectorOutput(finished_recving={req_id})
-    scheduler.update_from_output(so, mro)
-    so = scheduler.schedule()
+    assert req.status == RequestStatus.RUNNING
+    assert so.num_scheduled_tokens[req_id] == NUM_TOKENS
     mro = create_model_runner_output(reqs=[req])
     scheduler.update_from_output(so, mro)
     assert req.status == RequestStatus.FINISHED_LENGTH_CAPPED
@@ -305,10 +331,9 @@ def test_remote_blocks_exceed_prompt_tokens():
     assert_scheduler_empty(scheduler)
 
 
-def test_p_node_pulls_partial_last_block_from_d():
-    """D sends remote_block_ids with partially filled last block.
-    remote_num_tokens < len(remote_block_ids) * block_size.
-    P pulls only remote_num_tokens worth of external tokens."""
+@pytest.mark.parametrize("prompt_blocks", [2.5, 3.5], ids=["full_hit", "partial_hit"])
+def test_p_node_pulls_partial_last_block_from_d(prompt_blocks):
+    """Full attention can reuse even an exact hit ending inside a block."""
     vllm_config = create_vllm_config(
         kv_connector_extra_config=BIDIR_KV_EXTRA_CONFIG,
     )
@@ -317,7 +342,7 @@ def test_p_node_pulls_partial_last_block_from_d():
     num_remote_blocks = 3
     remote_num_tokens = int(BS * 2.5)
     assert remote_num_tokens < num_remote_blocks * BS
-    NUM_TOKENS = int(BS * 3.5)
+    NUM_TOKENS = int(BS * prompt_blocks)
     req = _make_p_node_turn2_request(
         400,
         BS,
@@ -409,7 +434,9 @@ def test_build_connector_meta_clears_reqs_need_recv():
     BS = vllm_config.cache_config.block_size
     req = _make_p_node_turn2_request(2, BS, int(BS * 2.5))
     scheduler.add_request(req)
+    assert isinstance(scheduler.connector, NixlConnector)
     conn = scheduler.connector.connector_scheduler
+    assert conn is not None
     scheduler.schedule()
     assert len(conn._reqs_need_recv) == 0
 
@@ -552,7 +579,9 @@ def test_d_node_request_finished_delays_block_free():
         so, create_model_runner_output(reqs=[req], use_eos=True)
     )
     assert req_id in scheduler.requests
+    assert isinstance(scheduler.connector, NixlConnector)
     conn = scheduler.connector.connector_scheduler
+    assert conn is not None
     assert req_id in conn._reqs_need_send
 
 
@@ -577,6 +606,7 @@ def test_d_node_request_finished_remote_num_tokens():
         so, create_model_runner_output(reqs=[req], use_eos=True)
     )
     kv = eco[0].outputs[0].kv_transfer_params
+    assert kv is not None
     assert kv["remote_num_tokens"] > 0
     assert sum(len(g) for g in kv["remote_block_ids"]) > 0
 
@@ -603,6 +633,7 @@ def test_d_node_partial_last_block_remote_num_tokens():
         so, create_model_runner_output(reqs=[req], use_eos=True)
     )
     kv = eco[0].outputs[0].kv_transfer_params
+    assert kv is not None
     total_blocks = sum(len(g) for g in kv["remote_block_ids"])
     assert total_blocks == 3
     assert kv["remote_num_tokens"] < total_blocks * BS
@@ -626,7 +657,9 @@ def test_no_double_read_blocks_after_reschedule():
     req = _make_p_node_turn2_request(500, BS, int(BS * 2.5))
     scheduler.add_request(req)
     req_id = req.request_id
+    assert isinstance(scheduler.connector, NixlConnector)
     conn = scheduler.connector.connector_scheduler
+    assert conn is not None
 
     # First schedule: request enters WAITING_FOR_REMOTE_KVS,
     # _reqs_need_recv populated then cleared by build_connector_meta.
@@ -721,7 +754,7 @@ def test_kv_recompute_threshold_skips_small_transfer():
     req = _make_p_node_turn2_request(
         502,
         BS,
-        int(BS * 2.5),
+        int(BS * 3.5),
         num_remote_blocks=3,
         remote_num_tokens=3 * BS,
     )
@@ -802,6 +835,7 @@ def test_cache_miss_first_turn_no_remote_pull():
         do_remote_decode=True,
     )
     # No remote_block_ids set — this is a cache MISS
+    assert req.kv_transfer_params is not None
     assert req.kv_transfer_params.get("remote_block_ids") is None
     scheduler.add_request(req)
     so = scheduler.schedule()
@@ -878,7 +912,9 @@ def test_remote_blocks_processed_flag_persists():
     req = _make_p_node_turn2_request(506, BS, int(BS * 2.5))
     scheduler.add_request(req)
     req_id = req.request_id
+    assert isinstance(scheduler.connector, NixlConnector)
     conn = scheduler.connector.connector_scheduler
+    assert conn is not None
 
     # First schedule → WAITING_FOR_REMOTE_KVS
     so = scheduler.schedule()
@@ -964,9 +1000,13 @@ def test_turn2_deadline_gate(dist_init, offset, expiry_delta, expect_declined):
         kv_transfer_params=params,
     )
     _do_load_kv(connector, meta)
-    assert worker.xfer_stats.data["num_kv_expired_reqs"] == (
+    assert worker.xfer_stats.data["num_declined_expired_reads"] == (
         [1] if expect_declined else []
     )
+    # A declined read is neither a transport failure nor a P-side expiry.
+    assert worker.xfer_stats.data["num_kv_expired_reqs"] == []
+    assert worker.xfer_stats.data["num_failed_transfers"] == []
+    assert worker.xfer_stats.data["num_failed_handshakes"] == []
     _, done_recving = connector.get_finished(finished_req_ids=set())
     assert "req" in done_recving
 
@@ -1000,7 +1040,7 @@ def test_turn2_full_prefix_hit_with_expired_deadline_skips_gate(dist_init):
     )
     # Must not raise, and the gate must not fire for a no-read prefix hit.
     _do_load_kv(connector, meta)
-    assert worker.xfer_stats.data["num_kv_expired_reqs"] == []
+    assert worker.xfer_stats.data["num_declined_expired_reads"] == []
     assert worker.xfer_stats.data["num_failed_transfers"] == []
 
 
@@ -1023,9 +1063,12 @@ def test_d_node_request_finished_exports_blocks_expiry_time():
         so, create_model_runner_output(reqs=[req], use_eos=True)
     )
     kv = eco[0].outputs[0].kv_transfer_params
+    assert kv is not None
     assert kv["do_remote_decode"] is True
     assert isinstance(kv["remote_blocks_expiry_time"], float)
     assert kv["remote_blocks_expiry_time"] > time.perf_counter()
+    # Fixed TTL on D: heartbeats do not renew it, so no extension is exported.
+    assert kv["remote_lease_extension"] is None
 
 
 def test_handshake_listener_appends_perf_counter_frame():
@@ -1057,8 +1100,8 @@ def test_handshake_listener_appends_perf_counter_frame():
     try:
         assert ready_event.wait(timeout=5)
         path = make_zmq_path("tcp", host, port)
-        with zmq_ctx(zmq.REQ, path) as sock:  # type: ignore[attr-defined]
-            sock.setsockopt(zmq.RCVTIMEO, 5000)  # type: ignore[attr-defined]
+        with zmq_ctx(zmq.REQ, path) as sock:
+            sock.setsockopt(zmq.RCVTIMEO, 5000)
             t0 = time.perf_counter()
             sock.send(msgspec.msgpack.encode((GET_META_MSG, 0, 0)))
             parts = sock.recv_multipart()

@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 import torch
 
+from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.unit.utils import (
     EOS_TOKEN_ID,
+    as_single_stage,
     create_model_runner_output,
     create_vllm_config,
 )
@@ -17,6 +20,7 @@ from vllm import SamplingParams
 from vllm.config import (
     KVEventsConfig,
     KVTransferConfig,
+    VllmConfig,
     set_current_vllm_config,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
@@ -36,14 +40,27 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    MambaManager,
+    SingleTypeKVCacheManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
+    KVCacheLayerConfig,
+    KVCacheSpec,
     KVCacheTensor,
+    MambaSpec,
+    ManagerConfig,
 )
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
+    CommittedHits,
+    DevicePointers,
     GPULoadStoreSpec,
     LoadStoreSpec,
     LookupResult,
@@ -53,19 +70,94 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     PrepareStoreOutput,
     RequestOffloadingContext,
+    StepEndContext,
+    StepResult,
+    StoreTrigger,
     TransferResult,
     make_offload_key,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.cpu.shared_offload_region import (
+    REGION_SEGMENTS,
+    SharedOffloadRegion,
+)
+from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.worker.utils import allocate_kv_cache
+
+
+def make_kv_cache_group_from_specs(
+    specs: dict[str, KVCacheSpec],
+    manager_cls: type[SingleTypeKVCacheManager] | None = None,
+    manager_config: ManagerConfig | None = None,
+    **kwargs,
+) -> KVCacheGroup:
+    """Group of the given per-layer specs under one manager, defaulting to
+    full attention (or Mamba, for `MambaSpec` layers)."""
+    if manager_cls is None:
+        first = next(iter(specs.values()))
+        manager_cls = (
+            MambaManager if isinstance(first, MambaSpec) else FullAttentionManager
+        )
+    config = manager_config or manager_cls.config()
+    return KVCacheGroup.from_layers(
+        {name: KVCacheLayerConfig(config, spec) for name, spec in specs.items()},
+        **kwargs,
+    )
+
+
+def make_kv_cache_group(
+    layer_names: list[str],
+    layer: KVCacheSpec | KVCacheLayerConfig,
+    manager_cls: type[SingleTypeKVCacheManager] | None = None,
+    manager_config: ManagerConfig | None = None,
+    **kwargs,
+) -> KVCacheGroup:
+    """Group of layers sharing one spec (or layer config)."""
+    if isinstance(layer, KVCacheLayerConfig):
+        assert manager_cls is None and manager_config is None
+        return KVCacheGroup.from_layers(dict.fromkeys(layer_names, layer), **kwargs)
+    return make_kv_cache_group_from_specs(
+        dict.fromkeys(layer_names, layer), manager_cls, manager_config, **kwargs
+    )
+
+
+def sliding_window_layer(
+    *, sliding_window: int, extra_retained_tokens: int = 0, **spec_kwargs
+) -> KVCacheLayerConfig:
+    """Sliding-window attention layer with a `AttentionSpec` layout."""
+    return SlidingWindowManager.layer_config(
+        AttentionSpec(**spec_kwargs),
+        sliding_window=sliding_window,
+        extra_retained_tokens=extra_retained_tokens,
+    )
+
+
+def mamba_layer(
+    *,
+    spec_cls: Callable[..., MambaSpec] = MambaSpec,
+    enable_prefix_caching: bool = False,
+    num_speculative_blocks: int = 0,
+    **spec_kwargs,
+) -> KVCacheLayerConfig:
+    return MambaManager.layer_config(
+        spec_cls(**spec_kwargs),
+        enable_prefix_caching=enable_prefix_caching,
+        num_speculative_blocks=num_speculative_blocks,
+    )
+
+
+def circular_buffer_layer(**spec_kwargs) -> KVCacheLayerConfig:
+    """Per-request ring (scratch) layer with a `AttentionSpec` layout."""
+    return CircularBufferManager.layer_config(AttentionSpec(**spec_kwargs))
 
 
 def to_key(int_hash: int) -> OffloadKey:
     return make_offload_key(str(int_hash).encode(), 0)
 
 
-def to_keys(int_hashes: list[int]) -> list[OffloadKey]:
+def to_keys(int_hashes: Iterable[int]) -> list[OffloadKey]:
     return [to_key(i) for i in int_hashes]
 
 
@@ -73,15 +165,22 @@ class MockLoadStoreSpec(LoadStoreSpec):
     def __init__(self, offload_keys: Iterable[OffloadKey]):
         self.offload_keys: list[OffloadKey] = list(offload_keys)
 
+    def select_chunks(self, indices: Sequence[int]) -> "MockLoadStoreSpec":
+        return MockLoadStoreSpec([self.offload_keys[i] for i in indices])
+
     def __repr__(self) -> str:
         return repr(self.offload_keys)
 
 
 class MockOffloadingWorker(OffloadingWorker):
-    def __init__(self):
+    def __init__(self, gpu_spec_map: dict[int, "GPULoadStoreSpec"]):
+        self._gpu_spec_map = gpu_spec_map
         self.transfer_specs: dict[int, tuple[LoadStoreSpec, LoadStoreSpec]] = {}
         self.completed_transfers: list[TransferResult] = []
         self.waiting_jobs: set[int] = set()
+        # When set, loads submitted from now on complete as failed.
+        self.fail_loads = False
+        self._failing_jobs: set[int] = set()
         self.completed_jobs: list[int] = []
         self.flushed_jobs: set[int] = set()
 
@@ -91,17 +190,25 @@ class MockOffloadingWorker(OffloadingWorker):
         return finished
 
     def submit_store(
-        self, job_id: int, src_spec: LoadStoreSpec, dst_spec: LoadStoreSpec
-    ) -> bool:  # type: ignore[override]
-        self.transfer_specs[job_id] = (src_spec, dst_spec)
+        self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
+    ) -> bool:
+        gpu_spec = self._gpu_spec_map.pop(id(device_ptrs))
+        self.transfer_specs[job_id] = (gpu_spec, dst_spec)
         self.waiting_jobs.add(job_id)
         return True
 
     def submit_load(
-        self, job_id: int, src_spec: LoadStoreSpec, dst_spec: LoadStoreSpec
-    ) -> bool:  # type: ignore[override]
-        self.transfer_specs[job_id] = (src_spec, dst_spec)
+        self,
+        job_id: int,
+        src_spec: LoadStoreSpec,
+        device_ptrs: DevicePointers,
+        expedited: bool = False,
+    ) -> bool:
+        gpu_spec = self._gpu_spec_map.pop(id(device_ptrs))
+        self.transfer_specs[job_id] = (src_spec, gpu_spec)
         self.waiting_jobs.add(job_id)
+        if self.fail_loads:
+            self._failing_jobs.add(job_id)
         return True
 
     def complete_jobs(self, job_ids: set[int]) -> None:
@@ -111,7 +218,7 @@ class MockOffloadingWorker(OffloadingWorker):
                 self.completed_jobs.append(job_id)
                 result = TransferResult(
                     job_id=job_id,
-                    success=True,
+                    success=job_id not in self._failing_jobs,
                     transfer_size=None,
                     transfer_time=None,
                 )
@@ -121,19 +228,71 @@ class MockOffloadingWorker(OffloadingWorker):
         self.flushed_jobs |= job_ids
         self.complete_jobs(job_ids)
 
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        self.flushed_jobs |= job_ids
+        self.complete_jobs(job_ids)
+
+
+def record_transfers(manager: MagicMock, context: StepEndContext) -> StepResult:
+    """Record each completed transfer as a complete_load() or complete_store()
+    call on the mocked manager, so tests can assert on single jobs."""
+    for transfer in context.transfers:
+        if transfer.trigger is None:
+            manager.complete_load(transfer.keys, transfer.req_context)
+        else:
+            manager.complete_store(
+                transfer.keys,
+                transfer.positions,
+                transfer.req_context,
+                trigger=transfer.trigger,
+                success=transfer.success,
+            )
+    return StepResult()
+
 
 class MockOffloadingSpec(OffloadingSpec):
+    STORE_TRIGGERS_ALLOWED = (
+        StoreTrigger.ON_COMPUTE,
+        StoreTrigger.ON_PREEMPTION,
+    )
+    extra_config_keys = OffloadingSpec.extra_config_keys | {"async_init"}
+
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
+        self.async_init = bool(self.extra_config.get("async_init", False))
 
         self.manager = MagicMock(spec=OffloadingManager)
-        self.manager.prepare_load = lambda keys, req_context: MockLoadStoreSpec(keys)
-        self.manager.lookup.return_value = LookupResult.MISS
-        self.manager.get_stats.return_value = None
+        self.manager.prepare_load = lambda keys, positions, req_context: (
+            MockLoadStoreSpec(keys)
+        )
+        self.manager.lookup.side_effect = lambda keys, req_context, **_: (
+            [LookupResult.MISS] * len(keys)
+        )
+        self.manager.commit_hits.return_value = CommittedHits({}, readable=True)
+        self.manager.prepare_store.return_value.keys_to_retry = []
+        self.manager.on_schedule_end.return_value = False
+        self.manager.complete_load = MagicMock()
+        self.manager.complete_store = MagicMock()
+        self.manager.on_step_end.side_effect = partial(record_transfers, self.manager)
+        self.manager.config_info.return_value = [{}]
         self.manager.on_new_request.return_value = RequestOffloadingContext()
-        self.handler = MockOffloadingWorker()
 
-    def get_manager(self) -> OffloadingManager:
+        self._gpu_spec_map: dict[int, GPULoadStoreSpec] = {}
+        self.handler = MockOffloadingWorker(self._gpu_spec_map)
+
+        import vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker as _cm
+        from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers as _orig
+
+        def _tracking_resolve(
+            device_spec: GPULoadStoreSpec, kv_caches: CanonicalKVCaches
+        ) -> DevicePointers:
+            result = _orig(device_spec, kv_caches)
+            self._gpu_spec_map[id(result)] = device_spec
+            return result
+
+        _cm.resolve_device_pointers = _tracking_resolve
+
+    def get_manager(self, offloading_parent) -> OffloadingManager:
         return self.manager
 
     def get_worker(self, _: CanonicalKVCaches) -> OffloadingWorker:
@@ -158,13 +317,13 @@ class MockOffloadingSpec(OffloadingSpec):
         return specs
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class GPUBlock:
     group_idx: int
     request_block_offset: int
 
 
-@dataclass
+@dataclass(slots=True)
 class TransferSummary:
     gpu_blocks: list[GPUBlock]
     offload_addresses: list[Any]
@@ -177,13 +336,16 @@ class RequestRunner:
         num_gpu_blocks: int,
         blocks_per_chunk: int = 1,
         async_scheduling: bool = True,
-        kv_cache_groups: list[KVCacheGroupSpec] | None = None,
+        kv_cache_groups: list[KVCacheGroup] | None = None,
         extra_config_overrides: dict[str, Any] | None = None,
+        worker_count: int = 1,
+        retention_interval: int | None = None,
+        speculative_config: Any | None = None,
+        enable_prefix_caching: bool = True,
     ):
-        assert blocks_per_chunk == 1 or kv_cache_groups is None, (
-            "blocks_per_chunk > 1 requires all groups to have the same "
-            "block size, so kv_cache_groups must be None (use default group)"
-        )
+        assert blocks_per_chunk == 1 or all(
+            group.block_size == block_size for group in kv_cache_groups or ()
+        ), "blocks_per_chunk > 1 requires every group to use block_size"
 
         self.blocks_per_chunk: int = blocks_per_chunk
         self.block_size: int = block_size
@@ -198,6 +360,11 @@ class RequestRunner:
             disable_hybrid_kv_cache_manager=False,
         )
         vllm_config.scheduler_config.async_scheduling = async_scheduling
+        vllm_config.parallel_config.world_size = worker_count
+        vllm_config.cache_config.prefix_cache_retention_interval = retention_interval
+        vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
+        if speculative_config is not None:
+            vllm_config.speculative_config = speculative_config
 
         extra_config: dict[str, Any] = {
             "spec_name": "MockOffloadingSpec",
@@ -211,12 +378,20 @@ class RequestRunner:
         if blocks_per_chunk > 1:
             extra_config["block_size"] = block_size * blocks_per_chunk
         if extra_config_overrides:
+            if (
+                extra_config_overrides.get("store_trigger") == "on_preemption"
+                and "offload_prompt_only" not in extra_config_overrides
+            ):
+                extra_config.pop("offload_prompt_only", None)
             extra_config.update(extra_config_overrides)
 
         vllm_config.kv_transfer_config = KVTransferConfig(
             kv_connector="OffloadingConnector",
             kv_role="kv_both",
             kv_connector_extra_config=extra_config,
+        )
+        vllm_config.num_hash_lookahead_tokens = (
+            vllm_config._resolve_num_hash_lookahead_tokens()
         )
         vllm_config.kv_events_config = KVEventsConfig(
             # Enable so the offloading events tracker is active, but use the
@@ -228,9 +403,9 @@ class RequestRunner:
 
         if kv_cache_groups is None:
             kv_cache_groups = [
-                KVCacheGroupSpec(
+                make_kv_cache_group(
                     ["layer"],
-                    FullAttentionSpec(
+                    AttentionSpec(
                         block_size=block_size,
                         num_kv_heads=1,
                         head_size=1,
@@ -239,19 +414,25 @@ class RequestRunner:
                 )
             ]
 
+        # Groups overlay one allocation, sized by the largest group.
+        block_stride = max(group.page_size_bytes for group in kv_cache_groups)
         kv_cache_tensors = [
             KVCacheTensor(
-                size=group.kv_cache_spec.page_size_bytes * num_gpu_blocks,
-                shared_by=[layer_name],
+                size=block_stride * num_gpu_blocks,
+                layers=list(group.layer_names),
+                layer_stride=uniform_spec(group).page_size_bytes * num_gpu_blocks,
+                block_stride=uniform_spec(group).page_size_bytes,
             )
             for group in kv_cache_groups
-            for layer_name in group.layer_names
         ]
 
-        kv_cache_config = KVCacheConfig(
-            num_blocks=num_gpu_blocks,
-            kv_cache_tensors=kv_cache_tensors,
-            kv_cache_groups=kv_cache_groups,
+        kv_cache_config = as_single_stage(
+            KVCacheConfig(
+                num_blocks=num_gpu_blocks,
+                kv_cache_tensors=kv_cache_tensors,
+                kv_cache_groups=kv_cache_groups,
+                prefix_cache_retention_interval=retention_interval,
+            )
         )
         vllm_config.cache_config.num_gpu_blocks = num_gpu_blocks
         self.num_kv_groups = len(kv_cache_config.kv_cache_groups)
@@ -264,7 +445,7 @@ class RequestRunner:
         self.scheduler = scheduler_cls(
             vllm_config=vllm_config,
             kv_cache_config=kv_cache_config,
-            log_stats=True,
+            collect_stats=True,
             structured_output_manager=StructuredOutputManager(vllm_config),
             block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
@@ -275,21 +456,11 @@ class RequestRunner:
         )
 
         # register worker kv_caches to enable OffloadingWorker creations
-        # set_current_vllm_config is needed for get_kv_cache_layout() to work
-        kv_caches: dict[str, torch.Tensor] = {}
-        for group in kv_cache_groups:
-            spec = group.kv_cache_spec
-            for layer_name in group.layer_names:
-                # Shape follows FlashAttention layout:
-                # Shape: (num_blocks, 2, block_size, num_kv_heads, head_size)
-                kv_caches[layer_name] = torch.empty(
-                    num_gpu_blocks,
-                    2,
-                    spec.block_size,
-                    spec.num_kv_heads,
-                    spec.head_size,
-                    dtype=spec.dtype,
-                )
+        kv_caches = allocate_kv_cache(
+            kv_cache_config,
+            torch.device("cpu"),
+            vllm_config.cache_config.get_resolved_kv_cache_layout(),
+        )
 
         with set_current_vllm_config(vllm_config):
             self.worker_connector.register_kv_caches(kv_caches)
@@ -301,9 +472,10 @@ class RequestRunner:
         self.scheduler_connector: OffloadingConnector = scheduler_connector
 
         # extract mocked OffloadingManager of scheduler connector
-        self.connector_scheduler = scheduler_connector.connector_scheduler
-        assert self.connector_scheduler is not None
-        manager = self.connector_scheduler.manager
+        connector_scheduler = scheduler_connector.connector_scheduler
+        assert connector_scheduler is not None
+        self.connector_scheduler = connector_scheduler
+        manager = connector_scheduler.manager
         assert isinstance(manager, MagicMock)
         self.manager: MagicMock = manager
 
@@ -313,7 +485,7 @@ class RequestRunner:
             self.connector_scheduler.config.kv_group_configs,
             kv_cache_config.kv_cache_groups,
         ):
-            tokens_per_block = kv_cache_group.kv_cache_spec.block_size
+            tokens_per_block = kv_cache_group.block_size
             assert group_config.tokens_per_block == tokens_per_block
             assert group_config.tokens_per_chunk == tokens_per_block * blocks_per_chunk
 
@@ -336,7 +508,10 @@ class RequestRunner:
         self.gpu_blocks: dict[int, GPUBlock] = {}
 
         init_none_hash(sha256)
-        self._block_hasher = get_request_block_hasher(block_size, sha256)
+        # Mirror EngineCore's choice of hash protocol.
+        self._block_hasher = get_request_block_hasher(
+            block_size, sha256, self.scheduler.num_hash_lookahead_tokens
+        )
 
         self._dummy_ctx: ForwardContext = ForwardContext(
             no_compile_layers={},
@@ -355,8 +530,12 @@ class RequestRunner:
         token_ids: list[int],
         kv_transfer_params: dict | None = None,
         skip_reading_prefix_cache: bool = False,
+        req_id: str | None = None,
+        resumable: bool = False,
     ):
-        self.req_id += 1
+        if req_id is None:
+            self.req_id += 1
+            req_id = str(self.req_id)
 
         sampling_params = SamplingParams(
             max_tokens=1000,
@@ -365,11 +544,12 @@ class RequestRunner:
         sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
 
         req = Request(
-            request_id=str(self.req_id),
+            request_id=req_id,
             prompt_token_ids=token_ids,
             sampling_params=sampling_params,
             pooling_params=None,
             block_hasher=self._block_hasher,
+            resumable=resumable,
         )
         if kv_transfer_params is not None:
             req.kv_transfer_params = kv_transfer_params
@@ -384,6 +564,7 @@ class RequestRunner:
                     self.flushed_gpu_blocks.add(self.gpu_blocks[block_id.item()])
             else:
                 # load flush
+                assert isinstance(dst_spec, GPULoadStoreSpec)
                 for block_id in dst_spec.block_ids:
                     self.flushed_gpu_blocks.add(self.gpu_blocks[block_id.item()])
 
@@ -396,6 +577,7 @@ class RequestRunner:
                 offload_spec = dst_spec
             else:
                 store = False
+                assert isinstance(dst_spec, GPULoadStoreSpec)
                 gpu_spec = dst_spec
                 offload_spec = src_spec
 
@@ -450,12 +632,11 @@ class RequestRunner:
                 self.completed_loads.append(transfer_summary)
 
     def _update_gpu_blocks(self):
-        for group_idx, manager in enumerate(
-            self.scheduler.kv_cache_manager.coordinator.single_type_managers
-        ):
-            for blocks in manager.req_to_blocks.values():
-                for block_idx, block in enumerate(blocks):
-                    self.gpu_blocks[block.block_id] = GPUBlock(group_idx, block_idx)
+        manager = self.scheduler.kv_cache_manager
+        for request_id in self.scheduler.requests:
+            for group_idx, ids in enumerate(manager.get_block_ids(request_id)):
+                for block_idx, block_id in enumerate(ids):
+                    self.gpu_blocks[block_id] = GPUBlock(group_idx, block_idx)
 
     def _run(
         self,
@@ -463,8 +644,7 @@ class RequestRunner:
         complete_transfers: bool,
         post_step_fn: Callable[[], None] | None = None,
     ):
-        """
-        Runs multiple engine (scheduler + worker) steps.
+        """Runs multiple engine (scheduler + worker) steps.
         Assumes a single request is running.
 
         Args:
@@ -472,18 +652,25 @@ class RequestRunner:
             complete_transfers: complete transfers immediately
             post_step_fn: optional callback invoked after each step's
                 update_from_output(), before the next schedule().
-        """
 
+        """
         tokens_iter = iter(decoded_tokens)
         token_id = next(tokens_iter, None)
         prev_scheduler_output = None
         prev_model_runner_output = None
+        empty_steps = 0
         while True:
             # Strict-always-False frees the request immediately on EOS, but
             # the worker may still have a deferred store queued. In production
             # the next request's step drains it; in single-request tests we
-            # must keep stepping until the scheduler sees no in-flight jobs.
-            if not self.scheduler.requests and not self.connector_scheduler._jobs:
+            # must keep stepping until build_connector_meta has seen the
+            # finished requests and the connector has no pending push work.
+            idle = not self.scheduler.requests
+            if (
+                idle
+                and not self.scheduler.finished_req_ids
+                and not self.connector_scheduler.has_pending_push_work()
+            ):
                 break
 
             scheduler_output = self.scheduler.schedule()
@@ -492,6 +679,11 @@ class RequestRunner:
             kv_connector_metadata = scheduler_output.kv_connector_metadata
             assert kv_connector_metadata is not None
             assert isinstance(kv_connector_metadata, OffloadingConnectorMetadata)
+            if idle and not kv_connector_metadata.store_jobs:
+                empty_steps += 1
+                assert empty_steps <= 100, "Offloading connector did not go idle"
+            else:
+                empty_steps = 0
 
             self.worker_connector.handle_preemptions(kv_connector_metadata)
 
@@ -501,7 +693,8 @@ class RequestRunner:
             if complete_transfers:
                 self.offloading_spec.complete_transfers()
 
-            finished_sending, finished_recving = self.worker_connector.get_finished(
+            self.worker_connector.wait_for_save()
+            transfer_results = self.worker_connector.get_transfer_results(
                 scheduler_output.finished_req_ids
             )
             worker_meta = (
@@ -513,10 +706,12 @@ class RequestRunner:
 
             model_runner_output = create_model_runner_output(
                 reqs=self.scheduler.running,
-                finished_sending=finished_sending,
-                finished_recving=finished_recving,
+                finished_sending=transfer_results.finished_sending,
+                finished_recving=transfer_results.finished_recving,
+                invalid_block_ids=self.worker_connector.get_block_ids_with_load_errors(),
                 token_id=token_id or 0,
                 kv_connector_worker_meta=worker_meta,
+                failed_recving=transfer_results.failed_recving,
             )
 
             prev_token_id = token_id
@@ -526,6 +721,7 @@ class RequestRunner:
             if self.async_scheduling:
                 # in async scheduling we update the output of the previous step
                 if prev_model_runner_output is not None:
+                    assert prev_scheduler_output is not None
                     engine_outputs = self.scheduler.update_from_output(
                         prev_scheduler_output, prev_model_runner_output
                     )
@@ -544,19 +740,33 @@ class RequestRunner:
             if (
                 prev_token_id == EOS_TOKEN_ID
                 and prev_token_id != token_id
-                and (self.scheduler.requests or self.connector_scheduler._jobs)
+                and (
+                    self.scheduler.requests
+                    or self.connector_scheduler._job_statuses
+                    or self.scheduler.finished_req_ids
+                )
             ):
                 # continue for one more step to allow offloading to kick off
                 continue
 
             if token_id is None:
                 if self.async_scheduling:
-                    # sample last token
+                    # Flush the previous step's output.
+                    assert prev_scheduler_output is not None
+                    assert prev_model_runner_output is not None
                     engine_outputs = self.scheduler.update_from_output(
                         prev_scheduler_output, prev_model_runner_output
                     )
                     self._record_kv_connector_stats(engine_outputs)
-                break
+                    prev_model_runner_output = None
+                if self.scheduler.requests:
+                    # Request still running, just exhausted decoded_tokens.
+                    break
+                if not self.scheduler.finished_req_ids and (
+                    not complete_transfers
+                    or not self.connector_scheduler.has_pending_push_work()
+                ):
+                    break
 
         self._parse_transfers()
 
@@ -589,8 +799,7 @@ class RequestRunner:
         expected_flushed: tuple[int | tuple[int, int], ...] = (),
         post_step_fn: Callable[[], None] | None = None,
     ):
-        """
-        Runs multiple engine (scheduler + worker) steps.
+        """Runs multiple engine (scheduler + worker) steps.
         Assumes a single request is running.
 
         Args:
@@ -606,8 +815,8 @@ class RequestRunner:
             A GPU block is either a (group_idx: int, request_block_offset: int)
             or just request_block_offset: int.
             The latter case is a convenience for representing all groups.
-        """
 
+        """
         expected_stored_gpu_blocks = self._to_gpu_blocks(expected_stored)
         expected_loaded_gpu_blocks = self._to_gpu_blocks(expected_loaded)
         expected_flushed_gpu_blocks = self._to_gpu_blocks(expected_flushed)
@@ -652,6 +861,10 @@ def request_runner():
         blocks_per_chunk=1,
         kv_cache_groups=None,
         extra_config_overrides=None,
+        worker_count=1,
+        retention_interval=None,
+        speculative_config=None,
+        enable_prefix_caching=True,
     ):
         runner = RequestRunner(
             block_size=block_size,
@@ -660,11 +873,59 @@ def request_runner():
             async_scheduling=async_scheduling,
             kv_cache_groups=kv_cache_groups,
             extra_config_overrides=extra_config_overrides,
+            worker_count=worker_count,
+            retention_interval=retention_interval,
+            speculative_config=speculative_config,
+            enable_prefix_caching=enable_prefix_caching,
         )
         runners.append(runner)
         return runner
 
     yield runner_factory  # pass factory to the test
+
+
+def create_worker_offload_region(
+    vllm_config: VllmConfig,
+    kv_cache_config: KVCacheConfig,
+) -> SharedOffloadRegion:
+    """Map the shared file a join-only tiering scheduler opens.
+
+    The scheduler refuses to create that file. A test that builds no worker
+    maps it first. `unlink_owner` stays false: the scheduler joins the file
+    and unlinks it.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+        build_offloading_config,
+    )
+
+    spec = TieringOffloadingSpec(
+        build_offloading_config(vllm_config, as_single_stage(kv_cache_config))
+    )
+    assert spec._scheduler_maps_region
+    # Rank 0 is this process's only worker. No barrier: nothing else joins.
+    return SharedOffloadRegion(
+        engine_id=spec.config.engine_id,
+        num_chunks=spec.num_chunks,
+        rank=0,
+        kv_bytes_per_chunk=spec.kv_bytes_per_chunk,
+        cpu_page_size=spec.cpu_page_size_per_worker,
+        unlink_owner=False,
+        num_segments=REGION_SEGMENTS,
+        populate=False,
+    )
+
+
+def release_worker_region_on_shutdown(scheduler, region: SharedOffloadRegion) -> None:
+    """Release `region` when `scheduler.shutdown` runs."""
+    close_scheduler = scheduler.shutdown
+
+    def shutdown() -> None:
+        try:
+            close_scheduler()
+        finally:
+            region.cleanup()
+
+    scheduler.shutdown = shutdown  # type: ignore[method-assign]
 
 
 def generate_store_output(keys: Iterable[OffloadKey]):
@@ -674,3 +935,18 @@ def generate_store_output(keys: Iterable[OffloadKey]):
         store_spec=MockLoadStoreSpec(keys),
         evicted_keys=[],
     )
+
+
+def store_missing(
+    held: Iterable[OffloadKey] = (),
+) -> Callable[..., PrepareStoreOutput]:
+    """A prepare_store side effect that stores each key once, as a manager that
+    keeps what it stored. `held` are the keys it starts with."""
+    held_keys = set(held)
+
+    def prepare_store(keys, positions, req_context, **_):
+        missing = [key for key in keys if key not in held_keys]
+        held_keys.update(missing)
+        return generate_store_output(missing)
+
+    return prepare_store

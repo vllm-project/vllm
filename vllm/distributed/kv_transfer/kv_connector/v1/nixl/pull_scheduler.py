@@ -9,6 +9,9 @@ from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (
     NixlBaseConnectorScheduler,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
+    kv_lease_extension,
+)
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
@@ -34,9 +37,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int, bool]:
-        """
-        For remote prefill, pull all prompt blocks from remote
-        asynchronously relative to engine execution.
+        """Load the remote prompt prefix asynchronously.
 
         Args:
             request (Request): the request object.
@@ -47,8 +48,8 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
               external KV cache beyond what is already computed.
             * true if the external KV cache tokens will be loaded
               asynchronously (between scheduler steps).
-        """
 
+        """
         params = request.kv_transfer_params
         logger.debug(
             "NIXLConnector get_num_new_matched_tokens: "
@@ -58,15 +59,10 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         )
 
         if params is not None and params.get("do_remote_prefill"):
-            # Remote prefill: get all prompt blocks from remote.
-            token_ids = request.prompt_token_ids or []
-            actual = self._get_remote_prefill_token_count(len(token_ids))
+            actual = self._prefill_stop(request)
             count = actual - num_computed_tokens
             if count > 0:
                 return count, True
-
-        if params is not None and params.get("do_remote_decode") and self._has_mamba:
-            self._truncate_mamba_request_for_prefill(request)
 
         if (
             params is not None
@@ -82,14 +78,18 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                 )
             )
         ):
-            # Decode node has kv blocks for part of prefill request, so, provide them
-            # as an external token count to scheduler.
-            # The tokens will be loaded if not already present
-            # in the prefill node local cache
             remote_num_tokens = params.get("remote_num_tokens") or 0
-            count = (
-                min(remote_num_tokens, request.num_prompt_tokens) - num_computed_tokens
-            )
+            # P may have shortened this turn's prompt in on_new_request.
+            prompt_len = request.num_prompt_tokens
+            # NIXL matches blocks from the end. Capping the previous turn's
+            # token count could load the wrong blocks.
+            if remote_num_tokens > prompt_len:
+                return 0, False
+            # A full hit makes P recompute the last token after allocation.
+            # Allow that only when the model needs no backoff.
+            if remote_num_tokens == prompt_len and self._prefill_backoff:
+                return 0, False
+            count = remote_num_tokens - num_computed_tokens
             if count > 0:
                 # Check kv_recompute_threshold: skip pull if
                 # remote tokens are below the threshold.
@@ -155,15 +155,23 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                         if num_external_tokens > 0
                         else ()
                     )
-                    local_block_ids = self.get_sw_clipped_blocks(
+                    local_block_ids = self.get_exchange_clipped_blocks(
                         unhashed_local_block_ids
                     )
+                    # Blocks covered by the local prefix cache, per KV cache group.
+                    # Each count fixes where that group's DCP slice starts, which the
+                    # worker needs to line up with the remote's slice.
+                    local_num_computed_blocks = blocks.get_num_hashed_blocks_per_group()
 
                     # Get unhashed blocks to pull from remote. Mind that a full prefix
                     # cache hit is indicated with an empty list.
                     self._reqs_need_recv[request.request_id] = (
                         request,
                         local_block_ids,
+                        local_num_computed_blocks,
+                        # Parked in WAITING_FOR_REMOTE_KVS only when there is
+                        # something to pull; a full local hit stays RUNNING.
+                        num_external_tokens > 0,
                     )
 
                 else:
@@ -183,8 +191,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         request: "Request",
         block_ids: "BlockIds",
     ) -> tuple[bool, dict[str, Any] | None]:
-        """
-        Once a request is finished, determine whether request blocks
+        """Once a request is finished, determine whether request blocks
         should be freed now or will be sent asynchronously and freed later.
         """
         from vllm.v1.request import RequestStatus
@@ -216,7 +223,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             # To avoid stranding the prefill blocks in the prefill instance,
             # we must add empty block_ids to _reqs_need_recv so that our
             # worker side will notify and free blocks in the prefill instance.
-            self._reqs_need_recv[request.request_id] = (request, [])
+            self._reqs_need_recv[request.request_id] = (request, [], (), False)
             params["do_remote_prefill"] = False
             return False, None
 
@@ -252,17 +259,15 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                 request.request_id,
                 request_kv_blocks_ttl,
             )
-            self._reqs_need_send[request.request_id] = (
-                time.perf_counter() + request_kv_blocks_ttl
-            )
-            if is_d_node:
-                # D blocks expiry time exported for the turn-2 readback.
-                blocks_expiry_time = self._reqs_need_send[request.request_id]
+            # Lets the consumer decline reads of recycled blocks. P blocks: the
+            # initial lease, extended by heartbeats; D blocks: the turn-2 TTL.
+            blocks_expiry_time = time.perf_counter() + request_kv_blocks_ttl
+            self._reqs_need_send[request.request_id] = blocks_expiry_time
             # NOTE HMA will "mark" empty/null blocks in groups with 0s (eg SWA ones),
             # trimming down after allocating for the whole sequence length. Empty
             # blocks are always at the start of the list.
             # Here we "unpad" blocks to send the actual remote blocks to be read.
-            block_ids = self.get_sw_clipped_blocks(block_ids)
+            block_ids = self.get_exchange_clipped_blocks(block_ids)
 
             remote_num_tokens = request.num_computed_tokens
 
@@ -274,7 +279,15 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             remote_request_id=request.request_id,
             remote_host=self.side_channel_host,
             remote_port=self.side_channel_port,
-            tp_size=self.vllm_config.parallel_config.tensor_parallel_size,
+            tp_size=self.transfer_tp_size,
+            dcp_size=self.vllm_config.parallel_config.decode_context_parallel_size,
+            pp_size=self.vllm_config.parallel_config.pipeline_parallel_size,
             remote_num_tokens=remote_num_tokens,
             remote_blocks_expiry_time=blocks_expiry_time,
+            # Heartbeat renewal amount; turn-2 D blocks have a fixed TTL.
+            remote_lease_extension=(
+                kv_lease_extension(self._kv_lease_duration) if is_p_node else None
+            ),
+            remote_registration_generation=self._registration_generation,
+            transfer_mode=self._TRANSFER_MODE,
         )

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Self
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
@@ -10,13 +11,34 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetric,
     PromMetricT,
 )
+from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
+    ConfigInfoMapping,
     OffloadingCounterMetadata,
     OffloadingGaugeMetadata,
     OffloadingHistogramMetadata,
     OffloadingMetricMetadata,
+    OffloadingSpec,
 )
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
+from vllm.v1.kv_offload.stats import MetricType, OffloadingStats, StatsKey
+
+logger = init_logger(__name__)
+
+KV_OFFLOAD_CONFIG_INFO = "vllm:kv_offload_config_info"
+
+# Top-level key of the config info in the serialized stats dict. Absent from a
+# payload that carries no info.
+INFO_KEY = "info"
+
+_INFO_METRIC_HELP = (
+    "Static configuration of the KV offload managers of this engine instance. "
+    "The configured offloading spec declares the label names, and each manager "
+    "fills the values, so a series appears from the first scheduler step of its "
+    "engine. A manager reports one series for each configuration it holds, and "
+    "a label of its own tells the series apart. Each engine reports its own "
+    "configuration, not the instance total."
+)
 
 
 class _TransferMetricName:
@@ -36,6 +58,8 @@ class _ConnectorMetricName:
     LOOKUP_SYNC_DELAY = "vllm:kv_offload_lookup_sync_delay_seconds"
     LOOKUP_ASYNC_DELAY = "vllm:kv_offload_lookup_async_delay_seconds"
     ALLOCATION_FAILURE = "vllm:kv_offload_allocation_failure"
+    DROPPED_CHUNKS = "vllm:kv_offload_dropped_chunks"
+    READY = "vllm:kv_offload_ready"
 
 
 class _TransferType:
@@ -121,9 +145,21 @@ def get_connector_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
                 10,
             ),
         ),
+        _ConnectorMetricName.READY: OffloadingGaugeMetadata(
+            documentation=(
+                "1 once the connector looks up and stores KV, else 0. Under "
+                "async_init it reads 0 until every worker has finished its setup."
+            ),
+        ),
         _ConnectorMetricName.ALLOCATION_FAILURE: OffloadingCounterMetadata(
             documentation=(
                 "Number of KV offload store allocation attempts that failed."
+            ),
+        ),
+        _ConnectorMetricName.DROPPED_CHUNKS: OffloadingCounterMetadata(
+            documentation=(
+                "Number of KV offload chunks dropped because a source block "
+                "was reused before the chunk could be stored."
             ),
         ),
     }
@@ -151,116 +187,48 @@ _DEPRECATED_CONNECTOR_METRIC_DEFINITIONS: dict[str, OffloadingMetricMetadata] = 
 }
 
 
-class _MetricType:
-    """Type tags embedded in the serialized stats payload."""
-
-    COUNTER = "counter"
-    GAUGE = "gauge"
-    HISTOGRAM = "histogram"
-
-
-class _StatsKey:
-    """Top-level keys in the serialized stats dict."""
-
-    # Maps metric name -> _MetricType value
-    TYPES = "types"
-    # Maps metric name -> {label values tuple -> observed value (number or list)}
-    DATA = "data"
-
-
 @dataclass
-class OffloadingConnectorStats(KVConnectorStats):
-    """
-    Offloading connector stats use flat metric names as keys.
+class OffloadingConnectorStats(OffloadingStats, KVConnectorStats):
+    """The stats payload the connector reports to the scheduler.
 
-    The ``data`` dict is structured using ``_StatsKey`` / ``_MetricType``::
-
-        {
-            _StatsKey.TYPES: {name: _MetricType.*, ...},
-            _StatsKey.DATA:  {name: {labelvalues: value, ...}, ...},
-        }
-
-    This structure is self-describing: it survives IPC serialization
-    without needing the full ``OffloadingMetricMetadata`` objects on the
-    receiving side.
-
-    Counter values are aggregated by summing per-label-tuple, gauge values
-    use the latest snapshot per-label-tuple, and histogram values are lists of
-    observed samples per-label-tuple. Unlabeled metrics use ``()`` as their
-    labelvalues tuple.
+    `INFO_KEY` holds the static config facts of one series each, which the
+    scheduler sends once per process. It stays out of `StatsKey.DATA`, because
+    its label names are known only when the payload arrives.
     """
 
-    def __post_init__(self):
-        if _StatsKey.DATA not in self.data:
-            self.reset()
-
-    def reset(self):
-        self.data: dict[str, Any] = {
-            _StatsKey.TYPES: {},
-            _StatsKey.DATA: {},
-        }
-
-    @property
-    def _types(self) -> dict[str, str]:
-        return self.data[_StatsKey.TYPES]
-
-    @property
-    def _values(self) -> dict[str, Any]:
-        return self.data[_StatsKey.DATA]
-
-    def aggregate(self, other: "KVConnectorStats") -> "KVConnectorStats":
+    def aggregate(self, other: OffloadingStats | KVConnectorStats) -> Self:
         if other.is_empty():
             return self
-        assert isinstance(other, OffloadingConnectorStats)
-        other_types = other._types
-        other_values = other._values
-        for key, other_label_values in other_values.items():
-            type_str = other_types.get(key)
-            if type_str is None:
-                raise AssertionError(f"Unknown offloading stats key: {key}")
-            self._types.setdefault(key, type_str)
-            current_label_values = self._values.setdefault(key, {})
-            for labelvalues, value in other_label_values.items():
-                if type_str == _MetricType.HISTOGRAM:
-                    assert isinstance(value, list)
-                    if labelvalues not in current_label_values:
-                        current_label_values[labelvalues] = list(value)
-                    else:
-                        assert isinstance(current_label_values[labelvalues], list)
-                        current_label_values[labelvalues].extend(value)
-                elif type_str == _MetricType.COUNTER:
-                    assert isinstance(value, int | float)
-                    current_label_values[labelvalues] = (
-                        current_label_values.get(labelvalues, 0) + value
-                    )
-                elif type_str == _MetricType.GAUGE:
-                    assert isinstance(value, int | float)
-                    current_label_values[labelvalues] = value
-                else:
-                    raise AssertionError(
-                        f"Unknown metric type '{type_str}' for key: {key}"
-                    )
-        return self
+        assert isinstance(other, OffloadingStats)
+        # The scheduler payload merges into the worker payload
+        # (v1/core/sched/scheduler.py), so the info must survive the merge in
+        # this direction to reach the Prometheus frontend. reduce() drops it, so
+        # it never reaches a log line. The scheduler sends it once, so a later
+        # payload with no info must not clear it.
+        other_info = other.data.get(INFO_KEY)
+        if other_info is not None:
+            self.data[INFO_KEY] = [dict(series_info) for series_info in other_info]
+        return super().aggregate(other)
 
     def reduce(self) -> dict[str, int | float]:
-        """
-        Reduce the observations collected during a time interval to one or
+        """Reduce the observations collected during a time interval to one or
         more representative values (eg avg/median/sum of the series).
         This is meant to be called by the logger to produce a summary of the
         stats for the last time interval.
         """
         return_dict: dict[str, int | float] = {}
-        for key, label_value_map in self._values.items():
-            type_str = self._types.get(key)
+        types, values = self.metric_sections()
+        for key, label_value_map in values.items():
+            type_str = types.get(key)
             if type_str is None:
                 raise AssertionError(f"Unknown offloading stats key: {key}")
             for labelvalues, value in label_value_map.items():
                 key_with_labels = f"{key}:{labelvalues}" if labelvalues else key
-                if type_str == _MetricType.HISTOGRAM:
+                if type_str == MetricType.HISTOGRAM:
                     assert isinstance(value, list)
                     return_dict[f"{key_with_labels}_count"] = len(value)
                     return_dict[f"{key_with_labels}_sum"] = sum(value)
-                elif type_str in (_MetricType.COUNTER, _MetricType.GAUGE):
+                elif type_str in (MetricType.COUNTER, MetricType.GAUGE):
                     assert isinstance(value, int | float)
                     return_dict[key_with_labels] = value
                 else:
@@ -270,42 +238,26 @@ class OffloadingConnectorStats(KVConnectorStats):
         return return_dict
 
     def is_empty(self) -> bool:
-        return not self.data.get(_StatsKey.DATA)
+        # An info-only payload is not empty. It carries no observation, but the
+        # caller drops an empty payload, and the info must reach the frontend.
+        return super().is_empty() and self.data.get(INFO_KEY) is None
 
-    def increase_counter(
-        self,
-        counter_name: str,
-        counter_increase_value: int | float = 1,
-        labelvalues: tuple[str, ...] = (),
-    ) -> None:
-        """Increase a counter on the stats payload."""
-        self._types.setdefault(counter_name, _MetricType.COUNTER)
-        counter_values = self._values.setdefault(counter_name, {})
-        counter_values[labelvalues] = (
-            counter_values.get(labelvalues, 0) + counter_increase_value
-        )
+    def set_info(self, info: Sequence[ConfigInfoMapping]) -> None:
+        """Put the static config facts of this engine on the stats payload.
 
-    def set_gauge(
-        self,
-        gauge_name: str,
-        gauge_value: int | float,
-        labelvalues: tuple[str, ...] = (),
-    ) -> None:
-        """Set a gauge snapshot on the stats payload."""
-        self._types.setdefault(gauge_name, _MetricType.GAUGE)
-        gauge_values = self._values.setdefault(gauge_name, {})
-        gauge_values[labelvalues] = gauge_value
+        Args:
+            info: One mapping of info metric label name to label value for each
+                series, as OffloadingManager.config_info() returns it. An empty
+                mapping still gives one series, with an empty value on every
+                label the spec declared. Values are stringified here, as the
+                Prometheus label values they become, so every frontend reads the
+                same strings.
 
-    def observe_histogram(
-        self,
-        histogram_name: str,
-        histogram_value: int | float,
-        labelvalues: tuple[str, ...] = (),
-    ) -> None:
-        """Record a histogram observation on the stats payload."""
-        self._types.setdefault(histogram_name, _MetricType.HISTOGRAM)
-        histogram_values = self._values.setdefault(histogram_name, {})
-        histogram_values.setdefault(labelvalues, []).append(histogram_value)
+        """
+        self.data[INFO_KEY] = [
+            {key: str(value) for key, value in series_info.items()}
+            for series_info in info
+        ]
 
 
 class OffloadPromMetrics(KVConnectorPromMetrics):
@@ -324,14 +276,22 @@ class OffloadPromMetrics(KVConnectorPromMetrics):
         kv_transfer_config = vllm_config.kv_transfer_config
         assert kv_transfer_config is not None
         extra_config = kv_transfer_config.kv_connector_extra_config
-        spec_cls = OffloadingSpecFactory.get_spec_cls(extra_config)
+        self._spec_cls: type[OffloadingSpec] = OffloadingSpecFactory.get_spec_cls(
+            extra_config
+        )
+        # The spec declares the info label names here; a manager fills the
+        # values later, and _observe_info() aligns the two.
+        self._info_keys: tuple[str, ...] = self._spec_cls.config_info_keys(extra_config)
         self._offloading_metric_metadata: dict[str, OffloadingMetricMetadata] = {
-            **spec_cls.build_metric_definitions(extra_config),
+            **self._spec_cls.build_metric_definitions(extra_config),
             **get_connector_metric_definitions(),
+            KV_OFFLOAD_CONFIG_INFO: OffloadingGaugeMetadata(
+                documentation=_INFO_METRIC_HELP, labelnames=self._info_keys
+            ),
         }
         from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 
-        self._observe_deprecated_metrics = issubclass(spec_cls, CPUOffloadingSpec)
+        self._observe_deprecated_metrics = issubclass(self._spec_cls, CPUOffloadingSpec)
         self._offloading_metric_defs: dict[str, PromMetricT] = {}
         # (engine_idx, metric_name, labelvalues) -> metric with bound labels
         self.offloading_metrics: dict[
@@ -395,6 +355,7 @@ class OffloadPromMetrics(KVConnectorPromMetrics):
             metric_cls = self._counter_cls
         elif isinstance(metadata, OffloadingGaugeMetadata):
             metric_cls = self._gauge_cls
+            kwargs["multiprocess_mode"] = metadata.multiprocess_mode
         elif isinstance(metadata, OffloadingHistogramMetadata):
             metric_cls = self._histogram_cls
             if metadata.buckets is not None:
@@ -478,23 +439,69 @@ class OffloadPromMetrics(KVConnectorPromMetrics):
                     observation
                 )
 
+    def _observe_info(self, info: Sequence[dict[str, Any]], engine_idx: int) -> None:
+        """Publish the static config facts of one engine, one series per mapping.
+
+        The spec declares the label names, so a payload only fills them. A
+        declared name that no series fills reads empty on every series. A payload
+        name that the spec did not declare is dropped. Either gap logs once.
+
+        The check covers the payload as a whole, and not one series, because the
+        declaration holds the names of every series. A name that one series owns
+        reads empty on the other series by design. A series that leaves a name of
+        its own unfilled therefore stays hidden here.
+
+        Args:
+            info: One mapping of label name to label value for each series, as
+                OffloadingManager.config_info() returns it.
+            engine_idx: Index of the reporting engine.
+
+        """
+        filled: dict[str, None] = {}
+        for series_info in info:
+            filled.update(dict.fromkeys(series_info))
+            labelvalues = tuple(
+                str(series_info.get(key, "")) for key in self._info_keys
+            )
+            self._set_gauge(KV_OFFLOAD_CONFIG_INFO, 1, labelvalues, engine_idx)
+
+        never_filled = tuple(key for key in self._info_keys if key not in filled)
+        dropped = tuple(key for key in filled if key not in self._info_keys)
+        if never_filled or dropped:
+            logger.warning_once(
+                "%s: spec %s and the manager of engine %d disagree on the KV "
+                "offload config labels. Declared, and no series filled them, so "
+                "empty on every series: %s. Filled, and the spec did not "
+                "declare them, so dropped: %s.",
+                KV_OFFLOAD_CONFIG_INFO,
+                self._spec_cls.__name__,
+                engine_idx,
+                never_filled,
+                dropped,
+            )
+
     def observe(self, transfer_stats_data: dict[str, Any], engine_idx: int = 0):
         """Observe transfer statistics."""
-        metric_types = transfer_stats_data.get(_StatsKey.TYPES, {})
-        metric_data = transfer_stats_data.get(_StatsKey.DATA, {})
+        info = transfer_stats_data.get(INFO_KEY)
+        if info is not None:
+            self._observe_info(info, engine_idx)
+        metric_types = transfer_stats_data.get(StatsKey.TYPES, {})
+        metric_data = transfer_stats_data.get(StatsKey.DATA, {})
         for key, label_value_map in metric_data.items():
             type_str = metric_types.get(key)
             if type_str is None:
                 raise AssertionError(f"Unknown offloading stats key: {key}")
-            assert key in self._offloading_metric_defs
+            if key not in self._offloading_metric_defs:
+                logger.warning_once("Skipping unregistered KV offload metric %r.", key)
+                continue
             for labelvalues, value in label_value_map.items():
-                if type_str == _MetricType.COUNTER:
+                if type_str == MetricType.COUNTER:
                     assert isinstance(value, int | float)
                     self._increase_counter(key, value, labelvalues, engine_idx)
-                elif type_str == _MetricType.GAUGE:
+                elif type_str == MetricType.GAUGE:
                     assert isinstance(value, int | float)
                     self._set_gauge(key, value, labelvalues, engine_idx)
-                elif type_str == _MetricType.HISTOGRAM:
+                elif type_str == MetricType.HISTOGRAM:
                     assert isinstance(value, list)
                     assert all(isinstance(v, int | float) for v in value)
                     self._observe_histogram(key, value, labelvalues, engine_idx)

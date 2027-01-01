@@ -149,9 +149,28 @@ void dynamic_scaled_int8_quant_impl(const scalar_t* input, int8_t* output,
       float max_scalar = max_value.reduce_max();
       float min_scalar = min_value.reduce_min();
       scale_val = (max_scalar - min_scalar) / 255.0f;
-      azp_val = std::nearbyint(-128.0f - min_scalar / scale_val);
+      azp_val = scale_val > 0.0f
+                    ? std::nearbyint(-128.0f - min_scalar / scale_val)
+                    : std::numeric_limits<float>::infinity();
+      // INT32_MAX rounds up to 2^31 in FP32. Only the lower bound is inclusive.
+      constexpr float azp_min = std::numeric_limits<int32_t>::min();
+      if (!(azp_val >= azp_min && azp_val < -azp_min)) {
+        const float absmax =
+            std::max(std::fabs(min_scalar), std::fabs(max_scalar));
+        scale_val = absmax == 0.0f ? 1.0f : absmax;
+        azp_val = 0.0f;
+      }
       azp[i] = azp_val;
       scale[i] = scale_val;
+      // Divide directly when the reciprocal would overflow FP32.
+      if (scale_val <= 1.0f / std::numeric_limits<float>::max()) {
+        for (int64_t j = 0; j < hidden_size; ++j) {
+          const float x = input[i * input_stride + j];
+          const float q = std::nearbyint(x / scale_val + azp_val);
+          output[i * hidden_size + j] = std::clamp(q, i8_min, i8_max);
+        }
+        continue;
+      }
     } else {
       scale_val = max_value.reduce_max() / 127.0f;
       scale[i] = scale_val;
@@ -513,6 +532,17 @@ int64_t create_onednn_mm_handler(const torch::Tensor& b,
                                  args.ab_type = get_dnnl_type<scalar_t>();
                                });
 
+#ifdef VLLM_USE_ACL
+  // TODO(fadara01): this is a hot-fix, remove once problem is addressed in the
+  // AArch64 stack. hybrid kernels in ACL which are the fastest for LM head
+  // layers are only enabled for BF16 x BF16 -> FP32 problem desc as they can't
+  // convert FP32->BF16 internally. In this case do: oneDNN matmul with
+  // bf16:bf16:fp32 then cast output down to bf16.
+  if (b.scalar_type() == at::kBFloat16 && b.size(1) >= 64000) {
+    args.c_type = dnnl::memory::data_type::f32;
+  }
+#endif
+
   return reinterpret_cast<int64_t>(new MatMulPrimitiveHandler(args));
 }
 
@@ -527,12 +557,22 @@ void onednn_mm(torch::Tensor& c,        // [M, OC], row-major
   MatMulPrimitiveHandler* ptr =
       reinterpret_cast<MatMulPrimitiveHandler*>(handler_tensor.item<int64_t>());
 
+  torch::Tensor dnnl_output = c;
+  // AArch64 specific case where we do a bf16 x bf16 -> fp32 matmul
+  const bool convert_output =
+      ptr->get_output_type() == dnnl::memory::data_type::f32 &&
+      c.scalar_type() != at::kFloat;
+  if (convert_output) {
+    dnnl_output = torch::empty(c.sizes(), c.options().dtype(at::kFloat));
+  }
+
 // ACL matmuls expect contiguous source tensors
 #ifdef VLLM_USE_ACL
   torch::Tensor a_contig = a.contiguous();
 #endif
 
   MatMulPrimitiveHandler::ExecArgs exec_args;
+  exec_args.c_ptr = dnnl_output.data_ptr();
 
 #ifdef VLLM_USE_ACL
   exec_args.a_m_size = a_contig.size(0);
@@ -548,7 +588,7 @@ void onednn_mm(torch::Tensor& c,        // [M, OC], row-major
 #ifdef VLLM_USE_ACL
       // ACL matmuls in oneDNN do not support a bias.
       // We handle a matmul with bias by doing: c = bias; c += matmul(a, b)
-      c.copy_(bias.value());
+      dnnl_output.copy_(bias.value());
 #else
       exec_args.bias_ptr = bias->data_ptr<scalar_t>();
 #endif
@@ -563,8 +603,11 @@ void onednn_mm(torch::Tensor& c,        // [M, OC], row-major
     exec_args.a_ptr = a.data_ptr<scalar_t>();
 
 #endif
-    exec_args.c_ptr = c.data_ptr<scalar_t>();
 
     ptr->execute(exec_args);
   });
+
+  if (convert_output) {
+    c.copy_(dnnl_output);
+  }
 }

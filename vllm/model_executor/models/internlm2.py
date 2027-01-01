@@ -8,7 +8,7 @@ from typing import Any
 
 import torch
 from torch import nn
-from transformers import PretrainedConfig
+from transformers import PreTrainedConfig
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
@@ -41,6 +41,7 @@ from .interfaces import SupportsLoRA, SupportsPP, SupportsQuant
 from .interfaces_base import default_pooling_type
 from .utils import (
     AutoWeightsLoader,
+    PPMissingLayer,
     StageMissingLayer,
     WeightsMapper,
     make_empty_intermediate_tensors_factory,
@@ -195,7 +196,7 @@ class InternLM2Attention(nn.Module):
 class InternLMDecoderLayer(nn.Module):
     def __init__(
         self,
-        config: PretrainedConfig,
+        config: PreTrainedConfig,
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
@@ -323,7 +324,7 @@ class InternLM2Model(nn.Module):
 
 class InternLM2ForCausalLM(nn.Module, SupportsPP, SupportsLoRA, SupportsQuant):
     hf_to_vllm_mapper = InternLM2Model.hf_to_vllm_mapper
-    packed_modules_mapping = {
+    packed_modules_mapping: dict[str, list[str]] = {
         "wqkv": ["wqkv"],
         "gate_up_proj": ["w1", "w3"],
     }
@@ -352,7 +353,7 @@ class InternLM2ForCausalLM(nn.Module, SupportsPP, SupportsLoRA, SupportsQuant):
             prefix=maybe_prefix(prefix, "output"),
         )
         if self.config.tie_word_embeddings:
-            self.output.weight = self.model.tok_embeddings.weight
+            self.output = self.output.tie_weights(self.model.tok_embeddings)
         self.logits_processor = LogitsProcessor(config.vocab_size)
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
@@ -381,10 +382,7 @@ class InternLM2ForCausalLM(nn.Module, SupportsPP, SupportsLoRA, SupportsQuant):
         return logits
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        loader = AutoWeightsLoader(
-            self,
-            skip_prefixes=(["output."] if self.config.tie_word_embeddings else None),
-        )
+        loader = AutoWeightsLoader(self)
         return loader.load_weights(weights)
 
 
@@ -413,15 +411,18 @@ class InternLM2ForRewardModel(InternLM2ForCausalLM):
         config = vllm_config.model_config.hf_config
         self.head_dtype = vllm_config.model_config.head_dtype
 
-        self.v_head = RowParallelLinear(
-            config.hidden_size,
-            1,
-            bias=False,
-            input_is_parallel=False,
-            params_dtype=self.head_dtype,
-            prefix=maybe_prefix(prefix, "v_head"),
-            return_bias=False,
-        )
+        if get_pp_group().is_last_rank:
+            self.v_head = RowParallelLinear(
+                config.hidden_size,
+                1,
+                bias=False,
+                input_is_parallel=False,
+                params_dtype=self.head_dtype,
+                prefix=maybe_prefix(prefix, "v_head"),
+                return_bias=False,
+            )
+        else:
+            self.v_head = PPMissingLayer()
 
         pooler_config = vllm_config.model_config.pooler_config
         assert pooler_config is not None
@@ -438,6 +439,8 @@ class InternLM2ForRewardModel(InternLM2ForCausalLM):
         hidden_states = self.model(
             input_ids, positions, intermediate_tensors, inputs_embeds
         )
+        if not get_pp_group().is_last_rank:
+            return hidden_states
         hidden_states = hidden_states.to(self.head_dtype)
         logits = self.v_head(hidden_states)
         return logits

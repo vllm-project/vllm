@@ -30,7 +30,14 @@ import torch
 import torchvision.transforms as T
 from PIL import Image, ImageOps
 from transformers import BatchFeature, LlamaTokenizerFast
+from transformers.image_transforms import to_pil_image
 from transformers.processing_utils import ProcessorMixin
+
+from vllm.transformers_utils.processors.image_budget import (
+    get_image_width_height,
+    validate_image_tensor_budget,
+)
+from vllm.utils.math_utils import cdiv
 
 
 class ImageTransform:
@@ -184,11 +191,10 @@ class DeepseekVLV2Processor(ProcessorMixin):
         prompt: str,
         images: list[Image.Image],
         inference_mode: bool = True,
+        do_normalize: bool = True,
         **kwargs: Any,
     ):
-        """
-
-        Args:
+        """Args:
             prompt (str): the formatted prompt;
             images (list[ImageType]): the list of images;
             inference_mode (bool): if True, then remove the last eos token;
@@ -201,11 +207,10 @@ class DeepseekVLV2Processor(ProcessorMixin):
                 - pixel_values (torch.FloatTensor): [n_patches, 3, H, W]
                 - image_id (int): the id of the image token
                 - num_image_tokens (list[int]): the number of image tokens
-        """
 
-        assert prompt is not None and images is not None, (
-            "prompt and images must be used at the same time."
-        )
+        """
+        if prompt is None or images is None:
+            raise ValueError("prompt and images must be used at the same time.")
 
         sft_format = prompt
         (
@@ -215,7 +220,12 @@ class DeepseekVLV2Processor(ProcessorMixin):
             images_spatial_crop,
             num_image_tokens,
         ) = self.tokenize_with_images(
-            sft_format, images, bos=True, eos=True, cropping=len(images) <= 2
+            sft_format,
+            images,
+            bos=True,
+            eos=True,
+            cropping=len(images) <= 2,
+            do_normalize=do_normalize,
         )
         masked_tokenized_str = []
         for token_index in tokenized_str:
@@ -249,7 +259,10 @@ class DeepseekVLV2Processor(ProcessorMixin):
             images_seq_mask = images_seq_mask[:-1]
 
         if len(images_list) == 0:
-            pixel_values = torch.zeros((1, 3, self.image_size, self.image_size))
+            pixel_dtype = torch.float32 if do_normalize else torch.uint8
+            pixel_values = torch.zeros(
+                (1, 3, self.image_size, self.image_size), dtype=pixel_dtype
+            )
             images_spatial_crop = torch.zeros((1, 2), dtype=torch.long)
         else:
             pixel_values = torch.stack(images_list, dim=0)
@@ -275,14 +288,16 @@ class DeepseekVLV2Processor(ProcessorMixin):
         text: str,
         images: list[Image.Image],
         inference_mode: bool = True,
+        do_rescale: bool = True,
+        do_normalize: bool = True,
         **kwargs: Any,
     ):
-        """
-
-        Args:
+        """Args:
             text (str): the formatted prompt;
             images (list[ImageType]): the list of images;
             inference_mode (bool): if True, then remove the last eos token;
+            do_rescale (bool): whether to rescale pixels by 1/255;
+            do_normalize (bool): whether to normalize pixels on CPU;
             **kwargs:
 
         Returns:
@@ -291,12 +306,18 @@ class DeepseekVLV2Processor(ProcessorMixin):
                 - images (torch.FloatTensor): [n_images, 3, H, W]
                 - image_id (int): the id of the image token
                 - num_image_tokens (list[int]): the number of image tokens
-        """
 
+        """
+        if do_rescale != do_normalize:
+            raise ValueError(
+                "DeepSeek-VL2 requires do_rescale and do_normalize to have the "
+                "same value"
+            )
         prepare = self.process_one(
             prompt=text,
             images=images,
             inference_mode=inference_mode,
+            do_normalize=do_normalize,
         )
 
         return prepare
@@ -308,24 +329,45 @@ class DeepseekVLV2Processor(ProcessorMixin):
         bos: bool = True,
         eos: bool = True,
         cropping: bool = True,
+        do_normalize: bool = True,
     ):
         """Tokenize text with <image> tags."""
-        assert conversation.count(self.image_token) == len(images)
+        image_transform = self.image_transform if do_normalize else T.PILToTensor()
+        num_image_tags = conversation.count(self.image_token)
+        if num_image_tags != len(images):
+            raise ValueError(
+                f"Number of {self.image_token!r} tokens in prompt "
+                f"({num_image_tags}) does not match number of images "
+                f"({len(images)})."
+            )
+        if cropping:
+            resolutions = [
+                self.select_best_resolution(get_image_width_height(image))
+                for image in images
+            ]
+        else:
+            resolutions = [(self.image_size, self.image_size)] * len(images)
+        # Each image contributes a global view and a grid of local tiles.
+        validate_image_tensor_budget(
+            images,
+            (
+                self.image_size**2
+                * (1 + cdiv(width, self.image_size) * cdiv(height, self.image_size))
+                for width, height in resolutions
+            ),
+        )
+
         text_splits = conversation.split(self.image_token)
         images_list, images_seq_mask, images_spatial_crop = [], [], []
         num_image_tokens = []
         tokenized_str = []
-        for text_sep, image in zip(text_splits, images):
+        for text_sep, image, (best_width, best_height) in zip(
+            text_splits, map(to_pil_image, images), resolutions
+        ):
             """encode text_sep"""
             tokenized_sep = self.encode(text_sep, bos=False, eos=False)
             tokenized_str += tokenized_sep
             images_seq_mask += [False] * len(tokenized_sep)
-
-            """select best resolution for anyres"""
-            if cropping:
-                best_width, best_height = self.select_best_resolution(image.size)
-            else:
-                best_width, best_height = self.image_size, self.image_size
 
             """process the global view"""
             global_view = ImageOps.pad(
@@ -333,7 +375,7 @@ class DeepseekVLV2Processor(ProcessorMixin):
                 (self.image_size, self.image_size),
                 color=tuple(int(x * 255) for x in self.image_transform.mean),
             )
-            images_list.append(self.image_transform(global_view))
+            images_list.append(image_transform(global_view))
 
             """process the local views"""
             local_view = ImageOps.pad(
@@ -344,7 +386,7 @@ class DeepseekVLV2Processor(ProcessorMixin):
             for i in range(0, best_height, self.image_size):
                 for j in range(0, best_width, self.image_size):
                     images_list.append(
-                        self.image_transform(
+                        image_transform(
                             local_view.crop(
                                 (j, i, j + self.image_size, i + self.image_size)
                             )

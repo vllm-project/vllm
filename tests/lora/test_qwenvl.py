@@ -3,8 +3,6 @@
 from dataclasses import dataclass
 
 import pytest
-from packaging.version import Version
-from transformers import __version__ as TRANSFORMERS_VERSION
 
 import vllm
 from tests.conftest import VllmRunner
@@ -14,7 +12,7 @@ from vllm.platforms import current_platform
 from vllm.sampling_params import BeamSearchParams
 
 
-@dataclass
+@dataclass(slots=True)
 class TestConfig:
     model_path: str
     lora_path: str
@@ -29,24 +27,16 @@ class TestConfig:
 
     def __post_init__(self):
         if self.mm_processor_kwargs is None:
-            # There is a bug in transformers v4 where size is ignored by
-            # `Qwen2VLProcessor.__call__`
-            if Version(TRANSFORMERS_VERSION) < Version("5.2.0"):
-                self.mm_processor_kwargs = {
-                    "min_pixels": 28 * 28,
-                    "max_pixels": 1280 * 28 * 28,
+            self.mm_processor_kwargs = {
+                "size": {
+                    "shortest_edge": 28 * 28,
+                    "longest_edge": 1280 * 28 * 28,
                 }
-            else:
-                self.mm_processor_kwargs = {
-                    "size": {
-                        "shortest_edge": 28 * 28,
-                        "longest_edge": 1280 * 28 * 28,
-                    }
-                }
+            }
 
 
 class Qwen2VLTester:
-    """Test helper for Qwen2 VL models with LoRA"""
+    """Test helper for Qwen2 VL models with LoRA."""
 
     PROMPT_TEMPLATE = (
         "<|im_start|>system\nYou are a helpful assistant.<|im_end|>"
@@ -86,6 +76,7 @@ class Qwen2VLTester:
         expected_outputs: list[str],
         lora_id: int | None = None,
         lora_name: str | None = None,
+        lora_version: str | None = None,
         temperature: float = 0,
         max_tokens: int = 5,
     ):
@@ -102,7 +93,10 @@ class Qwen2VLTester:
         ]
 
         lora_request = LoRARequest(
-            lora_name if lora_name else str(lora_id), lora_id, self.config.lora_path
+            lora_name if lora_name else str(lora_id),
+            lora_id,
+            self.config.lora_path,
+            lora_version=lora_version,
         )
         outputs = self.llm.generate(inputs, sampling_params, lora_request=lora_request)
         generated_texts = [output.outputs[0].text.strip() for output in outputs]
@@ -143,6 +137,7 @@ class Qwen2VLTester:
 
             for output_text, expected_text in zip(output_texts, expected_texts):
                 # NOTE beam search .text contains the whole text including inputs
+                assert output_text is not None
                 assert output_text.endswith(expected_text), (
                     f"Generated {output_text} does not match expected {expected_text}"
                 )
@@ -159,8 +154,10 @@ EXPECTED_OUTPUTS = [
 ]
 
 EXPECTED_OUTPUTS_LANGUAGE = [
-    "A stop sign is shown in an Asian city, with buildings and a car in the "
-    "background.",
+    (
+        "A stop sign is shown in an Asian city, with buildings and a car in the "
+        "background."
+    ),
     "The Tokyo Skytree can be seen behind the pink blossoms of the cherry trees.",
 ]
 
@@ -186,8 +183,20 @@ QWEN25VL_MODEL_PATH = "Qwen/Qwen2.5-VL-3B-Instruct"
 QWEN3VL_MODEL_PATH = "Qwen/Qwen3-VL-4B-Instruct"
 
 
+def _enable_deterministic_lora_shrink(monkeypatch: pytest.MonkeyPatch) -> None:
+    # These tests assert exact greedy outputs. Force the Triton LoRA shrink
+    # kernel to use SPLIT_K=1 so it stores the complete reduction directly
+    # instead of accumulating split-K partial results with atomic_add. This
+    # targets reduction determinism, not full batch invariance.
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    # The kernel configuration reads VLLM_BATCH_INVARIANT at import time.
+    # Spawn the engine process so it observes this setting even if the LoRA
+    # Triton utilities were already imported during test collection.
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+
+
 def test_qwen2vl_lora(qwen2vl_lora_files):
-    """Test Qwen 2.0 VL model with LoRA"""
+    """Test Qwen 2.0 VL model with LoRA."""
     config = TestConfig(model_path=QWEN2VL_MODEL_PATH, lora_path=qwen2vl_lora_files)
     with Qwen2VLTester(config) as tester:
         # Test with different LoRA IDs
@@ -218,7 +227,7 @@ def test_qwen2vl_lora_beam_search(qwen2vl_lora_files):
     current_platform.is_cuda_alike(), reason="Skipping to avoid redundant model tests"
 )
 def test_qwen25vl_lora(qwen25vl_lora_files):
-    """Test Qwen 2.5 VL model with LoRA"""
+    """Test Qwen 2.5 VL model with LoRA."""
     config = TestConfig(model_path=QWEN25VL_MODEL_PATH, lora_path=qwen25vl_lora_files)
     with Qwen2VLTester(config) as tester:
         # Test with different LoRA IDs
@@ -250,7 +259,12 @@ def test_qwen25vl_vision_lora(qwen25vl_vision_lora_files):
             )
 
 
-def test_qwen3vl_vision_lora(qwen3vl_vision_lora_files):
+def test_qwen3vl_vision_lora(
+    qwen3vl_vision_lora_files,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _enable_deterministic_lora_shrink(monkeypatch)
+
     config = TestConfig(
         model_path=QWEN3VL_MODEL_PATH,
         lora_path=qwen3vl_vision_lora_files,
@@ -273,9 +287,9 @@ def test_qwen2vl_multiple_lora_types(
     qwen2vl_language_lora_files,
     qwen2vl_vision_tower_connector_lora_files,
     qwen2vl_vision_tower_lora_files,
+    monkeypatch: pytest.MonkeyPatch,
 ):
-    """
-    Test multiple LoRA adapter types (language, vision tower + connector,
+    """Test multiple LoRA adapter types (language, vision tower + connector,
     vision tower only) using the same LLM instance to verify mm_encoder_cache
     behavior with different LoRA requests.
 
@@ -283,6 +297,8 @@ def test_qwen2vl_multiple_lora_types(
     the multimodal encoder cache correctly manages state transitions between
     language-only and vision-enabled LoRA adapters.
     """
+    _enable_deterministic_lora_shrink(monkeypatch)
+
     config = TestConfig(
         model_path=QWEN2VL_MODEL_PATH,
         # We'll override the lora_path for each specific test, but need to provide
@@ -323,4 +339,50 @@ def test_qwen2vl_multiple_lora_types(
                 expected_outputs=EXPECTED_OUTPUTS_VISION_NO_CONNECTOR,
                 lora_id=lora_id,
                 lora_name="vision_tower",
+            )
+
+
+def test_qwen2vl_vision_lora_version(
+    qwen2vl_vision_tower_connector_lora_files,
+    qwen2vl_vision_tower_lora_files,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Replacing vision weights under the same name and path with a new
+    `lora_version` must not reuse encoder outputs of the previous weights."""
+    _enable_deterministic_lora_shrink(monkeypatch)
+
+    lora_path = tmp_path / "adapter"
+    config = TestConfig(
+        model_path=QWEN2VL_MODEL_PATH,
+        lora_path=str(lora_path),
+        mm_processor_cache_gb=0,
+        enable_tower_connector_lora=True,
+    )
+    with Qwen2VLTester(config) as tester:
+        for version, files, expected_outputs in [
+            ("1", qwen2vl_vision_tower_connector_lora_files, EXPECTED_OUTPUTS_VISION),
+            (
+                "2",
+                qwen2vl_vision_tower_lora_files,
+                EXPECTED_OUTPUTS_VISION_NO_CONNECTOR,
+            ),
+        ]:
+            lora_path.unlink(missing_ok=True)
+            lora_path.symlink_to(files)
+            tester.llm.llm_engine.add_lora(
+                LoRARequest(
+                    "adapter",
+                    1,
+                    str(lora_path),
+                    load_inplace=True,
+                    lora_version=version,
+                )
+            )
+            tester.run_test(
+                TEST_IMAGES,
+                expected_outputs=expected_outputs,
+                lora_id=1,
+                lora_name="adapter",
+                lora_version=version,
             )

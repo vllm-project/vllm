@@ -5,10 +5,8 @@ from typing import Any
 
 import torch
 from torch.nn import Module
-from torch.nn.parameter import Parameter
 
 from vllm.config import get_current_vllm_config
-from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     init_fp8_linear_kernel,
 )
@@ -28,7 +26,7 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     is_layer_skipped,
     kFp8DynamicTokenSym,
-    kFp8StaticTokenSym,
+    kFp8StaticChannelSym,
 )
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
     normalize_e4m3fn_to_e4m3fnuz,
@@ -37,9 +35,8 @@ from vllm.model_executor.parameter import (
     ChannelQuantScaleParameter,
     ModelWeightParameter,
 )
+from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
-
-logger = init_logger(__name__)
 
 
 class FBGEMMFp8Config(QuantizationConfig):
@@ -147,7 +144,7 @@ class FBGEMMFp8LinearMethod(LinearMethodBase):
 
         self.fp8_linear = init_fp8_linear_kernel(
             activation_quant_key=kFp8DynamicTokenSym,
-            weight_quant_key=kFp8StaticTokenSym,
+            weight_quant_key=kFp8StaticChannelSym,
             weight_shape=layer.weight.shape,
             input_dtype=self.input_dtype,
             out_dtype=self.out_dtype,
@@ -155,10 +152,6 @@ class FBGEMMFp8LinearMethod(LinearMethodBase):
         )
 
     def process_weights_after_loading(self, layer: Module) -> None:
-        # required by torch.compile
-        layer.weight_scale = Parameter(layer.weight_scale.data, requires_grad=False)
-        layer.weight = Parameter(layer.weight.data, requires_grad=False)
-
         weight = layer.weight
 
         if current_platform.is_fp8_fnuz():
@@ -166,14 +159,15 @@ class FBGEMMFp8LinearMethod(LinearMethodBase):
                 weight=weight, weight_scale=layer.weight_scale, input_scale=None
             )
             if input_scale is not None:
-                layer.input_scale = Parameter(input_scale, requires_grad=False)
-            layer.weight_scale = Parameter(weight_scale, requires_grad=False)
+                replace_parameter(layer, "input_scale", input_scale)
+            replace_parameter(layer, "weight_scale", weight_scale)
 
-        layer.weight = Parameter(weight.t(), requires_grad=False)
+        replace_parameter(layer, "weight", weight.t())
+        # The param keeps its checkpoint dims; Humming reads the (K, N) layout.
+        layer.processed_weight_dims = (0, 1)
         if self.quant_config.use_marlin:
+            # Activations are not quantized for marlin (input_scale_ub unused).
             prepare_fp8_layer_for_marlin(layer)
-            # Activations not quantized for marlin.
-            del layer.input_scale_ub
 
         self.fp8_linear.process_weights_after_loading(layer)
 

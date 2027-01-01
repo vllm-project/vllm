@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""
-This generates gpu kernel analysis output from nsys rep. Will call nsys
+"""This generates gpu kernel analysis output from nsys rep. Will call nsys
 stats  -r cuda_gpu_kern_trace, get non-overlapped gpu cycles, then generate
 csv and html output for analysis
 """
@@ -17,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 # helper data class for annotating kernels
 def load_engine_model():
-    """returns engine_model built from all json files in the current dir"""
+    """Returns engine_model built from all json files in the current dir."""
     import glob
     import json
 
@@ -31,9 +30,7 @@ def load_engine_model():
 
 
 class GPUTrace2Graph:
-    """
-    Parses output of nsys report, generates csv and bar chart output
-    """
+    """Parses output of nsys report, generates csv and bar chart output."""
 
     def __init__(self):
         import pandas as pd  # avoid importing till needed
@@ -64,48 +61,23 @@ class GPUTrace2Graph:
         )
 
     def sum_non_overlapping_intervals(self, df):
-        """
-        returns new sorted df with Elapsed Time (ns) column using
-        vectorized operations
-        """
-        logger.info("sorting %s trace records by start time", str(df.shape))
+        """Attribute only newly covered time to each kernel in start order."""
+        import numpy as np
 
-        # Sort by start time and reset index
+        logger.info("sorting %s trace records by start time", str(df.shape))
         df = df.sort_values(by="Start (ns)").reset_index(drop=True)
 
-        # Initialize elapsed time as duration
-        df["Elapsed Time (ns)"] = df["Duration (ns)"]
-
-        # Get numpy arrays for faster operations
-        starts = df["Start (ns)"].values
-        ends = df["End (ns)"].values
-
-        # Keep track of current interval end
-        current_end = ends[0]
-        display_units = int(len(df) / 100)
-        # Update current_end for overlapping intervals
-        for i in range(1, len(df)):
-            if i % display_units == 0:
-                print(f"processing trace: {int(i / len(df) * 100)} %", end="\r")
-            if starts[i] <= current_end:
-                if ends[i] > current_end:
-                    # Partial overlap
-                    df.iloc[i, df.columns.get_loc("Elapsed Time (ns)")] = (
-                        ends[i] - current_end
-                    )
-                    current_end = ends[i]
-                else:
-                    # Complete overlap
-                    df.iloc[i, df.columns.get_loc("Elapsed Time (ns)")] = 0
-            else:
-                # No overlap
-                current_end = ends[i]
-
+        # A kernel adds the increase in the running end time, capped at its
+        # own duration so gaps between kernels are not counted.
+        elapsed = df["Duration (ns)"].to_numpy(copy=True)
+        ends = np.maximum.accumulate(df["End (ns)"].to_numpy())
+        elapsed[1:] = np.minimum(elapsed[1:], np.diff(ends))
+        df["Elapsed Time (ns)"] = elapsed
         return df
 
     # functions for generating html files
     def make_html(self, df, output_dir, title):
-        """make html graph from df"""
+        """Make html graph from df."""
         import plotly.express as px
 
         if df.empty:
@@ -163,7 +135,7 @@ class GPUTrace2Graph:
         )
 
     def anno_gpu_kernname(self, df, mapping):
-        """add "Category" column"""
+        """Add "Category" column."""
 
         def anno_gpu_kernname_helper(name):
             for kern_name, val in mapping.items():
@@ -173,7 +145,7 @@ class GPUTrace2Graph:
         df["Category"] = df["Name"].apply(anno_gpu_kernname_helper)
 
     def make_nongpu_row(self, df, nongpu_sec):
-        """this will append non-gpu time entry at end of df"""
+        """This will append non-gpu time entry at end of df."""
         nongpu_row = self.pd.DataFrame([df.iloc[-1]])
         nongpu_row["Category"] = nongpu_row["Name"] = "CPU(non-GPU)"
         nongpu_row["Instances"] = 1
@@ -181,18 +153,18 @@ class GPUTrace2Graph:
         return nongpu_row
 
     def is_valid_file(self, base_file):
-        """asserts if base_file is non-existent or is empty"""
+        """Asserts if base_file is non-existent or is empty."""
         assert os.path.isfile(base_file) and os.path.getsize(base_file) > 0, (
             f"{base_file} doesn't exist or is empty"
         )
 
     def should_gen_file(self, new_file, base_file):
-        """figure out if new file should be generated from base_file"""
+        """Figure out if new file should be generated from base_file."""
         self.is_valid_file(base_file)
         if (
-            os.path.exists(new_file)
+            os.path.isfile(new_file)
             and (os.path.getmtime(new_file) > os.path.getmtime(base_file))
-            and (os.path.getsize(base_file) > 0)
+            and (os.path.getsize(new_file) > 0)
         ):
             logger.info("reusing %s", new_file)
             return False
@@ -201,8 +173,7 @@ class GPUTrace2Graph:
             return True
 
     def gen_sum_file(self, file, nsys_cmd):
-        """
-        generates sum file from nsys trace with times per kernel and
+        """Generates sum file from nsys trace with times per kernel and
         returns the name of the sum file
         """
         import subprocess
@@ -239,14 +210,15 @@ class GPUTrace2Graph:
             except Exception:
                 logger.error("%s failed; Use --nsys_cmd to specify nsys path", cmd_str)
                 exit(1)
-            logger.info("generating non-overalapped sum %s", sum_file)
+
+        if self.should_gen_file(sum_file, nsys_stats_file):
             self.gen_nonoverlapped_sum_from_gputrace(nsys_stats_file, sum_file)
         self.is_valid_file(sum_file)
         logger.info("Finished generating %s", sum_file)
         return sum_file
 
     def gen_graph(self, in_file, out_dir, title, nsys_cmd, engine_model):
-        """generates graph and csv file from in_file into out_dir"""
+        """Generates graph and csv file from in_file into out_dir."""
         # Initialize an empty DataFrame to store combined data
         combined_df = self.pd.DataFrame()
         for idx, (file, engine, model, total_sec) in enumerate(in_file):

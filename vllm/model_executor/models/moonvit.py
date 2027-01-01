@@ -57,6 +57,7 @@ from transformers.modeling_utils import PreTrainedModel
 from vllm.distributed import divide, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.conv import Conv2dLayer
+from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -66,6 +67,7 @@ from vllm.model_executor.models.utils import maybe_prefix
 from vllm.model_executor.models.vision import is_vit_use_data_parallel
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.moonvit import MoonViTConfig
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d
 
 
@@ -79,13 +81,14 @@ def _apply_rope_input_validation(x, freqs_cis):
 def apply_rope(
     xq: torch.Tensor, xk: torch.Tensor, freqs_cis: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Args: (The leading dimensions of all inputs should be the same)
+    """Args: (The leading dimensions of all inputs should be the same)
         xq: query, tensor of shape (..., num_heads, head_dim)
         xk: key, tensor of shape (..., num_heads, head_dim)
         freqs_cis: tensor of shape (..., head_dim/2), dtype=torch.complex64. It contains the precomputed cis(freqs) for each position in the 2D grid.
+
     Returns:
         xq_out, xk_out: tensors of shape (..., num_heads, head_dim)
+
     """
     _apply_rope_input_validation(xq, freqs_cis)
     _apply_rope_input_validation(xk, freqs_cis)
@@ -119,10 +122,10 @@ class Learnable2DInterpPosEmb(nn.Module):
     ) -> torch.Tensor:
         """Build packed per-token positional embeddings for a list of grids.
 
-        Returns a tensor of shape ``(sum(h * w), dim)`` formed by interpolating
-        the learned ``(height, width, dim)`` weight to each ``(h, w)`` grid and
+        Returns a tensor of shape `(sum(h * w), dim)` formed by interpolating
+        the learned `(height, width, dim)` weight to each `(h, w)` grid and
         concatenating the flattened results in the same order as
-        ``grid_hws_list``. Lives outside the captured CUDA graph so the
+        `grid_hws_list`. Lives outside the captured CUDA graph so the
         per-grid Python iteration is safe.
         """
         weight_shape = list(self.weight.shape[:-1])
@@ -160,6 +163,7 @@ class MoonVisionPatchEmbed(nn.Module):
         patch_size: int | tuple[int, int] = (14, 14),
         pos_emb_height: int = 14,
         pos_emb_width: int = 14,
+        input_norm: nn.Module | None = None,
     ):
         super().__init__()
         assert isinstance(patch_size, (int, Sequence)), (
@@ -175,6 +179,7 @@ class MoonVisionPatchEmbed(nn.Module):
         self.proj = Conv2dLayer(
             in_dim, out_dim, kernel_size=patch_size, stride=patch_size
         )
+        self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
 
         self.pos_emb = Learnable2DInterpPosEmb(
             height=pos_emb_height, width=pos_emb_width, dim=out_dim
@@ -187,18 +192,19 @@ class MoonVisionPatchEmbed(nn.Module):
         *,
         pos_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """
-        Args:
+        """Args:
             x (L, Channels): input tensor
             grid_hw (N, 2): grid height and width
             pos_embeds: precomputed positional embeddings of shape
-                ``(L, Cout)``. When provided, ``grid_hw`` is unused and the
-                CUDA-graph-incompatible interpolation in ``self.pos_emb`` is
+                `(L, Cout)`. When provided, `grid_hw` is unused and the
+                CUDA-graph-incompatible interpolation in `self.pos_emb` is
                 skipped.
 
         Returns:
             (L, Cout) tensor
+
         """
+        x = self.input_norm(x, self.proj.weight.dtype)
         x = self.proj(x).view(x.size(0), -1)
         if pos_embeds is not None:
             return x + pos_embeds
@@ -225,6 +231,7 @@ class Rope2DPosEmb(nn.Module):
         max_width (int): the maximum width of the 2D grid
         theta_base (float): the base of the theta
         device (str): the device to store the precomputed cis
+
     """
 
     def __init__(
@@ -279,11 +286,11 @@ class Rope2DPosEmb(nn.Module):
         self,
         grid_hws_list: list[list[int]] | list[tuple[int, int]],
     ) -> torch.Tensor:
-        """List-based variant of :meth:`get_freqs_cis_by_seqlens`.
+        """List-based variant of `get_freqs_cis_by_seqlens`.
 
-        Accepts a Python list of ``(h, w)`` pairs so callers that already
+        Accepts a Python list of `(h, w)` pairs so callers that already
         operate outside the captured CUDA graph can avoid materializing a
-        tensor + ``.tolist()`` round-trip.
+        tensor + `.tolist()` round-trip.
         """
         assert all(
             1 <= h <= self.max_height and 1 <= w <= self.max_width
@@ -305,47 +312,21 @@ class Rope2DPosEmb(nn.Module):
         return freqs_cis
 
     def get_freqs_cis_by_seqlens(self, grid_hws: torch.Tensor) -> torch.Tensor:
-        """
-        Args:
+        """Args:
             grid_hws (torch.Tensor): containing list of (height, width) or (t, height, width) tuples.
+
         Returns:
             freqs_cis: tensor of shape (sum(t * height * width), dim//2)
+
         """
         return self.get_freqs_cis_by_seqlens_list(grid_hws.tolist())
 
-    def get_freqs_cis_by_idx(
-        self, pos_idx: torch.Tensor, pos_idx_mask: torch.Tensor
-    ) -> torch.Tensor:
-        """
-        Args:
-            pos_idx: tensor of shape (..., 2), It contains the (h, w) position indices of each 2D token.
-            pos_idx_mask: a mask of shape (...), the leading dimensions should be the same as pos_idx.
-                Rope will only be applied to the tokens with True mask. `freqs_cis` for the tokens with False mask with be ones.
-        Return:
-            freqs_cis: tensor of shape (..., dim//2)
-        """
-        assert (
-            pos_idx.shape[:-1] == pos_idx_mask.shape
-            and pos_idx.shape[-1] == 2
-            and pos_idx.ndim == pos_idx_mask.ndim + 1
-        ), (pos_idx.shape, pos_idx_mask.shape)
-        assert pos_idx_mask.dtype == torch.bool, pos_idx_mask.dtype
-
-        shp = pos_idx_mask.shape + (self.dim // 2,)  # ..., head_dim/2
-        freqs_cis = torch.ones(
-            shp, dtype=torch.complex64, device=self.device
-        )  # ..., head_dim/2
-        freqs_cis[pos_idx_mask] = self.precomputed_freqs_cis[
-            pos_idx[..., 0][pos_idx_mask], pos_idx[..., 1][pos_idx_mask]
-        ]
-        return freqs_cis
-
 
 class MLP2(nn.Module):
-    """
-    Args:
-        dims: [in_dim, hidden_dim, out_dim]
-        bias: whether to use bias in linear layer.
+    """Args:
+    dims: [in_dim, hidden_dim, out_dim]
+    bias: whether to use bias in linear layer.
+
     """
 
     def __init__(
@@ -440,13 +421,13 @@ class MoonVitEncoderLayer(nn.Module):
         rope_freqs_cis: torch.Tensor | None = None,
         max_seqlen: torch.Tensor | None = None,
     ):
-        """
-        Args:
-            x (torch.Tensor): (seqlen, hidden_dim)
-            cu_seqlens (torch.Tensor):
-            max_seqlen: Optional precomputed scalar tensor. When omitted it
-                is derived from ``cu_seqlens``, which produces a GPU scalar
-                that breaks CUDA graph capture.
+        """Args:
+        x (torch.Tensor): (seqlen, hidden_dim)
+        cu_seqlens (torch.Tensor):
+        max_seqlen: Optional precomputed scalar tensor. When omitted it
+            is derived from `cu_seqlens`, which produces a GPU scalar
+            that breaks CUDA graph capture.
+
         """
         seq_length = x.size(0)
         xqkv, _ = self.wqkv(x)
@@ -486,13 +467,13 @@ class MoonVitEncoderLayer(nn.Module):
         rope_freqs_cis: torch.Tensor | None = None,
         max_seqlen: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """
-        Args:
+        """Args:
             hidden_states: non-packed (B, N, D) or packed (L, D). if non-packed, seqlens should be None, if packed, seqlens should be set
             max_seqlen: optional precomputed max-sequence-length scalar.
 
         Returns:
             output: same shape of input, non-packed (B, N, D) for non-packed input, (L, D) for packed input
+
         """
         residual = hidden_states
         hidden_states = self.norm0(hidden_states)
@@ -550,9 +531,11 @@ class MoonVitEncoder(nn.Module):
         max_seqlen: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if rope_freqs_cis is None:
+            assert grid_hw is not None
             rope_freqs_cis = self.rope_2d.get_freqs_cis_by_seqlens(grid_hws=grid_hw)
 
         if cu_seqlens is None:
+            assert grid_hw is not None
             lengths = torch.cat(
                 (
                     torch.zeros(1, device=hidden_states.device, dtype=grid_hw.dtype),
@@ -577,7 +560,7 @@ class MoonVitEncoder(nn.Module):
 def patch_merger(
     x: torch.Tensor,
     grid_hw: torch.Tensor,
-    merge_kernel_size: list[int, int] = (2, 2),
+    merge_kernel_size: tuple[int, int] = (2, 2),
 ) -> list[torch.Tensor]:
     d_model = x.size(-1)
 
@@ -608,12 +591,12 @@ def patch_merger_packed(
     gather_idx: torch.Tensor,
     merge_kernel_size: tuple[int, int],
 ) -> torch.Tensor:
-    """CUDA-graph-safe equivalent of :func:`patch_merger`.
+    """CUDA-graph-safe equivalent of `patch_merger`.
 
     Uses a precomputed index tensor to gather the per-token reshape +
-    permute that ``patch_merger`` does inside a Python loop. The output is
-    the concatenated 3D tensor ``(sum(new_h * new_w), kh * kw, d_model)``,
-    matching what ``torch.cat(patch_merger(...))`` would produce.
+    permute that `patch_merger` does inside a Python loop. The output is
+    the concatenated 3D tensor `(sum(new_h * new_w), kh * kw, d_model)`,
+    matching what `torch.cat(patch_merger(...))` would produce.
     """
     kh, kw = merge_kernel_size
     d_model = x.size(-1)
@@ -624,7 +607,7 @@ def _build_merge_gather_idx(
     grid_hws_list: list[list[int]] | list[tuple[int, int]],
     merge_kernel_size: tuple[int, int],
 ) -> np.ndarray:
-    """Build the per-token gather indices used by :func:`patch_merger_packed`.
+    """Build the per-token gather indices used by `patch_merger_packed`.
 
     For each item with grid (h, w) and merge kernel (kh, kw), the output
     block at position (nh, nw) gathers the kh*kw input tokens at rows
@@ -663,6 +646,7 @@ class MoonVitPretrainedModel(PreTrainedModel):
         config: MoonViTConfig,
         prefix: str = "",
         *inputs,
+        input_norm: nn.Module | None = None,
         **kwargs,
     ):
         super().__init__(config, *inputs, **kwargs)
@@ -676,6 +660,7 @@ class MoonVitPretrainedModel(PreTrainedModel):
             patch_size=config.patch_size,
             pos_emb_height=config.init_pos_emb_height,
             pos_emb_width=config.init_pos_emb_width,
+            input_norm=input_norm,
         )
 
         self.encoder = MoonVitEncoder(
@@ -703,12 +688,12 @@ class MoonVitPretrainedModel(PreTrainedModel):
 
         Used by the CUDA graph capture and replay paths to precompute
         every grid-dependent input outside the captured graph, so per-grid
-        Python iteration and ``.tolist()`` round-trips are fine; the
+        Python iteration and `.tolist()` round-trips are fine; the
         values are then copied into fixed-shape buffers for replay.
 
         Args:
-            grid_hws_list: List of ``(h, w)`` patch-grid sizes per image.
-            max_batch_size: When set, ``cu_seqlens`` is right-padded with
+            grid_hws_list: List of `(h, w)` patch-grid sizes per image.
+            max_batch_size: When set, `cu_seqlens` is right-padded with
                 its last value so the buffer covers up to this many
                 sequences. Required at CUDA graph capture/replay so the
                 buffer shape matches what was recorded; padding entries
@@ -721,6 +706,7 @@ class MoonVitPretrainedModel(PreTrainedModel):
                 graph.
             device: Device for the metadata tensors. Defaults to the
                 model's parameter device.
+
         """
         if device is None:
             device = next(self.parameters()).device
@@ -782,18 +768,18 @@ class MoonVitPretrainedModel(PreTrainedModel):
         *,
         encoder_metadata: dict[str, Any] | None = None,
     ) -> torch.Tensor | list[torch.Tensor]:
-        """
-        Args:
-            pixel_values (torch.Tensor): The input pixel values.
-            grid_hw (torch.Tensor): The grid height and width.
-            encoder_metadata: Optional precomputed metadata produced by
-                :meth:`prepare_encoder_metadata`. When provided every
-                ``.tolist()`` call in the forward path is skipped, the
-                returned tensor is the packed
-                ``(sum(new_h*new_w), kh*kw, hidden_size)`` form (suitable
-                for CUDA graph capture/replay), and ``grid_hw`` is unused.
-                When ``None`` the legacy path runs and returns a list of
-                per-image tensors.
+        """Args:
+        pixel_values (torch.Tensor): The input pixel values.
+        grid_hw (torch.Tensor): The grid height and width.
+        encoder_metadata: Optional precomputed metadata produced by
+            `prepare_encoder_metadata`. When provided every
+            `.tolist()` call in the forward path is skipped, the
+            returned tensor is the packed
+            `(sum(new_h*new_w), kh*kw, hidden_size)` form (suitable
+            for CUDA graph capture/replay), and `grid_hw` is unused.
+            When `None` the legacy path runs and returns a list of
+            per-image tensors.
+
         """
         if encoder_metadata is not None:
             hidden_states = self.patch_embed(
@@ -811,9 +797,14 @@ class MoonVitPretrainedModel(PreTrainedModel):
                 merge_kernel_size=self.merge_kernel_size,
             )
 
-        hidden_states = self.patch_embed(pixel_values, grid_hw)
-        hidden_states = self.encoder(hidden_states, grid_hw)
-        hidden_states = patch_merger(
-            hidden_states, grid_hw, merge_kernel_size=self.merge_kernel_size
-        )
+        # Legacy path: patch_embed, encoder and patch_merger each iterate the
+        # per-image grids in Python, so all three read `grid_hw` back to the
+        # host. The `encoder_metadata` path above precomputes that outside the
+        # graph and does not sync.
+        with gpu_sync_allowed():
+            hidden_states = self.patch_embed(pixel_values, grid_hw)
+            hidden_states = self.encoder(hidden_states, grid_hw)
+            hidden_states = patch_merger(
+                hidden_states, grid_hw, merge_kernel_size=self.merge_kernel_size
+            )
         return hidden_states

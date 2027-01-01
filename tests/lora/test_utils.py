@@ -106,6 +106,8 @@ def test_parse_fine_tuned_lora_name_invalid():
     fixture = {
         "base_model.weight",
         "base_model.model.weight",
+        "base_model.model.model.layers.9.mlp.down_proj.lora_A.bias",
+        "base_model.model.model.layers.9.mlp.down_proj.lora_B.bias",
     }
     for name in fixture:
         with pytest.raises(ValueError, match="unsupported LoRA weight"):
@@ -184,6 +186,8 @@ def test_get_adapter_absolute_path_huggingface(mock_exist, mock_snapshot_downloa
     mock_exist.return_value = False
     mock_snapshot_download.return_value = absolute_path
     assert get_adapter_absolute_path(path) == absolute_path
+    # Other loaders, such as vLLM-Omni's, read files with other names.
+    assert not mock_snapshot_download.call_args.kwargs.get("allow_patterns")
 
 
 @patch("huggingface_hub.HfApi.snapshot_download")

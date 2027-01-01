@@ -1,0 +1,80 @@
+# auto (from_token_zero)
+sequence
+  optional
+    sequence
+      token `<think>`
+      tokens excluding [`</think>`]
+      token `</think>`
+  token_triggered_tags [`<tool_call>`] excluding [`<think>`, `</think>`, `</tool_call>`]
+    tag token `<tool_call>` .. token `</tool_call>`
+      sequence
+        `<function=get_weather>`
+        qwen_xml({ location: string })
+        `</function>`
+    tag token `<tool_call>` .. token `</tool_call>`
+      sequence
+        `<function=add>`
+        qwen_xml({ y: number, x: number, items: string[] })
+        `</function>`
+
+# required (from_token_zero)
+sequence
+  optional
+    sequence
+      token `<think>`
+      tokens excluding [`</think>`]
+      token `</think>`
+  token_triggered_tags [`<tool_call>`] excluding [`<think>`, `</think>`, `</tool_call>`] at_least_one
+    tag token `<tool_call>` .. token `</tool_call>`
+      sequence
+        `<function=get_weather>`
+        qwen_xml({ location: string })
+        `</function>`
+    tag token `<tool_call>` .. token `</tool_call>`
+      sequence
+        `<function=add>`
+        qwen_xml({ y: number, x: number, items: string[] })
+        `</function>`
+
+# named (from_token_zero)
+sequence
+  optional
+    sequence
+      token `<think>`
+      tokens excluding [`</think>`]
+      token `</think>`
+  tag token `<tool_call>` .. token `</tool_call>`
+    sequence
+      `<function=get_weather>`
+      qwen_xml({ location: string })
+      `</function>`
+
+# none_schema (from_token_zero)
+sequence
+  optional
+    sequence
+      token `<think>`
+      tokens excluding [`</think>`]
+      token `</think>`
+  json({ answer: string })
+
+# auto_schema_content, auto_schema_calls (from_token_zero)
+sequence
+  optional
+    sequence
+      token `<think>`
+      tokens excluding [`</think>`]
+      token `</think>`
+  or
+    token_triggered_tags [`<tool_call>`] excluding [`<think>`, `</think>`, `</tool_call>`] at_least_one
+      tag token `<tool_call>` .. token `</tool_call>`
+        sequence
+          `<function=get_weather>`
+          qwen_xml({ location: string })
+          `</function>`
+      tag token `<tool_call>` .. token `</tool_call>`
+        sequence
+          `<function=add>`
+          qwen_xml({ y: number, x: number, items: string[] })
+          `</function>`
+    json({ answer: string })
