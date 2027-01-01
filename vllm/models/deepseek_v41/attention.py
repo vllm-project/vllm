@@ -16,6 +16,9 @@ from transformers import DeepseekV2Config, DeepseekV3Config
 
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_transfer_kv_source,
+)
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -769,6 +772,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         )
         qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
 
+        # Wait before the compressor and indexer fork onto separate streams.
+        if self.is_kv_source:
+            maybe_transfer_kv_source(self.prefix, save=False)
         self._prepare_and_attn(
             hidden_states,
             qr,
@@ -803,6 +809,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 cache_positions = swa_metadata.cache_positions
             self._kv_rope_insert(cache_kv, slot_mapping, cache_positions)
         if self.compressor is not None:
+            maybe_transfer_kv_source(self.prefix, save=False)
             latent = self.compressor(kv_score, positions)
             if pcp_partitioned and latent is not None:
                 latent = get_pcp_group().all_gather(latent, dim=0)
@@ -811,6 +818,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 self.indexer._produce_k(
                     latent, cache_positions, self.indexer_rotary_emb
                 )
+            maybe_transfer_kv_source(self.prefix, save=True)
 
     def _kv_rope_insert(
         self, kv: torch.Tensor, slot_mapping: torch.Tensor, positions: torch.Tensor
@@ -1120,6 +1128,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # MLA attention writes into the pre-allocated `out` buffer
         # ([num_tokens, padded_heads, head_dim]).
         self.forward_mqa(q, kv, positions, out)
+        if self.is_kv_source:
+            maybe_transfer_kv_source(self.prefix, save=True)
 
     def _fused_qnorm_rope_kv_insert(
         self,

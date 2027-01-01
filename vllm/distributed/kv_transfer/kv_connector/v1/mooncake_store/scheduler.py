@@ -6,6 +6,7 @@
 """Scheduler-side logic for MooncakeStoreConnector."""
 
 from collections.abc import Sequence
+from time import monotonic
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
@@ -39,6 +40,8 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
+
+from .layerwise import TRANSFER_TIMEOUT, LayerwiseConfig
 
 logger = init_logger(__name__)
 
@@ -115,6 +118,9 @@ def _partial_tail_non_mamba_puts(
 class MooncakeStoreScheduler:
     """Scheduler-side component for MooncakeStoreConnector."""
 
+    layerwise_get = False
+    layerwise_put = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -122,8 +128,17 @@ class MooncakeStoreScheduler:
     ):
         assert vllm_config.kv_transfer_config is not None
         self.kv_role = vllm_config.kv_transfer_config.kv_role
-        kvc_extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
-        self.load_async = kvc_extra_config.get("load_async", True)
+        kvc_extra_config = LayerwiseConfig.normalized(
+            vllm_config.kv_transfer_config.kv_connector_extra_config
+        )
+        layerwise = LayerwiseConfig.parse(kvc_extra_config, self.kv_role)
+        self.layerwise_get = layerwise.get
+        self.layerwise_put = layerwise.put
+        self._next_verify_id = 0
+        self._partial_votes: dict[int, float] = {}
+        self._pending_votes = MooncakeStoreWorkerMetadata()
+        self._decisions: dict[int, bool] = {}
+        self.load_async = layerwise.load_async(kvc_extra_config)
         self.lookup_async = kvc_extra_config.get("lookup_async", False)
         # Skips lookup CPU cost on instances that never load KV from the store.
         self.enable_lookup = kvc_extra_config.get("enable_lookup", True)
@@ -267,6 +282,8 @@ class MooncakeStoreScheduler:
         )
 
         if need_to_allocate <= 0:
+            if self.layerwise_get:
+                self.load_specs.pop(request.request_id, None)
             return 0, False
 
         self.load_specs[request.request_id] = LoadSpec(
@@ -322,6 +339,8 @@ class MooncakeStoreScheduler:
         self, scheduler_output: SchedulerOutput
     ) -> MooncakeStoreConnectorMetadata:
         """Build connector metadata for this scheduler step."""
+        if self.layerwise_get:
+            self._check_partial_votes()
         is_consumer = self.kv_role == "kv_consumer"
         can_process_cached = not is_consumer or self.save_decode_cache
 
@@ -397,6 +416,28 @@ class MooncakeStoreScheduler:
             )
             if req_meta is not None:
                 meta.add_request(req_meta)
+
+            # A sync admission can compute an entire suffix in the load step.
+            # Keep the one-direction-per-ReqMeta contract and pin only the save.
+            if (
+                self.layerwise_get
+                and not is_consumer
+                and load_spec is not None
+                and load_spec.can_load
+            ):
+                hit = load_spec.kvpool_cached_tokens
+                floor = hit // self._block_size * self._block_size
+                request_tracker.num_saved_tokens = request_tracker.store_floor = floor
+                save = ReqMeta.from_request_tracker(
+                    request_tracker,
+                    self._block_size,
+                    self._hash_block_size,
+                    block_hashes=request_real.block_hashes,
+                    num_prompt_tokens=request_real.num_prompt_tokens,
+                    save_partial_tail=self.enable_partial_hash_hits,
+                )
+                if save is not None:
+                    meta.add_request(save)
 
         # Handle cached (running) requests
         cached_reqs = scheduler_output.scheduled_cached_reqs
@@ -497,6 +538,11 @@ class MooncakeStoreScheduler:
                 block_state.boundary_state_offloads, meta
             )
 
+        if self.layerwise_put and scheduler_output.num_scheduled_tokens:
+            # Exact CoW checkpoints are copied before these producer events.
+            for req in meta.requests:
+                if req.can_save:
+                    req.layerwise_save = True
         self._apply_current_save_block_ids(meta, scheduler_output)
 
         # Finish-time handoffs arrive after the producing step's metadata was
@@ -509,8 +555,25 @@ class MooncakeStoreScheduler:
             meta.add_request(req_meta)
         self._finished_lookahead_metas.clear()
 
+        verify = self.layerwise_get and not is_consumer
+        loads = verify and any(r.can_load for r in meta.requests)
+        if (
+            verify
+            and not loads
+            and block_state is not None
+            and block_state.has_inflight_sync_kv_loads
+            and not self._pending_votes.votes
+            and not self._decisions
+        ):
+            raise RuntimeError("Missing dependency for in-flight synchronous GET")
         if not self._capacity_only:
             self._reference_save_blocks(meta.requests)
+        if verify:
+            if loads:
+                self._next_verify_id += 1
+                meta.verify_id = self._next_verify_id
+                self._pending_votes.votes[meta.verify_id] = {}
+            meta.decisions, self._decisions = self._decisions, {}
         return meta
 
     def _apply_current_save_block_ids(
@@ -581,14 +644,16 @@ class MooncakeStoreScheduler:
                 "A null block cannot back a boundary put"
             )
             if req_meta.token_len_chunk:
-                # Each rank may retry from an earlier successful save offset.
-                block_ids.extend(
-                    block_id
-                    for group_id, group in enumerate(req_meta.block_ids)
-                    if group_id not in self._boundary_state_group_ids
-                    for block_id in group
-                    if block_id != NULL_BLOCK_ID
-                )
+                # Retries may start earlier than the last scheduled save, but
+                # never before this immutable prefix (see _store_job). Exact
+                # boundary sources above stay pinned even inside that prefix.
+                for group_id, group in enumerate(req_meta.block_ids):
+                    if group_id in self._boundary_state_group_ids:
+                        continue
+                    start = req_meta.store_floor // block_sizes[group_id]
+                    if start:
+                        group = group[start:]
+                    block_ids.extend(b for b in group if b != NULL_BLOCK_ID)
             # An aligned boundary block may also be present in the request's
             # block table. Take and release exactly one reference per block.
             block_ids = list(dict.fromkeys(block_ids))
@@ -598,12 +663,23 @@ class MooncakeStoreScheduler:
             self._pinned_saves[store_job_id] = (block_ids, self._num_workers)
             kv_cache_manager.touch_block_ids(block_ids)
 
+    def _allow_finish_save(self, request: Request) -> bool:
+        # The core may retire a failed sync load before its veto arrives.
+        # A new handoff in the following step cannot inherit the retired gate.
+        return not self.layerwise_get or request.status in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_REPETITION,
+        )
+
     def register_finished_lookahead_save(
         self,
         request: Request,
         block_ids: tuple[list[int], ...],
     ) -> None:
         """Pin and queue KV newly eligible for saving after the final hash update."""
+        if not self._allow_finish_save(request):
+            return
         if self.kv_role == "kv_consumer" and not self.save_decode_cache:
             return
         coord = self._store_coord
@@ -647,6 +723,8 @@ class MooncakeStoreScheduler:
         partial_tail_offloads: list[tuple[int, int, int]],
     ) -> bool:
         """Queue and pin a finish-time tail for the next connector step."""
+        if not self._allow_finish_save(request):
+            return False
         if self.kv_role == "kv_consumer" or not partial_tail_offloads:
             return False
         tracker = self._request_trackers.get(request.request_id)
@@ -789,9 +867,17 @@ class MooncakeStoreScheduler:
         self._load_failed_req_ids |= (
             connector_output.failed_recving & self._unfinished_request_ids
         )
+        if self.layerwise_get:
+            self._load_failed_req_ids |= (
+                connector_output.failed_sync_recving & self._unfinished_request_ids
+            )
 
         meta = connector_output.kv_connector_worker_meta
         if not isinstance(meta, MooncakeStoreWorkerMetadata):
+            return
+        if self.layerwise_get and meta.votes:
+            self._collect_votes(meta, bool(connector_output.failed_sync_recving))
+        if not meta.completed_saves:
             return
         kv_cache_manager = self._kv_cache_manager
         assert kv_cache_manager is not None
@@ -812,6 +898,27 @@ class MooncakeStoreScheduler:
             # Tail-first, as elsewhere, so the shared prefix is evicted last.
             kv_cache_manager.free_block_ids(reversed(block_ids))
 
+    def _check_partial_votes(self) -> None:
+        # Start only after a partial reply, never time out a long prefill.
+        # No spin while idle. Do not release gates or accept late approvals.
+        if self._partial_votes and monotonic() >= min(self._partial_votes.values()):
+            raise RuntimeError("Incomplete Mooncake rank votes. Retire the engine.")
+
+    def _collect_votes(self, meta: MooncakeStoreWorkerMetadata, failed: bool) -> None:
+        self._check_partial_votes()
+        for tx, votes in meta.votes.items():
+            if tx not in self._pending_votes.votes:
+                continue
+            self._pending_votes.merge_votes({tx: votes})
+            results = self._pending_votes.votes[tx]
+            approved = not failed and all(results.values())
+            if not approved or results.keys() == set(range(self._num_workers)):
+                self._decisions[tx] = approved
+                del self._pending_votes.votes[tx]
+                self._partial_votes.pop(tx, None)
+            elif tx not in self._partial_votes:
+                self._partial_votes[tx] = monotonic() + TRANSFER_TIMEOUT
+
     def has_pending_push_work(self) -> bool:
         """Keep the engine stepping while any store job still holds block refs.
 
@@ -820,7 +927,9 @@ class MooncakeStoreScheduler:
         held indefinitely. Nothing else keeps it alive now that a finishing
         request no longer defers its own free.
         """
-        return bool(self._pinned_saves)
+        if self.layerwise_get:
+            self._check_partial_votes()
+        return bool(self._pinned_saves or (self.layerwise_get and self._decisions))
 
     def reset_store(self) -> bool:
         """Trigger a global `remove_all(force=True)` on the Mooncake master.

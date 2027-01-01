@@ -238,6 +238,9 @@ class RankLocalStoreLayout(StoreLayout):
         # Per range: block-0 addresses and block strides of its segments as
         # arrays, and their lengths.
         self._range_segments: list[tuple[np.ndarray, np.ndarray, list[int]]] = []
+        # Enabled at registration for range I/O. Keep the Bulk byte order.
+        self.layer_owners: dict[str, str] | None = None
+        self.segment_layers: list[tuple[str, ...]] = []
 
     @property
     def local_shard_ids(self) -> tuple[StoreShardId, ...]:
@@ -268,6 +271,8 @@ class RankLocalStoreLayout(StoreLayout):
         spec in a block-outermost buffer, form one segment."""
         # Segments as [address, block stride, length, buffer address].
         ranges: list[list[list[int]]] = [[] for _ in self._key_prefixes]
+        track = self.layer_owners is not None
+        owners: list[list[str]] = [[] for _ in ranges]
         for cache_index, range_index in _object_order(
             self.range_objects, len(kv_caches), layer_names
         ):
@@ -278,6 +283,7 @@ class RankLocalStoreLayout(StoreLayout):
                 last = segments[-1] if segments else None
                 if (
                     last is not None
+                    and not track
                     and last[3] == buffer
                     and last[1] == block_stride
                     and last[0] + last[2] == addr
@@ -285,6 +291,12 @@ class RankLocalStoreLayout(StoreLayout):
                     last[2] += length
                 else:
                     segments.append([addr, block_stride, length, buffer])
+                    if self.layer_owners is not None:
+                        assert layer_names is not None
+                        name = layer_names[cache_index]
+                        owners[range_index].append(self.layer_owners[name])
+        if track:
+            self.segment_layers = [tuple(names) for names in owners]
         self._range_segments = []
         for segments in ranges:
             addrs, strides, lengths, _ = zip(*segments, strict=True)

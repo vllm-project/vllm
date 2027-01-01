@@ -4,11 +4,13 @@ import inspect
 from collections.abc import Callable
 from functools import wraps
 
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed.kv_transfer import (
     get_kv_transfer_group,
     has_kv_transfer_group,
     is_v1_kv_transfer_group,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsKVSourceTransfer
 from vllm.utils.torch_utils import _resolve_layer_name
 
 
@@ -59,3 +61,35 @@ def maybe_transfer_kv_layer(func: Callable) -> Callable:
         return result
 
     return wrapper
+
+
+def maybe_transfer_kv_source(layer_name: str, *, save: bool) -> None:
+    """Use the V1 interface when the cache is accessed outside an attention op."""
+    if not has_kv_transfer_group():
+        return
+    connector = get_kv_transfer_group()
+    # Only opted-in directions may introduce a break. Check step metadata
+    # inside the break, since capture itself runs without a live batch.
+    if isinstance(connector, SupportsKVSourceTransfer):
+        enabled = connector.save_kv_at_source if save else connector.load_kv_at_source
+        if enabled:
+            _transfer_kv_source(layer_name, save)
+
+
+@eager_break_during_capture
+def _transfer_kv_source(layer_name: str, save: bool) -> None:
+    from vllm.model_executor.layers.attention.attention import get_attention_context
+
+    if not is_v1_kv_transfer_group():
+        return
+    connector = get_kv_transfer_group()
+    if not isinstance(connector, SupportsKVSourceTransfer):
+        return
+    if not connector.has_connector_metadata():
+        return
+    if not save and connector.load_kv_at_source:
+        connector.wait_for_layer_load(layer_name)
+    elif save and connector.save_kv_at_source:
+        metadata, _, cache, _ = get_attention_context(layer_name)
+        if metadata is not None:
+            connector.save_kv_layer(layer_name, cache, metadata)

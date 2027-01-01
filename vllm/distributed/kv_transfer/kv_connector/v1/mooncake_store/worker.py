@@ -13,13 +13,14 @@ and MooncakeDistributedStore integration.
 import dataclasses
 import functools
 import itertools
+import logging
 import math
 import os
 import queue
 import socket
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
@@ -113,11 +114,14 @@ from vllm.v1.kv_cache_interface import (
     group_kernel_blocks,
 )
 
+from . import layerwise as lw
+from . import layerwise_plan as lp
 from .metrics import MooncakeStoreConnectorStats
 
 logger = init_logger(__name__)
 
 MOONCAKE_NO_AVAILABLE_HANDLE = -200
+_BoundaryRange = tuple[str, list[int], list[int], KeyMetadata, tuple[str, ...]]
 _T = TypeVar("_T")
 
 
@@ -600,7 +604,8 @@ class KVTransferThread(threading.Thread):
     ) -> None:
         if self._record_operation_cb is None:
             return
-        self._record_operation_cb(
+        lw.record_safely(
+            self._record_operation_cb,
             operation=operation,
             duration_seconds=time.perf_counter() - start_time,
             num_keys=num_keys,
@@ -673,6 +678,13 @@ class KVCacheStoreSendingThread(KVTransferThread):
         # missing from the set its resumed generation builds, so it can no longer
         # retire that generation, rewind its resume offset, or mark it skipped.
         self.stored_requests: dict[str, set[int]] = {}
+        self._save_deps: dict[int, lw.WriteStep | tuple[Future[bool], ...]] = {}
+        self._sender_wake = threading.Event()
+        self._open_keys: set[str] = set()
+        self._reserved_bytes = 0
+        self._byte_waiters: list[int] = []
+        self._closing = False
+        self._session_error: lw.SessionStateError | None = None
         # store_job_id -> times this rank finished with it, drained every step
         # so the scheduler can release the blocks it referenced for those jobs.
         self._completed_saves: dict[int, int] = {}
@@ -698,19 +710,43 @@ class KVCacheStoreSendingThread(KVTransferThread):
         phase = (self.group_put_writer_indices[group_id] + group_id) % stride
         return stride, phase
 
-    def add_request(self, request: ReqMeta) -> None:
+    def add_request(
+        self,
+        request: ReqMeta,
+        write_step: lw.WriteStep | None = None,
+        *,
+        gates: tuple[Future[bool], ...] = (),
+    ) -> None:
         # Register before enqueueing so a job is never picked up unledgered.
         assert request.store_job_id is not None
         with self.done_task_lock:
+            if self._closing:
+                raise RuntimeError("Mooncake sender is closing")
+            if self._session_error is not None:
+                raise self._session_error
+            if write_step is not None:
+                write_step.bind_sender(self._sender_wake)
+            request.layerwise_save = write_step is not None
+            if write_step or gates:
+                self._save_deps[request.store_job_id] = write_step or gates
             self.stored_requests.setdefault(request.req_id, set()).add(
                 request.store_job_id
             )
-        super().add_request(request)
+            # The unbounded queue insertion and stop_admission must serialize.
+            super().add_request(request)
+        if write_step is not None:
+            self._sender_wake.set()
+
+    def stop_admission(self) -> None:
+        with self.done_task_lock:
+            self._closing = True
 
     def is_live_store_job(self, req_meta: ReqMeta) -> bool:
         with self.done_task_lock:
-            return req_meta.store_job_id in self.stored_requests.get(
-                req_meta.req_id, ()
+            return (
+                self._session_error is None
+                and req_meta.store_job_id
+                in self.stored_requests.get(req_meta.req_id, ())
             )
 
     def delete_finished_stored_request(self, req_id: str):
@@ -742,6 +778,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
 
     def take_completed_saves(self) -> dict[int, int]:
         with self.done_task_lock:
+            if self._session_error is not None:
+                raise self._session_error
             completed = self._completed_saves
             self._completed_saves = {}
         return completed
@@ -809,7 +847,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         return True
 
     def _boundary_puts(
-        self, req_meta: ReqMeta
+        self, req_meta: ReqMeta, owners: list[tuple[str, ...]] | None = None
     ) -> list[tuple[str, list[int], list[int], KeyMetadata]]:
         """Build Store chunks from scheduler-resolved, pinned blocks.
 
@@ -849,6 +887,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     shard_ids,
                 )
                 for shard_id, addr, size in zip(shard_ids, addrs, sizes, strict=True):
+                    if owners is not None:
+                        owners.append(_store_owners(db, shard_id))
                     puts.append(
                         (
                             db.store_layout.key_for(shard_id, key_hash),
@@ -895,7 +935,9 @@ class KVCacheStoreSendingThread(KVTransferThread):
             return None
         return results
 
-    def _maybe_offload_boundary_states(self, req_meta: ReqMeta) -> bool:
+    def _maybe_offload_boundary_states(
+        self, req_meta: ReqMeta, pending: list[_BoundaryRange] | None = None
+    ) -> bool:
         """Persist this job's boundary puts, deduped against the store.
 
         These are every mamba key the connector writes (`store_mask` excludes
@@ -908,9 +950,14 @@ class KVCacheStoreSendingThread(KVTransferThread):
         """
         if not req_meta.boundary_puts or not req_meta.block_hashes:
             return True
-        puts = self._boundary_puts(req_meta)
+        owners: list[tuple[str, ...]] = []
+        puts = self._boundary_puts(req_meta, owners if pending is not None else None)
 
         if not puts:
+            return True
+        if pending is not None:
+            # Deduplicate after any conflicting sender has published or revoked.
+            pending.extend((*r, o) for r, o in zip(puts, owners, strict=True))
             return True
         keys = [key for key, _, _, _ in puts]
         addrs = [addr for _, addr, _, _ in puts]
@@ -990,7 +1037,61 @@ class KVCacheStoreSendingThread(KVTransferThread):
             )
         return True
 
-    def _handle_request(self, req_meta: ReqMeta):
+    # Bound additional in-flight work. One large job may run alone.
+    _MAX_SEND_JOBS = 8
+    _MAX_PENDING_BYTES = 256 << 20
+
+    def _handle_request(self, req_meta: ReqMeta) -> None:
+        """Single SDK owner. Park blocked jobs and keep unrelated jobs moving."""
+        jobs = []
+        bulk: ReqMeta | None = req_meta
+        if req_meta.layerwise_save:
+            jobs.append((req_meta, self._store_job(req_meta)))
+            bulk = None
+        while jobs:
+            self._sender_wake.clear()
+            while bulk is None and len(jobs) < self._MAX_SEND_JOBS:
+                try:
+                    req = self.request_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if req is None:
+                    self.request_queue.task_done()
+                    continue
+                if not req.layerwise_save:
+                    bulk = req
+                    break
+                jobs.append((req, self._store_job(req)))
+
+            pending = []
+            busy: set[str] = set()
+            progress = False
+            for req, job in jobs:
+                if req.req_id not in busy:
+                    try:
+                        advanced = next(job)
+                    except StopIteration:
+                        progress = True
+                        continue
+                    except Exception:
+                        logger.exception("Store job %s failed", req.store_job_id)
+                        progress = True
+                        continue
+                    progress |= advanced
+                    busy.add(req.req_id)
+                pending.append((req, job))
+            jobs = pending
+            if jobs and not progress:
+                # CUDA event completion has no Python notifier.
+                self._sender_wake.wait(0.001)
+
+        if bulk is not None:
+            for _ in self._store_job(bulk):
+                pass
+
+    def _store_job(self, req_meta: ReqMeta) -> Generator[bool, None, None]:
+        owned: list[str] = []
+        reserved = 0
         # The single `finally` is the only way out, so the scheduler releases
         # this job's GPU block references however the job ends.
         save_completed = False
@@ -1000,6 +1101,20 @@ class KVCacheStoreSendingThread(KVTransferThread):
         event_token_ids = req_meta.token_ids
         token_ids_start = req_meta.token_ids_start
         try:
+            assert req_meta.store_job_id is not None
+            deps = None
+            if self._save_deps:
+                with self.done_task_lock:
+                    deps = self._save_deps.pop(req_meta.store_job_id, None)
+            write_step = deps if isinstance(deps, lw.WriteStep) else None
+            if req_meta.layerwise_save != (write_step is not None):
+                raise RuntimeError("Inconsistent Store job dependency")
+            if isinstance(deps, tuple):
+                try:
+                    lw.require_approval(deps)
+                except Exception:
+                    logger.warning("Discarding unverified Bulk save", exc_info=True)
+                    return
             lcm_block_size = self.coord.lcm_block_size
             available_token_len = req_meta.token_len_chunk
             checkpoint_len = available_token_len // lcm_block_size * lcm_block_size
@@ -1029,11 +1144,14 @@ class KVCacheStoreSendingThread(KVTransferThread):
 
             # Offload the handed-off mamba boundary states (independent of the
             # normal positional save, which may be skipped this step).
-            if not self._maybe_offload_boundary_states(req_meta):
+            pending: list[_BoundaryRange] = []
+            if not self._maybe_offload_boundary_states(
+                req_meta, pending if write_step is not None else None
+            ):
                 return
 
-            save_start = self._saved_offset.get(req_id, 0)
-            if checkpoint_len <= save_start:
+            save_start = max(req_meta.store_floor, self._saved_offset.get(req_id, 0))
+            if checkpoint_len <= save_start and not pending:
                 return
 
             # Within each lcm region only per-spec relevant chunks are loaded
@@ -1046,10 +1164,12 @@ class KVCacheStoreSendingThread(KVTransferThread):
             ):
                 replay_boundary = checkpoint_len + 1
             # Successful saves advance by complete scheduler-aligned intervals.
-            store_masks = self.coord.store_mask(
-                checkpoint_len,
-                save_start,
-                num_prompt_tokens=replay_boundary,
+            store_masks = (
+                self.coord.store_mask(
+                    checkpoint_len, save_start, num_prompt_tokens=replay_boundary
+                )
+                if checkpoint_len > save_start
+                else None
             )
 
             starts: list[int] = []
@@ -1062,6 +1182,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
             store_shard_ids: list[StoreShardId] = []
             missing_source_blocks = False
             for g_idx, db in enumerate(self.token_databases):
+                if store_masks is None:
+                    break
                 if not self.group_participates[g_idx]:
                     continue
                 # Rotate the stride phase per group to balance load across ranks.
@@ -1106,19 +1228,32 @@ class KVCacheStoreSendingThread(KVTransferThread):
                         if event_specs is not None:
                             event_specs.append((start, end, g_idx, block_hash))
 
-            if not keys:
+            if not keys and not pending:
                 save_completed = not missing_source_blocks
                 return
 
-            # Check which blocks already exist (dedup)
-            exists_states = self._check_keys_exist(req_id, keys)
+            lookup = keys + [row[0] for row in pending] if pending else keys
+            if write_step is not None:
+                while not self._open_keys.isdisjoint(lookup):
+                    if not self.is_live_store_job(req_meta):
+                        return
+                    yield False
+
+            # One existence check for positional and boundary objects.
+            exists_states = self._check_keys_exist(req_id, lookup)
             if exists_states is None:
                 return
+            if pending:
+                tail = exists_states[len(keys) :]
+                pending = [
+                    r for r, flag in zip(pending, tail, strict=True) if flag != 1
+                ]
+                exists_states = exists_states[: len(keys)]
             missing_indices = [
                 i for i, exists in enumerate(exists_states) if exists != 1
             ]
 
-            if not missing_indices:
+            if not missing_indices and not pending:
                 save_completed = not missing_source_blocks
                 return
 
@@ -1179,6 +1314,43 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 addrs.extend(group_addrs)
                 sizes.extend(group_sizes)
 
+            # Appending leaves positional KV-event indices unchanged.
+            for key, ptrs, lengths, metadata, _ in pending:
+                keys.append(key)
+                addrs.append(ptrs)
+                sizes.append(lengths)
+                if group_ids is not None:
+                    suffix = key.rsplit("@", 1)[-1]
+                    group_ids.append(_make_mooncake_group_id(metadata, suffix))
+            batch_bytes = _sum_batch_bytes(sizes)
+            if write_step is not None:
+                # No yield between checking key ownership and claiming all keys.
+                owned = keys.copy()
+                self._open_keys.update(owned)
+                # FIFO for byte reservations only. An oversized job must see
+                # an empty budget before new small jobs can refill it.
+                job_id = req_meta.store_job_id
+                self._byte_waiters.append(job_id)
+                try:
+                    while True:
+                        if write_step.sealed.cancelled() or not self.is_live_store_job(
+                            req_meta
+                        ):
+                            return
+                        free = self._MAX_PENDING_BYTES - self._reserved_bytes
+                        fits = not self._reserved_bytes or batch_bytes <= free
+                        if self._byte_waiters[0] == job_id and fits:
+                            break
+                        yield False
+                finally:
+                    self._byte_waiters.remove(job_id)
+                reserved = batch_bytes
+                self._reserved_bytes += reserved
+                query = getattr(current_event, "query", None)
+                while query is not None and not query():
+                    if not self.is_live_store_job(req_meta):
+                        return
+                    yield False
             if current_event is not None:
                 current_event.synchronize()
 
@@ -1187,32 +1359,56 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 self.replicate_config.group_ids = group_ids
 
             failed_indices: set[int] = set()
+            failed_codes: set[int] = set()
             put_had_exception = False
-            batch_bytes = _sum_batch_bytes(sizes)
+            operation = "save_put" if write_step is None else "save_session"
             put_start = time.perf_counter()
             try:
-                res = self.store_service.put(
-                    keys,
-                    addrs,
-                    sizes,
-                    self.replicate_config,
-                )
+                if write_step is None:
+                    res = self.store_service.put(
+                        keys, addrs, sizes, self.replicate_config
+                    )
+                else:
+                    shards = zip(group_indices, store_shard_ids, strict=True)
+                    dbs = self.token_databases
+                    owners = [_store_owners(dbs[g], shard) for g, shard in shards]
+                    owners.extend(row[-1] for row in pending)
+                    res = yield from write_step.iter_put(
+                        self.store,
+                        lw.Plan.split(keys, addrs, sizes, owners),
+                        self.replicate_config,
+                        lambda: self.is_live_store_job(req_meta),
+                        record=self._record_operation,
+                    )
             except Exception as e:
+                if isinstance(e, lw.SessionStateError):
+                    # Refuse all subsequent completions before the scheduler
+                    # can drop the block references for this job.
+                    with self.done_task_lock:
+                        self._session_error = e
+                if isinstance(e, lw.PutStartError):
+                    failed_codes = set(e.codes) - {0}
+                    logger.warning(
+                        "PUT reservation rejected, dropping %d keys (codes=%s)",
+                        len(keys),
+                        failed_codes,
+                    )
+                else:
+                    logger.error("Failed to put key %s, error: %s", keys, e)
                 self._record_operation(
-                    "save_put",
+                    operation,
                     put_start,
                     len(keys),
                     num_bytes=batch_bytes,
                     status="error",
                     num_failed_keys=len(keys),
                 )
-                logger.error("Failed to put key %s, error: %s", keys, e)
                 put_had_exception = True
                 failed_indices = set(range(len(keys)))
             else:
                 failed_indices = {i for i, value in enumerate(res) if value < 0}
                 self._record_operation(
-                    "save_put",
+                    operation,
                     put_start,
                     len(keys),
                     num_bytes=batch_bytes,
@@ -1230,16 +1426,17 @@ class KVCacheStoreSendingThread(KVTransferThread):
                         batch_bytes,
                         keys[0],
                     )
-                if (
-                    MOONCAKE_NO_AVAILABLE_HANDLE in failed_codes
-                    and not self._mark_request_skipped_for_pressure(req_meta)
-                ):
-                    logger.warning(
-                        "Detected Mooncake CPU/disk offloading pressure "
-                        "(NO_AVAILABLE_HANDLE); skipping future store "
-                        "batches for request %s until a later store batch succeeds",
-                        req_id,
-                    )
+
+            if (
+                MOONCAKE_NO_AVAILABLE_HANDLE in failed_codes
+                and not self._mark_request_skipped_for_pressure(req_meta)
+            ):
+                logger.warning(
+                    "Detected Mooncake CPU/disk offloading pressure "
+                    "(NO_AVAILABLE_HANDLE); skipping future store "
+                    "batches for request %s until a later store batch succeeds",
+                    req_id,
+                )
 
             if (
                 not put_had_exception
@@ -1318,6 +1515,9 @@ class KVCacheStoreSendingThread(KVTransferThread):
             if self.enable_kv_event and stored_events:
                 self.update_kv_event(stored_events)
         finally:
+            if owned:
+                self._open_keys.difference_update(owned)
+                self._reserved_bytes -= reserved
             if save_completed:
                 self._record_saved_offset(req_meta, checkpoint_len)
             if self.enable_kv_event and available_token_len:
@@ -1425,9 +1625,29 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             self.set_finished_request(req_meta.req_id)
             self.request_queue.task_done()
 
-    def _load_request(self, req_meta: ReqMeta):
+    def prepare_layer_load(self, req_meta: ReqMeta) -> lw.Plan:
+        owners: list[tuple[str, ...]] = []
+        keys, addrs, sizes, _ = self._prepare_load(req_meta, owners)
+        if not keys:
+            # No local shard may participate in this particular prefix.
+            if any(self.group_participates):
+                raise RuntimeError("No Store keys for the matched prefix")
+            return lw.Plan([], [], {})
+        # Keep the rank rotation of Bulk; move every aligned column together.
+        rotation = self.tp_rank % len(keys)
+        return lw.Plan.split(
+            _rotate_list(keys, rotation),
+            _rotate_list(addrs, rotation),
+            _rotate_list(sizes, rotation),
+            _rotate_list(owners, rotation),
+        )
+
+    def _prepare_load(
+        self,
+        req_meta: ReqMeta,
+        owners: list[tuple[str, ...]] | None = None,
+    ) -> tuple[list[str], list[list[int]], list[list[int]], list[int]]:
         token_len = req_meta.load_spec.token_len  # type: ignore[union-attr]
-        req_id = req_meta.req_id
         mask_num = (
             req_meta.load_spec.vllm_cached_tokens  # type: ignore[union-attr]
             // self.block_size
@@ -1473,6 +1693,13 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     key_list.append(db.store_layout.key_for(store_shard_id, block_hash))
                     chunks.append((start, end))
                     store_shard_ids.append(store_shard_id)
+            # Validate each participating group before grouping its state ranges.
+            if (
+                owners is not None
+                and not chunks
+                and g_idx in self.coord.mamba_group_ids
+            ):
+                raise RuntimeError("Missing checkpoint ranges before pre-copy")
             g_addrs, g_sizes, g_block_ids = db.store_layout.prepare_values(
                 chunks,
                 req_meta.block_ids[g_idx],
@@ -1481,7 +1708,15 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             addr_list.extend(g_addrs)
             size_list.extend(g_sizes)
             block_id_list.extend(g_block_ids)
+            if owners is not None:
+                if NULL_BLOCK_ID in g_block_ids:
+                    raise RuntimeError("Refusing a layerwise GET into a null block")
+                owners.extend(_store_owners(db, shard) for shard in store_shard_ids)
+        return key_list, addr_list, size_list, block_id_list
 
+    def _load_request(self, req_meta: ReqMeta):
+        req_id = req_meta.req_id
+        key_list, addr_list, size_list, block_id_list = self._prepare_load(req_meta)
         if not key_list:
             return
 
@@ -1653,11 +1888,53 @@ def _component_views(
     return views
 
 
+def _store_owners(db: ChunkedTokenDatabase, shard: StoreShardId) -> tuple[str, ...]:
+    layout = db.store_layout
+    assert isinstance(layout, RankLocalStoreLayout) and layout.layer_owners is not None
+    return layout.segment_layers[shard]
+
+
+def _scrub_ranges(row: lw.Ranges) -> None:
+    # Only for completed per-key failures. Never race an outstanding DMA.
+    from cuda.bindings import runtime
+
+    stream = torch.cuda.current_stream().cuda_stream
+    for ptrs, sizes in zip(row.addresses, row.sizes, strict=True):
+        for ptr, size in zip(ptrs, sizes, strict=True):
+            status = runtime.cudaMemsetAsync(ptr, 0, size, stream)[0]
+            if status != runtime.cudaError_t.cudaSuccess:
+                raise RuntimeError("Failed to initialize short GET destination")
+
+
+def _producer_event() -> torch.Event:
+    event = torch.Event()
+    event.record()
+    return event
+
+
+@dataclass(slots=True)
+class _TransferStep:
+    """One forward, including any state loads before metadata binding."""
+
+    meta: MooncakeStoreConnectorMetadata
+    loads: list[ReqMeta]
+    pending_index: set[str]
+    bound: bool = False
+    gate_id: int | None = None
+    read: lw.ReadStep | None = None
+    write: lw.WriteStep | None = None
+
+
 class MooncakeStoreWorker:
     """Worker-side component for MooncakeStoreConnector."""
 
     # Bare workers built with __new__ in tests read this default.
     _reuse_pd_transfer_engine: bool = False
+    layerwise = lw.LayerwiseConfig(False, False)
+    _index_first: frozenset[str] = frozenset()
+    _closing = False
+    _breakable = _bounded_replay = False
+    _step: _TransferStep | None = None
 
     @staticmethod
     def _create_mem_pool(
@@ -1737,12 +2014,25 @@ class MooncakeStoreWorker:
         kv_role = vllm_config.kv_transfer_config.kv_role
         assert kv_role is not None
         self.kv_role = kv_role
-        extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+        extra_config = lw.LayerwiseConfig.normalized(
+            vllm_config.kv_transfer_config.kv_connector_extra_config
+        )
         self.save_decode_cache = extra_config.get("save_decode_cache", False)
         self.can_put = (
             self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
         )
-        self.load_async = extra_config.get("load_async", True)
+        self.layerwise = lw.LayerwiseConfig.parse(extra_config, self.kv_role)
+        self.load_async = self.layerwise.load_async(extra_config)
+        self._reader: ThreadPoolExecutor | None = None
+        self.capability: lp.Capability | None = None
+        self._gates: dict[int, Future[bool]] = {}
+        self._votes: dict[int, dict[int, bool]] = {}
+        self._failed_sync: set[str] = set()
+        self._unsafe_io = False
+        self._close_lock = threading.Lock()
+        self._bounded_replay = self.layerwise.get and any(
+            g.prefix_replay_tokens for g in kv_cache_config.kv_cache_groups
+        )
         # Mirrors MooncakeStoreConnector._capacity_only.
         self._capacity_only = (
             self.kv_role == "kv_consumer"
@@ -1913,6 +2203,8 @@ class MooncakeStoreWorker:
                 store_layer_ranges,
                 extra_config.get("store_pp_size"),
             )
+        if self.layerwise.enabled:
+            self._init_layerwise(vllm_config)
         self._init_lookup_key_prefixes()
         if envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE:
             self._selective_lease = SelectiveLookupLease(
@@ -1922,6 +2214,70 @@ class MooncakeStoreWorker:
                 self._lookup_key_prefixes,
                 self._record_kv_connector_operation,
             )
+
+    def _init_layerwise(self, config: VllmConfig) -> None:
+        self.layerwise.check_sdk(self.store, can_put=self.can_put)
+        if (
+            not torch.cuda.is_available()
+            or torch.version.hip is not None
+            or self.disk_offload_buffer_budget_bytes is not None
+            or self.save_decode_cache
+            or self._reuse_pd_transfer_engine
+            or envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE
+        ):
+            raise ValueError(
+                "Layerwise Store requires NVIDIA GPU, independent "
+                "memory Store, prefill-only saves and no selective lease"
+            )
+        lp.check_outer_attention(config.model_config.architecture, self.tp_size)
+        names: set[str] = set()
+        states: set[str] = set()
+        layouts = []
+        for group, db in zip(self._kv_cache_groups, self.token_dbs, strict=True):
+            layout = db.store_layout
+            if group.host_resident or not isinstance(layout, RankLocalStoreLayout):
+                raise ValueError("Layerwise Store requires rank-local GPU caches")
+            names.update(group.layer_names)
+            specs = group.kv_cache_specs.items()
+            states.update(n for n, spec in specs if isinstance(spec, MambaSpec))
+            layouts.append(layout)
+
+        cache, graph = config.cache_config, config.compilation_config
+        if cache.kv_sharing_fast_prefill or graph.cudagraph_mode.has_full_cudagraphs():
+            raise ValueError("Layerwise requires all source callbacks, no FULL graph")
+        if states and (cache.use_replayssm or not cache.enable_prefix_caching):
+            raise ValueError("Checkpoints require prefix caching without ReplaySSM")
+        mode = lp.execution_mode(graph)
+        self._plan = plan = lp.from_context(
+            names,
+            graph.static_forward_context,
+            _decoder_layer_index,
+            mode != "native",
+            state_names=frozenset(states),
+        )
+        for layout in layouts:
+            layout.layer_owners = plan.owners
+        extra = config.additional_config
+        backend = extra.get("decode_backend") if isinstance(extra, dict) else None
+        sparse = any(route in ("sparse", "indexed") for _, route in plan.routes)
+        if backend == "latency_specialized" or (sparse and backend != "stock"):
+            raise ValueError("Use stock sparse MLA, no specialized decode")
+        self._breakable = mode == "breakable" and bool(plan.routes)
+        self._index_first = frozenset(p for p, r in plan.routes if r == "indexed")
+        self.capability = lp.Capability(
+            tuple(sorted(plan.owners.items())),
+            plan.read_order,
+            plan.routes,
+            tuple(sorted(plan.replay)),
+            mode,
+            self.layerwise.get,
+            self.layerwise.put,
+        )
+        if self.layerwise.get:
+            self._reader = ThreadPoolExecutor(1, thread_name_prefix="StoreRangeGET")
+        logger.info(
+            "Layerwise Store %s (%s), %d points", self.layerwise, mode, len(plan.points)
+        )
 
     def _setup_store(self, config: MooncakeStoreConfig) -> None:
         """Initialize this worker's Store transport."""
@@ -2566,6 +2922,168 @@ class MooncakeStoreWorker:
                 raise RuntimeError(f"Mooncake register_buffer failed for {addr:#x}")
             self._released_regions.discard(addr)
 
+    def precopy_layers(self, meta: MooncakeStoreConnectorMetadata) -> tuple[str, ...]:
+        states = self._plan.states
+        return states if states and any(r.can_load for r in meta.requests) else ()
+
+    def begin_layerwise(
+        self, meta: MooncakeStoreConnectorMetadata, precopy: str | None = None
+    ) -> None:
+        if self._capacity_only:
+            return
+        if self._closing or self._unsafe_io:
+            raise RuntimeError("Mooncake I/O did not drain, retire this worker")
+        step = self._step
+        if step is None:
+            loads = [r for r in meta.requests if self.layerwise.get and r.can_load]
+            step = _TransferStep(meta, loads, set(self._index_first))
+        elif step.bound or step.meta is not meta or precopy is not None:
+            raise RuntimeError("Unfinished layerwise step")
+        self._step = step
+        try:
+            if precopy is not None:
+                if not self._plan.states or precopy != self._plan.states[0]:
+                    raise RuntimeError("Unexpected KV wait before metadata binding")
+                self._start_read(step)
+                return
+            step.bound = True
+            self._bind_transfers(step)
+        except Exception:
+            self.abort_layerwise()
+            raise
+
+    def _bind_transfers(self, step: _TransferStep) -> None:
+        meta = step.meta
+        saves = []
+        if self.layerwise.put and self.can_put:
+            saves = [r for r in meta.requests if r.can_save and r.layerwise_save]
+        if self._breakable:
+            lp.check_step_mode(bool(step.loads or saves))
+        for prior, ok in meta.decisions.items():
+            gate = self._gates.pop(prior, None)
+            if gate is not None:
+                gate.set_result(ok)
+        if (tx := meta.verify_id) is not None:
+            if tx in self._gates:
+                raise RuntimeError("Duplicate layerwise validation")
+            self._gates[tx] = Future()
+            step.gate_id = tx
+        elif step.loads and self.can_put:
+            raise RuntimeError("Unverified GET cannot publish KV")
+        if not self.layerwise.put or not self.can_put:
+            return
+        sender = self.kv_send_thread
+        assert sender is not None
+        for req_id in meta.preempted_req_ids:
+            sender.delete_finished_stored_request(req_id)
+        if saves:
+            step.write = lw.WriteStep(
+                self._plan.points,
+                tuple(self._gates.values()),
+                replay=self._plan.replay,
+                tail=self._plan.tail,
+            )
+            for request in saves:
+                sender.add_request(request, step.write)
+
+    def transfer_source(self, name: str, *, save: bool) -> None:
+        step = self._step
+        if step is None:
+            return
+        owner = self._plan.owners.get(name)
+        try:
+            if save:
+                if step.write is not None and owner == name:
+                    step.write.record(name, _producer_event)
+                return
+            if not step.loads or owner is None:
+                return
+            if step.read is None:
+                raise RuntimeError("Missing pre-forward layerwise GET")
+            if owner in self._index_first:
+                if owner not in step.pending_index:
+                    return
+                if owner == name:
+                    raise RuntimeError("Missing index cache wait before MLA")
+            step.read.wait(owner)
+            step.pending_index.discard(owner)
+        except Exception:
+            self.abort_layerwise()
+            raise
+
+    def abort_layerwise(self) -> None:
+        step, self._step = self._step, None
+        if step is None:
+            return
+        if step.gate_id is not None:
+            self._gates.pop(step.gate_id).cancel()
+            self._votes.pop(step.gate_id, None)
+        if step.write is not None:
+            step.write.abort()
+        if step.read is not None:
+            try:
+                step.read.close(abort=True)
+            except Exception:
+                self._unsafe_io = True
+                raise
+
+    def _finish_layerwise(self) -> None:
+        step = self._step
+        if step is None:
+            return
+        try:
+            if not step.bound or (step.loads and step.read is None):
+                raise RuntimeError("Incomplete layerwise step")
+            if step.read is not None:
+                step.read.close()
+                failed = step.read.failed_requests
+                self._failed_sync.update(failed)
+                if (tx := step.gate_id) is not None:
+                    self._votes[tx] = {self.tp_rank: not failed}
+                step.read = None
+            if step.write is not None:
+                step.write.finish(_producer_event)
+            self._step = None
+        except Exception:
+            self.abort_layerwise()
+            raise
+
+    def _start_read(self, step: _TransferStep) -> None:
+        if step.read is not None:
+            if self._plan.states:
+                return  # Pre-copy started this step's GET.
+            raise RuntimeError("Duplicate GET submission")
+        if self._plan.states and step.bound:
+            raise RuntimeError("Missing checkpoint wait before pre-copy")
+        partial = False
+        for request in step.loads:
+            spec = request.load_spec
+            assert spec is not None
+            spec.token_len = spec.kvpool_cached_tokens
+            partial |= bool(spec.token_len % self.block_size)
+        prior = _producer_event()
+        receiver = self.kv_recv_threads[0]
+
+        def prepare() -> dict[str, lw.Plan]:
+            prior.synchronize()
+            return {r.req_id: receiver.prepare_layer_load(r) for r in step.loads}
+
+        assert self._reader is not None
+        order = self._plan.read_order
+        step.read = lw.ReadStep(
+            self._reader,
+            self.store,
+            order,
+            prepare,
+            _scrub_ranges,
+            record=receiver._record_operation,
+            check_destinations=logger.isEnabledFor(logging.DEBUG),
+        )
+        # Fence partial pages before any kernel can write a suffix into them.
+        if partial:
+            for point in order:
+                step.read.wait(point)
+
     def start_load_kv(self, metadata: MooncakeStoreConnectorMetadata):
         """Issue async loads.
 
@@ -2574,6 +3092,18 @@ class MooncakeStoreWorker:
         the critical path while preserving compute-I/O overlap.
         """
         if self._capacity_only:
+            return
+
+        if self.layerwise.get:
+            step = self._step
+            if step and step.loads:
+                try:
+                    if step.meta is not metadata:
+                        raise RuntimeError("Stale GET metadata")
+                    self._start_read(step)
+                except Exception:
+                    self.abort_layerwise()
+                    raise
             return
 
         for request in metadata.requests:
@@ -2591,26 +3121,28 @@ class MooncakeStoreWorker:
 
         Runs after the forward launch for compute-I/O overlap.
         """
-        if self._capacity_only or not self.can_put:
+        if self._capacity_only:
             return
-
-        # A request may be re-admitted in the step reporting its preemption.
+        self._finish_layerwise()
+        if not self.can_put:
+            return
         assert self.kv_send_thread is not None
-        for req_id in metadata.preempted_req_ids:
-            self.kv_send_thread.delete_finished_stored_request(req_id)
+        if not self.layerwise.put:
+            for req_id in metadata.preempted_req_ids:
+                self.kv_send_thread.delete_finished_stored_request(req_id)
 
         current_event = None
         for request in metadata.requests:
-            if request.can_save:
-                current_event = torch.Event()
-                current_event.record()
-                break
-
-        for request in metadata.requests:
-            if not request.can_save:
+            if not request.can_save or (self.layerwise.put and request.layerwise_save):
                 continue
+            if current_event is None:
+                current_event = _producer_event()
             request.current_event = current_event
-            self.kv_send_thread.add_request(request)
+            if self.layerwise.get and self._gates:
+                gates = tuple(self._gates.values())
+                self.kv_send_thread.add_request(request, gates=gates)
+            else:
+                self.kv_send_thread.add_request(request)
 
     def get_finished(
         self, finished_req_ids: set[str], meta: MooncakeStoreConnectorMetadata | None
@@ -2663,7 +3195,11 @@ class MooncakeStoreWorker:
             for recv_thread in self.kv_recv_threads:
                 failed_recving |= recv_thread.get_and_clear_failed_requests()
 
+        failed_sync = set()
+        if self.layerwise.get and meta is not None:
+            failed_sync, self._failed_sync = self._failed_sync, set()
         return KVConnectorTransferResults(
+            failed_sync_recving=failed_sync,
             finished_sending=done_sending,
             finished_recving=done_recving,
             failed_recving=failed_recving,
@@ -2727,9 +3263,12 @@ class MooncakeStoreWorker:
         if self.kv_send_thread is None:
             return None
         completed_saves = self.kv_send_thread.take_completed_saves()
-        if not completed_saves:
+        votes = {}
+        if self.layerwise.get:
+            votes, self._votes = self._votes, {}
+        if not completed_saves and not votes:
             return None
-        return MooncakeStoreWorkerMetadata(completed_saves=completed_saves)
+        return MooncakeStoreWorkerMetadata(completed_saves=completed_saves, votes=votes)
 
     def lookup(
         self, num_tokens: int, block_hashes: Sequence[BlockHash]
@@ -2877,6 +3416,18 @@ class MooncakeStoreWorker:
                 usable_length,
                 cached_block_pool,
             )
+        # The scheduler rounds a bounded-replay hit down to a physical
+        # boundary. Re-run the real lookup so masks and tail keys match it.
+        if self._bounded_replay:
+            while hit_length % self.block_size:
+                cap = hit_length - hit_length % self.block_size
+                if not cap:
+                    return MooncakeLookupResult(0), ()
+                load_masks, hit_length = self.coord.find_longest_cache_hit(
+                    block_hashes, cap, cached_block_pool
+                )
+                if hit_length > cap:
+                    raise RuntimeError("Invalid replay prefix length")
         return (
             MooncakeLookupResult(
                 hit_length,
@@ -2955,27 +3506,73 @@ class MooncakeStoreWorker:
         the store itself mounted. Idempotent so it is safe to call from both
         the explicit shutdown path and `__del__`.
         """
+        # A partially constructed worker may not have allocated its lock.
+        lock = getattr(self, "_close_lock", None) or threading.Lock()
+        with lock:
+            self._close_store()
+
+    def _check_put_session(self) -> None:
+        sender = self.kv_send_thread
+        if sender is not None:
+            with sender.done_task_lock:
+                if sender._session_error is not None:
+                    self._unsafe_io = True
+                    raise RuntimeError(
+                        "Unsafe to release Mooncake buffers; retire worker"
+                    ) from sender._session_error
+
+    def _close_store(self) -> None:
         store = getattr(self, "store", None)
         if store is None:
             return
-        self.store = None
-        deadline = time.monotonic() + 5.0
+        sender = self.kv_send_thread
+        if self.layerwise.enabled:
+            self._closing = True
+            if sender is not None:
+                sender.stop_admission()
+            if self._unsafe_io:
+                raise RuntimeError("Unsafe to release Mooncake buffers; retire worker")
+        for gate in getattr(self, "_gates", {}).values():
+            gate.cancel()
+        if self.layerwise.enabled:
+            try:
+                self.abort_layerwise()
+            finally:
+                if self._reader is not None:
+                    self._reader.shutdown(wait=False, cancel_futures=True)
+            self._check_put_session()
+        else:
+            self.store = None
+        deadline = time.monotonic() + (
+            lw.TRANSFER_TIMEOUT if self.layerwise.enabled else 5.0
+        )
         for thread in (self.kv_send_thread, *self.kv_recv_threads):
             if thread is None:
                 continue
             while thread.request_queue.unfinished_tasks and time.monotonic() < deadline:
                 time.sleep(0.05)
             if thread.request_queue.unfinished_tasks:
+                if self.layerwise.enabled:
+                    self._unsafe_io = True
+                    raise RuntimeError("Mooncake queue not drained; retire worker")
                 logger.warning(
                     "Mooncake store %s still has %d in-flight requests at "
                     "close; closing anyway.",
                     thread.name,
                     thread.request_queue.unfinished_tasks,
                 )
+        # A failed job still calls task_done(). Only after the last job has
+        # exited is the Session result final and the handle safe to drop.
+        if self.layerwise.enabled:
+            self._check_put_session()
         try:
             store.close()
         except Exception as e:
+            if self.layerwise.enabled:
+                self._unsafe_io = True
+                raise
             logger.warning("Error closing MooncakeDistributedStore: %s", e)
+        self.store = None
 
 
 # ============================================================

@@ -309,6 +309,15 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def _build_child_config(
         parent: "KVTransferConfig", child: dict[str, Any]
     ) -> "KVTransferConfig":
+        # A composite can split or truncate the selected source. We require
+        # exclusive ownership of the prefix and the publication decision.
+        if child.get("kv_connector") == "MooncakeStoreConnector":
+            from .mooncake_store.layerwise import LayerwiseConfig
+
+            if LayerwiseConfig.parse(
+                child.get("kv_connector_extra_config", {}), child.get("kv_role")
+            ).enabled:
+                raise ValueError("Layerwise Mooncake Store requires a direct connector")
         cfg: dict[str, Any] = {"engine_id": parent.engine_id, **child}
         if parent.kv_connector_extra_config.get("load_policy") == "range_aware":
             # Another child's range may complete this child's prefix hit,

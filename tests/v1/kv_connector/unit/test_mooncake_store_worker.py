@@ -5925,7 +5925,8 @@ def test_putting_consumer_queues_decode_save():
 
 
 @pytest.mark.parametrize("layout", list(KVCacheLayout))
-def test_register_kv_caches_shared_storage(layout: KVCacheLayout):
+@pytest.mark.parametrize("offset", [0, 128])
+def test_register_kv_caches_shared_storage(layout: KVCacheLayout, offset: int):
     num_blocks = 10
     num_layers = 2
     worker = _make_bare_worker(
@@ -5937,10 +5938,10 @@ def test_register_kv_caches_shared_storage(layout: KVCacheLayout):
         head_size=8,
         dtype=torch.float16,
     )
-    raw = torch.zeros(
-        num_blocks * num_layers * spec.page_size_bytes,
-        dtype=torch.int8,
-    )
+    size = num_blocks * num_layers * spec.page_size_bytes
+    # A pool can register a subrange of a larger backing allocation.
+    storage = torch.zeros(size + 2 * offset, dtype=torch.int8)
+    raw = storage[offset : offset + size]
     caches = dense_kv_cache_views(raw, spec, num_blocks, num_layers, layout)
 
     _register_with_mocked_threads(

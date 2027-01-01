@@ -230,6 +230,8 @@ class RequestTracker:
     prefill_end_tokens: int = 0
     partial_tail_sent: bool = False
     max_offload_tokens: int | None = None
+    # Complete external prefix already present in Store on synchronous admission.
+    store_floor: int = 0
 
     def update(
         self,
@@ -291,9 +293,16 @@ class ReqMeta:
     # Total computed prefix length at the end of this step.
     completed_token_len: int | None = None
     max_offload_tokens: int | None = None
+    # Complete external prefix already present in Store on synchronous admission.
+    store_floor: int = 0
+    layerwise_save: bool = False
     # Set on the save that first covers the whole prompt, so the scheduler
     # publishes the prompt's partial tail once rather than on every save.
     publish_partial_tail: bool = False
+
+    @property
+    def can_load(self) -> bool:
+        return self.load_spec is not None and self.load_spec.can_load
 
     @staticmethod
     def from_request_tracker(
@@ -382,6 +391,7 @@ class ReqMeta:
             completed_token_len=input_token_len,
             publish_partial_tail=publish_tail and not skip_save,
             max_offload_tokens=tracker.max_offload_tokens,
+            store_floor=tracker.store_floor,
         )
 
 
@@ -391,10 +401,19 @@ class MooncakeStoreWorkerMetadata(KVConnectorWorkerMetadata):
 
     completed_saves: dict[int, int] = field(default_factory=dict)
 
+    votes: dict[int, dict[int, bool]] = field(default_factory=dict)
+
+    def merge_votes(self, votes: dict[int, dict[int, bool]]) -> None:
+        for tx, results in votes.items():
+            current = self.votes.setdefault(tx, {})
+            for rank, ok in results.items():
+                current[rank] = current.get(rank, True) and ok
+
     def aggregate(
         self, other: "KVConnectorWorkerMetadata"
     ) -> "MooncakeStoreWorkerMetadata":
         assert isinstance(other, MooncakeStoreWorkerMetadata)
+        self.merge_votes(other.votes)
         for store_job_id, count in other.completed_saves.items():
             self.completed_saves[store_job_id] = (
                 self.completed_saves.get(store_job_id, 0) + count
@@ -410,6 +429,8 @@ class MooncakeStoreConnectorMetadata(KVConnectorMetadata):
         unfinished_request_ids: set[str],
         preempted_req_ids: set[str],
     ):
+        self.verify_id: int | None = None
+        self.decisions: dict[int, bool] = {}
         self.requests: list[ReqMeta] = []
         self.unfinished_request_ids = unfinished_request_ids
         self.preempted_req_ids = preempted_req_ids

@@ -130,6 +130,17 @@ class KVConnectorTransferResults:
     failed_sync_recving: set[str] = field(default_factory=set)
 
 
+class SupportsKVSourceTransfer:
+    """Opt into V1 waits/saves outside decorated attention kernels.
+
+    Only the listed checkpoint waits may run before metadata binding.
+    """
+
+    load_kv_at_source: bool = False
+    save_kv_at_source: bool = False
+    precopy_kv_layers: tuple[str, ...] = ()
+
+
 class SupportsHMA(ABC):
     """The class that indicates the corresponding connector supports hybrid memory
     allocator (HMA).
