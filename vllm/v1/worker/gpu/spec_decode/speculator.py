@@ -12,10 +12,10 @@ import torch.nn as nn
 
 from vllm.compilation.wrapper import remove_bytecode_hooks
 from vllm.config import VllmConfig, get_layers_from_vllm_config
-from vllm.config import replace as replace_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.speculative import _DRAFT_VLLM_CONFIG_OVERRIDES
 from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.distributed.parallel_state import only_parallel_groups_of
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models import supports_multimodal_embeddings
@@ -34,7 +34,10 @@ from vllm.v1.worker.gpu.attn_utils import (
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
-from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.cudagraph_utils import (
+    BatchExecutionDescriptor,
+    CudaGraphManager,
+)
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
@@ -45,6 +48,7 @@ from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+from vllm.v1.worker.gpu.spec_decode.utils import get_draft_vllm_config
 from vllm.v1.worker.utils import (
     AttentionGroup,
     clear_layer_kv_caches,
@@ -88,6 +92,9 @@ class BaseSpeculator(ABC):
     # Draft logits for probabilistic rejection sampling, or None for
     # greedy-draft verification and for speculators without a draft model.
     draft_logits: DraftLogitsCache | None = None
+    # Per request state, how many of its draft slots hold a draft; None when
+    # `propose` always drafts every slot.
+    num_drafted_per_req: torch.Tensor | None = None
 
     @abstractmethod
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
@@ -96,6 +103,9 @@ class BaseSpeculator(ABC):
     @abstractmethod
     def capture(self) -> None:
         pass
+
+    def release_graphs(self) -> None:
+        return None
 
     @abstractmethod
     def propose(
@@ -167,16 +177,10 @@ class DraftModelSpeculator(BaseSpeculator):
     # Draft prefill runs on the target's batch, so it can reuse the target
     # forward's attention metadata. Otherwise the drafter rebuilds it.
     can_reuse_target_attn_metadata: bool = True
+    cudagraph_manager: CudaGraphManager | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
-        assert vllm_config.speculative_config is not None
-        parallel_config = vllm_config.parallel_config
-        dcp = vllm_config.speculative_config.draft_decode_context_parallel_size
-        if dcp and dcp != parallel_config.decode_context_parallel_size:
-            vllm_config = copy.copy(vllm_config)
-            vllm_config.parallel_config = replace_config(
-                parallel_config, decode_context_parallel_size=dcp
-            )
+        vllm_config = get_draft_vllm_config(vllm_config)
         self.vllm_config = vllm_config
         self.device = device
 
@@ -213,7 +217,7 @@ class DraftModelSpeculator(BaseSpeculator):
         self.vocab_size = self.draft_model_config.get_vocab_size()
         self.dtype = vllm_config.model_config.dtype
         self.use_fp64_gumbel = vllm_config.model_config.use_fp64_gumbel
-        self.use_local_argmax_reduction = (
+        self.use_local_argmax_reduction = bool(
             self.speculative_config.use_local_argmax_reduction
         )
 
@@ -286,6 +290,10 @@ class DraftModelSpeculator(BaseSpeculator):
         # in place, so the refresh can be recorded in the draft CUDA graph.
         self.supports_decode_metadata_update = False
 
+    def release_graphs(self) -> None:
+        if self.cudagraph_manager is not None:
+            self.cudagraph_manager.release_graphs()
+
     @property
     def max_model_len(self) -> int:
         # Auto-fit can reduce the limit after the speculator is built.
@@ -308,7 +316,8 @@ class DraftModelSpeculator(BaseSpeculator):
             ).keys()
         )
 
-        self.model = self.load_draft_model(target_model, target_attn_layer_names)
+        with only_parallel_groups_of(self.vllm_config.parallel_config):
+            self.model = self.load_draft_model(target_model, target_attn_layer_names)
         self._validate_local_argmax_reduction()
         if self.use_draft_logits:
             self._init_draft_logits(target_model)
@@ -320,6 +329,7 @@ class DraftModelSpeculator(BaseSpeculator):
         self.draft_attn_layer_names = set(all_attn_layers) - target_attn_layer_names
         for layer_name in self.draft_attn_layer_names:
             all_attn_layers[layer_name].is_draft_layer = True
+            all_attn_layers[layer_name].parallel_group = None
 
         target_supports_mm = self.vllm_config.model_config.supports_multimodal_inputs
         draft_supports_mm = supports_multimodal_embeddings(self.model)
@@ -423,6 +433,10 @@ class DraftModelSpeculator(BaseSpeculator):
     ) -> None:
         self.model_state = model_state
         self.kv_cache_config = kv_cache_config
+        # The engine resolves this after the draft copied the target's config.
+        self.vllm_config.parallel_config.cp_kv_cache_interleave_size = (
+            block_tables.cp_interleave
+        )
         # Use the sizes the KV cache was allocated with: draft layers can share a
         # group with target layers whose backends need smaller kernel blocks.
         self.attn_groups, self.attn_cg_support, _ = init_attn_backend(

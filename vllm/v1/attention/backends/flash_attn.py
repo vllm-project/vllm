@@ -609,7 +609,7 @@ class FlashAttentionBackend(AttentionBackend):
 
     @classmethod
     def supports_mm_prefix(cls) -> bool:
-        return is_fa_version_supported(4)
+        return current_platform.is_xpu() or is_fa_version_supported(4)
 
     @classmethod
     def supports_sink(cls) -> bool:
@@ -670,6 +670,7 @@ class FlashAttentionBackend(AttentionBackend):
             )
         if (
             use_mm_prefix
+            and not current_platform.is_xpu()
             and get_flash_attn_version(
                 head_size=head_size,
                 has_sinks=has_sink,
@@ -830,7 +831,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             batch_size=batch_size,
             max_seqlen_q=max_query_len,
             max_seqlen_k=max_seq_len,
-            num_heads_q=self.num_heads_q * self.dcp_world_size,
+            num_heads_q=self.num_gathered_q_heads,
             num_heads_kv=self.num_heads_kv,
             headdim=self.headdim,
             cache_seqlens=seqlens,
@@ -921,6 +922,11 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
 
         self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
             kv_cache_spec.dcp_sharded
+        )
+        # Replicated queries already hold every head in the DCP group.
+        replicates_q = any(layer.replicates_q for layer in layers.values())
+        self.num_gathered_q_heads = self.num_heads_q * (
+            1 if replicates_q else self.dcp_world_size
         )
 
         # Fused draft decode reuses the captured metadata object across draft
@@ -1561,41 +1567,49 @@ class FlashAttentionImpl(AttentionImpl):
             mm_prefix_query_ranges = attn_metadata.mm_prefix_query_range_tensor
             mm_mask_mod = None
             mm_aux = None
+            bidir_kwargs: dict[str, Any] = {}
             if (
                 mm_prefix_query_ranges is not None
                 and layer.use_mm_prefix
                 and not is_dynamic_causal
                 and causal is True
-                and self.vllm_flash_attn_version == 4
             ):
-                # Triton convention: 1 + window_size[0]. Global layers store
-                # (-1, -1) → sw stays None.
-                layer_window = self.sliding_window
-                sw_val = (
-                    1 + layer_window[0]
-                    if layer_window is not None and layer_window[0] >= 0
-                    else None
-                )
-                # Gemma4: also clamp the bidirectional block to the
-                # sliding window when the layer opts in
-                # (mm_prefix_clamp_sliding_window flag from PR #47217).
-                mm_clamp_sw = 0
-                if (
-                    getattr(layer, "mm_prefix_clamp_sliding_window", False)
-                    and sw_val is not None
-                ):
-                    mm_clamp_sw = sw_val
-                mm_mask_mod = _make_mm_prefix_mask_mod(
-                    sliding_window=mm_clamp_sw,
-                    sliding_window_left=sw_val,
-                )
-                mm_aux = [mm_prefix_query_ranges, attn_metadata.query_start_loc]
-                # mm_prefix is (causal ∧ window) ∨ bidirectional-range —
-                # not ⊆ causal. FA #155 stopped auto-clearing causal/local
-                # when mask_mod is set, so the caller must disable them or
-                # the built-in causal path shorts out / clips the mask_mod.
-                causal = False
-                sliding_window_size = None
+                if current_platform.is_xpu():
+                    bidir_kwargs["bidir_range"] = mm_prefix_query_ranges
+                    bidir_kwargs["bidir_clamp"] = bool(
+                        getattr(layer, "mm_prefix_clamp_sliding_window", False)
+                        and self.sliding_window is not None
+                        and self.sliding_window[0] >= 0
+                    )
+                elif self.vllm_flash_attn_version == 4:
+                    # Triton convention: 1 + window_size[0]. Global layers store
+                    # (-1, -1) → sw stays None.
+                    layer_window = self.sliding_window
+                    sw_val = (
+                        1 + layer_window[0]
+                        if layer_window is not None and layer_window[0] >= 0
+                        else None
+                    )
+                    # Gemma4: also clamp the bidirectional block to the
+                    # sliding window when the layer opts in
+                    # (mm_prefix_clamp_sliding_window flag from PR #47217).
+                    mm_clamp_sw = 0
+                    if (
+                        getattr(layer, "mm_prefix_clamp_sliding_window", False)
+                        and sw_val is not None
+                    ):
+                        mm_clamp_sw = sw_val
+                    mm_mask_mod = _make_mm_prefix_mask_mod(
+                        sliding_window=mm_clamp_sw,
+                        sliding_window_left=sw_val,
+                    )
+                    mm_aux = [mm_prefix_query_ranges, attn_metadata.query_start_loc]
+                    # mm_prefix is (causal ∧ window) ∨ bidirectional-range —
+                    # not ⊆ causal. FA #155 stopped auto-clearing causal/local
+                    # when mask_mod is set, so the caller must disable them or
+                    # the built-in causal path shorts out / clips the mask_mod.
+                    causal = False
+                    sliding_window_size = None
 
             # R-SWA: use CuTE-DSL mask_mod on FA4 for exact token-level
             # mask without block-size approximation.  The mask_mod encodes
@@ -1699,6 +1713,7 @@ class FlashAttentionImpl(AttentionImpl):
                 s_aux=self.sinks,
                 mask_mod=rswa_mask_mod_fn or mm_mask_mod,
                 aux_tensors=rswa_aux or mm_aux,
+                **bidir_kwargs,
             )
             return output
 
@@ -1760,12 +1775,33 @@ class FlashAttentionImpl(AttentionImpl):
         block_table = attn_metadata.block_table
 
         query = query.contiguous()
-        if attn_metadata.max_dcp_context_kv_len == 0:
+        n = query.shape[0]
+        # A query that already holds the DCP group's heads needs no gathering;
+        # its local attention covers them all and keeps this rank's.
+        num_heads = output.shape[1]
+        replicates_q = query.shape[1] != num_heads
+        local_heads = slice(self.dcp_rank * num_heads, (self.dcp_rank + 1) * num_heads)
+        has_context = attn_metadata.max_dcp_context_kv_len != 0
+        dcp_out_workspaces = []
+        if has_context or replicates_q:
+            dcp_out_spec = (
+                (
+                    max(n, self._dcp_max_num_tokens),
+                    num_heads * self.dcp_world_size,
+                    output.shape[-1],
+                ),
+                self._dcp_dtype,
+            )
+            dcp_out_workspaces = current_workspace_manager().get_simultaneous(
+                *[dcp_out_spec] * (has_context + replicates_q)
+            )
+        local_out = dcp_out_workspaces[-1][:n] if replicates_q else output
+        if not has_context:
             flash_attn_varlen_func(
                 q=query,
                 k=key,
                 v=value,
-                out=output,
+                out=local_out,
                 cu_seqlens_q=cu_seqlens_q,
                 max_seqlen_q=max_seqlen_q,
                 cu_seqlens_k=cu_seqlens_q,
@@ -1785,13 +1821,16 @@ class FlashAttentionImpl(AttentionImpl):
                 num_splits=attn_metadata.max_num_splits,
                 s_aux=self.sinks,
             )
+            if replicates_q:
+                output.copy_(local_out[:, local_heads])
             return output
 
-        query_across_dcp = get_dcp_group().all_gather(query, dim=1)
+        query_across_dcp = (
+            query if replicates_q else get_dcp_group().all_gather(query, dim=1)
+        )
         sliding_window_size = (
             list(self.sliding_window) if self.sliding_window is not None else None
         )
-        n = query_across_dcp.shape[0]
         num_reqs = cu_seqlens_q.shape[0] - 1
         num_decodes = attn_metadata.num_decode_reqs
         num_context_prefills = attn_metadata.num_prefill_reqs
@@ -1804,19 +1843,7 @@ class FlashAttentionImpl(AttentionImpl):
             num_decodes,
             num_context_prefills,
         )
-        dcp_context_out_tokens = max(n, self._dcp_max_num_tokens)
-        dcp_context_out_spec = (
-            (
-                dcp_context_out_tokens,
-                self.num_heads * self.dcp_world_size,
-                output.shape[-1],
-            ),
-            self._dcp_dtype,
-        )
-        (dcp_context_out_workspace,) = current_workspace_manager().get_simultaneous(
-            dcp_context_out_spec,
-        )
-        dcp_context_out = dcp_context_out_workspace[:n]
+        dcp_context_out = dcp_out_workspaces[0][:n]
 
         if split_dcp_context:
             # TODO: Remove this DCP + FA2 mixed decode/prefill workaround once
@@ -1844,7 +1871,7 @@ class FlashAttentionImpl(AttentionImpl):
                 k_descale,
                 v_descale,
                 attn_metadata.max_num_splits,
-                self.num_heads,
+                num_heads,
                 self.dcp_world_size,
                 num_decodes,
                 num_context_prefills,
@@ -1882,6 +1909,11 @@ class FlashAttentionImpl(AttentionImpl):
             get_dcp_group(),
             return_lse=True,
         )
+        # Reduce-scatter can leave a noncanonical head stride on a single head.
+        if num_heads == 1:
+            context_attn_out_cor = canonicalize_singleton_dim_strides(
+                context_attn_out_cor
+            )
         context_lse_cor = context_lse_cor.transpose(0, 1).contiguous()
 
         # Include sinks only in the new-token partition so the merged
@@ -1890,7 +1922,7 @@ class FlashAttentionImpl(AttentionImpl):
             q=query,
             k=key,
             v=value,
-            out=output,
+            out=local_out,
             cu_seqlens_q=cu_seqlens_q,
             max_seqlen_q=max_seqlen_q,
             cu_seqlens_k=cu_seqlens_q,
@@ -1908,6 +1940,9 @@ class FlashAttentionImpl(AttentionImpl):
             num_splits=attn_metadata.max_num_splits,
             s_aux=self.sinks,
         )
+        if replicates_q:
+            query_attn_out = query_attn_out[:, local_heads].contiguous()
+            query_lse = query_lse[local_heads].contiguous()
         assert context_attn_out_cor.shape == query_attn_out.shape
         assert context_lse_cor.shape == query_lse.shape
         merge_attn_states(

@@ -117,6 +117,7 @@ from vllm.model_executor.parameter import (
     PerTensorScaleParameter,
 )
 from vllm.sequence import IntermediateTensors
+from vllm.utils.func_utils import supports_kw
 
 if TYPE_CHECKING:
     from transformers import PreTrainedModel
@@ -425,6 +426,11 @@ class Base(
             inputs_embeds=1,  # shape: [1, seq_len, hidden_size]
             position_ids=-1,  # shape: [1, seq_len] or [dims, 1, seq_len] for mrope
         )
+        self.supports_token_type_ids = supports_kw(
+            decoder_cls.forward, "token_type_ids", allow_var_kwargs=False
+        )
+        if self.supports_token_type_ids:
+            dynamic_arg_dims["token_type_ids"] = 1  # shape: [1, seq_len]
         self._decorate_cls_for_torch_compile(
             cls=decoder_cls,
             dynamic_arg_dims=dynamic_arg_dims,
@@ -926,6 +932,18 @@ class Base(
                     logits_soft_cap=logits_soft_cap,
                 )
 
+                for proj in attn_module.children():
+                    if (
+                        isinstance(proj, QKVParallelLinear)
+                        and not proj.disable_tp
+                        and proj.tp_size != self.tp_group.world_size
+                    ):
+                        kwargs.update(
+                            num_heads=proj.num_heads,
+                            num_kv_heads=proj.num_kv_heads,
+                            num_output_heads=num_heads,
+                        )
+
                 # Handle interleaved sliding window attention
                 if layer_type == "sliding_attention":
                     kwargs["per_layer_sliding_window"] = text_config.sliding_window
@@ -1051,6 +1069,10 @@ class Base(
             # [dims, seq_len] -> [dims, 1, seq_len], contiguous and at a fixed address
             buffer = self.mrope_positions[: positions.numel()]
             positions = buffer.view(len(positions), 1, -1).copy_(positions[:, None])
+        token_type_ids = kwargs.get("token_type_ids")
+        if token_type_ids is not None and token_type_ids.ndim == 1:
+            # [seq_len] -> [1, seq_len]
+            kwargs["token_type_ids"] = token_type_ids[None, ...]
 
         # Transformers models expect either input_ids or inputs_embeds, but not both
         if input_ids is not None and inputs_embeds is not None:

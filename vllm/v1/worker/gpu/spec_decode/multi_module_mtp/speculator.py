@@ -73,8 +73,6 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
             device=self.device,
         )
 
-        self.cudagraph_manager: SpeculatorCudaGraphManager | None = None
-
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         self.num_cached_tokens[req_index : req_index + 1].zero_()
 
@@ -129,7 +127,7 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
         # Reset indices to zeros to prevent stale values from prior
         # dummy runs to cause out-of-bounds indexing during capture.
         self.last_token_indices.zero_()
-        assert self.cudagraph_manager is not None
+        assert isinstance(self.cudagraph_manager, SpeculatorCudaGraphManager)
         if self.cudagraph_manager.use_breakable_cg:
             num_layers = self.speculative_config.num_mtp_modules()
             self.cudagraph_manager.init_breakable_cg_runner(
