@@ -4,6 +4,8 @@
 
 from typing import Literal
 
+from pydantic import Field
+
 from vllm.config.utils import config
 
 
@@ -27,20 +29,21 @@ class PublisherConfig:
     """The zmq endpoint to use for replaying cache events.
     """
 
-    buffer_steps: int = 10_000
+    buffer_steps: int = Field(default=10_000, ge=0)
     """The number of steps to cache for replay endpoint. Will only save
-    events from the last N steps for the replay endpoint.
+    events from the last N steps for the replay endpoint. 0 keeps no events.
 
     The replay socket's send high-water mark is 2 * (buffer_steps + 1).
     """
 
-    hwm: int = 100_000
+    hwm: int = Field(default=100_000, ge=0)
     """The zmq high water mark for the event publisher. After queueing N events,
-    events will start dropping if the consumer is not keeping up.
+    events will start dropping if the consumer is not keeping up. 0 means no limit.
     """
 
-    max_queue_size: int = 100_000
+    max_queue_size: int = Field(default=100_000, ge=0)
     """The maximum number of events to queue while waiting for publishing.
+    0 means no limit.
     """
 
     topic: str = ""
