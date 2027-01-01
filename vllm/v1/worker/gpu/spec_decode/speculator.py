@@ -34,7 +34,10 @@ from vllm.v1.worker.gpu.attn_utils import (
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
-from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.cudagraph_utils import (
+    BatchExecutionDescriptor,
+    CudaGraphManager,
+)
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
@@ -89,6 +92,9 @@ class BaseSpeculator(ABC):
     # Draft logits for probabilistic rejection sampling, or None for
     # greedy-draft verification and for speculators without a draft model.
     draft_logits: DraftLogitsCache | None = None
+    # Per request state, how many of its draft slots hold a draft; None when
+    # `propose` always drafts every slot.
+    num_drafted_per_req: torch.Tensor | None = None
 
     @abstractmethod
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
@@ -97,6 +103,9 @@ class BaseSpeculator(ABC):
     @abstractmethod
     def capture(self) -> None:
         pass
+
+    def release_graphs(self) -> None:
+        return None
 
     @abstractmethod
     def propose(
@@ -168,6 +177,7 @@ class DraftModelSpeculator(BaseSpeculator):
     # Draft prefill runs on the target's batch, so it can reuse the target
     # forward's attention metadata. Otherwise the drafter rebuilds it.
     can_reuse_target_attn_metadata: bool = True
+    cudagraph_manager: CudaGraphManager | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         vllm_config = get_draft_vllm_config(vllm_config)
@@ -279,6 +289,10 @@ class DraftModelSpeculator(BaseSpeculator):
         # Whether every draft attention builder can refresh its decode metadata
         # in place, so the refresh can be recorded in the draft CUDA graph.
         self.supports_decode_metadata_update = False
+
+    def release_graphs(self) -> None:
+        if self.cudagraph_manager is not None:
+            self.cudagraph_manager.release_graphs()
 
     @property
     def max_model_len(self) -> int:
