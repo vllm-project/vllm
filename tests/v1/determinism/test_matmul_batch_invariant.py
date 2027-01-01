@@ -113,7 +113,7 @@ def test_matmul_batch_invariance(dtype):
 
 
 @skip_unsupported
-@pytest.mark.parametrize("m", [8, 32, 256, 2048])
+@pytest.mark.parametrize("m", [8, 32, 64, 65, 256, 2048])
 @pytest.mark.parametrize("transpose_b", [False, True], ids=["contiguous", "transposed"])
 @pytest.mark.parametrize("n,k", [(2048, 2048), (3840, 4096), (8192, 3840)])
 def test_matmul_batch_invariance_across_tuned_m_buckets(m, transpose_b, n, k):
@@ -122,7 +122,10 @@ def test_matmul_batch_invariance_across_tuned_m_buckets(m, transpose_b, n, k):
         current_platform.get_device_capability() if current_platform.is_cuda() else None
     )
     arch_family = _get_tuned_matmul_arch_family(capability)
-    if arch_family not in _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS:
+    if (
+        capability != DeviceCapability(8, 0)
+        and arch_family not in _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS
+    ):
         pytest.skip("No tuned persistent matmul config for this architecture")
 
     device = torch.device(DEVICE_TYPE)
@@ -139,15 +142,27 @@ def test_matmul_batch_invariance_across_tuned_m_buckets(m, transpose_b, n, k):
     assert torch.equal(single_output[0], batch_output[0])
 
 
-def test_hopper_generic_matmul_config_fallback(monkeypatch):
-    """Untuned Hopper bf16 shapes use generic M buckets; tuned shapes win."""
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
-    monkeypatch.setattr(
-        current_platform, "get_device_capability", lambda: DeviceCapability(9, 0)
-    )
+@pytest.fixture
+def mock_cuda_capability(monkeypatch):
+    """Simulate CUDA capabilities and restore the per-device cache after the test."""
     monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_RESOLVED", False)
     monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_FOR_DEVICE", None)
     monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_ARCH_FAMILY", None)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+
+    def set_capability(major, minor):
+        monkeypatch.setattr(
+            current_platform,
+            "get_device_capability",
+            lambda: DeviceCapability(major, minor),
+        )
+
+    return set_capability
+
+
+def test_hopper_generic_matmul_config_fallback(mock_cuda_capability):
+    """Untuned Hopper bf16 shapes use generic M buckets; tuned shapes win."""
+    mock_cuda_capability(9, 0)
 
     default = {
         "BLOCK_SIZE_M": 128,
@@ -183,14 +198,10 @@ def test_hopper_generic_matmul_config_fallback(monkeypatch):
     )
 
 
-def test_hopper_generic_matmul_config_is_bf16_only_and_hopper_only(monkeypatch):
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
-    monkeypatch.setattr(
-        current_platform, "get_device_capability", lambda: DeviceCapability(8, 9)
-    )
-    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_RESOLVED", False)
-    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_CONFIGS_FOR_DEVICE", None)
-    monkeypatch.setattr(bi_configs, "_TUNED_MATMUL_ARCH_FAMILY", None)
+def test_hopper_generic_matmul_config_is_bf16_only_and_hopper_only(
+    mock_cuda_capability,
+):
+    mock_cuda_capability(8, 9)
     default = {"BLOCK_SIZE_M": 128}
 
     assert (
@@ -200,6 +211,169 @@ def test_hopper_generic_matmul_config_is_bf16_only_and_hopper_only(monkeypatch):
     assert (
         bi_configs._get_matmul_config(1, 12345, 6789, torch.float16, default) is default
     )
+
+
+def test_sm80_generic_matmul_config_fallback(mock_cuda_capability):
+    mock_cuda_capability(8, 0)
+    default = {
+        "BLOCK_SIZE_M": 128,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 64,
+        "GROUP_SIZE_M": 8,
+        "num_warps": 8,
+        "num_stages": 3,
+    }
+    for m, block_m in ((1, 16), (16, 16), (17, 32), (32, 32), (33, 64), (64, 64)):
+        assert bi_configs._get_matmul_config(
+            m, 12345, 6789, torch.bfloat16, default
+        ) == {
+            "BLOCK_SIZE_M": block_m,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 64,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 4,
+            "num_stages": 5,
+        }
+
+    for m in (65, 128, 2048):
+        assert (
+            bi_configs._get_matmul_config(m, 12345, 6789, torch.bfloat16, default)
+            is default
+        )
+
+
+@pytest.mark.parametrize(
+    "minor,dtype",
+    [(0, torch.float16), (0, torch.float32), (6, torch.bfloat16), (7, torch.bfloat16)],
+)
+def test_sm80_generic_matmul_config_is_sm80_bf16_only(
+    mock_cuda_capability, minor, dtype
+):
+    mock_cuda_capability(8, minor)
+    default = {"BLOCK_SIZE_M": 128}
+    assert bi_configs._get_matmul_config(1, 12345, 6789, dtype, default) is default
+
+
+def test_sm80_shape_specific_matmul_config_takes_precedence(
+    mock_cuda_capability, monkeypatch
+):
+    mock_cuda_capability(8, 0)
+    tuned = bi_configs._MatmulShapeConfig(
+        block_k=128, m_buckets=((64, bi_configs._MatmulMConfig(32, 128, 8, 3)),)
+    )
+    monkeypatch.setitem(
+        _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS, "ampere", {(4096, 2048): tuned}
+    )
+    default = {"BLOCK_SIZE_M": 128}
+    for m in (64, 65):
+        assert bi_configs._get_matmul_config(
+            m, 4096, 2048, torch.bfloat16, default
+        ) == {
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 8,
+            "num_stages": 3,
+        }
+
+
+_QWEN35_AMPERE_SHAPES = {
+    (18432, 2560): (16, 256, 4, 5),
+    (12288, 2560): (16, 128, 4, 5),
+    (10240, 2560): (16, 128, 4, 5),
+    (248320, 2560): (16, 128, 4, 5),
+    (2560, 4096): (16, 64, 4, 5),
+    (2560, 9216): (16, 64, 4, 5),
+}
+
+
+def test_sm80_qwen35_ampere_matmul_configs(mock_cuda_capability):
+    """Qwen3.5-4B BF16 shapes use tuned small-M tiles and the stock large-M tile."""
+    mock_cuda_capability(8, 0)
+    stock = {
+        "BLOCK_SIZE_M": 128,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 64,
+        "GROUP_SIZE_M": 8,
+        "num_warps": 8,
+        "num_stages": 3,
+    }
+    generic_m17 = {
+        "BLOCK_SIZE_M": 32,
+        "BLOCK_SIZE_N": 64,
+        "BLOCK_SIZE_K": 64,
+        "GROUP_SIZE_M": 8,
+        "num_warps": 4,
+        "num_stages": 5,
+    }
+    generic_m64 = {
+        "BLOCK_SIZE_M": 64,
+        "BLOCK_SIZE_N": 64,
+        "BLOCK_SIZE_K": 64,
+        "GROUP_SIZE_M": 8,
+        "num_warps": 4,
+        "num_stages": 5,
+    }
+    for (n, k), (block_m, block_n, warps, stages) in _QWEN35_AMPERE_SHAPES.items():
+        assert bi_configs._get_matmul_config(8, n, k, torch.bfloat16, stock) == {
+            "BLOCK_SIZE_M": block_m,
+            "BLOCK_SIZE_N": block_n,
+            "BLOCK_SIZE_K": 64,
+            "GROUP_SIZE_M": 8,
+            "num_warps": warps,
+            "num_stages": stages,
+        }
+        assert (
+            bi_configs._get_matmul_config(17, n, k, torch.bfloat16, stock)
+            == generic_m17
+        )
+        assert (
+            bi_configs._get_matmul_config(64, n, k, torch.bfloat16, stock)
+            == generic_m64
+        )
+        assert bi_configs._get_matmul_config(65, n, k, torch.bfloat16, stock) == stock
+    # (2560, 4096) has a dedicated M<=4 bucket.
+    assert bi_configs._get_matmul_config(2, 2560, 4096, torch.bfloat16, stock) == {
+        "BLOCK_SIZE_M": 16,
+        "BLOCK_SIZE_N": 64,
+        "BLOCK_SIZE_K": 64,
+        "GROUP_SIZE_M": 8,
+        "num_warps": 8,
+        "num_stages": 5,
+    }
+    # Fixed split_k across M; two-pass up to m_split=256.
+    for n, k in ((2560, 4096), (2560, 9216)):
+        assert bi_configs._get_matmul_split_k(256, n, k, torch.bfloat16) == (2, True)
+        assert bi_configs._get_matmul_split_k(257, n, k, torch.bfloat16) == (2, False)
+    assert bi_configs._get_matmul_split_k(8, 18432, 2560, torch.bfloat16) == (
+        1,
+        False,
+    )
+
+
+@skip_unsupported
+@pytest.mark.parametrize("m", [1, 16, 17, 64, 65, 256, 257])
+@pytest.mark.parametrize("transpose_b", [False, True], ids=["contiguous", "transposed"])
+@pytest.mark.parametrize("n,k", [(10240, 2560), (2560, 4096), (2560, 9216)])
+def test_sm80_qwen35_matmul_batch_invariance(m, transpose_b, n, k):
+    capability = (
+        current_platform.get_device_capability() if current_platform.is_cuda() else None
+    )
+    if capability != DeviceCapability(8, 0):
+        pytest.skip("Qwen3.5-4B SM80 table only applies to SM80")
+    device = torch.device(DEVICE_TYPE)
+    torch.manual_seed(42)
+    a = torch.rand((m, k), dtype=torch.bfloat16, device=device)
+    if transpose_b:
+        b = torch.rand((n, k), dtype=torch.bfloat16, device=device).t()
+    else:
+        b = torch.rand((k, n), dtype=torch.bfloat16, device=device)
+    single = matmul_batch_invariant(a[:1], b)
+    batch = matmul_batch_invariant(a, b)
+    assert torch.equal(single[0], batch[0])
+    rolled = matmul_batch_invariant(a.roll(m - 1, dims=0).contiguous(), b)
+    assert torch.equal(single[0], rolled[m - 1])
 
 
 @pytest.fixture
@@ -238,7 +412,7 @@ def test_compiled_matmul_reaches_batch_invariant_out_overloads(op):
     compiled = torch.compile(fn, fullgraph=True)
     x = torch.randn(4, 256, k, device=DEVICE_TYPE, dtype=dtype)
     row = None
-    for m in (64, 256, 128):
+    for m in (64, 65, 256, 128):
         xs = x[:, :m].clone()
         # With dynamic=True, a specialization on M would silently recompile.
         torch._dynamo.mark_dynamic(xs, 1)
