@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import contextlib
+import multiprocessing
+import os
 import queue
+import signal
 import sys
 import uuid
 import weakref
@@ -105,6 +108,9 @@ class EngineCoreClient(ABC):
     * SyncMPClient: ZMQ + background proc EngineCore (for LLM)
     * AsyncMPClient: ZMQ + background proc EngineCore w/ asyncio (for AsyncLLM)
     """
+
+    # Called when a DP engine starts a drain shutdown of the DP group.
+    dp_shutdown_callback: Callable[[], None] | None = None
 
     def get_kv_event_sources(self) -> dict[int, KVEventsConfig]:
         """KV-event publisher config of each ready engine, keyed by DP rank."""
@@ -1318,6 +1324,16 @@ class AsyncMPClient(MPClient):
                     frames = await output_socket.recv_multipart(copy=False)
                     resources.validate_alive(frames)
                     outputs: EngineCoreOutputs = decoder.decode(frames)
+                    if outputs.dp_shutdown:
+                        launcher = multiprocessing.parent_process()
+                        if resources.engine_manager is None and launcher is not None:
+                            # With several API servers, the launcher owns the
+                            # engines: it drains them, then stops the servers.
+                            assert launcher.pid is not None
+                            os.kill(launcher.pid, signal.SIGTERM)
+                        elif (_self := _self_ref()) and _self.dp_shutdown_callback:
+                            _self.dp_shutdown_callback()
+                        continue
                     if outputs.utility_output:
                         if (
                             outputs.utility_output.call_id == EEP_NOTIFICATION_CALL_ID

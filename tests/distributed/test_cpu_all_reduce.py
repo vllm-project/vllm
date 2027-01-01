@@ -89,6 +89,13 @@ def _worker(rank: int, world_size: int, port: int, stateless_port: int):
     assert has_unfinished and pause_consensus
     assert states == [[r + 0.1, -r / 3] for r in range(world_size)]
 
+    # An idle rank that drains must keep stepping until its peers drain too.
+    for draining, expected in ((rank == 0, True), (True, False)):
+        has_unfinished, _, _ = ParallelConfig().sync_dp_state(
+            stateless_pg, has_unfinished=False, pending_pause=False, draining=draining
+        )
+        assert has_unfinished is expected
+
     dist.destroy_process_group()
 
 
