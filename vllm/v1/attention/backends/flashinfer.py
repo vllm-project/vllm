@@ -166,6 +166,18 @@ def _nvfp4_kv_on_fa2() -> bool:
     return any(current_platform.is_device_capability_family(f) for f in (80, 90, 120))
 
 
+def _use_xqa_for_nvfp4_decode(vllm_config: VllmConfig) -> bool:
+    # SM120 always uses XQA for NVFP4 decode. On SM121 (GB10), FA2 outperforms
+    # XQA for standard single-token decode (B=1..8, 4K-127K), while XQA is kept
+    # when speculative decoding is enabled so multi-token decode queries retain
+    # UNIFORM_BATCH full cudagraph support.
+    if not current_platform.is_device_capability_family(120):
+        return False
+    if current_platform.is_device_capability(121):
+        return vllm_config.speculative_config is not None
+    return True
+
+
 def _use_fa2_native_decode() -> bool:
     # Below SM90, native decode runs fa2, which takes uniform multi-token queries.
     return not current_platform.has_device_capability(90)
@@ -1208,10 +1220,11 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
 
         # Prefer TRTLLM/XQA for decoding whenever supported. The decode kernel
         # must be selected statically for FULL cudagraph capture.
-        # XQA reads an NVFP4 cache only on SM12x; SM90 decodes it with fa2.
+        # Keep this gate in sync with get_cudagraph_support via
+        # _use_xqa_for_nvfp4_decode.
         can_use_xqa_or_trtllm_gen_decode = can_use_trtllm_attention(
             self.num_qo_heads, self.num_kv_heads, is_prefill=False
-        ) and (not self.nvfp4_fa2 or current_platform.is_device_capability_family(120))
+        ) and (not self.nvfp4_fa2 or _use_xqa_for_nvfp4_decode(vllm_config))
         # Page sizes >= 128 require the trtllm-gen GQA/MQA path (guaranteed by
         # get_supported_kernel_block_sizes).
         assert self.page_size <= 64 or (
@@ -1530,7 +1543,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 and (
                     (
                         kv_cache_spec.kv_quant_mode.is_nvfp4
-                        and not current_platform.is_device_capability_family(120)
+                        and not _use_xqa_for_nvfp4_decode(vllm_config)
                     )
                     or not _is_xqa_head_dim_supported(kv_cache_spec.head_size)
                     or (
