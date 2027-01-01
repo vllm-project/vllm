@@ -96,6 +96,13 @@ class ParserEngineConfig:
 
     stream_arg_deltas: bool = True
 
+    # Opt-in: stream top-level array-typed arguments element by element once
+    # an element has closed and is strict JSON. Only applies when
+    # ``stream_arg_deltas`` is enabled. When enabled, a string value that
+    # coerces to an array/object is also coerced recursively with its
+    # ``items``/``properties`` schema so streaming and buffered paths agree.
+    stream_array_arg_elements: bool = False
+
     tool_args_json: bool = True
 
     # Framing for a tool region containing multiple top-level JSON objects.
