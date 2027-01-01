@@ -800,8 +800,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_USE_STANDALONE_COMPILE": lambda: (
         os.environ.get("VLLM_USE_STANDALONE_COMPILE", "1") == "1"
     ),
-    # Experimental: set to 1 to warm up only the largest MRV2 CUDA graph
-    # in each capture regime. Defaults to warming up every capture size.
+    # Experimental: set to 1 to warm up only the largest MRV2 CUDA graph in each
+    # capture regime, or to 0 to warm up every capture size. Defaults to 1 for the
+    # MiniMax-M3 and Qwen3.5 architectures on B200 and B300, in the setups listed in
+    # vllm/v1/worker/gpu/cudagraph_warmup.py, and to 0 otherwise. The startup log says
+    # when it defaults to 1.
     "VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME": lambda: (
         os.environ.get("VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", "0") == "1"
     ),

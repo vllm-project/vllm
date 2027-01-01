@@ -42,14 +42,23 @@ def _enable_breakable_cudagraph(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.parametrize("use_breakable", [False, True])
 def test_piecewise_capture_rebuilds_metadata_only_for_breakable_graphs(use_breakable):
-    from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import (
+        CompilationConfig,
+        CompilationMode,
+        CUDAGraphMode,
+        DeviceConfig,
+    )
     from vllm.v1.worker.gpu.cudagraph_utils import (
         BatchExecutionDescriptor,
         CudaGraphManager,
     )
 
     manager = CudaGraphManager.__new__(CudaGraphManager)
-    manager.compilation_config = CompilationConfig(mode=CompilationMode.NONE)
+    manager.vllm_config = create_test_vllm_config(
+        device_config=DeviceConfig(device="cuda"),
+        compilation_config=CompilationConfig(mode=CompilationMode.NONE),
+    )
     manager.max_num_reqs = 8
     desc = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 8, None)
     manager.device = torch.device("cpu")
