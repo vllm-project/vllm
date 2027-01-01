@@ -32,6 +32,7 @@ from vllm.inputs import EngineInput
 from vllm.logger import init_logger
 from vllm.outputs import RequestOutput
 from vllm.renderers.chat_utils import ConversationMessage
+from vllm.renderers.chat_utils.chat_message import reject_tool_call_argument_embeds
 from vllm.renderers.chat_utils.item_tracker import (
     MediaRequestBudgets,
     use_media_request_budgets,
@@ -105,6 +106,9 @@ class OpenAIServingChatBatch(OpenAIServingChat):
 
         for messages in request.messages:
             single_request = request.to_chat_completion_request(messages)
+            reject_tool_call_argument_embeds(
+                single_request.messages, "on /v1/chat/completions/batch"
+            )
             if renderer.use_harmony:
                 renderer.adjust_harmony_request(single_request)
                 conversation, engine_prompts = renderer._make_request_with_harmony(

@@ -135,6 +135,9 @@ class _BaseChatParams:
     response_format: Any | None = None
     """Request-level response format for renderers that need API metadata."""
 
+    allow_tool_call_argument_embeds: bool = False
+    """Whether prior assistant tool calls may carry argument embeddings."""
+
     request_has_tools: bool | None = field(default=None, kw_only=True)
     """Whether request tools omitted from parser kwargs are nonempty.
     None defers to the template kwargs."""
@@ -182,6 +185,7 @@ class RawChatParams(_BaseChatParams):
             tool_choice=self.tool_choice,
             parallel_tool_calls=self.parallel_tool_calls,
             response_format=self.response_format,
+            allow_tool_call_argument_embeds=self.allow_tool_call_argument_embeds,
         )
 
 

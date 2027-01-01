@@ -38,6 +38,7 @@ from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.inputs import EngineInput
 from vllm.logger import init_logger
 from vllm.parser.utils import count_history_tool_calls
+from vllm.renderers.chat_utils.chat_message import reject_tool_call_argument_embeds
 from vllm.renderers.inputs.preprocess import (
     extract_prompt_components,
     extract_prompt_len,
@@ -142,6 +143,9 @@ class ServingRender(BaseServing):
                 "Beam search is not supported by the render endpoint"
             )
 
+        reject_tool_call_argument_embeds(
+            request.messages, "on /v1/chat/completions/render"
+        )
         result = await self.online_renderer.render_chat(request, skip_mm_cache=True)
         if isinstance(result, ErrorResponse):
             return result
