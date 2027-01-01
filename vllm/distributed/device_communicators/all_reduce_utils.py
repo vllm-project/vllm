@@ -91,6 +91,29 @@ FLASHINFER_PCIE_IPC_ALL_REDUCE_MAX_SIZES: dict[tuple[int, int], int] = {
     (120, 8): 1 * MiB,
 }
 
+# Inclusive per-rank input limit (bytes) for cross-node one-shot RoCE
+# all-reduce on DGX Spark (GB10) ConnectX-7 200GbE fabrics, keyed by
+# world size. Measured crossover shrinks monotonically with world size:
+# >4 MiB at TP=2, >2 MiB at TP=3, ~1 MiB at TP=4, ~384 KiB at TP=8.
+ROCE_ONESHOT_ALL_REDUCE_MAX_SIZES: dict[int, int] = {
+    2: 4 * MiB,
+    3: 2 * MiB,
+    4: 1 * MiB,
+    8: 384 * KiB,
+}
+
+
+def default_roce_oneshot_max_bytes(world_size: int) -> int:
+    """Return default per-rank byte cutoff for one-shot RoCE collectives."""
+    if world_size in ROCE_ONESHOT_ALL_REDUCE_MAX_SIZES:
+        return ROCE_ONESHOT_ALL_REDUCE_MAX_SIZES[world_size]
+    if world_size < 2:
+        return 0
+    if world_size < 8:
+        return 512 * KiB
+    return 256 * KiB
+
+
 # Inclusive per-rank input limit for standalone FlashInfer MNNVL all-reduce.
 # The key is (compute capability, world size, node count).
 FI_MNNVL_ALLREDUCE_MAX_SIZE_MB: dict[tuple[int, int, int], float] = {
