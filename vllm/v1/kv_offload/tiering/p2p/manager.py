@@ -25,6 +25,7 @@ from vllm.v1.kv_offload.base import (
     OffloadPolicy,
     ReqContext,
     ScheduleEndContext,
+    StoreTrigger,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.file_mapper import FileMapper
@@ -343,6 +344,14 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             tier_type,
             access_mode=access_mode,
         )
+        if self.access_mode.can_write and any(
+            t is not StoreTrigger.ON_COMPUTE for t in offloading_spec.store_triggers
+        ):
+            raise ValueError(
+                "A writable P2P secondary tier only supports "
+                "store_trigger='on_compute'; set 'access_mode': 'read' on the "
+                "p2p tier or use store_trigger='on_compute'."
+            )
         try:
             timeout_s = float(unbound_store_timeout_s)
         except (TypeError, ValueError):
@@ -1061,8 +1070,10 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             for job_id in close_result.failed_jobs:
                 self._load_job_to_req_id.pop(job_id, None)
                 self._finished_jobs.append(JobResult(job_id=job_id, success=False))
-            for job_id in close_result.failed_stores:
-                self._finished_jobs.append(JobResult(job_id=job_id, success=False))
+            for sr in close_result.stores:
+                self._finished_jobs.append(
+                    JobResult(job_id=sr.job_id, success=sr.success)
+                )
             self._retain(pid, close_result.retained)
             # Fail every live client-side request bound to the dead session so
             # lookup()/submit_load() return MISS/failed instead of retrying or
@@ -1294,8 +1305,10 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             for job_id in close_result.failed_jobs:
                 self._load_job_to_req_id.pop(job_id, None)
                 self._finished_jobs.append(JobResult(job_id=job_id, success=False))
-            for job_id in close_result.failed_stores:
-                self._finished_jobs.append(JobResult(job_id=job_id, success=False))
+            for sr in close_result.stores:
+                self._finished_jobs.append(
+                    JobResult(job_id=sr.job_id, success=sr.success)
+                )
             self._retain(pid, close_result.retained)
             self._fail_requests_for_session(session)
             self._failed_serve_ctxs.extend(close_result.failed_serves)

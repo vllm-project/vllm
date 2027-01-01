@@ -32,6 +32,7 @@ use crate::protocol::request::BlockHash;
 pub struct LoraKey<'a> {
     pub name: &'a str,
     pub path: &'a str,
+    pub version: Option<&'a str>,
 }
 
 /// Inputs to prefix hashing.
@@ -71,7 +72,7 @@ enum ExtraKey<'a> {
 /// The request-level inputs to `generate_block_hash_extra_keys` that this
 /// frontend encodes.
 struct RequestExtraKeys<'a> {
-    /// `("lora", lora_name, lora_path)`, on every block.
+    /// `("lora", lora_name, lora_path)`, then any `lora_version`, on every block.
     lora: Option<ExtraKey<'a>>,
     /// A non-empty cache salt, keyed on the first block only.
     cache_salt: Option<&'a str>,
@@ -141,17 +142,16 @@ impl PromptBlockHasher {
         let lora = request.lora;
         // Python adds no cache-salt key for an empty salt.
         let cache_salt = request.cache_salt.filter(|salt| !salt.is_empty());
-        let strings = (lora.into_iter()).flat_map(|lora| [lora.name, lora.path]).chain(cache_salt);
+        let strings = (lora.into_iter())
+            .flat_map(|lora| [lora.name, lora.path].into_iter().chain(lora.version))
+            .chain(cache_salt);
         if self.encoding == KeyEncoding::Pickle && may_share_pickled_objects(strings) {
             return None;
         }
         let keys = RequestExtraKeys {
             lora: lora.map(|lora| {
-                ExtraKey::Tuple(vec![
-                    ExtraKey::Str("lora"),
-                    ExtraKey::Str(lora.name),
-                    ExtraKey::Str(lora.path),
-                ])
+                let fields = ["lora", lora.name, lora.path].into_iter().chain(lora.version);
+                ExtraKey::Tuple(fields.map(ExtraKey::Str).collect())
             }),
             cache_salt,
         };
@@ -535,7 +535,11 @@ pub(crate) mod tests {
         // Pickle might write these strings as references to an earlier object:
         // repeated shared strings, or one that could be a key literal.
         let lora = |name, path, cache_salt| HashRequest {
-            lora: Some(LoraKey { name, path }),
+            lora: Some(LoraKey {
+                name,
+                path,
+                version: None,
+            }),
             cache_salt,
             ..request(&ids)
         };

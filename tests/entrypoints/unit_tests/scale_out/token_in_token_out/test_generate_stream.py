@@ -37,7 +37,7 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
 )
 from vllm.entrypoints.scale_out.token_in_token_out.serving import ServingTokens
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
-from vllm.exceptions import GenerationError
+from vllm.exceptions import GenerationError, QueueOverflowError
 from vllm.logprobs import Logprob
 from vllm.multimodal.inputs import (
     MultiModalBatchedField,
@@ -2084,3 +2084,25 @@ async def test_serve_tokens_returns_the_final_aux_objects(stream: bool):
         assert isinstance(response, GenerateTokensResponse)
         choice = response.model_dump(mode="json")["choices"][0]
         assert choice["aux_objects"] == expected
+
+
+@pytest.mark.asyncio
+async def test_rejection_notifies_kv_connector():
+    """A decode request rejected before the engine lets P free its KV blocks."""
+    engine = _mock_engine()
+    engine.check_admission.side_effect = QueueOverflowError()
+    serving = _build_serving_tokens(engine)
+    serving.has_kv_connector = True
+    request = GenerateRequest(
+        model=MODEL_NAME,
+        token_ids=[1, 2, 3],
+        sampling_params=SamplingParams(max_tokens=1),
+        kv_transfer_params={"do_remote_prefill": True},
+    )
+
+    with pytest.raises(QueueOverflowError):
+        await serving.serve_tokens(request)
+
+    engine.notify_kv_transfer_request_rejected.assert_awaited_once_with(
+        request.request_id, {"do_remote_prefill": True}, data_parallel_rank=None
+    )
