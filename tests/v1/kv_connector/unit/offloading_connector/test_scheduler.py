@@ -993,8 +993,8 @@ def _final_swa_tail_store_block_ids(
         assert isinstance(meta, OffloadingConnectorMetadata)
         return [
             block_id
-            for job_id, job in meta.store_jobs.items()
-            if scheduler._job_statuses[job_id].req_id == request.request_id
+            for job in meta.store_jobs.values()
+            if job.req_id == request.request_id
             and isinstance(job.src_spec, GPULoadStoreSpec)
             for block_id in job.src_spec.block_ids.tolist()
             if block_id >= FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE
@@ -9307,7 +9307,8 @@ def test_stale_block_scan_skips_queued_requests():
     assert swa.block_ids == [*range(2, 10), 0]
 
 
-def test_failed_request_id_reuse_preserves_pending_store():
+@pytest.mark.parametrize("accepted", [False, True])
+def test_request_id_reuse_preserves_pending_store(accepted):
     scheduler, request, job_id = _pending_swa_store()
     request.num_computed_tokens = request.num_tokens
     request.status = RequestStatus.FINISHED_STOPPED
@@ -9316,9 +9317,13 @@ def test_failed_request_id_reuse_preserves_pending_store():
     output.finished_req_ids.add(request.request_id)
     scheduler.build_connector_meta(output)
 
-    _as_mock(scheduler.manager.on_new_request).side_effect = ValueError("rejected")
-    with pytest.raises(ValueError, match="rejected"):
-        _make_real_partial_tail_request(scheduler, request.request_id)
+    manager = _as_mock(scheduler.manager)
+    if accepted:
+        replacement = _make_real_partial_tail_request(scheduler, request.request_id)
+    else:
+        manager.on_new_request.side_effect = ValueError("rejected")
+        with pytest.raises(ValueError, match="rejected"):
+            _make_real_partial_tail_request(scheduler, request.request_id)
 
     output = SchedulerOutput.make_empty()
     output.new_block_ids_to_zero = [10]
@@ -9329,6 +9334,10 @@ def test_failed_request_id_reuse_preserves_pending_store():
     scheduler.update_connector_output(
         KVConnectorOutput(kv_connector_worker_meta=worker_meta)
     )
+    [transfer] = manager.on_step_end.call_args.args[0].transfers
+    assert transfer.req_context.num_prompt_tokens == request.num_prompt_tokens
+    if accepted:
+        assert scheduler._req_status[request.request_id].req is replacement
     assert not scheduler.has_pending_push_work()
 
 
