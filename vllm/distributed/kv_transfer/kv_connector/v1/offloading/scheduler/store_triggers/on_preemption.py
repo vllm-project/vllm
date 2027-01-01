@@ -72,6 +72,10 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         return 0
 
     @override
+    def needs_write_candidates(self, scheduler_output: SchedulerOutput) -> bool:
+        return bool(scheduler_output.preempted_req_ids)
+
+    @override
     def build_store_jobs(
         self,
         scheduler_output: SchedulerOutput,
@@ -79,7 +83,11 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         sink: StoreJobSink,
     ) -> None:
         preempted = scheduler_output.preempted_req_ids or ()
-        new_req_ids = {req.req_id for req in scheduler_output.scheduled_new_reqs}
+        new_req_ids = (
+            {req.req_id for req in scheduler_output.scheduled_new_reqs}
+            if preempted
+            else ()
+        )
         finished = scheduler_output.finished_req_ids or ()
 
         for req_id in preempted:
