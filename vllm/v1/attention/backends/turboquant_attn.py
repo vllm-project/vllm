@@ -1083,10 +1083,15 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
                 max_seqlen_k=seq_len,
             )
         else:
-            # SDPA fallback: expand KV for GQA, build causal mask
+            # SDPA fallback: build the causal mask and expand KV here instead of
+            # passing enable_gqa. On ROCm that selects the math backend, which
+            # materializes the full (Hq, q_len, seq_len) attention scores.
+            if Hk < Hq:
+                k_full = k_full.repeat_interleave(Hq // Hk, dim=1)
+                v_full = v_full.repeat_interleave(Hq // Hk, dim=1)
             q_t = query.transpose(0, 1).unsqueeze(0)  # (1, Hq, q_len, D)
-            k_t = k_full.transpose(0, 1).unsqueeze(0)  # (1, Hk, seq_len, D)
-            v_t = v_full.transpose(0, 1).unsqueeze(0)  # (1, Hk, seq_len, D)
+            k_t = k_full.transpose(0, 1).unsqueeze(0)  # (1, Hq, seq_len, D)
+            v_t = v_full.transpose(0, 1).unsqueeze(0)  # (1, Hq, seq_len, D)
             # Build causal mask: query position p can attend to K position j
             # where j <= cached_len + p (p is 0-indexed within chunk)
             q_pos = torch.arange(q_len, device=device).unsqueeze(1) + cached_len
@@ -1098,7 +1103,6 @@ class TurboQuantAttentionImpl(AttentionImpl["TurboQuantMetadata"]):
                 v_t,
                 attn_mask=mask,
                 scale=self.scale,
-                enable_gqa=(Hk < Hq),
             )  # (1, Hq, q_len, D)
             return out[0].transpose(0, 1)  # (q_len, Hq, D)
 
