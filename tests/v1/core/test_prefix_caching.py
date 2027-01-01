@@ -85,7 +85,12 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
-from .utils import mamba_layer, new_kv_cache_group, sliding_window_layer
+from .utils import (
+    chunked_local_layer,
+    mamba_layer,
+    new_kv_cache_group,
+    sliding_window_layer,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -8388,3 +8393,79 @@ def test_kv_cache_manager_encapsulation_helpers():
     ]
     assert free_final.index(fa_bid) < free_final.index(mamba_bid)
     assert manager.get_num_free_blocks() == initial_free
+
+
+@pytest.mark.parametrize(
+    "layout",
+    ["sliding_window", "mamba", "chunked_local", "dflash", "full_and_mamba"],
+)
+@pytest.mark.parametrize("num_tokens", [17, 65])
+def test_multi_token_lookahead_cache_lookup_bounded_by_block_hashes(layout, num_tokens):
+    """Regression test for #72748: with `num_hash_lookahead_tokens == 2`,
+    prompts with `n % block_size == 1` have one fewer block hash than
+    `(n - 1) // block_size`. Cold and populated lookups must stay in bounds
+    across unitary, hybrid, and connector paths (including the chunk boundary
+    `n=65` for `attention_chunk_size=64`).
+    """
+    bs, lookahead = 16, 2
+    attn_kwargs = dict(block_size=bs, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    if layout == "sliding_window":
+        groups = [new_kv_cache_group(["swa"], _swa_layer(4 * bs, **attn_kwargs))]
+    elif layout == "mamba":
+        groups = _make_hybrid_kv_cache_config(bs, 64, ["mamba"]).kv_cache_groups
+    elif layout == "chunked_local":
+        groups = [
+            new_kv_cache_group(
+                ["chunked"], chunked_local_layer(AttentionSpec(**attn_kwargs), 4 * bs)
+            )
+        ]
+    elif layout == "dflash":
+        groups = [
+            new_kv_cache_group(
+                ["dflash"], _dflash_layer(4 * bs, lookahead, **attn_kwargs)
+            )
+        ]
+    else:
+        groups = _make_hybrid_kv_cache_config(bs, 64, ["full", "mamba"]).kv_cache_groups
+
+    manager = make_kv_cache_manager(
+        kv_cache_config=KVCacheConfig(
+            num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups
+        ),
+        max_model_len=4096,
+        enable_caching=True,
+        hash_block_size=bs,
+        num_hash_lookahead_tokens=lookahead,
+    )
+
+    prompt = list(range(1, num_tokens + 1))
+    req1 = make_request("r1", prompt, bs, sha256, num_hash_lookahead_tokens=lookahead)
+    expected_hashes = (num_tokens - lookahead) // bs
+    assert len(req1.block_hashes) == expected_hashes
+    assert req1.get_max_cache_hit_length() // bs == expected_hashes + 1
+
+    # Cold cache: every lookup API returns 0 without IndexError.
+    assert manager.get_computed_blocks(req1)[1] == 0
+    assert manager.get_computed_blocks_for_connector(req1)[1] == 0
+    assert manager.get_num_cached_tokens(req1) == 0
+    assert manager.get_num_cached_tokens_per_group(req1) == (0,) * len(groups)
+
+    # Populate cache (chunking at the hashable boundary so Mamba snapshots it),
+    # then replay req2 and verify all lookup APIs stop at `expected_hit`.
+    expected_hit = expected_hashes * bs
+    if expected_hit > 0:
+        assert manager.allocate_slots(req1, expected_hit) is not None
+        req1.num_computed_tokens = expected_hit
+    assert (
+        manager.allocate_slots(req1, num_tokens - req1.num_computed_tokens) is not None
+    )
+    req1.num_computed_tokens = num_tokens
+    manager.free(req1)
+
+    req2 = make_request("r2", prompt, bs, sha256, num_hash_lookahead_tokens=lookahead)
+    assert manager.get_computed_blocks(req2)[1] == expected_hit
+    assert manager.get_computed_blocks_for_connector(req2)[1] == expected_hit
+    assert manager.get_num_cached_tokens(req2) == expected_hit
+    assert manager.get_num_cached_tokens_per_group(req2) == (expected_hit,) * len(
+        groups
+    )
