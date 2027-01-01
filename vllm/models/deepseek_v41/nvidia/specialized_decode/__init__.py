@@ -86,7 +86,10 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
     compilation = vllm_config.compilation_config
     cudagraph_mode = compilation.cudagraph_mode
     requirements = {
-        "a GB300 (SM103) GPU": current_platform.is_device_capability(103),
+        "a B200 or GB300 (SM100 or SM103) GPU": (
+            current_platform.is_device_capability(100)
+            or current_platform.is_device_capability(103)
+        ),
         "tensor parallel size 4 without pipeline, data, expert or context "
         "parallelism or micro-batching": (
             parallel.tensor_parallel_size == 4
@@ -97,10 +100,16 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
             and parallel.prefill_context_parallel_size == 1
             and not parallel.use_ubatching
         ),
-        "DSpark speculative decoding without adaptive verification": (
+        "DSpark speculative decoding, with a confidence head under adaptive "
+        "verification": (
             spec is not None
             and spec.method == "dspark"
-            and not spec.enable_adaptive_verification
+            and (
+                not spec.enable_adaptive_verification
+                or getattr(
+                    spec.draft_model_config.hf_config, "enable_confidence_head", True
+                )
+            )
         ),
         "the FLASHINFER_MLA_SPARSE_DSV41 attention backend, an fp8 KV cache "
         "and the MXFP4 indexer with sparse logits": (

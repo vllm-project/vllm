@@ -504,6 +504,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             raise
         self._nixl_agent_name = self._kvcr.config.nixl_agent_name
         self._local_dram_mmap = local_mapping
+        self._native_buffers_retained = False
         self._finished_jobs: list[JobResult] = []
         self._jobs_by_op: dict[OpHandle, _JobState] = {}
         # End-token positions of each active request's keys, by req_id.
@@ -778,12 +779,54 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
 
     @override
     def shutdown(self) -> None:
-        self.drain_jobs()
-        # TODO: Keep registered buffers alive if KVCR.close() fails.
-        self._kvcr.close()
+        drain_error: BaseException | None = None
+        try:
+            self.drain_jobs()
+        except BaseException as exc:
+            drain_error = exc
+
+        close_error: BaseException | None = None
+        try:
+            self._kvcr.close()
+        except BaseException as exc:
+            close_error = exc
+            self._retain_registered_buffers()
+        else:
+            if self._local_dram_mmap is not None and not self._native_buffers_retained:
+                self._local_dram_mmap.close()
+                self._local_dram_mmap = None
+
+        if close_error is not None:
+            if drain_error is not None and close_error is not drain_error:
+                logger.error(
+                    "KVCR shutdown failed during drain (%s) and close (%s); "
+                    "retaining registered buffers",
+                    drain_error,
+                    close_error,
+                )
+            else:
+                logger.error(
+                    "KVCR close failed during shutdown; retaining registered "
+                    "buffers: %s",
+                    close_error,
+                )
+
+        if drain_error is not None:
+            raise drain_error
+        if close_error is not None:
+            raise close_error
+
+    def _retain_registered_buffers(self) -> None:
+        if self._native_buffers_retained:
+            return
+        self._native_buffers_retained = True
+        _RETAINED_NATIVE_BUFFERS.append(
+            ctypes.c_char.from_buffer(self._primary_kv_view)
+        )
         if self._local_dram_mmap is not None:
-            self._local_dram_mmap.close()
-            self._local_dram_mmap = None
+            _RETAINED_NATIVE_BUFFERS.append(
+                ctypes.c_char.from_buffer(self._local_dram_mmap)
+            )
 
     def _record_inventory(self, event: InventoryEvent) -> None:
         if event.tier is CacheTier.LOCAL_G2:
