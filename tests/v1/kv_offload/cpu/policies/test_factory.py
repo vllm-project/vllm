@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 
 import pytest
 
@@ -26,14 +26,12 @@ class _DummyCachePolicy(CachePolicy):
 
     def insert(
         self,
-        keys: Sequence[OffloadKey],
-        chunks: Sequence[ChunkStatus],
-        positions: Mapping[OffloadKey, int],
+        key: OffloadKey,
+        chunk: ChunkStatus,
+        position: int | None,
         req_context: ReqContext,
     ) -> None:
-        del positions, req_context
-        for key, chunk in zip(keys, chunks):
-            self.chunks[key] = chunk
+        self.chunks[key] = chunk
 
     def remove(self, key: OffloadKey) -> None:
         del self.chunks[key]
@@ -69,9 +67,9 @@ def test_external_policy_can_ignore_retention():
     ctx = ReqContext(req_id="store")
     oldest, newest = OffloadKey(b"old"), OffloadKey(b"new")
     first, second = ChunkStatus(0), ChunkStatus(1)
-    for chunk in (first, second):
+    for key, chunk in ((oldest, first), (newest, second)):
         chunk.ref_cnt = 0
-    policy.insert([oldest, newest], [first, second], {}, ctx)
+        policy.insert(key, chunk, None, ctx)
 
     first.lease_cnt = 1
     policy.on_retention_changed(oldest, first.retained)

@@ -179,6 +179,46 @@ def _wait_for_prefix_cache_reset(llm: LLM, reset_connector: bool = False) -> Non
         )
 
 
+def test_swa_decode_window_offloaded_at_finish(vllm_runner):
+    """The next turn can load a boundary reached during decode from CPU."""
+    with vllm_runner(
+        "vllm/tiny-random-Gemma2ForCausalLM",
+        hf_overrides={"sliding_window": 32},
+        max_model_len=128,
+        block_size=16,
+        enforce_eager=True,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        prefix_cache_retention_interval=0,
+        disable_hybrid_kv_cache_manager=False,
+        kv_cache_memory_bytes=64 << 20,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "cpu_bytes_to_use": 64 << 20,
+                "offload_prompt_only": False,
+            },
+        ),
+    ) as runner:
+        llm = runner.get_llm()
+        prompt = list(range(100, 110))
+        [first] = llm.generate(
+            TokensPrompt(prompt_token_ids=prompt),
+            SamplingParams(temperature=0, max_tokens=40, ignore_eos=True),
+            use_tqdm=False,
+        )
+        _wait_for_prefix_cache_reset(llm)
+        continuation = prompt + list(first.outputs[0].token_ids) + [123]
+        [second] = llm.generate(
+            TokensPrompt(prompt_token_ids=continuation),
+            SamplingParams(temperature=0, max_tokens=1),
+            use_tqdm=False,
+        )
+        # 49 computed tokens, three full blocks. No local prefix survived.
+        assert second.num_cached_tokens == 48
+
+
 def _latency_test(llm: LLM, subscriber: MockSubscriber | None):
     # TODO: Reintroduce latency test on ROCm once MRV2 supports cross
     # layer KV Cache. See https://github.com/vllm-project/vllm/pull/45947
