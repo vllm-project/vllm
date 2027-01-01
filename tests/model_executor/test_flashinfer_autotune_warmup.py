@@ -17,7 +17,7 @@ import torch
 
 import vllm.model_executor.warmup.kernel_warmup as warmup
 import vllm.utils.flashinfer as fi_utils
-from vllm.config import MultiModalConfig
+from vllm.config import MultiModalConfig, ParallelConfig
 from vllm.config.utils import hash_config, hash_factors
 from vllm.model_executor.warmup.flashinfer_autotune_cache import (
     _flashinfer_mm_encoder_autotune_hash,
@@ -176,17 +176,14 @@ def _make_moe(*, max_deferred_tokens: int = 128, enabled: bool = True):
 
 def _make_runner(modules, *, max_tokens: int = 8192):
     """Create a runner carrying only the state used by FlashInfer warmup."""
+    parallel_config = ParallelConfig()
     return SimpleNamespace(
+        parallel_config=parallel_config,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=max_tokens),
         vllm_config=SimpleNamespace(
             model_config=None,
             attention_config=SimpleNamespace(hisparse_config=None),
-            parallel_config=SimpleNamespace(
-                enable_elastic_ep=False,
-                nnodes=1,
-                pipeline_parallel_size=1,
-                data_parallel_rank=0,
-            ),
+            parallel_config=parallel_config,
         ),
         get_model=Mock(
             return_value=SimpleNamespace(modules=Mock(return_value=modules))
