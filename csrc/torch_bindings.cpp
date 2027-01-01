@@ -686,6 +686,20 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor w_down) -> ()");
 #endif
 
+#ifdef VLLM_ENABLE_QWEN4_EXP_HC_FUSED
+  // Fused FP16/BF16 HC kernels; impl registrations are in
+  // csrc/qwen4_exp/hc_fused.cu.
+  ops.def(
+      "qwen4_exp_hc_down_silu_fused(Tensor! lowrank, Tensor!? inj_out, "
+      "Tensor xn, Tensor w_down, Tensor! partial) -> ()");
+  ops.def(
+      "qwen4_exp_hc_up_gate_mix_fused(Tensor! out, Tensor lowrank, Tensor xn, "
+      "Tensor w_up) -> ()");
+  ops.def(
+      "qwen4_exp_hc_up_gate_mix_large_fused(Tensor! out, Tensor lowrank, "
+      "Tensor xn, Tensor w_up) -> ()");
+#endif
+
 #ifdef VLLM_ENABLE_KIMI_K3_ATTN_RES
   ops.def(
       "kimi_k3_attn_res("

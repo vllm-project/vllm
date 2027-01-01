@@ -15,6 +15,38 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def qwen4_hc_fused_warmup(
+    device_index: int | None = None,
+    *,
+    model_dtype: torch.dtype | None = None,
+    model_config: object | None = None,
+) -> None:
+    """Touch fused HC kernel state before CUDA-graph capture."""
+    if sys.modules.get("vllm.models.qwen4_exp.nvidia.hyperconnection") is None:
+        return
+    from vllm.models.qwen4_exp.nvidia.ops.hc import warmup_hc_fused
+
+    hf_config = getattr(model_config, "hf_config", None)
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+    if hf_text_config is None:
+        hf_text_config = getattr(hf_config, "text_config", None)
+    config = hf_text_config if hf_text_config is not None else hf_config
+
+    def _config_value(name: str):
+        value = getattr(config, name, None)
+        if value is None:
+            value = getattr(hf_config, name, None)
+        return value
+
+    warmup_hc_fused(
+        device_index=device_index,
+        model_dtype=model_dtype,
+        hidden_size=_config_value("hidden_size"),
+        hc_lowrank=_config_value("hc_lowrank"),
+        hc_count=_config_value("hc_count"),
+    )
+
+
 def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
     """Warm every reachable QSA specialization: indexer decode-query-length
     profiles plus the sparse attention split-K/merge configs."""
