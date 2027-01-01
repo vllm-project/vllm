@@ -268,6 +268,18 @@ def test_checkpoint_weight_mapper_discards_serialized_g_idx():
     assert mapper._map_name("model.layers.0.qweight") == "model.layers.0.qweight"
 
 
+def test_checkpoint_weight_mapper_renames_mxfp4_expert_scales():
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+
+    config = Fp8Config(weight_block_size=[128, 128], store_dtype="mxfp4")
+    mapper = config.get_checkpoint_weight_mapper()
+
+    scale = "mlp.experts.0.w1.weight_scale"
+    assert mapper.map_name(f"{scale}_inv") == scale
+    shared_scale = "mlp.shared_experts.w1.weight_scale_inv"
+    assert mapper.map_name(shared_scale) == shared_scale
+
+
 class TestKvCacheScaleMapper:
     """The `WeightsMapper` returned by `get_cache_scale_mapper` replaces the
     per-model `maybe_remap_kv_scale_name` calls. It must remap the same set of
