@@ -296,6 +296,16 @@ GPU-to-NUMA detection is currently implemented for CUDA/NVML-based as well as
 ROCM-based platforms; other GPU backends must provide explicit binding lists if
 they use these options.
 
+Platforms that do not implement automatic detection can instead install the
+in-tree affinity plugin, which resolves each visible device through the
+platform's PCI BDF and host `sysfs`. With the plugin loaded and an explicit
+`--numa-bind`, a node is resolved for every visible device when
+`--numa-bind-nodes` is absent, and the existing `numactl` launch path performs
+the binding. The plugin also ships `kpaffinity-topology`, a read-only CLI that
+prints the device-to-NUMA mapping for the current host. See
+[NUMA affinity plugin](../design/numa_affinity_plugin.md) for enablement, the
+provider fallback, and failure behavior.
+
 `--numa-bind-nodes` takes one non-negative NUMA node index per visible GPU, in
 the same order as the GPU indices.
 `--numa-bind-cpus` takes one `numactl` CPU list per visible GPU, in the same
