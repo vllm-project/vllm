@@ -44,6 +44,7 @@ import uvloop
 
 from vllm import envs
 from vllm.engine.arg_utils import AsyncEngineArgs
+from vllm.entrypoints.common.cli_args import validate_grpc_auth_args
 from vllm.entrypoints.common.startup import log_version_and_model
 from vllm.logger import configure_logging_from_args, init_logger
 from vllm.usage.usage_lib import UsageContext
@@ -165,6 +166,7 @@ async def serve_grpc(args: argparse.Namespace):
         args: Parsed command line arguments
 
     """
+    validate_grpc_auth_args(args)
     log_version_and_model(logger, VLLM_VERSION, args.model)
     logger.info("vLLM gRPC server args: %s", args)
 
@@ -308,6 +310,7 @@ def main():
     parser = AsyncEngineArgs.add_cli_args(parser)
 
     args = parser.parse_args()
+    validate_grpc_auth_args(args)
     configure_logging_from_args(args)
 
     # Run server
