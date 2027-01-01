@@ -21,10 +21,8 @@ from vllm.multimodal.inputs import (
 def _force_cpu_default_device():
     # get_mrope_input_positions returns CPU tensors (via torch.from_numpy).
     # Ensure the default device is CPU so the rest of the test tensors match.
-    original = torch.get_default_device()
-    torch.set_default_device("cpu")
-    yield
-    torch.set_default_device(original)
+    with torch.device("cpu"):
+        yield
 
 
 TEXT_TOKEN_ID = 1
