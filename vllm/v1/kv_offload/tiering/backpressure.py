@@ -174,7 +174,8 @@ class BackpressureDetector(ABC):
         """Return default constructor kwargs for `tier_type`, or None.
 
         Args:
-            tier_type: The tier type string (e.g. `"fs"`, `"obj"`).
+            tier_type: The tier's backpressure profile (e.g. `"fs"`, `"obj"`),
+                or its configured type if it has no profile.
             locality: Optional locality hint from the tier config.
                 When `Locality.REMOTE`, tiers that would normally get
                 local-storage watermarks (e.g. `"fs"`) receive network
