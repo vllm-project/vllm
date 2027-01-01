@@ -410,6 +410,14 @@ are supported.
 
 Full example: [examples/generate/multimodal/audio_language_offline.py](../../examples/generate/multimodal/audio_language_offline.py)
 
+#### Qwen2-Audio Encoder Data Parallelism
+
+Qwen2-Audio uses `--mm-encoder-tp-mode weights` by default. To distribute
+audio clips across GPUs in a batch, set `--tensor-parallel-size` to a value
+greater than one and use `--mm-encoder-tp-mode data`. Each GPU holds a full
+copy of the audio encoder, which increases memory use per GPU. The language
+model still uses tensor parallelism.
+
 #### Chunking Long Audio for Transcription
 
 Speech-to-text models like Whisper have a maximum audio length they can process (typically 30 seconds). For longer audio files, vLLM provides a utility to intelligently split audio into chunks at quiet points to minimize cutting through speech.

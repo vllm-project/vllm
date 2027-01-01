@@ -113,6 +113,7 @@ from .vision import (
     get_fp8_padded_hidden_size,
     get_vit_attn_backend,
     is_vit_use_data_parallel,
+    run_dp_sharded_vision_items,
 )
 from .whisper import _create_fake_bias_for_k_proj
 
@@ -941,6 +942,8 @@ class Qwen2AudioForConditionalGeneration(
     SupportsPP,
     SupportsEncoderCudaGraph,
 ):
+    supports_encoder_tp_data = True
+
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
         if modality.startswith("audio"):
@@ -952,9 +955,8 @@ class Qwen2AudioForConditionalGeneration(
         super().__init__()
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
-        multimodal_config = vllm_config.model_config.multimodal_config
         self.config = config
-        self.multimodal_config = multimodal_config
+        self.multimodal_config = vllm_config.model_config.get_multimodal_config()
         self.quant_config = quant_config
 
         with self._mark_tower_model(vllm_config, "audio"):
@@ -1022,12 +1024,33 @@ class Qwen2AudioForConditionalGeneration(
             )
         else:
             lengths = feature_attention_mask.sum(-1)
+        _, output_lengths = _get_feat_extract_output_lengths(lengths)
+        sizes = output_lengths.tolist()
+        if (
+            get_tensor_model_parallel_world_size() > 1
+            and self.multimodal_config.mm_encoder_tp_mode == "data"
+        ):
+
+            def encode(indices: list[int]) -> tuple[torch.Tensor, ...]:
+                features = torch.stack([input_features[i] for i in indices])
+                hidden = self.audio_tower(features, lengths[indices])
+                return self.multi_modal_projector(hidden).split(
+                    [sizes[i] for i in indices]
+                )
+
+            return run_dp_sharded_vision_items(
+                encode,
+                list(range(len(sizes))),
+                sizes,
+                self.config.text_config.hidden_size,
+                self.audio_tower.dtype,
+            )
+
         # The tower returns one embedding per valid output token, in batch order.
         audio_features = self.multi_modal_projector(
             self.audio_tower(input_features, lengths)
         )
-        _, output_lengths = _get_feat_extract_output_lengths(lengths)
-        return torch.split(audio_features, output_lengths.tolist())
+        return torch.split(audio_features, sizes)
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
         audio_input = self._parse_and_validate_audio_input(**kwargs)
