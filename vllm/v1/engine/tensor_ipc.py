@@ -112,6 +112,9 @@ class TensorIpcReceiver:
     def __init__(self, queue: TensorIpcQueue):
         self.queue = queue
         self._tensor_buffers = defaultdict[str, _Sender](_Sender)
+        self._consumer_stream = (
+            torch.cuda.current_stream() if torch.cuda.is_initialized() else None
+        )
 
     def __call__(
         self, dtype: str, shape: tuple[int, ...], meta: dict[str, Any]
@@ -155,6 +158,12 @@ class TensorIpcReceiver:
                     return tensor
 
             ipc_data: TensorIpcData = self.queue.get(timeout=10.0)
+
+            # PyTorch installs the CUDA IPC wait on the unpickling thread's stream.
+            if ipc_data.tensor.is_cuda and self._consumer_stream is not None:
+                self._consumer_stream.wait_stream(
+                    torch.cuda.current_stream(ipc_data.tensor.device)
+                )
 
             # Store tensor
             sender = self._tensor_buffers[ipc_data.sender_id]
