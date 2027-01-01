@@ -3,9 +3,19 @@
 
 import torch
 
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
-from vllm.model_executor.layers.linear import LinearBase, RowParallelLinear
+from vllm.model_executor.layers.linear import (
+    LinearBase,
+    RowParallelLinear,
+    UnquantizedLinearMethod,
+)
 from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter
+from vllm.platforms import current_platform
+from vllm.utils.import_utils import has_deepsymm
+
+from . import deep_symm
+from .collective_gemm import row_parallel_bias
 
 logger = init_logger(__name__)
 
@@ -38,17 +48,73 @@ class GemmRs:
         """The GEMM, then a reduce-scatter; the fallback for any input."""
         # As in `RowParallelLinear.forward`: only rank 0 adds the bias.
         linear = self.linear
-        bias = None if linear.tp_rank > 0 or linear.skip_bias_add else linear.bias
+        bias = row_parallel_bias(linear)
         return sp_reduce_scatter(linear.quant_method.apply(linear, x, bias=bias))
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
-        if self._can_fuse(x):
-            return self._fused(x)
-        return self._unfused(x)
+        return self._fused(x) if self._can_fuse(x) else self._unfused(x)
+
+
+class DeepSymmBF16GemmRs(GemmRs):
+    """BF16 GEMM fused with reduce-scatter via `deep_symm.async_tp`."""
+
+    @classmethod
+    def can_implement(cls, linear: LinearBase) -> tuple[bool, str]:
+        ok, reason = super().can_implement(linear)
+        if not ok:
+            return False, reason
+        if not has_deepsymm():
+            return False, "deep_symm is not installed"
+        if type(linear.quant_method) is not UnquantizedLinearMethod:
+            return False, "requires an unquantized linear"
+        return True, ""
+
+    def _can_fuse(self, x: torch.Tensor) -> bool:
+        tp_size = get_tensor_model_parallel_world_size()
+        weight = self.linear.weight
+        return (
+            x.shape[0] // tp_size >= deep_symm.MIN_TOKENS_PER_RANK
+            and x.dtype == weight.dtype == torch.bfloat16
+            and weight.ndim == 2
+            and not current_platform.is_current_stream_capturing()
+        )
+
+    def _fused(self, x: torch.Tensor) -> torch.Tensor:
+        return deep_symm.bf16_gemm_reduce_scatter(self.linear, x)
+
+
+class DeepSymmQuantGemmRs(GemmRs):
+    """FP8 / Block-FP8 / MXFP8 / MXFP4 GEMM fused with reduce-scatter via
+    `deep_symm.async_tp.fused_scaled_matmul_v2_reduce_scatter`."""
+
+    @classmethod
+    def can_implement(cls, linear: LinearBase) -> tuple[bool, str]:
+        ok, reason = super().can_implement(linear)
+        if not ok:
+            return False, reason
+        if not has_deepsymm():
+            return False, "deep_symm is not installed"
+        if type(linear.quant_method) is UnquantizedLinearMethod:
+            return False, "requires a quantized linear"
+        return deep_symm.is_quant_supported(linear)
+
+    def _can_fuse(self, x: torch.Tensor) -> bool:
+        tp_size = get_tensor_model_parallel_world_size()
+        return (
+            x.shape[0] // tp_size >= deep_symm.MIN_TOKENS_PER_RANK
+            and not current_platform.is_current_stream_capturing()
+        )
+
+    def _fused(self, x: torch.Tensor) -> torch.Tensor:
+        return deep_symm.quant_gemm_reduce_scatter(self.linear, x)
 
 
 # in priority order; the unfused GemmRs is the last resort
-_POSSIBLE_GEMM_RS: list[type[GemmRs]] = [GemmRs]
+_POSSIBLE_GEMM_RS: list[type[GemmRs]] = [
+    DeepSymmBF16GemmRs,
+    DeepSymmQuantGemmRs,
+    GemmRs,
+]
 
 
 def get_gemm_rs(linear: LinearBase) -> GemmRs:
@@ -60,7 +126,9 @@ def get_gemm_rs(linear: LinearBase) -> GemmRs:
         ok, reason = gemm_cls.can_implement(linear)
         if ok:
             logger.info_once(
-                "Using %s for GEMM reduce-scatter of %s", gemm_cls.__name__, linear_desc
+                "Using %s for GEMM reduce-scatter of %s",
+                gemm_cls.__name__,
+                linear_desc,
             )
             return gemm_cls(linear)
         failure_reason_list.append(f"{gemm_cls.__name__} {reason}")

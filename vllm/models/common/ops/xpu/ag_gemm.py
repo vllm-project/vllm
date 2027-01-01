@@ -1,91 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from functools import lru_cache
-
 import torch
 
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     LinearBase,
     UnquantizedLinearMethod,
 )
-from vllm.models.common.ops.sequence_parallel import (
-    sp_all_gather,
-    sp_all_gather_matmul,
-)
+from vllm.models.common.ops.sequence_parallel import sp_all_gather
+from vllm.platforms import current_platform
+from vllm.utils.import_utils import has_deepsymm
+
+from . import deep_symm, torch_symm
+from .collective_gemm import linear_bias, resolve_quant_kernel
 
 logger = init_logger(__name__)
-
-# Measured on B60 TP4, Qwen3.5-27B (CI runs on B70): the fused all-gather wins
-# from 512 tokens per rank.
-_FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK = 512
-
-# Measured on B60: writing each W8A8 shard with `_scaled_mm.out` saves the output
-# copy only when shard_tokens * N is at least this; below it the op's fixed
-# overhead outweighs the saving.
-_SCALED_MM_OUT_MIN_ELEMENTS = 1 << 22
-
-
-@lru_cache
-def _can_use_symm_mem() -> bool:
-    """Whether symmetric memory can import peer allocations. It uses
-    `pidfd_getfd`, which container seccomp profiles block without
-    CAP_SYS_PTRACE."""
-    from torch.distributed import _symmetric_memory as symm
-
-    from vllm.distributed import get_tp_group
-
-    tp_group = get_tp_group()
-    if tp_group.world_size < 2:
-        return False
-    reason = "a peer rank failed"
-    try:
-        tensor = symm.empty(1 << 10, dtype=torch.bfloat16, device=tp_group.device)
-        symm.rendezvous(tensor, tp_group.device_group.group_name)
-        ok = 1
-    except RuntimeError as e:
-        reason, ok = str(e), 0
-    # Every rank must take the same path: the fused ops are collective.
-    flag = torch.tensor([ok], device="cpu")
-    torch.distributed.all_reduce(
-        flag, op=torch.distributed.ReduceOp.MIN, group=tp_group.cpu_group
-    )
-    if flag.item():
-        return True
-
-    logger.warning_once(
-        "Symmetric memory cannot import peer allocations (%s); falling back to "
-        "unfused all-gather GEMMs for sequence parallelism, which may degrade "
-        "performance. In a container this is usually the seccomp profile "
-        "blocking pidfd_getfd: start it with --cap-add=SYS_PTRACE (or "
-        "--security-opt seccomp=unconfined).",
-        reason,
-    )
-    return False
-
-
-@lru_cache
-def _has_fused_all_gather_matmul() -> bool:
-    try:
-        import torch.distributed._symmetric_memory  # noqa: F401
-    except ImportError:
-        return False
-    return (
-        hasattr(torch.ops.symm_mem, "fused_all_gather_matmul") and _can_use_symm_mem()
-    )
-
-
-@lru_cache
-def _has_pipelined_all_gather() -> bool:
-    try:
-        from torch.distributed._symmetric_memory import (  # noqa: F401
-            _pipelined_multi_all_gather_and_consume,
-        )
-    except ImportError:
-        return False
-    return _can_use_symm_mem()
 
 
 class AgGemm:
@@ -102,26 +34,146 @@ class AgGemm:
             return True, ""
         return False, "requires a ColumnParallelLinear without gather_output"
 
-    def _can_fuse(self, x: torch.Tensor, num_tokens: int) -> bool:
+    def _can_fuse(
+        self,
+        x: torch.Tensor,
+        num_tokens: int,
+        *,
+        return_A: bool = False,
+        out_dtype: torch.dtype | None = None,
+    ) -> bool:
         """Whether `_fused` applies to this input; the base has no fused path."""
         return False
 
-    def __call__(self, x: torch.Tensor, num_tokens: int) -> torch.Tensor:
-        if self._can_fuse(x, num_tokens):
-            return self._fused(x, num_tokens)
-        return self._unfused(x, num_tokens)
+    def __call__(
+        self,
+        x: torch.Tensor,
+        num_tokens: int,
+        *,
+        return_A: bool = False,
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if self._can_fuse(x, num_tokens, return_A=return_A, out_dtype=out_dtype):
+            return self._fused(x, num_tokens, return_A=return_A, out_dtype=out_dtype)
+        return self._unfused(x, num_tokens, return_A=return_A, out_dtype=out_dtype)
 
-    def _fused(self, x: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    def _fused(
+        self,
+        x: torch.Tensor,
+        num_tokens: int,
+        *,
+        return_A: bool = False,
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """The fused all-gather + GEMM; the base has none."""
         raise NotImplementedError
 
-    def _unfused(self, x: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    def _unfused(
+        self,
+        x: torch.Tensor,
+        num_tokens: int,
+        *,
+        return_A: bool = False,
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """All-gather, then the linear's GEMM; the fallback for any input."""
-        out, _ = self.linear(sp_all_gather(x)[:num_tokens])
-        return out
+        gathered = sp_all_gather(x)[:num_tokens]
+        out, _ = self.linear(gathered)
+        if out_dtype is not None and out.dtype != out_dtype:
+            out = out.to(out_dtype)
+        return (gathered, out) if return_A else out
 
 
-class BF16AgGemm(AgGemm):
+class DeepSymmBF16AgGemm(AgGemm):
+    """All-gather fused with an unquantized BF16 GEMM via `deep_symm.async_tp`."""
+
+    @classmethod
+    def can_implement(cls, linear: LinearBase) -> tuple[bool, str]:
+        ok, reason = super().can_implement(linear)
+        if not ok:
+            return False, reason
+        if not has_deepsymm():
+            return False, "deep_symm is not installed"
+        if type(linear.quant_method) is not UnquantizedLinearMethod:
+            return False, "requires an unquantized linear"
+        return True, ""
+
+    def _can_fuse(
+        self,
+        x: torch.Tensor,
+        num_tokens: int,
+        *,
+        return_A: bool = False,
+        out_dtype: torch.dtype | None = None,
+    ) -> bool:
+        weight = self.linear.weight
+        return (
+            x.shape[0] >= deep_symm.MIN_TOKENS_PER_RANK
+            and x.dtype == weight.dtype == torch.bfloat16
+            and weight.ndim == 2
+            and not current_platform.is_current_stream_capturing()
+        )
+
+    def _fused(
+        self,
+        x: torch.Tensor,
+        num_tokens: int,
+        *,
+        return_A: bool = False,
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        return deep_symm.bf16_all_gather_gemm(
+            self.linear,
+            x,
+            num_tokens,
+            return_A=return_A,
+            out_dtype=out_dtype,
+        )
+
+
+class DeepSymmQuantAgGemm(AgGemm):
+    """All-gather fused with FP8 / Block-FP8 / MXFP8 / MXFP4 GEMM via
+    `deep_symm.async_tp.fused_all_gather_scaled_matmul_v2`."""
+
+    @classmethod
+    def can_implement(cls, linear: LinearBase) -> tuple[bool, str]:
+        ok, reason = super().can_implement(linear)
+        if not ok:
+            return False, reason
+        if not has_deepsymm():
+            return False, "deep_symm is not installed"
+        if type(linear.quant_method) is UnquantizedLinearMethod:
+            return False, "requires a quantized linear"
+        return deep_symm.is_quant_supported(linear)
+
+    def _can_fuse(
+        self,
+        x: torch.Tensor,
+        num_tokens: int,
+        *,
+        return_A: bool = False,
+        out_dtype: torch.dtype | None = None,
+    ) -> bool:
+        return (
+            x.shape[0] >= deep_symm.MIN_TOKENS_PER_RANK
+            and out_dtype is None
+            and not current_platform.is_current_stream_capturing()
+        )
+
+    def _fused(
+        self,
+        x: torch.Tensor,
+        num_tokens: int,
+        *,
+        return_A: bool = False,
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        return deep_symm.quant_all_gather_gemm(
+            self.linear, x, num_tokens, return_A=return_A
+        )
+
+
+class TorchSymmBF16AgGemm(AgGemm):
     """Symmetric-memory all-gather fused with an unquantized BF16 GEMM when the
     shard is large enough."""
 
@@ -134,32 +186,37 @@ class BF16AgGemm(AgGemm):
             return False, "requires an unquantized linear"
         return True, ""
 
-    def _can_fuse(self, x: torch.Tensor, num_tokens: int) -> bool:
+    def _can_fuse(
+        self,
+        x: torch.Tensor,
+        num_tokens: int,
+        *,
+        return_A: bool = False,
+        out_dtype: torch.dtype | None = None,
+    ) -> bool:
         weight = self.linear.weight
         return (
-            x.shape[0] >= _FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK
+            not return_A
+            and out_dtype is None
+            and x.shape[0] >= torch_symm.MIN_TOKENS_PER_RANK
             and x.dtype == weight.dtype == torch.bfloat16
             and weight.ndim == 2
-            and _has_fused_all_gather_matmul()
+            and torch_symm.has_fused_all_gather_matmul()
+            and not current_platform.is_current_stream_capturing()
         )
 
-    def _fused(self, x: torch.Tensor, num_tokens: int) -> torch.Tensor:
-        out = sp_all_gather_matmul(x, self.linear.weight)[:num_tokens]
-        if self.linear.bias is not None and not self.linear.skip_bias_add:
-            out = out + self.linear.bias
-        return out
+    def _fused(
+        self,
+        x: torch.Tensor,
+        num_tokens: int,
+        *,
+        return_A: bool = False,
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        return torch_symm.bf16_all_gather_gemm(self.linear, x, num_tokens)
 
 
-def _resolve_fp8_linear(linear: LinearBase) -> object | None:
-    """The FP8 GEMM kernel of a compressed-tensors scheme or an FP8 linear
-    method, else `None`."""
-    scheme = getattr(linear, "scheme", None)
-    return getattr(scheme, "fp8_linear", None) or getattr(
-        linear.quant_method, "fp8_linear", None
-    )
-
-
-class Fp8BlockAgGemm(AgGemm):
+class TorchSymmFp8BlockAgGemm(AgGemm):
     """Block-scaled FP8 linears, through the kernel's own interface
     (`Fp8BlockLinearKernel`), so no concrete kernel class is named here.
 
@@ -178,7 +235,7 @@ class Fp8BlockAgGemm(AgGemm):
         super().__init__(linear)
         from vllm.model_executor.kernels.linear.fp8 import Fp8BlockLinearKernel
 
-        fp8_linear = _resolve_fp8_linear(linear)
+        fp8_linear = resolve_quant_kernel(linear)
         assert isinstance(fp8_linear, Fp8BlockLinearKernel)
         self.fp8_linear = fp8_linear
         self._scaled_mm_out_ok = self._supports_scaled_mm_out()
@@ -196,14 +253,24 @@ class Fp8BlockAgGemm(AgGemm):
             return False, reason
         from vllm.model_executor.kernels.linear.fp8 import Fp8BlockLinearKernel
 
-        if not isinstance(_resolve_fp8_linear(linear), Fp8BlockLinearKernel):
+        if not isinstance(resolve_quant_kernel(linear), Fp8BlockLinearKernel):
             return False, "requires a block-scaled FP8 linear"
         return True, ""
 
-    def _can_fuse(self, x: torch.Tensor, num_tokens: int) -> bool:
+    def _can_fuse(
+        self,
+        x: torch.Tensor,
+        num_tokens: int,
+        *,
+        return_A: bool = False,
+        out_dtype: torch.dtype | None = None,
+    ) -> bool:
         return (
-            x.shape[0] >= _FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK
-            and _has_pipelined_all_gather()
+            not return_A
+            and out_dtype is None
+            and x.shape[0] >= torch_symm.MIN_TOKENS_PER_RANK
+            and torch_symm.has_pipelined_all_gather()
+            and not current_platform.is_current_stream_capturing()
         )
 
     def _shard_inputs(self, x: torch.Tensor):
@@ -240,34 +307,44 @@ class Fp8BlockAgGemm(AgGemm):
         return (
             self._scaled_mm_out_ok
             and n % 128 == 0
-            and shard_tokens * n >= _SCALED_MM_OUT_MIN_ELEMENTS
+            and shard_tokens * n >= torch_symm.SCALED_MM_OUT_MIN_ELEMENTS
         )
 
     def _add_bias(self, out: torch.Tensor) -> torch.Tensor:
-        if self.linear.bias is not None and not self.linear.skip_bias_add:
-            out = out + self.linear.bias
-        return out
+        bias = linear_bias(self.linear)
+        return out + bias if bias is not None else out
 
-    def _unfused(self, x: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    def _unfused(
+        self,
+        x: torch.Tensor,
+        num_tokens: int,
+        *,
+        return_A: bool = False,
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if return_A or out_dtype is not None:
+            return super()._unfused(
+                x, num_tokens, return_A=return_A, out_dtype=out_dtype
+            )
         params, inputs = self._shard_inputs(x)
         out = self._mm(params, [sp_all_gather(t) for t in inputs])
         return self._add_bias(out[:num_tokens])
 
-    def _fused(self, x: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    def _fused(
+        self,
+        x: torch.Tensor,
+        num_tokens: int,
+        *,
+        return_A: bool = False,
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
         """Run the GEMM on each shard as its symmetric-memory all-gather
         arrives, writing into that shard's rows of the output."""
-        from torch.distributed._symmetric_memory import (
-            _pipelined_multi_all_gather_and_consume,
-        )
-
-        from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
-
         params, inputs = self._shard_inputs(x)
         world_size = get_tensor_model_parallel_world_size()
         gathered_tokens = x.shape[0] * world_size
         output = x.new_empty(gathered_tokens, params.weight.shape[0])
         output_shards = output.chunk(world_size)
-
         out_dtype = output.dtype
         in_place = self._use_scaled_mm_out(params, x.shape[0])
 
@@ -284,33 +361,11 @@ class Fp8BlockAgGemm(AgGemm):
             else:
                 output_shards[rank].copy_(self._mm(params, shards))
 
-        _pipelined_multi_all_gather_and_consume(
-            inputs,
-            consume,
-            [t.new_empty(gathered_tokens, t.shape[1]) for t in inputs],
-            get_tp_group().device_group.group_name,
-            False,
-        )
+        torch_symm.pipelined_all_gather_gemm(inputs, output, consume)
         return self._add_bias(output[:num_tokens])
 
 
-def _resolve_mxfp8_kernel(linear: LinearBase) -> object | None:
-    """The MXFP8 kernel of a compressed-tensors scheme or the online MXFP8
-    method, else `None`."""
-    from vllm.model_executor.kernels.linear.mxfp8.pytorch import (
-        TorchMxFp8LinearKernel,
-    )
-    from vllm.model_executor.kernels.linear.mxfp8.xpu import XPUMxFp8LinearKernel
-
-    kernel = getattr(getattr(linear, "scheme", None), "kernel", None) or getattr(
-        linear.quant_method, "kernel", None
-    )
-    if isinstance(kernel, XPUMxFp8LinearKernel | TorchMxFp8LinearKernel):
-        return kernel
-    return None
-
-
-class Mxfp8AgGemm(AgGemm):
+class TorchSymmMxfp8AgGemm(AgGemm):
     """MXFP8 linears on XPU.
 
     - W8A8 kernels: each rank quantizes its own token shard, and the FP8
@@ -331,7 +386,7 @@ class Mxfp8AgGemm(AgGemm):
             kMxfp8Dynamic,
         )
 
-        kernel = _resolve_mxfp8_kernel(linear)
+        kernel = resolve_quant_kernel(linear)
         assert isinstance(kernel, Mxfp8LinearKernel)
         self.kernel = kernel
         self._weight_only = kernel.executed_activation_key(kMxfp8Dynamic) is None
@@ -344,14 +399,32 @@ class Mxfp8AgGemm(AgGemm):
         ok, reason = super().can_implement(linear)
         if not ok:
             return False, reason
-        if _resolve_mxfp8_kernel(linear) is None:
+        from vllm.model_executor.kernels.linear.mxfp8.pytorch import (
+            TorchMxFp8LinearKernel,
+        )
+        from vllm.model_executor.kernels.linear.mxfp8.xpu import XPUMxFp8LinearKernel
+
+        if not isinstance(
+            resolve_quant_kernel(linear),
+            XPUMxFp8LinearKernel | TorchMxFp8LinearKernel,
+        ):
             return False, "requires an XPU MXFP8 linear"
         return True, ""
 
-    def _can_fuse(self, x: torch.Tensor, num_tokens: int) -> bool:
+    def _can_fuse(
+        self,
+        x: torch.Tensor,
+        num_tokens: int,
+        *,
+        return_A: bool = False,
+        out_dtype: torch.dtype | None = None,
+    ) -> bool:
         return (
-            x.shape[0] >= _FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK
-            and _has_pipelined_all_gather()
+            not return_A
+            and out_dtype is None
+            and x.shape[0] >= torch_symm.MIN_TOKENS_PER_RANK
+            and torch_symm.has_pipelined_all_gather()
+            and not current_platform.is_current_stream_capturing()
         )
 
     def _shard_inputs(self, x: torch.Tensor) -> list[torch.Tensor]:
@@ -373,7 +446,7 @@ class Mxfp8AgGemm(AgGemm):
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         layer = self.linear
-        bias = None if layer.skip_bias_add else layer.bias
+        bias = linear_bias(layer)
         if self._weight_only:
             y = self.kernel.apply_weights(layer, inputs[0], bias)
             return y if out is None else out.copy_(y)
@@ -390,19 +463,31 @@ class Mxfp8AgGemm(AgGemm):
             out=out,
         )
 
-    def _unfused(self, x: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    def _unfused(
+        self,
+        x: torch.Tensor,
+        num_tokens: int,
+        *,
+        return_A: bool = False,
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if return_A or out_dtype is not None:
+            return super()._unfused(
+                x, num_tokens, return_A=return_A, out_dtype=out_dtype
+            )
         inputs = [sp_all_gather(t) for t in self._shard_inputs(x)]
         return self._mm(inputs, x.dtype)[:num_tokens]
 
-    def _fused(self, x: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    def _fused(
+        self,
+        x: torch.Tensor,
+        num_tokens: int,
+        *,
+        return_A: bool = False,
+        out_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
         """Run the GEMM on each shard as its symmetric-memory all-gather
         arrives, writing into that shard's rows of the output."""
-        from torch.distributed._symmetric_memory import (
-            _pipelined_multi_all_gather_and_consume,
-        )
-
-        from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
-
         inputs = self._shard_inputs(x)
         world_size = get_tensor_model_parallel_world_size()
         gathered_tokens = x.shape[0] * world_size
@@ -412,23 +497,23 @@ class Mxfp8AgGemm(AgGemm):
         def consume(shards: list[torch.Tensor], rank: int) -> None:
             self._mm(shards, x.dtype, output_shards[rank])
 
-        _pipelined_multi_all_gather_and_consume(
-            inputs,
-            consume,
-            [t.new_empty(gathered_tokens, t.shape[1]) for t in inputs],
-            get_tp_group().device_group.group_name,
-            False,
-        )
+        torch_symm.pipelined_all_gather_gemm(inputs, output, consume)
         return output[:num_tokens]
 
 
 # in priority order; the unfused AgGemm is the last resort
 _POSSIBLE_AG_GEMMS: list[type[AgGemm]] = [
-    Fp8BlockAgGemm,
-    Mxfp8AgGemm,
-    BF16AgGemm,
+    DeepSymmBF16AgGemm,
+    DeepSymmQuantAgGemm,
+    TorchSymmFp8BlockAgGemm,
+    TorchSymmMxfp8AgGemm,
+    TorchSymmBF16AgGemm,
     AgGemm,
 ]
+
+# Compatibility names used by model tests before the DeepSymm/TorchSymm split.
+Fp8BlockAgGemm = TorchSymmFp8BlockAgGemm
+Mxfp8AgGemm = TorchSymmMxfp8AgGemm
 
 
 def get_ag_gemm(linear: LinearBase) -> AgGemm:

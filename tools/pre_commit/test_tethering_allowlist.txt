@@ -34,6 +34,10 @@ tests/distributed/test_weight_transfer_nccl_uid.py  # sibling test_weight_transf
 # tests/kernels/
 tests/kernels/test_shuffle_rows.py  # explicitly --ignore'd in kernels.yaml with no follow-up job
 
+# tests/models/common/ops/xpu/ - XPU-only DeepSymm unit tests run on Intel GPU CI.
+tests/models/common/ops/xpu/test_ag_gemm.py  # XPU GPU test; not collected by a listed directory-level job
+tests/models/common/ops/xpu/test_gemm_rs.py  # XPU GPU test; not collected by a listed directory-level job
+
 # tests/lora/ - explicitly --ignore'd from the sharded LoRA run, with no
 # dedicated *_tp job (unlike the other ignored *_tp tests).
 tests/lora/test_deepseekv2_tp.py  # --ignore'd from sharded LoRA run; no dedicated *_tp job

@@ -447,7 +447,7 @@ def has_deep_ep() -> bool:
     return _has_module("deep_ep")
 
 
-def has_deepsymm() -> bool:  # unref: ignore[unused-function]
+def has_deepsymm() -> bool:
     """Whether the optional `deep_symm` package is available."""
     return _has_module("deep_symm")
 
