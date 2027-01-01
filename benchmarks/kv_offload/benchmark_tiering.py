@@ -24,7 +24,7 @@ Run selected scenarios CPU-only:
 Run one ad-hoc scenario:
     python benchmarks/kv_offload/benchmark_tiering.py --mode fs \
         --fs-dir /mnt/nvme run --concurrency 16 --offload-block-size 1024 \
-        --prefix-tokens 20000
+        --prefix-tokens 20000 --gpu-requests 8 --cpu-requests 4
 
 List scenarios:
     python benchmarks/kv_offload/benchmark_tiering.py list
@@ -646,10 +646,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--prefix-tokens", type=int, required=True, help="shared prefix length"
     )
-    run.add_argument("--cpu-gib", type=float, help="CPU tier budget in GiB")
-    run.add_argument("--gpu-gib", type=float, help="GPU KV cache size in GiB")
-    run.add_argument("--cpu-requests", type=int, help="CPU tier capacity in requests")
-    run.add_argument("--gpu-requests", type=int, help="GPU tier capacity in requests")
+    cpu = run.add_mutually_exclusive_group(required=True)
+    cpu.add_argument("--cpu-gib", type=float, help="CPU tier budget in GiB")
+    cpu.add_argument("--cpu-requests", type=int, help="CPU tier capacity in requests")
+    gpu = run.add_mutually_exclusive_group(required=True)
+    gpu.add_argument("--gpu-gib", type=float, help="GPU KV cache size in GiB")
+    gpu.add_argument("--gpu-requests", type=int, help="GPU tier capacity in requests")
     run.add_argument("--isl-tokens", type=int, help="per-turn prompt tokens")
     run.add_argument(
         "--phase", choices=sorted(PHASES), help="prefill or mixed (default: prefill)"
