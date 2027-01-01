@@ -406,7 +406,7 @@ def aiter_triton_kernel_w4a16_moe_forward(
             "aiter's fused swiglu multiplies by up or (up + 1); "
             f"beta={activation_config.beta} cannot be expressed"
         )
-        swiglu_alpha = activation_config.alpha
+        swiglu_alpha = activation_config.alpha_or(1.0)
         swiglu_limit = activation_config.clamp_limit
         swiglu_add_residual = activation_config.beta == 1.0
 

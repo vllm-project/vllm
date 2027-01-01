@@ -192,7 +192,7 @@ class FlashInferCuteDSLSm90Experts(mk.FusedMoEExpertsModular):
             params = {"swiglu_alpha": 1.702, "swiglu_beta": 1.0, "swiglu_limit": 7.0}
         elif activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE:
             params = {
-                "swiglu_alpha": config.alpha,
+                "swiglu_alpha": config.alpha_or(1.0),
                 "swiglu_beta": config.beta,
                 "swiglu_limit": config.clamp_limit,
             }

@@ -115,7 +115,8 @@ def get_humming_activation(
     config = config or ApplyMoEActivationConfig()
     use_clamped_silu = False
     if activation == MoEActivation.SWIGLUOAI:
-        config = ApplyMoEActivationConfig(clamp_limit=7.0, alpha=1.702, beta=1.0)
+        swiglu_alpha, swiglu_limit = config.swigluoai_params()
+        config = replace(config, clamp_limit=swiglu_limit, alpha=swiglu_alpha, beta=1.0)
         use_clamped_silu = True
     elif activation == MoEActivation.SILU and config.clamp_limit is not None:
         config = replace(config, alpha=1.0, beta=0.0)
@@ -151,7 +152,7 @@ def get_humming_activation(
     elif use_clamped_silu:
         assert config.clamp_limit is not None
         limit = f"({float(config.clamp_limit)}f)"
-        alpha = f"({float(config.alpha)}f)"
+        alpha = f"({float(config.alpha_or(1.0))}f)"
         beta = f"({float(config.beta)}f)"
         activation_impl = _CLAMPED_SILU_IMPL.format(
             limit=limit, alpha=alpha, beta=beta, exp=_EXP_FTZ
