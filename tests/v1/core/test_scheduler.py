@@ -2986,8 +2986,7 @@ def test_full_sequence_admission_keeps_lookahead_without_a_decode_step(
     scheduler = create_scheduler(
         model=model_config.model,
         max_model_len=128,
-        max_num_batched_tokens=128,
-        long_prefill_token_threshold=20,
+        max_num_batched_tokens=20,
         block_size=16,
         num_blocks=3,  # 32 usable slots after the null block.
         speculative_config=SpeculativeConfig(
