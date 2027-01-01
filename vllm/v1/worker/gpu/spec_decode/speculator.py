@@ -96,6 +96,10 @@ class BaseSpeculator(ABC):
     # `propose` always drafts every slot.
     num_drafted_per_req: torch.Tensor | None = None
 
+    def bind_target_model(self, target_model: nn.Module) -> None:
+        """Share target layers with a speculator that has no draft checkpoint."""
+        return
+
     @abstractmethod
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         pass

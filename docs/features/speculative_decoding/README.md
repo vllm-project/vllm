@@ -17,6 +17,7 @@ vLLM supports a variety of methods of speculative decoding. Model-based methods 
 - [Hierarchical LM Head (Experimental)](hierarchical_lm_head.md)
 - [Draft Model](draft_model.md)
 - [N-Gram](n_gram.md)
+- [Just-in-Time (JIT) Drafting](#just-in-time-jit-drafting)
 - [Suffix Decoding](suffix.md)
 - [Hidden State Extraction](extract_hidden_states.md)
 - [Custom Speculators (Experimental)](#custom-speculators-experimental)
@@ -43,6 +44,36 @@ depend on your model family, traffic pattern, hardware, and sampling settings.
 For reproducible measurements in your environment, use
 [`examples/features/speculative_decoding/spec_decode_offline.py`](../../../examples/features/speculative_decoding/spec_decode_offline.py)
 or the [benchmark CLI guide](../../benchmarking/cli.md).
+
+## Just-in-Time (JIT) Drafting
+
+This experimental implementation of [Just-in-Time Speculative Decoding](https://arxiv.org/abs/2612.35758)
+learns a kernel ridge regressor for each request. It reuses the target model's
+embeddings and output head. No draft checkpoint or offline training is needed.
+
+```bash
+vllm serve Qwen/Qwen3-0.6B --max-num-seqs 2 \
+    --speculative-config '{"method":"jit","num_speculative_tokens":3,"speculator_options":{"budget":1024}}'
+```
+
+The GPU runner verifies a single chain of greedy proposals with the standard
+target sampler. The target can still sample at nonzero temperature. All verified
+transitions train the regressor, including those after a rejection.
+The draft uses the full vocabulary. It estimates feature scales from the retained
+prompt suffix. Prefix cache hits can shorten this suffix. A one-token prefill
+starts by reusing its last hidden state until the first verification.
+
+`budget` counts training pairs per request (default 256). At least twice the
+verification width is required, including the bonus position.
+Accepted transitions occupy at most half the budget. Rejected transitions use
+the remaining slots. Both groups evict their oldest transitions first.
+The three main FP64 buffers reserve approximately `8 * budget * (budget + 3 * hidden_size)`
+bytes per configured sequence slot. For a hidden size and budget of 1024,
+that is 32 MiB per slot. Start with a small `--max-num-seqs` value.
+
+Use a single rank and a text-only model with standard final hidden states.
+LoRA, prompt embeddings and adaptive verification are unsupported. Measure
+latency on your workload, since the online updates can outweigh the savings.
 
 ## Prefill-only instances
 
