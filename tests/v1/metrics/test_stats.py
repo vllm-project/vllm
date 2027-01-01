@@ -148,6 +148,7 @@ def test_scheduler_iteration_details_serialization():
         scheduled_workload=ScheduledWorkload(
             sum_decode_kv_tokens=9, var_decode_kv_tokens=0.5
         ),
+        start_ts=1700000000.25,
     )
     queued_workload = QueuedWorkload(num_prefill_requests=1, sum_prefill_tokens=7)
     outputs = EngineCoreOutputs(

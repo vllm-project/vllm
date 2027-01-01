@@ -135,6 +135,23 @@ def test_record_carries_the_scheduled_workload(gpu):
     assert dummy.is_dummy and dummy.scheduled_workload is None
 
 
+def test_record_preserves_start_ts_across_delayed_flush(gpu, monkeypatch):
+    now = 101.0
+    monkeypatch.setattr(iteration_timing, "time", SimpleNamespace(time=lambda: now))
+    worker = FakeWorker()
+
+    for start_ts in (100.0, 100.5):
+        details = IterationDetails(num_decode_tokens=1, start_ts=start_ts)
+        worker.execute_model(SimpleNamespace(iteration_details=details))
+        assert worker.sample_tokens().get_output().iteration_records == []
+    assert worker.execute_dummy_batch() == []
+
+    # Advance the clock as if the engine stayed idle before flushing.
+    now = 130.0
+    records = worker.completed()
+    assert [record.start_ts for record in records] == [100.0, 100.5, 101.0]
+
+
 def test_dummy_batches_are_timed_and_return_earlier_records(gpu):
     worker = FakeWorker()
 

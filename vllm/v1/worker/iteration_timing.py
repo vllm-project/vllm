@@ -16,6 +16,7 @@ before the engine goes idle are reported once it steps again.
 
 from __future__ import annotations
 
+import time
 from collections import deque
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -81,6 +82,7 @@ class _TimedIteration:
             num_encoder_output_tokens=details.num_encoder_output_tokens,
             is_dummy=self.is_dummy,
             scheduled_workload=details.scheduled_workload,
+            start_ts=details.start_ts,
         )
 
 
@@ -190,7 +192,7 @@ def time_dummy_batch(execute_dummy_batch: Callable) -> Callable:
         timer = self.iteration_timer
         if timer is None:
             return execute_dummy_batch(self)
-        timer.start(IterationDetails(), is_dummy=True)
+        timer.start(IterationDetails(start_ts=time.time()), is_dummy=True)
         execute_dummy_batch(self)
         timer.finish()
         return timer.take_ready()
