@@ -4823,7 +4823,11 @@ def test_reset_clears_snapshots(second, deferred_free):
 
 def test_abort_preempted_decode_request_with_output_in_flight():
     """Preemption resets the computed tokens before the last output returns."""
-    manager = _make_hybrid_manager(["full", "mamba"], retention_interval=0)
+    manager = _make_hybrid_manager(
+        ["full", "mamba"],
+        retention_interval=0,
+        cache_kv_only_after_remote_prefill=True,
+    )
     request = make_request("0", list(range(20)), 16, sha256)
     request.kv_transfer_params = {"do_remote_prefill": False}
     request.num_in_flight_tokens = 16
