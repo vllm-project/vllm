@@ -211,6 +211,15 @@ class CohereChatV2Request(BaseModel):
             )
         return v
 
+    @field_validator("tools")
+    @classmethod
+    def _validate_tools(cls, v: list[ToolV2] | None) -> list[ToolV2] | None:
+        if v and any(tool.function is None for tool in v):
+            raise VLLMValidationError(
+                "Each tool in tools must include a function.", parameter="tools"
+            )
+        return v
+
     @model_validator(mode="after")
     def _validate_tool_choice(self) -> CohereChatV2Request:
         if self.tool_choice == "REQUIRED" and not self.tools:
