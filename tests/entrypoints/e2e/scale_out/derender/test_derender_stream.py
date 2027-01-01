@@ -795,3 +795,23 @@ async def test_streaming_derender_logprob_override(
     else:
         assert choice["logprobs"]["tokens"] == [expected]
         assert choice["logprobs"]["top_logprobs"] == [{expected: -0.5}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server", [["--reasoning-parser", "muse_glimmer"]], indirect=True
+)
+@pytest.mark.parametrize("answer", ["Send to", "if x <"])
+async def test_glimmer_stream_end_returns_held_text(client, tokenizer, answer):
+    """An answer may end in text that could also start a channel header."""
+    ids = tokenizer.encode(f" to=user<|message|>{answer}", add_special_tokens=False)
+    prompt_ids = (await _render_chat(client))["token_ids"]
+    streamed = await stream_chat_derender(
+        client,
+        ids,
+        [1] * len(ids),
+        {"model": MODEL_NAME, "messages": [{"role": "user", "content": "Hello"}]},
+        len(prompt_ids),
+        prompt_ids,
+    )
+    assert streamed["content"] == answer
