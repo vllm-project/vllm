@@ -13373,9 +13373,7 @@ def test_amd_qsa_sparse_config_and_cdna3_beta_warmup_dtype(monkeypatch):
 
     # CDNA3 BF16 profiles (MI325X Qwen4-35B-A3B: 16 q_heads, 2 kv_heads, topk=2051)
     cfgs = {
-        _select_amd_qsa_sparse_config(
-            rows, 2, 8, 2051, torch.bfloat16, 3, is_rocm=True
-        )
+        _select_amd_qsa_sparse_config(rows, 2, 8, 2051, torch.bfloat16, 3, is_rocm=True)
         for rows in (1, 4, 16, 32, 64, 128, 512, 2048)
     }
     assert len(cfgs) >= 4
@@ -13733,14 +13731,18 @@ def test_long_context_320mib_staging_slab_default_and_override(
 
     def_cfg = MongrelKVConnectorConfig.from_extra_config({})
     assert def_cfg.long_context is False
-    assert def_cfg.staging_slab_max_bytes == DEFAULT_STAGING_SLAB_MAX_BYTES == (
-        64 * 1024 * 1024
+    assert (
+        def_cfg.staging_slab_max_bytes
+        == DEFAULT_STAGING_SLAB_MAX_BYTES
+        == (64 * 1024 * 1024)
     )
 
     lc_cfg = MongrelKVConnectorConfig.from_extra_config({"long_context": True})
     assert lc_cfg.long_context is True
-    assert lc_cfg.staging_slab_max_bytes == LONG_CONTEXT_STAGING_SLAB_MAX_BYTES == (
-        320 * 1024 * 1024
+    assert (
+        lc_cfg.staging_slab_max_bytes
+        == LONG_CONTEXT_STAGING_SLAB_MAX_BYTES
+        == (320 * 1024 * 1024)
     )
 
     monkeypatch.setenv("VLLM_MONGRELKV_LONG_CONTEXT", "1")
@@ -14681,6 +14683,7 @@ def test_worker_and_scheduler_read_buf_pool_reuse_across_cold_loads(
             "allowed_page_dirs": [str(tmp_path)],
             "worker_hydrated_cache_max_bytes": 0,
             "worker_hydrated_cache_max_entries": 0,
+            "strict_disk_reverify": True,
         },
         block_size=16,
     )
@@ -14844,9 +14847,7 @@ def test_staging_slab_grouped_packing_boundaries_and_stream_safety(
     recorded_streams: list[Any] = []
     monkeypatch.setattr(torch, "empty", _fake_empty)
     monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
-    monkeypatch.setattr(
-        torch.cuda, "current_stream", lambda _dev=None: cur_stream[0]
-    )
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _dev=None: cur_stream[0])
     monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
     monkeypatch.setattr(
         torch.Tensor, "record_stream", lambda self, s: recorded_streams.append(s)
@@ -14997,9 +14998,7 @@ def test_qsa_compressed_indexer_cuda_grouped_fp32_fp8_and_q8_triton_flag(
         device="cpu",
     )
     w_g = MongrelKVConnector(cfg_g, KVConnectorRole.WORKER, kv_cfg_g)
-    fake_caches = {
-        k: v.as_subclass(_FakeCudaCache) for k, v in caches_g.items()
-    }
+    fake_caches = {k: v.as_subclass(_FakeCudaCache) for k, v in caches_g.items()}
     w_g._kv_caches = fake_caches
     grouped_calls: list[int] = []
     orig_grouped = w_g._staging_pool.copy_grouped_chunks_to_device
@@ -15057,9 +15056,7 @@ def test_qsa_compressed_indexer_cuda_grouped_fp32_fp8_and_q8_triton_flag(
     k_u8 = torch.zeros((1, 2, 2, 2, 34), dtype=torch.uint8).as_subclass(_FakeCudaU8)
     v_u8 = torch.zeros((1, 2, 2, 2, 34), dtype=torch.uint8).as_subclass(_FakeCudaU8)
     monkeypatch.setattr(mk_mod, "HAS_TRITON", True)
-    monkeypatch.setattr(
-        mk_mod, "_dequant_q8_0_kv_kernel", _make_q8_stub(set_bad=False)
-    )
+    monkeypatch.setattr(mk_mod, "_dequant_q8_0_kv_kernel", _make_q8_stub(set_bad=False))
     ok_out = mk_mod.dequant_hybrid_q8_0_kv_batched(k_u8, v_u8, torch.bfloat16)
     assert ok_out.shape == (1, 2, 2, 128)
 
@@ -15346,3 +15343,645 @@ def test_gpu_cold_load_grouped_staging_triton_q8_bad_flag_and_cross_stream(
     )
     with pytest.raises(MongrelKVCodecError, match="non-finite"):
         flush_validation_checks(bad_checks)
+
+
+def _make_stat_test_mhsp_fixture(
+    page_dir: Path,
+    *,
+    extra_config: dict[str, Any] | None = None,
+    seed: int = 211,
+):
+    """Build a compact MHSP page file + matching scheduler/worker connectors."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
+        MHSP_LAYER_TYPE_GDN,
+        MHSP_LAYER_TYPE_QSA,
+        MHSP_PRESENCE_CONV,
+        MHSP_PRESENCE_GDN,
+        MHSP_PRESENCE_KV,
+        HybridEnvelope,
+        HybridKvType,
+        HybridRecurrentQuant,
+        Qwen4GdnState,
+        Qwen4Header,
+        Qwen4LayerRow,
+        Qwen4LayerState,
+        Qwen4StatePage,
+        encode_hybrid_kv_tensor,
+    )
+
+    rng = np.random.default_rng(seed)
+    n_pos = 16
+    tok_hist = np.arange(10, 10 + n_pos, dtype=np.int32)
+    prefix_sha = hashlib.sha256(
+        np.ascontiguousarray(tok_hist, dtype="<u4").tobytes()
+    ).digest()
+    hdr = Qwen4Header(
+        hidden=16,
+        n_layers=2,
+        n_qsa=1,
+        n_gdn=1,
+        n_kv_heads=1,
+        head_dim=32,
+        idx_hd=16,
+        idx_kpool=4,
+        ple_index=0,
+        hc=1,
+        gdn_nk=1,
+        gdn_nv=1,
+        gdn_dk=4,
+        gdn_dv=4,
+        gdn_dconv=4,
+        ple_conv_k=2,
+        ple_ngram=1,
+        vocab=256,
+        kv_type=HybridKvType.F16,
+        has_mtp=0,
+        enable_thinking=0,
+        reserved=0,
+    )
+    k_arr = rng.standard_normal((n_pos, 1, 32)).astype(np.float32) * 0.25
+    v_arr = rng.standard_normal((n_pos, 1, 32)).astype(np.float32) * 0.25
+    gdn_conv = rng.standard_normal((hdr.gdn_dconv - 1, hdr.gdn_c)).astype(np.float32)
+    gdn_ssm = rng.standard_normal((hdr.gdn_nv, hdr.gdn_dv, hdr.gdn_dk)).astype(
+        np.float32
+    )
+    mhsp_page = Qwen4StatePage(
+        envelope=HybridEnvelope(
+            magic=b"MHSP",
+            version=HybridRecurrentQuant.INT8_G32.wire_version,
+            flags=HybridRecurrentQuant.INT8_G32.wire_flags,
+            header_bytes=168,
+            payload_bytes=0,
+            n_pos=n_pos,
+            tmax=64,
+            model_fingerprint=b"\x31" * 32,
+            tokenizer_fingerprint=b"\x32" * 32,
+            adapter_fingerprint=b"\x00" * 32,
+            prefix_token_sha256=prefix_sha,
+        ),
+        header=hdr,
+        layers=(
+            Qwen4LayerState(
+                row=Qwen4LayerRow(
+                    layer_id=0,
+                    layer_type=MHSP_LAYER_TYPE_QSA,
+                    presence=MHSP_PRESENCE_KV,
+                    pool_stride=1,
+                    n_pool=n_pos,
+                ),
+                k_bytes=encode_hybrid_kv_tensor(k_arr, HybridKvType.F16),
+                v_bytes=encode_hybrid_kv_tensor(v_arr, HybridKvType.F16),
+            ),
+            Qwen4LayerState(
+                row=Qwen4LayerRow(
+                    layer_id=1,
+                    layer_type=MHSP_LAYER_TYPE_GDN,
+                    presence=MHSP_PRESENCE_CONV | MHSP_PRESENCE_GDN,
+                    pool_stride=1,
+                    n_pool=n_pos,
+                ),
+                gdn=Qwen4GdnState(
+                    conv_state=gdn_conv.reshape(-1),
+                    state=gdn_ssm.reshape(-1),
+                ),
+            ),
+        ),
+        ple_conv=np.zeros(hdr.ple_conv_elements(), dtype=np.float32),
+        tok_hist=tok_hist,
+        last_h_nextn=np.zeros(hdr.nextn_elements(), dtype=np.float32),
+    )
+    mhsp_blob = mhsp_page.encode(HybridRecurrentQuant.INT8_G32)
+    mhsp_file = page_dir / f"stat_page_{seed}.mhsp"
+    mhsp_file.write_bytes(mhsp_blob)
+
+    qsa_spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=32,
+        dtype=torch.float32,
+    )
+    gdn_spec = MambaSpec(
+        shapes=((hdr.gdn_dconv - 1, hdr.gdn_c), (hdr.gdn_nv, hdr.gdn_dv, hdr.gdn_dk)),
+        dtypes=(torch.float32, torch.float32),
+        block_size=16,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    max_pg = max(qsa_spec.page_size_bytes, gdn_spec.page_size_bytes)
+    qsa_spec = replace(qsa_spec, page_size_padded=max_pg)
+    gdn_spec = replace(gdn_spec, page_size_padded=max_pg)
+    groups = [
+        make_kv_cache_group(
+            ["model.layers.0.self_attn"],
+            qsa_spec,
+            manager_cls=FullAttentionManager,
+        ),
+        make_kv_cache_group(
+            ["model.layers.1.linear_attn"],
+            gdn_spec,
+            manager_config=MambaManager.config(enable_prefix_caching=True),
+        ),
+    ]
+    cfg_extra = {
+        "allowed_page_dirs": [str(page_dir)],
+        "require_manifest": False,
+        "immutable_page_cache": False,
+    }
+    if extra_config:
+        cfg_extra.update(extra_config)
+    vllm_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config=cfg_extra, block_size=16
+    )
+    kv_cfg, kv_caches = allocate_kv_caches(
+        vllm_cfg, groups, num_blocks=16, device="cpu"
+    )
+    sched = MongrelKVConnector(vllm_cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+    worker = MongrelKVConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(kv_caches)
+    prompt = tok_hist.tolist() + [99, 100]
+    return mhsp_file, mhsp_blob, prompt, sched, worker, kv_caches
+
+
+def test_stat_verified_hydrated_fast_path_default_zero_disk_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Under default immutable_page_cache=False (strict_disk_reverify=False),
+    settled warm hits skip 100% of page disk reads and re-hashing on BOTH
+    scheduler and worker while storing tiny metadata only (zero raw blobs)."""
+    import time
+
+    import vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector as conn_mod
+
+    page_dir = tmp_path / "stat_fast"
+    page_dir.mkdir()
+    mhsp_file, mhsp_blob, prompt, sched, worker, kv_caches = (
+        _make_stat_test_mhsp_fixture(page_dir, seed=301)
+    )
+    # Age file past the coarse POSIX timestamp racy-clean window (50 ms).
+    time.sleep(0.06)
+
+    assert sched._immutable_page_cache is False
+    assert sched._strict_disk_reverify is False
+    assert sched._connector_config.stat_path_cache_max_entries == 1024
+
+    # 1) Cold scheduler admission + worker hydration -> 1 disk read each.
+    req1 = _create_request_with_tokens(prompt, block_size=16)
+    req1.kv_transfer_params = {
+        "tenant_id": "ta",
+        "mongrel_kv_page": str(mhsp_file),
+    }
+    sched.on_new_request(req1)
+    plan1 = sched._prepared_plans[req1.request_id]
+    assert plan1.pages[0].immutable_snapshot is False
+    assert sched._stat_path_cache.entry_count == 1
+    assert sched.stats()["scheduler_stat_path_cache"]["stat_misses"] == 1
+    assert sched.stats()["scheduler_stat_path_cache"]["stat_hits"] == 0
+
+    task1 = MongrelKVLoadTask(
+        req_id="stat-req-1",
+        start_token=0,
+        num_tokens=16,
+        block_ids_by_group=((1,), (1,)),
+        pages=plan1.pages,
+        loaded_group_ids=plan1.loaded_group_ids,
+        tenant_id="ta",
+    )
+    worker._execute_load_task(task1)
+    assert worker._worker_hydrated_cache.entry_count == 1
+    assert worker._worker_stat_path_cache.entry_count == 1
+    assert worker.stats()["worker_stat_path_cache"]["stat_misses"] == 1
+    assert worker.stats()["worker_stat_path_cache"]["stat_hits"] == 0
+    # Verify metadata cache NEVER retains raw page blob bytes (tiny metadata only).
+    assert worker._worker_stat_path_cache.total_bytes < len(mhsp_blob)
+
+    # 2) Warm hit into fresh blocks (2, 2): ZERO disk reads on scheduler AND worker!
+    orig_bundle = conn_mod.read_confined_page_bundle
+    orig_blob = conn_mod.read_confined_page_blob
+    bundle_reads = 0
+    blob_reads = 0
+
+    def _cnt_bundle(*args, **kwargs):
+        nonlocal bundle_reads
+        bundle_reads += 1
+        return orig_bundle(*args, **kwargs)
+
+    def _cnt_blob(*args, **kwargs):
+        nonlocal blob_reads
+        blob_reads += 1
+        return orig_blob(*args, **kwargs)
+
+    monkeypatch.setattr(conn_mod, "read_confined_page_bundle", _cnt_bundle)
+    monkeypatch.setattr(conn_mod, "read_confined_page_blob", _cnt_blob)
+
+    req2 = _create_request_with_tokens(prompt, block_size=16)
+    req2.kv_transfer_params = {
+        "tenant_id": "ta",
+        "mongrel_kv_page": str(mhsp_file),
+        "sha256": plan1.pages[0].expected_sha256,
+        "crc32": plan1.pages[0].expected_crc32,
+    }
+    sched.on_new_request(req2)
+    plan2 = sched._prepared_plans[req2.request_id]
+    assert bundle_reads == 0
+    assert sched.stats()["scheduler_stat_path_cache"]["stat_hits"] == 1
+
+    task2 = MongrelKVLoadTask(
+        req_id="stat-req-2",
+        start_token=0,
+        num_tokens=16,
+        block_ids_by_group=((2,), (2,)),
+        pages=plan2.pages,
+        loaded_group_ids=plan2.loaded_group_ids,
+        tenant_id="ta",
+    )
+    worker._execute_load_task(task2)
+    assert blob_reads == 0
+    assert worker.stats()["worker_stat_path_cache"]["stat_hits"] == 1
+    assert worker.stats()["worker_hydrated_cache"]["hits"] == 1
+    assert torch.equal(
+        kv_caches["model.layers.0.self_attn"][1],
+        kv_caches["model.layers.0.self_attn"][2],
+    )
+    assert torch.equal(
+        kv_caches["model.layers.1.linear_attn"][1],
+        kv_caches["model.layers.1.linear_attn"][2],
+    )
+
+    # 3) Different tenant misses tenant "ta" stat/hydrated caches -> full disk read!
+    req_tb = _create_request_with_tokens(prompt, block_size=16)
+    req_tb.kv_transfer_params = {
+        "tenant_id": "tb",
+        "mongrel_kv_page": str(mhsp_file),
+    }
+    sched.on_new_request(req_tb)
+    assert bundle_reads == 1
+    task_tb = MongrelKVLoadTask(
+        req_id="stat-req-tb",
+        start_token=0,
+        num_tokens=16,
+        block_ids_by_group=((3,), (3,)),
+        pages=sched._prepared_plans[req_tb.request_id].pages,
+        loaded_group_ids=plan2.loaded_group_ids,
+        tenant_id="tb",
+    )
+    worker._execute_load_task(task_tb)
+    assert blob_reads == 1
+
+
+def test_stat_verified_fast_path_pin_mismatch_and_strict_disk_reverify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify constant-time SHA-256/CRC32 pin enforcement on cached stat hits
+    and verify strict_disk_reverify=True forces full disk reads on every hit."""
+    import time
+
+    import vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector as conn_mod
+
+    page_dir = tmp_path / "stat_pins"
+    page_dir.mkdir()
+    mhsp_file, _, prompt, sched, worker, _ = _make_stat_test_mhsp_fixture(
+        page_dir, seed=302
+    )
+    time.sleep(0.06)
+
+    # Warm both scheduler and worker caches.
+    req1 = _create_request_with_tokens(prompt, block_size=16)
+    req1.kv_transfer_params = {"tenant_id": "ta", "mongrel_kv_page": str(mhsp_file)}
+    sched.on_new_request(req1)
+    plan1 = sched._prepared_plans[req1.request_id]
+    worker._execute_load_task(
+        MongrelKVLoadTask(
+            req_id="pin-1",
+            start_token=0,
+            num_tokens=16,
+            block_ids_by_group=((1,), (1,)),
+            pages=plan1.pages,
+            loaded_group_ids=plan1.loaded_group_ids,
+            tenant_id="ta",
+        )
+    )
+
+    # Wrong SHA-256 / CRC32 pins MUST fail closed on cached hit (both sides)!
+    req_bad_sha = _create_request_with_tokens(prompt, block_size=16)
+    req_bad_sha.kv_transfer_params = {
+        "tenant_id": "ta",
+        "mongrel_kv_page": str(mhsp_file),
+        "sha256": "0" * 64,
+    }
+    with pytest.raises(MongrelKVSecurityError, match="SHA-256"):
+        sched.on_new_request(req_bad_sha)
+
+    req_bad_crc = _create_request_with_tokens(prompt, block_size=16)
+    req_bad_crc.kv_transfer_params = {
+        "tenant_id": "ta",
+        "mongrel_kv_page": str(mhsp_file),
+        "crc32": (plan1.pages[0].expected_crc32 ^ 0x1),
+    }
+    with pytest.raises(MongrelKVSecurityError, match="CRC32"):
+        sched.on_new_request(req_bad_crc)
+
+    bad_sha_spec = replace(plan1.pages[0], expected_sha256="f" * 64)
+    with pytest.raises(MongrelKVSecurityError, match="SHA-256"):
+        worker._execute_load_task(
+            MongrelKVLoadTask(
+                req_id="pin-bad-sha",
+                start_token=0,
+                num_tokens=16,
+                block_ids_by_group=((2,), (2,)),
+                pages=(bad_sha_spec,),
+                loaded_group_ids=plan1.loaded_group_ids,
+                tenant_id="ta",
+            )
+        )
+
+    bad_crc_spec = replace(
+        plan1.pages[0], expected_crc32=(plan1.pages[0].expected_crc32 ^ 0xFF)
+    )
+    with pytest.raises(MongrelKVSecurityError, match="CRC32"):
+        worker._execute_load_task(
+            MongrelKVLoadTask(
+                req_id="pin-bad-crc",
+                start_token=0,
+                num_tokens=16,
+                block_ids_by_group=((2,), (2,)),
+                pages=(bad_crc_spec,),
+                loaded_group_ids=plan1.loaded_group_ids,
+                tenant_id="ta",
+            )
+        )
+
+    # strict_disk_reverify=True escape hatch forces full disk reads every time.
+    page_dir2 = tmp_path / "stat_strict"
+    page_dir2.mkdir()
+    mhsp_file2, _, prompt2, sched_s, worker_s, _ = _make_stat_test_mhsp_fixture(
+        page_dir2, extra_config={"strict_disk_reverify": True}, seed=303
+    )
+    time.sleep(0.06)
+
+    req_s1 = _create_request_with_tokens(prompt2, block_size=16)
+    req_s1.kv_transfer_params = {"tenant_id": "ta", "mongrel_kv_page": str(mhsp_file2)}
+    sched_s.on_new_request(req_s1)
+    plan_s1 = sched_s._prepared_plans[req_s1.request_id]
+    worker_s._execute_load_task(
+        MongrelKVLoadTask(
+            req_id="strict-1",
+            start_token=0,
+            num_tokens=16,
+            block_ids_by_group=((1,), (1,)),
+            pages=plan_s1.pages,
+            loaded_group_ids=plan_s1.loaded_group_ids,
+            tenant_id="ta",
+        )
+    )
+
+    orig_bundle = conn_mod.read_confined_page_bundle
+    orig_blob = conn_mod.read_confined_page_blob
+    s_bundle_reads = 0
+    s_blob_reads = 0
+
+    def _s_bundle(*args, **kwargs):
+        nonlocal s_bundle_reads
+        s_bundle_reads += 1
+        return orig_bundle(*args, **kwargs)
+
+    def _s_blob(*args, **kwargs):
+        nonlocal s_blob_reads
+        s_blob_reads += 1
+        return orig_blob(*args, **kwargs)
+
+    monkeypatch.setattr(conn_mod, "read_confined_page_bundle", _s_bundle)
+    monkeypatch.setattr(conn_mod, "read_confined_page_blob", _s_blob)
+
+    req_s2 = _create_request_with_tokens(prompt2, block_size=16)
+    req_s2.kv_transfer_params = {"tenant_id": "ta", "mongrel_kv_page": str(mhsp_file2)}
+    sched_s.on_new_request(req_s2)
+    worker_s._execute_load_task(
+        MongrelKVLoadTask(
+            req_id="strict-2",
+            start_token=0,
+            num_tokens=16,
+            block_ids_by_group=((2,), (2,)),
+            pages=sched_s._prepared_plans[req_s2.request_id].pages,
+            loaded_group_ids=plan_s1.loaded_group_ids,
+            tenant_id="ta",
+        )
+    )
+    assert s_bundle_reads == 1
+    assert s_blob_reads == 1
+    assert sched_s.stats()["scheduler_stat_path_cache"]["stat_hits"] == 0
+    assert worker_s.stats()["worker_stat_path_cache"]["stat_hits"] == 0
+
+
+def test_stat_verified_fast_path_detects_inplace_mtime_restore_and_symlink(
+    tmp_path: Path,
+):
+    """Critical TOCTOU test:
+    1) Same-size in-place overwrite + os.utime() restoring EXACT original
+       (atime_ns, mtime_ns) MUST still be caught via st_ctime_ns change on
+       BOTH scheduler and worker (evicting stale metadata and failing closed).
+    2) Replacing a previously cached regular file with a symlink MUST fail
+       closed immediately with MongrelKVSecurityError.
+    3) Adding a sibling manifest file MUST invalidate scheduler stat cache."""
+    import time
+
+    page_dir = tmp_path / "stat_toctou"
+    page_dir.mkdir()
+    mhsp_file, mhsp_blob, prompt, sched, worker, _ = _make_stat_test_mhsp_fixture(
+        page_dir, seed=304
+    )
+    time.sleep(0.06)
+    orig_st = os.stat(mhsp_file)
+
+    # Warm scheduler + worker stat caches and confirm a warm hit first.
+    req1 = _create_request_with_tokens(prompt, block_size=16)
+    req1.kv_transfer_params = {"tenant_id": "ta", "mongrel_kv_page": str(mhsp_file)}
+    sched.on_new_request(req1)
+    plan1 = sched._prepared_plans[req1.request_id]
+    task1 = MongrelKVLoadTask(
+        req_id="toctou-1",
+        start_token=0,
+        num_tokens=16,
+        block_ids_by_group=((1,), (1,)),
+        pages=plan1.pages,
+        loaded_group_ids=plan1.loaded_group_ids,
+        tenant_id="ta",
+    )
+    worker._execute_load_task(task1)
+
+    req_warm = _create_request_with_tokens(prompt, block_size=16)
+    req_warm.kv_transfer_params = {
+        "tenant_id": "ta",
+        "mongrel_kv_page": str(mhsp_file),
+    }
+    sched.on_new_request(req_warm)
+    worker._execute_load_task(replace(task1, req_id="toctou-warm"))
+    assert sched.stats()["scheduler_stat_path_cache"]["stat_hits"] == 1
+    assert worker.stats()["worker_stat_path_cache"]["stat_hits"] == 1
+
+    # In-place same-size overwrite (preserving st_dev, st_ino, st_size)
+    # followed by os.utime restoring exact original atime_ns + mtime_ns!
+    tampered = bytearray(mhsp_blob)
+    tampered[0] ^= 0xFF  # corrupt magic while keeping exact same byte length
+    with open(mhsp_file, "r+b") as fh:
+        fh.seek(0)
+        fh.write(tampered)
+        fh.flush()
+    os.utime(mhsp_file, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+
+    after_st = os.stat(mhsp_file)
+    assert after_st.st_dev == orig_st.st_dev
+    assert after_st.st_ino == orig_st.st_ino
+    assert after_st.st_size == orig_st.st_size
+    assert after_st.st_mtime_ns == orig_st.st_mtime_ns
+    assert after_st.st_ctime_ns != orig_st.st_ctime_ns
+
+    # Scheduler MUST detect ctime_ns change, evict stale metadata, and reject!
+    req_bad = _create_request_with_tokens(prompt, block_size=16)
+    req_bad.kv_transfer_params = {"tenant_id": "ta", "mongrel_kv_page": str(mhsp_file)}
+    with pytest.raises(MongrelKVCodecError):
+        sched.on_new_request(req_bad)
+    assert sched.stats()["scheduler_stat_path_cache"]["stat_stale"] == 1
+    assert sched._stat_path_cache.entry_count == 0
+
+    # Worker MUST ALSO detect ctime_ns change, evict stale metadata, and reject!
+    with pytest.raises(MongrelKVSecurityError, match="SHA-256"):
+        worker._execute_load_task(replace(task1, req_id="toctou-worker-bad"))
+    assert worker.stats()["worker_stat_path_cache"]["stat_stale"] == 1
+    assert worker._worker_stat_path_cache.entry_count == 0
+
+    # Restore valid file, age, re-warm, then replace with a symlink -> reject!
+    mhsp_file.write_bytes(mhsp_blob)
+    time.sleep(0.06)
+    req_rw = _create_request_with_tokens(prompt, block_size=16)
+    req_rw.kv_transfer_params = {"tenant_id": "ta", "mongrel_kv_page": str(mhsp_file)}
+    sched.on_new_request(req_rw)
+    plan_rw = sched._prepared_plans[req_rw.request_id]
+    worker._execute_load_task(replace(task1, req_id="toctou-rw", pages=plan_rw.pages))
+    assert sched._stat_path_cache.entry_count == 1
+    assert worker._worker_stat_path_cache.entry_count == 1
+
+    real_target = page_dir / "real_target.mhsp"
+    mhsp_file.rename(real_target)
+    mhsp_file.symlink_to(real_target)
+
+    req_sym = _create_request_with_tokens(prompt, block_size=16)
+    req_sym.kv_transfer_params = {"tenant_id": "ta", "mongrel_kv_page": str(mhsp_file)}
+    with pytest.raises(MongrelKVSecurityError, match="symlink"):
+        sched.on_new_request(req_sym)
+    with pytest.raises(MongrelKVSecurityError, match="symlink"):
+        worker._execute_load_task(
+            replace(task1, req_id="toctou-sym", pages=plan_rw.pages)
+        )
+
+    # Restore regular file, warm scheduler, then add an invalid sibling manifest
+    # -> scheduler stat cache MUST detect the new sidecar and fail closed!
+    mhsp_file.unlink()
+    real_target.rename(mhsp_file)
+    time.sleep(0.06)
+    req_m0 = _create_request_with_tokens(prompt, block_size=16)
+    req_m0.kv_transfer_params = {"tenant_id": "ta", "mongrel_kv_page": str(mhsp_file)}
+    sched.on_new_request(req_m0)
+    assert sched._stat_path_cache.entry_count == 1
+
+    bad_manifest = mhsp_file.with_suffix(".manifest.json")
+    bad_manifest.write_text('{"bogus": true}', encoding="utf-8")
+    req_m1 = _create_request_with_tokens(prompt, block_size=16)
+    req_m1.kv_transfer_params = {"tenant_id": "ta", "mongrel_kv_page": str(mhsp_file)}
+    with pytest.raises(MongrelKVError):
+        sched.on_new_request(req_m1)
+    assert sched.stats()["scheduler_stat_path_cache"]["stat_stale"] >= 2
+
+
+def test_stat_verified_fast_path_torn_read_guard_and_hydrated_miss_eviction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify:
+    1) Pre/post os.fstat(fd) mismatch during a torn read returns stable_stat=None
+       so the stat metadata cache is NEVER poisoned.
+    2) A worker hydrated-cache miss evicts stale stat metadata fail-closed and
+       falls back to full disk read + SHA-256 verification."""
+    import stat as stat_mod
+    import time
+
+    import vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector as conn_mod
+    import vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page as page_mod
+
+    page_dir = tmp_path / "stat_torn"
+    page_dir.mkdir()
+    mhsp_file, _, prompt, sched, worker, _ = _make_stat_test_mhsp_fixture(
+        page_dir, seed=305
+    )
+    time.sleep(0.06)
+
+    # 1) Simulate a torn read: os.fstat returns a different st_ctime_ns on the
+    #    second call for the same fd.
+    orig_fstat = os.fstat
+    fstat_calls = 0
+
+    def _torn_fstat(fd: int):
+        nonlocal fstat_calls
+        res = orig_fstat(fd)
+        if stat_mod.S_ISREG(res.st_mode):
+            fstat_calls += 1
+            if fstat_calls % 2 == 0:
+
+                class _ModifiedStat:
+                    st_mode = res.st_mode
+                    st_dev = res.st_dev
+                    st_ino = res.st_ino
+                    st_size = res.st_size
+                    st_mtime_ns = res.st_mtime_ns
+                    st_ctime_ns = res.st_ctime_ns + 1_000_000
+
+                return _ModifiedStat()
+        return res
+
+    monkeypatch.setattr(page_mod.os, "fstat", _torn_fstat)
+    stat_box: list[Any] = []
+    blob, _ = page_mod.read_confined_page_blob(mhsp_file, [page_dir], stat_out=stat_box)
+    assert len(blob) > 0
+    assert stat_box == [None]
+
+    req_torn = _create_request_with_tokens(prompt, block_size=16)
+    req_torn.kv_transfer_params = {"tenant_id": "ta", "mongrel_kv_page": str(mhsp_file)}
+    sched.on_new_request(req_torn)
+    # Torn read MUST NOT poison scheduler stat metadata cache!
+    assert sched._stat_path_cache.entry_count == 0
+    monkeypatch.setattr(page_mod.os, "fstat", orig_fstat)
+
+    # 2) Normal cold load populates both hydrated cache and worker stat cache.
+    req1 = _create_request_with_tokens(prompt, block_size=16)
+    req1.kv_transfer_params = {"tenant_id": "ta", "mongrel_kv_page": str(mhsp_file)}
+    sched.on_new_request(req1)
+    plan1 = sched._prepared_plans[req1.request_id]
+    task1 = MongrelKVLoadTask(
+        req_id="miss-1",
+        start_token=0,
+        num_tokens=16,
+        block_ids_by_group=((1,), (1,)),
+        pages=plan1.pages,
+        loaded_group_ids=plan1.loaded_group_ids,
+        tenant_id="ta",
+    )
+    worker._execute_load_task(task1)
+    assert worker._worker_hydrated_cache.entry_count == 1
+    assert worker._worker_stat_path_cache.entry_count == 1
+
+    # Simulate LRU eviction from _worker_hydrated_cache ONLY while stat cache
+    # still holds the metadata entry -> MUST evict stat metadata and fall back
+    # to full disk read!
+    worker._worker_hydrated_cache.clear()
+    orig_blob = conn_mod.read_confined_page_blob
+    fallback_reads = 0
+
+    def _cnt_fb(*args, **kwargs):
+        nonlocal fallback_reads
+        fallback_reads += 1
+        return orig_blob(*args, **kwargs)
+
+    monkeypatch.setattr(conn_mod, "read_confined_page_blob", _cnt_fb)
+    worker._execute_load_task(replace(task1, req_id="miss-2"))
+    assert fallback_reads == 1
+    assert worker._worker_hydrated_cache.entry_count == 1
+    assert worker._worker_stat_path_cache.entry_count == 1
+    assert worker.stats()["worker_stat_path_cache"]["stat_misses"] == 2
+    assert worker.stats()["worker_stat_path_cache"]["stat_hits"] == 0

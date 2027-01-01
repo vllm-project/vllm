@@ -47,6 +47,7 @@ import os
 import secrets
 import stat
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -113,6 +114,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
     CascadeHeader,
     CascadeMambaLayer,
     CascadeStatePage,
+    FileStatIdentity,
     HybridEnvelope,
     HybridKvType,
     HybridRecurrentQuant,
@@ -162,6 +164,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
     read_hmac_key_file,
     rebase_rope_keys_f32,
     sign_manifest_hmac,
+    stat_confined_optional_sidecar_path,
+    stat_confined_page_bundle,
+    stat_confined_page_path,
     validate_safe_identifier,
     verify_page_security,
 )
@@ -1312,6 +1317,23 @@ class _BoundedLruCache(Generic[_CacheKeyT, _CacheValT]):
                 "evictions": self._evictions,
             }
 
+    def contains(self, key: _CacheKeyT) -> bool:
+        if self._max_entries == 0 or self._max_bytes == 0:
+            return False
+        with self._lock:
+            return key in self._entries
+
+    def lookup_hit_only(self, key: _CacheKeyT) -> _CacheValT | None:
+        if self._max_entries == 0 or self._max_bytes == 0:
+            return None
+        with self._lock:
+            item = self._entries.get(key)
+            if item is None:
+                return None
+            self._hits += 1
+            self._entries.move_to_end(key)
+            return item[0]
+
     def get(self, key: _CacheKeyT) -> _CacheValT | None:
         if self._max_entries == 0 or self._max_bytes == 0:
             with self._lock:
@@ -1325,6 +1347,14 @@ class _BoundedLruCache(Generic[_CacheKeyT, _CacheValT]):
             self._hits += 1
             self._entries.move_to_end(key)
             return item[0]
+
+    def delete(self, key: _CacheKeyT) -> bool:
+        with self._lock:
+            prev = self._entries.pop(key, None)
+            if prev is None:
+                return False
+            self._cur_bytes -= prev[1]
+            return True
 
     def put(self, key: _CacheKeyT, value: _CacheValT, nbytes: int) -> bool:
         if (
@@ -1377,6 +1407,56 @@ class _VerifiedPageSummary:
     manifest_valid_to_ts: int | None
     mhsp_tok_hist_le32: bytes | None
     estimated_bytes: int
+
+
+# Guard against coarse POSIX filesystem timestamp ticks (e.g. Linux < 6.11
+# CLOCK_REALTIME_COARSE jiffies of 1-10 ms): only trust a stat match when
+# both mtime and ctime have aged past the coarse-tick window relative to
+# wall clock, mirroring Git's racy-clean index rule.
+_RACY_STAT_WINDOW_NS: int = 50_000_000  # 50 ms
+DEFAULT_STAT_PATH_CACHE_MAX_ENTRIES: int = 1024
+DEFAULT_STAT_PATH_CACHE_MAX_BYTES: int = 64 * 1024 * 1024
+
+
+def _is_stat_identity_settled(
+    file_id: FileStatIdentity, now_ns: int | None = None
+) -> bool:
+    cur_ns = time.time_ns() if now_ns is None else now_ns
+    latest_ts = max(file_id[3], file_id[4])  # max(st_mtime_ns, st_ctime_ns)
+    return (cur_ns - latest_ts) >= _RACY_STAT_WINDOW_NS
+
+
+@dataclass(frozen=True, slots=True)
+class _StatVerifiedPathMetadata:
+    """Compact TOCTOU-safe stat-verified scheduler metadata cached under
+    default ``immutable_page_cache=False``. Never retains raw page blobs."""
+
+    resolved_path: str
+    file_id: FileStatIdentity
+    manifest_path: str | None
+    manifest_file_id: FileStatIdentity | None
+    raw_path: str | None
+    raw_file_id: FileStatIdentity | None
+    sha256: str
+    crc32: int
+    manifest_sha256: str
+    raw_sha256: str
+    summary: _VerifiedPageSummary
+    estimated_bytes: int
+    mtp_sidecar_checked: bool = False
+    mtp_sidecar_file_id: FileStatIdentity | None = None
+    mtp_sidecar_sha256: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _WorkerStatPathMetadata:
+    """Compact TOCTOU-safe stat-verified worker path metadata (never retains
+    raw page blobs)."""
+
+    resolved_path: str
+    file_id: FileStatIdentity
+    sha256: str
+    crc32: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -1562,6 +1642,9 @@ class MongrelKVConnectorConfig:
     immutable_page_cache: bool = False
     immutable_page_cache_max_entries: int = 256
     immutable_page_cache_max_bytes: int = 64 * 1024 * 1024
+    strict_disk_reverify: bool = False
+    stat_path_cache_max_entries: int = DEFAULT_STAT_PATH_CACHE_MAX_ENTRIES
+    stat_path_cache_max_bytes: int = DEFAULT_STAT_PATH_CACHE_MAX_BYTES
     scheduler_digest_cache_max_entries: int = 512
     scheduler_digest_cache_max_bytes: int = 64 * 1024 * 1024
     worker_hydrated_cache_max_bytes: int = 2 * 1024 * 1024 * 1024
@@ -1619,6 +1702,19 @@ class MongrelKVConnectorConfig:
             ),
             immutable_page_cache_max_bytes=_parse_nonneg_int_extra(
                 extra, "immutable_page_cache_max_bytes", 64 * 1024 * 1024
+            ),
+            strict_disk_reverify=_parse_bool_extra(
+                extra, "strict_disk_reverify", False
+            ),
+            stat_path_cache_max_entries=_parse_nonneg_int_extra(
+                extra,
+                "stat_path_cache_max_entries",
+                DEFAULT_STAT_PATH_CACHE_MAX_ENTRIES,
+            ),
+            stat_path_cache_max_bytes=_parse_nonneg_int_extra(
+                extra,
+                "stat_path_cache_max_bytes",
+                DEFAULT_STAT_PATH_CACHE_MAX_BYTES,
             ),
             scheduler_digest_cache_max_entries=_parse_nonneg_int_extra(
                 extra, "scheduler_digest_cache_max_entries", 512
@@ -1731,6 +1827,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             self._connector_config.allow_partial_global_scopes
         )
         self._immutable_page_cache: bool = self._connector_config.immutable_page_cache
+        self._strict_disk_reverify: bool = self._connector_config.strict_disk_reverify
         self._strict_bolt_geometry: bool = bool(
             extra.get("strict_bolt_geometry", False)
         )
@@ -1760,6 +1857,9 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._hash_block_size: int = int(vllm_config.cache_config.block_size)
         self._scheduler_block_size: int = int(vllm_config.cache_config.block_size)
         self._build_layer_bindings(kv_cache_config)
+        self._model_geometry_fingerprint: str = (
+            self._compute_model_geometry_fingerprint()
+        )
 
         # Dynamic model/RoPE discovery from hf_config + KVCacheConfig
         (
@@ -1897,6 +1997,12 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             max_entries=self._connector_config.immutable_page_cache_max_entries,
             max_bytes=self._connector_config.immutable_page_cache_max_bytes,
         )
+        self._stat_path_cache: _BoundedLruCache[
+            tuple[Any, ...], _StatVerifiedPathMetadata
+        ] = _BoundedLruCache(
+            max_entries=self._connector_config.stat_path_cache_max_entries,
+            max_bytes=self._connector_config.stat_path_cache_max_bytes,
+        )
         self._immutable_cache_generation: int = 0
 
         # Worker-side state, bounded hydrated-source cache & reusable staging slabs
@@ -1912,6 +2018,19 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             max_entries=self._connector_config.worker_hydrated_cache_max_entries,
             max_bytes=self._connector_config.worker_hydrated_cache_max_bytes,
         )
+        self._worker_stat_path_cache: _BoundedLruCache[
+            tuple[Any, ...], _WorkerStatPathMetadata
+        ] = _BoundedLruCache(
+            max_entries=self._connector_config.stat_path_cache_max_entries,
+            max_bytes=self._connector_config.stat_path_cache_max_bytes,
+        )
+        self._stat_telemetry_lock = threading.Lock()
+        self._scheduler_stat_hits: int = 0
+        self._scheduler_stat_misses: int = 0
+        self._scheduler_stat_stale: int = 0
+        self._worker_stat_hits: int = 0
+        self._worker_stat_misses: int = 0
+        self._worker_stat_stale: int = 0
         self._staging_pool: StagingSlabPool = StagingSlabPool(
             max_slab_bytes=self._connector_config.staging_slab_max_bytes
         )
@@ -3298,11 +3417,61 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
 
         self._validate_draft_layer_bindings()
 
+    def _compute_model_geometry_fingerprint(self) -> str:
+        """Compute a compact deterministic fingerprint over model KV-cache
+        layer geometry and connector scope rules for path-metadata keying."""
+        rows: list[Any] = [
+            ("strict_bolt_geometry", self._strict_bolt_geometry),
+            ("allow_partial_global_scopes", self._allow_partial_global_scopes),
+            ("hash_block_size", self._hash_block_size),
+            ("num_spec", self._speculative_num_tokens()),
+        ]
+        for tag, mapping in (
+            ("target", self._layer_bindings),
+            ("draft", self._draft_layer_bindings),
+        ):
+            for lname in sorted(mapping.keys()):
+                b = mapping[lname]
+                spec = b.spec
+                spec_desc: tuple[Any, ...]
+                if isinstance(spec, AttentionSpec):
+                    spec_desc = (
+                        type(spec).__name__,
+                        int(spec.num_kv_heads),
+                        int(spec.head_size),
+                        int(spec.head_size_v),
+                        str(spec.dtype),
+                    )
+                elif isinstance(spec, MambaSpec):
+                    spec_desc = (
+                        type(spec).__name__,
+                        tuple(tuple(int(d) for d in sh) for sh in spec.shapes),
+                        tuple(str(dt) for dt in spec.dtypes),
+                    )
+                else:
+                    spec_desc = (type(spec).__name__,)
+                rows.append(
+                    (
+                        tag,
+                        lname,
+                        b.group_id,
+                        b.layer_idx,
+                        b.group_block_size,
+                        b.is_sliding_window,
+                        b.is_mamba,
+                        b.indexer_kind,
+                        spec_desc,
+                    )
+                )
+        payload = json.dumps(rows, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()[:32]
+
     def invalidate_immutable_page_cache(self) -> None:
-        """Invalidate all registered immutable path snapshots and bump the
-        cache generation counter."""
+        """Invalidate all registered immutable and stat-verified path
+        snapshots and bump the cache generation counter."""
         self._immutable_cache_generation += 1
         self._immutable_path_cache.clear()
+        self._stat_path_cache.clear()
         self._scheduler_digest_cache.clear()
 
     def _build_verified_page_summary(
@@ -3715,13 +3884,16 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             use_immutable_snap = False
             imm_key: tuple[Any, ...] | None = None
             imm_snap: _ImmutablePathSnapshot | None = None
+            stat_key: tuple[Any, ...] | None = None
+            stat_meta: _StatVerifiedPathMetadata | None = None
+            use_stat_cache = False
 
             if "path" in entry:
                 source_kind = "file"
                 raw_entry_path = str(entry["path"])
                 exp_manifest_arg = entry.get("manifest_path")
                 exp_raw_arg = entry.get("raw_path")
-                if self._immutable_page_cache:
+                if self._immutable_page_cache and not self._strict_disk_reverify:
                     use_immutable_snap = True
                     imm_key = (
                         tenant_id,
@@ -3751,7 +3923,92 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                             request_sha256=entry_sha,
                             effective_system_prompt=eff_sys_prompt,
                         )
+                elif (
+                    not self._immutable_page_cache
+                    and not self._strict_disk_reverify
+                    and self._connector_config.stat_path_cache_max_entries > 0
+                    and self._connector_config.stat_path_cache_max_bytes > 0
+                ):
+                    use_stat_cache = True
+                    (
+                        cur_page_id,
+                        cur_resolved_path,
+                        cur_m_path,
+                        cur_m_id,
+                        cur_r_path,
+                        cur_r_id,
+                    ) = stat_confined_page_bundle(
+                        entry["path"],
+                        self._allowed_page_dirs,
+                        explicit_manifest_path=exp_manifest_arg,
+                        explicit_raw_path=exp_raw_arg,
+                        max_page_bytes=self._max_page_bytes,
+                    )
+                    stat_key = (
+                        tenant_id,
+                        str(cur_resolved_path),
+                        self._model_geometry_fingerprint,
+                        str(exp_manifest_arg) if exp_manifest_arg is not None else None,
+                        str(exp_raw_arg) if exp_raw_arg is not None else None,
+                        self._policy_digest,
+                        self._immutable_cache_generation,
+                        cursor,
+                    )
+                    cand_meta = self._stat_path_cache.lookup_hit_only(stat_key)
+                    if cand_meta is None:
+                        with self._stat_telemetry_lock:
+                            self._scheduler_stat_misses += 1
+                    else:
+                        bundle_matched = (
+                            cand_meta.file_id == cur_page_id
+                            and cand_meta.manifest_path == cur_m_path
+                            and cand_meta.manifest_file_id == cur_m_id
+                            and cand_meta.raw_path == cur_r_path
+                            and cand_meta.raw_file_id == cur_r_id
+                        )
+                        if not bundle_matched:
+                            self._stat_path_cache.delete(stat_key)
+                            with self._stat_telemetry_lock:
+                                self._scheduler_stat_stale += 1
+                        else:
+                            now_ns = time.time_ns()
+                            settled = (
+                                _is_stat_identity_settled(cur_page_id, now_ns)
+                                and (
+                                    cur_m_id is None
+                                    or _is_stat_identity_settled(cur_m_id, now_ns)
+                                )
+                                and (
+                                    cur_r_id is None
+                                    or _is_stat_identity_settled(cur_r_id, now_ns)
+                                )
+                            )
+                            if not settled:
+                                self._stat_path_cache.delete(stat_key)
+                                with self._stat_telemetry_lock:
+                                    self._scheduler_stat_misses += 1
+                            else:
+                                with self._stat_telemetry_lock:
+                                    self._scheduler_stat_hits += 1
+                                stat_meta = cand_meta
+                                file_path_str = cand_meta.resolved_path
+                                manifest_path_str = cand_meta.manifest_path
+                                raw_path_str = cand_meta.raw_path
+                                blob_sha = cand_meta.sha256
+                                blob_crc = cand_meta.crc32
+                                summary = cand_meta.summary
+                                self._verify_summary_request_constraints(
+                                    summary,
+                                    blob_sha=blob_sha,
+                                    blob_crc=blob_crc,
+                                    request_system_prompt_sha256=entry_sys,
+                                    request_base_fingerprint=entry_bfp,
+                                    request_crc32=entry_crc,
+                                    request_sha256=entry_sha,
+                                    effective_system_prompt=eff_sys_prompt,
+                                )
                 if summary is None:
+                    bundle_stat_box: list[FileStatIdentity | None] = []
                     with self._read_buf_pool.lease(tenant_id) as read_lease:
                         blob_local: bytes | bytearray | memoryview | None = None
                         page_local: ParsedMongrelPage | None = None
@@ -3770,6 +4027,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                                 explicit_raw_path=exp_raw_arg,
                                 max_page_bytes=self._max_page_bytes,
                                 scratch_buf=read_lease.buf,
+                                stat_out=bundle_stat_box if use_stat_cache else None,
                             )
                             read_lease.record(blob_local)
                             file_path_str = str(resolved_path)
@@ -3873,6 +4131,41 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                             estimated_bytes=snap_bytes,
                         )
                         self._immutable_path_cache.put(imm_key, imm_snap, snap_bytes)
+                    elif use_stat_cache and stat_key is not None:
+                        # Populate stat metadata ONLY when pre/post fstat
+                        # confirmed zero concurrent mid-read modification.
+                        st_page = (
+                            bundle_stat_box[0] if len(bundle_stat_box) >= 1 else None
+                        )
+                        st_manifest = (
+                            bundle_stat_box[1] if len(bundle_stat_box) >= 2 else None
+                        )
+                        st_raw = (
+                            bundle_stat_box[2] if len(bundle_stat_box) >= 3 else None
+                        )
+                        bundle_stable = (
+                            st_page is not None
+                            and (manifest_path_str is None or st_manifest is not None)
+                            and (raw_path_str is None or st_raw is not None)
+                        )
+                        if bundle_stable:
+                            assert st_page is not None
+                            meta_bytes = summary.estimated_bytes + 320
+                            stat_meta = _StatVerifiedPathMetadata(
+                                resolved_path=file_path_str,
+                                file_id=st_page,
+                                manifest_path=manifest_path_str,
+                                manifest_file_id=st_manifest,
+                                raw_path=raw_path_str,
+                                raw_file_id=st_raw,
+                                sha256=blob_sha,
+                                crc32=blob_crc,
+                                manifest_sha256=manifest_sha,
+                                raw_sha256=raw_sha,
+                                summary=summary,
+                                estimated_bytes=meta_bytes,
+                            )
+                            self._stat_path_cache.put(stat_key, stat_meta, meta_bytes)
             elif "handle" in entry:
                 stored = self.page_store.get(tenant_id, str(entry["handle"]))
                 if stored is None:
@@ -4158,6 +4451,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 and n_tokens >= 2
                 and self._resolve_draft_mtp_bindings() is not None
             ):
+                mtp_stat_hit = False
                 if (
                     use_immutable_snap
                     and imm_snap is not None
@@ -4174,11 +4468,49 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                             raise MongrelKVSecurityError(
                                 "MongrelKV MTP sidecar SHA-256 mismatch (fail closed)"
                             )
-                else:
+                    mtp_stat_hit = True
+                elif (
+                    use_stat_cache
+                    and stat_meta is not None
+                    and stat_meta.mtp_sidecar_checked
+                ):
+                    mtp_stat_res = stat_confined_optional_sidecar_path(
+                        f"{file_path_str}{VLLM_MTP_SIDECAR_SUFFIX}",
+                        self._allowed_page_dirs,
+                        max_page_bytes=self._max_page_bytes,
+                    )
+                    cur_mtp_id = None if mtp_stat_res is None else mtp_stat_res[0]
+                    if cur_mtp_id == stat_meta.mtp_sidecar_file_id and (
+                        cur_mtp_id is None or _is_stat_identity_settled(cur_mtp_id)
+                    ):
+                        resolved_mtp_sha = stat_meta.mtp_sidecar_sha256
+                        if expected_mtp_sha is not None:
+                            if resolved_mtp_sha is None:
+                                raise MongrelKVSecurityError(
+                                    "Requested mtp_sidecar_sha256 but .vllm_mtp "
+                                    "sidecar is missing (fail closed)"
+                                )
+                            if not hmac.compare_digest(
+                                resolved_mtp_sha, expected_mtp_sha
+                            ):
+                                raise MongrelKVSecurityError(
+                                    "MongrelKV MTP sidecar SHA-256 mismatch "
+                                    "(fail closed)"
+                                )
+                        mtp_stat_hit = True
+                    elif stat_key is not None:
+                        self._stat_path_cache.delete(stat_key)
+                        if cur_mtp_id != stat_meta.mtp_sidecar_file_id:
+                            with self._stat_telemetry_lock:
+                                self._scheduler_stat_stale += 1
+
+                if not mtp_stat_hit:
+                    mtp_stat_box: list[FileStatIdentity | None] = []
+                    mtp_found = False
                     with self._read_buf_pool.lease(tenant_id) as mtp_lease:
-                        mtp_opt: (
-                            tuple[bytes | bytearray | memoryview, Path] | None
-                        ) = None
+                        mtp_opt: tuple[bytes | bytearray | memoryview, Path] | None = (
+                            None
+                        )
                         mtp_blob: bytes | bytearray | memoryview | None = None
                         try:
                             mtp_opt = read_confined_optional_sidecar_blob(
@@ -4186,6 +4518,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                                 self._allowed_page_dirs,
                                 max_page_bytes=self._max_page_bytes,
                                 scratch_buf=mtp_lease.buf,
+                                stat_out=mtp_stat_box if use_stat_cache else None,
                             )
                             if mtp_opt is None:
                                 if expected_mtp_sha is not None:
@@ -4194,6 +4527,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                                         ".vllm_mtp sidecar is missing (fail closed)"
                                     )
                             else:
+                                mtp_found = True
                                 mtp_blob, _ = mtp_opt
                                 mtp_lease.record(mtp_blob)
                                 # Single-pass SHA-256 (body trailer + full blob)
@@ -4255,6 +4589,22 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                         self._immutable_path_cache.put(
                             imm_key, updated_snap, updated_snap.estimated_bytes
                         )
+                    elif (
+                        use_stat_cache
+                        and stat_key is not None
+                        and stat_meta is not None
+                    ):
+                        st_mtp = mtp_stat_box[0] if mtp_stat_box else None
+                        if (not mtp_found) or st_mtp is not None:
+                            updated_meta = replace(
+                                stat_meta,
+                                mtp_sidecar_checked=True,
+                                mtp_sidecar_file_id=st_mtp,
+                                mtp_sidecar_sha256=resolved_mtp_sha,
+                            )
+                            self._stat_path_cache.put(
+                                stat_key, updated_meta, updated_meta.estimated_bytes
+                            )
             elif expected_mtp_sha is not None:
                 raise MongrelKVCodecError(
                     "mtp_sidecar_sha256 is only supported for single-page "
@@ -4592,8 +4942,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         if raw_capture_mtp is not None:
             if not isinstance(raw_capture_mtp, bool):
                 raise MongrelKVCodecError(
-                    "capture_mtp must be a bool, got "
-                    f"{type(raw_capture_mtp).__name__}"
+                    f"capture_mtp must be a bool, got {type(raw_capture_mtp).__name__}"
                 )
             capture_mtp = raw_capture_mtp
             if capture_mtp:
@@ -5249,6 +5598,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._kv_caches = kv_caches
         self._worker_cache_generation += 1
         self._worker_hydrated_cache.clear()
+        self._worker_stat_path_cache.clear()
         self._staging_pool.clear()
         self._read_buf_pool.clear()
         self._failed_load_req_ids.clear()
@@ -5305,6 +5655,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._kv_cache_geometry_signature = ()
         self._worker_cache_generation += 1
         self._worker_hydrated_cache.clear()
+        self._worker_stat_path_cache.clear()
         self._staging_pool.clear()
         self._read_buf_pool.clear()
         self._failed_load_req_ids.clear()
@@ -5314,14 +5665,36 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         """Clear all worker hydrated-source tensors and bump cache generation."""
         self._worker_cache_generation += 1
         self._worker_hydrated_cache.clear()
+        self._worker_stat_path_cache.clear()
 
     def get_cache_stats(self) -> dict[str, dict[str, int]]:
         """Return bounded LRU hit/miss/eviction/byte telemetry for caches."""
+        with self._stat_telemetry_lock:
+            sched_stat_extra = {
+                "stat_hits": self._scheduler_stat_hits,
+                "stat_misses": self._scheduler_stat_misses,
+                "stat_stale": self._scheduler_stat_stale,
+            }
+            worker_stat_extra = {
+                "stat_hits": self._worker_stat_hits,
+                "stat_misses": self._worker_stat_misses,
+                "stat_stale": self._worker_stat_stale,
+            }
+        sched_stat = self._stat_path_cache.stats()
+        sched_stat.update(sched_stat_extra)
+        worker_stat = self._worker_stat_path_cache.stats()
+        worker_stat.update(worker_stat_extra)
         return {
             "worker_hydrated_cache": self._worker_hydrated_cache.stats(),
             "immutable_path_cache": self._immutable_path_cache.stats(),
             "scheduler_digest_cache": self._scheduler_digest_cache.stats(),
+            "scheduler_stat_path_cache": sched_stat,
+            "worker_stat_path_cache": worker_stat,
         }
+
+    def stats(self) -> dict[str, dict[str, int]]:
+        """Return connector cache and stat-verified fast-path telemetry."""
+        return self.get_cache_stats()
 
     def _build_worker_hydrated_cache_key(
         self,
@@ -7215,6 +7588,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         spec: MongrelKVPageLoadSpec,
         *,
         scratch_buf: bytearray | None = None,
+        stat_out: list[FileStatIdentity | None] | None = None,
     ) -> tuple[bool, bytes | bytearray | memoryview]:
         """When scheduler policy matches, read and verify SHA-256 + CRC32 via
         confined ``dirfd`` without decoding tensors yet (allowing worker
@@ -7235,6 +7609,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 self._allowed_page_dirs,
                 max_page_bytes=self._max_page_bytes,
                 scratch_buf=scratch_buf,
+                stat_out=stat_out,
             )
         elif spec.source_kind == "bytes":
             if spec.inline_blob is None:
@@ -8288,11 +8663,13 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             page_spec: MongrelKVPageLoadSpec,
             cache_key: tuple[Any, ...],
             can_bypass_disk_on_hit: bool,
+            can_try_stat_verified: bool,
+            worker_stat_key: tuple[Any, ...] | None,
+            worker_resolved_path: str | None,
+            worker_page_stat_box: list[FileStatIdentity | None],
             page_checks: list[tuple[str, torch.Tensor]],
             page_attn_sources: list[tuple[str, torch.Tensor, bool]],
-            page_block_sources: list[
-                tuple[str, str, tuple[torch.Tensor | None, ...]]
-            ],
+            page_block_sources: list[tuple[str, str, tuple[torch.Tensor | None, ...]]],
         ) -> tuple[bool, bool, bool, HybridEnvelope | None]:
             """Decode and stage one page in an isolated local frame so every
             decoded ``memoryview`` slice is released before ``read_lease``
@@ -8302,13 +8679,35 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             verified_fast_blob: bytes | bytearray | memoryview | None = None
             if not custom_read_worker:
                 matched_fast, fast_blob = self._try_load_verified_blob_fast(
-                    page_spec, scratch_buf=read_lease.buf
+                    page_spec,
+                    scratch_buf=read_lease.buf,
+                    stat_out=worker_page_stat_box if can_try_stat_verified else None,
                 )
                 if matched_fast:
                     read_lease.record(fast_blob)
                     verified_fast_blob = fast_blob
                     if not custom_stage_mamba and not can_bypass_disk_on_hit:
                         local_cached_entry = self._worker_hydrated_cache.get(cache_key)
+                        if (
+                            local_cached_entry is not None
+                            and can_try_stat_verified
+                            and worker_stat_key is not None
+                            and worker_resolved_path is not None
+                            and worker_page_stat_box
+                            and worker_page_stat_box[0] is not None
+                        ):
+                            st_p = worker_page_stat_box[0]
+                            assert st_p is not None
+                            self._worker_stat_path_cache.put(
+                                worker_stat_key,
+                                _WorkerStatPathMetadata(
+                                    resolved_path=worker_resolved_path,
+                                    file_id=st_p,
+                                    sha256=page_spec.expected_sha256.strip().lower(),
+                                    crc32=parse_crc32(page_spec.expected_crc32),
+                                ),
+                                512,
+                            )
 
             if local_cached_entry is not None:
                 hit_mkkv = local_cached_entry.magic == MONGREL_KV_MAGIC
@@ -8934,15 +9333,90 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             can_bypass_disk_on_hit = (
                 not custom_stage_mamba
                 and not custom_read_worker
+                and not self._strict_disk_reverify
                 and policy_matched
                 and page_spec.source_kind == "file"
                 and page_spec.immutable_snapshot
                 and self._immutable_page_cache
             )
+            can_try_stat_verified = (
+                not custom_stage_mamba
+                and not custom_read_worker
+                and not self._strict_disk_reverify
+                and not self._immutable_page_cache
+                and policy_matched
+                and page_spec.source_kind == "file"
+                and bool(page_spec.path)
+                and self._connector_config.stat_path_cache_max_entries > 0
+                and self._connector_config.stat_path_cache_max_bytes > 0
+            )
 
             cached_entry: _HydratedPageEntry | None = None
+            worker_stat_key: tuple[Any, ...] | None = None
+            worker_resolved_path: str | None = None
+            worker_page_stat_box: list[FileStatIdentity | None] = []
+
             if can_bypass_disk_on_hit:
                 cached_entry = self._worker_hydrated_cache.get(cache_key)
+            elif can_try_stat_verified:
+                assert page_spec.path is not None
+                cur_w_id, cur_w_path = stat_confined_page_path(
+                    page_spec.path,
+                    self._allowed_page_dirs,
+                    max_page_bytes=self._max_page_bytes,
+                )
+                worker_resolved_path = str(cur_w_path)
+                worker_stat_key = (
+                    task.tenant_id,
+                    worker_resolved_path,
+                    self._model_geometry_fingerprint,
+                    self._kv_cache_geometry_signature,
+                    self._policy_digest,
+                    self._worker_cache_generation,
+                )
+                w_meta = self._worker_stat_path_cache.lookup_hit_only(worker_stat_key)
+                if w_meta is None:
+                    with self._stat_telemetry_lock:
+                        self._worker_stat_misses += 1
+                elif w_meta.file_id != cur_w_id:
+                    self._worker_stat_path_cache.delete(worker_stat_key)
+                    with self._stat_telemetry_lock:
+                        self._worker_stat_stale += 1
+                elif not _is_stat_identity_settled(cur_w_id):
+                    self._worker_stat_path_cache.delete(worker_stat_key)
+                    with self._stat_telemetry_lock:
+                        self._worker_stat_misses += 1
+                else:
+                    # Verify caller digest pins in constant time BEFORE
+                    # consulting hydrated cache (fail closed).
+                    want_sha = page_spec.expected_sha256.strip().lower()
+                    if not hmac.compare_digest(w_meta.sha256, want_sha):
+                        raise MongrelKVSecurityError(
+                            "MongrelKV request SHA-256 mismatch"
+                        )
+                    want_crc = parse_crc32(page_spec.expected_crc32)
+                    if not hmac.compare_digest(
+                        format_crc32_hex(w_meta.crc32),
+                        format_crc32_hex(want_crc),
+                    ):
+                        raise MongrelKVSecurityError(
+                            f"MongrelKV CRC32 mismatch: got "
+                            f"0x{w_meta.crc32:08x}, "
+                            f"expected 0x{want_crc:08x}"
+                        )
+                    hydrated_hit = self._worker_hydrated_cache.lookup_hit_only(
+                        cache_key
+                    )
+                    if hydrated_hit is not None:
+                        cached_entry = hydrated_hit
+                        with self._stat_telemetry_lock:
+                            self._worker_stat_hits += 1
+                    else:
+                        # Hydrated cache miss: evict stale metadata fail-closed
+                        # and fall back to full disk read + SHA-256/CRC32.
+                        self._worker_stat_path_cache.delete(worker_stat_key)
+                        with self._stat_telemetry_lock:
+                            self._worker_stat_misses += 1
 
             if cached_entry is not None:
                 if cached_entry.magic == MONGREL_KV_MAGIC:
@@ -8974,6 +9448,10 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                     page_spec,
                     cache_key,
                     can_bypass_disk_on_hit,
+                    can_try_stat_verified,
+                    worker_stat_key,
+                    worker_resolved_path,
+                    worker_page_stat_box,
                     page_checks,
                     page_attn_sources,
                     page_block_sources,
@@ -9037,7 +9515,29 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                     block_sources=tuple(page_block_sources),
                     total_bytes=entry_bytes,
                 )
-                self._worker_hydrated_cache.put(cache_key, entry_obj, entry_bytes)
+                stored_in_hydrated = self._worker_hydrated_cache.put(
+                    cache_key, entry_obj, entry_bytes
+                )
+                if (
+                    stored_in_hydrated
+                    and can_try_stat_verified
+                    and worker_stat_key is not None
+                    and worker_resolved_path is not None
+                    and worker_page_stat_box
+                    and worker_page_stat_box[0] is not None
+                ):
+                    st_p = worker_page_stat_box[0]
+                    assert st_p is not None
+                    self._worker_stat_path_cache.put(
+                        worker_stat_key,
+                        _WorkerStatPathMetadata(
+                            resolved_path=worker_resolved_path,
+                            file_id=st_p,
+                            sha256=page_spec.expected_sha256.strip().lower(),
+                            crc32=parse_crc32(page_spec.expected_crc32),
+                        ),
+                        512,
+                    )
 
         if has_mkkv_page:
             populated_cache_ids = {id(kv_cache) for _, kv_cache, _, _, _ in staged_attn}

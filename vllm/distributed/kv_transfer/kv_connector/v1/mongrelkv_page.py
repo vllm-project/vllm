@@ -784,31 +784,51 @@ def _extract_root_and_rel_parts(
     return [(root, rel_parts) for root in canonical_roots]
 
 
-def _read_fd_bounded_regular(
+FileStatIdentity = tuple[int, int, int, int, int]
+"""POSIX regular-file stat identity:
+``(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)``."""
+
+
+def _stat_identity_from_stat(st: os.stat_result) -> FileStatIdentity:
+    return (
+        int(st.st_dev),
+        int(st.st_ino),
+        int(st.st_size),
+        int(st.st_mtime_ns),
+        int(st.st_ctime_ns),
+    )
+
+
+def _read_fd_bounded_regular_with_stat(
     fd: int,
     max_bytes: int,
     label: str,
     *,
     scratch_buf: bytearray | None = None,
-) -> bytes | bytearray | memoryview:
+) -> tuple[bytes | bytearray | memoryview, FileStatIdentity | None]:
     """Read a regular file descriptor into a single pre-allocated buffer via
-    ``FileIO.readinto`` (zero chunk-list / ``b"".join`` amplification).
+    ``FileIO.readinto`` (zero chunk-list / ``b"".join`` amplification) with
+    pre/post ``os.fstat(fd)`` verification.
 
     Enforces ``S_ISREG``, ``st_size <= max_bytes``, exact short-read
     truncation detection, and a 1-byte post-EOF growth probe fail-closed
-    against concurrent file-size TOCTOU modifications.
+    against concurrent file-size TOCTOU modifications. Returns
+    ``(data, stable_stat_id)`` where ``stable_stat_id`` is ``None`` if the file
+    changed mid-read (preventing torn reads from poisoning metadata caches).
     """
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
+        st_pre = os.fstat(fd)
+        if not stat.S_ISREG(st_pre.st_mode):
             raise MongrelKVSecurityError(
                 f"MongrelKV page path {label} is not a regular file"
             )
-        size = int(st.st_size)
+        size = int(st_pre.st_size)
         if size < 0 or size > max_bytes:
             raise MongrelKVCodecError(
                 f"MongrelKV file {label} ({size} B) exceeds {max_bytes} B limit"
             )
+        id_pre = _stat_identity_from_stat(st_pre)
+        data: bytes | bytearray | memoryview
         with io.FileIO(fd, mode="rb", closefd=False) as fh:
             if size == 0:
                 extra = fh.read(1)
@@ -821,43 +841,61 @@ def _read_fd_bounded_regular(
                         f"MongrelKV file {label} grew during read "
                         "(> 0 bytes; concurrent modification)"
                     )
-                return b""
-
-            reuse_scratch = scratch_buf is not None and len(scratch_buf) >= size
-            buf = scratch_buf if reuse_scratch else bytearray(size)
-            assert buf is not None
-            with memoryview(buf) as mv:
-                pos = 0
-                while pos < size:
-                    n = fh.readinto(mv[pos:size])
-                    if n is None:
+                data = b""
+            else:
+                reuse_scratch = scratch_buf is not None and len(scratch_buf) >= size
+                buf = scratch_buf if reuse_scratch else bytearray(size)
+                assert buf is not None
+                with memoryview(buf) as mv:
+                    pos = 0
+                    while pos < size:
+                        n = fh.readinto(mv[pos:size])
+                        if n is None:
+                            raise MongrelKVSecurityError(
+                                f"MongrelKV file {label} returned non-blocking EAGAIN"
+                            )
+                        if n == 0:
+                            raise MongrelKVSecurityError(
+                                f"MongrelKV file {label} truncated during read "
+                                f"({pos} < {size} bytes; concurrent modification)"
+                            )
+                        pos += n
+                    extra = fh.read(1)
+                    if extra:
+                        if (
+                            size + len(extra) > max_bytes
+                            or os.fstat(fd).st_size > max_bytes
+                        ):
+                            raise MongrelKVCodecError(
+                                f"MongrelKV file {label} exceeds {max_bytes} B limit"
+                            )
                         raise MongrelKVSecurityError(
-                            f"MongrelKV file {label} returned non-blocking EAGAIN"
+                            f"MongrelKV file {label} grew during read "
+                            f"(> {size} bytes; concurrent modification)"
                         )
-                    if n == 0:
-                        raise MongrelKVSecurityError(
-                            f"MongrelKV file {label} truncated during read "
-                            f"({pos} < {size} bytes; concurrent modification)"
-                        )
-                    pos += n
-                extra = fh.read(1)
-                if extra:
-                    if (
-                        size + len(extra) > max_bytes
-                        or os.fstat(fd).st_size > max_bytes
-                    ):
-                        raise MongrelKVCodecError(
-                            f"MongrelKV file {label} exceeds {max_bytes} B limit"
-                        )
-                    raise MongrelKVSecurityError(
-                        f"MongrelKV file {label} grew during read "
-                        f"(> {size} bytes; concurrent modification)"
-                    )
-            if reuse_scratch:
-                return memoryview(buf)[:size].toreadonly()
-            return buf
+                data = memoryview(buf)[:size].toreadonly() if reuse_scratch else buf
+        st_post = os.fstat(fd)
+        stable_id: FileStatIdentity | None = None
+        if stat.S_ISREG(st_post.st_mode):
+            id_post = _stat_identity_from_stat(st_post)
+            if id_pre == id_post and len(data) == id_post[2]:
+                stable_id = id_post
+        return data, stable_id
     finally:
         os.close(fd)
+
+
+def _read_fd_bounded_regular(
+    fd: int,
+    max_bytes: int,
+    label: str,
+    *,
+    scratch_buf: bytearray | None = None,
+) -> bytes | bytearray | memoryview:
+    data, _ = _read_fd_bounded_regular_with_stat(
+        fd, max_bytes, label, scratch_buf=scratch_buf
+    )
+    return data
 
 
 def _open_confined_parent_dirfd(
@@ -899,7 +937,44 @@ def _open_confined_parent_dirfd(
             os.close(dir_fd)
 
 
-def _read_confined_leaf(
+def _stat_confined_leaf(
+    parent_fd: int,
+    leaf_name: str,
+    max_bytes: int,
+    label: str,
+    *,
+    optional: bool = False,
+) -> FileStatIdentity | None:
+    try:
+        st = os.stat(leaf_name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        if optional:
+            return None
+        raise
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise MongrelKVSecurityError(
+                f"Refusing to open symlinked file: {label}"
+            ) from exc
+        if exc.errno in (errno.ENXIO, errno.EISDIR, errno.EACCES):
+            raise MongrelKVSecurityError(
+                f"Path is not a readable regular file: {label}"
+            ) from exc
+        raise MongrelKVSecurityError(f"Failed to stat {label}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise MongrelKVSecurityError(f"Refusing to open symlinked file: {label}")
+    if not stat.S_ISREG(st.st_mode):
+        raise MongrelKVSecurityError(
+            f"MongrelKV page path {label} is not a regular file"
+        )
+    if st.st_size < 0 or st.st_size > max_bytes:
+        raise MongrelKVCodecError(
+            f"MongrelKV file {label} ({st.st_size} B) exceeds {max_bytes} B limit"
+        )
+    return _stat_identity_from_stat(st)
+
+
+def _read_confined_leaf_with_stat(
     parent_fd: int,
     leaf_name: str,
     max_bytes: int,
@@ -907,7 +982,7 @@ def _read_confined_leaf(
     *,
     optional: bool = False,
     scratch_buf: bytearray | None = None,
-) -> bytes | bytearray | memoryview | None:
+) -> tuple[bytes | bytearray | memoryview, FileStatIdentity | None] | None:
     _, _, leaf_flags = _require_posix_confinement_flags()
     try:
         fd = os.open(leaf_name, leaf_flags, dir_fd=parent_fd)
@@ -925,7 +1000,261 @@ def _read_confined_leaf(
                 f"Path is not a readable regular file: {label}"
             ) from exc
         raise MongrelKVSecurityError(f"Failed to open {label}: {exc}") from exc
-    return _read_fd_bounded_regular(fd, max_bytes, label, scratch_buf=scratch_buf)
+    return _read_fd_bounded_regular_with_stat(
+        fd, max_bytes, label, scratch_buf=scratch_buf
+    )
+
+
+def _read_confined_leaf(
+    parent_fd: int,
+    leaf_name: str,
+    max_bytes: int,
+    label: str,
+    *,
+    optional: bool = False,
+    scratch_buf: bytearray | None = None,
+) -> bytes | bytearray | memoryview | None:
+    res = _read_confined_leaf_with_stat(
+        parent_fd,
+        leaf_name,
+        max_bytes,
+        label,
+        optional=optional,
+        scratch_buf=scratch_buf,
+    )
+    return None if res is None else res[0]
+
+
+def stat_confined_page_path(
+    raw_path: str | Path,
+    allowed_dirs: Sequence[str | Path],
+    *,
+    max_page_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
+) -> tuple[FileStatIdentity, Path]:
+    """Confine and ``fstatat(..., AT_SYMLINK_NOFOLLOW)`` a regular page file
+    strictly inside ``allowed_dirs`` without reading its contents."""
+    max_page_bytes = _validate_byte_limit(
+        max_page_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_page_bytes"
+    )
+    candidates = _extract_root_and_rel_parts(raw_path, allowed_dirs)
+    last_sec_err: MongrelKVSecurityError | None = None
+    for root, parts in candidates:
+        parent_fd = -1
+        try:
+            parent_fd, leaf, display_path = _open_confined_parent_dirfd(
+                root, parts, str(raw_path)
+            )
+            try:
+                file_id = _stat_confined_leaf(
+                    parent_fd, leaf, max_page_bytes, str(raw_path), optional=False
+                )
+            except FileNotFoundError:
+                continue
+            assert file_id is not None
+            return file_id, display_path
+        except FileNotFoundError:
+            continue
+        except MongrelKVSecurityError as exc:
+            last_sec_err = exc
+            if "symlink" in str(exc).lower() or "regular file" in str(exc).lower():
+                raise
+            continue
+        finally:
+            if parent_fd >= 0:
+                os.close(parent_fd)
+    if last_sec_err is not None:
+        raise last_sec_err
+    raise MongrelKVSecurityError(
+        f"MongrelKV page path {str(raw_path)!r} is outside allowed dirs or missing"
+    )
+
+
+def stat_confined_optional_sidecar_path(
+    raw_path: str | Path,
+    allowed_dirs: Sequence[str | Path],
+    *,
+    max_page_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
+) -> tuple[FileStatIdentity, Path] | None:
+    """Confine and ``fstatat(..., AT_SYMLINK_NOFOLLOW)`` an optional sidecar
+    file inside ``allowed_dirs``. Returns ``None`` ONLY when absent; fails
+    closed on path escape, symlinks, non-regular files, or oversize."""
+    max_page_bytes = _validate_byte_limit(
+        max_page_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_page_bytes"
+    )
+    candidates = _extract_root_and_rel_parts(raw_path, allowed_dirs)
+    last_sec_err: MongrelKVSecurityError | None = None
+    for root, parts in candidates:
+        parent_fd = -1
+        try:
+            parent_fd, leaf, display_path = _open_confined_parent_dirfd(
+                root, parts, str(raw_path)
+            )
+            file_id = _stat_confined_leaf(
+                parent_fd, leaf, max_page_bytes, str(raw_path), optional=True
+            )
+            if file_id is None:
+                continue
+            return file_id, display_path
+        except FileNotFoundError:
+            continue
+        except MongrelKVSecurityError as exc:
+            last_sec_err = exc
+            if "symlink" in str(exc).lower() or "regular file" in str(exc).lower():
+                raise
+            continue
+        finally:
+            if parent_fd >= 0:
+                os.close(parent_fd)
+    if last_sec_err is not None:
+        raise last_sec_err
+    return None
+
+
+def _stat_confined_single_file(
+    raw_path: str | Path,
+    allowed_dirs: Sequence[str | Path],
+    max_bytes: int,
+) -> tuple[FileStatIdentity, Path]:
+    candidates = _extract_root_and_rel_parts(raw_path, allowed_dirs)
+    last_sec_err: MongrelKVSecurityError | None = None
+    for root, parts in candidates:
+        parent_fd = -1
+        try:
+            parent_fd, leaf, display_path = _open_confined_parent_dirfd(
+                root, parts, str(raw_path)
+            )
+            file_id = _stat_confined_leaf(
+                parent_fd, leaf, max_bytes, str(raw_path), optional=False
+            )
+            assert file_id is not None
+            return file_id, display_path
+        except FileNotFoundError:
+            continue
+        except MongrelKVSecurityError as exc:
+            last_sec_err = exc
+            if "symlink" in str(exc).lower() or "regular file" in str(exc).lower():
+                raise
+            continue
+        finally:
+            if parent_fd >= 0:
+                os.close(parent_fd)
+    if last_sec_err is not None:
+        raise last_sec_err
+    raise MongrelKVSecurityError(
+        f"MongrelKV file path {str(raw_path)!r} is outside allowed dirs or missing"
+    )
+
+
+def stat_confined_page_bundle(
+    raw_path: str | Path,
+    allowed_dirs: Sequence[str | Path],
+    *,
+    explicit_manifest_path: str | Path | None = None,
+    explicit_raw_path: str | Path | None = None,
+    max_page_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
+) -> tuple[
+    FileStatIdentity,
+    Path,
+    str | None,
+    FileStatIdentity | None,
+    str | None,
+    FileStatIdentity | None,
+]:
+    """Confine and ``fstatat(..., AT_SYMLINK_NOFOLLOW)`` a page blob plus
+    optional sibling ``.manifest.json`` and ``.raw`` from one pinned parent
+    ``dirfd`` without reading any file contents."""
+    max_page_bytes = _validate_byte_limit(
+        max_page_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_page_bytes"
+    )
+    candidates = _extract_root_and_rel_parts(raw_path, allowed_dirs)
+    last_sec_err: MongrelKVSecurityError | None = None
+
+    for root, parts in candidates:
+        parent_fd = -1
+        try:
+            parent_fd, leaf, display_path = _open_confined_parent_dirfd(
+                root, parts, str(raw_path)
+            )
+            try:
+                page_id = _stat_confined_leaf(
+                    parent_fd, leaf, max_page_bytes, str(raw_path), optional=False
+                )
+            except FileNotFoundError:
+                continue
+            assert page_id is not None
+
+            manifest_path_str: str | None = None
+            manifest_id: FileStatIdentity | None = None
+            raw_path_str: str | None = None
+            raw_id: FileStatIdentity | None = None
+            stem = Path(leaf).stem
+
+            if explicit_manifest_path is None:
+                for m_leaf in (f"{stem}.manifest.json", f"{leaf}.manifest.json"):
+                    m_id = _stat_confined_leaf(
+                        parent_fd,
+                        m_leaf,
+                        MAX_MANIFEST_BYTES,
+                        m_leaf,
+                        optional=True,
+                    )
+                    if m_id is not None:
+                        manifest_path_str = str(display_path.parent / m_leaf)
+                        manifest_id = m_id
+                        break
+
+            if explicit_raw_path is None:
+                for r_leaf in (f"{stem}.raw", f"{leaf}.raw"):
+                    r_id = _stat_confined_leaf(
+                        parent_fd,
+                        r_leaf,
+                        max_page_bytes,
+                        r_leaf,
+                        optional=True,
+                    )
+                    if r_id is not None:
+                        raw_path_str = str(display_path.parent / r_leaf)
+                        raw_id = r_id
+                        break
+        except FileNotFoundError:
+            continue
+        except MongrelKVSecurityError as exc:
+            last_sec_err = exc
+            if "symlink" in str(exc).lower() or "regular file" in str(exc).lower():
+                raise
+            continue
+        finally:
+            if parent_fd >= 0:
+                os.close(parent_fd)
+
+        if explicit_manifest_path is not None:
+            m_id, m_disp = _stat_confined_single_file(
+                explicit_manifest_path, allowed_dirs, MAX_MANIFEST_BYTES
+            )
+            manifest_path_str = str(m_disp)
+            manifest_id = m_id
+
+        if explicit_raw_path is not None:
+            r_id, r_disp = _stat_confined_single_file(
+                explicit_raw_path, allowed_dirs, max_page_bytes
+            )
+            raw_path_str = str(r_disp)
+            raw_id = r_id
+
+        return (
+            page_id,
+            display_path,
+            manifest_path_str,
+            manifest_id,
+            raw_path_str,
+            raw_id,
+        )
+
+    if last_sec_err is not None:
+        raise last_sec_err
+    raise MongrelKVSecurityError(
+        f"MongrelKV page path {str(raw_path)!r} is outside allowed dirs or missing"
+    )
 
 
 def resolve_confined_page_path(
@@ -986,6 +1315,7 @@ def read_confined_page_blob(
     *,
     max_page_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
     scratch_buf: bytearray | None = None,
+    stat_out: list[FileStatIdentity | None] | None = None,
 ) -> tuple[bytes | bytearray | memoryview, Path]:
     """Read ONLY the page blob via descriptor-pinned ``O_NOFOLLOW`` inside
     ``allowed_dirs`` (used on worker TOCTOU re-verification when the scheduler
@@ -1002,7 +1332,7 @@ def read_confined_page_blob(
                 root, parts, str(raw_path)
             )
             try:
-                page_bytes = _read_confined_leaf(
+                res = _read_confined_leaf_with_stat(
                     parent_fd,
                     leaf,
                     max_page_bytes,
@@ -1012,7 +1342,10 @@ def read_confined_page_blob(
                 )
             except FileNotFoundError:
                 continue
-            assert page_bytes is not None
+            assert res is not None
+            page_bytes, page_stat = res
+            if stat_out is not None:
+                stat_out.append(page_stat)
             return page_bytes, display_path
         except FileNotFoundError:
             continue
@@ -1043,6 +1376,7 @@ def read_confined_optional_sidecar_blob(
     *,
     max_page_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
     scratch_buf: bytearray | None = None,
+    stat_out: list[FileStatIdentity | None] | None = None,
 ) -> tuple[bytes | bytearray | memoryview, Path] | None:
     """Read an optional sidecar file via descriptor-pinned ``O_NOFOLLOW`` inside
     ``allowed_dirs``. Returns ``None`` ONLY when the sidecar does not exist;
@@ -1058,7 +1392,7 @@ def read_confined_optional_sidecar_blob(
             parent_fd, leaf, display_path = _open_confined_parent_dirfd(
                 root, parts, str(raw_path)
             )
-            data = _read_confined_leaf(
+            res = _read_confined_leaf_with_stat(
                 parent_fd,
                 leaf,
                 max_page_bytes,
@@ -1066,8 +1400,11 @@ def read_confined_optional_sidecar_blob(
                 optional=True,
                 scratch_buf=scratch_buf,
             )
-            if data is None:
+            if res is None:
                 continue
+            data, data_stat = res
+            if stat_out is not None:
+                stat_out.append(data_stat)
             return data, display_path
         except FileNotFoundError:
             continue
@@ -1098,6 +1435,7 @@ def read_confined_page_bundle(
     explicit_raw_path: str | Path | None = None,
     max_page_bytes: int = MAX_MONGREL_KV_BLOB_BYTES,
     scratch_buf: bytearray | None = None,
+    stat_out: list[FileStatIdentity | None] | None = None,
 ) -> tuple[
     bytes | bytearray | memoryview,
     Path,
@@ -1107,7 +1445,12 @@ def read_confined_page_bundle(
     str | None,
 ]:
     """Read a page blob plus optional sibling ``.manifest.json`` and ``.raw``
-    from a single pinned parent ``dirfd`` (TOCTOU-free ``O_NOFOLLOW``)."""
+    from a single pinned parent ``dirfd`` (TOCTOU-free ``O_NOFOLLOW``).
+
+    When ``stat_out`` is supplied, appends ``[page_stat, manifest_stat, raw_stat]``
+    where each entry is a pre/post-``fstat``-verified ``FileStatIdentity`` (or
+    ``None`` when the file is absent or modified mid-read).
+    """
     max_page_bytes = _validate_byte_limit(
         max_page_bytes, HARD_MAX_MONGREL_KV_BLOB_BYTES, "max_page_bytes"
     )
@@ -1121,7 +1464,7 @@ def read_confined_page_bundle(
                 root, parts, str(raw_path)
             )
             try:
-                page_bytes = _read_confined_leaf(
+                page_res = _read_confined_leaf_with_stat(
                     parent_fd,
                     leaf,
                     max_page_bytes,
@@ -1131,38 +1474,43 @@ def read_confined_page_bundle(
                 )
             except FileNotFoundError:
                 continue
-            assert page_bytes is not None
+            assert page_res is not None
+            page_bytes, page_stat = page_res
 
             manifest_obj: dict[str, Any] | None = None
             manifest_path_str: str | None = None
+            manifest_stat: FileStatIdentity | None = None
             raw_sidecar: bytes | bytearray | None = None
             raw_path_str: str | None = None
+            raw_stat: FileStatIdentity | None = None
             stem = Path(leaf).stem
 
             if explicit_manifest_path is None:
                 for m_leaf in (f"{stem}.manifest.json", f"{leaf}.manifest.json"):
-                    m_raw = _read_confined_leaf(
+                    m_res = _read_confined_leaf_with_stat(
                         parent_fd,
                         m_leaf,
                         MAX_MANIFEST_BYTES,
                         m_leaf,
                         optional=True,
                     )
-                    if m_raw is not None:
+                    if m_res is not None:
+                        m_raw, manifest_stat = m_res
                         manifest_obj = parse_strict_json_object(m_raw, m_leaf)
                         manifest_path_str = str(display_path.parent / m_leaf)
                         break
 
             if explicit_raw_path is None:
                 for r_leaf in (f"{stem}.raw", f"{leaf}.raw"):
-                    r_bytes = _read_confined_leaf(
+                    r_res = _read_confined_leaf_with_stat(
                         parent_fd,
                         r_leaf,
                         max_page_bytes,
                         r_leaf,
                         optional=True,
                     )
-                    if r_bytes is not None:
+                    if r_res is not None:
+                        r_bytes, raw_stat = r_res
                         assert not isinstance(r_bytes, memoryview)
                         raw_sidecar = r_bytes
                         raw_path_str = str(display_path.parent / r_leaf)
@@ -1185,19 +1533,32 @@ def read_confined_page_bundle(
                 os.close(parent_fd)
 
         if explicit_manifest_path is not None:
+            m_stat_box: list[FileStatIdentity | None] = []
             m_bytes, m_disp = _read_confined_single_file(
-                explicit_manifest_path, allowed_dirs, MAX_MANIFEST_BYTES
+                explicit_manifest_path,
+                allowed_dirs,
+                MAX_MANIFEST_BYTES,
+                stat_out=m_stat_box,
             )
             manifest_obj = parse_strict_json_object(m_bytes, str(m_disp))
             manifest_path_str = str(m_disp)
+            manifest_stat = m_stat_box[0] if m_stat_box else None
 
         if explicit_raw_path is not None:
+            r_stat_box: list[FileStatIdentity | None] = []
             r_bytes, r_disp = _read_confined_single_file(
-                explicit_raw_path, allowed_dirs, max_page_bytes
+                explicit_raw_path,
+                allowed_dirs,
+                max_page_bytes,
+                stat_out=r_stat_box,
             )
             assert not isinstance(r_bytes, memoryview)
             raw_sidecar = r_bytes
             raw_path_str = str(r_disp)
+            raw_stat = r_stat_box[0] if r_stat_box else None
+
+        if stat_out is not None:
+            stat_out.extend((page_stat, manifest_stat, raw_stat))
 
         return (
             page_bytes,
@@ -1219,6 +1580,8 @@ def _read_confined_single_file(
     raw_path: str | Path,
     allowed_dirs: Sequence[str | Path],
     max_bytes: int,
+    *,
+    stat_out: list[FileStatIdentity | None] | None = None,
 ) -> tuple[bytes | bytearray | memoryview, Path]:
     candidates = _extract_root_and_rel_parts(raw_path, allowed_dirs)
     for root, parts in candidates:
@@ -1227,10 +1590,13 @@ def _read_confined_single_file(
             parent_fd, leaf, display_path = _open_confined_parent_dirfd(
                 root, parts, str(raw_path)
             )
-            data = _read_confined_leaf(
+            res = _read_confined_leaf_with_stat(
                 parent_fd, leaf, max_bytes, str(raw_path), optional=False
             )
-            assert data is not None
+            assert res is not None
+            data, data_stat = res
+            if stat_out is not None:
+                stat_out.append(data_stat)
             return data, display_path
         except FileNotFoundError:
             continue
