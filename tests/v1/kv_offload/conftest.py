@@ -76,6 +76,7 @@ def make_offloading_config(
     per_rank_engine: bool = False,
     replicated_layout: bool = False,
     canonical_layout: bool = False,
+    canonical_format: str | None = None,
     extra_config: dict[str, Any] | None = None,
     default_num_blocks: int | None = None,
 ) -> OffloadingConfig:
@@ -120,6 +121,11 @@ def make_offloading_config(
         ),
         replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,
+        canonical_format=(
+            canonical_format
+            if canonical_format is not None
+            else ("v3-nhd" if canonical_layout else None)
+        ),
         kv_cache_layout="LBNHC",
         default_num_blocks=default_num_blocks,
     )
