@@ -66,6 +66,7 @@ class SpeculatorConfig:
     one_token_draft_decodes: ClassVar[bool] = False
 
     supports_watermarking: ClassVar[bool] = False
+    supports_shared_gumbel_noise: ClassVar[bool] = False
     # Prefill context parallelism.
     supports_pcp: ClassVar[bool] = False
     # Its context KV is projected from the target's hidden states, so it supports

@@ -10,6 +10,7 @@ if TYPE_CHECKING:
 
 class Inkling2DSparkSpeculatorConfig(DSparkSpeculatorConfig):
     speculator_class = "vllm.models.inkling2.speculator.Inkling2DSparkSpeculator"
+    supports_shared_gumbel_noise = False
 
     @classmethod
     def apply_options(cls, spec: "SpeculativeConfig") -> None:

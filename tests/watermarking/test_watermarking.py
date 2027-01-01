@@ -1241,6 +1241,7 @@ def _speculative_config(draft_sample_method):
         method="mtp",
         num_speculative_tokens=1,
         draft_sample_method=draft_sample_method,
+        use_shared_gumbel_noise=False,
         rejection_sample_method="standard",
         enable_adaptive_verification=False,
         use_local_argmax_reduction=False,
