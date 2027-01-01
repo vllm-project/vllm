@@ -4,6 +4,7 @@
 
 import torch
 
+from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     get_input_quant_key,
@@ -13,6 +14,16 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.mla import MultiHeadLatentAttentionWrapper
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
+from vllm.models.common.ops.sequence_parallel import (
+    sp_all_gather,
+)
+from vllm.models.common.ops.xpu.ag_gemm import get_ag_gemm
+from vllm.models.common.ops.xpu.gemm_rs import get_gemm_rs
+from vllm.models.kimi_k3.xpu.ops.sequence_parallel import (
+    get_full_num_tokens,
+    is_residual_sp_active,
+    kimi_residual_sp_enabled,
+)
 
 
 class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
@@ -21,6 +32,11 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         self._qkv_gate_fused = isinstance(
             self.fused_qkv_a_proj, KimiK3MergedQKVGateLinear
         )
+        self.ag_gemm = self.gemm_rs = None
+        if kimi_residual_sp_enabled(get_current_vllm_config()):
+            self.gemm_rs = get_gemm_rs(self.o_proj)
+            if self.q_lora_rank is not None:
+                self.ag_gemm = get_ag_gemm(self.fused_qkv_a_proj)
 
     def get_input_quant_key(self) -> QuantKey | None:
         consumers = (
@@ -42,9 +58,14 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         llama_4_scaling: torch.Tensor | None = None,
         skip_o_proj: bool = False,
     ) -> torch.Tensor:
+        sp_active = is_residual_sp_active()
+        if sp_active and self.ag_gemm is None:
+            hidden_states = sp_all_gather(hidden_states)[: get_full_num_tokens()]
         num_tokens = (
             hidden_states.orig_shape[0]
             if isinstance(hidden_states, QuantizedActivation)
+            else get_full_num_tokens()
+            if sp_active
             else hidden_states.shape[0]
         )
         gate = None
@@ -60,7 +81,10 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                 "q_b_proj is required when q_lora_rank is not None"
             )
 
-            qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
+            if sp_active:
+                qkv_lora = self.ag_gemm(hidden_states, num_tokens)
+            else:
+                qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
             if self._qkv_gate_fused:
                 qkv_lora, gate = qkv_lora.split(
                     [
@@ -119,4 +143,6 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
 
         if skip_o_proj:  # the specialized decode runs o_proj in its kernel
             return attn_out
+        if sp_active:
+            return self.gemm_rs(attn_out)
         return self.o_proj(attn_out)[0]

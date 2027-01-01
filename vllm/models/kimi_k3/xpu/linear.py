@@ -12,6 +12,7 @@ from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.model_executor.layers.activation import SiluAndMul, SituAndMul
 from vllm.model_executor.layers.fused_moe import (
@@ -70,8 +71,15 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
 )
+from vllm.models.common.ops.sequence_parallel import (
+    is_sequence_parallel_active,
+    sp_all_gather,
+    sp_reduce_scatter,
+    sp_shard,
+)
+from vllm.models.common.ops.xpu.ag_gemm import get_ag_gemm
+from vllm.models.common.ops.xpu.gemm_rs import get_gemm_rs
 from vllm.models.kimi_k3.nvidia.dsa import KimiK3DSAAttention
-from vllm.models.kimi_k3.nvidia.kda import KimiK3DeltaAttention
 from vllm.models.kimi_k3.nvidia.model import (
     _DSA_RENAME_PARAMS_MAPPING,
     _DSA_STACKED_PARAMS_MAPPING,
@@ -79,8 +87,16 @@ from vllm.models.kimi_k3.nvidia.model import (
 from vllm.models.kimi_k3.nvidia.specialized_decode.runtime import (
     specialized_decode_config,
 )
+from vllm.models.kimi_k3.xpu.kda import KimiK3DeltaAttention
 from vllm.models.kimi_k3.xpu.mla import KimiK3MultiHeadLatentAttentionWrapper
 from vllm.models.kimi_k3.xpu.ops.attn_res import attn_res
+from vllm.models.kimi_k3.xpu.ops.sequence_parallel import (
+    get_full_num_tokens,
+    is_residual_sp_active,
+    kimi_residual_sp_enabled,
+    publish_residual_sp,
+    residual_sp_min_tokens,
+)
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.utils.math_utils import cdiv
@@ -101,6 +117,7 @@ class KimiMLP(nn.Module):
         prefix: str = "",
         activation_situ_beta: float | None = None,
         activation_situ_linear_beta: float | None = None,
+        residual_sp: bool = False,
     ) -> None:
         super().__init__()
 
@@ -131,11 +148,16 @@ class KimiMLP(nn.Module):
                 f"Unsupported activation: {hidden_act}. "
                 "Only silu and situ are supported."
             )
+        self.ag_gemm = get_ag_gemm(self.gate_up_proj) if residual_sp else None
+        self.gemm_rs = get_gemm_rs(self.down_proj) if residual_sp else None
 
     def get_input_quant_key(self) -> QuantKey | None:
         return get_input_quant_key(self.gate_up_proj)
 
     def forward(self, x):
+        if self.ag_gemm is not None and is_residual_sp_active():
+            gate_up = self.ag_gemm(x, get_full_num_tokens())
+            return self.gemm_rs(self.act_fn(gate_up))
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
@@ -221,6 +243,7 @@ class KimiMoE(nn.Module):
             else hidden_size
         )
         self.latent_moe_use_norm = config.latent_moe_use_norm
+        self.residual_sp = kimi_residual_sp_enabled(get_current_vllm_config())
         self.tp_size = get_tensor_model_parallel_world_size()
         self.routed_scaling_factor = config.routed_scaling_factor
         self.num_shared_experts = config.num_shared_experts
@@ -331,7 +354,11 @@ class KimiMoE(nn.Module):
             routed_scaling_factor=self.routed_scaling_factor,
             routed_input_transform=self.routed_expert_down_proj,
             routed_output_transform=self.routed_output_transform,
+            reduce_results=not self.residual_sp,
         )
+        if self.routed_output_transform is not None:
+            # The transform is not linear: the experts reduce before it.
+            self.experts.moe_config.skip_final_all_reduce = False
         if self.padded_moe_intermediate_size != moe_intermediate_size:
             # Zero what a direct reload zero-fills at begin (weights and scales,
             # whatever their names), so a cold start matches a reload.
@@ -339,7 +366,7 @@ class KimiMoE(nn.Module):
                 if getattr(param, "fill_on_reload", False):
                     param.data.zero_()
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def _routed(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_size = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_size)
         router_logits, _ = self.gate(hidden_states)
@@ -347,6 +374,18 @@ class KimiMoE(nn.Module):
             hidden_states=hidden_states, router_logits=router_logits
         )
         return final_hidden_states.view(num_tokens, hidden_size)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if not self.residual_sp:
+            return self._routed(hidden_states)
+        # Without a final all-reduce, `experts` leaves a TP partial.
+        partial = self.experts.moe_config.skip_final_all_reduce
+        if is_residual_sp_active():
+            hidden_states = sp_all_gather(hidden_states)[: get_full_num_tokens()]
+            output = self._routed(hidden_states)
+            return sp_reduce_scatter(output) if partial else sp_shard(output)
+        output = self._routed(hidden_states)
+        return tensor_model_parallel_all_reduce(output) if partial else output
 
 
 class KimiMLAAttention(nn.Module):
@@ -601,6 +640,7 @@ class KimiDecoderLayer(nn.Module):
                 prefix=f"{prefix}.mlp",
                 activation_situ_beta=config.activation_situ_beta,
                 activation_situ_linear_beta=config.activation_situ_linear_beta,
+                residual_sp=kimi_residual_sp_enabled(vllm_config),
             )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
@@ -673,9 +713,11 @@ class KimiDecoderLayer(nn.Module):
         prefix_delta: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         prefix_sum = hidden_states
+        # The AG-GEMM inputs are the unquantized shards.
+        sp_active = is_residual_sp_active()
         attention_quant_key = (
             self.self_attn.get_input_quant_key()
-            if isinstance(self.self_attn, KimiMLAAttention)
+            if isinstance(self.self_attn, KimiMLAAttention) and not sp_active
             else None
         )
         hidden_states = _apply_attn_res(
@@ -714,7 +756,7 @@ class KimiDecoderLayer(nn.Module):
             output_norm=self.post_attention_layernorm,
             quant_key=(
                 self.mlp.get_input_quant_key()
-                if isinstance(self.mlp, KimiMLP)
+                if isinstance(self.mlp, KimiMLP) and not sp_active
                 else None
             ),
         )
@@ -814,6 +856,8 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
         self.max_num_batched_tokens = (
             vllm_config.scheduler_config.max_num_batched_tokens
         )
+        self.use_residual_sp = kimi_residual_sp_enabled(vllm_config)
+        self.residual_sp_min_tokens = residual_sp_min_tokens(vllm_config)
 
     def _new_block_residual(
         self, hidden_states: torch.Tensor, num_blocks: int
@@ -877,11 +921,18 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
         inputs_embeds: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        full_num_tokens = positions.shape[-1]
+        sp_active = is_sequence_parallel_active(
+            self.use_residual_sp, full_num_tokens, self.residual_sp_min_tokens
+        )
+        publish_residual_sp(sp_active, full_num_tokens)
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
             else:
                 hidden_states = self.embed_input_ids(input_ids)
+            if sp_active:
+                hidden_states = sp_shard(hidden_states)
             residual = None
         else:
             assert intermediate_tensors is not None
@@ -954,6 +1005,8 @@ class KimiLinearModel(nn.Module, EagleModelMixin):
             attn_res_block_num,
             delta=prefix_delta,
         )
+        if sp_active:
+            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
         # NOTE: the final norm is applied in compute_logits instead of here.
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
