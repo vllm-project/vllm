@@ -470,6 +470,8 @@ def _mock_batch_queue_core() -> MagicMock:
     core.batch_queue_size = 2
     core.deferred_step = None
     core._pp_admission = False
+    core._drain_kv_producer = False
+    core._should_drain_kv_producer = partial(EngineCore._should_drain_kv_producer, core)
     core._wait_for_new_request = partial(EngineCore._wait_for_new_request, core)
     return core
 

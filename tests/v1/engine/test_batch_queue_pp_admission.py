@@ -25,6 +25,8 @@ def test_free_slot_admission(pp_admission, num_tokens, should_schedule, waits):
     core.batch_queue_size = 5
     core.batch_queue = deque(maxlen=core.batch_queue_size)
     core._pp_admission = pp_admission
+    core._drain_kv_producer = False
+    core._should_drain_kv_producer = partial(EngineCore._should_drain_kv_producer, core)
     core.is_mm_encoder_only = False
     core.is_pooling_model = False
     core.num_executed_steps = 0
