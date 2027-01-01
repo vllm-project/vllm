@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-XPU_WNA16_SUPPORTED_BITS = {2, 4}
+XPU_WNA16_SUPPORTED_BITS = {2, 4, 8}
 # On CUDA the Marlin/GPTQ/AWQ kernels only cover 4/8-bit. The remaining
 # widths (2/3/5/6/7) have no dedicated CUDA kernel, so they are dispatched to
 # the humming kernel instead. This mirrors compressed-tensors WNA16, whose
@@ -69,7 +69,14 @@ class INCWna16Scheme(INCScheme):
     ):
         del config, layer
         if current_platform.is_xpu():
-            if layer_config.bits in XPU_WNA16_SUPPORTED_BITS and layer_config.sym:
+            if (
+                layer_config.bits in XPU_WNA16_SUPPORTED_BITS
+                and layer_config.sym
+                and (
+                    layer_config.bits != 8
+                    or (layer_config.is_gptq and not layer_config.is_awq)
+                )
+            ):
                 from .inc_ark_ops import get_ark_state
                 from .inc_w4a8_linear import INCXPUW4A8LinearMethod
                 from .inc_wna16_linear import (
@@ -98,9 +105,9 @@ class INCWna16Scheme(INCScheme):
                     )
                 if is_ark_available:
                     return INCLinearMethod(INCARKLinearMethod(layer_config))
-                if layer_config.bits == 2:
+                if layer_config.bits != 4:
                     raise NotImplementedError(
-                        "INC int2 on XPU requires the ARK backend. "
+                        f"INC int{layer_config.bits} on XPU requires the ARK backend. "
                         f"Layer: {prefix}. "
                         f"auto_round_kernel unavailable: "
                         f"{ark_error or 'unknown error'}"
