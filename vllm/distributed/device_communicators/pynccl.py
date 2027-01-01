@@ -106,17 +106,34 @@ def _group_name(comm: "PyNcclCommunicator") -> str:
     raise RuntimeError("This PyNccl communicator belongs to no vLLM group.")
 
 
-def pynccl_all_reduce_into(
-    in_tensor: torch.Tensor, out_tensor: torch.Tensor, group_name: str
-) -> None:
-    """Sum-all-reduce `in_tensor` into `out_tensor` with the PyNccl
-    communicator of the vLLM group `group_name` (an eager step)."""
+def _group_comm(group_name: str) -> "PyNcclCommunicator":
+    """The PyNccl communicator of the vLLM group `group_name`."""
     from vllm.distributed import parallel_state
 
     group = parallel_state._groups[group_name]()
     comm = getattr(getattr(group, "device_communicator", None), "pynccl_comm", None)
     assert comm is not None, f"vLLM group {group_name} has no PyNccl communicator"
-    comm.all_reduce(in_tensor, out_tensor)
+    return comm
+
+
+def pynccl_all_reduce_into(
+    in_tensor: torch.Tensor, out_tensor: torch.Tensor, group_name: str
+) -> None:
+    """Sum-all-reduce `in_tensor` into `out_tensor` (an eager step)."""
+    _group_comm(group_name).all_reduce(in_tensor, out_tensor)
+
+
+def pynccl_gather_scatter_into(
+    collective: str,
+    out_tensor: torch.Tensor,
+    in_tensor: torch.Tensor,
+    group_name: str,
+    *sizes: list[int],
+) -> None:
+    """Run `collective` (all_gather, all_gatherv, reduce_scatter or
+    reduce_scatterv, summing) from `in_tensor` into `out_tensor` (an eager
+    step)."""
+    getattr(_group_comm(group_name), collective)(out_tensor, in_tensor, *sizes)
 
 
 class PyNcclCommunicator:
@@ -410,6 +427,43 @@ class PyNcclCommunicator:
         )
         return out_tensor
 
+    def _gather_scatter_eager_step(
+        self,
+        collective: str,
+        output_tensor: torch.Tensor,
+        input_tensor: torch.Tensor,
+        *sizes: list[int],
+        op: ReduceOp = ReduceOp.SUM,
+        stream: torch.Stream | None = None,
+    ) -> bool:
+        """Like `_all_reduce_eager_step`, for the collectives that write into
+        a given tensor. False outside a capture that asks for it."""
+        capture = getattr(eager_collectives_capture, "active", None)
+        if capture is None or not capture._capturing:
+            return False
+        from vllm.compilation.breakable_cudagraph import EagerStep
+        from vllm.utils.torch_utils import weak_ref_tensor
+
+        if op != ReduceOp.SUM or stream is not None:
+            raise RuntimeError(
+                f"An NCCL {collective} with a non-default op or stream cannot run "
+                "as an eager step of a breakable CUDA graph capture."
+            )
+        capture.add_eager(
+            EagerStep(
+                pynccl_gather_scatter_into,
+                (
+                    collective,
+                    weak_ref_tensor(output_tensor),
+                    weak_ref_tensor(input_tensor),
+                    _group_name(self),
+                    *sizes,
+                ),
+                {},
+            )
+        )
+        return True
+
     def all_gather(
         self,
         output_tensor: torch.Tensor,
@@ -425,6 +479,10 @@ class PyNcclCommunicator:
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {input_tensor.device}"
         )
+        if self._gather_scatter_eager_step(
+            "all_gather", output_tensor, input_tensor, stream=stream
+        ):
+            return
         comm, nccl_stream = self._resolve_stream(stream)
         self.nccl.ncclAllGather(
             buffer_type(input_tensor.data_ptr()),
@@ -452,6 +510,10 @@ class PyNcclCommunicator:
             f"but the input tensor is on {input_tensor.device}"
         )
         assert output_tensor.shape[0] == sum(sizes)
+        if self._gather_scatter_eager_step(
+            "all_gatherv", output_tensor, input_tensor, sizes, stream=stream
+        ):
+            return
         comm, nccl_stream = self._resolve_stream(stream)
         split_offset = 0
         self.nccl.ncclGroupStart()
@@ -485,6 +547,10 @@ class PyNcclCommunicator:
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {input_tensor.device}"
         )
+        if self._gather_scatter_eager_step(
+            "reduce_scatter", output_tensor, input_tensor, op=op, stream=stream
+        ):
+            return
         comm, nccl_stream = self._resolve_stream(stream)
         self.nccl.ncclReduceScatter(
             buffer_type(input_tensor.data_ptr()),
@@ -513,6 +579,10 @@ class PyNcclCommunicator:
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {input_tensor.device}"
         )
+        if self._gather_scatter_eager_step(
+            "reduce_scatterv", output_tensor, input_tensor, sizes, op=op, stream=stream
+        ):
+            return
         comm, nccl_stream = self._resolve_stream(stream)
         split_offset = 0
         self.nccl.ncclGroupStart()

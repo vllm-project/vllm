@@ -1089,8 +1089,8 @@ def test_wrapper_hands_its_capture_to_the_persistence_backend():
     assert key == desc and kwargs["model"] is model and kwargs["input_addresses"] == []
 
 
-def test_nccl_all_reduce_is_an_eager_step_when_asked(monkeypatch):
-    """With eager collectives, a captured pynccl all-reduce becomes an eager
+def test_nccl_collectives_are_eager_steps_when_asked(monkeypatch):
+    """With eager collectives, a captured pynccl collective becomes an eager
     step naming its group (a restored graph cannot replay an NCCL kernel)."""
     from torch.distributed import ReduceOp
 
@@ -1122,3 +1122,19 @@ def test_nccl_all_reduce_is_an_eager_step_when_asked(monkeypatch):
     assert step.args[0] is x and step.args[1] is out and step.args[2] == "tp:0"
     with pytest.raises(RuntimeError, match="non-default op or stream"):
         comm.all_reduce(x, op=ReduceOp.MAX)
+
+    for name, sizes in (
+        ("all_gather", ()),
+        ("all_gatherv", ([1, 3],)),
+        ("reduce_scatter", ()),
+        ("reduce_scatterv", ([1, 3],)),
+    ):
+        capture.eager.clear()
+        out = torch.empty(4)
+        getattr(comm, name)(out, x, *sizes)
+        (step,) = capture.eager
+        assert step.fn is pynccl.pynccl_gather_scatter_into
+        assert step.args[0] == name and step.args[1] is out and step.args[2] is x
+        assert step.args[3:] == ("tp:0", *sizes)
+    with pytest.raises(RuntimeError, match="non-default op or stream"):
+        comm.reduce_scatter(torch.empty(4), x, op=ReduceOp.MAX)
