@@ -7,25 +7,22 @@ n-gram embedding table can be kept in pinned host memory and looked up through
 Unified Virtual Addressing on any CUDA-alike platform.
 """
 
-import mmap
 import threading
-import weakref
 from abc import ABC, abstractmethod
 from typing import ClassVar
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import (
     get_dp_group,
     get_engram_dp_group,
     get_etp_group,
     get_tp_group,
 )
-from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.forward_context import DPMetadata, get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import (
@@ -53,6 +50,7 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import 
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     is_layer_skipped,
 )
+from vllm.model_executor.model_loader.weight_utils import drop_checkpoint_cache_for_thp
 from vllm.model_executor.parameter import (
     ModelWeightParameter,
     PerTensorScaleParameter,
@@ -61,6 +59,7 @@ from vllm.model_executor.utils import is_weights_pre_processed, set_weight_attrs
 from vllm.models.deepseek_v41.common.engram import DPSharedEngramStorage
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.host_memory import allocate_registered_host_memory, finalize_huge_pages
 from vllm.utils.platform_utils import is_uva_available
 
 from .ple import PLEVocabParallelEmbedding
@@ -704,61 +703,34 @@ def _lookup_ple_embedding_from_pinned_kernel(
     )
 
 
-def _unregister_host_table(
-    cudart: CudaRTLibrary, mapping: mmap.mmap, pointer: int
-) -> None:
-    # Holds the mapping until CUDA has released the registration.
-    if cudart.cudaHostUnregister(pointer) != 0:
-        cudart.cudaGetLastError()
-        logger.warning("cudaHostUnregister of the PLE table failed")
-
-
 def _registered_host_table(
-    num_embeddings: int, embedding_dim: int, dtype: torch.dtype
+    num_embeddings: int,
+    embedding_dim: int,
+    dtype: torch.dtype,
+    *,
+    huge_pages: bool = False,
 ) -> torch.Tensor | None:
     """Exact-size registered host table, or None to fall back to pin_memory=True.
 
     The mapping is unregistered once the table and every view of it, including
     the UVA view, are gone.
     """
-    num_bytes = num_embeddings * embedding_dim * dtype.itemsize
-    if num_bytes == 0 or not current_platform.is_cuda_alike():
+    if not current_platform.is_cuda_alike():
         return None
-    try:
-        cudart = CudaRTLibrary()
-        mapping = mmap.mmap(-1, num_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
-        # A fork must not copy-on-write the pinned pages into the child.
-        mapping.madvise(mmap.MADV_DONTFORK)
-    except (AssertionError, AttributeError, OSError) as exc:
-        logger.warning_once("PLE table mapping failed (%s); using pin_memory.", exc)
-        return None
-    owner = np.frombuffer(mapping, dtype=np.uint8)
-    pointer = owner.ctypes.data
-    # Register, drain and unregister through one runtime handle.
-    if (result := cudart.cudaHostRegister(pointer, num_bytes)) != 0:
-        cudart.cudaGetLastError()
-        logger.warning_once(
-            "cudaHostRegister of the PLE table failed (error %d); using pin_memory.",
-            result,
-        )
-        return None
-    # Tensor views retain owner; its finalizer retains mapping until unregister.
-    finalizer = weakref.finalize(
-        owner, _unregister_host_table, cudart, mapping, pointer
+    buffer = allocate_registered_host_memory(
+        num_embeddings * embedding_dim * dtype.itemsize, huge_pages=huge_pages
     )
-    finalizer.atexit = False  # type: ignore[misc]
-    table = torch.from_numpy(owner)
-    # The UVA view would otherwise silently use a private pinned copy.
-    if not table.is_pinned():
-        logger.warning_once("CUDA did not pin the PLE table; using pin_memory.")
+    if buffer is None:
         return None
-    return table.view(dtype).view(num_embeddings, embedding_dim)
+    return buffer.view(dtype).view(num_embeddings, embedding_dim)
 
 
 class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
     """PLE table loaded into pinned CPU memory and looked up through UVA."""
 
     supports_prefetch: ClassVar[bool] = True
+    # Default off so the post-load hook is a no-op on partially built instances.
+    use_thp: bool = False
 
     def __init__(
         self,
@@ -776,6 +748,14 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
     ) -> None:
         if not is_uva_available():
             raise RuntimeError("Engram CPU offload requires UVA support")
+        # Read before super().__init__(), which runs create_weights.
+        config = get_current_vllm_config_or_none()
+        engram = config.engram_config if config is not None else None
+        self.use_thp = bool(engram is not None and engram.use_thp)
+        if self.use_thp and config is not None:
+            # Evict the checkpoint cache before the table prefaults so the
+            # construction-time faults can land on huge pages.
+            drop_checkpoint_cache_for_thp(config)
         super().__init__(
             num_embeddings,
             embedding_dim,
@@ -810,7 +790,12 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
             return torch.empty(
                 num_embeddings, embedding_dim, dtype=dtype, device="meta"
             )
-        table = _registered_host_table(num_embeddings, embedding_dim, dtype)
+        table = _registered_host_table(
+            num_embeddings,
+            embedding_dim,
+            dtype,
+            huge_pages=self.use_thp or current_platform.is_rocm(),
+        )
         if table is not None:
             return table
         return torch.empty(
@@ -820,6 +805,15 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
             device="cpu",
             pin_memory=True,
         )
+
+    def process_weights_after_loading(self) -> None:
+        """Report the host table's huge-page coverage after every load."""
+        if (
+            self.use_thp
+            and self.weight.device.type == "cpu"
+            and self.weight.is_pinned()
+        ):
+            finalize_huge_pages(self.weight)
 
     def _lookup(
         self,
