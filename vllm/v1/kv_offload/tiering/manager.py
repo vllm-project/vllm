@@ -964,12 +964,14 @@ class TieringOffloadingManager(OffloadingManager):
                     self._complete_promotion(job_metadata, completed_job)
                 else:
                     # primary→secondary transfer completed.
-                    # Decrement ref_cnt on primary chunks.
+                    # A quarantined store keeps its read pin so the source
+                    # chunk stays non-evictable. Other jobs drop the pin.
                     if completed_job.quarantine:
                         self.primary_tier.quarantine_read(transfer_job.keys)
-                    self.primary_tier.complete_read(
-                        transfer_job.keys, transfer_job.req_context
-                    )
+                    else:
+                        self.primary_tier.complete_read(
+                            transfer_job.keys, transfer_job.req_context
+                        )
                     if transfer_job.kind is JobKind.STORE:
                         self._update_backpressure(tier, job_metadata, completed_job)
             if self._deferred_releases:

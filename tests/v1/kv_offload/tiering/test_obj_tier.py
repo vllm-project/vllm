@@ -895,7 +895,7 @@ class TestMockObjTierFailures:
         )
         return manager, obj_tier, agent
 
-    def test_submission_exception_releases_primary_pin(self, tiering_manager):
+    def test_submission_exception_keeps_primary_pin(self, tiering_manager):
         manager, obj_tier, agent = tiering_manager
         keys = [key(1)]
         schedule_context = ScheduleEndContext(
@@ -917,14 +917,14 @@ class TestMockObjTierFailures:
 
         manager.on_schedule_end(schedule_context)
 
-        assert block.ref_cnt == 0
+        assert block.ref_cnt == 1
         assert manager._jobs == {}
         assert obj_tier._transfers == {}
         assert obj_tier._store_jobs == {}
         assert not manager.has_pending_work()
         # transfer() failed after a handle existed, so the source chunk
-        # stays out of the pool even though the job and pin are gone.
-        assert block.chunk_id in manager.primary_tier._read_quarantine_slots
+        # keeps its read pin and stays out of the pool.
+        assert block.chunk_id in manager.primary_tier._quarantined_chunk_ids
 
         manager.reset_cache()
         assert block.chunk_id in manager.primary_tier._quarantined_chunk_ids
@@ -934,6 +934,77 @@ class TestMockObjTierFailures:
         assert replacement is not None
         assert block.chunk_id not in manager.primary_tier._free_list
         assert manager.primary_tier._policy.get(key(2)).chunk_id != block.chunk_id
+
+    def test_failed_store_does_not_make_a_full_pool_evict_a_dead_slot(
+        self, tiering_manager
+    ):
+        """A failed store must not leave its chunk evictable.
+
+        Evicting a read-quarantined chunk frees no slot. Once the pool is
+        full, storing enough new keys to reclaim every evictable chunk then
+        trips the free-list assertion in `_allocate_chunks`.
+        """
+        manager, obj_tier, agent = tiering_manager
+        schedule_context = ScheduleEndContext(
+            new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
+        )
+        manager.on_new_request(_CTX)
+
+        def store_one(n: int, position: int) -> None:
+            keys = [key(n)]
+            assert manager.prepare_store(
+                keys, [position], _CTX, trigger=StoreTrigger.ON_COMPUTE
+            )
+            manager.on_schedule_end(schedule_context)
+            manager.complete_store(
+                keys, [position], _CTX, trigger=StoreTrigger.ON_COMPUTE
+            )
+            manager.on_schedule_end(schedule_context)
+
+        for n, position in ((1, 16), (2, 32), (3, 48)):
+            store_one(n, position)
+
+        filled = [key(4)]
+        assert manager.prepare_store(
+            filled, [64], _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
+        manager.on_schedule_end(schedule_context)
+        with patch.object(
+            agent, "transfer", side_effect=RuntimeError("transfer failed")
+        ):
+            manager.complete_store(filled, [64], _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        manager.on_schedule_end(schedule_context)
+
+        failed = manager.primary_tier._policy.get(filled[0])
+        assert failed is not None
+        # The store pin stays, so the chunk is not reclaimable.
+        assert failed.ref_cnt > 0
+        assert failed.chunk_id in manager.primary_tier._quarantined_chunk_ids
+        assert manager.primary_tier.lookup(filled, _CTX)[0] is LookupResult.HIT
+        available = manager.primary_tier.get_num_available_chunks()
+        assert available == 3
+
+        new_keys = [key(n) for n in range(5, 5 + available)]
+        positions = [16 * n for n in range(5, 5 + available)]
+        stored = manager.prepare_store(
+            new_keys, positions, _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert stored is not None and stored.keys_to_store == new_keys
+        for new_key in new_keys:
+            chunk = manager.primary_tier._policy.get(new_key)
+            assert chunk is not None
+            assert chunk.chunk_id != failed.chunk_id
+        assert failed.chunk_id not in manager.primary_tier._free_list
+        assert manager.primary_tier._policy.get(filled[0]) is failed
+
+        manager.reset_cache()
+        assert failed.chunk_id in manager.primary_tier._quarantined_chunk_ids
+        replacement = manager.primary_tier.prepare_store(
+            [key(8)], [128], _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert replacement is not None
+        assert manager.primary_tier._policy.get(key(8)).chunk_id != failed.chunk_id
+        assert failed.chunk_id not in manager.primary_tier._free_list
 
     def test_failed_promotion_quarantines_primary_chunks(self, tiering_manager):
         manager, obj_tier, agent = tiering_manager
@@ -974,7 +1045,7 @@ class TestMockObjTierFailures:
         assert replacement is not None
         assert manager.primary_tier._policy.get(key(2)).chunk_id != chunk_id
 
-    def test_xfer_cleanup_retry_finalizes_parent_job_and_primary_pin(
+    def test_xfer_cleanup_retry_finalizes_parent_job_and_keeps_primary_pin(
         self, monkeypatch, tiering_manager
     ):
         manager, obj_tier, agent = tiering_manager
@@ -1008,10 +1079,10 @@ class TestMockObjTierFailures:
         manager.on_schedule_end(schedule_context)
 
         assert manager._jobs == {}
-        assert block.ref_cnt == 0
+        assert block.ref_cnt == 1
         assert obj_tier._transfers == {}
         assert len(obj_tier._retained_transfers) == 1
-        assert block.chunk_id in primary_tier._read_quarantine_slots
+        assert block.chunk_id in primary_tier._quarantined_chunk_ids
         assert not manager.has_pending_work()
         assert agent.check_xfer_state.call_count == 1
         assert release_xfer.call_count == 0

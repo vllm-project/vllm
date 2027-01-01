@@ -346,8 +346,8 @@ def test_reset_cache_keeps_quarantined_chunks_out_of_the_pool():
 def test_quarantine_read_keeps_a_ready_chunk_out_of_the_pool():
     """A ready chunk a failed reader may still touch stays allocated.
 
-    The key remains readable until reset or eviction. Its slot must not
-    return to the free pool, including across reset_cache().
+    The caller keeps the read pin, so the chunk is not evictable. Its slot
+    must not return to the free pool, including across reset_cache().
     """
     manager = make_cpu_manager(num_chunks=2)
     trigger = StoreTrigger.ON_COMPUTE
@@ -357,9 +357,15 @@ def test_quarantine_read_keeps_a_ready_chunk_out_of_the_pool():
     chunk_id = manager._policy.get(keys[0]).chunk_id
     manager.prepare_load(keys, [16], _EMPTY_REQ_CTX)
     manager.quarantine_read(keys)
-    manager.complete_load(keys, _EMPTY_REQ_CTX)
 
+    chunk = manager._policy.get(keys[0])
+    assert chunk is not None and chunk.ref_cnt == 1
+    assert manager.is_evictable(keys[0]) is False
+    assert chunk_id in manager._quarantined_chunk_ids
     assert manager.lookup(keys, _EMPTY_REQ_CTX)[0] is LookupResult.HIT
+    stats = manager.get_stats()
+    assert stats is not None
+    assert flatten_stats(stats)[CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC] == 0.5
     manager.reset_cache()
 
     replacement = manager.prepare_store(
