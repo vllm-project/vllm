@@ -452,6 +452,17 @@ class Scheduler(SchedulerInterface):
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl
         )
+        self.scheduler_reserve_full_lifecycle = (
+            self.scheduler_config.scheduler_reserve_full_lifecycle
+        )
+        if self.scheduler_reserve_full_lifecycle:
+            logger.info_once(
+                "Lifecycle KV admission is enabled. A waiting request is "
+                "admitted only when its prompt + max_tokens, plus the "
+                "unallocated peak of requests already in the pool, fits in "
+                "the free KV blocks. Generous max_tokens reserves idle "
+                "capacity."
+            )
         # Cache-aware admission needs a prefix cache to consult, and reorders by
         # position, which only a FCFS queue has.
         self.cache_aware_window = (
@@ -540,6 +551,18 @@ class Scheduler(SchedulerInterface):
         self._inflight_prefills: set[Request] = set()
         self._parked_reservations: dict[Request, int] = {}
         self._parked_reserved_blocks = 0
+        # Peak (prompt + max_tokens) reservations for parked loads. Separate
+        # from `_parked_reserved_blocks`, which tracks the current sequence.
+        self._parked_lifecycle_reservations: dict[Request, int] = {}
+        self._parked_lifecycle_blocks = 0
+        # Running and unparked in-flight peaks, cached for the waiting loop so
+        # each admission does not rescan `self.running`.
+        self._lifecycle_pool_reservations: dict[Request, int] = {}
+        self._lifecycle_pool_blocks = 0
+        self._lifecycle_pool_ready = False
+        # block_id -> requests holding it, built on the first recyclable hit
+        # in a waiting loop so later hits do not rescan `self.running`.
+        self._lifecycle_block_owners: dict[int, list[Request]] | None = None
 
         # Requests with an async KV load, by stage (KV_FETCH_STAGES).
         # None when not tracked (no KV connector, or no stats or load cap).
@@ -803,6 +826,13 @@ class Scheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        self._lifecycle_pool_ready = False
+        if self.scheduler_reserve_full_lifecycle:
+            # Finished requests can linger here when the last step admitted
+            # nothing. Drop them before the next lookup rebuilds the cache.
+            self._lifecycle_pool_reservations.clear()
+            self._lifecycle_pool_blocks = 0
+            self._lifecycle_block_owners = None
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -1652,9 +1682,10 @@ class Scheduler(SchedulerInterface):
 
                 # Sharing blocks another request would recycle raises its
                 # remaining blocks.
-                num_recyclable_hit_blocks = (
-                    self.kv_cache_manager.num_recyclable_hit_blocks(new_computed_blocks)
+                recyclable_hit_blocks = self.kv_cache_manager.recyclable_hit_blocks(
+                    new_computed_blocks
                 )
+                num_recyclable_hit_blocks = len(recyclable_hit_blocks)
                 reserved_blocks = 0
                 if load_kv_async:
                     # An async load can't be preempted, so its full sequence
@@ -1663,6 +1694,31 @@ class Scheduler(SchedulerInterface):
                         self._inflight_prefill_reserved_blocks()
                         + num_recyclable_hit_blocks
                     )
+
+                lifecycle_main_tokens = None
+                lifecycle_slot_tokens = None
+                lifecycle_reserved_blocks = 0
+                lifecycle_encoder_tokens = 0
+                if self.scheduler_reserve_full_lifecycle:
+                    # Same spec headroom and max_model_len cap as
+                    # `_request_remaining_blocks`.
+                    lifecycle_main_tokens = self._lifecycle_main_tokens(request)
+                    lifecycle_slot_tokens = min(
+                        lifecycle_main_tokens + self._decode_step_tokens,
+                        self.max_model_len,
+                    )
+                    lifecycle_reserved_blocks = self._lifecycle_reserved_blocks(
+                        excluding=request
+                    )
+                    if recyclable_hit_blocks:
+                        # Adopting the hit raises the holders' remaining blocks
+                        # before this request is allocated.
+                        lifecycle_reserved_blocks += (
+                            self._lifecycle_recyclable_share_blocks(
+                                recyclable_hit_blocks, excluding=request
+                            )
+                        )
+                    lifecycle_encoder_tokens = self._lifecycle_encoder_tokens(request)
 
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
@@ -1688,6 +1744,10 @@ class Scheduler(SchedulerInterface):
                     reserved_blocks=reserved_blocks,
                     has_scheduled_reqs=bool(self.running),
                     num_decode_step_tokens=self._decode_step_tokens,
+                    lifecycle_main_tokens=lifecycle_main_tokens,
+                    lifecycle_slot_tokens=lifecycle_slot_tokens,
+                    lifecycle_reserved_blocks=lifecycle_reserved_blocks,
+                    lifecycle_encoder_tokens=lifecycle_encoder_tokens,
                 )
 
                 if new_blocks is None:
@@ -1703,6 +1763,18 @@ class Scheduler(SchedulerInterface):
                 if num_recyclable_hit_blocks:
                     for parked in self._parked_reservations:
                         self._reserve_parked(parked)
+                    # Sharing a recyclable hit can raise another request's
+                    # capped remaining-block estimate. Refresh only those
+                    # holders so the cached sum stays exact.
+                    if self.scheduler_reserve_full_lifecycle:
+                        self._refresh_lifecycle_share_owners(
+                            recyclable_hit_blocks, excluding=request
+                        )
+                if (
+                    self.scheduler_reserve_full_lifecycle
+                    and self._lifecycle_block_owners is not None
+                ):
+                    self._index_lifecycle_request_blocks(request)
 
                 # KVTransfer: the connector uses this info to determine
                 # if a load is needed. Note that
@@ -4123,11 +4195,183 @@ class Scheduler(SchedulerInterface):
             self.kv_checksum.request_finished(request, kv_xfer_params)
         return delay_free or partial_tail_delay, kv_xfer_params
 
-    def _request_remaining_blocks(self, request: Request) -> int:
-        """Blocks `request` still needs to hold its full sequence and be promoted."""
+    def _request_remaining_blocks(
+        self,
+        request: Request,
+        full_num_tokens: int | None = None,
+        num_encoder_tokens: int = 0,
+    ) -> int:
+        """Blocks `request` still needs to hold `full_num_tokens` and be promoted.
+
+        `full_num_tokens` defaults to the tokens the request currently has
+        (the prompt, until decode appends output). Callers that reserve a
+        lifecycle peak pass prompt + max_tokens instead.
+        """
         return self.kv_cache_manager.get_request_remaining_blocks(
-            request, num_extra_tokens=self._decode_step_tokens
+            request,
+            num_extra_tokens=self._decode_step_tokens,
+            full_num_tokens=full_num_tokens,
+            num_encoder_tokens=num_encoder_tokens,
         )
+
+    def _lifecycle_main_tokens(self, request: Request) -> int:
+        """Sampling cap for `request`: prompt + max_tokens, at least the tokens
+        it already holds, and never past max_model_len."""
+        return min(
+            max(request.num_prompt_tokens + request.max_tokens, request.num_tokens),
+            self.max_model_len,
+        )
+
+    def _lifecycle_encoder_tokens(self, request: Request) -> int:
+        if not (self.is_encoder_decoder and request.has_encoder_inputs):
+            return 0
+        return sum(
+            request.get_num_encoder_embeds(i) for i in range(request.num_encoder_inputs)
+        )
+
+    def _lifecycle_request_blocks(self, request: Request) -> int:
+        return self._request_remaining_blocks(
+            request,
+            full_num_tokens=self._lifecycle_main_tokens(request),
+            num_encoder_tokens=self._lifecycle_encoder_tokens(request),
+        )
+
+    def _rebuild_lifecycle_pool(self) -> None:
+        reservations: dict[Request, int] = {}
+        seen: set[str] = set()
+        for request in self.running:
+            seen.add(request.request_id)
+            if request not in self._parked_reservations:
+                reservations[request] = self._lifecycle_request_blocks(request)
+        for request in self._inflight_prefills:
+            if request.request_id in seen or request in self._parked_reservations:
+                continue
+            reservations[request] = self._lifecycle_request_blocks(request)
+        self._lifecycle_pool_reservations = reservations
+        self._lifecycle_pool_blocks = sum(reservations.values())
+        self._lifecycle_pool_ready = True
+
+    def _sync_lifecycle_pool_request(self, request: Request) -> None:
+        if not self._lifecycle_pool_ready:
+            return
+        cached = self._lifecycle_pool_reservations.pop(request, 0)
+        self._lifecycle_pool_blocks -= cached
+        if request in self._parked_reservations:
+            return
+        if (
+            request.status != RequestStatus.RUNNING
+            and request not in self._inflight_prefills
+        ):
+            return
+        blocks = self._lifecycle_request_blocks(request)
+        self._lifecycle_pool_reservations[request] = blocks
+        self._lifecycle_pool_blocks += blocks
+
+    def _index_lifecycle_request_blocks(self, request: Request) -> None:
+        index = self._lifecycle_block_owners
+        if index is None:
+            return
+        for group in self.kv_cache_manager.coordinator.get_blocks(request.request_id):
+            for block in group:
+                if block.is_null:
+                    continue
+                owners = index.setdefault(block.block_id, [])
+                if request not in owners:
+                    owners.append(request)
+
+    def _rebuild_lifecycle_block_owners(self) -> None:
+        self._lifecycle_block_owners = {}
+        seen: set[str] = set()
+        for request in (
+            *self.running,
+            *self._inflight_prefills,
+            *self._parked_reservations,
+        ):
+            if request.request_id in seen:
+                continue
+            seen.add(request.request_id)
+            self._index_lifecycle_request_blocks(request)
+
+    def _lifecycle_share_owners(
+        self, hit_blocks: Sequence[KVCacheBlock]
+    ) -> list[Request]:
+        """Requests that currently hold any of `hit_blocks`."""
+        if self._lifecycle_block_owners is None:
+            self._rebuild_lifecycle_block_owners()
+        owners: list[Request] = []
+        seen: set[str] = set()
+        index = self._lifecycle_block_owners
+        assert index is not None
+        for block in hit_blocks:
+            for request in index.get(block.block_id, ()):
+                if request.request_id in seen:
+                    continue
+                seen.add(request.request_id)
+                owners.append(request)
+        return owners
+
+    def _lifecycle_recyclable_share_blocks(
+        self,
+        hit_blocks: Sequence[KVCacheBlock],
+        excluding: Request,
+    ) -> int:
+        """Extra blocks holders will need after `excluding` adopts `hit_blocks`.
+
+        Sharing a block the holder would recycle raises that holder's remaining
+        blocks, but not always by one: the uncapped peak can already bind.
+        """
+        owners = [
+            owner
+            for owner in self._lifecycle_share_owners(hit_blocks)
+            if owner is not excluding
+        ]
+        if not owners:
+            return 0
+        before = {owner: self._lifecycle_request_blocks(owner) for owner in owners}
+        for block in hit_blocks:
+            block.ref_cnt += 1
+        try:
+            return sum(
+                self._lifecycle_request_blocks(owner) - before[owner]
+                for owner in owners
+            )
+        finally:
+            for block in hit_blocks:
+                block.ref_cnt -= 1
+
+    def _refresh_lifecycle_share_owners(
+        self,
+        hit_blocks: Sequence[KVCacheBlock],
+        excluding: Request,
+    ) -> None:
+        if not self._lifecycle_pool_ready:
+            return
+        for owner in self._lifecycle_share_owners(hit_blocks):
+            if owner is not excluding:
+                self._sync_lifecycle_pool_request(owner)
+
+    def _lifecycle_reserved_blocks(self, excluding: Request | None = None) -> int:
+        """Blocks still required for other requests already in the pool to reach
+        prompt + max_tokens. Each request is counted once. Parked async loads
+        use the reservation cached when they were parked.
+
+        `excluding` is the request being admitted. A parked load is still in
+        the cache until allocation succeeds, and its own peak is computed
+        separately inside `allocate_slots`.
+        """
+        if not self._lifecycle_pool_ready:
+            self._rebuild_lifecycle_pool()
+        reserved = self._parked_lifecycle_blocks + self._lifecycle_pool_blocks
+        if excluding is not None:
+            reserved -= self._parked_lifecycle_reservations.get(excluding, 0)
+            reserved -= self._lifecycle_pool_reservations.get(excluding, 0)
+        return reserved
+
+    def _cache_parked_lifecycle(self, request: Request) -> None:
+        blocks = self._lifecycle_request_blocks(request)
+        cached = self._parked_lifecycle_reservations.get(request, 0)
+        self._parked_lifecycle_blocks += blocks - cached
+        self._parked_lifecycle_reservations[request] = blocks
 
     def _set_kv_fetch_stage(self, request: Request, stage: str | None) -> None:
         kv_fetch_stages = self._kv_fetch_stages
@@ -4151,14 +4395,24 @@ class Scheduler(SchedulerInterface):
         if self.kv_cache_config.hisparse_host_num_blocks is not None:
             # HiSparse's depends on free host blocks, so it is summed on demand.
             self._inflight_prefills.add(request)
+            if self.scheduler_reserve_full_lifecycle:
+                self._sync_lifecycle_pool_request(request)
             return
         blocks = self._request_remaining_blocks(request)
         cached = self._parked_reservations.get(request, 0)
         self._parked_reserved_blocks += blocks - cached
         self._parked_reservations[request] = blocks
+        if self.scheduler_reserve_full_lifecycle:
+            self._cache_parked_lifecycle(request)
+            self._sync_lifecycle_pool_request(request)
 
     def _unreserve_parked(self, request: Request) -> None:
         self._parked_reserved_blocks -= self._parked_reservations.pop(request, 0)
+        self._parked_lifecycle_blocks -= self._parked_lifecycle_reservations.pop(
+            request, 0
+        )
+        if self.scheduler_reserve_full_lifecycle:
+            self._sync_lifecycle_pool_request(request)
 
     def _load_restores_replay_window(self, request: Request, end_token: int) -> bool:
         """Whether the KV connector's load for `request` restores every DSV41

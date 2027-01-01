@@ -319,16 +319,26 @@ class KVCacheManager:
         return self.coordinator.group_block_sizes
 
     def get_request_remaining_blocks(
-        self, request: Request, num_extra_tokens: int = 0
+        self,
+        request: Request,
+        num_extra_tokens: int = 0,
+        full_num_tokens: int | None = None,
+        num_encoder_tokens: int = 0,
     ) -> int:
-        """Return blocks `request` still needs to hold its full sequence plus
-        `num_extra_tokens`, within max_model_len."""
-        full_num_tokens = min(request.num_tokens, self.max_model_len)
+        """Return blocks `request` still needs to hold `full_num_tokens` plus
+        `num_extra_tokens`, within max_model_len.
+
+        `full_num_tokens` defaults to the tokens the request currently has.
+        Callers that reserve a lifecycle peak pass prompt + max_tokens.
+        """
+        if full_num_tokens is None:
+            full_num_tokens = request.num_tokens
+        full_num_tokens = min(full_num_tokens, self.max_model_len)
         return self.coordinator.get_num_blocks_to_allocate(
             request_id=request.request_id,
             num_tokens=min(full_num_tokens + num_extra_tokens, self.max_model_len),
             new_computed_blocks=self.empty_kv_cache_blocks.blocks,
-            num_encoder_tokens=0,
+            num_encoder_tokens=num_encoder_tokens,
             total_computed_tokens=request.num_computed_tokens,
             num_local_computed_tokens=request.num_computed_tokens,
             num_tokens_main_model=full_num_tokens,
@@ -337,10 +347,16 @@ class KVCacheManager:
             num_prompt_tokens=request.num_prompt_tokens,
         )
 
+    def recyclable_hit_blocks(
+        self, new_computed_blocks: KVCacheBlocks
+    ) -> list[KVCacheBlock]:
+        """Hit blocks other requests hold alone and will recycle."""
+        return self.coordinator.recyclable_hit_blocks(new_computed_blocks.blocks)
+
     def num_recyclable_hit_blocks(self, new_computed_blocks: KVCacheBlocks) -> int:
         """Hit blocks other requests will recycle; adopting the hit raises
         their remaining blocks by as many."""
-        return self.coordinator.num_recyclable_hit_blocks(new_computed_blocks.blocks)
+        return len(self.recyclable_hit_blocks(new_computed_blocks))
 
     def get_cached_block_id(self, block_hash: BlockHash, group_id: int) -> int | None:
         """Return a cached block ID for `(block_hash, group_id)`, or None."""
@@ -609,6 +625,10 @@ class KVCacheManager:
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
         num_decode_step_tokens: int = 0,
+        lifecycle_main_tokens: int | None = None,
+        lifecycle_slot_tokens: int | None = None,
+        lifecycle_reserved_blocks: int = 0,
+        lifecycle_encoder_tokens: int = 0,
     ) -> KVCacheBlocks | None:
         """Add slots for a request with new tokens to append.
 
@@ -640,6 +660,15 @@ class KVCacheManager:
                 full-sequence check must fit within (free blocks - reserved_blocks).
             has_scheduled_reqs: Whether any requests are already scheduled to run
                 this step, controls whether watermark is applied.
+            lifecycle_main_tokens: When set, also require the request's sampling
+                cap (prompt + max_tokens) to fit. Unlike `full_sequence_must_fit`,
+                this is compared against free blocks minus `lifecycle_reserved_blocks`.
+            lifecycle_slot_tokens: Token count used for that peak block estimate,
+                including speculative headroom. Required when
+                `lifecycle_main_tokens` is set.
+            lifecycle_reserved_blocks: Blocks still promised to requests already
+                in the pool, so this admission cannot spend them.
+            lifecycle_encoder_tokens: Cross-attention tokens included in the peak.
             skip_zeroing_group_ids: Groups whose external-token blocks will be
                 written by an async load and must not be zeroed concurrently.
             num_decode_step_tokens: Slots the first decode step adds past the
@@ -781,6 +810,28 @@ class KVCacheManager:
                 self.block_pool.get_num_free_blocks() - reserved_blocks
             )
             if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
+                return None
+
+        if lifecycle_main_tokens is not None:
+            # Free blocks do not yet reflect growth already promised to
+            # running and parked requests. Reject before touching the pool.
+            assert lifecycle_slot_tokens is not None
+            life_blocks = self.coordinator.get_num_blocks_to_allocate(
+                request_id=request.request_id,
+                num_tokens=lifecycle_slot_tokens,
+                new_computed_blocks=new_computed_block_list,
+                num_encoder_tokens=lifecycle_encoder_tokens,
+                total_computed_tokens=total_computed_tokens,
+                num_local_computed_tokens=num_local_computed_tokens,
+                num_tokens_main_model=min(lifecycle_main_tokens, self.max_model_len),
+                apply_admission_cap=True,
+                prefill_end=prefill_end,
+                num_prompt_tokens=request.num_prompt_tokens,
+            )
+            if (
+                life_blocks + watermark_blocks + lifecycle_reserved_blocks
+                > self.block_pool.get_num_free_blocks()
+            ):
                 return None
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens

@@ -395,14 +395,26 @@ class SingleTypeKVCacheManager(ABC):
             num_new_blocks += 1
         return num_new_blocks + num_evictable_blocks
 
+    def recyclable_hit_blocks(
+        self, new_computed_blocks: Sequence[KVCacheBlock]
+    ) -> list[KVCacheBlock]:
+        """Hit blocks another request holds alone and will recycle."""
+        if self.max_admission_blocks_per_request is None:
+            return []
+        blocks: list[KVCacheBlock] = []
+        for block in reversed(new_computed_blocks):
+            if block.is_null:
+                break
+            if block.ref_cnt == 1:
+                blocks.append(block)
+        return blocks
+
     def num_recyclable_hit_blocks(
         self, new_computed_blocks: Sequence[KVCacheBlock]
     ) -> int:
         """Hit blocks another request will recycle. Sharing them raises its
         capped estimate by as many."""
-        if self.max_admission_blocks_per_request is None:
-            return 0
-        return self._num_recyclable_blocks(new_computed_blocks)
+        return len(self.recyclable_hit_blocks(new_computed_blocks))
 
     @staticmethod
     def _num_recyclable_blocks(blocks: Sequence[KVCacheBlock]) -> int:
