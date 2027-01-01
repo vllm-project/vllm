@@ -1297,3 +1297,65 @@ def test_get_batch_defaults_gb10_stays_on_small_tier(
     tokens, seqs = EngineArgs.get_batch_defaults(1)
     assert tokens[UsageContext.OPENAI_API_SERVER] == expected_api_tokens
     assert seqs[UsageContext.OPENAI_API_SERVER] == expected_api_seqs
+
+
+@pytest.mark.parametrize(
+    ("extra_config", "expected_tensorizer_config"),
+    [
+        ("{}", {"tensorizer_dir": "dummy/model"}),
+        ("", {"tensorizer_dir": "dummy/model"}),
+        ("   ", {"tensorizer_dir": "dummy/model"}),
+        ({}, {"tensorizer_dir": "dummy/model"}),
+        (
+            '{"tensorizer_uri": "s3://bucket/model.tensors", "num_readers": 4}',
+            {
+                "tensorizer_dir": "dummy/model",
+                "tensorizer_uri": "s3://bucket/model.tensors",
+                "num_readers": 4,
+            },
+        ),
+        (
+            {"tensorizer_uri": "s3://bucket/model.tensors", "num_readers": 4},
+            {
+                "tensorizer_dir": "dummy/model",
+                "tensorizer_uri": "s3://bucket/model.tensors",
+                "num_readers": 4,
+            },
+        ),
+    ],
+)
+def test_create_load_config_tensorizer_extra_config(
+    extra_config, expected_tensorizer_config
+):
+    cfg = dict(extra_config) if isinstance(extra_config, dict) else extra_config
+    engine_args = EngineArgs(
+        model="dummy/model", load_format="tensorizer", model_loader_extra_config=cfg
+    )
+    load_config = engine_args.create_load_config()
+    assert load_config.load_format == "tensorizer"
+    assert (
+        load_config.model_loader_extra_config["tensorizer_config"]
+        == expected_tensorizer_config
+    )
+
+
+@pytest.mark.parametrize(
+    ("extra_config", "match"),
+    [
+        ("{bad json", "Invalid JSON for model_loader_extra_config"),
+        ("[1, 2]", "model_loader_extra_config must be a JSON object"),
+        ("123", "model_loader_extra_config must be a JSON object"),
+        ('"hello"', "model_loader_extra_config must be a JSON object"),
+        ("null", "model_loader_extra_config must be a JSON object"),
+        (["not-a-dict"], "model_loader_extra_config must be a dict"),
+    ],
+)
+def test_create_load_config_tensorizer_invalid_extra_config(extra_config, match):
+    engine_args = EngineArgs(
+        model="dummy/model",
+        load_format="tensorizer",
+        model_loader_extra_config=extra_config,
+    )
+    with pytest.raises(ValueError, match=match):
+        engine_args.create_load_config()
+    assert engine_args.model_loader_extra_config == extra_config
