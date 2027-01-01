@@ -15,8 +15,8 @@ integration:
   grouped GEMM over `cu_seqlens` segments.
 - Rows `[E, E+B)` of the weight/segment space are dynamic redundant-expert
   prefetch slots. `plan.experts_to_copy` names the source expert of each
-  slot and `Buffer.prefetch_weight` must run between dispatch and expert
-  compute.
+  slot and `Buffer.prefetch_weight` must finish before expert compute.
+  A backend with a public planning callback can overlap it with dispatch.
 
 PoC limitations:
 - BF16 / unquantized only, eager only.
@@ -29,6 +29,8 @@ PoC limitations:
   `TopKWeightAndReduceNoOP`.
 """
 
+import inspect
+from functools import cache
 from typing import Any, NamedTuple
 
 import torch
@@ -40,6 +42,7 @@ from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
+from vllm.v1.worker.ubatching import dbo_enabled
 
 MOONEP_DEFAULT_NUM_PREFETCH_SLOTS = 4
 MOONEP_DEFAULT_TOKEN_PADDING = 128
@@ -203,6 +206,26 @@ class MoonEPBufferPool:
         self._buffers.clear()
 
 
+@cache
+def _supports_prefetch_overlap(buffer_type: type) -> bool:
+    # An opaque **kwargs wrapper alone does not promise a planning boundary.
+    for method, keyword in (
+        ("dispatch", "after_planning_hook"),
+        ("prefetch_weight", "async_finish"),
+    ):
+        try:
+            signature = inspect.signature(getattr(buffer_type, method))
+        except (AttributeError, TypeError, ValueError):
+            return False
+        param = signature.parameters.get(keyword)
+        if param is None or param.kind not in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return False
+    return True
+
+
 class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
     """Prepare/Finalize using MoonEP balanced dispatch/combine.
 
@@ -362,9 +385,9 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             dp_meta = None
         if dp_meta is not None:
             num_tokens = int(dp_meta.num_tokens_across_dp_cpu.max())
-        capacity, self._buffer = self.buffer_pool.get(num_tokens)
+        capacity, buffer = self.buffer_pool.get(num_tokens)
 
-        a1, topk_ids, topk_weights, self._num_tokens = self._pad_to_capacity(
+        a1, topk_ids, topk_weights, local_tokens = self._pad_to_capacity(
             a1, topk_ids, topk_weights, capacity
         )
         tokens_per_expert = torch.bincount(
@@ -372,32 +395,55 @@ class MoonEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             minlength=num_experts,
         ).to(dtype=torch.int32)
 
-        hidden_nvsh, route_weights_nvs, cu_seqlens, plan = self._buffer.dispatch(
-            a1,
-            topk_weights,
-            topk_ids,
-            tokens_per_expert,
-        )
+        layout = self._resolve_weight_layout()
+        weights = {
+            "full_gate_weight": layout.full_gate_weight,
+            "full_up_weight": layout.full_up_weight,
+            "full_down_weight": layout.full_down_weight,
+        }
+        prefetch_plan: Any = None
+        ready: torch.cuda.Event | None = None
+
+        def after_planning(plan: Any) -> None:
+            # The SDK calls this on the dispatch stream immediately after
+            # planning, before token transfer. Its async prefetch records
+            # that dependency and returns a communication-stream event.
+            nonlocal ready, prefetch_plan
+            if plan is None or prefetch_plan is not None:
+                raise RuntimeError("Invalid or repeated MoonEP planning callback")
+            prefetch_plan = plan
+            ready = buffer.prefetch_weight(plan=plan, async_finish=True, **weights)
+            if ready is None:
+                raise RuntimeError("MoonEP async prefetch returned no event")
+
+        options = {}
+        if _supports_prefetch_overlap(type(buffer)) and not dbo_enabled():
+            options["after_planning_hook"] = after_planning
+        try:
+            hidden_nvsh, route_weights_nvs, cu_seqlens, plan = buffer.dispatch(
+                a1, topk_weights, topk_ids, tokens_per_expert, **options
+            )
+            if prefetch_plan is None:
+                # Older SDKs, DBO, or a backend that skipped the callback.
+                buffer.prefetch_weight(plan=plan, **weights)
+            elif prefetch_plan is not plan:
+                raise RuntimeError("MoonEP prefetched a different dispatch plan")
+
+            # Enqueue per-row metadata on the dispatch stream before joining.
+            counts = torch.diff(cu_seqlens, prepend=cu_seqlens.new_zeros(1))
+            expert_tokens_meta = mk.ExpertTokensMetadata(
+                expert_num_tokens=counts, expert_num_tokens_cpu=None
+            )
+        finally:
+            # Also order subsequent work after a failed dispatch. Never
+            # retry a partially submitted prefetch on the main stream.
+            if ready is not None:
+                torch.cuda.current_stream().wait_event(ready)
+
+        self._buffer = buffer
+        self._num_tokens = local_tokens
         self._plan = plan
         self._cu_seqlens = cu_seqlens
-
-        weight_layout = self._resolve_weight_layout()
-        self._buffer.prefetch_weight(
-            plan=plan,
-            full_gate_weight=weight_layout.full_gate_weight,
-            full_up_weight=weight_layout.full_up_weight,
-            full_down_weight=weight_layout.full_down_weight,
-        )
-
-        # Segment sizes per [E+B] weight row. NOTE: this is per *row*, not
-        # per local expert, and NvS rows are expert-grouped rather than
-        # token-major — only MoonEP-aware expert implementations can consume
-        # this activation layout.
-        expert_num_tokens = torch.diff(cu_seqlens, prepend=cu_seqlens.new_zeros(1))
-        expert_tokens_meta = mk.ExpertTokensMetadata(
-            expert_num_tokens=expert_num_tokens,
-            expert_num_tokens_cpu=None,
-        )
 
         # MoonEP has no post-dispatch per-token topk ids/weights; route
         # weights come back in NvS order.
