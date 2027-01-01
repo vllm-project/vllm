@@ -454,7 +454,7 @@ class AutoAWQMarlinLinearMethod(LinearMethodBase):
         kernel_type = choose_mp_linear_kernel(mp_linear_kernel_config)
 
         if kernel_type.__name__ not in self._kernel_backends_being_used:
-            logger.info("Using %s for AutoAWQMarlinLinearMethod", kernel_type.__name__)
+            logger.debug("Using %s for AutoAWQMarlinLinearMethod", kernel_type.__name__)
             self._kernel_backends_being_used.add(kernel_type.__name__)
 
         # Weights are loaded in AWQ checkpoint format (packed along output dim).
@@ -712,6 +712,7 @@ class AutoAWQMoEMethod(FusedMoEMethodBase):
             backend=self.wna16_moe_backend,
             routing_tables=layer._expert_routing_tables(),
         )
+        self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
     def get_fused_moe_quant_config(self, layer: RoutedExperts) -> FusedMoEQuantConfig:
         if self.wna16_moe_backend == WNA16MoEBackend.HUMMING:

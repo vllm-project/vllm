@@ -10,12 +10,14 @@ from pydantic import ConfigDict, Field, model_validator
 from vllm import envs
 from vllm.config.kernel import MEGA_MOE_BACKENDS, KernelConfig
 from vllm.config.utils import CompileFactors, config, get_compile_factors
+from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
     from vllm.config.cache import CacheConfig
+    from vllm.sampling_params import SamplingParams
 else:
     ModelConfig = Any
     CacheConfig = Any
@@ -32,8 +34,21 @@ class LoRAConfig:
 
     max_lora_rank: MaxLoRARanks = 16
     """Max LoRA rank."""
+    max_expert_lora_rank: int | None = Field(default=None, ge=1)
+    """Max LoRA slot rank for routed MoE experts. Defaults to `max_lora_rank`.
+    Must be at most `max_lora_rank`. Dense and attention layers use
+    `max_lora_rank`."""
     max_loras: int = Field(default=1, ge=1)
     """Max number of LoRAs in a single batch."""
+    split_k_reduction: Literal["atomic", "kernel"] = "atomic"
+    """Triton LoRA linear shrink split-K reduction. `atomic` (default):
+    accumulate partial results using atomic adds in one kernel.
+    `kernel` sums FP32 partials in a separate fixed-order kernel.
+    Does not enable model-wide batch invariance or affect fused MoE LoRA.
+    A matching `VLLM_TUNED_CONFIG_FOLDER` shrink config takes precedence, followed
+    by `VLLM_BATCH_INVARIANT=1` (which selects `kernel`), then this option.
+    See https://github.com/vllm-project/vllm/issues/70061.
+    """
     fully_sharded_loras: bool = False
     """By default, only half of the LoRA computation is sharded with tensor
     parallelism. Enabling this will use the fully sharded layers. At high
@@ -46,8 +61,11 @@ class LoRAConfig:
     """Data type for LoRA. If auto, will default to base model dtype."""
     target_modules: list[str] | None = None
     """Restrict LoRA to specific module suffixes (e.g., ["o_proj", "qkv_proj"]).
-    If None, all supported LoRA modules are used. This allows deployment-time
-    control over which modules have LoRA applied, useful for performance tuning."""
+    An explicit list takes precedence over `enable_lora_embedding_modules`."""
+    enable_embedding_modules: bool = False
+    """Enable LoRA on input embeddings and `lm_head` alongside the default
+    LoRA modules. Both are skipped by default. Ignored when
+    `lora_target_modules` is specified."""
     default_mm_loras: dict[str, str] | None = None
     """Dictionary mapping specific modalities to LoRA model paths; this field
     is only applicable to multimodal models and should be leveraged when a
@@ -87,6 +105,20 @@ class LoRAConfig:
     """Maximum output size for LoRA classification heads. Defaults to the
     base classification head size."""
 
+    def validate_prompt_logprobs(self, params: "SamplingParams") -> None:
+        if params.prompt_logprobs is None and params.prompt_logprob_token_ids is None:
+            return
+        lm_head_enabled = (
+            any("lm_head" in name for name in self.target_modules)
+            if self.target_modules is not None
+            else self.enable_embedding_modules
+        )
+        if lm_head_enabled:
+            raise VLLMValidationError(
+                "prompt_logprobs and prompt_logprob_token_ids are unsupported "
+                "when lm_head LoRA is enabled for the deployment."
+            )
+
     def compile_factors(self) -> CompileFactors:
         """WARNING: Whenever a new field is added to this config, add it to
         `ignored_factors` if it does not affect the computation graph.
@@ -103,6 +135,8 @@ class LoRAConfig:
             "default_mm_loras",
             "specialize_active_lora",
         }
+        if self.max_expert_lora_rank in (None, self.max_lora_rank):
+            ignored_factors.add("max_expert_lora_rank")
         factors = get_compile_factors(self, ignored_factors)
         if self.target_modules is not None:
             # Order is not semantic
@@ -111,6 +145,14 @@ class LoRAConfig:
 
     @model_validator(mode="after")
     def _validate_lora_config(self) -> Self:
+        if (
+            self.max_expert_lora_rank is not None
+            and self.max_expert_lora_rank > self.max_lora_rank
+        ):
+            raise ValueError(
+                f"max_expert_lora_rank ({self.max_expert_lora_rank}) must be at most "
+                f"max_lora_rank ({self.max_lora_rank})."
+            )
         if self.max_cpu_loras is None:
             self.max_cpu_loras = self.max_loras
         elif self.max_cpu_loras < self.max_loras:
@@ -126,6 +168,14 @@ class LoRAConfig:
                 "VLLM_LORA_ENABLE_DUAL_STREAM, set VLLM_LORA_ENABLE_DUAL_STREAM=False"
             )
             envs.VLLM_LORA_ENABLE_DUAL_STREAM = False
+        if self.max_expert_lora_rank is not None:
+            logger.warning_once(
+                "max_expert_lora_rank=%d limits routed MoE expert slots. "
+                "Adapters with a higher expert rank will be rejected. "
+                "Dense and attention layers use max_lora_rank=%d.",
+                self.max_expert_lora_rank,
+                self.max_lora_rank,
+            )
         return self
 
     def verify_with_kernel_config(self, kernel_config: KernelConfig) -> None:
@@ -153,7 +203,10 @@ class LoRAConfig:
             self.lora_dtype = getattr(torch, self.lora_dtype)
 
         architectures = getattr(model_config, "architectures", None) or []
-        is_inkling = any("Inkling" in arch for arch in architectures)
+        # Inkling2 has no Lamport fused-collective path.
+        is_inkling = any(
+            "Inkling" in arch and "Inkling2" not in arch for arch in architectures
+        )
         if is_inkling and os.environ.get("INKLING_MULTIMEM_AR", "1") != "0":
             raise ValueError(
                 "Inkling LoRA requires INKLING_MULTIMEM_AR=0: the Lamport "

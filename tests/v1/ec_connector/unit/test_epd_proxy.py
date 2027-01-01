@@ -224,6 +224,63 @@ def test_extract_mm_items_finds_media_across_messages():
     assert extract_mm_items(req) == [IMAGE_ITEM, IMAGE_ITEM]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dynamic", [False, True])
+async def test_stream_disconnect_cancels_initial_encoder_request(monkeypatch, dynamic):
+    if dynamic:
+        app = build_app()
+        registry = app.state.proxy.registry
+        registry.register(InstanceRecord(ENCODE, "http://encoder"))
+        registry.register(InstanceRecord(PD, "http://decode"))
+    else:
+        app = proxy_module.app
+        monkeypatch.setattr(app.state, "e_urls", ["http://encoder"], raising=False)
+        monkeypatch.setattr(app.state, "p_urls", [], raising=False)
+        monkeypatch.setattr(app.state, "d_urls", ["http://decode"], raising=False)
+        monkeypatch.setattr(app.state, "d_ec_urls", [], raising=False)
+        monkeypatch.setattr(app.state, "ec_consumer_dp_size", 1, raising=False)
+        monkeypatch.setattr(
+            app.state, "enable_per_video_kwargs_slicing", False, raising=False
+        )
+
+    encoder_started = asyncio.Event()
+    encoder_cancelled = asyncio.Event()
+
+    async def encode(*args, **kwargs):
+        encoder_started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            encoder_cancelled.set()
+
+    monkeypatch.setattr(proxy_module, "encode_session", Mock(post=encode))
+    body = msgspec.json.encode(
+        {"stream": True, "messages": [{"role": "user", "content": [IMAGE_ITEM]}]}
+    )
+    received_body = False
+
+    async def receive():
+        nonlocal received_body
+        if not received_body:
+            received_body = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        await encoder_started.wait()
+        return {"type": "http.disconnect"}
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "method": "POST",
+        "path": "/v1/chat/completions",
+        "query_string": b"",
+        "headers": [],
+    }
+    sent = AsyncMock()
+    await asyncio.wait_for(app(scope, receive, sent), timeout=1)
+    assert encoder_cancelled.is_set()
+    assert sent.await_args_list[0].args[0]["status"] == 499
+
+
 @pytest.mark.parametrize("push", [False, True])
 def test_encoder_handles_and_json_metadata_survive_rewrite(proxy, push, monkeypatch):
     """Keep main's hash-keyed handles and per-item push IDs after the proxy move."""

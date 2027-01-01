@@ -38,9 +38,11 @@ from vllm.entrypoints.openai.responses.utils import (
     construct_input_messages,
     construct_tool_dicts,
     extract_tool_types,
+    has_tool_search_output,
 )
 from vllm.entrypoints.serve import create_error_response
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+from vllm.entrypoints.serve.tokenize.protocol import TokenizeChatRequest
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import (
@@ -64,6 +66,12 @@ from vllm.renderers.chat_utils import (
     ChatTemplateContentFormatOption,
     ConversationMessage,
     has_non_text_content,
+)
+from vllm.renderers.chat_utils.chat_template import has_request_chat_template
+from vllm.renderers.hf import (
+    HfRenderer,
+    resolve_chat_template,
+    resolve_chat_template_content_format,
 )
 from vllm.renderers.inputs.preprocess import (
     extract_prompt_components,
@@ -244,6 +252,7 @@ class OnlineRenderer:
         request: ChatCompletionRequest,
         *,
         skip_mm_cache: bool = False,
+        tok_params: TokenizeParams | None = None,
     ) -> tuple[list[ConversationMessage], list[EngineInput]] | ErrorResponse:
         """Core preprocessing logic for chat requests (no model/engine check).
 
@@ -324,13 +333,16 @@ class OnlineRenderer:
                 tool_dicts=tool_dicts,
                 parser=self.parser,
                 skip_mm_cache=skip_mm_cache,
+                tok_params=tok_params,
             )
         else:
             # For GPT-OSS.
             self.adjust_harmony_request(request)
             should_include_tools = tool_dicts is not None
             conversation, engine_inputs = self._make_request_with_harmony(
-                request, should_include_tools
+                request,
+                should_include_tools,
+                tok_params=tok_params,
             )
 
         observe_request_render_duration(
@@ -376,15 +388,27 @@ class OnlineRenderer:
             )
 
         tool_dicts = construct_tool_dicts(
-            request.tools,
+            request.template_tools(),
             request.tool_choice,
             exclude_tools_when_tool_choice_none=(
                 self.exclude_tools_when_tool_choice_none
             ),
         )
+        # Reference only functions the template is given (none when tools are
+        # excluded for tool_choice="none").
+        tool_reference_names = None
+        if (
+            tool_dicts
+            and has_tool_search_output(request.input)
+            and self._renders_tool_reference(tool_dicts)
+        ):
+            tool_reference_names = frozenset(
+                tool["function"]["name"] for tool in tool_dicts
+            )
         messages = construct_input_messages(
             request_instructions=request.instructions,
             request_input=request.input,
+            tool_reference_names=tool_reference_names,
             prev_msg=list(previous_messages) if previous_messages is not None else None,
             prev_response_output=(
                 list(previous_response_outputs)
@@ -404,6 +428,34 @@ class OnlineRenderer:
             skip_mm_cache=skip_mm_cache,
         )
         return self._responses_render_result(messages, engine_inputs)
+
+    def _renders_tool_reference(self, tool_dicts: list[dict[str, Any]]) -> bool:
+        """Whether the chat template renders `tool_reference` content parts.
+
+        Same check as for templates such as GLM-5.3's, which print each
+        referenced tool's definition from `tools`. The parts must also reach
+        the template: the "string" content format turns them into plain text.
+        Renderers that do not apply a Jinja chat template get schema lines.
+        """
+        renderer = self.renderer
+        if not isinstance(renderer, HfRenderer) or renderer.tokenizer is None:
+            return False
+        chat_template = resolve_chat_template(
+            renderer.tokenizer,
+            self.chat_template,
+            tool_dicts,
+            model_config=self.model_config,
+        )
+        if chat_template is None or "tool_reference" not in chat_template:
+            return False
+        content_format = resolve_chat_template_content_format(
+            self.chat_template,
+            tool_dicts,
+            self.chat_template_content_format,
+            renderer.tokenizer,
+            model_config=self.model_config,
+        )
+        return content_format != "string"
 
     def _render_responses_with_harmony(
         self,
@@ -562,6 +614,7 @@ class OnlineRenderer:
         self,
         request: ChatCompletionRequest,
         should_include_tools: bool = True,
+        tok_params: TokenizeParams | None = None,
     ):
         """Build Harmony (GPT-OSS) messages and engine prompt from a chat request."""
         reuse_ids = _reused_prompt_token_ids(request, self.renderer)
@@ -608,8 +661,16 @@ class OnlineRenderer:
         messages.extend(parse_chat_inputs_to_harmony_messages(chat_messages))
 
         # Render prompt token ids.
-        prompt_token_ids = render_for_completion(messages)
-        engine_input = tokens_input(prompt_token_ids, cache_salt=request.cache_salt)
+
+        prompt = TokensPrompt(prompt_token_ids=render_for_completion(messages))
+        if tok_params is not None:
+            tok_params.apply_post_tokenization(
+                self.renderer.tokenizer,
+                prompt,
+            )
+        engine_input = tokens_input(
+            prompt["prompt_token_ids"], cache_salt=request.cache_salt
+        )
 
         return messages, [engine_input]
 
@@ -715,19 +776,18 @@ class OnlineRenderer:
         chat_template_kwargs: dict[str, Any] | None,
         trust_request_chat_template: bool,
     ) -> ErrorResponse | None:
-        """Copied from GenerateBaseServing._validate_chat_template."""
-        if not trust_request_chat_template and (
-            request_chat_template is not None
-            or (
-                chat_template_kwargs
-                and chat_template_kwargs.get("chat_template") is not None
-            )
-        ):
+        if not has_request_chat_template(request_chat_template, chat_template_kwargs):
+            return None
+        if not trust_request_chat_template:
             return self.create_error_response(
                 "Chat template is passed with request, but "
                 "--trust-request-chat-template is not set. "
                 "Refused request with untrusted chat template."
             )
+        try:
+            self.renderer.validate_request_chat_template()
+        except VLLMValidationError as error:
+            return self.create_error_response(error)
         return None
 
     async def preprocess_completion(
@@ -737,6 +797,7 @@ class OnlineRenderer:
         prompt_embeds: bytes | list[bytes] | None,
         *,
         skip_mm_cache: bool = False,
+        tok_params: TokenizeParams | None = None,
     ) -> list[EngineInput]:
         """Copied from GenerateBaseServing._preprocess_completion."""
         prompts = list[SingletonPrompt | bytes]()
@@ -744,7 +805,9 @@ class OnlineRenderer:
             prompts.extend(prompt_to_seq(prompt_embeds))
         if prompt_input is not None:
             prompts.extend(prompt_to_seq(prompt_input))
-        return await self.preprocess_cmpl(request, prompts, skip_mm_cache=skip_mm_cache)
+        return await self.preprocess_cmpl(
+            request, prompts, skip_mm_cache=skip_mm_cache, tok_params=tok_params
+        )
 
     async def preprocess_cmpl(
         self,
@@ -752,6 +815,7 @@ class OnlineRenderer:
         prompts: Sequence[PromptType | bytes],
         *,
         skip_mm_cache: bool = False,
+        tok_params: TokenizeParams | None = None,
     ) -> list[EngineInput]:
         """Copied from GenerateBaseServing._preprocess_cmpl."""
         renderer = self.renderer
@@ -770,14 +834,15 @@ class OnlineRenderer:
             )
             for prompt in prompts
         ]
-        tok_params = request.build_tok_params(model_config)
+        if tok_params is None:
+            tok_params = request.build_tok_params(self.model_config)
 
         return await renderer.render_cmpl_async(
             parsed_prompts,
             tok_params,
             prompt_extras={
                 k: v
-                for k in ("mm_processor_kwargs", "cache_salt")
+                for k in ("mm_processor_kwargs", "media_io_kwargs", "cache_salt")
                 if (v := getattr(request, k, None)) is not None
             },
             skip_mm_cache=skip_mm_cache,
@@ -794,16 +859,18 @@ class OnlineRenderer:
         parser: type[Parser] | None = None,
         *,
         skip_mm_cache: bool = False,
+        tok_params: TokenizeParams | None = None,
     ) -> tuple[list[ConversationMessage], list[EngineInput]]:
         """Copied from GenerateBaseServing._preprocess_chat."""
         renderer = self.renderer
+        renderer.validate_request_chat_template_kwargs(
+            getattr(request, "chat_template_kwargs", None)
+        )
         validate_request_mm_kwargs(
             mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
             media_io_kwargs=getattr(request, "media_io_kwargs", None),
             trust_request_mm_kwargs=self.trust_request_mm_kwargs,
         )
-        mm_config = self.model_config.multimodal_config
-
         default_template_kwargs = merge_kwargs(
             default_template_kwargs,
             dict(
@@ -815,15 +882,17 @@ class OnlineRenderer:
             ),
         )
 
-        tok_params = request.build_tok_params(self.model_config)
+        if tok_params is None:
+            tok_params = request.build_tok_params(self.model_config)
         build_kwargs: dict[str, Any] = {}
-        if isinstance(request, (ChatCompletionRequest, ResponsesRequest)):
+        if isinstance(
+            request, (ChatCompletionRequest, ResponsesRequest, TokenizeChatRequest)
+        ):
             build_kwargs["reasoning_effort_map"] = self.reasoning_effort_map
         chat_params = request.build_chat_params(
             default_template, default_template_content_format, **build_kwargs
         ).with_defaults(
             default_template_kwargs,
-            default_media_io_kwargs=(mm_config.media_io_kwargs if mm_config else None),
             default_mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
         )
 

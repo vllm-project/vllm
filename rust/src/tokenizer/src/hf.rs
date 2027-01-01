@@ -1,16 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::borrow::Cow;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
 use fastokens::Tokenizer as FastokensTokenizer;
 use fastokens::decoders::Decoder as FastokensDecoder;
-use fastokens::pre_tokenized::{
-    PreTokenizedString as FastokensPreTokenizedString, Split as FastokensSplit,
-};
-use fastokens::{PreTokenizer as FastokensPreTokenizer, Split as FastokensSplitPreTokenizer};
 use thiserror_ext::AsReport as _;
 use tokenizers::{
     AddedVocabulary, Model as _, OffsetType, PreTokenizer as _, PreTokenizerWrapper,
@@ -76,72 +71,6 @@ fn encode_hf_ordinary(tokenizer: &HfTokenizer, text: &str) -> tokenizers::Result
     let encoding = pretokenized.into_encoding(None, 0, OffsetType::Byte)?;
     let encoding = tokenizer.post_process(encoding, None, false)?;
     Ok(encoding.get_ids().to_vec())
-}
-
-fn fastokens_fused_split(tokenizer: &FastokensTokenizer) -> Option<&FastokensSplitPreTokenizer> {
-    // Keep this predicate aligned with fastokens::Tokenizer::detect_fused_byte_level.
-    let FastokensPreTokenizer::Sequence(steps) = tokenizer.pre_tokenizer()? else {
-        return None;
-    };
-    let [
-        FastokensPreTokenizer::Split(split),
-        FastokensPreTokenizer::ByteLevel(byte_level),
-    ] = steps.as_slice()
-    else {
-        return None;
-    };
-    byte_level.is_bulk_only().then_some(split)
-}
-
-fn fastokens_pre_tokenized_ordinary(
-    tokenizer: &FastokensTokenizer,
-    text: &str,
-) -> FastokensPreTokenizedString {
-    // This is fastokens::Tokenizer::build_pre_tokenized with added_tokens = None.
-    let normalized = tokenizer
-        .normalizer()
-        .map_or(Cow::Borrowed(text), |normalizer| normalizer.normalize(text));
-    match normalized {
-        Cow::Borrowed(_) => FastokensPreTokenizedString::from_text(text),
-        Cow::Owned(text) => {
-            let len = text.len();
-            FastokensPreTokenizedString::new(
-                text,
-                vec![FastokensSplit {
-                    range: 0..len,
-                    token_id: None,
-                }],
-            )
-        }
-    }
-}
-
-fn encode_fastokens_ordinary(
-    tokenizer: &FastokensTokenizer,
-    text: &str,
-) -> std::result::Result<Vec<u32>, fastokens::Error> {
-    if text.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut pretokenized = fastokens_pre_tokenized_ordinary(tokenizer, text);
-    let ids = if let Some(split) = fastokens_fused_split(tokenizer) {
-        split.pre_tokenize(&mut pretokenized)?;
-        pretokenized
-            .tokenize_batched(|buffer, splits, output| {
-                tokenizer.model().tokenize_batch_fused(buffer, splits, output)
-            })
-            .map_err(fastokens::Error::Model)?
-    } else {
-        if let Some(pre_tokenizer) = tokenizer.pre_tokenizer() {
-            pre_tokenizer.pre_tokenize(&mut pretokenized)?;
-        }
-        pretokenized
-            .tokenize(|text, output| tokenizer.model().tokenize_into(text, output))
-            .map_err(fastokens::Error::Model)?
-    };
-
-    Ok(tokenizer.post_process(ids, false))
 }
 
 /// Find the replacement character (SentencePiece's `▁`) of a Metaspace
@@ -330,10 +259,9 @@ impl Tokenizer for HuggingFaceTokenizer {
         match &self.backend {
             Backend::Hf(tokenizer) => encode_hf_ordinary(tokenizer, text)
                 .map_err(|error| backend!("encoding failed: {}", error.as_report())),
-            Backend::Fastokens(tokenizer) | Backend::FastokensByteLevel(tokenizer) => {
-                encode_fastokens_ordinary(tokenizer, text)
-                    .map_err(|error| backend!("encoding failed: {}", error.as_report()))
-            }
+            Backend::Fastokens(tokenizer) | Backend::FastokensByteLevel(tokenizer) => tokenizer
+                .encode_ordinary(text)
+                .map_err(|error| backend!("encoding failed: {}", error.as_report())),
         }
     }
 
@@ -558,12 +486,6 @@ mod tests {
         let tokenizer = constructor(&added_path).expect("load tokenizer with added tokens");
         let added_empty = constructor(&empty_path).expect("load tokenizer with empty added tokens");
 
-        if let super::Backend::Fastokens(inner) | super::Backend::FastokensByteLevel(inner) =
-            &tokenizer.backend
-        {
-            assert_eq!(super::fastokens_fused_split(inner).is_some(), fused);
-        }
-
         assert_eq!(
             tokenizer.encode(REGULAR_TOKEN, false).unwrap(),
             vec![tokenizer.token_to_id(REGULAR_TOKEN).unwrap()]
@@ -688,6 +610,50 @@ mod tests {
         assert_eq!(fastokens.encode(&text, false).unwrap(), expected);
         fastokens.encode_ordinary(&previous).unwrap();
         assert_eq!(fastokens.encode_ordinary(&text).unwrap(), expected);
+    }
+
+    /// tencent/Hy3's byte-level vocab has no token for `\r` (ByteLevel's `č`). Hugging Face drops
+    /// it, and the bytes on either side may then merge.
+    #[test]
+    fn fastokens_matches_hf_when_a_byte_has_no_token() {
+        for fused in [false, true] {
+            let mut value = ordinary_test_tokenizer_json(fused, false);
+            let vocab = value["model"]["vocab"].as_object_mut().unwrap();
+            vocab.remove("\u{10d}").expect("ByteLevel maps `\\r` to `č`");
+            for (id, token_id) in vocab.values_mut().enumerate() {
+                *token_id = json!(id);
+            }
+            let pair = vocab.len() as u32;
+            vocab.insert("ĠĠ".to_string(), json!(pair));
+            vocab.insert("ĠĠĊ".to_string(), json!(pair + 1));
+            value["model"]["merges"] = json!(["Ġ Ġ", "ĠĠ Ċ"]);
+            let dir = tempdir().expect("create temp dir");
+            let path = write_tokenizer_json(dir.path(), "tokenizer.json", &value);
+            let fastokens =
+                HuggingFaceTokenizer::new_fastokens(&path).expect("load fastokens wrapper");
+            let hf = HuggingFaceTokenizer::new_hf(&path).expect("load hf wrapper");
+
+            if fused {
+                // `\S+|\s+` keeps "  \r\n" in one piece: HF merges across the dropped byte.
+                assert_eq!(hf.encode("  \r\n", false).unwrap(), vec![pair + 1]);
+            }
+            for text in [
+                "\r",
+                "a\rb",
+                "  \r\n",
+                "line one.\r\nline two",
+                "x  \r\n  y",
+                "é\r中",
+            ] {
+                let expected = hf.encode(text, false).unwrap();
+                assert_eq!(fastokens.encode(text, false).unwrap(), expected, "{text:?}");
+                assert_eq!(
+                    fastokens.encode_ordinary(text).unwrap(),
+                    expected,
+                    "{text:?}"
+                );
+            }
+        }
     }
 
     #[test]

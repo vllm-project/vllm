@@ -7,25 +7,12 @@ pub mod metrics;
 pub mod structured_outputs;
 pub mod types;
 pub mod usage;
-pub mod validated_json;
 
 use std::num::NonZeroU32;
 
 use vllm_text::{PromptTruncation, TruncationSide};
 
 use crate::error::{ApiError, bail_invalid_request};
-
-pub(crate) fn validate_generation_prompt_truncation(limit: Option<i64>) -> Result<(), ApiError> {
-    if let Some(limit) = limit
-        && limit < -1
-    {
-        bail_invalid_request!(
-            param = "truncate_prompt_tokens",
-            "truncate_prompt_tokens must be >= -1."
-        );
-    }
-    Ok(())
-}
 
 /// Resolve the number of choices to generate, checked like Python's
 /// `SamplingParams` checks `n`.
@@ -51,9 +38,10 @@ pub(crate) fn validate_n_limit(n: u32, max_n_sequences: i64) -> Result<(), ApiEr
 }
 
 /// Reject an output budget larger than the whole context window, like
-/// Python's `TokenizeParams` check for chat and completions. A budget that
-/// fits the window is still clamped to the room the prompt leaves when the
-/// request is lowered; `/inference/v1/generate` only clamps, as in Python.
+/// Python's `TokenizeParams` check for chat, completions and responses. A
+/// budget that fits the window is still clamped to the room the prompt leaves
+/// when the request is lowered; `/inference/v1/generate` only clamps, as in
+/// Python.
 pub(crate) fn validate_max_output_tokens(
     param: &'static str,
     max_tokens: Option<u32>,

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Iterable
+from typing import cast
 
 import torch
 import torch.nn as nn
@@ -18,6 +19,8 @@ from vllm.model_executor.models.commandr import (
     CohereDecoderLayer,
     CohereForCausalLM,
     LayerNorm,
+    RMSNorm,
+    select_norm_impl,
 )
 
 from .utils import (
@@ -107,11 +110,15 @@ class CohereEagleModel(nn.Module):
             return_bias=False,
         )
 
-        # Cohere EAGLE applies an explicit final LayerNorm to the draft
-        # hidden states before they are consumed by the logits processor.
-        self.norm = LayerNorm(
-            param_shape=(self.config.hidden_size),
-            eps=self.config.layer_norm_eps,
+        # Cohere EAGLE applies the configured final norm to the draft hidden
+        # states before they are consumed by the logits processor.
+        norm_cls, norm_eps = select_norm_impl(self.config)
+        self.norm = cast(
+            LayerNorm | RMSNorm,
+            norm_cls(
+                param_shape=(self.config.hidden_size),
+                eps=norm_eps,
+            ),
         )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
