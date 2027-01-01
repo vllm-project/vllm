@@ -40,6 +40,9 @@ from vllm.model_executor.models.transformers.multimodal import (
 )
 from vllm.model_executor.models.transformers.pooling import (
     EmbeddingMixin,
+    RetrievalMixin,
+    RetrievalProcessingInfo,
+    RetrievalProcessor,
     SequenceClassificationMixin,
 )
 from vllm.model_executor.models.transformers.transcription import (
@@ -234,6 +237,15 @@ class TransformersMoEForSequenceClassification(
 class TransformersMultiModalForSequenceClassification(
     SequenceClassificationMixin, MultiModalMixin
 ): ...
+
+
+# Late interaction retrieval models
+@MULTIMODAL_REGISTRY.register_processor(
+    RetrievalProcessor,
+    info=RetrievalProcessingInfo,
+    dummy_inputs=MultiModalDummyInputsBuilder,
+)
+class TransformersMultiModalForRetrieval(RetrievalMixin, MultiModalMixin): ...
 
 
 def __getattr__(name: str):
