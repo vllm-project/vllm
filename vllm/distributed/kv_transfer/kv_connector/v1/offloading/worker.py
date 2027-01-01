@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import defaultdict
+from contextlib import suppress
 from typing import NamedTuple
 
 import torch
@@ -17,6 +18,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
+    _TransferMetricName,
+)
+from vllm.distributed.parallel_state import get_tp_group
 from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
@@ -62,6 +67,27 @@ def _supports_block_error_recovery(kv_cache_config: KVCacheConfig) -> bool:
     return not is_mamba_prefix_caching_group(group)
 
 
+def _joined_span(
+    spans: list[KVCacheBlockSpan], sizes: list[int]
+) -> KVCacheBlockSpan | None:
+    """One span for pages that sit back to back in each block, or None."""
+    order = sorted(range(len(spans)), key=lambda i: spans[i].offset)
+    first = spans[order[0]]
+    end = first.offset
+    for i in order:
+        span = spans[i]
+        if (span.pool, span.block_stride, span.offset) != (
+            first.pool,
+            first.block_stride,
+            end,
+        ):
+            return None
+        end += sizes[i]
+    return KVCacheBlockSpan(
+        first.pool, first.offset, first.block_stride, end - first.offset
+    )
+
+
 class OffloadingConnectorWorker:
     """Implementation of Worker side methods."""
 
@@ -80,6 +106,10 @@ class OffloadingConnectorWorker:
         parallel = self.spec.config.parallel
         self._is_store_writer = (
             not self.spec.replicated_layout
+            or (
+                not self.spec.config.replicated_layout
+                and any(g.replicated_layout for g in self.spec.config.groups)
+            )
             or self.spec.config.canonical_layout
             or parallel.rank == 0
             or (
@@ -143,13 +173,17 @@ class OffloadingConnectorWorker:
 
         # Packed layouts (e.g. DSv4) place several layers' pages in the block
         # slots of the only segment. In direct mode, offload the whole slot as
-        # one transfer region; canonical mode keeps per-layer refs so each layer
-        # maps into its own canonical page.
+        # one transfer region, unless groups need separate CPU offsets;
+        # canonical mode keeps per-layer refs so each layer maps into its own
+        # canonical page.
         canonical_layout = self.spec.config.canonical_layout
+        per_group_layout = (
+            self.spec.replicated_layout and not self.spec.config.replicated_layout
+        )
         pages = {s for n in tensors_per_block for s in memory.layer_spans[n]}
         segments = memory.segments
         is_packed = len(segments) == 1 and len(pages) > 1
-        if is_packed and not canonical_layout:
+        if is_packed and not canonical_layout and not per_group_layout:
             (segment,) = segments
             stride = segment.block_stride
             packed = memory.span_view(
@@ -165,6 +199,34 @@ class OffloadingConnectorWorker:
 
         block_tensors: list[CanonicalKVCacheTensor] = []
         block_data_refs: dict[str, list[CanonicalKVCacheRef]] = defaultdict(list)
+        # Groups with their own CPU offsets: copy a group's pages as one region
+        # when they sit back to back, so each block is one copy, not one per layer.
+        joined_refs: dict[int, CanonicalKVCacheRef] = {}
+        if per_group_layout:
+            for group_id in selected_group_ids:
+                names = kv_cache_config.kv_cache_groups[group_id].layer_names
+                if any(len(memory.layer_spans[n]) != 1 for n in names):
+                    continue
+                span = _joined_span(
+                    [memory.layer_spans[n][0] for n in names],
+                    [unpadded_page_size_bytes[n] for n in names],
+                )
+                if span is None:
+                    continue
+                num_blocks = kv_cache_config.pool_num_blocks(span.pool)
+                block_tensors.append(
+                    CanonicalKVCacheTensor(
+                        memory.span_view(span, num_blocks), span.length
+                    )
+                )
+                joined_refs[group_id] = CanonicalKVCacheRef(
+                    len(block_tensors) - 1, span.length
+                )
+        joined_layers = {
+            n
+            for group_id in joined_refs
+            for n in kv_cache_config.kv_cache_groups[group_id].layer_names
+        }
         # Keep per-layer tensors for packed canonical caches so groups with
         # different page sizes can reset row offsets independently. Non-packed
         # layouts keep aliased tensors so existing canonical row offsets stay
@@ -172,11 +234,14 @@ class OffloadingConnectorWorker:
         if is_packed and canonical_layout:
             tensor_groups = [[layer_name] for layer_name in tensors_per_block]
         else:
+            # Layers that alias the same bytes (cache groups overlay each other)
+            # have equal spans and share one transfer region.
             aliased_layers: dict[tuple[KVCacheBlockSpan, ...], list[str]] = defaultdict(
                 list
             )
             for layer_name in tensors_per_block:
-                aliased_layers[memory.layer_spans[layer_name]].append(layer_name)
+                if layer_name not in joined_layers:
+                    aliased_layers[memory.layer_spans[layer_name]].append(layer_name)
             tensor_groups = list(aliased_layers.values())
 
         for tensor_layer_names in tensor_groups:
@@ -206,6 +271,9 @@ class OffloadingConnectorWorker:
 
         group_data_refs: list[list[CanonicalKVCacheRef]] = []
         for group_id in selected_group_ids:
+            if group_id in joined_refs:
+                group_data_refs.append([joined_refs[group_id]])
+                continue
             group_refs: list[CanonicalKVCacheRef] = []
             for layer_name in kv_cache_config.kv_cache_groups[group_id].layer_names:
                 group_refs += block_data_refs[layer_name]
@@ -262,6 +330,16 @@ class OffloadingConnectorWorker:
                 self._submit_store(job)
             if remaining := jobs_to_flush - flushed_loads:
                 self.worker.make_compute_wait(remaining)
+
+            if jobs_to_wait := kv_connector_metadata.jobs_to_wait:
+                # The filesystem worker drains all I/O before raising a store
+                # failure. get_finished() reports it to the cache manager.
+                with suppress(OSError, RuntimeError):
+                    self.worker.wait(jobs_to_wait)
+                # A single Push registration can authorize writes to every TP
+                # shard. Even ranks without a local copy must join this fence.
+                if self.vllm_config.parallel_config.tensor_parallel_size > 1:
+                    get_tp_group().barrier()
 
             for job in unflushed_deferred:
                 self._submit_store(job)
@@ -346,18 +424,18 @@ class OffloadingConnectorWorker:
                 if load is not None:
                     finished_recving.add(self._finish_failed_load(job_id, load))
                 continue
-            if (
-                transfer_result.transfer_time is not None
-                and transfer_result.transfer_size is not None
-            ):
+            size = transfer_result.transfer_size
+            elapsed = transfer_result.transfer_time
+            if size is not None and elapsed is not None:
+                stats = self._connector_worker_meta.transfer_stats
                 if is_load:
-                    stats = self._connector_worker_meta.transfer_stats.load
+                    stats.increase_counter(_TransferMetricName.LOAD_BYTES, size)
+                    stats.increase_counter(_TransferMetricName.LOAD_TIME, elapsed)
+                    stats.observe_histogram(_TransferMetricName.LOAD_SIZE, size)
                 else:
-                    stats = self._connector_worker_meta.transfer_stats.store
-                stats.record(
-                    transfer_result.transfer_size,
-                    transfer_result.transfer_time,
-                )
+                    stats.increase_counter(_TransferMetricName.STORE_BYTES, size)
+                    stats.increase_counter(_TransferMetricName.STORE_TIME, elapsed)
+                    stats.observe_histogram(_TransferMetricName.STORE_SIZE, size)
 
             self._connector_worker_meta.mark_completed(job_id)
             load = self._load_jobs.pop(job_id, None)

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # adapted from: https://github.com/deepseek-ai/FlashMLA/blob/main/flash_mla/flash_mla_interface.py
 
+import inspect
 from typing import TYPE_CHECKING
 
 import torch
@@ -52,10 +53,14 @@ def is_flashmla_sparse_supported() -> tuple[bool, str | None]:
     if not (
         current_platform.is_device_capability_family(90)
         or current_platform.is_device_capability_family(100)
+        or current_platform.is_device_capability_family(110)
     ):
         return (
             False,
-            "FlashMLA Sparse is only supported on Hopper and Blackwell DC devices.",
+            (
+                "FlashMLA Sparse is only supported on Hopper, Blackwell DC and "
+                "Thor devices."
+            ),
         )
     return True, None
 
@@ -86,7 +91,13 @@ if TYPE_CHECKING or _is_flashmla_available()[0]:
         flash_mla_with_kvcache,
         get_mla_metadata,
     )
+
+    # FP8 sparse decode with FP32 (not power-of-two) KV scales, in newer builds.
+    flashmla_supports_fp32_kv_scales = (
+        "fp32_kv_scales" in inspect.signature(flash_mla_with_kvcache).parameters
+    )
 else:
+    flashmla_supports_fp32_kv_scales = False
 
     class FlashMLASchedMeta:  # type: ignore[no-redef]
         pass
