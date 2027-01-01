@@ -9,7 +9,6 @@ from dataclasses import replace
 import torch
 from torch import nn
 
-import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.config import VllmConfig
 from vllm.config.quantization import user_activation_override
@@ -711,14 +710,15 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             shared = sp_reduce_scatter_fp32(self._shared_partial(sp_all_gather(x)))
         return routed, shared
 
-    def _warm_staged_parts(self, tp: int, max_rows: int, split: float) -> None:
-        """Runs the shared expert once at every row count the two parts of a
+    def _warm_staged_parts(self, tp: int) -> None:
+        """Runs the shared expert once at every row count the parts of a
         staged step can have. The BLAS library reads the code object of a GEMM
         solution from disk at its first use (seconds for some row counts), so
         that this happens at startup and not inside a request."""
-        first = max(64, envs.VLLM_RESIDUAL_SP_MIN_TOKENS // tp)
-        parts = ((int(n * split) // 8 * 8, n) for n in range(first, max_rows + 1))
-        rows = sorted({tp * r for h, n in parts for r in (h, n - h)})
+        from .ops.sdma_staged import MAX_ROWS_PER_RANK, MIN_ROWS_PER_RANK, parts
+
+        steps = range(MIN_ROWS_PER_RANK, MAX_ROWS_PER_RANK + 1)
+        rows = sorted({tp * (b - a) for n in steps for a, b in parts(n)})
         weight = self.shared_up_proj.weight
         x = torch.zeros(
             rows[-1], weight.shape[1], dtype=torch.bfloat16, device=weight.device
@@ -737,18 +737,19 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         None: not for this step."""
         from .ops.sdma_staged import (
             GATHER,
-            MAX_ROWS_PER_RANK,
-            MODE,
             PER_PART,
             ROUTED,
             SHARED,
-            SPLIT,
             SdmaStagedMoe,
+            fits,
+            parts,
         )
 
+        n, hidden = x.shape
+        if not fits(n):
+            return None
         akr = self.akr_experts
         assert akr is not None
-        n, hidden = x.shape
         tp = get_tensor_model_parallel_world_size()
         meta = dict(dtype=torch.bfloat16, device="meta")
         if x.dtype != torch.bfloat16 or not akr.serves(
@@ -760,18 +761,15 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         row_bytes = 2 * hidden + 8 * k
         first = SdmaStagedMoe._instance is None
         t = SdmaStagedMoe.get(row_bytes, hidden)
-        if first and t is not None and MODE >= 2:
-            self._warm_staged_parts(tp, MAX_ROWS_PER_RANK, SPLIT)
-        if t is None or not t.fits(n):
+        if first and t is not None:
+            self._warm_staged_parts(tp)
+        if t is None:
             return None
-        h = int(n * SPLIT) // 8 * 8
-        halves = (
-            MODE >= 2
-            and n >= 64
-            and 8 <= h <= n - 8
-            and akr.serves(torch.empty(tp * h, hidden, **meta))
-            and akr.serves(torch.empty(tp * (n - h), hidden, **meta))
-        )
+        cuts = parts(n)
+        if not all(
+            akr.serves(torch.empty(tp * (b - a), hidden, **meta)) for a, b in cuts
+        ):
+            cuts = ((0, n),)
         x = x.contiguous()
         router_logits, _ = self.gate(x)
         topk_weights, topk_ids = router.select_experts(
@@ -795,11 +793,11 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             is_padding = None
         if is_padding is not None:
             is_padding = is_padding.view(tp, n)
-        cuts = ((0, h), (h, n)) if halves else ((0, n),)
         t.begin_layer()
         seqs = [
             t.gather_push(
-                PER_PART * i + GATHER, packed[a:b].contiguous() if halves else packed
+                PER_PART * i + GATHER,
+                packed[a:b].contiguous() if len(cuts) > 1 else packed,
             )
             for i, (a, b) in enumerate(cuts)
         ]

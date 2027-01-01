@@ -58,6 +58,26 @@ def _sum4_kernel(a, b, c, d, out, n, BLOCK: tl.constexpr):
     tl.store(out + offs, acc.to(out.dtype.element_ty), mask=mask)
 
 
+# Rows per rank from which the SDMA path is faster than the kernel collectives,
+# and from which two parts are faster than one: below, the host time of the
+# extra launches is the step's floor.
+MIN_ROWS_PER_RANK = 448
+MIN_ROWS_TWO_PARTS = 1024
+
+
+def fits(n: int) -> bool:
+    """Whether a step of `n` rows per rank takes the SDMA path."""
+    return MIN_ROWS_PER_RANK <= n <= MAX_ROWS_PER_RANK
+
+
+def parts(n: int) -> tuple[tuple[int, int], ...]:
+    """The row ranges in which a step of `n` rows per rank runs."""
+    h = int(n * SPLIT) // 8 * 8
+    if MODE >= 2 and n >= MIN_ROWS_TWO_PARTS and 8 <= h <= n - 8:
+        return ((0, h), (h, n))
+    return ((0, n),)
+
+
 def sum4(parts: list[torch.Tensor], out: torch.Tensor) -> torch.Tensor:
     """`out = round(((p0 + p1) + p2) + p3)` with the adds in FP32."""
     n = out.numel()
@@ -112,9 +132,6 @@ class SdmaStagedMoe:
             MAX_ROWS_PER_RANK,
             sum(sizes) >> 20,
         )
-
-    def fits(self, n: int) -> bool:
-        return 4 <= n <= MAX_ROWS_PER_RANK
 
     def begin_layer(self) -> None:
         """Host, before a layer's first push: drops the sources of the layer
