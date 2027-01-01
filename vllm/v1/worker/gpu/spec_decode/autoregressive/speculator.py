@@ -43,6 +43,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             self.early_exit = DraftEarlyExit(
                 self.max_num_reqs, self.num_speculative_steps, device
             )
+            self.num_drafted_per_req = self.early_exit.num_drafted_per_req
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         # Subclasses create prefill_cudagraph_manager before calling this.
@@ -134,6 +135,12 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
     def advance_draft_positions(self) -> bool:
         """Whether each draft step writes a new KV position."""
         return True
+
+    def release_graphs(self) -> None:
+        if self.prefill_cudagraph_manager is not None:
+            self.prefill_cudagraph_manager.release_graphs()
+        if self.decode_cudagraph_manager is not None:
+            self.decode_cudagraph_manager.release_graphs()
 
     def capture(self) -> None:
         logger.info("Capturing autoregressive speculator...")

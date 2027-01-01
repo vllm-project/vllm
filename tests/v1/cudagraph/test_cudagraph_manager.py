@@ -105,7 +105,6 @@ def test_full_capture_sets_graph_pool_id_before_cuda_graph(monkeypatch):
         num_reqs=4,
         uniform_token_count=1,
     )
-    manager._capture_descs[CUDAGraphMode.FULL] = [desc]
 
     def create_forward_fn(desc):
         return lambda _mode: None
@@ -134,7 +133,7 @@ def test_full_capture_sets_graph_pool_id_before_cuda_graph(monkeypatch):
             return_value=mock_cuda_graph_ctx,
         ) as mock_cuda_graph,
     ):
-        manager.capture(create_forward_fn)
+        manager.capture(create_forward_fn, capture_descs={CUDAGraphMode.FULL: [desc]})
 
     mock_cuda_graph.assert_called_once()
 
@@ -248,7 +247,6 @@ def test_capture_prepare_order_for_warmed_and_skipped_descs(
     else:
         warmed = BatchExecutionDescriptor(cg_mode, 8, None)
         skipped = BatchExecutionDescriptor(cg_mode, 4, None)
-    manager._capture_descs = {cg_mode: [warmed, skipped]}
     calls = defaultdict(list)
 
     def prepare(desc):
@@ -264,7 +262,7 @@ def test_capture_prepare_order_for_warmed_and_skipped_descs(
         patch.object(torch.cuda, "CUDAGraph"),
         patch.object(torch.cuda, "graph", return_value=nullcontext()),
     ):
-        manager.capture(prepare)
+        manager.capture(prepare, capture_descs={cg_mode: [warmed, skipped]})
 
     assert calls[warmed] == expected_warmed
     assert calls[skipped] == expected_skipped
@@ -442,7 +440,7 @@ def test_speculator_capture_preserves_decode_query_bounds(
         num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]
     )
 
-    def capture(self, create_forward_fn, progress_bar_desc):
+    def capture(self, create_forward_fn, progress_bar_desc, *, capture_descs):
         for mode in (CUDAGraphMode.NONE, desc.cg_mode):
             create_forward_fn(desc)(mode)
 
@@ -796,6 +794,7 @@ def _make_spec_decode_manager(
         ),
         varlen_decode=varlen_decode,
     )
+    manager.prepare_capture()
     manager._graphs_captured = True
     return manager
 
@@ -817,16 +816,19 @@ def test_decode_capture_sizes_are_request_counts(monkeypatch, decode_query_len):
         vllm_config = _create_decode_vllm_config(
             [1, 2, 4, 8, 16, 24], num_speculative_tokens=2
         )
-        compilation_config = vllm_config.compilation_config
-        compilation_config.decode_cudagraph_capture_request_sizes = decode_sizes
-        compilation_config.prefill_cudagraph_capture_token_sizes = mixed_sizes
         manager = gpu_cudagraph_utils.CudaGraphManager(
             vllm_config=vllm_config,
             device=torch.device("cpu"),
             cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
             decode_query_lens={decode_query_len: 8},
         )
-        descs = manager._capture_descs
+        # Warmup precedes the final choice of capture sizes.
+        assert manager.needs_capture()
+        assert manager.dispatch(1, 8, None, 0).cg_mode == CUDAGraphMode.NONE
+        compilation_config = vllm_config.compilation_config
+        compilation_config.decode_cudagraph_capture_request_sizes = decode_sizes
+        compilation_config.prefill_cudagraph_capture_token_sizes = mixed_sizes
+        descs = manager.prepare_capture().capture_descs
         return (
             sorted(
                 (d.num_reqs, d.num_tokens) for d in descs.get(CUDAGraphMode.FULL, [])
@@ -851,9 +853,8 @@ def test_recoverssm_keeps_mixed_graphs_past_the_decode_token_cap(monkeypatch):
         manager = _make_spec_decode_manager(
             monkeypatch, max_num_seqs=2, use_kda_recoverssm=use_kda_recoverssm
         )
-        return sorted(
-            d.num_tokens for d in manager._capture_descs[CUDAGraphMode.PIECEWISE]
-        )
+        descs = manager.prepare_capture().capture_descs
+        return sorted(d.num_tokens for d in descs[CUDAGraphMode.PIECEWISE])
 
     assert max(mixed_sizes(True)) > 2 * _DECODE_QUERY_LEN
     assert mixed_sizes(True) == mixed_sizes(False)
@@ -887,7 +888,7 @@ def test_varlen_decode_graphs_take_the_decode_cap_as_a_token_budget(monkeypatch)
         )
         return sorted(
             d.num_tokens
-            for d in manager._capture_descs[CUDAGraphMode.FULL]
+            for d in manager.prepare_capture().capture_descs[CUDAGraphMode.FULL]
             if d.max_query_len is not None
         )
 
@@ -921,7 +922,8 @@ def test_decode_graphs_stay_within_the_recorded_max(monkeypatch):
         cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
         decode_query_lens={4: 8},
     )
-    widest = max(d.num_tokens for d in manager._capture_descs[CUDAGraphMode.FULL])
+    plan = manager.prepare_capture()
+    widest = max(d.num_tokens for d in plan.capture_descs[CUDAGraphMode.FULL])
     assert widest <= vllm_config.compilation_config.max_cudagraph_capture_size
 
 
@@ -966,7 +968,7 @@ def test_deepseek_v41_metadata_graphs_match_the_forward_graphs(
     )
     forward = {
         d.num_reqs
-        for d in manager._capture_descs[CUDAGraphMode.FULL]
+        for d in manager.prepare_capture().capture_descs[CUDAGraphMode.FULL]
         if d.uniform_token_count == 4 and d.num_reqs is not None
     }
 
@@ -974,6 +976,48 @@ def test_deepseek_v41_metadata_graphs_match_the_forward_graphs(
 
     assert {padded for _, padded, _, _ in keys} == forward
     assert sorted(n for n, _, _, _ in keys) == list(range(1, max(forward) + 1))
+
+
+def test_deepseek_v41_varlen_metadata_graphs_match_the_forward_graphs(monkeypatch):
+    """Under adaptive verification, a FULL decode step that fills its graph or
+    verifies every draft has a recorded metadata build, whatever its requests."""
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.runtime import (
+        metadata_graphs,
+    )
+
+    manager = _make_spec_decode_manager(
+        monkeypatch,
+        decode_query_len=4,
+        capture_sizes=[8, 16, 32, 64],
+        max_num_seqs=16,
+        varlen_decode=True,
+    )
+    vllm_config = manager.vllm_config
+    vllm_config.speculative_config = MagicMock(enable_adaptive_verification=True)
+    vllm_config.speculative_config.uses_dynamic_speculative_decoding.return_value = (
+        False
+    )
+    graphs = metadata_graphs.AttnMetadataCudaGraphs(vllm_config, 4)
+    keys = graphs.capture_keys()
+
+    for num_tokens in range(1, 65):
+        for num_reqs in range(-(-num_tokens // 4), min(num_tokens, 16) + 1):
+            desc = manager.dispatch(
+                num_reqs=num_reqs,
+                num_tokens=num_tokens,
+                uniform_token_count=None,
+                num_active_loras=0,
+                max_query_len=4,
+            )
+            assert desc.cg_mode == CUDAGraphMode.FULL
+            batch = SimpleNamespace(
+                has_prefill=False,
+                max_query_len=4,
+                num_tokens=num_tokens,
+                num_tokens_after_padding=desc.num_tokens,
+            )
+            recorded = num_tokens == desc.num_tokens or num_tokens % 4 == 0
+            assert (graphs.key(batch, desc.cg_mode) in keys) == recorded
 
 
 def test_decode_graph_must_hold_every_request(monkeypatch):
@@ -1267,6 +1311,7 @@ def test_draft_prefill_matches_shared_target_metadata_shape(
     )
     speculator.init_cudagraph_manager(CUDAGraphMode.FULL_AND_PIECEWISE)
     assert speculator.prefill_cudagraph_manager is not None
+    speculator.prefill_cudagraph_manager.prepare_capture()
     speculator.prefill_cudagraph_manager._graphs_captured = True
     batch = SimpleNamespace(
         num_reqs=4,
@@ -1398,6 +1443,7 @@ def test_pcp_draft_prefill_keeps_the_target_size(
     monkeypatch.setattr(spec_module, "prepare_prefill_inputs", MagicMock())
     speculator.init_cudagraph_manager(mode)
     assert speculator.prefill_cudagraph_manager is not None
+    speculator.prefill_cudagraph_manager.prepare_capture()
     speculator.prefill_cudagraph_manager._graphs_captured = True
 
     speculator.propose(
@@ -1428,9 +1474,10 @@ def test_mixed_batch_at_decode_only_token_count_still_gets_a_graph(monkeypatch):
     """
     manager = _make_spec_decode_manager(monkeypatch)
 
+    descs = manager.prepare_capture().capture_descs
     decode_only_token_counts = sorted(
-        {desc.num_tokens for desc in manager._capture_descs[CUDAGraphMode.FULL]}
-        - {desc.num_tokens for desc in manager._capture_descs[CUDAGraphMode.PIECEWISE]}
+        {desc.num_tokens for desc in descs[CUDAGraphMode.FULL]}
+        - {desc.num_tokens for desc in descs[CUDAGraphMode.PIECEWISE]}
     )
     # Guard the premise: with no such token counts this test would cover nothing.
     assert decode_only_token_counts
@@ -1481,7 +1528,7 @@ def test_dynamic_spec_decode_shared_token_count_stays_reachable(monkeypatch):
         dynamic_spec_schedule=[(1, 2, 3), (3, 4, 2), (5, 6, 1), (7, 8, 0)],
     )
 
-    full_descs = manager._capture_descs[CUDAGraphMode.FULL]
+    full_descs = manager.prepare_capture().capture_descs[CUDAGraphMode.FULL]
     by_num_tokens: dict[int, list] = defaultdict(list)
     for desc in full_descs:
         by_num_tokens[desc.num_tokens].append(desc)
@@ -1519,8 +1566,10 @@ def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
     forward = MagicMock()
     replayed_widths: list[int] = []
 
-    def capture(manager, create_forward_fn, progress_bar_desc):
-        for desc in manager._capture_descs[CUDAGraphMode.FULL]:
+    def capture(manager, create_forward_fn, progress_bar_desc, *, capture_descs):
+        if capture_descs is None:
+            capture_descs = manager.prepare_capture().capture_descs
+        for desc in capture_descs[CUDAGraphMode.FULL]:
             create_forward_fn(desc)(CUDAGraphMode.FULL)
             k = forward.call_args.kwargs["num_speculative_steps"]
             graph = MagicMock()
@@ -1540,43 +1589,49 @@ def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
         decode_query_lens={1: 8},
     )
-    manager.capture(
-        forward,
-        MagicMock(),
-        MagicMock(),
-        MagicMock(),
-        [],
-        MagicMock(),
-        specialize_spec_tokens=specialize,
-    )
-    # Batch 2 pads to 4, so that graph needs both K=4 and K=2. Batches
-    # padding to 8 only use K=0 or K=1 and never enter multi-step decode.
-    captured = [
-        (c.args[0], c.kwargs["num_speculative_steps"]) for c in forward.call_args_list
-    ]
-    if specialize:
-        assert captured == [(4, 4), (4, 2), (1, 4)]
-    else:
-        assert captured == [(8, 4), (4, 4), (1, 4)]
-
-    for n, k in [(3, 2), (2, 4), (4, 2), (3, 3)]:
-        desc, _ = dispatch_cg_and_sync_dp(
-            manager,
-            num_reqs=n,
-            num_tokens=n,
-            uniform_token_count=1,
-            dp_size=1,
-            dp_rank=0,
+    # Release the first recordings and specialize the same base shapes again.
+    for _ in range(2):
+        forward.reset_mock()
+        manager.capture(
+            forward,
+            MagicMock(),
+            MagicMock(),
+            MagicMock(),
+            [],
+            MagicMock(),
+            specialize_spec_tokens=specialize,
         )
-        desc = manager.specialize_spec_tokens(desc, k)
-        captured_k = k if specialize else 4
-        if (4, captured_k) in captured:
-            assert desc.cg_mode == CUDAGraphMode.FULL
-            assert desc.num_tokens == 4
-            manager.run_fullgraph(desc)
-            assert replayed_widths[-1] == captured_k
+        # Batch 2 pads to 4, so that graph needs both K=4 and K=2. Batches
+        # padding to 8 only use K=0 or K=1 and never enter multi-step decode.
+        captured = [
+            (c.args[0], c.kwargs["num_speculative_steps"])
+            for c in forward.call_args_list
+        ]
+        if specialize:
+            assert captured == [(4, 4), (4, 2), (1, 4)]
         else:
-            assert desc.cg_mode == CUDAGraphMode.NONE
+            assert captured == [(8, 4), (4, 4), (1, 4)]
+
+        for n, k in [(3, 2), (2, 4), (4, 2), (3, 3)]:
+            desc, _ = dispatch_cg_and_sync_dp(
+                manager,
+                num_reqs=n,
+                num_tokens=n,
+                uniform_token_count=1,
+                dp_size=1,
+                dp_rank=0,
+            )
+            desc = manager.specialize_spec_tokens(desc, k)
+            captured_k = k if specialize else 4
+            if (4, captured_k) in captured:
+                assert desc.cg_mode == CUDAGraphMode.FULL
+                assert desc.num_tokens == 4
+                manager.run_fullgraph(desc)
+                assert replayed_widths.pop() == captured_k
+            else:
+                assert desc.cg_mode == CUDAGraphMode.NONE
+                assert desc.num_tokens == 4
+        manager.release_graphs()
 
 
 @pytest.mark.parametrize(
@@ -1633,9 +1688,10 @@ def test_cudagraph_candidates_skip_sizes_exceeding_max_model_len(monkeypatch):
             cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
             decode_query_lens={1: 1},
         )
+        plan = manager.prepare_capture()
     warning.assert_called_once()
     assert warning.call_args.args[1:] == ([512], 448)
 
-    all_descs = [desc for descs in manager._capture_descs.values() for desc in descs]
+    all_descs = [desc for descs in plan.capture_descs.values() for desc in descs]
     assert all(desc.num_tokens <= 448 for desc in all_descs)
     assert any(desc.num_tokens == 8 for desc in all_descs)
