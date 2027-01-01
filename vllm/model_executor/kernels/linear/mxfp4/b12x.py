@@ -65,6 +65,10 @@ class B12xMxFp4LinearKernel(MxFp4LinearKernel):
             return False, "The b12x backend requires flashinfer-python>=0.7.2"
         if not blockscaled.is_supported():
             return False, "b12x native MXFP4 GEMM is not supported"
+        from vllm.utils.flashinfer import has_flashinfer_cutedsl
+
+        if not has_flashinfer_cutedsl():
+            return False, "B12X MXFP4 quantization requires FlashInfer CuTe-DSL"
         return True, None
 
     @classmethod
