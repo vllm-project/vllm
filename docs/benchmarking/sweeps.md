@@ -83,7 +83,7 @@ vllm bench sweep serve \
     --serve-params benchmarks/serve_hparams.json \
     --bench-params benchmarks/bench_hparams.json \
     --output-dir benchmarks/results \
-    --experiment-name demo
+    --experiment-name demo-basic
 ```
 
 By default, each parameter combination is benchmarked 3 times to make the results more reliable. You can adjust the number of runs by setting `--num-runs`.
@@ -136,12 +136,21 @@ vllm bench sweep serve_workload \
 
 The algorithm for exploring different workload levels can be summarized as follows:
 
-1. Run the benchmark by sending requests one at a time (serial inference, lowest workload). This results in the lowest possible latency and throughput.
-2. Run the benchmark by sending all requests at once (batch inference, highest workload). This results in the highest possible latency and throughput.
-3. Estimate the value of `workload_var` corresponding to Step 2.
-4. Run the benchmark over intermediate values of `workload_var` uniformly using the remaining iterations.
+1. Run with a concurrency limit of one and set the selected workload variable to one.
+2. Run with the concurrency limit and selected workload variable set to the prompt count.
+3. Estimate both endpoints from the observed request throughput. For concurrency, multiply each run's throughput by its mean end-to-end latency in seconds before averaging across runs.
+4. Interpolate between the two estimates for the remaining iterations. Rounding can give fewer distinct intermediate levels than requested.
+
+These settings control the offered load. Compare the measured throughput and latency across all levels to locate their extrema.
 
 You can override the number of iterations in the algorithm by setting `--workload-iters`.
+
+!!! note
+    With `--workload-var request_rate`, the two endpoint runs override `--max-concurrency`.
+    They use 1 and the configured number of prompts, respectively.
+    Intermediate runs retain your concurrency setting.
+    To enforce a limit throughout the sweep, use `vllm bench sweep serve` with a fixed
+    `--max-concurrency` in `--bench-cmd` and list the desired `request_rate` values in `--bench-params`.
 
 !!! tip
     This is our equivalent of [GuideLLM's `--profile sweep`](https://github.com/vllm-project/guidellm/blob/v0.5.3/src/guidellm/benchmark/profiles.py#L575).
@@ -200,7 +209,7 @@ vllm bench sweep startup \
     --serve-params benchmarks/serve_hparams.json \
     --startup-params benchmarks/startup_hparams.json \
     --output-dir benchmarks/results \
-    --experiment-name demo
+    --experiment-name demo-startup
 ```
 
 !!! important
