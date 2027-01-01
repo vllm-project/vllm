@@ -47,6 +47,7 @@ from vllm.v1.attention.backends.mla.index_group import (
     HiSparseMLAIndexGroup,
     SparseMLAIndexGroup,
     SparseMLAIndexGroupBuilder,
+    get_sparse_mla_index_group_max_rows,
 )
 from vllm.v1.attention.backends.mla.sparse_utils import (
     SparseMLAPrefillRoute,
@@ -927,6 +928,16 @@ class SharedTopkIndicesBuffer:
         self._topk_indices_buffer = buffer
 
 
+def _default_index_group_builder(
+    topk_indices_buffer: torch.Tensor,
+) -> SparseMLAIndexGroupBuilder:
+    """Size the physical top-k buffers for the decode rows, as passing builders do."""
+    return SparseMLAIndexGroupBuilder(
+        topk_indices_buffer,
+        get_sparse_mla_index_group_max_rows(get_current_vllm_config()),
+    )
+
+
 class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic[T]):
     """Sparse MLA base with dense and masked-MHA prefill paths."""
 
@@ -980,7 +991,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
         self.index_group: SparseMLAIndexGroup | None = None
         self.index_group_index = 0
         if index_group_builder is None and self.topk_indices_buffer is not None:
-            index_group_builder = SparseMLAIndexGroupBuilder(self.topk_indices_buffer)
+            index_group_builder = _default_index_group_builder(self.topk_indices_buffer)
         if index_group_builder is not None:
             self._ubatch_topk_rows = index_group_builder.ubatch_rows
             vllm_config = get_current_vllm_config()
