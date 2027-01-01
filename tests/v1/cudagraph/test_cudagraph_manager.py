@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
+import torch.distributed as dist
 from transformers import Gemma3Config
 
 from vllm.config import (
@@ -1695,3 +1696,160 @@ def test_cudagraph_candidates_skip_sizes_exceeding_max_model_len(monkeypatch):
     all_descs = [desc for descs in plan.capture_descs.values() for desc in descs]
     assert all(desc.num_tokens <= 448 for desc in all_descs)
     assert any(desc.num_tokens == 8 for desc in all_descs)
+
+
+def _make_consistency_manager(monkeypatch, mode=CUDAGraphMode.FULL, pcp_size=1):
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    vllm_config = _create_vllm_config()
+    vllm_config.compilation_config.prefill_cudagraph_capture_token_sizes = [4]
+    vllm_config.compilation_config.decode_cudagraph_capture_request_sizes = [4]
+    vllm_config.parallel_config.prefill_context_parallel_size = pcp_size
+    return gpu_cudagraph_utils.CudaGraphManager(
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+        cudagraph_mode=mode,
+        decode_query_lens={1: 4},
+    )
+
+
+def test_cudagraph_consistency_skips_without_tp_or_pcp(monkeypatch):
+    all_gather = MagicMock()
+    monkeypatch.setattr(dist, "all_gather_object", all_gather)
+
+    monkeypatch.setattr(
+        gpu_cudagraph_utils, "model_parallel_is_initialized", lambda: False
+    )
+    manager = _make_consistency_manager(monkeypatch, CUDAGraphMode.FULL_AND_PIECEWISE)
+    manager.prepare_capture()
+    all_gather.assert_not_called()
+
+    monkeypatch.setattr(
+        gpu_cudagraph_utils, "model_parallel_is_initialized", lambda: True
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=1, cpu_group=object()),
+    )
+    manager = _make_consistency_manager(monkeypatch, CUDAGraphMode.FULL_AND_PIECEWISE)
+    manager.prepare_capture()
+    all_gather.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL_AND_PIECEWISE])
+def test_cudagraph_consistency_passes_when_tp_ranks_agree(monkeypatch, mode):
+    cpu_group = object()
+    monkeypatch.setattr(
+        gpu_cudagraph_utils, "model_parallel_is_initialized", lambda: True
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=2, cpu_group=cpu_group),
+    )
+
+    def _fake_all_gather(output_list, obj, group=None):
+        assert group is cpu_group
+        output_list[0] = obj
+        output_list[1] = obj
+
+    all_gather = MagicMock(side_effect=_fake_all_gather)
+    monkeypatch.setattr(dist, "all_gather_object", all_gather)
+    manager = _make_consistency_manager(monkeypatch, mode)
+    assert all_gather.call_count == 1
+    manager.prepare_capture()
+    assert all_gather.call_count == 2
+    manager.prepare_capture()
+    assert all_gather.call_count == 2
+
+
+def test_cudagraph_consistency_raises_on_tp_mode_divergence(monkeypatch):
+    cpu_group = object()
+    monkeypatch.setattr(
+        gpu_cudagraph_utils, "model_parallel_is_initialized", lambda: True
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=2, cpu_group=cpu_group),
+    )
+
+    def _fake_all_gather(output_list, obj, group=None):
+        assert group is cpu_group
+        output_list[0] = obj
+        output_list[1] = (CUDAGraphMode.NONE.name,)
+
+    monkeypatch.setattr(dist, "all_gather_object", _fake_all_gather)
+    with pytest.raises(RuntimeError, match="Inconsistent CUDA graph") as exc_info:
+        _make_consistency_manager(monkeypatch, CUDAGraphMode.FULL_AND_PIECEWISE)
+
+    err_msg = str(exc_info.value)
+    assert "across TP ranks for CudaGraphManager" in err_msg
+    assert "tp_rank 0: FULL_AND_PIECEWISE" in err_msg
+    assert "tp_rank 1: NONE" in err_msg
+
+
+def test_cudagraph_consistency_raises_on_tp_size_divergence(monkeypatch):
+    cpu_group = object()
+    monkeypatch.setattr(
+        gpu_cudagraph_utils, "model_parallel_is_initialized", lambda: True
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=2, cpu_group=cpu_group),
+    )
+    other_desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 8, 4)
+
+    def _fake_all_gather(output_list, obj, group=None):
+        assert group is cpu_group
+        output_list[0] = obj
+        if len(obj) == 1:
+            output_list[1] = obj
+        else:
+            output_list[1] = (CUDAGraphMode.FULL.name, (("FULL", (other_desc,)),))
+
+    monkeypatch.setattr(dist, "all_gather_object", _fake_all_gather)
+    manager = _make_consistency_manager(monkeypatch, CUDAGraphMode.FULL)
+    with pytest.raises(RuntimeError, match="Inconsistent CUDA graph") as exc_info:
+        manager.prepare_capture()
+
+    err_msg = str(exc_info.value)
+    assert "tp_rank 0: FULL (FULL:[4])" in err_msg
+    assert "tp_rank 1: FULL (FULL:[8])" in err_msg
+    assert manager.plan is None
+
+
+def test_cudagraph_consistency_raises_on_pcp_divergence(monkeypatch):
+    pcp_cpu_group = object()
+    monkeypatch.setattr(
+        gpu_cudagraph_utils, "model_parallel_is_initialized", lambda: True
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=1, cpu_group=object()),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pcp_group",
+        lambda: SimpleNamespace(world_size=2, cpu_group=pcp_cpu_group),
+    )
+
+    def _fake_all_gather(output_list, obj, group=None):
+        assert group is pcp_cpu_group
+        output_list[0] = obj
+        output_list[1] = (CUDAGraphMode.NONE.name,)
+
+    monkeypatch.setattr(dist, "all_gather_object", _fake_all_gather)
+    with pytest.raises(RuntimeError, match="Inconsistent CUDA graph") as exc_info:
+        _make_consistency_manager(monkeypatch, CUDAGraphMode.FULL, pcp_size=2)
+
+    err_msg = str(exc_info.value)
+    assert "across PCP ranks for CudaGraphManager" in err_msg
+    assert "pcp_rank 0: FULL" in err_msg
+    assert "pcp_rank 1: NONE" in err_msg
