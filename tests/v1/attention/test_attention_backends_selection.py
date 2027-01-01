@@ -86,7 +86,9 @@ def test_mamba2_config_state_shape_includes_speculative_tokens(
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=hf_config),
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
-        cache_config=SimpleNamespace(mamba_ssm_cache_dtype=mamba_ssm_cache_dtype),
+        cache_config=SimpleNamespace(
+            mamba_ssm_cache_dtype=mamba_ssm_cache_dtype, use_replayssm=False
+        ),
         num_speculative_tokens=2,
     )
 

@@ -187,6 +187,7 @@ def test_registry_inspect_does_not_init_cuda(model_arch):
         ("NemotronHForCausalLM", True),
         ("NemotronH_Nano_VL_V2", True),
         ("NemotronH_Omni_Reasoning_V3", True),
+        ("GraniteMoeHybridForCausalLM", True),
         (
             "KimiLinearForCausalLM",
             not (current_platform.is_rocm() or current_platform.is_xpu()),
