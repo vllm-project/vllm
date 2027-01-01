@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import suppress
 from typing import NamedTuple
 
@@ -68,10 +68,20 @@ def _supports_block_error_recovery(kv_cache_config: KVCacheConfig) -> bool:
 
 
 def _joined_span(
-    spans: list[KVCacheBlockSpan], sizes: list[int]
+    spans: list[KVCacheBlockSpan],
+    sizes: list[int],
+    *,
+    preserve_order: bool = False,
+    exact_sizes: bool = False,
 ) -> KVCacheBlockSpan | None:
     """One span for pages that sit back to back in each block, or None."""
-    order = sorted(range(len(spans)), key=lambda i: spans[i].offset)
+    if not spans:
+        return None
+    order = (
+        range(len(spans))
+        if preserve_order
+        else sorted(range(len(spans)), key=lambda i: spans[i].offset)
+    )
     first = spans[order[0]]
     end = first.offset
     for i in order:
@@ -80,12 +90,13 @@ def _joined_span(
             first.pool,
             first.block_stride,
             end,
-        ):
+        ) or (exact_sizes and span.length != sizes[i]):
             return None
         end += sizes[i]
-    return KVCacheBlockSpan(
-        first.pool, first.offset, first.block_stride, end - first.offset
-    )
+    length = end - first.offset
+    if length > first.block_stride:
+        return None
+    return KVCacheBlockSpan(first.pool, first.offset, first.block_stride, length)
 
 
 class OffloadingConnectorWorker:
@@ -197,85 +208,114 @@ class OffloadingConnectorWorker:
             )
             return
 
-        block_tensors: list[CanonicalKVCacheTensor] = []
-        block_data_refs: dict[str, list[CanonicalKVCacheRef]] = defaultdict(list)
-        # Groups with their own CPU offsets: copy a group's pages as one region
-        # when they sit back to back, so each block is one copy, not one per layer.
-        joined_refs: dict[int, CanonicalKVCacheRef] = {}
-        if per_group_layout:
+        # Copy a group's pages as one region when they sit back to back in each
+        # block. Direct non-packed layouts (e.g. HiSparse, whose host pool adds
+        # extra segments) join unshared, unpadded groups in layer order when
+        # blocks_per_chunk == 1 so CPU row and persisted file layouts stay
+        # bit-identical.
+        join_direct_groups = (
+            not canonical_layout
+            and not per_group_layout
+            and self.spec.config.cache.blocks_per_chunk == 1
+        )
+        joined_spans: dict[int, KVCacheBlockSpan] = {}
+        if per_group_layout or join_direct_groups:
+            span_counts = (
+                Counter(
+                    s
+                    for group_id in selected_group_ids
+                    for n in kv_cache_config.kv_cache_groups[group_id].layer_names
+                    for s in memory.layer_spans[n]
+                )
+                if join_direct_groups
+                else None
+            )
             for group_id in selected_group_ids:
                 names = kv_cache_config.kv_cache_groups[group_id].layer_names
-                if any(len(memory.layer_spans[n]) != 1 for n in names):
+                if (join_direct_groups and len(names) <= 1) or any(
+                    len(memory.layer_spans[n]) != 1 for n in names
+                ):
+                    continue
+                spans = [memory.layer_spans[n][0] for n in names]
+                if span_counts is not None and any(span_counts[s] != 1 for s in spans):
                     continue
                 span = _joined_span(
-                    [memory.layer_spans[n][0] for n in names],
+                    spans,
                     [unpadded_page_size_bytes[n] for n in names],
+                    preserve_order=join_direct_groups,
+                    exact_sizes=join_direct_groups,
                 )
-                if span is None:
-                    continue
-                num_blocks = kv_cache_config.pool_num_blocks(span.pool)
-                block_tensors.append(
-                    CanonicalKVCacheTensor(
-                        memory.span_view(span, num_blocks), span.length
-                    )
-                )
-                joined_refs[group_id] = CanonicalKVCacheRef(
-                    len(block_tensors) - 1, span.length
-                )
+                if span is not None:
+                    joined_spans[group_id] = span
+
         joined_layers = {
             n
-            for group_id in joined_refs
+            for group_id in joined_spans
             for n in kv_cache_config.kv_cache_groups[group_id].layer_names
         }
         # Keep per-layer tensors for packed canonical caches so groups with
         # different page sizes can reset row offsets independently. Non-packed
         # layouts keep aliased tensors so existing canonical row offsets stay
         # unchanged.
-        if is_packed and canonical_layout:
-            tensor_groups = [[layer_name] for layer_name in tensors_per_block]
-        else:
+        aliased_layers: dict[tuple[KVCacheBlockSpan, ...], list[str]] = defaultdict(
+            list
+        )
+        if not (is_packed and canonical_layout):
             # Layers that alias the same bytes (cache groups overlay each other)
             # have equal spans and share one transfer region.
-            aliased_layers: dict[tuple[KVCacheBlockSpan, ...], list[str]] = defaultdict(
-                list
-            )
             for layer_name in tensors_per_block:
                 if layer_name not in joined_layers:
                     aliased_layers[memory.layer_spans[layer_name]].append(layer_name)
-            tensor_groups = list(aliased_layers.values())
 
-        for tensor_layer_names in tensor_groups:
-            first_layer_name = tensor_layer_names[0]
-            for tensor in tensors_per_block[first_layer_name]:
-                block_tensors.append(CanonicalKVCacheTensor(tensor, tensor.shape[1]))
-
-                curr_tensor_idx = len(block_tensors) - 1
-                for layer_name in tensor_layer_names:
-                    mapping = (
-                        mappings.get(layer_name)
-                        if len(tensors_per_block[first_layer_name]) == 1
-                        else None
-                    )
-                    assert (
-                        mapping is None
-                        or mapping.local_page_size_bytes
-                        == unpadded_page_size_bytes[layer_name]
-                    )
-                    block_data_refs[layer_name].append(
-                        CanonicalKVCacheRef(
-                            tensor_idx=curr_tensor_idx,
-                            page_size_bytes=(unpadded_page_size_bytes[layer_name]),
-                            mapping=mapping,
-                        )
-                    )
-
+        block_tensors: list[CanonicalKVCacheTensor] = []
+        block_data_refs: dict[str, list[CanonicalKVCacheRef]] = defaultdict(list)
         group_data_refs: list[list[CanonicalKVCacheRef]] = []
         for group_id in selected_group_ids:
-            if group_id in joined_refs:
-                group_data_refs.append([joined_refs[group_id]])
+            if (span := joined_spans.get(group_id)) is not None:
+                num_blocks = kv_cache_config.pool_num_blocks(span.pool)
+                block_tensors.append(
+                    CanonicalKVCacheTensor(
+                        memory.span_view(span, num_blocks), span.length
+                    )
+                )
+                group_data_refs.append(
+                    [CanonicalKVCacheRef(len(block_tensors) - 1, span.length)]
+                )
                 continue
+
             group_refs: list[CanonicalKVCacheRef] = []
             for layer_name in kv_cache_config.kv_cache_groups[group_id].layer_names:
+                if layer_name not in block_data_refs:
+                    tensor_layer_names = (
+                        [layer_name]
+                        if is_packed and canonical_layout
+                        else aliased_layers[memory.layer_spans[layer_name]]
+                    )
+                    for tensor in tensors_per_block[layer_name]:
+                        block_tensors.append(
+                            CanonicalKVCacheTensor(tensor, tensor.shape[1])
+                        )
+                        curr_tensor_idx = len(block_tensors) - 1
+                        for aliased_name in tensor_layer_names:
+                            mapping = (
+                                mappings.get(aliased_name)
+                                if len(tensors_per_block[layer_name]) == 1
+                                else None
+                            )
+                            assert (
+                                mapping is None
+                                or mapping.local_page_size_bytes
+                                == unpadded_page_size_bytes[aliased_name]
+                            )
+                            block_data_refs[aliased_name].append(
+                                CanonicalKVCacheRef(
+                                    tensor_idx=curr_tensor_idx,
+                                    page_size_bytes=(
+                                        unpadded_page_size_bytes[aliased_name]
+                                    ),
+                                    mapping=mapping,
+                                )
+                            )
                 group_refs += block_data_refs[layer_name]
             group_data_refs.append(group_refs)
 
