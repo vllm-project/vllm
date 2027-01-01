@@ -54,7 +54,10 @@ def add_cli_args(parser: FlexibleArgumentParser):
     parser.add_argument(
         "--profile",
         action="store_true",
-        help="profile the generation process of a single batch",
+        help=(
+            "Profile one batch after warmup. Skip the timing loop and "
+            "latency JSON export (--num-iters and --output-json are ignored)."
+        ),
     )
     parser.add_argument(
         "--output-json",
@@ -66,8 +69,8 @@ def add_cli_args(parser: FlexibleArgumentParser):
         "--disable-detokenize",
         action="store_true",
         help=(
-            "Do not detokenize responses (i.e. do not include "
-            "detokenization time in the latency measurement)"
+            "Skip detokenization in sampling mode. With --use-beam-search, "
+            "the final beams are still decoded."
         ),
     )
 
@@ -78,6 +81,13 @@ def add_cli_args(parser: FlexibleArgumentParser):
 
 
 def main(args: argparse.Namespace):
+    if args.num_iters_warmup < 0:
+        raise ValueError("--num-iters-warmup must be non-negative")
+    if args.batch_size < 1:
+        raise ValueError("--batch-size must be positive")
+    if not args.profile and args.num_iters < 1:
+        raise ValueError("--num-iters must be positive for a latency measurement")
+
     engine_args = EngineArgs.from_cli_args(args)
 
     # Lazy import to avoid importing LLM when the bench command is not selected.
@@ -89,7 +99,7 @@ def main(args: argparse.Namespace):
     assert llm.llm_engine.model_config.max_model_len >= (
         args.input_len + args.output_len
     ), (
-        "Please ensure that max_model_len is greater than"
+        "Please ensure that max_model_len is at least"
         " the sum of input_len and output_len."
     )
 
