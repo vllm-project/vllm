@@ -168,6 +168,10 @@ class AttentionBackendEnum(Enum, metaclass=_AttentionBackendEnumMeta):
     # currently limited to the Hy3 model,
     # and requires a block size of 64.
     HPC_ATTN = "vllm.v1.attention.backends.hpc_attn.HpcAttentionBackend"
+    ROCM_AITER_HYBRID_ATTN = (
+        "vllm.v1.attention.backends.rocm_aiter_hybrid_attn."
+        "RocmAiterHybridAttentionBackend"
+    )
     ROCM_AITER_UNIFIED_ATTN = (
         "vllm.v1.attention.backends.rocm_aiter_unified_attn."
         "RocmAiterUnifiedAttentionBackend"
