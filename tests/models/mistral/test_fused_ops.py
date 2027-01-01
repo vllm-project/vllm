@@ -235,7 +235,8 @@ def test_indexer_k(rope, num_tokens: int, use_rope: bool):
     kw = 2 * torch.randn(num_tokens, head_dim + 32, device=DEVICE).bfloat16() + 0.5
 
     # Unfused MistralIndexer.forward.
-    k_ref = k_norm(kw[:, :head_dim])
+    k_normed = k_norm(kw[:, :head_dim])
+    k_ref = k_normed
     if use_rope:
         k_pe = k_ref[:, None, :ROPE_DIM].clone()
         _rope_ref(rope, positions, torch.empty_like(k_pe), k_pe)
@@ -253,7 +254,14 @@ def test_indexer_k(rope, num_tokens: int, use_rope: bool):
     # LayerNorm statistics are reduced in a different order than torch's, so
     # allow one bf16 ulp on a small fraction of elements.
     diff = (k.float() - k_ref.float()).abs()
-    ulp = torch.finfo(torch.bfloat16).eps * k_ref.float().abs().clamp_min(1e-2)
+    eps = torch.finfo(torch.bfloat16).eps
+    ulp = eps * k_ref.float().abs().clamp_min(1e-2)
+    if use_rope:
+        # RoPE mixes each pair, so one ulp on either input reaches both outputs
+        # scaled by cos or sin, even where the two terms cancel.
+        pair_abs = k_normed[:, :ROPE_DIM].float().abs().unflatten(-1, (-1, 2)).sum(-1)
+        rot_max = rope.cos_sin_cache.float().abs().max()
+        ulp[:, :ROPE_DIM] += eps * rot_max * pair_abs.repeat_interleave(2, dim=-1)
     assert (diff <= ulp).all(), diff.max()
     assert (diff > 0).float().mean() < 0.01
 
