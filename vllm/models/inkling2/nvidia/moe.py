@@ -289,10 +289,18 @@ class Inkling2Experts(nn.Module):
             getattr(self, f"{name}_weight_outer_scale_denominator"),
         )
 
-    def _gemm(self, quantized, name: str, tiles, plan, projection: int):
+    def _gemm(
+        self,
+        quantized,
+        name: str,
+        tiles,
+        plan,
+        projection: int,
+        valid_rows: int,
+    ):
         if self.humming_nvfp4:
             assert isinstance(self.humming, HummingNVFP4Experts)
-            return self.humming.bmm(quantized, name, tiles, plan)
+            return self.humming.bmm(quantized, name, tiles, plan, valid_rows)
         act, act_scale, row_scale = quantized
         gemm = bmm_sm120 if self.sm120 else bmm
         return gemm(
@@ -327,7 +335,8 @@ class Inkling2Experts(nn.Module):
         topk = self.topk
         if self.sm100 or self.sm120:
             src2dst, gammas, rows, tiles = routing
-            gate_up = self._gemm(quantized, "w13", tiles, plan, 0)
+            valid_rows = -(-(x.shape[0] * topk) // self.ep_size)
+            gate_up = self._gemm(quantized, "w13", tiles, plan, 0, valid_rows)
             m = plan.max_ctas
             activated = swiglu_quantize(
                 gate_up,
@@ -339,7 +348,7 @@ class Inkling2Experts(nn.Module):
                 *self.scales("w2"),
             )
             del gate_up
-            down = self._gemm(activated, "w2", tiles, plan, 1)
+            down = self._gemm(activated, "w2", tiles, plan, 1, valid_rows)
         else:
             ids, gammas, src2dst = routing
             if self.mega is not None:

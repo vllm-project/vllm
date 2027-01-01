@@ -875,8 +875,10 @@ def test_humming_experts_reload_in_place(dist_init, monkeypatch, fmt: str):
     "tokens",
     [1, 8, 33, 1024] if _cuda_sm12x else [],
 )
-def test_humming_nvfp4_preserves_quantized_experts(dist_init, tokens: int):
+def test_humming_nvfp4_preserves_quantized_experts(dist_init, monkeypatch, tokens: int):
     """Repacked W4A4 experts reuse checkpoint storage and preserve graph output."""
+    import vllm.models.inkling2.nvidia.ops.moe_humming as moe_humming_module
+    import vllm.utils.humming as humming_utils
     from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 
     config = Inkling2ModelConfig(**vars(MOE_CONFIG))
@@ -904,7 +906,32 @@ def test_humming_nvfp4_preserves_quantized_experts(dist_init, tokens: int):
         return model.experts(x, routing, quantized, plan)
 
     x[tokens:] = float("nan")
-    torch.testing.assert_close(run(candidate), run(control), atol=0, rtol=0)
+    expected_valid_m = -(
+        -(x.shape[0] * config.num_experts_per_tok) // candidate.experts.ep_size
+    )
+    recorded_valid_ms: list[int] = []
+    recorded_block_sizes: list[int] = []
+    orig_humming_forward = humming_utils.humming_forward
+    orig_align = moe_humming_module.moe_align_block_size
+
+    def _record_humming_forward(*args, **kwargs):
+        recorded_valid_ms.append(kwargs["valid_shape_m"])
+        return orig_humming_forward(*args, **kwargs)
+
+    def _record_align(topk_ids, block_size, *args, **kwargs):
+        recorded_block_sizes.append(block_size)
+        return orig_align(topk_ids, block_size, *args, **kwargs)
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(humming_utils, "humming_forward", _record_humming_forward)
+        mp_ctx.setattr(moe_humming_module, "moe_align_block_size", _record_align)
+        eager_out = run(candidate)
+    assert recorded_valid_ms == [expected_valid_m, expected_valid_m]
+    assert recorded_block_sizes == [
+        candidate.experts.humming._block_m(name, expected_valid_m)
+        for name in ("w13", "w2")
+    ]
+    torch.testing.assert_close(eager_out, run(control), atol=0, rtol=0)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = run(candidate)

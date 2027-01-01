@@ -67,6 +67,7 @@ class HummingNVFP4Experts(HummingExperts):
         name: str,
         tiles: torch.Tensor,
         plan: ExpertPlan,
+        valid_rows: int,
     ) -> torch.Tensor:
         from vllm.utils.humming import humming_forward
 
@@ -87,7 +88,7 @@ class HummingNVFP4Experts(HummingExperts):
         )
         sorted_ids, expert_ids, count = moe_align_block_size(
             ids,
-            self._block_m(name, rows),
+            self._block_m(name, valid_rows),
             self.num_experts,
             ignore_invalid_experts=True,
         )[:3]
@@ -103,7 +104,7 @@ class HummingNVFP4Experts(HummingExperts):
             expert_ids=expert_ids,
             num_tokens_padded=count,
             top_k=1,
-            valid_shape_m=rows,
+            valid_shape_m=valid_rows,
             locks=self.locks,
             compute_config=self.compute_config,
             tuning_config=self.tuning_strs[name],
