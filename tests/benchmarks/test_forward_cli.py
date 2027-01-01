@@ -283,6 +283,7 @@ def test_bench_forward_hybrid_verify(tmp_path, routing):
         (rank,) = row["ranks"]
         assert rank["routing"] == ("zipf" if routing == "auto" else routing)
         assert rank["finite"] and rank["graph_deterministic"]
+        assert rank["graph_repeat"] == {"max_abs": 0.0, "relative_rms": 0.0}
         assert rank["timing_scope"] == "target_and_sampler"
         assert rank["sampler"]["valid_token_ids"]
         assert rank["sampler"]["graph_deterministic"]
