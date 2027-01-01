@@ -1818,11 +1818,12 @@ ROCM_BACKEND_CONFIGS: dict[str, RocmBackendConfig] = {
     "AITER_TRITON_MXFP4_MXFP4": {
         "activation": "SILU",
         "act_type": "mxfp4",
-        "rtol": 1.0,
-        "percent": 0.8,
+        "rtol": 0.1,
+        "percent": 0.9,
         "requires_aiter": True,
         "requires_gfx950": False,
         "requires_gfx1250": True,
+        "interleaved_layout": True,
     },
 }
 
@@ -2079,11 +2080,14 @@ def test_rocm_mxfp4_moe_oracle(
                 sink = RoutedExpertsSink(
                     moe_config, lambda ids: captured.append(ids.clone())
                 )
+            # The last step of weight loading, which may reorder the weights.
+            layer.w13_weight, layer.w2_weight = w13_conv, w2_conv
+            fused_experts.process_weights_after_loading(layer)
             # Monolithic impl uses router_logits
             out = kernel.apply_monolithic(
                 hidden_states=x,
-                w1=w13_conv,
-                w2=w2_conv,
+                w1=layer.w13_weight,
+                w2=layer.w2_weight,
                 router_logits=router_logits,
                 activation=activation,
                 global_num_experts=num_experts,
