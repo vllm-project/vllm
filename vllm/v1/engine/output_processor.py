@@ -97,6 +97,23 @@ class RequestOutputCollector:
         ):
             self.output = output
 
+    def put_group_abort(self, request_id: str, reason: str, epoch: int) -> None:
+        # Replace pending deltas and bypass stream-interval and detokenizer buffers.
+        completion = CompletionOutput(
+            index=0,
+            text="",
+            token_ids=[],
+            cumulative_logprob=None,
+            logprobs=None,
+            finish_reason="abort",
+            stop_reason=reason,
+            superseded_by_epoch=epoch,
+        )
+        self.output = RequestOutput(
+            request_id, None, None, None, [completion], finished=True
+        )
+        self.ready.set()
+
     async def get(self) -> RequestOutput | PoolingRequestOutput:
         """Get operation blocks on put event."""
         while (output := self.get_nowait()) is None:
@@ -678,6 +695,13 @@ class OutputProcessor:
             assert state.queue is not None
             state.queue.put(e)
 
+    def finish_group_request(self, request_id: str, reason: str, epoch: int) -> None:
+        if (state := self.request_states.get(request_id)) is not None:
+            assert state.queue is not None
+            state.queue.put_group_abort(state.external_req_id, reason, epoch)
+            self.lora_states.request_finished(request_id, state.lora_name)
+            self._finish_request(state)
+
     def abort_requests(self, request_ids: Iterable[str], internal: bool) -> list[str]:
         """Abort a list of requests.
 
@@ -864,6 +888,15 @@ class OutputProcessor:
                         FinishReason.ERROR,
                         iteration_stats,
                     )
+                continue
+
+            if engine_core_output.superseded_by_epoch is not None:
+                assert isinstance(engine_core_output.stop_reason, str)
+                self.finish_group_request(
+                    req_id,
+                    engine_core_output.stop_reason,
+                    engine_core_output.superseded_by_epoch,
+                )
                 continue
 
             if engine_core_output.remaining_prefill_tokens is not None:

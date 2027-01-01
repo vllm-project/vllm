@@ -1,5 +1,9 @@
 # Features
 
+## Asynchronous generation
+
+- [Interruptible request groups](request_groups.md)
+
 ## KV Cache Offloading
 
 - [OffloadingConnector](kv_offloading_usage.md)
