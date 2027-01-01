@@ -42,7 +42,8 @@ import flydsl.expr as fx
 import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
-from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl._mlir.dialects import llvm
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
 from vllm.models.kimi_k3.amd.specialized_decode.mono.common.debug import (
@@ -58,9 +59,13 @@ from vllm.models.kimi_k3.amd.specialized_decode.mono.common.ops import (
     bf_lo,
     butterfly,
     hw_exp2,
+    hw_rcp,
     hw_rsq,
+    lane_gather,
     ld_i32,
     mfma_bf16,
+    ordered_sum,
+    readlane,
     row_sum,
     rsrc,
     traced,
@@ -297,6 +302,15 @@ def sigmoid(z):
     return fx.Float32(1.0) / (fx.Float32(1.0) + hw_exp2(z * fx.Float32(-LOG2E)))
 
 
+def sigmoid_c(c, z):
+    """K31_KDA_FASTSIG: v_rcp (1 ulp) instead of the IEEE division (div_scale / fmas /
+    fixup + s_denorm_mode toggles); the stock sigmoid otherwise. Not bit-exact (FP32 1
+    ulp)."""
+    if c.get("kda_fastsig", False):
+        return hw_rcp(fx.Float32(1.0) + hw_exp2(z * fx.Float32(-LOG2E)))
+    return sigmoid(z)
+
+
 def f32_of(w):
     return w.bitcast(fx.Float32)
 
@@ -454,11 +468,54 @@ def mix_src(c, t, src, cc, c0):
     return ld_bf4(a["blocks"], t * a["blk_sm"] + src * a["blk_sr"] + col)
 
 
+def native_ix(chunk, token, k):
+    """BF16 index in [chunk, pair, K group, odd, token, 8].
+
+    A lane reads eight BF16s. In each row of 16 lanes the low half holds
+    the even MFMA operand, the high half the odd operand. Move that upper
+    half down with DPP. Only accumulator columns 0..7 are needed for C1.
+    """
+    return (
+        chunk * 1024
+        + (k // 64) * 512
+        + ((k % 32) // 8) * 128
+        + (k // 32 % 2) * 64
+        + token * 8
+        + k % 8
+    )
+
+
+def native_odd(x):
+    return fx.Vector.from_elements(
+        [
+            fx.Int32(update_dpp_i32(x[i], x[i], 0x108, 0xF, 0x3, False))
+            for i in range(4)
+        ],
+        fx.Int32,
+    )
+
+
+def ahead_index(task, t):
+    """[slice in group, group, token] for 56 slices and eight tokens."""
+    return ahead_partial(task % GSL, task // GSL, t)
+
+
+def ahead_partial(k, g, t):
+    return (k * 8 + g) * 8 + t
+
+
+def ahead_read(k, lane):
+    """One contiguous Wave64 read per slice in the original fold order."""
+    return k * 64 + lane
+
+
 @traced
-def stage_mix(c, task):
+def stage_mix(c, task, hold=None):
     """Columns 128 task ..: the softmax mix of the sources (4 columns a thread,
     16 tokens a round), its sum of squares (MSQ), every slice's -> rstd, then
-    bf16 x = mixed rstd w -> the plain x rows, and the slice's XRDY flag."""
+    x = mixed rstd w -> the normalized rows, and the slice's XRDY flag."""
+    coalesce = c.get("ar_coalesce", False) if hold is not None else False
+    split = c.get("moment_poll", False) if coalesce else False
     s, ns, tid, lane, red = c["S"], c["NS"], c["tid"], c["lane"], c["red"]
     a = c["args"]
     c0 = task * COLS
@@ -466,7 +523,9 @@ def stage_mix(c, task):
     assert nw <= MSQ0 and 8 * s <= THREADS
     # read here, not in a traced branch (a method call on ``c`` there makes
     # FlyDSL carry ``c`` as branch state)
+    k2_regs = c.get("k2_regs", 0)
     tag_x = c.get("tag_x", False)
+    native = c.get("native_x", False)
     xp = c.get("xpad", 1)  # (KdaPreBuild.xrdy_at / the run kernel) pairs an XRDY slot
     wst = c.get("wst", ns + 1)  # WGT pairs a token
     early_w = c.get("waits", False)
@@ -481,14 +540,19 @@ def stage_mix(c, task):
     # a run's block-write row (``run.RunBuild.bw``): its last source is none
     bw = c.get("bw")
     assert bw is None or c["vals_all"]
-    for i in range_constexpr((nw + THREADS - 1) // THREADS):
-        w = tid + THREADS * i
-        if w < nw:
-            if const_expr(wst != ns + 1):
-                v = c["poll"]([(c["wgt"], (w // (ns + 1)) * wst + w % (ns + 1), 1)])[0][0]
-            else:
-                v = c["poll"]([(c["wgt"], w, 1)])[0][0]
-            fx.ptr_store(f32_of(v), red + w)
+    # The ahead path keeps all source words in registers and computes
+    # the full gate locally. Its weights already occupy these LDS words.
+    if const_expr(hold is None):
+        for i in range_constexpr((nw + THREADS - 1) // THREADS):
+            w = tid + THREADS * i
+            if w < nw:
+                if const_expr(wst != ns + 1):
+                    v = c["poll"](
+                        [(c["wgt"], (w // (ns + 1)) * wst + w % (ns + 1), 1)]
+                    )[0][0]
+                else:
+                    v = c["poll"]([(c["wgt"], w, 1)])[0][0]
+                fx.ptr_store(f32_of(v), red + w)
     gpu.barrier()
     tpr = THREADS // QC  # tokens a round
     cc = (tid % QC) * 4
@@ -500,7 +564,10 @@ def stage_mix(c, task):
         mixed = [fx.Float32(0.0) for _ in range(4)]
         for src in range_constexpr(ns):
             wt = fx.ptr_load(red + (t * (ns + 1) + src))
-            v = mix_src(c, t, src, cc, c0)
+            if const_expr(hold is None):
+                v = mix_src(c, t, src, cc, c0)
+            else:
+                v = f4(hold[src])
             if const_expr(bw is not None and src == ns - 1):
                 # (a select, not a zero weight: -0 + 0 is not -0)
                 more = [mixed[j] + wt * v[j] for j in range(4)]
@@ -515,15 +582,27 @@ def stage_mix(c, task):
             + mixed[2] * mixed[2]
             + mixed[3] * mixed[3]
         )
-        sq = butterfly(sq, (16, 8, 4, 2, 1))
+        sq = ordered_sum(c, sq, (16, 8, 4, 2, 1))
         if mine & (lane % 32 == 0):
-            c["put"](c["msq"], task * s + t, sq)
+            at = ahead_index(task, t) if coalesce else task * s + t
+            c["put"](c["msq"], at, sq)
         rounds.append((mine, t, mixed))
-    gpu.barrier()
-    if tid < 8 * s:
-        g = tid // s
-        tt = tid % s
-        vals = c["poll"]([(c["msq"], (g * GSL + k) * s + tt, 1) for k in range(GSL)])
+    # For eight rows only waves 0..3 publish MSQ. Wave 6 can start
+    # polling all 56 current-generation slices as they arrive. The
+    # partial sums use a disjoint LDS region. Retain the barrier below
+    # before any wave consumes those sums.
+    if const_expr(not split):
+        gpu.barrier()
+    reader = tid - 6 * 64 if split else tid
+    if (reader >= 0) & (reader < 8 * s):
+        g = reader // s
+        tt = reader % s
+        if const_expr(coalesce):
+            vals = c["poll"]([(c["msq"], ahead_read(k, reader), 1) for k in range(GSL)])
+        else:
+            vals = c["poll"](
+                [(c["msq"], (g * GSL + k) * s + tt, 1) for k in range(GSL)]
+            )
         fx.ptr_store(sum_polled(vals), red + (MSQ0 + g * s + tt))
     gpu.barrier()
     if const_expr(early_w):
@@ -535,14 +614,20 @@ def stage_mix(c, task):
         for g in range_constexpr(1, 8):
             tot = tot + fx.ptr_load(red + (MSQ0 + g * s + t))
         r = hw_rsq(tot * fx.Float32(1.0 / HIDDEN) + fx.Float32(c["out_eps"]))
-        xw = bf4_words([mixed[j] * r * wn[j] for j in range(4)])
+        y = [mixed[j] * r * wn[j] for j in range(4)]
+        xw = bf4_words(y)
         if mine:
-            at = (t * HIDDEN + c0 + cc) // 2
-            if const_expr(tag_x):
-                # K2 (``layer.OPT_TAG_X``): the rows also as tagged pairs,
-                # which the router and latent GEMVs poll (no XRDY wait)
+            if const_expr(native):
+                at = native_ix(task, t, cc) // 2
+            else:
+                at = (t * HIDDEN + c0 + cc) // 2
+            if const_expr(tag_x and k2_regs != 2):
+                # Only the tagged router needs the original BF16 pairs.
                 c["put_words"](c["xt"], at, [xw[0], xw[1]])
-            bo.buffer_store(xw, rsrc(c["xbuf"]), at, cache_modifier=CM_DEV)
+            # Preserve XT addressing above. The X readers still acquire
+            # one XRDY per 128 columns after the same publication drain.
+            put_at = native_ix(task, t, cc) // 2 if k2_regs else at
+            bo.buffer_store(xw, rsrc(c["xbuf"]), put_at, cache_modifier=CM_DEV)
     publish(c["put"], c["xrdy"], task * xp, fx.Int32(1), tid == 0)
     gpu.barrier()
 
@@ -791,7 +876,7 @@ def stage_tslice(c, t, mi, ld=None):
         qd = (e % QC) * 4
         col = sl * COLS + qd
         is_pre = src == nb
-        if const_expr(given):
+        if const_expr(given):  # noqa: SIM108 - compile-time guard
             w4 = ld[i]
         else:
             w4 = tslice_round(c, t, mi, i)
@@ -820,11 +905,11 @@ def stage_tslice(c, t, mi, ld=None):
                     rsrc(a["blocks"]),
                     (t * a["blk_sm"] + write_idx * a["blk_sr"] + col) // 2,
                 )
-        if const_expr(local):
+        if const_expr(local):  # noqa: SIM102 - compile-time guard
             if live & is_pre:
                 for j in range_constexpr(4):
                     fx.ptr_store(pre[j], c["tk_prow"] + (col + j))
-        if const_expr(pfx):
+        if const_expr(pfx):  # noqa: SIM102 - compile-time guard
             if live & is_pre:
                 pw = bf4_words(pre)
                 c["put_words"](c["pfx"], (t * HIDDEN + col) // 2, [pw[0], pw[1]])
@@ -832,7 +917,7 @@ def stage_tslice(c, t, mi, ld=None):
             live.select(is_pre.select(pre[j], blk[j]), fx.Float32(0.0))
             for j in range(4)
         ]
-        if const_expr(keep):
+        if const_expr(keep):  # noqa: SIM102 - compile-time guard
             if live:
                 for j in range_constexpr(4):
                     fx.ptr_store(v[j], c["vals"] + (row * COLS + qd + j))
@@ -969,6 +1054,8 @@ def stage_tmix(c, t, ld, pw):
     xp = c.get("xpad", 1)
     assert 8 * ns * 2 <= WG0 and WG0 + ns < MS0 and MS0 + NA <= MG0
     tag_x = c.get("tag_x", False)
+    native = c.get("native_x", False)
+    assert not native or (not tag_x and nb == 0 and c["S"] == 8)
     local = c["ar_tok"] == 1
     own = c.get("tk_own", False)
     reset = c.get("reset", False)
@@ -992,16 +1079,20 @@ def stage_tmix(c, t, ld, pw):
                 pv = f4(ld["pre"][r])
         else:
             pv = f4(pw[r])
-        mixed = [fx.Float32(0.0) for _ in range(4)]
-        for src in range_constexpr(ns):
-            wt = fx.ptr_load(red + (WG0 + src))
-            if const_expr(src < nb):
-                v = f4(ld["blk"][r][src])
-            else:
-                v = pv
-            mixed = [mixed[j] + wt * v[j] for j in range(4)]
-        den = fx.ptr_load(red + (WG0 + ns))
-        mixed = [mixed[j] / den for j in range(4)]
+        if const_expr(nb == 0):
+            # A single source has probability one at layer zero.
+            mixed = pv
+        else:
+            mixed = [fx.Float32(0.0) for _ in range(4)]
+            for src in range_constexpr(ns):
+                wt = fx.ptr_load(red + (WG0 + src))
+                if const_expr(src < nb):  # noqa: SIM108 - compile-time guard
+                    v = f4(ld["blk"][r][src])
+                else:
+                    v = pv
+                mixed = [mixed[j] + wt * v[j] for j in range(4)]
+            den = fx.ptr_load(red + (WG0 + ns))
+            mixed = [mixed[j] / den for j in range(4)]
         sq = (
             mixed[0] * mixed[0]
             + mixed[1] * mixed[1]
@@ -1029,7 +1120,10 @@ def stage_tmix(c, t, ld, pw):
         wn = f4(ld["wn"][r])
         xw = bf4_words([mixed[j] * rs * wn[j] for j in range(4)])
         if mine:
-            at = (t * HIDDEN + col) // 2
+            if const_expr(native):
+                at = native_ix(col // COLS, t, col % COLS) // 2
+            else:
+                at = (t * HIDDEN + col) // 2
             if const_expr(tag_x):
                 c["put_words"](c["xt"], at, [xw[0], xw[1]])
             bo.buffer_store(xw, rsrc(c["xbuf"]), at, cache_modifier=CM_DEV)
@@ -1111,10 +1205,261 @@ def stage_smix(c, t, mm):
     gpu.barrier()
 
 
+# Shared TP8 joins. One helper per token per seam for immutable blocks.
+# A lane handles two adjacent four-column quads. The two butterflies
+# cover the original offsets 16,8,4,2. Add the two results for offset 1.
+def ar8_col(wave, lane, it):
+    return (wave * 8 + it * 4 + lane // 16) * COLS + (lane % 16) * 8
+
+
+def ar8_raw(p, col, cm=0):
+    return fx.Vector(
+        bo.buffer_load(rsrc(p), col // 2, vec_width=4, dtype=T.i32, cache_modifier=cm)
+    )
+
+
+def ar8_val(x, k):
+    return bf_hi(x[k // 2]) if k % 2 else bf_lo(x[k // 2])
+
+
+def ar8_sq(x):
+    sums = []
+    for j in (0, 4):
+        sq = (
+            x[j] * x[j]
+            + x[j + 1] * x[j + 1]
+            + x[j + 2] * x[j + 2]
+            + x[j + 3] * x[j + 3]
+        )
+        sums.append(butterfly(sq, (8, 4, 2, 1)))
+    return sums[0] + sums[1]
+
+
+def ar8_dt(x, w, q):
+    dots = []
+    for j in (0, 4):
+        z = [x[k] * (ar8_val(w, k) * ar8_val(q, k)) for k in range(j, j + 4)]
+        dots.append(butterfly(z[0] + z[1] + z[2] + z[3], (8, 4, 2, 1)))
+    return dots[0] + dots[1]
+
+
+def ahead_all(x, lane):
+    """Fold the eight groups in order. Only lanes 0..7 consume results."""
+    acc = x
+    for g in range_constexpr(1, 8):
+        acc = acc + f32_of(lane_gather(x.bitcast(fx.Int32), g * 8 + lane % 8))
+    return acc
+
+
+def ahead_logit(ss, dt, eps):
+    r = hw_rsq(ss * fx.Float32(1.0 / HIDDEN) + fx.Float32(eps))
+    return dt * r * fx.Float32(LOG2E)
+
+
+@traced
+def ahead_static(a, red, ahead, put, t, lane, wave, nb, origin=0):
+    if wave < 7:
+        cols = [ar8_col(wave, lane, it) for it in range(2)]
+        norm = [ar8_raw(a["ares_nw"], col) for col in cols]
+        query = [ar8_raw(a["ares_qk"], col) for col in cols]
+        vals = [
+            [
+                ar8_raw(
+                    a["blocks"],
+                    t * a["blk_sm"] + (s + origin) * a["blk_sr"] + col,
+                    CM_DEV if origin else 0,
+                )
+                for col in cols
+            ]
+            for s in range(nb)
+        ]
+        for src in range_constexpr(nb):
+            for it in range_constexpr(2):
+                v = [ar8_val(vals[src][it], k) for k in range(8)]
+                ss = ar8_sq(v)
+                dt = ar8_dt(v, norm[it], query[it])
+                if lane % 16 == 0:
+                    at = ((cols[it] // 128) * nb + src) * 2
+                    fx.ptr_store(ss, red + at)
+                    fx.ptr_store(dt, red + at + 1)
+    gpu.barrier()
+    if wave == 7:
+        base = (lane // 8 * 7 * nb + fx.min(lane % 8, nb - 1)) * 2
+        s0 = fx.ptr_load(red + base)
+        d0 = fx.ptr_load(red + base + 1)
+        for k in range_constexpr(1, 7):
+            s0 = s0 + fx.ptr_load(red + base + k * nb * 2)
+            d0 = d0 + fx.ptr_load(red + base + k * nb * 2 + 1)
+        z = ahead_logit(ahead_all(s0, lane), ahead_all(d0, lane), 1.0e-5)
+        if lane < nb:
+            put(ahead, t * 8 + lane + origin, z)
+    gpu.barrier()
+
+
+@traced
+def ahead_loads(c, task):
+    a, nb, tid = c["args"], c["NB"], c["tid"]
+    t = tid // 32
+    col = task * 128 + tid % 32 * 4
+    write = c.get("ar_write", 0)
+    bw = c.get("bw", fx.Int32(0))
+    carry = fx.Vector.filled(2 * (nb + 3), 0, fx.Int32)
+    if tid < 256:
+        # The entry K2 and first K1 never read the future block. Take
+        # a harmless duplicate for the final, masked slot on those seams.
+        nold = nb - write
+        blocks = [
+            raw4(a["blocks"], t * a["blk_sm"] + src * a["blk_sr"] + col)
+            for src in range(nold)
+        ]
+        if const_expr(write):
+            src = fx.Int32(nb - 1) - bw
+            blocks = blocks + [
+                fx.Vector(
+                    bo.buffer_load(
+                        rsrc(a["blocks"]),
+                        (t * a["blk_sm"] + src * a["blk_sr"] + col) // 2,
+                        vec_width=2,
+                        dtype=T.i32,
+                        cache_modifier=CM_DEV,
+                    )
+                )
+            ]
+        pre = raw4(a["prefix"], t * HIDDEN + col)
+        nw = raw4(a["ares_nw"], col)
+        qk = raw4(a["ares_qk"], col)
+        carry = fx.Vector.from_elements(
+            [x[k] for x in blocks + [pre, nw, qk] for k in range(2)], fx.Int32
+        )
+    return carry
+
+
+def ahead_pair(ld, k):
+    return [ld[2 * k], ld[2 * k + 1]]
+
+
+def ahead_part(c, g, t):
+    if c.get("ar_coalesce", False):
+        got = c["poll"](
+            [(c["part"], ahead_partial(k, g, t) * 2, 2) for k in range(GSL)]
+        )
+    else:
+        got = c["poll"](
+            [(c["part"], ((g * GSL + k) * 8 + t) * 2, 2) for k in range(GSL)]
+        )
+    ss = sum_polled(got)
+    dt = f32_of(got[0][1])
+    for k in range(1, 7):
+        dt = dt + f32_of(got[k][1])
+    return ss, dt
+
+
+@traced
+def ahead_local(c):
+    # Wave 4 receives immutable logits. Wave 5 folds only the prefix
+    # partials. Producer waves 0..3 need no gate before publishing them.
+    # The 8 x 16 logit rows fit in the 2048-word reduction buffer.
+    wave, lane, ns, nb = c["wave"], c["lane"], c["NS"], c["NB"]
+    red, tid = c["red"], c["tid"]
+    write = c.get("ar_write", 0)
+    bw = c.get("bw", fx.Int32(0)) if write else 0
+    live_ns = fx.Int32(nb + 1) - bw if write else ns
+    # The entry MLP and first attention see NB-1 old blocks plus
+    # the prefix. Their last slot is inactive. Subsequent consumers
+    # also poll the appended block, published after the first K1.
+    if (wave == 4) & (lane % 8 < live_ns - 1):
+        early = f32_of(c["poll"]([(c["ahead"], lane, 1)])[0][0])
+        fx.ptr_store(early, red + (1536 + lane // 8 * 16 + lane % 8))
+    if wave == 5:
+        ss, dt = ahead_part(c, lane // 8, lane % 8)
+        last = ahead_logit(ahead_all(ss, lane), ahead_all(dt, lane), c["eps"])
+        if lane < 8:
+            fx.ptr_store(last, red + (1536 + lane * 16 + (live_ns - 1)))
+    gpu.barrier()
+    if tid < 128:
+        t, src = tid // 16, lane % 16
+        z = fx.ptr_load(red + (1536 + t * 16 + fx.min(src, live_ns - 1)))
+        logit = (src < live_ns).select(z, fx.Float32(-3.0e38))
+        # At most nine sources. The original 32 and 16 exchanges
+        # compare with -3e38 or add zero, so these four offsets suffice.
+        peak = butterfly(logit, (8, 4, 2, 1), fx.max)
+        ex = (src < live_ns).select(hw_exp2(logit - peak), fx.Float32(0.0))
+        den = ordered_sum(c, ex, (8, 4, 2, 1))
+        if src < ns:
+            fx.ptr_store(ex, red + (t * (ns + 1) + src))
+        if src == 0:
+            fx.ptr_store(den, red + (t * (ns + 1) + ns))
+
+
+@traced
+def ahead_finish(c, task, ld):
+    """The same thread loads and stores its prefix word at every seam."""
+    tid, nb, a = c["tid"], c["NB"], c["args"]
+    coalesce = c.get("ar_coalesce", False)
+    split = c.get("moment_poll", False) if coalesce else False
+    snap = c.get("snapshot")
+    rs = c.get("reset_rt")
+    block_store = bool(
+        c.get("ar_write", 0) and "bw" in c and not c.get("skip_block", False)
+    )
+    packed = fx.Vector.filled(2, 0, fx.Int32)
+    if tid < 256:
+        t, cc = tid // 32, (tid % 32) * 4
+        col = task * 128 + cc
+        pre = f4(ahead_pair(ld, nb))
+        w = f4(ahead_pair(ld, nb + 1))
+        q = f4(ahead_pair(ld, nb + 2))
+        delta = [fx.ptr_load(c["delta_lds"] + (t * 128 + cc + j)) for j in range(4)]
+        v = [bf16r(pre[j] + delta[j]) for j in range(4)]
+        if const_expr(rs is not None):
+            # K2 after the write resets to its already BF16-rounded delta.
+            v = [(rs != 0).select(delta[j], v[j]) for j in range(4)]
+        packed = bf4_words(v)
+        bo.buffer_store(packed, rsrc(a["prefix"]), (t * HIDDEN + col) // 2)
+        if const_expr(block_store):  # noqa: SIM102
+            if c["bw"] != 0:
+                bo.buffer_store(
+                    packed,
+                    rsrc(a["blocks"]),
+                    (t * a["blk_sm"] + (nb - 1) * a["blk_sr"] + col) // 2,
+                    cache_modifier=CM_DEV,
+                )
+        if const_expr(snap is not None):  # noqa: SIM102 - compile-time guard
+            if snap:
+                bo.buffer_store(packed, rsrc(a["delta"]), (t * HIDDEN + col) // 2)
+        ss = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]
+        dt = (
+            v[0] * (w[0] * q[0])
+            + v[1] * (w[1] * q[1])
+            + v[2] * (w[2] * q[2])
+            + v[3] * (w[3] * q[3])
+        )
+        ss = ordered_sum(c, ss, (16, 8, 4, 2, 1))
+        dt = ordered_sum(c, dt, (16, 8, 4, 2, 1))
+        if cc == 0:
+            # The first 896 pairs end before the immutable ahead logits.
+            at = (ahead_index(task, t) if coalesce else task * 8 + t) * 2
+            if const_expr(split):
+                c["put_words"](
+                    c["part"], at, [ss.bitcast(fx.Int32), dt.bitcast(fx.Int32)]
+                )
+            else:
+                c["put"](c["part"], at, ss)
+                c["put"](c["part"], at + 1, dt)
+    ahead_local(c)
+    hold = [ahead_pair(ld, src) for src in range(nb)] + [packed]
+    if const_expr(c.get("ar_write", 0) and "bw" in c):
+        # During the two early seams the updated prefix is source nb-1.
+        # Its inactive source nb is skipped by stage_mix to retain signed zero.
+        last = [(c["bw"] != 0).select(packed[k], hold[nb - 1][k]) for k in range(2)]
+        hold = hold[: nb - 1] + [last, packed]
+    stage_mix(c, task, hold)
+
+
 @traced
 def tok_stages(c, bid, before=None):
     """Attn CTA ``bid``'s token-major AttnRes (timeline points 1 slice, 2 gate,
-    3 mix, as the 56-slice stages'; K2: ``tok_pts``). ``before(t, mi)``: a slicing CTA's work
+    3 mix, as in K2 ``tok_pts``). ``before(t, mi)`` does the CTA's work
     ahead of its slices (K2: the all-reduce of its columns -> ``delta_lds``);
     ``ar_pre``: its slices' loads issued ahead of that."""
     s, tid = c["S"], c["tid"]
@@ -1212,8 +1557,8 @@ def gemv_loads(c, rg, chunks):
     chunk (4 dwordx4). ``rg`` past the last group loads the last group.
     ``c["lines"]``: the same bytes as whole lines (``line_ops`` trades them)."""
     lane, wave = c["lane"], c["wave"]
-    r_w = rsrc(c["args"]["w_in"])
     rg = fx.min(rg, GEMV_TASKS - 1)
+    r_w = rsrc(c["args"]["w_in"])
     lines = c.get("lines", False)
     if lines:
         # load (h, a): rows 8 a + lane % 8, K 64 h + 32 (lane % 16 / 8) + 8 g
@@ -1353,7 +1698,7 @@ def stage_gemv(c, rg, ops, t0, n, nxt=None):
     t = fx.min(lane % ROWS, n - 1)
     row = HIDDEN + LDS_PAD
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
-    more = []
+    more = []  # type: list
     for i in range_constexpr(PER_WAVE):
         k = (wave + WAVES * i) * KCH + g * 8
         opi = line_ops(ops[i]) if const_expr(c.get("lines", False)) else ops[i]
@@ -1379,6 +1724,294 @@ def stage_gemv(c, rg, ops, t0, n, nxt=None):
 
 
 # ---------------------------------------------------------------- kda
+# The recurrent LDS ends before the slot vector. A slot dword per thread
+# precedes five aligned int4 planes (initial state and four f_b vectors).
+STATE_SLOTS = 4608
+STATE_TILES = STATE_SLOTS + THREADS
+STATE_END = STATE_TILES + 5 * 4 * THREADS
+
+
+def _state_tile(base, stride, slot, offset):
+    base = base + fx.Int64(fx.max(slot, 0)) * fx.Int64(stride) * 4
+    return fx.Vector(bo.buffer_load(rsrc(base), offset, vec_width=4, dtype=T.i32))
+
+
+def _fb_rows(c, h):
+    # Wave w owns rows 16w..16w+15 of head h. Each lane reads 64 bytes.
+    lane = c["lane"]
+    row = h * HD + c["wave"] * 16 + lane % 16
+    pos = row * (HD // 2) + lane // 16 * 16
+    return [
+        fx.Vector(
+            bo.buffer_load(
+                rsrc(c["args"]["w_fb"]), pos + 4 * q, vec_width=4, dtype=T.i32
+            )
+        )
+        for q in range(4)
+    ]
+
+
+def state_slots(c, accepted):
+    # Lanes 0..7 name destination slots. Lane 8 holds the accepted source.
+    lane = c["lane"]
+    index = (lane == 8).select(accepted, lane % 8)
+    return ld_i32(c["args"]["st_idx"], index)
+
+
+def state_panel(c, h, slots, offset):
+    """Gather a single-request state panel and the wave's f_b rows."""
+    a = c["args"]
+    base, stride = a["rstate"], a["rs_seq"]
+    rows = _fb_rows(c, h)
+    state = _state_tile(base, stride, readlane(slots, 8), offset)
+    return fx.Vector.from_elements(
+        [slots] + [state[j] for j in range(4)] + [v[j] for v in rows for j in range(4)],
+        fx.Int32,
+    )
+
+
+@traced
+def save_state_panel(c, panel):
+    if c["bid"] < NH * NVCH:
+        dst, tid = c["xl"], c["tid"]
+        fx.ptr_store(panel[0], dst + STATE_SLOTS + tid)
+        for q in range_constexpr(5):
+            tile = fx.Vector.from_elements(
+                [panel[1 + q * 4 + j] for j in range_constexpr(4)], fx.Int32
+            )
+            fx.ptr_store(tile, dst + STATE_TILES + q * THREADS * 4 + tid * 4)
+
+
+@traced
+def _read_state_panel(c, h, ch):
+    panel = fx.Vector.filled(21, 0, fx.Int32)
+    if c["bid"] < NA:
+        # These CTAs did AttnRes and never executed the input GEMV.
+        accepted = uniform(ld_i32(c["args"]["num_acc"], 0)) - 1
+        slots = state_slots(c, accepted)
+        tid = c["tid"]
+        offset = (h * HD + ch * VCH + tid // 32) * HD + tid % 32 * 4
+        panel = state_panel(c, h, slots, offset)
+    else:
+        src, tid = c["xl"], c["tid"]
+        slots = fx.ptr_load(src + STATE_SLOTS + tid)
+        tiles = [
+            fx.Vector(
+                fx.ptr_load(
+                    src + STATE_TILES + q * THREADS * 4 + tid * 4,
+                    result_type=fx.Vector.make_type(4, fx.Int32),
+                )
+            )
+            for q in range_constexpr(5)
+        ]
+        panel = fx.Vector.from_elements(
+            [slots] + [v[j] for v in tiles for j in range_constexpr(4)], fx.Int32
+        )
+    return panel
+
+
+# ---------------------------------------------------------------- kda_fast
+# K31_KDA_FAST (``c["kda_fast"]``): the run kernel's recurrence on waves
+# 0..3 only. Stock runs it on all 8 waves (two a SIMD, 32 lanes a row, 4 columns
+# a lane): VALU issue bound, the older wave of a SIMD starves its partner. Here
+# one wave a SIMD, 16 lanes a state row, 8 columns a lane as four packed FP32
+# pairs (col, col + 64); q, k and decay are interleaved the same way in LDS and
+# token j + 1's LDS reads issue ahead of token j's chain. Per element the same
+# FP32 operations; the packed chain ((p0 + p1) + p2) + p3 is stock lanes l and
+# l + 16's in-lane sum, their sum stock's xor-16 level, then the same row_ror 8 /
+# row_ror 4 / quad_perm levels: bit-exact by construction.
+def _kc_pairs(ptr):
+    """Four packed (col, col + 64) pairs from 8 interleaved LDS words."""
+    v4 = fx.Vector.make_type(4, fx.Float32)
+    a = fx.Vector(fx.ptr_load(ptr, result_type=v4))
+    b = fx.Vector(fx.ptr_load(ptr + 4, result_type=v4))
+    return [
+        a.shuffle(a, [0, 1]),
+        a.shuffle(a, [2, 3]),
+        b.shuffle(b, [0, 1]),
+        b.shuffle(b, [2, 3]),
+    ]
+
+
+def _kc_row16(v):
+    """ordered_sum's in-row levels 8, 4, 2, 1 (rotate form) on 16 lanes."""
+    for ctrl in (0x128, 0x124, 0x4E, 0xB1):
+        x = v.bitcast(fx.Int32)
+        old = fx.Int32(llvm.mlir_poison(T.i32))
+        y = fx.Int32(update_dpp_i32(old, x, ctrl, 0xF, 0xF, True))
+        v = v + y.bitcast(fx.Float32)
+    return v
+
+
+def _kc_qk_store(c, row, lane, a, b):
+    """The l2norm lane's columns lane and lane + 64 as one interleaved pair."""
+    fx.ptr_store(
+        fx.Vector.from_elements([a, b], fx.Float32),
+        c["qkl"] + (row * HD + lane // 4 * 8 + lane % 4 * 2),
+    )
+
+
+def _kc_decay_at(t, wave, lane, i):
+    """The kc LDS word of decay (t, kk), kk = 16 wave + 4 (lane / 16) + i."""
+    return t * HD + (wave % 4 * 4 + lane // 16) * 8 + 2 * i + wave // 4
+
+
+def _kc_panel_global(c, h, slots, offset):
+    """state_panel at kc's offset plus the hi tile (offset + 64): 25 words."""
+    a = c["args"]
+    p = state_panel(c, h, slots, offset)
+    hi = _state_tile(a["rstate"], a["rs_seq"], readlane(slots, 8), offset + 64)
+    return fx.Vector.from_elements(
+        [p[j] for j in range(21)] + [hi[j] for j in range(4)], fx.Int32
+    )
+
+
+def _kc_panel_lds(src, tid):
+    """The LDS panel with kc's state words (stock threads 32 r + i, + 16)."""
+    v4 = fx.Vector.make_type(4, fx.Int32)
+    slots = fx.ptr_load(src + STATE_SLOTS + tid)
+    t = tid // 16 % 16 * 32 + tid % 16
+    lo = fx.Vector(fx.ptr_load(src + STATE_TILES + t * 4, result_type=v4))
+    fb = [
+        fx.Vector(
+            fx.ptr_load(src + STATE_TILES + q * THREADS * 4 + tid * 4, result_type=v4)
+        )
+        for q in range(1, 5)
+    ]
+    hi = fx.Vector(fx.ptr_load(src + STATE_TILES + t * 4 + 64, result_type=v4))
+    return fx.Vector.from_elements(
+        [slots]
+        + [lo[j] for j in range(4)]
+        + [v[j] for v in fb for j in range(4)]
+        + [hi[j] for j in range(4)],
+        fx.Int32,
+    )
+
+
+@traced
+def _kc_read_state_panel(c, h, ch):
+    """_read_state_panel in kc's thread layout (row tid / 16 % 16, columns
+    4 (tid % 16) .. and + 64): [slots, state lo, f_b rows, state hi] (25 words),
+    with stock's single bid < NA branch."""
+    panel = fx.Vector.filled(25, 0, fx.Int32)
+    if c["bid"] < NA:
+        accepted = uniform(ld_i32(c["args"]["num_acc"], 0)) - 1
+        slots = state_slots(c, accepted)
+        tid = c["tid"]
+        offset = (h * HD + ch * VCH + tid // 16 % 16) * HD + tid % 16 * 4
+        panel = _kc_panel_global(c, h, slots, offset)
+    else:
+        src, tid = c["xl"], c["tid"]
+        panel = _kc_panel_lds(src, tid)
+    return panel
+
+
+@traced
+def _kc_loop(c, k, r, live0):
+    """kc_recur's loop on one wave: 4 rows, 16 lanes a row."""
+    L, tid = c["L"], c["tid"]
+    base = tid % 16 * 8
+    zero = fx.Float32(0.0)
+    st = k["st8"].bitcast(fx.Float32)
+    p = [
+        fx.Vector.from_elements(
+            [live0.select(st[e], zero), live0.select(st[4 + e], zero)], fx.Float32
+        )
+        for e in range(4)
+    ]
+    outs = []
+    flat = []
+
+    def loads(j):
+        # (decay, k, q pairs, v, beta) of token j
+        return (
+            _kc_pairs(c["decay"] + (j * HD + base)),
+            _kc_pairs(c["qkl"] + ((2 * j + 1) * HD + base)),
+            _kc_pairs(c["qkl"] + (2 * j * HD + base)),
+            fx.ptr_load(c["vloc"] + (j * VCH + r)),
+            fx.ptr_load(c["beta"] + j),
+        )
+
+    nxt = loads(0)
+    for j in range_constexpr(L):
+        # token j + 1's LDS reads issued ahead of token j's chain
+        cur = nxt
+        if const_expr(j + 1 < L):
+            nxt = loads(j + 1)
+        d, kv, qv, vj, bj = cur
+        p = [p[e] * d[e] for e in range(4)]
+        t = [p[e] * kv[e] for e in range(4)]
+        a = t[0] + t[1]
+        a = a + t[2]
+        a = a + t[3]
+        u = _kc_row16(a[0] + a[1])
+        vn = (vj - u) * bj
+        p = [p[e] + kv[e] * vn for e in range(4)]
+        o = [p[e] * qv[e] for e in range(4)]
+        b = o[0] + o[1]
+        b = b + o[2]
+        b = b + o[3]
+        outs.append(live0.select(bf16r(_kc_row16(b[0] + b[1])), zero))
+        flat += [p[e][0] for e in range(4)] + [p[e][1] for e in range(4)]
+    if tid % 16 == 0:
+        for j in range_constexpr(L):
+            fx.ptr_store(outs[j], c["ol"] + (j * VCH + r))
+    return fx.Vector.from_elements(flat, fx.Float32)
+
+
+@traced
+def kc_recur(c, k, req, h, ch):
+    """``kda_recur`` with 16 lanes a state row on waves 0..3 (one wave a
+    SIMD); a lane keeps columns 4 i .. and 4 i + 64 .. as four packed pairs.
+    Same FP32 operations, in-lane sums and reduction tree as kda_recur."""
+    L, tid = c["L"], c["tid"]
+    assert L == 8 and c["st_defer"] and not c["ring"] and c.get("prestate", False)
+    live0 = k["slot0"] > 0
+    r = tid // 16 % 16
+    # No zero fill for waves 4..7: they never read it.
+    pend = fx.Vector(llvm.mlir_poison(fx.Vector.make_type(8 * L, fx.Float32)))
+    if uniform(c["wave"]) < 4:
+        pend = _kc_loop(c, k, r, live0)
+    k["pend16"] = pend
+    gpu.barrier()
+    if tid < L:
+        ss = fx.Float32(0.0)
+        for e in range_constexpr(VCH):
+            x = fx.ptr_load(c["ol"] + (tid * VCH + e))
+            ss = ss + x * x
+        c["put"](c["onrm"], ((req * NH + h) * L + tid) * NVCH + ch, ss)
+    gpu.barrier()
+
+
+@traced
+def _kc_flush_masked(c, k, pend, off, live0, tid):
+    """kc_flush's stores, tid < 256 folded into each token's condition (one
+    branch a token, as stock)."""
+    a = c["args"]
+    for j in range_constexpr(c["L"]):
+        slot = k["slots"][j]
+        if (slot > 0) & live0 & (tid < 256):
+            dst = rsrc(a["rstate"] + fx.Int64(slot) * fx.Int64(a["rs_seq"]) * 4)
+            lo = fx.Vector.from_elements(
+                [pend[8 * j + e] for e in range(4)], fx.Float32
+            )
+            hi = fx.Vector.from_elements(
+                [pend[8 * j + 4 + e] for e in range(4)], fx.Float32
+            )
+            bo.buffer_store(lo, dst, off, cache_modifier=c["st_cm"])
+            bo.buffer_store(hi, dst, off + 64, cache_modifier=c["st_cm"])
+
+
+@traced
+def kc_flush(c, k, h, ch):
+    """``kda_state_flush`` for kc_recur: waves 0..3, two 16-byte stores a token."""
+    tid = c["tid"]
+    live0 = k["slot0"] > 0
+    pend = k["pend16"]
+    off = (h * HD + ch * VCH + tid // 16 % 16) * HD + tid % 16 * 4
+    _kc_flush_masked(c, k, pend, off, live0, tid)
+
+
 def kda_stage(c, req, h, ch):
     """The task's inputs that need no hand-off, issued before its first poll:
     metadata, the owned channels' conv window / weights, the initial state rows,
@@ -1387,49 +2020,69 @@ def kda_stage(c, req, h, ch):
     a = c["args"]
     k = {}
     # every value a buffer resource is built on wave-uniform (else a waterfall)
-    k["slot_c"] = uniform(ld_i32(a["st_idx"], req * a["st_stride"]))
-    if c["ring"]:
-        # the committed state and conv window are canonical: one slot, offset 0
-        k["acc_idx"] = 0
-        k["slot0"] = k["slot_c"]
-        k["slots"] = []
+    prestate = c.get("prestate", False)
+    if prestate:
+        assert L == 8 and c["reorder"] and not c["ring"]
+        if const_expr(c.get("kda_fast", False)):
+            panel = _kc_read_state_panel(c, h, ch)
+        else:
+            panel = _read_state_panel(c, h, ch)
+        k["slot0"] = readlane(panel[0], 8)
+        k["slots"] = [readlane(panel[0], j) for j in range(L)]
     else:
-        k["acc_idx"] = uniform(ld_i32(a["num_acc"], req)) - 1
-        k["slot0"] = uniform(ld_i32(a["st_idx"], req * a["st_stride"] + k["acc_idx"]))
-        k["slots"] = [
-            uniform(ld_i32(a["st_idx"], req * a["st_stride"] + j)) for j in range(L)
+        k["slot_c"] = uniform(ld_i32(a["st_idx"], req * a["st_stride"]))
+        if c["ring"]:
+            # the committed state and conv window are canonical: one slot, offset 0
+            k["acc_idx"] = 0
+            k["slot0"] = k["slot_c"]
+            k["slots"] = []
+        else:
+            k["acc_idx"] = uniform(ld_i32(a["num_acc"], req)) - 1
+            k["slot0"] = uniform(
+                ld_i32(a["st_idx"], req * a["st_stride"] + k["acc_idx"])
+            )
+            k["slots"] = [
+                uniform(ld_i32(a["st_idx"], req * a["st_stride"] + j)) for j in range(L)
+            ]
+    if not c.get("reorder", False):
+        # conv: thread < 48 owns channel (part, d)
+        ct = fx.min(lane if c.get("kfast", 0) & 2 else tid, 3 * VCH - 1)
+        part = ct // VCH
+        chan = part * PROJ + h * HD + ch * VCH + ct % VCH
+        cs = a["conv_st"] + fx.Int64(fx.max(k["slot_c"], 0)) * fx.Int64(a["cs_seq"]) * 2
+        co = chan * a["cs_dim"]  # the channel's first entry (bf16 elements)
+        k["cs"], k["co"], k["chan"], k["part"] = cs, co, chan, part
+        k["cw"] = fx.Vector(
+            bo.buffer_load(rsrc(a["conv_w"]), chan * CONV_W, vec_width=4, dtype=T.f32)
+        )
+        k["win"] = [
+            ld_bf(cs, co + (k["acc_idx"] + j) * a["cs_tok"]) for j in range(CONV_W - 1)
         ]
-    # conv: thread < 48 owns channel (part, d)
-    ct = fx.min(tid, 3 * VCH - 1)
-    part = ct // VCH
-    chan = part * PROJ + h * HD + ch * VCH + ct % VCH
-    cs = a["conv_st"] + fx.Int64(fx.max(k["slot_c"], 0)) * fx.Int64(a["cs_seq"]) * 2
-    co = chan * a["cs_dim"]  # the channel's first entry (bf16 elements)
-    k["cs"], k["co"], k["chan"], k["part"] = cs, co, chan, part
-    k["cw"] = fx.Vector(
-        bo.buffer_load(rsrc(a["conv_w"]), chan * CONV_W, vec_width=4, dtype=T.f32)
-    )
-    k["win"] = [
-        ld_bf(cs, co + (k["acc_idx"] + j) * a["cs_tok"]) for j in range(CONV_W - 1)
-    ]
-    k["old"] = [
-        ld_bf(cs, co + (k["acc_idx"] + 1 + j) * a["cs_tok"]) for j in range(sl - L)
-    ]
+        k["old"] = [
+            ld_bf(cs, co + (k["acc_idx"] + 1 + j) * a["cs_tok"]) for j in range(sl - L)
+        ]
     # recurrence: thread -> state row v = tid / 32, k columns (tid % 32) 4 ..
     vr = ch * VCH + tid // 32
     k0 = (tid % 32) * 4
     k["head_off"] = (h * HD + vr) * HD + k0
-    base0 = a["rstate"] + fx.Int64(fx.max(k["slot0"], 0)) * fx.Int64(a["rs_seq"]) * 4
-    k["st"] = fx.Vector(
-        bo.buffer_load(rsrc(base0), k["head_off"], vec_width=4, dtype=T.f32)
-    )
-    # f_b: wave w's rows 16 w .. of head h, a lane 64 B of its row
-    fr = h * HD + wave * 16 + lane % 16
-    fb = (fr * HD + (lane // 16) * 32) // 2
-    k["fb"] = [
-        fx.Vector(bo.buffer_load(rsrc(a["w_fb"]), fb + 4 * q, vec_width=4, dtype=T.i32))
-        for q in range(4)
-    ]
+    if prestate:
+        tiles = [
+            fx.Vector.from_elements([panel[1 + 4 * q + j] for j in range(4)], fx.Int32)
+            for q in range(5)
+        ]
+        k["st"] = tiles[0].bitcast(fx.Float32)
+        k["fb"] = tiles[1:]
+        if const_expr(c.get("kda_fast", False)):
+            # kc's lo / hi state words (``_kc_read_state_panel``)
+            k["st8"] = fx.Vector.from_elements(
+                [panel[1 + j] for j in range(4)] + [panel[21 + j] for j in range(4)],
+                fx.Int32,
+            )
+    else:
+        k["st"] = _state_tile(
+            a["rstate"], a["rs_seq"], k["slot0"], k["head_off"]
+        ).bitcast(fx.Float32)
+        k["fb"] = _fb_rows(c, h)
     k["aa"] = hw_exp2(ld_f32(a["a_log"], h) * fx.Float32(LOG2E))
     k["dtb"] = [
         ld_f32(a["dt_bias"], h * HD + wave * 16 + 4 * (lane // 16) + i)
@@ -1464,7 +2117,7 @@ def kda_conv(c, k, req, h, ch):
             acc = fx.Float32(0.0)
             for q in range_constexpr(CONV_W):
                 acc = acc + k["cw"][q] * seq[j + q]
-            o = bf16r(acc * sigmoid(acc))
+            o = bf16r(acc * sigmoid_c(c, acc))
             if k["part"] < 2:
                 c["put"](
                     c["qk"],
@@ -1486,36 +2139,214 @@ def kda_conv(c, k, req, h, ch):
 
 
 @traced
+def kda_conv_rows(c, k, req, h, ch):
+    """One wave per verify position, 48 lanes for Q/K/V, using FA as a
+    temporary 11x64 scratchpad before kda_gates. The reads of the previous
+    convolution state must precede any overwrites of this channel."""
+    lane, j = c["lane"], c["wave"]
+    a = c["args"]
+    if lane < 3 * VCH:
+        at = (req * 8 + j) * NPROJ + k["chan"]
+        x = f32_of(c["poll"]([(c["proj"], at, 1)])[0][0])
+        fx.ptr_store(x, c["fa"] + ((j + 3) * 64 + lane))
+        if j == 0:
+            for i in range_constexpr(3):
+                fx.ptr_store(k["win"][i], c["fa"] + (64 * i + lane))
+    gpu.barrier()
+    if lane < 3 * VCH:
+        seq = [fx.ptr_load(c["fa"] + ((j + i) * 64 + lane)) for i in range(4)]
+        if k["slot_c"] > 0:
+            rs = rsrc(k["cs"])
+            if j == 0:
+                for i in range_constexpr(2):
+                    bo.buffer_store(
+                        seq[i + 1].to(fx.BFloat16), rs, k["co"] + i * a["cs_tok"]
+                    )
+            bo.buffer_store(seq[3].to(fx.BFloat16), rs, k["co"] + (j + 2) * a["cs_tok"])
+        acc = fx.Float32(0.0)
+        for i in range_constexpr(4):
+            acc = acc + k["cw"][i] * seq[i]
+        o = bf16r(acc * sigmoid_c(c, acc))
+        if k["part"] < 2:
+            c["put"](
+                c["qk"],
+                ((req * NH + h) * 8 + j) * 2 * HD
+                + k["part"] * HD
+                + ch * VCH
+                + lane % VCH,
+                o,
+            )
+        if k["part"] == 2:
+            fx.ptr_store(o, c["vloc"] + (j * VCH + lane % VCH))
+    gpu.barrier()
+
+
+def _decay_bound(c):
+    if c.get("k1_relay", 0):
+        # Rematerialize the exact FP32 constant at use to avoid a VGPR
+        # spill across the longer K1 issue window on gfx950.
+        assert c["lb"] == -5.0
+        return fx.Float32(
+            llvm.inline_asm(
+                T.f32, [], "v_mov_b32 $0, 0xc0a00000", "=v", has_side_effects=True
+            )
+        )
+    return fx.Float32(c["lb"])
+
+
+@traced
+def _projected_decay(c, k, wave, lane):
+    """Wait for all FA rows in LDS before reading across tokens."""
+    kc = c.get("kda_fast", False)
+    gpu.barrier()
+    t = lane % 8
+    acc = fx.Vector.filled(4, 0.0, fx.Float32)
+    for qstep in range_constexpr(4):
+        kb = (lane // 16) * 16 + 4 * qstep
+        xb = fx.Vector(
+            fx.ptr_load(
+                c["fa"] + (t * 68 + kb), result_type=fx.Vector.make_type(4, fx.Float32)
+            )
+        ).bitcast(fx.BFloat16)
+        acc = mfma_bf16(k["fb"][qstep].bitcast(fx.BFloat16), xb, acc)
+    if lane % 16 < 8:
+        for i in range_constexpr(4):
+            kk = wave * 16 + 4 * (lane // 16) + i
+            g = bf16r(acc[i]) + k["dtb"][i]
+            gate = _decay_bound(c) * sigmoid_c(c, k["aa"] * g)
+            if const_expr(kc):
+                fx.ptr_store(
+                    hw_exp2(gate * fx.Float32(LOG2E)),
+                    c["decay"] + _kc_decay_at(t, wave, lane, i),
+                )
+            else:
+                fx.ptr_store(
+                    hw_exp2(gate * fx.Float32(LOG2E)), c["decay"] + (t * HD + kk)
+                )
+
+
+@traced
+def projected_gates(c, k, h, ch):
+    """Read Q/K, V, FA and gates. The native overlap path requests FA first."""
+    wave, lane = c["wave"], c["lane"]
+    base = wave * NPROJ
+    q = base + h * HD + lane
+    at = c["proj"]
+    specs = [
+        (at, base + FA_0 + 2 * lane, 2),
+        (at, q, 1),
+        (at, q + 64, 1),
+        (at, q + PROJ, 1),
+        (at, q + PROJ + 64, 1),
+        (at, base + BETA_0 + h, 1),
+        (at, base + 2 * PROJ + h * HD + ch * VCH + lane % VCH, 1),
+    ]
+    early_gate = c.get("gate_norm", False)
+    if const_expr(early_gate):
+        # This extra read follows the *output* lane assignment. Only
+        # the first two waves consume it. Keep other waves in bounds.
+        j = c["tid"] // VCH % 8
+        vr = ch * VCH + lane % VCH
+        specs = specs + [(at, j * NPROJ + G2_0 + h * HD + vr, 1)]
+    overlap = c.get("kda_overlap", 0)
+    kc = c.get("kda_fast", False)
+    if const_expr(overlap):
+        got = c["poll"](specs[:1])
+        # Keep the remaining seven tagged reads outstanding across the
+        # four decay MFMAs. Validation retries only stale packets.
+        rocdl.sched_barrier(0)
+        pending = c["poll"](specs[1:], issue=True)
+        rocdl.sched_barrier(0)
+    else:
+        got = c["poll"](specs)
+        if const_expr(early_gate):
+            k["out_gate"] = sigmoid_c(c, f32_of(got[7][0]))
+    # Each wave owns one token. Pack two BF16 values per LDS word and pad
+    # the 64-word row for the subsequent cross-token MFMA reads.
+    fa = fx.Vector.from_elements([f32_of(w) for w in got[0]], fx.Float32)
+    fx.ptr_store(
+        fa.to(fx.BFloat16).bitcast(fx.Float32)[0], c["fa"] + (wave * 68 + lane)
+    )
+    if const_expr(overlap):
+        _projected_decay(c, k, wave, lane)
+        rocdl.sched_barrier(0)
+        got = got + c["poll"](specs[1:], initial=pending)
+        if const_expr(early_gate):
+            k["out_gate"] = sigmoid_c(c, f32_of(got[7][0]))
+    if lane == 0:
+        fx.ptr_store(sigmoid_c(c, f32_of(got[5][0])), c["beta"] + wave)
+    if lane < VCH:
+        fx.ptr_store(f32_of(got[6][0]), c["vloc"] + (wave * VCH + lane))
+    for i in range_constexpr(2):
+        row = wave * 2 + i
+        x0 = f32_of(got[1 + 2 * i][0])
+        x1 = f32_of(got[2 + 2 * i][0])
+        ss = ordered_sum(c, x0 * x0 + x1 * x1, (32, 16, 8, 4, 2, 1))
+        sc = hw_rsq(ss + fx.Float32(1e-6))
+        if const_expr(i == 0):
+            sc = sc * fx.Float32(HD**-0.5)
+        if const_expr(kc):
+            _kc_qk_store(c, row, lane, x0 * sc, x1 * sc)
+        else:
+            fx.ptr_store(x0 * sc, c["qkl"] + (row * HD + lane))
+            fx.ptr_store(x1 * sc, c["qkl"] + (row * HD + 64 + lane))
+    if const_expr(not overlap):
+        _projected_decay(c, k, wave, lane)
+    gpu.barrier()
+
+
+@traced
 def kda_gates(c, k, req, h):
     """f_a, beta and the head's q / k (one poll batch a thread); g1 = f_b f_a by
     MFMA (a wave 16 rows) -> lower-bound gate -> decay in LDS; q / k l2-normed
     (q scaled)."""
     L, tid, lane, wave = c["L"], c["tid"], c["lane"], c["wave"]
-    n_fa = L * HD
-    n = n_fa + L * 2 * HD
-    per = (n + THREADS - 1) // THREADS
-    specs = []
-    for i in range_constexpr(per):
-        e = fx.min(tid + THREADS * i, n - 1)
-        fa_at = (req * L + e // HD) * NPROJ + FA_0 + e % HD
-        qk_at = (req * NH + h) * L * 2 * HD + (e - n_fa)
-        specs.append((e, fa_at, qk_at))
-    # two regions, two batches: the f_a pairs, then the q / k pairs
-    got_fa = c["poll"](
-        [(c["proj"], fx.min(fa, (req * L + L) * NPROJ - 1), 1) for _, fa, _ in specs]
-    )
-    got_qk = c["poll"](
-        [(c["qk"], fx.max(qk, (req * NH + h) * L * 2 * HD), 1) for _, _, qk in specs]
-    )
-    for i in range_constexpr(per):
-        e = specs[i][0]
-        if tid + THREADS * i < n_fa:
-            fx.ptr_store(f32_of(got_fa[i][0]), c["fa"] + e)
-        if (tid + THREADS * i >= n_fa) & (tid + THREADS * i < n):
-            fx.ptr_store(f32_of(got_qk[i][0]), c["qkl"] + (e - n_fa))
+
+    if const_expr(c.get("kfast", 0) & 1):
+        # For eight tokens all input lengths are exact multiples of the CTA
+        # width. Only fetch words this thread actually uses, in one poll.
+        fa_base = (req * L + tid // HD) * NPROJ + FA_0 + tid % HD
+        qk_base = (req * NH + h) * L * 2 * HD + tid
+        got = c["poll"](
+            [(c["proj"], fa_base + i * 4 * NPROJ, 1) for i in range(2)]
+            + [(c["qk"], qk_base + i * THREADS, 1) for i in range(4)]
+        )
+        for i in range_constexpr(2):
+            fx.ptr_store(f32_of(got[i][0]), c["fa"] + (tid + i * THREADS))
+        for i in range_constexpr(4):
+            fx.ptr_store(f32_of(got[2 + i][0]), c["qkl"] + (tid + i * THREADS))
+    else:
+        n_fa = L * HD
+        n = n_fa + L * 2 * HD
+        per = (n + THREADS - 1) // THREADS
+        specs = []
+        for i in range_constexpr(per):
+            e = fx.min(tid + THREADS * i, n - 1)
+            fa_at = (req * L + e // HD) * NPROJ + FA_0 + e % HD
+            qk_at = (req * NH + h) * L * 2 * HD + (e - n_fa)
+            specs.append((e, fa_at, qk_at))
+        # two regions, two batches: the f_a pairs, then the q / k pairs
+        got_fa = c["poll"](
+            [
+                (c["proj"], fx.min(fa, (req * L + L) * NPROJ - 1), 1)
+                for _, fa, _ in specs
+            ]
+        )
+        got_qk = c["poll"](
+            [
+                (c["qk"], fx.max(qk, (req * NH + h) * L * 2 * HD), 1)
+                for _, _, qk in specs
+            ]
+        )
+        for i in range_constexpr(per):
+            e = specs[i][0]
+            if tid + THREADS * i < n_fa:
+                fx.ptr_store(f32_of(got_fa[i][0]), c["fa"] + e)
+            if (tid + THREADS * i >= n_fa) & (tid + THREADS * i < n):
+                fx.ptr_store(f32_of(got_qk[i][0]), c["qkl"] + (e - n_fa))
     if tid < L:
         b = c["poll"]([(c["proj"], (req * L + tid) * NPROJ + BETA_0 + h, 1)])[0][0]
-        fx.ptr_store(sigmoid(f32_of(b)), c["beta"] + tid)
+        fx.ptr_store(sigmoid_c(c, f32_of(b)), c["beta"] + tid)
     gpu.barrier()
     # g1 rows 16 wave .. x tokens: A = f_b rows (staged), B = f_a [token][K]
     t = fx.min(lane % 16, L - 1)
@@ -1528,7 +2359,7 @@ def kda_gates(c, k, req, h):
     for i in range_constexpr(4):
         kk = wave * 16 + 4 * (lane // 16) + i
         g = bf16r(acc[i]) + k["dtb"][i]
-        gate = fx.Float32(c["lb"]) * sigmoid(k["aa"] * g)
+        gate = fx.Float32(c["lb"]) * sigmoid_c(c, k["aa"] * g)
         if lane % 16 < L:
             fx.ptr_store(hw_exp2(gate * fx.Float32(LOG2E)), c["decay"] + (t * HD + kk))
     # l2norm: q / k row r (2 L rows of 128) on wave r % 8
@@ -1586,6 +2417,12 @@ def kda_recur(c, k, req, h, ch):
     v = tid // 32
     k0 = (tid % 32) * 4
     live0 = k["slot0"] > 0
+    # The eight output dots are independent once the state for their
+    # token is available. Keep their lane partials live across the
+    # recurrence and issue one lane exchange per dot at each level.
+    # The state correction p still needs all five levels immediately.
+    batch_out = c.get("group_heads", False)
+    dots = []
     stv = [live0.select(k["st"][e], fx.Float32(0.0)) for e in range(4)]
     for j in range_constexpr(L):
         qv = [fx.ptr_load(c["qkl"] + ((2 * j) * HD + k0 + e)) for e in range(4)]
@@ -1593,12 +2430,15 @@ def kda_recur(c, k, req, h, ch):
         dk = [fx.ptr_load(c["decay"] + (j * HD + k0 + e)) for e in range(4)]
         stv = [stv[e] * dk[e] for e in range(4)]
         p = stv[0] * kv[0] + stv[1] * kv[1] + stv[2] * kv[2] + stv[3] * kv[3]
-        p = butterfly(p, (16, 8, 4, 2, 1))
+        p = ordered_sum(c, p, (16, 8, 4, 2, 1))
         vn = (fx.ptr_load(c["vloc"] + (j * VCH + v)) - p) * fx.ptr_load(c["beta"] + j)
         stv = [stv[e] + vn * kv[e] for e in range(4)]
         o = stv[0] * qv[0] + stv[1] * qv[1] + stv[2] * qv[2] + stv[3] * qv[3]
-        o = bf16r(butterfly(o, (16, 8, 4, 2, 1)))
-        o = live0.select(o, fx.Float32(0.0))
+        if const_expr(batch_out):
+            dots.append(o)
+        else:
+            o = bf16r(ordered_sum(c, o, (16, 8, 4, 2, 1)))
+            o = live0.select(o, fx.Float32(0.0))
         if const_expr(not c["ring"]):
             if const_expr(c.get("st_defer", False)):
                 # (the run kernel) the token's state kept: ``kda_state_flush``
@@ -1613,8 +2453,16 @@ def kda_recur(c, k, req, h, ch):
                         k["head_off"],
                         cache_modifier=c["st_cm"],
                     )
+        if const_expr(not batch_out):  # noqa: SIM102 - compile-time guard
+            if lane % 32 == 0:
+                fx.ptr_store(o, c["ol"] + (j * VCH + v))
+    if const_expr(batch_out):
+        for off in (16, 8, 4, 2, 1):
+            dots = [butterfly(dot, (off,)) for dot in dots]
+        outs = [live0.select(bf16r(dot), fx.Float32(0.0)) for dot in dots]
         if lane % 32 == 0:
-            fx.ptr_store(o, c["ol"] + (j * VCH + v))
+            for j in range_constexpr(L):
+                fx.ptr_store(outs[j], c["ol"] + (j * VCH + v))
     gpu.barrier()
     if tid < L:
         ss = fx.Float32(0.0)
@@ -1664,7 +2512,7 @@ def kda_norm(c, req, h, ch):
             fx.ptr_load(c["ol"] + (j * VCH + e))
             * r
             * ld_bf(a["on_w"], vr)
-            * sigmoid(f32_of(got[NVCH][0]))
+            * sigmoid_c(c, f32_of(got[NVCH][0]))
         )
         bo.buffer_store(
             y.to(fx.BFloat16), rsrc(a["core_out"]), (req * L + j) * PROJ + h * HD + vr
@@ -1704,11 +2552,16 @@ def build(key: KdaPreBuild):
     ns = key.nblocks + 1
     lay = scratch_layout(key)
     xrow = HIDDEN + LDS_PAD
-    assert 1 <= s <= MAX_S and L <= 16 and key.nblocks >= 1
-    assert 0 <= key.inproj and key.inproj + key.x_ahead <= PER_WAVE
+    assert 1 <= s <= MAX_S and L <= 16 and key.nblocks >= 0
+    if key.nblocks == 0:
+        # The dense first layer receives the unmodified embedding rows.
+        assert not key.delta and key.write_idx == 0 and s == L == 8
+    assert key.inproj >= 0 and key.inproj + key.x_ahead <= PER_WAVE
     # the mix re-reads blocks 0 .. nblocks - 1: none may be this launch's write
     assert vals_all(s, ns) or key.write_idx < 0 or key.write_idx >= key.nblocks
     ar_tok = key.ar_tok if tok_on(s, key.ar_tok) and s <= K1_TOK_ROWS else 0
+    if key.nblocks == 0:
+        ar_tok = 3  # token-owned prefix and one XRDY flag per token
     assert not ar_tok or key.write_idx < 0 or key.write_idx >= key.nblocks
     tok_words = tok_lds_words(s, ns, ar_tok)
 
@@ -1890,7 +2743,14 @@ def build(key: KdaPreBuild):
         c["on"], c["tls"] = on, tls
         stamp_begin(on, tls, tid, TL_POINTS)
         if bid < NA:
-            if const_expr(ar_tok):
+            if const_expr(key.nblocks == 0):
+                # One token per CTA. Save the embedding in block zero and
+                # publish its normalized row to the projection workgroups.
+                if bid < s:
+                    ld = tmix_loads(c, bid)
+                    stage_tmix(c, bid, ld, None)
+                    stamp(on, tls, tid, 3)
+            elif const_expr(ar_tok):
                 tok_stages(c, bid)
             else:
                 if const_expr(key.ar_pre):

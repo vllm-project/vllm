@@ -11,6 +11,7 @@ indexer kernels take the native head count.
 
 import functools
 import math
+import os
 from typing import Any, cast
 
 import torch
@@ -74,6 +75,10 @@ from .ops.fp4_indexer_prefill import (
     prefill_workspace_bytes,
 )
 
+_COMPACT_TOPK = os.getenv("K31_COMPACT_TOPK") == "1"
+_DIRECT_INDEX = os.getenv("K31_INDEX_DIRECT") == "1"
+_PULL_INDEX = os.getenv("K31_K2_PULL") == "1"
+_SHARD_INDEXER = os.environ.get("K31_INDEX_TP8") == "1"
 logger = init_logger(__name__)
 
 # Largest batch for the fused q_a/kv_a RMSNorm (MI355X crossover vs. AITER is
@@ -286,7 +291,7 @@ def _sampled_serves(rows, width, k, device_index):
     )
 
 
-def _select(logits, lengths, out, values=None):
+def _select(logits, lengths, out, values=None, *, shard_model_len=0):
     from vllm.models.kimi_k3.amd.specialized_decode.levers import (
         SAMPLED_TOPK,
         lever_on,
@@ -300,6 +305,16 @@ def _select(logits, lengths, out, values=None):
         and logits.stride(1) == 1
         and _sampled_serves(rows, logits.stride(0), k, logits.get_device())
     ):
+        if _COMPACT_TOPK and shard_model_len == 1048576:
+            from .compact_topk import try_select
+
+            if try_select(logits, lengths, out):
+                logger.info_once(
+                    "Kimi-K3.1 TP8 mid16h8 top-k active at pitch %d", logits.stride(0)
+                )
+                return
+            logger.warning_once("Kimi-K3.1 mid16h8 unavailable, using sampled top-k")
+
         from aiter.ops.topk import top_k_per_row_prefill_sampled
 
         starts, scratch = _sampled_buffers(logits.device, rows, logits.stride(0), k)
@@ -333,6 +348,117 @@ def _select(logits, lengths, out, values=None):
         torch.ops._C.top_k_per_row_decode(
             logits, 1, lengths, out, rows, logits.stride(0), logits.stride(1), k
         )
+
+
+def _score_shard(q_payload, q_scales, cache, weights, table, starts, ends, rank):
+    """One full causal query on each rank. Query/keys are replicated at DCP1."""
+    from .ops.fp4_indexer import cache_views
+    from .ops.fp4_indexer_logits import fp4_indexer_logits
+
+    row = slice(rank, rank + 1)
+    logits = torch.empty(
+        (1, table.shape[1] * 64), device=cache.device, dtype=torch.float32
+    )
+    # The only request starts at 0. row_cap=1 bounds the walk to our one
+    # physical row. The original final query offset is an upper bound.
+    return fp4_indexer_logits(
+        q_payload[row],
+        q_scales[row],
+        *cache_views(cache),
+        table[:1],
+        weights[row],
+        starts,
+        ends[row],
+        logits,
+        rows=1,
+        row_cap=1,
+    )
+
+
+def _gather_selected(group, logits, ends, selected, max_model_len):
+    """Write the eight disjoint rows straight to the shared top-k buffer.
+
+    AITER sampled selection writes -1 into every unused slot, even on a
+    zero-length row. Use an independent input allocation so peer reads
+    cannot race the gather's stores. Restrict this to the known TP8 case.
+    """
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import (
+        SAMPLED_TOPK,
+        lever_on,
+    )
+
+    comm = getattr(group.device_communicator, "aiter_ar_comm", None)
+    if comm is None:
+        return False
+    impl = getattr(comm, "_impl", None)
+    if (
+        impl is None
+        or comm.disabled
+        or not hasattr(impl, "_IS_CAPTURING")
+        or not hasattr(impl, "_capture_registered")
+        or not hasattr(impl, "all_gather_reg")
+        or not hasattr(impl, "all_gather_unreg")
+        or selected.dtype != torch.int32
+        or selected.shape != (8, 2048)
+        or not selected.is_contiguous()
+        or not lever_on(SAMPLED_TOPK)
+        or not _sampled_serves(1, logits.stride(0), 2048, logits.get_device())
+    ):
+        return False
+
+    local = torch.empty_like(selected[:1])
+    if not comm.should_custom_ag(local):
+        return False
+    _select(logits, ends, local, shard_model_len=max_model_len)
+    # Same registration protocol and bitwise int32 view as AITER's
+    # custom_all_gather, with a caller-owned destination.
+    gather = impl.all_gather_unreg
+    if (
+        impl._IS_CAPTURING
+        and torch.cuda.is_current_stream_capturing()
+        and impl._capture_registered(local)
+    ):
+        gather = impl.all_gather_reg
+    gather(
+        local.view(torch.float32), out=selected.view(1, -1).view(torch.float32), dim=1
+    )
+    return True
+
+
+def _select_shard(
+    quantized, cache, weights, table, starts, ends, selected, max_model_len=0
+):
+    from vllm.distributed import get_tp_group
+
+    group = get_tp_group()
+    if group.world_size != 8:
+        return False
+    rank = group.rank_in_group
+    payload, scales = quantized
+    logits = _score_shard(payload, scales, cache, weights, table, starts, ends, rank)
+    return _consume_shard_logits(group, logits, ends, selected, max_model_len)
+
+
+def _consume_shard_logits(group, logits, ends, selected, max_model_len):
+    """Same pull, direct and gathered top-k paths for D1a and split scoring."""
+    from .specialized_decode.levers.tpgather import all_gather_last
+
+    rank = group.rank_in_group
+    if _PULL_INDEX and _DIRECT_INDEX and _COMPACT_TOPK:
+        from .specialized_decode.runtime.pull import try_publish
+
+        if try_publish(group, logits, ends[rank : rank + 1], selected, max_model_len):
+            return True
+    if _DIRECT_INDEX and _gather_selected(
+        group, logits, ends[rank : rank + 1], selected, max_model_len
+    ):
+        logger.info_once("Kimi-K3.1 TP8 gathered index rows directly into top-k buffer")
+        return True
+    local = selected[rank : rank + 1]
+    _select(logits, ends[rank : rank + 1], local, shard_model_len=max_model_len)
+    selected.copy_(all_gather_last(local).view_as(selected))
+    logger.info_once("Kimi-K3.1 indexer sharded over 8 TP ranks, 1 causal row per rank")
+    return True
 
 
 @eager_break_during_capture
@@ -429,6 +555,7 @@ def _fp4_indexer(
         mla_metadata = metadata.get(shardq_layer_name)
         shardq = getattr(mla_metadata, "shardq", None)
         if shardq is not None and shardq.gathered_context is not None:
+            assert mla_metadata is not None
             assert m.num_decode_tokens == shardq.num_decode_tokens
             mla_layer = get_forward_context().no_compile_layers[shardq_layer_name]
             index_view = shardq.gathered_context.gather(
@@ -526,6 +653,28 @@ def _fp4_indexer(
                     score_rows[start:end],
                 ):
                     continue
+            if (
+                _SHARD_INDEXER
+                and prepped
+                and start == 0
+                and end == m.num_decode_tokens == 8
+                and dcp_world_size == 1
+                and score_rows is None
+                and not m.num_prefills
+                and starts.numel() == 2
+                and quantized is not None
+                and _select_shard(
+                    quantized,
+                    cache,
+                    tile_weights,
+                    block_table,
+                    starts,
+                    row_ends,
+                    selected,
+                    max_model_len=max_model_len,
+                )
+            ):
+                continue
             logits = score_paged(
                 q[start:end],
                 cache,

@@ -49,7 +49,7 @@ def install() -> None:
     for cls in (DSparkSpeculator, DFlashSpeculator):
         stock = cls.__dict__.get("load_draft_model")
         if stock is not None and not getattr(stock, _MARK, False):
-            cls.load_draft_model = _wrap_load_draft_model(stock)
+            cls.load_draft_model = _wrap_load_draft_model(stock)  # type: ignore[method-assign]
     from vllm.models.kimi_k3.amd.specialized_decode.levers import tpgather
 
     if not getattr(tpgather.aiter_all_gather_last, _MARK, False):
@@ -118,7 +118,7 @@ def _vocab_embeddings(*models) -> list:
         VocabParallelEmbedding,
     )
 
-    found = []
+    found: list[VocabParallelEmbedding] = []
     for m in models:
         for mod in m.modules():
             if (
@@ -128,6 +128,14 @@ def _vocab_embeddings(*models) -> list:
             ):
                 found.append(mod)
     return found
+
+
+def _lookup_rows(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+    # V2 stages token IDs in int32. Embedding accepts them directly and
+    # retains its index checks. Avoid capturing a one-use int64 conversion.
+    if ids.dtype == torch.int32 and ids.shape in ((7,), (8,)):
+        return torch.nn.functional.embedding(ids, table)
+    return torch.nn.functional.embedding(ids.long(), table)
 
 
 def replicate_embeddings(*models) -> None:
@@ -162,9 +170,10 @@ def replicate_embeddings(*models) -> None:
         emb._sd_full_weight = full
 
         def forward(input_, _full=full):
-            return torch.nn.functional.embedding(input_.long(), _full)
+            return _lookup_rows(input_, _full)
 
         emb.forward = forward
+        emb._sd_lookup = forward
         logger.info(
             "Input embedding replicated: %d x %d (%.2f GiB a rank)",
             full.shape[0],

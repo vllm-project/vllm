@@ -3,6 +3,7 @@
 
 import asyncio
 import itertools
+import os
 import time
 from collections.abc import AsyncGenerator, AsyncIterator
 from collections.abc import Sequence as GenericSequence
@@ -73,6 +74,20 @@ from vllm.utils.collection_utils import as_list
 from vllm.utils.serial_utils import numpy2base64
 
 logger = init_logger(__name__)
+
+_DEFER_PROMPT_RELEASE = os.environ.get("K31_DEFER_PROMPT_RELEASE") == "1"
+
+
+def _release_next_tick(prompt_token_ids: list[int]) -> None:
+    # uvloop flushes queued writes when control returns to the loop. Dropping
+    # hundreds of thousands of Python integers can delay the whole final
+    # response. Retain only that list until the next callback, without passing
+    # token IDs in a callback's printable arguments or mutating shared state.
+    def release() -> None:
+        nonlocal prompt_token_ids
+        del prompt_token_ids
+
+    asyncio.get_running_loop().call_soon(release)
 
 
 def _get_mm_token_counts(engine_input: EngineInput) -> dict[str, int]:
@@ -943,6 +958,14 @@ class OpenAIServingChat(GenerateBaseServing):
                         is_streaming=True,
                         delta=False,
                     )
+
+            if (
+                _DEFER_PROMPT_RELEASE
+                and last_res is not None
+                and last_res.prompt_token_ids is not None
+                and len(last_res.prompt_token_ids) >= 131072
+            ):
+                _release_next_tick(last_res.prompt_token_ids)
 
         except GenerationError as e:
             yield self.create_error_response(

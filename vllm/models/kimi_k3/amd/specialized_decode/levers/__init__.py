@@ -140,6 +140,11 @@ def activate_preparation(install_patches: bool = True) -> None:
     _preparation_active = True
 
 
+def is_conc1() -> bool:
+    """One active request with a single eight-row decode width."""
+    return _active and _conc1
+
+
 def conc1_deployment(max_num_seqs: int, rows: int, wide=()) -> bool:
     """The deployment ``CONC1_SWITCHES``' first values are measured at: one
     request a step of ``CONC1_ROWS`` rows, no wide steps."""
@@ -199,9 +204,11 @@ def install() -> None:
         return
     from vllm.models.kimi_k3.amd.specialized_decode.levers import (
         ctxkv,
+        device_event,
         draftio,
         dspark,
         mla,
+        prep_const,
         runner,
         sidectx,
         sideprep,
@@ -217,6 +224,8 @@ def install() -> None:
     sideprep.install()
     sidectx.install()
     sideprep.install_late()
+    prep_const.install()
+    device_event.install()
     _installed = True
 
 

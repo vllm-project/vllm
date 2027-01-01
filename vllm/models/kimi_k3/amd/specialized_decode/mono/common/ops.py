@@ -203,6 +203,29 @@ def butterfly(v, offsets, op=_add):
     return v
 
 
+def ordered_sum(c, v, offsets):
+    """FP32 sums on full 16-lane rows, ordered from the high bit down.
+
+    Within a row, rotating by eight exchanges the same lanes as XOR 8.
+    After the symmetric addition, lanes separated by eight carry the
+    same sum. Rotating by four therefore implements the next XOR 4.
+    Keep the final two exchanges within each quad.
+    """
+    if not c.get("rotate", False):
+        return butterfly(v, offsets)
+    assert offsets in ((8, 4, 2, 1), (16, 8, 4, 2, 1), (32, 16, 8, 4, 2, 1))
+    for off in offsets:
+        if off >= 16:
+            v = xred(v, off, _add)
+        else:
+            ctrl = {8: 0x128, 4: 0x124, 2: 0x4E, 1: 0xB1}[off]
+            x = v.bitcast(fx.Int32)
+            old = fx.Int32(llvm.mlir_poison(T.i32))
+            y = fx.Int32(update_dpp_i32(old, x, ctrl, 0xF, 0xF, True))
+            v = v + y.bitcast(fx.Float32)
+    return v
+
+
 def wave_sum(v):
     return butterfly(v, (32, 16, 8, 4, 2, 1))
 

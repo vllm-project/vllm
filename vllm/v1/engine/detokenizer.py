@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import sys
 from abc import ABC, abstractmethod
 from bisect import bisect_left
@@ -18,6 +19,10 @@ from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.v1.engine import EngineCoreRequest
 
 logger = init_logger(__name__)
+
+# K31_LEAN_DETOK=1: SlowIncrementalDetokenizer keeps only the generated token ids
+# (like FastIncrementalDetokenizer) instead of a full copy of the prompt.
+_LEAN_DETOK = os.environ.get("K31_LEAN_DETOK") == "1"
 
 # Error string from https://github.com/huggingface/tokenizers/blob/909fdde2a4ffedd9295206f705eb612be2a91b12/tokenizers/src/tokenizer/mod.rs#L1042
 INVALID_PREFIX_ERR_MSG = "Invalid prefix encountered"
@@ -286,18 +291,28 @@ class SlowIncrementalDetokenizer(BaseIncrementalDetokenizer):
             self.prefix_offset = 0
             self.read_offset = 0
 
-        self.token_ids.extend(request.prompt_token_ids or [0] * self.prompt_len)
+        # detokenize_incrementally only reads all_input_ids[-1] (the new token) and
+        # prev_tokens already holds the prompt tail, so the full prompt copy
+        # (640K Python list slots at C1 contexts: ~1 ms to build and ~0.5-0.9 ms to
+        # free inside the final process_outputs) is not needed.
+        self._lean = _LEAN_DETOK
+        if not self._lean:
+            self.token_ids.extend(request.prompt_token_ids or [0] * self.prompt_len)
 
         self.skip_special_tokens = params.skip_special_tokens
         self.spaces_between_special_tokens = params.spaces_between_special_tokens
 
     @property
     def output_token_ids(self) -> list[int]:
+        if self._lean:
+            return self.token_ids[:]
         if self.prompt_len:
             return self.token_ids[self.prompt_len :]
         return self.token_ids
 
     def num_output_tokens(self) -> int:
+        if self._lean:
+            return len(self.token_ids)
         return len(self.token_ids) - self.prompt_len
 
     def decode_next(self, next_token_id: int) -> str:

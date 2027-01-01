@@ -210,6 +210,7 @@ ignore-hidden = false
 extend-ignore-identifiers-re = [".*[Uu][Ee][0-9][Mm][0-9].*"]
 
 [tool.typos.default.extend-identifiers]
+offen = "offen"  # AMDGPU buffer instruction offset enable modifier
 a63ede7 = "a63ede7"
 bbc5b7ede = "bbc5b7ede"
 NOOPs = "NOOPs"
@@ -236,6 +237,7 @@ Hel = "Hel"
 wether = "wether"
 iy = "iy"
 indx = "indx"
+knw = "knw"  # K-norm weight pointer of the context K,V store kernel
 # intel cpu features
 tme = "tme"
 dout = "dout"

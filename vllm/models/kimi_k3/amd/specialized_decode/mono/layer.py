@@ -201,12 +201,35 @@ K2_OPT = (
     | OPT_FIN_ONE
 )
 # the bits ``VLLM_KIMI_SD_K2_OPT_BITS`` selects among (``runtime.layers.k2_opt``)
-K2_OPT_NEW = (
-    OPT_LDS_PAD | OPT_DOWN2 | OPT_H20 | OPT_H_LATE | OPT_SGU_REGS | OPT_FIN_ONE
-)
+K2_OPT_NEW = OPT_LDS_PAD | OPT_DOWN2 | OPT_H20 | OPT_H_LATE | OPT_SGU_REGS | OPT_FIN_ONE
 # bits the switch may add that are not in K2_OPT (off at -1)
+OPT_DOWN_STREAM = 4
+OPT_UG_WAVE = 131072
+OPT_ROUTE_BOUND = 262144
+# S=8 only. Pack activation scales in the padded INTER row and select
+# the E8M0 bytes of both operands directly in the three down MFMAs.
+OPT_DOWN_PACK = 1048576
+# Eight rows only. Each lane reduces four adjacent bf16 pairs of LATR.
+OPT_LATR4 = 2097152
 K2_OPT_MORE = OPT_SD_NODRAIN | OPT_LEAN | OPT_WAITS
+# Not part of the default option word; enabled explicitly for q <= 8.
+K2_OPT_EXPERIMENTAL = (
+    OPT_DOWN_STREAM | OPT_UG_WAVE | OPT_ROUTE_BOUND | OPT_DOWN_PACK | OPT_LATR4
+)
 SENT_ROWS = 16  # the served widths (runtime.MAX_ROWS)
+
+
+def latr4_enabled(s: int, opt: int) -> bool:
+    """The vector reader requires the compact LATR sentinel region."""
+    need = OPT_LATR4 | OPT_SENT_LATR
+    return s == 8 and opt & need == need
+
+
+def pack_down_enabled(s: int, opt: int) -> bool:
+    """The ISC producer and consumer must agree on the packed layout."""
+    need = OPT_DOWN_PACK | OPT_DOWN_STREAM | OPT_UG_WAVE | OPT_LDS_PAD
+    return s == 8 and opt & need == need
+
 
 _STREAM = fx.Stream(None)
 
@@ -256,6 +279,7 @@ class K2Build:
     dsa_qlen: int = 0
     # the DSA stage's index loads (``DsaAttnBuild.ibatch``; ``dsa`` 2)
     dsa_ib: int = 0
+    dsa_pull: bool = False
     dsa_tile: int = 128
     uv_bf16: bool = False  # M1b's W_UV bf16 (``MlaPostBuild.uv``)
     part_fp32: bool = False  # the splits' o f32 (``MlaPostBuild.part_fp32``)
@@ -497,6 +521,7 @@ def dsa_build(key: K2Build) -> dsa.DsaAttnBuild:
         groups=key.dsa_groups,
         # (OPT_WAITS) + the stage's first loads issued before their first use
         ibatch=key.dsa_ib | (4 if key.opt & OPT_WAITS else 0),
+        pull=key.dsa_pull,
     )
 
 
@@ -592,7 +617,8 @@ def build(key: K2Build):
     if key.dsa == 2:
         dsa.check(dsa_build(key))
     assert key.dsa or not (key.dsa_p or key.dsa_fold or key.dsa_qlen or key.part_fp32)
-    assert key.dsa == 2 or not key.dsa_ib
+    assert key.dsa == 2 or not (key.dsa_ib or key.dsa_pull)
+    assert not key.dsa_pull or key.m1b_ranks == 1
     assert key.dsa or key.dsa_groups == 1
     # the front only past the sentinel rows: no sentinel / RLOGP words to re-arm
     assert key.experts or (key.reduce and not (k2_sent(key) or k2_rlogp(key)))
@@ -737,6 +763,7 @@ def build(key: K2Build):
         name += "f" if key.dsa_fold else ""
         name += f"q{key.dsa_qlen}" if key.dsa_qlen else ""
         name += f"i{key.dsa_ib}" if key.dsa_ib else ""
+        name += "_pull" if key.dsa_pull else ""
         name += f"g{key.dsa_groups}" if key.dsa_groups > 1 else ""
         name += m1b.suffix(m1b_post(key))
     if not key.experts:
@@ -921,6 +948,9 @@ def build(key: K2Build):
             },
         }
         # the OPT_* bits' switches and regions
+        c["ug_wave"] = bool(key.opt & OPT_UG_WAVE) and s <= 8
+        c["pack_down"] = pack_down_enabled(s, key.opt)
+        c["route_bound"] = bool(key.opt & OPT_ROUTE_BOUND) and s <= 8
         c["tag_x"] = bool(key.opt & OPT_TAG_X)
         c["batch"] = bool(key.opt & OPT_BATCH)
         c["inter_light"] = LEAN_ON[0] if lean else 0
@@ -956,6 +986,7 @@ def build(key: K2Build):
             sl = sent_layout()
             c["sent_ar"] = bool(key.opt & OPT_SENT)
             c["sent_latr"] = bool(key.opt & OPT_SENT_LATR)
+            c["latr4"] = latr4_enabled(s, key.opt)
             c["sent_final"] = bool(key.opt & OPT_SENT_FINAL)
             c["mb"] = mb
             for region in ("ars", "latrs", "finals"):
@@ -1200,14 +1231,14 @@ def build(key: K2Build):
                     nxt = task + BLOCKS
                     ops_n = k2b.ug_loads(c, nxt)
                     k2b.stage_ug(c, task, ops)
-                    if const_expr(on):
+                    if const_expr(on):  # noqa: SIM102
                         if task < 3 * BLOCKS:
                             stamp(on, tls, tid, 14 + 3 * (task // BLOCKS))
                     task = nxt
                     ops = ops_n
                 if task < total:
                     k2b.stage_ug(c, task, ops)
-                    if const_expr(on):
+                    if const_expr(on):  # noqa: SIM102
                         if task < 3 * BLOCKS:
                             stamp(on, tls, tid, 14 + 3 * (task // BLOCKS))
             else:
@@ -1215,14 +1246,15 @@ def build(key: K2Build):
                     nxt = task + BLOCKS
                     ops_n = k2b.ug_loads(c, fx.min(nxt, last))
                     k2b.stage_ug(c, task, ops)
-                    if const_expr(on):
-                        # (timeline builds) the CTA's first three ug tasks' ends: 14, 17, 20
+                    if const_expr(on):  # noqa: SIM102
+                        # (timeline builds) the CTA's first three ug tasks' ends: 14,
+                        # 17, 20
                         if task < 3 * BLOCKS:
                             stamp(on, tls, tid, 14 + 3 * (task // BLOCKS))
                     task = nxt
                     ops = ops_n
             stamp(on, tls, tid, 3)
-            if const_expr(h_late):
+            if const_expr(h_late):  # noqa: SIM102
                 if bid < NA:
                     hb = (bid + NA - h0) % NA
                     for rr in range_constexpr((s + NA - 1) // NA):
@@ -1230,11 +1262,17 @@ def build(key: K2Build):
                             k2b.stage_h(c, hb + NA * rr)
                     stamp(on, tls, tid, 13)
             if bid < k2b.DOWN_TASKS:
-                dops = k2b.down_loads(c, bid, nt, fx.min(c["wave"], nt - 1))
+                if const_expr(key.opt & OPT_DOWN_STREAM and s <= 8):
+                    dops = k2b.down_win_loads(c, bid, nt)
+                else:
+                    dops = k2b.down_loads(c, bid, nt, fx.min(c["wave"], nt - 1))
                 if const_expr(k2b.inter_lds(s)):
                     k2b.load_inter(c)
                 stamp(on, tls, tid, 15)
-                k2b.stage_down(c, bid, nt, dops)
+                if const_expr(key.opt & OPT_DOWN_STREAM and s <= 8):
+                    k2b.stage_down_win(c, bid, nt, dops)
+                else:
+                    k2b.stage_down(c, bid, nt, dops)
                 stamp(on, tls, tid, 16)
             if const_expr(key.opt & OPT_SDOWN_FIRST):
                 k2b.run_sdown_first(c, bid, w_sd)

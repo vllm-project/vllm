@@ -37,7 +37,35 @@ def _need(reasons: list[str]):
     return need
 
 
-def weight_reasons(model) -> list[str]:
+def dense_tail_reasons(first) -> list[str]:
+    """Validate the dense FFN and output projection after the layer-zero K1."""
+    reasons: list[str] = []
+    need = _need(reasons)
+    bf = torch.bfloat16
+    mlp, attn = first.mlp, first.self_attn
+    need("layer 0 o_proj", attn.o_proj.weight, (7168, 1536), bf)
+    need("layer 0 mlp_res_proj", first.mlp_res_proj.weight, (1, 7168), bf)
+    need("layer 0 mlp_res_norm", first.mlp_res_norm.weight, (7168,), bf)
+    need("layer 0 post norm", first.post_attention_layernorm.weight, (7168,), bf)
+    need("layer 0 gate/up", mlp.gate_up_proj.weight, (8448, 7168), bf)
+    need("layer 0 down", mlp.down_proj.weight, (7168, 4224), bf)
+    if (
+        mlp.get_input_quant_key() is not None
+        or getattr(mlp.act_fn, "beta", None) != 4.0
+        or getattr(mlp.act_fn, "linear_beta", None) != 25.0
+        or not attn.o_proj.reduce_results
+        or not mlp.down_proj.reduce_results
+        or any(
+            p.bias is not None for p in (mlp.gate_up_proj, mlp.down_proj, attn.o_proj)
+        )
+    ):
+        reasons.append(
+            "K31_DENSE_TAIL needs bias-free BF16, SiTU(4,25) and TP reduction"
+        )
+    return reasons
+
+
+def weight_reasons(model, dense_prefix: bool = False) -> list[str]:
     """``model``: the loaded ``KimiLinearModel``; every kernel layer's weights as
     K1 and K2 read them, and the MoE backend that lays them out. The MLA layers'
     attention is ``mla_weight_reasons``'."""
@@ -51,6 +79,18 @@ def weight_reasons(model) -> list[str]:
     kinds = layer_kinds(model.config)
     if not kinds:
         return ["no layer has an AttnRes latent MoE"]
+    if dense_prefix:
+        first = model.layers[0]
+        H = kda.HIDDEN
+        need("layer 0 input_layernorm", first.input_layernorm.weight, (H,), bf)
+        need("layer 0 residual norm", first.self_attention_res_norm.weight, (H,), bf)
+        need(
+            "layer 0 residual projection",
+            first.self_attention_res_proj.weight,
+            (1, H),
+            bf,
+        )
+        _check_kda(first.self_attn, "layer 0", need, reasons)
     for i, kind in kinds.items():
         if not model.start_layer <= i < model.end_layer:
             continue
@@ -97,17 +137,23 @@ def weight_reasons(model) -> list[str]:
              (1, H), bf)  # fmt: skip
         if kind == FFN:
             continue
-        a = layer.self_attn
-        if a.local_num_heads != kda.NH or a.head_dim != kda.HD or a.conv_size != 4:
-            reasons.append(f"{p}: KDA heads/head_dim/conv_size")
-            continue
-        need(f"{p} in_proj", a.in_proj_qkvgfab.weight, (kda.NPROJ, H), bf)
-        need(f"{p} f_b_proj", a.f_b_proj.weight, (kda.PROJ, kda.HD), bf)
-        need(f"{p} o_norm", a.o_norm.weight, (kda.HD,), bf)
-        need(f"{p} conv1d", a.conv1d.weight.view(-1, 4), (kda.QKV, 4), f32)
-        need(f"{p} A_log", a.A_log.view(-1), (kda.NH,), f32)
-        need(f"{p} dt_bias", a.dt_bias.view(-1), (kda.PROJ,), f32)
+        _check_kda(layer.self_attn, p, need, reasons)
     return reasons
+
+
+def _check_kda(a, p, need, reasons) -> None:
+    from vllm.models.kimi_k3.amd.specialized_decode.mono.attention import kda
+
+    bf, f32, H = torch.bfloat16, torch.float32, kda.HIDDEN
+    if a.local_num_heads != kda.NH or a.head_dim != kda.HD or a.conv_size != 4:
+        reasons.append(f"{p}: KDA heads/head_dim/conv_size")
+        return
+    need(f"{p} in_proj", a.in_proj_qkvgfab.weight, (kda.NPROJ, H), bf)
+    need(f"{p} f_b_proj", a.f_b_proj.weight, (kda.PROJ, kda.HD), bf)
+    need(f"{p} o_norm", a.o_norm.weight, (kda.HD,), bf)
+    need(f"{p} conv1d", a.conv1d.weight.view(-1, 4), (kda.QKV, 4), f32)
+    need(f"{p} A_log", a.A_log.view(-1), (kda.NH,), f32)
+    need(f"{p} dt_bias", a.dt_bias.view(-1), (kda.PROJ,), f32)
 
 
 def mla_weight_reasons(model) -> list[str]:
@@ -232,17 +278,51 @@ class FailStop:
         self.copied: torch.cuda.Event | None = None
         self.seen = False
         self.steps = 0
+        self._sample_staged = False
 
-    def after_step(self) -> None:
-        """Once per step on every TP rank (compute_logits, itself collective)."""
-        if torch.cuda.is_current_stream_capturing():
-            return
+    def before_step(self) -> None:
+        # Do not carry a skipped or interrupted forward to a later batch.
+        # A previous copy still owns host storage until its event is ready.
+        self._sample_staged = False
+
+    def stage_health_sample(self) -> torch.cuda.Event | None:
+        """Stage at most one fresh sample. Voting stays in after_step."""
+        if self._sample_staged or torch.cuda.is_current_stream_capturing():
+            return None
+        event = self._enqueue_health_sample()
+        self._sample_staged = event is not None
+        return event
+
+    def stage_health_sample_off_main(self) -> None:
+        """K31_CTX_EARLY: decide this step's sample on the current (prep)
+        stream. A step whose previous copy has not landed takes no sample
+        rather than a copy on the main stream in ``after_step``; the next
+        step samples again."""
+        self.stage_health_sample()
+        self._sample_staged = True
+
+    def _enqueue_health_sample(self) -> torch.cuda.Event | None:
+        """Return a new copy fence only when this call enqueued the copy.
+
+        An existing fence may precede this step's target replay. Never hand
+        that fence to a side stream waiting for this step's outputs.
+        """
         if self.copied is None or self.copied.query():
             if self.copied is not None:
                 self.seen |= bool(self.host[0])
             self.host.copy_(self.failed, non_blocking=True)
             self.copied = torch.cuda.Event()
             self.copied.record()
+            return self.copied
+        return None
+
+    def after_step(self) -> None:
+        """Once per step on every TP rank (compute_logits, itself collective)."""
+        if torch.cuda.is_current_stream_capturing():
+            return
+        if not self._sample_staged:
+            self._enqueue_health_sample()
+        self._sample_staged = False
         self.steps += 1
         if self.steps % self.CHECK_EVERY:
             return

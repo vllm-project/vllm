@@ -209,8 +209,8 @@ def _cap_allocator_headroom() -> None:
     if gib <= 0 or not current_platform.is_rocm():
         return
     torch.accelerator.synchronize()
-    free, total = torch.cuda.mem_get_info()
-    reserved = torch.cuda.memory_reserved()
+    free, total = torch.accelerator.get_memory_info()
+    reserved = torch.accelerator.memory_reserved()
     nontorch = total - free - reserved
     cap = total - nontorch - gib * (1 << 30)
     allocated = torch.accelerator.memory_allocated()
@@ -2368,10 +2368,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         # Postprocess results and update request states.
-        # NOTE: This is intentionally done after creating the AsyncOutput,
-        # ensuring that `copy_event` is recorded before calling postprocess.
-        # This sequencing may slightly reduce latency as async D2H copy does not
-        # need to wait for the postprocess to finish.
+        # By default the async D2H copy is already in flight. An opted-in
+        # sampler can instead share its release with draft preparation.
         self.postprocess_sampled(
             input_batch.idx_mapping,
             sampler_output.sampled_token_ids,
@@ -2380,12 +2378,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.query_start_loc,
         )
 
+        ordered_drafts: torch.Tensor | None = None
         if self.speculator is not None:
             assert self.sampler is not None
             if isinstance(self.speculator, DraftModelSpeculator):
                 self.speculator.prepare_propose(
                     input_batch, num_sampled, num_rejected, self.sampler
                 )
+                async_output.on_draft_prepared()
             spec_hidden_states = get_drafter_hidden_states(
                 self.model, draft_hidden_states
             )
@@ -2412,19 +2412,59 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
             if num_spec_tokens < self.num_speculative_steps:
                 draft_tokens[:, num_spec_tokens:] = -1
-            self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+            state_drafts = self.req_states.draft_tokens
+            # A lone request in a larger state can occupy any slot. Check the
+            # host mapping used to build idx_mapping without reading the GPU.
+            if (
+                state_drafts.shape[0] == 1
+                and input_batch.num_reqs == input_batch.num_reqs_after_padding == 1
+                and num_spec_tokens == self.num_speculative_steps > 0
+                and self.pp_handler is None
+                and self.pcp_manager is None
+                and self.batch_sharder is None
+                and self.adaptive_verification is None
+                and self.dp_size == self.dcp_size == 1
+                and not input_batch.has_structured_output_reqs
+                and not input_batch.has_prefill
+                and input_batch.num_tokens == input_batch.num_tokens_after_padding
+                and input_batch.idx_mapping.shape == (1,)
+                and input_batch.idx_mapping_np.shape == (1,)
+                and input_batch.idx_mapping_np[0] == 0
+                and draft_tokens.shape == state_drafts.shape
+                and draft_tokens.dtype == state_drafts.dtype
+                and draft_tokens.device == state_drafts.device
+            ):
+                # The request state can alias the drafter's output buffer
+                # (Kimi K31_GLUE): the copy onto itself is then skipped.
+                if (
+                    state_drafts.data_ptr() != draft_tokens.data_ptr()
+                    or state_drafts.stride() != draft_tokens.stride()
+                ):
+                    state_drafts.copy_(draft_tokens)
+                ordered_drafts = draft_tokens
+            else:
+                if (
+                    state_drafts.untyped_storage().data_ptr()
+                    == draft_tokens.untyped_storage().data_ptr()
+                ):
+                    # K31_GLUE aliases the two buffers; index_put cannot
+                    # read and write the same memory.
+                    draft_tokens = draft_tokens.clone()
+                state_drafts[input_batch.idx_mapping] = draft_tokens
             if self.adaptive_verification is not None:
                 self.adaptive_verification.record_confidences(
                     self.speculator.draft_token_confidence_probs, input_batch
                 )
 
         if self.num_speculative_steps > 0:
-            # Spec-decode and diffusion LLMs both use draft tokens but the latter does
-            # not have a speculator (i.e. self.speculator is None)
-            draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
-            self.draft_tokens_handler.set_draft_tokens(
-                input_batch, draft_tokens[:, :num_spec_tokens]
-            )
+            # Diffusion has no speculator. Structured outputs need a gathered
+            # snapshot because their copy stream can outlive the proposal.
+            if ordered_drafts is None:
+                draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+                handler_tokens = draft_tokens[:, :num_spec_tokens]
+            else:
+                draft_tokens = handler_tokens = ordered_drafts
+            self.draft_tokens_handler.set_draft_tokens(input_batch, handler_tokens)
             # Drafts aren't used when none were proposed this step (e.g. skip_drafts).
             if self.pp_handler is not None and num_spec_tokens > 0:
                 self.pp_handler.broadcast_drafts(draft_tokens)

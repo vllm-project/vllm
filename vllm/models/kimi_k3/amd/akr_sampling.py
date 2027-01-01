@@ -23,6 +23,8 @@
   the same cache.
 """
 
+import os
+
 import torch
 
 from vllm.logger import init_logger
@@ -32,9 +34,41 @@ logger = init_logger(__name__)
 
 
 # ---------------------------------------------------------------- top-p
+# The specialized mask shares the arithmetic and layout helpers of
+# amd-kernels. Unknown versions keep their own implementation.
+_WAVE_SOURCE_SHA256 = "002b368c0d5c6701ef2ed599a1ddd96a45638c8a467c7d59e7896ff82e7781a3"
+
+
+def _prepare_wave(device: torch.device):
+    import hashlib
+    from pathlib import Path
+
+    props = torch.cuda.get_device_properties(device)
+    if (
+        props.gcnArchName.split(":")[0] != "gfx950"
+        or props.multi_processor_count != 256
+    ):
+        return None
+    try:
+        from amd_kernels.sampling.top_p_mask_f32_v163840 import kernel
+
+        if not kernel.__file__:
+            return None
+        digest = hashlib.sha256(Path(kernel.__file__).read_bytes()).hexdigest()
+        if digest != _WAVE_SOURCE_SHA256:
+            return None
+        from vllm.models.kimi_k3.amd import top_p_wave
+    except (ImportError, OSError):
+        return None
+    return top_p_wave.prepare(device)
+
+
 def install_top_p(vocab: int) -> bool:
     """`vocab`: the sampled logits' width (the lm_head's unpadded vocabulary)."""
-    if not akr_nonlayer.switch("TOPP"):
+    # Keep all other AKR routes, in particular the draft monokernels,
+    # on the user's settings when testing the top-p mask independently.
+    local = vocab == 163840 and os.getenv("K31_FUSED_TOPP", "0") == "1"
+    if not local and not akr_nonlayer.switch("TOPP"):
         return False
     from vllm.v1.sample.ops import topk_topp_triton
 
@@ -57,10 +91,40 @@ def install_top_p(vocab: int) -> bool:
     ):
         return False
 
+    wave = None
+    device = None
+    if local:
+        try:
+            from amd_kernels.sampling.top_p_mask_common import warmup_top_p_mask
+        except ImportError:
+            return False
+
+        device = torch.device("cuda", torch.accelerator.current_device_index())
+        warmup_top_p_mask(vocab, device)
+        if os.getenv("K31_TOPP_WAVE", "0") == "1":
+            wave = _prepare_wave(device)
+            if wave is not None:
+                logger.info("Kimi top-p uses four waves for 32-slice reduction")
+            else:
+                logger.info("Kimi top-p keeps the installed AMD mask")
+
     def override(logits: torch.Tensor, p: torch.Tensor, mask_value: float) -> bool:
+        if local and logits.shape[0] > 8:
+            return False
         if mask_value != float("-inf") or top_p_mask_unsupported_reason(logits, p):
             return False
-        top_p_mask(logits, p)
+        if (
+            wave is not None
+            and logits.device == device
+            and logits.shape[1] == 163840
+            and 1 <= logits.shape[0] <= 8
+            and 163840 <= logits.stride(0) < 2**31
+            and logits.stride(0) % 4 == 0
+            and logits.data_ptr() % 16 == 0
+        ):
+            wave(logits, p)
+        else:
+            top_p_mask(logits, p)
         return True
 
     topk_topp_triton.split_top_p_override = override

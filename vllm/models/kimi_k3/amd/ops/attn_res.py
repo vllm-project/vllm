@@ -296,6 +296,7 @@ def attn_res(
     output_norm_eps: float,
     *,
     quant_dtype: torch.dtype | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     num_tokens, hidden_size = prefix.shape
     assert prefix.stride(-1) == 1
@@ -306,9 +307,18 @@ def attn_res(
     assert output_norm_weight is None or output_norm_weight.stride(-1) == 1
     if quant_dtype is not None:
         assert quant_dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
-    output = torch.empty_like(
-        prefix, dtype=quant_dtype or prefix.dtype, memory_format=torch.contiguous_format
-    )
+    if out is None:
+        output = torch.empty_like(
+            prefix,
+            dtype=quant_dtype or prefix.dtype,
+            memory_format=torch.contiguous_format,
+        )
+    else:
+        # The final decode layer can target the graph manager's persistent buffer.
+        assert quant_dtype is None and out.dtype == prefix.dtype
+        assert out.shape == prefix.shape and out.is_contiguous()
+        assert out.device == prefix.device
+        output = out
     scale = (
         torch.empty((num_tokens, 1), device=prefix.device, dtype=torch.float32)
         if quant_dtype is not None

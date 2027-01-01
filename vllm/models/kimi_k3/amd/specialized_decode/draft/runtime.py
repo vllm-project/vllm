@@ -17,9 +17,15 @@ draft's launches never share mailboxes with the target's kernels. The epoch is
 bumped once a forward (inside the draft's CUDA graph).
 """
 
+from typing import TYPE_CHECKING
+
 import torch
 
 from vllm.logger import init_logger
+
+if TYPE_CHECKING:
+    from vllm.models.kimi_k3.amd.specialized_decode.draft.markov import MarkovState
+    from vllm.models.kimi_k3.amd.specialized_decode.draft.markov_table import Table
 
 logger = init_logger(__name__)
 
@@ -60,8 +66,7 @@ def keep_backbone_uncompiled() -> bool:
 
     setattr(DFlashQwen3Model, IGNORE_COMPILE_KEY, True)
     logger.info_once(
-        "DSpark draft monokernels: the draft backbone stays out of torch.compile"
-        " (%s)",
+        "DSpark draft monokernels: the draft backbone stays out of torch.compile (%s)",
         NOCOMPILE_ENV,
     )
     return True
@@ -82,7 +87,7 @@ def platform_reason(device=None) -> str | None:
     if not on_gfx950():
         return "not gfx950"
     if device is None:
-        device = torch.cuda.current_device()
+        device = torch.accelerator.current_device_index()
     props = torch.cuda.get_device_properties(device)
     if props.multi_processor_count != dk.BLOCKS:
         return f"{props.multi_processor_count} CUs (the launches need {dk.BLOCKS})"
@@ -171,6 +176,21 @@ def unsupported_reason(spec, model) -> str | None:
     return None
 
 
+def _markov_exchange_words(*, chain: bool, cache_read: bool, fan: bool) -> int:
+    """Size of the agreed Markov protocol within the existing peer buffer."""
+    if (cache_read and not chain) or (fan and not cache_read):
+        raise ValueError("Invalid Markov exchange protocol")
+    if cache_read:
+        from vllm.models.kimi_k3.amd.specialized_decode.draft.cache_read import (
+            FAN_WORDS,
+            WORDS,
+        )
+
+        return FAN_WORDS if fan else WORDS
+    # The chain reserves a separate pitch for each intermediate step.
+    return 6 * 256 if chain else 64
+
+
 class DraftRunner:
     """The launches' per-rank state: scratch, the draft's step epoch, the health
     words and the TP group's peer buffer (its first ``PEER_HEAD`` bytes the
@@ -192,7 +212,15 @@ class DraftRunner:
         self.scratch = torch.zeros(
             dk.max_scratch_bytes(inter), dtype=torch.uint8, device=device
         )
-        self.epoch = torch.zeros(1, dtype=torch.int32, device=device)
+        from vllm.models.kimi_k3.amd.specialized_decode.levers import release_epoch
+
+        # K31_RELEASE_EPOCH=1: uncached, so the stack's start-of-launch bump is
+        # visible to the prep stream's release relay at once.
+        self.uncached_epoch = release_epoch.enabled()
+        if self.uncached_epoch:
+            self.epoch = release_epoch.epoch_tensor(device)
+        else:
+            self.epoch = torch.zeros(1, dtype=torch.int32, device=device)
         self.health = torch.zeros(HEALTH_WORDS, dtype=torch.int32, device=device)
         # the AR regions, then the Markov launch's words (``markov``)
         self.markov_off = PEER_HEAD + dk.peer_bytes()
@@ -217,6 +245,24 @@ class DraftRunner:
         assert nbytes <= MARKOV_BYTES
         own = self.peers.bytes[self.markov_off : self.markov_off + nbytes]
         return own.view(torch.uint64), self.peers.addresses + self.markov_off
+
+    def make_key_exchange(
+        self, *, chain: bool = False, cache_read: bool = False, fan: bool = False
+    ) -> tuple[torch.Tensor, ...]:
+        """Call once before capture, with the persistent Markov option off.
+
+        The constructor already initialized the uncached peer region to
+        all ones and synchronized every device before the TP barrier.
+        Allocate this state once per runner so every captured graph uses
+        the same counter. Its final collective orders successive calls.
+        """
+        words = _markov_exchange_words(chain=chain, cache_read=cache_read, fan=fan)
+        inbox, peers = self.markov_mbox(words * 8)
+        assert inbox.numel() == words and inbox.data_ptr() % 8 == 0
+        assert peers.numel() == 8 and peers.dtype == torch.int64
+        owner = torch.full((8,), -1, dtype=torch.int32, device=inbox.device)
+        epoch = torch.zeros(1, dtype=torch.int32, device=inbox.device)
+        return inbox, peers, owner, epoch
 
     def step_begin(self) -> None:
         """Once a draft forward, before its first launch (a graph captures it)."""
@@ -310,7 +356,6 @@ def embed_table(m):
     """The draft's replicated input embedding table [V, 7168] bf16, or None
     (the first launch then takes vLLM's embeddings)."""
     from vllm.models.kimi_k3.amd.specialized_decode.draft import kernel as dk
-
     from vllm.models.kimi_k3.amd.specialized_decode.levers import switch
 
     # (unset: vLLM's embeddings in the measured conc 1 deployment, else the launch's)
@@ -330,10 +375,49 @@ def embed_table(m):
     return full
 
 
+def swa_supported(s, layer, md, kv):
+    """Check the actual dtype and local offsets of the 2048-key draft window."""
+    impl = layer.impl
+    return (
+        s == 7
+        and md.max_query_len == 7
+        and impl._window == 2048
+        and impl.scale == 0.125
+        and md.query_start_loc.shape == (2,)
+        and md.query_start_loc.is_contiguous()
+        and md.seq_lens.numel() >= 1
+        and md.block_table.ndim == 2
+        and md.block_table.shape[0] >= 1
+        and md.block_table.stride(1) == 1
+        and all(
+            t.device == kv.device and t.dtype == torch.int32
+            for t in (md.query_start_loc, md.seq_lens, md.block_table)
+        )
+        and kv.dtype == torch.bfloat16
+        and kv.ndim == 4
+        and kv.shape[1] == 2
+        and kv.shape[3] == 128
+        and kv.stride(3) == 1
+        and kv.data_ptr() % 16 == 0
+        and kv.shape[2] > 0
+        and kv.shape[2] % 16 == 0
+        and all(0 < st < 2**31 and st % 16 == 0 for st in kv.stride()[:3])
+        and kv.stride(2) * kv.shape[2] * kv.element_size() < 2**31
+    )
+
+
 class DraftMono:
     """Collective on the TP group: every rank builds it at the same point."""
 
-    def __init__(self, model, device: torch.device, heads: bool) -> None:
+    def __init__(
+        self,
+        model,
+        device: torch.device,
+        heads: bool,
+        *,
+        advance: bool = False,
+        tagged_qkv: bool = False,
+    ) -> None:
         from vllm.models.kimi_k3.amd.specialized_decode.draft import kernel as dk
 
         self.dk = dk
@@ -377,12 +461,41 @@ class DraftMono:
             if heads and a.rotary_emb.cos_sin_cache.dtype != bf:
                 # as RotaryEmbedding's first call on a bf16 query
                 a.rotary_emb.cos_sin_cache = a.rotary_emb.cos_sin_cache.to(bf)
+        self.stack = None
+        if (
+            heads
+            and advance
+            and tagged_qkv
+            and os_flag("K31_DRAFT_STACK", "0") == "1"
+            and self.inter == 1792
+            and len(layers) == 5
+            and os_flag("K31_DRAFT_BF16_STACK", "0") == "1"
+            and all(
+                w["eps"] == self.weights[0]["eps"]
+                and w["out_eps"] == self.weights[0]["in_eps"]
+                for w in self.weights
+            )
+        ):
+            from vllm.models.kimi_k3.amd.specialized_decode.draft.stack import (
+                DraftStack,
+            )
+
+            self.stack = DraftStack(
+                self.runner,
+                self.key(7, 0, True),
+                self.weights,
+                gather=self.table is not None,
+                advance=advance,
+                tagged_qkv=tagged_qkv,
+            )
         self.served = 0
         self._why_ops: str | None = None
         # the last forward ran on the launches (its epoch was bumped): the
         # Markov launch's tags are this forward's
         self.mono_fwd = False
-        self.markov = None  # markov.MarkovState (``setup_markov``)
+        self.markov: MarkovState | None = None
+        self.markov_table: Table | None = None
+        self.key_exchange: tuple[torch.Tensor, ...] | None = None
 
     def setup_markov(self, spec) -> str | None:
         """The persistent Markov launch's state, or why the stock lever keeps
@@ -422,6 +535,7 @@ class DraftMono:
         if self.markov is None or not self.mono_fwd or num_reqs != 1:
             return False
         from vllm.models.kimi_k3.amd.specialized_decode.draft import markov
+
         model = spec.model
         vocab = self.markov.vocab
         why = markov.why_not(spec, num_reqs, vocab, self.runner.rank, markov.TP)
@@ -476,12 +590,16 @@ class DraftMono:
         import os
 
         dk = self.dk
+        if self.stack is not None:
+            self.stack.compile()
         keys = set().union(*(self.keys(s) for s in widths))
         old = os.environ.get("COMPILE_ONLY")
         os.environ["COMPILE_ONLY"] = "1"
         try:
             for key in sorted(keys, key=str):
-                dk.build(key)(*[0] * len(dk.ABI.names), stream=torch.cuda.current_stream())
+                dk.build(key)(
+                    *[0] * len(dk.ABI.names), stream=torch.cuda.current_stream()
+                )
         finally:
             if old is None:
                 del os.environ["COMPILE_ONLY"]
@@ -566,7 +684,6 @@ class DraftMono:
         if not self.serves(s):
             self.mono_fwd = False
             return type(m).forward(m, input_ids, positions, input_embeds)
-        self.runner.step_begin()
         self.mono_fwd = True
         ctxs, why = self.contexts(s) if self.heads else (None, "off")
         if ctxs is None:
@@ -575,9 +692,18 @@ class DraftMono:
                 self._why_ops = why
             if input_embeds is None:
                 input_embeds = m.embed_input_ids(input_ids)
+            self.runner.step_begin()
             x = self._forward_ops(positions, input_embeds)
         else:
-            if input_embeds is None and self.table is None:
+            if input_embeds is None and (
+                self.table is None
+                or input_ids is None
+                or input_ids.dtype != torch.int32
+                or input_ids.shape != (s,)
+                or not input_ids.is_contiguous()
+                or input_ids.device != self.table.device
+                or self.table.device != self.emb.device
+            ):
                 input_embeds = m.embed_input_ids(input_ids)
             x = self._forward_heads(positions, input_ids, input_embeds, ctxs)
         if not self.served:
@@ -591,7 +717,7 @@ class DraftMono:
         return x
 
     def _forward_ops(self, positions, input_embeds) -> torch.Tensor:
-        """vLLM's heads and attention, a tail launch a layer."""
+        """The heads and attention through vLLM's ops, a tail launch a layer."""
         m = self.m
         residual = input_embeds
         x = m.layers[0].input_layernorm(input_embeds)
@@ -610,6 +736,39 @@ class DraftMono:
         s = positions.shape[0]
         n = len(self.m.layers)
         w0 = self.weights[0]
+        # An explicit input embedding always takes precedence over lookup.
+        gather = input_embeds is None
+        rows = self.emb[:s] if gather else input_embeds
+        if (
+            self.stack is not None
+            and (not gather or self.stack.embed_fn is not None)
+            and rows.shape == (7, self.dk.HIDDEN)
+            and rows.dtype == torch.bfloat16
+            and rows.is_contiguous()
+            and positions.dtype == torch.int64
+            and positions.is_contiguous()
+            and all(
+                swa_supported(s, layer, md, kv)
+                and slots.dtype == torch.int64
+                and slots.is_contiguous()
+                for md, layer, kv, slots in ctxs
+            )
+        ):
+            heads = [self.head_args(i, positions, ctx) for i, ctx in enumerate(ctxs)]
+            for i, head in enumerate(heads):
+                head["q_out"] = self.stack.queries[i]
+            metadata = [
+                (md.block_table, md.seq_lens, md.query_start_loc)
+                for md, _, _, _ in ctxs
+            ]
+            logger.info_once(
+                "DSpark TP8 BF16 draft stack active, five layers per launch"
+            )
+            lookup = (self.table, input_ids) if gather else None
+            if gather:
+                logger.info_once("DSpark draft stack gathers replicated embeddings")
+            return self.stack.forward(rows, w0["in_w"], heads, metadata, lookup=lookup)
+        self.runner.step_begin()
         head0 = self.head_args(0, positions, ctxs[0])
         if input_embeds is None:
             residual = self.emb[:s]
@@ -678,6 +837,122 @@ def widths(spec) -> list[int]:
     return [q * n for n in range(1, spec.max_num_reqs + 1) if q * n <= dk.MAX_S]
 
 
+def _markov_exchange_level(spec, device: torch.device) -> int:
+    """Nested protocols for the graph exchange, from compact keys to cache reads."""
+    if os_flag("K31_MARKOV_CHAIN", "0") != "1" or os_flag("K31_PACK_LAST", "0") != "1":
+        return 0
+    if os_flag("K31_MARKOV_CACHE_READ", "0") != "1":
+        return 1
+
+    from vllm.models.kimi_k3.amd.specialized_decode.draft import cache_read
+
+    cache = spec.draft_logits
+    head = getattr(spec.model.model, "markov_head", None)
+    if (
+        spec.max_num_reqs != 1
+        or spec.num_speculative_steps != 7
+        or cache is None
+        or cache.values.device != device
+        or not cache_read.supports_cache(cache.values, cache.row_mapping)
+    ):
+        return 1
+    for name in ("markov_w1", "markov_w2"):
+        weight = getattr(getattr(head, name, None), "weight", None)
+        if not cache_read.supports_weight(weight, device):
+            return 1
+    if os_flag("K31_MARKOV_FAN", "0") != "1":
+        return 2
+    return 4 if os_flag("K31_MARKOV_TABLE", "0") == "1" else 3
+
+
+def _install_swa_pair(spec, mono, group, agree) -> None:
+    """Replace only the gathered BF16 signature, before graph capture."""
+    from copy import copy
+
+    if not agree(os_flag("K31_DRAFT_SWA_PAIR", "0") == "1", group):
+        return
+
+    current = mono.stack
+    staged = None
+    try:
+        if (
+            current is not None
+            and current.embed_fn is not None
+            and len(current.weights) == 5
+            and not current.tables
+            and not current.captured_hosts
+            and spec.max_num_reqs == 1
+            and spec.num_speculative_steps == spec.num_query_per_req == 7
+            and spec.dp_size == spec.dcp_size == 1
+            and spec.pcp_manager is None
+            and group is not None
+            and group.size() == 8
+            and group.rank() == mono.runner.rank
+        ):
+            from vllm.models.kimi_k3.amd.specialized_decode.draft.stack import (
+                build_stack,
+            )
+
+            # Both signatures share the existing descriptor, scratch and epoch.
+            # The original remains callable if any rank cannot build the pair.
+            candidate = copy(current)
+            candidate.embed_fn = build_stack(
+                current.key, gather=True, advance=True, tagged_qkv=True, swa_pair=True
+            )
+            candidate.compile()
+            staged = candidate
+    except Exception as exc:
+        logger.warning("DSpark paired SWA setup failed locally (%s)", exc)
+    if agree(staged is not None, group):
+        mono.stack = staged
+        logger.info("K31_DRAFT_SWA_PAIR=1 ready for five BF16 DSpark layers")
+        _install_stack_nf12(mono, group, agree)
+    else:
+        logger.warning("DSpark paired SWA disabled on all ranks")
+
+
+def _install_stack_nf12(mono, group, agree) -> None:
+    """``K31_STACK_NF12=1``: the paired stack's gate/up GEMVs read lossless
+    NF12 copies (runtime/nf12_stack.py), on all ranks or none. Each rank packs its
+    own shards on the CPU and checks every value bit-exact. The BF16 copies stay
+    (the non-gathered signature reads them): +185 MiB a rank."""
+    from copy import copy
+
+    if not agree(os_flag("K31_STACK_NF12", "0") == "1", group):
+        return
+    current = mono.stack
+    staged = None
+    nbytes = 0
+    try:
+        from vllm.models.kimi_k3.amd.specialized_decode.draft.stack import (
+            build_stack,
+        )
+
+        candidate = copy(current)
+        candidate.tables = {}
+        nbytes = candidate.pack_nf12()
+        candidate.embed_fn = build_stack(
+            current.key,
+            gather=True,
+            advance=True,
+            tagged_qkv=True,
+            swa_pair=True,
+            nf12=True,
+        )
+        candidate.compile()
+        staged = candidate
+    except Exception as exc:
+        logger.warning("K31_STACK_NF12 setup failed locally (%s)", exc)
+    if agree(staged is not None, group):
+        mono.stack = staged
+        logger.info(
+            "K31_STACK_NF12=1: NF12 gate/up in the paired DSpark stack, %.1f MiB/rank",
+            nbytes / 2**20,
+        )
+    else:
+        logger.warning("K31_STACK_NF12 disabled on all ranks, BF16 gate/up")
+
+
 def setup(spec) -> None:
     """From the DSpark speculator's ``load_model`` (collective on the TP group,
     after the weights load and the drafter routes, before any capture)."""
@@ -698,7 +973,15 @@ def setup(spec) -> None:
         return
     why_heads = head_reason(model)
     heads = tp_agree(why_heads is None, group)
-    mono = DraftMono(model, spec.device, heads)
+    advance = tp_agree(os_flag("K31_DRAFT_EPOCH", "0") == "1", group)
+    tagged_qkv = (
+        heads and advance and tp_agree(os_flag("K31_DRAFT_QKV", "0") == "1", group)
+    )
+    mono = DraftMono(model, spec.device, heads, advance=advance, tagged_qkv=tagged_qkv)
+    if not tp_agree(mono.table is not None, group):
+        mono.table = None
+        if mono.stack is not None:
+            mono.stack.embed_fn = None
     err = None
     try:
         mono.compile(widths(spec))
@@ -713,8 +996,39 @@ def setup(spec) -> None:
         )
         return
     why_markov = mono.setup_markov(spec)
+    if not tp_agree(mono.stack is not None, group):
+        mono.stack = None
     if not tp_agree(why_markov is None, group):
         mono.markov = None
+    # Both Markov variants would use the same private peer allocation.
+    # Agree before enabling any inter-rank communication in a graph.
+    direct = (
+        mono.markov is None
+        and os_flag(MARKOV_ENV, "0") == "0"
+        and os_flag("K31_LOCAL_MARKOV", "0") == "1"
+        and os_flag("K31_LOCAL_MARKOV_EXCHANGE", "0") == "1"
+    )
+    level = 0
+    if tp_agree(direct, group):
+        from vllm.models.kimi_k3.amd.specialized_decode.runtime.peer import tp_min
+
+        level = tp_min(_markov_exchange_level(spec, mono.runner.epoch.device), group)
+        mono.key_exchange = mono.runner.make_key_exchange(
+            chain=level >= 1, cache_read=level >= 2, fan=level >= 3
+        )
+        logger.info("DSpark compact TP8 Markov graph exchange initialized")
+    if tagged_qkv:
+        _install_swa_pair(spec, mono, group, tp_agree)
+    if level == 4:
+        # The original FAN exchange remains ready if any table build declines.
+        from vllm.models.kimi_k3.amd.specialized_decode.draft import markov_table
+
+        markov_table.install(spec, mono, group, tp_agree, logger)
+        # K31_DIST_VERIFY: collective admission of the shard verification; a
+        # decline on any rank leaves every rank on the stock protocol.
+        from vllm.models.kimi_k3.amd.specialized_decode.levers import dist_verify
+
+        dist_verify.install(spec, mono, group, tp_agree, logger)
     spec._draft_mono = mono
     model.model.forward = mono.forward
     logger.info(

@@ -91,6 +91,69 @@ def _key_token(slots_ptr, NSUB: tl.constexpr):
 
 
 @triton.jit
+def _offer_tp_key(
+    slots, peers, owner, epoch, me, STEP: tl.constexpr, NSUB: tl.constexpr
+):
+    # Elect one already-running program. The leader never waits on the grid.
+    old = tl.atomic_xchg(owner + STEP, epoch, sem="relaxed", scope="gpu")
+    if old != epoch:
+        key = tl.max(tl.load(slots + (STEP - 1) * NSUB + tl.arange(0, NSUB)), 0)
+        # Token IDs are < 2**18. The next 14 bits of the complemented
+        # token are all ones. Replace them with a leading epoch tag while
+        # preserving all score bits and the ordering of valid keys.
+        tag = epoch.to(tl.uint64) << 50
+        payload = ((key >> 32) << 18) | (key & 0x3FFFF)
+        q = tl.arange(0, 8)
+        dst = tl.load(peers + q).to(tl.pointer_type(tl.uint64))
+        tl.store(dst + STEP * 8 + me, payload | tag, cache_modifier=".wt")
+
+
+@triton.jit
+def _previous_tp_token(
+    slots, peers, inbox, owner, ep, me, p, STEP: tl.constexpr, NSUB: tl.constexpr,
+):  # fmt: skip
+    """One rank maximum per peer. Separate launches order steps on each rank."""
+    epoch = tl.load(ep)
+    tag = epoch.to(tl.uint64)
+    # Fewer initial contenders. Any waiting program can elect a sender,
+    # including a grid in which none of these programs is scheduled yet.
+    if (p & 31) == 0:
+        _offer_tp_key(slots, peers, owner, epoch, me, STEP, NSUB)
+    # Use all 256 lanes for the readiness reduction, even though only 8
+    # words carry payload. A smaller vote can diverge across waves before
+    # the sender election's workgroup barrier and the GEMV directly below.
+    tx = tl.arange(0, 256)
+    mask = tx < 8
+    addr = inbox + STEP * 8 + tx
+    words = tl.load(addr, mask=mask, other=0, cache_modifier=".cv")
+    ok = tl.min(tl.where(mask, (words >> 50) == tag, True).to(tl.int32), 0)
+    spin = 0
+    while (ok == 0) & (spin < 4194304):
+        if spin == 64:
+            # If another rank is late, do not send an entire grid of
+            # atomics to an already claimed ticket. Keep the vote uniform
+            # over all four waves, as for the exchange itself.
+            mine = tx == me
+            sent = tl.min(tl.where(mine, (words >> 50) == tag, True).to(tl.int32), 0)
+            if sent == 0:
+                _offer_tp_key(slots, peers, owner, epoch, me, STEP, NSUB)
+        # Re-issue every poll even when the local pointer does not change.
+        zero = tl.inline_asm_elementwise(
+            "v_mov_b32 $0, 0", "=v", [], dtype=tl.int32, is_pure=False, pack=1
+        )
+        words = tl.load(addr + zero, mask=mask, other=0, cache_modifier=".cv")
+        ok = tl.min(tl.where(mask, (words >> 50) == tag, True).to(tl.int32), 0)
+        spin += 1
+    if ok == 0:
+        # Never continue with a stale token after an incomplete TP exchange.
+        tl.inline_asm_elementwise(
+            "s_trap 2", "=v", [], dtype=tl.int32, is_pure=False, pack=1
+        )
+    winner = tl.max(words, 0)
+    return (0x3FFFF - (winner & 0x3FFFF)).to(tl.int64)
+
+
+@triton.jit
 def _k31_markov_step_kernel(
     slots_ptr,  # [>= rows, NSLOT, NSUB] uint64 packed maxima, zero when unused
     input_ids_ptr,
@@ -124,6 +187,12 @@ def _k31_markov_step_kernel(
     NSUB: tl.constexpr,
     TP_SPLIT: tl.constexpr = False,
     NKEY: tl.constexpr = 1,
+    LOCAL_BASE: tl.constexpr = False,
+    inbox_ptr=None,
+    peers_ptr=None,
+    owner_ptr=None,
+    epoch_ptr=None,
+    DIRECT: tl.constexpr = False,
 ):
     r64 = tl.program_id(0).to(tl.int64)
     p = tl.program_id(1)
@@ -133,12 +202,31 @@ def _k31_markov_step_kernel(
     v = v_off + vl
     rslots = slots_ptr + r64 * NSLOT * NSUB
     if STEP == 0:
+        if DIRECT:  # noqa: SIM102 - specialize out the optional pointer
+            if p == 0:
+                # The counter is shared by serial graph replays. The initial
+                # all-ones peer sentinel is never a valid 14-bit epoch.
+                tag = tl.load(epoch_ptr) + 1
+                tl.store(epoch_ptr, tl.where(tag >= 0x3FFF, 0, tag))
         prev = tl.load(input_ids_ptr + tl.load(anchor_idx_ptr + r64)).to(tl.int64)
     elif TP_SPLIT:
-        prev = _key_token(keys_ptr, NKEY)
+        if DIRECT:
+            prev = _previous_tp_token(
+                rslots,
+                peers_ptr,
+                inbox_ptr,
+                owner_ptr,
+                epoch_ptr,
+                v_off // vocab,
+                p,
+                STEP,
+                NSUB,
+            )
+        else:
+            prev = _key_token(keys_ptr, NKEY)
         if p == 0:
             tl.store(tokens_ptr + r64 * tokens_stride + (STEP - 1), prev)
-            # Step STEP - 1's slots are all-gathered: nobody reads them now.
+            # The gather or the elected local sender has read these slots.
             jj = tl.arange(0, NSUB)
             tl.store(rslots + (STEP - 1) * NSUB + jj, tl.zeros([NSUB], tl.uint64))
     else:
@@ -161,7 +249,10 @@ def _k31_markov_step_kernel(
         acc += tl.sum(w.to(tl.float32) * e[None, :], axis=1)
     # The GEMV output is bf16; a bf16 tensor add is one FP32 add rounded once.
     bias = acc.to(tl.bfloat16).to(tl.float32)
-    base = tl.load(base_ptr + r64 * base_stride + v, mask=vmask, other=0.0)
+    # Only the base logits can be shard-local. W2, the Gumbel draw and
+    # the packed token continue to use global vocabulary indices.
+    base_v = vl if LOCAL_BASE else v
+    base = tl.load(base_ptr + r64 * base_stride + base_v, mask=vmask, other=0.0)
     logits = (base.to(tl.float32) + bias).to(tl.bfloat16)
     lf = tl.where(vmask, logits.to(tl.float32), float("-inf"))
 
@@ -245,6 +336,8 @@ def _k31_markov_tp_last_kernel(
     NSUB: tl.constexpr,
     NKEY: tl.constexpr,
     CBLOCK: tl.constexpr,
+    PACK_STRIDE: tl.constexpr = 0,
+    NV: tl.constexpr = 0,
 ):
     # One request (MAX_ROWS): program (0, 0) takes the last token and clears
     # the last step's slots (the earlier ones the step launches cleared); the
@@ -252,13 +345,29 @@ def _k31_markov_tp_last_kernel(
     s = tl.program_id(0)
     c = tl.program_id(1)
     if s == 0 and c == 0:
-        tl.store(tokens_ptr + STEP, _key_token(keys_ptr, NKEY))
+        if PACK_STRIDE:
+            j = tl.arange(0, NKEY)
+            # keys_ptr starts at the first rank's final key block.
+            offset = j // NSUB * (PACK_STRIDE // 4) + j % NSUB
+            best = tl.max(tl.load(keys_ptr + offset), 0)
+            tok = (0xFFFFFFFF - (best & 0xFFFFFFFF)).to(tl.int64)
+        else:
+            tok = _key_token(keys_ptr, NKEY)
+        tl.store(tokens_ptr + STEP, tok)
         jj = tl.arange(0, NSUB)
         tl.store(slots_ptr + STEP * NSUB + jj, tl.zeros([NSUB], tl.uint64))
     if not GREEDY:
         row = draft_logits_row(tl.load(idx_map_ptr + s).to(tl.int64), row_map_ptr)
         v = c * CBLOCK + tl.arange(0, CBLOCK)
-        x = tl.load(gathered_ptr + s * vocab + v, mask=v < vocab)
+        if PACK_STRIDE:
+            tl.static_assert(NV % CBLOCK == 0)
+            # A complete block belongs to one rank. The source gather is
+            # rank-major, then draft position, then local vocabulary column.
+            rank = c // (NV // CBLOCK)
+            src = rank * PACK_STRIDE + s * NV + v - rank * NV
+        else:
+            src = s * vocab + v
+        x = tl.load(gathered_ptr + src, mask=v < vocab)
         tl.store(
             cache_ptr + row * cache_stride0 + s * cache_stride1 + v,
             x,
@@ -368,18 +477,32 @@ def run(
     num_reqs: int,
     base_logits: torch.Tensor,
     tp: tuple[int, int, Callable[[torch.Tensor], torch.Tensor]] | None = None,
+    *,
+    local_base: bool = False,
+    pack_last: bool = False,
+    exchange: tuple[torch.Tensor, ...] | None = None,
 ) -> bool:
     """The Markov loop of ``_sample_sequential`` from its base logits
-    ([num_reqs, k, V]) on. Returns False, having done nothing, when the base
+    ([num_reqs, k, V], or [1, k, V/TP] with local_base) on.
+    Returns False, having done nothing, when the base
     logits are not what the fused launch takes.
 
     ``tp`` = (rank, size, all_gather_last): each rank's launches read only its
     1 / size of ``markov_w2`` (its vocabulary slice) and the step's slots are
     all-gathered between the launches (every rank then takes the same token),
-    the logits slices once after the last step. Every logit, noise draw and
+    the logits slices once after the last step. With ``pack_last``, the
+    final packed keys ride in that logits gather for the local-base TP8
+    probabilistic path. The caller must gather raw bytes without casting.
+    With ``exchange``, a sender shares the previous step's local maximum
+    using the draft peer allocation. Each invocation must run in matching
+    order on all ranks and serialize with earlier users of the same buffers.
+    Every logit, noise draw and
     token is the whole-vocabulary launch's (``tp_split_why_not`` first)."""
     n_spec = spec.num_speculative_steps
     vocab = base_logits.shape[-1]
+    if local_base:
+        assert tp is not None and num_reqs == 1
+        vocab *= tp[1]
     head = spec.model.model.markov_head
     w1, w2 = head.markov_w1.weight, head.markov_w2.weight
     # Greedy drafts: no cache (the launch neither reads nor writes it).
@@ -395,7 +518,7 @@ def run(
         why = "non-contiguous base logits"
     elif w2.shape[0] < vocab:
         why = f"{w2.shape[0]} Markov rows for vocabulary {vocab}"
-    elif cache.shape[-1] < vocab:
+    elif not greedy and cache.shape[-1] < vocab:
         why = f"a {cache.shape[-1]}-wide draft logits cache for vocabulary {vocab}"
     if why is not None:
         logger.info_once("DSpark fused Markov sampling off: %s", why)
@@ -417,7 +540,8 @@ def run(
     )  # fmt: skip
     if tp is not None:
         _run_tp(spec, base_logits, w1, w2, greedy, cache, row_mapping, idx_map,
-                sample_pos, tokens, slots, nslot, tp)  # fmt: skip
+                sample_pos, tokens, slots, nslot, tp, local_base,
+                pack_last, exchange)  # fmt: skip
         return True
     for step in range(n_spec):
         _k31_markov_step_kernel[(num_reqs, nb)](
@@ -467,54 +591,182 @@ def run(
 
 def _run_tp(
     spec, base_logits, w1, w2, greedy, cache, row_mapping, idx_map, sample_pos,
-    tokens, slots, nslot, tp,
+    tokens, slots, nslot, tp, local_base=False, pack_last=False, exchange=None,
 ) -> None:  # fmt: skip
     """``run``'s launches for one request with the vocabulary split over TP."""
     tp_rank, tp_size, gather = tp
     n_spec = spec.num_speculative_steps
-    vocab = base_logits.shape[-1]
-    nv = vocab // tp_size
-    loc = None if greedy else _local_logits(base_logits.device, n_spec, nv)
-    keys = None
-    for step in range(n_spec):
-        _k31_markov_step_kernel[(1, nv // BLOCK)](
-            slots,
-            spec.input_buffers.input_ids,
-            spec._anchor_idx,
-            tokens,
-            tokens.stride(0),
-            w1,
-            w2,
-            base_logits[:, step],
-            base_logits.stride(0),
-            cache,
-            cache.stride(0),
-            cache.stride(1),
-            row_mapping,
-            idx_map,
-            idx_map.stride(0),
-            sample_pos,
-            sample_pos.stride(0),
-            spec.temperature,
-            spec.seeds,
-            nv,
-            keys,
-            loc,
-            tp_rank * nv,
-            GREEDY=greedy,
-            STEP=step,
-            RANK=w1.shape[1],
-            BLOCK=BLOCK,
-            K_CHUNK=K_CHUNK,
-            NSLOT=nslot,
-            NSUB=NSUB,
-            TP_SPLIT=True,
-            NKEY=tp_size * NSUB,
-            num_warps=NUM_WARPS,
+    nv = base_logits.shape[-1] if local_base else base_logits.shape[-1] // tp_size
+    vocab = nv * tp_size
+    packed = (
+        pack_last
+        and local_base
+        and not greedy
+        and n_spec == 7
+        and tp_size == 8
+        and nv == 20480
+        and nslot == 8
+        and NSUB == 64
+        and nv % CBLOCK == 0
+    )
+    if exchange is not None and exchange[0].numel() > 6 * 256:
+        from vllm.models.kimi_k3.amd.specialized_decode.draft import cache_read
+        from vllm.models.kimi_k3.amd.specialized_decode.draft.markov import CHAIN_WARPS
+
+        # TP agreement fixes a single protocol for this runner's lifetime.
+        inbox, peers, _, epoch = exchange
+        use_table = inbox.numel() == cache_read.TABLE_WORDS
+        fan = use_table or inbox.numel() == cache_read.FAN_WORDS
+        assert (fan or inbox.numel() == cache_read.WORDS) and packed
+        assert w1.shape[1] == 512 and w2.shape[1] == 512
+        assert cache_read.supports_cache(cache, row_mapping)
+        logger.info_once(
+            "DSpark TP8 Markov chain with concurrent cache reads, direct votes %s", fan
         )
-        # Every rank's NSUB slots of the step (64-bit keys as int32 pairs).
-        keys = gather(slots[0, step : step + 1].view(torch.int32)).view(torch.uint64)
+        table = getattr(getattr(spec, "_draft_mono", None), "markov_table", None)
+        if use_table or table is not None:
+            from vllm.models.kimi_k3.amd.specialized_decode.draft.markov_table import (
+                _k31_markov_cache_read_table512,
+            )
+
+            # Once admitted, a graph must never fall back locally and reuse
+            # the same peer region with a different producer count.
+            if (
+                not use_table
+                or table is None
+                or not packed
+                or not torch.cuda.is_current_stream_capturing()
+            ):
+                raise RuntimeError("Invalid Markov table graph or protocol")
+            values = table.checked(w1, w2, exchange, tp_rank)
+            from vllm.models.kimi_k3.amd.specialized_decode.draft import markov_pipe
+
+            # The same words and outputs. Every rank reads the same flag.
+            kernel = markov_pipe.kernel()
+            if kernel is None:
+                kernel = _k31_markov_cache_read_table512
+            else:
+                logger.info_once(
+                    "K31_MARKOV_PIPE=%d Markov table chain", markov_pipe.mode()
+                )
+            from vllm.models.kimi_k3.amd.specialized_decode.levers import dist_verify
+
+            grid = 120
+            if dist_verify.active():
+                # K31_DIST_VERIFY: 40 producers, no readers; the local columns
+                # of the draft logits cache are stored directly.
+                from vllm.models.kimi_k3.amd.specialized_decode.draft import (
+                    markov_local,
+                )
+
+                kernel = markov_local._k31_markov_local
+                grid = markov_local.PRODUCERS
+                logger.info_once("K31_DIST_VERIFY Markov chain without readers")
+            extra = (dist_verify.draft_stat(),) if dist_verify.active() else ()
+            kernel[(grid,)](
+                inbox, peers, epoch, spec.input_buffers.input_ids, spec._anchor_idx,
+                tokens, values, base_logits, base_logits.stride(1), idx_map,
+                sample_pos, spec.temperature, spec.seeds, tp_rank, cache,
+                cache.stride(0), cache.stride(1), row_mapping, *extra,
+                B=512, num_warps=CHAIN_WARPS,
+            )  # fmt: skip
+            return
+        cache_read._k31_markov_cache_read[(240,)](
+            inbox, peers, epoch, spec.input_buffers.input_ids, spec._anchor_idx,
+            tokens, w1, w2, base_logits, base_logits.stride(1), idx_map, sample_pos,
+            spec.temperature, spec.seeds, tp_rank, cache, cache.stride(0),
+            cache.stride(1), row_mapping, FAN=fan, num_warps=CHAIN_WARPS,
+        )  # fmt: skip
+        return
+    if packed:
+        loc, slots = _packed_logits(base_logits.device, n_spec, nv, nslot)
+    else:
+        loc = None if greedy else _local_logits(base_logits.device, n_spec, nv)
+    keys = None
+    direct = exchange is not None
+    if direct:
+        # The compact exchange reserves 18 bits for a global token ID.
+        # Each of the four wave64 waves participates in the tag vote.
+        assert local_base and tp_size == 8 and n_spec == 7 and nv == 20480
+        assert NSUB == 64 and NUM_WARPS == 4 and nslot == 8
+        inbox, peers, owner, epoch = exchange
+    else:
+        inbox = peers = owner = epoch = None
+    chain = direct and inbox.numel() == 6 * 256
+    if chain and packed and w1.shape[1] == 512 and w2.shape[1] == 512:
+        from vllm.models.kimi_k3.amd.specialized_decode.draft.markov import (
+            CHAIN_WARPS,
+            _k31_markov_chain,
+        )
+
+        logger.info_once("DSpark TP8 fused seven Markov steps with packed logits")
+        _k31_markov_chain[(160,)](
+            inbox, peers, epoch, slots, spec.input_buffers.input_ids, spec._anchor_idx,
+            tokens, w1, w2, base_logits, base_logits.stride(1), idx_map,
+            sample_pos, spec.temperature, spec.seeds, loc, tp_rank,
+            num_warps=CHAIN_WARPS,
+        )  # fmt: skip
+    else:
+        # Different layouts cannot alternate in the same IPC region.
+        if chain:
+            direct = False
+            inbox = peers = owner = epoch = None
+        for step in range(n_spec):
+            _k31_markov_step_kernel[(1, nv // BLOCK)](
+                slots,
+                spec.input_buffers.input_ids,
+                spec._anchor_idx,
+                tokens,
+                tokens.stride(0),
+                w1,
+                w2,
+                base_logits[:, step],
+                base_logits.stride(0),
+                cache,
+                cache.stride(0),
+                cache.stride(1),
+                row_mapping,
+                idx_map,
+                idx_map.stride(0),
+                sample_pos,
+                sample_pos.stride(0),
+                spec.temperature,
+                spec.seeds,
+                nv,
+                keys,
+                loc,
+                tp_rank * nv,
+                GREEDY=greedy,
+                STEP=step,
+                RANK=w1.shape[1],
+                BLOCK=BLOCK,
+                K_CHUNK=K_CHUNK,
+                NSLOT=nslot,
+                NSUB=NSUB,
+                TP_SPLIT=True,
+                LOCAL_BASE=local_base,
+                inbox_ptr=inbox,
+                peers_ptr=peers,
+                owner_ptr=owner,
+                epoch_ptr=epoch,
+                DIRECT=direct,
+                NKEY=tp_size * NSUB,
+                num_warps=NUM_WARPS,
+            )
+            # Retain a final collective (keys or packed logits). Each rank must
+            # finish consuming the inbox before any peer begins the next call.
+            if (not direct and step + 1 < n_spec) or (
+                not packed and step + 1 == n_spec
+            ):
+                shard = slots[0, step : step + 1].view(torch.int32)
+                keys = gather(shard).view(torch.uint64)
     gathered = None if greedy else gather(loc)
+    if packed:
+        # The AITER wrapper transports 16-byte packs through int32 views.
+        # View these bytes directly so packed keys never undergo a BF16 cast.
+        key_start = n_spec * nv // 4 + (n_spec - 1) * NSUB
+        assert gathered is not None
+        keys = gathered.view(torch.uint64)[:, key_start:]
     _k31_markov_tp_last_kernel[(1 if greedy else n_spec, triton.cdiv(vocab, CBLOCK))](
         slots,
         keys,
@@ -531,6 +783,8 @@ def _run_tp(
         NSUB=NSUB,
         NKEY=tp_size * NSUB,
         CBLOCK=CBLOCK,
+        PACK_STRIDE=loc.numel() if packed else 0,
+        NV=nv if packed else 0,
         num_warps=4,
     )
 
@@ -545,3 +799,17 @@ def _local_logits(device, n_spec: int, nv: int) -> torch.Tensor:
     if key not in _LOCAL:
         _LOCAL[key] = torch.empty(n_spec, nv, dtype=torch.bfloat16, device=device)
     return _LOCAL[key]
+
+
+_PACKED: dict = {}
+
+
+def _packed_logits(device, n_spec, nv, nslot):
+    """One graph-stable allocation. K local BF16 rows, then uint64 slots."""
+    key = (device, n_spec, nv, nslot, NSUB)
+    if key not in _PACKED:
+        width = n_spec * nv + nslot * NSUB * 4
+        buf = torch.zeros(1, width, dtype=torch.bfloat16, device=device)
+        slots = buf[:, n_spec * nv :].view(torch.uint64).view(1, nslot, NSUB)
+        _PACKED[key] = (buf, slots)
+    return _PACKED[key]

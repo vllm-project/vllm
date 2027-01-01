@@ -5,13 +5,15 @@
 group's peer memory.
 
 Mailbox tags carry the epoch the model bumps once a forward (``step_begin``,
-which a CUDA graph captures), so no buffer is zeroed between steps.
+which a CUDA graph captures). Optional early LSE uses a dedicated tail
+cleared at step start so even a skipped join cannot alias a wrapped epoch.
 
 The peer buffer's first ``PEER_HEAD`` bytes hold the output rank's flags, a
 word a rank (``alarm``): a rank whose wait gives up sets its word there before it
 stores anything else. The kernels see the buffer past the head.
 """
 
+import os
 from typing import Any
 
 import torch
@@ -41,8 +43,9 @@ class MonoRunner:
             mla,
             mla_back,
         )
+        from vllm.models.kimi_k3.amd.specialized_decode.runtime import ucmem
 
-        self.scratch = torch.zeros(
+        self.scratch = ucmem.hand_off_zeros(
             max(
                 kda.scratch_bytes(
                     kda.KdaPreBuild(
@@ -61,11 +64,11 @@ class MonoRunner:
                 # K2's tagged x rows (layer.OPT_TAG_X), past every layout
                 layer.tag_end(),
             ),
-            dtype=torch.uint8,
-            device=device,
+            device,
         )
         layer.TAG_READY = True
         self.epoch = torch.zeros(1, dtype=torch.int32, device=device)
+        self.early_lse_words: torch.Tensor | None = None
         self.health = torch.zeros(HEALTH_WORDS, dtype=torch.int32, device=device)
 
         tp = get_tp_group()
@@ -100,6 +103,45 @@ class MonoRunner:
             self.dsa_sg_off = -(-layer.extra_peer_end() // 4096) * 4096
             sg = dsa_front.sg_peer_bytes(dsa_front.QG_MAX_ROWS)
             nbytes = max(nbytes, PEER_HEAD + self.dsa_sg_off + sg)
+        # Reserve distinct uncached rows for folded TP8 graph replay. They
+        # inherit the runner's zeroing, startup barrier and mapping lifetime.
+        self.pull = None
+        self.pull_offset = None
+        self.share_off = 0
+        if self.world == 8 and self.dcp == 1:
+            from .pull import ROW_BYTES
+
+            self.pull_offset = (nbytes + 255) // 256 * 256
+            nbytes = self.pull_offset + ROW_BYTES
+            # Reservation is local. configure_exits agrees on a common
+            # offset and variant before any launch can access this suffix.
+            if (
+                os.getenv("K31_SHARE_EXIT") == "1"
+                and os.getenv("K31_JOIN_EXIT") == "1"
+                and os.getenv("K31_INLINE_PAIR4") == "1"
+                and ROW_BYTES == 16384
+                and nbytes - PEER_HEAD
+                == (layer.extra_peer_end() + 255) // 256 * 256 + ROW_BYTES
+            ):
+                self.share_off = nbytes - PEER_HEAD
+                nbytes += len(dsa_pre.SHARE_LAYERS) * dsa_pre.SHARE_BYTES
+                # A separate shared projection for the adjacent DSA at 92.
+                if os.getenv("K31_FINAL_JOIN") == "1":
+                    nbytes += dsa_pre.SHARE_BYTES
+        # Reserve private target logits after *all* attention peer regions.
+        # This local reservation never changes the addresses of other users.
+        self.head_offset = 0
+        if (
+            self.world == 8
+            and self.dcp == 1
+            and os.getenv("K31_HEAD_FAN") == "2"
+            and os.getenv("K31_DRAFT_BF16_STACK") == "1"
+            and os.getenv("K31_TARGET_HEAD_INLINE") == "1"
+        ):
+            from .head_fan import WORDS
+
+            self.head_offset = (nbytes + 255) // 256 * 256
+            nbytes = self.head_offset + WORDS * 4
         self.peers = PeerBuffer(nbytes, tp.cpu_group, self.rank, tp.world_size, device)
         self.peers.bytes.zero_()
         self.peers.bytes[sent_lo : sent_lo + layer.sent_bytes()].fill_(0xFF)
@@ -107,6 +149,11 @@ class MonoRunner:
         torch.distributed.barrier(group=tp.cpu_group)
         layer.SENT_READY = True
         self.peer_table = self.peers.addresses + PEER_HEAD
+        # The graph stores raw addresses. Keep their table for the entire
+        # lifetime of the runner, including graph release and recapture.
+        self.head_peers = (
+            self.peers.addresses + self.head_offset if self.head_offset else None
+        )
         self.alarm = int(self.peers.addresses[0].item()) + 4 * self.rank
         self.flags = self.peers.bytes[: 4 * tp.world_size].view(torch.int32)
         self.fault: dict = {}  # K2Build's fault_* fields (tests only)
@@ -138,6 +185,11 @@ class MonoRunner:
     def step_begin(self) -> None:
         """Once a forward, before its first mono launch (a graph captures it)."""
         self.epoch.add_(1)
+        # Discard stale headers even if this graph skipped an entry for a
+        # whole tag period. The view includes the full native X prefix if
+        # present. Both fused epoch starters clear this same view in-kernel.
+        if self.early_lse_words is not None:
+            self.early_lse_words.zero_()
         if self.akr_k1 is not None or self.akr_k2 is not None:
             from vllm.models.kimi_k3.amd import akr_k1k2
 
@@ -175,7 +227,9 @@ class K2Timeline:
             self.LAYERS, BLOCKS, layer.TL_POINTS, dtype=torch.int64, device=device
         )
         self.device, self.rank, self.path = device, rank, path
-        self.thread = None
+        import threading
+
+        self.thread: threading.Thread | None = None
 
     @classmethod
     def from_env(cls, device: torch.device, rank: int) -> "K2Timeline | None":

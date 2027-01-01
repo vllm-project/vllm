@@ -22,6 +22,7 @@ to replace.
 up the draft monokernels (``draft.runtime``)."""
 
 import functools
+import os
 
 import torch
 
@@ -37,9 +38,14 @@ logger = init_logger(__name__)
 
 
 def install() -> None:
+    from vllm.models.kimi_k3.amd.specialized_decode.levers.dflash_pad import (
+        wrap_prepare,
+    )
+    from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash
     from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
     from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
+    wrap(dflash, "prepare_dflash_inputs", wrap_prepare)
     wrap(DSparkSpeculator, "_sample_sequential", _wrap_sample_sequential)
     wrap(DFlashSpeculator, "set_attn", _wrap_set_attn)
     wrap(DSparkSpeculator, "load_model", _wrap_load_model)
@@ -62,6 +68,93 @@ def fused_markov_ok(spec, num_reqs: int) -> bool:
     return True
 
 
+def _local_markov(spec, num_reqs: int, sample_hidden: torch.Tensor) -> bool:
+    """Skip the draft lm_head gather only for the matching unpadded TP8 shard."""
+    if os.getenv("K31_LOCAL_MARKOV", "0") != "1":
+        return False
+    from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkForCausalLM
+    from vllm.models.kimi_k3.amd.ops import markov_sample
+    from vllm.models.kimi_k3.amd.specialized_decode.levers import tpgather
+
+    model = spec.model
+    if (
+        type(model) is not Qwen3DSparkForCausalLM
+        or num_reqs != 1
+        or spec.num_speculative_steps != 7
+        or spec.use_confidence_head
+        or "compute_draft_logits" in vars(model)
+    ):
+        return False
+    lm, lp = model.lm_head, model.logits_processor
+    vocab = lp.org_vocab_size
+    if (
+        vocab != 163840
+        or lm.num_embeddings_padded != vocab
+        or lm.tp_size != 8
+        or lp.logits_as_input
+        or not lp.use_all_gather
+    ):
+        return False
+    tp = tpgather.markov_tp(num_reqs, vocab)
+    if tp is None or tp[1] != lm.tp_size:
+        return False
+    nv = vocab // tp[1]
+    assert lm.tp_rank == tp[0]
+    assert lm.shard_indices.org_vocab_start_index == tp[0] * nv
+    assert lm.shard_indices.org_vocab_end_index == (tp[0] + 1) * nv
+    # Qwen3DSparkForCausalLM.compute_draft_logits is exactly this call
+    # with skip_gather=False. Only admitted captured graphs change the projection.
+    mono = getattr(spec, "_draft_mono", None)
+    packed = getattr(mono, "nf12_head", None)
+    if packed is not None and torch.cuda.is_current_stream_capturing():
+        base = packed.project_draft(lm, sample_hidden)
+        logger.info_once("K31_DRAFT_NF12 captured the local BF16 vocabulary")
+    else:
+        base = lp(lm, sample_hidden, skip_gather=True)
+    assert base.shape == (spec.num_speculative_steps, nv)
+    # Eager execution can include per-rank JIT compilation delays.
+    # Keep the ordinary gather there. Captured steps replay in stream order.
+    exchange = getattr(getattr(spec, "_draft_mono", None), "key_exchange", None)
+    if exchange is not None and not torch.cuda.is_current_stream_capturing():
+        exchange = None
+    if not markov_sample.run(
+        spec,
+        num_reqs,
+        base.unsqueeze(0),
+        tp,
+        local_base=True,
+        pack_last=os.getenv("K31_PACK_LAST", "0") == "1",
+        exchange=exchange,
+    ):
+        return False
+    logger.info_once("DSpark TP8 Markov reads local base logits, %d columns", nv)
+    return True
+
+
+def _identity_predictions(spec, num_reqs: int, hidden: torch.Tensor) -> bool:
+    """DSpark anchor layout predicts at each of seven consecutive rows.
+
+    prepare_dflash_inputs writes both query_idx and sample_idx as
+    req_idx * 7 + query_off. A full one-request replay has no padded rows.
+    Eager profiling and capture warmup keep the supplied sample indices.
+    """
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
+    return (
+        type(spec) is DSparkSpeculator
+        and num_reqs == spec.max_num_reqs == 1
+        and spec.num_speculative_steps == spec.num_query_per_req == 7
+        and spec.sample_from_anchor
+        and spec.dp_size == 1
+        and spec.pcp_manager is None
+        and hidden.shape == (7, 7168)
+        and hidden.is_contiguous()
+        and hidden.dtype == torch.bfloat16
+        and hidden.is_cuda
+        and torch.cuda.is_current_stream_capturing()
+    )
+
+
 def sample_sequential(spec, num_reqs: int, head_hidden: torch.Tensor) -> None:
     """``DSparkSpeculator._sample_sequential`` when ``fused_markov_ok``: the
     base logits, then the fused launches (or, if they decline the base logits,
@@ -74,7 +167,17 @@ def sample_sequential(spec, num_reqs: int, head_hidden: torch.Tensor) -> None:
         return
     n_spec = spec.num_speculative_steps
     num_sample = num_reqs * n_spec
-    sample_hidden = head_hidden[spec.sample_indices[:num_sample]]
+    if (
+        os.getenv("K31_DRAFT_VIEW", "0") == "1"
+        and mono is not None
+        and _identity_predictions(spec, num_reqs, head_hidden)
+    ):
+        sample_hidden = head_hidden
+        logger.info_once("DSpark C1 uses an ordered view for the vocabulary head")
+    else:
+        sample_hidden = head_hidden[spec.sample_indices[:num_sample]]
+    if _local_markov(spec, num_reqs, sample_hidden):
+        return
     base_logits = spec.model.compute_draft_logits(sample_hidden)
     base_logits = base_logits.view(num_reqs, n_spec, base_logits.shape[-1])
     from vllm.models.kimi_k3.amd.specialized_decode.levers import tpgather
@@ -109,9 +212,7 @@ def sample_sequential(spec, num_reqs: int, head_hidden: torch.Tensor) -> None:
         else:
             embed = torch.stack(embeds, dim=1)
         confidence = spec.model.compute_confidence(sample_hidden, embed.flatten(0, 1))
-        spec.draft_token_confidence_probs[:num_reqs] = confidence.view(
-            num_reqs, n_spec
-        )
+        spec.draft_token_confidence_probs[:num_reqs] = confidence.view(num_reqs, n_spec)
 
 
 def _wrap_sample_sequential(stock):
@@ -148,6 +249,12 @@ def _wrap_load_model(stock):
         stock(self, target_model)
         if on:
             runtime.setup(self)
+            mono = getattr(self, "_draft_mono", None)
+            if getattr(mono, "key_exchange", None) is not None:
+                # The compact exchange was admitted collectively on this TP.
+                from vllm.models.kimi_k3.amd.specialized_decode.levers import vocab_head
+
+                vocab_head.setup(self, target_model)
 
     return load_model
 

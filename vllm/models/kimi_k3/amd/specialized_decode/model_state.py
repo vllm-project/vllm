@@ -6,6 +6,7 @@ selects it, and two of its levers (``levers``): the target step skips the
 draft-only attention groups (``VLLM_K31_BEAT_DRAFTMETA``) and gathers
 num_accepted_tokens in one launch (``VLLM_K31_BEAT_EAGERPREP``)."""
 
+import os
 from typing import Any
 
 import numpy as np
@@ -44,10 +45,12 @@ class KimiK3ModelState(MambaHybridModelState):
             model.build_specialized_decode()
         # The DFlash-family drafter's layers (``note_draft_attn_layers``).
         self._draft_layers: set[str] = set()
+        self._sd_metadata_key: tuple | None = None
         # (attention groups, those minus the draft-only ones), last filtered.
         self._target_groups: tuple[list, list] | None = None
 
     def initialize_kv_cache(self, kv_cache_config, block_tables):
+        self._sd_metadata_key = None
         super().initialize_kv_cache(kv_cache_config, block_tables)
         decode = self.language_model.specialized_decode
         if decode is not None:
@@ -57,6 +60,7 @@ class KimiK3ModelState(MambaHybridModelState):
         """From a DFlash-family drafter's ``set_attn`` (``levers.dspark``): the
         drafter's layers. Those drafters rebuild their own attention metadata
         from their own builders and never read the target step's."""
+        self._sd_metadata_key = None
         self._draft_layers = set(draft)
         self._target_groups = None
 
@@ -154,6 +158,32 @@ class KimiK3ModelState(MambaHybridModelState):
             max_seq_len = self.max_model_len
         else:
             max_seq_len = seq_lens_cpu_upper_bound[:num_reqs].max().item()
+
+        if (
+            not for_capture
+            and cudagraph_mode == CUDAGraphMode.FULL
+            and getattr(self, "_sd_metadata_key", None) is not None
+            and os.getenv("K31_C1_METADATA") == "1"
+            and in_target_step()
+            and preparation_on(DRAFTMETA)
+            and self._target_groups is not None
+            and attn_groups is self._target_groups[1]
+            and len(kv_cache_config.kv_cache_groups) == 5
+            and 8 <= max_seq_len <= 1048576
+        ):
+            from vllm.models.kimi_k3.amd.specialized_decode.levers import c1_metadata
+
+            result = c1_metadata.prepare(
+                self,
+                input_batch,
+                block_tables,
+                slot_mappings,
+                attn_groups,
+                max_query_len,
+                max_seq_len,
+            )
+            if result is not None:
+                return result
 
         is_prefilling_np = input_batch.is_prefilling_np
         if input_batch.prefill_runs_as_decode_np is not None:
