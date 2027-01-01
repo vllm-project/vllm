@@ -99,11 +99,7 @@ class StagingSlabPool:
                 self._cursor = (self._cursor + 1) % self._num_slabs
                 cur_stream = torch.cuda.current_stream(device) if use_cuda else None
                 prev_stream = self._streams[slot]
-                if (
-                    use_cuda
-                    and prev_stream is not None
-                    and prev_stream != cur_stream
-                ):
+                if use_cuda and prev_stream is not None and prev_stream != cur_stream:
                     prev_stream.synchronize()
                 else:
                     ev = self._events[slot]
