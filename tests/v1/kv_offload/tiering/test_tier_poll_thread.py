@@ -321,16 +321,44 @@ class _LookingUpTier(_FakeTier):
         self.on_serve = self._look_up
 
     def _look_up(self, parent: ParentManager) -> None:
+        ctx = ReqContext(req_id="peer")
+        parent.on_new_request(ctx)
         self.in_serve = True
         try:
-            parent.lookup([OffloadKey(b"\x01" * 8)], ReqContext(req_id="peer"))[0]
+            parent.lookup([OffloadKey(b"\x01" * 8)], ctx)
         finally:
             self.in_serve = False
+            parent.on_request_finished(ctx)
 
     def get_finished_jobs(self) -> Iterable[JobResult]:
         if self.in_serve:
             self.nested_polls += 1
         return super().get_finished_jobs()
+
+
+@pytest.mark.parametrize(
+    "manager_and_tier",
+    [{"tier_cls": _LookingUpTier, "tier_poll_interval_s": 0}],
+    indirect=True,
+)
+def test_only_step_serves_count_as_blocking_lookups(manager_and_tier):
+    manager, _ = manager_and_tier
+    with manager.lock:
+        manager.poll_tiers()
+        stats = manager.get_stats()
+        assert stats is not None
+        values = stats.data["data"]
+        assert sum(values[TieringOffloadingMetrics.CHUNK_QUERIES].values()) == 1
+        assert TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED not in values
+        assert TieringOffloadingMetrics.LOOKUP_SYNC_TIME not in values
+
+        manager.on_schedule_end(_EMPTY_SCHEDULE_END)
+        stats = manager.get_stats()
+        assert stats is not None
+        values = stats.data["data"]
+        assert sum(values[TieringOffloadingMetrics.CHUNK_QUERIES].values()) == 1
+        assert sum(values[TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED].values()) == 1
+        assert TieringOffloadingMetrics.LOOKUP_SYNC_TIME in values
 
 
 def test_parent_lookup_while_serving_keeps_the_round_contained(manager_lock):
