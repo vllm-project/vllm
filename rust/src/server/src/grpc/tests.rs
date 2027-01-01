@@ -300,6 +300,14 @@ struct FakeMultimodalBackend {
     model_info: vllm_chat::multimodal::MultimodalModelInfo,
 }
 
+impl Default for FakeMultimodalBackend {
+    fn default() -> Self {
+        Self {
+            model_info: qwen_multimodal_model_info(Default::default()),
+        }
+    }
+}
+
 impl TextBackend for FakeMultimodalBackend {
     fn tokenizer(&self) -> DynTokenizer {
         Arc::new(TestTokenizer::new().with_regular_token("<|image_pad|>", QWEN_IMAGE_TOKEN_ID))
@@ -3798,7 +3806,9 @@ async fn control_profile_session_forwards_options() {
             default_ready_response(),
             Arc::new(FakeTextBackend::default()),
             None,
-            |state| state.with_profiler(Some("torch".to_string())),
+            |state| {
+                state.with_test_engine_core(|config| config.profiler = Some("torch".to_string()))
+            },
             |dealer, push| {
                 boxed_test_future(async move {
                     let start = reply_utility(dealer, push, "profile", Value::Nil).await;

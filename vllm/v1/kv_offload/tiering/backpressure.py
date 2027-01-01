@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+import sys
 import time
 from abc import ABC, abstractmethod
 
@@ -286,8 +287,48 @@ class EMABackpressureDetector(BackpressureDetector):
         policy: BackpressurePolicy | None = None,
     ):
         super().__init__(policy=policy)
+        # bool is an int subclass, so it is rejected explicitly.
+        for name, value in (
+            ("high_water_s", high_water_s),
+            ("low_water_s", low_water_s),
+            ("alpha", alpha),
+            ("decay_half_life_s", decay_half_life_s),
+            ("cooldown_s", cooldown_s),
+        ):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"{name} must be a number, got {value!r}")
+            try:
+                float(value)
+            except OverflowError as e:
+                raise ValueError(f"{name} must fit in a float, got {value!r}") from e
+        if type(warmup_completions) is not int:
+            raise ValueError(
+                f"warmup_completions must be an integer, got {warmup_completions!r}"
+            )
+        if warmup_completions < 0:
+            raise ValueError(
+                f"warmup_completions must be >= 0, got {warmup_completions}"
+            )
+        if failure_threshold is not None and type(failure_threshold) is not int:
+            raise ValueError(
+                f"failure_threshold must be an integer, got {failure_threshold!r}"
+            )
         if not (0 < alpha <= 1):
             raise ValueError(f"alpha must be in (0, 1], got {alpha}")
+        # The comparisons below also reject NaN.
+        for name, value in (
+            ("high_water_s", high_water_s),
+            ("low_water_s", low_water_s),
+        ):
+            if not 0 < value < float("inf"):
+                raise ValueError(f"{name} must be > 0 and finite, got {value}")
+        if not decay_half_life_s > 0:
+            raise ValueError(
+                "decay_half_life_s must be > 0 (use inf to disable decay), "
+                f"got {decay_half_life_s}"
+            )
+        if not 0 <= cooldown_s < float("inf"):
+            raise ValueError(f"cooldown_s must be >= 0 and finite, got {cooldown_s}")
         if low_water_s > high_water_s:
             raise ValueError(
                 f"low_water_s ({low_water_s}) must be <= high_water_s ({high_water_s})"
@@ -335,7 +376,7 @@ class EMABackpressureDetector(BackpressureDetector):
         """
         now = time.monotonic()
         dt = now - self._last_update
-        if dt <= 0 or self._decay_half_life_s <= 0:
+        if dt <= 0:
             return
         self._ema *= 0.5 ** (dt / self._decay_half_life_s)
         self._last_update = now
@@ -379,7 +420,9 @@ class EMABackpressureDetector(BackpressureDetector):
         self._healthy_streak = 0
         if self._consecutive_failures < self._failure_threshold:
             return
-        self._ema = max(self._ema, self._high * self._FAILURE_EMA_FACTOR)
+        self._ema = max(
+            self._ema, min(self._high * self._FAILURE_EMA_FACTOR, sys.float_info.max)
+        )
         self._last_update = time.monotonic()
         self._under_pressure = True
         self._failure_tripped = True

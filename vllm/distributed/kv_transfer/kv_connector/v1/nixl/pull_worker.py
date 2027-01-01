@@ -518,7 +518,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     notif_id=notif_id,
                 )
                 return True
-            handle = self.nixl_wrapper.make_prepped_xfer(
+            handle = self._make_prepped_xfer(
                 "READ",
                 local_descs.handle,
                 local_block_descs_ids,
@@ -586,7 +586,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             for mask, local_handle in reads:
                 if mask.any():
                     handles.append(
-                        self.nixl_wrapper.make_prepped_xfer(
+                        self._make_prepped_xfer(
                             "READ",
                             local_handle,
                             desc_pos[local_ids[mask]],
