@@ -338,6 +338,61 @@ def test_startup_failure_cleanup(monkeypatch, error_type, secondary_g2_slots):
         region.close()
 
 
+@pytest.mark.parametrize("close_fails", [False, True], ids=["close_ok", "close_fails"])
+def test_shutdown_after_drain_failure(monkeypatch, close_fails: bool):
+    """Close is always attempted; a failed close keeps registered buffers alive."""
+    retained: list[object] = []
+    monkeypatch.setattr(kvcr_manager, "_RETAINED_NATIVE_BUFFERS", retained)
+    mapping = mmap.mmap(-1, mmap.PAGESIZE)
+    primary_kv_view = memoryview(mapping)
+    local_mapping = mmap.mmap(-1, mmap.PAGESIZE)
+    monkeypatch.setattr(
+        kvcr_manager, "mmap", SimpleNamespace(mmap=lambda *_: local_mapping)
+    )
+
+    kvcr = RecordingKVCR()
+    tier = _make_tier(
+        monkeypatch,
+        kvcr,
+        primary_kv_view=primary_kv_view,
+        secondary_g2_slots=1,
+    )
+    tier.submit_load(_job(12, ReqContext(req_id="req"), OffloadKey(b"k0"), 2))
+    close_calls: list[bool] = []
+
+    def poll_raises():
+        raise RuntimeError("progress thread died")
+
+    def close():
+        close_calls.append(True)
+        if close_fails:
+            raise RuntimeError("close failed")
+
+    monkeypatch.setattr(kvcr, "poll_completed", poll_raises)
+    monkeypatch.setattr(kvcr, "close", close)
+    try:
+        with pytest.raises(RuntimeError, match="progress thread died"):
+            tier.shutdown()
+
+        assert close_calls == [True]
+        if close_fails:
+            primary_kv_view.release()
+            assert retained
+            assert not local_mapping.closed
+            for region in (mapping, local_mapping):
+                with pytest.raises(BufferError):
+                    region.close()
+        else:
+            assert not retained
+            assert local_mapping.closed
+    finally:
+        primary_kv_view.release()
+        retained.clear()
+        for region in (mapping, local_mapping):
+            if not region.closed:
+                region.close()
+
+
 def test_kvcr_tier_configures_service_for_local_dp_rank(monkeypatch):
     """Keep the control endpoint and guard pool aligned to the local DP rank."""
     kvcr = RecordingKVCR()

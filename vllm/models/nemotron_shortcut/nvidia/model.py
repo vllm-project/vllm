@@ -28,7 +28,6 @@ from vllm.config.parallel import ParallelConfig
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
 from vllm.distributed.utils import divide
 from vllm.logger import init_logger
-from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
@@ -65,7 +64,12 @@ from vllm.sequence import IntermediateTensors
 
 from . import resid_fast as _resid_fast
 from . import resid_quant as _resid_quant
-from .gdp import NemotronShortcutGDPMixer, gdp_state_dtype, gdp_state_shape
+from .gdp import (
+    NemotronShortcutGDPMixer,
+    ShortcutAttention,
+    gdp_state_dtype,
+    gdp_state_shape,
+)
 from .mlp import NemotronShortcutMLP
 from .moe import NemotronShortcutMoE
 from .sdsa import (
@@ -123,7 +127,7 @@ class NemotronShortcutAttention(nn.Module):
             prefix=f"{prefix}.o_proj",
         )
         # NoPE: position information only enters the model through the GDP mixers.
-        self.attn = Attention(
+        self.attn = ShortcutAttention(
             self.num_heads,
             self.head_dim,
             self.scaling,
@@ -570,11 +574,18 @@ class ShortcutMoEAttentionLayer(ShortcutMoELayer):
         self.self_attn = NemotronShortcutAttentionLayer.attention(
             config, cache_config, quant_config, f"{prefix}.self_attn", sdsa_buffers
         )
+        nvfp4_kv = isinstance(
+            self.self_attn, NemotronShortcutSparseAttention
+        ) and getattr(self.self_attn.attn.core.impl, "nvfp4_native", False)
         # Converted SDSA can fault in KV compaction when experts run beside it.
         self.moe.runner.early_experts = (
-            _supports_expert_overlap(parallel_config)
-            and isinstance(self.self_attn, NemotronShortcutSparseAttention)
-            and getattr(self.self_attn.attn.core.impl, "nvfp4_native", False)
+            _supports_expert_overlap(parallel_config) and nvfp4_kv
+        )
+        # DCP decode compacts the NVFP4 KV.
+        self.moe.runner.joins_in_full_graph = (
+            nvfp4_kv
+            and parallel_config is not None
+            and parallel_config.decode_context_parallel_size > 1
         )
 
     def mixer_projections(
