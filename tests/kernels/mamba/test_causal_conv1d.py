@@ -489,3 +489,24 @@ def _create_ragged_varlen_ref_outs(
             max_query_len=max_query_len,
         )
         yield out_ref
+
+
+@pytest.mark.skipif(current_platform.is_cpu(), reason="requires CUDA")
+@pytest.mark.parametrize("cu_seqlen", [1, 16])
+def test_causal_conv1d_fn_compact_channel_last_output(cu_seqlen: int):
+    device = DEVICE
+    dim, width = 64, 4
+    wide = torch.randn(cu_seqlen, dim * 2, device=device, dtype=torch.bfloat16)
+    x = wide[:, :dim].transpose(0, 1)  # non-compact channel-last: stride=(1, 2*dim)
+    weight = torch.randn(dim, width, device=device, dtype=torch.bfloat16)
+    conv_states = torch.zeros(
+        2, width - 1, dim, device=device, dtype=torch.bfloat16
+    ).transpose(1, 2)
+    q_start = torch.tensor([0, cu_seqlen], device=device, dtype=torch.int32)
+    cache_idx = torch.tensor([0], device=device, dtype=torch.int32)
+    has_init = torch.tensor([False], device=device, dtype=torch.bool)
+    out = causal_conv1d_fn(
+        x, weight, None, conv_states, q_start, cache_idx, has_init, activation="silu"
+    )
+    assert out.shape == (dim, cu_seqlen)
+    assert out.stride() == (1, dim)
