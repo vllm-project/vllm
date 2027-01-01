@@ -26,7 +26,7 @@ from vllm.entrypoints.serve.engine.protocol import ErrorResponse, UsageInfo
 from vllm.entrypoints.serve.engine.types import SpeechToTextRequest
 from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
-from vllm.exceptions import VLLMValidationError
+from vllm.exceptions import RetryableRequestError, VLLMValidationError
 from vllm.inputs import EncoderDecoderInput, EngineInput
 from vllm.logger import init_logger
 from vllm.logprobs import FlatLogprobs, Logprob
@@ -268,7 +268,12 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             )
             raise
 
-        token_ids = list(final_output.outputs[0].token_ids)
+        output = final_output.outputs[0]
+        self._raise_if_error(output.finish_reason, request_id)
+        if output.finish_reason == "abort":
+            raise RetryableRequestError("Language detection aborted; please retry")
+
+        token_ids = list(output.token_ids)
         lang = self.model_cls.parse_language_detection_output(
             token_ids,
             self.tokenizer,
