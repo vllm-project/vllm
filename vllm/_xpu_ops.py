@@ -17,8 +17,17 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
 
+
 _DEEPKLOX_AVAILABLE = mayiuse_deepklox()
 if _DEEPKLOX_AVAILABLE:
+    from deepklox import (
+        causal_conv1d_prepare_weight as _deepklox_prepare_conv_weight,
+    )
+    from deepklox import causal_conv1d_update as _deepklox_causal_conv1d_update
+    from deepklox import causal_conv1d_varlen as _deepklox_causal_conv1d_varlen
+    from deepklox import (
+        causal_conv1d_varlen_update as _deepklox_causal_conv1d_varlen_update,
+    )
     from deepklox import flash_mla_sparse_fwd as _deepklox_flash_mla_sparse_fwd
     from deepklox import flash_mla_with_kvcache as _deepklox_flash_mla_with_kvcache
     from deepklox import fp8_fp4_mqa_logits as _deepklox_fp8_fp4_mqa_logits
@@ -29,6 +38,8 @@ if _DEEPKLOX_AVAILABLE:
         fp8_fp4_paged_sparse_mqa_logits as _deepklox_paged_sparse_mqa_logits,
     )
     from deepklox import fp8_fp4_sparse_mqa_logits as _deepklox_sparse_mqa_logits
+    from deepklox import fp8_mqa_logits as _fp8_mqa_logits
+    from deepklox import fp8_paged_mqa_logits as _fp8_paged_mqa_logits
     from deepklox import (
         fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert as _deepklox_qnorm_rope_kv_insert,  # noqa: E501
     )
@@ -39,6 +50,18 @@ if _DEEPKLOX_AVAILABLE:
         get_sparse_mqa_logits_metadata as _deepklox_sparse_mqa_meta,
     )
     from deepklox import hc_head_fused as _hc_head_fused
+    from deepklox import kda_decode as _deepklox_kda_decode
+    from deepklox import kda_mtp as _deepklox_kda_mtp
+    from deepklox import kda_prefill as _deepklox_kda_prefill
+    from deepklox import (
+        kpool_compress_prefill_and_write_cache as _kpool_compress_prefill,
+    )
+    from deepklox import (
+        kpool_decode_update_and_write_cache as _kpool_decode_update,
+    )
+    from deepklox import kpool_expand_pools_and_append_tail as _kpool_expand_pools
+    from deepklox import kpool_fwht_quant_fp8 as _kpool_fwht_quant_fp8
+    from deepklox import kpool_seed_tail_cache as _kpool_seed_tail_cache
     from deepklox import mhc_fused_post_pre as _mhc_fused_post_pre
     from deepklox import (
         mhc_fused_post_pre_delayed as _mhc_fused_post_pre_delayed,
@@ -46,13 +69,20 @@ if _DEEPKLOX_AVAILABLE:
     from deepklox import mhc_post as _mhc_post
     from deepklox import mhc_pre as _mhc_pre
     from deepklox import mhc_pre_delayed as _mhc_pre_delayed
+    from deepklox import mhc_prepare_fn as _mhc_prepare_fn
 else:
+    _fp8_mqa_logits = torch.ops._xpu_C.fp8_mqa_logits
+    _fp8_paged_mqa_logits = torch.ops._xpu_C.fp8_paged_mqa_logits
     _hc_head_fused = torch.ops._xpu_C.hc_head_fused
     _mhc_fused_post_pre = torch.ops._xpu_C.mhc_fused_post_pre
     _mhc_post = torch.ops._xpu_C.mhc_post
     _mhc_pre = torch.ops._xpu_C.mhc_pre
     _mhc_pre_delayed = None  # type: ignore[assignment]
     _mhc_fused_post_pre_delayed = None  # type: ignore[assignment]
+    _mhc_prepare_fn = None  # type: ignore[assignment]
+    _deepklox_prepare_conv_weight = None  # type: ignore[assignment]
+    _deepklox_causal_conv1d_update = None  # type: ignore[assignment]
+    _deepklox_causal_conv1d_varlen_update = None  # type: ignore[assignment]
     _deepklox_flash_mla_sparse_fwd = None  # type: ignore[assignment]
     _deepklox_flash_mla_with_kvcache = None  # type: ignore[assignment]
     _deepklox_fp8_fp4_mqa_logits = None  # type: ignore[assignment]
@@ -62,6 +92,15 @@ else:
     _deepklox_sparse_mqa_logits = None  # type: ignore[assignment]
     _deepklox_paged_sparse_mqa_meta = None  # type: ignore[assignment]
     _deepklox_sparse_mqa_meta = None  # type: ignore[assignment]
+    _deepklox_kda_decode = None  # type: ignore[assignment]
+    _deepklox_kda_mtp = None  # type: ignore[assignment]
+    _deepklox_causal_conv1d_varlen = None  # type: ignore[assignment]
+    _deepklox_kda_prefill = None  # type: ignore[assignment]
+    _kpool_compress_prefill = None  # type: ignore[assignment]
+    _kpool_decode_update = None  # type: ignore[assignment]
+    _kpool_expand_pools = None  # type: ignore[assignment]
+    _kpool_fwht_quant_fp8 = None  # type: ignore[assignment]
+    _kpool_seed_tail_cache = None  # type: ignore[assignment]
 
 # Only DeepKLOX's MHC kernels accept norm_weight/norm_eps; the
 # vllm-xpu-kernels fallback does not.
@@ -446,7 +485,7 @@ def _xpu_fp8_mqa_logits_impl(
     cu_seqlen_ks: torch.Tensor,
     cu_seqlen_ke: torch.Tensor,
 ) -> torch.Tensor:
-    return torch.ops._xpu_C.fp8_mqa_logits(
+    return _fp8_mqa_logits(
         q,
         k_quant,
         k_scale,
@@ -480,7 +519,7 @@ def _xpu_fp8_paged_mqa_logits_impl(
     schedule_metadata: torch.Tensor,
     max_model_len: int,
 ) -> torch.Tensor:
-    return torch.ops._xpu_C.fp8_paged_mqa_logits(
+    return _fp8_paged_mqa_logits(
         q,
         kv_cache,
         weights,
@@ -1299,6 +1338,185 @@ class xpu_ops:
                 rope_head_dim=rope_head_dim,
                 out=output,
             )
+
+    @staticmethod
+    def mhc_prepare_fn(fn: torch.Tensor) -> torch.Tensor | None:
+        """Precompute the BF16 hi/lo split of the fp32 mHC `fn` weight."""
+        if _mhc_prepare_fn is None:
+            return None
+        return _mhc_prepare_fn(fn)
+
+    @staticmethod
+    def kda_decode(*args, **kwargs):
+        assert _deepklox_kda_decode is not None
+        return _deepklox_kda_decode(*args, **kwargs)
+
+    @staticmethod
+    def kda_mtp(*args, **kwargs):
+        assert _deepklox_kda_mtp is not None
+        return _deepklox_kda_mtp(*args, **kwargs)
+
+    @staticmethod
+    def kda_prefill_with_conv(
+        qkv,
+        g,
+        beta,
+        cu_seqlens,
+        A_log,
+        dt_bias,
+        conv_weight_tap_major,
+        conv_state,
+        has_initial_state,
+        recurrent_state,
+        state_indices,
+        *,
+        lower_bound=None,
+        v_conv_weight_tap_major=None,
+        out=None,
+        **kwargs,
+    ):
+        assert _deepklox_causal_conv1d_varlen is not None
+        assert _deepklox_kda_prefill is not None
+        num_heads, head_dim = dt_bias.shape
+        proj_size = num_heads * head_dim
+        q_conv, k_conv, v_conv = _deepklox_causal_conv1d_varlen(
+            qkv.split(proj_size, dim=-1),
+            conv_weight_tap_major,
+            cu_seqlens,
+            conv_states=conv_state,
+            cache_indices=state_indices,
+            has_initial_state=has_initial_state,
+            activation="silu",
+        )
+        q = q_conv.contiguous().view(-1, num_heads, head_dim)
+        k = k_conv.contiguous().view(-1, num_heads, head_dim)
+        v = v_conv.contiguous().view(-1, num_heads, head_dim)
+        out_buf = out if (out is not None and out.is_contiguous()) else None
+        ns_out, _ = _deepklox_kda_prefill(
+            q,
+            k,
+            v,
+            g.contiguous(),
+            beta.contiguous(),
+            cu_seqlens.contiguous(),
+            A_log.contiguous(),
+            dt_bias.contiguous(),
+            lower_bound=lower_bound,
+            initial_state=recurrent_state,
+            state_indices=state_indices.contiguous(),
+            use_qk_l2norm=True,
+            out=out_buf,
+        )
+        if out is not None and out_buf is None:
+            out.copy_(ns_out)
+            return out
+        return ns_out
+
+    @staticmethod
+    def causal_conv1d_prepare_weight(*args, **kwargs):
+        assert _deepklox_prepare_conv_weight is not None
+        return _deepklox_prepare_conv_weight(*args, **kwargs)
+
+    @staticmethod
+    def causal_conv1d_update(*args, **kwargs):
+        assert _deepklox_causal_conv1d_update is not None
+        return _deepklox_causal_conv1d_update(*args, **kwargs)
+
+    @staticmethod
+    def causal_conv1d_varlen_update(*args, **kwargs):
+        assert _deepklox_causal_conv1d_varlen_update is not None
+        return _deepklox_causal_conv1d_varlen_update(*args, **kwargs)
+
+    @staticmethod
+    def kpool_fwht_quant_fp8(*args, **kwargs):
+        assert _kpool_fwht_quant_fp8 is not None
+        return _kpool_fwht_quant_fp8(*args, **kwargs)
+
+    @staticmethod
+    def kpool_compress_prefill_and_write_cache(*args, **kwargs):
+        assert _kpool_compress_prefill is not None
+        return _kpool_compress_prefill(*args, **kwargs)
+
+    @staticmethod
+    def kpool_seed_tail_cache(*args, **kwargs):
+        assert _kpool_seed_tail_cache is not None
+        return _kpool_seed_tail_cache(*args, **kwargs)
+
+    @staticmethod
+    def kpool_decode_update_and_write_cache(*args, **kwargs):
+        assert _kpool_decode_update is not None
+        return _kpool_decode_update(*args, **kwargs)
+
+    @staticmethod
+    def kpool_expand_pools_and_append_tail(*args, **kwargs):
+        assert _kpool_expand_pools is not None
+        return _kpool_expand_pools(*args, **kwargs)
+
+    @staticmethod
+    def top_k_per_row_prefill(
+        logits: torch.Tensor,
+        row_starts: torch.Tensor,
+        row_ends: torch.Tensor,
+        indices: torch.Tensor,
+        num_rows: int,
+        stride0: int,
+        stride1: int,
+        topk: int,
+    ) -> None:
+        torch.ops._C.top_k_per_row_prefill(
+            logits, row_starts, row_ends, indices, num_rows, stride0, stride1, topk
+        )
+
+    @staticmethod
+    def top_k_per_row_decode(
+        logits: torch.Tensor,
+        next_n: int,
+        seq_lens: torch.Tensor,
+        indices: torch.Tensor,
+        num_rows: int,
+        stride0: int,
+        stride1: int,
+        topk: int,
+    ) -> None:
+        torch.ops._C.top_k_per_row_decode(
+            logits, next_n, seq_lens, indices, num_rows, stride0, stride1, topk
+        )
+
+    @staticmethod
+    def sparse_mla_fp8_kvcache(
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        indices: torch.Tensor,
+        softmax_scale: float,
+        head_dim_v: int,
+        topk_length: torch.Tensor | None = None,
+        attn_sink: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
+        is_prefill: bool = False,
+    ) -> torch.Tensor:
+        """Sparse MLA over packed `fp8_ds_mla` or raw NoPE-only fp8 KV caches."""
+        if not _DEEPKLOX_AVAILABLE:
+            raise NotImplementedError(
+                "fp8 KV cache on XPU sparse MLA requires DeepKLOX; "
+                "no fallback exists for the fp8 layouts."
+            )
+        assert _deepklox_flash_mla_with_kvcache is not None
+        out, _ = _deepklox_flash_mla_with_kvcache(
+            q=q,
+            k_cache=k_cache,
+            block_table=None,
+            cache_seqlens=None,
+            head_dim_v=head_dim_v,
+            out=out,
+            softmax_scale=softmax_scale,
+            causal=False,
+            is_fp8_kvcache=True,
+            indices=indices,
+            attn_sink=attn_sink,
+            topk_length=topk_length,
+            is_prefill=is_prefill,
+        )
+        return out
 
     @staticmethod
     def sparse_mla_prefill(
