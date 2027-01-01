@@ -56,6 +56,12 @@ Omitting the field requests watermarking by default.
 Deployments that require watermarking can enable `enforce` in `--watermark-config`
 to override request-level opt-outs. Enforcement is disabled by default.
 
+Enforcement works per request. The first `context_width` tokens of every request
+use ordinary sampling, so a request that generates `context_width` tokens or
+fewer carries no watermark. Text that a client joins from several such requests
+is not detectable as watermarked. Deployments that need detectable output should
+also limit or monitor very short requests that extend the same prompt.
+
 `context_width` controls how many prior tokens seed each watermark decision
 and defaults to 4. Larger values make the watermark less robust to
 edits because an insertion, deletion, or substitution changes more subsequent
@@ -97,8 +103,8 @@ the status.
 The status is per request, not per token. A `watermarked` request can contain
 tokens without the watermark: accepted draft tokens with
 `allow_target_only_watermarking`, tokens whose context repeats
-(`deduplicate_contexts`), the first `context_width` generated tokens with
-`deduplicate_contexts: "all"`, and tokens that a grammar forces.
+(`deduplicate_contexts`), the first `context_width` generated tokens, and tokens
+that a grammar forces.
 
 ## Architecture
 
@@ -339,3 +345,5 @@ watermarked output or to modify watermarked text so it is no longer detected.
 - Models that replace the vLLM sampler with a custom sampler cannot use
   configured watermarking.
 - Global custom logits processors are not supported.
+- The watermark does not cover text joined from many short requests, with or
+  without `enforce`.
