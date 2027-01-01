@@ -522,6 +522,10 @@ class AiterW4A16ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
         if not supported:
             return supported, reason
 
+        # This kernel routes over the routed experts only.
+        if moe_config.num_fused_shared_experts > 0:
+            return False, "kernel does not support fused shared experts"
+
         from vllm.platforms.rocm import on_gfx1250
 
         parallel_config = moe_config.moe_parallel_config

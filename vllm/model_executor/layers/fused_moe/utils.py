@@ -65,6 +65,28 @@ def _normalize_skip_reason(reason: str) -> str:
     return _LAYER_MODULE_PATH_RE.sub("<shared_expert>", reason)
 
 
+def _routed_experts_need_monolithic_aiter(
+    quant_config: "QuantizationConfig | None", expert_prefix: str
+) -> bool:
+    """Whether AITER's only native kernel for these routed experts does its own
+    routing: MXFP4 weights with BF16 activations on gfx942."""
+    from vllm.platforms.rocm import on_gfx942
+
+    if quant_config is None or not on_gfx942():
+        return False
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.layers.quantization.utils.config_utils import (
+        _get_effective_quant_keys,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Static
+
+    try:
+        keys = _get_effective_quant_keys(quant_config, expert_prefix, RoutedExperts)
+    except NotImplementedError:
+        return False
+    return keys == (kMxfp4Static, None)
+
+
 def resolve_layer_fused_shared_expert(
     quant_config: "QuantizationConfig | None",
     prefix: str,
@@ -114,6 +136,16 @@ def resolve_layer_fused_shared_expert(
             f"{prefix}.{shared_expert_name}",
             moe_backend=moe_backend,
         )
+        if (
+            fse_compatible
+            and moe_backend is None
+            and _routed_experts_need_monolithic_aiter(quant_config, f"{prefix}.experts")
+        ):
+            fse_compatible = False
+            fse_reason = (
+                "AITER's weight-only MXFP4 experts on this GPU do not support "
+                "fused shared experts"
+            )
         if not fse_compatible:
             skip_reason = fse_reason or "unknown reason"
     else:
