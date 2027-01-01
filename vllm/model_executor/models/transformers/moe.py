@@ -184,7 +184,7 @@ def _fusable_shared_expert(
     It must be a bias-free SiLU GLU as wide as that many routed experts, with the
     projection names the routed experts' checkpoint mapping loads."""
     glu = get_fuser(shared, GLUFuser)
-    if glu is None or glu.down_name is None:
+    if glu is None or glu.down_name is None or glu.softcap_name is not None:
         return False
     names = (glu.gate_name, glu.up_name, glu.down_name)
     if names != ("gate_proj", "up_proj", "down_proj"):

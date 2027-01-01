@@ -13,6 +13,7 @@ from torch import fx, nn
 from transformers.activations import ACT2CLS
 
 from vllm.logger import init_logger
+from vllm.model_executor import hw_agnostic
 from vllm.model_executor.layers.activation import _ACTIVATION_AND_MUL_REGISTRY
 from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
 from vllm.model_executor.models.transformers.fusers.merged_column import (
@@ -47,7 +48,7 @@ for _act_name, _act_cls in ACT2CLS.items():
         _act_cls = _act_cls[0]
     CLS2ACT.setdefault(_act_cls, []).append(_act_name)
 
-ACT_AND_MUL_NAMES = frozenset(_ACTIVATION_AND_MUL_REGISTRY.keys())
+ACT_AND_MUL_NAMES = frozenset(_ACTIVATION_AND_MUL_REGISTRY.keys()) | {"situ"}
 
 
 class ActAndMulQuant(nn.Module):
@@ -63,10 +64,11 @@ class ActAndMulQuant(nn.Module):
 
 @dataclass
 class GLUFuser(MergedColumnParallelFuser):
-    """Fuser for the GLU pattern `act(gate(x)) * up(x)`."""
+    """Fuser for the GLU pattern `act(gate(x)) * up(x)`, or `... * softcap(up(x))`."""
 
     act_name: str
     down_name: str | None
+    softcap_name: str | None = None
     fuses_act_quant: bool = False
     merged_name: ClassVar[str] = "gate_up_proj"
 
@@ -94,10 +96,17 @@ class GLUFuser(MergedColumnParallelFuser):
         )
 
     @classmethod
+    def _is_softcap(cls, node: fx.Node, module: nn.Module) -> bool:
+        """Is node `softcap(up(x))` where `up` is linear."""
+        return cls._is_act_of_gate(node, module) and "softcap" in CLS2ACT.get(
+            type(module.get_submodule(node.target)), []
+        )
+
+    @classmethod
     def _get_glu_nodes(
         cls, graph: fx.Graph, module: nn.Module
-    ) -> tuple[fx.Node, fx.Node, fx.Node, fx.Node] | None:
-        """Search graph for the GLU pattern `act(gate(x)) * up(x)`."""
+    ) -> tuple[fx.Node, fx.Node, fx.Node, fx.Node | None, fx.Node] | None:
+        """Search graph for `act(gate(x)) * up(x)`, or `... * softcap(up(x))`."""
         for mul in graph.nodes:
             if (
                 mul.op == "call_function"
@@ -105,7 +114,10 @@ class GLUFuser(MergedColumnParallelFuser):
                 and len(mul.args) == 2
                 and all(isinstance(arg, fx.Node) for arg in mul.args)
             ):
-                a, b = mul.args
+                softcap = next(
+                    (n for n in mul.args if cls._is_softcap(n, module)), None
+                )
+                a, b = (n.args[0] if n is softcap else n for n in mul.args)
                 if cls._is_act_of_gate(a, module) and is_linear(b, module):
                     act, gate, up = a, a.args[0], b
                 elif cls._is_act_of_gate(b, module) and is_linear(a, module):
@@ -117,7 +129,7 @@ class GLUFuser(MergedColumnParallelFuser):
                     and isinstance(x := gate.args[0], fx.Node)
                     and x is up.args[0]
                 ):
-                    return act, gate, up, mul
+                    return act, gate, up, softcap, mul
         return None
 
     @staticmethod
@@ -132,9 +144,16 @@ class GLUFuser(MergedColumnParallelFuser):
         return None
 
     @classmethod
-    def _get_act_and_mul(cls, act: nn.Module) -> nn.Module:
-        """Get the `...AndMul` equivalent of a Transformers activation module."""
-        if name := cls._get_act_and_mul_name(act):
+    def _get_act_and_mul(
+        cls, act: nn.Module, softcap: nn.Module | None = None
+    ) -> nn.Module:
+        """Get the `...AndMul` equivalent of `act` and, for SiTU, its `softcap`."""
+        name = cls._get_act_and_mul_name(act)
+        if name == "situ":
+            situ_and_mul = hw_agnostic.resolve("activation", "SituAndMul")
+            linear_beta = None if softcap is None else softcap.beta
+            return situ_and_mul(beta=act.beta, linear_beta=linear_beta)
+        if name:
             return get_act_and_mul_fn(name)
         raise ValueError(f"No AndMul equivalent for {type(act)}")
 
@@ -142,7 +161,7 @@ class GLUFuser(MergedColumnParallelFuser):
     def match(cls, graph: fx.Graph, module: nn.Module) -> "GLUFuser | None":
         if (glu_nodes := cls._get_glu_nodes(graph, module)) is None:
             return None
-        act_node, gate_node, up_node, mul_node = glu_nodes
+        act_node, gate_node, up_node, softcap_node, mul_node = glu_nodes
 
         predicate = lambda n: is_linear(n, module) and peel(n.args[0]) is mul_node
         down_node = find_node(graph, predicate)
@@ -151,10 +170,11 @@ class GLUFuser(MergedColumnParallelFuser):
             act_name=act_node.target,
             linear_names=(gate_node.target, up_node.target),
             down_name=down_node.target if down_node is not None else None,
+            softcap_name=softcap_node.target if softcap_node is not None else None,
         )
 
     def update_forward(self, module: nn.Module) -> None:
-        """Replace `act(gate(x)) * up(x)` with `act(gate_up(x))` in source."""
+        """Replace the matched GLU with `act(gate_up(x))` in source."""
         funcdef, fn = recover_forward(type(module))
         act_call = single_self_call(funcdef, self.act_name)
         calls = self._unguarded_calls(funcdef, (self.gate_name, self.up_name))
@@ -163,6 +183,11 @@ class GLUFuser(MergedColumnParallelFuser):
             raise ValueError("activation does not directly wrap the gate")
         if ast.dump(gate_call.args[0]) != ast.dump(up_call.args[0]):
             raise ValueError("gate and up inputs are written differently")
+        if self.softcap_name is not None:
+            softcap_call = single_self_call(funcdef, self.softcap_name)
+            if softcap_call.args[0] is not up_call:
+                raise ValueError("softcap does not directly wrap the up projection")
+            up_call = softcap_call
         muls = [
             node
             for node in ast.walk(funcdef)
@@ -195,7 +220,8 @@ class GLUFuser(MergedColumnParallelFuser):
             logger.debug("%s and %s differ in size; skipping fusion", gate, up)
             return False
         act = module.get_submodule(self.act_name)
-        if self._get_act_and_mul_name(act) is None:
+        name = self._get_act_and_mul_name(act)
+        if name is None or (self.softcap_name is not None and name != "situ"):
             logger.debug("%s has no AndMul equivalent; skipping fusion", act)
             return False
         return True
@@ -209,7 +235,10 @@ class GLUFuser(MergedColumnParallelFuser):
         tp_plan: dict[str, Style] | None = None,
     ) -> None:
         super().update_attrs(module, prefix, vllm_config, tp_plan=tp_plan)
-        act_fn = self._get_act_and_mul(module.get_submodule(self.act_name))
+        act_fn = self._get_act_and_mul(
+            module.get_submodule(self.act_name),
+            module.get_submodule(self.softcap_name) if self.softcap_name else None,
+        )
         if self.fuses_act_quant:
             act_fn = ActAndMulQuant(act_fn)
         setattr(module, self.act_name, act_fn)
