@@ -692,6 +692,12 @@ class MuseSparkMoE(nn.Module):
             },
             moe_config_cls=MuseSparkMoEConfig,
         )
+        if self.aux_stream_routing:
+            # Calls up to this size run the routed experts op on routing
+            # prepared on the aux stream (_prepared_nvfp4_forward).
+            self.experts.moe_config.routed_moe_max_num_tokens = (
+                _PREPARED_NVFP4_MAX_TOKENS
+            )
 
     def finalize_mega_moe_weights(self) -> None:
         if self.use_mega_moe:
