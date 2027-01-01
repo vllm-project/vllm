@@ -15,6 +15,7 @@ import torch
 from torch.distributed import ProcessGroup
 
 import vllm.model_executor.layers.quantization.online.nvfp4 as online_nvfp4
+from tests.config_utils import create_test_model_config
 from tests.quantization.utils import (
     _test_online_quant_peak_mem_impl,
     is_quant_method_supported,
@@ -450,6 +451,33 @@ def test_online_nvfp4_weight_only_shorthand_is_linear_only() -> None:
     assert resolved is not None
     assert resolved[4] is Nvfp4WeightOnlyOnlineLinearMethod
     assert config.resolve_quant_method_cls(_TestRoutedExperts, "moe") is None
+
+
+@pytest.mark.skipif(
+    not linear_kernels.Rdna3FlydslW8A16Fp8LinearKernel.is_supported()[0],
+    reason="Requires the gfx1151 FlyDSL weight-only kernel.",
+)
+@override_parallel_groups(SingleRankGroup())
+def test_online_gfx1151_fp8_weight_only_linear(default_vllm_config) -> None:
+    """The online loader hands a transposed weight to the W8A16 kernel."""
+    default_vllm_config.model_config = create_test_model_config(dtype="bfloat16")
+    config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(
+            linear=QuantSpec(weight=kFp8StaticChannelSym, activation=None)
+        )
+    )
+    n, k = 2816, 2112
+    torch.manual_seed(0)
+    with torch.device("cuda"), set_default_torch_dtype(torch.bfloat16):
+        layer = ReplicatedLinear(k, n, bias=False, quant_config=config, prefix="linear")
+        weight = torch.randn(n, k)
+        layer.weight.weight_loader(layer.weight, weight)
+        x = torch.randn(16, k)
+        output, _ = layer(x)
+    assert layer.weight.nbytes == n * k
+    codes, scales = _quantize_linear(weight, "per_channel", False)
+    reference = (x.float() @ codes.float().t()) * scales.reshape(n)
+    torch.testing.assert_close(output.float(), reference, atol=1e-4, rtol=4e-3)
 
 
 @pytest.mark.skipif(
