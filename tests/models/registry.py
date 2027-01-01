@@ -1737,8 +1737,9 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
     ),
     "LingV3ForCausalLMDSparkMLA": _HfExamplesInfo(
         "inclusionAI/Ling-3.3-flash",
-        # Set speculative_model when the separate MLA draft is published.
+        speculative_model="inclusionAI/Ling-3.3-flash-dspark",
         speculative_method="dspark",
+        num_speculative_tokens=5,
         is_available_online=False,
         use_original_num_layers=True,
     ),
