@@ -78,27 +78,18 @@ inline uint16_t float_to_fp16(float fp32) {
 }
 
 inline float fp16_to_float(uint16_t fp16) {
-  unsigned sign = ((fp16 >> 15) & 1);
-  unsigned exponent = ((fp16 >> 10) & 0x1f);
-  unsigned mantissa = ((fp16 & 0x3ff) << 13);
-  uint32_t temp;
-  if (exponent == 0x1f) { /* NaN or Inf */
-    mantissa = (mantissa ? (sign = 0, 0x7fffff) : 0);
-    exponent = 0xff;
-  } else if (!exponent) { /* Denorm or Zero */
-    if (mantissa) {
-      unsigned int msb;
-      exponent = 0x71;
-      do {
-        msb = (mantissa & 0x400000);
-        mantissa <<= 1; /* normalize */
-        --exponent;
-      } while (!msb);
-      mantissa &= 0x7fffff; /* 1.mantissa is implicit */
-    }
-  } else {
-    exponent += 0x70;
-  }
-  temp = ((sign << 31) | (exponent << 23) | mantissa);
-  return std::bit_cast<float>(temp);
+  uint32_t sign = (static_cast<uint32_t>(fp16) & 0x8000u) << 16;
+  uint32_t abs_h = fp16 & 0x7fffu;
+  uint32_t normal = (abs_h << 13) + 0x38000000u;
+  // Reinterpret (1 + man * 2^-10) * 2^-14 and subtract 2^-14 so subnormals
+  // stay normal in binary32 (exact in all rounding modes and FTZ/DAZ-safe).
+  constexpr uint32_t denorm_magic = 0x38800000u;
+  uint32_t denorm = std::bit_cast<uint32_t>(
+      std::bit_cast<float>(denorm_magic | (abs_h << 13)) -
+      std::bit_cast<float>(denorm_magic));
+  // Clear sign bit produced by 2^-14 - 2^-14 under FE_DOWNWARD.
+  denorm &= 0x7fffffffu;
+  uint32_t finite = (abs_h < 0x0400u) ? denorm : normal;
+  uint32_t res = (abs_h >= 0x7c00u) ? 0x7f800000u : finite;
+  return std::bit_cast<float>((abs_h > 0x7c00u) ? 0x7fffffffu : (sign | res));
 }
