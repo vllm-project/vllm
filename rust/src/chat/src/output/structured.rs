@@ -209,8 +209,9 @@ impl StructuredEventState {
         };
 
         let block = match open_block.kind {
-            AssistantBlockKind::Text => AssistantContentBlock::Text {
+            AssistantBlockKind::Text { phase } => AssistantContentBlock::Text {
                 text: open_block.text,
+                phase,
             },
             AssistantBlockKind::Reasoning => AssistantContentBlock::Reasoning {
                 text: open_block.text,
@@ -339,6 +340,8 @@ pub(crate) async fn structured_chat_event_stream(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use futures::{StreamExt as _, stream};
 
     use super::structured_chat_event_stream;
@@ -381,11 +384,8 @@ mod tests {
             .collect::<crate::Result<Vec<_>>>()
             .unwrap();
 
-        assert!(matches!(events[0], ChatEvent::ToolCallStart { .. }));
-        assert!(matches!(
-            events[1],
-            ChatEvent::ToolCallArgumentsDelta { .. }
-        ));
+        assert_matches!(events[0], ChatEvent::ToolCallStart { .. });
+        assert_matches!(events[1], ChatEvent::ToolCallArgumentsDelta { .. });
         let ChatEvent::ToolCallEnd { call, .. } = &events[2] else {
             panic!("expected tool call end");
         };
@@ -441,16 +441,13 @@ mod tests {
             .collect::<crate::Result<Vec<_>>>()
             .unwrap();
 
-        assert!(matches!(events[0], ChatEvent::ToolCallStart { .. }));
-        assert!(matches!(
-            events[1],
-            ChatEvent::ToolCallArgumentsDelta { .. }
-        ));
+        assert_matches!(events[0], ChatEvent::ToolCallStart { .. });
+        assert_matches!(events[1], ChatEvent::ToolCallArgumentsDelta { .. });
         let ChatEvent::ToolCallEnd { call, .. } = &events[2] else {
             panic!("expected first tool call end");
         };
         assert_eq!(call.name, "first");
-        assert!(matches!(events[3], ChatEvent::ToolCallStart { .. }));
+        assert_matches!(events[3], ChatEvent::ToolCallStart { .. });
         let ChatEvent::Done { message, .. } = &events[6] else {
             panic!("expected done");
         };
@@ -464,7 +461,7 @@ mod tests {
     async fn structured_stream_numbers_tool_calls_independent_of_text_blocks() {
         let events = stream::iter(vec![
             Ok(AssistantEvent::TextDelta {
-                kind: AssistantBlockKind::Text,
+                kind: AssistantBlockKind::Text { phase: None },
                 delta: "before".to_string(),
                 token_count: 0,
                 logprobs: Vec::new(),
@@ -500,23 +497,20 @@ mod tests {
             .collect::<crate::Result<Vec<_>>>()
             .unwrap();
 
-        assert!(matches!(
+        assert_matches!(
             events[0],
             ChatEvent::BlockStart {
                 index: 0,
-                kind: AssistantBlockKind::Text,
+                kind: AssistantBlockKind::Text { .. },
             }
-        ));
-        assert!(matches!(events[2], ChatEvent::BlockEnd { index: 0, .. }));
-        assert!(matches!(
-            events[3],
-            ChatEvent::ToolCallStart { index: 0, .. }
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(events[2], ChatEvent::BlockEnd { index: 0, .. });
+        assert_matches!(events[3], ChatEvent::ToolCallStart { index: 0, .. });
+        assert_matches!(
             events[4],
             ChatEvent::ToolCallArgumentsDelta { index: 0, .. }
-        ));
-        assert!(matches!(events[5], ChatEvent::ToolCallEnd { index: 0, .. }));
+        );
+        assert_matches!(events[5], ChatEvent::ToolCallEnd { index: 0, .. });
     }
 
     #[tokio::test]
@@ -530,7 +524,7 @@ mod tests {
                 delta: r#"{"city":"Paris"}"#.to_string(),
             }),
             Ok(AssistantEvent::TextDelta {
-                kind: AssistantBlockKind::Text,
+                kind: AssistantBlockKind::Text { phase: None },
                 delta: "done".to_string(),
                 token_count: 0,
                 logprobs: Vec::new(),
@@ -559,14 +553,14 @@ mod tests {
             .collect::<crate::Result<Vec<_>>>()
             .unwrap();
 
-        assert!(matches!(events[2], ChatEvent::ToolCallEnd { .. }));
-        assert!(matches!(
+        assert_matches!(events[2], ChatEvent::ToolCallEnd { .. });
+        assert_matches!(
             events[3],
             ChatEvent::BlockStart {
-                kind: AssistantBlockKind::Text,
+                kind: AssistantBlockKind::Text { .. },
                 ..
             }
-        ));
+        );
         let ChatEvent::Done { message, .. } = &events[6] else {
             panic!("expected done");
         };
@@ -588,7 +582,7 @@ mod tests {
             .expect("expected one event")
             .expect_err("expected invariant error");
 
-        assert!(matches!(err, Error::ToolCallStreamInvariant { .. }));
+        assert_matches!(err, Error::ToolCallStreamInvariant { .. });
     }
 
     #[tokio::test]
@@ -632,15 +626,12 @@ mod tests {
             .collect::<crate::Result<Vec<_>>>()
             .unwrap();
 
-        assert!(matches!(
-            events[0],
-            ChatEvent::ToolCallStart { index: 0, .. }
-        ));
-        assert!(matches!(
+        assert_matches!(events[0], ChatEvent::ToolCallStart { index: 0, .. });
+        assert_matches!(
             events[1],
             ChatEvent::ToolCallArgumentsDelta { index: 0, .. }
-        ));
-        assert!(matches!(events[2], ChatEvent::ToolCallEnd { index: 0, .. }));
+        );
+        assert_matches!(events[2], ChatEvent::ToolCallEnd { index: 0, .. });
         let ChatEvent::Done { message, .. } = &events[3] else {
             panic!("expected done");
         };
@@ -690,15 +681,15 @@ mod tests {
             .collect::<crate::Result<Vec<_>>>()
             .unwrap();
 
-        assert!(matches!(events[0], ChatEvent::Start { .. }));
-        assert!(matches!(
+        assert_matches!(events[0], ChatEvent::Start { .. });
+        assert_matches!(
             events[2],
             ChatEvent::BlockDelta {
                 kind: AssistantBlockKind::Reasoning,
                 token_count: 3,
                 ..
             }
-        ));
+        );
         let ChatEvent::Done { usage, .. } = &events[4] else {
             panic!("expected done");
         };

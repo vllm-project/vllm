@@ -16,6 +16,7 @@ import pytest
 import torch
 import torch.nn as nn
 import transformers
+from packaging.version import Version
 from safetensors.torch import load_file, save_file
 from transformers import (
     AutoConfig,
@@ -26,7 +27,9 @@ from transformers import (
     core_model_loading,
 )
 from transformers.conversion_mapping import WeightConverter, WeightRenaming
+from transformers.utils.generic import is_flash_attention_requested
 
+from vllm.assets.image import ImageAsset
 from vllm.config import (
     ModelConfig,
     ParallelConfig,
@@ -57,8 +60,14 @@ from vllm.model_executor.models.transformers.causal import (
     stub_base_model,
     to_output_head,
 )
-from vllm.model_executor.models.transformers.fusers import AttentionFuser
-from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_IMPL
+from vllm.model_executor.models.transformers.fusers import (
+    AttentionFuser,
+    MMEncoderAttentionFuser,
+)
+from vllm.model_executor.models.transformers.fusers.attention import (
+    VLLM_ATTN_IMPL,
+    VLLM_MM_ENCODER_ATTN_IMPL,
+)
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
 from vllm.model_executor.models.utils import (
@@ -75,6 +84,8 @@ from vllm.model_executor.parameter import (
     PerTensorScaleParameter,
     RowvLLMParameter,
 )
+from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.utils import group_and_batch_mm_items
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from ...conftest import HfRunner, VllmRunner
@@ -310,6 +321,40 @@ def test_eagle3_mm(vllm_runner: type[VllmRunner], tmp_path) -> None:
         llm.generate_greedy(["Hello"], max_tokens=8)
 
 
+@pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.27.0"),
+    reason="Granite Docling's processor takes `fine_route` from Transformers 5.27",
+)
+def test_processor_kwarg_reaches_the_image_encoder() -> None:
+    """Granite Docling's `fine_route` processor kwarg gives each tile four times as
+    many image tokens, so Transformers' image encoder has to take it too."""
+    model_id = "ibm-granite/granite-docling-v2-500m"
+    mm_processor = MULTIMODAL_REGISTRY.create_processor(
+        ModelConfig(model=model_id, model_impl="transformers")
+    )
+    result = mm_processor(
+        prompt="<image>",
+        mm_items=mm_processor.info.parse_mm_data(
+            {"image": ImageAsset("stop_sign").pil_image}
+        ),
+        hf_processor_mm_kwargs={"fine_route": True},
+    )
+    _, kwargs = next(group_and_batch_mm_items(result["mm_kwargs"]["image"]))
+
+    with torch.device("meta"):
+        model = AutoModel.from_config(AutoConfig.from_pretrained(model_id))
+    encoder = MultiModalMixin._get_modality_embeddings(
+        SimpleNamespace(model=model), "image"
+    )
+    encoder_kwargs: dict[str, Any] = {}
+    stub = SimpleNamespace(
+        _get_modality_embeddings=lambda modality: encoder,
+        _process_vision_input=lambda *args, **kwargs: encoder_kwargs.update(kwargs),
+    )
+    MultiModalMixin._process_image_input(stub, **kwargs)
+    assert encoder_kwargs.get("fine_route") is True
+
+
 def test_infer_dynamic_arg_dims():
     """Unannotated and tensor arguments are dynamic, unless a non-`None` default
     means they are passed as a plain value (e.g. Gemma 4's `logits_to_keep=0`)."""
@@ -331,6 +376,13 @@ def test_infer_dynamic_arg_dims():
     dynamic = ("pixel_values", "position_ids", "mask")
     assert infer_dynamic_arg_dims(Encoder) == dict.fromkeys(dynamic, 0)
     assert infer_dynamic_arg_dims(Encoder, dim=1) == dict.fromkeys(dynamic, 1)
+
+
+def test_mm_encoder_attn_impl_flash():
+    """Transformers only takes the `cu_seqlens` branch if it thinks flash is used."""
+    assert is_flash_attention_requested(
+        requested_attention_implementation=VLLM_MM_ENCODER_ATTN_IMPL
+    )
 
 
 def test_hybrid_attention(vllm_runner: type[VllmRunner]) -> None:
@@ -864,6 +916,19 @@ def test_missing_encoders_are_skipped():
     assert MarkingStub()._find_encoder_classes(Model()) == {"image": nn.Identity}
 
 
+def test_remote_code_attention_is_left_as_is():
+    """Remote code attention which requires `cu_seqlens` may not follow the in-tree
+    pattern (e.g. have no `config`), so it keeps its own implementation."""
+
+    class RemoteAttention(nn.Module):
+        num_heads, head_dim = 2, 8
+
+        def forward(self, hidden_states, cu_seqlens):
+            return hidden_states
+
+    assert MMEncoderAttentionFuser.match(None, RemoteAttention()) is None
+
+
 NUM_LAYERS = 4
 
 
@@ -1211,6 +1276,8 @@ def test_output_head_calling_base_model_submodule():
 @pytest.mark.parametrize(
     ("model_type", "arch", "overrides"),
     [
+        # A plain head with a bias registered during checkpoint loading
+        ("phi", "PhiForCausalLM", {}),
         # A kept head whose checkpoint names its output embeddings `decoder`
         ("modernbert-decoder", "ModernBertDecoderForCausalLM", {}),
         # The checkpoint only holds `lm_head.bias`, the source of a tie to `decoder`
@@ -1247,6 +1314,11 @@ def test_output_head_loads_checkpoint(model_type, arch, overrides, tmp_path, tp_
     with torch.no_grad():
         logits = vllm_model.compute_logits(hidden_states.to(device))
     torch.testing.assert_close(logits.cpu(), expected)
+    if model_type == "phi":
+        top = vllm_model.get_top_tokens(hidden_states.to(device))
+        torch.testing.assert_close(top.cpu(), expected.argmax(-1))
+    else:
+        assert not hasattr(vllm_model, "get_top_tokens")
 
 
 # The smallest sizes the fused MoE kernels accept
@@ -1384,6 +1456,16 @@ def test_mtp_draft_for_multimodal_model(tmp_path, tp_init):
     with set_current_vllm_config(vllm_config):
         model = model_loader.get_model(vllm_config=vllm_config, model_config=draft)
     assert len(model.model.layers) == num_mtp_layers
+    with torch.no_grad():
+        # The proposer normally shares the target's LM head with the draft.
+        head = model.lm_head.weight
+        head.normal_()
+        hidden_states = torch.randn(
+            2, head.shape[1], dtype=head.dtype, device=head.device
+        )
+        logits = model.compute_logits(hidden_states, spec_step_idx=1)
+        top = model.get_top_tokens(hidden_states, spec_step_idx=1)
+    torch.testing.assert_close(top, logits.argmax(-1))
 
 
 @pytest.mark.parametrize(

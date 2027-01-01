@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::assert_matches;
 use std::path::PathBuf;
 
 use expect_test::{ExpectFile, expect, expect_file};
@@ -212,6 +213,7 @@ fn historical_assistant_reasoning_is_dropped_before_final_user_turn() {
             },
             AssistantContentBlock::Text {
                 text: "Visible answer.".to_string(),
+                phase: None,
             },
         ]),
         ChatMessage::user("What about the next one?"),
@@ -233,6 +235,7 @@ fn historical_assistant_reasoning_is_dropped_before_final_developer_turn() {
             },
             AssistantContentBlock::Text {
                 text: "Visible answer.".to_string(),
+                phase: None,
             },
         ]),
         ChatMessage::developer("Follow the rubric."),
@@ -265,6 +268,23 @@ fn tool_results_after_last_user_resume_thinking() {
         "<｜User｜>Check the weather.<｜Assistant｜><think></think>\n\n<｜DSML｜function_calls>"
     ));
     assert!(rendered.ends_with("</function_results>\n\n<think>"));
+}
+
+#[test]
+fn replayed_tool_arguments_spell_floats_like_python() {
+    let rendered = render_request(&thinking_request(vec![
+        ChatMessage::user("Tune it."),
+        ChatMessage::assistant_blocks(vec![AssistantContentBlock::ToolCall(AssistantToolCall {
+            id: "call-tune".to_string(),
+            name: "tune".to_string(),
+            arguments: r#"{"rate": 1e-05}"#.to_string(),
+        })]),
+        ChatMessage::tool_response("ok", "call-tune"),
+    ]));
+    assert!(
+        rendered.contains("name=\"rate\" string=\"false\">1e-05</｜DSML｜parameter>"),
+        "{rendered}"
+    );
 }
 
 #[test]
@@ -431,6 +451,7 @@ fn continue_final_assistant_in_thinking_mode() {
     };
     let text = || AssistantContentBlock::Text {
         text: "The answer is ".to_string(),
+        phase: None,
     };
 
     expect!["<｜begin▁of▁sentence｜><｜User｜>Explain.<｜Assistant｜><think>Let me consider "]
@@ -481,9 +502,11 @@ fn text_parts_are_joined_with_newlines_like_python() {
             ChatMessage::assistant_blocks(vec![
                 AssistantContentBlock::Text {
                     text: "Answer one.".to_string(),
+                    phase: None,
                 },
                 AssistantContentBlock::Text {
                     text: "Answer two.".to_string(),
+                    phase: None,
                 },
                 AssistantContentBlock::ToolCall(AssistantToolCall {
                     id: "call-1".to_string(),
@@ -538,10 +561,7 @@ fn render_rejects_multimodal_input() {
 
     let error = DeepSeekV32ChatRenderer::default().render(&request).unwrap_err();
 
-    assert!(matches!(
-        error,
-        Error::UnsupportedMultimodalContent("image_url")
-    ));
+    assert_matches!(error, Error::UnsupportedMultimodalContent("image_url"));
 }
 
 /// V3.2 has no form of a tool reference: a tool search result is written as
