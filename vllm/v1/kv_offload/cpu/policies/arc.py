@@ -161,56 +161,20 @@ class ARCCachePolicy(CachePolicy):
     @override
     def insert(
         self,
-        keys: Sequence[OffloadKey],
-        chunks: Sequence[ChunkStatus],
-        positions: Mapping[OffloadKey, int],
+        key: OffloadKey,
+        chunk: ChunkStatus,
+        position: int | None,
         req_context: ReqContext,
     ) -> None:
-        t1 = self.t1
-        ranks = self._ranks
-        b1 = self.b1
-        b2 = self.b2
-        running = self._running
-        req_id = req_context.req_id
-        positions_get = positions.get
-        next_rank = self._next_rank
-        t1_slots_added = 0
-        b1_slots_removed = 0
-        b2_slots_removed = 0
-        state: _RunningRequestKeys | None = None
-        for key, chunk in zip(keys, chunks):
-            t1[key] = chunk
-            t1_slots_added += chunk.num_slots
-            next_rank += 1
-            ranks[key] = next_rank
-            if chunk.ref_cnt == 0:
-                self._push_evictable(key)
-            if b1:
-                b1_slots_removed += b1.pop(key, 0)
-            if b2:
-                b2_slots_removed += b2.pop(key, 0)
-            position = positions_get(key)
-            if position is not None:
-                owners = running.get(key)
-                if owners is None or req_id not in owners:
-                    if state is None:
-                        state = self._get_running_keys(req_context)
-                    entries = state.entries
-                    entry = (position, key)
-                    if entries and entry < entries[-1]:
-                        bisect.insort(entries, entry)
-                    else:
-                        entries.append(entry)
-                    if owners is None:
-                        running[key] = {req_id: position}
-                    else:
-                        owners[req_id] = position
-        self._t1_slots += t1_slots_added
-        if b1_slots_removed:
-            self._b1_slots -= b1_slots_removed
-        if b2_slots_removed:
-            self._b2_slots -= b2_slots_removed
-        self._next_rank = next_rank
+        self.t1[key] = chunk
+        self._t1_slots += chunk.num_slots
+        self._next_rank += 1
+        self._ranks[key] = self._next_rank
+        if chunk.ref_cnt == 0:
+            self._push_evictable(key)
+        self._b1_slots -= self.b1.pop(key, 0)
+        self._b2_slots -= self.b2.pop(key, 0)
+        self._track_running(key, position, req_context)
 
     @override
     def on_request_access(
@@ -339,23 +303,8 @@ class ARCCachePolicy(CachePolicy):
 
     @override
     def mark_evictable(self, keys: Iterable[OffloadKey]) -> None:
-        t1 = self.t1
-        t2 = self.t2
-        evictable = self._evictable
-        ranks = self._ranks
-        indexes = self._indexes
         for key in keys:
-            if key in evictable:
-                self._unindex(key)
-            chunk = t1.get(key)
-            if chunk is not None:
-                in_t2 = False
-            else:
-                in_t2 = True
-                chunk = t2[key]
-            retained = chunk.lease_cnt > 0
-            evictable[key] = (in_t2, retained)
-            indexes[in_t2][retained].add(key, ranks[key])
+            self._push_evictable(key)
 
     @override
     def mark_non_evictable(self, key: OffloadKey) -> None:
