@@ -437,9 +437,21 @@ class DoryForCausalLM(nn.Module):
             elif ".g_proj." in name or name.endswith(
                 (".sqk", ".s_gate", ".suv_gate", ".suv_up")
             ):
-                shape = (param.shape[0] * tp_size, *param.shape[1:])
+                output_dim = getattr(param, "output_dim", None)
+                if output_dim is not None:
+                    shape_list = list(param.shape)
+                    shape_list[output_dim] *= tp_size
+                    shape = tuple(shape_list)
+                else:
+                    shape = tuple(param.shape)
             elif ".o_proj." in name or ".down_proj." in name:
-                shape = (param.shape[0], param.shape[1] * tp_size, *param.shape[2:])
+                input_dim = getattr(param, "input_dim", None)
+                if input_dim is not None:
+                    shape_list = list(param.shape)
+                    shape_list[input_dim] *= tp_size
+                    shape = tuple(shape_list)
+                else:
+                    shape = tuple(param.shape)
             else:
                 shape = tuple(param.shape)
             self._check_weight_shape(name, w, shape)

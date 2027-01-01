@@ -3,8 +3,8 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 """CPU checks of Dory math and loading, with a reference attention backend."""
 
-from concurrent.futures import ThreadPoolExecutor
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -554,7 +554,7 @@ def test_quantized_tp2_weight_loading(monkeypatch, model_factory):
     )
     CompressedTensorsConfig = compressed_tensors.CompressedTensorsConfig
     monkeypatch.setattr(
-        CompressedTensorsConfig, "_check_scheme_supported", lambda *a: None
+        CompressedTensorsConfig, "_check_scheme_supported", lambda *a, **kw: True
     )
     quant = CompressedTensorsConfig.from_config(
         {
@@ -640,3 +640,97 @@ def test_quantized_tp2_weight_loading(monkeypatch, model_factory):
     torch.testing.assert_close(
         model.backbone.layers[1].mixer.down_proj.weight_scale, full_down_scale[:, 2:]
     )
+
+
+@torch.inference_mode()
+def test_per_channel_fp8_tp2_weight_loading(monkeypatch, model_factory):
+    """Per-channel FP8 weight_scale on row-parallel layers stays unsharded at TP>1."""
+    from vllm.model_executor.layers.quantization.compressed_tensors import (
+        compressed_tensors,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
+        compressed_tensors_w8a8_fp8,
+    )
+
+    kernel = SimpleNamespace(input_quant_key=lambda: None)
+    monkeypatch.setattr(
+        compressed_tensors_w8a8_fp8,
+        "init_fp8_linear_kernel",
+        lambda **kw: kernel,
+    )
+    CompressedTensorsConfig = compressed_tensors.CompressedTensorsConfig
+    monkeypatch.setattr(
+        CompressedTensorsConfig, "_check_scheme_supported", lambda *a, **kw: True
+    )
+    quant = CompressedTensorsConfig.from_config(
+        {
+            "format": "float-quantized",
+            "config_groups": {
+                "group_0": {
+                    "targets": ["Linear"],
+                    "weights": {
+                        "num_bits": 8,
+                        "type": "float",
+                        "strategy": "channel",
+                        "symmetric": True,
+                        "dynamic": False,
+                    },
+                    "input_activations": {
+                        "num_bits": 8,
+                        "type": "float",
+                        "strategy": "token",
+                        "symmetric": True,
+                        "dynamic": True,
+                    },
+                }
+            },
+        }
+    )
+    quant.packed_modules_mapping = dory.DoryForCausalLM.packed_modules_mapping
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(world_size=2, rank_in_group=1)
+    )
+    model = model_factory(
+        quant_config=quant,
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+    )
+    attn = "backbone.layers.0.mixer"
+    mlp = "backbone.layers.1.mixer"
+    o_scale = torch.linspace(0.1, 1.0, 64).reshape(64, 1)
+    down_scale = torch.linspace(1.1, 2.0, 64).reshape(64, 1)
+    g_scale = torch.linspace(2.1, 3.0, 128).reshape(128, 1)
+    q_scale = torch.linspace(3.1, 4.0, 128).reshape(128, 1)
+    k_scale = torch.linspace(4.1, 5.0, 64).reshape(64, 1)
+    v_scale = torch.linspace(5.1, 6.0, 64).reshape(64, 1)
+
+    loaded = model.load_weights(
+        [
+            (f"{attn}.q_proj.weight_scale", q_scale),
+            (f"{attn}.k_proj.weight_scale", k_scale),
+            (f"{attn}.v_proj.weight_scale", v_scale),
+            (f"{attn}.g_proj.weight_scale", g_scale),
+            (f"{attn}.o_proj.weight_scale", o_scale),
+            (f"{mlp}.down_proj.weight_scale", down_scale),
+        ]
+    )
+    assert loaded == {
+        f"{attn}.qkv_proj.weight_scale",
+        f"{attn}.g_proj.weight_scale",
+        f"{attn}.o_proj.weight_scale",
+        f"{mlp}.down_proj.weight_scale",
+    }
+    torch.testing.assert_close(
+        model.backbone.layers[0].mixer.g_proj.weight_scale, g_scale[64:]
+    )
+    torch.testing.assert_close(
+        model.backbone.layers[0].mixer.o_proj.weight_scale, o_scale
+    )
+    torch.testing.assert_close(
+        model.backbone.layers[1].mixer.down_proj.weight_scale, down_scale
+    )
+    with pytest.raises(ValueError, match="expected shape"):
+        model.load_weights([(f"{attn}.o_proj.weight_scale", torch.zeros(64, 2))])
