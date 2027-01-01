@@ -146,14 +146,33 @@ def _get_function(lib: ctypes.CDLL, name: str, min_version: str):
         ) from e
 
 
+NVIDIA_FS_MISSING_HINT = (
+    " GDS needs the nvidia-fs kernel driver, which is missing or not loaded:"
+    " check that /dev/nvidia-fs exists and that the host has the module loaded"
+    " (`lsmod | grep nvidia_fs`, `gdscheck -p`). A container needs the device"
+    " passed through (e.g. --device /dev/nvidia-fs); libcufile.so alone is not"
+    " enough. If the driver cannot be provided, offload KV to host memory with"
+    " --kv-offloading-backend native, or to disk with an LMCache L2 fs adapter"
+    " (--kv-offloading-backend lmcache)."
+)
+"""Actionable explanation for CU_FILE_DRIVER_NOT_INITIALIZED (err=5001)."""
+
+
 def _check_error(err: CUfileError_t, func_name: str) -> None:
     if err.err != CU_FILE_SUCCESS:
         try:
             err_name = CUfileOpError(err.err).name
         except ValueError:
             err_name = f"UNKNOWN({err.err})"
+        # 5001 is what a host without the nvidia-fs kernel driver returns, so
+        # say what to check instead of leaving the operator with a bare code.
+        hint = (
+            NVIDIA_FS_MISSING_HINT
+            if err.err == CUfileOpError.CU_FILE_DRIVER_NOT_INITIALIZED
+            else ""
+        )
         raise RuntimeError(
-            f"{func_name} failed: err={err.err} ({err_name}), cu_err={err.cu_err}"
+            f"{func_name} failed: err={err.err} ({err_name}), cu_err={err.cu_err}{hint}"
         )
 
 
