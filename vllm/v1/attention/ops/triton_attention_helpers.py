@@ -365,6 +365,8 @@ def compute_kv_seq_mask(
     CHUNK_LOOKBACK: tl.constexpr = -1,
     CHUNK_SIZE: tl.constexpr = -1,
     MM_PREFIX_CLAMP_SW: tl.constexpr = False,
+    USE_SET_MASK: tl.constexpr = False,
+    set_state_lens_ptr=None,
 ):
     """Build the KV mask for one tile.
 
@@ -381,6 +383,11 @@ def compute_kv_seq_mask(
     causal flag via `per_seq_causal_ptr`; non-causal sequences use a
     simple `key < seq_len` bound instead.  `USE_CAUSAL=False`
     disables causal masking entirely.
+
+    With `USE_SET_MASK`, a sequence whose `set_state_lens` entry `S` is not
+    negative replaces the causal base with `query < S or key < S`: its state
+    sees and is seen by every token, and each `mm_prefix_range` (one per
+    question) is then the only other thing a token sees.
     """
     if USE_PER_SEQ_CAUSAL:
         is_causal = tl.load(per_seq_causal_ptr + seq_idx)
@@ -419,6 +426,13 @@ def compute_kv_seq_mask(
         in_prefix = seq_offset[None, :] < prefix_len
         in_window = (query_abs_pos - seq_offset) < R_SWA_WINDOW
         seq_mask = seq_mask & (in_prefix | in_window)
+
+    if USE_SET_MASK:
+        set_state = tl.load(set_state_lens_ptr + seq_idx)
+        state_mask = (query_abs_pos < set_state) | (seq_offset[None, :] < set_state)
+        seq_mask = tl.where(
+            set_state >= 0, state_mask & (seq_offset[None, :] < seq_len), seq_mask
+        )
 
     # PrefixLM: extend mask with bidirectional ranges for multimodal tokens.
     # Default (MM_PREFIX_CLAMP_SW=False): applied AFTER sliding window so
