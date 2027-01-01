@@ -387,7 +387,8 @@ def _failed(job_id: int) -> list[TransferResult]:
     return [TransferResult(job_id=job_id, success=False)]
 
 
-def test_failed_store_is_dropped_and_still_completes():
+@pytest.mark.parametrize("peer_wait", [False, True])
+def test_failed_store_is_dropped_and_still_completes(peer_wait):
     """A failed store is a future cache miss, not an error.
 
     It must still be marked completed, or the scheduler's per-job pending
@@ -395,7 +396,13 @@ def test_failed_store_is_dropped_and_still_completes():
     """
     worker, _ = _make_worker(_kv_cache_config(1))
     worker.prepare_store_kv(_store_metadata(11))
-    worker.start_kv_transfers(_empty_metadata())
+    if peer_wait:
+        metadata = _empty_metadata()
+        metadata.jobs_to_flush = metadata.jobs_to_wait = {11}
+        worker.worker.wait.side_effect = OSError("store failed")
+        worker.handle_preemptions(metadata)
+    else:
+        worker.start_kv_transfers(_empty_metadata())
     worker.worker.get_finished.return_value = _failed(11)
 
     finished_sending, finished_recving = worker.get_finished(set())
@@ -1080,6 +1087,32 @@ def test_a_flush_makes_compute_wait_on_the_device_and_not_the_host():
     assert worker.worker is not None
     worker.worker.make_compute_wait.assert_called_once_with({25})
     worker.worker.wait.assert_not_called()
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_peer_load_fences_all_tp_ranks_before_registration(monkeypatch, rank):
+    """A replica without a store can still publish another rank's destination."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading import worker
+
+    adapter, _ = _make_worker(_kv_cache_config(1), replicated_layout=True, rank=rank)
+    adapter.vllm_config.parallel_config.tensor_parallel_size = 2
+    assert adapter.worker is not None
+    tp = MagicMock()
+    monkeypatch.setattr(worker, "get_tp_group", lambda: tp)
+    events = []
+    tp.barrier.side_effect = lambda: events.append("barrier")
+    adapter.worker.submit_store.side_effect = lambda job, *_: events.append(job) or True
+    adapter.worker.wait.side_effect = lambda jobs: events.append(set(jobs))
+
+    adapter.prepare_store_kv(_store_metadata(10))
+    metadata = _store_metadata(11, jobs_to_flush={10, 11})
+    metadata.jobs_to_wait = {10}
+    adapter.handle_preemptions(metadata)
+
+    if rank == 0:
+        assert events == [10, 11, {10}, "barrier"]
+    else:
+        assert events == [{10}, "barrier"]
 
 
 def test_the_flush_copy_goes_out_before_the_background_ones():
