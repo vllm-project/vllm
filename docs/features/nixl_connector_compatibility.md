@@ -85,10 +85,14 @@ By default, a **compatibility hash** is checked during handshake. P and D instan
 - Attention backend of the attention KV caches (Mamba/SSM and sparse-MLA indexer
   backends do not count, since a pipeline-parallel stage may start on, or hold
   none of, those layers)
-- KV cache dtype (`cache_dtype`)
+- KV cache dtype (`cache_dtype`), and the one of sliding-window layers
+  (`sliding_window_cache_dtype`)
+- Whether the hybrid KV cache manager is enabled
+  (`--disable-hybrid-kv-cache-manager`)
 - EAGLE/MTP-style speculative method and draft-model configuration
 - NIXL transfer mode (push vs pull) — a push (WRITE) connector and a pull (READ)
   connector use incompatible transfer protocols and must never be paired
+- In push mode, `mamba_checkpoint_backoff`, if one side enables it
 
 !!! warning
     Disable the hash check with `--kv-transfer-config '{"kv_connector_extra_config": {"enforce_handshake_compat": false}}'` at your own risk.
