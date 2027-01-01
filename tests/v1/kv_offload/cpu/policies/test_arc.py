@@ -487,12 +487,37 @@ def test_arc_evict_fast_path_and_running_fallback():
     assert policy._b1_slots == 3
     _assert_index_invariant(policy)
 
-    # Next eviction triggers ghost trimming (b1_slots <= capacity=4) and T2 fallback.
+    # Next eviction falls back to T2, bringing B1 to 4 and B2 to 3 (capacity=4).
     evicted2 = policy.evict(4, set())
     assert evicted2 is not None
     assert [k for k, _ in evicted2] == [t2_keys[1], t2_keys[0], t1_keys[2]]
-    assert policy._b1_slots <= policy.cache_capacity
-    assert policy._b2_slots <= policy.cache_capacity
+    assert policy._b1_slots == 4
+    assert policy._b2_slots == 3
+    _assert_index_invariant(policy)
+
+    # Push B1 past capacity=4 through the fast path so _trim_ghosts() evicts t1_keys[0].
+    t1_extra = _key(100)
+    policy.insert(t1_extra, _ready_chunk(100), None, ctx)
+    evicted_b1 = policy.evict(1, set())
+    assert evicted_b1 is not None
+    assert [k for k, _ in evicted_b1] == [t1_extra]
+    assert policy._b1_slots == 3
+    assert t1_keys[0] not in policy.b1
+    assert t1_extra in policy.b1
+    _assert_index_invariant(policy)
+
+    # Push B2 past capacity=4 through the fast path so _trim_ghosts() evicts t2_keys[1].
+    t2_extra = _key(101)
+    t2_extra_chunk = ChunkStatus(101, num_slots=2)
+    t2_extra_chunk.ref_cnt = 0
+    policy.insert(t2_extra, t2_extra_chunk, None, ctx)
+    policy.on_request_finished([t2_extra], {t2_extra}, ctx)
+    evicted_b2 = policy.evict(1, set())
+    assert evicted_b2 is not None
+    assert [k for k, _ in evicted_b2] == [t2_extra]
+    assert policy._b2_slots == 4
+    assert t2_keys[1] not in policy.b2
+    assert t2_extra in policy.b2
     _assert_index_invariant(policy)
 
     # Running fallback: tail-first eviction and atomic failure.
