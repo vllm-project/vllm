@@ -155,6 +155,12 @@ llm = LLM(model="facebook/opt-125m")
     export VLLM_USE_MODELSCOPE=True
     ```
 
+    To download models from [AtomGit](https://atomgit.com/) instead, set `VLLM_USE_ATOMGIT` in the environment before the Python process imports vLLM (it redirects the HuggingFace Hub endpoint at import time). Nested repo ids with 3+ path segments are collapsed into AtomGit's `owner/repo` form (e.g. `hf_mirrors/Qwen/Qwen2.5-7B-Instruct` becomes `hf_mirrors-Qwen/Qwen2.5-7B-Instruct`). `VLLM_USE_ATOMGIT` takes precedence over `VLLM_USE_MODELSCOPE` and `HF_ENDPOINT`. Files are cached in `~/.cache/atomgit` unless `HF_HOME` is set. If `HF_TOKEN` is set, it is sent to AtomGit, so use an AtomGit token there. Some AtomGit repos use `master` as their default branch instead of `main`; pass `--revision master` for those.
+
+    ```shell
+    export VLLM_USE_ATOMGIT=True
+    ```
+
 Now, the fun part! The outputs are generated using `llm.generate`. It adds the input prompts to the vLLM engine's waiting queue and executes the vLLM engine to generate the outputs with high throughput. The outputs are returned as a list of `RequestOutput` objects, which include all of the output tokens.
 
 ```python

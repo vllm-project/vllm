@@ -2,7 +2,56 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # ruff: noqa: E402
 import importlib.util
+import json
 import os
+import warnings
+
+
+def _setup_atomgit_env() -> None:
+    """Point Hugging Face Hub at AtomGit when VLLM_USE_ATOMGIT is set.
+
+    Must run before `huggingface_hub` is imported: its endpoint is read once
+    at import time. This mirrors the env setup the `atomgit` SDK performs on
+    `import atomgit_hub`, so the rest of vLLM's Hugging Face download paths
+    work against AtomGit unchanged.
+    """
+    if os.environ.get("VLLM_USE_ATOMGIT", "False").strip().lower() not in (
+        "1",
+        "true",
+    ):
+        return
+    endpoint = "https://hub.atomgit.com"
+    preset = os.environ.get("HF_ENDPOINT", "")
+    if preset and preset.rstrip("/") != endpoint:
+        warnings.warn(
+            f"VLLM_USE_ATOMGIT is set: HF_ENDPOINT={preset} is replaced "
+            f"with {endpoint}.",
+            stacklevel=2,
+        )
+    # The flag also selects AtomGit repo ids, so it must decide the endpoint: a
+    # preset HF_ENDPOINT (e.g. a Hugging Face mirror) does not have those repos.
+    os.environ["HF_ENDPOINT"] = endpoint
+    # AtomGit takes precedence; turning ModelScope off here covers every place
+    # that checks it.
+    os.environ["VLLM_USE_MODELSCOPE"] = "False"
+    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    # Use a dedicated cache: the HF cache is keyed by repo id, not endpoint, so
+    # sharing it would let an AtomGit repo collide with a same-named repo pulled
+    # from the real HF Hub. Only set when the user has not chosen their own.
+    os.environ.setdefault("HF_HOME", os.path.expanduser("~/.cache/atomgit"))
+    # Reuse the token saved by `atomgit login` for private repositories.
+    if "HF_TOKEN" not in os.environ:
+        try:
+            with open(os.path.expanduser("~/.atomgit/config.json")) as f:
+                data = json.load(f)
+            token = data.get("token") if isinstance(data, dict) else None
+            if isinstance(token, str):
+                os.environ["HF_TOKEN"] = token
+        except (OSError, ValueError):
+            pass
+
+
+_setup_atomgit_env()
 
 
 def _get_torch_root():
