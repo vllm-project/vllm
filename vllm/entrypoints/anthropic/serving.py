@@ -30,6 +30,7 @@ from vllm.entrypoints.anthropic.protocol import (
     AnthropicMessagesRequest,
     AnthropicMessagesResponse,
     AnthropicOutputConfig,
+    AnthropicOutputTokensDetails,
     AnthropicStreamEvent,
     AnthropicThinkingConfig,
     AnthropicTool,
@@ -65,7 +66,7 @@ from vllm.renderers.inputs.preprocess import (
 )
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import (
-    ChatParams,
+    RawChatParams,
     TokenizeParams,
     apply_max_tokenize_tokens,
     resolve_max_tokenize_tokens,
@@ -101,6 +102,8 @@ class _CountTokensChatRequest(ChatCompletionRequest):
 
 def _build_anthropic_usage(
     usage: UsageInfo | None,
+    *,
+    include_output_details: bool = True,
 ) -> AnthropicUsage:
     """Build an AnthropicUsage from UsageInfo.
 
@@ -112,12 +115,13 @@ def _build_anthropic_usage(
     When cache info is absent (e.g. `--enable-prompt-tokens-details`
     off, or a streaming chunk that hasn't carried it yet), cache fields
     are left **unset** so `exclude_unset=True` serialization omits them
-    entirely.
+    entirely. `output_tokens_details.thinking_tokens` is taken from
+    `completion_tokens_details.reasoning_tokens`.
 
     `completion_tokens` follows `UsageInfo` and may be `None` on
     intermediate stream chunks; we coerce to `0` for the wire format.
     """
-    kwargs = {}
+    kwargs: dict[str, Any] = {}
     if usage is None:
         kwargs["input_tokens"] = 0
         kwargs["output_tokens"] = 0
@@ -135,6 +139,15 @@ def _build_anthropic_usage(
                 kwargs["cache_creation_input_tokens"] = cache_creation
 
         kwargs["input_tokens"] = max(0, input_tokens)
+
+        if (
+            include_output_details
+            and (output_details := usage.completion_tokens_details) is not None
+        ):
+            kwargs["output_tokens_details"] = AnthropicOutputTokensDetails(
+                thinking_tokens=output_details.reasoning_tokens
+            )
+
     return AnthropicUsage(**kwargs)
 
 
@@ -203,6 +216,9 @@ class DisabledThinkingEffortResolver:
             "between_tools",
         ):
             return "none"
+        return await self._resolve()
+
+    async def _resolve(self) -> AnthropicDisabledThinkingEffort:
         if self._effort is None:
             self._effort = await self._probe()
             logger.info(
@@ -211,6 +227,19 @@ class DisabledThinkingEffortResolver:
                 self._effort,
             )
         return self._effort
+
+    async def rendered_effort(self) -> AnthropicDisabledThinkingEffort:
+        """The effort in use, as far as the prompt shows it.
+
+        `none` when the effort renders the probe prompt as `none` does, so two
+        servers that render alike report the same value whichever effort each
+        picked. The render fingerprint records it.
+        """
+        effort = await self._resolve()
+        if effort == "none":
+            return "none"
+        rendered = await self._render_probe_prompt(effort)
+        return "none" if rendered == await self._render_probe_prompt("none") else effort
 
     async def _probe(self) -> AnthropicDisabledThinkingEffort:
         """Use `low` if the renderer rejects or ignores `none`.
@@ -259,10 +288,6 @@ class AnthropicServingMessages(OpenAIServingChat):
         online_renderer: "OnlineRenderer",
         request_logger: RequestLogger | None,
         return_tokens_as_token_ids: bool = False,
-        reasoning_parser: str = "",
-        enable_auto_tools: bool = False,
-        tool_parser: str | None = None,
-        tool_strict_level: str | None = None,
         enable_prompt_tokens_details: bool = False,
         enable_force_include_usage: bool = False,
         enable_log_outputs: bool = False,
@@ -277,10 +302,6 @@ class AnthropicServingMessages(OpenAIServingChat):
             online_renderer=online_renderer,
             request_logger=request_logger,
             return_tokens_as_token_ids=return_tokens_as_token_ids,
-            reasoning_parser=reasoning_parser,
-            enable_auto_tools=enable_auto_tools,
-            tool_strict_level=tool_strict_level,
-            tool_parser=tool_parser,
             enable_prompt_tokens_details=enable_prompt_tokens_details,
             enable_force_include_usage=enable_force_include_usage,
             enable_log_outputs=enable_log_outputs,
@@ -374,12 +395,18 @@ class AnthropicServingMessages(OpenAIServingChat):
             for role, marker in zip(("system", "user") * 2, markers)
         ]
         renderer = online_renderer.renderer
-        params = renderer.resolve_chat_params(
-            ChatParams(chat_template_kwargs={"add_generation_prompt": True}),
+        # Always probe a new assistant turn, regardless of template defaults.
+        probe_chat_params = renderer.resolve_chat_params(
+            RawChatParams(
+                chat_template_kwargs={
+                    "add_generation_prompt": True,
+                    "continue_final_message": False,
+                }
+            ),
         )
 
         def render(msgs: list[Any]) -> str:
-            _, prompt = renderer.render_messages(msgs, params)
+            _, prompt = renderer.render_messages(msgs, probe_chat_params)
             text, token_ids, _ = extract_prompt_components(
                 renderer.model_config, parse_dec_only_prompt(prompt)
             )
@@ -1124,7 +1151,9 @@ class AnthropicServingMessages(OpenAIServingChat):
                             model=origin_chunk.model,
                             stop_reason=None,
                             stop_sequence=None,
-                            usage=_build_anthropic_usage(origin_chunk.usage),
+                            usage=_build_anthropic_usage(
+                                origin_chunk.usage, include_output_details=False
+                            ),
                         ),
                     )
                     first_item = False

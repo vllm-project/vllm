@@ -5,11 +5,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
+import torch
 
 from tests.utils import multi_gpu_only, single_gpu_only
 from vllm import SamplingParams
 from vllm.config import CompilationConfig, VllmConfig, replace
 from vllm.engine.arg_utils import EngineArgs
+from vllm.platforms import current_platform
 
 from ..utils import (
     compute_acceptance_len,
@@ -57,6 +59,45 @@ def some_high_acceptance_metrics() -> dict:
         "expected_acceptance_len": 3.4,  # ref: 3.75
         "expected_acceptance_rate": 0.8,  # ref: 0.9
     }
+
+
+@single_gpu_only
+def test_draft_decode_padding_after_skipped_drafts(vllm_runner, monkeypatch):
+    """A smaller batch can reuse a draft graph after a step that skipped drafts."""
+    # Queue each whole batch before the scheduler takes its first step.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    model = "Qwen/Qwen3-0.6B"
+    with vllm_runner(
+        model,
+        max_model_len=256,
+        max_num_seqs=8,
+        enable_prefix_caching=False,
+        disable_log_stats=False,
+        compilation_config={
+            "mode": 0,
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "decode_cudagraph_capture_request_sizes": [1, 2, 4, 8],
+        },
+        speculative_config={
+            "method": "draft_model",
+            "model": model,
+            "num_speculative_tokens": 2,
+            "draft_sample_method": "greedy",
+            "enable_adaptive_verification": False,
+        },
+    ) as runner:
+        # Skipping drafts leaves -1 in all eight rows. The next draft prefill
+        # updates seven rows before decode replays the eight-request graph.
+        for size, limit in [(8, 1), (7, 4)]:
+            outputs = runner.llm.generate(
+                ["The capital of France is"] * size,
+                SamplingParams(temperature=0, max_tokens=limit, ignore_eos=True),
+            )
+            assert len(outputs) == size
+            for output in outputs:
+                assert output.outputs[0].finish_reason == "length"
+                assert len(output.outputs[0].token_ids) == limit
+        assert compute_acceptance_rate(runner.llm.get_metrics()) > 0
 
 
 @single_gpu_only
@@ -135,6 +176,65 @@ def test_draft_model_correctness(args: ArgsTest, vllm_runner):
     assert_draft_model_correctness(args, vllm_runner)
 
 
+def _invalidate_draft_logits(worker) -> None:
+    draft = worker.get_draft_model()
+    assert draft is not None
+    assert (
+        draft.lm_head.weight.data_ptr() != worker.get_model().lm_head.weight.data_ptr()
+    )
+    with torch.no_grad():
+        draft.lm_head.weight.fill_(float("nan"))
+
+
+def _acceptance_estimator_state(worker) -> dict[str, list]:
+    speculator = worker.model_runner.speculator
+    estimator = speculator.acceptance_estimator
+    assert estimator is not None
+    state = {
+        name: getattr(estimator, name).cpu().tolist()
+        for name in ("features", "predictions", "counts", "info", "grad")
+    }
+    state["confidence"] = speculator.draft_token_confidence_probs.cpu().tolist()
+    return state
+
+
+@single_gpu_only
+def test_adaptive_verification_ignores_invalid_draft_logits(vllm_runner, monkeypatch):
+    """Malformed draft logits use fallback confidence without training on it."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    model = "Qwen/Qwen3-0.6B"
+    prompts = ["The capital of France is"]
+    with vllm_runner(
+        model,
+        enforce_eager=False,
+        max_model_len=256,
+        max_num_batched_tokens=256,
+        max_num_seqs=1,
+        gpu_memory_utilization=0.5,
+        speculative_config={
+            "method": "draft_model",
+            "model": model,
+            "num_speculative_tokens": 2,
+            "draft_sample_method": "greedy",
+            "enable_adaptive_verification": True,
+        },
+    ) as runner:
+        runner.collective_rpc(_invalidate_draft_logits)
+        outputs = runner.get_llm().generate(
+            prompts,
+            SamplingParams(temperature=0, max_tokens=8, ignore_eos=True),
+        )
+        states = runner.collective_rpc(_acceptance_estimator_state)
+
+    assert len(outputs[0].outputs[0].token_ids) == 8
+    assert states
+    for state in states:
+        for name in ("predictions", "features", "counts", "info", "grad"):
+            assert not torch.tensor(state[name]).any(), name
+        # Rows past the batch are never written; the buffer is uninitialized.
+        assert not torch.tensor(state["confidence"][: len(prompts)]).any()
+
+
 @pytest.mark.parametrize(
     "models",
     [
@@ -184,6 +284,10 @@ def test_draft_model_tensor_parallelism(vllm_runner):
     assert_draft_model_correctness(sd_case, vllm_runner)
 
 
+@pytest.mark.skipif(
+    current_platform.is_xpu(),
+    reason="The fastsafetensors GPU loader isn't supported on XPU.",
+)
 @multi_gpu_only(num_gpus=2)
 def test_draft_model_pipeline_parallelism(vllm_runner):
     """Ensure the draft model runs whole on the last stage when PP > 1.

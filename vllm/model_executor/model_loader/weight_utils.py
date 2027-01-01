@@ -6,12 +6,10 @@ import asyncio
 import concurrent.futures
 import fnmatch
 import glob
-import hashlib
 import inspect
 import json
 import os
 import random
-import tempfile
 import threading
 import time
 from collections.abc import Callable, Generator, Iterable
@@ -19,7 +17,6 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import filelock
 import huggingface_hub.constants
 import numpy as np
 import regex as re
@@ -55,10 +52,17 @@ from vllm.model_executor.model_loader.ep_weight_filter import (
 from vllm.model_executor.utils import copy_weight_
 from vllm.platforms import current_platform
 from vllm.tracing import instrument
-from vllm.transformers_utils.repo_utils import hf_api, hf_fs
+from vllm.transformers_utils.repo_utils import (
+    get_lock,
+    hf_api,
+    hf_fs,
+    maybe_download_from_modelscope,
+)
+from vllm.transformers_utils.utils import parse_safetensors_file_metadata
 from vllm.utils.cpu_resource_utils import get_available_memory
 from vllm.utils.file_utils import atomic_writer as atomic_writer
 from vllm.utils.import_utils import PlaceholderModule
+from vllm.utils.mem_constants import GiB_bytes
 
 try:
     from runai_model_streamer import SafetensorsStreamer
@@ -79,12 +83,6 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# use system-level temp directory for file locks, so that multiple users
-# can share the same lock without error.
-# lock files in the temp directory will be automatically deleted when the
-# system reboots, so users will not complain about annoying lock files
-temp_dir = tempfile.gettempdir()
-
 
 def enable_xet_high_performance():
     """Automatically activates xet high performance mode"""
@@ -99,19 +97,6 @@ class DisabledTqdm(tqdm):
     def __init__(self, *args, **kwargs):
         kwargs["disable"] = True
         super().__init__(*args, **kwargs)
-
-
-def get_lock(model_name_or_path: str | Path, cache_dir: str | None = None):
-    lock_dir = cache_dir or temp_dir
-    model_name_or_path = str(model_name_or_path)
-    os.makedirs(os.path.dirname(lock_dir), exist_ok=True)
-    model_name = model_name_or_path.replace("/", "-")
-    hash_name = hashlib.sha256(model_name.encode()).hexdigest()
-    # add hash to avoid conflict with old users' lock files
-    lock_file_name = hash_name + model_name + ".lock"
-    # mode 0o666 is required for the filelock to be shared across users
-    lock = filelock.FileLock(os.path.join(lock_dir, lock_file_name), mode=0o666)
-    return lock
 
 
 def _natural_sort_key(filepath: str) -> list:
@@ -131,41 +116,6 @@ def _shuffle_files(files: list[str]) -> list[str]:
     random.Random(rank).shuffle(shuffled)
     logger.info("Shuffled %d safetensors files with seed %d", len(shuffled), rank)
     return shuffled
-
-
-def maybe_download_from_modelscope(
-    model: str,
-    revision: str | None = None,
-    download_dir: str | None = None,
-    ignore_patterns: str | list[str] | None = None,
-    allow_patterns: list[str] | str | None = None,
-) -> str | None:
-    """Download model from ModelScope hub if VLLM_USE_MODELSCOPE is True.
-
-    Returns the path to the downloaded model, or None if the model is not
-    downloaded from ModelScope."""
-    if envs.VLLM_USE_MODELSCOPE:
-        # download model from ModelScope hub,
-        # lazy import so that modelscope is not required for normal use.
-        # pylint: disable=C.
-        from modelscope.hub.snapshot_download import snapshot_download
-
-        # Use file lock to prevent multiple processes from
-        # downloading the same model weights at the same time.
-        with get_lock(model, download_dir):
-            if not os.path.exists(model):
-                model_path = snapshot_download(
-                    model_id=model,
-                    cache_dir=download_dir,
-                    local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
-                    revision=revision,
-                    ignore_file_pattern=ignore_patterns,
-                    allow_patterns=allow_patterns,
-                )
-            else:
-                model_path = model
-        return model_path
-    return None
 
 
 # TODO(woosuk): Move this to other place.
@@ -307,7 +257,9 @@ def get_quant_config(
         assert isinstance(online_args, QuantizationConfigArgs)
         # Activation-only overrides apply to pre-quantized checkpoints; without
         # a weight key, standalone online quantization would silently no-op.
-        specs = [(kind, getattr(online_args, kind)) for kind in ("linear", "moe")]
+        specs = [
+            (kind, getattr(online_args, kind)) for kind in ("linear", "moe", "lm_head")
+        ]
         specs += [(f"targets[{p}]", t) for p, t in (online_args.targets or {}).items()]
         for name, spec in specs:
             if isinstance(spec, QuantSpec) and "weight" not in spec.fields_set:
@@ -1126,7 +1078,7 @@ def safetensors_weights_iterator(
     sorted_files = sorted(hf_weights_files, key=_natural_sort_key)
 
     fs_type = _get_fs_type(sorted_files)
-    is_net_fs = fs_type in ("nfs", "nfs4", "lustre")
+    is_net_fs = fs_type in ("nfs", "nfs4", "lustre", "wekafs")
     total_bytes = _get_checkpoints_size_bytes(sorted_files)
     avail_bytes = get_available_memory()
     ram_threshold_pct = 90
@@ -1158,14 +1110,14 @@ def safetensors_weights_iterator(
         elif not is_net_fs and fits_in_ram:
             logger.info_once(
                 "Auto-prefetch is disabled because the filesystem (%s) is not a "
-                "recognized network FS (NFS/Lustre). If you want to force "
+                "recognized network FS (NFS/Lustre/WekaFS). If you want to force "
                 "prefetching, start vLLM with --safetensors-load-strategy=prefetch.",
                 fs_name,
             )
         elif not is_net_fs and not fits_in_ram:
             logger.info_once(
                 "Auto-prefetch is disabled because the filesystem (%s) is not a "
-                "recognized network FS (NFS/Lustre) and the checkpoint size "
+                "recognized network FS (NFS/Lustre/WekaFS) and the checkpoint size "
                 "(%.2f GiB) exceeds %d%% of available RAM (%.2f GiB).",
                 fs_name,
                 total_bytes / 1024**3,
@@ -1324,6 +1276,9 @@ def runai_safetensors_weights_iterator(
             yield name, tensor if owned else tensor.clone()
 
 
+_FASTSAFETENSORS_CHUNK_BYTES = 5 * GiB_bytes
+
+
 @contextmanager
 def _fastsafetensors_process_group(world_size: int) -> Generator[Any, None, None]:
     # Single-rank loading needs no collectives. Other pipeline stages do not
@@ -1369,16 +1324,29 @@ def fastsafetensors_weights_iterator(
     nogds = world_size > 1
 
     queue_size = envs.VLLM_FASTSAFETENSORS_QUEUE_SIZE
+    # Tensors cannot be split, so shards with one over the chunk size are memory-mapped.
+    mmap_files = [
+        path
+        for path in hf_weights_files
+        if any(
+            info["data_offsets"][1] - info["data_offsets"][0]
+            > _FASTSAFETENSORS_CHUNK_BYTES
+            for name, info in parse_safetensors_file_metadata(path).items()
+            if name != "__metadata__"
+        )
+    ]
+    gpu_files = [path for path in hf_weights_files if path not in mmap_files]
     tqdm_enabled = enable_tqdm(use_tqdm_on_load)
 
     def _make_loader(nogds: bool) -> "ParallelLoader":
         return ParallelLoader(
             pg=pg,
-            hf_weights_files=hf_weights_files,
+            hf_weights_files=gpu_files,
             queue_size=queue_size,
             use_tqdm_on_load=tqdm_enabled,
             device=str(device),
             nogds=nogds,
+            max_batch_bytes=_FASTSAFETENSORS_CHUNK_BYTES,
         )
 
     # GDS can fail either at construction or lazily inside the producer
@@ -1410,6 +1378,9 @@ def fastsafetensors_weights_iterator(
         finally:
             if pl is not None:
                 pl.close()
+
+    if mmap_files:
+        yield from safetensors_weights_iterator(mmap_files, use_tqdm_on_load)
 
 
 _ENGRAM_WEIGHT_RE = re.compile(
@@ -1680,17 +1651,23 @@ def sharded_weight_loader(shard_axis: int) -> LoaderFunction:
     return loader
 
 
-def composed_weight_loader(
+def transformed_weight_loader(
     loader: LoaderFunction, fn: Callable[[torch.Tensor], torch.Tensor]
 ) -> LoaderFunction:
-    """Create a weight loader that post-processes the weights after loading"""
+    """Create a weight loader that applies `fn` to the incoming weight, then loads it.
 
-    def composed_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
-        loader(param, loaded_weight)
-        param.data.copy_(fn(param))
-        return
+    `fn` must commute with `loader`'s sharding and keep NaN as NaN, so sparse
+    checkpoint patches keep their markers. It runs in the param's dtype and device.
+    """
+    # Sparse patches mark unchanged elements with NaN.
+    if not torch.isnan(fn(torch.full((1,), float("nan"), device="cpu"))).all():
+        raise ValueError("transformed_weight_loader: fn must keep NaN as NaN")
 
-    return composed_loader
+    def transformed_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+        loaded_weight = loaded_weight.to(param.device).to(param.dtype)
+        return loader(param, fn(loaded_weight))
+
+    return transformed_loader
 
 
 # E8M0 byte 120 encodes 2**-7: with packed FP4 (|x| <= 6) or full-range FP8

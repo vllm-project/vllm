@@ -12,8 +12,10 @@ import pytest
 import torch
 
 from tests.v1.kv_connector.unit.utils import (
+    MAMBA_LAYERS,
     gdn_spec,
     mamba2_spec,
+    mamba_rank_pages,
     transfer_kv,
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import pair_shards
@@ -123,21 +125,21 @@ def test_replicated_heads_read_one_replica():
     assert sources == [[0], [0], [1], [1]]
 
 
-def test_custom_head_slots_transfer_only_whole_pages():
-    """A plain spec cannot separate heads packed into custom slots."""
-
-    def spec(num_kv_heads: int) -> AttentionSpec:
-        return AttentionSpec(
-            block_size=BLOCK_SIZE,
-            num_kv_heads=num_kv_heads,
-            head_size=HEAD_SIZE,
-            dtype=torch.float32,
-            num_head_slots=2,
-            state_content_bytes=num_kv_heads * HEAD_SIZE * 4,
-        )
-
-    cache = torch.empty(NUM_BLOCKS, 2, BLOCK_SIZE, 4 * HEAD_SIZE, device="meta")
-    (view,) = spec(4).slice_for_tp_transfer(cache).values()
+@pytest.mark.parametrize("num_kv_heads", [2, 4])
+def test_custom_head_slots_transfer_only_whole_pages(num_kv_heads):
+    """Opaque slots stay together even when the slot and head counts match."""
+    spec = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=num_kv_heads,
+        head_size=HEAD_SIZE,
+        dtype=torch.float32,
+        num_head_slots=2,
+        state_content_bytes=num_kv_heads * HEAD_SIZE * 4,
+    )
+    cache = torch.empty(
+        NUM_BLOCKS, 2, BLOCK_SIZE, num_kv_heads * HEAD_SIZE, device="meta"
+    )
+    (view,) = spec.slice_for_tp_transfer(cache).values()
     assert view.shape[1] == 1 and view.numel() == cache.numel()
 
 
@@ -209,6 +211,29 @@ def test_hetero_tp_transfer_assembles_decode_mamba_state(p_tp, d_tp, spec_cls):
             p_spec, [block for _, block in p_pages], p_tp, d_spec, d_page, d_tp, d_rank
         )
         assert torch.equal(d_page[0], expected)
+
+
+@pytest.mark.parametrize("p_tp,d_tp", [(1, 2), (2, 1), (4, 2), (2, 4)])
+@pytest.mark.parametrize("name", list(MAMBA_LAYERS))
+def test_hetero_tp_transfer_assembles_real_layer_states(p_tp, d_tp, name):
+    """The components that real layers declare let a decode rank assemble its
+    state from prefill ranks of another TP size, including Mamba2's B and C,
+    which ranks hold whole when there is one group."""
+
+    def pages(tp_size: int, tp_rank: int):
+        spec, page = mamba_rank_pages(name, tp_size, tp_rank, NUM_BLOCKS)
+        raw = page.flatten()
+        return spec, (raw, raw.view(torch.int8).view(NUM_BLOCKS, 1, 1, -1))
+
+    p_pages = [pages(p_tp, rank) for rank in range(p_tp)]
+    for d_rank in range(d_tp):
+        d_spec, d_cache = pages(d_tp, d_rank)
+        expected = d_cache[0].clone()
+        d_cache[0].zero_()
+        transfer_kv(
+            p_pages[0][0], [c for _, c in p_pages], p_tp, d_spec, d_cache, d_tp, d_rank
+        )
+        assert torch.equal(d_cache[0], expected)
 
 
 def test_mamba_spec_without_tp_layout_transfers_only_whole_pages():
@@ -295,3 +320,98 @@ def test_mamba_specs_split_real_model_conv_states(
     views = list(spec.slice_for_tp_transfer(block).values())
     conv_ranges = [view.numel() // (CONV_ROWS * 2) for view in views[:-1]]
     assert conv_ranges == list(expected_proj_dims)
+
+
+@pytest.mark.parametrize("p_tp,d_tp", [(2, 2), (2, 4), (4, 2)])
+@pytest.mark.parametrize("conv_layout", ["DS", "SD"])
+def test_mistral5_gdp_hetero_tp_transfer(p_tp, d_tp, conv_layout):
+    """MistralGDPAttention with householder H > 1 declares (q, H*k, H*v) conv
+    parts so hetero-TP transfers assemble each decode rank's state bit-for-bit."""
+    from unittest.mock import MagicMock, patch
+
+    from transformers import PreTrainedConfig
+
+    from tests.v1.kv_connector.unit.utils import create_vllm_config
+    from vllm.config import set_current_vllm_config
+    from vllm.distributed import parallel_state
+    from vllm.model_executor.layers.mamba import mamba_utils
+    from vllm.models.mistral.mistral5.nvidia.gdp import MistralGDPAttention
+
+    num_heads, head_k_dim, head_v_dim, num_householder = 4, 2, 2, 3
+    conv_kernel = CONV_ROWS + 1
+    hf_config = PreTrainedConfig(
+        hidden_size=16,
+        hidden_act="silu",
+        rms_norm_eps=1e-5,
+        linear_num_key_heads=num_heads,
+        linear_num_value_heads=num_heads,
+        linear_key_head_dim=head_k_dim,
+        linear_value_head_dim=head_v_dim,
+        linear_conv_kernel_dim=conv_kernel,
+        linear_num_householder=num_householder,
+        linear_decay_lower_bound=None,
+    )
+
+    q_dim = num_heads * head_k_dim
+    k_dim = num_heads * num_householder * head_k_dim
+    v_dim = num_heads * num_householder * head_v_dim
+    values = iter(range(1, 1 << 20))
+
+    def state(*shape: int, dtype: torch.dtype) -> torch.Tensor:
+        numel = torch.Size(shape).numel()
+        return torch.tensor([next(values) for _ in range(numel)], dtype=dtype).view(
+            shape
+        )
+
+    conv_parts = [
+        state(NUM_BLOCKS, dim, CONV_ROWS, dtype=torch.float16)
+        for dim in (q_dim, k_dim, v_dim)
+    ]
+    temporal = state(NUM_BLOCKS, num_heads, head_v_dim, head_k_dim, dtype=torch.float32)
+
+    def make_rank_page(tp_size: int, tp_rank: int, *, zero: bool = False):
+        vllm_config = create_vllm_config(block_size=BLOCK_SIZE)
+        vllm_config.model_config.hf_text_config = hf_config
+        vllm_config.model_config.dtype = torch.float16
+        vllm_config.cache_config.mamba_block_size = BLOCK_SIZE
+        vllm_config.cache_config.mamba_ssm_cache_dtype = "float32"
+        tp_group = MagicMock(world_size=tp_size, rank_in_group=tp_rank)
+        with (
+            set_current_vllm_config(vllm_config),
+            patch.object(parallel_state, "_TP", tp_group),
+            patch.object(
+                mamba_utils, "get_conv_state_layout", return_value=conv_layout
+            ),
+        ):
+            layer = MistralGDPAttention(
+                vllm_config=vllm_config, prefix="model.layers.0.self_attn"
+            )
+            spec = layer.get_kv_cache_spec(vllm_config)
+
+        def shard(t: torch.Tensor) -> torch.Tensor:
+            n = t.shape[1] // tp_size
+            out = t[:, tp_rank * n : (tp_rank + 1) * n]
+            return torch.zeros_like(out) if zero else out
+
+        local_conv = torch.cat([shard(p) for p in conv_parts], dim=1)
+        if conv_layout == "SD":
+            local_conv = local_conv.transpose(1, 2).contiguous()
+        local_temp = shard(temporal)
+        raw = torch.cat(
+            [
+                local_conv.flatten(1).view(torch.uint8),
+                local_temp.flatten(1).view(torch.uint8),
+            ],
+            dim=1,
+        ).flatten()
+        return spec, (raw, raw.view(torch.int8).view(NUM_BLOCKS, 1, 1, -1))
+
+    p_pages = [make_rank_page(p_tp, r) for r in range(p_tp)]
+    p_spec = p_pages[0][0]
+    for d_rank in range(d_tp):
+        d_spec, (expected, _) = make_rank_page(d_tp, d_rank)
+        _, d_page = make_rank_page(d_tp, d_rank, zero=True)
+        transfer_kv(
+            p_spec, [block for _, block in p_pages], p_tp, d_spec, d_page, d_tp, d_rank
+        )
+        assert torch.equal(d_page[0], expected)

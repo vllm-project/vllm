@@ -672,6 +672,24 @@ def test_responses_named_tool_choice_follows_the_template_grammar():
     assert not accepts(req, FINAL + "{}<|return|>")
 
 
+def test_responses_named_custom_tool_choice_forces_that_tool():
+    weather = {
+        "type": "function",
+        "name": "get_weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+    }
+    req = adjust(
+        ResponsesRequest(
+            input="Echo",
+            tools=[{"type": "custom", "name": "echo"}, weather],
+            tool_choice={"type": "custom", "name": "echo"},
+        )
+    )
+
+    assert accepts(req, THOUGHT + call("echo", parameter("input", "hi")))
+    assert not accepts(req, THOUGHT + WEATHER_CALL)
+
+
 @pytest.mark.parametrize("status", ["in_progress", "completed"])
 @pytest.mark.parametrize("inside_reasoning", [False, True])
 def test_responses_preserves_text_config_with_template_grammar(

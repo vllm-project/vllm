@@ -9,12 +9,10 @@ mod validate;
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use tracing_futures::Instrument as _;
+use tracing::Instrument as _;
 use vllm_chat::ChatTokenUsage;
 
 use self::convert::prepare_chat_request;
@@ -29,14 +27,14 @@ use crate::error::{ApiError, chat_request_error, text_request_error};
 use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::output_log::{LoggedOutput, assistant_output_text};
 use crate::state::AppState;
-use crate::utils::{resolve_request_context, sse_response};
+use crate::utils::{InstrumentStreamExt as _, Json, resolve_request_context, sse_response};
 
 pub(super) async fn count_tokens(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Result<Json<MessagesInput>, JsonRejection>,
+    body: Result<Json<MessagesInput>, ApiError>,
 ) -> Result<impl IntoResponse, AnthropicError> {
-    let Json(body) = body.map_err(ApiError::from)?;
+    let Json(body) = body?;
     let model_resolution = state.resolve_model_with_loras(Some(&body.model)).await;
     let ctx = resolve_request_context(&headers, "msg_", None)?;
     let request = prepare_chat_request(body, &model_resolution, ctx)?;
@@ -63,13 +61,14 @@ pub(super) async fn count_tokens(
 pub(super) async fn messages(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Result<Json<MessagesRequest>, JsonRejection>,
+    body: Result<Json<MessagesRequest>, ApiError>,
 ) -> Result<Response, AnthropicError> {
-    let Json(body) = body.map_err(ApiError::from)?;
+    let Json(body) = body?;
     let model_resolution = state
         .resolve_model_with_default_mm_loras(Some(&body.input.model), body.media_modalities())
         .await;
     let options = state.api_server_options;
+    let count_reasoning_tokens = state.chat.reasoning_parser_name().is_some();
     let ctx = resolve_request_context(&headers, "msg_", None)?;
     let request = prepare_messages_request(body, &model_resolution, ctx)?;
     validate_max_output_tokens(
@@ -89,8 +88,14 @@ pub(super) async fn messages(
         .map_err(|error| chat_request_error("failed to submit Messages request", error))?;
     if stream_requested {
         return Ok(sse_response(
-            stream::messages_stream(event_stream, request_id, response_model, options)
-                .instrument(span),
+            stream::messages_stream(
+                event_stream,
+                request_id,
+                response_model,
+                options,
+                count_reasoning_tokens,
+            )
+            .instrument_stream(span),
             options.sse_keep_alive_interval,
         ));
     }
@@ -124,6 +129,7 @@ pub(super) async fn messages(
             usage: convert_usage(
                 completion.usage.engine,
                 options.enable_prompt_tokens_details,
+                count_reasoning_tokens.then_some(completion.usage.reasoning_tokens),
             ),
             kv_transfer_params: completion.kv_transfer_params,
             ec_transfer_params: completion.ec_transfer_params,

@@ -21,6 +21,7 @@ from vllm.platforms import current_platform
 from .tp4 import TP, run_tp4
 
 HIDDEN, HC, SINKHORN, EPS, TOP_K = 4096, 4, 20, 1e-6, 8
+BLACKWELL = current_platform.is_device_capability_family(100)
 HOPPER_LOAD_FORMAT = "glm5next_hopper_dummy"
 
 
@@ -268,16 +269,24 @@ def hopper_model_config(tmp_path):
 
 @pytest.mark.skipif(
     not current_platform.is_cuda()
-    or not current_platform.is_device_capability_family(90),
-    reason="Hopper defaults",
+    or not (BLACKWELL or current_platform.is_device_capability_family(90)),
+    reason="Requires SM90 or SM100",
 )
 @pytest.mark.parametrize(
     "mode",
-    ["auto", "stock", "eager", "unsupported_policy", "other_attention", "bf16_ssm"],
+    [
+        "auto",
+        "stock",
+        "eager",
+        "unsupported_policy",
+        "stock_moe",
+        "other_attention",
+        "bf16_ssm",
+    ],
 )
 @pytest.mark.parametrize("tp", [4, 8])
-def test_hopper_default_dispatch(hopper_model_config, mode, tp):
-    """Enable the Hopper stages with stock KV and retain stage-specific fallbacks."""
+def test_default_dispatch(hopper_model_config, mode, tp):
+    """Check default dispatch and stage-specific fallbacks at TP4 and TP8."""
     from vllm.engine.arg_utils import EngineArgs
     from vllm.models.glm5next.nvidia.specialized_decode.policy import Policy
     from vllm.models.glm5next.nvidia.specialized_decode.runtime import (
@@ -289,7 +298,9 @@ def test_hopper_default_dispatch(hopper_model_config, mode, tp):
     if mode == "stock":
         extra["decode_backend"] = "stock"
     if mode == "unsupported_policy":
-        extra["policy"] = {"moe": "1:per_route"}
+        extra["policy"] = {"moe": "1-64:triton"}
+    if mode == "stock_moe":
+        extra["policy"] = {"moe": ""}
     config = EngineArgs(
         model=hopper_model_config,
         skip_tokenizer_init=True,
@@ -306,15 +317,23 @@ def test_hopper_default_dispatch(hopper_model_config, mode, tp):
         additional_config=extra,
     ).create_engine_config()
     decode = specialized_decode_config(config)
-    if mode in ("stock", "eager", "unsupported_policy"):
+    if mode in ("stock", "eager", "unsupported_policy") or (
+        BLACKWELL and mode in ("other_attention", "bf16_ssm")
+    ):
         assert decode is None
         return
     assert decode is not None
-    assert config.cache_config.cache_dtype == "auto"
+    assert config.cache_config.cache_dtype == ("fp8" if BLACKWELL else "auto")
     policy = Policy(dict(decode.policy))
     assert policy("boundary", 1) == 1
     assert policy("boundary", 64) == 5
-    assert policy("moe", 1) == "triton"
+    moe_choice = None if mode == "stock_moe" else "grouped"
+    if BLACKWELL and moe_choice:
+        assert policy("moe", 1) == "per_route"
+        assert policy("moe", 8) == ("per_route" if tp == 8 else "grouped")
+    else:
+        assert policy("moe", 1) == moe_choice
+    assert policy("moe", 64) == moe_choice
     assert policy("dense_mlp", 1) == "cute"
     assert policy("logits_gather", 1) == "nvlink"
     assert policy.enabled("kda") == (mode != "bf16_ssm")
