@@ -108,7 +108,7 @@ def _mock_mmap_region(num_chunks: int, row_bytes: int = 16):
 
 
 @pytest.fixture
-def deferred_tiering_manager(tmp_path, manager_lock):
+def deferred_tiering_manager(tmp_path, manager_lock, request):
     page = region_module.mmap.PAGESIZE
     spec = TieringOffloadingSpec(make_offloading_config())
     region = region_module.SharedOffloadRegion(
@@ -122,7 +122,9 @@ def deferred_tiering_manager(tmp_path, manager_lock):
         # Caller-owned path: success does not unlink it.
         unlink_owner=False,
     )
-    primary = CPUPrimaryTierOffloadingManager(num_chunks=2, mmap_region=region)
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=2, mmap_region=region, cache_policy=getattr(request, "param", "lru")
+    )
     managers = []
 
     spec.async_init = True
@@ -1078,6 +1080,170 @@ def test_every_lookup_result_has_a_declared_cascade_behavior():
     """A new LookupResult must state what the cascade does with it, rather
     than falling into whichever branch happens to catch it."""
     assert set(_CASCADE_SUPPLY_BEHAVIOR) == set(LookupResult)
+
+
+@pytest.fixture
+def cascade_tiers(deferred_tiering_manager, manager_lock):
+    create, primary, spec, _ = deferred_tiering_manager
+    parent = _parent_ctx(primary.get_kv_memoryview(), manager_lock)
+
+    class RequestTier(MetricsSecondaryTierManager):
+        def on_new_request(self, req_context):
+            if req_context.kv_transfer_params:
+                return SecondaryTierRequestContext(policy=OffloadPolicy.REQUEST_LEVEL)
+            return SecondaryTierRequestContext(receives_stores=False)
+
+    def setup(*modes):
+        tiers = [RequestTier(spec, parent, mode, access_mode=mode) for mode in modes]
+        return create(*tiers), primary, *tiers
+
+    return setup
+
+
+@pytest.mark.parametrize("source", ["store", "promotion"])
+def test_deferred_cascade_survives_competing_store(cascade_tiers, source):
+    """The peers share one pin until each transfer takes its own."""
+    mgr, primary, tier, read_only = cascade_tiers("readwrite", "read")
+    writer, other = ReqContext("writer"), ReqContext("other")
+    peers = [ReqContext(name, {"dest": name}) for name in ("one", "two")]
+    step = ScheduleEndContext((), (), ())
+    keys = to_keys([1, 2])
+    positions = [16, 32]
+    compute = StoreTrigger.ON_COMPUTE
+    promotion = None
+    mgr.on_new_request(writer)
+    if source == "promotion":
+        tier.lookup_result = LookupResult.HIT
+        assert mgr.commit_hits(keys, positions, writer) is not None
+        mgr.on_schedule_end(step)
+        [promotion] = tier.submitted_loads
+        assert promotion.materialize()
+    else:
+        store = mgr.prepare_store(keys, positions, writer, trigger=compute)
+        assert store is not None and store.keys_to_store == keys
+    mgr.on_request_finished(writer)
+
+    for peer in peers:
+        mgr.on_new_request(peer)
+        hit = mgr.prepare_store(keys, positions, peer, trigger=StoreTrigger.ON_HIT)
+        assert hit is not None and not hit.keys_to_store and not hit.keys_to_retry
+        mgr.on_request_finished(peer)
+    mgr.on_schedule_end(step)
+    assert not tier.submitted_stores
+
+    if promotion is not None:
+        tier.finished_jobs.append(JobResult(job_id=promotion.job_id, success=True))
+    else:
+        for key, pos in zip(keys, positions):
+            mgr.complete_store([key], [pos], writer, trigger=compute)
+
+    mgr.on_new_request(other)
+    competing = mgr.prepare_store(to_keys([3]), [16], other, trigger=compute)
+    assert competing is not None and competing.keys_to_retry == to_keys([3])
+    assert primary.get_num_available_chunks() == 0
+
+    mgr.on_schedule_end(step)
+    assert not read_only.submitted_stores
+    targets = [job.req_context for job in tier.submitted_stores]
+    assert len(targets) == len(peers) and all(peer in targets for peer in peers)
+    for job in tier.submitted_stores:
+        assert list(job.keys) == keys
+        assert primary.get_num_available_chunks() == 0
+        tier.finished_jobs.append(JobResult(job_id=job.job_id, success=True))
+        mgr.on_schedule_end(step)
+    assert primary.get_num_available_chunks() == len(keys)
+
+
+@pytest.mark.parametrize("deferred_tiering_manager", ["lru", "arc"], indirect=True)
+@pytest.mark.parametrize("shared", [False, True])
+def test_resumed_store_releases_unshared_chunks_before_flush(cascade_tiers, shared):
+    """Only a different request can still need a pin after the writer's send."""
+    mgr, primary, tier = cascade_tiers("readwrite")
+    writer = ReqContext("writer", {"dest": "writer"})
+    peer = ReqContext("peer", {"dest": "peer"})
+    other = ReqContext("other")
+    keys = to_keys([1, 2])
+    step = ScheduleEndContext((), (), ())
+    compute = StoreTrigger.ON_COMPUTE
+    hit = StoreTrigger.ON_HIT
+    mgr.on_new_request(writer)
+    mgr.prepare_store(keys, [16, 32], writer, trigger=compute)
+    mgr.prepare_store(keys, [16, 32], writer, trigger=hit)
+    mgr.on_request_finished(writer)
+    if shared:
+        mgr.on_new_request(peer)
+        mgr.prepare_store(keys[:1], [16], peer, trigger=hit)
+        mgr.on_request_finished(peer)
+    mgr.on_schedule_end(step)
+
+    mgr.complete_store(keys, [16, 32], writer, trigger=compute)
+    [direct] = tier.submitted_stores
+    assert direct.req_context == writer and list(direct.keys) == keys
+    tier.finished_jobs.append(JobResult(direct.job_id, True))
+    mgr.on_new_request(other)
+    # prepare_store polls the completed send before choosing an eviction victim.
+    offer = mgr.prepare_store(to_keys([3]), [16], other, trigger=compute)
+    assert offer is not None and offer.keys_to_store == to_keys([3])
+    assert mgr.has_pending_work() is shared
+    if shared:
+        assert offer.evicted_keys == keys[1:]
+    mgr.complete_store(offer.keys_to_store, [16], other, trigger=compute)
+    mgr.on_request_finished(other)
+    mgr.on_schedule_end(step)
+    if shared:
+        [_, deferred] = tier.submitted_stores
+        assert deferred.req_context == peer and list(deferred.keys) == keys[:1]
+        tier.finished_jobs.append(JobResult(deferred.job_id, True))
+        mgr.on_schedule_end(step)
+    else:
+        assert tier.submitted_stores == [direct]
+    assert primary.get_num_available_chunks() == primary.num_chunks
+
+
+@pytest.mark.parametrize("new_dest", [None, {"dest": "new"}], ids=["local", "peer"])
+def test_deferred_cascade_stays_with_finished_request(cascade_tiers, new_dest):
+    """An internal request ID can be reused before the next schedule end."""
+    mgr, primary, tier = cascade_tiers("readwrite")
+    writer = ReqContext("writer")
+    peer = ReqContext("reused", {"dest": "old"})
+    keys = to_keys([1, 2])
+    step = ScheduleEndContext((), (), ())
+    mgr.on_new_request(writer)
+    mgr.prepare_store(keys, [16, 32], writer, trigger=StoreTrigger.ON_COMPUTE)
+    mgr.on_new_request(peer)
+    mgr.prepare_store(keys, [16, 32], peer, trigger=StoreTrigger.ON_HIT)
+    mgr.on_request_finished(peer)
+    mgr.complete_store(keys[:1], [16], writer, trigger=StoreTrigger.ON_COMPUTE)
+
+    replacement = ReqContext(peer.req_id, new_dest)
+    mgr.on_new_request(replacement)
+    # A key that lands too late for the old request has no remaining reader.
+    mgr.complete_store(keys[1:], [32], writer, trigger=StoreTrigger.ON_COMPUTE)
+    assert primary.is_evictable(keys[1])
+    mgr.on_schedule_end(step)
+    [job] = tier.submitted_stores
+    assert job.req_context == peer and list(job.keys) == keys[:1]
+    tier.finished_jobs.append(JobResult(job_id=job.job_id, success=True))
+    mgr.on_request_finished(replacement)
+    mgr.on_schedule_end(step)
+    assert primary.get_num_available_chunks() == primary.num_chunks
+
+
+def test_read_only_request_tier_does_not_hold_deferred_keys(cascade_tiers):
+    mgr, primary, tier = cascade_tiers("read")
+    writer = ReqContext("writer")
+    peer = ReqContext("peer", {"dest": "peer"})
+    keys = to_keys([1, 2])
+    mgr.on_new_request(writer)
+    mgr.prepare_store(keys, [16, 32], writer, trigger=StoreTrigger.ON_COMPUTE)
+    policy = mgr.on_new_request(peer).policy
+    mgr.prepare_store(keys, [16, 32], peer, trigger=StoreTrigger.ON_HIT)
+    mgr.on_request_finished(peer)
+    mgr.complete_store(keys, [16, 32], writer, trigger=StoreTrigger.ON_COMPUTE)
+    assert primary.get_num_available_chunks() == primary.num_chunks
+    assert policy == OffloadPolicy.CHUNK_LEVEL
+    assert not mgr.has_pending_work()
+    assert not tier.submitted_stores
 
 
 def test_factory_forwards_access_mode_to_example_tier():
