@@ -8,6 +8,7 @@ steps:
   timeout_in_minutes: 60
   device: h200_35gb
   source_file_dependencies: &v1-sample-logits-deps
+    - examples/features/logits_processor/
     - vllm/config/
     - vllm/distributed/
     - "!vllm/distributed/kv_transfer/"
