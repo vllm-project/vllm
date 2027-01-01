@@ -48,7 +48,10 @@ from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
-from vllm.v1.worker.gpu.spec_decode.utils import get_draft_vllm_config
+from vllm.v1.worker.gpu.spec_decode.utils import (
+    check_draft_context_window,
+    get_draft_vllm_config,
+)
 from vllm.v1.worker.utils import (
     AttentionGroup,
     clear_layer_kv_caches,
@@ -330,6 +333,9 @@ class DraftModelSpeculator(BaseSpeculator):
         for layer_name in self.draft_attn_layer_names:
             all_attn_layers[layer_name].is_draft_layer = True
             all_attn_layers[layer_name].parallel_group = None
+        check_draft_context_window(
+            self.speculative_config, all_attn_layers, self.draft_attn_layer_names
+        )
 
         target_supports_mm = self.vllm_config.model_config.supports_multimodal_inputs
         draft_supports_mm = supports_multimodal_embeddings(self.model)
