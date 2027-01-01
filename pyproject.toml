@@ -136,6 +136,9 @@ docstring-code-format = true
 [tool.ty]
 baseline = "tools/pre_commit/ty-baseline.json"
 
+[tool.ty.environment]
+python-platform = "linux"
+
 [tool.ty.src]
 include = ["vllm", "tests"]
 exclude = ["**/third_party/**"]
