@@ -151,6 +151,43 @@ def test_flydsl_matches_triton(
         assert lse is None
 
 
+@pytest.mark.parametrize("case", ["fixed", "ragged"])
+@pytest.mark.parametrize("return_lse", [False, True])
+@pytest.mark.parametrize("num_heads,group", [(96, 16), (20, 10)])
+@torch.inference_mode()
+def test_flydsl_splits_wide_head_calls(
+    flydsl_ops, case: str, return_lse: bool, num_heads: int, group: int
+) -> None:
+    """ShardQ hands sparse MLA a token slice with all heads (96 on Kimi-K3.1
+    at TP8), above the kernel's 16: it runs as equal head groups."""
+    ops, launches = flydsl_ops
+    gen = torch.Generator().manual_seed(num_heads)
+    num_slots = 3 * TOPK
+    kv = _fp8_ds_mla_cache(num_slots, gen).unsqueeze(1)
+    indptr, indices, has_invalid = _indices(case, 40, num_slots, gen)
+    q = (torch.randn(40, num_heads, KV_LORA_RANK + ROPE_DIM, generator=gen) * 0.5).to(
+        "cuda", torch.bfloat16
+    )
+    scale = (KV_LORA_RANK + ROPE_DIM) ** -0.5
+
+    out, lse = _run(ops, q, kv, indptr, indices, has_invalid, return_lse, scale)
+    assert launches == [(group, has_invalid, return_lse)] * (num_heads // group)
+    ops._FLYDSL_SPARSE_MLA = False
+    ref_out, ref_lse = _run(ops, q, kv, indptr, indices, has_invalid, return_lse, scale)
+
+    assert not out.isnan().any()
+    torch.testing.assert_close(out, ref_out, atol=3e-2, rtol=2e-2)
+    cos = torch.nn.functional.cosine_similarity(
+        out.float().flatten(), ref_out.float().flatten(), dim=0
+    )
+    assert cos > 0.9999
+    if return_lse:
+        assert lse is not None and ref_lse is not None
+        torch.testing.assert_close(lse, ref_lse.view_as(lse), atol=1e-3, rtol=1e-4)
+    else:
+        assert lse is None
+
+
 @torch.inference_mode()
 def test_flydsl_cache_past_4gib(flydsl_ops) -> None:
     """The non-DCP K3.1 call hands FlyDSL its whole packed block-row space,
