@@ -36,6 +36,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (
     NixlBaseConnectorScheduler,
 )
@@ -43,6 +44,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlConnectorMetadata,
     ReqId,
     TransferId,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
+    NixlKVConnectorStats,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import get_transfer_id
 from vllm.logger import init_logger
@@ -115,6 +119,15 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             and not vllm_config.kv_transfer_config.enable_kv_checksum
             and current_platform.is_cuda_alike(),
         )
+
+        # Recorded here rather than on the workers so each event counts once
+        # regardless of TP size.
+        self._xfer_stats = NixlKVConnectorStats()
+
+    def get_kv_connector_stats(self) -> KVConnectorStats | None:
+        if self._xfer_stats.is_empty():
+            return None
+        return self._xfer_stats.clone_and_reset()
 
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
@@ -379,6 +392,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
                 rid,
                 self._push_registration_timeout,
             )
+            self._xfer_stats.record_registration_expired()
 
         # D side: package pending registrations for D workers to send out.
         if self._push_pending_registrations:
