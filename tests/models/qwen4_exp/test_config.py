@@ -109,7 +109,11 @@ def test_qwen4_training_extraction_source(
     )
     config.speculative_config = spec
     verify = Qwen4ExpForConditionalGenerationConfig.verify_and_update_config
-    if current_platform.is_cuda_alike() or current_platform.is_out_of_tree():
+    if (
+        current_platform.is_cuda_alike()
+        or current_platform.is_xpu()
+        or current_platform.is_out_of_tree()
+    ):
         verify(config)
     else:
         with pytest.raises(NotImplementedError, match="speculative decoding methods"):
