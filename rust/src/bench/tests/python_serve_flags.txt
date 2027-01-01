@@ -46,6 +46,7 @@
 --no-reranker
 --no-self-timed
 --no-stream
+--num-cache-fill-prompts
 --num-prompts
 --num-warmups
 --output-len

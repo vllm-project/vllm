@@ -49,6 +49,7 @@ const PYTHON_ONLY: &[&str] = &[
     // misc python-side controls
     "--hf-name",
     "--no-stream",
+    "--num-cache-fill-prompts",
     "--probe-request-rate",
 ];
 
