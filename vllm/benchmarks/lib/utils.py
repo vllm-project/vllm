@@ -5,8 +5,23 @@ import argparse
 import json
 import math
 import os
+from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
+
+import numpy as np
+
+
+def redact_sensitive_namespace(
+    args: argparse.Namespace, fields: tuple[str, ...]
+) -> argparse.Namespace:
+    """Return a copy of CLI arguments with selected values redacted."""
+    redacted_args = argparse.Namespace(**vars(args))
+    for field in fields:
+        if getattr(redacted_args, field, None) is not None:
+            setattr(redacted_args, field, "***")
+    return redacted_args
 
 
 def extract_field(
@@ -25,9 +40,7 @@ def extract_field(
 
 
 def use_compile(args: argparse.Namespace, extra_info: dict[str, Any]) -> bool:
-    """
-    Check if the benchmark is run with torch.compile
-    """
+    """Check if the benchmark is run with torch.compile."""
     return not (
         extract_field(args, extra_info, "compilation_config.mode") == "0"
         or "eager" in getattr(args, "output_json", "")
@@ -38,8 +51,7 @@ def use_compile(args: argparse.Namespace, extra_info: dict[str, Any]) -> bool:
 def convert_to_pytorch_benchmark_format(
     args: argparse.Namespace, metrics: dict[str, list], extra_info: dict[str, Any]
 ) -> list:
-    """
-    Save the benchmark results in the format used by PyTorch OSS benchmark with
+    """Save the benchmark results in the format used by PyTorch OSS benchmark with
     on metric per record
     https://github.com/pytorch/pytorch/wiki/How-to-integrate-with-PyTorch-OSS-benchmark-database
     """
@@ -118,6 +130,39 @@ def write_to_json(filename: str, records: list) -> None:
             cls=InfEncoder,
             default=lambda o: f"<{type(o).__name__} is not JSON serializable>",
         )
+
+
+@dataclass(frozen=True, slots=True)
+class LatencyStats:
+    """Summary of a latency distribution, in milliseconds."""
+
+    mean: float
+    std: float
+    median: float
+    # (percentile, value) pairs in the requested order.
+    percentiles: list[tuple[float, float]]
+
+
+def summarize_latencies_ms(
+    values_s: Sequence[float], selected_percentiles: Iterable[float]
+) -> LatencyStats:
+    """Summarize latencies given in seconds; an empty input yields zeros."""
+    values = values_s or 0
+    return LatencyStats(
+        mean=np.mean(values) * 1000,
+        std=np.std(values) * 1000,
+        median=np.median(values) * 1000,
+        percentiles=[
+            (p, np.percentile(values, p) * 1000) for p in selected_percentiles
+        ],
+    )
+
+
+def compute_tpot(latency: float, ttft: float, output_len: int) -> float | None:
+    """Mean time per output token after the first; None if output_len <= 1."""
+    if output_len <= 1:
+        return None
+    return (latency - ttft) / (output_len - 1)
 
 
 @contextmanager

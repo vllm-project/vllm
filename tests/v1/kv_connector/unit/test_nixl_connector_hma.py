@@ -3,34 +3,593 @@
 """Unit tests for NixlConnectorScheduler with HMA and Mamba N-1 prefill."""
 
 import gc
-from unittest.mock import patch
+import queue
+import threading
+from collections import defaultdict
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 import torch
 
 from tests.v1.attention.utils import MockMambaBuilder
+from tests.v1.core.utils import uniform_spec
+from tests.v1.kv_connector.unit.utils import (
+    KVCacheGroupSpec,
+    assert_kv_cache_empty,
+)
 from vllm import LLM, SamplingParams
-from vllm.config import KVTransferConfig
+from vllm.config import KVTransferConfig, set_current_vllm_config
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import _LocalDescs
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
+    NixlConnectorWorker,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
 )
+from vllm.v1.hisparse import runtime as hisparse_runtime
+from vllm.v1.hisparse.backend import CUDAHiSparseBackend
+from vllm.v1.hisparse.binding import allocate_hisparse_kv_caches
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheLayout,
+    KVCacheTensor,
+    MLAAttentionSpec,
+    get_reusable_prefix_length,
+)
+from vllm.v1.request import Request
 
 from .utils import (
+    as_single_stage,
     create_request,
     create_vllm_config,
     make_kv_cache_config,
+    make_kv_cache_group,
+    make_nixl_push_scheduler,
     make_nixl_scheduler,
+    maybe_update_block_size,
+    pair_groups,
+    pair_locals,
+    region_pairs_by_index,
+    remote_stage,
 )
+
+
+def _whole_block_descs(worker, ranks=(0,)) -> None:
+    """Move every paired block whole with `ranks`, region `i`'s blocks at
+    desc ids `100 * i` onward on both sides."""
+    stage = remote_stage(worker, "P")
+    pairs = stage.pairs
+    block_len = worker.block_len_per_layer[0]
+    stage.byte_ranges = [{r: [(0, 0, block_len)] for r in ranks}] * len(
+        pair_locals(pairs)
+    )
+    # Per cache group, this side's and the peer's starting desc id.
+    stage.desc_starts = {
+        r: {
+            group: (
+                np.array(
+                    [100 * local for _, local, g in pairs if g == group],
+                    dtype=np.int32,
+                ),
+                np.array(
+                    [100 * remote for remote, _, g in pairs if g == group],
+                    dtype=np.int32,
+                ),
+            )
+            for group in dict.fromkeys(pair_groups(pairs))
+        }
+        for r in ranks
+    }
+    stage.xfer_side_handles = stage.xfer_side_handles or {r: 1000 + r for r in ranks}
+    stage.region_num_blocks = stage.region_num_blocks or [100] * len(pair_locals(pairs))
+
+
+@pytest.fixture
+def region_pull_worker():
+    """Real page mapping and descriptors, with only the transport mocked."""
+    worker = object.__new__(NixlConnectorWorker)
+    worker.engine_id = "D"
+    worker.tp_rank = 0
+    worker.block_size = 64
+    worker._physical_blocks_per_logical_kv_block = 1
+    worker._physical_blocks_per_group = [1, 1]
+    worker._remote_physical_blocks_per_group = {"P": [2]}
+    worker.enable_permute_local_kv = False
+    worker.enable_heterogeneous_attn_post_process = False
+    worker._engine_last_active = {}
+    worker._engine_clock_offset = {}
+    worker._handshake_lock = threading.RLock()
+    worker._handshake_futures = {}
+    worker._bidirectional_kv_xfer_enabled = False
+    worker._recving_transfers = {}
+    worker._failed_remote_engines = set()
+    worker._disconnected_remote_engines = set()
+    worker._invalid_remote_engines = set()
+    worker._remote_registration_generations = {}
+    worker.use_mla, worker._has_mamba = True, False
+    worker.dcp_size = 1
+    worker.dcp_rank = 0
+    spec = MLAAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    )
+    worker.kv_cache_config = KVCacheConfig(
+        num_blocks=100,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["resident"], spec, enable_kv_transfer=False),
+            KVCacheGroupSpec(["host"], spec),
+            KVCacheGroupSpec(["indexer"], spec),
+        ],
+    )
+    worker._group_spec_types = (MLAAttentionSpec, MLAAttentionSpec)
+    worker._group_dcp_sharded = (True, True)
+    worker._dcp_replicated_groups = set()
+    worker.region_group_ids = [0, 1]
+    stage = remote_stage(worker, "P")
+    # The peer puts both regions in cache group 0; local groups are [0, 1].
+    worker.remote_group_ids = {"P": [0, 0]}
+    stage.pairs = region_pairs_by_index(2, groups=[0, 1])
+    worker.num_regions = 2
+    worker.block_len_per_layer = [1024, 1024]
+    worker.transfer_topo = MagicMock()
+    worker.transfer_topo.tp_ratio.return_value = 1
+    worker.transfer_topo.block_size_ratio.return_value = 1
+    worker.transfer_topo.get_engine_info.return_value = SimpleNamespace(
+        remote_tp_size=4,
+        remote_dcp_size=1,
+        remote_block_size=64,
+        remote_physical_blocks_per_logical=2,
+    )
+    worker.source_ranks = {"P": [(0,), (0,)]}
+    worker._mixed_mem_types = True
+    stage.local_descs = _LocalDescs(1, {}, dram_handle=2)
+    worker.dst_num_blocks = {"P": 100, "D": 100}
+    stage.region_num_blocks = [100, 100]
+    stage.xfer_side_handles = {0: 3}
+    # The MLA regions move whole blocks.
+    _whole_block_descs(worker)
+    worker._remote_agents = {"P": {(0, 0): "P-rank0"}}
+    worker._engine_by_address = {("localhost", 1): "P"}
+    worker._read_blocks_mixed = MagicMock()  # type: ignore[method-assign]
+    worker.nixl_wrapper = MagicMock()
+    return worker
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("local_ratio,remote_ratio", [(1, 2), (2, 1), (2, 2)])
+@pytest.mark.parametrize("num_tokens", [160, 224])
+@pytest.mark.parametrize("cached", [0, 1])
+def test_region_pull_ignores_allocation_padding(
+    region_pull_worker, local_ratio, remote_ratio, num_tokens, cached
+):
+    """Padded capacity must not shift either the host or indexer token range."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        NixlConnectorMetadata,
+    )
+    from vllm.utils.math_utils import cdiv
+
+    worker = region_pull_worker
+    worker._physical_blocks_per_logical_kv_block = local_ratio
+    worker._physical_blocks_per_group = [local_ratio] * 2
+    worker._remote_physical_blocks_per_group = {"P": [remote_ratio]}
+    worker.transfer_topo.get_engine_info.return_value = SimpleNamespace(
+        remote_tp_size=4,
+        remote_dcp_size=1,
+        remote_block_size=64,
+        remote_physical_blocks_per_logical=remote_ratio,
+    )
+    local_count = cdiv(num_tokens, 64 * local_ratio)
+    remote_count = cdiv(num_tokens, 64 * remote_ratio)
+    # The host has a cached prefix, while the indexer still needs the full range.
+    local = [
+        list(range(30 + cached, 30 + local_count)),
+        list(range(40, 40 + local_count)),
+    ]
+    metadata = NixlConnectorMetadata()
+    metadata.add_new_req_to_recv(
+        request_id="request",
+        local_block_ids=local,
+        local_num_computed_blocks=(0, cached, 0),
+        awaiting_kvs=True,
+        kv_transfer_params={
+            "remote_engine_id": "P",
+            "remote_request_id": "request-P",
+            "remote_host": "localhost",
+            "remote_port": 1,
+            "remote_num_tokens": num_tokens,
+            "remote_block_ids": [list(range(10, 10 + remote_count))],
+        },
+    )
+    meta = metadata.reqs_to_recv["request"]
+    meta.local_physical_block_ids = worker._logical_to_kernel_block_ids(
+        local, [local_ratio] * 2
+    )
+    worker._read_blocks_for_req("request", meta)
+    read = worker._read_blocks_mixed.call_args.kwargs
+    source_start = 10 * remote_ratio
+    # Equal layouts move whole allocated kernel blocks, padding included.
+    # Otherwise `_pair_blocks` clips the transferred range at the last token.
+    valid_pages = cdiv(num_tokens, 64)
+    local_group0_end = (
+        30 * local_ratio + valid_pages
+        if local_ratio != remote_ratio
+        else (30 + local_count) * local_ratio
+    )
+    local_group1_end = (
+        100 + 40 * local_ratio + valid_pages
+        if local_ratio != remote_ratio
+        else 100 + (40 + local_count) * local_ratio
+    )
+    remote_group0_end = (
+        source_start + valid_pages
+        if local_ratio != remote_ratio
+        else source_start + remote_count * remote_ratio
+    )
+    remote_group1_end = (
+        100 + source_start + valid_pages
+        if local_ratio != remote_ratio
+        else 100 + source_start + remote_count * remote_ratio
+    )
+    assert read["remote_block_descs_ids"].tolist() == (
+        list(range(source_start + cached * local_ratio, remote_group0_end))
+        + list(range(100 + source_start, remote_group1_end))
+    )
+    assert read["local_block_descs_ids"].tolist() == (
+        list(range((30 + cached) * local_ratio, local_group0_end))
+        + list(range(100 + 40 * local_ratio, local_group1_end))
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("num_pages", [0, 3, 19])
+@pytest.mark.parametrize("region_groups", [(0, 1), (1, 0, 1)])
+def test_dcp_region_pull(region_pull_worker, num_pages, region_groups):
+    """Read each uncached page from its DCP rank; notify ranks with no pages."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        RemoteMeta,
+        ReqMeta,
+    )
+
+    worker = region_pull_worker
+    worker.region_group_ids = list(region_groups)
+    worker.num_regions = len(region_groups)
+    stage = remote_stage(worker, "P")
+    # Every peer region is in cache group 0, so local groups do not match.
+    worker.remote_group_ids["P"] = [0] * (max(region_groups) + 1)
+    stage.pairs = region_pairs_by_index(worker.num_regions, groups=region_groups)
+    stage.region_num_blocks = [100] * worker.num_regions
+    worker.block_len_per_layer = [1024] * worker.num_regions
+    worker.dcp_rank = 0
+    remote = worker.transfer_topo.get_engine_info.return_value
+    remote.remote_tp_size = remote.remote_dcp_size = 8
+    remote.remote_physical_blocks_per_logical = 1
+    worker._remote_physical_blocks_per_group = {"P": [1]}
+    ranks = tuple(range(8))
+    worker.source_ranks["P"] = [ranks, ranks]
+    remote_stage(worker, "P").xfer_side_handles = {r: 1000 + r for r in ranks}
+    _whole_block_descs(worker, ranks)
+    worker._remote_agents = {"P": {(0, r): f"P-rank{r}" for r in ranks}}
+    # Two regions with different prefix hits, plus one padding page each.
+    local = (
+        [list(range(31, 31 + num_pages)), list(range(42, 41 + num_pages))]
+        if num_pages
+        else []
+    )
+    meta = ReqMeta(
+        local,
+        local,
+        tp_size=8,
+        local_num_computed_blocks=(0, 1, 2),
+        remote=RemoteMeta(
+            [[10, 11, 12]],
+            "localhost",
+            1,
+            "P",
+            "request-P",
+            num_tokens=max(0, num_pages * 64 - 7),
+        ),
+    )
+    worker._read_blocks_for_req("request", meta)
+    reads = {
+        call.kwargs["remote_xfer_side_handle"] - 1000: call.kwargs
+        for call in worker._read_blocks_mixed.call_args_list
+    }
+    notified = {call.args[0] for call in worker.nixl_wrapper.send_notif.call_args_list}
+    for rank in ranks:
+        expected = [
+            (region * 100 + 30 + group * 10 + page, region * 100 + 10 + page // 8)
+            # Descriptors are emitted by local cache group, then by region.
+            for region, group in sorted(enumerate(region_groups), key=lambda x: x[1])
+            # DCP pairing has no token end, so the allocated padding page is read.
+            for page in range(group + 1, num_pages + 1)
+            if page % 8 == rank
+        ]
+        if expected:
+            read = reads[rank]
+            assert (
+                list(zip(read["local_block_descs_ids"], read["remote_block_descs_ids"]))
+                == expected
+            )
+            assert f"P-rank{rank}" not in notified
+        else:
+            assert rank not in reads and f"P-rank{rank}" in notified
+
+
+@pytest.mark.cpu_test
+def test_dcp_replicated_groups_follow_the_spec_not_its_type():
+    """Replicated MLA draft caches are found by `dcp_sharded`, whether or not
+    the draft layers are windowed."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
+        get_dcp_replicated_group_ids,
+    )
+
+    common = dict(block_size=64, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    window = SlidingWindowManager.config(sliding_window=128)
+    groups = [
+        make_kv_cache_group([f"layer.{i}"], spec, manager_config=manager_config)
+        for i, (spec, manager_config) in enumerate(
+            [
+                (MLAAttentionSpec(**common), None),
+                (MLAAttentionSpec(**common), window),
+                (MLAAttentionSpec(**common, dcp_sharded=False), None),
+                (MLAAttentionSpec(**common, dcp_sharded=False), window),
+                # Non-MLA replicated caches keep their existing transfer path.
+                (AttentionSpec(**common, dcp_sharded=False), None),
+            ]
+        )
+    ]
+    assert get_dcp_replicated_group_ids(groups) == {2, 3}
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("tp_rank", [0, 3])
+@pytest.mark.parametrize("short_remote_draft", [False, True])
+def test_dcp_pull_reads_replicated_draft_group_from_one_rank(
+    region_pull_worker, tp_rank, short_remote_draft
+):
+    """A DCP prefill keeps its sliding-window MLA draft whole on every rank:
+    read each target page from its DCP rank and the draft group from one rank."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        RemoteMeta,
+        ReqMeta,
+    )
+
+    worker = region_pull_worker
+    worker.tp_rank = tp_rank
+    worker._group_spec_types = (MLAAttentionSpec, MLAAttentionSpec)
+    worker._group_dcp_sharded = (True, False)
+    worker._dcp_replicated_groups = {1}
+    stage = remote_stage(worker, "P")
+    worker.remote_group_ids = {"P": [0, 1]}
+    stage.pairs = region_pairs_by_index(2, groups=[0, 1])
+    remote = worker.transfer_topo.get_engine_info.return_value
+    remote.remote_tp_size = remote.remote_dcp_size = 4
+    remote.remote_physical_blocks_per_logical = 1
+    worker._remote_physical_blocks_per_group = {"P": [1, 1]}
+    ranks = tuple(range(4))
+    worker.source_ranks["P"] = [ranks, ranks]
+    remote_stage(worker, "P").xfer_side_handles = {r: 1000 + r for r in ranks}
+    _whole_block_descs(worker, ranks)
+    worker._remote_agents = {"P": {(0, r): f"P-rank{r}" for r in ranks}}
+    # 8 pages: target pages are interleaved over the 4 remote DCP ranks (2 remote
+    # blocks each), the draft window keeps the last 3 pages on every rank.
+    local = [list(range(30, 38)), [45, 46, 47]]
+    remote_draft = [22, 23] if short_remote_draft else [20, 21, 22, 23]
+    meta = ReqMeta(
+        local,
+        local,
+        tp_size=4,
+        local_num_computed_blocks=(0, 0),
+        remote=RemoteMeta([[10, 11], remote_draft], "localhost", 1, "P", "P-req"),
+    )
+    if short_remote_draft:
+        # D cannot be missing draft pages that P never sent.
+        with pytest.raises(AssertionError, match="decode needs 3 blocks"):
+            worker._read_blocks_for_req("request", meta)
+        return
+    worker._read_blocks_for_req("request", meta)
+    reads = {
+        call.kwargs["remote_xfer_side_handle"] - 1000: list(
+            zip(
+                call.kwargs["local_block_descs_ids"],
+                call.kwargs["remote_block_descs_ids"],
+            )
+        )
+        for call in worker._read_blocks_mixed.call_args_list
+    }
+    for rank in ranks:
+        expected = [(30 + rank + 4 * i, 10 + i) for i in range(2)]
+        if rank == tp_rank:
+            expected += [(100 + 45 + i, 100 + 21 + i) for i in range(3)]
+        assert reads[rank] == expected
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "local_swa,remote_swa,local_cached_swa,expected_pairs",
+    [
+        # Trailing-aligned pairing skips a leading null block (0) in the
+        # remote sliding-window list instead of left-aligning onto it.
+        ([41, 42], [0, 11, 12], 0, [(141, 111), (142, 112)]),
+        # Exact in-window list after leading-null stripping on P.
+        ([41, 42], [11, 12], 0, [(141, 111), (142, 112)]),
+        # Local prefix hit on the sliding-window group: pair the uncached tail.
+        ([42], [11, 12], 1, [(142, 112)]),
+    ],
+)
+def test_dcp_pull_pairs_unsharded_swa_group_from_tail(
+    region_pull_worker, local_swa, remote_swa, local_cached_swa, expected_pairs
+):
+    """Unsharded head-sharded attention groups (e.g. a GQA sliding-window
+    drafter under a DCP target) are not interleaved across DCP ranks and must
+    pair from the trailing token rather than counting from token 0."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        RemoteMeta,
+        ReqMeta,
+    )
+
+    worker = region_pull_worker
+    worker.dcp_size = 8
+    worker.dcp_rank = 2
+    worker.tp_rank = 2
+    worker._group_spec_types = (MLAAttentionSpec, AttentionSpec)
+    worker._group_dcp_sharded = (True, False)
+    worker._dcp_replicated_groups = set()
+    stage = remote_stage(worker, "P")
+    worker.remote_group_ids = {"P": [0, 1]}
+    stage.pairs = region_pairs_by_index(2, groups=[0, 1])
+    remote = worker.transfer_topo.get_engine_info.return_value
+    remote.remote_tp_size = remote.remote_dcp_size = 8
+    remote.remote_physical_blocks_per_logical = 1
+    worker._remote_physical_blocks_per_group = {"P": [1, 1]}
+    worker.source_ranks["P"] = [(2,), (2,)]
+    stage.xfer_side_handles = {2: 1002}
+    _whole_block_descs(worker, (2,))
+    worker._remote_agents = {"P": {(0, 2): "P-rank2"}}
+    local = [[30, 31], local_swa]
+    meta = ReqMeta(
+        local,
+        local,
+        tp_size=8,
+        local_num_computed_blocks=(0, 0, local_cached_swa),
+        remote=RemoteMeta([[10, 11], remote_swa], "localhost", 1, "P", "P-req"),
+    )
+    worker._read_blocks_for_req("request", meta)
+    call = worker._read_blocks_mixed.call_args
+    pairs = list(
+        zip(
+            call.kwargs["local_block_descs_ids"],
+            call.kwargs["remote_block_descs_ids"],
+        )
+    )
+    assert pairs == [(30, 10), (31, 11), *expected_pairs]
+
+
+@pytest.mark.cpu_test
+def test_region_pull_completion_zeros_only_own_padding(region_pull_worker):
+    """Completion must preserve neighboring layers and already imported pages."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        RemoteMeta,
+        ReqMeta,
+    )
+
+    worker = region_pull_worker
+    # Two strided layer regions in one backing, with nonzero layer offsets.
+    backing = torch.full((4, 3, 8), 7, dtype=torch.uint8)
+    caches = {"host": backing[:, 1], "indexer": backing[:, 2]}
+    worker.device_kv_caches = caches
+    worker.region_members = [[name] for name in caches]
+    worker.kv_caches_base_addr = {"D": {0: [c.data_ptr() for c in caches.values()]}}
+    worker.region_num_blocks = [4, 4]
+    worker.block_len_per_layer = [8, 8]
+    worker.block_stride_per_layer = [24, 24]
+    worker._skip_dram_xfer = False
+    worker._recving_metadata = {
+        "request": ReqMeta(
+            local_block_ids=[[1, 2], [0, 1]],
+            local_physical_block_ids=[[1, 2], [0, 1]],
+            tp_size=1,
+            remote=RemoteMeta([[3]], "localhost", 1, "P", "request-P"),
+        )
+    }
+    worker._get_new_notifs = MagicMock(return_value=set())
+    worker._pop_done_transfers = MagicMock(return_value=({"request"}, set()))
+    worker._replicated_pcp_done_sending = set()
+    worker._expired_send_reqs = set()
+    worker._failed_recv_reqs = queue.Queue()
+    worker._recv_failures = set()
+    worker._send_pending_recv_notifs = MagicMock()
+    worker._sync_device_after_direct_recv = MagicMock()
+    worker.use_host_buffer = False
+    worker._reqs_to_send = {}
+    result = worker.get_transfer_results()
+    expected = torch.full_like(backing, 7)
+    expected[2, 1] = 0
+    expected[1, 2] = 0
+    assert torch.equal(backing, expected)
+    assert result.finished_recving == {"request"}
+
+
+@pytest.mark.cpu_test
+def test_region_pull_completion_report_waits_for_post_processing(
+    region_pull_worker, monkeypatch
+):
+    """With a host-pinned KV cache, a receive whose completion queues GPU
+    post-processing is reported only once that work has completed: the report
+    frees an aborted request's blocks, which a zero-copy pull may reuse."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        RemoteMeta,
+        ReqMeta,
+    )
+
+    events: list[Any] = []
+
+    class FakeEvent:
+        def __init__(self):
+            self.done = False
+            events.append(self)
+
+        def record(self):
+            pass
+
+        def query(self):
+            return self.done
+
+    monkeypatch.setattr(torch.cuda, "Event", FakeEvent)
+    worker = region_pull_worker
+    worker._expired_send_reqs = set()
+    worker.deferred_recv_report = bw.DeferredBlockRelease()
+    backing = torch.full((4, 3, 8), 7, dtype=torch.uint8)
+    caches = {"host": backing[:, 1], "indexer": backing[:, 2]}
+    worker.device_kv_caches = caches
+    worker.region_members = [[name] for name in caches]
+    worker.kv_caches_base_addr = {"D": {0: [c.data_ptr() for c in caches.values()]}}
+    worker.region_num_blocks = [4, 4]
+    worker.block_len_per_layer = [8, 8]
+    worker.block_stride_per_layer = [24, 24]
+    worker._skip_dram_xfer = False
+    worker._recving_metadata = {
+        "request": ReqMeta(
+            local_block_ids=[[1, 2], [0, 1]],
+            local_physical_block_ids=[[1, 2], [0, 1]],
+            tp_size=1,
+            remote=RemoteMeta([[3]], "localhost", 1, "P", "request-P"),
+        )
+    }
+    worker._get_new_notifs = MagicMock(return_value=set())
+    worker._pop_done_transfers = MagicMock(return_value=({"request"}, set()))
+    worker._replicated_pcp_done_sending = set()
+    worker._failed_recv_reqs = queue.Queue()
+    worker._recv_failures = set()
+    worker._send_pending_recv_notifs = MagicMock()
+    worker._sync_device_after_direct_recv = MagicMock()
+    worker.use_host_buffer = False
+    worker._reqs_to_send = {}
+
+    # The zeroing is queued, so the receive is held back behind its event.
+    assert worker.get_transfer_results().finished_recving == set()
+    assert len(events) == 1
+
+    worker._pop_done_transfers = MagicMock(return_value=(set(), set()))
+    assert worker.get_transfer_results().finished_recving == set()
+    events[0].done = True
+    assert worker.get_transfer_results().finished_recving == {"request"}
+    assert worker.get_transfer_results().finished_recving == set()
 
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "swa_enabled,expected_sw_sizes",
     [
-        # SWA enabled: FullAttentionSpec (0) + SlidingWindowSpec (2048/16=128)
+        # SWA enabled: AttentionSpec (0) + AttentionSpec (2048/16=128)
         (True, [0, 128 + 1]),
-        # SWA disabled: only FullAttentionSpec (0)
+        # SWA disabled: only AttentionSpec (0)
         (False, [0]),
     ],
 )
@@ -64,60 +623,171 @@ def test_sw_sizes(mock_platform, swa_enabled, expected_sw_sizes):
 
 
 @pytest.mark.cpu_test
-def test_logical_to_kernel_block_ids_with_hma():
-    """Test _logical_to_kernel_block_ids expands blocks when HMA is enabled.
+def test_update_state_after_alloc_tracks_cached_blocks_per_group():
+    """Hybrid SWA+FA requests can have different prefix-cache-hit counts per
+    KV cache group. Each group's count must be tracked independently rather
+    than collapsed to a single scalar, or DCP read-phase alignment
+    (local_num_computed_blocks) would misalign one of the groups."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
+        NixlPullConnectorScheduler,
+    )
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
 
-    When HMA is enabled, the logical block size may differ from the kernel
-    block size. Each logical block maps to multiple kernel blocks.
-    """
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
-        NixlConnectorWorker,
+    scheduler = object.__new__(NixlPullConnectorScheduler)
+    scheduler._reqs_in_batch = set()
+    scheduler._reqs_need_save = {}
+    scheduler._reqs_need_recv = {}
+    scheduler.use_host_buffer = False
+    scheduler.is_bidirectional_kv_xfer_enabled = False
+    scheduler._is_hma_required = False
+    scheduler.kv_cache_config = MagicMock(
+        select_transfer_block_ids=lambda block_ids: block_ids
     )
 
-    # Create a mock worker with just the required attributes
-    # (use __new__ to skip __init__)
-    worker = object.__new__(NixlConnectorWorker)
+    def cached(block_id):
+        return KVCacheBlock(block_id=block_id, block_hash=object())
 
-    # Simulate HMA scenario: logical block size = 32, kernel block size = 16
-    # So each logical block maps to 2 kernel blocks eg [0]->[0,1]
-    worker._physical_blocks_per_logical_kv_block = 2
-    # FA + SW groups (neither is MambaSpec, so both get expanded)
-    worker.kv_cache_config = make_kv_cache_config(block_size=16, swa_enabled=True)
+    def uncached(block_id):
+        return KVCacheBlock(block_id=block_id)
 
-    # Test conversion: FA + SW group
-    logical_block_ids = [[0, 1, 2], [3, 4]]
-    kernel_block_ids = worker._logical_to_kernel_block_ids(
-        logical_block_ids, worker._physical_blocks_per_logical_kv_block
+    # Group 0 (full-attention): 2 of 3 blocks cached.
+    # Group 1 (sliding-window): 1 of 3 blocks cached.
+    blocks = KVCacheBlocks(
+        blocks=(
+            [cached(0), cached(1), uncached(2)],
+            [cached(10), uncached(11), uncached(12)],
+        )
     )
 
-    expected_kernel_block_ids = [[0, 1, 2, 3, 4, 5], [6, 7, 8, 9]]
-    assert kernel_block_ids == expected_kernel_block_ids, (
-        f"Expected {expected_kernel_block_ids}, got {kernel_block_ids}"
+    request = create_request(do_remote_prefill=True)
+
+    scheduler.update_state_after_alloc(request, blocks, num_external_tokens=2)
+
+    _, _, local_num_computed_blocks, awaiting_kvs = scheduler._reqs_need_recv[
+        request.request_id
+    ]
+    assert local_num_computed_blocks == (2, 1)
+    # There are external tokens to pull, so the scheduler parks the request and
+    # is waiting to see it in finished_recving.
+    assert awaiting_kvs is True
+
+
+@pytest.mark.cpu_test
+def test_full_local_hit_is_not_awaited_by_the_scheduler():
+    """A recv with num_external_tokens == 0 must not be flagged as awaited.
+
+    The request keeps running -- there is nothing to pull, only a notification
+    owed to the producer -- so the worker must not report it in
+    finished_recving. Doing so trips `assert RequestStatus.is_finished` in
+    _update_from_kv_xfer_finished, which only tolerates a finished recv for a
+    request that is parked or already done."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
+        NixlPullConnectorScheduler,
     )
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+
+    scheduler = object.__new__(NixlPullConnectorScheduler)
+    scheduler._reqs_in_batch = set()
+    scheduler._reqs_need_save = {}
+    scheduler._reqs_need_recv = {}
+    scheduler.use_host_buffer = False
+    scheduler.is_bidirectional_kv_xfer_enabled = False
+    scheduler._is_hma_required = False
+    scheduler.kv_cache_config = MagicMock(
+        select_transfer_block_ids=lambda block_ids: block_ids
+    )
+
+    blocks = KVCacheBlocks(blocks=([KVCacheBlock(block_id=0, block_hash=object())],))
+    request = create_request(do_remote_prefill=True)
+
+    scheduler.update_state_after_alloc(request, blocks, num_external_tokens=0)
+
+    _, local_block_ids, _, awaiting_kvs = scheduler._reqs_need_recv[request.request_id]
+    assert not local_block_ids  # full local hit: nothing to pull
+    assert awaiting_kvs is False
 
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "is_rocm,has_mamba,use_host_buffer,done_recving,failed_recving,expected_syncs",
+    "local_ids,remote_ids,remote_rank,local_dcp_size,local_dcp_rank,"
+    "remote_dcp_size,local_num_computed_blocks,expected_local,expected_remote",
     [
-        (True, True, False, {"req"}, set(), 1),
-        (False, True, False, {"req"}, set(), 0),
-        (True, False, False, {"req"}, set(), 0),
-        (True, True, True, {"req"}, set(), 0),
-        (True, True, False, set(), set(), 0),
-        (True, True, False, {"req"}, {"req"}, 0),
+        # local more finely sharded than remote: remote's raw slice has an
+        # extra tail block beyond what local's phase-aligned slice covers.
+        ([100, 101, 102], [200, 201], 1, 1, 0, 2, 0, [101], [200]),
+        # remote more finely sharded than local: local's raw slice has a
+        # block beyond what remote's phase-aligned slice covers.
+        ([100], [200], 0, 2, 1, 1, 0, [], []),
+        # Asymmetric DCP with a partial prefix cache hit: the cached count
+        # shifts both the local phase and the remote start position.
+        ([100], [200, 201], 2, 2, 0, 4, 3, [100], [201]),
+        # Equal (but active) DCP sizes still need to skip the locally cached
+        # prefix from the front of remote's list.
+        ([100, 101], [200, 201, 202, 203], 1, 2, 1, 2, 2, [100, 101], [202, 203]),
     ],
 )
-def test_sync_device_after_mamba_recv_gates(
+def test_pair_blocks_matches_global_dcp_positions(
+    local_ids,
+    remote_ids,
+    remote_rank,
+    local_dcp_size,
+    local_dcp_rank,
+    remote_dcp_size,
+    local_num_computed_blocks,
+    expected_local,
+    expected_remote,
+):
+    """With DCP, blocks pair by their position in the request, past the
+    blocks the local prefix cache holds."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
+        NixlConnectorWorker,
+    )
+
+    worker = object.__new__(NixlConnectorWorker)
+    worker.dcp_size, worker.dcp_rank = local_dcp_size, local_dcp_rank
+    worker._physical_blocks_per_group = [1]
+    worker._remote_physical_blocks_per_group = {"remote": [1]}
+    worker.transfer_topo = MagicMock()
+    worker.transfer_topo.block_size_ratio.return_value = 1
+    worker.transfer_topo.get_engine_info.return_value.remote_dcp_size = remote_dcp_size
+
+    actual_local, actual_remote, _ = worker._pair_blocks(
+        "remote",
+        remote_rank,
+        0,
+        local_ids,
+        0,
+        remote_ids,
+        num_computed_blocks=local_num_computed_blocks,
+    )
+
+    assert actual_local == expected_local
+    assert actual_remote == expected_remote
+    assert len(actual_local) == len(actual_remote)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "is_rocm,has_mamba,use_host_buffer,done_recving,expected_syncs",
+    [
+        (True, True, False, {"req"}, 1),
+        (False, False, False, {"req"}, 0),
+        (False, True, False, {"req"}, 0),
+        (True, True, True, {"req"}, 0),
+        (True, True, False, set(), 0),
+    ],
+)
+def test_sync_device_after_direct_recv_gates(
     monkeypatch,
     is_rocm,
     has_mamba,
     use_host_buffer,
     done_recving,
-    failed_recving,
     expected_syncs,
 ):
-    """Only direct-GPU Mamba receives on ROCm need a device fence."""
+    """Only backends requiring visibility fences synchronize direct receives."""
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
         NixlConnectorWorker,
@@ -135,7 +805,7 @@ def test_sync_device_after_mamba_recv_gates(
         lambda: sync_calls.append(True),
     )
 
-    worker._sync_device_after_mamba_recv(done_recving, failed_recving)
+    worker._sync_device_after_direct_recv(done_recving)
 
     assert len(sync_calls) == expected_syncs
 
@@ -147,7 +817,7 @@ def test_sync_device_after_mamba_recv_gates(
     "expected_remote_block_ids",
     [
         pytest.param(
-            ("FullAttentionSpec", "SlidingWindowSpec"),
+            ("AttentionSpec", "AttentionSpec"),
             2,
             2,
             1,
@@ -160,7 +830,7 @@ def test_sync_device_after_mamba_recv_gates(
         # FA logical block 5 → kernel [170..203], block 6 → [204..237].
         # Mamba block unchanged.
         pytest.param(
-            ("FullAttentionSpec", "MambaSpec"),
+            ("AttentionSpec", "MambaSpec"),
             34,
             66,
             -4,
@@ -189,51 +859,69 @@ def test_read_blocks_for_req_expands_remote_ids(
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
         NixlConnectorMetadata,
     )
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.tp_mapping import (
-        TPMapping,
-    )
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
         NixlConnectorWorker,
     )
     from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
+        AttentionSpec,
         MambaSpec,
-        SlidingWindowSpec,
     )
 
     spec_name_to_type = {
-        "FullAttentionSpec": FullAttentionSpec,
-        "SlidingWindowSpec": SlidingWindowSpec,
+        "AttentionSpec": AttentionSpec,
         "MambaSpec": MambaSpec,
     }
     resolved_types = tuple(spec_name_to_type[n] for n in group_spec_types)
 
     worker = object.__new__(NixlConnectorWorker)
     worker._physical_blocks_per_logical_kv_block = local_physical_per_logical
+    worker._physical_blocks_per_group = [local_physical_per_logical] * 2
+    worker._invalid_remote_engines = set()
+    worker._remote_registration_generations = {}
+    worker._remote_agents = {"remote-engine": {}}
     worker._engine_last_active = {}
+    worker._engine_clock_offset = {}
+    worker._recving_transfers = defaultdict(list)
     worker._bidirectional_kv_xfer_enabled = False
+    worker.dcp_size = 1
+    worker.dcp_rank = 0
+    worker._group_spec_types = resolved_types
+    worker._has_mamba = any(t is MambaSpec for t in resolved_types)
+    worker.block_size = 16
 
     has_mamba = any(t is MambaSpec for t in resolved_types)
-    has_swa = any(t is SlidingWindowSpec for t in resolved_types)
+    has_swa = any(t is AttentionSpec for t in resolved_types)
     worker.kv_cache_config = make_kv_cache_config(
         block_size=16, swa_enabled=has_swa, mamba_enabled=has_mamba
     )
 
     remote_engine_id = "remote-engine"
+    # The remote advertises the physical blocks per logical block of each of
+    # its cache groups; a Mamba state is one block per logical block.
+    worker._remote_physical_blocks_per_group = {
+        remote_engine_id: [
+            1 if t is MambaSpec else remote_physical_per_logical for t in resolved_types
+        ]
+    }
+    worker.region_group_ids = list(range(len(resolved_types)))
+    worker.remote_group_ids = {remote_engine_id: list(worker.region_group_ids)}
+    stage = remote_stage(worker, remote_engine_id)
+    stage.pairs = region_pairs_by_index(
+        len(resolved_types), groups=worker.region_group_ids
+    )
 
     worker.transfer_topo = MagicMock()
-    # tp_ratio not exercised (all_source_ranks is empty so no reads run),
+    # tp_ratio not exercised (no source ranks, so no reads run),
     # but set for realism.
     worker.transfer_topo.tp_ratio.return_value = tp_ratio
     remote_info = MagicMock()
     remote_info.remote_physical_blocks_per_logical = remote_physical_per_logical
+    remote_info.remote_dcp_size = 1
+    remote_info.remote_block_size = 16
     worker.transfer_topo.get_engine_info.return_value = remote_info
     worker.use_mla = False
 
-    mock_plan = MagicMock(spec=TPMapping)
-    mock_plan.all_source_ranks = ()
-    mock_plan.source_ranks_per_group = ()
-    worker.tp_mappings = {remote_engine_id: mock_plan}
+    worker.source_ranks = {remote_engine_id: []}
 
     metadata = NixlConnectorMetadata()
     metadata.add_new_req_to_recv(
@@ -245,6 +933,7 @@ def test_read_blocks_for_req_expands_remote_ids(
             "remote_request_id": "prefill-test-req",
             "remote_host": "localhost",
             "remote_port": 1234,
+            "remote_num_tokens": 32,
             "tp_size": 1,
         },
     )
@@ -252,6 +941,7 @@ def test_read_blocks_for_req_expands_remote_ids(
     meta = metadata.reqs_to_recv["test-req"]
     worker._read_blocks_for_req("test-req", meta)
 
+    assert meta.remote is not None
     assert meta.remote.block_ids == expected_remote_block_ids, (
         f"Expected {expected_remote_block_ids}, got {meta.remote.block_ids}"
     )
@@ -305,16 +995,19 @@ def test_apply_prefix_caching_mamba_hybrid(
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
         NixlConnectorWorker,
     )
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+    from vllm.v1.kv_cache_interface import MambaSpec
 
     worker = object.__new__(NixlConnectorWorker)
     worker._has_mamba = True
     worker._physical_blocks_per_logical_kv_block = local_physical_per_logical
-    worker._group_spec_types = (FullAttentionSpec, MambaSpec)
+    worker._group_spec_types = (AttentionSpec, MambaSpec)
     worker.kv_cache_config = make_kv_cache_config(block_size=16, mamba_enabled=True)
 
     aligned_local, aligned_remote = worker._apply_prefix_caching(
-        local_block_ids, remote_block_ids, remote_physical_per_logical
+        local_block_ids,
+        remote_block_ids,
+        local_physical_per_logical,
+        remote_physical_per_logical,
     )
 
     assert aligned_local == expected_local, (
@@ -382,16 +1075,19 @@ def test_apply_prefix_caching_ssm_prefix_cache_hit(
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
         NixlConnectorWorker,
     )
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+    from vllm.v1.kv_cache_interface import MambaSpec
 
     worker = object.__new__(NixlConnectorWorker)
     worker._has_mamba = True
     worker._physical_blocks_per_logical_kv_block = local_physical_per_logical
-    worker._group_spec_types = (FullAttentionSpec, MambaSpec)
+    worker._group_spec_types = (AttentionSpec, MambaSpec)
     worker.kv_cache_config = make_kv_cache_config(block_size=16, mamba_enabled=True)
 
     aligned_local, aligned_remote = worker._apply_prefix_caching(
-        local_block_ids, remote_block_ids, remote_physical_per_logical
+        local_block_ids,
+        remote_block_ids,
+        local_physical_per_logical,
+        remote_physical_per_logical,
     )
 
     assert aligned_local == expected_local, (
@@ -400,6 +1096,28 @@ def test_apply_prefix_caching_ssm_prefix_cache_hit(
     assert aligned_remote == expected_remote, (
         f"Expected remote {expected_remote}, got {aligned_remote}"
     )
+
+
+@pytest.mark.cpu_test
+def test_apply_prefix_caching_ssm_unpairable_slots_rejected():
+    """Local SSM slots can only exceed the remote ones by the position D
+    recomputes itself. A larger excess means the lists aren't
+    position-aligned: fail loudly rather than transfer into wrong slots."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
+        NixlConnectorWorker,
+    )
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    worker = object.__new__(NixlConnectorWorker)
+    worker._has_mamba = True
+    worker._physical_blocks_per_logical_kv_block = 10
+    worker._group_spec_types = (AttentionSpec, MambaSpec)
+    worker.kv_cache_config = make_kv_cache_config(block_size=16, mamba_enabled=True)
+
+    with pytest.raises(AssertionError, match="unpairable SSM state slots"):
+        worker._apply_prefix_caching(
+            [list(range(10)), [4, 5, 6, 7]], [list(range(10)), [8, 9]], 10, 10
+        )
 
 
 @pytest.mark.cpu_test
@@ -474,7 +1192,7 @@ def test_mismatched_physical_per_logical_fails_with_prefix_caching(
     )
     worker._has_mamba = True
     worker._group_spec_types = tuple(
-        type(g.kv_cache_spec) for g in worker.kv_cache_config.kv_cache_groups
+        type(uniform_spec(g)) for g in worker.kv_cache_config.kv_cache_groups
     )
 
     local_block_ids = (local_fa_blocks, ssm_blocks)
@@ -483,6 +1201,7 @@ def test_mismatched_physical_per_logical_fails_with_prefix_caching(
     aligned_local, aligned_remote = worker._apply_prefix_caching(
         local_block_ids,
         remote_block_ids,
+        local_physical_per_logical,
         remote_physical_per_logical,
     )
 
@@ -505,7 +1224,7 @@ def test_fewer_blocks_with_hma(monkeypatch, model_name, sw_size):
         kv_connector="NixlConnector",
         kv_role="kv_consumer",
     )
-    block_size = 16
+    block_size = maybe_update_block_size(16)
     llm_kwargs = {
         "model": model_name,
         "enforce_eager": True,
@@ -535,18 +1254,25 @@ def test_fewer_blocks_with_hma(monkeypatch, model_name, sw_size):
             max_tokens=1,
             extra_args={"kv_transfer_params": remote_prefill_opts},
         )
-        scheduler = llm.llm_engine.engine_core.engine_core.scheduler
-        kv_managers = scheduler.kv_cache_manager.coordinator.single_type_managers
-        # HMA enabled with FA + SWA groups
-        assert len(kv_managers) > 2
-        for kv_manager in kv_managers:
-            assert isinstance(kv_manager, (SlidingWindowManager, FullAttentionManager))
-        req_to_blocks = kv_managers[0].req_to_blocks
-        assert len(req_to_blocks) == 0
+        engine_core_client = cast(Any, llm.llm_engine.engine_core)
+        engine_core = engine_core_client.engine_core
+        scheduler = engine_core.scheduler
+        manager = scheduler.kv_cache_manager
+        groups = manager.kv_cache_config.kv_cache_groups
+        assert len(groups) > 2
+        for group in groups:
+            assert issubclass(
+                group.manager_cls, (SlidingWindowManager, FullAttentionManager)
+            )
+        assert_kv_cache_empty(manager)
 
         # Process some request with length exceeding the sliding window
         outputs = llm.generate(["hi" * 1401], sampling_params)
         kv_params = outputs[0].kv_transfer_params
+        assert kv_params is not None
+
+        assert outputs[0].prompt_token_ids is not None
+        assert kv_params["remote_num_tokens"] == len(outputs[0].prompt_token_ids) - 1
 
         # +1 to account for overlapping window across blocks.
         expected_num_remote_blocks = sw_size // block_size + 1
@@ -573,8 +1299,7 @@ def test_fewer_blocks_with_hma(monkeypatch, model_name, sw_size):
 
 @pytest.mark.cpu_test
 def test_nixl_metadata_hma_block_ids_structure():
-    """
-    Test that NixlConnectorMetadata correctly stores block IDs for multiple
+    """Test that NixlConnectorMetadata correctly stores block IDs for multiple
     KV cache groups when HMA is enabled.
     """
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
@@ -615,97 +1340,92 @@ def test_nixl_metadata_hma_block_ids_structure():
     assert list(req_meta.remote.block_ids[1]) == [18, 19, 20, 21]
 
 
-def _make_mock_worker_for_desc_ids(
-    num_regions: int,
-    has_mamba: bool,
-    group_spec_types: tuple,
-    block_len_per_layer: list[int] | None = None,
+@pytest.mark.cpu_test
+def test_nixl_region_sort_preserves_pipeline_layer_order():
+    """Numeric layer order prevents PP peers from pairing different regions."""
+    names = [
+        "model.layers.10.self_attn",
+        "model.layers.2.self_attn",
+        "model.layers.1.self_attn",
+    ]
+
+    assert sorted(names, key=bw._region_sort_key) == [
+        "model.layers.1.self_attn",
+        "model.layers.2.self_attn",
+        "model.layers.10.self_attn",
+    ]
+
+
+def _bind_worker_method(worker, name):
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
+        NixlConnectorWorker,
+    )
+
+    method = getattr(NixlConnectorWorker, name)
+    setattr(worker, name, method.__get__(worker, NixlConnectorWorker))
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("kv_cache_layout", "enable_permute_local_kv"),
+    [("LBHNC", False), ("LBNHC", False), ("LBNHC", True)],
+)
+def test_post_process_zeroes_untransferred_tail(
+    kv_cache_layout, enable_permute_local_kv
 ):
-    """Build a mock NixlConnectorWorker with attrs needed by _compute_desc_ids."""
+    """Received remote sub-blocks are regrouped per head and the untransferred
+    sub-blocks of the last local block are zeroed on receive, once per block
+    although two attention groups alias the tensor."""
     from unittest.mock import MagicMock
 
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
         NixlConnectorWorker,
     )
 
-    worker = MagicMock(spec=NixlConnectorWorker)
-    worker.num_regions = num_regions
-    worker._has_mamba = has_mamba
-    worker._group_spec_types = group_spec_types
-    worker.block_len_per_layer = block_len_per_layer or [100]
-    worker._conv_decomp = None
-    if has_mamba:
-        from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import (  # noqa: E501
-            MambaConvSplitInfo,
-        )
-
-        # Mamba2/GDN layout: 3 conv sub-projections -> 4 NIXL regions per layer.
-        worker._conv_decomp = MambaConvSplitInfo(
-            conv_rows=3,
-            local_proj_dims=(1, 1, 1),
-            conv_dtype_size=2,
-            ssm_sizes=(0, 0),
-        )
-    worker._compute_desc_ids = NixlConnectorWorker._compute_desc_ids.__get__(
-        worker, NixlConnectorWorker
-    )
-    return worker
-
-
-@pytest.mark.cpu_test
-def test_get_block_descs_ids_hybrid_ssm():
-    """Test _compute_desc_ids uses per-group strides for hybrid
-    FA+SSM when ratio=1 (no kernel block size mismatch)."""
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
-
-    worker = _make_mock_worker_for_desc_ids(
-        num_regions=2,
-        has_mamba=True,
-        group_spec_types=(FullAttentionSpec, MambaSpec),
-        block_len_per_layer=[100],
-    )
-
-    fa_blocks = [3, 5]
-    ssm_blocks = [1, 2]
-    result = worker._compute_desc_ids(
-        block_ids=(fa_blocks, ssm_blocks),
-        dst_num_blocks=100,
-        block_size_ratio=None,
-        physical_blocks_per_logical=1,
-    )
-
-    expected = [3, 5, 103, 105, 201, 202, 301, 302, 401, 402, 501, 502]
-    assert list(result) == expected, f"Expected {expected}, got {list(result)}"
-
-
-@pytest.mark.cpu_test
-def test_get_block_descs_ids_kernel_block_mismatch():
-    """Test _compute_desc_ids uses different strides for FA
-    (kernel blocks) vs SSM (logical blocks) when ratio > 1."""
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
-
     ratio = 4
-    logical_blocks = 100
-    num_blocks = logical_blocks * ratio  # 400 kernel blocks
+    block_tokens = 8  # 2 tokens per remote sub-block
+    num_kv_heads = 2  # fewer than ratio
 
-    worker = _make_mock_worker_for_desc_ids(
-        num_regions=2,
-        has_mamba=True,
-        group_spec_types=(FullAttentionSpec, MambaSpec),
-        block_len_per_layer=[100],
+    worker = MagicMock(spec=NixlConnectorWorker)
+    worker.transfer_topo = MagicMock()
+    worker.device_type = "cpu"
+    worker.enable_permute_local_kv = enable_permute_local_kv
+    worker.kv_cache_layout = kv_cache_layout
+    # Attention caches are [B, H, N, C]; distinct values per head and token.
+    expected = torch.arange(6 * num_kv_heads * block_tokens * 4).view(
+        6, num_kv_heads, block_tokens, 4
     )
-
-    fa_blocks = [3, 7]
-    ssm_blocks = [1, 2]
-    result = worker._compute_desc_ids(
-        block_ids=(fa_blocks, ssm_blocks),
-        dst_num_blocks=num_blocks,
-        block_size_ratio=None,
-        physical_blocks_per_logical=ratio,
+    # Blocks [2, 3] as received: `ratio` head-major remote sub-blocks each.
+    received = (
+        expected[2:4]
+        .unflatten(2, (ratio, -1))
+        .transpose(1, 2)
+        .reshape(2, num_kv_heads, block_tokens, 4)
     )
+    if kv_cache_layout == "LBNHC":
+        attn_cache = expected.transpose(1, 2).contiguous().transpose(1, 2)
+        if enable_permute_local_kv:
+            # The remote is LBHNC: its bytes land in token-major memory.
+            attn_cache.transpose(1, 2)[2:4] = received.view(2, block_tokens, -1, 4)
+        # Otherwise token-major blocks receive the sub-blocks in token order.
+    else:
+        attn_cache = expected.clone()
+        attn_cache[2:4] = received
+    worker.device_kv_caches = {"attn.0": attn_cache, "swa.0": attn_cache}
+    fa_group = MagicMock(layer_names=["attn.0"])
+    swa_group = MagicMock(layer_names=["swa.0"])
+    worker.kv_cache_config = MagicMock(transfer_groups=[fa_group, swa_group])
+    _bind_worker_method(worker, "post_process_device_kv_on_receive")
 
-    expected = [3, 7, 403, 407, 801, 802, 901, 902, 1001, 1002, 1101, 1102]
-    assert list(result) == expected, f"Expected {expected}, got {list(result)}"
+    # Group 0 request in blocks [2, 3]; only 6 of 8 sub-blocks were received.
+    worker.post_process_device_kv_on_receive(ratio, [(0, [2, 3], 6)])
+
+    # Block 2 fully covered; block 3 covered for 2 sub-blocks (4 tokens).
+    assert torch.equal(attn_cache[2], expected[2])
+    assert torch.equal(attn_cache[3, :, :4], expected[3, :, :4])
+    assert torch.all(attn_cache[3, :, 4:] == 0)
+    # Untouched blocks keep their content.
+    assert torch.equal(attn_cache[4], expected[4])
 
 
 @pytest.mark.cpu_test
@@ -777,39 +1497,16 @@ def _make_fake_kv_cache_manager():
 
     manager = object.__new__(KVCacheManager)
     manager.coordinator = MagicMock()
+    manager.kv_cache_config = MagicMock()
+    manager.kv_cache_config.kv_cache_groups = (
+        MagicMock(host_resident=False),
+        MagicMock(host_resident=False),
+    )
     manager.coordinator.single_type_managers = (
         _FakeSingleTypeManager(True, 16, [10, 11, 12, 13, 14, 15]),  # attention
         _FakeSingleTypeManager(False, 16, [20, 21, 22, 23, 24, 25]),  # mamba
     )
     return manager
-
-
-@pytest.mark.cpu_test
-def test_zeroing_block_ids_cover_only_loaded_attention_blocks():
-    """Only zero-recorded (attention) groups contribute, sliced to the
-    externally-loaded token range; Mamba state blocks are never zeroed."""
-    manager = _make_fake_kv_cache_manager()
-
-    # Tokens [0, 16) are locally cached; the load covers tokens [16, 56).
-    assert manager.get_zeroing_block_ids_in_range("req-1", 16, 56) == [11, 12, 13]
-
-
-@pytest.mark.cpu_test
-def test_scheduler_filters_connector_loaded_blocks_from_zeroing():
-    """Blocks that will be loaded by the connector must not be zeroed."""
-    from vllm.v1.core.sched.scheduler import Scheduler
-
-    class FakeKVCacheManager:
-        def take_new_block_ids(self):
-            return [9, 10, 11, 12]
-
-    scheduler = object.__new__(Scheduler)
-    scheduler.needs_kv_cache_zeroing = True
-    scheduler.kv_cache_manager = FakeKVCacheManager()
-    scheduler._skip_zero_block_ids = {10, 12}
-
-    assert scheduler._get_new_block_ids_to_zero() == [9, 11]
-    assert not scheduler._skip_zero_block_ids
 
 
 @pytest.mark.cpu_test
@@ -822,11 +1519,13 @@ def test_failed_load_rezeroes_unwritten_skipped_blocks():
 
     scheduler = object.__new__(Scheduler)
     scheduler.connector = MagicMock()
+    scheduler.num_hash_lookahead_tokens = 0
     scheduler.needs_kv_cache_zeroing = True
     scheduler.kv_cache_manager = _make_fake_kv_cache_manager()
-    scheduler.kv_cache_manager.cache_blocks = MagicMock()
+    scheduler.kv_cache_manager.cache_blocks = MagicMock()  # type: ignore[method-assign]
     scheduler.failed_recving_kv_req_ids = {"req-1"}
     scheduler.finished_recving_kv_req_ids = {"req-1"}
+    scheduler.prefix_replay_tokens = 0
 
     request = MagicMock()
     request.request_id = "req-1"
@@ -836,31 +1535,10 @@ def test_failed_load_rezeroes_unwritten_skipped_blocks():
 
     # Attention blocks covering tokens >= 48 are re-recorded for zeroing
     # and flow into the next step's zero list; Mamba blocks are not.
-    scheduler._skip_zero_block_ids = set()
     assert scheduler._get_new_block_ids_to_zero() == [13, 14, 15]
 
 
 # ── Mamba N-1 prefill tests ──────────────────────────────────────────────
-
-
-@pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "has_mamba,is_hma_required,expected_count",
-    [
-        (True, True, 9),
-        (False, False, 10),
-        (False, True, 10),
-    ],
-    ids=["mamba", "fa_only", "swa_only"],
-)
-def test_mamba_n1_d_side(has_mamba, is_hma_required, expected_count):
-    """D-side: Mamba gets N-1 matched tokens, non-Mamba gets N."""
-    sched = make_nixl_scheduler(has_mamba=has_mamba, is_hma_required=is_hma_required)
-    req = create_request(num_tokens=10, do_remote_prefill=True)
-
-    count, is_async = sched.get_num_new_matched_tokens(req, num_computed_tokens=0)
-    assert count == expected_count
-    assert is_async is True
 
 
 @pytest.mark.cpu_test
@@ -889,60 +1567,142 @@ def test_mamba_n1_d_side_builds_decode_metadata():
 
 @pytest.mark.cpu_test
 def test_mamba_n1_p_side_truncation():
-    """P-side: Mamba truncates prompt to N-1, sets max_tokens=1.
-
-    Also verifies idempotency (calling again is a no-op) which is
-    needed for preemption safety via the _p_side_truncated guard,
-    and that non-Mamba models skip truncation entirely.
-    """
+    """P cuts the mixed prompt once, before the local prefix-cache lookup."""
     sched = make_nixl_scheduler(has_mamba=True, is_hma_required=True)
-    req = create_request(num_tokens=10, do_remote_decode=True)
-    req.max_tokens = 128
-    original_len = len(req.prompt_token_ids)
+    params = {"do_remote_decode": True}
+    sampling = SamplingParams(max_tokens=128, extra_args={"kv_transfer_params": params})
+    embeds = torch.tensor([[1.0], [2.0], [3.0]])
+    req = Request(
+        "p",
+        [11, 99, 22],
+        sampling,
+        pooling_params=None,
+        prompt_embeds=embeds,
+        prompt_is_token_ids=[True, False, True],
+    )
+    # OffloadingConnector can retain this reference before NIXL sees the request.
+    observed_params = req.kv_transfer_params
 
-    count, is_async = sched.get_num_new_matched_tokens(req, num_computed_tokens=0)
-
-    assert count == 0
-    assert is_async is False
-    assert len(req.prompt_token_ids) == original_len - 1
-    assert req.num_prompt_tokens == original_len - 1
+    sched.on_new_request(req)
+    assert req.prompt_token_ids == [11, 99]
+    assert req.prompt_embeds is not None
+    assert torch.equal(req.prompt_embeds, embeds[:2])
+    assert req.prompt_is_token_ids == [True, False]
+    assert list(req.all_token_ids) == [11, 0]
+    assert req.num_prompt_tokens == 2
     assert req.max_tokens == 1
-    assert req.kv_transfer_params["_p_side_truncated"] is True
+    assert observed_params is not None
+    assert observed_params["_p_side_truncated"] is True
+    assert params == {"do_remote_decode": True}  # Shared by parallel samples.
 
-    # Idempotency: second call must not truncate further
-    sched.get_num_new_matched_tokens(req, num_computed_tokens=0)
-    assert len(req.prompt_token_ids) == original_len - 1
+    assert sched.get_num_new_matched_tokens(req, 0) == (0, False)
 
-    # Non-Mamba: truncation is skipped
+    # A repeated call must not cut another token.
+    sched.on_new_request(req)
+    assert req.num_prompt_tokens == 2
+
+    # Full attention keeps the entire prompt.
     fa_sched = make_nixl_scheduler(has_mamba=False, is_hma_required=False)
     fa_req = create_request(num_tokens=10, do_remote_decode=True)
-    fa_original = len(fa_req.prompt_token_ids)
+    fa_sched.on_new_request(fa_req)
+    assert fa_req.num_prompt_tokens == 10
 
-    fa_sched.get_num_new_matched_tokens(fa_req, num_computed_tokens=0)
-    assert len(fa_req.prompt_token_ids) == fa_original
+    # Retain the window needed to recompute the last token.
+    swa_sched = make_nixl_scheduler(is_hma_required=True, has_sliding_window=True)
+    swa_req = create_request(num_tokens=10, do_remote_decode=True)
+    swa_sched.on_new_request(swa_req)
+    assert swa_req.num_prompt_tokens == 9
+
+    # Prompt logprobs require the decoder to recompute the prompt.
+    scoring = SamplingParams(
+        prompt_logprobs=1, extra_args={"kv_transfer_params": params}
+    )
+    logprobs_req = Request("score", [11, 22, 33], scoring, pooling_params=None)
+    swa_sched.on_new_request(logprobs_req)
+    assert logprobs_req.num_prompt_tokens == 3
+
+
+def _bind_mamba_checkpoints(sched, backoff: bool = True) -> None:
+    """Stand in for a bound KVCacheManager with a 16-token Mamba prefix
+    caching group, with `mamba_checkpoint_backoff` set to `backoff`."""
+    sched._mamba_checkpoint_backoff = backoff
+    sched.bind_kv_cache_manager(
+        SimpleNamespace(
+            get_state_checkpoint_tokens=lambda num_tokens: get_reusable_prefix_length(
+                num_tokens, 0, alignment_tokens=16
+            )
+        )
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("push", [False, True], ids=["pull", "push"])
+@pytest.mark.parametrize("backoff", [False, True], ids=["default", "backoff"])
+@pytest.mark.parametrize(
+    "num_tokens,expected_backoff,expected_default",
+    [
+        (50, 48, 49),
+        (49, 48, 48),
+        (10, 9, 9),
+    ],
+    ids=["cut_to_checkpoint", "n1_is_checkpoint", "no_checkpoint"],
+)
+def test_mamba_checkpoint_cut(
+    num_tokens, expected_backoff, expected_default, backoff, push
+):
+    """With `mamba_checkpoint_backoff`, P stops at the Mamba checkpoint a
+    local prefill would cache, and D loads up to it without P's
+    `remote_num_tokens`, which push mode lacks. By default both stop at N-1,
+    so D's steps stay decode-only."""
+    expected = expected_backoff if backoff else expected_default
+    make = make_nixl_push_scheduler if push else make_nixl_scheduler
+    p_sched, d_sched = make(has_mamba=True), make(has_mamba=True)
+    _bind_mamba_checkpoints(p_sched, backoff)
+    _bind_mamba_checkpoints(d_sched, backoff)
+
+    p_req = create_request(num_tokens=num_tokens, do_remote_decode=True)
+    p_sched.on_new_request(p_req)
+    assert p_req.num_prompt_tokens == expected
+
+    d_req = create_request(num_tokens=num_tokens, do_remote_prefill=True)
+    assert d_req.kv_transfer_params is not None
+    d_req.kv_transfer_params["transfer_id"] = "xfer-0"
+    assert d_sched.get_num_new_matched_tokens(d_req, 0) == (expected, True)
 
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "swa_enabled,mamba_enabled,expected_has_mamba,expected_is_hma",
-    [
-        (True, True, True, True),
-        (True, False, False, True),
-        (False, False, False, False),
-    ],
-    ids=["fa_swa_mamba", "fa_swa_only", "fa_only"],
+    "remote_num_tokens,expected",
+    [(48, 48), (32, 32), (49, 49), (50, 0), (0, 0)],
+    ids=["agree", "p_cut_lower", "p_without_cut", "p_past_backoff", "empty"],
+)
+def test_mamba_checkpoint_cut_d_follows_prefiller(remote_num_tokens, expected):
+    """D loads exactly what P computed when the two cuts disagree (e.g. a P
+    that predates the cut stops at N-1), and recomputes locally when P's
+    recurrent state is past D's backoff."""
+    sched = make_nixl_scheduler(has_mamba=True)
+    _bind_mamba_checkpoints(sched)
+    req = create_request(num_tokens=50, do_remote_prefill=True)
+    assert req.kv_transfer_params is not None
+    req.kv_transfer_params["remote_num_tokens"] = remote_num_tokens
+
+    count, _ = sched.get_num_new_matched_tokens(req, num_computed_tokens=0)
+    assert count == expected
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "swa_enabled,mamba_enabled,expected_count",
+    [(True, True, 9), (True, False, 9), (False, True, 9), (False, False, 10)],
+    ids=["fa_swa_mamba", "fa_swa", "fa_mamba", "fa_only"],
 )
 @patch(
     "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler.current_platform"
 )
-def test_has_mamba_init(
-    mock_platform,
-    swa_enabled,
-    mamba_enabled,
-    expected_has_mamba,
-    expected_is_hma,
+def test_hybrid_prefill_match(
+    mock_platform, swa_enabled, mamba_enabled, expected_count
 ):
-    """Test _has_mamba / _is_hma_required derived from kv_cache_groups."""
+    """Hybrid models reserve the last prompt token across all groups."""
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.scheduler import (
         NixlConnectorScheduler,
     )
@@ -964,305 +1724,244 @@ def test_has_mamba_init(
         engine_id="test-engine",
         kv_cache_config=kv_cache_config,
     )
-    assert scheduler._has_mamba is expected_has_mamba
-    assert scheduler._is_hma_required is expected_is_hma
+    req = create_request(num_tokens=10, do_remote_prefill=True)
+    assert scheduler.get_num_new_matched_tokens(req, 0) == (expected_count, True)
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "ssm_sizes,block_len,expected_ratio",
-    [
-        # Nemotron 30B TP=1: ceil((36864 + 2097152) / 8192) = 261
-        ((36864, 2097152), 8192, 261),
-        # Nemotron 30B TP=2: ceil((18432 + 1048576) / 4096) = 261
-        ((18432, 1048576), 4096, 261),
-        # Nemotron 30B TP=4: ceil((9216 + 524288) / 4096) = 131
-        ((9216, 524288), 4096, 131),
-    ],
-)
-def test_compute_physical_blocks_per_logical(ssm_sizes, block_len, expected_ratio):
-    """Verify that compute_physical_blocks_per_logical is TP-dependent.
+def test_exchange_clipped_blocks_ssm_single_state():
+    """SSM lists are reduced to the running state slot: speculative scratch
+    slots, null placeholders and the previous step's state carry nothing.
+    Attention groups pass through untouched."""
+    sched = make_nixl_scheduler(has_mamba=True, is_hma_required=True)
+    sched.blocks_per_sw = [0, 0]
+    sched._ssm_spec_blocks = [None, 2]
 
-    With dimension-sharded Mamba state, the ratio differs across TP sizes
-    (e.g. TP=1 → 261, TP=4 → 131 for Nemotron 30B). This is why
-    _physical_blocks_per_logical must be stored per-engine.
-    """
-    from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import (
-        compute_physical_blocks_per_logical,
+    # Align-mode list: null placeholders, state block, 2 speculative slots.
+    clipped = sched.get_exchange_clipped_blocks(([1, 2, 3], [0, 0, 7, 8, 9]))
+    assert clipped == ([1, 2, 3], [7])
+
+    # Same, still holding the previous step's state block (freed a step later).
+    assert sched.get_exchange_clipped_blocks(([1], [0, 6, 7, 8, 9]))[1] == [7]
+
+    # Default (mamba_block_size=max_model_len): state block, 2 scratch slots.
+    assert sched.get_exchange_clipped_blocks(([1], [7, 8, 9]))[1] == [7]
+
+    # Scratch slots not allocated: the state slot still survives.
+    assert sched.get_exchange_clipped_blocks(([1], [5]))[1] == [5]
+
+    assert sched.get_exchange_clipped_blocks(([1], [])) == ([1], [])
+    # Per-step partial lists must not be interpreted as state + scratch slots.
+    assert sched.get_exchange_clipped_blocks(([1], [7, 8]), clip_ssm=False) == (
+        [1],
+        [7, 8],
     )
+    sched.blocks_per_sw = [2, 0]
+    assert sched.get_exchange_clipped_blocks(([1, 2, 3], [7, 8, 9])) == ([2, 3], [7])
 
-    assert compute_physical_blocks_per_logical(ssm_sizes, block_len) == expected_ratio
+    # Non-mamba models pass through unchanged.
+    fa_sched = make_nixl_scheduler(has_mamba=False)
+    assert fa_sched.get_exchange_clipped_blocks(([1, 2],)) == ([1, 2],)
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "mamba_type,local_tp,conv_dim_local,conv_rows,temporal_shape,expected_proj_dims",
-    [
-        # nvidia/Nemotron-H-8B-Base-8K (Mamba2)
-        # mamba_num_heads=128, head_dim=64, n_groups=8, ssm_state_size=128
-        pytest.param(
-            "mamba2",
-            1,
-            10240,
-            3,
-            (128, 64, 128),
-            (8192, 1024, 1024),
-            id="nemotron_h_8b_tp1",
-        ),
-        pytest.param(
-            "mamba2",
-            4,
-            2560,
-            3,
-            (32, 64, 128),
-            (2048, 256, 256),
-            id="nemotron_h_8b_tp4",
-        ),
-        # nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B (Mamba2)
-        # mamba_num_heads=64, head_dim=64, n_groups=8, ssm_state_size=128
-        pytest.param(
-            "mamba2",
-            1,
-            6144,
-            3,
-            (64, 64, 128),
-            (4096, 1024, 1024),
-            id="nemotron_nano_30b_tp1",
-        ),
-        # Qwen/Qwen3.5-0.8B (GDN, symmetric: num_v=num_k=16)
-        # key_dim=2048, value_dim=2048, conv_dim=6144
-        pytest.param(
-            "gdn_attention",
-            1,
-            6144,
-            3,
-            (16, 128, 128),
-            (2048, 2048, 2048),
-            id="qwen35_08b_tp1",
-        ),
-        pytest.param(
-            "gdn_attention",
-            4,
-            1536,
-            3,
-            (4, 128, 128),
-            (512, 512, 512),
-            id="qwen35_08b_tp4",
-        ),
-        # Qwen/Qwen3.5-4B (GDN, asymmetric: num_v=32, num_k=16, K:V=1:2)
-        # key_dim=2048, value_dim=4096, conv_dim=8192
-        pytest.param(
-            "gdn_attention",
-            1,
-            8192,
-            3,
-            (32, 128, 128),
-            (2048, 2048, 4096),
-            id="qwen35_4b_tp1",
-        ),
-        # Qwen/Qwen3.5-27B (GDN, asymmetric: num_v=48, num_k=16, K:V=1:3)
-        # key_dim=2048, value_dim=6144, conv_dim=10240
-        pytest.param(
-            "gdn_attention",
-            1,
-            10240,
-            3,
-            (48, 128, 128),
-            (2048, 2048, 6144),
-            id="qwen35_27b_tp1",
-        ),
-        pytest.param(
-            "gdn_attention",
-            8,
-            1280,
-            3,
-            (6, 128, 128),
-            (256, 256, 768),
-            id="qwen35_27b_tp8",
-        ),
-        # ai21labs/AI21-Jamba2-Mini (Mamba1)
-        # mamba d_inner = mamba_expand(2) * hidden_size(4096) = 8192
-        # mamba_d_state=16, mamba_d_conv=4 → conv_rows=3.
-        # Conv state holds only x: a single contiguous sub-projection.
-        pytest.param(
-            "mamba1",
-            1,
-            8192,
-            3,
-            (8192, 16),
-            (8192,),
-            id="jamba_mini_tp1",
-        ),
-        pytest.param(
-            "mamba1",
-            4,
-            2048,
-            3,
-            (2048, 16),
-            (2048,),
-            id="jamba_mini_tp4",
-        ),
-        pytest.param(
-            "mamba1",
-            8,
-            1024,
-            3,
-            (1024, 16),
-            (1024,),
-            id="jamba_mini_tp8",
-        ),
-    ],
-)
-def test_derive_mamba_conv_split(
-    monkeypatch,
-    mamba_type,
-    local_tp,
-    conv_dim_local,
-    conv_rows,
-    temporal_shape,
-    expected_proj_dims,
-):
-    """Parametrized test for derive_mamba_conv_split with real model configs.
+def test_exchange_clipped_blocks_swa_strips_leading_nulls():
+    """Sliding-window groups strip leading null-block placeholders freed by
+    remove_skipped_blocks so P and D exchange matching block lists."""
+    sched = make_nixl_scheduler(has_mamba=True, is_hma_required=True)
+    sched.blocks_per_sw = [0, 3]
+    sched._ssm_spec_blocks = [None, None]
 
-    Values generated by verify_conv_split.py which loads HuggingFace configs
-    and calls vLLM's derive_mamba_conv_split directly.
-    """
-    from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import (
-        derive_mamba_conv_split,
+    # 3 blocks total, 1 skipped (0) + 2 active -> strip leading 0.
+    assert sched.get_exchange_clipped_blocks(([1, 2, 3], [0, 5, 6])) == (
+        [1, 2, 3],
+        [5, 6],
     )
-    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-    from vllm.v1.kv_cache_interface import MambaSpec
+    # 5 blocks total, 3 skipped + 2 active -> [-3:] has a leading 0 to strip.
+    assert sched.get_exchange_clipped_blocks(([1, 2], [0, 0, 0, 10, 11])) == (
+        [1, 2],
+        [10, 11],
+    )
+    # 6 blocks total, 3 skipped + 3 active -> [-3:] has no leading 0.
+    assert sched.get_exchange_clipped_blocks(([1, 2], [0, 0, 0, 10, 11, 12])) == (
+        [1, 2],
+        [10, 11, 12],
+    )
+    # All-null window yields an empty list instead of sending block 0.
+    assert sched.get_exchange_clipped_blocks(([1], [0, 0])) == ([1], [])
 
-    _TYPE_MAP = {
-        "mamba1": MambaAttentionBackendEnum.MAMBA1,
-        "mamba2": MambaAttentionBackendEnum.MAMBA2,
-        "gdn_attention": MambaAttentionBackendEnum.GDN_ATTN,
+
+# ── Hybrid MLA+SSM (KimiLinear-shaped KDA+MLA) tests ─────────────────────
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("kernel_block_size", [16, 8])
+def test_nixl_keeps_device_block_count_with_hisparse_host_pool(kernel_block_size):
+    host_num_blocks = 4
+    gpu_num_blocks = 9
+    spec = MLAAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float16,
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=gpu_num_blocks,
+        hisparse_host_num_blocks=host_num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=host_num_blocks * spec.page_size_bytes,
+                layers=["mla.host"],
+                layer_stride=host_num_blocks * spec.page_size_bytes,
+                block_stride=spec.page_size_bytes,
+                host_resident=True,
+            ),
+            KVCacheTensor(
+                size=gpu_num_blocks * spec.page_size_bytes,
+                layers=["mla.device"],
+                layer_stride=gpu_num_blocks * spec.page_size_bytes,
+                block_stride=spec.page_size_bytes,
+            ),
+        ],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["mla.host"],
+                spec,
+                host_resident=True,
+            ),
+            KVCacheGroupSpec(["mla.device"], spec),
+        ],
+    )
+    vllm_config = create_vllm_config(block_size=16)
+    assert vllm_config.kv_transfer_config is not None
+    vllm_config.kv_transfer_config.kv_buffer_device = "cuda"
+    fake_backend = MagicMock()
+    fake_backend.get_supported_kernel_block_sizes.return_value = [kernel_block_size]
+    fake_backend.get_name.return_value = "FLASHMLA"
+    fake_backend.full_cls_name.return_value = "fake.FLASHMLA"
+    fake_backend.get_kv_cache_shape.return_value = (1, kernel_block_size, 1, 1)
+    fake_platform = MagicMock()
+    fake_platform.device_type = "cuda"
+    fake_platform.get_nixl_memory_type.return_value = "VRAM"
+    physical_per_logical = spec.block_size // kernel_block_size
+    physical_page_bytes = spec.page_size_bytes // physical_per_logical
+    host_pool = hisparse_runtime.HiSparseHostPool(vllm_config, kv_cache_config)
+    # Only pinning the host pool needs a GPU; NIXL reads where it is.
+    with (
+        patch.object(
+            hisparse_runtime,
+            "get_hisparse_backend",
+            return_value=CUDAHiSparseBackend(),
+        ),
+        patch.object(hisparse_runtime, "pin_tensor"),
+    ):
+        caches = allocate_hisparse_kv_caches(
+            kv_cache_config,
+            torch.device("cpu"),
+            KVCacheLayout.LBNHC,
+            [kernel_block_size] * 2,
+            host_pool,
+        )
+
+    with (
+        patch.object(bw, "NixlWrapper"),
+        patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
+        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=1),
+        patch.object(bw, "get_current_attn_backends", return_value=[fake_backend]),
+        patch.object(bw, "current_platform", fake_platform),
+        set_current_vllm_config(vllm_config),
+    ):
+        worker = NixlConnectorWorker(
+            vllm_config, "test-engine", as_single_stage(kv_cache_config)
+        )
+        worker.use_mla = True
+        worker.nixl_wrapper.get_agent_metadata.return_value = b"metadata"
+        worker.register_kv_caches(caches)
+
+    assert worker.num_blocks == gpu_num_blocks * physical_per_logical
+    assert dict(zip(worker.region_group_ids, worker.region_num_blocks)) == {
+        0: host_num_blocks * physical_per_logical,
+        1: gpu_num_blocks * physical_per_logical,
     }
-    mamba_type_enum = _TYPE_MAP[mamba_type]
-
-    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
-    spec = MambaSpec(
-        block_size=64,
-        shapes=((conv_dim_local, conv_rows), temporal_shape),
-        dtypes=(torch.bfloat16, torch.bfloat16),
-        mamba_type=mamba_type_enum,
+    assert worker.kv_caches_base_addr[worker.engine_id][0] == [
+        caches[name].data_ptr() for (name,) in worker.region_members
+    ]
+    assert worker.block_stride_per_layer == [physical_page_bytes] * 2
+    # NIXL registers the device allocation and the host pool's whole pinned
+    # range, which extends past the host blocks to a page boundary.
+    device_base, _ = caches.memory.base_tensors
+    registered = host_pool.registered
+    assert registered is not None and registered.nbytes > host_pool.backing.nbytes
+    ((ranges, mem_type),) = (
+        call.args for call in worker.nixl_wrapper.get_reg_descs.call_args_list
     )
-    out = derive_mamba_conv_split(spec, local_tp=local_tp)
-    assert out.local_proj_dims == expected_proj_dims
-    assert out.conv_rows == conv_rows
+    assert mem_type == "DRAM"
+    assert sorted(ranges) == sorted(
+        [
+            (device_base.data_ptr(), device_base.nbytes, 0, ""),
+            (registered.data_ptr(), registered.nbytes, 0, ""),
+        ]
+    )
 
 
-@pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "mamba_enabled,swa_enabled,"
-    "local_physical_per_logical,remote_physical_per_logical,"
-    "logical_block_ids,expected_kernel_block_ids",
-    [
-        # Qwen3.5-0.8B 4P2D (kernel_block_size=64):
-        #   prefill TP=4: logical_block_size=384 → physical_per_logical=6
-        #   decode  TP=2: logical_block_size=640 → physical_per_logical=10
-        # FA logical [0] → remote kernel [0..9] (1 * 10)
-        # SSM logical [10] → unchanged [10]
-        pytest.param(
-            True,
-            False,
-            6,
-            10,
-            ([0], [10]),
-            [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [10]],
-            id="qwen35_4p2d",
-        ),
-        # Qwen3.5-0.8B 2P4D (kernel_block_size=64):
-        #   prefill TP=2: logical_block_size=640 → physical_per_logical=10
-        #   decode  TP=4: logical_block_size=384 → physical_per_logical=6
-        # FA logical [0, 1] → remote kernel [0..5, 6..11] (2 * 6)
-        # SSM logical [10] → unchanged [10]
-        pytest.param(
-            True,
-            False,
-            10,
-            6,
-            ([0, 1], [10]),
-            [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], [10]],
-            id="qwen35_2p4d",
-        ),
-        # Homogeneous TP (kernel_block_size=64):
-        #   both sides: logical_block_size=640 → physical_per_logical=10
-        # FA logical [0] → kernel [0..9], SSM unchanged
-        pytest.param(
-            True,
-            False,
-            10,
-            10,
-            ([0], [10]),
-            [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [10]],
-            id="homo_tp",
-        ),
-        # remote physical_per_logical=1: early return, no expansion
-        pytest.param(
-            True,
-            False,
-            10,
-            1,
-            ([0, 1, 2], [5]),
-            [[0, 1, 2], [5]],
-            id="mamba_remote_physical_per_logical_1",
-        ),
-        # Pure FA (no mamba): single group expanded with remote stride
-        pytest.param(
-            False,
-            False,
-            2,
-            4,
-            ([0, 1],),
-            [[0, 1, 2, 3, 4, 5, 6, 7]],
-            id="pure_fa",
-        ),
-        # FA + SWA (no mamba): both groups expanded
-        pytest.param(
-            False,
-            True,
-            2,
-            3,
-            ([0, 1], [2, 3]),
-            [[0, 1, 2, 3, 4, 5], [6, 7, 8, 9, 10, 11]],
-            id="fa_swa",
-        ),
-    ],
-)
-def test_logical_to_kernel_block_ids_with_remote_ratio(
-    mamba_enabled,
-    swa_enabled,
-    local_physical_per_logical,
-    remote_physical_per_logical,
-    logical_block_ids,
-    expected_kernel_block_ids,
-):
-    """Verify _logical_to_kernel_block_ids uses the remote
-    physical_per_logical for FA expansion, not the local one.
-
-    This was the root cause of silent accuracy corruption in Qwen3.5
-    heterogeneous TP (e.g. 4P2D): the old code used local physical_per_logical
-    for the expansion arange, producing wrong kernel block indices.
-
-    Qwen3.5-0.8B values verified by verify_conv_split.py (issue #13).
-    """
+def _make_host_buffer_worker(copy_op):
+    """A worker stripped down to what the host-buffer copy paths touch."""
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
         NixlConnectorWorker,
     )
 
     worker = object.__new__(NixlConnectorWorker)
-    worker._physical_blocks_per_logical_kv_block = local_physical_per_logical
-    worker.kv_cache_config = make_kv_cache_config(
-        block_size=16,
-        mamba_enabled=mamba_enabled,
-        swa_enabled=swa_enabled,
+    worker.use_host_buffer = True
+    worker.copy_blocks = copy_op
+    return worker
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "group_block_ids",
+    [
+        # Single group (non-hybrid model).
+        [[1, 2, 3]],
+        # Hybrid model: each group copies only its own layers.
+        [[1, 2], [3, 4], [5]],
+        # An empty group contributes no ids.
+        [[1, 2], []],
+    ],
+)
+def test_sync_recved_kv_copies_each_group_own_layers(group_block_ids):
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import ReqMeta
+
+    calls = []
+    worker = _make_host_buffer_worker(
+        lambda src, dst, src_ids, dst_ids, direction: calls.append(
+            (list(src), list(dst), src_ids, dst_ids, direction)
+        )
+    )
+    names = [f"layer.{g}" for g in range(len(group_block_ids))]
+    # "shared" reuses another layer's KV cache: a host buffer, no transfer group.
+    worker.host_xfer_buffers = dict.fromkeys([*names, "shared"])
+    worker.device_kv_caches = dict.fromkeys([*names, "shared"])
+    worker.kv_cache_config = SimpleNamespace(
+        transfer_groups=[SimpleNamespace(layer_names=[name]) for name in names]
     )
 
-    result = worker._logical_to_kernel_block_ids(
-        logical_block_ids,
-        remote_physical_per_logical,
+    meta = ReqMeta(
+        local_block_ids=group_block_ids,
+        local_physical_block_ids=group_block_ids,
+        tp_size=1,
     )
-    assert list(result) == expected_kernel_block_ids, (
-        f"Expected {expected_kernel_block_ids}, got {result}"
-    )
+    worker.sync_recved_kv_to_device("req", meta)
+
+    assert calls == [
+        ([name], [name], ids, ids, "h2d") for name, ids in zip(names, group_block_ids)
+    ]
+
+
+@pytest.mark.cpu_test
+def test_logical_to_kernel_block_ids_expands_each_group_by_its_pages():
+    """Each group's block ids expand to the blocks its own views split a
+    block into; a group of whole-block state blocks is left as is."""
+    assert NixlConnectorWorker._logical_to_kernel_block_ids([[0, 2], [3]], [3, 1]) == [
+        [0, 1, 2, 6, 7, 8],
+        [3],
+    ]

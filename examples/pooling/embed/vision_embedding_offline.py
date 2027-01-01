@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # ruff: noqa: E501
-"""
-This example shows how to use vLLM for running offline inference with
+"""This example shows how to use vLLM for running offline inference with
 the correct prompt format on vision language models for multimodal embedding.
 
 For most models, the prompt format should follow corresponding examples
@@ -15,6 +14,7 @@ from pathlib import Path
 from PIL.Image import Image
 
 from vllm import LLM
+from vllm.assets.video import VideoAsset
 from vllm.multimodal.utils import fetch_image
 from vllm.utils.print_utils import print_embeddings
 
@@ -44,6 +44,42 @@ def run_clip(seed: int):
         {
             "prompt": prompt,
             "multi_modal_data": multi_modal_data,
+        },
+        use_tqdm=False,
+    )
+    print_embeddings(outputs[0].outputs.embedding)
+
+
+def run_clipstral(seed: int):
+    llm = LLM(
+        model="mistralai/Mistral-Multimodal-Embed-1B",
+        runner="pooling",
+        dtype="bfloat16",
+        limit_mm_per_prompt={"image": 1, "video": 1},
+        seed=seed,
+    )
+
+    print("Text embedding output:")
+    outputs = llm.embed(text, use_tqdm=False)
+    print_embeddings(outputs[0].outputs.embedding)
+
+    print("Image embedding output:")
+    prompt = ""  # For image/video input, make sure that the prompt text is empty
+    outputs = llm.embed(
+        {
+            "prompt": prompt,
+            "multi_modal_data": multi_modal_data,
+        },
+        use_tqdm=False,
+    )
+    print_embeddings(outputs[0].outputs.embedding)
+
+    print("Video embedding output:")
+    video = VideoAsset(name="baby_reading", num_frames=16).np_ndarrays
+    outputs = llm.embed(
+        {
+            "prompt": prompt,
+            "multi_modal_data": {"video": video},
         },
         use_tqdm=False,
     )
@@ -154,7 +190,13 @@ def run_siglip(seed: int):
     )
 
     print("Text embedding output:")
-    outputs = llm.embed(text, use_tqdm=False)
+    # SigLIP is trained with padding to a fixed length and no attention mask, so
+    # text embeddings only line up with image embeddings when they are padded.
+    outputs = llm.embed(
+        text,
+        tokenization_kwargs={"padding": "max_length"},
+        use_tqdm=False,
+    )
     print_embeddings(outputs[0].outputs.embedding)
 
     print("Image embedding output:")
@@ -218,7 +260,7 @@ def run_vlm2vec_qwen2vl(seed: int):
     from peft import PeftConfig, PeftModel
     from transformers import AutoModelForImageTextToText, AutoProcessor
 
-    from vllm.entrypoints.chat_utils import load_chat_template
+    from vllm.renderers.chat_utils import load_chat_template
 
     model_id = "TIGER-Lab/VLM2Vec-Qwen2VL-2B"
 
@@ -299,6 +341,7 @@ def run_vlm2vec_qwen2vl(seed: int):
 
 model_example_map = {
     "clip": run_clip,
+    "clipstral": run_clipstral,
     "e5_v": run_e5_v,
     "qwen3_vl": run_qwen3_vl,
     "siglip": run_siglip,

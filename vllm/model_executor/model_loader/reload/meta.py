@@ -9,7 +9,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from .sanitize import restore_layer_refs, sanitize_layer_refs
 from .types import LayerReloadingInfo, LayerTensors
-from .utils import get_layer_params_buffers, get_layer_tensors
+from .utils import get_layer_params_buffers, get_layer_tensors, get_tensor_load_numel
 
 __all__ = [
     "to_meta_tensor",
@@ -20,19 +20,22 @@ __all__ = [
     "get_numel_loaded",
 ]
 
+# Modules whose tensors are never moved to, or materialized from, the meta device.
 SKIP_MODULES: set[str] = {"HadamardTransform"}
 
-SKIP_TENSORS: set[str] = {
+# Tensors never loaded by a weight loader, so the layerwise trigger ignores them.
+SKIP_LOAD_TENSORS: set[str] = {
     "_expert_map",
     "expert_mask",
     "expert_global_to_physical",
     "expert_physical_to_global",
     "expert_local_to_global",
     "e_score_correction_bias",
-    # Built after create_weights(), so it is not tracked by the layerwise-reload
-    # trigger and would be re-materialized into uninitialized memory. Skip it.
-    "bias",
 }
+
+# Tensors which are never moved to, or materialized from, the meta device.
+# `bias` is built after create_weights(), so it is never on meta to begin with.
+SKIP_TENSORS: set[str] = SKIP_LOAD_TENSORS | {"bias"}
 
 
 def to_meta_tensor(tensor: torch.Tensor) -> torch.Tensor:
@@ -44,16 +47,16 @@ def to_meta_tensor(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def materialize_meta_tensor(meta_tensor: torch.Tensor) -> torch.Tensor:
-    """
-    Materialize a meta tensor into an actual tensor on the current device.
+    """Materialize a meta tensor into an actual tensor on the current device.
     Should be called within the torch device context for the given rank.
     """
+    # Zeroed: loaders only write checkpoint regions, so MoE padding would keep garbage.
     tensor = torch.empty_strided(
         size=tuple(meta_tensor.size()),
         stride=tuple(meta_tensor.stride()),
         dtype=meta_tensor.dtype,
         requires_grad=False,
-    )
+    ).zero_()
     tensor.__class__ = meta_tensor.__class__
     tensor.__dict__ = meta_tensor.__dict__.copy()
     return tensor
@@ -63,41 +66,43 @@ def _is_non_persistent_parameter_alias_buffer(
     layer: torch.nn.Module,
     name: str,
     buffer: torch.Tensor,
-    parameter_storage_ptrs: set[int],
+    parameter_storage_keys: set[int],
 ) -> bool:
     if name not in layer._non_persistent_buffers_set:
         return False
 
-    buffer_storage_ptr = _tensor_storage_ptr(buffer)
+    buffer_storage_key = _tensor_storage_key(buffer)
     return (
-        buffer_storage_ptr is not None and buffer_storage_ptr in parameter_storage_ptrs
+        buffer_storage_key is not None and buffer_storage_key in parameter_storage_keys
     )
 
 
-def _tensor_storage_ptr(tensor: torch.Tensor) -> int | None:
+def _tensor_storage_key(tensor: torch.Tensor) -> int | None:
     if isinstance(tensor, UninitializedParameter):
         return None
 
     try:
-        return tensor.untyped_storage().data_ptr()
+        return tensor.untyped_storage()._cdata
     except (RuntimeError, ValueError):
         return None
 
 
-def _parameter_storage_ptrs(layer: torch.nn.Module) -> set[int]:
+def _parameter_storage_keys(layer: torch.nn.Module) -> set[int]:
     return {
-        storage_ptr
+        storage_key
         for param in layer.parameters(recurse=True)
-        if (storage_ptr := _tensor_storage_ptr(param)) is not None
+        if (storage_key := _tensor_storage_key(param)) is not None
     }
 
 
 def capture_layer_to_meta(layer: torch.nn.Module) -> LayerTensors:
-    if layer.__class__.__name__ in SKIP_MODULES:
+    if layer.__class__.__name__ in SKIP_MODULES or getattr(
+        layer, "_skip_layerwise_reload", False
+    ):
         return ({}, {})
 
     params, buffers = get_layer_params_buffers(layer)
-    parameter_storage_ptrs = _parameter_storage_ptrs(layer)
+    parameter_storage_keys = _parameter_storage_keys(layer)
     return (
         {
             name: sanitize_layer_refs(to_meta_tensor(param), layer)
@@ -109,23 +114,28 @@ def capture_layer_to_meta(layer: torch.nn.Module) -> LayerTensors:
             for name, buffer in buffers.items()
             if name not in SKIP_TENSORS
             and not _is_non_persistent_parameter_alias_buffer(
-                layer, name, buffer, parameter_storage_ptrs
+                layer, name, buffer, parameter_storage_keys
             )
         },
     )
 
 
 def restore_layer_on_meta(layer: torch.nn.Module, info: LayerReloadingInfo):
-    """Restore a layer to model format with tensors on the meta device"""
-    if layer.__class__.__name__ in SKIP_MODULES:
+    """Restore a layer to model format with tensors on the meta device."""
+    if layer.__class__.__name__ in SKIP_MODULES or getattr(
+        layer, "_skip_layerwise_reload", False
+    ):
         return
 
     non_persistent = set(layer._non_persistent_buffers_set)
-    for name in get_layer_tensors(layer):
-        if name not in SKIP_TENSORS:
+    restore_params, restore_buffers = info.restore_metadata
+    tensor_names = (
+        get_layer_tensors(layer).keys() | restore_params.keys() | restore_buffers.keys()
+    )
+    for name in tensor_names:
+        if name not in SKIP_TENSORS and hasattr(layer, name):
             delattr(layer, name)
 
-    restore_params, restore_buffers = info.restore_metadata
     for name, param in restore_params.items():
         if name not in SKIP_TENSORS:
             param = restore_layer_refs(param, layer)
@@ -139,18 +149,19 @@ def restore_layer_on_meta(layer: torch.nn.Module, info: LayerReloadingInfo):
 
 def materialize_layer(layer: torch.nn.Module, info: LayerReloadingInfo):
     """Materialize all meta tensors in a layer to actual tensors."""
-    if layer.__class__.__name__ in SKIP_MODULES:
+    if layer.__class__.__name__ in SKIP_MODULES or getattr(
+        layer, "_skip_layerwise_reload", False
+    ):
         return
 
-    with info.restore_device:
+    with torch.device("cpu") if info.stage_on_cpu else info.restore_device:
         for name, tensor in get_layer_tensors(layer).items():
             if name not in SKIP_TENSORS and tensor.is_meta:
                 setattr(layer, name, materialize_meta_tensor(tensor))
 
 
 class CopyCounter(TorchDispatchMode):
-    """
-    Tracks total number of elements modified with `copy_`.
+    """Tracks total number of elements modified with `copy_`.
 
     Useful for keeping track of weight loading where underlying weights can be
     arbitrarily transformed (such as with `narrow`) before calling copy.
@@ -162,7 +173,7 @@ class CopyCounter(TorchDispatchMode):
         super().__init__()
         self.copied_numel = 0
 
-    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+    def __torch_dispatch__(self, func, types, args: tuple = (), kwargs=None):
         if kwargs is None:
             kwargs = {}
 
@@ -176,8 +187,7 @@ class CopyCounter(TorchDispatchMode):
 def get_numel_loaded(
     weight_loader: Callable, args: inspect.BoundArguments
 ) -> tuple[int, object]:
-    """
-    Determine how many elements would be loaded by a weight loader call.
+    """Determine how many elements would be loaded by a weight loader call.
 
     Args:
         weight_loader: used to load weights
@@ -186,21 +196,15 @@ def get_numel_loaded(
     Returns:
         number of elements loaded by the weight loader, the return value of the
         weight loader
+
     """
     with CopyCounter() as counter:
         return_value = weight_loader(*args.args, **args.kwargs)
 
-    # A weight loader fills a single destination parameter, so the number of
-    # loaded elements is at most that parameter's size. Some loaders copy into
-    # the parameter more than once -- e.g. ``composed_weight_loader`` runs an
-    # in-place post-load transform (``param.copy_(fn(param))``) on top of the
-    # initial copy -- which would make CopyCounter report twice the parameter
-    # size. Over-counting inflates the layer's loaded-element total and can
-    # finalize the layer before every parameter is loaded, silently dropping
-    # the trailing parameter(s) (e.g. Mamba ``mixer.D``). Cap the count at the
-    # destination size to keep the per-layer accounting correct.
+    # Cap at the destination size: a loader that copies into the parameter more
+    # than once would otherwise finalize the layer before its last parameters.
     numel = counter.copied_numel
     param = args.arguments.get("param", None)
     if isinstance(param, torch.Tensor):
-        numel = min(numel, param.numel())
+        numel = min(numel, get_tensor_load_numel(param))
     return numel, return_value

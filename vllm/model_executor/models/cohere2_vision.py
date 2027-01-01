@@ -3,22 +3,22 @@
 # Adapted from vllm/model_executor/models/aya_vision.py
 """Command-A-Vision (Cohere2Vision) multimodal model implementation for vLLM."""
 
-from collections.abc import Iterable, Mapping, Sequence
-from typing import Annotated, Literal
+from collections.abc import Hashable, Iterable, Mapping, Sequence
+from typing import Annotated, Any, Literal
 
 import torch
 from torch import nn
-from transformers import BatchFeature, PretrainedConfig
+from transformers import BatchFeature, PreTrainedConfig
 from transformers.models.cohere2_vision import Cohere2VisionConfig
-from transformers.models.cohere2_vision.image_processing_cohere2_vision_fast import (  # noqa: E501
-    Cohere2VisionImageProcessorFast,
+from transformers.models.cohere2_vision.image_processing_cohere2_vision import (  # noqa: E501
+    Cohere2VisionImageProcessor,
 )
 from transformers.models.cohere2_vision.processing_cohere2_vision import (
     Cohere2VisionProcessor,
 )
 
 from vllm.config import VllmConfig
-from vllm.config.multimodal import BaseDummyOptions
+from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.layers.activation import MulAndSilu
 from vllm.model_executor.layers.linear import (
@@ -40,12 +40,21 @@ from vllm.multimodal.processing import (
     PromptReplacement,
     PromptUpdate,
     PromptUpdateDetails,
+    cached_encode,
 )
 from vllm.sequence import IntermediateTensors
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphPathConfig,
+    EncoderCudaGraphReplayBuffers,
+    EncoderItemSpec,
+)
 
 from .interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsMultiModal,
     SupportsPP,
     SupportsQuant,
@@ -53,6 +62,8 @@ from .interfaces import (
 from .siglip import SiglipVisionModel
 from .utils import (
     AutoWeightsLoader,
+    PPMissingLayer,
+    StageMissingLayer,
     WeightsMapper,
     init_vllm_registered_model,
     maybe_prefix,
@@ -60,14 +71,13 @@ from .utils import (
 
 
 class Cohere2VisionImagePixelInputs(TensorSchema):
-    """
-    Dimensions:
-        - np: The total number of patches over each image over each prompt in
-              the batch
-        - c: Number of channels
-        - h: Height of each image patch
-        - w: Width of each image patch
-        - bn: Batch size * number of images
+    """Dimensions:
+    - np: The total number of patches over each image over each prompt in
+          the batch
+    - c: Number of channels
+    - h: Height of each image patch
+    - w: Width of each image patch
+    - bn: Batch size * number of images
     """
 
     type: Literal["pixel_values"]
@@ -133,6 +143,7 @@ class Cohere2VisionMultiModalProjector(nn.Module):
 
         Returns:
             Downsampled tensor with increased channel dimension
+
         """
         height = width = int(image_features.shape[1] ** 0.5)
         x = image_features.reshape(image_features.shape[0], width, height, -1)
@@ -174,11 +185,10 @@ class Cohere2VisionProcessingInfo(BaseProcessingInfo):
         processor: Cohere2VisionProcessor,
         mm_kwargs: Mapping[str, object],
     ) -> int:
-        """
-        Calculate the number of image patches for a given image.
+        """Calculate the number of image patches for a given image.
         Uses the HF processor to determine the actual number of patches.
         """
-        image_processor: Cohere2VisionImageProcessorFast = processor.image_processor
+        image_processor: Cohere2VisionImageProcessor = processor.image_processor
 
         return image_processor.get_number_of_image_patches(
             image_height,
@@ -202,19 +212,16 @@ class Cohere2VisionDummyInputsBuilder(
         self,
         seq_len: int,
         mm_counts: Mapping[str, int],
-        mm_options: Mapping[str, BaseDummyOptions],
+        mm_options: MultiModalDummyOptions,
     ) -> MultiModalDataDict:
-        num_images = mm_counts.get("image", 0)
         image_size = self.info.get_image_size_with_most_features()
-
-        image_overrides = mm_options.get("image")
 
         return {
             "image": self._get_dummy_images(
                 width=image_size.width,
                 height=image_size.height,
-                num_images=num_images,
-                overrides=image_overrides,
+                num_images=mm_counts.get("image", 0),
+                overrides=mm_options.get("image"),
             )
         }
 
@@ -222,26 +229,23 @@ class Cohere2VisionDummyInputsBuilder(
 class Cohere2VisionMultiModalProcessor(
     BaseMultiModalProcessor[Cohere2VisionProcessingInfo]
 ):
-    def _call_hf_processor(
-        self,
-        prompt: str,
-        mm_data: Mapping[str, object],
-        mm_kwargs: Mapping[str, object],
-        tok_kwargs: Mapping[str, object],
-    ) -> BatchFeature:
-        processed_outputs = super()._call_hf_processor(
-            prompt,
-            mm_data,
-            mm_kwargs,
-            tok_kwargs,
-        )
+    def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
+        return self.dummy_inputs.get_dummy_text(mm_counts)
 
-        # Ensure num_patches is available for proper tensor splitting
+    def _postprocess_hf_mm_data(
+        self,
+        mm_data: Mapping[str, object],
+        hf_processor_mm_kwargs: Mapping[str, object],
+        processed_data: BatchFeature,
+    ) -> BatchFeature:
+        if not mm_data:
+            return processed_data
+
         if (
-            "num_patches" not in processed_outputs
+            "num_patches" not in processed_data
             and (images := mm_data.get("images")) is not None
         ):
-            hf_processor = self.info.get_hf_processor(**mm_kwargs)
+            hf_processor = self.info.get_hf_processor(**hf_processor_mm_kwargs)
 
             # Fallback calculation if HF processor didn't provide num_patches
             mm_items = self.info.parse_mm_data({"image": images}, validate=False)
@@ -252,13 +256,13 @@ class Cohere2VisionMultiModalProcessor(
                     image_width=parsed_images.get_image_size(i).width,
                     image_height=parsed_images.get_image_size(i).height,
                     processor=hf_processor,
-                    mm_kwargs=mm_kwargs,
+                    mm_kwargs=hf_processor_mm_kwargs,
                 )
                 for i in range(len(parsed_images))
             ]
-            processed_outputs["num_patches"] = torch.tensor(num_patches)
+            processed_data["num_patches"] = torch.tensor(num_patches)
 
-        return processed_outputs
+        return processed_data
 
     def _get_mm_fields_config(
         self,
@@ -268,7 +272,7 @@ class Cohere2VisionMultiModalProcessor(
         num_patches = hf_inputs.get("num_patches", torch.empty(0))
         return dict(
             pixel_values=MultiModalFieldConfig.flat_from_sizes("image", num_patches),
-            num_patches=MultiModalFieldConfig.batched("image"),
+            num_patches=MultiModalFieldConfig.batched("image", keep_on_cpu=True),
             image_embeds=MultiModalFieldConfig.batched("image"),
         )
 
@@ -280,10 +284,12 @@ class Cohere2VisionMultiModalProcessor(
     ) -> Sequence[PromptUpdate]:
         hf_processor = self.info.get_hf_processor(**hf_processor_mm_kwargs)
         image_token = hf_processor.image_token
+        image_token_id = hf_processor.image_token_id
         img_tokens_per_tile = int(hf_processor.patch_size**2)
         img_line_break_token = hf_processor.img_line_break_token
         boi_token = hf_processor.boi_token
         eoi_token = hf_processor.eoi_token
+        tokenizer = self.info.get_tokenizer()
 
         def get_replacement(item_idx: int):
             images = mm_items.get_items("image", ImageProcessorItems)
@@ -298,12 +304,13 @@ class Cohere2VisionMultiModalProcessor(
             patch_tokens = image_token * img_tokens_per_tile + img_line_break_token
             repl = f"{boi_token}{patch_tokens * num_patches}{eoi_token}"
 
-            return PromptUpdateDetails.select_text(repl, image_token)
+            repl_ids = cached_encode(tokenizer, repl, add_special_tokens=False)
+            return PromptUpdateDetails.select_token_id(repl_ids, image_token_id)
 
         return [
             PromptReplacement(
                 modality="image",
-                target=image_token,
+                target=[image_token_id],
                 replacement=get_replacement,
             )
         ]
@@ -315,7 +322,11 @@ class Cohere2VisionMultiModalProcessor(
     dummy_inputs=Cohere2VisionDummyInputsBuilder,
 )
 class Cohere2VisionForConditionalGeneration(
-    nn.Module, SupportsMultiModal, SupportsPP, SupportsQuant
+    nn.Module,
+    SupportsMultiModal,
+    SupportsEncoderCudaGraph,
+    SupportsPP,
+    SupportsQuant,
 ):
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
@@ -349,6 +360,10 @@ class Cohere2VisionForConditionalGeneration(
             self.multi_modal_projector = Cohere2VisionMultiModalProjector(
                 config, prefix=maybe_prefix(prefix, "multi_modal_projector")
             )
+        patches_per_side = (
+            config.vision_config.image_size // config.vision_config.patch_size
+        )
+        self._tokens_per_patch = (patches_per_side // config.downsample_factor) ** 2
 
         with self._mark_language_model(vllm_config):
             self.language_model = init_vllm_registered_model(
@@ -371,28 +386,27 @@ class Cohere2VisionForConditionalGeneration(
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
     def _process_image_input(
-        self, image_input: Cohere2VisionImagePixelInputs, **kwargs
+        self, image_input: Cohere2VisionImagePixelInputs, **kwargs: object
     ) -> list[torch.Tensor]:
         """Process image pixels through vision tower and projector.
 
         Args:
             image_input: Validated image input containing pixel values and
                          patch counts
+            **kwargs: Unused; accepted for interface compatibility.
 
         Returns:
             List of flattened image embeddings, one per image
+
         """
         pixel_values = image_input["pixel_values"]
         num_patches = image_input["num_patches"]
 
-        # Extract visual features
-        image_features = self.vision_tower(pixel_values)
-
-        # Project to text embedding space
-        image_embeds = self.multi_modal_projector(image_features)
-
-        # Split and flatten embeddings per image
-        return [e.flatten(0, 2) for e in image_embeds.split(num_patches.tolist())]
+        image_embeds = self._encode_image_tokens(pixel_values)
+        token_counts = [
+            n * self._tokens_per_patch for n in self._num_patches_to_list(num_patches)
+        ]
+        return list(image_embeds.split(token_counts, dim=0))
 
     def _parse_and_validate_image_input(
         self, **kwargs: object
@@ -416,7 +430,7 @@ class Cohere2VisionForConditionalGeneration(
         )
 
     def _patch_quant_config(
-        self, config: PretrainedConfig, quant_config: QuantizationConfig
+        self, config: PreTrainedConfig, quant_config: QuantizationConfig | None
     ):
         # the awq models from OpenGVLab missing `modules_to_not_convert`
         # patch the quant_config to add `modules_to_not_convert` back
@@ -434,6 +448,166 @@ class Cohere2VisionForConditionalGeneration(
             return []
 
         return self._process_image_input(image_input, **kwargs)
+
+    # -- SupportsEncoderCudaGraph protocol methods --
+
+    @staticmethod
+    def _num_patches_to_list(
+        num_patches: torch.Tensor | Sequence[int],
+    ) -> list[int]:
+        if isinstance(num_patches, torch.Tensor):
+            return [int(n) for n in num_patches.tolist()]
+        return [int(n) for n in num_patches]
+
+    def _encode_image_tokens(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        image_features = self.vision_tower(pixel_values)
+        image_embeds = self.multi_modal_projector(image_features)
+        return image_embeds.flatten(0, 2)
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        out_hidden_size = self.config.text_config.hidden_size
+        missing_types = (StageMissingLayer, PPMissingLayer)
+        captured_modules = (self.vision_tower, self.multi_modal_projector)
+        if any(isinstance(m, missing_types) for m in captured_modules):
+            return EncoderCudaGraphConfig(
+                modalities=[],
+                buffer_keys=[],
+                out_hidden_size=out_hidden_size,
+            )
+
+        weights_on_accelerator = all(
+            p.device.type != "cpu"
+            for module in captured_modules
+            for p in module.parameters()
+        )
+        # Dynamic FP8 scales mutate state in _record_amax_and_update_scales and
+        # cannot run inside CUDA graphs.
+        has_dynamic_fp8 = any(
+            bool(getattr(module, "_fp8_dynamic_scale", False))
+            for top in captured_modules
+            for module in top.modules()
+        )
+        if not weights_on_accelerator or has_dynamic_fp8:
+            return EncoderCudaGraphConfig(
+                modalities=[],
+                buffer_keys=[],
+                out_hidden_size=out_hidden_size,
+            )
+
+        return EncoderCudaGraphConfig(
+            modalities=["image"],
+            buffer_keys=["pixel_values"],
+            out_hidden_size=out_hidden_size,
+            paths={
+                "default": EncoderCudaGraphPathConfig(
+                    min_token_budget=self._tokens_per_patch,
+                ),
+            },
+            max_frames_per_video=0,
+            eager_fallback_fast_path=True,
+        )
+
+    def get_encoder_cudagraph_budget_range(
+        self,
+        vllm_config: VllmConfig,
+    ) -> tuple[int, int]:
+        min_budget = self._tokens_per_patch
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        return (min_budget, max(min_budget, max_budget))
+
+    def get_encoder_cudagraph_item_specs(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> list[EncoderItemSpec]:
+        patch_counts = self._num_patches_to_list(mm_kwargs["num_patches"])
+        tokens_per_patch = self._tokens_per_patch
+        return [
+            EncoderItemSpec(
+                input_size=num_patches,
+                output_tokens=num_patches * tokens_per_patch,
+            )
+            for num_patches in patch_counts
+        ]
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        pixel_values = mm_kwargs["pixel_values"]
+        num_patches = mm_kwargs["num_patches"]
+        patch_counts = self._num_patches_to_list(num_patches)
+
+        if not indices:
+            empty_np = num_patches[:0] if isinstance(num_patches, torch.Tensor) else []
+            return {"pixel_values": pixel_values[:0], "num_patches": empty_np}
+
+        if indices == list(range(len(patch_counts))):
+            return {"pixel_values": pixel_values, "num_patches": num_patches}
+
+        cum_patches = [0]
+        for count in patch_counts:
+            cum_patches.append(cum_patches[-1] + count)
+        parts = [pixel_values[cum_patches[i] : cum_patches[i + 1]] for i in indices]
+        selected_pv = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+        selected_np = (
+            num_patches[indices]
+            if isinstance(num_patches, torch.Tensor)
+            else [patch_counts[i] for i in indices]
+        )
+        return {"pixel_values": selected_pv, "num_patches": selected_np}
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        del max_batch_size, max_frames_per_batch, path, axis_keys
+        num_patches = max(token_budget // self._tokens_per_patch, 1)
+        image_size = self.config.vision_config.image_size
+        input_dtype = self.vision_tower.vision_model.input_norm.input_dtype or dtype
+        pixel_values = torch.zeros(
+            (num_patches, 3, image_size, image_size),
+            device=device,
+            dtype=input_dtype,
+        )
+        return EncoderCudaGraphCaptureInputs(values={"pixel_values": pixel_values})
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        del max_batch_size, max_frames_per_batch, path
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values": mm_kwargs["pixel_values"]}
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        del path
+        return self._encode_image_tokens(values["pixel_values"])
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        del path
+        return self._encode_image_tokens(mm_kwargs["pixel_values"])
 
     def forward(
         self,

@@ -13,27 +13,21 @@ from typing import Any
 import torch
 import uvloop
 from tqdm import tqdm
-from transformers import AutoModelForCausalLM, PreTrainedTokenizerBase
+from transformers import (
+    AutoModelForCausalLM,
+    PreTrainedTokenizerBase,
+    StoppingCriteria,
+    StoppingCriteriaList,
+)
 
 from vllm.benchmarks.datasets import (
-    AIMODataset,
-    ASRDataset,
     BenchmarkDataset,
-    BurstGPTDataset,
-    ConversationDataset,
-    CustomAudioDataset,
-    InstructCoderDataset,
-    MultiModalConversationDataset,
     PrefixRepetitionRandomDataset,
     RandomDataset,
-    RandomDatasetForReranking,
-    RandomMultiModalDataset,
     SampleRequest,
-    ShareGPTDataset,
-    SonnetDataset,
-    VisionArenaDataset,
     add_random_dataset_base_args,
     add_random_multimodal_dataset_args,
+    get_samples,
 )
 from vllm.benchmarks.lib.utils import convert_to_pytorch_benchmark_format, write_to_json
 from vllm.engine.arg_utils import AsyncEngineArgs, EngineArgs
@@ -99,7 +93,7 @@ def _run_vllm_requests(
     disable_detokenize: bool,
     do_profile: bool,
     prequeue_requests: bool,
-    enable_lora: bool,
+    enable_lora: bool | None,
 ) -> tuple[float, list[RequestOutput] | None]:
     from vllm import SamplingParams
 
@@ -191,6 +185,7 @@ def _run_vllm_requests(
                 beam_width=n,
                 max_tokens=output_len,
                 ignore_eos=True,
+                watermarking=False,
             ),
         )
         if do_profile:
@@ -208,8 +203,7 @@ def run_vllm_chat(
     warmup_requests: list[SampleRequest] | None = None,
     prequeue_requests: bool = False,
 ) -> tuple[float, list[RequestOutput]]:
-    """
-    Run vLLM chat benchmark. This function is recommended ONLY for benchmarking
+    """Run vLLM chat benchmark. This function is recommended ONLY for benchmarking
     multimodal models as it properly handles multimodal inputs and chat
     formatting. For non-multimodal models, use run_vllm() instead.
     """
@@ -318,7 +312,7 @@ async def run_vllm_async(
     disable_detokenize: bool = False,
     warmup_requests: list[SampleRequest] | None = None,
 ) -> float:
-    from vllm.entrypoints.openai.api_server import (
+    from vllm.entrypoints.launchers.api_server.entry import (
         build_async_engine_client_from_engine_args,
     )
 
@@ -428,15 +422,14 @@ def run_hf(
     dtype: torch.dtype | None = torch.float16,
     enable_torch_compile: bool = False,
     warmup_requests: list[SampleRequest] | None = None,
-) -> float:
+) -> tuple[float, int]:
     assert isinstance(tokenizer, PreTrainedTokenizerBase), (
         "the hf backend only supports HF tokenizers"
     )
     llm = AutoModelForCausalLM.from_pretrained(
         model, dtype=dtype, trust_remote_code=trust_remote_code
     )
-    if llm.config.model_type == "llama":
-        # To enable padding in the HF backend.
+    if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
     llm = llm.to(current_platform.device_type)
     if enable_torch_compile:
@@ -453,10 +446,37 @@ def run_hf(
             disable_detokenize,
         )
 
-    elapsed_time, _ = _run_hf_requests(
+    return _run_hf_requests(
         llm, tokenizer, requests, n, max_batch_size, disable_detokenize
     )
-    return elapsed_time
+
+
+def _count_hf_output_tokens(
+    sequences: list[list[int]],
+    prompt_width: int,
+    eos_token_ids: set[int],
+    max_output_lengths: list[int] | None = None,
+) -> int:
+    count = 0
+    for i, sequence in enumerate(sequences):
+        end = (
+            prompt_width + max_output_lengths[i]
+            if max_output_lengths is not None
+            else None
+        )
+        for token_id in sequence[prompt_width:end]:
+            count += 1
+            if token_id in eos_token_ids:
+                break
+    return count
+
+
+class _RequestLengthCriteria(StoppingCriteria):
+    def __init__(self, max_lengths: torch.Tensor):
+        self.max_lengths = max_lengths
+
+    def __call__(self, input_ids, scores, **kwargs):
+        return input_ids.shape[-1] >= self.max_lengths
 
 
 def _run_hf_requests(
@@ -466,10 +486,15 @@ def _run_hf_requests(
     n: int,
     max_batch_size: int,
     disable_detokenize: bool,
-) -> tuple[float, None]:
+) -> tuple[float, int]:
+    eos = llm.generation_config.eos_token_id
+    eos_token_ids: set[int] = {eos} if isinstance(eos, int) else set(eos or ())
+    output_tokens = 0
+    accounting_time = 0.0
     pbar = tqdm(total=len(requests))
     start = time.perf_counter()
     batch: list[str] = []
+    output_lengths: list[int] = []
     max_prompt_len = 0
     max_output_len = 0
     for i in range(len(requests)):
@@ -479,42 +504,98 @@ def _run_hf_requests(
         # Add the prompt to the batch.
         assert isinstance(prompt, str), "Prompt must be a string for HF backend"
         batch.append(prompt)
+        output_lengths.append(output_len)
         max_prompt_len = max(max_prompt_len, prompt_len)
         max_output_len = max(max_output_len, output_len)
         if len(batch) < max_batch_size and i != len(requests) - 1:
             # Check if we can add more requests to the batch.
             next_prompt_len = requests[i + 1].prompt_len
             next_output_len = requests[i + 1].expected_output_len
+            # HF only pads finished sequences when EOS stopping is enabled.
+            compatible_lengths = (
+                bool(eos_token_ids) or next_output_len == max_output_len
+            )
             if (
-                max(max_prompt_len, next_prompt_len)
-                + max(max_output_len, next_output_len)
-            ) <= 2048:
+                compatible_lengths
+                and (
+                    max(max_prompt_len, next_prompt_len)
+                    + max(max_output_len, next_output_len)
+                )
+                <= 2048
+            ):
                 # We can add more requests to the batch.
                 continue
 
-        # Generate the sequences.
-        input_ids = tokenizer(batch, return_tensors="pt", padding=True).input_ids
-        llm_outputs = llm.generate(
-            input_ids=input_ids.to(current_platform.device_type),
+        # Decoder-only generation takes next-token logits from the final column.
+        inputs = tokenizer(
+            batch,
+            padding=True,
+            padding_side="left",
+            return_attention_mask=True,
+            return_tensors="pt",
+        )
+        input_ids = inputs.input_ids.to(current_platform.device_type)
+        # Generation expands each prompt into n consecutive rows.
+        max_lengths_per_sequence = [
+            length for length in output_lengths for _ in range(n)
+        ]
+        stopping_criteria = None
+        if min(output_lengths) != max_output_len:
+            max_lengths = torch.tensor(
+                [input_ids.shape[-1] + length for length in max_lengths_per_sequence],
+                device=input_ids.device,
+            )
+            stopping_criteria = StoppingCriteriaList(
+                [_RequestLengthCriteria(max_lengths)]
+            )
+        outputs = llm.generate(
+            input_ids=input_ids,
+            attention_mask=inputs.attention_mask.to(current_platform.device_type),
+            pad_token_id=tokenizer.pad_token_id,
             do_sample=True,
             num_return_sequences=n,
             temperature=1.0,
             top_p=1.0,
             use_cache=True,
             max_new_tokens=max_output_len,
+            stopping_criteria=stopping_criteria,
         )
+        sequences = outputs if isinstance(outputs, torch.Tensor) else outputs.sequences
+        decoded_ids = None
         if not disable_detokenize:
             # Include the decoding time.
-            tokenizer.batch_decode(llm_outputs, skip_special_tokens=True)
+            decoded_ids = sequences.tolist()
+            tokenizer.batch_decode(decoded_ids, skip_special_tokens=True)
+
+        # Keep reporting work outside the measured throughput.
+        accounting_start = time.perf_counter()
+        prompt_width = inputs.input_ids.shape[1]
+        if not eos_token_ids:
+            output_tokens += sequences.shape[0] * (sequences.shape[1] - prompt_width)
+        else:
+            # Length-stopped rows can have padding before the first EOS.
+            if decoded_ids is None:
+                output_tokens += _count_hf_output_tokens(
+                    sequences[:, prompt_width:].tolist(),
+                    0,
+                    eos_token_ids,
+                    max_lengths_per_sequence,
+                )
+            else:
+                output_tokens += _count_hf_output_tokens(
+                    decoded_ids, prompt_width, eos_token_ids, max_lengths_per_sequence
+                )
+        accounting_time += time.perf_counter() - accounting_start
         pbar.update(len(batch))
 
         # Clear the batch.
         batch = []
+        output_lengths = []
         max_prompt_len = 0
         max_output_len = 0
     pbar.close()
     end = time.perf_counter()
-    return end - start, None
+    return end - start - accounting_time, output_tokens
 
 
 def save_to_pytorch_benchmark_format(
@@ -536,181 +617,79 @@ def save_to_pytorch_benchmark_format(
         write_to_json(pt_file, pt_records)
 
 
-def get_requests(args, tokenizer):
-    # Common parameters for all dataset types.
-    dataset_cls: type[BenchmarkDataset]
-    common_kwargs = {
-        "dataset_path": args.dataset_path,
-        "random_seed": args.seed,
-    }
-    sample_kwargs = {
-        "tokenizer": tokenizer,
-        "lora_path": args.lora_path,
-        "max_loras": args.max_loras,
-        "lora_assignment": getattr(args, "lora_assignment", "random"),
-        "num_requests": args.num_prompts,
-        "no_oversample": getattr(args, "no_oversample", False),
-    }
+# Dataset length -> (general option it overrides, value when neither is set).
+_DATASET_LEN_FALLBACKS = {
+    "random_input_len": ("input_len", RandomDataset.DEFAULT_INPUT_LEN),
+    "random_output_len": ("output_len", RandomDataset.DEFAULT_OUTPUT_LEN),
+    "random_prefix_len": ("prefix_len", RandomDataset.DEFAULT_PREFIX_LEN),
+    "custom_output_len": ("output_len", None),
+    "prefix_repetition_output_len": (
+        "output_len",
+        PrefixRepetitionRandomDataset.DEFAULT_OUTPUT_LEN,
+    ),
+}
 
-    if args.dataset_name == "random" or (
-        args.dataset_path is None
-        and args.dataset_name not in {"prefix_repetition", "random-mm", "random-rerank"}
-    ):
-        sample_kwargs["range_ratio"] = args.random_range_ratio
-        # prefer random_* arguments, fall back to regular arguments
-        random_prefix_len = getattr(args, "random_prefix_len", None)
-        sample_kwargs["prefix_len"] = (
-            random_prefix_len if random_prefix_len is not None else args.prefix_len
-        )
-        random_input_len = getattr(args, "random_input_len", None)
-        sample_kwargs["input_len"] = (
-            random_input_len if random_input_len is not None else args.input_len
-        )
-        random_output_len = getattr(args, "random_output_len", None)
-        sample_kwargs["output_len"] = (
-            random_output_len if random_output_len is not None else args.output_len
-        )
-        dataset_cls = RandomDataset
-    elif args.dataset_name == "sharegpt":
-        dataset_cls = ShareGPTDataset
-        if args.backend == "vllm-chat":
-            sample_kwargs["enable_multimodal_chat"] = True
-        if args.output_len is not None:
-            sample_kwargs["output_len"] = args.output_len
-    elif args.dataset_name == "sonnet":
-        assert tokenizer.chat_template or tokenizer.default_chat_template, (
-            "Tokenizer/model must have chat template for sonnet dataset."
-        )
-        dataset_cls = SonnetDataset
-        sample_kwargs["prefix_len"] = args.prefix_len
-        sample_kwargs["return_prompt_formatted"] = True
-        if args.input_len is not None:
-            sample_kwargs["input_len"] = args.input_len
-        if args.output_len is not None:
-            sample_kwargs["output_len"] = args.output_len
-    elif args.dataset_name == "burstgpt":
-        dataset_cls = BurstGPTDataset
-    elif args.dataset_name == "custom_audio":
-        dataset_cls = CustomAudioDataset
-        sample_kwargs["enable_multimodal_chat"] = getattr(
-            args, "enable_multimodal_chat", False
-        )
-        custom_output_len = getattr(args, "custom_output_len", None)
-        if custom_output_len is not None:
-            sample_kwargs["output_len"] = custom_output_len
-        elif args.output_len is not None:
-            sample_kwargs["output_len"] = args.output_len
-    elif args.dataset_name == "hf":
-        if args.output_len is not None:
-            sample_kwargs["output_len"] = args.output_len
-        common_kwargs["hf_name"] = args.hf_name
-        if (
-            args.dataset_path in VisionArenaDataset.SUPPORTED_DATASET_PATHS
-            or args.hf_name in VisionArenaDataset.SUPPORTED_DATASET_PATHS
-        ):
-            dataset_cls = VisionArenaDataset
-            common_kwargs["dataset_subset"] = None
-            common_kwargs["dataset_split"] = "train"
-            sample_kwargs["enable_multimodal_chat"] = True
-        elif (
-            args.dataset_path in InstructCoderDataset.SUPPORTED_DATASET_PATHS
-            or args.hf_name in InstructCoderDataset.SUPPORTED_DATASET_PATHS
-        ):
-            dataset_cls = InstructCoderDataset
-            common_kwargs["dataset_split"] = "train"
-        elif (
-            args.dataset_path in MultiModalConversationDataset.SUPPORTED_DATASET_PATHS
-            or args.hf_name in MultiModalConversationDataset.SUPPORTED_DATASET_PATHS
-        ):
-            dataset_cls = MultiModalConversationDataset
-            common_kwargs["dataset_subset"] = args.hf_subset
-            common_kwargs["dataset_split"] = args.hf_split
-            sample_kwargs["enable_multimodal_chat"] = True
-        elif (
-            args.dataset_path in ConversationDataset.SUPPORTED_DATASET_PATHS
-            or args.hf_name in ConversationDataset.SUPPORTED_DATASET_PATHS
-        ):
-            dataset_cls = ConversationDataset
-            common_kwargs["dataset_subset"] = args.hf_subset
-            common_kwargs["dataset_split"] = args.hf_split
-            sample_kwargs["enable_multimodal_chat"] = True
-        elif (
-            args.dataset_path in AIMODataset.SUPPORTED_DATASET_PATHS
-            or args.hf_name in AIMODataset.SUPPORTED_DATASET_PATHS
-        ):
-            dataset_cls = AIMODataset
-            common_kwargs["dataset_subset"] = None
-            common_kwargs["dataset_split"] = "train"
-        elif (
-            args.dataset_path in ASRDataset.SUPPORTED_DATASET_PATHS
-            or args.hf_name in ASRDataset.SUPPORTED_DATASET_PATHS
-        ):
-            dataset_cls = ASRDataset
-            common_kwargs["dataset_subset"] = args.hf_subset
-            common_kwargs["dataset_split"] = args.hf_split
-            sample_kwargs["asr_min_audio_len_sec"] = args.asr_min_audio_len_sec
-            sample_kwargs["asr_max_audio_len_sec"] = args.asr_max_audio_len_sec
-    elif args.dataset_name == "prefix_repetition":
-        dataset_cls = PrefixRepetitionRandomDataset
-        sample_kwargs["prefix_len"] = args.prefix_repetition_prefix_len
-        sample_kwargs["suffix_len"] = args.prefix_repetition_suffix_len
-        sample_kwargs["num_prefixes"] = args.prefix_repetition_num_prefixes
-        sample_kwargs["output_len"] = args.prefix_repetition_output_len
-    elif args.dataset_name == "random-mm":
-        dataset_cls = RandomMultiModalDataset
-        # prefer random_* arguments, fall back to regular arguments
-        random_input_len = getattr(args, "random_input_len", None)
-        sample_kwargs["input_len"] = (
-            random_input_len
-            if random_input_len is not None
-            else getattr(args, "input_len", None)
-        )
-        random_output_len = getattr(args, "random_output_len", None)
-        sample_kwargs["output_len"] = (
-            random_output_len
-            if random_output_len is not None
-            else getattr(args, "output_len", None)
-        )
-        sample_kwargs["base_items_per_request"] = getattr(
-            args, "random_mm_base_items_per_request", None
-        )
-        sample_kwargs["num_mm_items_range_ratio"] = getattr(
-            args, "random_mm_num_mm_items_range_ratio", None
-        )
-        sample_kwargs["limit_mm_per_prompt"] = getattr(
-            args, "random_mm_limit_mm_per_prompt", None
-        )
-        sample_kwargs["bucket_config"] = getattr(args, "random_mm_bucket_config", None)
-        sample_kwargs["enable_multimodal_chat"] = True
-        random_prefix_len = getattr(args, "random_prefix_len", None)
-        prefix_len = getattr(args, "prefix_len", None)
-        sample_kwargs["prefix_len"] = (
-            random_prefix_len if random_prefix_len is not None else prefix_len
-        )
-        sample_kwargs["range_ratio"] = args.random_range_ratio
-    elif args.dataset_name == "random-rerank":
-        dataset_cls = RandomDatasetForReranking
-        # prefer random_* arguments, fall back to regular arguments
-        random_input_len = getattr(args, "random_input_len", None)
-        sample_kwargs["input_len"] = (
-            random_input_len
-            if random_input_len is not None
-            else getattr(args, "input_len", None)
-        )
-        random_output_len = getattr(args, "random_output_len", None)
-        sample_kwargs["output_len"] = (
-            random_output_len
-            if random_output_len is not None
-            else getattr(args, "output_len", None)
-        )
-        sample_kwargs["batchsize"] = getattr(args, "random_batch_size", 1)
-        sample_kwargs["is_reranker"] = not getattr(args, "no_reranker", False)
-        sample_kwargs["range_ratio"] = args.random_range_ratio
-    else:
-        raise ValueError(f"Unknown dataset name: {args.dataset_name}")
-    # Remove None values
-    sample_kwargs = {k: v for k, v in sample_kwargs.items() if v is not None}
-    requests = dataset_cls(**common_kwargs).sample(**sample_kwargs)
+
+def _to_serve_args(args: argparse.Namespace) -> argparse.Namespace:
+    """Translate throughput args into a namespace the shared get_samples reads.
+
+    `get_samples` (used by `bench serve`) expects ~45 attributes; the
+    throughput CLI exposes most of them under the same names, and this adapter
+    fills the rest while preserving throughput's existing flag names so no
+    script breaks.
+
+    Args:
+        args: parsed throughput CLI namespace.
+
+    Returns:
+        A namespace satisfying get_samples's attribute reads.
+
+    """
+    d = vars(args).copy()
+    # Prefer the dataset-specific flag over legacy --input/output/prefix-len,
+    # then the dataset default. Callers without the legacy flags (e.g. bench
+    # mm-processor) omit them, so read them optionally. Identity checks, not
+    # truthiness: an explicit 0 must not fall through to them.
+    for name, (legacy, default) in _DATASET_LEN_FALLBACKS.items():
+        value = getattr(args, name, None)
+        if value is None:
+            value = getattr(args, legacy, None)
+        d[name] = default if value is None else value
+    output_len = getattr(args, "output_len", None)
+    # --output-len maps to the per-dataset output-len entry points get_samples
+    # reads. None passes through (each dataset applies its own default),
+    # matching prior throughput behaviour of omitting output_len when unset.
+    d["hf_output_len"] = output_len
+    d["sharegpt_output_len"] = output_len
+    # Explicit --enable-multimodal-chat wins; otherwise auto-enable for the
+    # multimodal chat backend (preserves today's vllm-chat handling). Callers
+    # without a --backend flag (e.g. bench mm-processor) drive every request
+    # through llm.chat, so default to the vllm-chat behaviour.
+    backend = getattr(args, "backend", "vllm-chat")
+    d["backend"] = backend
+    d["enable_multimodal_chat"] = bool(
+        getattr(args, "enable_multimodal_chat", False) or backend == "vllm-chat"
+    )
+    # serve-only attrs throughput never exposed; keep serve's defaults.
+    d.setdefault("hf_name", None)
+    d.setdefault("disable_shuffle", False)
+    d.setdefault("skip_chat_template", False)
+    d.setdefault("no_stream", False)
+    d.setdefault("no_oversample", False)
+    d.setdefault("request_id_prefix", "")
+    d.setdefault("chat_template_kwargs", None)
+    d.setdefault("blazedit_min_distance", 0.0)
+    d.setdefault("blazedit_max_distance", 1.0)
+    return argparse.Namespace(**d)
+
+
+def get_requests(args, tokenizer):
+    serve_args = _to_serve_args(args)
+    # Both offline vLLM backends forward multi_modal_data to the engine;
+    # "hf" and "mii" are text-only and get rejected inside get_samples.
+    mm_backends = ("vllm", "vllm-chat")
+    requests = get_samples(serve_args, tokenizer, multimodal_backends=mm_backends)
+    requests = assign_loras(requests, args)
     requests = filter_requests_for_dp(requests, args.data_parallel_size)
     return requests
 
@@ -732,20 +711,31 @@ def filter_requests_for_dp(requests, data_parallel_size):
     ]
 
 
-def validate_args(args):
-    """
-    Validate command-line arguments.
-    """
+def assign_loras(requests, args):
+    """Attach a LoRA request to each sample (throughput-only post-processing).
 
-    # === Deprecation and Defaulting ===
-    if args.dataset is not None:
-        warnings.warn(
-            "The '--dataset' argument will be deprecated in the next release. "
-            "Please use '--dataset-name' and '--dataset-path' instead.",
-            stacklevel=2,
+    The shared `datasets.get_samples` path carries no LoRA information, so
+    LoRA assignment is applied here, uniformly across every dataset type. No-op
+    when `--lora-path` is unset.
+    """
+    lora_path = getattr(args, "lora_path", None)
+    if not lora_path:
+        return requests
+    max_loras = args.max_loras
+    lora_assignment = getattr(args, "lora_assignment", "random")
+    for i, req in enumerate(requests):
+        req.lora_request = BenchmarkDataset.get_lora_request(
+            index=i,
+            max_loras=max_loras,
+            lora_path=lora_path,
+            lora_assignment=lora_assignment,
         )
-        args.dataset_path = args.dataset
+    return requests
 
+
+def validate_args(args):
+    """Validate command-line arguments."""
+    # === Defaulting ===
     if not getattr(args, "tokenizer", None):
         args.tokenizer = args.model
 
@@ -759,19 +749,9 @@ def validate_args(args):
         raise ValueError("--prequeue-requests is not supported with --async-engine")
 
     # === Dataset Configuration ===
-    if (
-        not args.dataset
-        and not args.dataset_path
-        and args.dataset_name not in {"prefix_repetition"}
-    ):
+    if not args.dataset_path and args.dataset_name != "prefix_repetition":
         print("When dataset path is not set, it will default to random dataset")
         args.dataset_name = "random"
-        random_input_len = getattr(args, "random_input_len", None)
-        if args.input_len is None and random_input_len is None:
-            raise ValueError(
-                "Either --input-len or --random-input-len must be provided "
-                "for a random dataset"
-            )
 
     # === Dataset Name Specific Checks ===
     # --hf-subset and --hf-split: only used
@@ -785,33 +765,6 @@ def validate_args(args):
                 since --dataset-name is not 'hf'.",
             stacklevel=2,
         )
-    elif args.dataset_name == "hf":
-        if args.dataset_path in (
-            VisionArenaDataset.SUPPORTED_DATASET_PATHS.keys()
-            | MultiModalConversationDataset.SUPPORTED_DATASET_PATHS
-            | ConversationDataset.SUPPORTED_DATASET_PATHS
-        ) or args.hf_name in (
-            VisionArenaDataset.SUPPORTED_DATASET_PATHS.keys()
-            | MultiModalConversationDataset.SUPPORTED_DATASET_PATHS
-            | ConversationDataset.SUPPORTED_DATASET_PATHS
-        ):
-            assert args.backend == "vllm-chat", (
-                f"{args.dataset_path} needs to use vllm-chat as the backend."
-            )
-        elif args.dataset_path in (
-            InstructCoderDataset.SUPPORTED_DATASET_PATHS
-            | AIMODataset.SUPPORTED_DATASET_PATHS
-            | ASRDataset.SUPPORTED_DATASET_PATHS
-        ) or args.hf_name in (
-            InstructCoderDataset.SUPPORTED_DATASET_PATHS
-            | AIMODataset.SUPPORTED_DATASET_PATHS
-            | ASRDataset.SUPPORTED_DATASET_PATHS
-        ):
-            assert args.backend == "vllm", (
-                f"{args.dataset_path} needs to use vllm as the backend."
-            )
-        else:
-            raise ValueError(f"{args.dataset_path} is not supported by hf dataset.")
 
     # --random-range-ratio: only used when dataset_name is 'random',
     # 'random-mm', or 'random-rerank'
@@ -845,14 +798,14 @@ def validate_args(args):
         )
 
     # --prefix-len: only used when dataset_name is 'random', 'random-mm',
-    # 'sonnet', or not set.
+    # or not set.
     if (
-        args.dataset_name not in {"random", "random-mm", "sonnet", None}
+        args.dataset_name not in {"random", "random-mm", None}
         and args.prefix_len is not None
     ):
         warnings.warn(
             "--prefix-len will be ignored since --dataset-name\
-                 is not 'random', 'random-mm', 'sonnet', or not set.",
+                 is not 'random', 'random-mm', or not set.",
             stacklevel=2,
         )
 
@@ -938,7 +891,6 @@ def add_cli_args(parser: FlexibleArgumentParser):
         choices=[
             "sharegpt",
             "random",
-            "sonnet",
             "burstgpt",
             "hf",
             "prefix_repetition",
@@ -948,15 +900,6 @@ def add_cli_args(parser: FlexibleArgumentParser):
         ],
         help="Name of the dataset to benchmark on.",
         default="sharegpt",
-    )
-    parser.add_argument(
-        "--dataset",
-        type=str,
-        default=None,
-        help="Path to the ShareGPT dataset, will be deprecated in\
-            the next release. The dataset is expected to "
-        "be a json in form of list[dict[..., conversations: "
-        "list[dict[..., value: <prompt_or_response>]]]]",
     )
     parser.add_argument(
         "--dataset-path", type=str, default=None, help="Path to the dataset"
@@ -981,14 +924,18 @@ def add_cli_args(parser: FlexibleArgumentParser):
         "--input-len",
         type=int,
         default=None,
-        help="Input prompt length for each request",
+        help="Input prompt length for each request. For random datasets, "
+        "--random-input-len takes precedence; if neither is set, "
+        f"{RandomDataset.DEFAULT_INPUT_LEN}.",
     )
     parser.add_argument(
         "--output-len",
         type=int,
         default=None,
         help="Output length for each request. Overrides the "
-        "output length from the dataset.",
+        "output length from the dataset. For random datasets, "
+        "--random-output-len takes precedence; if neither is set, "
+        f"{RandomDataset.DEFAULT_OUTPUT_LEN}.",
     )
     parser.add_argument(
         "--n", type=int, default=1, help="Number of generated sequences per prompt."
@@ -1068,9 +1015,10 @@ def add_cli_args(parser: FlexibleArgumentParser):
     parser.add_argument(
         "--prefix-len",
         type=int,
-        default=0,
+        default=None,
         help="Number of fixed prefix tokens before the random "
-        "context in a request (default: 0).",
+        "context in a request. --random-prefix-len takes precedence; if "
+        f"neither is set, {RandomDataset.DEFAULT_PREFIX_LEN}.",
     )
 
     # hf dataset
@@ -1108,21 +1056,21 @@ def add_cli_args(parser: FlexibleArgumentParser):
     parser.add_argument(
         "--prefix-repetition-prefix-len",
         type=int,
-        default=None,
+        default=PrefixRepetitionRandomDataset.DEFAULT_PREFIX_LEN,
         help="Number of prefix tokens per request, used only for prefix "
         "repetition dataset.",
     )
     parser.add_argument(
         "--prefix-repetition-suffix-len",
         type=int,
-        default=None,
+        default=PrefixRepetitionRandomDataset.DEFAULT_SUFFIX_LEN,
         help="Number of suffix tokens per request, used only for prefix "
         "repetition dataset. Total input length is prefix_len + suffix_len.",
     )
     parser.add_argument(
         "--prefix-repetition-num-prefixes",
         type=int,
-        default=None,
+        default=PrefixRepetitionRandomDataset.DEFAULT_NUM_PREFIXES,
         help="Number of prefixes to generate, used only for prefix repetition "
         "dataset. Prompts per prefix is num_requests // num_prefixes.",
     )
@@ -1136,6 +1084,17 @@ def add_cli_args(parser: FlexibleArgumentParser):
 
     # (random, random-mm, random-rerank)
     add_random_dataset_base_args(parser)
+    # Unset unless passed, so the legacy --input-len/--output-len/--prefix-len
+    # apply when given; _to_serve_args falls back to the dataset defaults.
+    for action in parser._actions:
+        if action.dest in _DATASET_LEN_FALLBACKS:
+            legacy, default = _DATASET_LEN_FALLBACKS[action.dest]
+            action.default = None
+            fallback = "" if default is None else f"; if neither is set, {default}"
+            action.help = (
+                f"{action.help} Takes precedence over "
+                f"--{legacy.replace('_', '-')}{fallback}."
+            )
     add_random_multimodal_dataset_args(parser)
 
     # ASR dataset
@@ -1183,6 +1142,7 @@ def main(args: argparse.Namespace):
     requests = get_requests(args, tokenizer)
     is_multi_modal = any(request.multi_modal_data is not None for request in requests)
     request_outputs: list[RequestOutput] | None = None
+    hf_output_tokens: int | None = None
     if args.backend == "vllm":
         if args.async_engine:
             elapsed_time = uvloop.run(
@@ -1209,7 +1169,7 @@ def main(args: argparse.Namespace):
         assert args.tensor_parallel_size == 1
         if args.profile:
             raise NotImplementedError("Profiling not implemented yet for backend='hf'.")
-        elapsed_time = run_hf(
+        elapsed_time, hf_output_tokens = run_hf(
             requests,
             args.model,
             tokenizer,
@@ -1250,11 +1210,14 @@ def main(args: argparse.Namespace):
                 for o in ro.outputs
                 if o is not None and o.token_ids is not None
             )
-        total_num_tokens = total_prompt_tokens + total_output_tokens
     else:
-        total_num_tokens = sum(r.prompt_len + r.expected_output_len for r in requests)
-        total_output_tokens = sum(r.expected_output_len for r in requests)
-        total_prompt_tokens = total_num_tokens - total_output_tokens
+        total_prompt_tokens = sum(r.prompt_len for r in requests)
+        total_output_tokens = (
+            hf_output_tokens
+            if hf_output_tokens is not None
+            else sum(r.expected_output_len for r in requests)
+        )
+    total_num_tokens = total_prompt_tokens + total_output_tokens
 
     if is_multi_modal and args.backend != "vllm-chat":
         print(
@@ -1277,6 +1240,7 @@ def main(args: argparse.Namespace):
     # Output JSON results if specified
     if args.output_json:
         results = {
+            "model_id": args.model,
             "elapsed_time": elapsed_time,
             "num_requests": len(requests),
             "total_num_tokens": total_num_tokens,

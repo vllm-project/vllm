@@ -4,6 +4,10 @@ The `/generative_scoring` endpoint uses a CausalLM model (e.g., Llama, Qwen, Mis
 
 This endpoint is automatically available when the server is started with a generative model (task `"generate"`). It is separate from the pooling-based [Score API](../../models/pooling_models/scoring.md#score-api), which uses cross-encoder, bi-encoder, or late-interaction models.
 
+When `--skip-tokenizer-init` is set, pass `query` as a list of token IDs and `items` as
+a list of token ID lists. For example, use `"query": [100, 101]` and
+`"items": [[200], [300, 301]]`. Text in either field requires a tokenizer.
+
 **Requirements:**
 
 - The `label_token_ids` parameter is **required** and must contain **at least 1 token ID**.
@@ -62,3 +66,10 @@ Here, each item is appended to the query to form prompts like `"Is this city the
       "usage": {"prompt_tokens": 45, "total_tokens": 48, "completion_tokens": 3}
     }
     ```
+
+## Cache salting
+
+The optional `cache_salt` request field is applied to every item's prompt. With
+prefix caching enabled, requests with different salts do not share cached prefix
+blocks. See [Cache Salting](../../usage/security.md#cache-salting) for how to choose
+and manage salts.

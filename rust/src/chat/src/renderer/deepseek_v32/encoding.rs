@@ -2,16 +2,23 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 //! DeepSeek V3.2 prompt renderer.
+//!
+//! Official Python reference:
+//! <https://huggingface.co/deepseek-ai/DeepSeek-V3.2/blob/main/encoding/encoding_dsv32.py>
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use serde::Serialize;
 use serde_json::Value;
-use serde_json_fmt::JsonFormat;
 
-use crate::error::{Error, Result};
-use crate::request::{ChatContent, ChatMessage, ChatRequest, ChatRole, ChatTool};
+use crate::error::{Error, Result, bail_invalid_messages};
+use crate::reasoning::ReasoningControl;
+use crate::renderer::{python_json, tool_call_arguments_or_empty};
+use crate::request::{
+    ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatRole, ChatTool, OperatorRole,
+    OperatorText, ResolvedToolContext,
+};
 use crate::{AssistantContentBlock, AssistantMessageExt, AssistantToolCall};
 
 const BOS_TOKEN: &str = "<｜begin▁of▁sentence｜>";
@@ -39,8 +46,11 @@ struct RenderedToolSchema<'a> {
 }
 
 /// Render one chat request into the final prompt string.
-pub(super) fn render_request(request: &ChatRequest) -> Result<String> {
-    let thinking_mode = match request.enable_thinking()?.unwrap_or(false) {
+pub(super) fn render_request(
+    request: &ChatRequest,
+    reasoning: &ReasoningControl,
+) -> Result<String> {
+    let thinking_mode = match reasoning.is_enabled() {
         true => ThinkingMode::Thinking,
         false => ThinkingMode::Chat,
     };
@@ -48,21 +58,24 @@ pub(super) fn render_request(request: &ChatRequest) -> Result<String> {
         request.messages.last().map(ChatMessage::role),
         Some(ChatRole::User | ChatRole::Developer)
     );
-    let render_offset = isize::from(request.tool_parsing_enabled());
+    let initial_tools = request.initial_tools();
+    let render_offset = isize::from(!initial_tools.is_empty());
     let last_user_render_index =
         find_last_user_render_index(request.messages.as_slice(), render_offset);
     let last_user_actual_index = find_last_user_actual_index(request.messages.as_slice());
     let continue_final_message = request.chat_options.continue_final_message();
+    let add_generation_prompt = request.chat_options.add_generation_prompt();
     let mut prompt = String::from(BOS_TOKEN);
 
-    if request.tool_parsing_enabled() {
-        render_system_message(&mut prompt, None, &request.tools)?;
+    if !initial_tools.is_empty() {
+        render_system_message(&mut prompt, None, initial_tools)?;
     }
 
     for (message_index, message) in request.messages.iter().enumerate() {
         render_message(
             &mut prompt,
             request.messages.as_slice(),
+            &request.tool_context,
             message_index,
             message,
             render_offset,
@@ -71,6 +84,7 @@ pub(super) fn render_request(request: &ChatRequest) -> Result<String> {
             thinking_mode,
             drop_thinking,
             continue_final_message,
+            add_generation_prompt,
         )?;
     }
 
@@ -94,6 +108,7 @@ fn find_last_user_render_index(messages: &[ChatMessage], render_offset: isize) -
 fn render_message(
     out: &mut String,
     messages: &[ChatMessage],
+    tool_context: &ResolvedToolContext,
     message_index: usize,
     message: &ChatMessage,
     render_offset: isize,
@@ -102,24 +117,59 @@ fn render_message(
     thinking_mode: ThinkingMode,
     drop_thinking: bool,
     continue_final_message: bool,
+    add_generation_prompt: bool,
 ) -> Result<()> {
     let render_index = message_index as isize + render_offset;
     let opens_thinking = render_index == last_user_render_index;
     let after_last_user_turn = render_index > last_user_render_index;
     let after_or_at_last_user_turn = render_index >= last_user_render_index;
+    let add_generation_prompt = message_index + 1 != messages.len() || add_generation_prompt;
 
+    // V3.2 has no form of a tool reference: it is written as the tool's
+    // schema line.
     match message {
-        ChatMessage::System { content } => render_system_message(out, Some(content), &[]),
-        ChatMessage::Developer { content, tools } => render_developer_message(
+        ChatMessage::System { content } => render_system_message(
             out,
-            content,
-            tools.as_deref().unwrap_or(&[]),
-            thinking_mode == ThinkingMode::Thinking && opens_thinking,
+            Some(&content.tool_references_as_schema_lines(tool_context)),
+            &[],
         ),
+        ChatMessage::Developer { content } => render_developer_message(
+            out,
+            &content.tool_references_as_schema_lines(tool_context),
+            &[],
+            thinking_mode == ThinkingMode::Thinking && opens_thinking,
+            add_generation_prompt,
+        ),
+        // A system turn and a developer turn each carry tools. Without text,
+        // a declaration is a developer turn.
+        ChatMessage::ToolDeclaration {
+            tools,
+            text:
+                Some(OperatorText {
+                    role: OperatorRole::System,
+                    content,
+                }),
+        } => render_system_message(
+            out,
+            Some(&content.tool_references_as_schema_lines(tool_context)),
+            tools,
+        ),
+        ChatMessage::ToolDeclaration { tools, text } => {
+            let empty = ChatContent::Text(String::new());
+            let content = text.as_ref().map_or(&empty, |text| &text.content);
+            render_developer_message(
+                out,
+                &content.tool_references_as_schema_lines(tool_context),
+                tools,
+                thinking_mode == ThinkingMode::Thinking && opens_thinking,
+                add_generation_prompt,
+            )
+        }
         ChatMessage::User { content } => render_user_message(
             out,
-            content,
+            &content.tool_references_as_schema_lines(tool_context),
             thinking_mode == ThinkingMode::Thinking && opens_thinking,
+            add_generation_prompt,
         ),
         ChatMessage::Assistant { content } => render_assistant_message(
             out,
@@ -136,10 +186,12 @@ fn render_message(
         ChatMessage::ToolResponse { content, .. } => render_tool_message(
             out,
             messages,
+            tool_context,
             message_index,
             thinking_mode == ThinkingMode::Thinking && after_or_at_last_user_turn,
             content,
         ),
+        ChatMessage::Custom { role, .. } => Err(Error::UnsupportedChatRole { role: role.clone() }),
     }
 }
 
@@ -175,7 +227,7 @@ fn render_system_message(
     }
     if !tools.is_empty() {
         out.push_str("\n\n");
-        render_tools(out, tools)?;
+        render_tools(out, tools);
     }
     Ok(())
 }
@@ -187,21 +239,20 @@ fn render_developer_message(
     content: &ChatContent,
     tools: &[ChatTool],
     opens_thinking: bool,
+    add_generation_prompt: bool,
 ) -> Result<()> {
-    if content.is_empty() {
-        return Err(Error::ChatTemplate(
-            "invalid DeepSeek V3.2 developer message: empty content".to_string(),
-        ));
+    if content.is_empty() && tools.is_empty() {
+        bail_invalid_messages!("invalid DeepSeek V3.2 developer message: empty content");
     }
 
     out.push_str("<｜User｜>");
     if !tools.is_empty() {
         out.push_str("\n\n");
-        render_tools(out, tools)?;
+        render_tools(out, tools);
     }
     out.push_str("\n\n# The user's message is: ");
     write_chat_content(out, content)?;
-    write_user_like_suffix(out, opens_thinking);
+    write_user_like_suffix(out, opens_thinking, add_generation_prompt);
     Ok(())
 }
 
@@ -211,17 +262,20 @@ fn render_user_message(
     out: &mut String,
     content: &ChatContent,
     opens_thinking: bool,
+    add_generation_prompt: bool,
 ) -> Result<()> {
     out.push_str("<｜User｜>");
     write_chat_content(out, content)?;
-    write_user_like_suffix(out, opens_thinking);
+    write_user_like_suffix(out, opens_thinking, add_generation_prompt);
     Ok(())
 }
 
 /// Shared trailing wrapper used by both real user turns and native developer
 /// turns after their content has already been written.
-// TODO: respect `add_generation_prompt` option
-fn write_user_like_suffix(out: &mut String, opens_thinking: bool) {
+fn write_user_like_suffix(out: &mut String, opens_thinking: bool, add_generation_prompt: bool) {
+    if !add_generation_prompt {
+        return;
+    }
     out.push_str("<｜Assistant｜>");
     if opens_thinking {
         out.push_str(THINKING_START_TOKEN);
@@ -235,6 +289,7 @@ fn write_user_like_suffix(out: &mut String, opens_thinking: bool) {
 fn render_tool_message(
     out: &mut String,
     messages: &[ChatMessage],
+    tool_context: &ResolvedToolContext,
     message_index: usize,
     resumes_thinking: bool,
     _content: &ChatContent,
@@ -245,35 +300,33 @@ fn render_tool_message(
     }
 
     let Some(prev_assistant_idx) = previous_assistant_actual_index(messages, block_start) else {
-        return Err(Error::ChatTemplate(
-            "invalid DeepSeek V3.2 tool message: missing previous assistant message".to_string(),
-        ));
+        bail_invalid_messages!(
+            "invalid DeepSeek V3.2 tool message: missing previous assistant message"
+        );
     };
 
     let ChatMessage::Assistant {
         content: assistant_content,
     } = &messages[prev_assistant_idx]
     else {
-        return Err(Error::ChatTemplate(
+        bail_invalid_messages!(
             "invalid DeepSeek V3.2 tool message: previous non-tool message is not assistant"
-                .to_string(),
-        ));
+        );
     };
 
     let assistant_tool_calls = assistant_content.tool_calls().collect::<Vec<_>>();
     if assistant_tool_calls.is_empty() {
-        return Err(Error::ChatTemplate(
+        bail_invalid_messages!(
             "invalid DeepSeek V3.2 tool message: previous assistant message has no tool calls"
-                .to_string(),
-        ));
+        );
     }
 
     let mut expected_tool_call_ids = HashSet::with_capacity(assistant_tool_calls.len());
     for tool_call in &assistant_tool_calls {
         if !expected_tool_call_ids.insert(tool_call.id.as_str()) {
-            return Err(Error::ChatTemplate(
-                "invalid DeepSeek V3.2 assistant tool calls: duplicate tool_call_id".to_string(),
-            ));
+            bail_invalid_messages!(
+                "invalid DeepSeek V3.2 assistant tool calls: duplicate tool_call_id"
+            );
         }
     }
 
@@ -282,29 +335,29 @@ fn render_tool_message(
         let ChatMessage::ToolResponse {
             content,
             tool_call_id,
+            ..
         } = message
         else {
             unreachable!("tool response block should only contain tool messages");
         };
 
         if !expected_tool_call_ids.contains(tool_call_id.as_str()) {
-            return Err(Error::ChatTemplate(format!(
+            bail_invalid_messages!(
                 "invalid DeepSeek V3.2 tool message: unknown tool_call_id `{tool_call_id}`"
-            )));
+            );
         }
 
         if tool_results_by_id.insert(tool_call_id.as_str(), content).is_some() {
-            return Err(Error::ChatTemplate(format!(
+            bail_invalid_messages!(
                 "invalid DeepSeek V3.2 tool message: duplicate tool_call_id `{tool_call_id}`"
-            )));
+            );
         }
     }
 
     if tool_results_by_id.len() != assistant_tool_calls.len() {
-        return Err(Error::ChatTemplate(
+        bail_invalid_messages!(
             "invalid DeepSeek V3.2 tool messages: missing tool result for assistant tool call"
-                .to_string(),
-        ));
+        );
     }
 
     out.push_str("\n\n<function_results>");
@@ -313,7 +366,7 @@ fn render_tool_message(
             .get(tool_call.id.as_str())
             .expect("validated tool_call_id set should be complete");
         out.push_str("\n<result>");
-        write_chat_content(out, content)?;
+        write_chat_content(out, &content.tool_references_as_schema_lines(tool_context))?;
         out.push_str("</result>");
     }
 
@@ -354,33 +407,36 @@ fn previous_assistant_actual_index(messages: &[ChatMessage], actual_index: usize
 
 /// Render one assistant turn, including optional reasoning, DSML tool calls,
 /// and the trailing EOS marker.
+///
+/// `continue_final` marks the final turn the model continues: it is left
+/// open (no EOS), and when it holds only reasoning, the thinking block stays
+/// open too, so the model continues the reasoning.
 fn render_assistant_message(
     out: &mut String,
     after_last_user_turn: bool,
     content: &[AssistantContentBlock],
     keep_reasoning: bool,
-    prefix: bool,
+    continue_final: bool,
 ) -> Result<()> {
     let has_reasoning = keep_reasoning && content.has_reasoning();
     let has_tool_calls = content.has_tool_calls();
 
-    if !has_tool_calls && prefix {
-        write_assistant_text(out, content);
-        return Ok(());
-    }
-
     if after_last_user_turn {
         if !has_reasoning && !has_tool_calls {
-            return Err(Error::ChatTemplate(
+            bail_invalid_messages!(
                 "invalid DeepSeek V3.2 assistant message after last user message: expected reasoning or tool calls"
-                    .to_string(),
-            ));
+            );
         }
 
         if has_reasoning {
             write_assistant_reasoning(out, content);
         }
-        out.push_str(THINKING_END_TOKEN);
+        let has_text = content.iter().any(
+            |block| matches!(block, AssistantContentBlock::Text { text, .. } if !text.is_empty()),
+        );
+        if !(continue_final && !has_text && !has_tool_calls) {
+            out.push_str(THINKING_END_TOKEN);
+        }
     }
 
     write_assistant_text(out, content);
@@ -391,42 +447,34 @@ fn render_assistant_message(
             if index > 0 {
                 out.push('\n');
             }
-            render_tool_call(out, tool_call)?;
+            render_tool_call(out, tool_call);
         }
         out.push_str("\n</｜DSML｜function_calls>");
     }
 
-    out.push_str(EOS_TOKEN);
+    if !continue_final {
+        out.push_str(EOS_TOKEN);
+    }
     Ok(())
 }
 
 /// Render one assistant tool call in DSML XML-like format.
-fn render_tool_call(out: &mut String, tool_call: &AssistantToolCall) -> Result<()> {
+fn render_tool_call(out: &mut String, tool_call: &AssistantToolCall) {
     writeln!(out, "<{DSML_TOKEN}invoke name=\"{}\">", tool_call.name)
         .expect("writing to String cannot fail");
-    encode_arguments_to_dsml(out, tool_call)?;
+    encode_arguments_to_dsml(out, tool_call);
     write!(out, "\n</{DSML_TOKEN}invoke>").expect("writing to String cannot fail");
-    Ok(())
 }
 
 /// Convert one assistant tool-call arguments object into DSML parameter form.
 ///
 /// String values are emitted raw with `string="true"`, while all other JSON
 /// values are rendered with JSON syntax and `string="false"`.
-fn encode_arguments_to_dsml(out: &mut String, tool_call: &AssistantToolCall) -> Result<()> {
-    let arguments: Value = serde_json::from_str(&tool_call.arguments).map_err(|error| {
-        Error::ChatTemplate(format!(
-            "assistant tool call has invalid JSON arguments for DeepSeek V3.2: {error}"
-        ))
-    })?;
-    let Some(arguments) = arguments.as_object() else {
-        return Err(Error::ChatTemplate(
-            "assistant tool call arguments for DeepSeek V3.2 must be a JSON object".to_string(),
-        ));
-    };
+fn encode_arguments_to_dsml(out: &mut String, tool_call: &AssistantToolCall) {
+    let arguments = tool_call_arguments_or_empty(&tool_call.arguments);
 
     let mut wrote_parameter = false;
-    for (key, value) in arguments {
+    for (key, value) in &arguments {
         if wrote_parameter {
             out.push('\n');
         }
@@ -441,18 +489,16 @@ fn encode_arguments_to_dsml(out: &mut String, tool_call: &AssistantToolCall) -> 
 
         match value {
             Value::String(value) => out.push_str(value),
-            value => out.push_str(&json_dumps(value)?),
+            value => out.push_str(&python_json::dumps(value)),
         }
 
         write!(out, "</{DSML_TOKEN}parameter>").expect("writing to String cannot fail");
         wrote_parameter = true;
     }
-
-    Ok(())
 }
 
 /// Render the full tool preamble shown to the model.
-fn render_tools(out: &mut String, tools: &[ChatTool]) -> Result<()> {
+fn render_tools(out: &mut String, tools: &[ChatTool]) {
     out.push_str(
         r#"## Tools
 
@@ -491,23 +537,21 @@ Here are the functions available in JSONSchema format:
         if index > 0 {
             out.push('\n');
         }
-        render_tool_schema(out, tool)?;
+        render_tool_schema(out, tool);
     }
 
     out.push_str("\n</functions>\n");
-    Ok(())
 }
 
 /// Serialize one typed tool schema into the JSON shape embedded inside
 /// `<functions>`.
-fn render_tool_schema(out: &mut String, tool: &ChatTool) -> Result<()> {
-    out.push_str(&json_dumps(&RenderedToolSchema {
+fn render_tool_schema(out: &mut String, tool: &ChatTool) {
+    out.push_str(&python_json::dumps(&RenderedToolSchema {
         name: &tool.name,
         description: tool.description.as_deref(),
         parameters: &tool.parameters,
         strict: tool.strict,
-    })?);
-    Ok(())
+    }));
 }
 
 /// Write chat content directly into the destination buffer without flattening
@@ -516,12 +560,24 @@ fn write_chat_content(out: &mut String, content: &ChatContent) -> Result<()> {
     match content {
         ChatContent::Text(text) => out.push_str(text),
         ChatContent::Parts(parts) => {
-            for part in parts {
-                out.push_str(part.as_text()?);
-            }
+            let texts = parts.iter().map(ChatContentPart::as_text).collect::<Result<Vec<_>>>()?;
+            write_text_parts(out, texts);
         }
     }
     Ok(())
+}
+
+/// Join text parts like Python vLLM's `string` content format, which this
+/// renderer's Python counterpart uses for every role: empty parts are dropped
+/// and the rest are separated by "\n". The official encoder takes string
+/// content only, so it defines no join of its own.
+fn write_text_parts<'a>(out: &mut String, texts: impl IntoIterator<Item = &'a str>) {
+    for (index, text) in texts.into_iter().filter(|text| !text.is_empty()).enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        out.push_str(text);
+    }
 }
 
 /// Write all reasoning blocks in encounter order.
@@ -535,25 +591,11 @@ fn write_assistant_reasoning(out: &mut String, content: &[AssistantContentBlock]
 
 /// Write all visible assistant text blocks in encounter order.
 fn write_assistant_text(out: &mut String, content: &[AssistantContentBlock]) {
-    for block in content {
-        if let AssistantContentBlock::Text { text } = block {
-            out.push_str(text);
-        }
-    }
-}
-
-/// Compact JSON serialization used by this renderer for exact prompt text.
-fn json_dumps<T: Serialize>(value: &T) -> Result<String> {
-    JsonFormat::new()
-        .comma(", ")
-        .expect("literal comma separator is valid JSON")
-        .colon(": ")
-        .expect("literal colon separator is valid JSON")
-        .ascii(false)
-        .format_to_string(value)
-        .map_err(|error| {
-            Error::ChatTemplate(format!(
-                "failed to serialize DeepSeek V3.2 JSON payload: {error}"
-            ))
-        })
+    write_text_parts(
+        out,
+        content.iter().filter_map(|block| match block {
+            AssistantContentBlock::Text { text, .. } => Some(text.as_str()),
+            AssistantContentBlock::Reasoning { .. } | AssistantContentBlock::ToolCall(_) => None,
+        }),
+    );
 }

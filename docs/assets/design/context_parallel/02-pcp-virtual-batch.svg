@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1184 714" width="1184" height="714">
+<rect x="0" y="0" width="1184" height="714" fill="#ffffff" />
+<g transform="translate(32.0, 32.0)">
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="22" font-weight="700" fill="#1e1e1e" opacity="1" text-anchor="middle"><tspan x="560.0" y="18.0">PCP Virtual Batch &amp; Head-Tail Partitioning</tspan></text>
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#495057" opacity="1" text-anchor="middle"><tspan x="560.0" y="42.7">PCP = 2, DCP = 1  ·  Decode Round-Robin + Dual-Chunk Prefill</tspan></text>
+<rect x="40.0" y="74.0" width="1040.0" height="118.0" rx="12.0" ry="12.0" fill="#f8f9fa" stroke="#ced4da" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="700" fill="#1e1e1e" opacity="1" text-anchor="start"><tspan x="56.0" y="98.3">1. Global Scheduled Batch  (Scheduler View)</tspan></text>
+<rect x="74.0" y="118.0" width="136.0" height="52.0" rx="12.0" ry="12.0" fill="#ebfbee" stroke="#2f9e44" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="600" fill="#2f9e44" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="142.0" y="144.0">Decode B</tspan></text>
+<rect x="224.0" y="118.0" width="136.0" height="52.0" rx="12.0" ry="12.0" fill="#b2f2bb" stroke="#2f9e44" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="600" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="292.0" y="144.0">Decode C</tspan></text>
+<path d="M 386.0 114.0 L 386.0 174.0" fill="none" stroke="#ced4da" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="8 6" opacity="1" />
+<rect x="412.0" y="118.0" width="150.0" height="52.0" rx="12.0" ry="12.0" fill="#e7f5ff" stroke="#1971c2" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="487.0" y="135.3">Chunk A0</tspan><tspan x="487.0" y="152.8">(Head)</tspan></text>
+<rect x="576.0" y="118.0" width="150.0" height="52.0" rx="12.0" ry="12.0" fill="#e6fcf5" stroke="#0ca678" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="651.0" y="135.3">Chunk A1</tspan><tspan x="651.0" y="152.8">(Mid-Head)</tspan></text>
+<rect x="740.0" y="118.0" width="150.0" height="52.0" rx="12.0" ry="12.0" fill="#e6fcf5" stroke="#0ca678" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="815.0" y="135.3">Chunk A2</tspan><tspan x="815.0" y="152.8">(Mid-Tail)</tspan></text>
+<rect x="904.0" y="118.0" width="150.0" height="52.0" rx="12.0" ry="12.0" fill="#a5d8ff" stroke="#1971c2" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="979.0" y="135.3">Chunk A3</tspan><tspan x="979.0" y="152.8">(Tail)</tspan></text>
+<rect x="385.0" y="218.0" width="350.0" height="38.0" rx="9.5" ry="9.5" fill="#f3f0ff" stroke="#6741d9" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#6741d9" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="560.0" y="237.0">Virtual Batch Partitioner  (2 × PCP Split)</tspan></text>
+<path d="M 560.0 194.0 L 560.0 209.5" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="560.0,216.0 554.5,207.0 565.5,207.0" fill="#6741d9" opacity="1" />
+<path d="M 440.0 258.0 L 291.3 292.5" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="285.0,294.0 292.5,286.6 295.0,297.3" fill="#6741d9" opacity="1" />
+<path d="M 680.0 258.0 L 828.7 292.5" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="835.0,294.0 825.0,297.3 827.5,286.6" fill="#6741d9" opacity="1" />
+<rect x="40.0" y="298.0" width="495.0" height="140.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#1971c2" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="700" fill="#1971c2" opacity="1" text-anchor="start"><tspan x="56.0" y="322.3">2a. PCP Rank 0 — Virtual Batch</tspan></text>
+<rect x="60.0" y="344.0" width="108.0" height="52.0" rx="12.0" ry="12.0" fill="#ebfbee" stroke="#2f9e44" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#2f9e44" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="114.0" y="370.0">Decode B</tspan></text>
+<rect x="178.0" y="344.0" width="114.0" height="52.0" rx="12.0" ry="12.0" fill="#e7f5ff" stroke="#1971c2" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="235.0" y="370.0">A0 (Head)</tspan></text>
+<rect x="302.0" y="344.0" width="114.0" height="52.0" rx="12.0" ry="12.0" fill="#a5d8ff" stroke="#1971c2" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="359.0" y="370.0">A3 (Tail)</tspan></text>
+<rect x="426.0" y="344.0" width="88.0" height="52.0" rx="12.0" ry="12.0" fill="#f1f3f5" stroke="#868e96" stroke-width="2" stroke-dasharray="8 6" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#495057" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="470.0" y="370.0">Pad</tspan></text>
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="12" font-weight="500" fill="#495057" opacity="1" text-anchor="middle"><tspan x="287.5" y="417.8">Decode First  →  Prefill Head + Tail  →  Uniform Pad</tspan></text>
+<rect x="585.0" y="298.0" width="495.0" height="140.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#0ca678" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="700" fill="#0ca678" opacity="1" text-anchor="start"><tspan x="601.0" y="322.3">2b. PCP Rank 1 — Virtual Batch</tspan></text>
+<rect x="605.0" y="344.0" width="108.0" height="52.0" rx="12.0" ry="12.0" fill="#b2f2bb" stroke="#2f9e44" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="659.0" y="370.0">Decode C</tspan></text>
+<rect x="723.0" y="344.0" width="114.0" height="52.0" rx="12.0" ry="12.0" fill="#e6fcf5" stroke="#0ca678" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="780.0" y="370.0">A1 (Mid)</tspan></text>
+<rect x="847.0" y="344.0" width="114.0" height="52.0" rx="12.0" ry="12.0" fill="#e6fcf5" stroke="#0ca678" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="904.0" y="370.0">A2 (Mid)</tspan></text>
+<rect x="971.0" y="344.0" width="88.0" height="52.0" rx="12.0" ry="12.0" fill="#f1f3f5" stroke="#868e96" stroke-width="2" stroke-dasharray="8 6" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#495057" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="1015.0" y="370.0">Pad</tspan></text>
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="12" font-weight="500" fill="#495057" opacity="1" text-anchor="middle"><tspan x="832.5" y="417.8">Decode First  →  Prefill Mid Pair  →  Uniform Pad</tspan></text>
+<path d="M 285.0 440.0 L 433.7 472.6" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="440.0,474.0 430.0,477.4 432.4,466.7" fill="#6741d9" opacity="1" />
+<path d="M 835.0 440.0 L 686.3 472.6" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="680.0,474.0 687.6,466.7 690.0,477.4" fill="#6741d9" opacity="1" />
+<rect x="360.0" y="476.0" width="400.0" height="40.0" rx="10.0" ry="10.0" fill="#f3f0ff" stroke="#6741d9" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="600" fill="#6741d9" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="560.0" y="496.0">PCP all_gather Hidden States</tspan></text>
+<path d="M 560.0 518.0 L 560.0 537.5" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="560.0,544.0 554.5,535.0 565.5,535.0" fill="#6741d9" opacity="1" />
+<rect x="40.0" y="548.0" width="1040.0" height="102.0" rx="12.0" ry="12.0" fill="#f8f9fa" stroke="#ced4da" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="700" fill="#1e1e1e" opacity="1" text-anchor="start"><tspan x="56.0" y="572.3">3. Restore Index  →  Global Batch Order  (Drop Padding)</tspan></text>
+<rect x="74.0" y="590.0" width="106.0" height="44.0" rx="11.0" ry="11.0" fill="#ebfbee" stroke="#2f9e44" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="127.0" y="612.0">Decode B</tspan></text>
+<rect x="190.0" y="590.0" width="106.0" height="44.0" rx="11.0" ry="11.0" fill="#b2f2bb" stroke="#2f9e44" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="243.0" y="612.0">Decode C</tspan></text>
+<rect x="308.0" y="590.0" width="106.0" height="44.0" rx="11.0" ry="11.0" fill="#e7f5ff" stroke="#1971c2" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="361.0" y="612.0">A0</tspan></text>
+<rect x="424.0" y="590.0" width="106.0" height="44.0" rx="11.0" ry="11.0" fill="#e6fcf5" stroke="#0ca678" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="477.0" y="612.0">A1</tspan></text>
+<rect x="540.0" y="590.0" width="106.0" height="44.0" rx="11.0" ry="11.0" fill="#e6fcf5" stroke="#0ca678" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="593.0" y="612.0">A2</tspan></text>
+<rect x="656.0" y="590.0" width="106.0" height="44.0" rx="11.0" ry="11.0" fill="#a5d8ff" stroke="#1971c2" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="709.0" y="612.0">A3</tspan></text>
+<path d="M 776.0 612.0 L 827.5 612.0" fill="none" stroke="#1e1e1e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="834.0,612.0 825.0,617.5 825.0,606.5" fill="#1e1e1e" opacity="1" />
+<rect x="840.0" y="588.0" width="214.0" height="48.0" rx="12.0" ry="12.0" fill="#fff4e6" stroke="#e8590c" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="600" fill="#e8590c" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="947.0" y="612.0">Logits &amp; Sampler</tspan></text>
+</g>
+</svg>

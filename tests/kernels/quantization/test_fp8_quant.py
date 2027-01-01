@@ -11,7 +11,11 @@ from tests.kernels.quant_utils import (
     ref_dynamic_per_token_quant,
 )
 from tests.kernels.utils import opcheck
+from vllm.forward_context import set_forward_context
+from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    GroupShape,
+    get_fp8_min_max,
     scaled_quantize,
 )
 from vllm.platforms import current_platform
@@ -108,6 +112,66 @@ def test_dynamic_per_tensor_fp8_quant(
     opcheck_fp8_quant(ops_out, x)
 
 
+@pytest.mark.parametrize("pad", [8, 16])
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("seed", SEEDS)
+@torch.inference_mode()
+def test_dynamic_per_tensor_fp8_quant_strided_input(
+    pad: int, dtype: torch.dtype, seed: int
+) -> None:
+    """Non-contiguous rows take the strided abs-max kernel; contiguous rows take
+    the flat one. Both must produce exactly the same scale and bytes.
+
+    pad=8 (16 B for bf16) leaves rows misaligned for 32 B vector loads, pad=16
+    keeps them aligned but non-contiguous.
+    """
+    set_random_seed(seed)
+    num_tokens, hidden_size = 64, 4096
+
+    full = torch.rand(num_tokens, hidden_size + pad, dtype=dtype, device="cuda")
+    x = full[:, :hidden_size]
+    assert not x.is_contiguous()
+
+    ops_out, ops_scale = ops.scaled_fp8_quant(x)
+    flat_out, flat_scale = ops.scaled_fp8_quant(x.contiguous())
+    assert torch.equal(ops_scale, flat_scale)
+    assert torch.equal(ops_out.view(torch.uint8), flat_out.view(torch.uint8))
+
+    ref_out, ref_scale = ref_dynamic_per_tensor_fp8_quant(x)
+    assert torch.equal(ref_scale, ops_scale)
+    assert torch.equal(ref_out.view(torch.uint8), ops_out.view(torch.uint8))
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@torch.inference_mode()
+def test_dynamic_per_tensor_fp8_quant_all_zero(dtype: torch.dtype) -> None:
+    """An all-zero input has a zero scale, which must not turn into NaN."""
+    x = torch.zeros(7, 1024, dtype=dtype, device="cuda")
+    out, scale = ops.scaled_fp8_quant(x)
+    assert torch.count_nonzero(out.view(torch.uint8)) == 0
+    assert torch.count_nonzero(out.float() * scale) == 0
+
+
+@pytest.mark.parametrize("backend", ["native", "cuda"])
+@torch.inference_mode()
+def test_quantfp8_per_tensor_ignores_padding_rows(default_vllm_config, backend) -> None:
+    """Undefined CUDA graph padding rows must not set the scale of the real rows."""
+    x = torch.ones(8, 1024, dtype=torch.bfloat16, device="cuda")
+    x[:3] = float("inf")
+    is_padding = torch.arange(8, device="cuda") < 3
+
+    quant = QuantFP8(static=False, group_shape=GroupShape.PER_TENSOR)
+    forward = getattr(quant, f"forward_{backend}")
+    with set_forward_context(None, default_vllm_config, is_padding=is_padding):
+        _, scale = forward(x)
+        # The mask describes other rows than these, so it must not hide them.
+        _, unmasked_scale = forward(x[3:6])
+
+    expected = pytest.approx(1 / get_fp8_min_max()[1])
+    assert scale.item() == expected
+    assert unmasked_scale.item() == expected
+
+
 # Regression test for a case with large activations where an int32 index cannot
 # represent the number of elements.
 @torch.inference_mode()
@@ -178,7 +242,10 @@ def test_static_fp8_quant_group_2d(
 
     x = torch.rand(num_tokens, hidden_size, dtype=dtype, device="cuda")
     ref_out, scale = scaled_quantize(
-        x, group_shape, current_platform.fp8_dtype(), compute_dtype=torch.float32
+        x,
+        GroupShape(*group_shape),
+        current_platform.fp8_dtype(),
+        compute_dtype=torch.float32,
     )
     ops_out, ops_scale = ops.scaled_fp8_quant(x, scale=scale, group_shape=group_shape)
 
@@ -206,7 +273,7 @@ def test_static_fp8_quant_1d_scale(
 
     x = torch.rand(num_tokens, hidden_size, dtype=dtype, device="cuda")
     ref_out, scale_2d = scaled_quantize(
-        x, group_shape, FP8_DTYPE, compute_dtype=torch.float32
+        x, GroupShape(*group_shape), FP8_DTYPE, compute_dtype=torch.float32
     )
 
     # Flatten scale to 1D for testing 1D scale path

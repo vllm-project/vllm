@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use fs_err as fs;
 use rustc_hash::FxHashMap;
 
 use crate::error::{BenchError, Result};
@@ -19,9 +20,9 @@ const NUM_RESERVED_SPECIAL_TOKENS: u32 = 256;
 pub struct TiktokenTokenizer {
     bpe: tiktoken_rs::CoreBPE,
     vocab_size: u32,
-    #[allow(dead_code)]
     num_base_tokens: u32,
-    /// IDs of all special tokens (for filtering from allowed_tokens)
+    /// Registered special token IDs. File-based tokenizers exclude them from
+    /// allowed tokens; built-in tokenizers retain the previously allowed IDs.
     special_token_ids: Vec<u32>,
     /// Reverse mapping: token_id -> byte sequence, for lossy UTF-8 decoding.
     /// Empty for built-in encodings (use bpe.decode instead).
@@ -41,16 +42,17 @@ impl TiktokenTokenizer {
         special_token_ids: Vec<u32>,
         pattern: Option<&str>,
     ) -> Result<Self> {
-        let content = std::fs::read_to_string(model_path)
+        let content = fs::read_to_string(model_path)
             .map_err(|e| BenchError::Tokenizer(format!("Failed to read tiktoken model: {e}")))?;
 
         let mut encoder: FxHashMap<Vec<u8>, u32> = FxHashMap::default();
 
-        for line in content.lines() {
+        for (index, line) in content.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() {
                 continue;
             }
+            let at = || format!("{}:{}", model_path.display(), index + 1);
             let mut parts = line.split_whitespace();
             let b64 = match parts.next() {
                 Some(s) => s,
@@ -62,12 +64,13 @@ impl TiktokenTokenizer {
             };
 
             use base64::Engine;
-            let token_bytes = base64::engine::general_purpose::STANDARD
-                .decode(b64)
-                .map_err(|e| BenchError::Tokenizer(format!("Invalid base64 in model file: {e}")))?;
+            let token_bytes =
+                base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| {
+                    BenchError::Tokenizer(format!("Invalid base64 in model file at {}: {e}", at()))
+                })?;
             let rank: u32 = rank_str
                 .parse()
-                .map_err(|e| BenchError::Tokenizer(format!("Invalid rank: {e}")))?;
+                .map_err(|e| BenchError::Tokenizer(format!("Invalid rank at {}: {e}", at())))?;
             encoder.insert(token_bytes, rank);
         }
 
@@ -113,12 +116,17 @@ impl TiktokenTokenizer {
     }
 
     /// Create from a built-in tiktoken encoding (o200k_base, cl100k_base, etc.)
-    pub fn from_builtin_bpe(bpe: tiktoken_rs::CoreBPE, vocab_size: u32) -> Self {
+    pub fn from_builtin_bpe(
+        bpe: tiktoken_rs::CoreBPE,
+        vocab_size: u32,
+        num_base_tokens: u32,
+        special_token_ids: Vec<u32>,
+    ) -> Self {
         Self {
             bpe,
             vocab_size,
-            num_base_tokens: vocab_size,
-            special_token_ids: Vec::new(),
+            num_base_tokens,
+            special_token_ids,
             decoder: Vec::new(),
             is_builtin: true,
         }
@@ -137,7 +145,7 @@ impl TiktokenTokenizer {
             // sequences routinely produce with byte-level BPE vocabularies.)
             let bytes: Vec<u8> =
                 self.bpe._decode_native_and_split(ids.to_vec()).flatten().collect();
-            return Ok(String::from_utf8_lossy(&bytes).into_owned());
+            return Ok(String::from_utf8_lossy_owned(bytes));
         }
         let mut bytes = Vec::new();
         for &id in ids {
@@ -145,21 +153,22 @@ impl TiktokenTokenizer {
                 bytes.extend_from_slice(token_bytes);
             }
         }
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(String::from_utf8_lossy_owned(bytes))
     }
 
     pub fn vocab_size(&self) -> u32 {
         self.vocab_size
     }
 
-    /// Get non-special token IDs whose byte representation is valid UTF-8.
-    /// Excludes ALL special tokens (like Python's `set(all_tokens) - set(prohibited_tokens)`).
+    /// Get token IDs that can be decoded safely.
+    ///
+    /// File-based tokenizers exclude special tokens and tokens whose byte
+    /// representation is not valid UTF-8.
     pub fn get_allowed_tokens(&self) -> Vec<u32> {
         if self.is_builtin {
-            // For built-in encodings, return full token range.
-            // Note: when used with random dataset, these IDs are sent to vLLM as-is;
-            // ensure the model's tokenizer is compatible (e.g. GPT-4o for o200k_base).
-            return (0..self.vocab_size).collect();
+            return (0..self.num_base_tokens)
+                .chain(self.special_token_ids.iter().copied())
+                .collect();
         }
         let special_set: std::collections::HashSet<u32> =
             self.special_token_ids.iter().copied().collect();
@@ -185,12 +194,22 @@ impl TiktokenTokenizer {
 /// These encodings are bundled with tiktoken-rs — no network download required.
 /// Useful for consistent cross-model token counting (e.g. Artificial Analysis methodology).
 pub fn load_builtin_tiktoken(encoding: &str) -> Result<TiktokenTokenizer> {
-    let (bpe, vocab_size) = match encoding {
-        "o200k_base" => (tiktoken_rs::o200k_base(), 200_275u32),
-        "cl100k_base" => (tiktoken_rs::cl100k_base(), 100_277u32),
-        "p50k_base" => (tiktoken_rs::p50k_base(), 50_281u32),
-        "p50k_edit" => (tiktoken_rs::p50k_edit(), 50_281u32),
-        "r50k_base" | "gpt2" => (tiktoken_rs::r50k_base(), 50_257u32),
+    let (bpe, vocab_size, num_base_tokens, special_token_ids) = match encoding {
+        "o200k_base" => (
+            tiktoken_rs::o200k_base(),
+            200_275u32,
+            199_998u32,
+            vec![199_999, 200_018],
+        ),
+        "cl100k_base" => (
+            tiktoken_rs::cl100k_base(),
+            100_277u32,
+            100_256u32,
+            vec![100_257, 100_258, 100_259, 100_260, 100_276],
+        ),
+        "p50k_base" => (tiktoken_rs::p50k_base(), 50_281u32, 50_281u32, vec![]),
+        "p50k_edit" => (tiktoken_rs::p50k_edit(), 50_281u32, 50_281u32, vec![]),
+        "r50k_base" | "gpt2" => (tiktoken_rs::r50k_base(), 50_257u32, 50_256u32, vec![50_256]),
         _ => {
             return Err(BenchError::Tokenizer(format!(
                 "Unknown built-in tiktoken encoding: '{encoding}'. \
@@ -205,7 +224,12 @@ pub fn load_builtin_tiktoken(encoding: &str) -> Result<TiktokenTokenizer> {
         vocab_size,
         "loaded tokenizer"
     );
-    Ok(TiktokenTokenizer::from_builtin_bpe(bpe, vocab_size))
+    Ok(TiktokenTokenizer::from_builtin_bpe(
+        bpe,
+        vocab_size,
+        num_base_tokens,
+        special_token_ids,
+    ))
 }
 
 /// Try to load a tiktoken tokenizer from a local directory or HuggingFace model repo.
@@ -339,7 +363,7 @@ fn build_tiktoken(
 
 /// Count base tokens in a tiktoken .model file without fully parsing it.
 fn count_base_tokens(model_path: &Path) -> Result<u32> {
-    let content = std::fs::read_to_string(model_path)
+    let content = fs::read_to_string(model_path)
         .map_err(|e| BenchError::Tokenizer(format!("Failed to read tiktoken model: {e}")))?;
     let count = content
         .lines()
@@ -551,4 +575,66 @@ fn find_unescaped(s: &str, ch: char) -> Option<usize> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_file_error_names_the_physical_line() {
+        let dir = std::env::temp_dir().join(format!("vllm-bench-tiktoken-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bad.model");
+        fs::write(&path, "IQ== 0\n\nIg== x\n").unwrap();
+
+        let Err(error) = TiktokenTokenizer::from_file(&path, HashMap::new(), Vec::new(), None)
+        else {
+            panic!("a malformed rank should fail to load");
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Tokenizer error: Invalid rank at {}:3: invalid digit found in string",
+                path.display()
+            )
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn builtin_allowed_tokens_are_decodable() {
+        let cases = [
+            ("o200k_base", 200_000),
+            ("cl100k_base", 100_261),
+            ("p50k_base", 50_281),
+            ("p50k_edit", 50_281),
+            ("r50k_base", 50_257),
+            ("gpt2", 50_257),
+        ];
+
+        for (encoding, expected_count) in cases {
+            let tokenizer = load_builtin_tiktoken(encoding).unwrap();
+            let allowed_tokens = tokenizer.get_allowed_tokens();
+
+            assert_eq!(allowed_tokens.len(), expected_count, "{encoding}");
+            for token_id in allowed_tokens {
+                tokenizer
+                    .decode(&[token_id])
+                    .unwrap_or_else(|error| panic!("{encoding} token {token_id}: {error}"));
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_builtin_allowed_tokens_skip_unassigned_ids() {
+        let o200k = load_builtin_tiktoken("o200k_base").unwrap().get_allowed_tokens();
+        assert_eq!(&o200k[199_997..], &[199_997, 199_999, 200_018]);
+
+        let cl100k = load_builtin_tiktoken("cl100k_base").unwrap().get_allowed_tokens();
+        assert_eq!(
+            &cl100k[100_255..],
+            &[100_255, 100_257, 100_258, 100_259, 100_260, 100_276]
+        );
+    }
 }

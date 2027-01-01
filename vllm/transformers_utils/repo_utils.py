@@ -3,14 +3,17 @@
 """Utilities for model repo interaction."""
 
 import fnmatch
+import hashlib
 import json
 import os
+import tempfile
 import time
 from collections.abc import Callable
 from functools import cache
 from pathlib import Path
 from typing import Any, TypeVar
 
+import filelock
 import huggingface_hub
 from huggingface_hub import HfApi, try_to_load_from_cache
 from huggingface_hub.utils import (
@@ -27,7 +30,60 @@ from vllm.version import __version__ as VLLM_VERSION
 
 logger = init_logger(__name__)
 
+# Use system-level temp directory for file locks so multiple users can share
+# the same lock without permission errors, and lock files are cleaned on reboot.
+temp_dir = tempfile.gettempdir()
+
 _hf_api: HfApi | None = None
+
+
+def get_lock(model_name_or_path: str | Path, cache_dir: str | Path | None = None):
+    lock_dir = str(cache_dir) if cache_dir else temp_dir
+    model_name_or_path = str(model_name_or_path)
+    os.makedirs(lock_dir, exist_ok=True)
+    model_name = model_name_or_path.replace("/", "-")
+    hash_name = hashlib.sha256(model_name.encode()).hexdigest()
+    # add hash to avoid conflict with old users' lock files
+    lock_file_name = hash_name + model_name + ".lock"
+    # mode 0o666 is required for the filelock to be shared across users
+    return filelock.FileLock(os.path.join(lock_dir, lock_file_name), mode=0o666)
+
+
+def maybe_download_from_modelscope(
+    model: str | Path,
+    revision: str | None = None,
+    download_dir: str | Path | None = None,
+    ignore_patterns: str | list[str] | None = None,
+    allow_patterns: list[str] | str | None = None,
+    local_files_only: bool = False,
+) -> str | None:
+    """Download model from ModelScope hub if VLLM_USE_MODELSCOPE is True.
+
+    Returns the path to the downloaded model, or None if the model is not
+    downloaded from ModelScope."""
+    if not envs.VLLM_USE_MODELSCOPE:
+        return None
+
+    model_str = str(model)
+    if os.path.exists(model_str):
+        return model_str
+
+    # Lazy import so that modelscope is not required for normal use.
+    from modelscope.hub.snapshot_download import snapshot_download
+
+    # Use file lock to prevent multiple processes from downloading the same
+    # model files at the same time.
+    with get_lock(model_str, download_dir):
+        return snapshot_download(
+            model_id=model_str,
+            cache_dir=download_dir or None,
+            local_files_only=(
+                local_files_only or huggingface_hub.constants.HF_HUB_OFFLINE
+            ),
+            revision=revision,
+            ignore_file_pattern=ignore_patterns,
+            allow_patterns=allow_patterns,
+        )
 
 
 def hf_api() -> HfApi:
@@ -49,6 +105,54 @@ def hf_fs() -> "huggingface_hub.HfFileSystem":
     )
 
 
+def resolve_revision(
+    repo_id: str,
+    revision: str | None = None,
+    token: str | bool | None = None,
+) -> str | None:
+    """Best-effort attempt to resolve a Hub revision to a commit hash.
+
+    Resolving the commit hash once prevents repeated HTTP calls downstream and
+    avoids races if the branch moves while the model is loading.
+
+    `HfApi.resolve_revision` returns a `ResolvedRevision`: a `str` equal to the
+    requested revision that also carries the commit hash, so downstream error
+    messages stay readable and offline loads reuse the cached `refs/` entry.
+
+    A commit hash only means something for the repo it was resolved against, so
+    a repo that is not `repo_id` needs its own call. Passing a revision resolved
+    for another repo back in is safe: the revision initially requested is
+    resolved again, against `repo_id` this time.
+
+    Returns:
+        The resolved revision, or `revision` unchanged for a local path or
+        ModelScope. On any Hub error, `revision`, or the default branch if it
+        is `None`, the same value a successful call returns.
+
+    """
+    if Path(repo_id).exists() or envs.VLLM_USE_MODELSCOPE:
+        return revision
+
+    try:
+        return hf_api().resolve_revision(
+            repo_id,
+            revision=revision,
+            local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+            token=token,
+        )
+    except Exception:
+        # The revision is part of config hashes such as the compile cache key,
+        # so it must not depend on whether the Hub was reachable.
+        fallback = revision or huggingface_hub.constants.DEFAULT_REVISION
+        logger.debug(
+            "Failed to resolve revision for %s; falling back to %s.",
+            repo_id,
+            fallback,
+            exc_info=True,
+        )
+        return fallback
+
+
 _R = TypeVar("_R")
 
 
@@ -57,10 +161,24 @@ def with_retry(
     log_msg: str,
     max_retries: int = 2,
     retry_delay: int = 2,
+    fatal_errors: tuple[type[Exception], ...] = (),
 ) -> _R:
+    """Call `func`, retrying transient failures.
+
+    Args:
+        func: The call to make.
+        log_msg: Prefix for the message logged when a call fails.
+        max_retries: How many times to call `func` before giving up.
+        retry_delay: Seconds to wait after the first failure, doubled each time.
+        fatal_errors: Exceptions that are a definitive answer rather than a
+            transient failure. These are raised immediately, without logging.
+
+    """
     for attempt in range(max_retries):
         try:
             return func()
+        except fatal_errors:
+            raise
         except Exception as e:
             if attempt == max_retries - 1:
                 logger.error("%s: %s", log_msg, e)
@@ -229,21 +347,122 @@ def get_model_path(model: str | Path, revision: str | None = None):
     if os.path.exists(model):
         return model
     assert huggingface_hub.constants.HF_HUB_OFFLINE
-    common_kwargs = dict(
+
+    if envs.VLLM_USE_MODELSCOPE:
+        return maybe_download_from_modelscope(
+            model,
+            revision=revision,
+            ignore_patterns="*",
+            local_files_only=True,
+        )
+
+    return hf_api().snapshot_download(
+        repo_id=model,
         local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
         ignore_patterns="*",
         revision=revision,
     )
 
-    if envs.VLLM_USE_MODELSCOPE:
-        from modelscope.hub.snapshot_download import snapshot_download
 
-        return snapshot_download(model_id=model, **common_kwargs)
+def get_subfolder_path(
+    model: str,
+    subfolder: str,
+    revision: str | None = None,
+    cache_dir: str | None = None,
+) -> str:
+    """Return the local path of `subfolder` in a local or Hub checkpoint,
+    downloading only that subfolder from the Hub."""
+    if os.path.isdir(model):
+        return os.path.join(model, subfolder)
 
-    return hf_api().snapshot_download(
-        repo_id=model,
-        **common_kwargs,
-    )
+    with get_lock(model, cache_dir):
+        snapshot = hf_api().snapshot_download(
+            repo_id=model,
+            revision=revision,
+            cache_dir=cache_dir,
+            allow_patterns=f"{subfolder}/*",
+            local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+        )
+    return os.path.join(snapshot, subfolder)
+
+
+_WEIGHT_FILE_PATTERNS = [
+    "*.safetensors",
+    "*.bin",
+    "*.pt",
+    "*.pth",
+    "*.ckpt",
+    "*.gguf",
+    "*.h5",
+    "*.msgpack",
+    "*.onnx",
+    "*.onnx_data",
+    "*.ot",
+    "*.tflite",
+    "*.mlmodel",
+    "*.mlpackage/*",
+    "*.nemo",
+    "*.npy",
+    "*.npz",
+    "*.pdparams",
+    # Large non-weight assets that tokenizers and processors never read
+    "*.png",
+    "*.jpg",
+    "*.jpeg",
+    "*.gif",
+    "*.webp",
+    "*.mp3",
+    "*.mp4",
+    "*.wav",
+    "*.flac",
+    "*.parquet",
+    "*.arrow",
+    "*.ipynb",
+    "*.zip",
+    "*.tar*",
+]
+
+
+@cache
+def _snapshot_non_weight_files(
+    repo_id: str,
+    revision: str | None,
+    cache_dir: str | None,
+    token: str | bool | None,
+) -> str:
+    with get_lock(repo_id, cache_dir):
+        return hf_api().snapshot_download(
+            repo_id=repo_id,
+            revision=revision,
+            cache_dir=cache_dir,
+            token=token,
+            local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+            ignore_patterns=_WEIGHT_FILE_PATTERNS,
+        )
+
+
+def get_non_weight_snapshot_path(
+    repo_id: str,
+    revision: str | None = None,
+    cache_dir: str | None = None,
+    token: str | bool | None = None,
+) -> str:
+    """Download all non-weight files of a Hub repo and return the local snapshot.
+
+    Loading tokenizers and processors from a local directory stops Transformers
+    from making a Hub request per file (including the `additional_chat_templates`
+    listing). Returns `repo_id` unchanged if it is local or cannot be fetched, so
+    Transformers handles it as before. Failures are not cached, so they are retried.
+    """
+    if envs.VLLM_USE_MODELSCOPE or Path(repo_id).exists():
+        return repo_id
+    # Normalise so that `None` and "main" share a cache entry
+    revision = revision or huggingface_hub.constants.DEFAULT_REVISION
+    try:
+        return _snapshot_non_weight_files(repo_id, revision, cache_dir, token)
+    except (HfHubHTTPError, OSError, ValueError):
+        logger.debug("Failed to snapshot %s", repo_id, exc_info=True)
+        return repo_id
 
 
 def _try_download_from_hf_hub(
@@ -302,8 +521,7 @@ def get_hf_file_bytes(
 def try_get_local_file(
     model: str | Path, file_name: str, revision: str | None = "main"
 ) -> Path | Any | None:
-    """
-    Try to get a local file from the HuggingFace repository.
+    """Try to get a local file from the HuggingFace repository.
 
     The possible return values are:
 
@@ -334,20 +552,19 @@ def try_get_local_file(
 def get_hf_file_to_dict(
     file_name: str, model: str | Path, revision: str | None = "main"
 ):
-    """
-    Downloads a file from the Hugging Face Hub and returns
+    """Downloads a file from the Hugging Face Hub and returns
     its contents as a dictionary.
 
-    Parameters:
-    - file_name (str): The name of the file to download.
-    - model (str): The name of the model on the Hugging Face Hub.
-    - revision (str): The specific version of the model.
+    Args:
+        file_name (str): The name of the file to download.
+        model (str): The name of the model on the Hugging Face Hub.
+        revision (str): The specific version of the model.
 
     Returns:
     - config_dict (dict): A dictionary containing
     the contents of the downloaded file.
-    """
 
+    """
     file_path = try_get_local_file(model=model, file_name=file_name, revision=revision)
 
     if file_path is None:

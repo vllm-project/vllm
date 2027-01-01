@@ -5,13 +5,28 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from vllm.logger import init_logger
-from vllm.v1.kv_offload.base import OffloadingSpec
+from vllm.v1.kv_offload.base import OffloadingKVEventsConfig, OffloadingSpec
 from vllm.v1.kv_offload.config import OffloadingConfig
 
 logger = init_logger(__name__)
 
 
+def resolve_enable_kv_events(
+    kv_events_config: OffloadingKVEventsConfig, enable_kv_events: bool, owner: str
+) -> bool:
+    """Gate the enable_kv_events opt-in of owner on the global flag."""
+    if enable_kv_events and not kv_events_config.enable_kv_cache_events:
+        logger.warning(
+            "enable_kv_events is set on %s but KV cache events are "
+            "disabled globally; it will not emit events.",
+            owner,
+        )
+        return False
+    return enable_kv_events
+
+
 class OffloadingSpecFactory:
+    extra_config_keys = frozenset({"spec_name", "spec_module_path"})
     _registry: dict[str, Callable[[], type[OffloadingSpec]]] = {}
 
     @classmethod
@@ -35,6 +50,16 @@ class OffloadingSpecFactory:
             spec_module_path = extra_config.get("spec_module_path")
             if spec_module_path is None:
                 raise ValueError(f"Unsupported spec type: {spec_name}")
+            logger.warning_once(
+                "Loading out-of-tree offloading spec. This API is "
+                "experimental and subject to change in the future "
+                "as we iterate the design."
+            )
+            logger.info(
+                "Loading out-of-tree offloading spec '%s' from '%s'.",
+                spec_name,
+                spec_module_path,
+            )
             spec_module = importlib.import_module(spec_module_path)
             spec_cls = getattr(spec_module, spec_name)
         assert issubclass(spec_cls, OffloadingSpec)
@@ -56,4 +81,7 @@ OffloadingSpecFactory.register_spec(
     "TieringOffloadingSpec",
     "vllm.v1.kv_offload.tiering.spec",
     "TieringOffloadingSpec",
+)
+OffloadingSpecFactory.register_spec(
+    "FSOffloadingSpec", "vllm.v1.kv_offload.fs.spec", "FSOffloadingSpec"
 )
