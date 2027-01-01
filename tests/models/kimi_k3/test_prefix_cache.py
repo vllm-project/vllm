@@ -20,7 +20,7 @@ import requests
 from prometheus_client.parser import text_string_to_metric_families
 
 from tests.models.utils import check_logprobs_close
-from tests.utils import RemoteOpenAIServer, multi_gpu_marks
+from tests.utils import RemoteOpenAIServer, large_gpu_mark, multi_gpu_marks
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 
@@ -51,13 +51,25 @@ BASE_ARGS = [
     "8",
 ]
 
-pytestmark = pytest.mark.skipif(
+IS_HOPPER = current_platform.is_cuda() and current_platform.is_device_capability(90)
+if IS_HOPPER:
+    BASE_ARGS += [
+        "--enforce-eager",
+        "--max-model-len",
+        "32768",
+        "--max-num-batched-tokens",
+        "4096",
+        "--gpu-memory-utilization",
+        "0.95",
+    ]
+
+requires_full_matrix = pytest.mark.skipif(
     not (
         current_platform.supports_mx()
         if current_platform.is_rocm()
         else current_platform.is_device_capability_family(100)
     ),
-    reason="Kimi-K3 needs the SM100 family, or native MX support on ROCm",
+    reason="Full Kimi-K3 prefix cache matrix requires SM100 or native MX on ROCm",
 )
 
 SPEC_CONFIG = {
@@ -176,7 +188,11 @@ DEPLOYMENTS = {
 
 
 def _case(name: str, mode: Mode):
-    marks = []
+    if IS_HOPPER and name == "plain" and not mode.spec:
+        # The eight-layer fixture loads about 117 GiB of weights on Hopper.
+        marks = [large_gpu_mark(min_gb=140)]
+    else:
+        marks = [requires_full_matrix]
     if (num_gpus := DEPLOYMENTS[name].num_gpus) > 1:
         marks += multi_gpu_marks(num_gpus=num_gpus)
     return pytest.param(name, mode, marks=marks, id=f"{name}-{mode.name}")
@@ -399,6 +415,7 @@ def _check_resend_reuses_prompt_checkpoint(
     )
 
 
+@requires_full_matrix
 @pytest.mark.parametrize(
     "prompt_len",
     [
@@ -465,6 +482,7 @@ def mooncake_store(tmp_path, monkeypatch) -> Iterator[None]:
         master.wait()
 
 
+@requires_full_matrix
 @pytest.mark.usefixtures("mooncake_store")
 def test_mooncake_resend_reuses_prompt_checkpoint() -> None:
     """Blocks=6144, PMU=128. P=7449 needs Mamba state at 7424, beyond the normal
