@@ -85,8 +85,11 @@ class ParentRequest:
             # Cache child sampling_params for later reuse
             self.cached_child_sampling_params = child_sampling_params
         else:
-            # Each child gets a clone with a unique seed
-            child_sampling_params.seed = seed + index
+            # Step over -1, which SamplingParams.__post_init__ treats as None.
+            child_seed = seed + index
+            if seed < -1 and child_seed >= -1:
+                child_seed += 1
+            child_sampling_params.seed = child_seed
         return child_sampling_params
 
     def get_child_info(self, index: int) -> tuple[str, SamplingParams]:

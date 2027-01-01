@@ -3,6 +3,9 @@
 
 from copy import copy
 
+import msgspec
+import pytest
+
 from vllm import SamplingParams
 from vllm.outputs import CompletionOutput
 from vllm.sampling_params import RequestOutputKind
@@ -82,6 +85,29 @@ def test_parallel_sampling_child_requests_preserve_session_id() -> None:
         child_request.sampling_params = child_params
 
         assert child_request.session_id == "session-1"
+
+
+@pytest.mark.parametrize(
+    ("seed", "n", "expected"),
+    [
+        (7, 3, [7, 8, 9]),
+        (0, 3, [0, 1, 2]),
+        (-5, 3, [-5, -4, -3]),
+        (-2, 3, [-2, 0, 1]),
+        (-3, 4, [-3, -2, 0, 1]),
+    ],
+)
+def test_parallel_sampling_negative_seed_steps_over_unseeded_sentinel(
+    seed: int, n: int, expected: list[int]
+) -> None:
+    parent_request = ParentRequest(make_request(SamplingParams(n=n, seed=seed)))
+    children = [parent_request.get_child_info(i)[1] for i in range(n)]
+    assert [c.seed for c in children] == expected
+    decoded = [
+        msgspec.msgpack.decode(msgspec.msgpack.encode(c), type=SamplingParams)
+        for c in children
+    ]
+    assert [c.seed for c in decoded] == expected
 
 
 def make_request(sampling_params: SamplingParams) -> EngineCoreRequest:
