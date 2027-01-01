@@ -141,3 +141,39 @@ async def test_long_form_keeps_temperature_zero_when_every_attempt_loops():
 
     assert temperatures == list(TEMPERATURES)
     assert outputs[0].outputs[0].token_ids[0] == 7
+
+
+@pytest.mark.asyncio
+async def test_on_attempt_reports_each_attempt_id_before_generate():
+    events: list[tuple[str, str]] = []
+    seen_kwargs: list[dict] = []
+
+    async def generate(prompt, params, request_id, **kwargs):
+        events.append(("generate", request_id))
+        seen_kwargs.append(dict(kwargs))
+        token_ids = LOOPING if params.temperature < 0.4 else DIVERSE
+        yield SimpleNamespace(outputs=[_completion(token_ids)])
+
+    outputs = [
+        out
+        async for out in generate_with_temperature_fallback(
+            generate,
+            {"prompt": "x"},
+            SamplingParams(temperature=0.0),
+            "req",
+            VOCAB_SIZE,
+            on_attempt=lambda attempt_id: events.append(("on_attempt", attempt_id)),
+            data_parallel_rank=1,
+        )
+    ]
+
+    assert events == [
+        ("on_attempt", "req"),
+        ("generate", "req"),
+        ("on_attempt", "req-fallback-1"),
+        ("generate", "req-fallback-1"),
+        ("on_attempt", "req-fallback-2"),
+        ("generate", "req-fallback-2"),
+    ]
+    assert seen_kwargs == [{"data_parallel_rank": 1}] * 3
+    assert [out.outputs[0].token_ids for out in outputs] == [DIVERSE]

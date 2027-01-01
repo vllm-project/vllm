@@ -85,6 +85,7 @@ async def generate_with_temperature_fallback(
     vocab_size: int,
     *,
     long_form: bool = False,
+    on_attempt: Callable[[str], None] | None = None,
     **kwargs: Any,
 ) -> AsyncGenerator[RequestOutput, None]:
     """Run `generate` at increasing temperatures until the output passes the
@@ -102,6 +103,8 @@ async def generate_with_temperature_fallback(
             # Needed to populate cumulative_logprob.
             params.logprobs = 0
         attempt_id = request_id if i == 0 else f"{request_id}-fallback-{i}"
+        if on_attempt is not None:
+            on_attempt(attempt_id)
         outputs = [out async for out in generate(prompt, params, attempt_id, **kwargs)]
         if i == 0:
             first_outputs = outputs
