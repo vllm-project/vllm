@@ -126,8 +126,9 @@ def test_attribute_scan_stops_at_the_tag_boundary():
     assert not MuseToolParser.extract_tool_calls(T, raw, _NO_REQ).tools_called
 
 
-def test_streaming_parses_once_per_completed_invoke(monkeypatch):
-    """Streaming parses once per completed invoke, not on every delta."""
+def test_streaming_uses_incremental_scanner_not_buffered_parse(monkeypatch):
+    """Streaming uses the incremental scanner, not a whole-text parse per
+    delta: `_parse_tool_calls` (the buffered path) is never called."""
     request = ChatCompletionRequest(model="muse", messages=[])
     tail = (
         "<|start|>assistant to=read.read<|message|><atem:function_calls>\n"
@@ -151,20 +152,25 @@ def test_streaming_parses_once_per_completed_invoke(monkeypatch):
             raw = " to=self<|message|>" + "." * pad + "<|eom|>" + tail
             parses = 0
             parser = MuseToolParser(object())
-            names, prev, i = [], "", 0
+            names, argument_parts, prev, i = [], [], "", 0
             while i < len(raw):
                 cur = raw[: i + chunk]
                 delta = MuseToolParser.extract_tool_calls_streaming(
                     parser, prev, cur, cur[len(prev) :], [], [], [], request
                 )
                 if delta is not None and delta.tool_calls:
-                    names += [_fn_of(tc)[0] for tc in delta.tool_calls]
+                    for tc in delta.tool_calls:
+                        fn_name, fn_arguments = _fn_of(tc)
+                        if fn_name:
+                            names.append(fn_name)
+                        if fn_arguments:
+                            argument_parts.append(fn_arguments)
                 prev = cur
                 i += chunk
-            deltas = len(raw) // chunk + 1
             assert names == ["read.read"], f"pad={pad} chunk={chunk}: {names}"
-            assert parses == 1, (
-                f"pad={pad} chunk={chunk}: parsed {parses}x over {deltas} deltas"
+            assert json.loads("".join(argument_parts)) == {"path": "/etc/hostname"}
+            assert parses == 0, (
+                f"pad={pad} chunk={chunk}: buffered parse called {parses}x"
             )
 
 
@@ -463,9 +469,11 @@ def test_streaming_toolcall(chunk):
             f"framing {f!r} leaked into reasoning (chunk={chunk})"
         )
         assert f not in content, f"framing {f!r} leaked into content (chunk={chunk})"
-    # (b) exactly one tool_call with correct name + args
-    assert len(tcs) == 1, f"expected 1 tool_call, got {len(tcs)} (chunk={chunk})"
-    name, args = _fn_of(tcs[0])
+    # (b) exactly one logical tool_call (name + argument fragments, which
+    # may arrive as several deltas) with correct name + args
+    assert tcs, f"expected a tool_call, got none (chunk={chunk})"
+    name = next((_fn_of(tc)[0] for tc in tcs if _fn_of(tc)[0]), None)
+    args = "".join(_fn_of(tc)[1] or "" for tc in tcs)
     assert name == "read.read", name
     assert json.loads(args) == {"path": "/etc/hostname"}, args
     assert tcs[0].index == 0 and tcs[0].type == "function" and tcs[0].id
@@ -530,7 +538,8 @@ def test_glimmer_commentary_is_content(raw, content, calls, chunk):
         )
         if delta:
             streamed += delta.content or ""
-            names += [_fn_of(tc)[0] for tc in delta.tool_calls]
+            # Continuation fragments carry no name; count first appearances.
+            names += [_fn_of(tc)[0] for tc in delta.tool_calls if _fn_of(tc)[0]]
     assert streamed == content
     assert names == calls
 
@@ -538,7 +547,7 @@ def test_glimmer_commentary_is_content(raw, content, calls, chunk):
 def test_streaming_missing_eom_before_tool_header():
     reasoning, _, tcs = _stream(RAW_MISSING_EOM_TOOLCALL, 1)
     assert reasoning == "Need the time. ", repr(reasoning)
-    assert [_fn_of(tc)[0] for tc in tcs] == ["time.now"], tcs
+    assert [_fn_of(tc)[0] for tc in tcs if _fn_of(tc)[0]] == ["time.now"], tcs
 
 
 def test_truncated_cot_no_toolcall_nonstreaming():
@@ -801,18 +810,24 @@ def test_string_parameter_schema_preserves_raw_text(
 
     for chunk in (1, 17, len(raw)):
         parser = parser_class(object())
-        calls = []
+        # Incremental streaming emits the name and argument fragments as
+        # separate deltas; accumulate them before comparing with the
+        # buffered result (the old single-delta assertion no longer holds).
+        name, argument_parts = None, []
         for end in range(chunk, len(raw) + chunk, chunk):
             previous, current = raw[: end - chunk], raw[:end]
             delta = parser.extract_tool_calls_streaming(
                 previous, current, current[len(previous) :], [], [], [], request
             )
             if delta and delta.tool_calls:
-                calls.extend(delta.tool_calls)
-        assert len(calls) == 1
-        name, arguments = _fn_of(calls[0])
+                for tc in delta.tool_calls:
+                    fn_name, fn_arguments = _fn_of(tc)
+                    if fn_name:
+                        name = fn_name
+                    if fn_arguments:
+                        argument_parts.append(fn_arguments)
         assert name == "echo"
-        assert json.loads(arguments) == expected
+        assert json.loads("".join(argument_parts)) == expected
     # One schema walk per parser on first use, none on construction or for Glimmer.
     assert walks.call_count == (4 if parser_class is MuseToolParser else 0)
 

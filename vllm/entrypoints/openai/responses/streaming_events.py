@@ -1262,7 +1262,13 @@ def split_delta(delta: DeltaMessage) -> list[DeltaMessage]:
 
     The Responses API emits typed SSE events (one type per event), so a
     compound DeltaMessage must be split before entering the state machine.
-    Order: reasoning -> content -> tool_calls (grouped by index).
+    Order: reasoning -> content -> tool_calls (grouped by index), except
+    that a group consisting only of nameless continuation fragments for
+    an already-open call (e.g. its closing `}`) goes before content:
+    content-first would close the call with incomplete JSON and then
+    fail to reopen the tail as a new call with no name. Groups that
+    contain a named/id'd fragment keep the legacy order, so a new call
+    in the same delta as a continuation still comes after content.
     """
     has_reasoning = delta.reasoning is not None
     has_content = delta.content is not None
@@ -1275,17 +1281,33 @@ def split_delta(delta: DeltaMessage) -> list[DeltaMessage]:
     ):
         return [delta]
 
+    def _is_continuation(tc: DeltaToolCall) -> bool:
+        # A nameless fragment with no id: an argument tail for a call
+        # already opened by an earlier delta, not a new call.
+        return tc.id is None and tc.function is not None and tc.function.name is None
+
+    groups: dict[int | None, list[DeltaToolCall]] = {}
+    for tc in delta.tool_calls:
+        groups.setdefault(tc.index, []).append(tc)
+    # Only groups made entirely of continuation fragments move before
+    # content; a group that also carries a name/id is a (possibly new)
+    # call and keeps the legacy content-first order.
+    continuation_groups = [
+        tcs for tcs in groups.values() if all(_is_continuation(tc) for tc in tcs)
+    ]
+    other_groups = [
+        tcs for tcs in groups.values() if not all(_is_continuation(tc) for tc in tcs)
+    ]
+
     deltas: list[DeltaMessage] = []
     if has_reasoning:
         deltas.append(DeltaMessage(reasoning=delta.reasoning))
+    for tcs in continuation_groups:
+        deltas.append(DeltaMessage(tool_calls=tcs))
     if has_content:
         deltas.append(DeltaMessage(content=delta.content))
-    if has_tools:
-        groups: dict[int | None, list[DeltaToolCall]] = {}
-        for tc in delta.tool_calls:
-            groups.setdefault(tc.index, []).append(tc)
-        for tcs in groups.values():
-            deltas.append(DeltaMessage(tool_calls=tcs))
+    for tcs in other_groups:
+        deltas.append(DeltaMessage(tool_calls=tcs))
     return deltas or [delta]
 
 
