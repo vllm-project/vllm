@@ -14,7 +14,7 @@ import torch
 from safetensors.torch import save_file
 
 from vllm import LLM, SamplingParams
-from vllm.config import LoadConfig
+from vllm.config import LoadConfig, ModelConfig
 from vllm.model_executor.model_loader import ShardedStateLoader
 from vllm.transformers_utils.repo_utils import hf_api
 
@@ -103,6 +103,25 @@ def _mock_pp_group(
         "vllm.distributed.get_pipeline_model_parallel_rank",
         lambda: pp_rank,
     )
+
+
+@pytest.mark.parametrize("shape", [(2, 4), (4, 2), (4,)])
+def test_load_weights_rejects_mismatched_shard(monkeypatch, tmp_path, shape):
+    from transformers import OPTConfig
+
+    _mock_pp_group(monkeypatch, 1)
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
+    model_config = ModelConfig(model=str(tmp_path))
+    save_file(
+        {"weight": torch.ones(shape)}, tmp_path / "model-rank-0-part-0.safetensors"
+    )
+    linear = torch.nn.Linear(4, 4, bias=False)
+    before = linear.weight.detach().clone()
+    loader = ShardedStateLoader(LoadConfig(load_format="sharded_state"))
+
+    with pytest.raises(ValueError, match="weight.*tensor parallel"):
+        loader.load_weights(linear, model_config)
+    torch.testing.assert_close(linear.weight, before, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
