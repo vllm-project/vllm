@@ -3,6 +3,7 @@
 import pytest
 import torch.nn as nn
 
+from tests.models.utils import check_embeddings_close
 from vllm.platforms import current_platform
 
 prompt = """
@@ -164,3 +165,48 @@ def test_pooling_prefix_cache(vllm_runner, monkeypatch):
             print(f"{cache_config=}")
             # Prefixes are cached in blocks
             assert (prompt2_len - chunks[0]) % cache_config.block_size == 0
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.has_device_capability(80),
+    reason="Qwen3 single-pass pooling requires CUDA BF16 and FlashAttention 2",
+)
+def test_single_pass_pooling(vllm_runner):
+    """A single layer's KV budget must suffice even across a page boundary."""
+    model = "Qwen/Qwen3-Embedding-0.6B"
+    prompts = ["small", " token" * 70]
+    kwargs = dict(
+        runner="pooling",
+        dtype="bfloat16",
+        enforce_eager=True,
+        block_size=64,
+        max_model_len=128,
+        max_num_seqs=2,
+        max_num_batched_tokens=128,
+        enable_prefix_caching=False,
+        enable_chunked_prefill=False,
+        async_scheduling=False,
+        attention_config={"backend": "FLASH_ATTN", "flash_attn_version": 2},
+    )
+    # Four pages (including the null block) per layer, 28 layers in this model.
+    budget = 4 * 64 * 2 * 8 * 128 * 2
+    with vllm_runner(model, kv_cache_memory_bytes=28 * budget, **kwargs) as llm:
+        reference = llm.embed(prompts)
+    with vllm_runner(
+        model,
+        additional_config={"single_pass_pooling": True},
+        kv_cache_memory_bytes=budget,
+        **kwargs,
+    ) as llm:
+        assert llm.get_llm().supported_tasks == ("embed",)
+        with pytest.raises(ValueError, match="Embedding API is not supported"):
+            llm.token_embed(prompts)
+        actual = llm.embed(prompts)
+
+    assert len(actual) == len(prompts)
+    check_embeddings_close(
+        embeddings_0_lst=reference,
+        embeddings_1_lst=actual,
+        name_0="per-layer KV",
+        name_1="single-pass KV",
+    )

@@ -6,9 +6,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from transformers import Qwen3Config
 
 import vllm.v1.core.kv_cache_planning as kv_cache_planning
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
+from tests.config_utils import create_test_vllm_config
 from tests.v1.core.utils import (
     chunked_local_layer,
     full_layer,
@@ -35,8 +37,12 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.config.attention import HiSparseConfig
+from vllm.exceptions import VLLMValidationError
+from vllm.inputs import tokens_input
 from vllm.platforms import current_platform
+from vllm.pooling_params import PoolingParams
 from vllm.utils.mem_constants import GiB_bytes
+from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.core.kv_cache_planning import (
     DefaultKVCacheConfigBuilder,
     _estimate_max_model_len_from_groups,
@@ -44,6 +50,7 @@ from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_groups,
     kv_cache_groups_tp_replicas,
 )
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     DFlashSlidingWindowManager,
@@ -53,6 +60,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     SlidingWindowManager,
 )
+from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.hisparse.layout import (
     get_hisparse_kv_cache_groups,
 )
@@ -69,6 +77,10 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.request import Request
+from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.worker.utils import allocate_kv_cache
 
 pytestmark = pytest.mark.cpu_test
 
@@ -2670,3 +2682,132 @@ def test_finalize_extensible_kv_cache_auto_max_model_len_no_room():
     measured = [CompilationTimes(0.0, 0.0, num_kv_blocks=1)]
     with pytest.raises(ValueError, match="gpu_memory_utilization"):
         kv_cache_planning.finalize_extensible_kv_cache(vllm_config, config, measured)
+
+
+@pytest.fixture
+def pooling_plan():
+    spec = new_kv_cache_spec(block_size=64, dtype=torch.bfloat16)
+    layers = {f"layer{i}": full_layer(spec) for i in range(2)}
+    config = create_test_vllm_config(
+        hf_config=Qwen3Config(
+            architectures=["Qwen3ForCausalLM"],
+            num_hidden_layers=2,
+            hidden_size=128,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=64,
+        ),
+        model_config_kwargs=dict(runner="pooling", dtype="bfloat16", max_model_len=128),
+        cache_config=CacheConfig(
+            block_size=64,
+            enable_prefix_caching=False,
+            kv_cache_memory_bytes=10 * spec.page_size_bytes,
+            enable_extensible_kv_cache=False,
+        ),
+        scheduler_config=SchedulerConfig(
+            runner_type="pooling",
+            max_model_len=128,
+            is_encoder_decoder=False,
+            max_num_batched_tokens=128,
+            max_num_seqs=2,
+            async_scheduling=False,
+            enable_chunked_prefill=False,
+        ),
+    )
+    resolve_kv_cache_layout(config, [["LBNHC"]])
+    return config, layers, spec.page_size_bytes
+
+
+@pytest.mark.parametrize("enabled", [None, False, True])
+def test_single_pass_pooling_storage(pooling_plan, enabled):
+    config, layers, page = pooling_plan
+    if enabled is not None:
+        config.additional_config = {"single_pass_pooling": enabled}
+    scheduler, (worker,) = plan_kv_cache(config, [layers], [10 * page])
+    # At most three live pages (e.g. 65 + 63 tokens) plus the null block.
+    assert scheduler.num_blocks == worker.num_blocks == (4 if enabled else 5)
+    views = allocate_kv_cache(worker, torch.device("cpu"), KVCacheLayout.LBNHC)
+    assert views.keys() == layers.keys()
+    assert len(views.memory.segments) == (1 if enabled else 2)
+    (buf,) = views.memory.base_tensors
+    assert buf.nbytes == (4 if enabled else 10) * page
+    for name, view in views.items():
+        (span,) = views.memory.layer_spans[name]
+        assert views.memory.address(span) == view.data_ptr()
+        assert span.block_stride == span.length == page
+    views["layer0"][1].fill_(1)
+    assert (views["layer1"][1] == (1 if enabled else 0)).all()
+    assert not views["layer1"][2].any()
+
+
+@pytest.mark.parametrize("limit", ["available", "configured"])
+def test_single_pass_pooling_requires_null_block(pooling_plan, limit):
+    config, layers, page = pooling_plan
+    config.additional_config = {"single_pass_pooling": True}
+    required = 3 * page
+    if limit == "configured":
+        config.cache_config.kv_cache_memory_bytes = required - 1
+    available = required - 1 if limit == "available" else required
+    with pytest.raises(
+        ValueError, match=f"needs {required} bytes including the null block"
+    ):
+        plan_kv_cache(config, [layers], [available])
+
+
+@pytest.mark.parametrize(
+    "flag, prefix, chunked, error",
+    [
+        ("false", False, False, "boolean"),
+        (True, True, False, "unsupported"),
+        (True, False, True, "one scheduling step"),
+    ],
+)
+def test_single_pass_pooling_rejects_incompatible_config(
+    pooling_plan, flag, prefix, chunked, error
+):
+    config, layers, page = pooling_plan
+    config.additional_config = {"single_pass_pooling": flag}
+    config.cache_config.enable_prefix_caching = prefix
+    config.scheduler_config.enable_chunked_prefill = chunked
+    with pytest.raises(ValueError, match=error):
+        plan_kv_cache(config, [layers], [10 * page])
+
+
+@pytest.mark.parametrize("options", [{"resumable": True}, {"session_id": "s"}])
+def test_single_pass_pooling_rejects_continuation(pooling_plan, options):
+    config, _, _ = pooling_plan
+    config.additional_config = {"single_pass_pooling": True}
+    processor = InputProcessor(config)
+    with pytest.raises(VLLMValidationError, match="independent embedding"):
+        processor.process_inputs(
+            "bad", tokens_input([1]), PoolingParams(task="embed"), ("embed",), **options
+        )
+
+
+@pytest.mark.parametrize("blocks", [3, 4])
+def test_single_pass_pooling_admission(pooling_plan, blocks):
+    """Under page pressure defer the whole second prompt, never just its tail."""
+    config, layers, page = pooling_plan
+    config.additional_config = {"single_pass_pooling": True}
+    cache, _ = plan_kv_cache(config, [layers], [blocks * page])
+    assert cache.num_blocks == blocks
+    config.cache_config.num_gpu_blocks = cache.num_blocks
+    scheduler = Scheduler(config, cache, StructuredOutputManager(config), block_size=64)
+    for rid, size in [("a", 65), ("b", 63)]:
+        scheduler.add_request(
+            Request(
+                rid,
+                [1] * size,
+                sampling_params=None,
+                pooling_params=PoolingParams(task="embed"),
+            )
+        )
+    step = scheduler.schedule()
+    assert step.num_scheduled_tokens == (
+        {"a": 65, "b": 63} if blocks == 4 else {"a": 65}
+    )
+    if blocks == 3:
+        scheduler.update_from_output(
+            step, ModelRunnerOutput(req_ids=["a"], pooler_output=[torch.ones(1)])
+        )
+        assert scheduler.schedule().num_scheduled_tokens == {"b": 63}

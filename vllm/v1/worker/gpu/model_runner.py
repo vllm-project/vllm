@@ -94,6 +94,7 @@ from vllm.utils.torch_utils import (
     current_stream,
 )
 from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patches
+from vllm.v1.core import pooling_kv
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.outputs import (
@@ -425,6 +426,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # on the first PP rank, while pooling_runner is only initialized
             # on the last PP rank.
             tasks.extend(PoolingRunner.get_supported_tasks(self.model))
+            if pooling_kv.enabled(self.vllm_config):
+                if "embed" not in tasks:
+                    raise ValueError("single_pass_pooling requires embedding support")
+                return ("embed",)
         return tuple(tasks)
 
     def load_model(
@@ -722,6 +727,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     def get_kv_cache_layer_configs(self):
         warn_if_kv_cache_dtype_recipe_unused(self.vllm_config)
+        if pooling_kv.enabled(self.vllm_config):
+            pooling_kv.check_layers(self.model, self.vllm_config)
         configs = get_kv_cache_layer_configs(self.vllm_config)
         # A draft running at DCP=1 under a DCP target keeps a replicated cache.
         if (
