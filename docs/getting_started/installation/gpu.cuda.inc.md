@@ -404,6 +404,19 @@ DOCKER_BUILDKIT=1 docker build . \
 
     For a detailed explanation, refer to the documentation on 'Set up using Python-only build (without compilation)' part in [Build wheel from source](https://docs.vllm.ai/en/latest/contributing/ci/nightly_builds/#precompiled-wheels-usage), these args are similar.
 
+#### Building an Ubuntu 26.04 image
+
+From the repository root, build the Ubuntu 26.04 server image with Docker Bake:
+
+```bash
+docker buildx bake -f docker/docker-bake.hcl openai-ubuntu2604
+```
+
+This creates `vllm:openai-ubuntu26.04`. Use `test-ubuntu2604` for the test image.
+Both targets use the CUDA 13.3.1 runtime and GDRCopy 2.6 on Ubuntu 26.04
+while keeping the same CUDA 13.2 build toolchain and PyTorch wheels as the
+default Ubuntu 24.04 targets.
+
 #### Building vLLM's Docker Image from Source for Arm64/aarch64
 
 A docker container can be built for aarch64 systems such as the Nvidia Grace-Hopper and Grace-Blackwell. Using the flag `--platform "linux/arm64"` will build for arm64.
