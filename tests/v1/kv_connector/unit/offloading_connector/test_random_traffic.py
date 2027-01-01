@@ -20,13 +20,16 @@ from itertools import accumulate
 import pytest
 import torch
 
-from tests.v1.kv_connector.unit.utils import (
-    create_scheduler,
-    create_vllm_config,
-    make_kv_cache_group,
-)
+from tests.config_utils import create_test_vllm_config
+from tests.v1.kv_connector.unit.utils import create_scheduler, make_kv_cache_group
 from vllm import SamplingParams
-from vllm.config import set_current_vllm_config
+from vllm.config import (
+    CacheConfig,
+    DeviceConfig,
+    KVTransferConfig,
+    SchedulerConfig,
+    set_current_vllm_config,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
@@ -138,18 +141,26 @@ def _make_scheduler(setup: Setup, rng: random.Random):
     }
     if setup.store_trigger == "on_compute":
         options["offload_prompt_only"] = rng.random() < 0.5
-    config = create_vllm_config(
-        kv_connector="OffloadingConnector",
-        kv_role="kv_both",
-        kv_connector_extra_config=options,
-        max_num_seqs=8,
-        max_num_batched_tokens=32,
-        max_model_len=96,
-        block_size=BLOCK_SIZE,
+    config = create_test_vllm_config(
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=8,
+            max_num_batched_tokens=32,
+            max_model_len=96,
+            is_encoder_decoder=False,
+            long_prefill_token_threshold=16,
+            policy=setup.policy,
+            async_scheduling=setup.async_scheduling,
+        ),
+        cache_config=CacheConfig(block_size=BLOCK_SIZE, enable_prefix_caching=True),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config=options,
+        ),
+        device_config=DeviceConfig("cpu"),
     )
-    config.scheduler_config.async_scheduling = setup.async_scheduling
-    config.scheduler_config.policy = setup.policy
-    config.scheduler_config.long_prefill_token_threshold = 16
+    # Connectors are constructed after the layout is resolved.
+    config.cache_config.kv_cache_layout = "LBNHC"
     full = AttentionSpec(
         block_size=BLOCK_SIZE, num_kv_heads=1, head_size=1, dtype=torch.float32
     )
@@ -187,7 +198,9 @@ class Traffic:
         self.requests: dict[str, Request] = {}
         self.outputs: dict[str, list[int]] = {}  # the tokens a request will sample
         # Scheduled steps whose output is due, with the tokens each request samples.
-        self.in_flight: deque[tuple[SchedulerOutput, dict[str, list[int]]]] = deque()
+        self.in_flight: deque[tuple[int, SchedulerOutput, dict[str, list[int]]]] = (
+            deque()
+        )
         self.seen: Counter[str] = Counter()
 
     def _tokens(self, low: int, high: int) -> list[int]:
@@ -235,8 +248,10 @@ class Traffic:
                     slots[pos % BLOCK_SIZE] = self.kv.values[req_id][pos]
         for req_id, groups in tables.items():
             end = self.requests[req_id].num_computed_tokens
+            # The first scheduled token reaches back the furthest.
+            first = end - output.num_scheduled_tokens[req_id]
             for group_idx, block_ids in enumerate(groups):
-                start = max(0, end - SLIDING_WINDOW) if group_idx else 0
+                start = max(0, first + 1 - SLIDING_WINDOW) if group_idx else 0
                 for pos in range(start, end):
                     slots = self.kv.slots(block_ids[pos // BLOCK_SIZE])
                     assert slots[pos % BLOCK_SIZE] == self.kv.values[req_id][pos], (
@@ -270,18 +285,18 @@ class Traffic:
             sampled[req_id] = (
                 [] if request.is_prefill_chunk else [self.outputs[req_id][next_idx]]
             )
-        self.in_flight.append((output, sampled))
+        self.in_flight.append((now, output, sampled))
         self.seen["stores"] += len(meta.store_jobs)
         self.seen["loads"] += len(meta.load_jobs)
         self.seen["preemptions"] += len(output.preempted_req_ids or ())
         if len(self.in_flight) == self.setup.max_in_flight:
-            self.update(now)
+            self.update()
 
-    def update(self, now: int) -> None:
-        output, sampled = self.in_flight.popleft()
+    def update(self) -> None:
+        step, output, sampled = self.in_flight.popleft()
         completed, received = {}, set()
         for job_id, transfer in list(self.kv.transfers.items()):
-            if transfer.due > now:
+            if transfer.due > step:
                 continue
             self.kv.copy(transfer)
             del self.kv.transfers[job_id]
