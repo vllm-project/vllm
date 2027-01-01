@@ -15,10 +15,14 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.v1.kv_offload.base import OffloadingKVEventsConfig
+from vllm.v1.kv_offload.tiering.backpressure import EMABackpressureDetector
 from vllm.v1.kv_offload.tiering.base import ParentContext, SecondaryTierManager
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
+from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager
+from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 # ---------------------------------------------------------------------------
@@ -243,6 +247,37 @@ def test_create_tier_from_module_path():
 
     assert isinstance(tier, ExampleSecondaryTierManager)
     assert tier.tier_type == "ExampleSecondaryTierManager"
+
+
+class _CustomFSTier(FileSystemTierManager):
+    """A filesystem plugin loaded by class name."""
+
+
+def test_custom_fs_tier_uses_fs_backpressure_defaults(tmp_path):
+    """A filesystem subclass inherits the failure threshold but keeps its name."""
+    tier = SecondaryTierFactory.create_secondary_tier(
+        {
+            "type": "_CustomFSTier",
+            "module_path": __name__,
+            "root_dir": str(tmp_path),
+            "n_read_threads": 1,
+            "n_write_threads": 1,
+            "backpressure": {"backpressure_cls": "EMABackpressureDetector"},
+        },
+        ParentContext(threading.Lock(), memoryview(bytearray(16))),
+        TieringOffloadingSpec(make_offloading_config()),
+    )
+    try:
+        assert isinstance(tier, _CustomFSTier)
+        assert tier.tier_type == "_CustomFSTier"
+        detector = tier.bp_detector
+        assert detector is not None
+        for _ in range(EMABackpressureDetector.DEFAULT_FAILURE_THRESHOLD):
+            assert not detector.is_under_pressure()
+            detector.on_store_failed()
+        assert detector.is_under_pressure()
+    finally:
+        tier.shutdown()
 
 
 def test_module_path_invalid_module_raises():

@@ -16,7 +16,7 @@ from vllm.model_executor.model_loader.weight_utils import (
     filter_duplicate_safetensors_files,
     filter_safetensors_files_by_weight_name,
 )
-from vllm.preload.protocol import hash_checkpoint
+from vllm.preload.fingerprint import hash_checkpoint
 
 
 def test_filter_duplicate_safetensors_files_missing_weight():
