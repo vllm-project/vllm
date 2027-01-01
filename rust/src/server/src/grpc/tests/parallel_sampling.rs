@@ -22,6 +22,7 @@ fn parallel_sampling_request(n: u32) -> pb::GenerateRequest {
             ..Default::default()
         }),
         response: Some(pb::ResponseOptions {
+            prompt_token_ids: true,
             output_token_ids: true,
             output_logprobs: true,
             ..Default::default()
@@ -161,6 +162,7 @@ async fn returns_indexed_sequences_for_unary_and_streaming() {
         };
         assert_eq!(render_duration_count() - before, 1.0);
         let prompt = responses[0].prompt_info.as_ref().unwrap();
+        assert_eq!(prompt.token_ids, b"hello".map(u32::from));
         assert_eq!(
             (prompt.num_cached_tokens, prompt.num_cache_creation_tokens),
             if streaming {

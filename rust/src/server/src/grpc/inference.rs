@@ -14,9 +14,10 @@ use tracing::{Instrument as _, Span, info, info_span, warn};
 use uuid::Uuid;
 use vllm_chat::multimodal::MmCachePins;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
-use vllm_llm::{MmInputs, current_unix_timestamp_secs};
+use vllm_llm::{MmInputs, PromptCacheUsage, current_unix_timestamp_secs};
 use vllm_text::{
-    DecodedTextEvent, Prompt, SampledDelta, TextOutputStream, TextOutputStreamExt as _, TextRequest,
+    DecodedPromptLogprobs, DecodedTextEvent, Prompt, SampledDelta, TextOutputStream,
+    TextOutputStreamExt as _, TextRequest,
 };
 
 use super::convert::{self, ResponseOpts};
@@ -235,18 +236,22 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             .try_collect::<Vec<_>>()
             .instrument(request_span.clone())
             .await?;
-        responses.sort_unstable_by_key(|(_, sequence)| sequence.index);
-        let mut responses = responses.into_iter();
-        let (mut prompt_info, first) = responses.next().expect("at least one sequence");
-        prompt_info.media = prompt_media;
-        let mut sequences = vec![first];
-        for (prompt, sequence) in responses {
-            if prompt.num_cached_tokens < prompt_info.num_cached_tokens {
-                prompt_info.num_cached_tokens = prompt.num_cached_tokens;
-                prompt_info.num_cache_creation_tokens = prompt.num_cache_creation_tokens;
-            }
-            sequences.push(sequence);
-        }
+        responses.sort_unstable_by_key(|response| response.output.index);
+        let cache_usage = responses
+            .iter()
+            .map(|response| response.cache_usage)
+            .min_by_key(|usage| usage.cached_token_count)
+            .expect("at least one sequence");
+        let (token_ids, logprobs) =
+            responses[0].prompt.as_ref().expect("sequence 0 carries the prompt");
+        let prompt_info = convert::to_prompt_info(
+            token_ids,
+            logprobs.as_ref(),
+            cache_usage,
+            prompt_media,
+            &response_opts,
+        );
+        let sequences: Vec<_> = responses.into_iter().map(|response| response.output).collect();
         info!(
             parent: &request_span,
             elapsed_ms = started_at.elapsed().as_millis() as u64,
@@ -308,6 +313,12 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
     }
 }
 
+struct SequenceResponse {
+    prompt: Option<(Arc<[u32]>, Option<DecodedPromptLogprobs>)>,
+    cache_usage: PromptCacheUsage,
+    output: pb::SequenceOutput,
+}
+
 /// Collect one sequence, converting terminal engine errors before waiting for siblings.
 async fn collect_sequence_response(
     stream: impl TextOutputStream,
@@ -315,18 +326,11 @@ async fn collect_sequence_response(
     response_opts: &ResponseOpts,
     request_span: &Span,
     started_at: Instant,
-) -> Result<(pb::PromptInfo, pb::SequenceOutput), Status> {
+) -> Result<SequenceResponse, Status> {
     let collected = stream
         .collect_output()
         .await
         .map_err(|error| log_text_error(request_span, started_at, "collection", error))?;
-    let prompt_info = convert::to_prompt_info(
-        &collected.prompt_token_ids,
-        collected.prompt_logprobs.as_ref(),
-        collected.usage.prompt_cache_usage,
-        Vec::new(),
-        response_opts,
-    );
     let finish_info = vllm_text::Finished {
         usage: collected.usage,
         finish_reason: collected.finish_reason,
@@ -347,7 +351,11 @@ async fn collect_sequence_response(
         response_opts,
     )?;
     sequence.index = index;
-    Ok((prompt_info, sequence))
+    Ok(SequenceResponse {
+        prompt: (index == 0).then_some((collected.prompt_token_ids, collected.prompt_logprobs)),
+        cache_usage: finish_info.usage.prompt_cache_usage,
+        output: sequence,
+    })
 }
 
 /// Merge decoded text streams into indexed gRPC streaming responses.
