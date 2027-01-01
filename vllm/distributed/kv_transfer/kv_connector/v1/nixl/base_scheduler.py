@@ -141,7 +141,9 @@ class NixlBaseConnectorScheduler(HandoffBackend):
                 "kv_recompute_threshold", 64
             )
         )
-        # Push mode's compatibility hash includes it.
+        # Stopping at a Mamba checkpoint lets D cache the state for later
+        # turns, but D must compute the rest of the prompt. Push mode's
+        # compatibility hash includes it.
         self.mamba_checkpoint_backoff = bool(
             vllm_config.kv_transfer_config.get_from_extra_config(
                 "mamba_checkpoint_backoff", False

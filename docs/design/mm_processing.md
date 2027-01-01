@@ -58,7 +58,7 @@ with:
     weight[c] = rescale_factor / image_std[c]
     bias[c]   = -image_mean[c] / image_std[c]
 
-The kernel accepts `uint8`, `float16`, `bfloat16` and `float32` inputs. The `uint8` path is the primary fast path: raw bytes travel to the device unprocessed, and the rescale factor is folded into `weight` — no separate divide-by-255 step. Compute is always done in fp32 inside the kernel.
+The kernel accepts `uint8`, `int16`, `float16`, `bfloat16` and `float32` inputs. The `uint8` path is the primary fast path: raw bytes travel to the device unprocessed, and the rescale factor is folded into `weight` — no separate divide-by-255 step. Clipstral instead resizes in float32 and transports signed Q9.6 fixed-point `int16` pixels (scaled by 64) to preserve fractional resize values and bicubic overshoot. Compute is always done in fp32 inside the kernel.
 
 #### Optimized Data Path
 
@@ -68,7 +68,7 @@ The kernel accepts `uint8`, `float16`, `bfloat16` and `float32` inputs. The `uin
     After:  CPU decode → CPU resize → uint8 pixel_values
             → PCIe (1 B/elem) → GPU fused affine (fp32 compute) → bf16
 
-The transfer path **Entrypoint (API server / offline LLM) → Engine Core(scheduler + workers) → Device Memory** stays in `uint8`. On the device,`fused_mm_input_norm_triton` computes in fp32 internally and writes the requested `visual_dtype` (a per-call argument to `forward_*`, commonly `bf16`) directly, without materialising a global fp32 intermediate.
+The transfer path **Entrypoint (API server / offline LLM) → Engine Core(scheduler + workers) → Device Memory** stays in `uint8` for raw-byte models; Clipstral uses `int16` fixed-point pixels instead. On the device, `fused_mm_input_norm_triton` computes in fp32 internally and writes the requested `visual_dtype` (a per-call argument to `forward_*`, commonly `bf16`) directly, without materialising a global fp32 intermediate.
 
 #### Toggle: `mm_device_do_normalize`
 
@@ -130,12 +130,15 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `minicpm-v-4.6`            | `MiniCPMV4_6ForConditionalGeneration`         | `openbmb/MiniCPM-V-4_6`                               |
 | `minicpm-v-4.7`            | `MiniCPMV4_7ForConditionalGeneration`         | `openbmb/MiniCPM-V-4.7-1B`                            |
 | `mistral3`                 | `Mistral3ForConditionalGeneration`            | `mistralai/Mistral-Small-3.2-24B-Instruct-2506`, etc. |
+| `mistral_contrastive`      | `MistralContrastiveModel`                     | `mistralai/Mistral-Multimodal-Embed-1B`               |
+| `molmo3`                   | `Molmo3ForConditionalGeneration`              | `allenai/Molmo3-4B`, etc.                             |
 | `moondream3`               | `Moondream3ForCausalLM`                       | `moondream/moondream3-preview`                        |
 | `muse-glimmer`             | `MuseGlimmerForCausalLM`                      | `meta-models/Muse-Glimmer-30B`                        |
 | `nano-nemotron-vl`         | `NemotronH_Nano_VL_V2`                        | `nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16`          |
 | `nano-nemotron-omni`       | `NemotronH_Nano_Omni_Reasoning_V3`            | `nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-NVFP4` |
 | `nemotron-omni`            | `NemotronH_Omni_Reasoning_V3`                 | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` |
 | `nemotron-parse`           | `NemotronParseForConditionalGeneration`       | `nvidia/NVIDIA-Nemotron-Parse-2.0`, etc.              |
+| `nemotron-parse-3.5`       | `RadioMBartPrefixForCausalLM`                 | `nvidia/Nemotron-3.5-Parse`                           |
 | `opencua`                  | `OpenCUAForConditionalGeneration`             | `xlangai/OpenCUA-7B`                                  |
 | `openvla`                  | `OpenVLAForActionPrediction`                  | `openvla/openvla-7b`                                  |
 | `phi-4-reasoning-vision`   | `Phi4ForCausalLMV`                            | `microsoft/Phi-4-reasoning-vision-15B`                |
@@ -160,8 +163,8 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 
 #### Key Properties and Gains
 
-- **CPU offload & 50% PCIe savings** — normalisation/rescaling leaves the CPU entirely; sending `uint8` (1 byte) instead of `bf16` (2 bytes) halves transfer volume.
-- **Single-pass fusion** — `y = x * weight[c] + bias[c]` in one kernel launch via `fused_mm_input_norm_triton`; input is read in its native dtype (`uint8`).
+- **CPU offload & PCIe savings** — normalisation/rescaling leaves the CPU entirely; sending `uint8` (1 byte) instead of `bf16` (2 bytes) halves transfer volume for raw-byte models.
+- **Single-pass fusion** — `y = x * weight[c] + bias[c]` in one kernel launch via `fused_mm_input_norm_triton`; input is read in its native dtype (`uint8` or `int16`).
 - **float32 compute for free** — arithmetic runs in fp32 inside the kernel regardless of I/O dtypes. Accuracy matches fp32, with no extra bandwidth: intermediates stay in registers, and no global fp32 tensor is materialised.
 - **Preallocated output with batch-dim padding** — callers can pass a larger buffer; only the leading `N` rows are written, so buffers are reusable across calls.
 

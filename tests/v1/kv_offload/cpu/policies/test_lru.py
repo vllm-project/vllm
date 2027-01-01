@@ -500,6 +500,56 @@ def test_lru_negative_eviction_count_keeps_entries():
     assert policy.evict(1, set()) == [(key, chunk)]
 
 
+def test_chunk_status_is_not_gc_tracked_and_preserves_defaults():
+    import gc
+
+    chunk = ChunkStatus(42)
+    assert gc.is_tracked(chunk) is False
+    assert chunk.chunk_id == 42
+    assert chunk.num_slots == 1
+    assert ChunkStatus(42, 4).num_slots == 4
+    assert chunk.ref_cnt == -1
+    assert chunk.lease_cnt == 0
+    assert chunk.ready_time == 0.0
+    assert chunk.last_demand_time == 0.0
+    assert chunk.ever_used is False
+    assert chunk.invalidated is False
+    assert chunk.is_ready is False
+    assert chunk.retained is False
+    chunk.ref_cnt = 0
+    chunk.lease_cnt = 1
+    assert chunk.is_ready is True
+    assert chunk.retained is True
+    other = ChunkStatus(42)
+    assert chunk == chunk
+    assert chunk != other
+    assert len({chunk, other}) == 2
+
+
+def test_lru_mark_evictable_splits_unretained_and_retained():
+    policy = LRUCachePolicy(16)
+    ctx = ReqContext(req_id="mix")
+    keys = [_key(i) for i in range(5)]
+    positions = {k: (i + 1) * 16 for i, k in enumerate(keys)}
+    chunks = []
+    for i in range(len(keys)):
+        chunk = ChunkStatus(i)
+        if i in (1, 3):
+            chunk.lease_cnt = 1
+        chunks.append(chunk)
+    for key, chunk in zip(keys, chunks):
+        policy.insert(key, chunk, positions[key], ctx)
+    for chunk in chunks:
+        chunk.ref_cnt = 0
+    policy.mark_evictable(keys)
+    _assert_index_invariant(policy)
+    evicted = policy.evict(5, set())
+    assert evicted is not None
+    # Unretained tails first (4, 2, 0), then retained tails first (3, 1).
+    assert [k for k, _ in evicted] == [keys[4], keys[2], keys[0], keys[3], keys[1]]
+    _assert_index_invariant(policy)
+
+
 def _ready_chunk(chunk_id: int) -> ChunkStatus:
     chunk = ChunkStatus(chunk_id)
     chunk.ref_cnt = 0

@@ -19,9 +19,11 @@ from vllm.v1.kv_offload.base import (
     StepEndContext,
     StepResult,
     StoreTrigger,
+    SupportsChunkSelection,
     make_offload_key,
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
 from vllm.v1.kv_offload.fs.lookup import FsAsyncLookupManager
 from vllm.v1.kv_offload.fs.manager import FSOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -374,3 +376,35 @@ def test_disk_hit_checks_this_engines_ranks(tmp_path):
         assert _resolve(manager, key) is LookupResult.MISS
     finally:
         manager.shutdown()
+
+
+@pytest.mark.parametrize(
+    "trigger,stored",
+    [
+        (StoreTrigger.ON_HIT, False),
+        (StoreTrigger.ON_COMPUTE, True),
+        (StoreTrigger.ON_PREEMPTION, True),
+    ],
+)
+def test_hit_chunks_are_not_rewritten(manager, trigger, stored):
+    """The bounded index forgets files, so a miss there is no reason to write
+    a hit's chunks again."""
+    output = manager.prepare_store([_key(1)], [16], _CTX, trigger=trigger)
+    assert output is not None
+    assert output.keys_to_store == ([_key(1)] if stored else [])
+    assert not output.keys_to_retry
+
+
+def test_prepare_store_deduplicates_keys_and_supports_chunk_selection(manager):
+    k1, k2 = _key(1), _key(2)
+    output = manager.prepare_store(
+        [k1, k2, k1], [16, 32, 48], _CTX, trigger=StoreTrigger.ON_PREEMPTION
+    )
+    assert output is not None
+    assert output.keys_to_store == [k1, k2]
+    assert isinstance(output.store_spec, FSLoadStoreSpec)
+    assert isinstance(output.store_spec, SupportsChunkSelection)
+    assert output.store_spec.keys == [k1, k2]
+    selected = output.store_spec.select_chunks([1])
+    assert isinstance(selected, FSLoadStoreSpec)
+    assert selected.keys == [k2]
