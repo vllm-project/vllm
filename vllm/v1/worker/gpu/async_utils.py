@@ -34,6 +34,8 @@ class StepTimingSample:
     num_target_tokens: int
     num_reqs: int
     full_cudagraph: bool
+    # KV tokens the step's attention reads: context plus scheduled tokens.
+    num_kv_tokens: int = 0
 
 
 def _timing_event() -> torch.Event:
@@ -58,8 +60,8 @@ class StepTimingCollector:
     def __init__(self):
         self._collecting = False
         self._step: StepTimingEvents | None = None
-        self._batch = (False, 0, 0)
-        self._timed: list[tuple[StepTimingEvents, tuple[bool, int, int]]] = []
+        self._batch = (False, 0, 0, 0)
+        self._timed: list[tuple[StepTimingEvents, tuple[bool, int, int, int]]] = []
 
     @contextlib.contextmanager
     def collect(self) -> Generator[list[StepTimingSample]]:
@@ -86,13 +88,28 @@ class StepTimingCollector:
                 num_target_tokens,
                 num_reqs,
                 full_cudagraph,
+                num_kv_tokens,
             )
-            for events, (full_cudagraph, num_target_tokens, num_reqs) in timed
+            for events, (
+                full_cudagraph,
+                num_target_tokens,
+                num_reqs,
+                num_kv_tokens,
+            ) in timed
         )
 
     def record_batch(self, input_batch: "InputBatch", full_cudagraph: bool) -> None:
         """Costs from different execution modes must not share a cost curve."""
-        self._batch = (full_cudagraph, input_batch.num_tokens, input_batch.num_reqs)
+        if not self._collecting:
+            return
+        num_reqs = input_batch.num_reqs
+        num_kv_tokens = int(input_batch.num_computed_tokens_np[:num_reqs].sum())
+        self._batch = (
+            full_cudagraph,
+            input_batch.num_tokens,
+            num_reqs,
+            num_kv_tokens + input_batch.num_tokens,
+        )
 
     def forward_start(self) -> None:
         if self._collecting:

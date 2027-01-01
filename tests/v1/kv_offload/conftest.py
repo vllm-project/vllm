@@ -3,6 +3,7 @@
 """Shared helpers for the KV offloading tests."""
 
 import time
+from collections.abc import Sized
 from types import SimpleNamespace
 from typing import Any
 
@@ -13,6 +14,32 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+from vllm.v1.kv_offload.stats import MetricType, OffloadingStats, StatsKey
+
+TEST_HASH_ALGO = "sha256"
+
+
+def positions_for(keys: Sized) -> range:
+    """End-token positions for a prefix of 16-token chunks."""
+    return range(16, 16 * len(keys) + 1, 16)
+
+
+def flatten_stats(stats: OffloadingStats) -> dict[str, int | float]:
+    """Map `name` or `name:labelvalues` to the value of each metric.
+
+    A histogram maps to its `_count` and `_sum`.
+    """
+    flat: dict[str, int | float] = {}
+    for name, samples in stats.data[StatsKey.DATA].items():
+        is_histogram = stats.data[StatsKey.TYPES][name] == MetricType.HISTOGRAM
+        for labelvalues, value in samples.items():
+            key = f"{name}:{labelvalues}" if labelvalues else name
+            if is_histogram:
+                flat[f"{key}_count"] = len(value)
+                flat[f"{key}_sum"] = sum(value)
+            else:
+                flat[key] = value
+    return flat
 
 
 def elapse_p2p_retention_window(monkeypatch):
@@ -49,6 +76,7 @@ def make_offloading_config(
     per_rank_engine: bool = False,
     replicated_layout: bool = False,
     canonical_layout: bool = False,
+    canonical_format: str | None = None,
     extra_config: dict[str, Any] | None = None,
     default_num_blocks: int | None = None,
 ) -> OffloadingConfig:
@@ -73,6 +101,7 @@ def make_offloading_config(
         cache=OffloadingCacheConfig(
             tokens_per_hash=tokens_per_hash,
             blocks_per_chunk=blocks_per_chunk,
+            hash_algo=TEST_HASH_ALGO,
         ),
         parallel=OffloadingParallelConfig(
             rank=rank,
@@ -92,6 +121,11 @@ def make_offloading_config(
         ),
         replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,
+        canonical_format=(
+            canonical_format
+            if canonical_format is not None
+            else ("v3-nhd" if canonical_layout else None)
+        ),
         kv_cache_layout="LBNHC",
         default_num_blocks=default_num_blocks,
     )

@@ -110,7 +110,9 @@ def _make_runner(
         max_model_len=MAX_MODEL_LEN,
         model_config=SimpleNamespace(get_vocab_size=lambda: 64),
         model_state=SimpleNamespace(max_encoder_len=0),
-        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=2048),
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=4, max_num_active_seqs=None, max_num_batched_tokens=2048
+        ),
         kv_cache_config=KVCacheConfig(
             num_blocks=1024, kv_cache_tensors=[], kv_cache_groups=kv_cache_groups
         ),
@@ -119,7 +121,7 @@ def _make_runner(
             num_scheduled_spec_tokens=num_spec_steps,
             is_mm_encoder_only=False,
             cache_config=SimpleNamespace(enable_prefix_caching=False),
-            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+            parallel_config=SimpleNamespace(max_dcp_size=1),
         ),
         kv_block_zeroer=None,
         kv_connector=SimpleNamespace(set_disabled=lambda disabled: None),
@@ -425,7 +427,7 @@ def _row_length_config(dcp_world_size: int = 1) -> SimpleNamespace:
     before the row clamp."""
     return SimpleNamespace(
         cache_config=SimpleNamespace(enable_prefix_caching=False),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp_world_size),
+        parallel_config=SimpleNamespace(max_dcp_size=dcp_world_size),
     )
 
 
@@ -733,23 +735,29 @@ def test_sizing_warmup_fills_token_budget_beyond_max_model_len(
 
 
 @pytest.mark.parametrize(
-    "max_num_reqs, max_model_len, num_draft_slots, expected_step",
+    "max_num_reqs, max_num_active_seqs, max_model_len, num_draft_slots, expected_step",
     [
         # A prompt in each of the 4 slots, the rest of the 2048-token budget
         # on the first ones, up to max_model_len - 1 each.
-        (4, MAX_MODEL_LEN, 0, ([1023, 1023, 1, 1], 0)),
+        (4, None, MAX_MODEL_LEN, 0, ([1023, 1023, 1, 1], 0)),
         # Each request also takes its draft slots from the budget.
-        (4, MAX_MODEL_LEN, 3, ([1023, 1011, 1, 1], 0)),
+        (4, None, MAX_MODEL_LEN, 3, ([1023, 1011, 1, 1], 0)),
         # Draft slots leave room for 510 one-token prompts next to the decode
         # request, as the scheduler would admit; the last token goes first.
-        (1024, MAX_MODEL_LEN, 3, ([2] + [1] * 509, 1)),
+        (1024, None, MAX_MODEL_LEN, 3, ([2] + [1] * 509, 1)),
+        # A DFlash/DSpark draft pass of 4 rows per request admits 512 of the
+        # 1024 slots, which the step must not exceed.
+        (1024, 512, MAX_MODEL_LEN, 0, ([1023, 515] + [1] * 510, 0)),
+        # Nor an explicit --max-num-active-seqs below what the draft pass fits.
+        (1024, 300, MAX_MODEL_LEN, 0, ([1023, 727] + [1] * 298, 0)),
         # The full-budget step already holds a prompt in every slot.
-        (4, 514, 0, None),
+        (4, None, 514, 0, None),
     ],
 )
 def test_sizing_warmup_spreads_token_budget_over_every_request_slot(
     monkeypatch,
     max_num_reqs,
+    max_num_active_seqs,
     max_model_len,
     num_draft_slots,
     expected_step,
@@ -763,6 +771,7 @@ def test_sizing_warmup_spreads_token_budget_over_every_request_slot(
         get_vocab_size=lambda: 64, max_logprobs=0, use_mla=False
     )
     runner.max_num_reqs = max_num_reqs
+    runner.scheduler_config.max_num_active_seqs = max_num_active_seqs
     runner.max_model_len = max_model_len
     runner.speculative_config.max_num_new_slots_for_drafting = num_draft_slots
     measuring = False
@@ -879,28 +888,42 @@ def test_warmup_block_ids_stay_in_their_pool(
     assert min(pool0_ids) > 0 and max(pool0_ids) < 1024
 
 
-def test_kernel_warmup_wraps_block_ids_in_pools_too_small_for_a_request(
-    monkeypatch,
+# 2 blocks fit no kernel warmup request; 9 fit one.
+@pytest.mark.parametrize("num_committable_blocks", [2, 9])
+def test_kernel_warmup_never_shares_a_block_between_groups_of_a_pool(
+    num_committable_blocks, monkeypatch
 ):
-    """Kernel warmup runs one request even when no pool can hold it; its IDs
-    must wrap within each pool, and it must commit only the committable blocks."""
-    device_group = new_kv_cache_group(
-        ["layer"],
-        AttentionSpec(block_size=1, num_kv_heads=1, head_size=1, dtype=torch.float32),
-    )
+    """Groups in one pool share KV tensors, so must not share a block."""
     runner = _make_runner(
-        [device_group, _host_group(block_size=1)], num_lookahead_tokens=0
+        [_attention_group(), _mamba_group(enable_prefix_caching=False)],
+        NUM_SPEC_STEPS,
     )
-    runner.kv_cache_config.hisparse_host_num_blocks = 3
-    cache = _StubExtensibleCache(4)
+    runner.extensible_kv_cache = _StubExtensibleCache(num_committable_blocks)
+    outputs: list[SchedulerOutput] = []
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    warmup._warmup_kernels(runner, outputs.append, lambda grammar_output: None)
+
+    block_ids = sum(_block_ids_per_group(outputs, num_groups=2), [])
+    assert len(set(block_ids)) == len(block_ids)
+    assert all(0 < i < num_committable_blocks for i in block_ids)
+    assert bool(block_ids) == (num_committable_blocks == 9)
+
+
+def test_kernel_warmup_uses_the_null_block_while_writes_go_there(monkeypatch):
+    """With writes on the null block, kernel warmup runs max_num_seqs requests
+    there and commits nothing, however few blocks each pool holds."""
+    runner = _make_runner([_attention_group(), _host_group()], num_lookahead_tokens=0)
+    runner.kv_cache_config.hisparse_host_num_blocks = 2
+    runner.block_tables.redirect_writes_to_null_block = True
+    cache = _StubExtensibleCache(2)
     runner.extensible_kv_cache = cache
     outputs: list[SchedulerOutput] = []
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
 
     warmup._warmup_kernels(runner, outputs.append, lambda grammar_output: None)
 
-    assert {len(o.scheduled_new_reqs) for o in outputs if o.scheduled_new_reqs} == {1}
+    assert len(outputs[0].scheduled_new_reqs) == runner.scheduler_config.max_num_seqs
     device_ids, host_ids = _block_ids_per_group(outputs, num_groups=2)
-    assert len(device_ids) > 3 and set(device_ids) == {1, 2, 3}
-    assert len(host_ids) > 2 and set(host_ids) == {1, 2}
-    assert cache.commits == [4]
+    assert device_ids and host_ids and set(device_ids + host_ids) == {0}
+    assert cache.commits == []

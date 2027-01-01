@@ -82,7 +82,7 @@ from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.renderers import (
-    ChatParams,
+    RawChatParams,
     TokenizeParams,
     merge_kwargs,
 )
@@ -738,7 +738,9 @@ class ResponsesRequest(OpenAIBaseModel):
     def _validate_top_logprobs(cls, value: object) -> object:
         return validate_integer_input(value, "top_logprobs")
 
-    def build_chat_params(self) -> ChatParams:
+    def build_chat_params(
+        self, *, tools: list[dict[str, Any]] | None = None
+    ) -> RawChatParams:
         from .utils import should_continue_final_message
 
         # Check if we should continue the final message (partial completion)
@@ -752,12 +754,14 @@ class ResponsesRequest(OpenAIBaseModel):
             continue_final_message=continue_final,
         )
 
-        return ChatParams(
+        return RawChatParams(
             chat_template_kwargs=merge_kwargs(
                 self.chat_template_kwargs,
                 extra_kwargs,
             ),
+            tools=tools,
             media_io_kwargs=self.media_io_kwargs,
+            mm_processor_kwargs=self.mm_processor_kwargs,
             reasoning_effort=reasoning.effort if reasoning is not None else None,
             tool_choice=self.tool_choice if self.tools else None,
             parallel_tool_calls=self.parallel_tool_calls is not False,
