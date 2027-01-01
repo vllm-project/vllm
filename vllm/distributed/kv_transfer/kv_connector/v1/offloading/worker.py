@@ -182,6 +182,19 @@ class OffloadingConnectorWorker:
         )
         pages = {s for n in tensors_per_block for s in memory.layer_spans[n]}
         segments = memory.segments
+        if canonical_layout and kv_cache_config.has_mamba_layers:
+            prev_pool, prev_end = -1, 0
+            for seg in segments:
+                if seg.pool == prev_pool and seg.offset < prev_end:
+                    raise ValueError(
+                        "Canonical KV offload segments must not overlap "
+                        f"(pool {seg.pool}: offset {seg.offset} < {prev_end})."
+                    )
+                prev_pool = seg.pool
+                prev_end = (
+                    seg.offset
+                    + kv_cache_config.pool_num_blocks(seg.pool) * seg.block_stride
+                )
         is_packed = len(segments) == 1 and len(pages) > 1
         if is_packed and not canonical_layout and not per_group_layout:
             (segment,) = segments

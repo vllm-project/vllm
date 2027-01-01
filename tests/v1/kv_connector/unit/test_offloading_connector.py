@@ -7,17 +7,20 @@ import msgspec
 import msgspec.msgpack
 import prometheus_client
 import pytest
+import torch
 import zmq
 from tqdm import tqdm
-from transformers import Qwen3MoeConfig
+from transformers import AutoModelForCausalLM, FalconH1Config, Qwen3MoeConfig
 
+from tests.utils import multi_gpu_test
 from vllm import LLM, SamplingParams, TokensPrompt
-from vllm.config import KVEventsConfig, KVTransferConfig
+from vllm.config import KVEventsConfig, KVTransferConfig, VllmConfig
 from vllm.distributed.kv_events import BlockStored, KVEventBatch
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
     OffloadingConnectorWorker,
 )
 from vllm.platforms import current_platform
+from vllm.v1.core.kv_cache_utils import get_block_hash, get_group_id
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.tiering.base import TieringOffloadingMetrics
@@ -1372,6 +1375,260 @@ def test_fs_tier_reloads_lhbnc_after_restart(vllm_runner, monkeypatch, tmp_path)
         assert read_bytes > 0
         assert _offload_bytes(reader.llm, "vllm:kv_offload_load_bytes") == read_bytes
         assert restored.outputs[0].token_ids == gpu.outputs[0].token_ids
+
+
+class _MambaStateInspector:
+    """Worker extension to poison and read live Mamba2 conv and SSM states."""
+
+    vllm_config: VllmConfig
+
+    def poison_mamba_cache(self) -> None:
+        from vllm.config import get_layers_from_vllm_config
+        from vllm.model_executor.layers.mamba.abstract import MambaBase
+
+        for layer in get_layers_from_vllm_config(self.vllm_config, MambaBase).values():
+            for state in layer.kv_cache:
+                state[1:].view(torch.uint8).fill_(0x5A)
+        torch.accelerator.synchronize()
+
+    def read_mamba_states(
+        self, blocks_by_hash: dict[bytes, int]
+    ) -> dict[bytes, dict[str, tuple[bytes, bytes, bytes, bytes]]]:
+        from vllm.config import get_layers_from_vllm_config
+        from vllm.model_executor.layers.mamba.abstract import MambaBase
+
+        hf = self.vllm_config.model_config.hf_text_config
+        tp = self.vllm_config.parallel_config.tensor_parallel_size
+        x_dim = hf.mamba_d_ssm // tp
+        state_dim = hf.mamba_d_state
+        layers = sorted(
+            get_layers_from_vllm_config(self.vllm_config, MambaBase).items()
+        )
+        torch.accelerator.synchronize()
+        out: dict[bytes, dict[str, tuple[bytes, bytes, bytes, bytes]]] = {}
+        for block_hash, block_id in blocks_by_hash.items():
+            per_layer: dict[str, tuple[bytes, bytes, bytes, bytes]] = {}
+            for name, layer in layers:
+                conv = layer.kv_cache[0][block_id]
+                ssm = layer.kv_cache[1][block_id]
+                x, b, c = conv.split((x_dim, state_dim, state_dim), dim=0)
+                per_layer[name] = tuple(  # type: ignore[assignment]
+                    t.contiguous().view(torch.uint8).cpu().numpy().tobytes()
+                    for t in (x, b, c, ssm)
+                )
+            out[block_hash] = per_layer
+        return out
+
+
+def _assemble_canonical_mamba(
+    per_rank: list[dict[bytes, dict[str, tuple[bytes, bytes, bytes, bytes]]]],
+) -> dict[bytes, dict[str, tuple[bytes, bytes, bytes, bytes]]]:
+    rank0 = per_rank[0]
+    assembled: dict[bytes, dict[str, tuple[bytes, bytes, bytes, bytes]]] = {}
+    for block_hash, layers in rank0.items():
+        per_layer: dict[str, tuple[bytes, bytes, bytes, bytes]] = {}
+        for name, (_, b0, c0, _) in layers.items():
+            for rank_states in per_rank[1:]:
+                _, br, cr, _ = rank_states[block_hash][name]
+                assert br == b0 and cr == c0
+            per_layer[name] = (
+                b"".join(r[block_hash][name][0] for r in per_rank),
+                b0,
+                c0,
+                b"".join(r[block_hash][name][3] for r in per_rank),
+            )
+        assembled[block_hash] = per_layer
+    return assembled
+
+
+def _cached_mamba_blocks(llm: LLM) -> dict[bytes, int]:
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.engine.core_client import InprocClient
+
+    client = llm.llm_engine.engine_core
+    assert isinstance(client, InprocClient)
+    scheduler = client.engine_core.scheduler
+    assert isinstance(scheduler, Scheduler)
+    pool = scheduler.kv_cache_manager.block_pool
+    return {
+        get_block_hash(block.block_hash): block.block_id
+        for block in pool.blocks
+        if block.block_hash is not None and get_group_id(block.block_hash) == 1
+    }
+
+
+def _write_tiny_falcon_h1(model_dir) -> None:
+    torch.manual_seed(0)
+    cfg = FalconH1Config(
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        mamba_d_ssm=256,
+        mamba_n_heads=4,
+        mamba_d_head=64,
+        mamba_n_groups=1,
+        mamba_d_state=64,
+        mamba_d_conv=4,
+        mamba_chunk_size=64,
+        max_position_embeddings=1024,
+        tie_word_embeddings=False,
+    )
+    AutoModelForCausalLM.from_config(cfg, dtype=torch.bfloat16).save_pretrained(
+        model_dir
+    )
+
+
+@multi_gpu_test(num_gpus=2)
+def test_mamba2_canonical_fs_cross_tp(tmp_path, monkeypatch, request):
+    """TP1 and TP2 share sharded and replicated Mamba2 states bidirectionally."""
+    from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
+
+    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
+    get_conv_state_layout.cache_clear()
+    request.addfinalizer(
+        lambda: (monkeypatch.undo(), get_conv_state_layout.cache_clear())
+    )
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "LBNHC")
+    model_dir = tmp_path / "model"
+    fs_dir = tmp_path / "fs"
+    _write_tiny_falcon_h1(model_dir)
+
+    block_size = 256
+    prefix_a = [16 + (i * 7) % 100 for i in range(2 * block_size)]
+    prefix_b = [128 + (i * 11) % 100 for i in range(2 * block_size)]
+    sampling = SamplingParams(temperature=0, max_tokens=1)
+
+    def make_llm(tp: int, access_mode: str) -> LLM:
+        return LLM(
+            model=str(model_dir),
+            skip_tokenizer_init=True,
+            dtype="bfloat16",
+            tensor_parallel_size=tp,
+            distributed_executor_backend="mp",
+            enforce_eager=True,
+            async_scheduling=False,
+            enable_prefix_caching=True,
+            max_model_len=3 * block_size,
+            max_num_batched_tokens=block_size,
+            max_num_seqs=1,
+            block_size=block_size,
+            num_gpu_blocks_override=12,
+            disable_log_stats=False,
+            gpu_memory_utilization=0.1,
+            mamba_cache_dtype="bfloat16",
+            mamba_ssm_cache_dtype="float32",
+            attention_config={"backend": "TRITON_ATTN"},
+            worker_extension_cls=f"{__name__}._MambaStateInspector",
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="OffloadingConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={
+                    "spec_name": "TieringOffloadingSpec",
+                    "canonical_layout": True,
+                    "cpu_bytes_to_use": 8 << 20,
+                    "access_mode": access_mode,
+                    "secondary_tiers": [
+                        {
+                            "type": "fs",
+                            "root_dir": str(fs_dir),
+                            "n_read_threads": 2,
+                            "n_write_threads": 2,
+                        }
+                    ],
+                },
+            ),
+        )
+
+    def read_states(llm: LLM, tp: int, blocks: dict[bytes, int]):
+        assert len(blocks) == 1
+        per_rank = llm.collective_rpc("read_mamba_states", args=(blocks,))
+        assert len(per_rank) == tp
+        return _assemble_canonical_mamba(per_rank)
+
+    def verify_hit(
+        llm: LLM, tp: int, prefix: list[int], expected_states, expected_tokens
+    ) -> dict[bytes, int]:
+        llm.llm_engine.do_log_stats()
+        before_read = _offload_bytes(llm, TieringOffloadingMetrics.READ_BYTES)
+        llm.collective_rpc("poison_mamba_cache")
+        res = llm.generate(
+            [TokensPrompt(prompt_token_ids=prefix + [7])],
+            sampling,
+            use_tqdm=False,
+        )[0]
+        assert res.num_cached_tokens == len(prefix)
+        llm.llm_engine.do_log_stats()
+        assert _offload_bytes(llm, TieringOffloadingMetrics.READ_BYTES) > before_read
+        blocks = _cached_mamba_blocks(llm)
+        assert read_states(llm, tp, blocks) == expected_states
+        assert list(res.outputs[0].token_ids) == expected_tokens
+        return blocks
+
+    # 1. TP=1 writes prefix_a (2 attention blocks + 1 Mamba boundary block = 3 files).
+    llm = make_llm(1, "write")
+    try:
+        res_a1 = llm.generate(
+            [TokensPrompt(prompt_token_ids=prefix_a + [7])],
+            sampling,
+            use_tqdm=False,
+        )[0]
+        assert res_a1.num_cached_tokens == 0
+        blocks_a = _cached_mamba_blocks(llm)
+        states_a = read_states(llm, 1, blocks_a)
+        tokens_a = list(res_a1.outputs[0].token_ids)
+        assert any(
+            all(any(part) for part in parts)
+            for layers in states_a.values()
+            for parts in layers.values()
+        )
+        _poll_until(
+            lambda engine=llm.llm_engine: (
+                (engine.step() or True) and _num_fs_tier_files(fs_dir) >= 3
+            ),
+            timeout_s=30,
+            what="TP1 attention and Mamba2 file stores",
+        )
+    finally:
+        llm.llm_engine.engine_core.shutdown()
+
+    # 2. Single TP=2 engine loads prefix_a (TP1 -> TP2), then writes prefix_b.
+    llm = make_llm(2, "readwrite")
+    try:
+        blocks_a2 = verify_hit(llm, 2, prefix_a, states_a, tokens_a)
+        res_b2 = llm.generate(
+            [TokensPrompt(prompt_token_ids=prefix_b + [7])],
+            sampling,
+            use_tqdm=False,
+        )[0]
+        assert res_b2.num_cached_tokens == 0
+        blocks_b2 = {
+            h: bid for h, bid in _cached_mamba_blocks(llm).items() if h not in blocks_a2
+        }
+        states_b = read_states(llm, 2, blocks_b2)
+        tokens_b = list(res_b2.outputs[0].token_ids)
+        assert states_b != states_a
+        _poll_until(
+            lambda engine=llm.llm_engine: (
+                (engine.step() or True) and _num_fs_tier_files(fs_dir) >= 6
+            ),
+            timeout_s=30,
+            what="TP2 attention and Mamba2 file stores",
+        )
+    finally:
+        llm.llm_engine.engine_core.shutdown()
+
+    # 3. Fresh TP=1 consumer loads prefix_b (TP2 -> TP1).
+    llm = make_llm(1, "read")
+    try:
+        verify_hit(llm, 1, prefix_b, states_b, tokens_b)
+    finally:
+        llm.llm_engine.engine_core.shutdown()
 
 
 def test_tiering_cache_reset_resumes_promotions_on_idle_engine(

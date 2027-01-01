@@ -2,11 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Translate vLLM KV cache metadata for native offloading backends."""
 
+import math
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     canonical_format_id,
+    canonical_row_bytes_per_block,
+    canonical_spec_format,
     certify_canonical_layer,
 )
 from vllm.utils.math_utils import cdiv, round_up
@@ -21,7 +24,12 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroupRole, MambaSpec
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheGroupRole,
+    MambaSpec,
+    MLAAttentionSpec,
+)
 from vllm.v1.kv_offload.config import (
     OffloadingCacheConfig,
     OffloadingConfig,
@@ -312,9 +320,10 @@ def build_offloading_config(
     is_parallelism_agnostic = False
     canonical_kv_replicas = 1
     canonical_format: str | None = None
+    canonical_kv_bytes_per_block: int | None = None
+    spec_format: str | None = None
     if canonical_layout:
         replicated_layout = False
-        tp_size = parallel_config.tensor_parallel_size
         dcp_size = parallel_config.max_dcp_size
         pcp_size = parallel_config.prefill_context_parallel_size
         interleave = parallel_config.cp_kv_cache_interleave_size
@@ -323,10 +332,35 @@ def build_offloading_config(
         kv_cache_layout = raw_layout if isinstance(raw_layout, str) else None
         if kv_cache_layout is not None:
             canonical_format = canonical_format_id(kv_cache_layout)
+        offloaded_groups = [group for _, group in selected_groups]
 
+        layer_specs = [
+            (group, spec)
+            for group in kv_cache_config.kv_cache_groups
+            for spec in group.kv_cache_specs.values()
+        ]
+        has_mamba = kv_cache_config.has_mamba_layers
+        has_mla = any(isinstance(spec, MLAAttentionSpec) for _, spec in layer_specs)
+        has_lora = vllm_config.lora_config is not None
+        mamba_gate_ok = not has_mamba or (
+            not has_mla
+            and not has_lora
+            and parallel_config.data_parallel_size == 1
+            and parallel_config.nnodes_within_dp == 1
+            and all(
+                group.role is KVCacheGroupRole.DEFAULT
+                and not group.host_resident
+                and group.prefix_cacheable
+                for group, spec in layer_specs
+                if isinstance(spec, MambaSpec)
+            )
+            and OffloadingSpecFactory.get_spec_cls(
+                extra_config
+            ).supports_canonical_spec_sharing(extra_config)
+        )
         # Certify per layer, as the mapping derivation does. Shared CPU rows
         # use one canonical_kv_replicas divisor and need uniform writer counts
-        # across layers.
+        # across pure-attention layers (or gcd across hybrid Mamba + GQA).
         writers_per_layer = [
             certify_canonical_layer(
                 spec,
@@ -337,22 +371,42 @@ def build_offloading_config(
                 interleave=interleave,
                 total_kv_heads=total_kv_heads,
                 kv_cache_layout=kv_cache_layout,
+                has_lora=has_lora,
+                has_mamba=has_mamba,
             )
-            for group in kv_cache_config.kv_cache_groups
-            for spec in group.kv_cache_specs.values()
+            for group, spec in layer_specs
         ]
         unique_writers = set(writers_per_layer)
         is_parallelism_agnostic = (
             len(writers_per_layer) > 0
             and None not in unique_writers
-            and len(unique_writers) == 1
+            and (len(unique_writers) == 1 or has_mamba)
+            and mamba_gate_ok
             and pcp_size == 1
             and parallel_config.world_size == tp_size
         )
         if is_parallelism_agnostic:
-            (num_writers,) = unique_writers
-            assert num_writers is not None
-            canonical_kv_replicas = num_writers
+            canonical_kv_replicas = math.gcd(
+                *(w for w in unique_writers if w is not None)
+            )
+            if has_mamba and worker_kv_bytes_per_block > 0:
+                canonical_kv_bytes_per_block = canonical_row_bytes_per_block(
+                    offloaded_groups,
+                    tp_size=tp_size,
+                    total_kv_heads=total_kv_heads,
+                    kv_cache_layout=kv_cache_layout,
+                )
+                assert canonical_kv_bytes_per_block is not None
+        spec_format = (
+            canonical_spec_format(
+                offloaded_groups,
+                tp_size=tp_size,
+                total_kv_heads=total_kv_heads,
+                has_lora=has_lora,
+            )
+            if has_mamba
+            else None
+        )
 
     kv_events_config = vllm_config.kv_events_config
     # MLA workers normalize cache_config.cache_dtype in place (e.g. fp8 ->
@@ -434,6 +488,8 @@ def build_offloading_config(
         canonical_layout=canonical_layout,
         canonical_format=canonical_format,
         canonical_kv_replicas=canonical_kv_replicas,
+        canonical_kv_bytes_per_block=canonical_kv_bytes_per_block,
         kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
         default_num_blocks=default_num_blocks,
+        canonical_spec_format=spec_format,
     )

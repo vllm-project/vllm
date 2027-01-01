@@ -119,6 +119,10 @@ class FileMapper:
                     "requires canonical_format in OffloadingConfig."
                 )
             canonical_format = config.canonical_format
+            if config.canonical_spec_format:
+                canonical_format = f"{canonical_format}/{config.canonical_spec_format}"
+                if (row_bytes := offloading_spec.canonical_row_bytes) > 0:
+                    canonical_format = f"{canonical_format};row={row_bytes}"
         return cls(
             root_dir=root_dir,
             model_name=config.model.name,

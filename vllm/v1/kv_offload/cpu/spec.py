@@ -281,17 +281,23 @@ class CPUOffloadingSpec(OffloadingSpec):
                 region_copies = world_size // config.parallel.local_world_size
             region_budget = cpu_bytes_to_use // region_copies
             num_copies = self._num_kv_copies()
-            kv_bytes_per_block = config.worker_kv_bytes_per_block * num_copies
+            kv_bytes_per_block = (
+                config.canonical_kv_bytes_per_block
+                or config.worker_kv_bytes_per_block * num_copies
+            )
             if self.replicated_layout and not config.replicated_layout:
                 kv_bytes_per_block = max(g.kv_bytes_per_block for g in config.groups)
             kv_bytes_per_chunk = kv_bytes_per_block * self.blocks_per_chunk
 
-            # calculate cpu_page_size_per_worker
-            self.cpu_page_size_per_worker = kv_bytes_per_chunk // num_copies
-
             # calculate num_chunks
             aligned_kv_bytes_per_chunk = round_up(
                 kv_bytes_per_chunk, self.BLOCK_SIZE_ALIGNMENT
+            )
+            # calculate cpu_page_size_per_worker
+            self.cpu_page_size_per_worker = (
+                aligned_kv_bytes_per_chunk // num_copies
+                if config.canonical_kv_bytes_per_block is not None
+                else kv_bytes_per_chunk // num_copies
             )
             shared_row_chunks = region_budget // aligned_kv_bytes_per_chunk
             if (

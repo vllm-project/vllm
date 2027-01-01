@@ -121,6 +121,21 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
     @classmethod
     @override
+    def supports_canonical_spec_sharing(cls, extra_config: Mapping[str, Any]) -> bool:
+        tiers = extra_config.get("secondary_tiers", [])
+        return (
+            isinstance(tiers, list)
+            and bool(tiers)
+            and all(isinstance(t, dict) and t.get("type") == "fs" for t in tiers)
+        )
+
+    @property
+    @override
+    def canonical_row_bytes(self) -> int:
+        return self.kv_bytes_per_chunk
+
+    @classmethod
+    @override
     def build_metric_definitions(
         cls, extra_config: dict[str, Any]
     ) -> dict[str, OffloadingMetricMetadata]:
@@ -691,6 +706,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             num_cpu_chunks=self.num_chunks,
             mmap_region=worker_mmap,
             canonical_layout=self.config.canonical_layout,
+            canonical_kv_bytes_per_block=self.config.canonical_kv_bytes_per_block,
             defer_host_setup=self.async_init,
             prefault_shard=prefault_shard,
             pin_pace=self.async_init_pin_pace,
