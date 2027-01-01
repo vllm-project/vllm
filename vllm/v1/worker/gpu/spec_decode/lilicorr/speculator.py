@@ -7,7 +7,10 @@ from torch import nn
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
-from vllm.v1.worker.gpu.spec_decode.eagle.utils import get_target_lm_head
+from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
+    get_target_lm_head,
+    share_embedding_table,
+)
 
 
 class LiLiCorrSpeculator(DFlash2Speculator):
@@ -64,7 +67,7 @@ class LiLiCorrSpeculator(DFlash2Speculator):
             raise ValueError("LiLiCorr does not support added vocabulary entries.")
         # Candidate embeddings always come from the target; the checkpoint may
         # supply its own candidate LM head.
-        self.target_embeddings = embedding
+        self.target_embeddings = share_embedding_table(embedding)
         model.lm_head = lm_head
         return model
 

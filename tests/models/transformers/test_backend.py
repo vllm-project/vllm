@@ -760,6 +760,33 @@ def test_replace_is_idempotent(tp_init):
     assert type(again) is type(new_embedding)
 
 
+def test_native_draft_shares_only_the_embedding_table(vpe):
+    """A native draft shares the target's table, but not its scale."""
+    from vllm.v1.worker.gpu.spec_decode.eagle.utils import maybe_share_target_embed
+
+    target, draft = nn.Module(), nn.Module()
+    target.embed_tokens = replace(
+        ScaledWordEmbedding(VOCAB_SIZE, HIDDEN_SIZE, embed_scale=EMBED_SCALE)
+    )
+    draft.embed_tokens = replace(nn.Embedding(VOCAB_SIZE, HIDDEN_SIZE))
+    maybe_share_target_embed(draft, draft, target)
+
+    weight = target.embed_tokens.weight
+    assert draft.embed_tokens.weight is weight
+    input_ids = torch.arange(VOCAB_SIZE)
+    torch.testing.assert_close(draft.embed_tokens(input_ids), weight[input_ids])
+
+    # A weight update of the draft must not take the table from the target
+    start_reload(draft)
+    assert target.embed_tokens.weight is weight
+    finish_reload(draft, None, weight.device)
+
+    # A draft on the Transformers backend shares the scale too
+    draft.embed_tokens = replace(ScaledWordEmbedding(VOCAB_SIZE, HIDDEN_SIZE))
+    maybe_share_target_embed(draft, draft, target)
+    assert_scaled(vpe, draft.embed_tokens)
+
+
 class FakeVocabModel(nn.Module):
     """The embedding tables a model can hold, only one of which is a vocab table.
 
