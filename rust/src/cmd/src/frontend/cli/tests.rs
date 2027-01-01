@@ -429,6 +429,13 @@ fn serve_args_forward_python_flags_with_separator() {
                     logging: LoggingArgs {
                         log_level: None,
                         logging_config: None,
+                        base: LogConfig {
+                            level: Info,
+                            formatter: Text,
+                            stream: Stdout,
+                            color: Auto,
+                            prefix: "",
+                        },
                     },
                     runtime: SharedRuntimeArgs {
                         server: ServerArgs {
@@ -924,7 +931,7 @@ fn serve_args_forward_log_level_to_managed_engine() {
         "debug",
     ])
     .unwrap();
-    assert_eq!(cli.command.log_level(), LogLevel::Debug);
+    assert_eq!(cli.command.log_config().level, LogLevel::Debug);
 
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
@@ -963,7 +970,7 @@ fn serve_accepts_log_level_names_in_any_case() {
             ["vllm-rs", "serve", "Qwen/Qwen3-0.6B"].into_iter().chain(case.iter().copied()),
         )
         .unwrap();
-        assert_eq!(cli.command.log_level(), expected, "{case:?}");
+        assert_eq!(cli.command.log_config().level, expected, "{case:?}");
     }
 
     for case in [
@@ -1005,6 +1012,18 @@ fn serve_resolves_log_level_like_python() {
             &["--log-level", "ERROR", "--logging-config.log_level=DEBUG"],
             LogLevel::Error,
         ),
+        // `--logging-level` stands for `VLLM_LOGGING_LEVEL`, the default that
+        // either of the others overrides.
+        (&["--logging-level", "ERROR"], LogLevel::Error),
+        (
+            &[
+                "--logging-level",
+                "ERROR",
+                "--logging-config.log_level",
+                "DEBUG",
+            ],
+            LogLevel::Debug,
+        ),
         // The text formatter is what Rust implements, and the Python-only
         // fields do not affect the level.
         (
@@ -1023,7 +1042,7 @@ fn serve_resolves_log_level_like_python() {
             ["vllm-rs", "serve", "Qwen/Qwen3-0.6B"].into_iter().chain(case.iter().copied()),
         )
         .unwrap();
-        assert_eq!(cli.command.log_level(), expected, "{case:?}");
+        assert_eq!(cli.command.log_config().level, expected, "{case:?}");
 
         let Command::Serve(args) = cli.command else {
             panic!("expected serve args");
@@ -1082,7 +1101,7 @@ fn serve_logging_config_formatter() {
         "json",
     ])
     .unwrap();
-    assert_eq!(cli.command.log_formatter(), LogFormatter::Json);
+    assert_eq!(cli.command.log_config().formatter, LogFormatter::Json);
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
@@ -1136,8 +1155,8 @@ fn frontend_takes_logging_config_flag() {
     };
 
     let cli = parse(r#"{"log_level":"DEBUG","formatter":"text"}"#).unwrap();
-    assert_eq!(cli.command.log_level(), LogLevel::Debug);
-    assert_eq!(cli.command.log_formatter(), LogFormatter::Text);
+    assert_eq!(cli.command.log_config().level, LogLevel::Debug);
+    assert_eq!(cli.command.log_config().formatter, LogFormatter::Text);
 
     // Python-only fields are accepted, not rejected.
     parse(
@@ -1146,7 +1165,7 @@ fn frontend_takes_logging_config_flag() {
     .unwrap();
 
     let cli = parse(r#"{"log_level":"DEBUG","formatter":"json"}"#).unwrap();
-    assert_eq!(cli.command.log_formatter(), LogFormatter::Json);
+    assert_eq!(cli.command.log_config().formatter, LogFormatter::Json);
 
     let error = parse(r#"{"log_level":"DEBUG","formatter":"xml"}"#).unwrap_err();
     expect![[r#"
@@ -2871,6 +2890,13 @@ fn frontend_args_accept_json() {
                     logging: LoggingArgs {
                         log_level: None,
                         logging_config: None,
+                        base: LogConfig {
+                            level: Info,
+                            formatter: Text,
+                            stream: Stdout,
+                            color: Auto,
+                            prefix: "",
+                        },
                     },
                 },
             ),
@@ -4572,6 +4598,13 @@ fn serve_args_accept_handshake_aliases() {
                     logging: LoggingArgs {
                         log_level: None,
                         logging_config: None,
+                        base: LogConfig {
+                            level: Info,
+                            formatter: Text,
+                            stream: Stdout,
+                            color: Auto,
+                            prefix: "",
+                        },
                     },
                     runtime: SharedRuntimeArgs {
                         server: ServerArgs {

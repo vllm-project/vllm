@@ -7,6 +7,7 @@ use std::ffi::OsString;
 
 use clap::{Parser, Subcommand};
 use vllm_managed_engine::cli::repartition_managed_engine_args;
+use vllm_tracing::LogConfig;
 
 use crate::bench::BenchCommand;
 use crate::frontend::FrontendCommand;
@@ -57,6 +58,11 @@ pub enum Command {
     #[command(flatten)]
     Frontend(FrontendCommand),
     /// Run vLLM benchmarks.
-    #[command(subcommand)]
-    Bench(BenchCommand),
+    Bench {
+        /// Logging of this process.
+        #[command(flatten)]
+        logging: LogConfig,
+        #[command(subcommand)]
+        command: BenchCommand,
+    },
 }

@@ -220,7 +220,9 @@ def rust_dry_run(args: argparse.Namespace, facts: ModelFacts) -> str | None:
     if result.returncode != 0:
         error = f"exit status {result.returncode}"
         if stderr := result.stderr.strip().splitlines():
-            error += f": {stderr[-1]}"
+            # A usage error ends with a hint; its `error: ` line has the reason.
+            usage_error = (line for line in stderr if line.startswith("error: "))
+            error += f": {next(usage_error, stderr[-1])}"
         raise DryRunError(error)
     try:
         verdict = json.loads(result.stdout)

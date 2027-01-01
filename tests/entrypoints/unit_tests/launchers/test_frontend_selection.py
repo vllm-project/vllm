@@ -446,6 +446,10 @@ def test_rust_dry_run_reads_the_verdict(fake_rust):
     ("body", "error"),
     [
         ("echo 'thread main panicked' >&2; exit 101", "exit status 101: thread main"),
+        (
+            "printf 'error: bad value\\n\\nSee --help.\\n' >&2; exit 2",
+            "^exit status 2: error: bad value$",
+        ),
         ("exit 3", "^exit status 3$"),
         ("echo 'not json'", "unreadable verdict"),
         ("echo '{}'", "unreadable verdict"),

@@ -10,6 +10,7 @@ use std::io::IsTerminal as _;
 use std::str::FromStr;
 use std::{env, fmt, process};
 
+use clap::Args;
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use time::UtcOffset;
@@ -56,15 +57,6 @@ pub enum LogLevel {
 }
 
 impl LogLevel {
-    /// The level from `VLLM_LOGGING_LEVEL`, `INFO` when it is unset or invalid.
-    pub fn from_env() -> Self {
-        Self::from_env_value(env::var("VLLM_LOGGING_LEVEL").ok().as_deref())
-    }
-
-    fn from_env_value(value: Option<&str>) -> Self {
-        value.and_then(|value| value.parse().ok()).unwrap_or(Self::Info)
-    }
-
     /// The Python level name, which Python's `--log-level` choices accept.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -135,15 +127,19 @@ pub enum LogStream {
     Stderr,
 }
 
-impl LogStream {
-    /// The stream from `VLLM_LOGGING_STREAM`, stdout unless it names stderr.
-    pub fn from_env() -> Self {
-        match env::var("VLLM_LOGGING_STREAM").as_deref() {
-            Ok("ext://sys.stderr") => Self::Stderr,
-            _ => Self::Stdout,
+impl FromStr for LogStream {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "ext://sys.stdout" => Ok(Self::Stdout),
+            "ext://sys.stderr" => Ok(Self::Stderr),
+            _ => Err("expected `ext://sys.stdout` or `ext://sys.stderr`".to_string()),
         }
     }
+}
 
+impl LogStream {
     fn is_terminal(self) -> bool {
         match self {
             Self::Stdout => std::io::stdout().is_terminal(),
@@ -159,66 +155,137 @@ impl LogStream {
     }
 }
 
-/// Install the process-wide vLLM-style tracing subscriber at `log_level`.
-pub fn init_tracing(
-    process_label: &str,
-    log_level: LogLevel,
-    formatter: LogFormatter,
-    stream: LogStream,
-) {
+/// Python's `VLLM_LOGGING_COLOR`: whether text logs are colored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogColor {
+    /// Colored on a terminal, or under `FORCE_COLOR`.
+    Auto,
+    Never,
+    /// Colored unless `NO_COLOR` is set.
+    Always,
+}
+
+impl FromStr for LogColor {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "0" => Ok(Self::Never),
+            "1" => Ok(Self::Always),
+            _ => Err("expected `auto`, `0` or `1`".to_string()),
+        }
+    }
+}
+
+/// How a process logs. As command-line arguments, the defaults that the
+/// environment sets, through the variables Python reads.
+#[derive(Clone, Debug, PartialEq, Eq, Args)]
+pub struct LogConfig {
+    /// Log level, one of Python's level names.
+    #[arg(
+        id = "logging_level",
+        long = "logging-level",
+        hide = true,
+        env = "VLLM_LOGGING_LEVEL",
+        default_value = "INFO"
+    )]
+    pub level: LogLevel,
+    #[arg(skip)]
+    pub formatter: LogFormatter,
+    /// Where logs are written, `ext://sys.stdout` or `ext://sys.stderr`.
+    #[arg(
+        id = "logging_stream",
+        long = "logging-stream",
+        hide = true,
+        env = "VLLM_LOGGING_STREAM",
+        default_value = "ext://sys.stdout"
+    )]
+    pub stream: LogStream,
+    /// Whether text logs are colored: `auto` for only on a terminal, `0` for
+    /// never, `1` for always. `NO_COLOR` and `FORCE_COLOR` apply as in Python.
+    #[arg(
+        id = "logging_color",
+        long = "logging-color",
+        hide = true,
+        env = "VLLM_LOGGING_COLOR",
+        default_value = "auto"
+    )]
+    pub color: LogColor,
+    /// Text put before every text log line.
+    #[arg(
+        id = "logging_prefix",
+        long = "logging-prefix",
+        hide = true,
+        env = "VLLM_LOGGING_PREFIX",
+        default_value = ""
+    )]
+    pub prefix: String,
+}
+
+/// Install the process-wide vLLM-style tracing subscriber.
+pub fn init_tracing(process_label: &str, config: LogConfig) {
     let _ = tracing_subscriber::registry()
-        .with(vllm_fmt_layer(process_label, log_level, formatter, stream))
+        .with(vllm_fmt_layer(process_label, config))
         .try_init();
 }
 
-/// Install the vLLM-style tracing subscriber at `log_level` on the current
-/// thread until the guard drops, for events emitted before the process-wide
-/// level and formatter are known.
-pub fn set_default_tracing(process_label: &str, log_level: LogLevel) -> DefaultGuard {
+/// Install a vLLM-style tracing subscriber on the current thread until the
+/// guard drops, so that events emitted while the command line is parsed are
+/// not lost. The user's logging settings are not known yet, so its own are
+/// fixed: `INFO` text lines on stderr, where usage errors go too.
+pub fn set_default_tracing(process_label: &str) -> DefaultGuard {
+    let config = LogConfig {
+        level: LogLevel::Info,
+        formatter: LogFormatter::Text,
+        stream: LogStream::Stderr,
+        color: LogColor::Auto,
+        prefix: String::new(),
+    };
     tracing_subscriber::registry()
-        .with(vllm_fmt_layer(
-            process_label,
-            log_level,
-            LogFormatter::Text,
-            LogStream::from_env(),
-        ))
+        .with(vllm_fmt_layer(process_label, config))
         .set_default()
 }
 
 /// Install the process-wide vLLM-style tracing subscriber, with an
 /// additional layer (e.g. the multimodal preprocessing timing collector).
-pub fn init_tracing_with<L>(process_label: &str, log_level: LogLevel, layer: L)
+pub fn init_tracing_with<L>(process_label: &str, config: LogConfig, layer: L)
 where
     L: Layer<Registry> + Send + Sync + 'static,
 {
     let _ = tracing_subscriber::registry()
         .with(layer)
-        .with(vllm_fmt_layer(
-            process_label,
-            log_level,
-            LogFormatter::Text,
-            LogStream::from_env(),
-        ))
+        .with(vllm_fmt_layer(process_label, config))
         .try_init();
 }
 
-/// The vLLM-style fmt layer filtered by `log_level` / `RUST_LOG`.
+/// The vLLM-style fmt layer filtered by `config.level` / `RUST_LOG`.
 fn vllm_fmt_layer<S>(
     process_label: &str,
-    log_level: LogLevel,
-    formatter: LogFormatter,
-    stream: LogStream,
+    config: LogConfig,
 ) -> Box<dyn Layer<S> + Send + Sync + 'static>
 where
     S: Subscriber + for<'lookup> LookupSpan<'lookup>,
 {
-    let filter = build_targets_filter(log_level, env::var("RUST_LOG").ok().as_deref());
+    let LogConfig {
+        level,
+        formatter,
+        stream,
+        color,
+        prefix,
+    } = config;
+    let filter = build_targets_filter(level, env::var("RUST_LOG").ok().as_deref());
     let layer = tracing_subscriber::fmt::layer().with_writer(stream.make_writer());
 
     match formatter {
         LogFormatter::Text => layer
-            .with_ansi(use_color(|name| env::var(name).ok(), stream.is_terminal()))
-            .event_format(VllmEventFormatter::new(process_label))
+            .with_ansi(use_color(
+                color,
+                env_flag("NO_COLOR"),
+                env_flag("FORCE_COLOR"),
+                stream.is_terminal(),
+            ))
+            .event_format(VllmEventFormatter::new(process_label, prefix))
             .with_filter(filter)
             .boxed(),
         LogFormatter::Json => layer
@@ -230,23 +297,28 @@ where
     }
 }
 
+/// Whether the environment variable `name` is set to anything but `0`, as
+/// Python reads `NO_COLOR` and `FORCE_COLOR`.
+fn env_flag(name: &str) -> bool {
+    env::var_os(name).is_some_and(|value| value != "0")
+}
+
 /// Whether text logs are colored, by Python's `_use_color` rules for the
 /// stream they are written to.
-fn use_color(var: impl Fn(&str) -> Option<String>, is_terminal: bool) -> bool {
-    let is_set = |name| var(name).is_some_and(|value| value != "0");
-    let logging_color = var("VLLM_LOGGING_COLOR");
-    if is_set("NO_COLOR") || logging_color.as_deref() == Some("0") {
-        return false;
+fn use_color(color: LogColor, no_color: bool, force_color: bool, is_terminal: bool) -> bool {
+    match color {
+        _ if no_color => false,
+        LogColor::Never => false,
+        LogColor::Always => true,
+        LogColor::Auto => force_color || is_terminal,
     }
-    logging_color.as_deref() == Some("1") || is_set("FORCE_COLOR") || is_terminal
 }
 
 /// Build the CLI log filter by merging the vLLM-style default level with
 /// Rust-style target overrides.
 ///
 /// Precedence:
-/// - Start from `log_level` (by default `VLLM_LOGGING_LEVEL`) as the default level for all
-///   targets.
+/// - Start from `log_level` as the default level for all targets.
 /// - If `RUST_LOG` contains a global default level such as `warn`, it overrides `log_level`.
 /// - Any explicit target directives in `RUST_LOG`, such as `hyper=info`, override whichever default
 ///   level is active for those targets only.
@@ -311,9 +383,9 @@ struct VllmEventFormatter {
 }
 
 impl VllmEventFormatter {
-    fn new(process_label: &str) -> Self {
+    fn new(process_label: &str, logging_prefix: String) -> Self {
         Self {
-            logging_prefix: env::var("VLLM_LOGGING_PREFIX").unwrap_or_default(),
+            logging_prefix,
             prefix: format!("({process_label} pid={})", process::id()),
             timer: VllmLocalTimer::new(VLLM_TIME_FORMAT),
         }
@@ -498,35 +570,20 @@ mod tests {
 
     #[test]
     fn formatter_prefix_uses_process_label() {
-        let formatter = VllmEventFormatter::new("Bench");
+        let formatter = VllmEventFormatter::new("Bench", String::new());
 
         assert_eq!(formatter.prefix, format!("(Bench pid={})", process::id()));
     }
 
     #[test]
     fn use_color_follows_python_rules() {
-        let use_color_with = |vars: &[(&str, &str)], is_terminal| {
-            use_color(
-                |name| {
-                    vars.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string())
-                },
-                is_terminal,
-            )
-        };
-
-        assert!(use_color_with(&[], true));
-        assert!(!use_color_with(&[], false));
-        assert!(use_color_with(&[("NO_COLOR", "0")], true));
-        assert!(!use_color_with(
-            &[("VLLM_LOGGING_COLOR", "0"), ("FORCE_COLOR", "1")],
-            true
-        ));
-        assert!(use_color_with(&[("VLLM_LOGGING_COLOR", "1")], false));
-        assert!(use_color_with(&[("FORCE_COLOR", "1")], false));
-        assert!(!use_color_with(
-            &[("VLLM_LOGGING_COLOR", "1"), ("NO_COLOR", "1")],
-            true
-        ));
+        // (color, no_color, force_color, is_terminal)
+        assert!(use_color(LogColor::Auto, false, false, true));
+        assert!(!use_color(LogColor::Auto, false, false, false));
+        assert!(use_color(LogColor::Auto, false, true, false));
+        assert!(!use_color(LogColor::Never, false, true, true));
+        assert!(use_color(LogColor::Always, false, false, false));
+        assert!(!use_color(LogColor::Always, true, true, true));
     }
 
     #[test]
@@ -548,13 +605,6 @@ mod tests {
         let filter = build_targets_filter(LogLevel::Notset, None);
 
         assert_eq!(filter.to_string(), "warn");
-    }
-
-    #[test]
-    fn invalid_vllm_level_falls_back_to_info() {
-        assert_eq!(LogLevel::from_env_value(Some("bogus")), LogLevel::Info);
-        assert_eq!(LogLevel::from_env_value(None), LogLevel::Info);
-        assert_eq!(LogLevel::from_env_value(Some("warn")), LogLevel::Warning);
     }
 
     #[test]

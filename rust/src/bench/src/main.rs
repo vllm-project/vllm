@@ -7,7 +7,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use vllm_tracing::{LogFormatter, LogLevel, LogStream};
+use vllm_tracing::LogConfig;
 
 #[derive(Parser)]
 #[command(
@@ -18,6 +18,10 @@ use vllm_tracing::{LogFormatter, LogLevel, LogStream};
 struct Cli {
     #[command(flatten)]
     args: vllm_bench::BenchServeArgs,
+
+    /// Logging of this process.
+    #[command(flatten)]
+    logging: LogConfig,
 
     /// Optional subcommand; absent by default for the online serving benchmark.
     #[command(subcommand)]
@@ -42,16 +46,11 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Some(Command::MmProcessor(args)) => {
             let (timing_layer, timing_stats) = vllm_chat::mm_timing_layer();
-            vllm_tracing::init_tracing_with("Bench", LogLevel::from_env(), timing_layer);
+            vllm_tracing::init_tracing_with("Bench", cli.logging, timing_layer);
             runtime.block_on(vllm_bench::run_mm_processor(args, timing_stats))
         }
         None => {
-            vllm_tracing::init_tracing(
-                "Bench",
-                LogLevel::from_env(),
-                LogFormatter::Text,
-                LogStream::from_env(),
-            );
+            vllm_tracing::init_tracing("Bench", cli.logging);
             runtime.block_on(vllm_bench::run(cli.args))
         }
     }

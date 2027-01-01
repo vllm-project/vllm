@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 use clap::Subcommand;
-use vllm_tracing::{LogFormatter, LogLevel, LogStream};
+use vllm_tracing::LogConfig;
 
 use crate::process::execute;
 
@@ -19,15 +19,10 @@ pub enum BenchCommand {
 impl BenchCommand {
     /// Run the benchmark as this process's command: set up its logging and
     /// open-file limit, then run it on a new runtime.
-    pub fn run(self) -> Result<()> {
+    pub fn run(self, logging: LogConfig) -> Result<()> {
         match self {
             Self::Serve(args) => {
-                vllm_tracing::init_tracing(
-                    "Bench",
-                    LogLevel::from_env(),
-                    LogFormatter::Text,
-                    LogStream::from_env(),
-                );
+                vllm_tracing::init_tracing("Bench", logging);
                 vllm_bench::prepare_process();
                 execute(vllm_bench::run(args))
             }
@@ -53,7 +48,11 @@ mod tests {
         ])
         .unwrap();
 
-        let Command::Bench(BenchCommand::Serve(args)) = cli.command else {
+        let Command::Bench {
+            command: BenchCommand::Serve(args),
+            ..
+        } = cli.command
+        else {
             panic!("expected bench serve args");
         };
         assert_eq!(args.backend, vllm_bench::BackendKind::OpenaiChat);
