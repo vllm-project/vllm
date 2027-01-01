@@ -61,6 +61,12 @@ if os.getenv("VLLM_TEST_MODEL"):
             available=DEVICE_BACKENDS["rocm"].available,
             backends=["TRITON_MLA"],
         )
+    elif getattr(config, "model_type", "") == "granite_swa":
+        # FLEX_ATTENTION does not support attention sinks used by GraniteSWA.
+        DEVICE_BACKENDS["cuda"] = DeviceConfig(
+            available=DEVICE_BACKENDS["cuda"].available,
+            backends=["FLASH_ATTN", "TRITON_ATTN"],
+        )
 
 # GDN models: `backend` picks the full-attention kernel; GDN_ATTN is CUDA only.
 IS_GDN_MODEL = False

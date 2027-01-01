@@ -143,7 +143,7 @@ Batch invariance has been tested and verified on the following models:
 - **Gemma 2**: `google/gemma-2-2b-it`
 - **PLaMo3**: `pfnet/plamo-3-nict-2b-base`
 - **Granite MoE SWA**: `ibm-granite/granite-swash-3b-a600m` (MoE + sliding-window attention; FLASH_ATTN and TRITON_ATTN backends; FLEX_ATTENTION and decode-vs-prefill test excluded due to per-layer SWA KV window differences)
-- **Granite SWA**: `ibm-granite/granite-swash-2b` (sliding-window attention; FLASH_ATTN and TRITON_ATTN backends)
+- **Granite SWA**: `ibm-granite/granite-swash-2b` (sliding-window attention; TRITON_ATTN backend. FLASH_ATTN has a known batch-invariance limitation under ragged chunked prefill, tracked by a skipped test in `test_batch_invariance.py`)
 - **LFM2 (MoE)**: `LiquidAI/LFM2-8B-A1B`
 - **Embedding models**: `BAAI/bge-small-en-v1.5` (CLS pooling), `Qwen/Qwen3-Embedding-0.6B` (last-token pooling)
 
