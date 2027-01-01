@@ -388,3 +388,55 @@ def test_nullable_string_keeps_raw_text(raw: str, expected: Any, stream: bool) -
     else:
         calls = parser.extract_tool_calls(output, request).tool_calls
     assert [json.loads(c.function.arguments) for c in calls] == [{"note": expected}]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (
+            "<arg_key><arg_key>mode</arg_key></arg_key><arg_value>420</arg_value>",
+            {"mode": 420},
+        ),
+        (
+            "<arg_key>mode</arg_key>\n</arg_key>\n<arg_value> 420 </arg_value>",
+            {"mode": 420},
+        ),
+        (
+            "<arg_key>note</arg_key><arg_key>mode</arg_key><arg_value>420</arg_value>",
+            {"mode": 420},
+        ),
+        ("<arg_key>mode</arg_key>", {}),
+    ],
+    ids=[
+        "repeated_tags",
+        "repeated_closing_whitespace",
+        "key_without_value",
+        "last_key_without_value",
+    ],
+)
+def test_stray_arg_key_tags(args: str, expected: Any, stream: bool) -> None:
+    request = _build_chat_request(tool_choice="auto")
+    output = (
+        f"<tool_call>write_file\n{args}</tool_call><tool_call>write_file\n"
+        "<arg_key>content</arg_key><arg_value>hi</arg_value></tool_call>"
+    )
+    expected_args = [expected, {"content": "hi"}]
+    if stream:
+        for chunks, one_per_delta in ((list(output), True), ([output], False)):
+            calls = run_tool_extraction_streaming(
+                _make_parser(request),
+                chunks,
+                request,
+                assert_one_tool_per_delta=one_per_delta,
+            ).tool_calls
+            assert [json.loads(c.function.arguments) for c in calls] == expected_args
+    else:
+        calls = _make_parser(request).extract_tool_calls(output, request).tool_calls
+        assert [json.loads(c.function.arguments) for c in calls] == expected_args
+
+
+def test_func_arg_regex_no_backtracking() -> None:
+    parser = PoolsideV1ToolParser(_StubTokenizer())
+    unterminated = "<arg_key>a</arg_key>" * 6000
+    assert parser.func_arg_regex.findall(unterminated, timeout=0.5) == []

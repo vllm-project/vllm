@@ -78,8 +78,13 @@ class PoolsideV1ToolParser(ToolParser):
         self.func_detail_regex = re.compile(
             r"<tool_call>\s*([^\n<]+?)\s*\n?\s*(<arg_key>.*?)?</tool_call>", re.DOTALL
         )
+        # Key cannot cross `<arg_key>` or `</arg_key>`, so stray tags never
+        # leak into the argument name. Possessive quantifiers prevent
+        # backtracking on unterminated buffers.
         self.func_arg_regex = re.compile(
-            r"<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>", re.DOTALL
+            r"<arg_key>([^<]*+(?:<(?!/?arg_key>)[^<]*+)*+)(?:</arg_key>\s*+)++"
+            r"<arg_value>(.*?)</arg_value>",
+            re.DOTALL,
         )
 
         if not self.model_tokenizer:
@@ -349,6 +354,11 @@ class PoolsideV1ToolParser(ToolParser):
             # If we have a pending key, parse its value
             if self._pending_key is not None:
                 val_pos = self._buffer.find(self.arg_val_start)
+                # Another key or the end of the call first: this key has no value.
+                skipped = self._buffer if val_pos == -1 else self._buffer[:val_pos]
+                if self.arg_key_start in skipped or self.tool_call_end_token in skipped:
+                    self._pending_key = None
+                    continue
                 if val_pos == -1:
                     break
                 if val_pos > 0:
@@ -436,7 +446,7 @@ class PoolsideV1ToolParser(ToolParser):
                 break
             key = self._buffer[len(self.arg_key_start) : key_end]
             self._buffer = self._buffer[key_end + len(self.arg_key_end) :]
-            self._pending_key = key
+            self._pending_key = key.rsplit(self.arg_key_start, 1)[-1]
             continue
 
         tool_calls = list(pending_deltas.values())
