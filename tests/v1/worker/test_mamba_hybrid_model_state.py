@@ -35,7 +35,7 @@ from vllm.v1.attention.backends.recoverssm_metadata import (
 from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
-from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.input_batch import DraftBatch, InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states import mamba_hybrid
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
     MambaHybridModelState,
@@ -176,8 +176,6 @@ def test_prepare_attn_binds_mrv2_inputs_per_mamba2_group(
     batch.idx_mapping = torch.arange(num_active_reqs, dtype=torch.int32, device="cuda")
     batch.seq_lens_cpu_upper_bound = seq_lens.cpu()
     batch.seq_lens = seq_lens
-    batch.is_prefilling_np = np.zeros(num_active_reqs, dtype=bool)
-    batch.prefill_runs_as_decode_np = None
     batch.dcp_local_seq_lens = None
     batch.positions = torch.zeros(num_tokens, dtype=torch.int64, device="cuda")
     batch.prompt_lens = None
@@ -267,51 +265,6 @@ def test_mrv2_graph_inputs_keep_state_staging_for_replayssm() -> None:
     assert builder.decode_num_accepted_tokens.data_ptr() == accepted.data_ptr()
 
 
-def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> None:
-    state = object.__new__(MambaHybridModelState)
-    state.num_speculative_tokens = 0
-    state.model_config = SimpleNamespace(max_model_len=8192)
-    state.prefix_caching = False
-    state._use_replayssm_trackers = False
-    state.recoverssm = None
-
-    positions = torch.tensor([1536], dtype=torch.int64)
-    input_batch = SimpleNamespace(
-        num_reqs=1,
-        num_tokens=1,
-        num_reqs_after_padding=1,
-        num_tokens_after_padding=1,
-        query_start_loc_np=torch.tensor([0, 1], dtype=torch.int32).numpy(),
-        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
-        num_scheduled_tokens=torch.tensor([1], dtype=torch.int32),
-        max_query_len=None,
-        seq_lens_cpu_upper_bound=torch.tensor([1537], dtype=torch.int32),
-        seq_lens=torch.tensor([1537], dtype=torch.int32),
-        is_prefilling_np=torch.tensor([False]).numpy(),
-        prefill_runs_as_decode_np=None,
-        dcp_local_seq_lens=None,
-        positions=positions,
-        prompt_lens=torch.tensor([1024], dtype=torch.int32),
-        pcp=None,
-        mamba_prefill_checkpoints=None,
-    )
-    expected_metadata = {"layer": object()}
-    build_attn_metadata = Mock(return_value=expected_metadata)
-    monkeypatch.setattr(mamba_hybrid, "build_attn_metadata", build_attn_metadata)
-
-    metadata = state.prepare_attn(
-        input_batch=input_batch,
-        cudagraph_mode=CUDAGraphMode.NONE,
-        block_tables=(),
-        slot_mappings=torch.empty(0, dtype=torch.int64),
-        attn_groups=[],
-        kv_cache_config=Mock(),
-    )
-
-    assert metadata is expected_metadata
-    assert build_attn_metadata.call_args.kwargs["positions"] is positions
-
-
 def test_add_request_seeds_state_idx_in_mamba_blocks() -> None:
     """A drafter group can lower cache_config.block_size below the mamba
     block size; the seeded column must still be in mamba blocks."""
@@ -351,7 +304,6 @@ def test_padded_prompt_tail_builds_as_spec_decode(
     # computed), and a fresh prompt chunk of the same length.
     query_lens = [k + 1] * 3
     seq_lens = [50, 128 + k + 1, k + 1]
-    is_prefilling = [False, True, True]
     query_start_loc = np.array([0, 4, 8, 12], dtype=np.int32)
     input_batch = SimpleNamespace(
         num_reqs=3,
@@ -359,6 +311,7 @@ def test_padded_prompt_tail_builds_as_spec_decode(
         num_reqs_after_padding=3,
         num_tokens_after_padding=12,
         idx_mapping=torch.arange(3),
+        idx_mapping_np=np.arange(3),
         query_start_loc_np=query_start_loc,
         query_start_loc=torch.from_numpy(query_start_loc),
         num_scheduled_tokens=np.array(query_lens, dtype=np.int32),
@@ -366,8 +319,7 @@ def test_padded_prompt_tail_builds_as_spec_decode(
         max_query_len=None,
         seq_lens_cpu_upper_bound=torch.tensor(seq_lens, dtype=torch.int32),
         seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
-        is_prefilling_np=np.array(is_prefilling),
-        prefill_runs_as_decode_np=np.array([False, True, False]),
+        runs_as_prefill_np=np.array([False, False, True]),
         dcp_local_seq_lens=None,
         positions=torch.zeros(12, dtype=torch.int64),
         prompt_lens=None,
@@ -441,12 +393,12 @@ def _input_batch(
         num_scheduled_tokens=np.array(num_scheduled_tokens, dtype=np.int32),
         max_query_len=None,
         seq_lens_cpu_upper_bound=seq_lens,
-        is_prefilling_np=np.array(is_prefilling),
-        prefill_runs_as_decode_np=None,
+        runs_as_prefill_np=np.array(is_prefilling),
         num_draft_tokens_per_req=None
         if num_draft_tokens_per_req is None
         else np.array(num_draft_tokens_per_req, dtype=np.int32),
         idx_mapping=torch.arange(num_reqs),
+        idx_mapping_np=np.arange(num_reqs),
         query_start_loc=torch.from_numpy(query_start_loc),
         seq_lens=seq_lens,
         dcp_local_seq_lens=None,
@@ -485,19 +437,12 @@ def test_postprocess_writes_kv(
 
 
 @pytest.mark.parametrize(
-    "query_lens,seq_lens,prefilling,prompt_tail,for_capture,expected",
+    "query_lens,seq_lens,runs_as_prefill,for_capture,expected",
     [
-        ([4, 8], [68, 72], [False, False], None, False, [False, True]),
-        (
-            [4, 4, 4],
-            [68, 68, 4],
-            [False, True, True],
-            [False, True, False],
-            False,
-            [False, False, True],
-        ),
-        ([4, 4], [68, 68], [False, False], None, True, [False, False, False]),
-        ([8, 8], [72, 72], [True, True], None, False, None),
+        ([4, 8], [68, 72], [False, False], False, [False, True]),
+        ([4, 4, 4], [68, 68, 4], [False, False, True], False, [False, False, True]),
+        ([4, 4], [68, 68], [False, False], True, [False, False, False]),
+        ([8, 8], [72, 72], [True, True], False, None),
     ],
     ids=[
         "resumed-chunk",
@@ -507,7 +452,7 @@ def test_postprocess_writes_kv(
     ],
 )
 def test_replayssm_uses_built_mamba_decode_split(
-    query_lens, seq_lens, prefilling, prompt_tail, for_capture, expected
+    query_lens, seq_lens, runs_as_prefill, for_capture, expected
 ):
     """ReplaySSM uses Mamba's split, including resumed chunks and graph padding."""
     gdn_builder = _create_gdn_builder(num_speculative_tokens=3, full_cuda_graph=True)
@@ -580,10 +525,7 @@ def test_replayssm_uses_built_mamba_decode_split(
         seq_lens + [0] * (padded_reqs - num_reqs), dtype=torch.int32
     )
     batch.seq_lens = batch.seq_lens_cpu_upper_bound
-    batch.is_prefilling_np = np.array(prefilling)
-    batch.prefill_runs_as_decode_np = (
-        np.array(prompt_tail) if prompt_tail is not None else None
-    )
+    batch.runs_as_prefill_np = np.array(runs_as_prefill)
     attn_groups = [[group] for group in groups]
     if expected is None:
         # Profiling dummy runs omit Mamba groups before building metadata.
@@ -623,7 +565,7 @@ def _prepare_attn_metadata(
 ) -> SimpleNamespace:
     captured = {}
 
-    def fake_build_attn_metadata(**kwargs):
+    def fake_build_attn_metadata(*args, **kwargs):
         captured.update(kwargs)
         return Mock()
 
@@ -882,17 +824,21 @@ def test_build_attn_metadata_routes_mamba_prefill_checkpoints_per_group(
         if runner_kind == "gpu":
             return gpu_attn_utils.build_attn_metadata(
                 attn_groups=attn_groups,
-                num_reqs=2,
-                num_tokens=1000,
-                query_start_loc_gpu=qsl,
-                query_start_loc_cpu=qsl,
-                max_query_len=900,
-                seq_lens=seq_lens,
-                max_seq_len=900,
+                batch=DraftBatch(
+                    num_reqs=2,
+                    num_reqs_after_padding=2,
+                    num_tokens=1000,
+                    num_tokens_after_padding=1000,
+                    query_start_loc=qsl,
+                    query_start_loc_np=qsl.numpy(),
+                    seq_lens=seq_lens,
+                    seq_lens_cpu_upper_bound=seq_lens,
+                    positions=torch.zeros(1000, dtype=torch.int64),
+                ),
+                padded=False,
                 block_tables=block_tables,
                 slot_mappings=slot_mappings,
                 kv_cache_config=kv_cache_config,
-                seq_lens_cpu_upper_bound=seq_lens,
                 is_prefilling=is_prefilling,
                 model_specific_attn_metadata=MambaHybridAttnMetadata(
                     is_prefilling=is_prefilling,

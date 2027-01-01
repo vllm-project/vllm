@@ -1054,15 +1054,10 @@ class DiffusionGemmaModelState(ModelState):
         ubatch_idx: int = 0,
     ) -> dict[str, Any]:
         assert ubatch_idx == 0, "DBO is not supported"
-        if cudagraph_mode == CUDAGraphMode.FULL:
-            num_reqs = input_batch.num_reqs_after_padding
-            num_tokens = input_batch.num_tokens_after_padding
-        else:
-            num_reqs = input_batch.num_reqs
-            num_tokens = input_batch.num_tokens
-
-        query_start_loc_cpu = torch.from_numpy(input_batch.query_start_loc_np)
-        max_query_len = input_batch.num_scheduled_tokens.max().item()
+        padded = cudagraph_mode == CUDAGraphMode.FULL
+        num_reqs = (
+            input_batch.num_reqs_after_padding if padded else input_batch.num_reqs
+        )
 
         # Per-request causal mode: encoder (commit) = causal,
         # denoise = bidirectional. Pass GPU tensor so the attention
@@ -1080,17 +1075,13 @@ class DiffusionGemmaModelState(ModelState):
         causal: bool | torch.Tensor = self._causal_buf[:num_reqs]
 
         return build_attn_metadata(
-            attn_groups=attn_groups,
-            num_reqs=num_reqs,
-            num_tokens=num_tokens,
-            query_start_loc_gpu=input_batch.query_start_loc,
-            query_start_loc_cpu=query_start_loc_cpu,
-            max_query_len=max_query_len,
-            seq_lens=input_batch.seq_lens,
+            attn_groups,
+            input_batch,
+            block_tables,
+            slot_mappings,
+            kv_cache_config,
+            padded=padded,
             max_seq_len=self.max_model_len,
-            block_tables=block_tables,
-            slot_mappings=slot_mappings,
-            kv_cache_config=kv_cache_config,
             causal=causal,
         )
 

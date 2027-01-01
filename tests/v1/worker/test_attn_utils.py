@@ -78,6 +78,7 @@ from vllm.v1.worker.gpu.attn_utils import (
     get_query_lens_mismatch_unsupported_backend,
 )
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.input_batch import DraftBatch
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import (
     AttentionGroup,
@@ -455,21 +456,32 @@ def test_no_attn_metadata_layers_keep_their_layout_without_builders(monkeypatch)
     assert draft_group.kernel_block_size == 64
     assert not draft_group.metadata_builders
 
-    query_start_loc = torch.tensor([0, 4], dtype=torch.int32)
     attn_metadata = attn_utils.build_attn_metadata(
         attn_groups,
-        num_reqs=1,
-        num_tokens=4,
-        query_start_loc_gpu=query_start_loc,
-        query_start_loc_cpu=query_start_loc,
-        max_query_len=4,
-        seq_lens=torch.tensor([4], dtype=torch.int32),
-        max_seq_len=4,
+        _one_request_batch(num_tokens=4),
+        padded=False,
         block_tables=[torch.zeros(1, 4, dtype=torch.int32)],
         slot_mappings=torch.zeros(1, 4, dtype=torch.int64),
         kv_cache_config=kv_cache_config,
     )
     assert attn_metadata == {"target": "Target"}
+
+
+def _one_request_batch(num_tokens: int, pcp: Any = None) -> DraftBatch:
+    query_start_loc = torch.tensor([0, num_tokens], dtype=torch.int32)
+    seq_lens = torch.tensor([num_tokens], dtype=torch.int32)
+    return DraftBatch(
+        num_reqs=1,
+        num_reqs_after_padding=1,
+        num_tokens=num_tokens,
+        num_tokens_after_padding=num_tokens,
+        query_start_loc=query_start_loc,
+        query_start_loc_np=query_start_loc.numpy(),
+        seq_lens=seq_lens,
+        seq_lens_cpu_upper_bound=seq_lens,
+        positions=torch.arange(num_tokens),
+        pcp=pcp,
+    )
 
 
 @pytest.mark.parametrize("pcp_partitioned", [False, True])
@@ -485,9 +497,10 @@ def test_build_attn_metadata_carries_pcp_layout(pcp_partitioned):
     group: Any = SimpleNamespace(
         metadata_builders=[object()],
         layer_names=["attn"],
+        pcp_size=2 if pcp_partitioned else 1,
         kv_cache_spec=None,
         get_metadata_builder=lambda _idx: SimpleNamespace(
-            supports_update_block_table=False
+            supports_update_block_table=False,
         ),
         build_metadata=build_metadata,
     )
@@ -499,21 +512,15 @@ def test_build_attn_metadata_carries_pcp_layout(pcp_partitioned):
         kv_cache_tensors=[],
         kv_cache_groups=[new_kv_cache_group(["attn"], spec)],
     )
-    query_start_loc = torch.tensor([0, 4], dtype=torch.int32)
+    pcp: Any = SimpleNamespace() if pcp_partitioned else None
 
     attn_metadata = attn_utils.build_attn_metadata(
         [[group]],
-        num_reqs=1,
-        num_tokens=4,
-        query_start_loc_gpu=query_start_loc,
-        query_start_loc_cpu=query_start_loc,
-        max_query_len=4,
-        seq_lens=torch.tensor([4], dtype=torch.int32),
-        max_seq_len=4,
+        _one_request_batch(num_tokens=4, pcp=pcp),
+        padded=False,
         block_tables=[torch.zeros(1, 4, dtype=torch.int32)],
         slot_mappings=torch.zeros(1, 8, dtype=torch.int64),
         kv_cache_config=kv_cache_config,
-        pcp_partitioned=pcp_partitioned,
     )
 
     assert attn_metadata == {"attn": "metadata"}
@@ -1697,7 +1704,7 @@ def test_drafter_uses_the_kernel_block_size_the_cache_was_allocated_with(
     )
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
-        parallel_config=SimpleNamespace(use_ubatching=False),
+        parallel_config=ParallelConfig(),
     )
     spec = new_kv_cache_spec(block_size=512)
     kv_cache_config = KVCacheConfig(

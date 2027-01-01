@@ -1246,6 +1246,7 @@ def test_metadata_graph_replay_matches_eager_build(monkeypatch, readers):
         metadata_graphs,
     )
     from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+    from vllm.v1.worker.gpu.input_batch import DraftBatch
     from vllm.v1.worker.utils import AttentionGroup
 
     num_reqs, query_len, groups = 3, 4, 5
@@ -1298,17 +1299,22 @@ def test_metadata_graph_replay_matches_eager_build(monkeypatch, readers):
             query_start_gpu = persistent_query_start
         return build_attn_metadata(
             attn_groups=groups_,
-            num_reqs=num_reqs,
-            num_tokens=tokens,
-            query_start_loc_gpu=query_start_gpu,
-            query_start_loc_cpu=query_start_cpu,
-            max_query_len=query_len,
-            seq_lens=seq_lens,
-            max_seq_len=1024,
+            batch=DraftBatch(
+                num_reqs=num_reqs,
+                num_reqs_after_padding=num_reqs,
+                num_tokens=tokens,
+                num_tokens_after_padding=tokens,
+                query_start_loc=query_start_gpu,
+                query_start_loc_np=query_start_cpu.numpy(),
+                seq_lens=seq_lens,
+                seq_lens_cpu_upper_bound=torch.full((num_reqs,), 1024),
+                positions=positions,
+                max_query_len=query_len,
+            ),
+            padded=True,
             block_tables=block_tables,
             slot_mappings=slot_mappings,
             kv_cache_config=SimpleNamespace(kv_cache_groups=[None] * groups),
-            positions=positions,
         )
 
     def tensors(metadata):

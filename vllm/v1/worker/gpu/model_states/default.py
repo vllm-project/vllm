@@ -253,62 +253,28 @@ class DefaultModelState(ModelState):
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
-        if cudagraph_mode == CUDAGraphMode.FULL:
-            # Use padded sizes - padding is handled by model_runner.prepare_attn.
-            num_reqs = input_batch.num_reqs_after_padding
-            num_tokens = input_batch.num_tokens_after_padding
-        else:
-            # For piecewise cudagraphs and eager, use unpadded sizes.
-            num_reqs = input_batch.num_reqs
-            num_tokens = input_batch.num_tokens
-        query_start_loc_cpu = torch.from_numpy(
-            input_batch.query_start_loc_np[: num_reqs + 1]
-        )
-        query_start_loc_gpu = input_batch.query_start_loc[: num_reqs + 1]
-        max_query_len = input_batch.max_query_len
-        if max_query_len is None:
-            max_query_len = input_batch.num_scheduled_tokens.max().item()
-        seq_lens_cpu_upper_bound = input_batch.seq_lens_cpu_upper_bound
-        if for_capture:
-            # Capture with worst-case max_seq_len so the graph is valid at any replay.
-            max_seq_len = self.max_model_len
-        else:
-            max_seq_len = seq_lens_cpu_upper_bound[:num_reqs].max().item()
         req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None
         if self.mm_prefix_ranges is not None:
             req_doc_ranges = {
                 i: self.mm_prefix_ranges.get(req_id, [])
                 for i, req_id in enumerate(input_batch.req_ids)
             }
-        dcp_local_seq_lens_cpu_upper_bound = None
-        if input_batch.pcp is not None:
-            dcp_local_seq_lens_cpu_upper_bound = (
-                input_batch.pcp.dcp_local_seq_lens_cpu_upper_bound
-            )
-        attn_metadata = build_attn_metadata(
-            attn_groups=attn_groups,
-            num_reqs=num_reqs,
-            num_tokens=num_tokens,
-            query_start_loc_gpu=query_start_loc_gpu,
-            query_start_loc_cpu=query_start_loc_cpu,
-            max_query_len=max_query_len,
-            seq_lens=input_batch.seq_lens,
-            max_seq_len=max_seq_len,
-            block_tables=block_tables,
-            slot_mappings=slot_mappings,
-            kv_cache_config=kv_cache_config,
-            seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-            dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
-            dcp_local_seq_lens_cpu_upper_bound=dcp_local_seq_lens_cpu_upper_bound,
-            positions=input_batch.positions,
+        return build_attn_metadata(
+            attn_groups,
+            input_batch,
+            block_tables,
+            slot_mappings,
+            kv_cache_config,
+            # Padding is handled by model_runner.prepare_attn.
+            padded=cudagraph_mode == CUDAGraphMode.FULL,
+            # Capture with worst-case max_seq_len so the graph is valid at any replay.
+            max_seq_len=self.max_model_len if for_capture else None,
             is_prefilling=torch.from_numpy(input_batch.is_prefilling_np),
             mm_req_doc_ranges=req_doc_ranges,
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,
             req_idx=input_batch.idx_mapping_np,
-            pcp_partitioned=input_batch.pcp is not None,
             ubatch_idx=ubatch_idx,
             fast_prefill=input_batch.fast_prefill,
             model_specific_attn_metadata=model_specific_attn_metadata,
         )
-        return attn_metadata

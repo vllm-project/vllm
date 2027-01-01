@@ -9,6 +9,7 @@ from pydantic import Field
 from vllm import envs
 from vllm.config import utils as config_utils
 from vllm.config.diffusion import DiffusionConfig, DiffusionModelOptions
+from vllm.config.parallel import ParallelGroup
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
@@ -458,7 +459,30 @@ class GlmLoopForCausalLMConfig(VerifyAndUpdateConfig):
 class Glm5NextModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.config import CUDAGraphMode
+        from vllm.config.vllm import OptimizationLevel
         from vllm.platforms import current_platform
+
+        pc = vllm_config.parallel_config
+        if pc.prefill_context_parallel_size > 1:
+            spec = vllm_config.speculative_config
+            if spec is not None and spec.enable_adaptive_verification:
+                raise NotImplementedError(
+                    "GLM-5.3-Flash PCP does not support adaptive verification."
+                )
+            compilation = vllm_config.compilation_config
+            mode = compilation.cudagraph_mode
+            # TODO(qcs): Support FULL graphs with local queries and global KDA state.
+            if config_utils.is_runtime_default(mode):
+                if vllm_config.optimization_level > OptimizationLevel.O0:
+                    compilation.cudagraph_mode = CUDAGraphMode.PIECEWISE
+            elif mode.has_full_cudagraphs():
+                logger.warning_once(
+                    "GLM-5.3-Flash with PCP does not support %s CUDA graphs. "
+                    "Falling back to PIECEWISE.",
+                    mode.name,
+                )
+                compilation.cudagraph_mode = CUDAGraphMode.PIECEWISE
 
         cache_config = vllm_config.cache_config
         if (
@@ -1640,6 +1664,15 @@ class MambaModelConfig(VerifyAndUpdateConfig):
         """
         model_config = vllm_config.model_config
         cache_config = vllm_config.cache_config
+
+        parallel = vllm_config.parallel_config
+        if (
+            parallel.prefill_context_parallel_size > 1
+            and ParallelGroup.MAMBA not in parallel.tensor_parallel_group_sizes
+            and ParallelGroup.MAMBA not in parallel.prefill_context_parallel_group_sizes
+        ):
+            parallel.set_mamba_group_sizes()
+            parallel._mamba_group_auto = True
 
         if cache_config.prefix_cache_retention_interval not in (0, None):
             raise ValueError(

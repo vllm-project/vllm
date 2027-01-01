@@ -1,0 +1,27 @@
+model_name: "zai-org/GLM-5.3-Flash"
+accuracy_threshold: 0.972
+tolerance: 0.01
+# Three draft tokens at 80% acceptance plus the bonus token.
+min_acceptance_length: 3.4
+num_questions: 1319
+num_fewshot: 5
+use_chat_completions: true
+temperature: 0.0
+seed: 0
+max_tokens: 1024
+max_concurrency: 64
+request_timeout_seconds: 1800
+startup_max_wait_seconds: 2400
+server_args: >-
+  --language-model-only
+  --default-chat-template-kwargs '{"enable_thinking":false}'
+  --max-model-len 4096
+  --max-num-batched-tokens 8192
+  --max-num-seqs 64
+  --block-size 256
+  --enable-prefix-caching
+  --tensor-parallel-size 2
+  --prefill-context-parallel-size 2
+  --enable-expert-parallel
+  --compilation-config '{"cudagraph_mode":"PIECEWISE"}'
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3}'

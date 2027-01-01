@@ -894,7 +894,10 @@ class DeepseekV41ModelState(DefaultModelState):
             positions=self._kept_positions[:num_padded],
             is_padding=is_padding,
             fast_prefill=None,
-            pcp=input_batch.pcp or (PCPBatchMetadata() if self.pcp_size > 1 else None),
+            pcp=input_batch.pcp
+            or (
+                PCPBatchMetadata.from_batch(input_batch) if self.pcp_size > 1 else None
+            ),
         )
         return kept_batch, kept_slot_mappings
 

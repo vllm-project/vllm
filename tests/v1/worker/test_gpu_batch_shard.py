@@ -96,6 +96,7 @@ def _make_batch(
         prefill_len_np=np.zeros(num_reqs, dtype=np.int32),
         num_computed_prefill_tokens_np=np.zeros(num_reqs, dtype=np.int32),
         is_prefilling_np=np.zeros(num_reqs, dtype=np.bool_),
+        runs_as_prefill_np=np.zeros(num_reqs, dtype=np.bool_),
         has_prefill=False,
         decode_graph_eligible=True,
         input_ids=torch.zeros(num_tokens, dtype=torch.int32, device=DEVICE),

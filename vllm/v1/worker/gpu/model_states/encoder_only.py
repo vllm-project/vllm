@@ -220,34 +220,13 @@ class EncoderOnlyModelState(DefaultModelState):
     def _build_encoder_attn_metadata(
         self, input_batch: InputBatch, cudagraph_mode: CUDAGraphMode, for_capture: bool
     ) -> dict[str, Any]:
-        if cudagraph_mode == CUDAGraphMode.FULL:
-            num_reqs = input_batch.num_reqs_after_padding
-            num_tokens = input_batch.num_tokens_after_padding
-        else:
-            num_reqs = input_batch.num_reqs
-            num_tokens = input_batch.num_tokens
-        # Use the promised max_query_len so FULL graphs don't bake in the dummy's.
-        max_query_len = input_batch.max_query_len or int(
-            input_batch.num_scheduled_tokens.max()
-        )
-        if for_capture:
-            max_seq_len = self.max_model_len
-        else:
-            max_seq_len = int(input_batch.seq_lens_cpu_upper_bound[:num_reqs].max())
-
-        # The encoder builder forces ``causal=False`` regardless of this value.
-        common_attn_metadata = CommonAttentionMetadata(
-            query_start_loc=input_batch.query_start_loc,
-            query_start_loc_cpu=torch.from_numpy(input_batch.query_start_loc_np),
-            seq_lens=input_batch.seq_lens[:num_reqs],
-            num_reqs=num_reqs,
-            num_actual_tokens=num_tokens,
-            max_query_len=max_query_len,
-            max_seq_len=max_seq_len,
-            block_table_tensor=self._dummy_block_table[:num_reqs],
-            slot_mapping=self._dummy_slot_mapping[:num_tokens],
-            seq_lens_cpu_upper_bound=input_batch.seq_lens_cpu_upper_bound[:num_reqs],
-            positions=input_batch.positions,
+        # The encoder builder forces ``causal=False`` regardless of the default.
+        common_attn_metadata = CommonAttentionMetadata.from_batch(
+            input_batch,
+            self._dummy_block_table[: input_batch.num_reqs_after_padding],
+            self._dummy_slot_mapping[: input_batch.num_tokens_after_padding],
+            padded=cudagraph_mode == CUDAGraphMode.FULL,
+            max_seq_len=self.max_model_len if for_capture else None,
         )
 
         attn_metadata: dict[str, Any] = {}

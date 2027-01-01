@@ -27,6 +27,7 @@ if TYPE_CHECKING:
         KVCacheSpec,
         KVQuantMode,
     )
+    from vllm.v1.worker.gpu.pcp_manager import PCPBatchMetadata
 
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout, get_kv_quant_mode
 
@@ -415,6 +416,30 @@ class AttentionMetadata:
 T = TypeVar("T", bound=AttentionMetadata)
 
 
+class AttentionBatch(Protocol):
+    """A forward's batch, as `CommonAttentionMetadata.from_batch` reads it.
+
+    Implemented by the model runner's `InputBatch` and by speculators' per-step
+    `DraftBatch`. Per-request tensors may be longer than the batch.
+    """
+
+    num_reqs: int
+    num_reqs_after_padding: int
+    num_tokens: int
+    num_tokens_after_padding: int
+    query_start_loc: torch.Tensor
+    query_start_loc_np: np.ndarray
+    # Promised bound on query lengths; None to measure the batch.
+    max_query_len: int | None
+    seq_lens: torch.Tensor
+    seq_lens_cpu_upper_bound: torch.Tensor
+    dcp_local_seq_lens: torch.Tensor | None
+    positions: torch.Tensor
+
+    @property
+    def dcp_local_seq_lens_cpu_upper_bound(self) -> torch.Tensor | None: ...
+
+
 @dataclass(slots=True)
 class CommonAttentionMetadata:
     """Per-batch attention metadata, shared across layers and backends.
@@ -442,6 +467,8 @@ class CommonAttentionMetadata:
 
     block_table_tensor: torch.Tensor
     slot_mapping: torch.Tensor
+    kv_cache_group_id: int = 0
+    """The KV cache group of the block table and slot mapping."""
 
     causal: bool | torch.Tensor = True
 
@@ -452,6 +479,9 @@ class CommonAttentionMetadata:
     rank-local forwards, including draft decodes on PCP workers. This
     describes the runtime forward layout only; the physical PCP topology lives
     in ParallelConfig."""
+
+    pcp: "PCPBatchMetadata | None" = None
+    """How PCP split the batch, if it did."""
 
     # Needed by FastPrefillAttentionBuilder
     logits_indices_padded: torch.Tensor | None = None
@@ -512,6 +542,87 @@ class CommonAttentionMetadata:
 
     _num_computed_tokens_cache: torch.Tensor | None = None
     _token_to_req_indices_cache: torch.Tensor | None = None
+
+    @classmethod
+    def from_batch(
+        cls,
+        batch: AttentionBatch,
+        block_table_tensor: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        *,
+        padded: bool,
+        max_seq_len: int | None = None,
+        **kwargs: Any,
+    ) -> "CommonAttentionMetadata":
+        """Bind `batch` to one KV cache group.
+
+        Args:
+            batch: The forward's batch.
+            block_table_tensor: The group's block table.
+            slot_mapping: The group's slot mapping.
+            padded: Cover the batch's padded requests and tokens, as a FULL
+                CUDA graph replays them.
+            max_seq_len: Overrides the batch's bound, e.g. to capture a graph
+                that must stay valid at any replay.
+            **kwargs: Optional fields, passed through unchanged.
+
+        """
+        num_reqs = batch.num_reqs_after_padding if padded else batch.num_reqs
+        num_tokens = batch.num_tokens_after_padding if padded else batch.num_tokens
+        query_start_loc_np = batch.query_start_loc_np[: num_reqs + 1]
+        seq_lens_cpu_upper_bound = batch.seq_lens_cpu_upper_bound[:num_reqs]
+        max_query_len = batch.max_query_len
+        if max_query_len is None:
+            max_query_len = int(np.diff(query_start_loc_np).max())
+        if max_seq_len is None:
+            max_seq_len = int(seq_lens_cpu_upper_bound.max())
+        dcp_local_seq_lens = batch.dcp_local_seq_lens
+        if dcp_local_seq_lens is not None:
+            dcp_local_seq_lens = dcp_local_seq_lens[:num_reqs]
+        dcp_local_upper_bound = batch.dcp_local_seq_lens_cpu_upper_bound
+        if dcp_local_upper_bound is not None:
+            dcp_local_upper_bound = dcp_local_upper_bound[:num_reqs]
+        return cls(
+            query_start_loc=batch.query_start_loc[: num_reqs + 1],
+            query_start_loc_cpu=torch.from_numpy(query_start_loc_np),
+            seq_lens=batch.seq_lens[:num_reqs],
+            seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+            num_reqs=num_reqs,
+            num_actual_tokens=num_tokens,
+            max_query_len=max_query_len,
+            max_seq_len=max_seq_len,
+            block_table_tensor=block_table_tensor,
+            slot_mapping=slot_mapping,
+            dcp_local_seq_lens=dcp_local_seq_lens,
+            dcp_local_seq_lens_cpu_upper_bound=dcp_local_upper_bound,
+            positions=batch.positions,
+            **kwargs,
+        )
+
+    def for_pcp_size(self, pcp_size: int) -> "CommonAttentionMetadata":
+        """The metadata for layers with this PCP size: the model's, or 1 to compute
+        whole requests on every rank."""
+        pcp = self.pcp
+        if pcp is None or pcp_size > 1:
+            return self
+        return CommonAttentionMetadata(
+            query_start_loc=pcp.query_start_loc,
+            query_start_loc_cpu=torch.from_numpy(pcp.query_start_loc_np),
+            seq_lens=pcp.seq_lens,
+            seq_lens_cpu_upper_bound=pcp.seq_lens_cpu_upper_bound,
+            num_reqs=pcp.num_reqs,
+            num_actual_tokens=pcp.num_tokens,
+            max_query_len=int(pcp.num_scheduled_tokens.max()),
+            max_seq_len=int(pcp.seq_lens_cpu_upper_bound.max()),
+            block_table_tensor=pcp.block_tables[self.kv_cache_group_id],
+            slot_mapping=pcp.slot_mappings[self.kv_cache_group_id],
+            kv_cache_group_id=self.kv_cache_group_id,
+            causal=self.causal,
+            pcp=pcp,
+            positions=pcp.positions,
+            is_prefilling=torch.from_numpy(pcp.runs_as_prefill_np),
+            mamba_prefill_checkpoints=self.mamba_prefill_checkpoints,
+        )
 
     def batch_size(self) -> int:
         return self.seq_lens.shape[0]

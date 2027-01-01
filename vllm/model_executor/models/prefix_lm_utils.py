@@ -84,43 +84,14 @@ class PrefixLMMixin(DefaultModelState):
             ubatch_idx,
             model_specific_attn_metadata,
         )
-        if cudagraph_mode == CUDAGraphMode.FULL:
-            num_reqs = input_batch.num_reqs_after_padding
-            num_tokens = input_batch.num_tokens_after_padding
-        else:
-            num_reqs = input_batch.num_reqs
-            num_tokens = input_batch.num_tokens
-        max_query_len = input_batch.max_query_len
-        if max_query_len is None:
-            max_query_len = input_batch.num_scheduled_tokens.max().item()
-        seq_lens_cpu_upper_bound = input_batch.seq_lens_cpu_upper_bound
-        if for_capture:
-            max_seq_len = self.max_model_len
-        else:
-            max_seq_len = seq_lens_cpu_upper_bound[:num_reqs].max().item()
-        pcp = input_batch.pcp
         return attn_metadata | build_attn_metadata(
-            attn_groups=[
-                g if full else [] for full, g in zip(self.full_groups, attn_groups)
-            ],
-            num_reqs=num_reqs,
-            num_tokens=num_tokens,
-            query_start_loc_gpu=input_batch.query_start_loc[: num_reqs + 1],
-            query_start_loc_cpu=torch.from_numpy(
-                input_batch.query_start_loc_np[: num_reqs + 1]
-            ),
-            max_query_len=max_query_len,
-            seq_lens=input_batch.seq_lens,
-            max_seq_len=max_seq_len,
-            block_tables=block_tables,
-            slot_mappings=slot_mappings,
-            kv_cache_config=kv_cache_config,
-            seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-            dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
-            dcp_local_seq_lens_cpu_upper_bound=(
-                None if pcp is None else pcp.dcp_local_seq_lens_cpu_upper_bound
-            ),
-            positions=input_batch.positions,
+            [g if full else [] for full, g in zip(self.full_groups, attn_groups)],
+            input_batch,
+            block_tables,
+            slot_mappings,
+            kv_cache_config,
+            padded=cudagraph_mode == CUDAGraphMode.FULL,
+            max_seq_len=self.max_model_len if for_capture else None,
             is_prefilling=torch.from_numpy(input_batch.is_prefilling_np),
             # A FULL graph runs one-token queries, which the blocks leave causal.
             mm_req_doc_ranges=None if cudagraph_mode == CUDAGraphMode.FULL else ranges,

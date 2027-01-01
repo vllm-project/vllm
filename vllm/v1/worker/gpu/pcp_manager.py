@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
-from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.config import CUDAGraphMode, ParallelGroup, VllmConfig
 from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -41,6 +41,25 @@ class PCPBatchMetadata:
     batches.
     """
 
+    # The requests before the split, as in `InputBatch`.
+    idx_mapping: torch.Tensor
+    query_start_loc: torch.Tensor
+    query_start_loc_np: np.ndarray
+    seq_lens: torch.Tensor
+    seq_lens_cpu_upper_bound: torch.Tensor
+    positions: torch.Tensor
+    runs_as_prefill_np: np.ndarray
+
+    # For layers that compute those whole requests, if the model has any: their
+    # block tables and slot mappings per KV cache group, `restore_indices` to order
+    # the ranks' gathered tokens by request, and `local_indices` to select this
+    # rank's tokens again.
+    block_tables: tuple[torch.Tensor, ...] = ()
+    slot_mappings: tuple[torch.Tensor, ...] = ()
+    restore_indices: torch.Tensor | None = None
+    local_indices: torch.Tensor | None = None
+    local_padding: torch.Tensor | None = None
+
     # Unpadded token count before PCP partitioning. Under adaptive verification,
     # this can be smaller than the sum of global_query_lens_np.
     global_num_tokens: int | None = None
@@ -51,6 +70,44 @@ class PCPBatchMetadata:
     dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
     # Maximum number of request segments over all PCP ranks, at least one.
     max_num_segments: int | None = None
+
+    @classmethod
+    def from_batch(cls, batch: InputBatch) -> "PCPBatchMetadata":
+        num_reqs, num_tokens = batch.num_reqs, batch.num_tokens
+        return cls(
+            idx_mapping=batch.idx_mapping,
+            query_start_loc=batch.query_start_loc[: num_reqs + 1],
+            query_start_loc_np=batch.query_start_loc_np[: num_reqs + 1],
+            seq_lens=batch.seq_lens[:num_reqs],
+            seq_lens_cpu_upper_bound=batch.seq_lens_cpu_upper_bound[:num_reqs],
+            positions=batch.positions[:num_tokens],
+            runs_as_prefill_np=batch.runs_as_prefill_np,
+        )
+
+    @property
+    def num_reqs(self) -> int:
+        return self.seq_lens.shape[0]
+
+    @property
+    def num_tokens(self) -> int:
+        return self.positions.shape[0]
+
+    @property
+    def num_scheduled_tokens(self) -> np.ndarray:
+        return np.diff(self.query_start_loc_np)
+
+    def gather(self, rows: torch.Tensor) -> torch.Tensor:
+        """Gather the ranks' padded `rows` into those of the whole requests."""
+        assert self.restore_indices is not None
+        gathered = get_pcp_group().all_gather(rows.contiguous(), dim=0)
+        return gathered.index_select(0, self.restore_indices)
+
+    def scatter(self, rows: torch.Tensor) -> torch.Tensor:
+        """Select this rank's padded rows from those of the whole requests."""
+        assert self.local_indices is not None and self.local_padding is not None
+        return rows.index_select(0, self.local_indices).masked_fill_(
+            self.local_padding[:, None], 0
+        )
 
 
 class PCPManager:
@@ -75,6 +132,7 @@ class PCPManager:
         dcp_rank: int = 0,
         cp_interleave: int = 1,
         moe_gathers_tokens: bool = False,
+        has_whole_request_layers: bool = False,
     ) -> None:
         self.pcp_world_size = pcp_world_size
         self.pcp_rank = pcp_rank
@@ -108,6 +166,14 @@ class PCPManager:
         )
         self._max_num_local_reqs = max_num_local_reqs
         self._max_num_tokens = max_num_tokens
+        # PIECEWISE graphs replay the restore and local indices from fixed buffers.
+        self._index_buffers: tuple[torch.Tensor, torch.Tensor] | None = None
+        if has_whole_request_layers:
+            assert max_num_tokens is not None
+            restore = torch.zeros(
+                max_num_tokens * pcp_world_size, dtype=torch.long, device=device
+            )
+            self._index_buffers = restore, torch.zeros_like(restore)
         self.set_block_tables(block_tables)
 
     def set_block_tables(self, block_tables: BlockTables | None) -> None:
@@ -312,11 +378,15 @@ class PCPManager:
         )[::-1]
         gathered_kv_write_mask[hidden_restore_idx] = True
 
+        restore = gather = None
+        if self._index_buffers is not None:
+            restore = self._index_buffers[0][: hidden_restore_idx.size]
+            gather = self._index_buffers[1][:num_expanded_tokens]
         self._hidden_restore_idx = async_tensor_h2d(
-            hidden_restore_idx, device=self.device
+            hidden_restore_idx, device=self.device, out=restore
         )
         self._padded_gather_idx = async_tensor_h2d(
-            padded_gather_idx, device=self.device
+            padded_gather_idx, device=self.device, out=gather
         )
         self._gathered_kv_write_mask = async_tensor_h2d(
             gathered_kv_write_mask, device=self.device
@@ -359,6 +429,32 @@ class PCPManager:
     def global_batch(self) -> InputBatch:
         assert self._global_batch is not None
         return self._global_batch
+
+    def _build_metadata(
+        self, batch: InputBatch, num_local_tokens: int
+    ) -> PCPBatchMetadata:
+        """Describe `batch` before it is split into `num_local_tokens` per rank."""
+        metadata = PCPBatchMetadata.from_batch(batch)
+        if self._index_buffers is None:
+            return metadata
+        restore, gather = self._index_buffers
+        restore = restore[: num_local_tokens * self.pcp_world_size]
+        restore[batch.num_tokens :].zero_()
+        start = self.pcp_rank * num_local_tokens
+        # Views that `prepare_attn` fills, or the dummy tables below.
+        tables, slots = self._block_tables, self._global_batch_slot_mappings
+        return replace(
+            metadata,
+            block_tables=()
+            if tables is None
+            else tuple(table[: batch.num_reqs] for table in tables.input_block_tables),
+            slot_mappings=()
+            if slots is None
+            else slots[:, : batch.num_tokens].unbind(),
+            restore_indices=restore,
+            local_indices=gather[start : start + num_local_tokens],
+            local_padding=self.input_buffers.is_padding[:num_local_tokens],
+        )
 
     def partition_batch(
         self, input_batch: InputBatch, batch_desc: "BatchExecutionDescriptor"
@@ -559,7 +655,8 @@ class PCPManager:
             seq_lens=seq_lens,
             seq_lens_cpu_upper_bound=torch.from_numpy(seq_lens_cpu_upper_bound_np),
             dcp_local_seq_lens=None,
-            pcp=PCPBatchMetadata(
+            pcp=replace(
+                self._build_metadata(global_batch, num_local_tokens_padded),
                 global_num_tokens=global_batch.num_tokens,
                 global_query_lens_np=num_scheduled_tokens[
                     local_to_global_batch_req_idx_np
@@ -574,10 +671,10 @@ class PCPManager:
             prefill_len_np=local_prefill_len_np,
             num_computed_prefill_tokens_np=local_num_computed_prefill_tokens_np,
             is_prefilling_np=local_is_prefilling_np,
+            runs_as_prefill_np=local_is_prefilling_np,
             max_seq_len_np=None,
             has_prefill=local_has_prefill,
             decode_graph_eligible=not local_has_prefill,
-            prefill_runs_as_decode_np=None,
             input_ids=input_buffers.input_ids[:num_local_tokens_padded],
             positions=input_buffers.positions[:num_local_tokens_padded],
             is_padding=is_padding,
@@ -622,7 +719,6 @@ class PCPManager:
         num_tokens = input_batch.num_tokens_after_padding
         input_batch = replace(
             input_batch,
-            pcp=PCPBatchMetadata(),
             input_ids=input_buffers.input_ids[:num_tokens].copy_(input_batch.input_ids),
             positions=input_buffers.positions[:num_tokens].copy_(input_batch.positions),
             is_padding=self.moe_is_padding(
@@ -633,7 +729,10 @@ class PCPManager:
             ),
             seq_lens=input_buffers.seq_lens[:num_reqs].copy_(input_batch.seq_lens),
         )
-        return input_batch, dp_sync_state
+        for indices in self._index_buffers or ():
+            indices.zero_()
+        pcp = self._build_metadata(input_batch, num_tokens)
+        return replace(input_batch, pcp=pcp), dp_sync_state
 
     def moe_is_padding(self, is_padding: torch.Tensor) -> torch.Tensor:
         """Expand a capture/dummy padding mask, identical on every PCP rank, to
@@ -646,6 +745,9 @@ class PCPManager:
 
     def get_dummy_block_tables(self, num_reqs: int) -> tuple[torch.Tensor, ...]:
         assert self._local_block_tables is not None
+        if self._index_buffers is not None:
+            assert self._block_tables is not None
+            self._block_tables.get_dummy_block_tables(self._block_tables.max_num_reqs)
         return tuple(
             block_table[:num_reqs].zero_() for block_table in self._local_block_tables
         )
@@ -662,6 +764,9 @@ class PCPManager:
             out=self._local_block_tables,
             out_ptrs=self._local_block_table_ptrs,
         )
+        if self._index_buffers is not None:
+            batch = self.global_batch
+            self._block_tables.gather_block_tables(batch.idx_mapping, batch.num_reqs)
         slot_mappings = self.prepare_slot_mappings()
         return block_tables, slot_mappings
 
@@ -681,6 +786,8 @@ class PCPManager:
 
     def get_dummy_slot_mappings(self, num_tokens: int) -> torch.Tensor:
         assert self._gathered_kv_slot_mappings is not None
+        assert self._global_batch_slot_mappings is not None
+        self._global_batch_slot_mappings.fill_(PAD_SLOT_ID)
         self._gathered_kv_slot_mappings.fill_(PAD_SLOT_ID)
         return self._gathered_kv_slot_mappings[:, : num_tokens * self.pcp_world_size]
 
@@ -831,4 +938,7 @@ def maybe_build_pcp_manager(
         cp_interleave=parallel_config.cp_kv_cache_interleave_size,
         # Without EP all2all kernels, MoERunner all-gathers PCP tokens to route.
         moe_gathers_tokens=not parallel_config.enable_expert_parallel,
+        has_whole_request_layers=(
+            ParallelGroup.MAMBA in parallel_config.tensor_parallel_group_sizes
+        ),
     )

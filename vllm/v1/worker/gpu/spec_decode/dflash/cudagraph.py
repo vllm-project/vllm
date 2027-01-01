@@ -34,6 +34,7 @@ def _prepare_dflash_inputs_to_capture(
     causal: bool | Mapping[int, bool],
 ) -> AttentionState:
     input_batch = InputBatch.make_dummy(num_reqs, num_tokens, input_buffers)
+    input_batch.max_query_len = num_tokens // num_reqs
     input_block_tables = block_tables.get_dummy_block_tables(num_reqs)
     slot_mappings = block_tables.get_dummy_slot_mappings(num_tokens)
     slot_mappings_by_layer = build_slot_mappings_by_layer(
@@ -42,7 +43,6 @@ def _prepare_dflash_inputs_to_capture(
 
     attn_metadata = None
     if not skip_attn:
-        query_start_loc_cpu = torch.from_numpy(input_batch.query_start_loc_np)
         if block_tables.cp_size > 1:
             input_batch.dcp_local_seq_lens = prepare_dcp_local_seq_lens(
                 input_buffers.dcp_local_seq_lens,
@@ -54,18 +54,13 @@ def _prepare_dflash_inputs_to_capture(
                 num_reqs_padded=input_batch.num_reqs_after_padding,
             )
         attn_metadata = build_attn_metadata(
-            attn_groups=attn_groups,
-            num_reqs=num_reqs,
-            num_tokens=num_tokens,
-            query_start_loc_gpu=input_batch.query_start_loc,
-            query_start_loc_cpu=query_start_loc_cpu,
-            max_query_len=num_tokens // num_reqs,
-            seq_lens=input_batch.seq_lens,
-            dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
+            attn_groups,
+            input_batch,
+            input_block_tables,
+            slot_mappings,
+            kv_cache_config,
+            padded=True,
             max_seq_len=max_model_len,
-            block_tables=input_block_tables,
-            slot_mappings=slot_mappings,
-            kv_cache_config=kv_cache_config,
             for_cudagraph_capture=True,
             causal=causal,
         )

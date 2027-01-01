@@ -521,6 +521,7 @@ def _vllm_manual_forward(obj, token_ids, causal_flag):
         build_attn_metadata,
         build_slot_mappings_by_layer,
     )
+    from vllm.v1.worker.gpu.input_batch import DraftBatch
 
     worker = getattr(obj, "worker", obj)
     runner = worker.model_runner
@@ -541,8 +542,18 @@ def _vllm_manual_forward(obj, token_ids, causal_flag):
     slot_mappings = slot_mapping.unsqueeze(0)
 
     query_start_loc = torch.tensor([0, length], dtype=torch.int32, device=device)
-    query_start_loc_cpu = torch.tensor([0, length], dtype=torch.int32)
     seq_lens = torch.tensor([length], dtype=torch.int32, device=device)
+    batch = DraftBatch(
+        num_reqs=1,
+        num_reqs_after_padding=1,
+        num_tokens=length,
+        num_tokens_after_padding=length,
+        query_start_loc=query_start_loc,
+        query_start_loc_np=query_start_loc.cpu().numpy(),
+        seq_lens=seq_lens,
+        seq_lens_cpu_upper_bound=torch.tensor([length], dtype=torch.int32),
+        positions=pos,
+    )
 
     causal = (
         True
@@ -552,12 +563,8 @@ def _vllm_manual_forward(obj, token_ids, causal_flag):
 
     attn_metadata = build_attn_metadata(
         attn_groups=runner.attn_groups,
-        num_reqs=1,
-        num_tokens=length,
-        query_start_loc_gpu=query_start_loc,
-        query_start_loc_cpu=query_start_loc_cpu,
-        max_query_len=length,
-        seq_lens=seq_lens,
+        batch=batch,
+        padded=False,
         max_seq_len=MAX_MODEL_LEN,
         block_tables=[block_table],
         slot_mappings=slot_mappings,

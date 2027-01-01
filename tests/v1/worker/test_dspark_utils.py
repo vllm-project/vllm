@@ -152,7 +152,7 @@ def test_draft_context_parallelism_without_changing_target(pcp_size, dcp_size, u
         tensor_parallel_size=4,
         prefill_context_parallel_size=pcp_size,
         decode_context_parallel_size=dcp_size,
-        tensor_parallel_group_sizes={"q_proj": 4},
+        tensor_parallel_group_sizes={"q_proj": 4, "mamba": 4 * pcp_size},
         prefill_context_parallel_group_sizes={"attention": 1},
         decode_context_parallel_group_sizes={"indexer": dcp_size},
         cp_kv_cache_interleave_size=16,
@@ -190,9 +190,16 @@ def test_draft_context_parallelism_without_changing_target(pcp_size, dcp_size, u
     assert draft_parallel.tensor_parallel_group_sizes == (
         {"q_proj": 4} if use_mla and dcp_size > 1 else {}
     )
-    for config, num_overrides in ((draft_parallel, 0), (target_parallel, 1)):
-        assert len(config.prefill_context_parallel_group_sizes) == num_overrides
-        assert len(config.decode_context_parallel_group_sizes) == num_overrides
+    assert not draft_parallel.prefill_context_parallel_group_sizes
+    assert not draft_parallel.decode_context_parallel_group_sizes
+    assert target_parallel.tensor_parallel_group_sizes["mamba"] == 4 * pcp_size
+    assert target_parallel.prefill_context_parallel_group_sizes == {
+        "attention": 1,
+        "mamba": 1,
+    }
+    assert target_parallel.decode_context_parallel_group_sizes == {
+        "attention.indexer": dcp_size
+    }
     assert draft_parallel.prefill_context_parallel_size == pcp_size
     assert draft_parallel.decode_context_parallel_size == (dcp_size if use_mla else 1)
     assert draft_parallel.cp_kv_cache_interleave_size == 16

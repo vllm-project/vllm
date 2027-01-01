@@ -83,6 +83,9 @@ class InputBatch:
     num_computed_prefill_tokens_np: np.ndarray
     # [num_reqs] CPU bool array == (num_computed_prefill_tokens_np < prefill_len_np).
     is_prefilling_np: np.ndarray
+    # [num_reqs] prefilling rows, except those that schedule one new prompt token
+    # (excluding drafts) over existing context and so compute exactly like decodes.
+    runs_as_prefill_np: np.ndarray
     # == np.any(is_prefilling_np)
     has_prefill: bool
     # No prefills, or only prefill rows that run as decodes.
@@ -123,11 +126,6 @@ class InputBatch:
     # profiling batches (see CommonAttentionMetadata.pcp_partitioned).
     pcp: "PCPBatchMetadata | None" = None
 
-    # [num_reqs] prefilling rows that schedule one new prompt token (excluding
-    # drafts) over existing context and so compute exactly like decodes.
-    # None if there are no prefills.
-    prefill_runs_as_decode_np: np.ndarray | None = None
-
     # [num_reqs] admitted draft counts in flight to the host. Set only under
     # adaptive verification with batch-sharded sampling, when the budget binds.
     num_admitted_draft_tokens: "AdmittedDraftCounts | None" = None
@@ -135,6 +133,10 @@ class InputBatch:
     # Per-Mamba-group explicit prefill checkpoints indexed by batch row:
     # group_id -> {row_idx: (checkpoint_offset, checkpoint_block_id)}.
     mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
+
+    @property
+    def dcp_local_seq_lens_cpu_upper_bound(self) -> torch.Tensor | None:
+        return None if self.pcp is None else self.pcp.dcp_local_seq_lens_cpu_upper_bound
 
     @classmethod
     def make_dummy(
@@ -250,6 +252,7 @@ class InputBatch:
             prefill_len_np=prefill_len_np,
             num_computed_prefill_tokens_np=np.zeros(num_reqs, dtype=np.int32),
             is_prefilling_np=is_prefilling_np,
+            runs_as_prefill_np=is_prefilling_np,
             has_prefill=has_prefill,
             max_seq_len_np=None,
             decode_graph_eligible=decode_graph_eligible,
@@ -263,6 +266,26 @@ class InputBatch:
             prompt_lens=None,
             max_query_len=max_query_len,
         )
+
+
+@dataclass(slots=True)
+class DraftBatch:
+    """A speculator's draft forward, as attention metadata sees it."""
+
+    num_reqs: int
+    num_reqs_after_padding: int
+    num_tokens: int
+    num_tokens_after_padding: int
+    query_start_loc: torch.Tensor
+    query_start_loc_np: np.ndarray
+    seq_lens: torch.Tensor
+    seq_lens_cpu_upper_bound: torch.Tensor
+    positions: torch.Tensor
+    dcp_local_seq_lens: torch.Tensor | None = None
+    dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
+    max_query_len: int | None = None
+    # Unset: every PCP rank computes all of a draft step.
+    pcp: "PCPBatchMetadata | None" = None
 
 
 def set_dummy_context(

@@ -1565,18 +1565,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     num_scheduled_tokens, num_draft_tokens_np, idx_mapping_np
                 )
 
-        prefill_runs_as_decode_np = None
+        runs_as_prefill_np = is_prefilling_np
         decode_graph_eligible = not has_prefill
-        if has_prefill and self.pcp_manager is None:
+        if has_prefill:
             # One new prompt token over existing context (possibly padded with
-            # placeholder drafts) runs as a decode. PCP partitions prefill rows.
+            # placeholder drafts) runs as a decode, except in layers that PCP splits.
             num_new_tokens = num_scheduled_tokens
             if num_draft_tokens_np is not None:
                 num_new_tokens = num_new_tokens - num_draft_tokens_np
             one_token_ext = (num_new_tokens == 1) & (num_computed_prefill_tokens_np > 0)
-            prefill_runs_as_decode_np = is_prefilling_np & one_token_ext
-            decode_graph_eligible = bool(
-                (prefill_runs_as_decode_np | ~is_prefilling_np).all()
+            runs_as_prefill_np = is_prefilling_np & ~one_token_ext
+            decode_graph_eligible = (
+                self.pcp_manager is None and not runs_as_prefill_np.any()
             )
 
         batch_state = BatchReqState(
@@ -1588,8 +1588,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             prefill_len_np=prefill_len_np,
             num_computed_prefill_tokens_np=num_computed_prefill_tokens_np,
             is_prefilling_np=is_prefilling_np,
+            runs_as_prefill_np=runs_as_prefill_np,
             has_prefill=has_prefill,
-            prefill_runs_as_decode_np=prefill_runs_as_decode_np,
             decode_graph_eligible=decode_graph_eligible,
             max_seq_len_np=max_seq_len_np,
         )
@@ -1780,8 +1780,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             prefill_len_np=batch_req_state.prefill_len_np,
             num_computed_prefill_tokens_np=batch_req_state.num_computed_prefill_tokens_np,
             is_prefilling_np=batch_req_state.is_prefilling_np,
+            runs_as_prefill_np=batch_req_state.runs_as_prefill_np,
             has_prefill=batch_req_state.has_prefill,
-            prefill_runs_as_decode_np=batch_req_state.prefill_runs_as_decode_np,
             decode_graph_eligible=batch_req_state.decode_graph_eligible,
             max_seq_len_np=batch_req_state.max_seq_len_np,
             input_ids=self.input_buffers.input_ids[:num_tokens_after_padding],
@@ -2857,9 +2857,9 @@ class BatchReqState(NamedTuple):
     prefill_len_np: np.ndarray  # [num_reqs]
     num_computed_prefill_tokens_np: np.ndarray  # [num_reqs]
     is_prefilling_np: np.ndarray  # [num_reqs]
+    runs_as_prefill_np: np.ndarray  # [num_reqs]
     max_seq_len_np: np.ndarray | None  # [num_reqs], None in non-pp case
     has_prefill: bool
-    prefill_runs_as_decode_np: np.ndarray | None  # [num_reqs]
     decode_graph_eligible: bool
 
 

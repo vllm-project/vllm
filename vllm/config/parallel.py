@@ -47,6 +47,7 @@ class ParallelGroup(enum.StrEnum):
     """Layers whose parallelism can differ from the rest of the model's. A group
     is named by its path, and one without a size of its own uses its parent's."""
 
+    MAMBA = "mamba"
     Q_PROJ = "q_proj"
     ATTENTION = "attention"
     INDEXER = "attention.indexer"
@@ -321,6 +322,8 @@ class ParallelConfig:
     """PCP sizes for sparse MLA attention and its query projection."""
     _pcp_attention_auto: bool = Field(default=False, repr=False)
     """Whether `-pcp.attention` was set by default, so it may go unused."""
+    _mamba_group_auto: bool = Field(default=False, repr=False)
+    """Whether the hybrid model supplied the Mamba group sizes."""
     data_parallel_size: int = Field(default=1, ge=1)
     """Number of data parallel groups. MoE layers will be sharded according to
     the product of the tensor, prefill-context, and data parallel sizes."""
@@ -900,6 +903,12 @@ class ParallelConfig:
                 f"{sorted({1, pcp, tp * pcp})}."
             )
 
+        mamba = ParallelGroup.MAMBA
+        if mamba in tp_groups or mamba in pcp_groups:
+            self.set_mamba_group_sizes()
+        if dcp_groups.get(mamba, 1) != 1:
+            raise ValueError("Mamba recurrent state requires dcp.mamba=1.")
+
         replicated_q_tp = tp // self.decode_context_parallel_size if pcp == 1 else tp
         if (q_tp := tp_groups.get(q_proj, tp)) not in (tp, replicated_q_tp):
             raise ValueError(f"tp.q_proj={q_tp} must be TP or TP / DCP.")
@@ -913,7 +922,7 @@ class ParallelConfig:
             raise ValueError("tp.attention x pcp.attention must equal tp.")
         for axis, groups in (("tp", tp_groups), ("pcp", pcp_groups)):
             for group, size in groups.items():
-                if tp % size:
+                if group is not mamba and tp % size:
                     raise ValueError(f"{axis}.{group}={size} must divide tp={tp}.")
         if pcp > 1 and max(pcp_groups.values(), default=1) > 1:
             raise ValueError("-pcp.<group> requires pcp=1.")
@@ -929,6 +938,15 @@ class ParallelConfig:
                 )
 
         return self
+
+    def set_mamba_group_sizes(self) -> None:
+        """Recurrent layers shard heads across the stage instead of splitting tokens."""
+        group = ParallelGroup.MAMBA
+        size = self.tensor_parallel_size * self.prefill_context_parallel_size
+        tp = self.tensor_parallel_group_sizes.setdefault(group, size)
+        pcp = self.prefill_context_parallel_group_sizes.setdefault(group, 1)
+        if tp != size or pcp != 1:
+            raise ValueError(f"Mamba requires tp.mamba={size} and pcp.mamba=1.")
 
     def apply_deprecated_dcp_q_replicate(self, model: "ModelConfig") -> None:
         """Set `-tp.q_proj` from `dcp_q_replicate` in models that support it."""
@@ -979,6 +997,8 @@ class ParallelConfig:
         dcp = self.decode_context_parallel_group_sizes.get(
             group, parent.decode_context_parallel_size
         )
+        if group is ParallelGroup.MAMBA and group in self.tensor_parallel_group_sizes:
+            return GroupParallelConfig(tp, group_pcp, 1)
         if group is ParallelGroup.ATTENTION:
             # Under model-wide PCP, DCP spans the PCP ranks before the TP ranks.
             tp //= max(dcp // pcp, group_pcp)
@@ -1430,6 +1450,7 @@ class ParallelConfig:
             "numa_bind",
             "_numa_bind_auto",
             "_pcp_attention_auto",
+            "_mamba_group_auto",
             # all2all_backend itself is hashed.
             "_all2all_backend_auto_one_sided",
             "numa_bind_nodes",
