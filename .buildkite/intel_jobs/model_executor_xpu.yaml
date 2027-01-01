@@ -98,4 +98,5 @@ steps:
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn || true
   - export PYTHONFAULTHANDLER=1 || true
+  - pytest --continue-on-collection-errors -v -s tests/model_executor/model_loader/test_weight_checksum.py::test_digests_multi_device_and_non_default_device || true
   - pytest --continue-on-collection-errors -v -s tests/model_executor/model_loader/test_reload_refit.py -m distributed --timeout=1500 --timeout-method=thread || true

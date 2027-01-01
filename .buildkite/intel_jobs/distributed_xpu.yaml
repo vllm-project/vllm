@@ -159,7 +159,7 @@ steps:
   timeout_in_minutes: 90
   num_devices: 4
   optional: true
-  working_dir: /vllm-workspace/
+  working_dir: /vllm-workspace
   env:
     VLLM_TEST_DEVICE: xpu
   resource_claim_template: b70-4
@@ -221,11 +221,17 @@ steps:
   - '!vllm/distributed/kv_transfer/'
   - tests/distributed/test_pynccl
   - tests/distributed/test_events
+  - tests/distributed/test_kv_events_snapshot.py
+  - tests/distributed/test_kv_snapshot_bootstrap.py
+  - tests/distributed/test_kv_cache_events.py
+  - examples/features/kv_events/kv_events_snapshot_subscriber.py
+  - vllm/config/kv_events.py
   - tests/distributed/test_multiproc_executor.py
   commands:
   - export NCCL_CUMEM_HOST_ENABLE=0 || true
   - pytest --continue-on-collection-errors -v -s tests/distributed/test_pynccl.py || true
   - pytest --continue-on-collection-errors -v -s tests/distributed/test_events.py || true
+  - pytest --continue-on-collection-errors -v -s tests/distributed/test_kv_events_snapshot.py tests/distributed/test_kv_snapshot_bootstrap.py tests/distributed/test_kv_cache_events.py || true
   - pytest --continue-on-collection-errors -v -s tests/distributed/test_multiproc_executor.py::test_multiproc_executor_multi_node || true
 - label: ':nvidia: (H100) [Nightly] Distributed NVLink Comm'
   key: distributed-nvlink-comm-4xh100
@@ -268,6 +274,7 @@ steps:
   - vllm/models/hy_v4/common/mrope.py
   - vllm/models/hy_v4/common/sequence_parallel.py
   - vllm/models/hy_v4/weight_utils.py
+  - vllm/models/hy_v4_flash/
   - vllm/models/common/ops/sequence_parallel.py
   - vllm/model_executor/layers/attention/
   - vllm/model_executor/models/deepseek_v2.py
@@ -344,11 +351,28 @@ steps:
   env:
     VLLM_TEST_DEVICE: xpu
   resource_claim_template: b70-2
+  source_file_dependencies:
+  - vllm/config/parallel.py
+  - vllm/distributed/
+  - vllm/model_executor/layers/attention/
+  - vllm/v1/attention/
+  - vllm/v1/worker/gpu/
+  - tests/utils.py
+  - tests/models/utils.py
+  - csrc/attention/dcp_utils/
+  - vllm/utils/flashinfer.py
+  - tests/distributed/test_dcp_direct_a2a_lse_reduce.py
+  - tests/distributed/test_context_parallel.py
+  - vllm/model_executor/models/
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/v1/simple_kv_offload/
+  - tests/v1/attention/test_shardq.py
+  - tests/v1/distributed/test_dbo.py
+  - tests/distributed/test_weight_transfer_m2n.py
   commands:
-  - pytest --continue-on-collection-errors -v -s tests/distributed/test_context_parallel.py || true
-  - pytest --continue-on-collection-errors -v -s tests/distributed/test_dcp_direct_a2a_lse_reduce.py -k direct_a2a_matches_reference || true
+  - pytest --continue-on-collection-errors -v -s tests/distributed/test_context_parallel.py -k "not (test_cuda_cp_generation_short or test_dcp_routed_experts_match_tp[4] or test_pcp_routed_experts_match_tp[2- or test_pcp_dcp_routed_expert_objects_with_cpu_offloading or test_pcp_routed_expert_replay_with_mtp)" || true
+  - pytest --continue-on-collection-errors -v -s tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_distributed_direct_a2a_matches_reference[cuda-packed-ws2] tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_distributed_direct_a2a_matches_reference[cuda-transposed-ws2] || true
   - pytest --continue-on-collection-errors -v -s tests/v1/attention/test_shardq.py || true
-  - pytest --continue-on-collection-errors -v -s tests/distributed/test_dcp_a2a.py -k v_up_proj || true
   - pytest --continue-on-collection-errors -v -s tests/v1/distributed/test_dbo.py || true
   - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest --continue-on-collection-errors -v -s tests/distributed/test_weight_transfer_m2n.py || true
 - label: ':nvidia: (L4) [Nightly] Distributed Features'
@@ -386,13 +410,103 @@ steps:
   env:
     VLLM_TEST_DEVICE: xpu
   resource_claim_template: b70-2
+  source_file_dependencies:
+  - vllm/config/parallel.py
+  - vllm/distributed/
+  - vllm/model_executor/layers/attention/
+  - vllm/v1/attention/
+  - vllm/v1/worker/gpu/
+  - tests/utils.py
+  - tests/models/utils.py
+  - csrc/attention/dcp_utils/
+  - vllm/utils/flashinfer.py
+  - tests/distributed/test_dcp_direct_a2a_lse_reduce.py
+  - tests/distributed/test_context_parallel.py
+  - vllm/model_executor/kernels/attention/dsa/
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/v1/kv_offload/
+  - vllm/models/kimi_k3/
+  - vllm/models/deepseek_v32/
+  - tests/distributed/aux_output_connector/
+  - tests/models/deepseek_v32/test_shardq_sequence_parallel.py
+  - tests/distributed/test_kimi_linear_context_parallel.py
+  - tests/v1/attention/test_dcp_shardq.py
+  - tests/distributed/test_custom_all_gather_reduce_scatter.py
+  - tests/distributed/test_nccl_symm_mem.py
+  - tests/v1/distributed/test_dbo.py
+  - tests/distributed/test_mnnvl_alltoall.py
+  - tests/distributed/test_pp_cudagraph.py
   commands:
   - pytest --continue-on-collection-errors -v -s tests/distributed/test_custom_all_gather_reduce_scatter.py || true
-  - pytest --continue-on-collection-errors -v -s tests/distributed/test_context_parallel.py || true
+  - pytest --continue-on-collection-errors -v -s tests/distributed/test_context_parallel.py::test_flash_attention_dcp_matches_tp tests/distributed/test_context_parallel.py::test_pcp_dcp_routed_expert_objects_with_cpu_offloading tests/distributed/test_context_parallel.py::test_pcp_routed_expert_replay_with_mtp tests/distributed/test_context_parallel.py::test_flashinfer_dcp_fp8_kv_cache || true
+  - pytest --continue-on-collection-errors -v -s tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_distributed_direct_a2a_matches_reference[cutedsl-packed-ws2] tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_distributed_direct_a2a_matches_reference[cutedsl-transposed-ws2] tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_distributed_direct_a2a_matches_reference[mixed-packed-ws2] tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_distributed_direct_a2a_matches_reference[mixed-transposed-ws2] || true
+  - pytest --continue-on-collection-errors -v -s tests/v1/attention/test_dcp_shardq.py::test_dsa_layer_runs_dcp_prefill_as_shardq -k prims_ts || true
+  - pytest --continue-on-collection-errors -v -s tests/distributed/test_kimi_linear_context_parallel.py || true
   - pytest --continue-on-collection-errors -v -s tests/distributed/test_nccl_symm_mem.py || true
   - pytest --continue-on-collection-errors -v -s tests/v1/distributed/test_dbo.py || true
   - pytest --continue-on-collection-errors -v -s tests/distributed/test_mnnvl_alltoall.py || true
   - pytest --continue-on-collection-errors -v -s tests/distributed/test_pp_cudagraph.py::test_pp_cudagraph_mode_differs_across_stages || true
+- label: ':nvidia: (B200) [Nightly] Sparse MLA joint PCP and DCP'
+  key: cp-topology-4xb200
+  device: intel_gpu_k8s
+  timeout_in_minutes: 60
+  num_devices: 4
+  optional: true
+  soft_fail: false
+  working_dir: /vllm-workspace/
+  env:
+    VLLM_TEST_DEVICE: xpu
+  resource_claim_template: b70-4
+  source_file_dependencies:
+  - vllm/config/parallel.py
+  - vllm/distributed/
+  - vllm/model_executor/layers/attention/
+  - vllm/v1/attention/
+  - vllm/v1/worker/gpu/
+  - tests/utils.py
+  - tests/models/utils.py
+  - vllm/models/deepseek_v32/
+  - vllm/model_executor/kernels/attention/dsa/
+  - vllm/model_executor/layers/sparse_attn_indexer.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/v1/core/
+  - tests/models/deepseek_v32/test_shardq_sequence_parallel.py
+  - tests/distributed/test_context_parallel.py
+  - tests/distributed/test_cp_topology.py
+  commands:
+  - pytest --continue-on-collection-errors -v -s tests/distributed/test_cp_topology.py::test_sparse_joint_layout || true
+- label: ':nvidia: (H100) [Nightly] DCP generation and collectives'
+  key: cp-collectives-4xh100
+  device: intel_gpu_k8s
+  timeout_in_minutes: 120
+  num_devices: 4
+  optional: true
+  soft_fail: false
+  working_dir: /vllm-workspace/
+  env:
+    VLLM_TEST_DEVICE: xpu
+  resource_claim_template: b70-4
+  source_file_dependencies:
+  - vllm/config/parallel.py
+  - vllm/distributed/
+  - vllm/model_executor/layers/attention/
+  - vllm/v1/attention/
+  - vllm/v1/worker/gpu/
+  - tests/utils.py
+  - tests/models/utils.py
+  - csrc/attention/dcp_utils/
+  - vllm/utils/flashinfer.py
+  - tests/distributed/test_dcp_direct_a2a_lse_reduce.py
+  - tests/distributed/test_context_parallel.py
+  - vllm/model_executor/models/
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/models/qwen3_5/
+  - vllm/v1/simple_kv_offload/
+  - tests/distributed/test_dcp_a2a.py
+  - tests/distributed/test_flashinfer_dcp.py
+  commands:
+  - pytest --continue-on-collection-errors -v -s tests/distributed/test_context_parallel.py::test_cuda_cp_generation_short tests/distributed/test_context_parallel.py::test_dcp_routed_experts_match_tp[4] tests/distributed/test_context_parallel.py::test_pcp_routed_experts_match_tp[2-no-ep] tests/distributed/test_context_parallel.py::test_pcp_routed_experts_match_tp[2-ep] || true
+  - pytest --continue-on-collection-errors -v -s tests/distributed/test_dcp_a2a.py::test_distributed_packed_a2a_matches_reference tests/distributed/test_dcp_a2a.py::test_distributed_packed_a2a_with_workspace_matches_reference tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_distributed_direct_a2a_matches_reference[cuda-packed-ws4] tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_distributed_direct_a2a_matches_reference[cuda-transposed-ws4] tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_distributed_direct_q_gather_cuda_graph_replay tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_distributed_direct_kv_gather_matches_reference tests/distributed/test_flashinfer_dcp.py::test_flashinfer_combine_on_nccl_symm_mem[4] || true
 - label: ':nvidia: (B200) GEMM-RS/AR'
   key: gemm-rs-ar-2xb200
   device: intel_gpu_k8s
@@ -409,7 +523,7 @@ steps:
   - tests/kernels/test_gemm_rs_ar.py
   commands:
   - pytest --continue-on-collection-errors -v -s tests/kernels/test_gemm_rs_ar.py || true
-- label: ':nvidia: (L4) [Nightly] Pipeline + Context Parallelism'
+- label: ':nvidia: (L4) [Nightly] Pipeline Parallelism'
   key: pipeline-context-parallelism-4-gpus
   device: intel_gpu_k8s
   timeout_in_minutes: 110
@@ -502,4 +616,4 @@ steps:
   - vllm/model_executor/model_loader/ipc_weight_cache_loader.py
   - vllm/model_executor/model_loader/model_share_loader.py
   commands:
-  - pytest --continue-on-collection-errors -v -s tests/model_executor/model_loader/test_weight_cache.py::test_mooncake_warmup_cache_store_e2e tests/model_executor/model_loader/test_weight_cache.py::test_d2d_weight_seeding_cross_host tests/model_executor/model_loader/test_weight_cache.py::test_engine_model_share_e2e || true
+  - pytest --continue-on-collection-errors -v -s tests/model_executor/model_loader/test_weight_cache.py::test_engine_model_share_e2e tests/model_executor/model_loader/test_weight_cache.py::test_engine_model_share_sleep_reload_e2e || true
