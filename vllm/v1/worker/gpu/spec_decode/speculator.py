@@ -173,9 +173,9 @@ class BaseSpeculator(ABC):
         )
 
     def update_input_batch(self, input_batch: InputBatch, dummy: bool) -> None:
-        """Called every step, dummy runs included, once the target's slot
-        mappings are computed and before its attention metadata is built.
-        No-op by default."""
+        """Called every step, dummy runs and CUDA graph capture included, once
+        the target's slot mappings are computed and before its attention
+        metadata is built. No-op by default."""
         return
 
     def commit_spec_tree(
@@ -506,8 +506,6 @@ class DraftModelSpeculator(BaseSpeculator):
         self._configure_decode_metadata_update()
         if self.spec_tree is not None:
             check_spec_tree_support(target_attn_groups, self.draft_attn_layer_names)
-            # Dummy batches, CUDA graph capture included, verify chains.
-            target_input_buffers.spec_tree_chain = self.spec_tree.chain
 
     def build_rejection_sampler(
         self, sampler: "Sampler", custom_sampling: bool

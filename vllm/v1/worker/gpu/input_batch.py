@@ -37,9 +37,6 @@ class InputBuffers:
         self.dcp_local_seq_lens = torch.zeros(
             max_num_reqs, dtype=torch.int32, device=device
         )
-        # Chain parents of every request, set when the speculator drafts trees:
-        # dummy batches (CUDA graph capture included) verify chains as trees.
-        self.spec_tree_chain: torch.Tensor | None = None
 
 
 @dataclass(slots=True)
@@ -274,11 +271,6 @@ class InputBatch:
             has_structured_output_reqs=False,
             prompt_lens=None,
             max_query_len=max_query_len,
-            spec_tree_parents=(
-                None
-                if input_buffers.spec_tree_chain is None
-                else input_buffers.spec_tree_chain[:num_reqs_after_padding]
-            ),
         )
 
 

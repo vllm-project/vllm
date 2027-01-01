@@ -1290,6 +1290,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         lora_capture_hook=create_lora_capture_hook(
                             self.lora_config, self
                         ),
+                        update_input_batch_hook=None
+                        if self.speculator is None
+                        else functools.partial(
+                            self.speculator.update_input_batch, dummy=True
+                        ),
                         pp_handler=self.pp_handler,
                     )
                     self.model_state.capture_inner_cudagraphs(
