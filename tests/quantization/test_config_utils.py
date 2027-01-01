@@ -274,7 +274,25 @@ def test_online_fse_compat_rejects_mixed_shared_expert_stored_formats_modelopt(
         assert "mixed stored checkpoint formats" in reason
 
 
-def test_online_fse_compat_rejects_mixed_shared_expert_stored_formats_quark():
+@pytest.mark.parametrize(
+    ("layer_quant_pattern", "exclude"),
+    [
+        ("*shared_experts.gate_proj*", []),
+        ("*shared_experts.down_proj*", []),
+        (None, ["*shared_experts.gate_proj*"]),
+        (None, ["*shared_experts.down_proj*"]),
+    ],
+    ids=[
+        "shard_layer_quant_mismatch",
+        "projection_layer_quant_mismatch",
+        "shard_exclude_mismatch",
+        "projection_exclude_mismatch",
+    ],
+)
+def test_online_fse_compat_rejects_mixed_shared_expert_stored_formats_quark(
+    layer_quant_pattern: str | None,
+    exclude: list[str],
+):
     from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
 
     mxfp8_spec = {
@@ -303,13 +321,16 @@ def test_online_fse_compat_rejects_mixed_shared_expert_stored_formats_quark():
         "input_tensors": {**mxfp8_spec["input_tensors"], "dtype": "fp4"},
         "weight": {**mxfp8_spec["weight"], "dtype": "fp4"},
     }
+    layer_quant_config = (
+        {layer_quant_pattern: mxfp4_spec} if layer_quant_pattern is not None else {}
+    )
     cfg = QuarkConfig.from_config(
         {
             "quant_method": "quark",
             "global_quant_config": mxfp8_spec,
             "layer_type_quant_config": {},
-            "layer_quant_config": {"*shared_experts.gate_proj*": mxfp4_spec},
-            "exclude": [],
+            "layer_quant_config": layer_quant_config,
+            "exclude": exclude,
             "export": {"kv_cache_group": [], "pack_method": "reorder"},
         }
     )

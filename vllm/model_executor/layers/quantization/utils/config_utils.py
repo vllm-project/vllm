@@ -138,15 +138,28 @@ def _get_shared_expert_stored_weight_keys(
     stored_keys: set[QuantKey | None] = set()
     for projection_name in projection_names:
         fused_prefix = f"{shared_expert_prefix}.{projection_name}"
-        fused_key = get_checkpoint_quant_keys(
-            quant_config, fused_prefix, LinearBase
-        )[0]
-        stored_keys.add(fused_key)
         shards = [
             shard
             for shard in quant_config.packed_modules_mapping.get(projection_name, ())
             if shard != projection_name
         ]
+        try:
+            fused_key = get_checkpoint_quant_keys(
+                quant_config, fused_prefix, LinearBase
+            )[0]
+        except ValueError:
+            if not shards:
+                raise
+            for shard in shards:
+                stored_keys.add(
+                    get_checkpoint_quant_keys(
+                        quant_config,
+                        f"{shared_expert_prefix}.{shard}",
+                        LinearBase,
+                    )[0]
+                )
+            continue
+        stored_keys.add(fused_key)
         if fused_key is not None and shards:
             for shard in shards:
                 stored_keys.add(
@@ -229,6 +242,19 @@ def is_shared_expert_quant_fse_compatible(
             )
             stored_keys: set[QuantKey | None] = set()
             try:
+                if not is_deepseek_v4_mega_moe:
+                    stored_keys = _get_shared_expert_stored_weight_keys(
+                        quant_config, shared_expert_prefix, projection_names
+                    )
+                    if len(stored_keys) > 1:
+                        return (
+                            False,
+                            (
+                                "shared expert projections at "
+                                f"{shared_expert_prefix} have mixed stored "
+                                f"checkpoint formats {stored_keys}"
+                            ),
+                        )
                 if is_deepseek_v4_mega_moe:
                     routed_keys: tuple[QuantKey | None, QuantKey | None] = (
                         kMxfp4Static,
@@ -242,10 +268,6 @@ def is_shared_expert_quant_fse_compatible(
                     _get_effective_quant_keys(quant_config, prefix, LinearBase)
                     for prefix in shared_prefixes
                 }
-                if not is_deepseek_v4_mega_moe:
-                    stored_keys = _get_shared_expert_stored_weight_keys(
-                        quant_config, shared_expert_prefix, projection_names
-                    )
             except NotImplementedError as e:
                 logger.warning_once(str(e))
                 return False, str(e)
@@ -271,14 +293,6 @@ def is_shared_expert_quant_fse_compatible(
                     (
                         "online Hadamard rotation is not supported for fused "
                         f"shared experts at {shared_expert_prefix}"
-                    ),
-                )
-            if len(stored_keys) > 1:
-                return (
-                    False,
-                    (
-                        f"shared expert projections at {shared_expert_prefix} have "
-                        f"mixed stored checkpoint formats {stored_keys}"
                     ),
                 )
             return True, None
