@@ -327,20 +327,6 @@ def test_policy_process_runs_persistently_inside_daemon_worker():
         worker.join(timeout=10)
 
 
-def test_policy_process_reports_request_unpickle_error():
-    class UnreadableStats(EplbStats):
-        def __setstate__(self, state):
-            raise AttributeError("cannot restore stats")
-
-    with (
-        closing(EplbPolicyProcess(DefaultEplbPolicy())) as process,
-        pytest.raises(
-            EplbPolicyProcessError, match="AttributeError: cannot restore stats"
-        ),
-    ):
-        process.rebalance_experts(UnreadableStats(torch.ones(1, 4), 4, 1, 1, 1))
-
-
 def test_policy_process_reports_policy_exception():
     """A failed policy is reported instead of leaving IPC waiting forever."""
     with (

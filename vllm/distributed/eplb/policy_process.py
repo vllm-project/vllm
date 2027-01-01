@@ -118,12 +118,11 @@ def _send_frames(
     tensors: Sequence[torch.Tensor],
     deadline: float | None,
 ) -> None:
-    views = [memoryview(t.numpy()) for t in tensors]
     _send(connection, meta, deadline)
     _set_timeout(connection, deadline)
-    connection.sendall(struct.pack("!Q", len(views)))
-    for view in views:
-        _send(connection, view, deadline)
+    connection.sendall(struct.pack("!Q", len(tensors)))
+    for tensor in tensors:
+        _send(connection, memoryview(tensor.numpy()), deadline)
 
 
 @torch.inference_mode(False)
