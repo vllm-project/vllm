@@ -255,6 +255,7 @@ class Request:
 
         self.has_failed_kv_load = False
         self.prefix_cache_hit_limit = self.get_prefix_cache_hit_limit()
+        self.aux_output_external_hit_limit: int | None = None
 
         # Used for streaming
         self.resumable = resumable
