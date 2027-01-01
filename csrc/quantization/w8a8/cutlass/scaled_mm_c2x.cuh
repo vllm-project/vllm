@@ -86,7 +86,7 @@ struct cutlass_2x_gemm {
       Arch,
       TileShape, WarpShape, InstructionShape,
       EVTD,
-      cutlass::gemm::threadblock::ThreadblockSwizzleStreamK,
+      cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>,
       MainLoopStages, Operator,
       1 /* epilogue stages */
       >::GemmKernel>;
@@ -131,9 +131,9 @@ inline void cutlass_gemm_caller(torch::stable::Tensor& out,
   };
 
   typename Gemm::Op::Arguments args{
-      cutlass::gemm::GemmUniversalMode::kGemmSplitKParallel,  // universal mode
-      problem_size,                                           // problem size
-      1,                                                      // batch count
+      cutlass::gemm::GemmUniversalMode::kGemm,  // universal mode
+      problem_size,                             // problem size
+      1,                                        // batch count
       epilogue_args,
       a_ptr,
       b_ptr,
@@ -152,15 +152,20 @@ inline void cutlass_gemm_caller(torch::stable::Tensor& out,
   typename Gemm::Op gemm_op;
   size_t workspace_size = gemm_op.get_workspace_size(args);
   auto device = a.device();
-  auto workspace =
-      torch::stable::empty(workspace_size, torch::headeronly::ScalarType::Byte,
-                           std::nullopt, device);
+  std::optional<torch::stable::Tensor> workspace;
+  void* workspace_ptr = nullptr;
+  if (workspace_size > 0) {
+    workspace.emplace(torch::stable::empty(workspace_size,
+                                           torch::headeronly::ScalarType::Byte,
+                                           std::nullopt, device));
+    workspace_ptr = workspace->data_ptr();
+  }
 
   const torch::stable::accelerator::DeviceGuard device_guard(device.index());
   auto stream = get_current_cuda_stream(device.index());
 
   CUTLASS_CHECK(gemm_op.can_implement(args));
-  cutlass::Status status = gemm_op(args, workspace.data_ptr(), stream);
+  cutlass::Status status = gemm_op(args, workspace_ptr, stream);
   CUTLASS_CHECK(status);
 }
 
