@@ -572,10 +572,8 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             and self.experts.routed_experts.moe_config.skip_final_all_reduce
             and not self.shared_down_proj.reduce_results
         ):
-            # token-sharded steps the fused EP MoE does not serve (TP4 + EP4:
-            # 64 experts per rank) take the staged path, whose routed and
-            # shared outputs are rank partials reduce-scattered at the end;
-            # its collectives can run on the copy engines
+            # Token-sharded steps the fused EP MoE does not serve (TP4 + EP4)
+            # take the staged path; its collectives run on the copy engines.
             from .ops import sdma_staged
 
             self.staged_sdma = sdma_staged.enabled()
@@ -711,10 +709,8 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         return routed, shared
 
     def _warm_staged_parts(self, tp: int) -> None:
-        """Runs the shared expert once at every row count the parts of a
-        staged step can have. The BLAS library reads the code object of a GEMM
-        solution from disk at its first use (seconds for some row counts), so
-        that this happens at startup and not inside a request."""
+        """Runs the shared expert at every row count a staged part can have,
+        so that hipBLASLt loads those GEMM solutions at startup."""
         from .ops.sdma_staged import MAX_ROWS_PER_RANK, MIN_ROWS_PER_RANK, parts
 
         steps = range(MIN_ROWS_PER_RANK, MAX_ROWS_PER_RANK + 1)
@@ -729,12 +725,9 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
     def _forward_staged_sdma(
         self, x: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """The staged path (all-gather the rows, this rank's experts and the
-        TP-sharded shared expert on all of them, reduce-scatter both outputs)
-        with its collectives on the SDMA copy engines. The rows go in two
-        parts, so that the second part's experts run beside the first part's
-        reduce-scatters. Bytes and sums are those of the kernel collectives.
-        None: not for this step."""
+        """The staged path with its collectives on the SDMA copy engines. The
+        rows go in up to two parts, so that the second part's experts overlap
+        the first part's reduce-scatters. None: not for this step."""
         from .ops.sdma_staged import (
             GATHER,
             PER_PART,
@@ -832,7 +825,6 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             if self.akr_fused_ep is not None and self.akr_fused_ep.serves(x.shape[0]):
                 return self._forward_fused_ep(x)
             if self.staged_sdma and not torch.cuda.is_current_stream_capturing():
-                # the staged collectives on the SDMA copy engines, beside compute
                 out = self._forward_staged_sdma(x)
                 if out is not None:
                     return out

@@ -21,14 +21,8 @@ from vllm.triton_utils import tl, triton
 logger = init_logger(__name__)
 
 WORLD = 4
-# rows per rank a region holds; a step above it stays on the kernel collectives
 MAX_ROWS_PER_RANK = envs.VLLM_ROCM_ERGO_STAGED_SDMA_MAX_ROWS
-# 0: the kernel collectives (AITER / RCCL); 1: SDMA, the step's rows at once;
-# 2 (default): SDMA in two parts, the second part's experts beside the first
-# part's reduce-scatters.
 MODE = envs.VLLM_ROCM_ERGO_STAGED_SDMA
-# The first part's share of the rows: the second experts call reads every
-# local expert's weights again (~0.25 ms at 64 experts per rank).
 SPLIT = envs.VLLM_ROCM_ERGO_STAGED_SDMA_SPLIT
 
 # regions: per part, the gathered rows and the two partials (routed, shared)
@@ -58,9 +52,8 @@ def _sum4_kernel(a, b, c, d, out, n, BLOCK: tl.constexpr):
     tl.store(out + offs, acc.to(out.dtype.element_ty), mask=mask)
 
 
-# Rows per rank from which the SDMA path is faster than the kernel collectives,
-# and from which two parts are faster than one: below, the host time of the
-# extra launches is the step's floor.
+# Rows per rank from which the SDMA path beats the kernel collectives, and
+# from which two parts beat one.
 MIN_ROWS_PER_RANK = 448
 MIN_ROWS_TWO_PARTS = 1024
 
@@ -134,10 +127,8 @@ class SdmaStagedMoe:
         )
 
     def begin_layer(self) -> None:
-        """Host, before a layer's first push: drops the sources of the layer
-        before the previous one. Every peer waited for all pushes of that
-        layer before it pushed for the previous layer, and this rank's stream
-        is already behind its wait for those pushes."""
+        """Before a layer's first push: drops the sources of the layer before
+        the previous one, which every peer has finished reading."""
         self.held_prev = self.held
         self.held = []
 
