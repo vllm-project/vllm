@@ -10,6 +10,7 @@ read partially written / stale blocks and silently corrupt the CPU cache.
 from __future__ import annotations
 
 import mmap
+import os
 import time
 from unittest.mock import MagicMock
 
@@ -897,6 +898,82 @@ def test_disk_backend_alignment_only_required_for_direct_io(
         assert disk_path.stat().st_size == num_blocks * block_bytes
     finally:
         backend.shutdown()
+
+
+def test_disk_shutdown_unpins_staging_when_threads_dead(monkeypatch, tmp_path):
+    """Shutdown unregisters staging buffers only once no IO thread can
+    still DMA or preadv/pwritev into them."""
+    import queue as stdlib_queue
+
+    from vllm.v1.simple_kv_offload import disk_backend as disk_mod
+
+    unpinned: list[int] = []
+    monkeypatch.setattr(
+        disk_mod, "unpin_tensor", lambda buf: unpinned.append(buf.data_ptr())
+    )
+
+    backend = object.__new__(disk_mod.DiskBackend)
+    path = tmp_path / "kv_offload"
+    backend._shutdown = False
+    backend._store_queue = stdlib_queue.Queue()
+    backend._load_queue = stdlib_queue.Queue()
+    backend._store_thread = None
+    backend._load_thread = None
+    backend._store_stream = None
+    backend._load_stream = None
+    backend._fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    backend._disk_path = str(path)
+    store_buf = torch.zeros(16, dtype=torch.int8)
+    load_buf = torch.zeros(16, dtype=torch.int8)
+    backend._store_buffer_caches = {"k": store_buf}
+    backend._load_buffer_caches = {"k": load_buf}
+
+    backend.shutdown()
+
+    assert unpinned == [store_buf.data_ptr(), load_buf.data_ptr()]
+    assert not path.exists()
+
+
+def test_disk_shutdown_leaks_staging_when_thread_alive(monkeypatch, tmp_path):
+    """With an IO thread still alive, shutdown must still unlink the
+    prompt-bearing file, but neither close the fd nor unregister
+    staging: the thread may still DMA and preadv/pwritev."""
+    import queue as stdlib_queue
+
+    from vllm.v1.simple_kv_offload import disk_backend as disk_mod
+
+    unpinned: list[int] = []
+    monkeypatch.setattr(
+        disk_mod, "unpin_tensor", lambda buf: unpinned.append(buf.data_ptr())
+    )
+
+    class AliveThread:
+        def join(self, timeout=None):
+            pass
+
+        def is_alive(self):
+            return True
+
+    backend = object.__new__(disk_mod.DiskBackend)
+    path = tmp_path / "kv_offload"
+    backend._shutdown = False
+    backend._store_queue = stdlib_queue.Queue()
+    backend._load_queue = stdlib_queue.Queue()
+    backend._store_thread = AliveThread()
+    backend._load_thread = None
+    backend._store_stream = None
+    backend._load_stream = None
+    backend._fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    backend._disk_path = str(path)
+    backend._store_buffer_caches = {"k": torch.zeros(16, dtype=torch.int8)}
+    backend._load_buffer_caches = {"k": torch.zeros(16, dtype=torch.int8)}
+
+    backend.shutdown()
+
+    assert unpinned == []
+    assert not path.exists()  # unlinked even though the thread lives
+    os.fstat(backend._fd)  # fd still open
+    os.close(backend._fd)
 
 
 @pytest.mark.parametrize("hugepages", [False, True])

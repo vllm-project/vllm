@@ -18,7 +18,7 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.utils.host_memory import pin_tensor
+from vllm.utils.host_memory import pin_tensor, unpin_tensor
 from vllm.v1.simple_kv_offload.cuda_mem_ops import (
     CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
     CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
@@ -208,30 +208,55 @@ class DiskBackend:
             self._store_thread.join(timeout=10.0)
         if self._load_thread is not None:
             self._load_thread.join(timeout=10.0)
-        if self._fd < 0:
-            return
-        # Slot contents can encode user prompts, so drop the name now rather
-        # than leaving them readable until the next run overwrites the file.
-        # Unlinking only removes the directory entry: any thread still holding
-        # the fd keeps writing to the (now anonymous) inode, which the kernel
-        # frees once the last fd goes away.
-        with contextlib.suppress(OSError):
-            os.unlink(self._disk_path)
-        # Closing under a still-running IO thread would let the fd number be
-        # reused by an unrelated open(), turning its next pwritev into a write
-        # into that file. Leaking one fd for the remaining process lifetime is
-        # the cheaper failure.
+        if self._fd >= 0:
+            # Slot contents can encode user prompts, so drop the name now
+            # rather than leaving them readable until the next run
+            # overwrites the file. Unlinking is safe even while an IO
+            # thread still holds the fd: it keeps writing to the (now
+            # anonymous) inode, which the kernel frees once the last fd
+            # goes away.
+            with contextlib.suppress(OSError):
+                os.unlink(self._disk_path)
         if any(
             t is not None and t.is_alive()
             for t in (self._store_thread, self._load_thread)
         ):
+            # Closing under a still-running IO thread would let the fd
+            # number be reused by an unrelated open(), turning its next
+            # pwritev into a write into that file; and the thread may
+            # still DMA into the staging buffers. Leaking the fd and the
+            # registrations for the remaining process lifetime is the
+            # cheaper failure.
             logger.warning(
-                "IO thread still running after shutdown timeout; leaking fd %d",
+                "IO thread still running after shutdown timeout; "
+                "leaking fd %d and its staging registrations",
                 self._fd,
             )
             return
-        os.close(self._fd)
-        self._fd = -1
+        if self._fd >= 0:
+            os.close(self._fd)
+            self._fd = -1
+        # Both IO threads are dead, but a thread that died from an
+        # exception can leave queued DMA behind, so drain the copy
+        # streams before unregistering. Leaving the buffers registered
+        # breaks an in-process engine re-created later, when
+        # re-registering the same heap addresses fails; this must also
+        # happen when init() failed after pinning but before opening the
+        # file (threads never started, _fd < 0). If a thread was still
+        # alive above we leaked the fd and leak the registrations with
+        # it, for the same reason.
+        for stream in (self._store_stream, self._load_stream):
+            if stream is not None:
+                try:
+                    stream.synchronize()
+                except Exception:
+                    logger.exception("Failed to synchronize disk copy stream")
+        for caches in (self._store_buffer_caches, self._load_buffer_caches):
+            for buf in caches.values():
+                try:
+                    unpin_tensor(buf)
+                except Exception:
+                    logger.exception("Failed to unregister disk staging buffer")
 
     def _store_loop(
         self,
