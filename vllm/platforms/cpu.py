@@ -124,6 +124,10 @@ class CpuPlatform(Platform):
     dist_backend: str = "gloo"
     device_control_env_var = DEVICE_CONTROL_ENV_VAR
 
+    @classmethod
+    def reserve_nixl_kv_transfer_cores(cls) -> bool:
+        return True
+
     @property
     def supported_dtypes(self) -> list[torch.dtype]:
         if self.get_cpu_architecture() == CpuArchEnum.POWERPC:
