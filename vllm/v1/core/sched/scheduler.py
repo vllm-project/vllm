@@ -1535,6 +1535,9 @@ class Scheduler(SchedulerInterface):
                             + padded_num_tokens
                             + self.num_sampled_tokens_per_step
                             <= self.max_model_len
+                            # A width above the full step budget can never fit,
+                            # so waiting for it would stall the request.
+                            and padded_num_tokens <= self.max_num_scheduled_tokens
                         ):
                             if padded_num_tokens > request_token_budget:
                                 # Prefer to not schedule than schedule un-padded.

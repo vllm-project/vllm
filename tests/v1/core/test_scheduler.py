@@ -4073,6 +4073,27 @@ def test_spec_decode_padding_first_decode_step():
     assert out.scheduled_spec_decode_tokens[r2.request_id] == [-1] * num_spec
 
 
+@pytest.mark.parametrize(("num_spec", "expected_tokens"), [(3, 4), (5, 1)])
+def test_spec_decode_padding_over_budget_does_not_stall(num_spec, expected_tokens):
+    """Skip padding only if its width exceeds the full step token budget."""
+    scheduler = create_scheduler(
+        num_speculative_tokens=num_spec,
+        max_num_batched_tokens=4,
+        max_num_seqs=2,
+        max_model_len=128,
+        use_kv_connector=mock_kv(matched_tokens=32, is_async=False),
+    )
+    (resumed,) = create_requests(num_requests=1, num_tokens=33, max_tokens=16)
+
+    scheduler.add_request(resumed)
+    out = scheduler.schedule()
+
+    assert out.num_scheduled_tokens[resumed.request_id] == expected_tokens
+    assert (resumed.request_id in out.scheduled_spec_decode_tokens) == (
+        expected_tokens > 1
+    )
+
+
 def test_spec_decode_padding_resumed_request_without_running_requests():
     """Pad a synchronously resumed request even without local running work."""
     num_spec = 3
