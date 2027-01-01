@@ -83,6 +83,13 @@ def vllm_attention_forward(
 ):
     self_attn = getattr(module, VLLM_ATTN_ATTR)
     check_sinks(module, self_attn, kwargs.get("s_aux"))
+    # `Attention` views the keys as the config's heads, whatever the model passes
+    if key.shape[1] * key.shape[-1] != self_attn.num_kv_heads * self_attn.head_size:
+        raise ValueError(
+            f"{type(module).__name__} passes {key.shape[1]} KV heads of size "
+            f"{key.shape[-1]}, but vLLM expects {self_attn.num_kv_heads} of size "
+            f"{self_attn.head_size} from the config, so the output would be wrong."
+        )
     hidden = query.shape[-2]
     head_dim_qk = query.shape[-1]
     head_dim_v = value.shape[-1]
