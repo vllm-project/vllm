@@ -635,6 +635,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
 
             if isinstance(sampling_params, BeamSearchParams):
                 generator = self.beam_search(
+                    response_logprobs=request.logprobs,
                     prompt=engine_input,
                     request_id=request_id,
                     params=sampling_params,

@@ -74,6 +74,7 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.mem_utils import device_memory_info
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.outputs import LogprobsTensors
+from vllm.v1.worker.beam_logprobs import beam_logit_rows
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -1371,6 +1372,7 @@ class DiffusionSampler:
         allowed: torch.Tensor | None,
         num_logprobs: int,
         max_token_ids: int,
+        stable_rows: slice | torch.Tensor | None,
     ) -> LogprobsTensors:
         """Logprobs of every row of a [n, W, vocab] tile at its argmax."""
         n, W, _ = scaled.shape
@@ -1413,6 +1415,7 @@ class DiffusionSampler:
             ),
             max_per_req_token_ids=max_token_ids,
             logits_mode=self.logits_mode,
+            stable_rows=stable_rows,
         )
 
     def _stash_tile_logprobs(
@@ -1427,6 +1430,7 @@ class DiffusionSampler:
         allowed: torch.Tensor | None,
         num_logprobs: int,
         max_token_ids: int,
+        request_slots: np.ndarray,
     ) -> None:
         """Stash the logprobs of the tile requests at `lp_np` where `keep`.
 
@@ -1449,6 +1453,15 @@ class DiffusionSampler:
                 allowed,
                 num_logprobs,
                 max_token_ids,
+                beam_logit_rows(
+                    np.repeat(
+                        self.sampling_states.stable_logprob_topk[request_slots[lp_np]],
+                        W,
+                    ),
+                    rows.device,
+                )
+                if allowed is None
+                else None,
             )
             masked_stash_write(stash, slots, keep, new)
             return
@@ -1515,6 +1528,9 @@ class DiffusionSampler:
                 ),
                 max_per_req_token_ids=max_token_ids,
                 logits_mode=self.logits_mode,
+                stable_rows=slice(None)
+                if self.sampling_states.stable_logprob_topk[slot]
+                else None,
             )
 
     def _emitted_logprobs(
@@ -1833,6 +1849,7 @@ class DiffusionSampler:
                         allowed,
                         num_logprobs,
                         max_token_ids,
+                        decode_slots_np[sel_np],
                     )
                 if len(wide_np):
                     self._pend_wide_logprobs(
