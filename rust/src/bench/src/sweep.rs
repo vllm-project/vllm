@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use crate::config::BenchConfig;
+use crate::config::{BenchConfig, validate_request_rate};
 use crate::error::{BenchError, Result};
 use crate::output::json::save_point_result;
 
@@ -363,12 +363,11 @@ pub fn parse_rate_values(s: &str) -> Result<Vec<f64>> {
     s.split(',')
         .map(|v| {
             let v = v.trim();
-            if v == "inf" {
-                Ok(f64::INFINITY)
-            } else {
-                v.parse::<f64>()
-                    .map_err(|_| BenchError::Config(format!("Invalid request rate value: '{v}'")))
-            }
+            let rate = v
+                .parse::<f64>()
+                .map_err(|_| BenchError::Config(format!("Invalid request rate value: '{v}'")))?;
+            validate_request_rate(rate, "--sweep-request-rate")?;
+            Ok(rate)
         })
         .collect()
 }
@@ -406,6 +405,23 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn sweep_request_rate_requires_positive_values() {
+        for value in ["0", "-0.5", "-inf", "NaN"] {
+            assert!(
+                matches!(
+                    parse_rate_values(&format!("100,{value}")),
+                    Err(BenchError::Config(message)) if message.contains("--sweep-request-rate")
+                ),
+                "100,{value}"
+            );
+        }
+        assert_eq!(
+            parse_rate_values("0.5,inf").unwrap(),
+            vec![0.5, f64::INFINITY]
+        );
+    }
 
     fn point(result_json: serde_json::Value) -> SweepPoint {
         let ss_request_throughput = ss_f64(&result_json, "request_throughput");
