@@ -12,6 +12,7 @@ its num_computed_tokens then measures how much offloaded KV actually loaded.
 Expected hits: How many tokens we expect to load for different attention patterns;
 """
 
+from collections import Counter
 from unittest.mock import patch
 
 import pytest
@@ -43,7 +44,9 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
 )
+from vllm.v1.kv_offload.base import ReqContext, StoreTrigger, make_offload_key
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.tiering.base import TieringOffloadingMetrics
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -213,10 +216,57 @@ def test_tiering_promotion_shrink(layout, prompt_chunks, expected_hit_tokens):
     _run(layout, prompt_chunks, expected_hit_tokens)
 
 
+def test_request_without_promotion_space_counts_once():
+    """A hit larger than the CPU tier is refused until the connector asks for
+    what fits. The exported counter rises once for the request."""
+    get_stats = OffloadingConnector.get_kv_connector_stats
+    requests = Counter()
+
+    def record_requests(self):
+        stats = get_stats(self)
+        if stats is not None:
+            requests.update(
+                stats.data["data"].get(
+                    TieringOffloadingMetrics.PROMOTION_FAILED_REQUESTS, {}
+                )
+            )
+        return stats
+
+    with patch.object(OffloadingConnector, "get_kv_connector_stats", record_requests):
+        _run("full", 16, CAPACITY_CHUNKS * BS)
+    assert requests == {("no_space",): 1}
+
+
 @pytest.mark.parametrize("prompt_chunks", [16, 24])
 def test_resent_prompt_larger_than_the_cpu_tier_loads_what_fits(prompt_chunks):
     """Storing the prompt leaves part of it only on the secondary tier."""
     _run("full", prompt_chunks, CAPACITY_CHUNKS * BS, resend=True)
+
+
+def test_promotion_that_loses_its_room_is_planned_again():
+    """A store in the step that commits a hit takes 8 of the CPU tier's 12 chunks
+    before the hit's 8 promotions claim theirs. The hit still loads, once the
+    store lands."""
+    on_schedule_end = TieringOffloadingManager.on_schedule_end
+    writer = ReqContext("writer")
+    keys = [make_offload_key(bytes([i]), 0) for i in range(8)]
+    positions = [BS * (i + 1) for i in range(8)]
+    trigger = StoreTrigger.ON_PREEMPTION
+
+    def store_in_the_first_step(self, context):
+        if writer.req_id in self._req_state:
+            return on_schedule_end(self, context)
+        self.on_new_request(writer)
+        output = self.prepare_store(keys, positions, writer, trigger=trigger)
+        assert output is not None and output.keys_to_store == keys
+        on_schedule_end(self, context)
+        self.complete_store(keys, positions, writer, trigger=trigger)
+        return True
+
+    with patch.object(
+        TieringOffloadingManager, "on_schedule_end", store_in_the_first_step
+    ):
+        _run("full", 8, 32)
 
 
 def test_promoted_hit_reports_its_secondary_tier():

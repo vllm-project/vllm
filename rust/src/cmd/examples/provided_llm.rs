@@ -183,7 +183,7 @@ impl Llm for ExampleLlm {
                 kv_transfer_params: None,
                 ec_transfer_params: None,
                 sampling_mask: None,
-                spec_decode_metrics: None,
+                spec_decode_chunks: Default::default(),
                 routed_experts: Default::default(),
                 aux_objects: None,
                 remaining_prefill_tokens: None,

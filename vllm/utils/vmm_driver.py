@@ -446,7 +446,7 @@ class CudaVmmDriver(VmmDriver):
         self._check(lib.cuCtxSetCurrent(pctx))
 
 
-class HipVmmDriver(VmmDriver):
+class HipVmmDriver(VmmDriver):  # unref: ignore[unused-class]
     """HIP mirrors the CUDA VMM API with identical signatures, structs and constants."""
 
     dlpack_device_type = 10  # kDLROCM
@@ -521,7 +521,7 @@ class HipVmmDriver(VmmDriver):
             self._check(self._lib.hipSetDevice(device_index))
 
 
-class XpuVmmDriver(VmmDriver):
+class XpuVmmDriver(VmmDriver):  # unref: ignore[unused-class]
     """Intel XPU VMM on PyTorch's SYCL context, through vllm-xpu-kernels ops."""
 
     def __init__(self) -> None:
@@ -607,17 +607,20 @@ def _set_access_fails_within_reservation(driver: VmmDriver, device_index: int) -
         driver.free_reserved(base, sum(sizes))
 
 
-@cache
 def get_vmm_driver() -> VmmDriver:
-    import torch
-
     from vllm.platforms import current_platform
 
-    if current_platform.is_xpu():
-        return XpuVmmDriver()
-    if torch.version.hip is not None:
-        return HipVmmDriver()
-    return CudaVmmDriver()
+    driver_cls = current_platform.get_vmm_driver_cls()
+    if driver_cls is None:
+        raise RuntimeError("The current platform does not provide a VMM driver.")
+    return _get_vmm_driver(driver_cls)
+
+
+@cache
+def _get_vmm_driver(driver_cls: str) -> VmmDriver:
+    from vllm.utils.import_utils import resolve_obj_by_qualname
+
+    return resolve_obj_by_qualname(driver_cls)()
 
 
 @cache
@@ -627,13 +630,13 @@ def vmm_unavailable_reason(export_handle_types: int = 0) -> str | None:
     Checks library load, entry points, known runtime defects (by probing), and
     one reserve/create/map/set-access/unmap/release round trip of a single
     granule, created with `export_handle_types` (see `VmmDriver.create`).
-    Covers WSL2 and non-CUDA/ROCm/XPU builds.
+    Covers WSL2 and platforms without VMM support.
     """
     try:
         import torch
 
         if not torch.accelerator.is_available():
-            return "no CUDA/ROCm/XPU device is available"
+            return "no accelerator device is available"
         driver = get_vmm_driver()
         device_index = torch.accelerator.current_device_index()
         driver.ensure_context(device_index)

@@ -18,7 +18,7 @@ from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS, SamplingStates
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
-    RejectionSampler,
+    ChainRejectionSampler,
     _iter_request_chunks,
 )
 
@@ -28,7 +28,7 @@ def _make_input_batch(
     idx_mapping_np: np.ndarray,
     device: torch.device,
 ) -> SimpleNamespace:
-    """Minimal InputBatch fields read by RejectionSampler._verify_in_chunks."""
+    """Minimal InputBatch fields read by ChainRejectionSampler._verify_in_chunks."""
     num_reqs = len(idx_mapping_np)
     num_logits_per_req = np.diff(cu_num_logits_np)
     return SimpleNamespace(
@@ -51,9 +51,9 @@ def _make_input_batch(
 
 def _make_rejection_sampler(
     sampler: SimpleNamespace, num_speculative_steps: int
-) -> RejectionSampler:
-    """RejectionSampler for standard, fixed-boundary, unwatermarked verification."""
-    rejection_sampler = object.__new__(RejectionSampler)
+) -> ChainRejectionSampler:
+    """ChainRejectionSampler: standard, fixed-boundary, unwatermarked verification."""
+    rejection_sampler = object.__new__(ChainRejectionSampler)
     rejection_sampler.sampler = sampler
     rejection_sampler.num_speculative_steps = num_speculative_steps
     rejection_sampler.enable_adaptive_verification = False
