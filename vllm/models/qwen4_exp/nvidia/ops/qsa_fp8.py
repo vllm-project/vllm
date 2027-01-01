@@ -243,7 +243,10 @@ def _qsa_sparse_paged_decode_kernel(
         valid_count = qsa_selection_count(position, BLOCK_TOPK, COMPRESS_RATIO)
         if launch_pdl:
             tl.extra.cuda.gdc_wait()
-    valid_row = position >= 0
+    if position < 0:
+        if launch_pdl:
+            tl.extra.cuda.gdc_launch_dependents()
+        return
     query_even = _e4m3_pairs_to_fp16(q_pairs, False)
     query_odd = _e4m3_pairs_to_fp16(q_pairs, True)
     score_scale = softmax_scale * 1.4426950408889634
@@ -343,7 +346,7 @@ def _qsa_sparse_paged_decode_kernel(
             + row * stride_output_gate_row
             + (first_head + head_offsets[:, None]) * stride_output_gate_head
             + dim_offsets[None, :],
-            mask=head_mask & valid_row,
+            mask=head_mask,
             other=0.0,
         ).to(tl.float32)
         normalized_output = normalized_output.to(tl.float32) * tl.sigmoid(output_gate)
@@ -353,7 +356,7 @@ def _qsa_sparse_paged_decode_kernel(
             + (first_head + head_offsets[:, None]) * stride_output_head
             + dim_offsets[None, :],
             normalized_output,
-            mask=head_mask & valid_row,
+            mask=head_mask,
         )
     else:
         partial_lse = tl.where(
@@ -369,12 +372,12 @@ def _qsa_sparse_paged_decode_kernel(
             * HEAD_DIM
             + dim_offsets[None, :],
             out_fp32,
-            mask=head_mask & valid_row,
+            mask=head_mask,
         )
         tl.store(
             partial_lse_ptr + partial_row * NUM_QUERY_HEADS + first_head + head_offsets,
             partial_lse,
-            mask=(head_offsets < GROUP_SIZE) & valid_row,
+            mask=head_offsets < GROUP_SIZE,
         )
         if launch_pdl:
             tl.extra.cuda.gdc_launch_dependents()

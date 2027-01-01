@@ -147,7 +147,10 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
 
     position = tl.load(positions_ptr + row)
-    valid_row = position >= 0
+    if position < 0:
+        if launch_pdl:
+            tl.extra.cuda.gdc_launch_dependents()
+        return
     valid_count = qsa_selection_count(position, BLOCK_TOPK, COMPRESS_RATIO)
 
     head_offsets = tl.arange(0, BLOCK_M)
@@ -269,7 +272,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             + row * stride_output_gate_row
             + (first_head + head_offsets[:, None]) * stride_output_gate_head
             + dim_offsets[None, :],
-            mask=output_mask & valid_row,
+            mask=output_mask,
             other=0.0,
         ).to(tl.float32)
         normalized_output = normalized_output.to(tl.float32) * tl.sigmoid(output_gate)
@@ -279,7 +282,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             + (first_head + head_offsets[:, None]) * stride_output_head
             + dim_offsets[None, :],
             normalized_output,
-            mask=output_mask & valid_row,
+            mask=output_mask,
         )
     else:
         partial_lse = tl.where(
@@ -294,12 +297,12 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             * HEAD_DIM
             + dim_offsets[None, :],
             normalized_output,
-            mask=output_mask & valid_row,
+            mask=output_mask,
         )
         tl.store(
             partial_lse_ptr + partial_row * NUM_QUERY_HEADS + first_head + head_offsets,
             partial_lse,
-            mask=(head_offsets < GROUP_SIZE) & valid_row,
+            mask=head_offsets < GROUP_SIZE,
         )
         if launch_pdl:
             tl.extra.cuda.gdc_launch_dependents()
@@ -325,7 +328,10 @@ def _qsa_merge_splitk_kernel(
 ) -> None:
     row = tl.program_id(0)
     head = tl.program_id(1)
-    valid_row = tl.load(positions_ptr + row) >= 0
+    if tl.load(positions_ptr + row) < 0:
+        if launch_pdl:
+            tl.extra.cuda.gdc_launch_dependents()
+        return
     split_offsets = tl.arange(0, BLOCK_SPLITS)
     dim_offsets = tl.arange(0, HEAD_DIM)
     split_mask = split_offsets < NUM_SPLITS
@@ -334,7 +340,7 @@ def _qsa_merge_splitk_kernel(
     split_rows = split_offsets.to(tl.int64) * num_rows + row
     lse = tl.load(
         partial_lse_ptr + split_rows * NUM_QUERY_HEADS + head,
-        mask=split_mask & valid_row,
+        mask=split_mask,
         other=-float("inf"),
     )
     lse_max = tl.max(lse, axis=0)
@@ -346,7 +352,7 @@ def _qsa_merge_splitk_kernel(
         partial_output_ptr
         + (split_rows[:, None] * NUM_QUERY_HEADS + head) * HEAD_DIM
         + dim_offsets[None, :],
-        mask=(split_mask & valid_row)[:, None],
+        mask=split_mask[:, None],
         other=0.0,
     )
     merged = tl.sum(partial_output * weights[:, None], axis=0)
@@ -359,14 +365,11 @@ def _qsa_merge_splitk_kernel(
         + row * stride_output_gate_row
         + head * stride_output_gate_head
         + dim_offsets,
-        mask=valid_row & (dim_offsets < HEAD_DIM),
-        other=0.0,
     ).to(tl.float32)
     merged = merged.to(tl.float32) * tl.sigmoid(output_gate)
     tl.store(
         output_ptr + row * stride_output_row + head * stride_output_head + dim_offsets,
         merged,
-        mask=valid_row & (dim_offsets < HEAD_DIM),
     )
     if launch_pdl:
         tl.extra.cuda.gdc_launch_dependents()
