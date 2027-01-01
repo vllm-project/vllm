@@ -709,6 +709,9 @@ class SingleTypeKVCacheManager(ABC):
             block_size=self.block_size,
             kv_cache_group_id=self.kv_cache_group_id,
             block_mask=block_mask,
+            # Async receives publish their valid prefix before leaving the
+            # waiting state. Those blocks need no write in this step's forward.
+            materialized=request.status == RequestStatus.WAITING_FOR_REMOTE_KVS,
         )
 
         self.num_cached_block[request.request_id] = num_full_blocks

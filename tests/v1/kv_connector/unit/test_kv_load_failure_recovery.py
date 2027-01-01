@@ -107,6 +107,51 @@ def _create_async_load_scheduler(
     return scheduler
 
 
+@pytest.mark.parametrize("fail_second_block", [False, True])
+def test_async_load_prefix_reuse(fail_second_block: bool):
+    """A reader can reuse only the completed part of an async load."""
+    # A one-token budget prevents recomputation from filling a failed block.
+    config = create_vllm_config(
+        max_num_seqs=1, max_num_batched_tokens=1, kv_load_failure_policy="recompute"
+    )
+    scheduler = create_scheduler(config)
+    manager = scheduler.kv_cache_manager
+    prefix = 3 * scheduler.block_size
+    loader = create_request(num_tokens=prefix + 1, common_prefix_len=prefix)
+    reader = create_request(num_tokens=prefix + 1, common_prefix_len=prefix)
+    scheduler.connector = create_mock_connector()
+    scheduler.connector.get_num_new_matched_tokens.return_value = (prefix, True)
+    scheduler.connector.request_finished.return_value = (False, None)
+    scheduler.connector.take_events.return_value = ()
+    scheduler.add_request(loader)
+
+    step = scheduler.schedule()
+    assert loader.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    (ids,) = manager.get_block_ids(loader.request_id)
+    scheduler.update_from_output(step, create_model_runner_output([]))
+    step = scheduler.schedule()
+    assert manager.get_computed_blocks(reader)[1] == 0
+
+    output = create_model_runner_output(
+        [],
+        finished_recving={loader.request_id},
+        invalid_block_ids={ids[1]} if fail_second_block else set(),
+    )
+    scheduler.update_from_output(step, output)
+    step = scheduler.schedule()
+
+    hits, num_tokens, _ = manager.get_computed_blocks(reader)
+    expected = 1 if fail_second_block else 3
+    assert num_tokens == expected * scheduler.block_size
+    assert hits.get_block_ids() == (ids[:expected],)
+    assert not any(manager.is_block_unmaterialized(i) for i in ids[:expected])
+
+    scheduler.update_from_output(step, create_model_runner_output([loader]))
+    scheduler.finish_requests(loader.request_id, RequestStatus.FINISHED_ABORTED)
+    assert scheduler.reset_prefix_cache()
+    assert manager.get_computed_blocks(reader)[1] == 0
+
+
 def test_failed_async_load_does_not_block_completed_loads():
     """A request whose failed load freed its blocks must not be scheduled ahead
     of requests that hold blocks: it can take the blocks they need, or its
