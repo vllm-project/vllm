@@ -41,6 +41,7 @@ from typing import Any, Literal
 
 import aiohttp
 import numpy as np
+from prometheus_client.parser import text_string_to_metric_families
 from tqdm.asyncio import tqdm
 
 from vllm.benchmarks.datasets import SampleRequest, add_dataset_parser, get_samples
@@ -268,10 +269,24 @@ class SpecDecodeMetrics:
     draft_per_pos: dict[int, int]
 
 
+def _iter_counters(text: str, prefix: str) -> Iterator[tuple[str, dict[str, str], int]]:
+    # Only LF delimits samples. Other line separators are valid label text.
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line.startswith(prefix):
+            continue
+        # A malformed sample should not discard the rest of the scrape.
+        with contextlib.suppress(ValueError, OverflowError):
+            for family in text_string_to_metric_families(line):
+                for sample in family.samples:
+                    if sample.name.endswith("_total"):
+                        yield sample.name, sample.labels, int(sample.value)
+
+
 def parse_spec_decode_metrics(text: str) -> SpecDecodeMetrics | None:
     """Parse speculative decoding counters from Prometheus text.
 
-    Returns None if the text has no speculative decoding counters.
+    Returns None if no speculative decoding counter has a valid numeric value.
     """
     num_drafts = 0
     num_draft_tokens = 0
@@ -281,31 +296,14 @@ def parse_spec_decode_metrics(text: str) -> SpecDecodeMetrics | None:
     num_verified_tokens = 0
     found_spec_decode = False
 
-    for line in text.split("\n"):
-        line = line.strip()
-        if not line.startswith("vllm:spec_decode"):
-            continue
-        # Extract metric name (before labels) to avoid matching
-        # substrings inside label values.
-        parts = line.split(None, 1)
-        metric_name = parts[0].split("{")[0]
-        if not metric_name.endswith("_total"):
-            continue
+    for metric_name, labels, val in _iter_counters(text, "vllm:spec_decode"):
         found_spec_decode = True
-        with contextlib.suppress(ValueError):
-            val = int(float(parts[-1]))
-            per_pos = None
-            if "num_accepted_tokens_per_pos" in metric_name:
-                per_pos = accepted_per_pos
-            elif "num_draft_tokens_per_pos" in metric_name:
-                per_pos = draft_per_pos
-            if per_pos is not None:
-                pos_label = 'position="'
-                if pos_label in line:
-                    start = line.index(pos_label) + len(pos_label)
-                    pos = int(line[start : line.index('"', start)])
-                    per_pos[pos] = per_pos.get(pos, 0) + val
-            elif "num_drafts" in metric_name:
+        if "num_accepted_tokens_per_pos" in metric_name:
+            per_pos = accepted_per_pos
+        elif "num_draft_tokens_per_pos" in metric_name:
+            per_pos = draft_per_pos
+        else:
+            if "num_drafts" in metric_name:
                 num_drafts += val
             elif "num_draft_tokens" in metric_name:
                 num_draft_tokens += val
@@ -313,6 +311,12 @@ def parse_spec_decode_metrics(text: str) -> SpecDecodeMetrics | None:
                 num_accepted_tokens += val
             elif "num_verified_tokens_total" in metric_name:
                 num_verified_tokens += val
+            continue
+
+        if "position" in labels:
+            with contextlib.suppress(ValueError):
+                pos = int(labels["position"])
+                per_pos[pos] = per_pos.get(pos, 0) + val
 
     if not found_spec_decode:
         return None
@@ -357,8 +361,7 @@ async def fetch_diffusion_metrics(
 ) -> DiffusionMetrics | None:
     """Fetch diffusion decoding metrics from the server's Prometheus endpoint.
 
-    Returns None if the model is not a diffusion model or metrics are not
-    available.
+    Returns None if no valid diffusion counters are available.
     """
     metrics_url = f"{base_url}/metrics"
     try:
@@ -372,26 +375,14 @@ async def fetch_diffusion_metrics(
             num_committed_tokens = 0
             found_diffusion = False
 
-            for line in text.split("\n"):
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-
-                if line.startswith("vllm:diffusion"):
-                    # Extract metric name (before labels) to avoid matching
-                    # substrings inside label values.
-                    parts = line.split(None, 1)
-                    metric_name = parts[0].split("{")[0]
-                    if not metric_name.endswith("_total"):
-                        continue
-                    found_diffusion = True
-                    with contextlib.suppress(ValueError):
-                        if "num_denoising_steps" in metric_name:
-                            num_denoising_steps += int(float(parts[-1]))
-                        elif "num_canvas_positions" in metric_name:
-                            num_canvas_positions += int(float(parts[-1]))
-                        elif "num_committed_tokens" in metric_name:
-                            num_committed_tokens += int(float(parts[-1]))
+            for metric_name, _, val in _iter_counters(text, "vllm:diffusion"):
+                found_diffusion = True
+                if "num_denoising_steps" in metric_name:
+                    num_denoising_steps += val
+                elif "num_canvas_positions" in metric_name:
+                    num_canvas_positions += val
+                elif "num_committed_tokens" in metric_name:
+                    num_committed_tokens += val
 
             if not found_diffusion:
                 return None
