@@ -4,6 +4,7 @@
 import pytest
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
+from vllm.config import ModelConfig, ReasoningConfig
 from vllm.entrypoints.generate.base.protocol import DeltaMessage
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.reasoning import ReasoningParserManager
@@ -98,3 +99,24 @@ def test_count_reasoning_tokens_delegates(tokenizer, thinking, expected):
     token_ids = [think[0], 11, 12, 13, think[1], 14]
 
     assert parser.count_reasoning_tokens(token_ids) == expected
+
+
+@pytest.mark.parametrize(
+    "parser_name, model",
+    [
+        ("deepseek_v3", REASONING_MODEL_NAME),
+        # poolside_v1 subclasses the deepseek_v3 parser.
+        ("poolside_v1", "poolside/Laguna-XS.2"),
+    ],
+)
+def test_reasoning_config_enables_thinking_budget(parser_name, model):
+    """`ReasoningConfig` builds the parser without chat_template_kwargs, so
+    the thinking budget token ids must not depend on the thinking mode."""
+    config = ReasoningConfig(reasoning_parser=parser_name)
+    config.initialize_token_ids(ModelConfig(model=model))
+
+    tokenizer = AutoTokenizer.from_pretrained(model)
+    think = tokenizer.convert_tokens_to_ids(["<think>", "</think>"])
+    assert config.enabled
+    assert config.reasoning_start_token_ids == [think[0]]
+    assert config.reasoning_end_token_ids == [think[1]]

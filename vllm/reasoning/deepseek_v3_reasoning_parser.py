@@ -36,13 +36,15 @@ class DeepSeekV3ReasoningParser(ReasoningParser):
         else:
             self._parser = IdentityReasoningParser(tokenizer, *args, **kwargs)
 
+    # Reported in both modes: `ReasoningConfig` is engine-wide and builds this
+    # parser without chat_template_kwargs to derive the thinking budget ids.
     @property
     def reasoning_start_str(self) -> str | None:
-        return self._parser.reasoning_start_str
+        return "<think>" if "<think>" in self.vocab else None
 
     @property
     def reasoning_end_str(self) -> str | None:
-        return self._parser.reasoning_end_str
+        return "</think>" if "</think>" in self.vocab else None
 
     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
         return self._parser.is_reasoning_end(input_ids)
