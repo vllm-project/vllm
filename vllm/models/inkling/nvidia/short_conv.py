@@ -28,22 +28,27 @@ from torch import nn
 from torch.nn.parameter import Parameter
 
 from vllm.distributed import get_tensor_model_parallel_rank
-from vllm.forward_context import get_forward_context
 from vllm.model_executor.utils import set_weight_attrs
 
 from .ops import fused_sconv
-from .sconv_swa_attn import InklingConvState, InklingSconvMetadata
+from .sconv_swa_attn import PagedConvState
 
 
 class InklingShortConv(nn.Module):
     def __init__(
-        self, dim: int, kernel_size: int, owner: InklingConvState, stream_idx: int
+        self,
+        dim: int,
+        kernel_size: int,
+        owner: PagedConvState,
+        stream_idx: int,
+        use_residual: bool = True,
     ) -> None:
         super().__init__()
         self.dim = dim
         self.kernel_size = kernel_size
         self.owner = owner
         self.stream_idx = stream_idx
+        self.use_residual = use_residual
         self.tp_rank = get_tensor_model_parallel_rank()
 
         # Depthwise conv weight; checkpoint stores (dim, 1, W).
@@ -58,17 +63,9 @@ class InklingShortConv(nn.Module):
 
     def forward(self, x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         # x: (num_tokens, dim); positions: (num_tokens,) absolute positions.
-        attn_metadata = get_forward_context().attn_metadata
-        if not isinstance(attn_metadata, dict):
-            # Memory-profiling / no metadata: identity (residual).
-            return x
-        m = attn_metadata.get(self.owner.prefix)
+        m = self.owner.get_metadata()
         if m is None:
-            return x
-        assert isinstance(m, InklingSconvMetadata)
-        cache = self.owner.kv_cache
-        if cache.numel() == 0:
-            # Cache not yet bound (profiling before KV alloc): identity.
+            # Memory profiling, before the cache is bound: identity.
             return x
 
         off_s, ws = self.owner.stream_ranges[self.stream_idx]
@@ -85,7 +82,7 @@ class InklingShortConv(nn.Module):
         return fused_sconv(
             x,
             weight,
-            cache,
+            self.owner.kv_cache,
             positions,
             m.block_table,
             m.seq_idx,
@@ -95,5 +92,5 @@ class InklingShortConv(nn.Module):
             ws,
             block_size,
             activation=None,
-            use_residual=True,
+            use_residual=self.use_residual,
         )

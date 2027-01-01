@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import torch
 
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import HAS_TRITON, tl, triton
 
 
 @triton.jit
@@ -40,7 +40,7 @@ def _fused_sconv_kernel(
     out_ptr,  # [T, H*WS]
     pos_ptr,  # [T] int64 absolute position per token
     seq_idx_ptr,  # [T] int32 token -> batch request
-    slot_ptr,  # [T] int64 flat slot (block*N + blk_off); < 0 => PAD
+    slot_ptr,  # [T] int64 flat slot (block*N + blk_off); < 0 => PAD, < N => null
     block_table_ptr,  # [num_reqs, max_blocks] int32 block_table
     qstart_ptr,  # [T] int32 first x-row of the token's request
     T,  # num tokens
@@ -85,7 +85,8 @@ def _fused_sconv_kernel(
 
     tc_mask = t_mask[:, None] & c_mask[None, :]
 
-    # 1) Insert each token's input into its paged slot (skip PAD rows).
+    # 1) Insert each token's input into its paged slot (skip PAD rows and rows
+    # whose slot is unbacked, i.e. in the null block).
     xv = tl.load(x_ptr + toff[:, None] * stride_x_t + coff[None, :], mask=tc_mask)
     safe_slot = tl.maximum(slot, 0)
     dst = (
@@ -95,7 +96,7 @@ def _fused_sconv_kernel(
         + (safe_slot % N)[:, None] * stride_c_n
         + cd[None, :] * stride_c_d
     )
-    tl.store(dst, xv, mask=tc_mask & valid[:, None])
+    tl.store(dst, xv, mask=tc_mask & (slot >= N)[:, None])
 
     # 2) Convolve the W taps ending at each token's `pos`. Each tap is read from
     # `x` if it falls inside this forward (row >= the request's first row), else
@@ -171,6 +172,22 @@ def fused_sconv(
     under eager / piecewise / full capture.
     """
     T = x.shape[0]
+    if not HAS_TRITON:
+        assert activation is None
+        window = update_conv_window(
+            x,
+            cache,
+            positions,
+            block_table,
+            seq_idx,
+            slot_mapping,
+            query_start,
+            off_s,
+            ws,
+            weight.shape[1],
+        )
+        acc = (window.float() * weight.t().float()).sum(1)
+        return (acc + x.float() if use_residual else acc).to(x.dtype)
     out = torch.empty_like(x)
     if T == 0:
         return out
@@ -217,6 +234,47 @@ def fused_sconv(
         BLOCK_C=BLOCK_C,
         num_warps=4,
     )
+    return out
+
+
+def update_conv_window(
+    x: torch.Tensor,  # [T, H*ws]
+    cache: torch.Tensor,  # [num_blocks, H, N, D]
+    positions: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_idx: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    query_start: torch.Tensor,
+    off_s: int,
+    ws: int,
+    window: int,
+) -> torch.Tensor:
+    """Torch equivalent of the addressing in `fused_sconv`.
+
+    Inserts `x` into its slots and returns `[T, window, H*ws]`: the stream's
+    inputs at the `window` positions ending at each token, zero before the
+    start of the sequence.
+    """
+    T = x.shape[0]
+    H, N = cache.shape[1:3]
+    stream = cache[..., off_s : off_s + ws]
+    lags = torch.arange(1 - window, 1, device=x.device)
+    rows = torch.arange(T, device=x.device)[:, None] + lags
+    src = positions[:, None] + lags
+    logical = (src.clamp_min(0) // N).clamp_max(block_table.shape[1] - 1)
+    blocks = block_table[seq_idx[:, None], logical]
+    cached = stream[blocks, :, src.clamp_min(0) % N].flatten(2)
+    out = torch.where(
+        (rows >= query_start[:, None])[..., None], x[rows.clamp_min(0)], cached
+    )
+    valid = (slot_mapping[:, None] >= 0) & (src >= 0)
+    out = torch.where(valid[..., None], out, 0)
+
+    # Unbacked rows rewrite the null block's contents with themselves.
+    slots = slot_mapping.clamp_min(0)
+    index = (slots // N, slice(None), slots % N)
+    backed = (slot_mapping >= N)[:, None, None]
+    stream[index] = torch.where(backed, x.view(T, H, ws), stream[index])
     return out
 
 
@@ -274,6 +332,18 @@ def sconv_seq_metadata(
         raise ValueError("seq_idx_out is too small for the padded token count")
     if num_padded_tokens > query_start_out.shape[0]:
         raise ValueError("query_start_out is too small for the padded token count")
+
+    if not HAS_TRITON:
+        rows = torch.arange(num_actual_tokens, device=query_start_loc.device)
+        ends = query_start_loc[1 : num_reqs + 1].contiguous()
+        seq_idx = torch.searchsorted(ends, rows, right=True)
+        for buffer, values in (
+            (seq_idx_out, seq_idx),
+            (query_start_out, query_start_loc[seq_idx]),
+        ):
+            buffer[:num_actual_tokens] = values
+            buffer[num_actual_tokens:num_padded_tokens] = 0
+        return
 
     BLOCK = 256
     n_iters = (num_reqs - 1).bit_length()
