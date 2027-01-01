@@ -7,6 +7,7 @@ n-gram embedding table can be kept in pinned host memory and looked up through
 Unified Virtual Addressing on any CUDA-alike platform.
 """
 
+import functools
 import mmap
 import threading
 import weakref
@@ -18,6 +19,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import (
     get_dp_group,
@@ -66,6 +68,30 @@ from vllm.utils.platform_utils import is_uva_available
 from .ple import PLEVocabParallelEmbedding
 
 logger = init_logger(__name__)
+
+
+@functools.cache
+def _has_ple_pinned_cuda_op() -> bool:
+    return hasattr(torch.ops._C, "qwen4_exp_ple_pinned_lookup")
+
+
+def _can_use_ple_pinned_cuda(
+    uva_weight: torch.Tensor,
+    ids: torch.Tensor,
+    output: torch.Tensor,
+    row_bytes: int,
+) -> bool:
+    if not (envs.VLLM_QWEN4_EXP_PLE_PINNED_CUDA and _has_ple_pinned_cuda_op()):
+        return False
+    is_aligned_row = row_bytes % 16 == 0 and row_bytes > 0
+    is_contiguous = (
+        ids.dtype == torch.int64
+        and ids.is_contiguous()
+        and output.is_contiguous()
+        and uva_weight.is_contiguous()
+    )
+    is_16b_aligned = (uva_weight.data_ptr() & 15) == 0 and (output.data_ptr() & 15) == 0
+    return is_aligned_row and is_contiguous and is_16b_aligned
 
 
 class Qwen4ExpPLEEmbedding(PLEVocabParallelEmbedding, ABC):
@@ -299,6 +325,16 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
     ) -> None:
         """Copy the ETP-owned rows for `ids` from pinned host memory."""
         row_bytes = layer.embedding_dim * layer.weight.element_size()
+        if _can_use_ple_pinned_cuda(layer._uva_weight, ids, output, row_bytes):
+            torch.ops._C.qwen4_exp_ple_pinned_lookup(
+                layer._uva_weight,
+                ids,
+                output,
+                row_bytes,
+                layer.shard_indices.org_vocab_start_index,
+                layer.shard_indices.org_vocab_end_index,
+            )
+            return
         _lookup_ple_embedding_from_pinned_kernel[(ids.numel(),)](
             layer._uva_weight,
             ids,
