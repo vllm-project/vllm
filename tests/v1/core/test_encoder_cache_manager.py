@@ -1084,3 +1084,84 @@ def test_generic_async_reset_ignores_old_completion(generic_async_connector):
     assert manager.get_cached_num_encoder_embeds(request, 0) == 2
     manager.free(request)
     assert manager.num_freeable_slots == 8
+
+
+def test_reserve_loads_tracks_all_positions_with_duplicate_mm_hash():
+    """Repeated mm_hash items in one request must register every position."""
+    from tests.v1.core.utils import create_requests
+
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=16,
+        mm_hashes_list=[["img", "img"]],
+        mm_positions=[[PlaceholderRange(0, 4), PlaceholderRange(6, 4)]],
+    )
+    manager = EncoderCacheManager(8)
+
+    callbacks = manager.reserve_loads(request, [0, 1])
+    assert callbacks is not None
+    assert set(callbacks) == {"img"}
+    callbacks["img"](True)
+
+    assert manager.get_cached_input_ids(request) == {0, 1}
+    assert manager.request_hash_refs[request.request_id] == {"img": 2}
+    assert manager.num_free_slots == 4
+    assert manager.num_freeable_slots == 4
+
+    # Freeing the first occurrence must keep the entry pinned for position 1.
+    manager.free_encoder_input(request, 0)
+    assert manager.get_cached_input_ids(request) == {1}
+    assert "img" not in manager.freeable
+    assert manager.num_freeable_slots == 4
+
+    # Freeing the final occurrence releases the entry to freeable.
+    manager.free_encoder_input(request, 1)
+    assert not manager.get_cached_input_ids(request)
+    assert "img" in manager.freeable
+    assert manager.num_freeable_slots == 8
+
+
+def test_reserve_loads_rejects_mismatched_embed_counts_for_duplicate_mm_hash():
+    """Conflicting embed counts under one identifier must reject reservation."""
+    request = MockRequest("req-mismatch", ["img", "img"], [4, 2])
+    manager = EncoderCacheManager(8)
+
+    assert manager.reserve_loads(request, [0, 1]) is None
+    assert manager.num_free_slots == 8
+    assert manager.num_freeable_slots == 8
+    assert not manager._pending
+    assert not manager._load_holds
+
+
+def test_async_load_scheduler_preserves_duplicate_mm_hash_positions():
+    """ECAsyncLoadScheduler.prepare passes all positions sharing an mm_hash."""
+    from tests.v1.core.utils import create_requests
+    from vllm.distributed.ec_transfer.ec_connector.async_loading import (
+        ECAsyncLoadScheduler,
+    )
+
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=16,
+        mm_hashes_list=[["img", "img"]],
+        mm_positions=[[PlaceholderRange(0, 4), PlaceholderRange(6, 4)]],
+    )
+    manager = EncoderCacheManager(8)
+    scheduler = ECAsyncLoadScheduler()
+    scheduler.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
+
+    assert not scheduler.prepare(request, [0, 1], reserve=manager.reserve_loads)
+    [load] = scheduler.take_loads()
+    assert load.identifier == "img"
+    assert scheduler.complete({load.load_id: True}) == {"img"}
+
+    assert manager.get_cached_input_ids(request) == {0, 1}
+    assert manager.request_hash_refs[request.request_id] == {"img": 2}
+
+    manager.free_encoder_input(request, 0)
+    assert "img" not in manager.freeable
+    assert manager.num_freeable_slots == 4
+
+    manager.free_encoder_input(request, 1)
+    assert "img" in manager.freeable
+    assert manager.num_freeable_slots == 8
