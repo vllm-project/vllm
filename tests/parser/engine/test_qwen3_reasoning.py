@@ -209,11 +209,13 @@ class TestIsReasoningEndDerivedFromGrammar:
             # in REASONING, so reasoning is expected.
             ([_IM_END_ID, _IM_START_ID, 1], True, False),
             ([], True, False),
+            # enable_thinking=None is the templates' "unset" sentinel; Qwen
+            # chat templates render it as thinking on, so it behaves as True.
+            ([_THINK_START_ID, 1], None, False),
             # Thinking off starts in CONTENT with no way into REASONING, so
             # a <think> the template left behind is inert, and a silent tail
             # is ended because no block is expected.
             ([_THINK_START_ID, 1], False, True),
-            ([_THINK_START_ID, 1], None, True),
             ([_THINK_END_ID, _THINK_START_ID, 1], False, True),
             ([_IM_END_ID, _IM_START_ID, 1], False, True),
             ([], False, True),
@@ -777,12 +779,39 @@ class TestThinkingDisabled:
         assert content == "The answer is 42."
         assert reasoning == ""
 
-    @pytest.mark.parametrize("enable_thinking", [False, None])
-    def test_thinking_disabled_non_streaming(self, mock_tokenizer, enable_thinking):
+    def test_thinking_disabled_non_streaming(self, mock_tokenizer):
         p = Qwen3Parser(
             mock_tokenizer,
-            chat_template_kwargs={"enable_thinking": enable_thinking},
+            chat_template_kwargs={"enable_thinking": False},
         )
         reasoning, content = p.extract_reasoning("The answer is 42.", None)
         assert reasoning is None
         assert content == "The answer is 42."
+
+
+class TestThinkingUnset:
+    """`enable_thinking=None` is the chat templates' "not specified" sentinel
+    (e.g. `enable_thinking | default(none)`), and Qwen chat templates render it
+    as thinking on. The parser must match: None behaves like an absent key,
+    not like False (#76210).
+    """
+
+    _OUTPUT = "Let me compute: 17*23=391.\n</think>Answer: 391."
+
+    @pytest.mark.parametrize("kwargs", [{"enable_thinking": None}, {}])
+    def test_unset_splits_reasoning_like_true(self, mock_tokenizer, kwargs):
+        expected = Qwen3Parser(
+            mock_tokenizer, chat_template_kwargs={"enable_thinking": True}
+        ).extract_reasoning(self._OUTPUT, None)
+        p = Qwen3Parser(mock_tokenizer, chat_template_kwargs=kwargs)
+        assert p.thinking_enabled is True
+        assert p.parser_engine_config.initial_state == ParserState.REASONING
+        reasoning, content = p.extract_reasoning(self._OUTPUT, None)
+        assert (reasoning, content) == expected
+        assert reasoning == "Let me compute: 17*23=391.\n"
+        assert content == "Answer: 391."
+
+    def test_false_still_disables(self, mock_tokenizer):
+        p = Qwen3Parser(mock_tokenizer, chat_template_kwargs={"enable_thinking": False})
+        assert p.thinking_enabled is False
+        assert p.extract_reasoning(self._OUTPUT, None) == (None, self._OUTPUT)
