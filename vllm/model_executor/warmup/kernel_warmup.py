@@ -27,6 +27,7 @@ from vllm.model_executor.warmup.deep_gemm_warmup import deep_gemm_warmup
 from vllm.model_executor.warmup.flashinfer_autotune_cache import (
     flashinfer_autotune_skip_ops,
     get_flashinfer_mm_encoder_autotune_config,
+    joins_flashinfer_autotune,
     linear_kernels,
     resolve_flashinfer_autotune_v2_root,
     resolve_rank_flashinfer_autotune_file,
@@ -63,7 +64,6 @@ from vllm.model_executor.warmup.watermark_sample_warmup import (
 from vllm.platforms import current_platform
 from vllm.tracing import instrument, startup_timing
 from vllm.utils.deep_gemm import is_deep_gemm_supported
-from vllm.utils.flashinfer import has_flashinfer
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
 
@@ -443,14 +443,17 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
         flashinfer_pcie_ipc_all_reduce.warmup_flashinfer_pcie_ipc_allreduce(worker)
 
-    # FlashInfer autotune for Hopper (SM 9.0) and Blackwell (SM 10.0) GPUs
-    if not worker.vllm_config.kernel_config.enable_flashinfer_autotune:
-        logger.info_once("Skipping FlashInfer autotune because it is disabled.")
-    elif has_flashinfer() and current_platform.has_device_capability(90):
-        with _outside_kv_cache_transient_window(worker):
-            flashinfer_autotune(worker.model_runner)
+    _maybe_run_flashinfer_autotune(worker)
 
     _warmup_flashinfer_attention(worker)
+
+
+def _maybe_run_flashinfer_autotune(worker: "Worker") -> None:
+    if not worker.vllm_config.kernel_config.enable_flashinfer_autotune:
+        logger.info_once("Skipping FlashInfer autotune because it is disabled.")
+    elif current_platform.is_cuda() and joins_flashinfer_autotune(worker.model_runner):
+        with _outside_kv_cache_transient_window(worker):
+            flashinfer_autotune(worker.model_runner)
 
 
 def _flashinfer_deferred_moe_token_counts(
