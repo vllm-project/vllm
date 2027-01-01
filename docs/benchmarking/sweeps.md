@@ -88,6 +88,9 @@ vllm bench sweep serve \
 
 By default, each parameter combination is benchmarked 3 times to make the results more reliable. You can adjust the number of runs by setting `--num-runs`.
 
+Sweeps request `ttft,tpot,itl,e2el` plus any metrics selected with `--percentile-metrics` in `--bench-cmd` or `percentile_metrics` in `--bench-params`.
+For example, add `--max-concurrency 4 --request-rate 10 --percentile-metrics client_queue_time,e2el_including_client_queue` to the benchmark command to report client queue time and end-to-end latency including that wait.
+
 You can optionally run an unmeasured warmup before each parameter combination by setting `--warmup-num-prompts`. The warmup result is saved as `warmup.json` for inspection, but is excluded from the measured summary.
 
 You can use `--continue-on-error` to record a failed warmup, benchmark run, or server configuration and continue processing the remaining sweep combinations. Failure details are saved in `.failure.json` files.

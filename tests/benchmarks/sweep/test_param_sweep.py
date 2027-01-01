@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import ast
 import json
 import tempfile
 from pathlib import Path
@@ -8,6 +9,37 @@ import pytest
 
 from vllm.benchmarks.sweep import serve as sweep_serve
 from vllm.benchmarks.sweep.param_sweep import ParameterSweep, ParameterSweepItem
+
+
+@pytest.mark.parametrize(
+    "options, overrides, extra",
+    [
+        ([], {}, []),
+        (["--percentile-metrics", "e2el,client_queue_time"], {}, ["client_queue_time"]),
+        (
+            ["--percentile_metrics=ttft"],
+            {"percentile_metrics": "e2el_including_client_queue"},
+            ["e2el_including_client_queue"],
+        ),
+    ],
+)
+def test_sweep_percentile_metrics(options, overrides, extra, tmp_path, capsys):
+    """The dry-run command must request queue metrics and keep workload E2EL."""
+    sweep_serve.run_benchmark(
+        None,
+        ["vllm", "bench", "serve", *options],
+        serve_overrides=ParameterSweepItem(),
+        bench_overrides=ParameterSweepItem(overrides),
+        run_number=0,
+        output_path=tmp_path / "result.json",
+        dry_run=True,
+    )
+    command = ast.literal_eval(
+        capsys.readouterr().out.split("Benchmark command: ")[1].splitlines()[0]
+    )
+    assert sum(arg.startswith("--percentile") for arg in command) == 1
+    metrics = command[command.index("--percentile-metrics") + 1].split(",")
+    assert metrics == ["ttft", "tpot", "itl", "e2el", *extra]
 
 
 class TestParameterSweepItem:
