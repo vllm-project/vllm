@@ -1838,13 +1838,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
         start = req_status.num_locally_computed_tokens
         groups = self.config.kv_group_configs
         chunk_size = min(group.tokens_per_chunk for group in groups)
-        # For each group, the number of new keys before each chunk.
-        num_new_before = [
-            list(
-                accumulate(map(self.manager.is_new_key, state.offload_keys), initial=0)
-            )
-            for state in req_status.group_states
-        ]
+        # For each group, the number of new keys before each chunk up to `boundary`.
+        num_new_before = []
+        for group, state in zip(groups, req_status.group_states):
+            keys = state.offload_keys[: cdiv(boundary, group.tokens_per_chunk)]
+            num_new = accumulate(map(self.manager.is_new_key, keys), initial=0)
+            num_new_before.append(list(num_new))
         end = boundary
         # A bisect does not work here: a longer load can read fewer keys, as
         # chunked local attention reads none at the end of an attention chunk.
