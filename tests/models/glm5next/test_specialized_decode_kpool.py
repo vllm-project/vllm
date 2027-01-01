@@ -169,7 +169,10 @@ def test_fused_remap_hook_matches_stock_conversion():
     req_ids = torch.arange(rows, dtype=torch.int32, device="cuda")
     block_table = torch.randint(0, 5000, (rows, 160), dtype=torch.int32, device="cuda")
     md = SimpleNamespace(
-        req_id_per_token=req_ids, block_table=block_table, block_size=BLOCK
+        req_id_per_token=req_ids,
+        block_table=block_table,
+        block_size=BLOCK,
+        topk_start=0,
     )
 
     def group():

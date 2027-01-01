@@ -14,18 +14,18 @@ import torch
 from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
 
 from tests.kernels.quant_utils import ref_dynamic_per_token_quant
+from vllm.model_executor.kernels.linear.int8.base import (
+    Int8LinearLayerConfig,
+)
+from vllm.model_executor.kernels.linear.int8.zentorch import (
+    ZentorchInt8LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mixed_precision.MPLinearKernel import (
     MPLinearLayerConfig,
 )
 from vllm.model_executor.kernels.linear.mixed_precision.zentorch import (
     ZentorchWNA16LinearKernel,
     _import_unpack_from_int32,
-)
-from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
-    Int8ScaledMMLinearLayerConfig,
-)
-from vllm.model_executor.kernels.linear.scaled_mm.zentorch import (
-    ZentorchInt8ScaledMMLinearKernel,
 )
 from vllm.model_executor.layers.fused_moe.oracle import int_wna16
 from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import WNA16MoEBackend
@@ -144,6 +144,10 @@ def mock_zentorch_ops():
 
     lib_def = torch.library.Library("zentorch", "DEF")
     lib_def.define("zentorch_woq_repack_weight(Tensor unpacked_weight) -> Tensor")
+    lib_def.define(
+        "zentorch_woq_linear(Tensor input, Tensor weight, Tensor weight_scales, "
+        "Tensor? weight_zero_point, Tensor? bias) -> Tensor"
+    )
     lib_def.define(
         "zentorch_dynamic_qlinear(Tensor input, Tensor weight, "
         "Tensor weight_scales, Tensor? bias=None, *, "
@@ -312,6 +316,11 @@ def test_da8w4_apply_weights_matches_dequantized_reference(
 def test_da8w4_falls_back_to_w4a16_when_op_missing(monkeypatch):
     """Without zentorch_dynamic_qlinear the layer must not take the DA8W4 path."""
     monkeypatch.setattr(
+        "vllm.model_executor.kernels.linear.mixed_precision.zentorch."
+        "current_platform.is_zen_cpu",
+        lambda: True,
+    )
+    monkeypatch.setattr(
         "vllm.model_executor.kernels.linear.mixed_precision.zentorch.has_zentorch_op",
         lambda ops: "zentorch_dynamic_qlinear" not in ops,
     )
@@ -407,12 +416,12 @@ def test_zentorch_int8_weight_scale_is_f32(monkeypatch, trailing_one, scale_dtyp
     # process_weights_after_loading only rewrites parameters; is_supported()
     # gates construction on the platform and the op, which it does not use.
     monkeypatch.setattr(
-        ZentorchInt8ScaledMMLinearKernel,
+        ZentorchInt8LinearKernel,
         "is_supported",
         classmethod(lambda cls, compute_capability=None: (True, None)),
     )
-    kernel = ZentorchInt8ScaledMMLinearKernel(
-        Int8ScaledMMLinearLayerConfig(
+    kernel = ZentorchInt8LinearKernel(
+        Int8LinearLayerConfig(
             is_channelwise=True,
             is_static_input_scheme=False,
             input_symmetric=True,

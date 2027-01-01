@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -13,10 +13,10 @@ use educe::Educe;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use vllm_chat::multimodal::MmLimitPerPrompt;
+use vllm_chat::multimodal::{MediaAccess, MmLimitPerPrompt};
 use vllm_chat::{
-    ChatTemplateContentFormatOption, GenerationConfigMode, ParserSelection, RendererSelection,
-    ToolStrictLevel,
+    ChatTemplateContentFormatOption, GenerationConfigMode, ModelRegistry, ParserSelection,
+    RendererSelection, ToolStrictLevel,
 };
 use vllm_engine_core_client::protocol::multimodal::MmModality;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
@@ -56,6 +56,19 @@ pub enum HttpListenerMode {
     /// Adopt an already-open listening socket inherited from a supervisor
     /// process.
     InheritedFd { fd: i32 },
+}
+
+impl fmt::Display for HttpListenerMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BindTcp { host, port } if host.contains(':') && !host.starts_with('[') => {
+                write!(f, "[{host}]:{port}")
+            }
+            Self::BindTcp { host, port } => write!(f, "{host}:{port}"),
+            Self::BindUnix { path } => write!(f, "unix:{path}"),
+            Self::InheritedFd { fd } => write!(f, "fd {fd}"),
+        }
+    }
 }
 
 /// Which coordinator implementation should be active when one is present for a
@@ -102,9 +115,6 @@ pub struct ApiServerOptions {
     pub skip_model_name_validation: bool,
     /// When `true`, register the development routes (`VLLM_SERVER_DEV_MODE`).
     pub server_dev_mode: bool,
-    /// When `true`, register the LoRA load and unload routes
-    /// (`VLLM_ALLOW_RUNTIME_LORA_UPDATING`).
-    pub allow_runtime_lora_updating: bool,
     /// Idle interval after which streaming SSE responses send a keep-alive
     /// comment. `None` disables keep-alive comments.
     pub sse_keep_alive_interval: Option<Duration>,
@@ -277,6 +287,8 @@ pub struct TlsConfig {
     /// OpenSSL cipher string for TLS 1.2 and below, mirroring Python's
     /// `ssl.set_ciphers`. `None` keeps the forward-secret AEAD default.
     pub ciphers: Option<String>,
+    /// Reload the TLS certificate/key/CA when the files change.
+    pub enable_ssl_refresh: bool,
 }
 
 impl TlsConfig {
@@ -423,6 +435,10 @@ pub struct ServerConfig {
     pub limit_mm_per_prompt: MmLimitPerPrompt,
     /// Default overrides for multimodal processor options.
     pub mm_processor_kwargs: HashMap<String, Value>,
+    /// Which media sources a request may name besides inline data.
+    pub media_access: MediaAccess,
+    /// How many requests may prepare media at once.
+    pub media_concurrency: NonZeroUsize,
     /// How to serialize `message.content` for chat-template rendering.
     pub chat_template_content_format: ChatTemplateContentFormatOption,
     /// Optional maximum number of top log probabilities accepted by the
@@ -472,6 +488,9 @@ pub struct EngineCoreConfig {
     /// modality's name, and applied to chat requests that name no adapter
     /// but carry that modality.
     pub default_mm_loras: DefaultMmLoras,
+    /// When `true`, register the LoRA load and unload routes
+    /// (`VLLM_ALLOW_RUNTIME_LORA_UPDATING`).
+    pub allow_runtime_lora_updating: bool,
     /// Minimum number of newly generated tokens batched into each streamed
     /// output after the first one. Requests can raise it with their own
     /// `stream_interval`.
@@ -505,8 +524,8 @@ pub struct EngineCoreConfig {
 
 impl ServerConfig {
     /// Validate frontend configuration that can be checked before engine
-    /// startup.
-    pub fn validate(&self) -> Result<()> {
+    /// startup, resolving names against `registry`.
+    pub fn validate(&self, registry: &ModelRegistry) -> Result<()> {
         if self.api_server_options.log_outputs.logs_complete()
             && !self.api_server_options.enable_log_requests
         {
@@ -521,7 +540,8 @@ impl ServerConfig {
                  does not log request bodies; only DEBUG is supported with --enable-log-requests"
             );
         }
-        vllm_chat::validate_parser_overrides(&self.tool_call_parser, &self.reasoning_parser)?;
+        registry.validate_renderer_selection(&self.renderer)?;
+        registry.validate_parser_overrides(&self.tool_call_parser, &self.reasoning_parser)?;
         if matches!(
             self.tool_strict_level,
             Some(ToolStrictLevel::Function | ToolStrictLevel::Parameter)
@@ -662,14 +682,14 @@ mod lora_module_path_tests {
 
     #[test]
     fn rejects_empty_name_or_path() {
-        assert!("=org/a".parse::<LoraModulePath>().is_err());
-        assert!("a=".parse::<LoraModulePath>().is_err());
+        "=org/a".parse::<LoraModulePath>().unwrap_err();
+        "a=".parse::<LoraModulePath>().unwrap_err();
     }
 
     #[test]
     fn rejects_bare_path_and_bad_json() {
-        assert!("org/a".parse::<LoraModulePath>().is_err());
-        assert!(r#"{"name": "a"}"#.parse::<LoraModulePath>().is_err());
-        assert!(r#"[{"name": "a", "path": "org/a"}]"#.parse::<LoraModulePath>().is_err());
+        "org/a".parse::<LoraModulePath>().unwrap_err();
+        r#"{"name": "a"}"#.parse::<LoraModulePath>().unwrap_err();
+        r#"[{"name": "a", "path": "org/a"}]"#.parse::<LoraModulePath>().unwrap_err();
     }
 }

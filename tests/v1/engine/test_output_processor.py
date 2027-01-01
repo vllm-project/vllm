@@ -10,6 +10,7 @@ import numpy as np
 import prometheus_client
 import pytest
 import torch
+from transformers import AutoTokenizer
 
 from tests.v1.engine.utils import (
     NUM_PROMPT_LOGPROBS_UNDER_TEST,
@@ -1792,7 +1793,7 @@ async def test_streaming_input_collector_preserves_chunk_boundary():
 
 
 def _make_streaming_input_request(
-    request_id: str, prompt_token_ids: list[int]
+    request_id: str, prompt_token_ids: list[int], detokenize: bool = False
 ) -> EngineCoreRequest:
     """One chunk of a streaming-input (resumable) request."""
     return EngineCoreRequest(
@@ -1800,7 +1801,7 @@ def _make_streaming_input_request(
         prompt_token_ids=prompt_token_ids,
         mm_features=None,
         sampling_params=SamplingParams(
-            detokenize=False, output_kind=RequestOutputKind.DELTA
+            detokenize=detokenize, output_kind=RequestOutputKind.DELTA
         ),
         pooling_params=None,
         arrival_time=0,
@@ -1851,6 +1852,58 @@ def test_streaming_input_stop_is_chunk_boundary():
     assert req_state.prompt_token_ids[-2:] == [7, 8]
 
 
+def test_streaming_input_dropped_chunk_restores_prompt():
+    """A dropped chunk must not count toward the next turn's prefill."""
+    processor = OutputProcessor(None, collect_stats=False)
+    request_id = "stream-req"
+    queue = _add_streaming_request_with_queued_chunk(processor, request_id)
+    processor.add_request(_make_streaming_input_request(request_id, [11]), None)
+
+    def finish_turn(token_ids: list[int]) -> RequestOutput:
+        processor.process_outputs(
+            [EngineCoreOutput(request_id, token_ids, finish_reason=FinishReason.LENGTH)]
+        )
+        output = queue.get_nowait()
+        assert isinstance(output, RequestOutput)
+        return output
+
+    first = finish_turn([4, 5])
+    assert processor.get_num_queued_tokens() == 6
+
+    dropped = finish_turn([])
+    assert dropped.prompt_token_ids == first.prompt_token_ids
+    assert processor.get_num_queued_tokens() == 5
+
+    assert finish_turn([12]).prompt_token_ids == [1, 2, 3, 4, 11]
+
+
+def test_streaming_input_prompt_keeps_prior_output_tokens():
+    """Each turn's prompt includes all but the last output token of the prior
+    turns, without changing the prompt of already emitted outputs."""
+    processor = OutputProcessor(None, collect_stats=False)
+    queue = _add_streaming_request_with_queued_chunk(processor, "stream-req")
+    processor.add_request(_make_streaming_input_request("stream-req", [11]), None)
+
+    outputs = []
+    for new_token_ids in ([4, 5], [9, 10], [12]):
+        processor.process_outputs(
+            [
+                EngineCoreOutput(
+                    request_id="stream-req",
+                    new_token_ids=new_token_ids,
+                    finish_reason=FinishReason.STOP,
+                )
+            ]
+        )
+        outputs.append(queue.get_nowait())
+
+    assert [output.prompt_token_ids for output in outputs] == [
+        [1, 2, 3],
+        [1, 2, 3, 4, 7, 8],
+        [1, 2, 3, 4, 7, 8, 9, 11],
+    ]
+
+
 @pytest.mark.parametrize("finish_reason", [FinishReason.ABORT, FinishReason.ERROR])
 def test_streaming_input_abort_error_is_terminal(finish_reason: FinishReason):
     """ABORT/ERROR is terminal, not a chunk boundary: finished stays True,
@@ -1875,6 +1928,66 @@ def test_streaming_input_abort_error_is_terminal(finish_reason: FinishReason):
     assert isinstance(output.outputs, list)
     assert output.finished is True
     assert output.outputs[0].finish_reason == str(finish_reason)
+
+
+@pytest.mark.parametrize("fast", [True, False])
+@pytest.mark.parametrize("dropped_chunk", [False, True])
+@pytest.mark.parametrize("next_prompt", ["text", "special", "resend"])
+def test_streaming_input_chunk_text_follows_its_prompt(
+    next_prompt: str,
+    dropped_chunk: bool,
+    fast: bool,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """After a chunk that ends partway through a character, the next chunk's
+    text must not start with U+FFFD, unless its prompt re-sends the dropped token
+    (as Voxtral realtime does), which completes the character. A chunk dropped by
+    the scheduler in between has no effect."""
+    if not fast:
+        monkeypatch.setattr(
+            "vllm.v1.engine.detokenizer.uses_fast_detokenizer", lambda _: False
+        )
+    tokenizer = AutoTokenizer.from_pretrained("facebook/opt-125m")
+
+    def encode(text: str) -> list[int]:
+        return tokenizer.encode(text, add_special_tokens=False)
+
+    emoji_ids = encode("😀")
+    assert len(emoji_ids) == 2  # one character, two byte-level tokens
+
+    processor = OutputProcessor(tokenizer, collect_stats=False)
+    queue = RequestOutputCollector(RequestOutputKind.DELTA, request_id="stream-req")
+
+    def run_chunk(prompt_ids: list[int], new_token_ids: list[int]) -> str:
+        processor.add_request(
+            _make_streaming_input_request("stream-req", prompt_ids, detokenize=True),
+            None,
+            queue=queue,
+        )
+        processor.process_outputs(
+            [
+                EngineCoreOutput(
+                    request_id="stream-req",
+                    new_token_ids=new_token_ids,
+                    finish_reason=FinishReason.LENGTH,
+                )
+            ]
+        )
+        output = queue.get_nowait()
+        assert isinstance(output, RequestOutput)
+        return output.outputs[0].text
+
+    assert run_chunk(encode("Hi"), encode(" a") + emoji_ids[:1]) == " a"
+    if dropped_chunk:
+        assert run_chunk(encode(" dropped"), []) == ""
+
+    if next_prompt == "resend":
+        assert run_chunk(emoji_ids[:1], emoji_ids[1:]) == "😀"
+    else:
+        prompt_ids = (
+            encode(" there") if next_prompt == "text" else [tokenizer.eos_token_id] * 4
+        )
+        assert run_chunk(prompt_ids, encode(" ok")) == " ok"
 
 
 @pytest.mark.parametrize("runner", ["generate", "pooling"])

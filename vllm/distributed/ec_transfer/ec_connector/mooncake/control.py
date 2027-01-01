@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import math
 import queue
+import socket
 import threading
 import time
 from collections import OrderedDict, deque
@@ -42,6 +44,18 @@ _RESERVATION_REAP_INTERVAL_SECONDS = 1
 
 ControlRequest = dict[str, Any]
 ControlResponse = dict[str, Any]
+
+
+class ControlRequestError(RuntimeError):
+    """Raised when a Consumer control shard explicitly rejects a request."""
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
+
+class ConsumerPoolFullError(RuntimeError):
+    """Raised when the Consumer receive pool is transiently full."""
 
 
 @dataclass
@@ -86,11 +100,20 @@ class ControlClient:
             name="ec-mooncake-control-client",
             daemon=True,
         )
-        self._thread.start()
+        self._wake_r, self._wake_w = socket.socketpair()
+        try:
+            self._wake_r.setblocking(False)
+            self._wake_w.setblocking(False)
+            self._thread.start()
+        except Exception:
+            self._wake_r.close()
+            self._wake_w.close()
+            raise
         if not self._ready.wait(timeout=5):
             self.close()
             raise RuntimeError("EC Mooncake control client failed to start")
         if self._startup_error is not None:
+            self.close()
             raise RuntimeError("EC Mooncake control client failed to start") from (
                 self._startup_error
             )
@@ -212,6 +235,7 @@ class ControlClient:
                     return True
             return False
 
+        wake_fd = self._wake_r.fileno()
         try:
             context = zmq.Context()
             # libzmq ignores heartbeat options set after a socket connects.
@@ -225,6 +249,7 @@ class ControlClient:
             max_connections = min(_MAX_CONTROL_CONNECTIONS_PER_CLIENT, max_sockets // 4)
             if max_connections < 1:
                 raise zmq.ZMQError(errno.EMFILE)
+            poller.register(wake_fd, zmq.POLLIN)
             self._ready.set()
 
             while True:
@@ -251,15 +276,18 @@ class ControlClient:
 
                 now = time.monotonic()
                 for addr, peer in list(peers.items()):
-                    while peer.pending:
-                        queued = peer.pending[0]
-                        if queued.future.cancelled():
-                            peer.pending.popleft()
-                        elif queued.deadline <= now:
-                            peer.pending.popleft()
-                            set_exception(queued.future, zmq.ZMQError(errno.ETIMEDOUT))
-                        else:
-                            break
+                    if peer.pending:
+                        remaining_pending: deque[_PendingControlRequest] = deque()
+                        for queued in peer.pending:
+                            if queued.future.cancelled():
+                                continue
+                            if queued.deadline <= now:
+                                set_exception(
+                                    queued.future, zmq.ZMQError(errno.ETIMEDOUT)
+                                )
+                                continue
+                            remaining_pending.append(queued)
+                        peer.pending = remaining_pending
 
                     if peer.active is not None:
                         if peer.active.future.cancelled():
@@ -310,13 +338,20 @@ class ControlClient:
                     for call in ([peer.active] if peer.active is not None else [])
                 ]
                 deadlines.extend(
-                    peer.pending[0].deadline for peer in peers.values() if peer.pending
+                    call.deadline for peer in peers.values() for call in peer.pending
                 )
-                timeout_ms = _CONTROL_POLL_INTERVAL_MS
+                timeout_ms: int | None = None
                 if deadlines:
-                    until_deadline_ms = int((min(deadlines) - time.monotonic()) * 1000)
-                    timeout_ms = max(0, min(timeout_ms, until_deadline_ms))
+                    until_deadline_ms = math.ceil(
+                        (min(deadlines) - time.monotonic()) * 1000
+                    )
+                    timeout_ms = max(
+                        0, min(_CONTROL_POLL_INTERVAL_MS, until_deadline_ms)
+                    )
                 events = dict(poller.poll(timeout=timeout_ms))
+                if events.pop(wake_fd, 0) & zmq.POLLIN:
+                    with contextlib.suppress(BlockingIOError):
+                        self._wake_r.recv(4096)
 
                 # A reply is authoritative if both it and a disconnect
                 # notification become ready in the same poll cycle.
@@ -404,6 +439,11 @@ class ControlClient:
             else:
                 self._startup_error = exc
         finally:
+            with self._lifecycle_lock:
+                self._closed = True
+                for sock in (self._wake_r, self._wake_w):
+                    with contextlib.suppress(OSError):
+                        sock.close()
             if terminal_error is None:
                 terminal_error = RuntimeError("EC Mooncake control client is closed")
             for addr, peer in list(peers.items()):
@@ -422,22 +462,44 @@ class ControlClient:
                     context.destroy(linger=0)
             self._ready.set()
 
-    def request(self, addr: str, payload: ControlRequest) -> Any:
+    def _signal_wake_locked(self) -> None:
+        with contextlib.suppress(BlockingIOError):
+            self._wake_w.send(b"\x01")
+
+    def request(
+        self,
+        addr: str,
+        payload: ControlRequest,
+        *,
+        timeout_s: float | None = None,
+    ) -> Any:
+        effective_timeout_s = self._timeout_ms / 1000
+        if timeout_s is not None:
+            effective_timeout_s = min(effective_timeout_s, timeout_s)
+        if effective_timeout_s <= 0:
+            raise zmq.ZMQError(errno.ETIMEDOUT)
         future: Future[ControlResponse] = Future()
-        deadline = time.monotonic() + self._timeout_ms / 1000
+        deadline = time.monotonic() + effective_timeout_s
         with self._lifecycle_lock:
             if self._closed or not self._thread.is_alive():
                 raise RuntimeError("EC Mooncake control client is closed")
             self._requests.put((addr, payload, future, deadline))
+            self._signal_wake_locked()
+        wait_timeout = (
+            max(0.0, deadline - time.monotonic())
+            if timeout_s is not None
+            else effective_timeout_s + _REQUEST_WAIT_GRACE_SECONDS
+        )
         try:
-            response = future.result(
-                timeout=self._timeout_ms / 1000 + _REQUEST_WAIT_GRACE_SECONDS
-            )
+            response = future.result(timeout=wait_timeout)
         except TimeoutError as exc:
             future.cancel()
             raise zmq.ZMQError(errno.ETIMEDOUT) from exc
         if not response.get("ok"):
-            raise RuntimeError(response.get("error", "EC control request failed"))
+            raise ControlRequestError(
+                response.get("error", "EC control request failed"),
+                retryable=bool(response.get("retryable", False)),
+            )
         return response.get("result")
 
     def _invalidate_topology(self, addr: str) -> None:
@@ -454,7 +516,12 @@ class ControlClient:
                 self._endpoint_invalidations[addr] = self._topology_sequence
                 self._endpoint_invalidations.move_to_end(addr)
 
-    def discover_shards(self, base_addr: str) -> list[str] | None:
+    def discover_shards(
+        self,
+        base_addr: str,
+        *,
+        timeout_s: float | None = None,
+    ) -> list[str] | None:
         with self._topologies_lock:
             shards = self._topologies.get(base_addr)
             if shards is not None:
@@ -466,7 +533,7 @@ class ControlClient:
 
         discovered_shards: tuple[str, ...] | None = None
         try:
-            reply = self.request(base_addr, {"op": "peers"})
+            reply = self.request(base_addr, {"op": "peers"}, timeout_s=timeout_s)
             ports = reply.get("ports") if isinstance(reply, dict) else None
             if not isinstance(ports, list) or not ports:
                 raise ValueError("invalid or empty peer list")
@@ -506,10 +573,10 @@ class ControlClient:
 
     def close(self) -> None:
         with self._lifecycle_lock:
-            if self._closed:
-                return
-            self._closed = True
-            self._requests.put(None)
+            if not self._closed:
+                self._closed = True
+                self._requests.put(None)
+                self._signal_wake_locked()
         if threading.current_thread() is not self._thread:
             self._thread.join()
 
@@ -663,7 +730,7 @@ class ConsumerControlServer:
         reap: Callable[[], int],
         peer_ports: list[int] | None = None,
         device: torch.device | None = None,
-        drain_ready: Callable[[], list[str]] = lambda: [],
+        drain_events: Callable[[], list[Any]] = lambda: [],
     ) -> None:
         self.host = host
         self.port = port
@@ -675,7 +742,7 @@ class ConsumerControlServer:
         self._complete = complete
         self._cancel = cancel
         self._reap = reap
-        self._drain_ready = drain_ready
+        self._drain_events = drain_events
         self._stop = threading.Event()
         self._started = threading.Event()
         self._thread: threading.Thread | None = None
@@ -709,6 +776,30 @@ class ConsumerControlServer:
                 if status is not None:
                     queue_event({"transfer_id": transfer_id, **status})
 
+            def queue_failed(
+                transfer_id: str, mm_hash: str = "", error: str = ""
+            ) -> None:
+                queue_event(
+                    {
+                        "transfer_id": transfer_id,
+                        "mm_hash": mm_hash,
+                        "ready": False,
+                        "failed": True,
+                        "error": error,
+                    }
+                )
+
+            def flush_reservation_events() -> None:
+                for event in self._drain_events():
+                    if event.ready:
+                        queue_ready(event.transfer_id)
+                    else:
+                        queue_failed(
+                            event.transfer_id,
+                            event.mm_hash,
+                            event.error,
+                        )
+
             last_reap_at = time.monotonic()
             socket.setsockopt(zmq.RCVTIMEO, 100)
             try:
@@ -740,6 +831,7 @@ class ConsumerControlServer:
                     now = time.monotonic()
                     if now - last_reap_at >= _RESERVATION_REAP_INTERVAL_SECONDS:
                         self._reap()
+                        flush_reservation_events()
                         last_reap_at = now
                     try:
                         request = socket.recv_json()
@@ -772,11 +864,44 @@ class ConsumerControlServer:
                                     if reserved.get("ready"):
                                         queue_ready(str(item["transfer_id"]))
                                 except Exception as exc:
-                                    results.append({"ok": False, "error": str(exc)})
+                                    retryable = isinstance(exc, ConsumerPoolFullError)
+                                    results.append(
+                                        {
+                                            "ok": False,
+                                            "error": str(exc),
+                                            "retryable": retryable,
+                                        }
+                                    )
+                                    if (
+                                        not retryable
+                                        and isinstance(item, dict)
+                                        and item.get("transfer_id")
+                                    ):
+                                        transfer_id = str(item["transfer_id"])
+                                        # Guard against a conflicting duplicate
+                                        # reserve poisoning an active transfer.
+                                        if self._status(transfer_id) is None:
+                                            raw_hash = item.get("mm_hash")
+                                            queue_failed(
+                                                transfer_id,
+                                                ""
+                                                if raw_hash is None
+                                                else str(raw_hash),
+                                                str(exc),
+                                            )
                             if op == "reserve_batch":
                                 result = {"items": results}
                             elif not results[0]["ok"]:
-                                raise RuntimeError(results[0]["error"])
+                                socket.send_json(
+                                    {
+                                        "ok": False,
+                                        "error": results[0]["error"],
+                                        "retryable": bool(
+                                            results[0].get("retryable", False)
+                                        ),
+                                    }
+                                )
+                                continue
                             else:
                                 result = results[0]["result"]
                         elif op == "status":
@@ -797,8 +922,7 @@ class ConsumerControlServer:
                                 accepted, became_ready = self._complete(
                                     transfer_id, str(item["reservation_id"])
                                 )
-                                for ready_id in self._drain_ready():
-                                    queue_ready(ready_id)
+                                flush_reservation_events()
                                 completions.append(
                                     {
                                         "completed": accepted,
@@ -822,6 +946,17 @@ class ConsumerControlServer:
                                     bool(request.get("refresh", False)),
                                 )
                             }
+                            flush_reservation_events()
+                        elif op == "fail":
+                            transfer_id = str(request["transfer_id"])
+                            if self._status(transfer_id) is None:
+                                raw_hash = request.get("mm_hash")
+                                queue_failed(
+                                    transfer_id,
+                                    "" if raw_hash is None else str(raw_hash),
+                                    str(request.get("error", "EC push failed")),
+                                )
+                            result = {"failed": True}
                         else:
                             raise ValueError(f"unknown control op: {op!r}")
                         socket.send_json({"ok": True, "result": result})

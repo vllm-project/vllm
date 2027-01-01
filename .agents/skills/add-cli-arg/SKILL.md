@@ -27,19 +27,9 @@ for this).
 
 ## Write the field
 
-Same for every owner:
+Same for every owner: follow the `add-config-field` skill. The field docstring is
+the `--help` text and the rendered CLI reference.
 
-```python
-foo_bar: int | None = Field(default=None, ge=0)
-"""What it does, how to enable it, and the default behaviour.
-This docstring is the `--help` text and the rendered CLI reference."""
-```
-
-- The owning classes are pydantic dataclasses, so validation lives on the
-  field and applies to the Python API as well as the CLI. Express bounds and
-  lengths as `pydantic.Field` constraints (`ge`, `gt`, `le`, `min_length`);
-  use a validator or `__post_init__` only for rules that span fields.
-- Mutable defaults use `Field(default_factory=...)`.
 - When the generated kwargs don't fit (wrong parser, missing choices), fix the
   annotation, or extend `_compute_kwargs` in `arg_utils.py` so every class
   gets the fix.
@@ -63,6 +53,11 @@ Otherwise `EngineArgs` **mirrors** the config field, in three places in
    foo_bar: int | None = XConfig.foo_bar
    foo_list: list[str] = get_field(XConfig, "foo_list")  # default_factory
    ```
+
+   A `RuntimeDefault()` field is the exception: use `X | None` and
+   `get_field`, since `XConfig.foo` is the sentinel, not `None`. See
+   `enable_flashinfer_autotune` (`bool` on `KernelConfig`, `bool | None` on
+   `EngineArgs`).
 
 2. **`add_cli_args`**: in the existing argument group for that config, pass
    the `get_kwargs` output through untouched.

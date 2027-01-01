@@ -111,6 +111,7 @@ base-classes = [
     "transformers.PretrainedConfig",
     "transformers.PreTrainedConfig",
     "transformers.configuration_utils.PretrainedConfig",
+    "transformers.configuration_utils.PreTrainedConfig",
     "transformers.ProcessorMixin",
     "transformers.processing_utils.ProcessorMixin",
     "transformers.BaseImageProcessor",

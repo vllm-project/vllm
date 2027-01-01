@@ -56,6 +56,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_utils import (
@@ -179,7 +180,10 @@ class DecodeBenchConnector(KVConnectorBase_V1, SupportsHMA):
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs: Any) -> None:
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, DecodeBenchConnectorMetadata)
-        self.connector_worker.start_fill_kv(self._connector_metadata)
+        # Benchmark-only dummy fill: it builds block-id tensors and masks on
+        # the host, which syncs. That is acceptable for this connector.
+        with gpu_sync_allowed():
+            self.connector_worker.start_fill_kv(self._connector_metadata)
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         # All operations are synchronous, so nothing to wait for
@@ -264,15 +268,15 @@ class DecodeBenchConnectorScheduler:
             _get_startup_fill_group_ids(kv_cache_config) if self.startup_fill else set()
         )
         # Groups that opted out of external KV transfer (e.g. the HiSparse
-        # hot/resident tiers) are ephemeral per-request replicas rebuilt from
-        # their transferable source group after a connector load; there is
+        # hot/device tiers) are ephemeral per-request replicas rebuilt from
+        # their transferable host group after a connector load; there is
         # nothing for this connector to fill in them.
         self._non_transfer_group_ids = {
             group_idx
             for group_idx, group in enumerate(kv_cache_config.kv_cache_groups)
             if not group.enable_kv_transfer
         }
-        dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+        dcp_world_size = vllm_config.parallel_config.max_dcp_size
         self.kv_cache_groups = kv_cache_config.kv_cache_groups
         self.group_block_sizes = tuple(
             resolve_dcp_kv_block_size(group, dcp_world_size)
@@ -353,7 +357,7 @@ class DecodeBenchConnectorScheduler:
         ) in enumerate(
             zip(
                 self.kv_cache_groups,
-                blocks.blocks,
+                blocks.get_block_ids(),
                 self.group_block_sizes,
                 strict=True,
             )
@@ -382,9 +386,7 @@ class DecodeBenchConnectorScheduler:
             else:
                 selected_blocks = group_blocks
 
-            block_ids = [
-                block.block_id for block in selected_blocks if not block.is_null
-            ]
+            block_ids = [bid for bid in selected_blocks if bid != 0]
             if not block_ids:
                 logger.warning(
                     "DecodeBenchConnector: No blocks selected for KV cache group "
@@ -410,7 +412,7 @@ class DecodeBenchConnectorScheduler:
             "DecodeBenchConnector: Selected %d total blocks across %d KV cache "
             "groups for request %s (per-group counts: %s)",
             sum(block_counts),
-            len(blocks.blocks),
+            len(block_counts),
             req_id,
             ", ".join(map(str, block_counts)),
         )

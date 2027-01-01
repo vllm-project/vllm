@@ -954,7 +954,7 @@ def test_object_evicted_after_lookup_follows_failure_policy(
 
     request = same_prompt()
     scheduler.add_request(request)
-    free_blocks = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+    free_blocks = scheduler.kv_cache_manager.get_num_free_blocks()
 
     def evict_after_lookup():
         assert request.prefill_stats.num_external_cached_tokens == num_hit_tokens
@@ -964,9 +964,7 @@ def test_object_evicted_after_lookup_follows_failure_policy(
     if policy == "fail":
         assert request.status == RequestStatus.FINISHED_ERROR
         _run_to_completion(scheduler, worker)
-        assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == (
-            free_blocks
-        )
+        assert scheduler.kv_cache_manager.get_num_free_blocks() == free_blocks
     else:
         scheduled = _run_to_completion(scheduler, worker)
         assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
@@ -977,8 +975,11 @@ def test_object_evicted_after_lookup_follows_failure_policy(
     worker.shutdown()
 
 
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
 @pytest.mark.parametrize("load_fails", [False, True])
-def test_synchronous_load_blocks_skip_zeroing(monkeypatch, socket_dir, load_fails):
+def test_synchronous_load_blocks_skip_zeroing(
+    monkeypatch, socket_dir, load_fails, policy
+):
     """New blocks are zeroed on the forward stream, which a transfer is not
     ordered behind. Blocks a synchronous load fills must skip that zeroing, and
     blocks a failed load left unfilled must be zeroed when they are reused."""
@@ -987,13 +988,15 @@ def test_synchronous_load_blocks_skip_zeroing(monkeypatch, socket_dir, load_fail
     (group,) = kv_cache_config.kv_cache_groups
     spec = group.kv_cache_specs["layer2"]
     assert isinstance(spec, AttentionSpec)
-    # Mixed precision makes core zero new blocks.
+    # Mixed precision makes planning require zeroing new blocks.
     mixed_specs = {
         "layer1": group.kv_cache_specs["layer1"],
         "layer2": replace(spec, dtype=torch.bfloat16),
     }
     kv_cache_config = replace(
-        kv_cache_config, kv_cache_groups=[replace(group, kv_cache_specs=mixed_specs)]
+        kv_cache_config,
+        kv_cache_groups=[replace(group, kv_cache_specs=mixed_specs)],
+        needs_kv_cache_zeroing=True,
     )
     vllm_config = create_vllm_config(
         kv_connector="UMBPStoreConnector",
@@ -1003,7 +1006,7 @@ def test_synchronous_load_blocks_skip_zeroing(monkeypatch, socket_dir, load_fail
             "lookup_dir": socket_dir,
             "load_async": False,
         },
-        kv_load_failure_policy="fail",
+        kv_load_failure_policy=policy,
     )
     scheduler = create_scheduler(
         vllm_config,
@@ -1039,8 +1042,9 @@ def test_synchronous_load_blocks_skip_zeroing(monkeypatch, socket_dir, load_fail
     assert output.new_block_ids_to_zero == block_ids[3:]
 
     if load_fails:
-        assert request.status == RequestStatus.FINISHED_ERROR
-        scheduler.add_request(create_request(num_tokens=num_tokens, max_tokens=1))
+        if policy == "fail":
+            assert request.status == RequestStatus.FINISHED_ERROR
+            scheduler.add_request(create_request(num_tokens=num_tokens, max_tokens=1))
         reused = _engine_step(scheduler, worker)
         (reused_ids,) = reused.scheduled_new_reqs[0].block_ids
         assert set(loaded) <= set(reused_ids)

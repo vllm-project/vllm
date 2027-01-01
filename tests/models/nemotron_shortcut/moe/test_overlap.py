@@ -21,6 +21,7 @@ from vllm.models.nemotron_shortcut.nvidia.moe import (
     NemotronShortcutMoE,
     NemotronShortcutMoERunner,
 )
+from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import SdsaPagesMetadata
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
 
@@ -82,9 +83,11 @@ def _moe(dtype: torch.dtype) -> NemotronShortcutMoE:
     return moe
 
 
-def _forward(moe, routed, shared):
+def _forward(moe, routed, shared, group=None):
     """A shortcut block's stages, with a stand-in for the mixer."""
     dispatch = moe.begin_staged(routed)
+    if group is not None:
+        assert len(group.streams) == (2 if moe.runner.early_experts else 1)
     projection = shared * 0.5
     dispatch = moe.receive_staged(dispatch, (projection,))
     combine = moe.run_staged_experts(dispatch, projection)
@@ -143,15 +146,21 @@ def test_overlap_matches_the_synchronous_transport(group, dtype, compiled):
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_full_graph_replays_the_overlap(group, dtype):
+@pytest.mark.parametrize("early", [False, True])
+def test_full_graph_replays_the_overlap(group, dtype, early):
     """One capture of all stages: the experts and the finish join the side
     stream inside it."""
     moe = _moe(dtype)
     routed, shared = _inputs(moe)
     _warm_up(moe, routed, shared)
+    moe.runner.early_experts = early
+    group.streams.clear()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        output = _forward(moe, routed, shared)
+        compute = torch.cuda.current_stream().cuda_stream
+        output = _forward(moe, routed, shared, group)
+    gather, combine = group.streams
+    assert gather == combine != compute
     routed.neg_()
     shared.mul_(-0.5)
 
@@ -160,6 +169,46 @@ def test_full_graph_replays_the_overlap(group, dtype):
     torch.testing.assert_close(
         output, _synchronous(moe, routed, shared), atol=0, rtol=0
     )
+
+
+def test_mtp_routing_follows_rejections_on_replay(group):
+    moe = _moe(torch.bfloat16)
+    logits = torch.randn(304, moe.n_routed_experts, device="cuda", dtype=torch.float32)
+    rows = torch.zeros(300, device="cuda", dtype=torch.long)
+    moe.draft_prefill = ("draft", rows)
+    table = torch.zeros((300, 1), device="cuda", dtype=torch.int32)
+    slots = torch.arange(304, device="cuda")
+    prefill = SdsaPagesMetadata(12, 3, table, slots)
+    decode = SdsaPagesMetadata(300, 1, table, slots)
+
+    def route(x):
+        return moe.route_logit_space(x, x, moe.top_k, True)
+
+    weights, ids = route(logits)
+    graph = torch.cuda.CUDAGraph()
+    with set_forward_context({"draft": prefill}, get_current_vllm_config()):
+        route(logits)
+        with torch.cuda.graph(graph):
+            masked_weights, masked_ids = route(logits)
+
+    # Decode pads 300 requests to 304 rows. No prefill mask may survive.
+    decode_graph = torch.cuda.CUDAGraph()
+    with (
+        set_forward_context({"draft": decode}, get_current_vllm_config()),
+        torch.cuda.graph(decode_graph),
+    ):
+        replay_weights, replay_ids = route(logits)
+
+    # Reject 0, 1, 2 and 0 tokens from four three-token queries.
+    rows[:4].copy_(torch.tensor([2, 4, 6, 11], device="cuda"))
+    graph.replay()
+    unread = torch.ones(304, device="cuda", dtype=torch.bool)
+    unread[rows] = False
+    assert torch.equal(masked_weights, weights.masked_fill(unread[:, None], 0))
+    assert torch.equal(masked_ids, ids.masked_fill(unread[:, None], -1))
+    decode_graph.replay()
+    assert torch.equal(replay_weights, weights)
+    assert torch.equal(replay_ids, ids)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -191,3 +240,20 @@ def test_graph_pieces_join_the_dispatch_before_they_end(group, dtype):
     torch.testing.assert_close(
         output, _synchronous(moe, routed, shared), atol=0, rtol=0
     )
+
+
+def test_split_finish_never_returns_its_input(group):
+    """With TP 1 the shared output is not reduced, so the split finish must
+    copy it: a custom op may not return its input's memory."""
+    moe = _moe(torch.bfloat16)
+    routed, shared = _inputs(moe)
+    dispatch = moe.begin_staged(routed)
+    projection = shared * 0.5
+    dispatch = moe.receive_staged(dispatch, (projection,))
+    combine = moe.run_staged_experts(dispatch, projection)
+    shared_output = moe.shared_experts(shared)
+
+    outputs = moe.experts.finish_staged_split(combine, shared, shared_output)
+
+    memory = shared_output.untyped_storage().data_ptr()
+    assert all(out.untyped_storage().data_ptr() != memory for out in outputs)

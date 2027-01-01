@@ -26,6 +26,7 @@ import threading
 import time
 from collections import defaultdict
 from concurrent.futures import Future
+from types import SimpleNamespace
 from typing import Any, Self
 from unittest.mock import MagicMock, patch
 
@@ -33,9 +34,17 @@ import msgspec
 import numpy as np
 import pytest
 
-from vllm.distributed.kv_transfer.kv_connector.utils import TransferTopology
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    KVOutputAggregator,
+    TransferTopology,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+    NixlPushConnector,
+    push_scheduler,
+    push_worker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     PUSH_REG_NOTIF_PREFIX,
@@ -48,9 +57,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
     NixlKVConnectorStats,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
-    get_base_request_id,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
     validate_push_block_sizes,
     validate_remote_agent_handshake,
@@ -58,10 +64,15 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.request import RequestStatus
 
 from .utils import (
+    create_model_runner_output,
     create_request,
+    create_scheduler,
+    create_vllm_config,
     expand_strided_descs,
+    make_nixl_pcp_producer,
     make_nixl_push_scheduler,
     pair_groups,
     pair_locals,
@@ -92,6 +103,7 @@ def _make_request(
     remote_port: int = 5601,
     tp_size: int = 1,
     finished: bool = True,
+    transfer_id: str | None = "xfer-0",
 ) -> MagicMock:
     """Build a minimal Request mock used by request_finished."""
     from vllm.v1.request import RequestStatus
@@ -117,6 +129,8 @@ def _make_request(
             "do_remote_prefill": False,
             "do_remote_decode": True,
         }
+    if transfer_id is not None:
+        params["transfer_id"] = transfer_id
     req.kv_transfer_params = params
     req.status = (
         RequestStatus.FINISHED_LENGTH_CAPPED if finished else RequestStatus.RUNNING
@@ -193,6 +207,40 @@ class TestPushScheduler:
         # Tracked as awaiting a recv.
         assert request.request_id in sched._reqs_need_recv
 
+    def test_d_side_without_transfer_id_prefills_locally(self):
+        # Given
+        sched = make_nixl_push_scheduler()
+        _stub_sw_clipping(sched)
+        request = _make_request(request_id="req-d-1", transfer_id=None)
+        request.prompt_token_ids = list(range(64))
+        sched.on_new_request(request)
+
+        # When
+        matched = sched.get_num_new_matched_tokens(request, 0)
+        heartbeats = dict(sched._heartbeat_req_engine)
+        sched.update_state_after_alloc(request, _BlocksMock(([1],)), 0)
+        sched.request_finished(request, ([1],))
+
+        # Then
+        assert matched == (0, False)
+        assert heartbeats == {}
+        assert sched._push_pending_registrations == {}
+        assert sched._reqs_need_recv == {}
+
+    def test_p_side_without_transfer_id_frees_blocks(self):
+        # Given
+        sched = make_nixl_push_scheduler()
+        _stub_sw_clipping(sched)
+        request = _make_request(request_id="req-p-1", is_d_side=False, transfer_id=None)
+
+        # When
+        result = sched.request_finished(request, ([4, 5],))
+
+        # Then
+        assert result == (False, None)
+        assert sched._newly_finished_push_blocks == {}
+        assert sched._reqs_not_processed == {"req-p-1"}
+
     def test_p_side_request_finished_stages_blocks(self):
         """P scheduler pushes blocks into both _finished_request_blocks (lease)
         and _newly_finished_push_blocks (metadata for next step)."""
@@ -219,11 +267,13 @@ class TestPushScheduler:
         _stub_sw_clipping(sched)
 
         # Stage one D registration and one P finished entry.
-        d_req = _make_request(request_id="req-d-9")
+        d_req = _make_request(request_id="req-d-9", transfer_id="xfer-9")
         sched.update_state_after_alloc(
             d_req, _BlocksMock(([1, 2, 3],)), num_external_tokens=48
         )
-        p_req = _make_request(request_id="req-p-9", is_d_side=False)
+        p_req = _make_request(
+            request_id="req-p-9", is_d_side=False, transfer_id="xfer-9"
+        )
         sched.request_finished(p_req, ([4, 5, 6],))
 
         scheduler_output = MagicMock()
@@ -231,6 +281,7 @@ class TestPushScheduler:
         scheduler_output.scheduled_cached_reqs = MagicMock(
             req_ids=[], resumed_req_ids=set()
         )
+        scheduler_output.kv_checksums_to_send = None
 
         # Patch parent build_connector_meta so we don't have to set up
         # all the base scheduler plumbing.
@@ -242,11 +293,12 @@ class TestPushScheduler:
             meta = sched.build_connector_meta(scheduler_output)
 
         assert isinstance(meta, NixlConnectorMetadata)
-        assert "req-d-9" in meta.push_registrations
-        assert "req-p-9" in meta.push_finished_blocks
+        assert meta.push_registrations["req-d-9"]["transfer_id"] == "xfer-9"
+        assert meta.push_finished_blocks == {"req-p-9": (([4, 5, 6],), "xfer-9")}
         # Staging dicts cleared.
         assert sched._push_pending_registrations == {}
         assert sched._newly_finished_push_blocks == {}
+        assert meta.push_finished_kv_checksums == {}
         # Lease bookkeeping kept until the WRITE completes.
         assert "req-p-9" in sched._finished_request_blocks
 
@@ -306,6 +358,26 @@ class TestPushScheduler:
         )
         assert "req-p-x" not in sched._finished_request_blocks
         assert "req-d-x" not in sched._push_registration_deadlines
+
+    def test_kv_checksums_ship_with_finished_blocks(self):
+        """The KV checksums of requests finished since the last step ride the
+        same metadata as their finished blocks."""
+        sched = make_nixl_push_scheduler()
+        _stub_sw_clipping(sched)
+        request = _make_request(request_id="req-p-1", is_d_side=False)
+        sched.request_finished(request, ([4, 5, 6],))
+
+        with patch.object(
+            sched.__class__.__mro__[1],
+            "build_connector_meta",
+            return_value=NixlConnectorMetadata(),
+        ):
+            meta = sched.build_connector_meta(
+                MagicMock(kv_checksums_to_send={"req-p-1": b"checksums"})
+            )
+
+        assert meta.push_finished_blocks.keys() == {"req-p-1"}
+        assert meta.push_finished_kv_checksums == {"req-p-1": b"checksums"}
 
     def test_registration_watchdog_expires(self, caplog):
         """Stale D registrations whose deadline has passed are dropped at
@@ -369,7 +441,11 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._send_failures = set()
         w._sending_transfers_lock = threading.Lock()
         w._push_finished_blocks = {}
+        w._push_kv_checksums = {}
+        w._received_kv_checksums = {}
         w._pending_d_registrations = {}
+        w._armed_pushes = {}
+        w._kv_ready_events = {}
         w._reg_send_inbox = queue.Queue()
         w._finished_blocks_inbox = queue.Queue()
         w._pending_completion_notifs = queue.Queue()
@@ -403,6 +479,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w.pcp_rank = 0
         w.dcp_size = 1
         w.pcp_dcp_sharded = False
+        w._replicated_pcp_done_sending = set()
         w.world_size = 1
         w.pp_size = 1
         w.dcp_size = 1
@@ -451,8 +528,9 @@ def _registration_data(
     remote_host: str = "10.0.0.1",
     remote_port: int = 5601,
     remote_tp_size: int = 1,
+    transfer_id: str | None = "xfer-0",
 ) -> dict[str, Any]:
-    return {
+    data: dict[str, Any] = {
         "request_id": request_id,
         "decode_engine_id": decode_engine_id,
         "decode_host": decode_host,
@@ -464,6 +542,9 @@ def _registration_data(
         "remote_port": remote_port,
         "remote_tp_size": remote_tp_size,
     }
+    if transfer_id is not None:
+        data["transfer_id"] = transfer_id
+    return data
 
 
 class TestPushWriterRegSend:
@@ -559,7 +640,7 @@ class TestPushWriterMatching:
         """PUSH_REG arrives second (P finished first): match + fire."""
         w = _StubWriterWorker.fresh()
         # P had already finished; its blocks were stashed via metadata.
-        w._push_finished_blocks["req-A"] = ([200, 201, 202],)
+        w._push_finished_blocks["req-A"] = (([200, 201, 202],), "xfer-0")
 
         notif = PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(
             _registration_data("req-A")
@@ -585,30 +666,7 @@ class TestPushWriterMatching:
         w._handle_push_reg_notif(notif)
 
         assert len(w.start_push_calls) == 0
-        assert "req-B" in w._pending_d_registrations
-
-    def test_handle_push_reg_matches_after_stripping_random_suffix(self):
-        """P and D assign the same logical request the same
-        `cmpl-<uuid>-<index>` but different per-engine random suffixes;
-        the writer should still match P's finished blocks via the
-        suffix-stripping fallback in `_pop_matching_finished_blocks`.
-        """
-        w = _StubWriterWorker.fresh()
-        # Same base id + completion index; differ only in the trailing
-        # ``-<8 hex>`` randomization suffix.
-        p_id = "cmpl-12345678-aaaa-bbbb-cccc-1234567890ab-0-aaaaaaaa"
-        d_id = "cmpl-12345678-aaaa-bbbb-cccc-1234567890ab-0-bbbbbbbb"
-        # Sanity: same base id under the helper used by the connector.
-        assert get_base_request_id(p_id) == get_base_request_id(d_id)
-
-        w._push_finished_blocks[p_id] = ([1, 2, 3],)
-        notif = PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(_registration_data(d_id))
-        w._handle_push_reg_notif(notif)
-
-        # Suffix-stripped fallback matched and fired.
-        assert len(w.start_push_calls) == 1
-        assert w.start_push_calls[0][0] == p_id
-        assert p_id not in w._push_finished_blocks
+        assert "xfer-0" in w._pending_d_registrations
 
     def test_handle_push_reg_drops_malformed(self, caplog):
         # The writer logs WARNING/ERROR when it sees these bad payloads;
@@ -630,32 +688,104 @@ class TestPushWriterMatching:
         assert w.start_push_calls == []
 
 
-class TestPushWriterStartLoadKv:
-    def test_finished_blocks_inbox_matches_stashed_registration(self):
-        """Run the writer-loop's finished-blocks drain against a
-        pre-populated _pending_d_registrations entry."""
+class TestPushWriterTransferId:
+    def test_pairs_by_transfer_id_when_prefill_finishes_first(self):
+        # Given
+        p_1, p_2 = "cmpl-shared-0-aaaaaaaa", "cmpl-shared-0-cccccccc"
+        d_1, d_2 = "cmpl-shared-0-bbbbbbbb", "cmpl-shared-0-dddddddd"
         w = _StubWriterWorker.fresh()
-        w._pending_d_registrations["req-C"] = _registration_data("req-C")
+        w._handle_finished_blocks(p_1, ([1],), "xfer-1")
+        w._handle_finished_blocks(p_2, ([2],), "xfer-2")
 
-        # Simulate start_load_kv enqueuing finished blocks.
-        w._finished_blocks_inbox.put(("req-C", ([10, 11, 12],)))
+        # When
+        for d_id, transfer_id in ((d_2, "xfer-2"), (d_1, "xfer-1")):
+            w._handle_push_reg_notif(
+                PUSH_REG_NOTIF_PREFIX
+                + msgspec.msgpack.encode(
+                    _registration_data(d_id, transfer_id=transfer_id)
+                )
+            )
 
-        # Drain like the writer loop does.
-        while True:
-            try:
-                rid, blocks = w._finished_blocks_inbox.get_nowait()
-            except queue.Empty:
-                break
-            matched = w._pop_matching_registration(rid)
-            if matched is not None:
-                w._do_start_push_kv(rid, blocks, matched)
-            else:
-                w._push_finished_blocks[rid] = blocks
+        # Then
+        pushes = [
+            (p_id, blocks, reg["request_id"])
+            for p_id, blocks, reg in w.start_push_calls
+        ]
+        assert pushes == [(p_2, ([2],), d_2), (p_1, ([1],), d_1)]
 
-        assert len(w.start_push_calls) == 1
-        assert w.start_push_calls[0][0] == "req-C"
-        assert "req-C" not in w._pending_d_registrations
+    def test_pairs_by_transfer_id_when_registration_arrives_first(self):
+        # Given
+        p_1, p_2 = "cmpl-shared-0-aaaaaaaa", "cmpl-shared-0-cccccccc"
+        d_1, d_2 = "cmpl-shared-0-bbbbbbbb", "cmpl-shared-0-dddddddd"
+        w = _StubWriterWorker.fresh()
+        for d_id, transfer_id in ((d_2, "xfer-2"), (d_1, "xfer-1")):
+            w._handle_push_reg_notif(
+                PUSH_REG_NOTIF_PREFIX
+                + msgspec.msgpack.encode(
+                    _registration_data(d_id, transfer_id=transfer_id)
+                )
+            )
 
+        # When
+        w._handle_finished_blocks(p_1, ([1],), "xfer-1")
+        w._handle_finished_blocks(p_2, ([2],), "xfer-2")
+
+        # Then
+        pushes = [
+            (p_id, blocks, reg["request_id"])
+            for p_id, blocks, reg in w.start_push_calls
+        ]
+        assert pushes == [(p_1, ([1],), d_1), (p_2, ([2],), d_2)]
+
+    def test_same_request_id_on_two_decode_engines(self):
+        # Given
+        p_1, p_2 = "cmpl-shared-0-aaaaaaaa", "cmpl-shared-0-cccccccc"
+        d_id = "cmpl-shared-0"
+        w = _StubWriterWorker.fresh()
+        for engine_id, transfer_id in (("decode-1", "xfer-1"), ("decode-2", "xfer-2")):
+            w._handle_push_reg_notif(
+                PUSH_REG_NOTIF_PREFIX
+                + msgspec.msgpack.encode(
+                    _registration_data(
+                        d_id, decode_engine_id=engine_id, transfer_id=transfer_id
+                    )
+                )
+            )
+
+        # When
+        w._handle_finished_blocks(p_1, ([1],), "xfer-1")
+        w._handle_finished_blocks(p_2, ([2],), "xfer-2")
+
+        # Then
+        pushes = [
+            (p_id, blocks, reg["decode_engine_id"])
+            for p_id, blocks, reg in w.start_push_calls
+        ]
+        assert pushes == [(p_1, ([1],), "decode-1"), (p_2, ([2],), "decode-2")]
+
+    def test_registration_without_transfer_id_is_dropped(self, caplog):
+        # Given
+        caplog.set_level(
+            logging.CRITICAL,
+            logger=("vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker"),
+        )
+        p_1 = "cmpl-shared-0-aaaaaaaa"
+        d_1 = "cmpl-shared-0-bbbbbbbb"
+        w = _StubWriterWorker.fresh()
+        w._handle_finished_blocks(p_1, ([1],), "xfer-1")
+
+        # When
+        w._handle_push_reg_notif(
+            PUSH_REG_NOTIF_PREFIX
+            + msgspec.msgpack.encode(_registration_data(d_1, transfer_id=None))
+        )
+
+        # Then
+        assert w.start_push_calls == []
+        assert w._pending_d_registrations == {}
+
+
+class TestPushWriterStartLoadKv:
     def test_start_load_kv_enqueues_to_writer(self, monkeypatch: pytest.MonkeyPatch):
         """`start_load_kv` should hand registrations + finished blocks
         to the writer queues without doing matching itself."""
@@ -671,14 +801,20 @@ class TestPushWriterStartLoadKv:
             "req-D": _registration_data("req-D"),
         }
         meta.push_finished_blocks = {
-            "req-E": ([5, 6, 7],),
+            "req-E": (([5, 6, 7],), "xfer-E"),
         }
+        meta.push_finished_kv_checksums = {"req-E": b"checksums"}
 
         w.start_load_kv(meta)
 
         # Things are queued for the writer; nothing fires yet.
         assert w._reg_send_inbox.qsize() == 1
-        assert w._finished_blocks_inbox.qsize() == 1
+        assert w._finished_blocks_inbox.get_nowait() == (
+            "req-E",
+            ([5, 6, 7],),
+            "xfer-E",
+            b"checksums",
+        )
         assert w._push_writer_wake.is_set()
         assert w.start_push_calls == []
 
@@ -692,7 +828,7 @@ class TestPushWriterStartLoadKv:
         monkeypatch.setattr(w, "_send_heartbeats", MagicMock())
 
         meta = NixlConnectorMetadata()
-        meta.push_finished_blocks["req"] = ([1, 2],)
+        meta.push_finished_blocks["req"] = (([1, 2],), "xfer-0")
         meta.reqs_in_batch.add("req")
         meta.reqs_to_send["req"] = time.perf_counter() + 10
 
@@ -704,6 +840,39 @@ class TestPushWriterStartLoadKv:
         assert w._push_writer_wake.is_set() is sharded
         assert isinstance(w._send_heartbeats, MagicMock)
         assert w._send_heartbeats.called is sharded
+        assert w._replicated_pcp_done_sending == (set() if sharded else {"req"})
+
+    @patch("vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper")
+    def test_replicated_pcp_producer_send_aggregation_completes(
+        self, _mock_nixl, default_vllm_config, dist_init
+    ):
+        """PCP=2 replicated producer: rank 0's WRITE to D completes and rank 1
+        reports a synthetic completion, so the world_size=2 aggregation frees
+        the request on P."""
+        req_id = "req"
+        connectors = [make_nixl_pcp_producer(NixlPushConnector, r) for r in (0, 1)]
+        for connector in connectors:
+            connector.connector_worker.transfer_topo = MagicMock()
+            meta = NixlConnectorMetadata()
+            meta.reqs_in_batch.add(req_id)
+            meta.reqs_to_send[req_id] = time.perf_counter() + 30
+            connector.connector_worker.start_load_kv(meta)
+        # Rank 0 pushes; it learns the push finished from its WRITE handle.
+        rank0 = connectors[0].connector_worker
+        rank0.xfer_stats = MagicMock()
+        rank0.nixl_wrapper.check_xfer_state.return_value = "DONE"
+        with rank0._sending_transfers_lock:
+            rank0._sending_transfers[req_id].append(101)
+
+        aggregator = KVOutputAggregator.from_connector(connectors[0], world_size=2)
+        outputs = [
+            create_model_runner_output(
+                [], finished_sending=c.get_transfer_results(set()).finished_sending
+            )
+            for c in connectors
+        ]
+        aggregated = aggregator.aggregate(outputs)
+        assert aggregated.kv_connector_output.finished_sending == {req_id}
 
 
 # The P→D handshake must run on the base worker's background executor, never
@@ -992,6 +1161,40 @@ class TestPushWriterNotifs:
 
         assert request_id in w._recving_transfers
 
+    @pytest.mark.parametrize("with_checksums", [False, True])
+    def test_completion_notif_delivers_kv_checksums(
+        self, monkeypatch: pytest.MonkeyPatch, with_checksums: bool
+    ):
+        """P's WRITE completion notif carries the request's KV checksums when
+        the scheduler sent any; D reports them with the finished load."""
+        producer, _ = TestPushPrefixCaching._worker_driving_xfer(monkeypatch)
+        if with_checksums:
+            producer._push_kv_checksums["p-req"] = b"checksums"
+        _real_do_start_push_kv(
+            producer,
+            "p-req",
+            ([10],),
+            _registration_data("d:req", local_block_ids=([500],)),
+        )
+        notif = producer.nixl_wrapper.make_prepped_xfer.call_args.kwargs["notif_msg"]
+
+        consumer = _StubWriterWorker.fresh()
+        consumer._recving_metadata["d:req"] = MagicMock()
+        consumer._push_senders[_recv_engine_id(consumer, "d:req")] = {0: 1}
+        consumer._pending_completion_notifs.put(notif)
+        consumer._get_new_notifs()
+        assert "d:req" in consumer._recving_transfers
+
+        with patch.object(
+            NixlPushConnectorWorker.__mro__[1],
+            "get_transfer_results",
+            return_value=KVConnectorTransferResults(finished_recving={"d:req"}),
+        ):
+            results = consumer.get_transfer_results()
+        expected = {"d:req": b"checksums"} if with_checksums else {}
+        assert results.kv_checksums == expected
+        assert consumer._received_kv_checksums == {}
+
     def test_get_transfer_results_evicts_completed_state(self):
         """Transfer completion should enqueue evictions and wake the writer."""
         w = _StubWriterWorker.fresh()
@@ -1026,7 +1229,6 @@ class TestPushWriterNotifs:
         w._log_failure = MagicMock()  # type: ignore[method-assign]
         w._invalid_block_ids = queue.Queue()
         w._pending_recv_notifs = {}
-        w._replicated_pcp_done_sending = set()
         w._expired_send_reqs = set()
         w.use_host_buffer = False
         return w
@@ -1347,29 +1549,9 @@ class TestPushSchedulerNegative:
 class TestPushWriterNegative:
     """Failure / drop / idempotence paths in the writer thread."""
 
-    def test_pop_matching_registration_returns_none_when_empty(self):
-        w = _StubWriterWorker.fresh()
-        assert w._pop_matching_registration("nope") is None
-
     def test_pop_matching_finished_blocks_returns_none_when_empty(self):
         w = _StubWriterWorker.fresh()
         assert w._pop_matching_finished_blocks("nope") is None
-
-    def test_pop_matching_registration_no_match_when_base_ids_differ(self):
-        """A registration whose base id (after stripping the random suffix)
-        does NOT match the lookup request_id must not be popped."""
-        w = _StubWriterWorker.fresh()
-        # Two unrelated requests: different base UUIDs, so stripping the
-        # trailing ``-<8 hex>`` suffix still yields different base ids.
-        unrelated_d = "cmpl-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa-0-11111111"
-        lookup = "cmpl-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb-0-22222222"
-        assert get_base_request_id(unrelated_d) != get_base_request_id(lookup)
-
-        w._pending_d_registrations[unrelated_d] = _registration_data(unrelated_d)
-        result = w._pop_matching_registration(lookup)
-        assert result is None
-        # Original entry untouched.
-        assert unrelated_d in w._pending_d_registrations
 
     def test_handle_push_reg_with_non_dict_payload_is_dropped(self, caplog):
         """msgpack-encoded non-dict payload (e.g. a list) should be
@@ -1408,7 +1590,7 @@ class TestPushWriterNegative:
         )
         w._handle_push_reg_notif(notif)
         w._handle_push_reg_notif(notif)
-        assert "req-dup" in w._pending_d_registrations
+        assert "xfer-0" in w._pending_d_registrations
         assert len(w._pending_d_registrations) == 1
         assert w.start_push_calls == []
 
@@ -2138,3 +2320,189 @@ def test_layer_handshake_rejects_unsupported_geometry(
     assert not worker.kv_caches_base_addr
     with pytest.raises(KeyError):
         worker.transfer_topo.get_engine_info(metadata.engine_id)
+
+
+class TestFarPush:
+    def test_scheduler_arm_and_settle(self):
+        cfg = create_vllm_config(
+            kv_connector="NixlPushConnector", kv_role="kv_producer"
+        )
+        cfg.scheduler_config.async_scheduling = True
+        cuda = MagicMock(is_cuda_alike=MagicMock(return_value=True))
+        with patch.object(push_scheduler, "current_platform", cuda):
+            sched = create_scheduler(cfg, num_blocks=10000)
+        assert not sched.defer_block_free and sched.connector is not None
+        reqs = []
+        for i, n in ((1, 150), (2, 20), (3, 20)):
+            r = create_request(request_id=i, num_tokens=n, do_remote_decode=True)
+            assert r.kv_transfer_params is not None
+            r.kv_transfer_params["transfer_id"] = f"xfer-{i}"
+            reqs.append(r)
+        sched.add_request(reqs[0])
+        metas = [
+            m
+            for _ in range(3)
+            if isinstance(
+                m := sched.schedule().kv_connector_metadata, NixlConnectorMetadata
+            )
+        ]
+        assert len(metas) == 3
+        assert [m.push_armed_blocks for m in metas[:2]] == [{}, {}]
+        assert len(metas[2].push_armed_blocks["id-1"][0][0]) == 10
+        assert not sched.connector.can_preempt("id-1")
+
+        sched.add_request(reqs[1])
+        sched.add_request(reqs[2])
+        out = sched.schedule()
+        assert isinstance(out.kv_connector_metadata, NixlConnectorMetadata)
+        assert {"id-2", "id-3"} <= set(out.kv_connector_metadata.push_armed_blocks)
+        sched.finish_requests(reqs[2].request_id, RequestStatus.FINISHED_ABORTED)
+        sched.update_from_output(out, create_model_runner_output([reqs[1]]))
+        assert not sched.connector.can_preempt("id-1")
+        assert sched.connector.can_preempt("id-2")
+        assert sched.connector.can_preempt("id-3")
+        meta = sched.schedule().kv_connector_metadata
+        assert isinstance(meta, NixlConnectorMetadata)
+        assert set(meta.reqs_to_send) == {"id-2"} and "id-3" in meta.reqs_not_processed
+        assert not meta.push_finished_blocks and not meta.push_armed_blocks
+
+    def test_worker_gate_commit_cancel_and_pcp(self, monkeypatch: pytest.MonkeyPatch):
+        # Event gate + stop-during-sync abort.
+        w, order, cuda = _StubWriterWorker.fresh(), [], MagicMock()
+        w.device_id = 2
+        ev = SimpleNamespace(
+            record=lambda: order.append("r"), synchronize=lambda: order.append("s")
+        )
+        monkeypatch.setattr(push_worker, "current_platform", cuda)
+        monkeypatch.setattr(push_worker.torch.cuda, "Event", lambda blocking: ev)
+        monkeypatch.setattr(w, "_ensure_handshake", lambda *a, **k: None)
+        monkeypatch.setattr(w, "_logical_to_kernel_block_ids", lambda x, r: x)
+        monkeypatch.setattr(w, "_xfer_blocks_for_req", lambda **kw: order.append("w"))
+        m = NixlConnectorMetadata()
+        m.push_armed_blocks = {"req-a": (([1, 2],), "xfer-a")}
+        w.wait_for_save(m)
+        _real_do_start_push_kv(w, "req-a", ([1, 2],), _registration_data("req-a"))
+        assert order == ["r", "s", "w"] and cuda.set_device.called
+        order.clear()
+        ev_s = SimpleNamespace(record=lambda: None, synchronize=w._push_writer_stop.set)
+        monkeypatch.setattr(push_worker.torch.cuda, "Event", lambda blocking: ev_s)
+        m.push_armed_blocks = {"req-b": (([1, 2],), "xfer-b")}
+        w.wait_for_save(m)
+        _real_do_start_push_kv(w, "req-b", ([1, 2],), _registration_data("req-b"))
+        assert order == [] and cuda.set_device.call_count == 1
+
+        # Commit/cancel release + replicated-PCP cancel via public hooks.
+        pw = TestPushWriterNotifs._pollable_worker()
+        pw._send_heartbeats = MagicMock()  # type: ignore[method-assign]
+        monkeypatch.setattr(push_worker.torch.cuda, "Event", lambda blocking: ev)
+        arm = NixlConnectorMetadata()
+        arm.reqs_in_batch = {"req", "req2"}
+        arm.push_armed_blocks = {"req": (([1],), "xfer-1"), "req2": (([2],), "xfer-2")}
+        pw.start_load_kv(arm)
+        pw.wait_for_save(arm)
+        pw._sending_transfers["req"], pw._inflight_pushes["req"] = [101], "d"
+        pw._sending_transfers["req2"], pw._inflight_pushes["req2"] = [102], "d"
+        pw.nixl_wrapper.check_xfer_state.side_effect = {101: "DONE", 102: "PROC"}.get
+        assert pw.get_transfer_results().finished_sending == set()
+        assert pw._armed_pushes["req"] and "req" not in pw._sending_transfers
+        settle = NixlConnectorMetadata()
+        settle.reqs_to_send = {"req": time.perf_counter() + 30}
+        settle.reqs_not_processed = {"req2"}
+        pw.start_load_kv(settle)
+        assert pw.get_transfer_results().finished_sending == {"req"}
+        pw.nixl_wrapper.check_xfer_state.side_effect = lambda h: "ERR"
+        assert (
+            pw.get_transfer_results().finished_sending == {"req2"}
+            and not pw._armed_pushes
+        )
+
+        rep = _StubWriterWorker.fresh()
+        rep.pcp_rank, rep.pcp_dcp_sharded = 1, False
+        rep._send_heartbeats = MagicMock()  # type: ignore[method-assign]
+        rep.start_load_kv(arm)
+        settle.reqs_not_processed = {"req2", "unarmed"}
+        rep.start_load_kv(settle)
+        assert (
+            rep._replicated_pcp_done_sending == {"req", "req2"}
+            and not rep._armed_pushes
+        )
+
+    @pytest.mark.parametrize("num_spec_blocks", [0, 2])
+    def test_hybrid_mamba_arm_clips_ssm_and_settles(self, num_spec_blocks: int):
+        import torch
+
+        from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+        from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+
+        from .utils import make_kv_cache_group
+
+        cfg = create_vllm_config(
+            kv_connector="NixlPushConnector", kv_role="kv_producer"
+        )
+        cfg.scheduler_config.async_scheduling = True
+        cfg.scheduler_config.disable_hybrid_kv_cache_manager = False
+        bs = cfg.cache_config.block_size
+        attn = AttentionSpec(
+            block_size=bs, num_kv_heads=2, head_size=64, dtype=torch.float16
+        )
+        mamba = MambaSpec(
+            shapes=((4, 3), (2, 8, 8)),
+            dtypes=(torch.float16, torch.float32),
+            block_size=bs,
+        )
+        mamba_cfg = MambaManager.config(
+            enable_prefix_caching=True, num_speculative_blocks=num_spec_blocks
+        )
+        kv_cfg = KVCacheConfig(
+            num_blocks=10000,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group(["attn.0"], attn),
+                make_kv_cache_group(["mamba.0"], mamba, manager_config=mamba_cfg),
+            ],
+            hash_block_size=bs,
+        )
+        cuda = MagicMock(is_cuda_alike=MagicMock(return_value=True))
+        with patch.object(push_scheduler, "current_platform", cuda):
+            sched = create_scheduler(
+                cfg, num_blocks=10000, kv_cache_config=kv_cfg, hash_block_size=bs
+            )
+        req = create_request(request_id=1, num_tokens=150, do_remote_decode=True)
+        assert req.kv_transfer_params is not None
+        req.kv_transfer_params["transfer_id"] = "xfer-1"
+        sched.add_request(req)
+        assert req.num_prompt_tokens == 149
+
+        outs = []
+        for _ in range(10):
+            out = sched.schedule()
+            outs.append(out)
+            if req.num_computed_tokens >= req.num_prompt_tokens:
+                break
+            assert isinstance(out.kv_connector_metadata, NixlConnectorMetadata)
+            assert out.kv_connector_metadata.push_armed_blocks == {}
+        else:
+            pytest.fail("Request did not finish prefill within bounded steps")
+
+        assert len(outs) >= 3
+        final_meta = outs[-1].kv_connector_metadata
+        assert isinstance(final_meta, NixlConnectorMetadata)
+        armed_blocks, armed_xfer = final_meta.push_armed_blocks[req.request_id]
+        assert armed_xfer == "xfer-1" and len(armed_blocks[0]) == 10
+
+        for pending in outs[:-1]:
+            mro = create_model_runner_output([req])
+            mro.sampled_token_ids = [[]]
+            sched.update_from_output(pending, mro)
+        sched.update_from_output(outs[-1], create_model_runner_output([req]))
+        raw_post = sched.kv_cache_manager.get_block_ids_for_computed_tokens(
+            req.request_id, req.num_prompt_tokens
+        )
+        running_state_id = raw_post[1][-1 - num_spec_blocks]
+        assert running_state_id != 0
+        assert armed_blocks == (raw_post[0], [running_state_id])
+
+        meta = sched.schedule().kv_connector_metadata
+        assert isinstance(meta, NixlConnectorMetadata)
+        assert set(meta.reqs_to_send) == {req.request_id}
+        assert not meta.push_finished_blocks and not meta.push_armed_blocks

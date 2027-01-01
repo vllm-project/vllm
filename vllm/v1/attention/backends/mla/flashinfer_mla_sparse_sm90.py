@@ -39,8 +39,9 @@ from typing import Any, ClassVar
 
 import torch
 
-from vllm.config import VllmConfig
+from vllm.config import ParallelGroup, VllmConfig
 from vllm.config.cache import CacheDType
+from vllm.distributed.parallel_state import get_pcp_group
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonImpl,
 )
@@ -580,7 +581,7 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
         )
         self.shardq_state: _SM90State | None = None
         if impl.use_shardq:
-            world = vllm_config.parallel_config.tensor_parallel_size
+            world = get_pcp_group(ParallelGroup.ATTENTION).world_size
             scheduler = vllm_config.scheduler_config
             # Each rank owns at most two rounded chunks per request.
             rank_rows = min(
@@ -674,9 +675,7 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
             num_rows = metadata.num_decode_tokens
             kv_lens = kv_lens[:num_rows]
         if (split := metadata.shardq) is not None:
-            assert (
-                self.shardq_state is not None and split.local_token_ids_cpu is not None
-            )
+            assert self.shardq_state is not None
             decode_rows = split.num_decode_tokens
             local = split.attn_metadata
             assert isinstance(local, FlashInferMLASparseSM90Metadata)
@@ -809,7 +808,7 @@ class FlashInferMLASparseSM90Impl(SparseMLACommonImpl[FlashInferMLASparseSM90Met
             prefill_cache = hot_cache
             if (
                 num_decode_tokens == num_tokens
-                or index_group.cache(self.index_group_index).all_context_pages_resident
+                or index_group.cache(self.index_group_index).all_context_pages_on_device
             ):
                 topk_slots, _ = index_group.convert_logical_to_physical_topk(
                     self.index_group_index,

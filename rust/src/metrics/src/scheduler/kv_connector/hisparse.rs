@@ -164,6 +164,8 @@ impl HiSparseMetrics {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use expect_test::expect;
     use itertools::Itertools as _;
 
@@ -176,7 +178,7 @@ mod tests {
     #[test]
     fn hisparse_stats_are_recorded_into_hisparse_metrics() {
         let metrics = Metrics::new();
-        let handles = metrics.scheduler.resolve_handles("model", 0);
+        let handles = metrics.scheduler.resolve_handles("model", 0, Default::default());
         let hisparse_series = || {
             metrics
                 .render()
@@ -199,7 +201,7 @@ mod tests {
             "host_block_lifetime_seconds": [], "host_block_idle_before_evict_seconds": [],
             "host_block_reuse_gap_seconds": []
         }));
-        assert!(matches!(stats, KvConnectorStats::HiSparse(_)));
+        assert_matches!(stats, KvConnectorStats::HiSparse(_));
         handles.kv_connector.record(&stats);
 
         expect![[r#"

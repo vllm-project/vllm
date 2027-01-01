@@ -21,6 +21,7 @@ use llm_multimodal::{
 };
 
 use self::processor::Step3VLProcessor;
+use crate::multimodal::registry::ModelMetadataExt;
 
 mod processor;
 
@@ -176,10 +177,16 @@ impl ModelProcessorSpec for Step3VLVisionSpec {
             ("num_patches".to_string(), FieldLayout::Batched),
         ])
     }
+
+    fn keep_on_cpu_keys(&self) -> Vec<String> {
+        vec!["num_patches".to_string(), "patch_newline_mask".to_string()]
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use serde_json::{Value, json};
 
     use llm_multimodal::registry::ModelRegistryError;
@@ -265,7 +272,10 @@ mod tests {
             )
             .with_extra(
                 "patch_newline_mask",
-                ModelSpecificValue::uint_1d(newline_mask.to_vec()),
+                ModelSpecificValue::UintTensor {
+                    shape: vec![newline_mask.len()],
+                    data: newline_mask.to_vec(),
+                },
             )
     }
 
@@ -279,7 +289,7 @@ mod tests {
                 tokenizer: &tokenizer,
                 config: &config,
             };
-            let spec = super::super::lookup_spec(&metadata).expect("step3_vl spec");
+            let spec = super::super::test_helpers::lookup_spec(&metadata).expect("step3_vl spec");
             assert_eq!(spec.name(), "step3_vl");
         }
     }
@@ -369,10 +379,7 @@ mod tests {
 
         let preprocessed = preprocessed_with_patches(&[1], &[0]);
         let result = Step3VLVisionSpec.prompt_replacements(&metadata, &preprocessed);
-        assert!(matches!(
-            result,
-            Err(ModelRegistryError::TokenNotFound { .. })
-        ));
+        assert_matches!(result, Err(ModelRegistryError::TokenNotFound { .. }));
     }
 
     #[test]
@@ -388,5 +395,13 @@ mod tests {
         );
         assert_eq!(layouts.get("pixel_values"), Some(&FieldLayout::Batched));
         assert_eq!(layouts.get("num_patches"), Some(&FieldLayout::Batched));
+    }
+
+    #[test]
+    fn patch_metadata_stays_on_cpu() {
+        assert_eq!(
+            Step3VLVisionSpec.keep_on_cpu_keys_for(Modality::Image),
+            ["num_patches", "patch_newline_mask"]
+        );
     }
 }
