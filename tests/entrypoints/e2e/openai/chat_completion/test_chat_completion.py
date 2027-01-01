@@ -380,3 +380,35 @@ async def test_beam_search_chat_completion(client: openai.AsyncOpenAI):
     beams = [tuple(choice["token_ids"]) for choice in choices]
     assert len(set(beams)) == 3
     assert completion.usage.completion_tokens == sum(map(len, beams))
+
+
+@pytest.mark.skip_rust_frontend("does not implement truncate_prompt_tokens")
+@pytest.mark.asyncio
+async def test_truncation_mode_keep_instructions(
+    client: openai.AsyncOpenAI,
+):
+    """Slicing tokens drops the system prompt of a long chat; dropping whole
+    turns keeps it, along with the last question."""
+    system = "You are a pirate named Captain Hook."
+    messages = [{"role": "system", "content": system}]
+    for i in range(40):
+        messages.append({"role": "user", "content": f"Question {i}: " + "tell me " * 8})
+        messages.append({"role": "assistant", "content": "Arr, sure. " * 8})
+    messages.append({"role": "user", "content": "What is your name?"})
+    tokenizer = get_tokenizer(MODEL_NAME)
+
+    for mode, keeps_system in (("tokens", False), ("keep_instructions", True)):
+        response = await client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=messages,
+            max_completion_tokens=1,
+            extra_body={
+                "truncate_prompt_tokens": 512,
+                "truncation_mode": mode,
+                "return_token_ids": True,
+            },
+        )
+        assert response.usage.prompt_tokens <= 512
+        prompt = tokenizer.decode(response.prompt_token_ids)
+        assert (system in prompt) == keeps_system
+        assert "What is your name?" in prompt

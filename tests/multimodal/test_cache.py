@@ -22,6 +22,7 @@ from vllm.multimodal.cache import (
     LruKeyReplicatedReceiverCache,
     LruKeyReplicatedSenderCache,
     MultiModalCacheMissError,
+    MultiModalCountingCache,
     MultiModalProcessorOnlyCache,
     ShmObjectStoreReceiverCache,
     ShmObjectStoreSenderCache,
@@ -1302,6 +1303,36 @@ def mm_cache_renderer():
 
 
 @pytest.mark.asyncio
+async def test_count_only_reads_sender_cache_without_adding_to_it(mm_cache_renderer):
+    """Counting finds an item that was sent before and is now given by uuid only.
+    A new item is not added, so its data is still sent afterwards."""
+    renderer, prompt = mm_cache_renderer
+    image = prompt["multi_modal_data"]["image"]
+
+    async def process(images: list, uuids: list[str], **kwargs):
+        (tok_prompt,) = await renderer.tokenize_prompts_async(
+            [
+                {
+                    "prompt": "<|vision_start|><|image_pad|><|vision_end|>"
+                    * len(uuids),
+                    "multi_modal_data": {"image": images},
+                    "multi_modal_uuids": {"image": uuids},
+                }
+            ],
+            renderer.default_cmpl_tok_params,
+        )
+        return await renderer.process_for_engine_async(tok_prompt, 0.0, **kwargs)
+
+    await process([image], ["seen"])
+    counted = await process([None, image], ["seen", "new"], count_only=True)
+    sent = await process([None, image], ["seen", "new"])
+
+    assert counted["prompt_token_ids"] == sent["prompt_token_ids"]
+    assert sent["mm_kwargs"]["image"][0] is None
+    assert sent["mm_kwargs"]["image"][1] is not None
+
+
+@pytest.mark.asyncio
 async def test_cache_drift_invalidation_waits_for_render_without_delaying_outputs(
     monkeypatch,
     mm_cache_renderer,
@@ -1562,6 +1593,42 @@ def test_sender_serves_hits_before_inserting_misses():
     assert len(updates["image"]) == len(hashes)
     assert sender.is_cached(["A"]) == [False]
     assert sender.is_cached(hashes[:-1]) == [True] * (len(hashes) - 1)
+
+
+@pytest.mark.parametrize(
+    "sender_cls", [LruKeyReplicatedSenderCache, MultiModalProcessorOnlyCache]
+)
+def test_counting_cache_does_not_change_sender_cache(sender_cls):
+    """Counting reads the sender cache, but adds nothing to it and keeps its
+    eviction order and stats, so that P0 still mirrors P1."""
+    item_bytes = MiB_bytes
+    config = _StubModelConfig(mm_processor_cache_gb=2 * item_bytes / GiB_bytes)
+    sender = sender_cls(config)
+    processor_only = MultiModalProcessorOnlyCache(config)
+
+    def new_item(updates=()):
+        return MultiModalKwargsItem.dummy(nbytes=item_bytes), updates
+
+    updates_a = [Mock()]
+    sender.get_and_update_item(new_item(updates_a), "A")
+    sender.get_and_update_item(new_item(), "B")
+    stats = sender.make_stats()
+
+    counting = MultiModalCountingCache(sender, processor_only)
+    item_new = new_item()
+    assert counting.is_cached(["A", "new"]) == [True, False]
+    assert counting.get_cached_prompt_updates("A") is updates_a
+    counting.touch_sender_cache_item("A")
+    assert counting.get_and_update_item(None, "A") == (None, updates_a)
+    assert counting.get_and_update_item(item_new, "new") is item_new
+
+    assert sender.make_stats() == stats
+    assert sender.is_cached(["new"]) == [False]
+    assert processor_only.is_cached(["A", "new"]) == [False, True]
+
+    # "A" is still the oldest item, so it is the one that is evicted.
+    sender.get_and_update_item(new_item(), "C")
+    assert sender.is_cached(["A", "B", "C"]) == [False, True, True]
 
 
 def test_sender_preserves_interleaved_hit_and_miss_results():

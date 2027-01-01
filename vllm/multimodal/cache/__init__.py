@@ -5,6 +5,7 @@ from .base import (
     BaseMultiModalProcessorCache,
     BaseMultiModalReceiverCache,
     MultiModalCacheMissError,
+    MultiModalCountingCache,
     MultiModalProcessorOnlyCache,
 )
 from .factories import (
@@ -27,6 +28,7 @@ __all__ = [
     "BaseMultiModalProcessorCache",
     "BaseMultiModalReceiverCache",
     "MultiModalProcessorOnlyCache",
+    "MultiModalCountingCache",
     "LruKeyReplicatedSenderCache",
     "LruKeyReplicatedReceiverCache",
     "ShmObjectStoreReceiverCache",

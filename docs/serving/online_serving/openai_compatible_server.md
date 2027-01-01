@@ -243,6 +243,26 @@ With `--enable-prompt-tokens-details`, `/v1/chat/completions/batch` sums `cached
 
 With `--reasoning-parser`, `/v1/chat/completions/batch` sums `reasoning_tokens` across conversations in `usage.completion_tokens_details`, as `/v1/chat/completions` does for one conversation, also when `include_reasoning` is `false`.
 
+#### Prompt truncation
+
+`truncate_prompt_tokens` slices the rendered chat prompt, so the system prompt is
+the first thing cut. With `"truncation_mode": "keep_instructions"`, the limit is met
+by dropping whole turns instead:
+
+- System and developer messages and `tools` are always kept.
+- Turns are dropped starting from the oldest. A turn runs from a user message up
+  to the next one, so tool calls stay with their results.
+- If the last turn alone is too long, the start of its longest user or tool text
+  is cut. Its assistant messages and images are kept.
+- If the kept parts alone exceed the limit, the request gets HTTP 400.
+
+`truncation_mode` has no effect without `truncate_prompt_tokens`. Models rendered
+with Harmony (gpt-oss) do not support `"keep_instructions"`.
+
+```json
+{"truncate_prompt_tokens": 8000, "truncation_mode": "keep_instructions"}
+```
+
 #### Extra parameters
 
 The following [sampling parameters](../../api/README.md#inference-parameters) are supported.

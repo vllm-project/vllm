@@ -499,6 +499,83 @@ class MultiModalProcessorOnlyCache(BaseMultiModalProcessorCache):
             return self._cache.stat(delta=delta)
 
 
+class MultiModalCountingCache(BaseMultiModalProcessorCache):
+    """The cache which is used on P0 to measure a prompt that is not sent to P1.
+
+    How to update each item:
+
+    - If the item is in the sender cache, return its prompt updates without
+      data, as the request that is sent would get. The sender cache is not
+      changed: nothing is inserted, and its eviction order and stats are kept.
+    - Otherwise, use the processor-only cache. The sender cache must not learn
+      about the item, because P1 never receives it.
+    """
+
+    def __init__(
+        self,
+        sender_cache: BaseMultiModalProcessorCache,
+        processor_only_cache: BaseMultiModalProcessorCache,
+    ) -> None:
+        super().__init__()
+
+        self._sender_cache = sender_cache
+        self._cache = processor_only_cache
+
+    @override
+    def is_cached_item(self, mm_hash: str) -> bool:
+        return self._cache.is_cached_item(mm_hash) or self._sender_cache.is_cached_item(
+            mm_hash
+        )
+
+    @override
+    def pin_cached_item(self, mm_hash: str) -> bool:
+        return self._sender_cache.pin_cached_item(
+            mm_hash
+        ) or self._cache.pin_cached_item(mm_hash)
+
+    @override
+    def get_cached_item(self, mm_hash: str) -> MultiModalProcessorCacheInItem:
+        return self._cache.get_cached_item(mm_hash)
+
+    @override
+    def get_cached_prompt_updates(
+        self, mm_hash: str
+    ) -> Sequence["ResolvedPromptUpdate"]:
+        if self._sender_cache.is_cached_item(mm_hash):
+            return self._sender_cache.get_cached_prompt_updates(mm_hash)
+
+        return self._cache.get_cached_prompt_updates(mm_hash)
+
+    @override
+    def get_and_update_item(
+        self,
+        mm_item: MultiModalProcessorCacheInItem,
+        mm_hash: str,
+    ) -> MultiModalProcessorCacheOutItem:
+        # Pin it, as another worker may evict it before its updates are read.
+        if self._sender_cache.pin_cached_item(mm_hash):
+            return None, self._sender_cache.get_cached_prompt_updates(mm_hash)
+
+        return self._cache.get_and_update_item(mm_item, mm_hash)
+
+    @override
+    def touch_sender_cache_item(self, mm_hash: str) -> None:
+        self._cache.touch_sender_cache_item(mm_hash)
+
+    @override
+    def release_sender_touches(self) -> None:
+        self._sender_cache.release_sender_touches()
+        self._cache.release_sender_touches()
+
+    @override
+    def clear_cache(self) -> None:
+        self._cache.clear_cache()
+
+    @override
+    def make_stats(self, *, delta: bool = False) -> CacheInfo:
+        return self._cache.make_stats(delta=delta)
+
+
 class BaseMultiModalReceiverCache(
     BaseMultiModalCache[MultiModalKwargsItem | None, MultiModalKwargsItem]
 ):
