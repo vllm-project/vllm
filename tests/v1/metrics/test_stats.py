@@ -17,6 +17,7 @@ from vllm.v1.metrics.spec_decode import (
 )
 from vllm.v1.metrics.stats import (
     IterationStats,
+    KVChecksumStats,
     LoRARequestStates,
     PrefillStats,
     PrefixCacheStats,
@@ -255,6 +256,26 @@ def test_prefix_cache_stats_hits_by_source_serialization():
         CacheHitSource.P2P: 4,
         CacheHitSource.HOST: 4,
     }
+
+
+def test_kv_checksum_stats_serialization():
+    checksum_stats = KVChecksumStats(
+        loads={"verified": 3, "mismatch": 1, "unverified": 2},
+        mismatched_blocks=4,
+        unverified_reasons={"missing": 1, "unaligned_start": 1},
+        sent=5,
+        unsent_reasons={"incomplete_workers": 1},
+    )
+    outputs = EngineCoreOutputs(
+        scheduler_stats=SchedulerStats(kv_checksum_stats=checksum_stats)
+    )
+
+    encoded = MsgpackEncoder().encode(outputs)
+    decoded = MsgpackDecoder(EngineCoreOutputs).decode(encoded)
+
+    assert decoded.scheduler_stats is not None
+    assert decoded.scheduler_stats.kv_checksum_stats == checksum_stats
+    assert SchedulerStats().kv_checksum_stats is None
 
 
 def test_prefill_kv_computed_with_cache():

@@ -28,9 +28,13 @@ from vllm.v1.metrics.perf import PerfMetricsLogging, PerfMetricsProm
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
 from vllm.v1.metrics.spec_decode import SpecDecodingLogging, SpecDecodingProm
 from vllm.v1.metrics.stats import (
+    KV_CHECKSUM_REASONS,
+    KV_CHECKSUM_RESULTS,
+    KV_CHECKSUM_UNSENT_REASONS,
     KV_FETCH_STAGES,
     CachingMetrics,
     IterationStats,
+    KVChecksumStats,
     MultiModalCacheStats,
     PromptTokenStats,
     SchedulerIterationDetails,
@@ -602,6 +606,12 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 self.gauge_kv_fetch_by_stage[stage] = create_metric_per_engine(
                     gauge_kv_fetch_by_stage, per_engine_labelvalues_with_stage
                 )
+
+        self.kv_checksum_metrics_enabled = bool(
+            kv_transfer_config is not None and kv_transfer_config.enable_kv_checksum
+        )
+        if self.kv_checksum_metrics_enabled:
+            self._init_kv_checksum_metrics(labelnames, per_engine_labelvalues)
 
         gauge_engine_sleep_state = self._gauge_cls(
             name="vllm:engine_sleep_state",
@@ -1244,6 +1254,14 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                     scheduler_stats.kv_connector_stats, engine_idx
                 )
 
+            if (
+                self.kv_checksum_metrics_enabled
+                and scheduler_stats.kv_checksum_stats is not None
+            ):
+                self._observe_kv_checksum_stats(
+                    scheduler_stats.kv_checksum_stats, engine_idx
+                )
+
             if scheduler_stats.ec_connector_stats is not None:
                 self.ec_connector_prom.observe(
                     scheduler_stats.ec_connector_stats, engine_idx
@@ -1378,6 +1396,82 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 self.histogram_max_tokens_request[engine_idx].observe(
                     finished_request.max_tokens_param
                 )
+
+    def _init_kv_checksum_metrics(
+        self,
+        labelnames: list[str],
+        per_engine_labelvalues: dict[int, list[object]],
+    ) -> None:
+        """Create the KV checksum counters, with every label value at startup."""
+        self.counter_kv_checksum_loads = self._counter_cls(
+            name="vllm:kv_checksum_loads",
+            documentation=(
+                "KV loads checked against their producer's KV checksums, by "
+                "result: 'verified', 'mismatch' (some block differs: the KV is "
+                "corrupt) or 'unverified' (the load could not be compared). "
+                "Mismatched and unverified loads follow kv_load_failure_policy."
+            ),
+            labelnames=labelnames + ["result"],
+        )
+        self.counter_kv_checksum_unverified = self._counter_cls(
+            name="vllm:kv_checksum_unverified_loads",
+            documentation=(
+                "Unverified KV loads by reason. A load with several reasons "
+                "counts once for each."
+            ),
+            labelnames=labelnames + ["reason"],
+        )
+        counter_mismatched_blocks = self._counter_cls(
+            name="vllm:kv_checksum_mismatched_blocks",
+            documentation=(
+                "KV cache blocks of loaded KV whose checksum differs from the "
+                "producer's."
+            ),
+            labelnames=labelnames,
+        )
+        self.counter_kv_checksum_mismatched_blocks = create_metric_per_engine(
+            counter_mismatched_blocks, per_engine_labelvalues
+        )
+        counter_sent = self._counter_cls(
+            name="vllm:kv_checksum_sent",
+            documentation="Prefilled requests whose KV checksums were sent.",
+            labelnames=labelnames,
+        )
+        self.counter_kv_checksum_sent = create_metric_per_engine(
+            counter_sent, per_engine_labelvalues
+        )
+        self.counter_kv_checksum_unsent = self._counter_cls(
+            name="vllm:kv_checksum_unsent",
+            documentation=(
+                "Prefilled requests whose KV checksums could not be computed "
+                "and were not sent, by reason. Their consumers count the load "
+                "as unverified."
+            ),
+            labelnames=labelnames + ["reason"],
+        )
+        for labelvalues in per_engine_labelvalues.values():
+            for result in KV_CHECKSUM_RESULTS:
+                self.counter_kv_checksum_loads.labels(*labelvalues, result)
+            for reason in KV_CHECKSUM_REASONS:
+                self.counter_kv_checksum_unverified.labels(*labelvalues, reason)
+            for reason in KV_CHECKSUM_UNSENT_REASONS:
+                self.counter_kv_checksum_unsent.labels(*labelvalues, reason)
+
+    def _observe_kv_checksum_stats(
+        self, stats: KVChecksumStats, engine_idx: int
+    ) -> None:
+        labelvalues = self.per_engine_labelvalues[engine_idx]
+        for counter, counts in (
+            (self.counter_kv_checksum_loads, stats.loads),
+            (self.counter_kv_checksum_unverified, stats.unverified_reasons),
+            (self.counter_kv_checksum_unsent, stats.unsent_reasons),
+        ):
+            for value, count in counts.items():
+                counter.labels(*labelvalues, value).inc(count)
+        self.counter_kv_checksum_mismatched_blocks[engine_idx].inc(
+            stats.mismatched_blocks
+        )
+        self.counter_kv_checksum_sent[engine_idx].inc(stats.sent)
 
     def record_admission_rejection(self, reason: str) -> None:
         self.admission_rejections[reason].inc()
