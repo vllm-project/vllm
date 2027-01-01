@@ -1288,6 +1288,10 @@ class _FakeSession:
     def has_pending_work(self) -> bool:
         return self._client.has_active_loads or self._server.has_inflight_transfers
 
+    @property
+    def inflight_transfer_ids(self) -> tuple[int, ...]:
+        return tuple(self._server._inflight)
+
     def report_demand(self, parent) -> None:
         self.demand_reports.append(parent)
 
