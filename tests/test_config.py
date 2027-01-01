@@ -7165,18 +7165,22 @@ def test_hf_token_is_excluded_from_serialization(mock_resolve):
 
 
 @pytest.mark.parametrize(
-    "enabled,supported,cuda_alike,tp_size,pp_size,error",
+    "enabled,supported,cuda_alike,is_xpu,tp_size,pp_size,error",
     [
-        (True, True, True, 2, 1, None),
-        (True, False, True, 2, 1, "not supported for this model"),
-        (True, True, False, 2, 1, "requires CUDA"),
-        (True, True, True, 1, 1, None),
-        (True, False, False, 1, 2, None),
-        (True, True, True, 2, 2, "requires PP=1"),
-        (False, False, False, 2, 1, None),
+        (True, True, True, False, 2, 1, None),
+        (True, True, False, True, 2, 1, None),
+        (True, False, True, False, 2, 1, "not supported for this model"),
+        (True, False, False, True, 2, 1, "not supported for this model"),
+        (True, True, False, False, 2, 1, "requires CUDA"),
+        (True, True, True, False, 1, 1, None),
+        (True, False, False, False, 1, 2, None),
+        (True, True, True, False, 2, 2, "requires PP=1"),
+        (False, False, False, False, 2, 1, None),
     ],
 )
-def test_hc_sp_model_support(enabled, supported, cuda_alike, tp_size, pp_size, error):
+def test_hc_sp_model_support(
+    enabled, supported, cuda_alike, is_xpu, tp_size, pp_size, error
+):
     """Validate active HC SP configurations and ignore the flag with TP=1."""
     from vllm.model_executor.models.registry import ModelRegistry
 
@@ -7199,6 +7203,7 @@ def test_hc_sp_model_support(enabled, supported, cuda_alike, tp_size, pp_size, e
             "vllm.config.model.current_platform.is_cuda_alike",
             return_value=cuda_alike,
         ),
+        patch("vllm.config.model.current_platform.is_xpu", return_value=is_xpu),
         patch.object(ModelRegistry, "is_hc_sp_supported_model", return_value=supported),
         patch.object(ModelRegistry, "is_pp_supported_model", return_value=True),
     ):

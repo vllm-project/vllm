@@ -15,6 +15,7 @@ import regex as re
 import torch
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_pp_group,
@@ -42,6 +43,7 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     SupportsEagle3,
+    SupportsHCSP,
     SupportsPP,
 )
 from vllm.model_executor.models.utils import (
@@ -54,9 +56,25 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.model_executor.utils import get_runtime_scratch_device
+from vllm.models.common.ops.sequence_parallel import (
+    sp_all_gather,
+    sp_padding_mask,
+    sp_reduce_scatter,
+    sp_shard,
+)
 from vllm.models.deepseek_v4.xpu.model import (
     DeepseekV4MoE,
     make_deepseek_v4_expert_params_mapping,
+)
+from vllm.models.deepseek_v4.xpu.ops.sequence_parallel import (
+    get_full_num_tokens,
+    get_hc_sp_min_tokens,
+    is_hc_sequence_parallel_enabled,
+    is_hc_sp_active,
+    is_hc_sp_sharded,
+    sp_combine,
+    sp_gather,
+    update_hc_sp_state,
 )
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
@@ -64,6 +82,7 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from ..common.engram import EngramLayout, NgramHashState, gather_engram_hashes
 from ..decoder_replay_layers import DecoderReplayLayers
+from . import shardq
 from .engram import Engram
 from .xpu_sparse import DeepseekV41XPUAttention
 
@@ -105,6 +124,13 @@ class DeepseekV41XPUDecoderLayer(nn.Module):
         config = vllm_config.model_config.hf_config
         self.hidden_size = config.hidden_size
         is_draft_layer = extract_layer_index(prefix) >= config.num_hidden_layers
+        # DSpark draft layers run on the full token batch.
+        self.use_hc_sequence_parallel = not is_draft_layer and (
+            is_hc_sequence_parallel_enabled(vllm_config, shardq)
+        )
+        self.use_sequence_parallel = self.use_hc_sequence_parallel and (
+            vllm_config.parallel_config.use_sequence_parallel_moe
+        )
 
         self.engram: Engram | None = None
         if engram_layout is not None:
@@ -128,6 +154,9 @@ class DeepseekV41XPUDecoderLayer(nn.Module):
             candidate_block_buffer=candidate_block_buffer,
         )
 
+        if self.use_sequence_parallel:
+            self.attn.wo_b.reduce_results = False
+
         n_routed_experts = n_activated_experts = None
         # DSpark draft layers (ids past the backbone) use their own MoE size.
         if is_draft_layer:
@@ -138,6 +167,8 @@ class DeepseekV41XPUDecoderLayer(nn.Module):
             prefix=f"{prefix}.ffn",
             n_routed_experts=n_routed_experts,
             n_activated_experts=n_activated_experts,
+            use_sequence_parallel=self.use_sequence_parallel,
+            reduce_results=not self.use_hc_sequence_parallel,
         )
 
         self.attn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
@@ -310,11 +341,16 @@ class DeepseekV41XPUDecoderLayer(nn.Module):
             previous_post = self.mhc_post(x, residual, post_mix, res_mix)
             if capture_previous_aux:
                 previous_aux = previous_post.mean(dim=1)
+            # Engram works on the full token batch.
+            sp_sharded = is_hc_sp_sharded()
+            num_tokens = positions.shape[0]
             residual = self.engram(
-                previous_post,
+                sp_gather(previous_post, sp_sharded, num_tokens),
                 engram_hashes[:, self.engram.layer_hash_index],
                 engram_mask,
             )
+            if sp_sharded:
+                residual = sp_shard(residual)
             post_mix, res_mix, x, attn_pre = self._mhc_pre(
                 residual,
                 self.hc_attn_fn,
@@ -342,8 +378,14 @@ class DeepseekV41XPUDecoderLayer(nn.Module):
                 self.attn.forward_sp_shardq(positions, x), dim=0
             )[: positions.shape[0]]
         else:
+            # MoE SP keeps small batches sharded without AG-GEMM/GEMM-RS.
+            gather_attn = self.use_sequence_parallel and not is_hc_sp_active()
+            if gather_attn:
+                x = sp_all_gather(x)[: positions.shape[0]]
             x = self.attn(positions, x, None)
-            if self.attn.use_sp_shardq:
+            if gather_attn:
+                x = sp_reduce_scatter(x)
+            elif self.attn.use_sp_shardq:
                 x = tensor_model_parallel_all_reduce(x)
         residual, post_mix, res_mix, x, ffn_pre, _ = self._mhc_post_pre(
             x,
@@ -356,7 +398,14 @@ class DeepseekV41XPUDecoderLayer(nn.Module):
             self.ffn_norm,
             attn_pre,
         )
-        x = self.ffn(x, input_ids)
+        if self.use_sequence_parallel:
+            x = self.ffn(x, input_ids)
+        else:
+            sp_sharded = is_hc_sp_sharded()
+            x = sp_gather(x, sp_sharded, positions.shape[0])
+            x = sp_combine(
+                self.ffn(x, input_ids), self.ffn.skip_final_all_reduce, sp_sharded
+            )
         return x, residual, post_mix, res_mix, ffn_pre, previous_aux
 
     def write_kv(
@@ -400,6 +449,13 @@ class DeepseekV41XPUModel(nn.Module, EagleModelMixin):
         self.vocab_size = config.vocab_size
         self.hc_mult = config.hc_mult
         self.rms_norm_eps = config.rms_norm_eps
+        self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(
+            vllm_config, shardq
+        )
+        self.use_sequence_parallel = self.use_hc_sequence_parallel and (
+            vllm_config.parallel_config.use_sequence_parallel_moe
+        )
+        self.hc_sp_min_tokens = get_hc_sp_min_tokens(vllm_config)
 
         # Three aux streams shared by every layer, matching the CUDA model.
         # DeepseekV4Attention uses streams 0/1 for the lighter input GEMMs
@@ -536,6 +592,8 @@ class DeepseekV41XPUModel(nn.Module, EagleModelMixin):
                 "the pipeline stage holding the last KV source layer must also "
                 "hold every layer after it"
             )
+        elif self.use_sequence_parallel:
+            reason = "MoE sequence parallelism requires sharded replay rows"
         elif parallel_config.use_ubatching:
             reason = (
                 "the replay-layer batch shrinks per rank, which microbatching "
@@ -565,15 +623,18 @@ class DeepseekV41XPUModel(nn.Module, EagleModelMixin):
     def make_empty_intermediate_tensors(
         self, batch_size: int, dtype: torch.dtype, device: torch.device
     ) -> IntermediateTensors:
+        rows = batch_size
+        if self.use_sequence_parallel:
+            rows = cdiv(batch_size, get_tensor_model_parallel_world_size())
         return IntermediateTensors(
             {
                 "hidden_states": torch.zeros(
-                    (batch_size, self.hc_mult, self.config.hidden_size),
+                    (rows, self.hc_mult, self.config.hidden_size),
                     dtype=dtype,
                     device=device,
                 ),
                 "pre_mix": torch.zeros(
-                    (batch_size, self.hc_mult), dtype=torch.float32, device=device
+                    (rows, self.hc_mult), dtype=torch.float32, device=device
                 ),
             }
         )
@@ -666,6 +727,23 @@ class DeepseekV41XPUModel(nn.Module, EagleModelMixin):
             input_ids, positions, lookback_token_ids
         )
 
+        full_num_tokens = positions.shape[0]
+        sp_sharded = update_hc_sp_state(
+            self.use_sequence_parallel,
+            self.use_hc_sequence_parallel,
+            full_num_tokens,
+            self.hc_sp_min_tokens,
+        )
+        if self.use_sequence_parallel:
+            if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
+                forward_context = get_forward_context()
+                forward_context.is_padding = sp_padding_mask(
+                    forward_context.is_padding, positions
+                )
+            input_ids = sp_shard(input_ids)
+        if sp_sharded and get_pp_group().is_first_rank:
+            hidden_states = sp_shard(hidden_states)
+
         residual = post_mix = res_mix = None
         aux_hidden_by_layer: dict[int, torch.Tensor] = {}
         hidden_states, residual, post_mix, res_mix, pre_mix = self._run_layers(
@@ -684,6 +762,15 @@ class DeepseekV41XPUModel(nn.Module, EagleModelMixin):
         late_aux: list[torch.Tensor] = []
         replay_layers = self.decoder_replay_layers
         if replay_layers is not None:
+            if sp_sharded and replay_layers.uses_replay_batch():
+                # KV writes and replay indices address the full batch. The
+                # replay context runs the retained rows with plain TP.
+                hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+                residual = sp_all_gather(residual)[:full_num_tokens]
+                pre_mix = sp_all_gather(pre_mix)[:full_num_tokens]
+                post_mix = sp_all_gather(post_mix)[:full_num_tokens]
+                res_mix = sp_all_gather(res_mix)[:full_num_tokens]
+                sp_sharded = False
             hidden_states, pre_mix, *late_aux = replay_layers(
                 hidden_states,
                 positions,
@@ -725,6 +812,7 @@ class DeepseekV41XPUModel(nn.Module, EagleModelMixin):
         assert pre_mix is not None
         hidden_states = hc_collapse_triton(hidden_states, pre_mix)
         hidden_states = self.norm(hidden_states)
+        hidden_states = sp_gather(hidden_states, sp_sharded, full_num_tokens)
         aux_hidden_states = [
             aux_hidden_by_layer[layer_id]
             for layer_id in self.aux_hidden_state_layers
@@ -767,7 +855,7 @@ class DeepseekV41XPUModel(nn.Module, EagleModelMixin):
             )
             if previous_aux is not None:
                 # idx is the one-based id of the layer whose post this is.
-                aux_hidden_by_layer[idx] = previous_aux
+                aux_hidden_by_layer[idx] = self._gather_aux(previous_aux)
         assert residual is not None and post_mix is not None
         assert res_mix is not None and pre_mix is not None
         return hidden_states, residual, post_mix, res_mix, pre_mix
@@ -785,8 +873,16 @@ class DeepseekV41XPUModel(nn.Module, EagleModelMixin):
             hidden_states, residual, post_mix, res_mix
         )
         if self.end_layer in self.aux_hidden_state_layers:
-            aux_hidden_by_layer[self.end_layer] = hidden_states.mean(dim=1)
+            aux_hidden_by_layer[self.end_layer] = self._gather_aux(
+                hidden_states.mean(dim=1)
+            )
         return hidden_states
+
+    @staticmethod
+    def _gather_aux(aux: torch.Tensor) -> torch.Tensor:
+        if not is_hc_sp_sharded():
+            return aux
+        return sp_gather(aux, True, get_full_num_tokens())
 
     def _run_replay_layers(
         self,
@@ -1016,7 +1112,7 @@ def _make_deepseek_v41_weights_mapper(
 
 
 class DeepseekV41ForCausalLM(  # unref: ignore[unused-class]
-    nn.Module, SupportsPP, SupportsEagle3
+    nn.Module, SupportsPP, SupportsEagle3, SupportsHCSP
 ):
     """Text-only DeepSeek-V4.1 on XPU."""
 

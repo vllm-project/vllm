@@ -367,8 +367,14 @@ class ParallelConfig:
     """Whether the deployed model is MoE (if known)."""
     enable_hc_sp: bool = False
     """Enable sequence parallelism for HyperConnection (HC) computation.
-    Currently supported by Qwen4Exp on CUDA/ROCm with TP>1 and PP=1 (ignored when TP=1).
+    Currently supported by Qwen4Exp on CUDA/ROCm/XPU and DeepSeek-V4 on XPU,
+    with TP>1 and PP=1 (ignored when TP=1). DeepSeek-V4 on XPU ignores it when
+    SP ShardQ (`sparse_mla_shard_q_mode="fuse_sp"`) is enabled.
     Does not change MoE parallelism. MoE SP may enable HC SP independently of this flag.
+    On XPU, MoE SP is on by default with expert parallelism, `all2all_backend` set to
+    `allgather_reducescatter` (the XPU `auto` choice), TP>1 and DP>1. DeepSeek-V4 then
+    replicates the shared experts on every TP rank (`disable_tp=True`), about 0.76 GiB
+    more per card on the full model (20.65 -> 21.41 GiB).
     """
     enable_expert_parallel: bool = False
     """Use expert parallelism instead of tensor parallelism for MoE layers."""

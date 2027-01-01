@@ -8,6 +8,7 @@ import regex as re
 import torch
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_ep_group,
@@ -17,7 +18,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -48,6 +49,7 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     SupportsEagle3,
+    SupportsHCSP,
     SupportsLoRA,
     SupportsPP,
 )
@@ -61,12 +63,29 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.common.ops.sequence_parallel import (
+    sp_all_gather,
+    sp_all_gather_packed,
+    sp_padding_mask,
+    sp_reduce_scatter,
+    sp_shard,
+)
 from vllm.models.deepseek_v4.common.spec_decode import needs_mtp_hidden_buffer
+from vllm.models.deepseek_v4.xpu.ops.sequence_parallel import (
+    get_hc_sp_min_tokens,
+    is_hc_sequence_parallel_enabled,
+    is_hc_sp_active,
+    is_hc_sp_sharded,
+    sp_combine,
+    sp_gather,
+    update_hc_sp_state,
+)
 from vllm.models.deepseek_v4.xpu.xpu_sparse import DeepseekV4XPUAttention
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import tl, triton
 from vllm.utils.import_utils import mayiuse_deepklox
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import direct_register_custom_op
 
 
@@ -593,6 +612,8 @@ class DeepseekV4MoE(nn.Module):
         prefix: str = "",
         n_routed_experts: int | None = None,
         n_activated_experts: int | None = None,
+        use_sequence_parallel: bool = False,
+        reduce_results: bool = True,
     ):
         super().__init__()
 
@@ -600,6 +621,8 @@ class DeepseekV4MoE(nn.Module):
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         self.prefix = prefix
+        self.use_sequence_parallel = use_sequence_parallel
+        self.reduce_results = reduce_results
         self.use_mega_moe = (
             vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
         )
@@ -675,13 +698,16 @@ class DeepseekV4MoE(nn.Module):
                 swiglu_limit=self.swiglu_limit,
                 quant_config=quant_config,
                 reduce_results=self.use_mega_moe,
+                is_sequence_parallel=self.use_sequence_parallel,
                 prefix=f"{prefix}.shared_experts",
             )
 
         if self.use_mega_moe:
             self._init_mega_moe_experts(vllm_config, config, prefix)
+            self.skip_final_all_reduce = False
         else:
             self._init_fused_moe_experts(config, quant_config, prefix)
+            self.skip_final_all_reduce = self.experts.moe_config.skip_final_all_reduce
 
     def _init_mega_moe_experts(
         self,
@@ -735,6 +761,8 @@ class DeepseekV4MoE(nn.Module):
             hash_indices_table=self.gate.tid2eid,
             swiglu_limit=self.swiglu_limit,
             router_logits_dtype=torch.float32,
+            reduce_results=self.reduce_results,
+            is_sequence_parallel=self.use_sequence_parallel,
         )
 
     def forward(
@@ -816,6 +844,10 @@ class DeepseekV4DecoderLayer(nn.Module):
 
         config = vllm_config.model_config.hf_config
         self.hidden_size = config.hidden_size
+        self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
+        self.use_sequence_parallel = self.use_hc_sequence_parallel and (
+            vllm_config.parallel_config.use_sequence_parallel_moe
+        )
 
         self.rms_norm_eps = config.rms_norm_eps
         self.attn = DeepseekV4XPUAttention(
@@ -824,7 +856,14 @@ class DeepseekV4DecoderLayer(nn.Module):
             topk_indices_buffer=topk_indices_buffer,
             aux_stream_list=aux_stream_list,
         )
-        self.ffn = DeepseekV4MoE(vllm_config, prefix=f"{prefix}.ffn")
+        if self.use_sequence_parallel:
+            self.attn.wo_b.reduce_results = False
+        self.ffn = DeepseekV4MoE(
+            vllm_config,
+            prefix=f"{prefix}.ffn",
+            use_sequence_parallel=self.use_sequence_parallel,
+            reduce_results=not self.use_hc_sequence_parallel,
+        )
 
         self.attn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
         self.ffn_norm = RMSNorm(self.hidden_size, self.rms_norm_eps)
@@ -963,8 +1002,14 @@ class DeepseekV4DecoderLayer(nn.Module):
                 self.attn.forward_sp_shardq(positions, x), dim=0
             )[: positions.shape[0]]
         else:
+            # MoE SP keeps small batches sharded without AG-GEMM/GEMM-RS.
+            gather_attn = self.use_sequence_parallel and not is_hc_sp_active()
+            if gather_attn:
+                x = sp_all_gather(x)[: positions.shape[0]]
             x = self.attn(positions, x, None)
-            if self.attn.use_sp_shardq:
+            if gather_attn:
+                x = sp_reduce_scatter(x)
+            elif self.attn.use_sp_shardq:
                 x = tensor_model_parallel_all_reduce(x)
 
         residual, post_mix, res_mix, x = self.mhc_fused_post_pre(
@@ -985,7 +1030,16 @@ class DeepseekV4DecoderLayer(nn.Module):
         )
         if not self.mhc_fuse_norm:
             x = self.ffn_norm(x)
-        x = self.ffn(x, input_ids)
+        if self.use_sequence_parallel:
+            x = self.ffn(x, input_ids)
+        else:
+            sp_sharded = is_hc_sp_sharded()
+            x = sp_gather(x, sp_sharded, positions.shape[0])
+            x = sp_combine(
+                self.ffn(x, input_ids),
+                self.ffn.skip_final_all_reduce,
+                sp_sharded,
+            )
         return x, residual, post_mix, res_mix
 
 
@@ -996,6 +1050,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         self.config = config
+        self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
+        self.use_sequence_parallel = self.use_hc_sequence_parallel and (
+            vllm_config.parallel_config.use_sequence_parallel_moe
+        )
+        self.hc_sp_min_tokens = get_hc_sp_min_tokens(vllm_config)
         self.use_mega_moe = (
             vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
         )
@@ -1092,10 +1151,14 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # of shape (num_tokens, hc_mult, hidden_size) — V4 expands the
         # token embedding to hc_mult streams before the first decoder
         # layer and keeps that shape until hc_head() collapses it.
+        # With sequence parallelism, each TP rank receives its own rows.
+        rows = batch_size
+        if self.use_sequence_parallel:
+            rows = cdiv(batch_size, get_tensor_model_parallel_world_size())
         return IntermediateTensors(
             {
                 "hidden_states": torch.zeros(
-                    (batch_size, self.hc_mult, self.config.hidden_size),
+                    (rows, self.hc_mult, self.config.hidden_size),
                     dtype=dtype,
                     device=device,
                 ),
@@ -1124,6 +1187,25 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         if self.use_mega_moe:
             input_ids = input_ids.to(torch.int64)
 
+        full_num_tokens = positions.shape[0]
+        sp_sharded = update_hc_sp_state(
+            self.use_sequence_parallel,
+            self.use_hc_sequence_parallel,
+            full_num_tokens,
+            self.hc_sp_min_tokens,
+        )
+
+        if self.use_sequence_parallel:
+            if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
+                forward_context = get_forward_context()
+                forward_context.is_padding = sp_padding_mask(
+                    forward_context.is_padding, positions
+                )
+            input_ids = sp_shard(input_ids)
+
+        if sp_sharded and get_pp_group().is_first_rank:
+            hidden_states = sp_shard(hidden_states)
+
         residual, post_mix, res_mix = None, None, None
         aux_hidden_states: list[torch.Tensor] = []
         for idx, layer in enumerate(
@@ -1148,6 +1230,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors({"hidden_states": hidden_states})
+
+        if sp_sharded:
+            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+            if aux_hidden_states:
+                aux_hidden_states = sp_all_gather_packed(
+                    aux_hidden_states, full_num_tokens
+                )
 
         if self._mtp_hidden_buffer is not None:
             num_tokens = hidden_states.shape[0]
@@ -1305,7 +1394,9 @@ def _make_deepseek_v4_weights_mapper(expert_dtype: str) -> WeightsMapper:
     )
 
 
-class DeepseekV4ForCausalLM(nn.Module, SupportsPP, SupportsEagle3, SupportsLoRA):
+class DeepseekV4ForCausalLM(
+    nn.Module, SupportsPP, SupportsEagle3, SupportsLoRA, SupportsHCSP
+):
     model_cls = DeepseekV4Model
 
     # Default mapper assumes the original FP4-expert checkpoint layout.

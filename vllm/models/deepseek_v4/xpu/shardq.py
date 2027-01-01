@@ -12,6 +12,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from vllm.config import VllmConfig
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -46,6 +47,29 @@ def _xpu_ops():
     from vllm._xpu_ops import xpu_ops
 
     return xpu_ops
+
+
+def is_enabled(vllm_config: VllmConfig) -> bool:
+    """Whether SP ShardQ runs on the DeepSeek V4 decoder layers."""
+    attention_config = vllm_config.attention_config
+    parallel_config = vllm_config.parallel_config
+    enabled = (
+        attention_config.sparse_mla_shard_q
+        and attention_config.sparse_mla_shard_q_mode == "fuse_sp"
+        and get_tensor_model_parallel_world_size() > 1
+        and parallel_config.decode_context_parallel_size == 1
+        and parallel_config.prefill_context_parallel_size == 1
+        and attention_config.hisparse_config is None
+    )
+    if not enabled:
+        return False
+    if not _xpu_ops().has_qnorm_rope_kv_quant_insert():
+        logger.warning_once(
+            "sparse_mla_shard_q_mode='fuse_sp' on XPU requires DeepKLOX "
+            "qnorm_rope_kv_quant_insert; disabling SP ShardQ."
+        )
+        return False
+    return True
 
 
 def _mxfp8(data: torch.Tensor, scale: torch.Tensor) -> QuantizedActivation:

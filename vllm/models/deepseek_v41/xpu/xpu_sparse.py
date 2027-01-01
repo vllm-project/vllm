@@ -15,13 +15,20 @@ from typing import TYPE_CHECKING, cast
 import torch
 
 from vllm.config import VllmConfig
-from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import extract_layer_index
+from vllm.models.common.ops.xpu.ag_gemm import get_ag_gemm
+from vllm.models.common.ops.xpu.gemm_rs import get_gemm_rs
 from vllm.models.deepseek_v4.common.grouped_wo_a import DeepseekV4GroupedWoA
+from vllm.models.deepseek_v4.xpu.ops.sequence_parallel import (
+    get_full_num_tokens,
+    is_hc_sequence_parallel_enabled,
+    is_hc_sp_active,
+    sp_gather,
+)
 from vllm.models.deepseek_v41.attention import (
     DeepseekV4Attention,
     DeepseekV4Indexer,
@@ -56,27 +63,8 @@ def _xpu_ops():
 
 
 def _use_sp_shardq(vllm_config: VllmConfig, prefix: str) -> bool:
-    attention_config = vllm_config.attention_config
-    parallel_config = vllm_config.parallel_config
-    config = vllm_config.model_config.hf_config
-    enabled = (
-        attention_config.sparse_mla_shard_q
-        and attention_config.sparse_mla_shard_q_mode == "fuse_sp"
-        and get_tensor_model_parallel_world_size() > 1
-        and parallel_config.decode_context_parallel_size == 1
-        and parallel_config.prefill_context_parallel_size == 1
-        and attention_config.hisparse_config is None
-        and extract_layer_index(prefix) < config.num_hidden_layers
-    )
-    if not enabled:
-        return False
-    if not _xpu_ops().has_qnorm_rope_kv_quant_insert():
-        logger.warning_once(
-            "sparse_mla_shard_q_mode='fuse_sp' on XPU requires DeepKLOX "
-            "qnorm_rope_kv_quant_insert; disabling SP ShardQ."
-        )
-        return False
-    return True
+    num_layers = vllm_config.model_config.hf_config.num_hidden_layers
+    return extract_layer_index(prefix) < num_layers and shardq.is_enabled(vllm_config)
 
 
 def _load_replicated_attention_sink(
@@ -157,6 +145,18 @@ class DeepseekV41XPUAttention(DeepseekV4Attention):
                 self.indexer.k_cache.use_shardq = True
                 self.indexer.k_cache.use_q_proj_pcp = True
                 self.indexer._shardq_shard = None
+        self.hc_ag_gemm = None
+        self.hc_gemm_rs = None
+        is_draft_layer = (
+            extract_layer_index(prefix)
+            >= vllm_config.model_config.hf_config.num_hidden_layers
+        )
+        if not is_draft_layer and is_hc_sequence_parallel_enabled(vllm_config, shardq):
+            # AG-GEMM only where nothing else reads the gathered hidden_states:
+            # layers with a compressor or indexer gather once and share it.
+            if self.compressor is None and self.indexer is None:
+                self.hc_ag_gemm = get_ag_gemm(self.fused_wqa_wkv)
+            self.hc_gemm_rs = get_gemm_rs(self.wo_b)
 
     def _init_replicated_sp_shardq_weights(
         self, vllm_config: VllmConfig, prefix: str
@@ -334,6 +334,33 @@ class DeepseekV41XPUAttention(DeepseekV4Attention):
             block_size=block_size,
             bytes_per_token=self.swa_bytes_per_token,
         )
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        llama_4_scaling: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if not is_hc_sp_active():
+            return super().forward(positions, hidden_states, llama_4_scaling)
+
+        full_num_tokens = get_full_num_tokens()
+        if self.hc_ag_gemm is None:
+            hidden_states = sp_gather(hidden_states, True, full_num_tokens)
+            return super().forward(positions, hidden_states, llama_4_scaling)
+
+        attn_out = self._alloc_attn_out(full_num_tokens, hidden_states)
+        qr_kv = self.hc_ag_gemm(hidden_states, full_num_tokens)
+        qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
+        self._prepare_and_attn(
+            hidden_states, qr, kv, qr_scale, None, None, positions, attn_out
+        )
+        return self._o_proj(attn_out, positions)
+
+    def _wo_b_proj(self, z: torch.Tensor) -> torch.Tensor:
+        if self.hc_gemm_rs is not None and is_hc_sp_active():
+            return self.hc_gemm_rs(z)
+        return super()._wo_b_proj(z)
 
     def _o_proj(self, attn_out: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         o = attn_out[:, : self.n_local_heads, :]
