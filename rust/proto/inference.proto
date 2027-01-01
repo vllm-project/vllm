@@ -272,8 +272,10 @@ message GenerateResponse {
 }
 
 message PrefillProgress {
-  // Tokens still to compute for this request's prefill.
+  // Tokens still to compute for this sequence's prefill.
   uint64 remaining_prefill_tokens = 1;
+  // Matches SequenceOutput.index. Progress for different sequences can interleave.
+  uint32 index = 2;
 }
 
 message SequenceOutput {

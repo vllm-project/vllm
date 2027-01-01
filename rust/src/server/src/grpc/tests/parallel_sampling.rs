@@ -228,6 +228,49 @@ async fn returns_indexed_sequences_for_unary_and_streaming() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn streaming_prefill_progress_identifies_each_sequence() {
+    let (inference, control, health, engine_task) = setup_grpc_service_with_engine_script(
+        b"engine-grpc-parallel-prefill",
+        default_ready_response(),
+        Arc::new(FakeTextBackend::default()),
+        None,
+        |dealer, push| {
+            boxed_test_future(async move {
+                let mut batch = RequestBatchOutputs::default();
+                for (index, remaining) in [3, 1].into_iter().enumerate() {
+                    let request = decode_add_request(&recv_engine_message(dealer).await);
+                    batch.outputs.push(EngineCoreOutput {
+                        remaining_prefill_tokens: Some(remaining),
+                        ..request_output(&request.request_id, vec![], None)
+                    });
+                    batch.outputs.push(EngineCoreOutput {
+                        remaining_prefill_tokens: Some(0),
+                        ..sampled_output(&request.request_id, index, b'A', true)
+                    });
+                }
+                send_outputs(push, batch.into()).await;
+            })
+        },
+    )
+    .await;
+    let (channel, server_task) =
+        start_grpc_test_server(inference, control, health, Default::default()).await;
+    let mut client = InferenceClient::new(channel);
+    let mut stream =
+        client.generate_stream(parallel_sampling_request(2)).await.unwrap().into_inner();
+    let mut remaining = [Vec::new(), Vec::new()];
+    while let Some(response) = stream.message().await.unwrap() {
+        if let Some(progress) = response.prefill_progress {
+            remaining[progress.index as usize].push(progress.remaining_prefill_tokens);
+        }
+    }
+    assert_eq!(remaining, [vec![3, 0], vec![1, 0]]);
+    engine_task.await.unwrap();
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn validates_greedy_and_server_limit_for_both_rpcs() {
     let (mut state, health, _engine_task) = setup_app_state_with_engine_script(
         b"engine-grpc-parallel-validation",

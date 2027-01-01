@@ -413,6 +413,7 @@ async fn generate_stream_responses(
                 sequences: vec![],
                 prefill_progress: Some(pb::PrefillProgress {
                     remaining_prefill_tokens: progress,
+                    index: index as u32,
                 }),
             }),
             Ok(DecodedTextEvent::TextDelta {

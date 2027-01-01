@@ -616,6 +616,7 @@ mod tests {
             Ok(pb::GenerateResponse {
                 prefill_progress: Some(pb::PrefillProgress {
                     remaining_prefill_tokens,
+                    ..Default::default()
                 }),
                 ..Default::default()
             })
