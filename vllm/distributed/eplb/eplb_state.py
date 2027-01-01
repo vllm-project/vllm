@@ -497,6 +497,16 @@ class EplbState:
         """
         self._should_record_value: bool | None = None
         """Last value written to `should_record_tensor`."""
+        self.window_num_reqs = (
+            [-1] * self.expert_load_window_size
+            if eplb_config.rebalance
+            and eplb_config.policy == "covariance"
+            and parallel_config.prefill_context_parallel_size == 1
+            and not parallel_config.use_attention_pcp
+            and not parallel_config.enable_elastic_ep
+            and not parallel_config.enable_fault_tolerance
+            else None
+        )
         self.step_has_prefill: bool = False
         """Whether the coming step schedules prefill tokens on this rank."""
         self.expert_load_window_has_prefill = torch.zeros(
@@ -850,11 +860,24 @@ class EplbState:
         """Record whether the coming step schedules prefill tokens on this rank."""
         self.step_has_prefill = has_prefill
 
+    def _request_margin(self, ep_size: int) -> torch.Tensor | None:
+        if self.window_num_reqs is None:
+            return None
+        # TP peers count the same requests. Any prefill or missing count
+        # must keep the whole step, even if every other rank was idle.
+        floor = 8 * self.parallel_config.tensor_parallel_size
+        reqs = torch.tensor(self.window_num_reqs, device="cpu", dtype=torch.int32)
+        reqs.masked_fill_(
+            self.expert_load_window_has_prefill | (reqs < 0), floor * ep_size
+        )
+        return reqs.sub_(floor)
+
     def step(
         self,
         is_dummy: bool = False,
         is_profile: bool = False,
         log_stats: bool = False,
+        num_reqs: int = -1,
     ) -> None:
         """Step the EPLB state.
 
@@ -867,6 +890,7 @@ class EplbState:
                 `profile_run` to reserve enough memory
                 for the communication buffer.
             log_stats (bool): If `True`, log the expert load metrics.
+            num_reqs: Unpadded local request count, or -1 if unknown.
 
         # Stats
             The metrics are all summed up across layers.
@@ -966,6 +990,8 @@ class EplbState:
                 self.expert_load_window_has_prefill[self.expert_load_window_step] = (
                     self.step_has_prefill
                 )
+                if self.window_num_reqs is not None:
+                    self.window_num_reqs[self.expert_load_window_step] = num_reqs
                 self.expert_load_window_step += 1
                 if self.expert_load_window_step >= self.expert_load_window_size:
                     self.expert_load_window_step = 0
@@ -1218,6 +1244,7 @@ class EplbState:
                     elastic=self.parallel_config.enable_elastic_ep,
                     policy_type=type(self.policy),
                     route_copies=ms.route_copies,
+                    request_margin=self._request_margin(ep_group.size()),
                 )
                 if planner.supports(ctx, model_name=ms.model_name):
                     contexts[key] = ctx

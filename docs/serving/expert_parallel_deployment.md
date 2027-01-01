@@ -345,6 +345,12 @@ limit cross-node traffic, even within one NVLink domain. Otherwise placement
 is flat, including for models with one expert group. EPLB logs each model's
 effective policy once per distinct choice or fallback reason.
 
+As a decode batch drains, the planner excludes pure decode steps with fewer
+than eight global requests per EP rank. The existing window reduction counts
+TP copies once and keeps any step with prefill or an unknown count. With PCP
+(including attention PCP), elastic EP or fault tolerance, filtering is disabled.
+An empty window keeps the current placement.
+
 With `step_interval < window_size`, counts follow each moved expert, including
 steps collected during async transfers. Fixed permutations retain overlap.
 Longer or equal intervals, elastic EP, fault tolerance, restore and resize

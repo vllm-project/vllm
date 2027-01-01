@@ -137,8 +137,23 @@ class CovarianceWindowPlanner:
         )
         owned = slice(group.rank(), None, group.size()) if shard else slice(None)
         old = old_map_cpu[owned].contiguous()
+
+        def reduce_window(window: torch.Tensor) -> torch.Tensor:
+            # Carry the request count with each layer through its existing reduction.
+            margin = ctx.request_margin
+            if margin is not None:
+                extra = margin[:, None, None].expand(-1, window.size(1), 1)
+                window = torch.cat((window, extra), dim=-1)
+            if shard:
+                window = _sum_layer_shards(window, group)
+            else:
+                dist.all_reduce(window, group=group)
+            if margin is not None:
+                window = window[..., :-1].masked_fill_(window[..., -1:] < 0, 0)
+            return window
+
         if shard:
-            window_cpu = _sum_layer_shards(window_cpu, group)
+            window_cpu = reduce_window(window_cpu)
 
         # Ignore inactive physical slots during a placement transition.
         logical = window_cpu.new_zeros((*window_cpu.shape[:2], ctx.num_logical + 1))
@@ -147,7 +162,7 @@ class CovarianceWindowPlanner:
         del window_cpu
         logical = logical[..., :-1].contiguous()
         if not shard:
-            dist.all_reduce(logical, group=group)
+            logical = reduce_window(logical)
         load = logical.sum(dim=0, dtype=torch.int64)
         tile = ctx.tile_m or _DEFAULT_TILE_M
         inputs = _load_gram(

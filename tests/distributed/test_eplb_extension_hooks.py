@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from unittest.mock import MagicMock
 
@@ -398,6 +398,56 @@ def test_covariance_preserves_fallback_window(covariance_state, cpu_group, model
     assert fallback.expert_load_window[:, 0, 0].tolist() == expected
     total = sum(expected)
     assert fallback.last_expert_load.tolist() == [[2 * total, total, total]]
+
+
+def _check_decode_window(rank, store):
+    for tp in (1, 2):
+        config = VllmConfig()
+        parallel = config.parallel_config
+        parallel.enable_eplb = True
+        parallel.eplb_config = EPLBConfig(policy="covariance", window_size=4)
+        with set_current_vllm_config(config):
+            init_distributed_environment(
+                world_size=2,
+                rank=rank,
+                local_rank=rank,
+                distributed_init_method=f"file://{store}{tp}",
+                backend="gloo",
+                timeout=timedelta(seconds=30),
+            )
+            parallel.tensor_parallel_size = tp
+            parallel.data_parallel_size = 2 // tp
+            initialize_model_parallel(tensor_model_parallel_size=tp, backend="gloo")
+            try:
+                group = get_eplb_group().cpu_group
+                state = EplbState(parallel, torch.device("cpu"))
+                state.is_async = True
+                state.expert_rearrangement_step_interval = 4
+                ms = _make_model_state(group, torch.arange(4)[None])
+                state.model_states["target"] = ms
+                counts = [15, 16, 1, 16]
+                if tp == 1:
+                    counts = [8, 10, 1, 16] if rank == 0 else [7, 6, 0, 0]
+                for i, n in enumerate(counts):
+                    state.set_step_kind(i == 2 and n > 0)
+                    ms.expert_load_pass[0, i] = 1
+                    state.step(is_dummy=n == 0, num_reqs=n)
+                for shard in (False, True):
+                    plan = state.policy.window_planner.plan(
+                        ms.window_snapshot,
+                        ms.physical_to_logical_map,
+                        ctx=replace(ms.eplb_stats, single_nvlink_domain=shard),
+                        group=group,
+                        solve=state.policy.rebalance_experts,
+                    )
+                    assert plan is not None
+                    assert plan.logical_load.tolist() == [[0, 2, tp, tp]]
+            finally:
+                cleanup_dist_env_and_memory()
+
+
+def test_decode_window_keeps_prefill_and_counts_requests_once_across_tp(tmp_path):
+    torch.multiprocessing.spawn(_check_decode_window, (tmp_path / "store",), nprocs=2)
 
 
 class _RotateExperts(CovarianceEplbPolicy):

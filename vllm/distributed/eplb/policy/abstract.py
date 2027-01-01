@@ -63,6 +63,8 @@ class WindowContext:
     elastic: bool
     policy_type: type["AbstractEplbPolicy"]
     route_copies: tuple[int, ...] = ()
+    request_margin: torch.Tensor | None = None
+    """Per-step local contribution, negative EP sum excludes a decode tail."""
 
 
 @dataclass(slots=True)

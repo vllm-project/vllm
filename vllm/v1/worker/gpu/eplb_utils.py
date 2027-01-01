@@ -52,9 +52,13 @@ def step_eplb_after(*, is_dummy: bool = False) -> Callable:
                 with self.eplb.suppress():
                     return fn(self, *args, **kwargs)
 
+            # Sampling consumes the batch. Idle receivers have no requests.
+            num_reqs = 0
+            if not is_dummy and self.execute_model_state is not None:
+                num_reqs = self.execute_model_state.input_batch.num_reqs
             result = fn(self, *args, **kwargs)
             is_profile = kwargs.get("is_profile", False) if is_dummy else False
-            self.eplb.step(is_dummy=is_dummy, is_profile=is_profile)
+            self.eplb.step(is_dummy=is_dummy, is_profile=is_profile, num_reqs=num_reqs)
             return result
 
         return wrapper
@@ -164,7 +168,9 @@ class EPLBController:
         if eplb_models_added and self.state is not None and self.state.is_async:
             self.state.start_async_loop()
 
-    def step(self, is_dummy: bool = False, is_profile: bool = False) -> None:
+    def step(
+        self, is_dummy: bool = False, is_profile: bool = False, num_reqs: int = -1
+    ) -> None:
         if (
             not self.parallel_config.enable_eplb
             or self.suppressed
@@ -174,7 +180,7 @@ class EPLBController:
             return
 
         log_stats = self.parallel_config.eplb_config.log_balancedness
-        self.state.step(is_dummy, is_profile, log_stats=log_stats)
+        self.state.step(is_dummy, is_profile, log_stats=log_stats, num_reqs=num_reqs)
 
     def prepare_forward(
         self,

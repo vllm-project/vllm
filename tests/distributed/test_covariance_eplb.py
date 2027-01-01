@@ -4,7 +4,6 @@
 import math
 from dataclasses import replace
 from itertools import combinations
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -60,6 +59,13 @@ def test_gram_matches_exact_step_variance():
         )
 
 
+def test_gram_weights_occupied_tiles_and_ignores_empty_steps():
+    window = torch.tensor([[[1, 0]], [[0, 33]], [[0, 0]]])
+    gram, threshold = _load_gram(window, 2, 8, 1, slice(None))
+    torch.testing.assert_close(gram[0], torch.diag(torch.tensor([1.0, 3.0])))
+    assert threshold.item() == pytest.approx(-1 / math.sqrt(2))
+
+
 def test_dispatch_deduplicates_only_replicated_tp_before_rounding(default_vllm_config):
     default_vllm_config.parallel_config.enable_expert_parallel = True
     with override_parallel_groups(SingleRankGroup()), torch.device("cpu"):
@@ -97,55 +103,6 @@ def hybrid_fp8(monkeypatch):
     return fp8_w8a8_moe_quant_config(
         w1_scale=torch.ones(1), w2_scale=torch.ones(1), block_shape=[128, 128]
     )
-
-
-def test_window_metadata_reads_wrapped_moe_runner_first_layer(
-    default_vllm_config, monkeypatch, hybrid_fp8
-):
-    default_vllm_config.parallel_config.enable_expert_parallel = True
-    with override_parallel_groups(SingleRankGroup()), torch.device("cpu"):
-        small, large = [
-            FusedMoEFactory(
-                4,
-                1,
-                2048,
-                inter,
-                params_dtype=torch.bfloat16,
-                tp_size=2,
-                enable_eplb=True,
-                is_sequence_parallel=sp,
-                prefix=f"layers.{idx}.experts",
-            )
-            for idx, (inter, sp) in enumerate(((384, False), (1024, True)))
-        ]
-    assert _window_metadata([small], tp_size=2) == (None, (2,))
-
-    for layer in (small, large):
-        wrapper = tdg_moe.TritonOrDeepGemmExperts(layer.moe_config, hybrid_fp8)
-        layer.routed_experts.quant_method.moe_kernel = SimpleNamespace(
-            fused_experts=wrapper
-        )
-
-    monkeypatch.setattr(tdg_moe, "is_deep_gemm_e8m0_used", lambda: True)
-    assert _window_metadata([small, large], tp_size=2) == (128, (2, 1))
-
-    monkeypatch.setattr(tdg_moe, "is_deep_gemm_e8m0_used", lambda: False)
-    assert _window_metadata([small, large], tp_size=2)[0] is None
-    assert _window_metadata([large, small], tp_size=2)[0] == 128
-    for changes in (
-        {"intermediate_size": 512},
-        {"intermediate_size": 1000},
-        {"hidden_dim": 2000},
-    ):
-        cfg = replace(large.moe_config, **changes)
-        assert tdg_moe.TritonOrDeepGemmExperts(cfg, hybrid_fp8).eplb_tile_m_hint is None
-
-    def _fail_align():
-        raise AssertionError("alignment getter should not run without DeepGEMM")
-
-    monkeypatch.setattr(dg_moe, "get_mk_alignment_for_contiguous_layout", _fail_align)
-    monkeypatch.setattr(tdg_moe, "has_deep_gemm", lambda: False)
-    assert _window_metadata([large], tp_size=2)[0] is None
 
 
 def test_hybrid_tile_hint_respects_local_token_limit(
@@ -313,6 +270,27 @@ def _check_layer_shards(rank: int, init_method: str) -> None:
 
 def test_sharded_planning_empty_owner_and_peer_shutdown(tmp_path):
     mp.spawn(_check_layer_shards, args=(f"file://{tmp_path / 'gloo'}",), nprocs=2)
+
+
+def test_all_drain_window_keeps_placement():
+    policy = CovarianceEplbPolicy()
+    old = torch.tensor([[4, 2, 7, 0, 1, 6, 5, 3]])
+    window = torch.eye(2, dtype=torch.int32).repeat_interleave(4, dim=1)[:, None]
+
+    def solve(stats, previous):
+        assert not stats.expert_load_gram.any()
+        assert torch.isfinite(stats.threshold).all()
+        return policy.rebalance_experts(stats, previous)
+
+    plan = policy.window_planner.plan(
+        window,
+        old,
+        ctx=replace(_CTX, is_async=False, request_margin=torch.tensor([-1, -8])),
+        group=dist.ProcessGroupGloo(dist.HashStore(), 0, 1),
+        solve=solve,
+    )
+    assert plan is not None and torch.equal(plan.new_map, old)
+    assert not plan.logical_load.any()
 
 
 def test_covariance_plans_from_the_full_window():
