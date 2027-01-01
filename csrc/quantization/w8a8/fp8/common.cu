@@ -108,7 +108,8 @@ __global__ void scaled_fp8_quant_kernel_strided_group_shape(
   float cached_inv_scale = 0.0f;
   auto get_inv_scale_cached = [&](int gj) {
     if (gj != cached_gj) {
-      cached_inv_scale = 1.0f / scale[scale_row_base + gj * scale_stride_j];
+      cached_inv_scale =
+          fp8_reciprocal_scale(scale[scale_row_base + gj * scale_stride_j]);
       cached_gj = gj;
     }
     return cached_inv_scale;
