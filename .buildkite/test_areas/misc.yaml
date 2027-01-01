@@ -622,7 +622,7 @@ steps:
   - tests/examples/
   commands:
     - pip install --no-deps tensorizer # for tensorizer test
-    - pytest -v -s tests/examples/test_offline_examples.py
+    - pytest -v -s tests/examples/
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Examples"
