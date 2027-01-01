@@ -11,12 +11,14 @@ import numpy as np
 import pytest
 import websockets
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from vllm.entrypoints.launchers.launcher import create_server_socket, serve_http
 from vllm.entrypoints.speech_to_text.realtime.api_router import (
     router as realtime_router,
 )
 from vllm.entrypoints.speech_to_text.realtime.connection import RealtimeConnection
+from vllm.exceptions import EngineFaultedError, MaxQueuedTokensError, QueueOverflowError
 from vllm.outputs import CompletionOutput, RequestOutput
 
 MODEL_NAME = "mistralai/Voxtral-Mini-4B-Realtime-2602"
@@ -128,6 +130,34 @@ class _RealtimeServing:
     ):
         async for chunk in audio_stream:
             yield chunk
+
+
+@pytest.mark.parametrize(
+    "error, expected_code",
+    [
+        (QueueOverflowError, "server_overloaded"),
+        (MaxQueuedTokensError, "server_overloaded"),
+        (EngineFaultedError, "processing_error"),
+    ],
+)
+def test_realtime_distinguishes_capacity_rejections(error, expected_code):
+    class RejectingEngine(_DrainingEngineClient):
+        def generate(self, prompt, sampling_params, request_id):
+            raise error()
+
+    app = FastAPI()
+    app.include_router(realtime_router)
+    app.state.openai_serving_realtime = _RealtimeServing(RejectingEngine())
+    with TestClient(app).websocket_connect("/v1/realtime") as ws:
+        assert ws.receive_json()["type"] == "session.created"
+        ws.send_json({"type": "session.update", "model": MODEL_NAME})
+        ws.send_json({"type": "input_audio_buffer.commit"})
+        event = ws.receive_json()
+        assert event["type"] == "error"
+        assert event["code"] == expected_code
+        if error is EngineFaultedError:
+            ws.send_json({"type": "not.an.event"})
+            assert ws.receive_json()["code"] == "unknown_event"
 
 
 async def _wait_for(condition, timeout: float = 10.0) -> None:

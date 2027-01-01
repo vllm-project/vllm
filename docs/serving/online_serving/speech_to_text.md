@@ -242,6 +242,10 @@ Audio must be sent as base64-encoded PCM16 audio at 16kHz sample rate, mono chan
 9. Optionally, client sends input_audio_buffer.commit with final=True
     to signal audio input is finished. Useful when streaming audio files
 
+A `session.created` event confirms the connection but does not reserve capacity.
+If `--max-num-queued-reqs` or `--max-num-queued-tokens` prevents admission of a transcription request, the server sends an `error` event with code `server_overloaded` and closes the WebSocket with code 1013 (Try Again Later).
+Clients can reconnect to a different instance or retry later.
+
 After the server receives SIGINT or SIGTERM, it accepts each new connection and closes it at once with WebSocket close code 1001 (Going Away) and reason `Server shutting down`, without sending `session.created`. Sessions opened before the signal stay connected, but the engine fails requests that reach it after its shutdown begins, and any still running at the `--shutdown-timeout` deadline.
 
 ### Client → Server Events
