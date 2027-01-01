@@ -58,7 +58,6 @@ import numpy as np
 import pytest
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from vllm.transformers_utils.repo_utils import hf_api
 from PIL import Image
 from transformers import (
@@ -880,63 +879,18 @@ class HfRunner:
                 use_cache=True,
                 do_sample=False,
                 max_new_tokens=max_tokens,
-                output_hidden_states=True,
+                output_logits=True,
                 return_dict_in_generate=True,
                 **generate_kwargs,
             )
-            seq_logprobs = self._hidden_states_to_seq_logprobs(output.hidden_states)
-            all_logprobs.append(seq_logprobs)
-        return all_logprobs
-
-    def _hidden_states_to_seq_logprobs(
-        self,
-        hidden_states: tuple[tuple[torch.Tensor, ...], ...],
-    ) -> list[torch.Tensor]:
-        output_embeddings = self.model.get_output_embeddings()
-
-        seq_logprobs: list[torch.Tensor] = []
-        for _, hidden_state in enumerate(hidden_states):
-            last_hidden_states = hidden_state[-1][0]
-            logits = torch.matmul(
-                last_hidden_states.to(
-                    device=output_embeddings.weight.device,
-                    dtype=output_embeddings.weight.dtype,
-                ),
-                output_embeddings.weight.t(),
+            prompt_logits = self.model(**self.wrap_device(inputs)).logits[0]
+            all_logprobs.append(
+                [
+                    torch.log_softmax(logits.float(), dim=-1)
+                    for logits in (prompt_logits, *output.logits[1:])
+                ]
             )
-            if getattr(output_embeddings, "bias", None) is not None:
-                logits += output_embeddings.bias.unsqueeze(0)
-            logprobs = F.log_softmax(logits, dim=-1, dtype=torch.float32)
-            seq_logprobs.append(logprobs)
-
-        return seq_logprobs
-
-    def _hidden_states_to_logprobs(
-        self,
-        hidden_states: tuple[tuple[torch.Tensor, ...], ...],
-        num_logprobs: int | None,
-    ) -> tuple[list[dict[int, float]], int]:
-        seq_logprobs = self._hidden_states_to_seq_logprobs(hidden_states)
-        output_len = len(hidden_states)
-
-        # convert to dict
-        seq_logprobs_lst: list[dict[int, float]] = []
-        for tok_logprobs in seq_logprobs:
-            # Keep only the last position: the first step (and every step when
-            # use_cache=False) also returns logprobs for the preceding tokens.
-            tok_logprobs = tok_logprobs[-1, :].reshape(1, -1)
-            topk = tok_logprobs.topk(num_logprobs)
-
-            tok_logprobs_dct = {}
-            for token_id, logprob in zip(topk.indices[0], topk.values[0]):
-                tok_logprobs_dct[token_id.item()] = logprob.item()
-
-            seq_logprobs_lst.append(tok_logprobs_dct)
-
-        return (
-            seq_logprobs_lst,
-            output_len,
-        )
+        return all_logprobs
 
     def generate_greedy_logprobs_limit(
         self,
@@ -970,26 +924,18 @@ class HfRunner:
                 use_cache=use_cache,
                 do_sample=False,
                 max_new_tokens=max_tokens,
-                output_hidden_states=True,
+                output_logits=True,
                 return_dict_in_generate=True,
                 **generate_kwargs,
             )
 
-            # Encoder-decoder models return decoder_hidden_states instead of
-            # hidden_states
-            hidden_states = (
-                getattr(output, "hidden_states", None) or output.decoder_hidden_states
-            )
+            logprobs: list[dict[int, float]] = []
+            for logits in output.logits:
+                topk = torch.log_softmax(logits[0].float(), dim=-1).topk(num_logprobs)
+                logprobs.append(dict(zip(topk.indices.tolist(), topk.values.tolist())))
 
-            (
-                seq_logprobs_lst,
-                output_len,
-            ) = self._hidden_states_to_logprobs(hidden_states, num_logprobs)
-
-            all_logprobs.append(seq_logprobs_lst)
-            seq_ids = output.sequences[0]
-            output_len = len(seq_logprobs_lst)
-            output_ids = seq_ids[-output_len:]
+            all_logprobs.append(logprobs)
+            output_ids = output.sequences[0][-len(logprobs) :]
             all_output_ids.append(output_ids.tolist())
             all_output_strs.append(self.tokenizer.decode(output_ids))
 

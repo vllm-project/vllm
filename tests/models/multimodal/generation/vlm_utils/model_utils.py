@@ -21,7 +21,6 @@ from transformers import (
     GenerationConfig,
     GenerationMixin,
 )
-from transformers.masking_utils import create_causal_mask
 from transformers.utils import ModelOutput
 from transformers.video_utils import VideoMetadata
 
@@ -257,9 +256,6 @@ def deepseekvl2_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
         return BatchFeature(data=inputs, tensor_type="pt")
 
     hf_model.processor = processor
-    hf_model.model.get_output_embeddings = lambda: (
-        hf_model.model.language.model.embed_tokens
-    )
     return hf_model
 
 
@@ -308,7 +304,6 @@ def glm4v_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
         config = hf_model.model.config
         if hasattr(config, "num_layers") and not hasattr(config, "num_hidden_layers"):
             config.num_hidden_layers = config.num_layers
-        config.output_hidden_states = True
 
         def patched_prepare_cache(
             self, generation_config, model_kwargs, *args, **kwargs
@@ -320,21 +315,6 @@ def glm4v_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
         hf_model.model._prepare_cache_for_generation = types.MethodType(
             patched_prepare_cache, hf_model.model
         )
-        original_generate = hf_model.model.generate
-
-        def patched_generate(*args, **kwargs):
-            kwargs["output_hidden_states"] = True
-            kwargs["return_dict_in_generate"] = True
-            return original_generate(*args, **kwargs)
-
-        hf_model.model.generate = patched_generate
-        original_forward = hf_model.model.forward
-
-        def patched_forward(*args, **kwargs):
-            kwargs["output_hidden_states"] = True
-            return original_forward(*args, **kwargs)
-
-        hf_model.model.forward = patched_forward
 
     hf_processor = hf_model.processor
 
@@ -362,9 +342,6 @@ def glm4v_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
         )
 
     hf_model.processor = processor
-    hf_model.model.get_output_embeddings = lambda: (
-        hf_model.model.transformer.output_layer
-    )
     return hf_model
 
 
@@ -451,9 +428,6 @@ def h2ovl_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
     img_context_token_id = hf_model.tokenizer.convert_tokens_to_ids("<IMG_CONTEXT>")
     hf_model.model.img_context_token_id = img_context_token_id
     hf_model.processor = H2OVLProcessor(hf_model)
-    hf_model.model.get_output_embeddings = lambda: (
-        hf_model.model.language_model.get_output_embeddings()
-    )
     hf_model.model.generate = types.MethodType(_internvl_generate, hf_model.model)
     return hf_model
 
@@ -461,21 +435,7 @@ def h2ovl_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
 def isaac_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
     """Patch HF runner for Isaac:
     1) Move processor outputs to model device
-    2) Ensure IsaacModel.forward returns hidden_states
-    for compatibility with hidden_states_to_seq_logprobs()
     """
-    from perceptron.tensorstream import TextType
-    from perceptron.tensorstream.ops import compute_mrope_pos_tensor, modality_mask
-    from transformers.modeling_outputs import BaseModelOutputWithPast
-
-    def compute_position_ids_input_ids(input_ids: torch.Tensor) -> torch.Tensor:
-        """Create 3D positional indices for token input."""
-        batch_size, seq_length = input_ids.shape
-        position_ids = torch.arange(seq_length, device=input_ids.device)
-        position_ids = position_ids.view(1, -1).expand(batch_size, -1)
-        position_ids = position_ids.unsqueeze(2).expand(-1, -1, 3)  # Add 3D for MRoPE
-        return position_ids
-
     model_device = next(hf_model.model.parameters()).device
 
     # ----------------------------
@@ -501,133 +461,6 @@ def isaac_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
         return original_generate(*args, **kwargs)
 
     hf_model.model.generate = patched_generate
-
-    # ----------------------------
-    # 2) Patch IsaacModel.forward: add hidden_states to the output
-    # ----------------------------
-    isaac_model = hf_model.model.model
-
-    def patched_forward(
-        self,
-        input_ids=None,
-        tensor_stream=None,
-        attention_mask=None,
-        position_ids=None,
-        modality_tensor=None,
-        past_key_values=None,
-        inputs_embeds=None,
-        use_cache=None,
-        output_hidden_states=None,
-        return_dict=None,
-        cache_position=None,
-        **kwargs,
-    ):
-        """Forward pass with MRoPE position embeddings.
-        Computes position embeddings once and passes them through all layers.
-        """
-        output_hidden_states = (
-            output_hidden_states
-            if output_hidden_states is not None
-            else self.config.output_hidden_states
-        )
-        use_cache = use_cache if use_cache is not None else self.config.use_cache
-        return_dict = (
-            return_dict if return_dict is not None else self.config.use_return_dict
-        )
-
-        # Get inputs
-        if tensor_stream is not None and inputs_embeds is not None:
-            raise ValueError("You cannot specify both tensor_stream and inputs_embeds")
-        elif tensor_stream is not None:
-            # Embed TensorStream directly
-            inputs_embeds = self.embed_stream(tensor_stream)
-            # Create modality tensor if not provided
-            if modality_tensor is None:
-                modality_tensor = modality_mask(tensor_stream)
-        elif input_ids is not None and inputs_embeds is not None:
-            raise ValueError(
-                "You cannot specify both input_ids and inputs_embeds at the same time"
-            )
-        elif input_ids is not None:
-            inputs_embeds = self.embed_tokens(input_ids)
-            # Create text modality tensor if not provided
-            if modality_tensor is None:
-                batch_size, seq_length = input_ids.shape
-                modality_tensor = torch.full(
-                    (batch_size, seq_length),
-                    TextType.text.value,
-                    device=input_ids.device,
-                    dtype=torch.long,
-                )
-        elif inputs_embeds is None:
-            raise ValueError(
-                "You have to specify either tensor_stream, input_ids or inputs_embeds"
-            )
-
-        # Create default position_ids if not provided
-        if position_ids is None:
-            if tensor_stream is not None:
-                position_ids = compute_mrope_pos_tensor(tensor_stream)  # (B,L,3)
-            else:
-                position_ids = compute_position_ids_input_ids(input_ids)
-
-        # Compute MRoPE position embeddings if we have custom rotary_emb
-        cos, sin = self.rotary_emb(position_ids, modality_tensor)
-        cos = cos.to(inputs_embeds.dtype)
-        sin = sin.to(inputs_embeds.dtype)
-
-        # Prepare attention mask
-        attention_mask = create_causal_mask(
-            config=self.config,
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            past_key_values=past_key_values,
-            position_ids=position_ids,
-        )
-
-        # Initialize and collect hidden states
-        hidden_states = inputs_embeds
-        hidden_states_list: list[torch.Tensor] = []
-
-        if output_hidden_states:
-            hidden_states_list.append(hidden_states)
-
-        for decoder_layer in self.layers:
-            layer_outputs = decoder_layer(
-                hidden_states,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                past_key_value=past_key_values,
-                use_cache=use_cache,
-                cache_position=cache_position,
-                position_embeddings=(cos, sin),
-                **kwargs,
-            )
-
-            hidden_states = (
-                layer_outputs[0] if isinstance(layer_outputs, tuple) else layer_outputs
-            )
-
-            if output_hidden_states:
-                hidden_states_list.append(hidden_states)
-
-        # Final layer norm
-        hidden_states = self.norm(hidden_states)
-
-        if output_hidden_states:
-            hidden_states_list.append(hidden_states)
-
-        # Convert to tuple or None
-        all_hidden_states = tuple(hidden_states_list) if output_hidden_states else None
-
-        # Include hidden_states for compatibility with hidden_states_to_seq_logprobs()
-        return BaseModelOutputWithPast(
-            last_hidden_state=hidden_states,
-            past_key_values=past_key_values,
-            hidden_states=all_hidden_states,
-        )
-
-    isaac_model.forward = types.MethodType(patched_forward, isaac_model)
 
     return hf_model
 
@@ -684,9 +517,6 @@ def skyworkr1v_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
     img_context_token_id = hf_model.tokenizer.convert_tokens_to_ids("<IMG_CONTEXT>")
     hf_model.model.img_context_token_id = img_context_token_id
     hf_model.processor = SkyworkR1VProcessor(hf_model)
-    hf_model.model.get_output_embeddings = lambda: (
-        hf_model.model.language_model.get_output_embeddings()
-    )
     hf_model.model.generate = types.MethodType(_internvl_generate, hf_model.model)
     return hf_model
 
@@ -793,9 +623,6 @@ def internvl_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
     img_context_token_id = hf_model.tokenizer.convert_tokens_to_ids("<IMG_CONTEXT>")
     hf_model.model.img_context_token_id = img_context_token_id
     hf_model.processor = InternVLProcessor(hf_model)
-    hf_model.model.get_output_embeddings = lambda: (
-        hf_model.model.language_model.get_output_embeddings()
-    )
     hf_model.model.generate = types.MethodType(_internvl_generate, hf_model.model)
     return hf_model
 
@@ -947,9 +774,6 @@ def molmo_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
 
 def ovis_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
     """Patches and returns an instance of the HfRunner to use for Ovis2."""
-    hf_model.model.get_output_embeddings = lambda: (
-        hf_model.model.llm.get_output_embeddings()
-    )
 
     def processor(*args, text="", images=None, **kwargs):
         text_tokenizer = hf_model.model.get_text_tokenizer()
@@ -983,9 +807,6 @@ def ovis_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
 
 def ovis2_5_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
     """Patches and returns an instance of the HfRunner to use for Ovis2."""
-    hf_model.model.get_output_embeddings = lambda: (
-        hf_model.model.llm.get_output_embeddings()
-    )
 
     def processor(*args, text="", images=None, videos=None, **kwargs):
         if images is None:
@@ -1046,43 +867,7 @@ def paddleocr_vl_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
 
 def qwen2_5_omni_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
     """Patches and returns an instance of the HfRunner for Qwen2.5-Omni."""
-    thinker = hf_model.model.thinker
-    thinker.get_output_embeddings = lambda: thinker.lm_head
-    hf_model.model = thinker
-    return hf_model
-
-
-def gemma3n_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
-    """Patches and returns an instance of the HfRunner to use for Gemma 3n."""
-
-    def generate_greedy_logprobs_limit(
-        prompts, max_tokens, num_logprobs, images=None, audios=None, videos=None
-    ):
-        # Gemma 3n keeps one hidden state per altup branch, so the logprobs cannot
-        # be rebuilt from them; take the logits the model itself produced.
-        all_inputs = hf_model.get_inputs(
-            prompts, images=images, videos=videos, audios=audios
-        )
-        outputs = []
-        for inputs in all_inputs:
-            output = hf_model.model.generate(
-                **hf_model.wrap_device(inputs),
-                do_sample=False,
-                max_new_tokens=max_tokens,
-                output_logits=True,
-                return_dict_in_generate=True,
-            )
-            logprobs = []
-            for logits in output.logits:
-                topk = torch.log_softmax(logits[0].float(), dim=-1).topk(num_logprobs)
-                logprobs.append(dict(zip(topk.indices.tolist(), topk.values.tolist())))
-            output_ids = output.sequences[0][-len(logprobs) :].tolist()
-            outputs.append(
-                (output_ids, hf_model.tokenizer.decode(output_ids), logprobs)
-            )
-        return outputs
-
-    hf_model.generate_greedy_logprobs_limit = generate_greedy_logprobs_limit  # type: ignore[method-assign]
+    hf_model.model = hf_model.model.thinker
     return hf_model
 
 
@@ -1253,9 +1038,6 @@ def moondream3_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
 
     hf_model.processor = processor
 
-    # Expose the LM head for logprob extraction.
-    hf_model.model.get_output_embeddings = lambda: hf_model.model.model.text.lm_head
-
     native_model = hf_model.model.model  # MoondreamModel instance
 
     from torch.nn import functional as F
@@ -1329,14 +1111,14 @@ def moondream3_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
     ):
         max_new_tokens = kwargs.get("max_new_tokens", 128)
         return_dict = kwargs.get("return_dict_in_generate", False)
-        output_hs = kwargs.get("output_hidden_states", False)
+        output_logits = kwargs.get("output_logits", False)
 
         if pixel_values is None:
             sequences = input_ids
             if return_dict:
                 return types.SimpleNamespace(
                     sequences=sequences,
-                    hidden_states=() if output_hs else None,
+                    logits=() if output_logits else None,
                 )
             return sequences
 
@@ -1382,7 +1164,7 @@ def moondream3_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
                 if return_dict:
                     return types.SimpleNamespace(
                         sequences=sequences,
-                        hidden_states=() if output_hs else None,
+                        logits=() if output_logits else None,
                     )
                 return sequences
 
@@ -1393,7 +1175,7 @@ def moondream3_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
                 if return_dict:
                     return types.SimpleNamespace(
                         sequences=sequences,
-                        hidden_states=() if output_hs else None,
+                        logits=() if output_logits else None,
                     )
                 return sequences
 
@@ -1415,16 +1197,14 @@ def moondream3_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
             logits = native_model.text.lm_head(hidden_last.squeeze(1))
 
             generated = []
-            all_hidden_states = []
-            # Record the hidden state that predicted each generated token.
-            prev_hs = hidden_last
+            all_logits = []
             for _ in range(max_new_tokens):
                 next_token = logits.argmax(dim=-1).item()
                 if next_token == 0:
                     break
                 generated.append(next_token)
-                if output_hs:
-                    all_hidden_states.append((prev_hs,))
+                if output_logits:
+                    all_logits.append(logits)
 
                 next_emb = F.embedding(
                     torch.tensor([[next_token]], device=device),
@@ -1434,7 +1214,6 @@ def moondream3_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
                 pos_ids_step = torch.tensor([pos], dtype=torch.long, device=device)
                 hidden = native_model._prefill(next_emb, mask, pos_ids_step, None)
                 hidden_last = native_model.text.post_ln(hidden[:, -1:, :])
-                prev_hs = hidden_last
                 logits = native_model.text.lm_head(hidden_last.squeeze(1))
                 pos += 1
 
@@ -1444,7 +1223,7 @@ def moondream3_patch_hf_runner(hf_model: HfRunner) -> HfRunner:
             if return_dict:
                 return types.SimpleNamespace(
                     sequences=sequences,
-                    hidden_states=tuple(all_hidden_states) if output_hs else None,
+                    logits=tuple(all_logits) if output_logits else None,
                 )
             return sequences
 

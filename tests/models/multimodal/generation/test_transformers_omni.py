@@ -41,7 +41,6 @@ OMNI_MODEL_SETTINGS: dict[str, dict[str, Any]] = {
     "google/gemma-3n-E2B-it": {
         "auto_cls": Gemma3nForConditionalGeneration,
         "modalities": ("audio", "image"),
-        "patch_hf_runner": model_utils.gemma3n_patch_hf_runner,
         "vllm_runner_kwargs": {
             "gpu_memory_utilization": 0.8,
         },
@@ -120,8 +119,6 @@ def test_transformers_omni_generation(
     ) as hf_model:
         if "video" in modalities:
             hf_model = model_utils.qwen3_vl_patch_hf_runner(hf_model)
-        if (patch := settings.get("patch_hf_runner")) is not None:
-            hf_model = patch(hf_model)
         hf_outputs = hf_model.generate_greedy_logprobs_limit(
             [prompt],
             128,
