@@ -667,6 +667,8 @@ class MHCPostOp(CustomOp):
         post_layer_mix: torch.Tensor,
         comb_res_mix: torch.Tensor,
     ) -> torch.Tensor:
+        if not hasattr(torch.ops._C, "hc_post_fused_cpu"):  # AVX512 builds only
+            return self.forward_native(x, residual, post_layer_mix, comb_res_mix)
         return mhc_kernels.mhc_post_cpu(x, residual, post_layer_mix, comb_res_mix)
 
 
