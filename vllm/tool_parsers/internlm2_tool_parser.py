@@ -229,7 +229,10 @@ class Internlm2ToolParser(ToolParser):
                 ),
             )
 
-            if not tools or name not in [t.function.name for t in tools]:
+            # Responses API tools are flat (name on the tool itself);
+            # Chat Completions tools nest it under .function.
+            tool_names = [(getattr(t, "function", None) or t).name for t in tools or []]
+            if not tools or name not in tool_names:
                 ExtractedToolCallInformation(
                     tools_called=False, tool_calls=[], content=text
                 )

@@ -6,6 +6,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from openai.types.responses import FunctionTool
 
 from tests.tool_parsers.common_tests import (
     ToolParserTestConfig,
@@ -190,3 +191,14 @@ def test_cast_arguments_follows_schema_types(key: str, raw: str, expected: Any):
 def test_cast_arguments_keeps_uncoercible_values():
     out = _cast({"opt_count_any_of": "many", "opt_flag": "maybe"})
     assert out == {"opt_count_any_of": "many", "opt_flag": "maybe"}
+
+
+def test_cast_arguments_accepts_responses_function_tool():
+    """Responses API tools are flat: name/parameters live on the tool itself."""
+    tool = FunctionTool(
+        type="function",
+        name="search",
+        parameters={"type": "object", "properties": _SCHEMA_PROPERTIES},
+    )
+    parser = Step3ToolParser(MagicMock(), tools=[tool])
+    assert parser._cast_arguments("search", {"count": "5"}) == {"count": 5}
