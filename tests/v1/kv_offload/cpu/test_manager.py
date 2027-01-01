@@ -709,6 +709,27 @@ def test_store_keeps_the_requests_own_prefix(cache_policy, num_slots, spare_slot
     assert manager.lookup(prefix, ctx) == [LookupResult.HIT] * 4
 
 
+@pytest.mark.parametrize("cache_policy", ["lru", "arc"])
+@pytest.mark.parametrize("window_group", [0, 1])
+def test_store_keeps_the_requests_own_window(cache_policy, window_group):
+    """A hit on a hybrid model also needs the last window or Mamba state, which
+    the request would give up first."""
+    manager = CPUOffloadingManager(3, cache_policy, keep_request_prefix=True)
+    ctx, trigger = make_req_context("large"), StoreTrigger.ON_COMPUTE
+    first, second, third = (
+        make_offload_key(chunk, 1 - window_group) for chunk in (b"1", b"2", b"3")
+    )
+    keys = [first, second, make_offload_key(b"2", window_group)]
+    positions = [16, 32, 32]
+    manager.prepare_store(keys, positions, ctx, trigger=trigger)
+    manager.complete_store(keys, positions, ctx, trigger=trigger)
+
+    output = manager.prepare_store([third], [48], ctx, trigger=trigger)
+    assert output is not None
+    assert (output.keys_to_store, output.evicted_keys) == ([], [])
+    assert manager.lookup(keys, ctx) == [LookupResult.HIT] * 3
+
+
 def test_store_ends_before_it_evicts_reused_chunks_with_arc():
     """ARC gives up a request's own recent chunks before chunks that others have
     reused. A store that ends there keeps both."""
@@ -795,9 +816,32 @@ def test_preempted_request_stores_again():
 
 
 @pytest.mark.parametrize("cache_policy", ["lru", "arc"])
-def test_evict_before_takes_the_same_chunks_as_evict(cache_policy):
-    """evict_before() ends at the first chunk it must not take, and otherwise
-    follows evict(), for chunks of finished, reused and running requests."""
+@pytest.mark.parametrize("num_slots,fits", [(3, False), (4, True)])
+def test_store_evicts_only_what_it_can_use(cache_policy, num_slots, fits):
+    """A chunk of another request stays if evicting it leaves too little room
+    for the next chunk, which takes two slots here."""
+    manager = CPUOffloadingManager(
+        num_slots,
+        cache_policy,
+        group_slot_layouts=slot_layouts({0: 1, 1: 2}),
+        keep_request_prefix=True,
+    )
+    store_independent_keys(manager, to_keys([9]))
+    ctx, trigger = make_req_context("large"), StoreTrigger.ON_COMPUTE
+    first, second = make_offload_key(b"1", 1), make_offload_key(b"2", 1)
+    manager.prepare_store([first], [16], ctx, trigger=trigger)
+    manager.complete_store([first], [16], ctx, trigger=trigger)
+
+    output = manager.prepare_store([second], [32], ctx, trigger=trigger)
+    assert output is not None
+    assert output.keys_to_store == ([second] if fits else [])
+    assert output.evicted_keys == (to_keys([9]) if fits else [])
+
+
+@pytest.mark.parametrize("cache_policy", ["lru", "arc"])
+def test_num_evictable_before_follows_evict(cache_policy):
+    """num_evictable_before() counts the chunks that evict() takes ahead of the
+    given ones, for chunks of finished, reused and running requests."""
     manager = make_cpu_manager(num_chunks=9, cache_policy=cache_policy)
     store_independent_keys(manager, to_keys([1, 2, 3]))
     reuse_keys(manager, to_keys([2]))
@@ -811,8 +855,7 @@ def test_evict_before_takes_the_same_chunks_as_evict(cache_policy):
     evicted = [key for key, _ in copy.deepcopy(policy).evict(7, protected) or []]
     assert len(evicted) == 7
     for end in range(8):
-        victims = copy.deepcopy(policy).evict_before(evicted[end:], 9, protected)
-        assert [key for key, _ in victims] == evicted[:end]
+        assert policy.num_evictable_before(evicted[end:], 9, protected) == end
 
 
 @pytest.mark.parametrize("reused_by", ["prepare_load", "prepare_store"])

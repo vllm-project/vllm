@@ -245,13 +245,19 @@ class LRUCachePolicy(CachePolicy):
                     break
         if num_slots < n:
             return None
-        return self._evict_keys(selected)
+
+        candidates = []
+        for key in selected:
+            chunk = chunks.pop(key)
+            self._unindex(key)
+            del ranks[key]
+            candidates.append((key, chunk))
+        return candidates
 
     @override
-    def evict_before(
+    def num_evictable_before(
         self, keys: Container[OffloadKey], n: int, protected: set[OffloadKey]
-    ) -> list[tuple[OffloadKey, ChunkStatus]]:
-        selected: list[OffloadKey] = []
+    ) -> int:
         num_slots = 0
         for _, key in self._iter_evictable():
             if num_slots >= n:
@@ -260,20 +266,8 @@ class LRUCachePolicy(CachePolicy):
                 continue
             if key in keys:
                 break
-            selected.append(key)
             num_slots += self.chunks[key].num_slots
-        return self._evict_keys(selected)
-
-    def _evict_keys(
-        self, keys: Iterable[OffloadKey]
-    ) -> list[tuple[OffloadKey, ChunkStatus]]:
-        evicted = []
-        for key in keys:
-            chunk = self.chunks.pop(key)
-            self._unindex(key)
-            del self._ranks[key]
-            evicted.append((key, chunk))
-        return evicted
+        return num_slots
 
     @override
     def on_retention_changed(self, key: OffloadKey, retained: bool) -> None:

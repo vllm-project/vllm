@@ -797,8 +797,29 @@ class CPUOffloadingManager(OffloadingManager):
             if has_layouts
             else len(keys_to_store)
         )
-        self.allocation_sizes_in_current_batch.append(num_slots)
         num_chunks_to_evict = num_slots - self._get_num_free_chunks()
+        if self._keep_request_prefix and not drain and num_chunks_to_evict > 0:
+            # Chunks of every group count. A request gives up its chunks from the
+            # end, so its next window or Mamba chunk is the one that a hit needs.
+            num_evictable = self._policy.num_evictable_before(
+                state.seen_keys, num_chunks_to_evict, protected
+            )
+            if num_evictable < num_chunks_to_evict:
+                state.stores_ended = True
+                num_storable_slots = self._get_num_free_chunks() + num_evictable
+                keys_to_store, _ = self._cut_store(
+                    keys, positions, keys_to_store, num_storable_slots
+                )
+                if not keys_to_store:
+                    return PrepareStoreOutput(
+                        keys_to_store=[],
+                        store_spec=self._get_load_store_spec([], []),
+                        evicted_keys=[],
+                    )
+                keys_to_retry = []
+                num_slots = sum(map(self._slots_per_key, keys_to_store))
+                num_chunks_to_evict = num_slots - self._get_num_free_chunks()
+        self.allocation_sizes_in_current_batch.append(num_slots)
 
         to_evict: list[OffloadKey] = []
         if num_chunks_to_evict > 0:
@@ -808,13 +829,7 @@ class CPUOffloadingManager(OffloadingManager):
             # There is a still a chance for eviction failure as some of the
             # idle chunks might be in the protected list.
             extended = protected.union(extra_protected)
-            evicted: list[tuple[OffloadKey, ChunkStatus]] | None
-            if self._keep_request_prefix and not drain:
-                evicted = self._policy.evict_before(
-                    state.seen_keys, num_chunks_to_evict, extended
-                )
-            else:
-                evicted = self._policy.evict(num_chunks_to_evict, extended)
+            evicted = self._policy.evict(num_chunks_to_evict, extended)
             if evicted is None and len(extended) > len(protected):
                 # Evicting an extra protected chunk beats failing the write.
                 evicted = self._policy.evict(num_chunks_to_evict, protected)
@@ -851,14 +866,6 @@ class CPUOffloadingManager(OffloadingManager):
                 self._chunk_stats.increase_counter(evictions, used_slots, ("true",))
             if unused_slots:
                 self._chunk_stats.increase_counter(evictions, unused_slots, ("false",))
-
-            if num_slots > self._get_num_free_chunks():
-                state.stores_ended = True
-                keys_to_store, _ = self._cut_store(
-                    keys, positions, keys_to_store, self._get_num_free_chunks()
-                )
-                keys_to_retry = []
-                num_slots = sum(map(self._slots_per_key, keys_to_store))
         self._add_removed_event(to_evict)
 
         chunks = self._allocate_chunks(keys_to_store)

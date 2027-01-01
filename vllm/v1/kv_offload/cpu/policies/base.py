@@ -143,15 +143,15 @@ class CachePolicy(ABC):
         at the end of a successful eviction.
         """
 
-    def evict_before(
+    def num_evictable_before(
         self, keys: Container[OffloadKey], n: int, protected: set[OffloadKey]
-    ) -> list[tuple[OffloadKey, ChunkStatus]]:
-        """Evict like evict(n, protected), but end at the first chunk of `keys`,
-        even with fewer than n slots.
+    ) -> int:
+        """Return how many slots evict(n, protected) can free before it takes a
+        chunk of `keys`: n or more if it takes none.
 
-        Optional: the default is evict(), which may take chunks of `keys`.
+        Optional: the default is n, so evict() may take chunks of `keys`.
         """
-        return self.evict(n, protected) or []
+        return n
 
     @abstractmethod
     def clear(self) -> None:

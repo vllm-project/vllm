@@ -371,13 +371,44 @@ class ARCCachePolicy(CachePolicy):
         candidates, num_slots = self._select_victims(n, protected)
         if num_slots < n:
             return None
-        return self._evict_candidates(candidates)
+
+        # Apply all evictions now that we have enough slots.
+        result: list[tuple[OffloadKey, ChunkStatus]] = []
+        for key, chunk, from_t1 in candidates:
+            self._unindex(key)
+            del self._ranks[key]
+            if from_t1:
+                self._release_running(key)
+                del self.t1[key]
+                self.b1[key] = chunk.num_slots
+                self._t1_slots -= chunk.num_slots
+                self._b1_slots += chunk.num_slots
+            else:
+                del self.t2[key]
+                self.b2[key] = chunk.num_slots
+                self._b2_slots += chunk.num_slots
+            result.append((key, chunk))
+
+        # Bound ghost history in the same physical-slot units as capacity.
+        for ghost, slot_count in (
+            (self.b1, self._b1_slots),
+            (self.b2, self._b2_slots),
+        ):
+            while slot_count > self.cache_capacity:
+                _, removed_slots = ghost.popitem(last=False)
+                slot_count -= removed_slots
+                if ghost is self.b1:
+                    self._b1_slots = slot_count
+                else:
+                    self._b2_slots = slot_count
+
+        return result
 
     @override
-    def evict_before(
+    def num_evictable_before(
         self, keys: Container[OffloadKey], n: int, protected: set[OffloadKey]
-    ) -> list[tuple[OffloadKey, ChunkStatus]]:
-        return self._evict_candidates(self._select_victims(n, protected, keys)[0])
+    ) -> int:
+        return self._select_victims(n, protected, keys)[1]
 
     def _select_victims(
         self,
@@ -543,37 +574,3 @@ class ARCCachePolicy(CachePolicy):
             if num_slots >= n:
                 break
         return candidates, num_slots
-
-    def _evict_candidates(
-        self, candidates: list[tuple[OffloadKey, ChunkStatus, bool]]
-    ) -> list[tuple[OffloadKey, ChunkStatus]]:
-        result: list[tuple[OffloadKey, ChunkStatus]] = []
-        for key, chunk, from_t1 in candidates:
-            self._unindex(key)
-            del self._ranks[key]
-            if from_t1:
-                self._release_running(key)
-                del self.t1[key]
-                self.b1[key] = chunk.num_slots
-                self._t1_slots -= chunk.num_slots
-                self._b1_slots += chunk.num_slots
-            else:
-                del self.t2[key]
-                self.b2[key] = chunk.num_slots
-                self._b2_slots += chunk.num_slots
-            result.append((key, chunk))
-
-        # Bound ghost history in the same physical-slot units as capacity.
-        for ghost, slot_count in (
-            (self.b1, self._b1_slots),
-            (self.b2, self._b2_slots),
-        ):
-            while slot_count > self.cache_capacity:
-                _, removed_slots = ghost.popitem(last=False)
-                slot_count -= removed_slots
-                if ghost is self.b1:
-                    self._b1_slots = slot_count
-                else:
-                    self._b2_slots = slot_count
-
-        return result
