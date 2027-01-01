@@ -70,6 +70,36 @@ def test_bench_throughput():
     assert result.returncode == 0, f"Benchmark failed: {result.stderr}"
 
 
+@pytest.mark.benchmark
+def test_async_throughput_counts_all_completions(tmp_path):
+    output_path = tmp_path / "throughput.json"
+    result = subprocess.run(
+        [
+            "vllm",
+            "bench",
+            "throughput",
+            "--model=vllm/tiny-random-LlamaForCausalLM",
+            "--load-format=dummy",
+            "--enforce-eager",
+            "--async-engine",
+            "--max-num-seqs=1",
+            "--num-warmups=1",
+            "--num-prompts=2",
+            "--input-len=32",
+            "--output-len=3",
+            "--n=2",
+            f"--output-json={output_path}",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    # Only the last completion finishes the request. Count both, excluding warmup.
+    assert "Total num prompt tokens:  64\n" in result.stdout
+    assert "Total num output tokens:  12\n" in result.stdout
+    assert json.loads(output_path.read_text())["total_num_tokens"] == 64 + 12
+
+
 @pytest.fixture
 def tiny_hf_throughput_model():
     backend = Tokenizer(

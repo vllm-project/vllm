@@ -311,7 +311,7 @@ async def run_vllm_async(
     do_profile: bool,
     disable_detokenize: bool = False,
     warmup_requests: list[SampleRequest] | None = None,
-) -> float:
+) -> tuple[float, int, int]:
     from vllm.entrypoints.launchers.api_server.entry import (
         build_async_engine_client_from_engine_args,
     )
@@ -341,7 +341,7 @@ async def run_vllm_async(
                 request_id_prefix="warmup",
             )
 
-        elapsed_time, _ = await _run_vllm_async_requests(
+        return await _run_vllm_async_requests(
             llm,
             requests,
             n,
@@ -349,7 +349,6 @@ async def run_vllm_async(
             do_profile=do_profile,
             request_id_prefix="test",
         )
-        return elapsed_time
 
 
 async def _run_vllm_async_requests(
@@ -359,7 +358,7 @@ async def _run_vllm_async_requests(
     disable_detokenize: bool,
     do_profile: bool,
     request_id_prefix: str,
-) -> tuple[float, None]:
+) -> tuple[float, int, int]:
     from vllm import SamplingParams
 
     prompts: list[TextPrompt | TokensPrompt] = []
@@ -391,6 +390,8 @@ async def _run_vllm_async_requests(
         prompts.append(prompt)
         lora_requests.append(request.lora_request)
 
+    prompt_tokens = 0
+    output_tokens = 0
     generators = []
     start = time.perf_counter()
     if do_profile:
@@ -403,12 +404,17 @@ async def _run_vllm_async_requests(
         )
         generators.append(generator)
     all_gens = merge_async_iterators(*generators)
-    async for _i, _res in all_gens:
-        pass
+    async for _, result in all_gens:
+        # Cumulative samples can finish on different steps of the same request.
+        for completion in result.outputs:
+            if completion.finished():
+                output_tokens += len(completion.token_ids)
+        if result.finished:
+            prompt_tokens += len(result.prompt_token_ids or ())
     if do_profile:
         await llm.stop_profile()
     end = time.perf_counter()
-    return end - start, None
+    return end - start, prompt_tokens, output_tokens
 
 
 def run_hf(
@@ -1142,10 +1148,11 @@ def main(args: argparse.Namespace):
     requests = get_requests(args, tokenizer)
     is_multi_modal = any(request.multi_modal_data is not None for request in requests)
     request_outputs: list[RequestOutput] | None = None
-    hf_output_tokens: int | None = None
+    total_prompt_tokens: int | None = None
+    total_output_tokens: int | None = None
     if args.backend == "vllm":
         if args.async_engine:
-            elapsed_time = uvloop.run(
+            elapsed_time, total_prompt_tokens, total_output_tokens = uvloop.run(
                 run_vllm_async(
                     requests,
                     args.n,
@@ -1169,7 +1176,7 @@ def main(args: argparse.Namespace):
         assert args.tensor_parallel_size == 1
         if args.profile:
             raise NotImplementedError("Profiling not implemented yet for backend='hf'.")
-        elapsed_time, hf_output_tokens = run_hf(
+        elapsed_time, total_output_tokens = run_hf(
             requests,
             args.model,
             tokenizer,
@@ -1210,13 +1217,10 @@ def main(args: argparse.Namespace):
                 for o in ro.outputs
                 if o is not None and o.token_ids is not None
             )
-    else:
+    if total_prompt_tokens is None:
         total_prompt_tokens = sum(r.prompt_len for r in requests)
-        total_output_tokens = (
-            hf_output_tokens
-            if hf_output_tokens is not None
-            else sum(r.expected_output_len for r in requests)
-        )
+    if total_output_tokens is None:
+        total_output_tokens = sum(r.expected_output_len for r in requests)
     total_num_tokens = total_prompt_tokens + total_output_tokens
 
     if is_multi_modal and args.backend != "vllm-chat":
