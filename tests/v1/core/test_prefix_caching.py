@@ -2699,6 +2699,39 @@ def test_block_ids_for_computed_tokens_use_dcp_block_size(dcp):
     assert manager.get_block_ids_for_computed_tokens("0", 62) == (
         block_ids[:num_computed_blocks],
     )
+    assert manager.get_block_ids_for_computed_tokens("missing", 62) == ([],)
+
+
+def test_block_ids_for_computed_tokens_preserves_non_attention_groups():
+    """Attention groups clip by computed tokens; non-attention groups stay intact."""
+    kv_cache_config = make_kv_cache_config(16, 64)
+    kv_cache_config.kv_cache_groups.append(
+        new_kv_cache_group(
+            ["mamba_0"],
+            _mamba_layer(
+                block_size=16,
+                shapes=((4, 4),),
+                dtypes=(torch.float32,),
+                enable_prefix_caching=False,
+            ),
+        )
+    )
+    manager = KVCacheManager(
+        kv_cache_config,
+        max_model_len=8192,
+        enable_caching=False,
+        hash_block_size=16,
+        scheduler_block_size=16,
+    )
+    req = make_request("0", list(range(32)), 16, sha256)
+    assert manager.allocate_slots(req, 32, num_lookahead_tokens=16) is not None
+    full_ids = manager.get_block_ids("0")
+    assert len(full_ids[0]) == 3
+    assert manager.get_block_ids_for_computed_tokens("0", 32) == (
+        full_ids[0][:2],
+        full_ids[1],
+    )
+    assert manager.get_block_ids_for_computed_tokens("missing", 32) == ([], [])
 
 
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
