@@ -158,6 +158,9 @@ from vllm.model_executor.kernels.linear.mxfp4 import (
 from vllm.model_executor.kernels.linear.mxfp4.aiter import (
     AiterMxfp4LinearKernel,
 )
+from vllm.model_executor.kernels.linear.mxfp4.aiter_gfx942 import (
+    AiterGfx942Mxfp4LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mxfp4.b12x import (
     B12xMxFp4LinearKernel,
 )
@@ -579,6 +582,8 @@ _POSSIBLE_MXFP4_KERNELS: dict[PlatformEnum, list[type[MxFp4LinearKernel]]] = {
         AiterMxfp4LinearKernel,
         Rdna4Mxfp4EmulationLinearKernel,
         EmulationMxfp4LinearKernel,
+        # Opt-in with --linear-backend aiter, so after emulation.
+        AiterGfx942Mxfp4LinearKernel,
     ],
     PlatformEnum.CPU: [
         ZentorchMxFp4LinearKernel,
@@ -1426,6 +1431,7 @@ __all__ = [
     "HummingMxFp6LinearKernel",
     "RocmMxfp6LinearKernel",
     "AiterMxfp4LinearKernel",
+    "AiterGfx942Mxfp4LinearKernel",
     "EmulationMxfp4LinearKernel",
     "FlashInferMxFp4LinearKernel",
     "MarlinMxFp4LinearKernel",
