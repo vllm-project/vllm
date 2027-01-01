@@ -322,6 +322,36 @@ def _pct_sku_config() -> _PctSku | None:
     return sku
 
 
+def _first_physical_gpu_index() -> int | None:
+    """Physical index of this process's first logical GPU."""
+    from vllm.platforms import current_platform
+
+    try:
+        return int(current_platform.device_id_to_physical_device_id(0))
+    except Exception:
+        return None
+
+
+def _numa_binding_index(parallel_config, gpu_index: int, binding_count: int) -> int:
+    """Index into a node-wide NUMA binding list for this process's GPU.
+
+    A per-rank external-LB server owns one DP rank but inherits the whole
+    node's list, so index it by the process's first physical GPU. Children
+    of the multi-port supervisor already receive a list sliced to their own
+    devices and keep indexing from zero.
+    """
+    if not getattr(parallel_config, "data_parallel_external_lb", False):
+        return gpu_index
+    if binding_count <= parallel_config.world_size:
+        return gpu_index
+    assigned = parallel_config.assigned_physical_gpu_ids
+    physical = int(assigned[0]) if assigned else _first_physical_gpu_index()
+    if physical is None:
+        return gpu_index
+    index = physical + gpu_index
+    return index if index < binding_count else gpu_index
+
+
 def _get_numa_node(parallel_config, gpu_index: int) -> int:
     numa_nodes = parallel_config.numa_bind_nodes
     if numa_nodes is None:
@@ -334,13 +364,14 @@ def _get_numa_node(parallel_config, gpu_index: int) -> int:
             )
         parallel_config.numa_bind_nodes = numa_nodes
 
-    if gpu_index >= len(numa_nodes):
+    index = _numa_binding_index(parallel_config, gpu_index, len(numa_nodes))
+    if index >= len(numa_nodes):
         raise ValueError(
-            f"GPU index {gpu_index} exceeds numa_bind_nodes size {len(numa_nodes)}. "
+            f"GPU index {index} exceeds numa_bind_nodes size {len(numa_nodes)}. "
             "Ensure the binding lists cover every visible GPU."
         )
 
-    return numa_nodes[gpu_index]
+    return numa_nodes[index]
 
 
 def _maybe_get_pct_cpu_binding(numa_nodes: list[int]) -> list[int] | None:
@@ -415,7 +446,8 @@ def _get_cpu_binding(
             f"GPU index {gpu_index} exceeds numa_bind_cpus size "
             f"{len(cpu_bindings)}. Ensure the binding lists cover every visible GPU."
         )
-    return cpu_bindings[gpu_index]
+    index = _numa_binding_index(parallel_config, gpu_index, len(cpu_bindings))
+    return cpu_bindings[index]
 
 
 def _get_numactl_worker_args(
@@ -449,7 +481,11 @@ def _get_enginecore_numa_nodes(
         and parallel_config.data_parallel_backend != "ray"
         and parallel_config.nnodes_within_dp == 1
     ):
-        shard_start = parallel_config.get_local_gpu_index(0, dp_local_rank)
+        shard_start = _numa_binding_index(
+            parallel_config,
+            parallel_config.get_local_gpu_index(0, dp_local_rank),
+            len(numa_nodes),
+        )
         shard_end = min(shard_start + parallel_config.world_size, len(numa_nodes))
         shard_indices: range | tuple[int, ...] = range(shard_start, shard_end)
     else:
