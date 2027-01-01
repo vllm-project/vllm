@@ -643,19 +643,32 @@ direct_register_custom_op(
 )
 
 
-def cuda_skinny_unquantized_gemm_impl(
-    x: torch.Tensor, weight: torch.Tensor
-) -> torch.Tensor:
+@functools.cache
+def _skinny_gemm_helpers():
+    # Lazy import avoids a circular import via kernels/linear/__init__.py ->
+    # kernels/linear/int8/cpu.py -> layers/utils.py while caching lookup once.
     from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
         row_stride_ok,
         shape_dynamic_skinny_gemm,
     )
     from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm_plans import (
+        get_skinny_gemm_config,
         get_skinny_gemm_plan,
     )
 
-    plan = get_skinny_gemm_plan(weight.shape[0], weight.shape[1])
-    config = None if plan is None else plan.get(x.shape[0])
+    return (
+        get_skinny_gemm_config,
+        get_skinny_gemm_plan,
+        row_stride_ok,
+        shape_dynamic_skinny_gemm,
+    )
+
+
+def cuda_skinny_unquantized_gemm_impl(
+    x: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    get_config, _, row_stride_ok, shape_dynamic_skinny_gemm = _skinny_gemm_helpers()
+    config = get_config(weight.shape[0], weight.shape[1], x.shape[0])
     if (
         config is not None
         and x.dtype == torch.bfloat16
@@ -678,14 +691,14 @@ direct_register_custom_op(
     op_func=cuda_skinny_unquantized_gemm_impl,
     fake_impl=cuda_skinny_unquantized_gemm_fake,
 )
+_cuda_skinny_unquantized_gemm_op = eager_bypass_custom_op(
+    "cuda_skinny_unquantized_gemm", cuda_skinny_unquantized_gemm_impl
+)
 
 
 def maybe_use_skinny_gemm(layer: torch.nn.Module) -> None:
     """Mark `layer` for the skinny GEMM if its weight shape has a plan."""
-    from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm_plans import (
-        get_skinny_gemm_plan,
-    )
-
+    _, get_plan, _, _ = _skinny_gemm_helpers()
     weight = layer.weight
     if weight.ndim != 2:
         return
@@ -694,7 +707,7 @@ def maybe_use_skinny_gemm(layer: torch.nn.Module) -> None:
         not envs.VLLM_BATCH_INVARIANT
         and weight.dtype == torch.bfloat16
         and getattr(layer, "bias", None) is None
-        and get_skinny_gemm_plan(*weight.shape) is not None
+        and get_plan(*weight.shape) is not None
     ):
         layer.use_skinny_gemm = True
 
@@ -706,14 +719,16 @@ def cuda_unquantized_gemm(
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     # The op picks the config from the token count at runtime, so the choice
-    # stays out of the compiled graph.
+    # stays out of the compiled graph. Outside compilation, bypass the custom
+    # op dispatcher directly.
     if (
         bias is None
         and getattr(layer, "use_skinny_gemm", False)
         and x.is_cuda
         and x.dim() == 2
+        and x.dtype == torch.bfloat16
     ):
-        return torch.ops.vllm.cuda_skinny_unquantized_gemm(x, weight)
+        return _cuda_skinny_unquantized_gemm_op(x, weight)
     return torch.nn.functional.linear(x, weight, bias)
 
 

@@ -1290,6 +1290,216 @@ def test_skinny_gemm_plans_are_valid(
         assert config.static_k >= 2 * k_tile
 
 
+def test_sm86_eager_skips_skinny_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import set_current_vllm_config
+
+    config = create_test_vllm_config(model_config_kwargs={"enforce_eager": True})
+    monkeypatch.setattr(
+        skinny_plans.current_platform, "get_device_capability", lambda: (8, 6)
+    )
+    monkeypatch.setattr(
+        skinny_plans.shape_dynamic_skinny_gemm, "is_available", lambda: True
+    )
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+    layer = nn.Linear(1024, 2560, bias=False, dtype=torch.bfloat16, device="cpu")
+    with set_current_vllm_config(config):
+        maybe_use_skinny_gemm(layer)
+    assert not getattr(layer, "use_skinny_gemm", False)
+
+
+@pytest.mark.parametrize(
+    "mode,sizes,width,enabled",
+    [
+        ("NONE", [], 1, False),
+        ("PIECEWISE", [1, 4, 32], 1, False),
+        ("FULL_DECODE_ONLY", [1, 2, 4], 1, False),
+        ("FULL_DECODE_ONLY", [1, 4, 32], 1, True),
+        ("FULL_AND_PIECEWISE", [1, 32], 2, False),
+        ("FULL", [1, 32, 64], 2, True),
+    ],
+)
+def test_sm86_decode_coverage(monkeypatch, mode, sizes, width, enabled):
+    import vllm.config as config
+    from vllm.model_executor.layers import utils
+
+    cfg = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=32),
+        uniform_decode_query_len=width,
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=config.CUDAGraphMode[mode],
+            cudagraph_capture_sizes=sizes,
+        ),
+    )
+    monkeypatch.setattr(config, "get_current_vllm_config_or_none", lambda: cfg)
+    monkeypatch.setattr(
+        skinny_plans.current_platform, "get_device_capability", lambda: (8, 6)
+    )
+    monkeypatch.setattr(
+        skinny_plans.shape_dynamic_skinny_gemm, "is_available", lambda: True
+    )
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+    layer = nn.Linear(1024, 2560, bias=False, dtype=torch.bfloat16, device="cpu")
+    maybe_use_skinny_gemm(layer)
+    assert getattr(layer, "use_skinny_gemm", False) == enabled
+    if not enabled and torch.cuda.is_available():
+        layer.cuda()
+
+        def run(x):
+            return utils.cuda_unquantized_gemm(layer, x, layer.weight)
+
+        x = torch.randn(8, 1024, device="cuda", dtype=torch.bfloat16)
+        trace = torch._dynamo.explain(run)(x)
+        assert trace.graph_count == 1 and trace.graph_break_count == 0
+        assert not any(
+            "cuda_skinny_unquantized_gemm" in str(node.target)
+            for node in trace.graphs[0].graph.nodes
+        )
+
+
+def test_sm86_unplanned_rows_skip_capture_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unplanned rows short-circuit before touching CUDA stream capture state."""
+    monkeypatch.setattr(
+        skinny_plans.current_platform, "get_device_capability", lambda: (8, 6)
+    )
+    monkeypatch.setattr(
+        skinny_plans.shape_dynamic_skinny_gemm, "is_available", lambda: True
+    )
+    capture_calls = 0
+
+    def fake_capturing() -> bool:
+        nonlocal capture_calls
+        capture_calls += 1
+        return False
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", fake_capturing)
+    assert skinny_plans.get_skinny_gemm_config(2560, 1024, 64) is None
+    assert skinny_plans.get_skinny_gemm_config(2560, 1024, 16) is None
+    assert skinny_plans.get_skinny_gemm_config(1024, 3072, 8) is None
+    assert capture_calls == 0
+
+    # Planned row checks stream capture and falls back when not capturing.
+    assert skinny_plans.get_skinny_gemm_config(2560, 1024, 4) is None
+    assert capture_calls == 1
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert (
+        skinny_plans.get_skinny_gemm_config(2560, 1024, 4)
+        is skinny_plans.SM86_SKINNY_GEMM_PLANS[(2560, 1024)][4]
+    )
+
+    # Non-SM86 capabilities do not query stream capture and preserve existing lookup.
+    monkeypatch.setattr(
+        skinny_plans.current_platform, "get_device_capability", lambda: (12, 1)
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", fake_capturing)
+    capture_calls = 0
+    assert (
+        skinny_plans.get_skinny_gemm_config(4096, 1024, 1)
+        is skinny_plans.SM121_SKINNY_GEMM_PLANS[(4096, 1024)][1]
+    )
+    assert skinny_plans.get_skinny_gemm_config(4096, 1024, 32) is None
+    assert capture_calls == 0
+
+
+def test_layers_utils_no_circular_import() -> None:
+    """Importing layers.utils and kernels.linear in either order must succeed."""
+    import subprocess
+    import sys
+
+    for stmt in (
+        "import vllm.model_executor.layers.utils",
+        (
+            "import vllm.model_executor.kernels.linear; "
+            "import vllm.model_executor.layers.utils"
+        ),
+    ):
+        subprocess.run([sys.executable, "-c", stmt], check=True)
+
+
+def test_sm86_outer_dispatch_and_compile_fullgraph() -> None:
+    """Outer cuda_unquantized_gemm traces cleanly with fullgraph=True and dynamic M."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    from vllm.model_executor.layers import utils as layer_utils
+
+    layer = nn.Linear(1024, 2560, bias=False, dtype=torch.bfloat16, device="cuda")
+    layer.use_skinny_gemm = True
+    x_small = torch.randn(4, 1024, dtype=torch.bfloat16, device="cuda")
+    x_large = torch.randn(16, 1024, dtype=torch.bfloat16, device="cuda")
+
+    # Eager outer dispatch path matches F.linear on both planned and unplanned M.
+    for x in (x_small, x_large):
+        expected = torch.nn.functional.linear(x, layer.weight)
+        out = layer_utils.cuda_unquantized_gemm(layer, x, layer.weight)
+        torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+
+    # Compiled fullgraph traces with zero graph breaks across dynamic M.
+    def run(inp: torch.Tensor) -> torch.Tensor:
+        return layer_utils.cuda_unquantized_gemm(layer, inp, layer.weight)
+
+    explained = torch._dynamo.explain(run)(x_small)
+    assert explained.graph_break_count == 0
+    assert any(
+        "cuda_skinny_unquantized_gemm" in str(n.target)
+        for g in explained.graphs
+        for n in g.graph.nodes
+    )
+
+    compiled = torch.compile(run, fullgraph=True, dynamic=True)
+    for x in (x_small, x_large):
+        expected = torch.nn.functional.linear(x, layer.weight)
+        out_c = compiled(x)
+        torch.testing.assert_close(out_c, expected, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    "n,k",
+    [(2560, 1024), (6144, 1024), (1024, 2048), (1024, 3072)],
+)
+@pytest.mark.parametrize("m", [1, 2, 4, 6, 8, 9, 12, 16])
+def test_sm86_skinny_gemm_dispatch(n: int, k: int, m: int) -> None:
+    """SM86 uses CuTe only during capture for planned rows via outer dispatch."""
+    _require_capability_and_cute((8, 6))
+    from vllm.model_executor.layers.utils import cuda_unquantized_gemm
+
+    plan = skinny_plans.SM86_SKINNY_GEMM_PLANS[n, k]
+    in_plan = m in plan
+    gen = torch.Generator(device="cuda").manual_seed(42)
+    x = torch.randn(m, k, dtype=torch.bfloat16, device="cuda", generator=gen)
+    layer = nn.Linear(k, n, bias=False, dtype=torch.bfloat16, device="cuda")
+    with torch.no_grad():
+        layer.weight.copy_(
+            torch.randn(n, k, dtype=torch.bfloat16, device="cuda", generator=gen)
+        )
+    layer.use_skinny_gemm = True
+    expected = torch.nn.functional.linear(x, layer.weight)
+    assert skinny_plans.get_skinny_gemm_config(n, k, m) is None
+    torch.testing.assert_close(
+        cuda_unquantized_gemm(layer, x, layer.weight), expected, atol=0, rtol=0
+    )
+    if in_plan:
+        reference = skinny_plans.shape_dynamic_skinny_gemm(x, layer.weight, plan[m])
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        expected_cfg = plan[m] if in_plan else None
+        assert skinny_plans.get_skinny_gemm_config(n, k, m) is expected_cfg
+        actual = cuda_unquantized_gemm(layer, x, layer.weight)
+    graph.replay()
+    torch.testing.assert_close(
+        cuda_unquantized_gemm(layer, x, layer.weight), expected, atol=0, rtol=0
+    )
+    if not in_plan:
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    else:
+        torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+        error = torch.linalg.vector_norm(actual.float() - expected.float(), dim=1)
+        norm = torch.linalg.vector_norm(expected.float(), dim=1)
+        assert torch.all(error < 0.01 * norm)
+
+
 @pytest.mark.parametrize(
     "dtype,bias,k,ndim,batch_invariant,expected",
     [
