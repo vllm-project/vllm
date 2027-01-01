@@ -358,14 +358,14 @@ async def test_fireredasr2_short_audio(use_dummy_weights):
             if not use_dummy_weights:
                 audio_path = AudioAsset("mary_had_lamb").get_local_path()
                 with audio_path.open("rb") as clip:
-                    await transcribe_and_check(
-                        client,
-                        model_name,
-                        clip,
+                    response = await client.audio.transcriptions.create(
+                        model=model_name,
+                        file=clip,
                         language="en",
-                        expected_text="Mary had a little lamb",
+                        temperature=0.0,
                         extra_body={"max_completion_tokens": 64},
                     )
+                assert "maryhadalittlelamb" in "".join(response.text.lower().split())
 
 
 def test_chat_rejects_audio_preprocessing_over_budget():

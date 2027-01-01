@@ -51,13 +51,11 @@ from .interfaces import (
     SupportsEagle3,
     SupportsMultiModal,
     SupportsTranscription,
-    _require_is_multimodal,
 )
 from .qwen3 import Qwen3ForCausalLM
 from .utils import (
     AutoWeightsLoader,
     WeightsMapper,
-    _merge_multimodal_embeddings,
     init_vllm_registered_model,
     maybe_prefix,
 )
@@ -449,22 +447,6 @@ class FireRedASR2ForConditionalGeneration(
         )
 
         return enc_output
-
-    def embed_input_ids(
-        self,
-        input_ids: torch.Tensor,
-        multimodal_embeddings: MultiModalEmbeddings | None = None,
-        *,
-        is_multimodal: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        inputs_embeds = self.model.decoder.embed_input_ids(input_ids)
-
-        ret = _merge_multimodal_embeddings(
-            inputs_embeds=inputs_embeds,
-            multimodal_embeddings=multimodal_embeddings,
-            is_multimodal=_require_is_multimodal(is_multimodal),
-        )
-        return ret
 
     def _parse_and_validate_audio_input(
         self, **kwargs: object
