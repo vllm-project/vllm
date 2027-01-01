@@ -270,6 +270,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # finished per request. Propagated from scheduler to worker side via
         # the connector metadata.
         self._extra_async_saves: dict[str, int] = {}
+        # Child connector indices that delayed block freeing via
+        # register_finished_partial_tail() before request_finished*() runs.
+        self._partial_tail_async_saves: dict[str, set[int]] = {}
 
     @property
     def sub_connectors(self) -> list[KVConnectorBase_V1]:
@@ -1071,12 +1074,17 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             [KVConnectorBase_V1], tuple[bool, dict[str, Any] | None]
         ],
     ) -> tuple[bool, dict[str, Any] | None]:
-        async_saves = 0
+        partial_tail_async_saves = getattr(self, "_partial_tail_async_saves", None)
+        async_save_connectors: set[int] = (
+            partial_tail_async_saves.pop(request.request_id, set())
+            if partial_tail_async_saves is not None
+            else set()
+        )
         kv_txfer_params = None
-        for c in self._connectors:
+        for i, c in enumerate(self._connectors):
             async_save, txfer_params = per_connector_fn(c)
             if async_save:
-                async_saves += 1
+                async_save_connectors.add(i)
             if txfer_params is not None:
                 if kv_txfer_params is not None:
                     clashes = set(kv_txfer_params) & set(txfer_params)
@@ -1088,14 +1096,14 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                     kv_txfer_params.update(txfer_params)
                 else:
                     kv_txfer_params = txfer_params
-        if async_saves > 1:
-            self._extra_async_saves[request.request_id] = async_saves - 1
+        if len(async_save_connectors) > 1:
+            self._extra_async_saves[request.request_id] = len(async_save_connectors) - 1
 
         self._requests_to_connector.pop(request.request_id, None)
         self._load_plans.pop(request.request_id, None)
         self._async_load_connectors_to_send.pop(request.request_id, None)
 
-        return async_saves > 0, kv_txfer_params
+        return bool(async_save_connectors), kv_txfer_params
 
     def request_finished(
         self,
@@ -1113,11 +1121,21 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         block_ids: tuple[list[int], ...],
         partial_tail_offloads: list[tuple[int, int, int]],
     ) -> bool:
-        accepted = [
-            c.register_finished_partial_tail(request, block_ids, partial_tail_offloads)
-            for c in self._connectors
-        ]
-        return any(accepted)
+        accepted = {
+            i
+            for i, c in enumerate(self._connectors)
+            if c.register_finished_partial_tail(
+                request, block_ids, partial_tail_offloads
+            )
+        }
+        if accepted:
+            partial_tail_async_saves = self.__dict__.setdefault(
+                "_partial_tail_async_saves", {}
+            )
+            partial_tail_async_saves.setdefault(request.request_id, set()).update(
+                accepted
+            )
+        return bool(accepted)
 
     def request_finished_all_groups(
         self,
