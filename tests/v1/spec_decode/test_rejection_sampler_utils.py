@@ -10,6 +10,7 @@ import torch
 
 from vllm import SamplingParams
 from vllm.platforms import current_platform
+from vllm.utils import jit_monitor
 from vllm.v1.watermarking import GumbelWatermarker
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
 from vllm.v1.watermarking.spec_decode import (
@@ -29,6 +30,8 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
     rejection_sample,
 )
+
+from ...utils import create_new_process_for_each_test
 
 VOCAB_SIZE = 4096
 
@@ -1226,6 +1229,23 @@ def test_skip_masked_vocab_blocks_is_bitwise_identical(
     torch.testing.assert_close(num_sampled, ref_num_sampled, rtol=0, atol=0)
     valid = torch.arange(K + 1, device=device) < num_sampled.unsqueeze(1)
     torch.testing.assert_close(sampled[valid], ref_sampled[valid], rtol=0, atol=0)
+
+
+@create_new_process_for_each_test("spawn")
+def test_skip_masked_vocab_blocks_does_not_recompile():
+    """Warmup only verifies batches that may mask logits, so a batch that cannot
+    (e.g. temperature only) must reuse the kernels compiled for them. A new
+    process keeps other tests from compiling the missing kernel first.
+    """
+    target_logits_1d = torch.randn(VOCAB_SIZE, device=DEVICE)
+    inputs = _build_rejection_sample_inputs(
+        target_logits_1d, target_logits_1d, 1, temperature=1.0, num_trials=2
+    )
+    inputs["draft_logits"] = None
+
+    _rejection_sample(**inputs, num_speculative_steps=1, skip_masked_vocab_blocks=True)
+    jit_monitor.activate(mode="error")
+    _rejection_sample(**inputs, num_speculative_steps=1, skip_masked_vocab_blocks=False)
 
 
 def test_placeholder_draft_token_rejected():
