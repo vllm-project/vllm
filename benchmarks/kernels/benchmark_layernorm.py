@@ -33,14 +33,20 @@ def main(
     x *= scale
     residual = torch.randn_like(x) * scale if add_residual else None
 
-    def run_cuda_benchmark(num_iters: int, profile: bool = False) -> float:
+    def run_benchmark(
+        fn,
+        x_in: torch.Tensor,
+        res_in: torch.Tensor | None,
+        num_iters: int,
+        profile: bool = False,
+    ) -> float:
         torch.accelerator.synchronize()
         if profile:
             torch.cuda.cudart().cudaProfilerStart()
         start_time = time.perf_counter()
 
         for _ in range(num_iters):
-            layer(x, residual)
+            fn(x_in, res_in)
         torch.accelerator.synchronize()
 
         end_time = time.perf_counter()
@@ -48,17 +54,30 @@ def main(
             torch.cuda.cudart().cudaProfilerStop()
         return (end_time - start_time) / num_iters
 
-    # Warmup.
-    print("Warming up...")
-    run_benchmark = run_cuda_benchmark
-    run_benchmark(num_iters=num_warmup_iters, profile=False)
+    compile_native = torch.compile(layer.forward_native)
+    baselines = {
+        "custom op": lambda inp, res: layer(inp, res),
+        "native": lambda inp, res: layer.forward_native(inp, res),
+        "compiled native": lambda inp, res: compile_native(inp, res),
+    }
 
-    # Benchmark.
-    if do_profile:
-        latency = run_benchmark(num_iters=1, profile=True)
-    else:
-        latency = run_benchmark(num_iters=num_iters, profile=False)
-    print(f"Kernel running time: {latency * 1000000:.3f} us")
+    for name, fn in baselines.items():
+        x_warmup = x.clone()
+        res_warmup = residual.clone() if residual is not None else None
+        print(f"[{name}] Warming up...")
+        run_benchmark(
+            fn, x_warmup, res_warmup, num_iters=num_warmup_iters, profile=False
+        )
+
+        x_bench = x.clone()
+        res_bench = residual.clone() if residual is not None else None
+        if do_profile:
+            latency = run_benchmark(fn, x_bench, res_bench, num_iters=1, profile=True)
+        else:
+            latency = run_benchmark(
+                fn, x_bench, res_bench, num_iters=num_iters, profile=False
+            )
+        print(f"[{name}] Kernel running time: {latency * 1000000:.3f} us")
 
 
 if __name__ == "__main__":
