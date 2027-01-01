@@ -317,7 +317,13 @@ async def async_request_openai_completions(
                         if not chunk_bytes:
                             continue
 
-                        chunk = chunk_bytes.decode("utf-8").removeprefix("data: ")
+                        message = chunk_bytes.decode("utf-8")
+                        # NOTE: SSE comments (often used as pings) start with a
+                        # colon. These are not JSON data payload and should be
+                        # skipped.
+                        if message.startswith(":"):
+                            continue
+                        chunk = message.removeprefix("data: ")
                         if chunk != "[DONE]":
                             data = json.loads(chunk)
 
@@ -584,7 +590,13 @@ async def async_request_openai_audio(
                             if not chunk_bytes:
                                 continue
 
-                            chunk = chunk_bytes.decode("utf-8").removeprefix("data: ")
+                            message = chunk_bytes.decode("utf-8")
+                            # NOTE: SSE comments (often used as pings) start
+                            # with a colon. These are not JSON data payload
+                            # and should be skipped.
+                            if message.startswith(":"):
+                                continue
+                            chunk = message.removeprefix("data: ")
                             if chunk != "[DONE]":
                                 timestamp = time.perf_counter()
                                 data = json.loads(chunk)
