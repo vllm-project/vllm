@@ -115,6 +115,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] Spec Decode Eagle"
   key: spec-decode-eagle-nightly-b200
+  gpu_memory_gib: 24
   automatic_shard: true
   timeout_in_minutes: 25
   device: b200-k8s
