@@ -17,6 +17,7 @@ import torch
 
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.models.deepseek_v32.nvidia.glm53_decode.fp8 import DecodeWeights
 from vllm.platforms import current_platform
 
 from .cutedsl.host import (
@@ -35,7 +36,7 @@ def decode_conv_weight(weight):
     """The [3, width, D] (Q, K, V) decode layout of the [3 * D, 1, width] conv
     weight (from Kimi K3's `kda/prepared.py`)."""
     width = weight.shape[-1]
-    return weight.detach().view(3, -1, width).transpose(1, 2).contiguous()
+    return weight.detach().view(3, -1, width).transpose(1, 2)
 
 
 class KdaStage:
@@ -61,17 +62,18 @@ class KdaStage:
         # (policy kda_gate): its transposed weight, [1, rank, heads x 128].
         self.g_b = None
         self.gate_tokens = gate_tokens
+        weights = a.decode_weights = DecodeWeights()
         if gate_tokens and a.g_b_proj.weight.dtype == torch.bfloat16:
-            self.g_b = a.g_b_proj.weight.detach().t().contiguous().unsqueeze(0)
+            self.g_b = weights.contiguous(a.g_b_proj.weight.detach().t()).unsqueeze(0)
         self.dim = self.heads * HEAD_DIM
         self.fold_tokens: frozenset[int] = frozenset()
         if a.g_b_proj.weight.dtype == torch.bfloat16:
             self.fold_tokens = frozenset(fold_tokens)
         conv = a.conv1d.weight.detach()
-        norm = a.o_norm.weight.detach().float()
+        norm = weights.contiguous(a.o_norm.weight.detach(), torch.float32)
         dt = a.dt_bias
         self.weights = (
-            decode_conv_weight(conv),
+            weights.contiguous(decode_conv_weight(conv)),
             a.A_log.detach().view(-1),
             dt,
             norm,

@@ -178,6 +178,67 @@ def test_kda_gate_matches_linear(tokens):
     assert ours[0] <= theirs[0] and ours[1] <= theirs[1] * 1.02, (ours, theirs)
 
 
+@pytest.mark.parametrize("mode", ["direct", "layerwise"])
+def test_routed_projection_reloads_fp8(
+    mode, monkeypatch, default_vllm_config, dist_init
+):
+    """A routed MLA projection must still dequantize its FP8 checkpoint on reload."""
+    from tests.config_utils import create_test_model_config
+    from vllm.model_executor.layers.linear import ColumnParallelLinear
+    from vllm.model_executor.layers.quantization.dequant_linear import (
+        DequantLinearMethod,
+    )
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+    from vllm.model_executor.model_loader.reload import (
+        finish_reload,
+        record_metadata_for_reloading,
+        start_reload,
+    )
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+    from vllm.models.glm5next.nvidia.specialized_decode.linear import (
+        planned_step,
+        route,
+    )
+
+    monkeypatch.setenv("VLLM_RELOAD_MODE", mode)
+    config = create_test_model_config(dtype="bfloat16")
+    default_vllm_config.model_config = config
+    device = torch.device("cuda")
+    with device:
+        layer = ColumnParallelLinear(
+            Q_LORA,
+            4096,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            quant_config=Fp8Config(weight_block_size=[128, 128]),
+        )
+    assert DequantLinearMethod.wrap(layer)
+    record_metadata_for_reloading(layer)
+    weight = torch.ones_like(layer.weight)
+    scale = torch.ones_like(layer.weight_scale_inv)
+
+    def load():
+        layer.weight.weight_loader(layer.weight, weight)
+        layer.weight_scale_inv.weight_loader(layer.weight_scale_inv, scale)
+
+    load()
+    process_weights_after_loading(layer, config, device)
+    assert route(layer)
+    ptr = layer.weight.data_ptr()
+    start_reload(layer)
+    scale.fill_(3)
+    load()
+    finish_reload(layer, config, device)
+
+    assert layer.weight.dtype == torch.bfloat16
+    assert layer.weight.data_ptr() == ptr
+    x = layer.weight.new_ones(1, Q_LORA)
+    with planned_step():
+        out, _ = layer(x)
+    assert (out == 3 * Q_LORA).all()
+    assert torch.equal(out, layer(x)[0])
+
+
 @pytest.mark.skipif(
     not current_platform.is_device_capability_family(100), reason="Requires SM100"
 )
@@ -215,7 +276,7 @@ def test_split_k_projection_matches_linear(shape, tokens):
     weight = torch.randn(n, k, generator=g, device="cuda") * k**-0.5
     module = SimpleNamespace(weight=weight.bfloat16(), quant_method=Linear())
     assert route(module, [tokens])
-    assert tokens in module.quant_method.projection.split_k.kernels
+    assert tokens in module.quant_method.apply.projection.split_k.kernels
     x = torch.randn(tokens, k + 512, generator=g, device="cuda").bfloat16()[:, :k]
     with planned_step():
         out = module.quant_method.apply(module, x)

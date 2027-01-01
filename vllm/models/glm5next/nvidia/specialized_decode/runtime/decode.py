@@ -4,6 +4,7 @@
 routing decision per step, then every layer's stages in one loop."""
 
 from contextlib import contextmanager, nullcontext
+from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
@@ -14,6 +15,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.moe_output import MoEOutput
 from vllm.model_executor.layers.mhc import hc_contract, hc_expand
+from vllm.models.deepseek_v32.nvidia.glm53_decode.fp8 import DecodeWeights
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
 
 from ..linear import planned_step
@@ -79,6 +81,17 @@ def is_decode(md, q: int, b: int) -> bool:
     rows, tokens = md.spec_state_indices_tensor, md.num_spec_decode_tokens
     full = rows is not None and rows.shape[0] * q == b
     return full and not md.num_decodes and tokens == md.num_spec_decodes * q
+
+
+def _mlp_weights(mlp, stage):
+    # register for 4 weights
+    gate, down = mlp.gate_up_proj, mlp.down_proj
+    return DecodeWeights(
+        (gate.weight, stage.w13),
+        (gate.weight_scale_inv, stage.s13),
+        (down.weight, stage.w2),
+        (down.weight_scale_inv, stage.s2),
+    )
 
 
 def _fp32_scales(scale: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -161,11 +174,12 @@ class LayerStages:
             if not layer._mlp_is_moe:
                 continue
             routed = layer.mlp.experts.routed_experts
+            weights = layer.mlp.decode_weights = DecodeWeights()
             args = (
                 routed.w13_weight,
-                routed.w13_weight_scale_inv,
+                weights.contiguous(routed.w13_weight_scale_inv),
                 routed.w2_weight,
-                routed.w2_weight_scale_inv,
+                weights.contiguous(routed.w2_weight_scale_inv),
                 self.text_config.num_experts_per_tok,
                 self.text_config.swiglu_limit,
                 layer.mlp.routed_scaling_factor,
@@ -199,7 +213,13 @@ class LayerStages:
                 self.text_config.swiglu_limit,
                 is_deep_gemm_e8m0_used(),
             )
-            self.shared[layer.layer_idx].prepare(
+            expert = self.shared[layer.layer_idx]
+            se.decode_weights = _mlp_weights(se, expert)
+            if grouped is not None:
+                params = (expert.w13, expert.s13, expert.w2, expert.s2)
+                pack = partial(shared_weights, *params)
+                se.decode_weights.repack = pack, grouped.shared
+            expert.prepare(
                 [m for m in per_route_tokens if self.policy("shared_expert", m)]
             )
             device = routed.w13_weight.device
@@ -243,6 +263,7 @@ class LayerStages:
             if supported:
                 mlp.prepare(supported)
                 dense[layer.layer_idx] = mlp
+                layer.mlp.decode_weights = _mlp_weights(layer.mlp, mlp)
         logger.info("Specialized decode runs %d dense MLPs as GEMVs", len(dense))
         return dense
 
@@ -407,7 +428,7 @@ class SpecializedDecode(LayerStages):
 
             for layer in self.layers:
                 if layer.layer_kind == "mla":
-                    IndexerStage(layer.self_attn.indexer)
+                    IndexerStage(layer.self_attn)
         if self.policy.enabled("dsa_attn"):
             from ..dsa_attention import DsaAttentionStage
 
@@ -439,8 +460,9 @@ class SpecializedDecode(LayerStages):
             self.ar_mhc = self._build_ar_mhc()
         if self.ar_mhc is not None:
             # hc_fn is BF16 in the checkpoint, so the BF16 copy is exact.
+            weights = backbone.decode_weights = DecodeWeights()
             self.hc_fn = {
-                id(fn): fn.detach().bfloat16()
+                id(fn): weights.contiguous(fn.detach(), torch.bfloat16)
                 for layer in self.layers
                 for fn in (layer.hc_attn_fn, layer.hc_ffn_fn)
             }

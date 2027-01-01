@@ -41,7 +41,7 @@ class _RoutedApply:
     def __init__(self, inner, projection, tokens):
         self.inner, self.projection, self.tokens = inner, projection, tokens
 
-    def apply(self, layer, x, bias=None):
+    def __call__(self, layer, x, bias=None):
         if (
             _active[0]
             and bias is None
@@ -51,10 +51,7 @@ class _RoutedApply:
             and x.stride(0) % 8 == 0
         ):
             return self.projection(x)
-        return self.inner.apply(layer, x, bias)
-
-    def __getattr__(self, name):
-        return getattr(self.inner, name)
+        return self.inner(layer, x, bias)
 
 
 def route(module, split_k_tokens=()) -> bool:
@@ -65,7 +62,8 @@ def route(module, split_k_tokens=()) -> bool:
         return False
     if getattr(module, "_use_min_latency_gemm", False):
         return False
-    if isinstance(module.quant_method, _RoutedApply):
+    method = module.quant_method
+    if isinstance(method.apply, _RoutedApply):
         return True
     try:
         projection = Projection(weight, split_k_tokens)
@@ -76,5 +74,5 @@ def route(module, split_k_tokens=()) -> bool:
         tokens |= {m for m in split_k_tokens if projection.supports(m)}
     if not tokens:  # no tactic splits this K
         return False
-    module.quant_method = _RoutedApply(module.quant_method, projection, tokens)
+    method.apply = _RoutedApply(method.apply, projection, tokens)
     return True
