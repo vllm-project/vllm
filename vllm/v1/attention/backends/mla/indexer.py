@@ -293,8 +293,6 @@ class Glm5NextIndexerBackend(DeepseekV32IndexerBackend):
 class KpoolTailBackend(DeepseekV32IndexerBackend):
     """Storage-only backend for the GLM-5.3-Flash kpool tail cache."""
 
-    uses_global_pcp_batch = True
-
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         return (KVCacheLayout.BLHNC,)

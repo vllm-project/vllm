@@ -282,6 +282,8 @@ class AttentionGroup:
         default_factory=lambda: []
     )
 
+    pcp_size: int = 1
+
     def create_metadata_builders(
         self,
         vllm_config,

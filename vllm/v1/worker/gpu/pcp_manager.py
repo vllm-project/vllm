@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -25,89 +25,35 @@ from vllm.v1.worker.gpu.input_batch import (
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.dp_utils import DPSyncState
-    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
-    from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
     from vllm.v1.worker.utils import AttentionGroup
 
 logger = init_logger(__name__)
 
 
-class PCPAttentionGroups:
-    """Split backends by token order while preserving KV cache group indices."""
-
-    def __init__(self, groups: list[list["AttentionGroup"]]) -> None:
-        self.source = groups
-        self.local_groups: list[list[AttentionGroup]] = [[] for _ in groups]
-        self.global_groups: list[list[AttentionGroup]] = [[] for _ in groups]
-        for i, backends in enumerate(groups):
-            for group in backends:
-                if group.backend.uses_global_pcp_batch:
-                    self.global_groups[i].append(group)
-                else:
-                    self.local_groups[i].append(group)
-
-    def for_batch(self, groups: list[list["AttentionGroup"]]) -> "PCPAttentionGroups":
-        # Profiling can temporarily filter out Mamba layers.
-        return self if groups is self.source else PCPAttentionGroups(groups)
-
-
 @dataclass(frozen=True, slots=True)
-class PCPGlobalBatch:
-    """Original requests and their cache views for this step."""
+class PCPRequestMetadata:
+    """Rows before partitioning, for layers that process whole requests."""
 
-    batch: InputBatch
+    idx_mapping: torch.Tensor
+    query_start_loc: torch.Tensor
+    query_start_loc_cpu: torch.Tensor
+    seq_lens: torch.Tensor
+    seq_lens_cpu_upper_bound: torch.Tensor
+    positions: torch.Tensor
+    num_scheduled_tokens: np.ndarray
+    is_prefilling_np: np.ndarray
+    prefill_runs_as_decode_np: np.ndarray | None
+    max_query_len: int
     layout: PCPTokenLayout
-    attn_groups: PCPAttentionGroups
     block_tables: tuple[torch.Tensor, ...]
     slot_mappings: torch.Tensor
 
-    def prepare_attn(
-        self,
-        state: "DefaultModelState",
-        local_batch: InputBatch,
-        cudagraph_mode: CUDAGraphMode,
-        block_tables: tuple[torch.Tensor, ...],
-        slot_mappings: torch.Tensor,
-        attn_groups: list[list["AttentionGroup"]],
-        kv_cache_config: "KVCacheConfig",
-        for_capture: bool,
-        ubatch_idx: int,
-        model_specific_attn_metadata: "ModelSpecificAttnMetadata | None" = None,
-    ) -> dict[str, Any]:
-        from vllm.v1.worker.gpu.model_states.default import DefaultModelState
-
-        groups = self.attn_groups.for_batch(attn_groups)
-        # Only the original requests may update recurrent state.
-        local = DefaultModelState.prepare_attn_for_batch(
-            state,
-            local_batch,
-            cudagraph_mode,
-            block_tables,
-            slot_mappings,
-            groups.local_groups,
-            kv_cache_config,
-            for_capture=for_capture,
-            ubatch_idx=ubatch_idx,
-            pcp_layout=self.layout,
-        )
-        metadata = state.prepare_attn_for_batch(
-            self.batch,
-            cudagraph_mode,
-            self.block_tables,
-            self.slot_mappings,
-            groups.global_groups,
-            kv_cache_config,
-            for_capture=for_capture,
-            ubatch_idx=ubatch_idx,
-            model_specific_attn_metadata=model_specific_attn_metadata,
-            pcp_layout=self.layout,
-        )
-        metadata.update(local)
-        return metadata
+    @property
+    def num_reqs(self) -> int:
+        return len(self.num_scheduled_tokens)
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,7 +75,7 @@ class PCPBatchMetadata:
     dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
     # Maximum number of request segments over all PCP ranks, at least one.
     max_num_segments: int | None = None
-    global_view: PCPGlobalBatch | None = None
+    requests: PCPRequestMetadata | None = None
 
 
 class PCPManager:
@@ -184,23 +130,22 @@ class PCPManager:
         )
         self._max_num_local_reqs = max_num_local_reqs
         self._max_num_tokens = max_num_tokens
-        self._global_view_indices: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._token_indices: tuple[torch.Tensor, torch.Tensor] | None = None
         self.set_block_tables(block_tables)
 
     def set_attn_groups(self, groups: list[list["AttentionGroup"]]) -> None:
-        self._attn_groups = PCPAttentionGroups(groups)
-        if not any(self._attn_groups.global_groups):
-            self._global_view_indices = None
+        if not any(g.pcp_size == 1 for cache in groups for g in cache):
+            self._token_indices = None
             return
         # Reserve stable restore and gather indices for PIECEWISE graph replay.
-        if self._global_view_indices is None:
+        if self._token_indices is None:
             assert self._max_num_tokens is not None
             restore = torch.empty(
                 self._max_num_tokens * self.pcp_world_size,
                 dtype=torch.long,
                 device=self.device,
             )
-            self._global_view_indices = restore, torch.empty_like(restore)
+            self._token_indices = restore, torch.empty_like(restore)
 
     def set_block_tables(self, block_tables: BlockTables | None) -> None:
         self._block_tables = block_tables
@@ -403,7 +348,7 @@ class PCPManager:
         )[::-1]
         gathered_kv_write_mask[hidden_restore_idx] = True
 
-        restore, gather = self._global_view_indices or (None, None)
+        restore, gather = self._token_indices or (None, None)
         self._hidden_restore_idx = async_tensor_h2d(
             hidden_restore_idx,
             device=self.device,
@@ -460,14 +405,14 @@ class PCPManager:
         start = self.pcp_rank * local_tokens
         return gathered[start : start + local_tokens]
 
-    def _global_view(
+    def _request_metadata(
         self, batch: InputBatch, local_tokens: int, *, dummy: bool = False
-    ) -> PCPGlobalBatch | None:
-        if self._global_view_indices is None:
+    ) -> PCPRequestMetadata | None:
+        if self._token_indices is None:
             return None
         assert self._global_batch_slot_mappings is not None
         assert self._block_tables is not None
-        restore_buffer, gather_buffer = self._global_view_indices
+        restore_buffer, gather_buffer = self._token_indices
         restore = restore_buffer[: local_tokens * self.pcp_world_size]
         if dummy:
             local = self._local_indices(gather_buffer, local_tokens)
@@ -478,9 +423,17 @@ class PCPManager:
             local = self._local_gather_idx
             restore[batch.num_tokens :].zero_()
         n = batch.num_reqs
-        return PCPGlobalBatch(
-            batch=batch,
-            attn_groups=self._attn_groups,
+        return PCPRequestMetadata(
+            idx_mapping=batch.idx_mapping,
+            query_start_loc=batch.query_start_loc[: n + 1],
+            query_start_loc_cpu=torch.from_numpy(batch.query_start_loc_np[: n + 1]),
+            seq_lens=batch.seq_lens[:n],
+            seq_lens_cpu_upper_bound=batch.seq_lens_cpu_upper_bound[:n],
+            positions=batch.positions,
+            num_scheduled_tokens=batch.num_scheduled_tokens,
+            is_prefilling_np=batch.is_prefilling_np,
+            prefill_runs_as_decode_np=batch.prefill_runs_as_decode_np,
+            max_query_len=batch.max_query_len or int(batch.num_scheduled_tokens.max()),
             layout=PCPTokenLayout(
                 restore_indices=restore,
                 local_indices=local,
@@ -690,7 +643,7 @@ class PCPManager:
             seq_lens_cpu_upper_bound=torch.from_numpy(seq_lens_cpu_upper_bound_np),
             dcp_local_seq_lens=None,
             pcp=PCPBatchMetadata(
-                global_view=self._global_view(global_batch, num_local_tokens_padded),
+                requests=self._request_metadata(global_batch, num_local_tokens_padded),
                 global_num_tokens=global_batch.num_tokens,
                 global_query_lens_np=num_scheduled_tokens[
                     local_to_global_batch_req_idx_np
@@ -765,12 +718,11 @@ class PCPManager:
         )
         # Unsharded dummy runs bypass partition_batch. Use the staged views
         # so subsequent profiling context updates reach both layouts.
-        view = self._global_view(input_batch, num_tokens, dummy=True)
-        if view is not None:
-            input_batch = replace(input_batch)
+        requests = self._request_metadata(input_batch, num_tokens, dummy=True)
+        if requests is not None:
             self._global_batch = input_batch
             self._local_batch = None
-        input_batch.pcp = PCPBatchMetadata(global_view=view)
+        input_batch.pcp = PCPBatchMetadata(requests=requests)
         return input_batch, dp_sync_state
 
     def moe_is_padding(self, is_padding: torch.Tensor) -> torch.Tensor:
@@ -784,7 +736,7 @@ class PCPManager:
 
     def get_dummy_block_tables(self, num_reqs: int) -> tuple[torch.Tensor, ...]:
         assert self._local_block_tables is not None
-        if self._global_view_indices is not None:
+        if self._token_indices is not None:
             assert self._block_tables is not None
             self._block_tables.get_dummy_block_tables(self._block_tables.max_num_reqs)
         return tuple(
@@ -803,9 +755,8 @@ class PCPManager:
             out=self._local_block_tables,
             out_ptrs=self._local_block_table_ptrs,
         )
-        if input_batch.pcp is not None and (view := input_batch.pcp.global_view):
-            batch = view.batch
-            self._block_tables.gather_block_tables(batch.idx_mapping, batch.num_reqs)
+        if input_batch.pcp is not None and (rows := input_batch.pcp.requests):
+            self._block_tables.gather_block_tables(rows.idx_mapping, rows.num_reqs)
         slot_mappings = self.prepare_slot_mappings()
         return block_tables, slot_mappings
 
@@ -825,7 +776,7 @@ class PCPManager:
 
     def get_dummy_slot_mappings(self, num_tokens: int) -> torch.Tensor:
         assert self._gathered_kv_slot_mappings is not None
-        if self._global_view_indices is not None:
+        if self._token_indices is not None:
             assert self._global_batch_slot_mappings is not None
             self._global_batch_slot_mappings.fill_(PAD_SLOT_ID)
         self._gathered_kv_slot_mappings.fill_(PAD_SLOT_ID)

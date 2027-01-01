@@ -65,9 +65,6 @@ class AttentionBackend(ABC):
         "bfloat16",
     ]
 
-    # Build metadata from the original requests instead of rank-local segments.
-    uses_global_pcp_batch: ClassVar[bool] = False
-
     # Does attention's forward() include kv cache update?
     forward_includes_kv_cache_update: bool = True
 

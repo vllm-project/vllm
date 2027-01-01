@@ -30,7 +30,11 @@ from vllm.model_executor.models.config import (
     Glm5NextModelConfig,
     HybridAttentionMambaModelConfig,
 )
-from vllm.models.glm5next.common.kda import Glm5NextLinearAttentionBackend
+from vllm.models.glm5next.common.attention import Glm5NextTailCache
+from vllm.models.glm5next.common.kda import (
+    Glm5NextLinearAttention,
+    Glm5NextLinearAttentionBackend,
+)
 from vllm.models.glm5next.common.model import Glm5NextForCausalLM
 from vllm.models.glm5next.nvidia import sparse_indexer
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
@@ -196,6 +200,7 @@ KDA = (
         shapes=((3, 96), (2, 16, 16)),
         dtypes=(torch.float32, torch.float32),
     ),
+    Glm5NextLinearAttention.parallel_group,
 )
 INDEX = (
     "index",
@@ -207,11 +212,13 @@ INDEX = (
         dtype=torch.uint8,
         tokens_per_state=4,
     ),
+    ParallelGroup.INDEXER,
 )
 TAIL = (
     "tail",
     KpoolTailBackend,
     AttentionSpec(block_size=8, num_kv_heads=2, head_size=1, dtype=torch.bfloat16),
+    Glm5NextTailCache.parallel_group,
 )
 
 
@@ -235,12 +242,15 @@ def _init_builders(state, groups):
 def _prepare(state, local, groups, tables=(), slots=None, mode=CUDAGraphMode.NONE):
     kv = _init_builders(state, groups)
     if slots is None:
-        slots = torch.empty(0)
+        tables = tuple(
+            torch.zeros((local.num_reqs, 1), dtype=torch.int32) for _ in groups
+        )
+        slots = torch.full((len(groups), local.num_tokens), -1)
     return state.prepare_attn(local, mode, tables, slots, groups, kv)
 
 
 def _partition(state, batch, layers, rank=0, mode=CUDAGraphMode.NONE):
-    specs = list(dict.fromkeys(spec for _, _, spec in layers))
+    specs = list(dict.fromkeys(spec for _, _, spec, _ in layers))
     block_sizes = [spec.block_size for spec in specs]
     desc = BatchExecutionDescriptor(mode, batch.num_tokens_after_padding, None)
     device = torch.device("cpu")
@@ -257,13 +267,18 @@ def _partition(state, batch, layers, rank=0, mode=CUDAGraphMode.NONE):
         max_num_tokens=capacity,
     )
     groups = [[] for _ in specs]
-    for name, backend, spec in layers:
+    for name, backend, spec, parallel_group in layers:
         i = specs.index(spec)
-        groups[i].append(AttentionGroup(backend, [name], spec, i))
+        sizes = config.parallel_config.for_group(parallel_group)
+        groups[i].append(
+            AttentionGroup(
+                backend, [name], spec, i, pcp_size=sizes.prefill_context_parallel_size
+            )
+        )
     manager.set_block_tables(tables)
     manager.set_attn_groups(groups)
     local = manager.partition_batch(batch, desc)
-    return local, local.pcp.global_view, groups, manager
+    return local, local.pcp.requests, groups, manager
 
 
 @pytest.fixture
@@ -314,7 +329,7 @@ def test_pcp_routes_backends_sharing_one_cache_group(state):
     batch = InputBatch.make_dummy(
         2, 2, InputBuffers(2, 2, torch.device("cpu")), max_query_len=1
     )
-    gdn = ("gdn", GDNAttentionBackend, KDA[2])
+    gdn = ("gdn", GDNAttentionBackend, KDA[2], None)
     local, view, groups, _ = _partition(state, batch, [KDA, gdn], rank=1)
     view.block_tables[0][:, 0] = torch.tensor([4, 5])
     metadata = _prepare(

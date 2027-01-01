@@ -747,6 +747,7 @@ def test_replayssm_precopy_moves_packed_state_and_trackers(
         num_reqs=1,
         idx_mapping=torch.tensor([1], dtype=torch.int32, device=device),
         query_start_loc=query_start,
+        pcp=None,
     )
     model_state.preprocess_state(batch, (batch_table,), kv_config, computed_gpu)
     moved = previous_column >= 0 and previous_column != destination_column

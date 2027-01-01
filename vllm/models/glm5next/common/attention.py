@@ -11,6 +11,7 @@ from transformers import Glm5NextTextConfig
 
 from vllm.config import (
     CacheConfig,
+    ParallelGroup,
     VllmConfig,
 )
 from vllm.distributed import (
@@ -148,6 +149,9 @@ class Glm5NextTailCache(DeepseekV32IndexerCache):
     bf16 gate score (`head_dim`) as the "V" half -- not the fp8-compressed
     entry, which lives in `Glm5NextIndexerCache`.
     """
+
+    # The ring follows whole requests even when query scoring is partitioned.
+    parallel_group = ParallelGroup.MAMBA
 
     def __init__(
         self,

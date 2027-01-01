@@ -786,6 +786,33 @@ def test_backend_overrides_fast_prefill_builder(monkeypatch, runner_attn_utils):
     ]
 
 
+def test_attention_groups_split_on_pcp_size(monkeypatch):
+    config = VllmConfig()
+    config.parallel_config = ParallelConfig(
+        prefill_context_parallel_size=2,
+        distributed_executor_backend="mp",
+        prefill_context_parallel_group_sizes={ParallelGroup.MAMBA: 1},
+    )
+    names = ["local", "mamba0", "mamba1"]
+    layers = {
+        name: SimpleNamespace(
+            get_attn_backend=lambda: _FastPrefillOverrideBackend,
+            kv_sharing_target_layer_name=None,
+            parallel_group=None if name == "local" else ParallelGroup.MAMBA,
+        )
+        for name in names
+    }
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    kv = KVCacheConfig(1, [], [new_kv_cache_group(names, new_kv_cache_spec())])
+
+    (groups,), *_ = attn_utils.init_attn_backend(kv, config, torch.device("cpu"))
+
+    assert [(g.layer_names, g.pcp_size) for g in groups] == [
+        (["local"], 2),
+        (["mamba0", "mamba1"], 1),
+    ]
+
+
 def test_fast_prefill_skips_lora_batches():
     """LoRA batches fall back, and subsequent base batches still use fast prefill."""
     manager = MagicMock(device="cpu")
@@ -1697,7 +1724,7 @@ def test_drafter_uses_the_kernel_block_size_the_cache_was_allocated_with(
     )
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
-        parallel_config=SimpleNamespace(use_ubatching=False),
+        parallel_config=ParallelConfig(),
     )
     spec = new_kv_cache_spec(block_size=512)
     kv_cache_config = KVCacheConfig(

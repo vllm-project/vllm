@@ -52,7 +52,7 @@ def _make_config(cudagraph_mode: CUDAGraphMode):
 
 
 def _make_capture_manager(
-    block_table: torch.Tensor, *, pcp_rank=0, needs_global_view=False
+    block_table: torch.Tensor, *, pcp_rank=0, needs_whole_requests=False
 ):
     block_tables = SimpleNamespace(
         input_block_tables=(block_table,),
@@ -69,8 +69,9 @@ def _make_capture_manager(
         max_num_tokens=8,
     )
     manager.set_block_tables(block_tables)
-    backend = SimpleNamespace(uses_global_pcp_batch=needs_global_view)
-    manager.set_attn_groups([[SimpleNamespace(backend=backend)]])
+    manager.set_attn_groups(
+        [[SimpleNamespace(pcp_size=1 if needs_whole_requests else 2)]]
+    )
     return manager, block_tables
 
 
@@ -336,18 +337,19 @@ def test_hybrid_pcp_restores_causal_rows_across_capture_and_replay(dist_init, pc
     manager, _ = _make_capture_manager(
         torch.ones((4, 2), dtype=torch.int32),
         pcp_rank=pcp_rank,
-        needs_global_view=True,
+        needs_whole_requests=True,
     )
     buffers = InputBuffers(4, 8, torch.device("cpu"))
     dummy = InputBatch.make_dummy(4, 4, buffers, max_query_len=1)
     captured, _ = manager.prepare_inputs_for_capture_or_profile(dummy)
     assert manager.global_batch is captured
-    ctx = captured.pcp.global_view.layout
+    ctx = captured.pcp.requests.layout
 
     batch = InputBatch.make_dummy(1, 7, buffers, is_prefill=True, is_padding=False)
     batch.input_ids.copy_(torch.arange(7))
     local = manager.partition_batch(batch, _profile_desc(batch))
-    assert local.pcp.global_view.attn_groups is captured.pcp.global_view.attn_groups
+    assert local.pcp.requests.num_reqs == 1
+    assert captured.pcp.requests.num_reqs == 4
     rank_rows = torch.tensor([[0, 1, 6, 0], [2, 3, 4, 5]])
     assert local.input_ids.tolist() == rank_rows[pcp_rank].tolist()
     # The captured views share the sampling and partition indices on replay.
@@ -362,8 +364,8 @@ def test_hybrid_pcp_restores_causal_rows_across_capture_and_replay(dist_init, pc
     dummy = InputBatch.make_dummy(2, 2, buffers, max_query_len=1)
     staged, _ = manager.prepare_inputs_for_capture_or_profile(dummy)
     assert manager.global_batch is staged
-    assert staged.pcp.global_view.block_tables[0].shape[0] == 2
-    assert staged.pcp.global_view.slot_mappings.shape == (1, 2)
+    assert staged.pcp.requests.block_tables[0].shape[0] == 2
+    assert staged.pcp.requests.slot_mappings.shape == (1, 2)
     manager.prepare_draft_prefill(staged, staged.input_ids)
     assert manager.draft_prefill_batch is None
 
@@ -595,15 +597,15 @@ def test_profile_partition_keeps_global_extent_for_sampling(monkeypatch):
     assert restored.shape[0] == dummy.num_tokens
 
 
-def test_block_table_rebind_preserves_global_view():
+def test_block_table_rebind_preserves_whole_requests():
     manager, _ = _make_capture_manager(
-        torch.zeros((4, 2), dtype=torch.int32), needs_global_view=True
+        torch.zeros((4, 2), dtype=torch.int32), needs_whole_requests=True
     )
     tables = BlockTables([2], 4, 8, [2], torch.device("cpu"))
     manager.set_block_tables(tables)
     batch = InputBatch.make_dummy(2, 2, manager.input_buffers, max_query_len=1)
     local, _ = manager.prepare_inputs_for_capture_or_profile(batch)
-    view = local.pcp.global_view
+    view = local.pcp.requests
     assert view is not None
     assert view.block_tables[0].data_ptr() == tables.input_block_tables[0].data_ptr()
 

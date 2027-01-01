@@ -1823,9 +1823,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if valid_state_slots:
             num_reqs = input_batch.num_reqs
             state_tables = block_tables
-            if input_batch.pcp is not None and (view := input_batch.pcp.global_view):
-                state_tables = view.block_tables
-                num_reqs = view.batch.num_reqs
+            if input_batch.pcp is not None and (rows := input_batch.pcp.requests):
+                state_tables, num_reqs = rows.block_tables, rows.num_reqs
 
             state_slots = torch.arange(
                 1, num_reqs + 1, dtype=torch.int32, device=self.device

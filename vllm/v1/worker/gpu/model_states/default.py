@@ -12,7 +12,6 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 )
 from vllm.model_executor.layers.attention import Attention
 from vllm.v1.attention.backends.utils import compute_mm_prefix_ranges
-from vllm.v1.attention.ops.pcp import PCPTokenLayout
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
@@ -254,44 +253,6 @@ class DefaultModelState(ModelState):
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
-        if input_batch.pcp is not None and (view := input_batch.pcp.global_view):
-            return view.prepare_attn(
-                self,
-                input_batch,
-                cudagraph_mode,
-                block_tables,
-                slot_mappings,
-                attn_groups,
-                kv_cache_config,
-                for_capture,
-                ubatch_idx,
-                model_specific_attn_metadata,
-            )
-        return self.prepare_attn_for_batch(
-            input_batch,
-            cudagraph_mode,
-            block_tables,
-            slot_mappings,
-            attn_groups,
-            kv_cache_config,
-            for_capture,
-            ubatch_idx,
-            model_specific_attn_metadata,
-        )
-
-    def prepare_attn_for_batch(
-        self,
-        input_batch: InputBatch,
-        cudagraph_mode: CUDAGraphMode,
-        block_tables: tuple[torch.Tensor, ...],
-        slot_mappings: torch.Tensor,
-        attn_groups: list[list[AttentionGroup]],
-        kv_cache_config: KVCacheConfig,
-        for_capture: bool = False,
-        ubatch_idx: int = 0,
-        model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
-        pcp_layout: PCPTokenLayout | None = None,
-    ) -> dict[str, Any]:
         if cudagraph_mode == CUDAGraphMode.FULL:
             # Use padded sizes - padding is handled by model_runner.prepare_attn.
             num_reqs = input_batch.num_reqs_after_padding
@@ -346,7 +307,7 @@ class DefaultModelState(ModelState):
             rswa_prefix_lens=input_batch.prompt_lens,
             req_idx=input_batch.idx_mapping_np,
             pcp_partitioned=input_batch.pcp is not None,
-            pcp=pcp_layout,
+            pcp_requests=input_batch.pcp.requests if input_batch.pcp else None,
             ubatch_idx=ubatch_idx,
             fast_prefill=input_batch.fast_prefill,
             model_specific_attn_metadata=model_specific_attn_metadata,
