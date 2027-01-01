@@ -4,8 +4,12 @@
 import shutil
 from pathlib import Path
 
+from examples.disaggregated.kv_load_failure_recovery_offline import (
+    load_recovery_example_connector,
+)
 from vllm import SamplingParams
 from vllm.config import KVTransferConfig
+from vllm.v1.request import Request
 
 MODEL = "Qwen/Qwen3-0.6B"
 EXAMPLE_DIR = (
@@ -18,6 +22,44 @@ PROMPTS = [
     "Hey " * 500 + "Your name is",
     "Hey " * 500 + "The capital of China is",
 ]
+
+
+class FailingConnector(load_recovery_example_connector.LoadRecoveryExampleConnector):
+    def _found_match_for_request(self, request: Request) -> bool:
+        return request.num_prompt_tokens > self._block_size
+
+
+def test_embed_after_kv_load_failure(vllm_runner, tmp_path):
+    config = KVTransferConfig(
+        kv_connector="FailingConnector",
+        kv_connector_module_path=__name__,
+        kv_role="kv_consumer",
+        kv_load_failure_policy="fail",
+        kv_connector_extra_config={
+            "shared_storage_path": str(tmp_path),
+            "async_load": True,
+        },
+    )
+    with vllm_runner(
+        MODEL,
+        runner="pooling",
+        convert="embed",
+        enforce_eager=True,
+        max_model_len=128,
+        block_size=16,
+        enable_prefix_caching=False,
+        kv_transfer_config=config,
+    ) as runner:
+        llm = runner.llm
+        (failed,) = llm.embed([{"prompt_token_ids": [21, 43] * 32 + [21]}])
+        assert failed.error is not None
+        assert "Failed to load KV cache" in failed.error.message
+        assert not llm.llm_engine.has_unfinished_requests()
+
+        (result,) = llm.embed([{"prompt_token_ids": [21, 43, 21]}])
+        assert result.error is None
+        assert result.outputs.embedding
+        assert not llm.llm_engine.has_unfinished_requests()
 
 
 def _kv_transfer_config(store: Path, inject_failures: bool) -> KVTransferConfig:
