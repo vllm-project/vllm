@@ -40,13 +40,13 @@ class CpuCommunicator(DeviceCommunicatorBase):
             )
             and hasattr(torch.ops._C, "init_shm_manager")
             and (unique_name.startswith("tp") or unique_name.startswith("pp"))
-            and self._all_group_ranks_share_shm_group_name()
+            and self._all_group_ranks_share_shm()
         ):
             self.dist_module = _CPUSHMDistributed(self)
         elif unique_name.startswith("tp") or unique_name.startswith("pp"):
             logger.info(
                 "CPU SHM communicator disabled for group %s: ranks do not share "
-                "the same SHM group name, falling back to torch.distributed.",
+                "a reachable SHM group, falling back to torch.distributed.",
                 unique_name,
             )
 
@@ -68,10 +68,10 @@ class CpuCommunicator(DeviceCommunicatorBase):
             self.all2all_manager = AgRsAll2AllManager(self.cpu_group)
             logger.info("Using allgather_reducescatter all2all manager.")
 
-    def _all_group_ranks_share_shm_group_name(self) -> bool:
-        """CPUSHM requires all ranks in this group to agree on one SHM group name.
-        This is a lightweight consistency check for VLLM_DIST_IDENT/name inputs.
-        """
+    def _all_group_ranks_share_shm(self) -> bool:
+        """Check both the group name and actual shared-memory reachability."""
+        from vllm.distributed.parallel_state import in_the_same_node_as
+
         local_name = _CPUSHMDistributed.make_group_name(self)
         names: list[str] = [""] * self.world_size
         torch.distributed.all_gather_object(
@@ -79,7 +79,7 @@ class CpuCommunicator(DeviceCommunicatorBase):
             local_name,
             group=self.device_group,
         )
-        return len(set(names)) == 1
+        return len(set(names)) == 1 and all(in_the_same_node_as(self.cpu_group))
 
     def all_reduce(self, input_):
         self.dist_module.all_reduce(input_, group=self.device_group)
