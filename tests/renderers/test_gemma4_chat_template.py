@@ -19,7 +19,9 @@ TEMPLATE_PATH = (
 def gemma4_template():
     """Load and compile the Gemma4 chat template."""
     template_str = TEMPLATE_PATH.read_text()
-    env = jinja2.sandbox.ImmutableSandboxedEnvironment()
+    env = jinja2.sandbox.ImmutableSandboxedEnvironment(
+        extensions=["jinja2.ext.loopcontrols"]
+    )
     return env.from_string(template_str)
 
 
@@ -317,6 +319,37 @@ class TestGemma4ChatTemplate:
         ]
         result = _render(gemma4_template, messages, add_generation_prompt=True)
         assert result.count("<|turn>model\n") == 1
+
+    def test_long_tool_chain_scans_linearly(self, gemma4_template):
+        """Forward scans for tool responses and the next non-tool role must
+        stop once found; scanning to the end makes rendering quadratic in the
+        number of messages and long agentic chats hit the render timeout."""
+        iterations = 0
+
+        def counting_range(*args):
+            nonlocal iterations
+            for i in range(*args):
+                iterations += 1
+                yield i
+
+        template = gemma4_template.environment.from_string(
+            TEMPLATE_PATH.read_text(), globals={"range": counting_range}
+        )
+        messages = [{"role": "user", "content": "Start"}]
+        for i in range(500):
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": f"c{i}", "function": {"name": "f", "arguments": {}}}
+                    ],
+                }
+            )
+            messages.append({"role": "tool", "tool_call_id": f"c{i}", "content": "r"})
+        result = _render(template, messages, add_generation_prompt=True)
+        assert result.count("<|tool_response>") == 500
+        assert iterations < 10 * len(messages)
 
     def test_format_argument_types(self, gemma4_template):
         """Strings wrapped in <|"|>, booleans as true/false, numbers bare."""
