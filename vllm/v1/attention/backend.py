@@ -73,6 +73,11 @@ class AttentionBackend(ABC):
     # Does it verify tree drafts along `CommonAttentionMetadata.spec_tree_parents`?
     supports_spec_tree_verify: bool = False
 
+    @classmethod
+    def requires_compact_kernel_pages(cls) -> bool:
+        """Whether kernels address KV pages with a fixed page stride."""
+        return False
+
     @staticmethod
     def get_supported_kernel_block_sizes(
         kv_cache_spec: "KVCacheSpec | None" = None,

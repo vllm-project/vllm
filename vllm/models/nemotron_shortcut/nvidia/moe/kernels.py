@@ -46,6 +46,35 @@ def mxfp8_quantize_block(x):
 
 
 @triton.jit
+def _clamped_relu2_kernel(
+    x, weights, output, N: tl.constexpr, CLAMP: tl.constexpr, B: tl.constexpr
+):
+    # int64: rows * N can pass 2**31 for large batches.
+    row, tile = tl.program_id(0).to(tl.int64), tl.program_id(1)
+    cols = tile * B + tl.arange(0, B)
+    value = tl.load(x + row * N + cols, cols < N, other=0).to(tl.float32)
+    value = _activate(value, CLAMP, x.dtype.element_ty)
+    if weights is not None:
+        value *= tl.load(weights + row)
+    tl.store(output + row * N + cols, value, cols < N)
+
+
+def clamped_relu2(
+    x: torch.Tensor,
+    clamp: float | None,
+    output: torch.Tensor,
+    weights: torch.Tensor | None = None,
+) -> None:
+    """Apply clamped ReLU², optionally scaling each token-expert row."""
+    rows, n = x.shape
+    if rows == 0:
+        return
+    _clamped_relu2_kernel[(rows, triton.cdiv(n, 1024))](
+        x, weights, output, n, clamp, 1024, enable_fp_fusion=False
+    )
+
+
+@triton.jit
 def _expert_mm(
     x,
     weight,

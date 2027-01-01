@@ -146,12 +146,41 @@ __device__ __forceinline__ u32x2 fp32_vec16_to_e2m1(float2 (&array)[8]) {
   return out;
 }
 
+// E2M1 code of x, rounded to nearest even and saturated (NaN to +6): a
+// software cvt.rn.satfinite.e2m1x2.f32 for targets without it (before SM100).
+__device__ __forceinline__ uint32_t fp32_to_e2m1(float x) {
+  if (isnan(x)) return 0x7u;
+  const float a = fabsf(x);
+  const uint32_t mag = (a > 0.25f) + (a >= 0.75f) + (a > 1.25f) + (a >= 1.75f) +
+                       (a > 2.5f) + (a >= 3.5f) + (a > 5.0f);
+  return mag | ((__float_as_uint(x) >> 28) & 0x8u);
+}
+
+template <int N>
+__device__ __forceinline__ uint64_t fp32_vec_to_e2m1_sw(float2 (&v)[N]) {
+  uint64_t out = 0;
+#pragma unroll
+  for (int i = 0; i < N; i++) {
+    out |= uint64_t(fp32_to_e2m1(v[i].x) | fp32_to_e2m1(v[i].y) << 4) << 8 * i;
+  }
+  return out;
+}
+
 __device__ __forceinline__ uint32_t pack_fp4(float2 (&v)[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+  return fp32_vec_to_e2m1_sw(v);
+#else
   return fp32_vec8_to_e2m1(v);
+#endif
 }
 
 __device__ __forceinline__ u32x2 pack_fp4(float2 (&v)[8]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+  const uint64_t p = fp32_vec_to_e2m1_sw(v);
+  return {uint32_t(p), uint32_t(p >> 32)};
+#else
   return fp32_vec16_to_e2m1(v);
+#endif
 }
 
 // Fast reciprocal.

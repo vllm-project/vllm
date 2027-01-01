@@ -34,6 +34,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.models.nemotron_shortcut.nvidia.mixed_fast import inplace_gatherv
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -77,6 +78,12 @@ DecodeCore = Literal["token", "fa4"]
 PrefillCore = DecodeCore | Literal["union"]
 
 
+def reads_positions(kv_cache_dtype: str) -> bool:
+    return kv_cache_dtype == "nvfp4" or (
+        kv_cache_dtype.startswith("fp8") and current_platform.is_device_capability(90)
+    )
+
+
 @config(frozen=True, kw_only=True)
 class SdsaConfig:
     """Each phase's core attention, and which of its requests take the fused
@@ -109,9 +116,11 @@ class SdsaConfig:
     def decode(
         self, *, heads: int, drafts: int, kv_cache_dtype: str = "auto"
     ) -> DecodeCore:
-        if kv_cache_dtype == "nvfp4":
+        if reads_positions(kv_cache_dtype):
             if self.decode_core not in ("auto", "token"):
-                raise ValueError("NVFP4 SDSA requires the token decode core")
+                raise ValueError(
+                    f"{kv_cache_dtype.upper()} SDSA requires the token decode core"
+                )
             return "token"
         if self.decode_core != "auto":
             return self.decode_core
@@ -136,9 +145,11 @@ class SdsaConfig:
         >>> config.prefill(heads=32, context=UNION_KEY_LIMIT + 1, rows=UNION_KEY_LIMIT)
         'token'
         """
-        if kv_cache_dtype == "nvfp4":
+        if reads_positions(kv_cache_dtype):
             if self.prefill_core not in ("auto", "token"):
-                raise ValueError("NVFP4 SDSA requires the token prefill core")
+                raise ValueError(
+                    f"{kv_cache_dtype.upper()} SDSA requires the token prefill core"
+                )
             return "token"
         if self.prefill_core != "auto":
             return self.prefill_core
