@@ -73,19 +73,29 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
-from vllm.models.deepseek_v4.attention import DeepseekV4Attention
+from vllm.models.deepseek_v4.attention import (
+    CompressedAttention,
+    DeepseekV4Attention,
+)
 from vllm.models.deepseek_v4.common.eplb_util import collect_moe_layers
 from vllm.models.deepseek_v4.common.spec_decode import needs_mtp_hidden_buffer
+from vllm.models.deepseek_v4.nvidia.compressed_attention import (
+    select_compressed_attn_cls,
+)
 from vllm.models.deepseek_v4.nvidia.flashinfer_sparse import (
     DeepseekV4FlashInferMLAAttention,
     DeepseekV4FlashInferSM120Attention,
+    FlashInferCompressedAttention,
+    FlashInferSM120CompressedAttention,
 )
-from vllm.models.deepseek_v4.nvidia.flashmla import DeepseekV4FlashMLAAttention
+from vllm.models.deepseek_v4.nvidia.flashmla import (
+    DeepseekV4FlashMLAAttention,
+    FlashMLACompressedAttention,
+)
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.deep_gemm import bf16_mega_gate
 from vllm.utils.math_utils import cdiv
-from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 
@@ -541,38 +551,16 @@ class DeepseekV4MoE(nn.Module):
         return final_hidden_states.view(org_shape)
 
 
+_DSV4_ATTN_CLS: dict[type[CompressedAttention], type[DeepseekV4Attention]] = {
+    FlashInferCompressedAttention: DeepseekV4FlashInferMLAAttention,
+    FlashInferSM120CompressedAttention: DeepseekV4FlashInferSM120Attention,
+    FlashMLACompressedAttention: DeepseekV4FlashMLAAttention,
+}
+
+
 def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
-    """Pick the CUDA sparse-MLA attention class for the configured backend.
-
-    The generic CUDA backend selector does not instantiate DSv4 layers directly,
-    so map generic sparse-MLA choices to the DSv4-specialized attention class.
-    Without an explicit backend, SM12 defaults to FlashInfer while the other
-    CUDA arches keep the FlashMLA path.
-    """
-    backend = vllm_config.attention_config.backend
-    device_capability = current_platform.get_device_capability()
-    if backend in (
-        AttentionBackendEnum.FLASHINFER_MLA_SPARSE,
-        AttentionBackendEnum.FLASHINFER_MLA_SPARSE_SM120,
-    ):
-        raise ValueError(
-            f"{backend.name} is not a DeepSeek V4 attention backend. "
-            "Use FLASHINFER_MLA_SPARSE_DSV4 for DeepSeek V4 FlashInfer "
-            "sparse MLA."
-        )
-    if backend == AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV4:
-        if device_capability is not None and device_capability.major == 12:
-            return DeepseekV4FlashInferSM120Attention
-        return DeepseekV4FlashInferMLAAttention
-    if backend in (
-        AttentionBackendEnum.FLASHMLA_SPARSE,
-        AttentionBackendEnum.FLASHMLA_SPARSE_DSV4,
-    ):
-        return DeepseekV4FlashMLAAttention
-
-    if device_capability is not None and device_capability.major == 12:
-        return DeepseekV4FlashInferSM120Attention
-    return DeepseekV4FlashMLAAttention
+    """The DeepSeek V4 layer of the selected `CompressedAttention` backend."""
+    return _DSV4_ATTN_CLS[select_compressed_attn_cls(vllm_config)]
 
 
 def _use_sequence_parallel(vllm_config: VllmConfig) -> bool:
