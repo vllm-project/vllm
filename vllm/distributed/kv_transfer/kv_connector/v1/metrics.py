@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, TypeAlias, TypeVar
 
 from prometheus_client import Counter, Gauge, Histogram
@@ -52,11 +54,28 @@ class KVConnectorStats:
 
 class KVConnectorLogging:
     def __init__(self, kv_transfer_config: KVTransferConfig | None):
+        self.connector_cls = None
+        self._connector_label: Any = None
+        self._build_stats: (
+            Callable[[dict[str, Any]], KVConnectorStats | None] | None
+        ) = None
         # Instantiate the connector's stats class.
         if kv_transfer_config and kv_transfer_config.kv_connector:
-            self.connector_cls = KVConnectorFactory.get_connector_class(
-                kv_transfer_config
-            )
+            if kv_transfer_config.uses_api_v2:
+                from vllm.distributed.kv_transfer.kv_connector.v2 import (
+                    factory as v2_factory,
+                )
+
+                self._connector_label = kv_transfer_config.kv_connector
+                self._build_stats = partial(
+                    v2_factory.build_kv_connector_stats, kv_transfer_config
+                )
+            else:
+                self.connector_cls = KVConnectorFactory.get_connector_class(
+                    kv_transfer_config
+                )
+                self._connector_label = self.connector_cls
+                self._build_stats = self.connector_cls.build_kv_connector_stats
         self.reset()
 
     def reset(self):
@@ -64,21 +83,19 @@ class KVConnectorLogging:
 
     def observe(self, transfer_stats_data: dict[str, Any]):
         # Should not be called when a KVConnector is not configured.
-        assert self.connector_cls is not None
+        assert self._build_stats is not None
         # Called periodically when connector syncs with the scheduler.
         # Note that this is not the same as the logging interval.
         # We expect transfer_stats_data to be aggregated across all workers and
         # consist of observations from a single connector or a MultiConnector.
-        transfer_stats = self.connector_cls.build_kv_connector_stats(
-            transfer_stats_data
-        )
+        transfer_stats = self._build_stats(transfer_stats_data)
         if transfer_stats is None:
             logger.warning_once(
                 "The connector %s is collecting stats but "
                 "does not implement the "
                 "`build_kv_connector_stats` method. "
                 "Stats will not be logged.",
-                self.connector_cls,
+                self._connector_label,
             )
             return
 
@@ -158,18 +175,32 @@ class KVConnectorProm:
         self.prom_metrics: KVConnectorPromMetrics | None = None
         kv_transfer_config = vllm_config.kv_transfer_config
         if kv_transfer_config and kv_transfer_config.kv_connector:
-            connector_cls = KVConnectorFactory.get_connector_class(kv_transfer_config)
             metric_types = {
                 Gauge: self._gauge_cls,
                 Counter: self._counter_cls,
                 Histogram: self._histogram_cls,
             }
-            self.prom_metrics = connector_cls.build_prom_metrics(
-                vllm_config,
-                metric_types,
-                labelnames,
-                per_engine_labelvalues,
-            )
+            if kv_transfer_config.uses_api_v2:
+                from vllm.distributed.kv_transfer.kv_connector.v2 import (
+                    factory as v2_factory,
+                )
+
+                self.prom_metrics = v2_factory.build_prom_metrics(
+                    vllm_config,
+                    metric_types,
+                    labelnames,
+                    per_engine_labelvalues,
+                )
+            else:
+                connector_cls = KVConnectorFactory.get_connector_class(
+                    kv_transfer_config
+                )
+                self.prom_metrics = connector_cls.build_prom_metrics(
+                    vllm_config,
+                    metric_types,
+                    labelnames,
+                    per_engine_labelvalues,
+                )
 
     def observe(self, transfer_stats_data: dict[str, Any], engine_idx: int = 0):
         if self.prom_metrics is None:

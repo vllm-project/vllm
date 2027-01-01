@@ -124,6 +124,11 @@ class KVTransferConfig:
     consumer once loaded. Must be set on both sides; applies to requests with
     do_remote_decode (producer) or do_remote_prefill (consumer) set."""
 
+    kv_connector_api_version: Literal[1, 2] = 1
+    """KV connector API: 1 runs the connector's worker half on the model thread
+    with each step's metadata; 2 runs it on its own thread, with transfer jobs
+    and results on a channel independent of model steps (experimental)."""
+
     def compile_factors(self) -> CompileFactors:
         """This config does not affect the compiled graph.
 
@@ -152,9 +157,19 @@ class KVTransferConfig:
                 f"is set, supported roles are {get_args(KVRole)}"
             )
 
+        if self.uses_api_v2 and self.kv_connector_module_path is not None:
+            raise ValueError(
+                "kv_connector_module_path is not supported with "
+                "kv_connector_api_version=2"
+            )
+
     @property
     def is_kv_transfer_instance(self) -> bool:
         return self.kv_connector is not None and self.kv_role in get_args(KVRole)
+
+    @property
+    def uses_api_v2(self) -> bool:
+        return self.is_kv_transfer_instance and self.kv_connector_api_version == 2
 
     @property
     def is_kv_producer(self) -> bool:
@@ -206,10 +221,15 @@ class KVTransferConfig:
 
     def kv_cache_access(self) -> KVCacheAccess:
         """How the configured connectors reach the device KV cache, directly or
-        in MultiConnector. Imports the connector class to ask it, through
-        `KVConnectorBase_V1.kv_cache_access`."""
+        in MultiConnector. Routes to the V2 registry when `uses_api_v2`."""
         if self.kv_connector is None:
             return KVCacheAccess.IN_PROCESS
+        if self.uses_api_v2:
+            from vllm.distributed.kv_transfer.kv_connector.v2 import (
+                factory as v2_factory,
+            )
+
+            return v2_factory.get_capabilities(self).kv_cache_access
         from vllm.distributed.kv_transfer.kv_connector.factory import (
             KVConnectorFactory,
         )

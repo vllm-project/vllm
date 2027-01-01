@@ -35,6 +35,7 @@ from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
+    from vllm.v1.kv_offload.base import OffloadingSpec
 
 
 _CONNECTOR_EXTRA_CONFIG_KEYS = frozenset(
@@ -138,6 +139,24 @@ def use_per_group_offload_layout(
             for spec in kv_cache_config.kv_cache_groups[
                 group_id
             ].kv_cache_specs.values()
+        )
+    )
+
+
+def is_direct_store_writer(spec: "OffloadingSpec") -> bool:
+    """Whether this worker copies store jobs in a direct replicated layout."""
+    parallel = spec.config.parallel
+    return (
+        not spec.replicated_layout
+        or (
+            not spec.config.replicated_layout
+            and any(g.replicated_layout for g in spec.config.groups)
+        )
+        or spec.config.canonical_layout
+        or parallel.rank == 0
+        or (
+            spec.config.replicated_layout
+            and parallel.rank % parallel.local_world_size == 0
         )
     )
 
