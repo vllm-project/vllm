@@ -21,6 +21,9 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
+from vllm.model_executor.layers.mamba.gdn.flashkda import (
+    flashkda_prefill as _flashkda_prefill,
+)
 from vllm.model_executor.layers.mamba.kda_checkpoint import (
     FLASHINFER_KDA_PREFILL_KERNEL,
     FlashKDAPrefillCheckpointExporter,
@@ -394,52 +397,6 @@ def is_flashinfer_recurrent_kda_prefill_supported(
         and recurrent_state_dtype == torch.bfloat16
         and lower_bound is not None
     )
-
-
-def _flashkda_prefill(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    g: torch.Tensor,
-    beta: torch.Tensor,
-    A_log: torch.Tensor,
-    dt_bias: torch.Tensor,
-    lower_bound: float,
-    initial_state: torch.Tensor,
-    cu_seqlens: torch.Tensor,
-    out: torch.Tensor,
-    final_state: torch.Tensor,
-    workspace: torch.Tensor,
-    checkpoint_state: torch.Tensor | None = None,
-    checkpoint_offsets: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    import vllm._flashkda_C  # noqa: F401
-
-    # FlashKDA hardcodes dense Q/K/V/G strides. Beta may be row-strided because
-    # FlashKDA materializes its transposed [H, T] layout internally.
-    # TODO: Teach FlashKDA to consume beta in [T, H] layout directly instead
-    # of transposing it to contiguous [H, T] storage internally.
-    torch.ops._flashkda_C.fwd(
-        q.contiguous(),
-        k.contiguous(),
-        v.contiguous(),
-        g.contiguous(),
-        beta,
-        q.shape[-1] ** -0.5,
-        out,
-        workspace,
-        A_log.contiguous(),
-        dt_bias.view(-1, q.shape[-1]).contiguous(),
-        lower_bound,
-        cu_seqlens=cu_seqlens.contiguous(),
-        initial_state=initial_state.contiguous(),
-        final_state=final_state,
-        checkpoint_state=checkpoint_state,
-        checkpoint_offsets=(
-            checkpoint_offsets.contiguous() if checkpoint_offsets is not None else None
-        ),
-    )
-    return out, final_state
 
 
 def _flashinfer_kda_prefill(

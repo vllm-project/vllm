@@ -846,6 +846,8 @@ steps:
   source_file_dependencies:
   - csrc/gdn/
   - csrc/mamba/
+  - csrc/flashkda_registration.cpp
+  - cmake/external_projects/flashkda.cmake
   - tests/kernels/mamba
   - tests/model_executor/test_qwen_triton_warmup.py
   - tests/models/bailing_v3/
