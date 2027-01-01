@@ -11,6 +11,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
 )
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     aux_stream,
     current_stream,
@@ -152,7 +153,14 @@ class SharedExperts(torch.nn.Module):
         idx = self._output_idx
         assert self._output[idx] is None
         self._input_ready_event[idx].record(current_stream())
-        with self._stream:
+        # torch.cuda.stream goes through torch.cuda.set_stream, which keeps
+        # vllm's current_stream() in step; a bare `with stream:` does not, and
+        # a set_stream inside the block would then leave it on the aux stream.
+        with (
+            torch.cuda.stream(self._stream)
+            if current_platform.is_cuda_alike()
+            else self._stream
+        ):
             self._input_ready_event[idx].wait(self._stream)
             self._output[idx] = self._layer(shared_experts_input)
             self._output_ready_event[idx].record(self._stream)
