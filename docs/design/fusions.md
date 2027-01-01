@@ -29,6 +29,7 @@ or just on the low or high end.
 | [SiLU+Mul + Quant](#silumul--quantization-fuse_act_quant)                      | `fuse_act_quant`             | SiLU+Mul activation → FP8/FP4 quant            | O1 (conditional)               | 1-4%               | No        | Always       |
 | [RMSNorm + Padding](#rmsnorm--padding-fuse_act_padding)                        | `fuse_act_padding`           | Residual add + RMSNorm → padding               | O1 (ROCm/AITER only)           | TBD                | No        | Always       |
 | [MLA Dual RMSNorm](#mla-dual-rmsnorm-fuse_mla_dual_rms_norm)                   | `fuse_mla_dual_rms_norm`     | Paired Q + KV RMSNorm (+ FP8 quant) → 1 kernel | O1 (ROCm/AITER only)           | 1-2%               | No        | Always       |
+| [GEMM + SiLU+Mul (QuACK)](#gemm--silumul-quack-fuse_gemm_swiglu_quack)         | `fuse_gemm_swiglu_quack`     | gate_up GEMM → SiLU+Mul                        | Off by default                 | 2-4%               | No        | High         |
 
 ## Support Matrix
 
@@ -47,6 +48,7 @@ The table below lists the quantization schemes supported by each fusion on each 
 | `fuse_act_quant`             | FP8 static, NVFP4                        | FP8 static, FP8 per-group (128/64)       | FP8 static, FP8 per-group (128/64)       | —             | FP8 per-group                            |
 | `fuse_act_padding`           | —                                        | —                                        | —                                        | —             | FP16/BF16                                |
 | `fuse_mla_dual_rms_norm`     | —                                        | —                                        | —                                        | —             | BF16                                     |
+| `fuse_gemm_swiglu_quack`     | FP16/BF16 (unquantized), NVFP4           | —                                        | —                                        | —             | —                                        |
 
 \* `fuse_attn_quant` support depends on the attention backend in use; not all backends support
 fused quantization output. See the [`fuse_attn_quant` section](#attention--quantization-fuse_attn_quant)
@@ -343,3 +345,35 @@ q_fp8, q_scale, kv_normed = fused_mla_dual_rms_norm_per_token_quant(
   works.
 - [Attention Backends](attention_backends.md) — attention-specific kernel
   selection.
+
+### GEMM + SiLU+Mul, QuACK (`fuse_gemm_swiglu_quack`)
+
+!!! info
+    SM100/SM103 only, with `quack-kernels` installed. Off by default.
+
+**What it fuses.** Replaces an unquantized MLP's gate_up GEMM followed by `silu_and_mul` with one
+[QuACK](https://github.com/Dao-AILab/quack) gated GEMM, which applies SiLU-and-mul in the GEMM epilogue,
+so the `(num_tokens, 2 * intermediate_size)` tensor is never written to memory.
+
+It applies only to batches of at least `quack_swiglu_min_tokens` tokens (default 16): the pass adds a compile-range
+boundary there, and smaller batches compile exactly as without it. It is skipped for other quantized models and under
+`VLLM_BATCH_INVARIANT=1`.
+
+**NVFP4 models.** For an NVFP4 model the same flag replaces the gate_up GEMM followed by `silu_and_mul_nvfp4_quant`
+with one QuACK gated GEMM that writes the packed FP4 values and block scales directly. It runs for batches of at least
+`quack_swiglu_nvfp4_min_tokens` tokens (default 128); smaller batches run the original two ops with bit-identical
+results. With quack-kernels 0.6.5 the fused kernel rounds to BF16 where the unfused ops do, so its output is
+byte-identical to them; QuACK's concat path (quack#260) applies SiLU to the FP32 accumulator instead, which changes
+about 1 % of FP4 codes at the same error. The dispatch is inside the op, so no compile range is added. With
+quack-kernels 0.6.5 the gate_up weight is also kept in an interleaved copy (about the size of gate_up); a later QuACK
+release removes it. Only SiLU MLPs whose down_proj is NVFP4 get this memory; other MLPs (for example GELU models such
+as Gemma 3) are left as they are.
+
+```bash
+vllm serve Qwen/Qwen3-32B -cc.pass_config.fuse_gemm_swiglu_quack=True
+```
+
+**Code locations.**
+
+- Pass: [`vllm/compilation/passes/fusion/quack_swiglu_fusion.py`](https://github.com/vllm-project/vllm/blob/main/vllm/compilation/passes/fusion/quack_swiglu_fusion.py)
+- Op and config table: [`vllm/model_executor/layers/quack_swiglu.py`](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/quack_swiglu.py)
