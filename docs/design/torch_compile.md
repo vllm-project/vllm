@@ -30,9 +30,11 @@ A unique aspect of vLLM's `torch.compile` integration, is that we guarantee all 
 
 Triton kernels are cached in `~/.cache/vllm/triton_cache`, which processes and
 model configurations share. An explicit `TRITON_CACHE_DIR` is preserved; copy
-that directory instead if you set it. The directory can start empty: the first
-compilation populates it and later matching specializations reuse it. Cold-cache
-tests should set `TRITON_CACHE_DIR` to a fresh directory.
+that directory instead if you set it. Keep the copy at the same absolute path:
+Triton stores absolute paths in its cache and compiles again when they do not
+exist. The directory can start empty: the first compilation populates it and
+later matching specializations reuse it. Cold-cache tests should set
+`TRITON_CACHE_DIR` to a fresh directory.
 
 By default, the cache saves compiled artifacts as binary files. If you would like to interact with the generated code for debugging purposes, set the field `compile_cache_save_format=unpacked` in the compilation config, or omit this and set the env variable `VLLM_COMPILE_CACHE_SAVE_FORMAT=unpacked`.
 
