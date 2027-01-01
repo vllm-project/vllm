@@ -37,9 +37,11 @@ You can compute pairwise similarity scores to build a similarity matrix using th
 
 | Architecture | Models | Example HF Models | [LoRA](../../features/lora.md) | [PP](../../serving/parallelism_scaling.md) |
 | ------------ | ------ | ----------------- | ------------------------------ | ------------------------------------------ |
+| `BertForMaskedLM` | BERT-based (masked LM checkpoint) | `google-bert/bert-base-uncased`, etc. | | |
 | `BertModel` | BERT-based | `BAAI/bge-base-en-v1.5`, `Snowflake/snowflake-arctic-embed-xs`, etc. | ✅︎ | |
 | `BertSpladeSparseEmbeddingModel` | SPLADE | `naver/splade-v3` | | |
 | `BgeM3EmbeddingModel` | BGE-M3 | `BAAI/bge-m3` | | |
+| `DeepseekV3BidirectionalModel`<sup>C</sup> | DeepSeek-V3-based with bidirectional attention | `ai-sage/Giga-Embeddings-instruct-10B-A1.8B-0826`, etc. | ✅︎ | ✅︎ |
 | `Gemma2Model`<sup>C</sup> | Gemma 2-based | `BAAI/bge-multilingual-gemma2`, etc. | ✅︎ | ✅︎ |
 | `Gemma3TextModel`<sup>C</sup> | Gemma 3-based | `google/embeddinggemma-300m`, etc. | ✅︎ | |
 | `GteNewModel` | mGTE-TRM remote code (see note) | `Alibaba-NLP/new-impl`-based models | ✅︎ | |
@@ -119,6 +121,7 @@ Some models are supported only via the [Transformers modeling backend](../suppor
 | Architecture | Models | Inputs | Example HF Models | [LoRA](../../features/lora.md) | [PP](../../serving/parallelism_scaling.md) |
 | ------------ | ------ | ------ | ----------------- | ------------------------------ | ------------------------------------------ |
 | `CLIPModel` | CLIP | T / I | `openai/clip-vit-base-patch32`, `openai/clip-vit-large-patch14`, etc. | | |
+| `EmbeddingGemma2Model` | EmbeddingGemma 2 | T + I | `google/embeddinggemma-2`, etc. | | |
 | `KananaVDecideModel` | [Kanana-2-v-decide](../structured_decisions_models.md#kanana-2-v-decide) | T + I | `kakaocorp/kanana-2-v-decide-3b-2611` | | |
 | `LlamaNemotronVLModel` | Llama Nemotron Embedding + SigLIP | T + I | `nvidia/llama-nemotron-embed-vl-1b-v2` | | |
 | `LlavaNextForConditionalGeneration`<sup>C</sup> | LLaVA-NeXT-based | T / I | `royokong/e5-v` | | ✅︎ |

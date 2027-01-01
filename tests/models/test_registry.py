@@ -5,8 +5,10 @@ import os
 import subprocess
 import sys
 import warnings
+from pathlib import Path
 
 import pytest
+import regex as re
 import torch.cuda
 
 from vllm.model_executor.models import (
@@ -19,9 +21,14 @@ from vllm.model_executor.models.adapters import (
     as_seq_cls_model,
 )
 from vllm.model_executor.models.registry import (
+    _EMBEDDING_MODELS,
+    _LATE_INTERACTION_MODELS,
     _MULTIMODAL_MODELS,
+    _REWARD_MODELS,
+    _SEQUENCE_CLASSIFICATION_MODELS,
     _SPECULATIVE_DECODING_MODELS,
     _TEXT_GENERATION_MODELS,
+    _TOKEN_CLASSIFICATION_MODELS,
     ModelRegistry,
     _LazyRegisteredModel,
     _ModelRegistry,
@@ -427,3 +434,103 @@ def test_hf_registry_coverage():
         "Please add the following architectures to "
         f"`tests/models/registry.py`: {untested_archs}"
     )
+
+
+_DOCS_MODELS_DIR = Path(__file__).parents[2] / "docs" / "models"
+
+_DOCUMENTED_REGISTRY = {
+    **_TEXT_GENERATION_MODELS,
+    **_EMBEDDING_MODELS,
+    **_LATE_INTERACTION_MODELS,
+    **_REWARD_MODELS,
+    **_TOKEN_CLASSIFICATION_MODELS,
+    **_SEQUENCE_CLASSIFICATION_MODELS,
+    **_MULTIMODAL_MODELS,
+}
+
+# The docs use the architecture in the checkpoint's config.json, and need an
+# example checkpoint. These registry keys have no row of their own.
+_REGISTRY_ONLY_ARCHS = {
+    # Language model of a multimodal checkpoint that has its own row
+    "Glm5NextForCausalLM",
+    "HYV4FlashForCausalLM",
+    "InklingForCausalLM",
+    "Llama4ForCausalLM",
+    "Ministral3ForCausalLM",
+    "Mistral5ForCausalLM",
+    "MistralLarge4ForCausalLM",
+    "Step3TextForCausalLM",
+    "Step5ForCausalLM",
+    "UnlimitedOCR2TextForCausalLM",
+    # Another name for a documented architecture
+    "ExaoneMoEForCausalLM",
+    "MiniCPMO5_5",
+    "ModernVBertModel",
+    "Moondream3ForCausalLM",
+    "NemotronH_Super_Omni_Reasoning_V3",
+    "Qwen2_5OmniThinkerForConditionalGeneration",
+    "Qwen3OmniMoeThinkerForConditionalGeneration",
+    # No public example checkpoint
+    "FunAudioChatForConditionalGeneration",
+    "Nemotron4ForConditionalGeneration",
+    "NemotronHPuzzleForCausalLM",
+    "Qwen4ExpForCausalLM",
+    "Qwen4ExpForConditionalGeneration",
+    # Draft model
+    "Mistral5MTP",
+    # Not an embedding model; see docs/design/io_processor_plugins.md
+    "Terratorch",
+}
+
+# Checkpoint architectures that vLLM maps to another registry key.
+_DOCS_ONLY_ARCHS = {
+    "Qwen2_5OmniModel",
+    "Qwen3OmniMoeForConditionalGeneration",
+}
+
+
+def _docs_archs() -> tuple[set[str], set[str]]:
+    """Architectures listed in the model tables, and the subset converted from
+    another model (`<sup>C</sup>`). Plugin tables are left out."""
+    archs: set[str] = set()
+    converted: set[str] = set()
+    for page in _DOCS_MODELS_DIR.rglob("*.md"):
+        in_table = False
+        for line in page.read_text(encoding="utf-8").splitlines():
+            if not line.startswith("|"):
+                in_table = False
+            elif re.match(r"\| *Architecture *\|", line):
+                in_table = "Plugin" not in line
+            elif in_table:
+                for arch, mark in re.findall(
+                    r"`(\w+)`( *<sup>C</sup>)?", line.split("|")[1]
+                ):
+                    archs.add(arch)
+                    if mark:
+                        converted.add(arch)
+    return archs, converted
+
+
+@pytest.mark.skip_global_cleanup
+def test_docs_match_registry():
+    if not _DOCS_MODELS_DIR.exists():
+        pytest.skip("docs are not part of this installation")
+
+    documented, converted = _docs_archs()
+    registered = set(ModelRegistry.get_supported_archs())
+
+    undocumented = set(_DOCUMENTED_REGISTRY) - documented - _REGISTRY_ONLY_ARCHS
+    assert not undocumented, (
+        "Please add the following architectures to `docs/models/`, or to "
+        f"`_REGISTRY_ONLY_ARCHS` if no public checkpoint uses them: {undocumented}"
+    )
+
+    unknown = documented - converted - registered - _DOCS_ONLY_ARCHS
+    assert not unknown, (
+        "`docs/models/` lists architectures that are not registered. Please use "
+        f"the name in the checkpoint's config.json or remove the row: {unknown}"
+    )
+
+    stale = _REGISTRY_ONLY_ARCHS & documented
+    stale |= _REGISTRY_ONLY_ARCHS - set(_DOCUMENTED_REGISTRY)
+    assert not stale, f"Please remove from `_REGISTRY_ONLY_ARCHS`: {stale}"
