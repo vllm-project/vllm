@@ -406,6 +406,16 @@ leaves `supports_shared_host_pool` off until HIP orders copies behind them.
 | `HiSparseCacheHandle` | plain attention component | device view and fused cache resolution |
 | `HiSparseTransferCommand` | dataclass | opaque scheduler-to-worker work |
 
+## Optional QSA decode fusion
+
+Set `VLLM_QSA_FUSE_RESOLVE=1` before starting a worker to try fused
+relabeling and residency resolution for NVIDIA Qwen4Exp BF16 decode.
+It requires 512 selected blocks of four tokens, one token per request,
+and a single consumer. Mixed batches, shared index groups, speculative
+multi-row decode, full CUDA graphs and quantized KV use the existing path.
+The default is off. Both paths consume the same upstream Top-K selector,
+whose output order can vary between runs.
+
 ## Performance invariants
 
 - Device hits bypass hot-LRU lookup and host copies inside the fused resolver.

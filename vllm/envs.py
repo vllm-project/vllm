@@ -200,6 +200,7 @@ if TYPE_CHECKING:
     VLLM_DP_SIZE: int = 1
     VLLM_USE_STANDALONE_COMPILE: bool = True
     VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME: bool = False
+    VLLM_QSA_FUSE_RESOLVE: bool = False
     VLLM_USE_BREAKABLE_CUDAGRAPH: bool = False
     VLLM_DP_MASTER_IP: str = "127.0.0.1"
     VLLM_DP_MASTER_PORT: int = 0
@@ -804,6 +805,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # in each capture regime. Defaults to warming up every capture size.
     "VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME": lambda: (
         os.environ.get("VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", "0") == "1"
+    ),
+    # Fuse Qwen4 BF16 single-step decode relabel and HiSparse residency.
+    "VLLM_QSA_FUSE_RESOLVE": lambda: (
+        os.environ.get("VLLM_QSA_FUSE_RESOLVE", "0") == "1"
     ),
     # Experimental: breakable cudagraph does not rely on torch.compile
     "VLLM_USE_BREAKABLE_CUDAGRAPH": lambda: (

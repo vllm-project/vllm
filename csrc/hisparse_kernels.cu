@@ -348,7 +348,7 @@ __device__ __forceinline__ void write_entry_index(
 //   s_lru_out[hot_size]      int16, compacted slots: [hits fwd | evict bwd]
 // Valid global ids must be unique within each row. A nonzero kBlockSize fixes
 // every block size at compile time.
-template <int kBlockSize>
+template <int kBlockSize, bool kQsa = false>
 __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
     const int32_t* __restrict__ hot_block_table,   // [max_rows, hot_blocks]
     const int32_t* __restrict__ global_indices,    // global or request-relative
@@ -377,7 +377,11 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
     const int32_t device_num_reqs, const int32_t device_num_blocks,
     const int32_t device_block_size_arg, const int64_t input_row_stride,
     const int64_t attention_row_stride, const int64_t valid_count_stride,
-    const int32_t* __restrict__ num_valid_rows) {  // [1] or nullptr
+    const int32_t* __restrict__ num_valid_rows,
+    const int64_t* __restrict__ positions, const int32_t* __restrict__ seq_lens,
+    int32_t* __restrict__ virtual_blocks,
+    int64_t* __restrict__ virtual_positions,
+    int32_t* __restrict__ virtual_seq_lens) {
   const int32_t hot_block_size =
       kBlockSize > 0 ? kBlockSize : hot_block_size_arg;
   const int32_t host_block_size =
@@ -393,16 +397,27 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
   const unsigned int lanes_before = ((unsigned int)1 << lane_id) - 1;
   const int first_row = blockIdx.x;
 
-  // Issued before the request lookups resolve so that an all-device step
-  // pays few dependent memory round trips.
+  // A query selects complete four-token blocks plus its open causal tail.
+  // Produce the virtual pager inputs in the same CTA that reads the top-k.
+  auto unit = [&](const int row, const int col) -> int32_t {
+    if constexpr (kQsa) {
+      const int n = max(0, static_cast<int>(positions[row]) + 1);
+      if (col == top_k - 1) return n % 4 ? n / 4 : -1;
+      if (col >= n / 4) return -1;
+    }
+    return global_indices[static_cast<int64_t>(row) * input_row_stride + col];
+  };
   int32_t first_topk[kPrefetchedTopK];
 #pragma unroll
   for (int k = 0; k < kPrefetchedTopK; ++k) {
     const int i = tid + k * blockDim.x;
-    first_topk[k] = i < top_k ? global_indices[static_cast<int64_t>(first_row) *
-                                                   input_row_stride +
-                                               i]
-                              : -1;
+    first_topk[k] = i < top_k ? unit(first_row, i) : -1;
+    if constexpr (kQsa) {
+      if (i < top_k - 1) {
+        virtual_blocks[static_cast<int64_t>(first_row) * (top_k - 1) + i] =
+            first_topk[k] >= 0 ? i : -1;
+      }
+    }
   }
   // FULL CUDA-graph padding rows past num_valid_rows belong to no request.
   const int valid_rows = num_valid_rows != nullptr
@@ -414,6 +429,19 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
     return row < valid_rows ? request : -1;
   };
   const int request_row = request_of(first_row);
+  if constexpr (kQsa) {
+    if (tid == 0) {
+      const int n = max(0, static_cast<int>(positions[first_row]) + 1);
+      const int base = (top_k - 1) * 4;
+      const int seq =
+          request_row >= 0 && request_row < static_cast<int>(gridDim.x)
+              ? seq_lens[request_row]
+              : 0;
+      virtual_positions[first_row] = n ? base + n % 4 - 1 : -1;
+      virtual_seq_lens[first_row] =
+          base + (n % 4 ? min(4, max(0, seq - (n / 4) * 4)) : 0);
+    }
+  }
   const int state_row =
       request_state_indices != nullptr && request_row >= 0 &&
               request_row < request_state_count
@@ -495,7 +523,9 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
         device_block_table, host_rows, host_bt_stride, host_num_reqs,
         host_num_blocks, host_block_size, device_bt_stride, device_num_reqs,
         device_num_blocks, device_block_size, device_row);
-    if (device_row >= 0 || g >= 0) atomicAdd(&s_row_valid[row - first_row], 1);
+    if ((!kQsa || valid_counts != nullptr) && (device_row >= 0 || g >= 0)) {
+      atomicAdd(&s_row_valid[row - first_row], 1);
+    }
     if (device_row >= 0) {
       store_hot_index(row_out, row_attention, i, device_row, hot_block_size,
                       attention_block_stride);
@@ -512,22 +542,16 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
   for (int k = 0; k < kPrefetchedTopK; ++k) {
     const int position = tid + k * blockDim.x;
     if (position < num_positions) {
-      resolve_position(position,
-                       position < top_k
-                           ? first_topk[k]
-                           : global_indices[static_cast<int64_t>(
-                                                first_row + position / top_k) *
-                                                input_row_stride +
-                                            position % top_k]);
+      resolve_position(
+          position, position < top_k
+                        ? first_topk[k]
+                        : unit(first_row + position / top_k, position % top_k));
     }
   }
   for (int position = tid + kPrefetchedTopK * blockDim.x;
        position < num_positions; position += blockDim.x) {
-    resolve_position(
-        position,
-        global_indices[static_cast<int64_t>(first_row + position / top_k) *
-                           input_row_stride +
-                       position % top_k]);
+    resolve_position(position,
+                     unit(first_row + position / top_k, position % top_k));
   }
   __syncthreads();
   for (int row = first_row + tid; row < end_row; row += blockDim.x) {
@@ -1061,7 +1085,12 @@ void hisparse_resolve_residency(
     std::optional<torch::stable::Tensor> const& swap_counts,
     std::optional<torch::stable::Tensor> const& device_block_table,
     int64_t device_block_size,
-    std::optional<torch::stable::Tensor> const& num_valid_rows) {
+    std::optional<torch::stable::Tensor> const& num_valid_rows,
+    std::optional<torch::stable::Tensor> const& qsa_positions,
+    std::optional<torch::stable::Tensor> const& qsa_seq_lens,
+    std::optional<torch::stable::Tensor> const& virtual_blocks,
+    std::optional<torch::stable::Tensor> const& virtual_positions,
+    std::optional<torch::stable::Tensor> const& virtual_seq_lens) {
   STD_TORCH_CHECK(host_cache.device().is_cpu(),
                   "host_cache must be CPU memory");
   STD_TORCH_CHECK(hot_cache.is_cuda(), "hot_cache must be on CUDA");
@@ -1088,8 +1117,39 @@ void hisparse_resolve_residency(
   const int64_t num_rows = global_indices.size(0);
   STD_TORCH_CHECK(num_rows >= 0 && num_rows <= INT32_MAX,
                   "num_rows must fit the CUDA grid");
+  const bool qsa = qsa_positions.has_value();
+  STD_TORCH_CHECK(qsa == qsa_seq_lens.has_value() &&
+                      qsa == virtual_blocks.has_value() &&
+                      qsa == virtual_positions.has_value() &&
+                      qsa == virtual_seq_lens.has_value(),
+                  "QSA must supply all relabel tensors together");
+  const int64_t resolved_width = global_indices.size(1) + int(qsa);
+  if (qsa) {
+    using S = torch::headeronly::ScalarType;
+    const auto check = [&](const torch::stable::Tensor& t, S dtype, int64_t n) {
+      STD_TORCH_CHECK(
+          t.is_cuda() && t.is_contiguous() &&
+              t.get_device_index() == global_indices.get_device_index() &&
+              t.numel() >= n && t.scalar_type() == dtype,
+          "invalid QSA relabel buffer");
+    };
+    STD_TORCH_CHECK(resolved_width == 513 && request_ids &&
+                        request_state_indices &&
+                        request_state_indices->numel() >= num_rows,
+                    "QSA requires 512 complete blocks and one request per row");
+    STD_TORCH_CHECK(
+        virtual_blocks->dim() == 2 && virtual_blocks->size(1) == 512 &&
+            qsa_positions->dim() == 1 && qsa_seq_lens->dim() == 1 &&
+            virtual_positions->dim() == 1 && virtual_seq_lens->dim() == 1,
+        "invalid QSA relabel shapes");
+    check(*qsa_positions, S::Long, num_rows);
+    check(*qsa_seq_lens, S::Int, num_rows);
+    check(*virtual_blocks, S::Int, num_rows * 512);
+    check(*virtual_positions, S::Long, num_rows);
+    check(*virtual_seq_lens, S::Int, num_rows);
+  }
   STD_TORCH_CHECK(hot_indices.size(0) == num_rows &&
-                      hot_indices.size(1) == global_indices.size(1) &&
+                      hot_indices.size(1) == resolved_width &&
                       hot_indices.is_contiguous(),
                   "hot_indices must have one contiguous row per launch row");
   STD_TORCH_CHECK(
@@ -1110,7 +1170,7 @@ void hisparse_resolve_residency(
   const int64_t hot_rows = hot_cache.size(0) * hot_block_size;
   const int64_t host_rows = check_2d_rows(host_cache, "host_cache", row_bytes);
   const auto launch_rows = static_cast<int32_t>(num_rows);
-  const auto top_k = static_cast<int32_t>(global_indices.size(1));
+  const auto top_k = static_cast<int32_t>(resolved_width);
   const auto hot_size = static_cast<int32_t>(lru_slots.size(1));
   STD_TORCH_CHECK(hot_size >= top_k, "hot buffer size must be >= top_k");
   STD_TORCH_CHECK(hot_size <= 32768, "hot buffer size must fit int16 slots");
@@ -1217,11 +1277,10 @@ void hisparse_resolve_residency(
             counts.scalar_type() == torch::headeronly::ScalarType::Int &&
             globals.dim() == 2 && hots.dim() == 2 &&
             globals.size(0) == launch_rows &&
-            globals.size(1) == global_indices.size(1) &&
-            hots.size(0) == launch_rows &&
-            hots.size(1) == global_indices.size(1) &&
-            counts.numel() >= launch_rows && globals.is_contiguous() &&
-            hots.is_contiguous() && counts.is_contiguous(),
+            globals.size(1) == resolved_width && hots.size(0) == launch_rows &&
+            hots.size(1) == resolved_width && counts.numel() >= launch_rows &&
+            globals.is_contiguous() && hots.is_contiguous() &&
+            counts.is_contiguous(),
         "compact swaps must be contiguous int32 matching indices");
     swap_host_physical_rows_ptr = globals.mutable_data_ptr<int32_t>();
     swap_device_physical_rows_ptr = hots.mutable_data_ptr<int32_t>();
@@ -1263,7 +1322,7 @@ void hisparse_resolve_residency(
         indices.is_cuda() &&
             indices.scalar_type() == torch::headeronly::ScalarType::Int &&
             indices.dim() == 2 && indices.size(0) == launch_rows &&
-            indices.stride(1) == 1 && indices.size(1) == global_indices.size(1),
+            indices.stride(1) == 1 && indices.size(1) == resolved_width,
         "attention_indices must be row-major int32 matching global_indices");
     STD_TORCH_CHECK(attention_block_stride >= hot_block_size,
                     "attention block stride must cover one hot block");
@@ -1322,9 +1381,16 @@ void hisparse_resolve_residency(
   auto kernel = fixed_block_size
                     ? hisparse_resolve_residency_kernel<kFixedBlockSize>
                     : hisparse_resolve_residency_kernel<0>;
+  const bool aligned_qsa = qsa && hot_block_size == 272 &&
+                           host_block_size == 272 && device_block_size == 272;
+  if (qsa) {
+    kernel = aligned_qsa ? hisparse_resolve_residency_kernel<272, true>
+                         : hisparse_resolve_residency_kernel<0, true>;
+  }
   if (smem_bytes > 48 * 1024) {
-    static std::vector<size_t> configured_smem_bytes[2];
-    std::vector<size_t>& configured = configured_smem_bytes[fixed_block_size];
+    static std::vector<size_t> configured_smem_bytes[4];
+    const int variant = qsa ? (2 + int(aligned_qsa)) : int(fixed_block_size);
+    std::vector<size_t>& configured = configured_smem_bytes[variant];
     const size_t device_index = hot_cache.get_device_index();
     if (configured.size() <= device_index) {
       configured.resize(device_index + 1, 0);
@@ -1339,7 +1405,7 @@ void hisparse_resolve_residency(
       configured[device_index] = smem_bytes;
     }
   }
-  kernel<<<launch_rows, kBlockSize, smem_bytes, stream>>>(
+  kernel<<<launch_rows, qsa ? 512 : kBlockSize, smem_bytes, stream>>>(
       hot_block_table.const_data_ptr<int32_t>(),
       global_indices.const_data_ptr<int32_t>(), request_ids_ptr,
       host_block_table_ptr, device_block_table_ptr, valid_counts_ptr,
@@ -1353,7 +1419,12 @@ void hisparse_resolve_residency(
       host_num_blocks, static_cast<int32_t>(host_block_size), device_bt_stride,
       device_num_reqs, device_num_blocks,
       static_cast<int32_t>(device_block_size), global_indices.stride(0),
-      attention_row_stride, valid_count_stride, num_valid_rows_ptr);
+      attention_row_stride, valid_count_stride, num_valid_rows_ptr,
+      qsa ? qsa_positions->const_data_ptr<int64_t>() : nullptr,
+      qsa ? qsa_seq_lens->const_data_ptr<int32_t>() : nullptr,
+      qsa ? virtual_blocks->mutable_data_ptr<int32_t>() : nullptr,
+      qsa ? virtual_positions->mutable_data_ptr<int64_t>() : nullptr,
+      qsa ? virtual_seq_lens->mutable_data_ptr<int32_t>() : nullptr);
   const cudaError_t launch_error = cudaGetLastError();
   STD_TORCH_CHECK(launch_error == cudaSuccess,
                   "HiSparse residency kernel launch failed: ",
