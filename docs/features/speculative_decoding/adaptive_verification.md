@@ -14,7 +14,7 @@ The practical effect is that one configuration holds up across the whole load ra
 
 Adaptive verification is supported for model-based drafters (EAGLE, MTP, DFlash, DSpark, etc.) and for [suffix decoding](suffix.md#adaptive-verification). The per-position acceptance estimates come from one of three sources:
 
-- **Confidence head**: DSpark checkpoints that ship a trained confidence head use its predictions directly.
+- **Confidence head**: DSpark checkpoints that ship a trained confidence head use its predictions directly. Set `use_confidence_head: false` to use the online acceptance estimator instead.
 - **Online acceptance estimator**: every other model-based drafter predicts acceptance from its draft logits with a small logistic model, recalibrated during serving against the target's verification results.
 - **Suffix acceptance statistics**: suffix decoding has no draft logits, so it estimates acceptance from the observed acceptance rate of past drafts with the same source (own history or corpus), match length and position.
 
@@ -50,6 +50,40 @@ vllm serve MiMo-V2.5-Pro-FP4-DFlash \
 ```
 
 Set `enable_adaptive_verification: false` to verify the full block for every request.
+
+## Draft early exit
+
+Adaptive verification limits how many draft tokens are verified, but the drafter still produces all `num_speculative_tokens`. With `draft_early_exit`, an autoregressive drafter (EAGLE, MTP) also stops drafting once the next position is not worth its cost. The decision is made on the GPU, once per step for the whole batch. It is off by default. To use it:
+
+```bash
+vllm serve deepseek-ai/DeepSeek-V4-Flash \
+...
+--speculative-config '{
+  "method": "mtp",
+  "num_speculative_tokens": 7,
+  "enable_adaptive_verification": true,
+  "draft_early_exit": true
+}'
+```
+
+`num_speculative_tokens` is then the maximum draft length. At least one token is always drafted.
+
+To see the effect, check `Mean draft length` in the periodic `SpecDecoding metrics` log line, or query it from `/metrics`:
+
+```promql
+rate(vllm:spec_decode_num_draft_tokens_total[1m]) / rate(vllm:spec_decode_num_drafts_total[1m])
+```
+
+Compared to adaptive verification alone, expect:
+
+| Metric | Expected change |
+| --- | --- |
+| Mean draft length | Drops below `num_speculative_tokens` and varies with load and text. |
+| Verified / drafted tokens | Rises, because fewer tokens are drafted and then left unverified. |
+| Accepted / drafted tokens | Rises, because unlikely tokens are no longer drafted. The drafter itself is not more accurate. |
+| Mean acceptance length | Drops slightly, because some skipped tokens would have been accepted. |
+
+See [#63030](https://github.com/vllm-project/vllm/pull/63030) for the limitations.
 
 ## Requirements and limitations
 

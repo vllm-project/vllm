@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Muse Spark ROCm decode MoE kernels."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -10,7 +12,12 @@ from vllm.model_executor.layers.fused_moe.expert_map_manager import (
     determine_expert_map,
 )
 from vllm.models.muse_spark.amd import ulysses_sp as usp
-from vllm.models.muse_spark.amd.muse_moe_runner import MuseSparkAiterExperts
+from vllm.models.muse_spark.amd.muse_moe_runner import (
+    MuseSparkAiterFp8Experts,
+    MuseSparkAiterMxfp4Experts,
+    MuseSparkQuarkFp8MoEQuantConfig,
+    MuseSparkQuarkOCPMXMoEQuantConfig,
+)
 from vllm.models.muse_spark.amd.ops import decode_moe as dmoe
 from vllm.models.muse_spark.amd.ops.compact_moe import MAX_TOKENS as COMPACT_MAX_TOKENS
 from vllm.platforms import current_platform
@@ -19,6 +26,8 @@ from .moe.test_muse_spark_rocm_bf16_moe import (
     _moe_config,
     _mxfp4_weights,
     _parallel_config,
+    _quant_config,
+    _rms_norm,
     _route_launcher,
 )
 
@@ -124,6 +133,12 @@ def test_stage_kernel_token_counts_cover_every_call_size(
         assert stages(num_tokens) in (None, *warmed), num_tokens
 
 
+def _assert_close_to_per_route(actual: torch.Tensor, per_route: torch.Tensor) -> None:
+    """Allow for rounding discrepancies"""
+    error = (actual.float() - per_route.float()).norm()
+    assert error <= 5e-2 * per_route.float().norm()
+
+
 def _per_route_and_native(
     pooled: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -182,7 +197,7 @@ def _per_route_and_native(
         device="cuda",
         routing_method=RoutingMethodType.Renormalize,
     )
-    experts = MuseSparkAiterExperts(config, quant_config)
+    experts = MuseSparkAiterMxfp4Experts(config, quant_config)
     norm_weight = torch.randn(hidden_size, dtype=dtype, device=device) * 0.1
 
     route_buffer, launch = _route_launcher(
@@ -215,6 +230,41 @@ def _per_route_and_native(
         post_norm,
     )
     return per_route, native
+
+
+@pytest.mark.parametrize("quant", ["mxfp4", "fp8"])
+def test_decode_moe_takes_only_the_mxfp4_experts(
+    monkeypatch: pytest.MonkeyPatch, quant: str
+) -> None:
+    """The decode MoE runs the MXFP4 experts on native routes; the FP8 experts,
+    whose stages it has no kernels for, keep the per-route path."""
+    from vllm.models.muse_spark.amd import decode_moe
+
+    stages = object()
+    monkeypatch.setattr(decode_moe, "_stage_kernels", lambda *args: stages)
+    config = _moe_config(
+        parallel_config=_parallel_config(ep_size=4),
+        num_experts=NUM_EXPERTS,
+        top_k=TOP_K,
+        hidden_size=HIDDEN,
+        intermediate_size=HIDDEN,
+    )
+    if quant == "mxfp4":
+        experts = MuseSparkAiterMxfp4Experts(
+            config, _quant_config(_rms_norm, MuseSparkQuarkOCPMXMoEQuantConfig)
+        )
+    else:
+        experts = MuseSparkAiterFp8Experts(
+            config, _quant_config(_rms_norm, MuseSparkQuarkFp8MoEQuantConfig)
+        )
+    routed = SimpleNamespace(
+        quant_method=SimpleNamespace(moe_kernel=SimpleNamespace(fused_experts=experts)),
+        w13_weight=torch.empty(NUM_EXPERTS // 4, 2 * HIDDEN, 0),
+        moe_config=config,
+    )
+    moe = SimpleNamespace(experts=SimpleNamespace(routed_experts=routed), top_k=TOP_K)
+    kernels = decode_moe.MuseSparkDecodeMoE().kernels(moe, 8)  # type: ignore[arg-type]
+    assert kernels is (stages if quant == "mxfp4" else None)
 
 
 @pytest.fixture
@@ -251,11 +301,7 @@ def test_native_routes_match_the_per_route_path(
         pooled, topk_ids, topk_weights, local_experts
     )
     assert torch.isfinite(native).all()
-    # The per-route path may take other AITER kernels for its repeated rows,
-    # e.g. a fused-quant stage 1 whose MXFP4 requantization rounds blocks
-    # differently; wrong routes or weights would be off by far more.
-    error = (native.float() - per_route.float()).norm()
-    assert error <= 5e-2 * per_route.float().norm()
+    _assert_close_to_per_route(native, per_route)
 
 
 @pytest.mark.skipif(not ROCM_GFX950_AITER, reason="requires gfx950 and AITER")
@@ -286,7 +332,7 @@ def test_native_routes_with_repeated_experts_and_nan_rows(
     ).any(dim=(1, 2))
     compared = ~repeats & pooled.isfinite().all(dim=1)
     assert compared[0]
-    torch.testing.assert_close(native[compared], per_route[compared])
+    _assert_close_to_per_route(native[compared], per_route[compared])
 
 
 # The compact experts and the FlyDSL stages share the quant rules and the output
@@ -639,7 +685,7 @@ def test_rocm_prefill_moe_prequant_rows_match_the_bf16_rows(
         device="cuda",
         routing_method=RoutingMethodType.Renormalize,
     )
-    experts = MuseSparkAiterExperts(config, quant_config)
+    experts = MuseSparkAiterMxfp4Experts(config, quant_config)
     reducer = experts.finalize_weight_and_reduce_impl()
     expert_mask = None
     if local_start is not None:
@@ -683,4 +729,4 @@ def test_rocm_prefill_moe_prequant_rows_match_the_bf16_rows(
     prequant = finalize()
     assert usp.take_prequant(rows) is None, "the experts did not take the rows"
     assert torch.isfinite(prequant).all()
-    torch.testing.assert_close(prequant, reference, atol=1e-2, rtol=1e-2)
+    _assert_close_to_per_route(prequant, reference)

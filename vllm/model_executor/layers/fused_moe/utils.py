@@ -34,6 +34,7 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     xpu_mxfp8_quantize,
 )
 from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
+    nvfp4_per_token_quant_dequant,
     ref_nvfp4_quant_dequant,
 )
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
@@ -624,10 +625,11 @@ def moe_kernel_quantize_input(
     elif quant_dtype == "nvfp4":
         if not quantization_emulation:
             return _nvfp4_quantize(A, A_scale, is_sf_swizzled_layout=is_scale_swizzled)
-        else:
-            assert A_scale is not None
-            A = ref_nvfp4_quant_dequant(A, A_scale, block_size=16)
-            return A, None
+        if per_act_token_quant:
+            # Derive a fresh global scale for each row instead of using A_scale.
+            return nvfp4_per_token_quant_dequant(A), None
+        assert A_scale is not None
+        return ref_nvfp4_quant_dequant(A, A_scale, block_size=16), None
     elif quant_dtype == "mxfp4":
         if not current_platform.is_xpu() and not quantization_emulation:
             raise NotImplementedError(

@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
-import dataclasses
 import functools
 import logging
 import math
+import os
 import queue
 import threading
 import time
@@ -16,15 +16,18 @@ from typing import TYPE_CHECKING, Any, cast
 import msgpack
 import msgspec
 import numpy as np
+import regex as re
 import torch
 import zmq
 
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
     clip_ssm_state_blocks,
     get_current_attn_backends,
+    sliding_window_transfer_blocks,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -32,6 +35,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
     KVConnectorTransferResults,
     KVConnectorWorkerMetadata,
+    KVLoadRange,
     SupportsHMA,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
@@ -65,6 +69,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     resolve_host_ip,
     set_role,
     supports_zero_submit_abort,
+    validate_peer_window_reaches,
     zmq_ctx,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_engine import (
@@ -133,7 +138,6 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     MambaSpec,
-    MLAAttentionSpec,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
@@ -302,12 +306,44 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
     def supports_sleep_mode(cls, kv_transfer_config: KVTransferConfig) -> bool:
         return False
 
+    @classmethod
+    def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
+        """Prefer a head-major block layout (LBHNC) for non-MLA models.
+
+        With heterogeneous TP (e.g. a TP4 producer feeding a TP1 consumer) each
+        producer rank writes only its own KV heads into the consumer's blocks.
+        In a token-major layout (LBNHC) those heads are interleaved per token,
+        so one block needs block_size RDMA writes of a single head slice each
+        instead of one contiguous write, and long prompts exceed the QP send
+        queue depth ("SQ full"). Same choice as NixlConnector, including its
+        MLA rule: an MLA cache has one latent head replicated on every rank, so
+        the layout does not matter there.
+
+        The AITER shuffle KV layout is left to the attention backend: its decode
+        kernel needs K and V as separate dense planes (LHBNC), which LBHNC
+        breaks. LHBNC keeps heads outside tokens, so transfers stay contiguous.
+        """
+        if vllm_config.model_config is None:
+            return None
+        if vllm_config.model_config.use_mla:
+            return None
+        if rocm_aiter_ops.is_shuffle_kv_cache_enabled():
+            return None
+        logger.info_once(
+            "MoRIIOConnector setting KV cache layout to LBHNC (head-major blocks: "
+            "one RDMA write per block per head slice)."
+        )
+        return "LBHNC"
+
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         # READ transfers the recurrent-state slot whenever external tokens
         # remain. A full local hit transfers nothing, because the scheduler then
         # reconciles to the boundary every group agrees on.
-        return self.mode == MoRIIOMode.READ and self._transfers_mamba_state
+        if self.mode == MoRIIOMode.READ:
+            return self._transfers_mamba_state
+        sched = self.connector_scheduler
+        return sched is not None and sched.write_completes_divergent_hits
 
     @property
     def supports_transfer_polling(self) -> bool:
@@ -405,6 +441,36 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.update_state_after_alloc(
             request, blocks, num_external_tokens, self.connector_worker
+        )
+
+    @property
+    def supports_load_range(self) -> bool:
+        # WRITE on D with one full-attention group: P skips the range's prefix.
+        sched = self.connector_scheduler
+        groups = self._kv_cache_config.kv_cache_groups
+        return (
+            sched is not None
+            and sched.mode == MoRIIOMode.WRITE
+            and not sched.is_producer
+            and len(groups) == 1
+            and issubclass(groups[0].manager_cls, FullAttentionManager)
+        )
+
+    def update_state_after_alloc_for_range(
+        self, request: "Request", blocks: "KVCacheBlocks", load_range: KVLoadRange
+    ) -> None:
+        assert self.connector_scheduler is not None
+        block_size = resolve_dcp_kv_block_size(
+            self._kv_cache_config.kv_cache_groups[0],
+            self._vllm_config.parallel_config.decode_context_parallel_size,
+        )
+        self.connector_scheduler.update_state_after_alloc(
+            request,
+            blocks,
+            load_range.num_tokens,
+            self.connector_worker,
+            min_skip_blocks=load_range.start_token // block_size,
+            max_blocks=cdiv(load_range.end_token, block_size),
         )
 
     def on_new_request(self, request: "Request") -> None:
@@ -552,6 +618,37 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
             return False
 
 
+def _can_route_read_release(request_id: str, params: dict[str, Any]) -> bool:
+    """Whether add_new_req can build a READ release for this request."""
+    if (
+        not params.get("transfer_id")
+        or "remote_engine_id" not in params
+        or "remote_block_ids" not in params
+    ):
+        return False
+    if get_peer_zmq_from_request_id(request_id, is_producer=False) is not None:
+        return True
+    try:
+        int(params["remote_handshake_port"])
+        int(params["remote_notify_port"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return bool(params.get("remote_host"))
+
+
+# MoRI-IO failure messages reported before a transfer's work requests have all
+# completed, so DMA may still be in flight. MoRI-IO has no distinct status code
+# for them, so match its messages, as _is_sq_full_status does.
+_MORI_PRE_COMPLETION_FAILURES = (
+    "SQ full",
+    "SQ request exceeds capacity",
+    "ibv_post_send",
+    "rejecting new submissions",
+    "submission rejected",
+    "verbs async event",
+)
+
+
 def _split_kv_cache_group_kinds(
     kv_cache_config: "KVCacheConfig",
 ) -> tuple[list[int], list[int]]:
@@ -607,6 +704,10 @@ def _validate_mamba_specs(specs: Collection[MambaSpec]) -> MambaSpec | None:
 
 class MoRIIOConnectorScheduler:
     """Implementation of Scheduler side methods."""
+
+    # Prompt tokens the decode computes itself instead of loading in non-Mamba
+    # WRITE mode (0 or 1); set in __init__, see the comment there.
+    _write_load_backoff: int = 0
 
     def __init__(
         self,
@@ -677,10 +778,14 @@ class MoRIIOConnectorScheduler:
             )
         )
         if self._is_hma_required:
-            # MoRIIO handles sliding-window and mamba/KDA groups in READ mode, and
-            # circular-buffer groups only alongside mamba/KDA in READ mode. Other
-            # hybrid cache specs still fail closed.
-            allow_circular_buffer = self._has_mamba and self.mode == MoRIIOMode.READ
+            # MoRIIO handles sliding-window and mamba/KDA groups in READ mode.
+            # Circular-buffer groups are handled alongside mamba/KDA in READ
+            # mode, and without mamba/KDA in WRITE mode, which writes each
+            # ring's single block like an attention block. Other hybrid cache
+            # specs still fail closed.
+            allow_circular_buffer = (
+                self._has_mamba if self.mode == MoRIIOMode.READ else not self._has_mamba
+            )
             unsupported = [
                 g.manager_cls.__name__
                 for g in kv_cache_config.transfer_groups
@@ -702,50 +807,68 @@ class MoRIIOConnectorScheduler:
                     f"cache group manager(s): {sorted(set(unsupported))}. Pass "
                     "--disable-hybrid-kv-cache-manager to run without HMA."
                 )
-            # Sliding-window MLA slots are MLA latents — WRITE handles them.
-            if self.mode == MoRIIOMode.WRITE and any(
-                issubclass(g.manager_cls, SlidingWindowManager)
-                and not any(
-                    isinstance(spec, MLAAttentionSpec) for spec in g.distinct_specs
-                )
-                for g in kv_cache_config.transfer_groups
-            ):
-                raise NotImplementedError(
-                    "MoRIIO WRITE mode does not support sliding-window "
-                    "cache groups. Use READ mode, or pass "
-                    "--disable-hybrid-kv-cache-manager."
-                )
 
-        sw_sizes_tokens: list[tuple[int, int]] = [
-            (p.sliding_window, g.block_size)
-            if isinstance(p := g.manager_config.params, SlidingWindowManager.Params)
-            else (0, self.block_size)
+        self.blocks_per_sw = [
+            sliding_window_transfer_blocks(g) for g in kv_cache_config.transfer_groups
+        ]
+        # Per-group token span of a block over transfer_groups (matching
+        # blocks_per_sw and the connector's block payload; a DCP-sharded group's
+        # block spans dcp_size times its local block size), used to clamp each
+        # group to its prompt span on the WRITE save path.
+        dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        self._group_block_sizes = [
+            resolve_dcp_kv_block_size(g, dcp_size)
             for g in kv_cache_config.transfer_groups
         ]
-        # +1 conservatively covers window/block boundary overlap.
-        self.blocks_per_sw = [
-            cdiv(n_tokens, block_size) + 1 if n_tokens else 0
-            for n_tokens, block_size in sw_sizes_tokens
+        # Per-group sliding-window reach in tokens over transfer_groups (0: not
+        # a sliding-window group): the window minus one plus the cache
+        # manager's extra retained tokens, used to select a sliding-window
+        # group's retained prompt span on the WRITE path (_prompt_block_span).
+        self._group_window_reach = [
+            g.sliding_window_reach for g in kv_cache_config.transfer_groups
         ]
-        # Per-group block size over transfer_groups (matching blocks_per_sw and
-        # the connector's block payload), used to clamp each full-attention group
-        # to its prompt length on the WRITE save path.
-        self._group_block_sizes = [
-            g.block_size for g in kv_cache_config.transfer_groups
-        ]
-        # The WRITE-mode prompt-block clamp only covers full-attention groups, so
-        # MoRIIO + speculative decoding is not yet safe on sliding-window /
-        # hybrid models. TODO: lift once SWA + spec is validated end-to-end.
+        # Without Mamba, a WRITE decode of a sliding-window model loads one
+        # prompt token less and computes the last one itself, as the Mamba
+        # path does. Loading all N tokens would make its allocation retire the
+        # blocks below N - reach, while the recomputed token N - 1 still
+        # attends to N - sliding_window: without extra retained tokens, one
+        # position the decoder would read from the null block. Both peers cut
+        # the transfer at N - 1 (_write_prompt_tokens). There is no switch for
+        # it: it follows from the mode and the KV cache groups, so peers with
+        # the same mode and hybrid-KV-cache-manager setting agree on it (the
+        # handshake checks the groups' sliding-window reaches).
+        self._write_load_backoff = int(
+            self.mode == MoRIIOMode.WRITE
+            and not self._has_mamba
+            and self._is_hma_required
+            and any(self._group_window_reach)
+        )
+        # Without Mamba, the WRITE-mode prompt-block clamp selects the same
+        # prompt span on both peers for sliding-window groups too, so
+        # speculative lookahead blocks no longer misalign them. The Mamba
+        # hybrid path keeps its own clamp, which this does not cover.
         if (
             self.mode == MoRIIOMode.WRITE
             and vllm_config.speculative_config is not None
             and any(bps != 0 for bps in self.blocks_per_sw)
         ):
-            raise NotImplementedError(
-                "MoRIIO with speculative decoding is not yet supported for "
-                "sliding-window / hybrid models: the prompt-block clamp is only "
-                "validated for full-attention KV groups."
-            )
+            if self._has_mamba:
+                raise NotImplementedError(
+                    "MoRIIO with speculative decoding is not yet supported for "
+                    "sliding-window groups in Mamba hybrid models: the "
+                    "prompt-block clamp is only validated for full-attention "
+                    "KV groups there."
+                )
+            if self.kv_transfer_config.kv_role == "kv_producer" and not getattr(
+                vllm_config.speculative_config, "prefill_context_kv_only", False
+            ):
+                logger.warning(
+                    "MoRIIO WRITE with speculative decoding on a sliding-window "
+                    "model: set prefill_context_kv_only in the prefill "
+                    "instance's speculative config, so it reserves no "
+                    "lookahead KV slots and runs no drafts. The transfer "
+                    "drops lookahead blocks either way."
+                )
         # In WRITE mode and chunked prefill, we perform the write after the last chunk.
         # Hence we need to track once we are in the last chunk. We do this by computing
         # len(block_ids[g]) * block_size[g] for a full attn group g, as hybrid groups
@@ -828,6 +951,22 @@ class MoRIIOConnectorScheduler:
         # finished (e.g. aborted). A finished one keeps its transfer_id mapping
         # so the late write_done can still release its delayed-free blocks.
         self._write_recvs_in_flight: dict[ReqId, bool] = {}
+
+    @property
+    def write_completes_divergent_hits(self) -> bool:
+        """Whether D may keep a local hit that only full-attention groups
+        reach: P then writes every other group, so each prefix-cacheable group
+        must be transferred."""
+        return (
+            self.mode == MoRIIOMode.WRITE
+            and not self.is_producer
+            and (self._has_mamba or self._is_hma_required)
+            and all(
+                group.enable_kv_transfer
+                for group in self.kv_cache_config.kv_cache_groups
+                if group.prefix_cacheable
+            )
+        )
 
     def get_exchange_clipped_blocks(
         self,
@@ -920,6 +1059,10 @@ class MoRIIOConnectorScheduler:
                 # P pushes h(N-1). Do not publish it under the N-token hash
                 # when the scheduler caches a completed asynchronous load.
                 num_external_tokens = max(num_external_tokens - 1, 0)
+            elif self._write_load_backoff:
+                # Computing the last prompt token here keeps its sliding window
+                # in this allocation (see _write_load_backoff).
+                num_external_tokens = max(num_external_tokens - 1, 0)
             return num_external_tokens, num_external_tokens > 0
 
         # READ mode always recomputes the last token locally on the decoder.
@@ -985,7 +1128,7 @@ class MoRIIOConnectorScheduler:
         block_notify_list: list,
         host=None,
         port=None,
-        num_skip_blocks: int = 0,
+        num_skip_blocks: int | list[int] = 0,
     ):
         path = make_zmq_path("tcp", host, port)
         if path not in self.paths:
@@ -1007,7 +1150,10 @@ class MoRIIOConnectorScheduler:
             "decode_rank": self._global_dp_rank,
             "type": "remote_blocks",
         }
-        if num_skip_blocks:
+        if isinstance(num_skip_blocks, list):
+            # An older P reads only the int key and writes every block.
+            data["num_skip_blocks_per_group"] = num_skip_blocks
+        elif num_skip_blocks:
             data["num_skip_blocks"] = num_skip_blocks
         serialized_data = msgpack.dumps(data)
         self.paths[path].send(serialized_data)
@@ -1083,6 +1229,8 @@ class MoRIIOConnectorScheduler:
         blocks: "KVCacheBlocks",
         num_external_tokens: int,
         connector_worker: "MoRIIOConnectorWorker | None" = None,
+        min_skip_blocks: int = 0,
+        max_blocks: int | None = None,
     ):
         """Scheduler-side post-allocation hook (decode leg in WRITE mode).
 
@@ -1366,20 +1514,29 @@ class MoRIIOConnectorScheduler:
                             )
 
                     block_notify_list: list[int] | list[list[int]]
-                    num_skip_blocks = 0
+                    num_skip_blocks: int | list[int] = 0
                     if self._has_mamba or self._is_hma_required:
                         block_notify_list = list(
                             self._clamp_to_prompt_blocks(
                                 request, blocks.get_block_ids()
                             )
                         )
-                    else:
-                        block_notify_list = blocks.get_block_ids()[0]
-                        # The hashed leading blocks are the local prefix-cache
-                        # hit and already hold this KV; P writes the rest.
-                        num_skip_blocks = len(block_notify_list) - len(
-                            blocks.get_unhashed_block_ids_all_groups()[0]
+                        skips = self._local_hit_skip_blocks(
+                            request, blocks, block_notify_list
                         )
+                        if any(skips):
+                            num_skip_blocks = skips
+                    else:
+                        block_ids = blocks.get_block_ids()[0]
+                        # The hashed leading blocks are the local prefix-cache
+                        # hit and already hold this KV; P writes the rest, up
+                        # to the end of a range load.
+                        num_skip_blocks = max(
+                            len(block_ids)
+                            - len(blocks.get_unhashed_block_ids_all_groups()[0]),
+                            min_skip_blocks,
+                        )
+                        block_notify_list = block_ids[:max_blocks]
 
                     # Wide-EP multi-pod: a pod binds notify sockets only for
                     # its LOCAL ranks, so the port offset must use the per-pod
@@ -1420,18 +1577,68 @@ class MoRIIOConnectorScheduler:
 
             params["do_remote_prefill"] = False
 
+    def _local_hit_skip_blocks(
+        self,
+        req: "Request",
+        blocks: "KVCacheBlocks",
+        block_notify_list: list[list[int]],
+    ) -> list[int]:
+        """Per notified group, the leading blocks D's prefix cache holds: its
+        hashed blocks plus the null slots before a window's hit. P still writes
+        every Mamba state and ring buffer, and each group's last block."""
+        # 0: P writes the block, 1: null slot, 2: D's prefix-cache hit.
+        held = [
+            [1 if b.is_null else 0 if b.block_hash is None else 2 for b in group]
+            for group in blocks.blocks
+        ]
+        # Same group order and span start as _clamp_to_prompt_blocks: the
+        # skip counts from the first notified block of each group.
+        config = self.kv_cache_config
+        starts = [0] * len(block_notify_list)
+        if self._has_mamba:
+            groups = config.transfer_groups
+            held = list(config.select_transfer_block_ids(held))
+        else:
+            if len(held) != len(self.blocks_per_sw) and len(held) == len(
+                config.kv_cache_groups
+            ):
+                held = list(config.select_transfer_block_ids(held))
+            groups = config.transfer_groups
+            num_tokens = self._write_prompt_tokens(req)
+            starts = [
+                self._prompt_block_span(g, num_tokens)[0]
+                for g in range(len(block_notify_list))
+            ]
+        skips: list[int] = []
+        for group, flags, notified, start in zip(
+            groups, held, block_notify_list, starts, strict=True
+        ):
+            num_skip = 0
+            if issubclass(
+                group.manager_cls, (FullAttentionManager, SlidingWindowManager)
+            ):
+                flags = flags[start : start + max(len(notified) - 1, 0)]
+                num_skip = next((i for i, f in enumerate(flags) if not f), len(flags))
+                # Null slots alone are not a hit.
+                if 2 not in flags[:num_skip]:
+                    num_skip = 0
+            skips.append(num_skip)
+        return skips
+
     def _clamp_to_prompt_blocks(self, req: "Request", block_ids: BlockIds) -> BlockIds:
-        """Drop trailing speculative-lookahead blocks the consumer never
-        allocated, keeping each full-attention group's prompt blocks.
+        """Drop trailing speculative-lookahead blocks, keeping each attention
+        group's prompt blocks.
 
         Args:
             req: Request being saved.
             block_ids: Per-KV-cache-group local block ids.
 
         Returns:
-            `block_ids` with every full-attention group truncated to
-            `ceil(num_prompt_tokens / block_size)` leading blocks;
-            sliding-window groups are left unchanged.
+            `block_ids` with every group cut to its prompt span (see
+            `_prompt_block_span`): full-attention groups keep their
+            `ceil(num_prompt_tokens / block_size)` leading blocks; without
+            Mamba, sliding-window groups keep the blocks from the decoder's
+            retained window up to the same end.
 
         """
         if self._has_mamba:
@@ -1456,18 +1663,76 @@ class MoRIIOConnectorScheduler:
                         list(blocks[: cdiv(req.num_prompt_tokens, block_size)])
                     )
             return clamped_hybrid
+        # The worker indexes the payload by transfer group
+        # (transfer_group_index_by_layer), as blocks_per_sw is.
+        if len(block_ids) != len(self.blocks_per_sw) and len(block_ids) == len(
+            self.kv_cache_config.kv_cache_groups
+        ):
+            block_ids = list(self.kv_cache_config.select_transfer_block_ids(block_ids))
+        num_tokens = self._write_prompt_tokens(req)
+        # Schedulers built without __init__ (unit-test stand-ins) carry no
+        # per-group windows; leave their sliding-window groups untouched, as
+        # the clamp did before sliding-window spans.
+        has_windows = getattr(self, "_group_window_reach", None) is not None
         clamped = list(block_ids)
         changed = False
         for g, group_blocks in enumerate(block_ids):
-            if self.blocks_per_sw[g] != 0:
+            if not has_windows and self.blocks_per_sw[g]:
                 continue
-            num_prompt_blocks = math.ceil(
-                req.num_prompt_tokens / self._group_block_sizes[g]
-            )
-            if len(group_blocks) > num_prompt_blocks:
-                clamped[g] = group_blocks[:num_prompt_blocks]
+            start, end = self._prompt_block_span(g, num_tokens)
+            if start > 0 or len(group_blocks) > end:
+                clamped[g] = list(group_blocks[start:end])
                 changed = True
         return clamped if changed else block_ids
+
+    def _write_prompt_tokens(self, req: "Request") -> int:
+        """Prompt tokens a non-Mamba WRITE transfers: all of them, or all
+        but the last when the decode computes that one (_write_load_backoff).
+        Both peers derive it from the same prompt length."""
+        return max(req.num_prompt_tokens - self._write_load_backoff, 1)
+
+    def _prompt_block_span(self, group: int, num_prompt_tokens: int) -> tuple[int, int]:
+        """[start, end) of a transfer group's prompt blocks, the same on both
+        WRITE peers since it depends only on the prompt length, the group's
+        block size, its sliding-window reach and whether the hybrid KV cache
+        manager is on (the handshake rejects peers whose reaches differ:
+        validate_peer_window_reaches).
+
+        Block tables are indexed by absolute token position (a sliding-window
+        group pads its retired leading blocks with the null block), and the
+        WRITE engine pairs the producer's and consumer's lists front-aligned,
+        so both peers must cut the same span:
+        - end drops speculative-lookahead blocks past the prompt on either
+          side (the consumer of an asynchronous load holds none; a producer
+          without prefill_context_kv_only does).
+        - start (sliding-window groups) is the first block the consumer keeps
+          after loading `num_prompt_tokens` tokens: its allocation retires the
+          blocks below `num_prompt_tokens - sliding_window_reach` (the window
+          minus one, plus the cache manager's extra retained tokens) to the
+          null block, and the producer, which computed at most
+          N - 1 <= num_prompt_tokens tokens before its final chunk, has
+          retired no more. Starting there never writes into the consumer's
+          null block, and never reads a block the producer already freed
+          (chunked prefill keeps those ids in its accumulated list).
+        Block sizes are the groups' token spans under DCP
+        (`resolve_dcp_kv_block_size`).
+
+        Args:
+            group: Transfer-group index.
+            num_prompt_tokens: Prompt tokens transferred
+                (`_write_prompt_tokens`).
+
+        """
+        block_size = self._group_block_sizes[group]
+        end = cdiv(num_prompt_tokens, block_size)
+        # Without per-group windows (a scheduler built without __init__),
+        # every group reaching here is a full-attention one.
+        reaches = getattr(self, "_group_window_reach", None)
+        reach = reaches[group] if reaches else 0
+        if not reach or not self._is_hma_required:
+            return 0, end
+        start = max(0, num_prompt_tokens - reach) // block_size
+        return min(start, end), end
 
     def _is_final_prefill_chunk(
         self, req: "Request", scheduler_output: SchedulerOutput
@@ -1845,22 +2110,11 @@ class MoRIIOConnectorScheduler:
                     self.is_producer,
                 )
                 self._release_write_prefill_blocks(request.request_id, params)
-            elif get_peer_zmq_from_request_id(
-                request.request_id, is_producer=False
-            ) is None and not all(
-                params.get(key)
-                for key in (
-                    "remote_host",
-                    "remote_handshake_port",
-                    "remote_notify_port",
-                )
-            ):
-                # E.g. the frontend's cleanup copy of a request whose KV load
-                # failed, under an id without the prefill address. The prefill
-                # instance frees the blocks after its defer_timeout.
+            elif not _can_route_read_release(request.request_id, params):
+                # Prefill frees the blocks after its deferred-send timeout.
                 logger.warning(
-                    "Cannot release the prefill blocks of request %s: no prefill "
-                    "address in its request id or kv_transfer_params",
+                    "Cannot release READ prefill blocks for request %s: "
+                    "missing remote notify address",
                     request.request_id,
                 )
             else:
@@ -2080,7 +2334,11 @@ class MoRIIOConnectorWorker:
         }
         # we transfer by layer, but store by kv cache group
         self.layer_to_group = dict(kv_cache_config.transfer_group_index_by_layer)
+        self.sliding_window_reaches = [
+            int(g.sliding_window_reach) for g in kv_cache_config.transfer_groups
+        ]
         self._transfer_layer_names = set(self.layer_to_group)
+        self._single_kv_cache_group = len(kv_cache_config.kv_cache_groups) == 1
         attn_transfer_group_ids, mamba_transfer_group_ids = _split_kv_cache_group_kinds(
             kv_cache_config
         )
@@ -2270,13 +2528,13 @@ class MoRIIOConnectorWorker:
         self._recving_local_blocks: dict[ReqId, list[int]] = {}
         # Drained by get_block_ids_with_load_errors.
         self._invalid_block_ids: set[int] = set()
+        # Failed reads the scheduler recovers per request; drained by
+        # get_transfer_results.
+        self._failed_sync_recving: set[ReqId] = set()
         self._unzeroed_read_block_ids: set[int] = set()
         self._failed_read_block_ids_to_zero: set[int] = set()
         # This step's posted reads, awaited in start_load_kv before the forward.
         self._reads_issued_this_step: list = []
-
-        # Track the expiration time of requests that are waiting to be sent.
-        self._reqs_to_send: dict[ReqId, float] = {}
 
         # Background thread for handling new handshake requests.
         self._moriio_handshake_listener_t: threading.Thread | None = None
@@ -2292,6 +2550,10 @@ class MoRIIOConnectorWorker:
         self._handshake_lock = threading.RLock()
         # Remote engines already covered by the eager pre-forward handshake.
         self._eager_handshaked_engines: set[EngineId] = set()
+        # Failed engine -> (references left to fail without a new handshake,
+        # cooldown after the next failure). Counted in references, not time, so
+        # every TP worker makes the same decision without another vote.
+        self._handshake_cooldowns: dict[EngineId, tuple[int, int]] = {}
 
         self.block_size = vllm_config.cache_config.block_size
         self.model_config = vllm_config.model_config
@@ -2327,7 +2589,7 @@ class MoRIIOConnectorWorker:
         # BEFORE resolve_moriio_transfer_ack, so each ACK is counted exactly once
         # (on the tick its mapping exists) -- the heterogeneous-TP ack-counting
         # is preserved.
-        self._pending_unmapped_acks: list = []
+        self._pending_unmapped_acks: list[tuple[Any, float]] = []
 
     def schedule_write_blocks(
         self,
@@ -2593,6 +2855,10 @@ class MoRIIOConnectorWorker:
                     tp_size=self.world_size,
                     peer_tp_size=metadata.tp_size,
                 )
+                if self.mode == MoRIIOMode.WRITE:
+                    validate_peer_window_reaches(
+                        self.sliding_window_reaches, metadata.sliding_window_reaches
+                    )
             except ValueError as e:
                 raise HandshakeRefusedError(
                     f"Cannot transfer KV with {expected_engine_id}: {e}"
@@ -2908,7 +3174,7 @@ class MoRIIOConnectorWorker:
                     "MoRIIO KDA conv transfer requires the DS (dim-first) "
                     "state layout; set VLLM_SSM_CONV_STATE_LAYOUT=DS"
                 )
-            self._conv_decomp = derive_mamba_conv_split(mamba_spec, self.world_size)
+            self._conv_decomp = derive_mamba_conv_split(mamba_spec)
         # KDA layers use packed pages with different geometry; only record
         # attention tensor shapes here.
         self.kv_cache_shapes = {
@@ -3168,6 +3434,7 @@ class MoRIIOConnectorWorker:
             dcp_size=self.dcp_size,
             cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
             tp_size=self.world_size,
+            sliding_window_reaches=self.sliding_window_reaches,
         )
         ready_event = threading.Event()
         self._moriio_handshake_listener_t = threading.Thread(
@@ -3231,18 +3498,23 @@ class MoRIIOConnectorWorker:
             # whose transfer_id wasn't mapped yet (notify raced ahead of
             # start_load_kv); retry the lookup every tick. Buffered before
             # resolve_moriio_transfer_ack so each ACK is counted exactly once.
-            finished_acks = self._pending_unmapped_acks + list(
-                self.moriio_wrapper.pop_finished_req_ids()
-            )
+            now = time.monotonic()
+            finished_acks = self._pending_unmapped_acks + [
+                (ack, now) for ack in self.moriio_wrapper.pop_finished_req_ids()
+            ]
             self._pending_unmapped_acks = []
             resolved_transfer_ids: set[TransferId] = set()
-            for ack in finished_acks:
+            for ack, first_seen in finished_acks:
                 transfer_id = ack if isinstance(ack, str) else ack.transfer_id
                 if transfer_id not in self.transfer_id_to_request_id:
                     # Mapping not populated yet -- buffer and retry next tick,
                     # do NOT drop (dropping leaks producer KV at high conc and
-                    # wedges the prefill).
-                    self._pending_unmapped_acks.append(ack)
+                    # wedges the prefill). After defer_timeout no request can
+                    # still match it (e.g. a duplicate release), so drop it.
+                    if now - first_seen > self.moriio_config.defer_timeout:
+                        logger.debug("Dropping unmatched release %s", transfer_id)
+                    else:
+                        self._pending_unmapped_acks.append((ack, first_seen))
                     continue
                 resolved_transfer_id = resolve_moriio_transfer_ack(
                     ack,
@@ -3305,10 +3577,15 @@ class MoRIIOConnectorWorker:
                 pending.popitem(last=False)
             done_recving |= failed_recving
 
+        failed_sync_recving, self._failed_sync_recving = (
+            self._failed_sync_recving,
+            set(),
+        )
         return KVConnectorTransferResults(
             finished_sending=done_sending,
             finished_recving=done_recving,
             failed_recving=failed_recving,
+            failed_sync_recving=failed_sync_recving,
         )
 
     def _pop_done_transfers(self) -> set[str]:
@@ -3389,19 +3666,17 @@ class MoRIIOConnectorWorker:
 
         A READ still in flight when the wait gives up fails the step in both
         modes: RDMA may still write into its blocks, so the forward must not
-        consume them. If every READ is terminal, attention-only failures are
-        reported via get_block_ids_with_load_errors. Hybrid failures are
-        re-raised because the scheduler's recovery path does not support
-        multiple cache groups.
+        consume them. If every READ is terminal, the failed requests are
+        reported to the scheduler once _pop_done_transfers sees them, except
+        when request-level recovery would free blocks that a failed transfer
+        may still write into (see _failed_reads_are_quiet).
         """
         statuses = self._reads_issued_this_step
         self._reads_issued_this_step = []
         if not statuses:
             return
         try:
-            self.moriio_wrapper.waiting_for_transfer_complete(
-                statuses, fail_fast=self._has_mamba
-            )
+            self.moriio_wrapper.waiting_for_transfer_complete(statuses, fail_fast=False)
         except TransferError:
             in_flight = sum(not (s.Succeeded() or s.Failed()) for s in statuses)
             if in_flight:
@@ -3412,10 +3687,15 @@ class MoRIIOConnectorWorker:
                     len(statuses),
                 )
                 raise
-            if self._has_mamba:
+            if not (
+                self._block_load_errors_supported
+                or self._failed_reads_are_quiet(statuses)
+            ):
                 logger.exception(
-                    "MoRIIO hybrid READ failed before the forward; aborting "
-                    "because HMA load-error recovery is unsupported."
+                    "MoRIIO READ failed before the forward; failing the step "
+                    "because a failed transfer may still be writing into its "
+                    "blocks (qp_per_transfer > 1, xGMI, or a failure while "
+                    "posting)."
                 )
                 raise
             logger.exception(
@@ -3423,24 +3703,66 @@ class MoRIIOConnectorWorker:
                 "to transfer cleanup."
             )
 
-    def _record_failed_recv(self, req_id: ReqId) -> None:
-        """Hand a failed attention-only read to scheduler recovery.
+    def _failed_reads_are_quiet(self, statuses: list[Any]) -> bool:
+        """Whether failed READs whose statuses are all terminal have stopped
+        writing, so request-level recovery may release their blocks.
 
-        The scheduler's invalid-block recovery currently assumes exactly one
-        KV cache group. Reporting IDs for a hybrid request would crash it while
-        unpacking the request's groups, so match NIXL and keep HMA failures out
-        of this API until scheduler recovery carries group identity.
+        MoRI-IO reports a transfer failed at its first error completion. On a
+        single QP, later work requests are flushed without DMA; with several QPs
+        per transfer, the others may still be writing. A failure reported before
+        completion (while posting, or an endpoint or port failure) leaves work
+        requests posted before it free to keep writing. An xGMI failure never
+        shows that the queued copies finished: MoRI-IO picks the transport per
+        memory pair, and its xGMI messages start with "XGMI:".
+        """
+        return self._qp_per_transfer == 1 and not any(
+            message.startswith("XGMI:")
+            or any(marker in message for marker in _MORI_PRE_COMPLETION_FAILURES)
+            for message in (s.Message() or "" for s in statuses if s.Failed())
+        )
 
-        Destinations that skipped zeroing are also returned through
+    @property
+    def _qp_per_transfer(self) -> int:
+        """QPs per transfer as MoRI-IO runs them: MORI_IO_QP_PER_TRANSFER, when
+        it parses as a positive integer, overrides the configured value."""
+        raw = os.environ.get("MORI_IO_QP_PER_TRANSFER", "")
+        if re.fullmatch(r"\s*[+-]?\d+", raw, flags=re.ASCII) and int(raw) > 0:
+            return int(raw)
+        return self.moriio_config.qp_per_transfer
+
+    @property
+    def _block_load_errors_supported(self) -> bool:
+        """Whether the scheduler can recover a read failure from block IDs.
+
+        Block IDs are only unique within a KV cache group, and a partially
+        valid recurrent state cannot be resumed.
+        """
+        return self._single_kv_cache_group and not self._has_mamba
+
+    def _record_failed_recv(
+        self, req_id: ReqId, dst_block_ids: Collection[int] | None = None
+    ) -> None:
+        """Hand a failed read to scheduler recovery.
+
+        Block-level recovery needs one KV cache group and no recurrent state;
+        otherwise the scheduler recovers the whole request.
+
+        Block-level destinations, by default those of the request's posted
+        reads, that skipped zeroing are also returned through
         `build_connector_worker_meta`, for the scheduler to zero them before
         they are reused.
         """
-        if self._has_mamba:
+        if not self._block_load_errors_supported:
+            self._failed_sync_recving.add(req_id)
             return
-        dst_block_ids = self._recving_local_blocks.get(req_id, ())
-        self._invalid_block_ids.update(dst_block_ids)
+        dst = (
+            self._recving_local_blocks.get(req_id, ())
+            if dst_block_ids is None
+            else dst_block_ids
+        )
+        self._invalid_block_ids.update(dst)
         self._failed_read_block_ids_to_zero.update(
-            self._unzeroed_read_block_ids.intersection(dst_block_ids)
+            self._unzeroed_read_block_ids.intersection(dst)
         )
 
     def get_block_ids_with_load_errors(self) -> set[int]:
@@ -3556,7 +3878,7 @@ class MoRIIOConnectorWorker:
 
     def _eager_handshake_all_dp_ranks(
         self, metadata: MoRIIOConnectorMetadata
-    ) -> set[str]:
+    ) -> set[EngineId]:
         """Handshake EVERY remote prefill DP rank BEFORE the decode forward pass,
         identically across all local TP workers.
 
@@ -3581,20 +3903,27 @@ class MoRIIOConnectorWorker:
 
         Failure handling: handshake exceptions are caught, never raised before
         the collective (raising early would hang the peers still waiting for it).
-        Every worker reaches the all-reduce(MIN) vote; if ANY worker failed, ALL
-        raise the same error AFTER the collective, so the step fails fast and
-        uniformly in ~seconds instead of one rank hanging the forward for 600s.
-        When every failure is a refusal of the peer's layout, every worker
-        returns the peer instead and its requests fail; hybrid models still
-        raise, since their load errors cannot be reported.
+        Every worker reaches the all-reduce(MIN) vote, so every worker agrees on
+        which engines failed, including those that only refused the peer's
+        layout. A failed engine is returned rather than raised so only its
+        requests fail. It is not handshaked again on the next step that
+        references it, then on twice as many after each further failure: a
+        handshake that times out stalls the whole batch. Releases carry no blocks
+        and need no handshake, so they are left out.
+
+        Returns:
+            Remote engines whose handshake failed on at least one TP worker.
+
         """
         import torch.distributed as dist
 
         # Distinct remote engines referenced this step, in metadata (==
         # scheduler) order so every TP worker iterates engines identically.
         engines: dict[str, ReqMeta] = {}
-        refused_engines: set[str] = set()
+        failed: set[EngineId] = set()
         for _req_id, meta in metadata.reqs_to_recv.items():
+            if not any(meta.local_block_ids):
+                continue
             remote_engine_id = (
                 str(meta.remote_host) + ":" + str(meta.remote_handshake_port)
             )
@@ -3602,6 +3931,13 @@ class MoRIIOConnectorWorker:
 
         for remote_engine_id, meta in engines.items():
             if remote_engine_id in self._eager_handshaked_engines:
+                continue
+            left, next_cooldown = self._handshake_cooldowns.get(
+                remote_engine_id, (0, MoRIIOConstants.HANDSHAKE_FAILURE_COOLDOWN)
+            )
+            if left > 0:
+                self._handshake_cooldowns[remote_engine_id] = (left - 1, next_cooldown)
+                failed.add(remote_engine_id)
                 continue
 
             remote_dp_size = int(meta.remote_dp_size)
@@ -3694,19 +4030,20 @@ class MoRIIOConnectorWorker:
                 [2 if all_ok else int(refused)], device="cpu", dtype=torch.int32
             )
             dist.all_reduce(vote, group=self.tp_group.cpu_group, op=dist.ReduceOp.MIN)
-            verdict = int(vote.item())
-            if verdict == 1 and not self._has_mamba:
-                refused_engines.add(remote_engine_id)
-                continue
-            if verdict < 2:
-                raise HandshakeError(
-                    f"Eager MoRIIO handshake failed for {remote_engine_id} on "
-                    "at least one TP rank; failing this step fast to avoid a "
-                    "TP collective hang"
+            if int(vote.item()) < 2:
+                self._handshake_cooldowns[remote_engine_id] = (
+                    next_cooldown,
+                    min(
+                        2 * next_cooldown,
+                        MoRIIOConstants.MAX_HANDSHAKE_FAILURE_COOLDOWN,
+                    ),
                 )
+                failed.add(remote_engine_id)
+                continue
 
+            self._handshake_cooldowns.pop(remote_engine_id, None)
             self._eager_handshaked_engines.add(remote_engine_id)
-        return refused_engines
+        return failed
 
     def start_load_kv(self, metadata: MoRIIOConnectorMetadata):
         """Start loading by triggering non-blocking moriio_xfer.
@@ -3751,7 +4088,7 @@ class MoRIIOConnectorWorker:
         # read enters the forward pass. A lazy per-rank handshake on the read
         # path lets TP workers diverge into a forward collective while a peer is
         # still blocked handshaking -> NCCL hang (see below).
-        refused_engines = self._eager_handshake_all_dp_ranks(metadata)
+        failed_engines = self._eager_handshake_all_dp_ranks(metadata)
 
         if metadata.order_reads_after_compute_stream:
             # MoRI's reads are not ordered after work on the compute stream.
@@ -3766,18 +4103,12 @@ class MoRIIOConnectorWorker:
                 str(meta.remote_host) + ":" + str(meta.remote_handshake_port)
             )
             meta.remote_engine_id = remote_engine_id
-            if remote_engine_id in refused_engines:
-                # Scheduler recovery fails or recomputes the request; reading
-                # into no blocks only releases the prefill instance's blocks.
-                self._invalid_block_ids.update(
-                    block_id for group in meta.local_block_ids for block_id in group
-                )
-                self._read_blocks_for_req(
-                    req_id,
-                    dataclasses.replace(
-                        meta, local_block_ids=[[] for _ in meta.local_block_ids]
-                    ),
-                )
+            if not any(meta.local_block_ids):
+                # A release only notifies prefill; it needs no handshake.
+                self._read_blocks_for_req(req_id, meta)
+                continue
+            if remote_engine_id in failed_engines:
+                self._fail_recv_without_read(req_id, meta)
                 continue
             # The eager handshake above already covered every referenced engine
             # (and keys the mirror per (dp, tp), which the DP-only dp0 probe below
@@ -3832,7 +4163,6 @@ class MoRIIOConnectorWorker:
                 break
 
         self._await_reads_issued_this_step()
-        self._reqs_to_send.update(metadata.reqs_to_send)
         self._pop_done_transfers()
 
     def wait_for_save(self, metadata: MoRIIOConnectorMetadata):
@@ -4613,21 +4943,8 @@ class MoRIIOConnectorWorker:
             if chosen_tp is not None
             else self._remote_tp_rank(remote_tp_size)
         )
-        # Every prefill rank holding this rank's share frees its blocks only
-        # once released, including the ones whose identical copy is not read.
-        holders = (
-            (eff_tp,)
-            if remote_tp_size == self.world_size
-            else get_moriio_read_holder_tp_ranks(
-                self.tp_rank, self.world_size, remote_tp_size
-            )
-        )
-        notify_ports = tuple(
-            str(
-                remote_notify_port
-                + get_port_offset(int(remote_dp_rank), tp_rank, remote_tp_size)
-            )
-            for tp_rank in holders
+        notify_ports = self._read_notify_ports(
+            remote_notify_port, remote_tp_size, int(remote_dp_rank), eff_tp
         )
         if not any(local_block_ids):
             # A request aborted before decode allocation still carries the
@@ -4751,6 +5068,63 @@ class MoRIIOConnectorWorker:
                     notify_ports,
                     transfer_id,
                 )
+
+    def _read_notify_ports(
+        self,
+        remote_notify_port: int,
+        remote_tp_size: int,
+        remote_dp_rank: int,
+        eff_tp: int,
+    ) -> tuple[str, ...]:
+        """Notify ports of every prefill rank holding this rank's READ share.
+
+        Each holder frees its blocks only once released, including the ones
+        whose identical copy is not read.
+        """
+        holders = (
+            (eff_tp,)
+            if remote_tp_size == self.world_size
+            else get_moriio_read_holder_tp_ranks(
+                self.tp_rank, self.world_size, remote_tp_size
+            )
+        )
+        return tuple(
+            str(
+                remote_notify_port
+                + get_port_offset(remote_dp_rank, tp_rank, remote_tp_size)
+            )
+            for tp_rank in holders
+        )
+
+    def _fail_recv_without_read(self, req_id: ReqId, meta: ReqMeta) -> None:
+        """Fail a READ whose prefill handshake failed, without posting it.
+
+        Its blocks go to load-error recovery, and prefill is asked, best
+        effort, to release its copy instead of waiting for its timeout.
+        """
+        logger.error(
+            "MoRIIO handshake with %s failed; reporting a load error for "
+            "request %s without reading it.",
+            meta.remote_engine_id,
+            req_id,
+        )
+        self._record_failed_recv(
+            req_id, [block_id for group in meta.local_block_ids for block_id in group]
+        )
+        remote_tp_size = int(meta.tp_size) or self.world_size
+        ports = self._read_notify_ports(
+            meta.remote_notify_port,
+            remote_tp_size,
+            int(meta.remote_dp_rank),
+            self._remote_tp_rank(remote_tp_size),
+        )
+        try:
+            self._send_read_release(meta.transfer_id, meta.remote_host, ports)
+        except Exception:
+            logger.exception(
+                "Failed to ask prefill to release request %s after a failed handshake",
+                req_id,
+            )
 
     def _send_read_release(
         self, transfer_id: str, host: str, ports: tuple[str, ...]

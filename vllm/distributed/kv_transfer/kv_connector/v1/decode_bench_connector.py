@@ -56,6 +56,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_utils import (
@@ -155,13 +156,18 @@ class DecodeBenchConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_worker: DecodeBenchConnectorWorker | None = None
 
         if role == KVConnectorRole.SCHEDULER:
-            self.connector_scheduler = DecodeBenchConnectorScheduler(
+            self.connector_scheduler = self._make_scheduler(
                 vllm_config, kv_cache_config
             )
         elif role == KVConnectorRole.WORKER:
             self.connector_worker = DecodeBenchConnectorWorker(
                 vllm_config, kv_cache_config
             )
+
+    def _make_scheduler(
+        self, vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"
+    ) -> "DecodeBenchConnectorScheduler":
+        return DecodeBenchConnectorScheduler(vllm_config, kv_cache_config)
 
     # ==============================
     # Worker-side methods
@@ -174,7 +180,10 @@ class DecodeBenchConnector(KVConnectorBase_V1, SupportsHMA):
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs: Any) -> None:
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, DecodeBenchConnectorMetadata)
-        self.connector_worker.start_fill_kv(self._connector_metadata)
+        # Benchmark-only dummy fill: it builds block-id tensors and masks on
+        # the host, which syncs. That is acceptable for this connector.
+        with gpu_sync_allowed():
+            self.connector_worker.start_fill_kv(self._connector_metadata)
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         # All operations are synchronous, so nothing to wait for
@@ -259,8 +268,8 @@ class DecodeBenchConnectorScheduler:
             _get_startup_fill_group_ids(kv_cache_config) if self.startup_fill else set()
         )
         # Groups that opted out of external KV transfer (e.g. the HiSparse
-        # hot/resident tiers) are ephemeral per-request replicas rebuilt from
-        # their transferable source group after a connector load; there is
+        # hot/device tiers) are ephemeral per-request replicas rebuilt from
+        # their transferable host group after a connector load; there is
         # nothing for this connector to fill in them.
         self._non_transfer_group_ids = {
             group_idx
@@ -320,18 +329,26 @@ class DecodeBenchConnectorScheduler:
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):
-        """Called after blocks are allocated. Store the block IDs so we can
-        fill them with dummy values.
-
-        Supports both single- and multi-group KV cache configurations.
-        """
-        req_id = request.request_id
-
         if num_external_tokens == 0:
             return
+        self._queue_fill(
+            request.request_id,
+            blocks,
+            num_external_tokens,
+            num_local_computed_tokens=request.num_tokens - 1 - num_external_tokens,
+        )
+        self._filled_requests.add(request.request_id)
 
-        total_computed_tokens = request.num_tokens - 1
-        num_local_computed_tokens = total_computed_tokens - num_external_tokens
+    def _queue_fill(
+        self,
+        req_id: str,
+        blocks: "KVCacheBlocks",
+        num_external_tokens: int,
+        *,
+        num_local_computed_tokens: int,
+    ) -> None:
+        """Record allocated block IDs for the synthetic KV fill."""
+        total_computed_tokens = num_local_computed_tokens + num_external_tokens
         block_ids_per_group_list: list[list[int]] = []
         for group_idx, (
             group,
@@ -382,7 +399,6 @@ class DecodeBenchConnectorScheduler:
                 )
             block_ids_per_group_list.append(block_ids)
         block_ids_per_group = tuple(block_ids_per_group_list)
-        self._filled_requests.add(req_id)
         if self.startup_fill and not any(block_ids_per_group):
             return
 

@@ -37,6 +37,7 @@ import torch
 from cutlass import Float32, Int32, Int64, Uint8, Uint32, Uint64
 
 from .cutedsl.host import (
+    expert_unit_capacity,
     stream,
     to_cute,
 )
@@ -173,10 +174,7 @@ def _popc(value):
 
 
 def unit_capacity(experts: int, top_k: int, tokens: int = MAX_TOKENS) -> int:
-    """Most units of a call: the shared expert's, then one per started GROUP of
-    each routed expert's tokens."""
-    routes = tokens * top_k
-    return -(-tokens // GROUP) + min(routes, experts) + routes // GROUP
+    return expert_unit_capacity(experts, top_k, tokens, GROUP)
 
 
 def counter_words(experts: int, top_k: int, pairs: int) -> int:
@@ -1143,7 +1141,8 @@ _compiled: dict = {}
 def _workspace(device, experts, top_k, hidden, inter, grid):
     """Scratch every layer's calls share (they run one after another): the token
     plan, hidden blocks, FC1 partials and the counters, sized for 64 tokens."""
-    if device.index not in _workspaces:
+    key = (device.index, experts, top_k, hidden, inter, grid)
+    if key not in _workspaces:
         w, nk1, nk2 = GROUP, hidden // TILE, inter // TILE
         units = unit_capacity(experts, top_k)
         sizes = {
@@ -1153,7 +1152,7 @@ def _workspace(device, experts, top_k, hidden, inter, grid):
             "hscale": units * w * nk2 * 4,
             "partial": 2 * grid * 2 * w * TILE * 4,
         }
-        _workspaces[device.index] = {
+        _workspaces[key] = {
             **{k: torch.empty(v, dtype=torch.uint8, device=device)
                for k, v in sizes.items()},
             "counters": torch.zeros(
@@ -1161,7 +1160,7 @@ def _workspace(device, experts, top_k, hidden, inter, grid):
                 device=device,
             ),
         }  # fmt: skip
-    return _workspaces[device.index]
+    return _workspaces[key]
 
 
 class GroupedExperts:

@@ -201,6 +201,6 @@ For draft models that advance positions, the fused path is enabled only when eve
 
 ## Development Philosophy
 
-MRV2 changes should meet a higher code quality bar. As feature gaps with V1 are filled, features should be reconsidered from first principles in the MRV2 design context instead of quickly porting V1 behavior.
+MRV2 changes should meet a higher code quality bar. Features should be designed from first principles in the MRV2 design context, not ported from other model runners.
 
 A key requirement is preserving modularity and clean abstraction boundaries, even if that requires more upfront design iteration.

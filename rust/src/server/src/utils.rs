@@ -20,11 +20,55 @@ use serde_json::Value;
 use thiserror_ext::AsReport;
 use tracing::trace;
 use uuid::Uuid;
+use vllm_chat::{ChatContent, ChatContentPart};
 
 use crate::error::{ApiError, bail_invalid_request};
 
+mod instrument;
+pub(crate) mod json;
 mod npy;
+pub(crate) use instrument::InstrumentStreamExt;
+pub(crate) use json::Json;
 pub(crate) use npy::npy_base64;
+
+/// The header line Claude Code puts at the start of system text.
+const BILLING_HEADER: &str = "x-anthropic-billing-header:";
+
+/// Drop the billing header line from the start of system text, and return
+/// whether any text remains.
+///
+/// Its `cch` value changes on every request, so a prompt that keeps it misses
+/// the prefix cache from the header on.
+pub(crate) fn strip_billing_header_line(text: &mut String) -> bool {
+    if text.starts_with(BILLING_HEADER) {
+        if let Some(header_line_end) = text.find('\n') {
+            text.replace_range(..=header_line_end, "");
+        } else {
+            text.clear();
+        }
+    }
+    !text.is_empty()
+}
+
+/// Drop the billing header line from each text part of a system message.
+/// Gateways that translate Anthropic requests to OpenAI routes keep the header
+/// that `/v1/messages` strips.
+///
+/// Like Python, a part or string that held only the header leaves no part
+/// behind, while other empty parts stay: templates may render each part.
+pub(crate) fn strip_system_billing_headers(content: &mut ChatContent) {
+    match content {
+        ChatContent::Text(text) => {
+            if !text.is_empty() && !strip_billing_header_line(text) {
+                *content = ChatContent::Parts(Vec::new());
+            }
+        }
+        ChatContent::Parts(parts) => parts.retain_mut(|part| match part {
+            ChatContentPart::Text { text } => text.is_empty() || strip_billing_header_line(text),
+            _ => true,
+        }),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ResolvedRequestContext {
@@ -292,6 +336,50 @@ mod tests {
     use tokio::time::{Instant, sleep};
 
     use super::*;
+
+    /// The cases of Python's `test_chat_billing_header.py`, plus the part
+    /// counts the template sees.
+    #[test]
+    fn strip_system_billing_headers_drops_only_header_lines() {
+        let header = "x-anthropic-billing-header: cc_version=2.1.220.300; cch=7adab;";
+        let strip = |mut content: ChatContent| {
+            strip_system_billing_headers(&mut content);
+            content
+        };
+        let text = |text: &str| ChatContentPart::Text {
+            text: text.to_owned(),
+        };
+
+        assert_eq!(
+            strip(ChatContent::Text(format!("{header}\nYou are an agent."))),
+            ChatContent::Text("You are an agent.".to_owned())
+        );
+        assert_eq!(
+            strip(ChatContent::Parts(vec![
+                text(header),
+                text("You are an agent.")
+            ])),
+            ChatContent::Parts(vec![text("You are an agent.")])
+        );
+        // A header-only string leaves no part, the same as a header-only part.
+        assert_eq!(
+            strip(ChatContent::Text(header.to_owned())),
+            ChatContent::Parts(vec![])
+        );
+        // Empty parts without the header stay.
+        let parts = ChatContent::Parts(vec![text(""), text("body")]);
+        assert_eq!(strip(parts.clone()), parts);
+        for unchanged in [
+            "You are an agent.".to_owned(),
+            format!("Quote: {header}"),
+            "x-anthropic-billing-header-example stays literal".to_owned(),
+        ] {
+            assert_eq!(
+                strip(ChatContent::Text(unchanged.clone())),
+                ChatContent::Text(unchanged)
+            );
+        }
+    }
 
     /// The spellings FastAPI (pydantic) accepts for a `bool` query parameter,
     /// probed against a live FastAPI app. Everything else is rejected there too.

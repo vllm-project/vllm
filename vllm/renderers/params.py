@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, overload
+from itertools import islice
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, get_args, overload
 
 import vllm.envs as envs
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EmbedsPrompt, TextPrompt, TokensPrompt
 from vllm.logger import init_logger
-from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.import_utils import LazyLoader
 
@@ -27,15 +27,35 @@ _S = TypeVar("_S", list[int], "torch.Tensor")
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
+_UNSET_VALUES = (None, "auto")
+
 # Prompt keys whose entry i describes token i of the prompt, so they must be
 # reduced with the same slice as the prompt tokens themselves. Anything added
 # here is truncated by `TokenizeParams.apply_post_tokenization`.
 _PARALLEL_TO_PROMPT_TOKENS = (
     "prompt_token_offsets",
+    "prompt_added_token_mask",
     "prompt_is_token_ids",
     "prompt_echo_mask",
     "prompt_special_tokens_mask",
 )
+
+
+def filter_unset_kwargs(
+    kwargs: dict[str, Any] | None,
+    /,
+    *,
+    unset_values: tuple[object, ...] = _UNSET_VALUES,
+) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in (kwargs or {}).items()
+        if not any(
+            value is unset
+            or (isinstance(value, str) and isinstance(unset, str) and value == unset)
+            for unset in unset_values
+        )
+    }
 
 
 def merge_kwargs(
@@ -43,14 +63,10 @@ def merge_kwargs(
     overrides: dict[str, Any] | None,
     /,
     *,
-    unset_values: tuple[object, ...] = (None, "auto"),
+    unset_values: tuple[object, ...] = _UNSET_VALUES,
 ) -> dict[str, Any]:
-    if defaults is None:
-        defaults = {}
-    if overrides is None:
-        overrides = {}
-
-    return defaults | {k: v for k, v in overrides.items() if v not in unset_values}
+    """Merge overrides into defaults, ignoring unset values in overrides only."""
+    return (defaults or {}) | filter_unset_kwargs(overrides, unset_values=unset_values)
 
 
 def map_reasoning_effort(
@@ -64,12 +80,32 @@ def map_reasoning_effort(
     return effort_map.get(effort, effort)
 
 
+def validate_reasoning_effort_map(effort_map: Any) -> None:
+    if effort_map is None:
+        return
+
+    efforts = get_args(ReasoningEffort)
+    if not isinstance(effort_map, dict) or not all(
+        isinstance(key, str) and isinstance(value, str)
+        for key, value in effort_map.items()
+    ):
+        raise ValueError(
+            "Error: --reasoning-effort-map must be a JSON object mapping "
+            "reasoning efforts to strings."
+        )
+    if unknown := sorted(set(effort_map) - set(efforts)):
+        raise ValueError(
+            f"Error: --reasoning-effort-map has unknown efforts {unknown}; "
+            f"keys must be one of {list(efforts)}."
+        )
+
+
 def recursively_merge_kwargs(
     defaults: dict[str, Any] | None,
     overrides: dict[str, Any] | None,
     /,
     *,
-    unset_values: tuple[object, ...] = (None, "auto"),
+    unset_values: tuple[object, ...] = _UNSET_VALUES,
 ) -> dict[str, Any]:
     if defaults is None:
         defaults = {}
@@ -93,7 +129,7 @@ def recursively_merge_kwargs(
 
 
 @dataclass(frozen=True, slots=True)
-class ChatParams:
+class _BaseChatParams:
     """Configuration to control how to parse chat messages."""
 
     chat_template: str | None = None
@@ -101,9 +137,6 @@ class ChatParams:
 
     chat_template_content_format: "ChatTemplateContentFormatOption" = "auto"
     """The format of the chat template."""
-
-    chat_template_kwargs: dict[str, Any] = field(default_factory=dict)
-    """The kwargs to pass to the chat template."""
 
     media_io_kwargs: dict[str, dict[str, Any]] | None = None
     """Per-modality kwargs for media I/O (loading/decoding images, videos, etc.)."""
@@ -120,45 +153,42 @@ class ChatParams:
     response_format: Any | None = None
     """Request-level response format for renderers that need API metadata."""
 
-    def with_defaults(
-        self,
-        default_chat_template_kwargs: dict[str, Any] | None = None,
-        default_media_io_kwargs: dict[str, dict[str, Any]] | None = None,
-        default_mm_processor_kwargs: dict[str, Any] | None = None,
-    ):
-        if (
-            not default_chat_template_kwargs
-            and not default_media_io_kwargs
-            and not default_mm_processor_kwargs
-        ):
-            return self
 
-        return ChatParams(
-            chat_template=self.chat_template,
-            chat_template_content_format=self.chat_template_content_format,
-            chat_template_kwargs=merge_kwargs(
-                default_chat_template_kwargs,
-                self.chat_template_kwargs,
-            ),
-            media_io_kwargs=merge_media_io_kwargs(
-                default_media_io_kwargs,
-                self.media_io_kwargs,
-            ),
-            mm_processor_kwargs=recursively_merge_kwargs(
-                default_mm_processor_kwargs,
-                self.mm_processor_kwargs,
-            ),
-            tool_choice=self.tool_choice,
-            parallel_tool_calls=self.parallel_tool_calls,
-            response_format=self.response_format,
-        )
+@dataclass(frozen=True, slots=True)
+class RawChatParams(_BaseChatParams):
+    """Request parameters before applying renderer defaults."""
+
+    chat_template_kwargs: dict[str, Any] | None = None
+    """Template kwargs supplied by the request."""
+
+    reasoning_effort: str | None = None
+    """Raw request-level reasoning effort, resolved before rendering."""
+
+
+@dataclass(frozen=True, slots=True)
+class ChatParams(_BaseChatParams):
+    """Effective chat parameters without injecting defaults into template kwargs."""
+
+    chat_template_kwargs: dict[str, Any] = field(default_factory=dict)
+    """The kwargs to pass to the chat template."""
 
     def get_apply_chat_template_kwargs(self) -> dict[str, Any]:
         """The arguments to pass to `tokenizer.apply_chat_template`."""
-        return merge_kwargs(
+        kwargs = merge_kwargs(
             self.chat_template_kwargs,
-            dict(chat_template=self.chat_template, return_dict=False),
+            {"chat_template": self.chat_template},
+            unset_values=(None,),
         )
+        kwargs["return_dict"] = False
+        return kwargs
+
+    @property
+    def add_generation_prompt(self) -> bool:
+        return bool(self.chat_template_kwargs.get("add_generation_prompt", True))
+
+    @property
+    def continue_final_message(self) -> bool:
+        return bool(self.chat_template_kwargs.get("continue_final_message", False))
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,9 +225,14 @@ class TokenizeParams:
     truncation_side: Literal["left", "right"] | None = None
     """
     Which side to truncate from when `truncate_prompt_tokens` is active:
-    - `"right"` keeps the first N tokens (truncate from the end).
-    - `"left"`  keeps the last  N tokens (truncate from the start).
+    - `"left"`  truncates from the start.
+    - `"right"` truncates from the end.
     - `None`    falls back to the tokenizer default.
+
+    With `"left"` or `"right"`, special tokens that the tokenizer adds to a text
+    prompt take slots within the limit and are kept, unless there are more of
+    them than the limit. Token-ID prompts, multimodal prompts and cross-encoder
+    query/document pairs are sliced without this exception.
     """
 
     do_lower_case: bool = False
@@ -227,6 +262,9 @@ class TokenizeParams:
 
     truncate_prompt_tokens_param: str = "truncate_prompt_tokens"
     """Override this to edit the message for validation errors."""
+
+    retain_token_offsets: bool = field(default=False, kw_only=True)
+    """Retain source offsets internally for completion echoes."""
 
     @property
     def max_input_tokens(self) -> int | None:
@@ -305,7 +343,7 @@ class TokenizeParams:
             )
 
     def with_kwargs(self, **tokenization_kwargs: Any):
-        has_max_length = "max_length" in tokenization_kwargs
+        has_max_length = tokenization_kwargs.get("max_length") is not None
         max_length = tokenization_kwargs.pop("max_length", self.max_input_tokens)
         pad_prompt_tokens = tokenization_kwargs.pop(
             "pad_prompt_tokens", self.pad_prompt_tokens
@@ -336,7 +374,7 @@ class TokenizeParams:
 
         if truncation := tokenization_kwargs.pop("truncation", None):
             if truncation in (True, "longest_first"):
-                truncate_prompt_tokens = max_length
+                truncate_prompt_tokens = max_length if has_max_length else -1
             elif truncation in (False, "do_not_truncate"):
                 truncate_prompt_tokens = None
             else:
@@ -527,6 +565,48 @@ class TokenizeParams:
 
         return slice(0, max_length)
 
+    def _truncation_indices(
+        self, tokenizer: TokenizerLike | None, prompt: dict[str, Any]
+    ) -> list[int] | None:
+        """The indices of the prompt tokens that truncation keeps when it
+        spares the special tokens that the tokenizer added to a text prompt.
+
+        `prompt_special_tokens_mask` marks those tokens. HF-family renderers
+        attach it when the side is explicit and the tokenizer adds special
+        tokens, since an explicit side turns off the tokenizer's own
+        truncation (see `get_encode_kwargs`). As that truncation does, all of
+        them are kept and only the text is truncated.
+
+        `None` means `_truncation_slice` applies as it is: the prompt needs no
+        truncation, the tokenizer added no tokens, or there is no room for
+        them. Multimodal prompts are always sliced, as
+        `BaseRenderer._truncate_expanded_prompt` does again once their
+        placeholders expand.
+        """
+        mask = prompt.get("prompt_special_tokens_mask")
+        if (
+            mask is None
+            or prompt.get("multi_modal_data")
+            or prompt.get("multi_modal_uuids")
+        ):
+            return None
+
+        truncation = self._truncation_slice(tokenizer, len(mask))
+        if truncation is None:
+            return None
+
+        start, stop, _ = truncation.indices(len(mask))
+        added = [i for i, is_added in enumerate(mask) if is_added]
+        num_text = stop - start - len(added)
+        if not added or num_text < 0:
+            return None
+
+        # Only the text is truncated, from the same side as `truncation`. Walk
+        # in from that side and stop once the text that fits is collected.
+        order = range(len(mask)) if start == 0 else reversed(range(len(mask)))
+        text = islice((i for i in order if not mask[i]), num_text)
+        return sorted([*added, *text])
+
     def _tokenizer_truncation_probe(self, num_tokens: int) -> "TokenizeParams | None":
         """Params to re-encode a text prompt with one more token of room.
 
@@ -626,6 +706,15 @@ class TokenizeParams:
 
         This method is run after tokenization occurs.
         """
+        prompt_dict = cast(dict, prompt)
+        # Select what truncation keeps when it must spare the tokens that the
+        # tokenizer added. The prompt then fits, so the slicing below cuts
+        # nothing more.
+        if (kept := self._truncation_indices(tokenizer, prompt_dict)) is not None:
+            for key in ("prompt_token_ids", *_PARALLEL_TO_PROMPT_TOKENS):
+                if (values := prompt_dict.get(key)) is not None:
+                    prompt_dict[key] = [values[i] for i in kept]
+
         if "prompt_token_ids" in prompt:
             prompt["prompt_token_ids"] = self._validate_tokens(
                 tokenizer,
@@ -636,7 +725,6 @@ class TokenizeParams:
                 tokenizer,
                 prompt["prompt_embeds"],  # type: ignore[typeddict-item]
             )
-        prompt_dict = cast(dict, prompt)
         for key in _PARALLEL_TO_PROMPT_TOKENS:
             parallel = prompt_dict.get(key)
             if parallel is None:

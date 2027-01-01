@@ -9,6 +9,8 @@
 # not sure why, they are created from a different context.
 # the only successful approach is to call cuda driver API in C.
 import atexit
+import ctypes
+import functools
 import gc
 import mmap
 from collections.abc import Collection, Generator
@@ -57,6 +59,14 @@ except ModuleNotFoundError:
     python_create_and_map = None
     python_unmap_and_release = None
     lib_name = None
+
+
+@functools.cache
+def _libc_mlock() -> Any:
+    fn = ctypes.CDLL(None, use_errno=True).mlock
+    fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    fn.restype = ctypes.c_int
+    return fn
 
 
 class CuMemAllocator:
@@ -136,24 +146,53 @@ class CuMemAllocator:
         python_unmap_and_release(*allocation_handle)
 
     @staticmethod
+    @functools.cache
+    def _uses_host_page_tables(device: int) -> bool:
+        if not current_platform.is_cuda():
+            return False
+        # cudaDevAttrPageableMemoryAccessUsesHostPageTables
+        value, error = libcudart.cudaDeviceGetAttribute(100, device)
+        if error:
+            libcudart.cudaGetLastError()
+        return not error and value == 1
+
+    @staticmethod
+    def _lock_cpu_backup(ptr: int, size_in_bytes: int) -> None:
+        # Where the GPU uses the CPU page tables (Grace), reclaim can unmap
+        # unlocked backup pages and make the next copy fault on every page.
+        device = torch.accelerator.current_device_index()
+        if not CuMemAllocator._uses_host_page_tables(device):
+            return
+        if _libc_mlock()(ptr, size_in_bytes) != 0:
+            logger.warning_once(
+                "Could not mlock sleep mode CPU backups (errno %d); under host "
+                "memory pressure, wake may slow down. Raise the memlock limit, "
+                "e.g. `docker run --ulimit memlock=-1`.",
+                ctypes.get_errno(),
+            )
+
+    @staticmethod
     def _create_cpu_backup(size_in_bytes: int) -> torch.Tensor:
-        backup = torch.frombuffer(
+        # On Grace, registered mmap pages get migrated, some into GPU memory.
+        if PIN_MEMORY:
+            ptr, error = libcudart.cudaHostAlloc(size_in_bytes)
+            if not error:
+                CuMemAllocator._lock_cpu_backup(ptr, size_in_bytes)
+                buffer = (ctypes.c_uint8 * size_in_bytes).from_address(ptr)
+                return torch.frombuffer(buffer, dtype=torch.uint8)
+            libcudart.cudaGetLastError()
+            logger.warning_once(
+                "cudaHostAlloc failed (error %d); sleep mode CPU backups "
+                "fall back to pageable memory.",
+                error,
+            )
+        return torch.frombuffer(
             mmap.mmap(-1, size_in_bytes, flags=mmap.MAP_PRIVATE), dtype=torch.uint8
         )
-        if PIN_MEMORY:
-            error = libcudart.cudaHostRegister(backup.data_ptr(), size_in_bytes)
-            if error:
-                libcudart.cudaGetLastError()
-                logger.warning_once(
-                    "cudaHostRegister failed (error %d); sleep mode CPU backups "
-                    "fall back to pageable memory.",
-                    error,
-                )
-        return backup
 
     @staticmethod
     def _release_cpu_backup(backup: torch.Tensor) -> None:
-        if backup.is_pinned() and libcudart.cudaHostUnregister(backup.data_ptr()):
+        if backup.is_pinned() and libcudart.cudaFreeHost(backup.data_ptr()):
             libcudart.cudaGetLastError()
 
     @staticmethod

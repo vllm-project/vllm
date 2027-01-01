@@ -11,10 +11,6 @@ from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.kernels.triton.fused_pre_fc_norms import fused_pre_fc_norms
-from vllm.logger import init_logger
-from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
-    fused_allreduce_gemma_rms_norm,
-)
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -39,8 +35,6 @@ from vllm.model_executor.models.utils import (
 from vllm.sequence import IntermediateTensors
 
 from .model import Qwen3_5DecoderLayer, Qwen3_5Model, Qwen3_5RMSNorm
-
-logger = init_logger(__name__)
 
 
 class Qwen3_5MultiTokenPredictor(nn.Module):
@@ -144,6 +138,10 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
         if mtp_layer.mlp_output_is_partial:
             # The MTP layer's MLP/MoE output is an un-reduced TP partial;
             # fuse its all-reduce into the final norm.
+            from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
+                fused_allreduce_gemma_rms_norm,
+            )
+
             hidden_states, _ = fused_allreduce_gemma_rms_norm(
                 hidden_states, residual, self.norm
             )

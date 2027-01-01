@@ -3,14 +3,15 @@
 
 use std::borrow::Cow;
 
-use axum::Json;
-use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::rejection::{BytesRejection, FailedToBufferBody, JsonRejection, QueryRejection};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use thiserror_ext::{AsReport as _, Construct, Macro};
 use vllm_engine_core_client::protocol::output::RequestError;
 
 use crate::routes::openai::utils::types::{ErrorDetail, ErrorResponse};
+use crate::utils::Json;
+use crate::utils::json::path_segments;
 
 /// Small OpenAI-style error family used by the minimal HTTP layer.
 #[derive(Debug, Construct, Macro)]
@@ -43,6 +44,14 @@ pub enum ApiError {
     },
     /// The requested operation conflicts with current server state.
     Conflict { message: String },
+    /// The request body, encoded or decoded, exceeds the configured limit.
+    PayloadTooLarge { message: String },
+    /// The request is well-formed but names content that cannot be used,
+    /// such as a media URL whose host cannot be reached.
+    UnprocessableEntity {
+        message: String,
+        param: Option<&'static str>,
+    },
     /// An unexpected internal failure happened before streaming started.
     ServerError { message: String },
     /// The engine rejected the request with a retryable error.
@@ -56,6 +65,8 @@ impl ApiError {
             Self::InvalidRequest { .. } => StatusCode::BAD_REQUEST,
             Self::ModelNotFound { .. } | Self::NotFound { .. } => StatusCode::NOT_FOUND,
             Self::Conflict { .. } => StatusCode::CONFLICT,
+            Self::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::UnprocessableEntity { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             Self::ServerError { .. } => StatusCode::INTERNAL_SERVER_ERROR,
             Self::JsonParseError { .. } | Self::InvalidQuery { .. } => StatusCode::BAD_REQUEST,
             Self::ServiceUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
@@ -90,9 +101,15 @@ impl ApiError {
             Self::JsonParseError { message, param } | Self::InvalidQuery { message, param } => {
                 ("Bad Request", message.clone(), param.clone())
             }
-            // Python has no error class for 409; like its `HTTPException`
-            // handler, name the status.
+            // Python has no error class for 409 or 413; like its
+            // `HTTPException` handler, name the status.
             Self::Conflict { message } => ("Conflict", message.clone(), None),
+            Self::PayloadTooLarge { message } => ("Payload Too Large", message.clone(), None),
+            Self::UnprocessableEntity { message, param } => (
+                "UnprocessableEntityError",
+                message.clone(),
+                param.map(str::to_string),
+            ),
             Self::ServerError { message } => ("InternalServerError", message.clone(), None),
             Self::ServiceUnavailable { message } => {
                 ("ServiceUnavailableError", message.clone(), None)
@@ -122,13 +139,12 @@ fn truncate_echoed_model(model: &str) -> Cow<'_, str> {
 
 impl From<JsonRejection> for ApiError {
     fn from(error: JsonRejection) -> Self {
-        // Axum deserializes JSON bodies through `serde_path_to_error`. Report
-        // the failing path as `body.<path>` on schema/type mismatches (like
-        // FastAPI's `loc`), while keeping syntax/EOF/content-type errors unset.
-        let param = matches!(&error, JsonRejection::JsonDataError(_))
-            .then(|| serde_rejection_param::<serde_json::Error>("body", &error))
-            .flatten();
-        Self::json_parse_error(error.body_text(), param)
+        if exceeds_body_limit(&error) {
+            return Self::payload_too_large(error.body_text());
+        }
+        // `crate::utils::Json` deserializes bodies itself, so this is a
+        // missing JSON content type or a body that could not be buffered.
+        Self::json_parse_error(error.body_text(), None)
     }
 }
 
@@ -141,37 +157,34 @@ impl From<QueryRejection> for ApiError {
     }
 }
 
+/// Whether buffering the body hit the request body limit.
+///
+/// Axum classifies an overrun of the decoded body (`DefaultBodyLimit`) itself.
+/// An overrun of the body on the wire (`request_body_layer`) reaches it through
+/// the decoder as an unknown body error, with the `LengthLimitError` further
+/// down the source chain.
+fn exceeds_body_limit(error: &JsonRejection) -> bool {
+    matches!(
+        error,
+        JsonRejection::BytesRejection(BytesRejection::FailedToBufferBody(
+            FailedToBufferBody::LengthLimitError(_)
+        ))
+    ) || std::iter::successors(Some(error as &dyn std::error::Error), |error| {
+        error.source()
+    })
+    .any(|error| error.is::<http_body_util::LengthLimitError>())
+}
+
 /// Extract a FastAPI-style `<prefix>.<path>` parameter name from an Axum
 /// rejection wrapping `serde_path_to_error::Error<E>`.
-///
-/// Note: because Serde buffers `#[serde(flatten)]` fields before deserializing
-/// the flattened struct, `serde_path_to_error` reports the path up to the
-/// enclosing struct (or `None` when flattened at the root).
 fn serde_rejection_param<E: std::error::Error + 'static>(
     prefix: &str,
     error: &(dyn std::error::Error + 'static),
 ) -> Option<String> {
-    use std::fmt::Write as _;
-
-    use serde_path_to_error::Segment;
-
     let path = std::iter::successors(Some(error), |error| error.source())
         .find_map(|error| error.downcast_ref::<serde_path_to_error::Error<E>>())?
         .path();
-    let mut out = String::new();
-    for segment in path {
-        match segment {
-            Segment::Map { key } => {
-                let _ = write!(out, ".{key}");
-            }
-            Segment::Seq { index } => {
-                let _ = write!(out, ".{index}");
-            }
-            // Skip Rust enum variant names and unknown placeholders so
-            // internal type names do not leak into `param`.
-            Segment::Enum { .. } | Segment::Unknown => {}
-        }
-    }
+    let out: String = path_segments(path).map(|segment| format!(".{segment}")).collect();
     (!out.is_empty()).then(|| format!("{prefix}{out}"))
 }
 
@@ -209,6 +222,9 @@ fn classified_error(
     match kind {
         vllm_text::ErrorKind::InvalidRequest { param } => {
             invalid_request!(param = param, "{}", error.as_report())
+        }
+        vllm_text::ErrorKind::Unprocessable => {
+            ApiError::unprocessable_entity(error.to_report_string(), None)
         }
         vllm_text::ErrorKind::Unavailable => ApiError::ServiceUnavailable {
             message: error.to_report_string(),
@@ -271,6 +287,8 @@ mod tests {
             ApiError::not_found("No adapter found for /not/an/adapter"),
             ApiError::json_parse_error("expected value at line 1 column 1", None),
             ApiError::conflict("A profiling session is already active."),
+            ApiError::payload_too_large("Failed to buffer the request body: length limit exceeded"),
+            ApiError::unprocessable_entity("media fetch failed", None),
             ApiError::server_error("Internal server error"),
             ApiError::service_unavailable("Generation is paused."),
         ];
@@ -284,6 +302,8 @@ mod tests {
             {"error":{"message":"No adapter found for /not/an/adapter","type":"NotFoundError","param":null,"code":404}}
             {"error":{"message":"expected value at line 1 column 1","type":"Bad Request","param":null,"code":400}}
             {"error":{"message":"A profiling session is already active.","type":"Conflict","param":null,"code":409}}
+            {"error":{"message":"Failed to buffer the request body: length limit exceeded","type":"Payload Too Large","param":null,"code":413}}
+            {"error":{"message":"media fetch failed","type":"UnprocessableEntityError","param":null,"code":422}}
             {"error":{"message":"Internal server error","type":"InternalServerError","param":null,"code":500}}
             {"error":{"message":"Generation is paused.","type":"ServiceUnavailableError","param":null,"code":503}}"#]].assert_eq(&rendered);
     }
@@ -426,6 +446,43 @@ mod tests {
         );
     }
 
+    /// A media URL that cannot be fetched is 422, as in Python; media the
+    /// request got wrong stays 400 and a failure on this side stays 500.
+    #[test]
+    fn media_fetch_failure_maps_to_unprocessable_entity() {
+        use std::time::Duration;
+
+        use llm_multimodal::{MediaConnectorError, MultiModalError};
+
+        let errors = [
+            MediaConnectorError::UnresolvableHost {
+                host: "unreachable.invalid".to_string(),
+                source: std::io::Error::other("no such host"),
+            },
+            MediaConnectorError::Timeout {
+                url: "https://example.com/a.png".to_string(),
+                budget: Duration::from_secs(5),
+            },
+            MediaConnectorError::InvalidUrl("relative URL without a base".to_string()),
+            MediaConnectorError::DataUrl("missing comma".to_string()),
+            MediaConnectorError::DecodeIo(std::io::Error::other("broken pipe")),
+        ];
+        let rendered = errors
+            .into_iter()
+            .map(|error| {
+                let error = vllm_chat::Error::from(MultiModalError::Media(error));
+                let api_error = chat_request_error("failed to submit chat request", error);
+                serde_json::to_string(&api_error.to_error_response()).unwrap()
+            })
+            .join("\n");
+        expect![[r#"
+            {"error":{"message":"media host 'unreachable.invalid' could not be resolved: no such host","type":"UnprocessableEntityError","param":null,"code":422}}
+            {"error":{"message":"media fetch of https://example.com/a.png timed out after 5s","type":"UnprocessableEntityError","param":null,"code":422}}
+            {"error":{"message":"invalid media URL: relative URL without a base","type":"UnprocessableEntityError","param":null,"code":422}}
+            {"error":{"message":"data URL parse error: missing comma","type":"BadRequestError","param":null,"code":400}}
+            {"error":{"message":"failed to submit chat request: I/O error while decoding media: broken pipe","type":"InternalServerError","param":null,"code":500}}"#]].assert_eq(&rendered);
+    }
+
     #[test]
     fn chat_template_failure_stays_internal() {
         let error = vllm_chat::Error::ChatTemplate("render task join error".to_string());
@@ -562,79 +619,5 @@ mod tests {
         assert_eq!(api_error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
         let response = api_error.to_error_response();
         assert!(response.error.message.starts_with("failed to submit completion request:"));
-    }
-
-    #[test]
-    fn json_rejection_reports_body_path_for_data_errors_only() {
-        #[derive(Debug, serde::Deserialize)]
-        #[expect(dead_code)]
-        struct Item {
-            count: u32,
-        }
-
-        #[derive(Debug, serde::Deserialize)]
-        #[expect(dead_code)]
-        enum Mode {
-            Nested { limit: u32 },
-        }
-
-        #[derive(Debug, serde::Deserialize)]
-        #[expect(dead_code)]
-        struct Flattened {
-            extra: Option<u32>,
-        }
-
-        #[derive(Debug, serde::Deserialize)]
-        #[expect(dead_code)]
-        struct Body {
-            required: String,
-            temperature: Option<f32>,
-            stream_interval: Option<std::num::NonZeroU32>,
-            items: Option<Vec<Item>>,
-            mode: Option<Mode>,
-            #[serde(flatten)]
-            flattened: Flattened,
-        }
-
-        let cases = [
-            (
-                r#"{"required":"ok","temperature":"hot"}"#,
-                Some("body.temperature"),
-            ),
-            (
-                r#"{"required":"ok","stream_interval":0}"#,
-                Some("body.stream_interval"),
-            ),
-            (
-                r#"{"required":"ok","items":[{"count":"bad"}]}"#,
-                Some("body.items.0.count"),
-            ),
-            (
-                r#"{"required":"ok","mode":{"Nested":{"limit":"bad"}}}"#,
-                Some("body.mode.limit"),
-            ),
-            // Root-level `#[serde(flatten)]` buffers fields in Serde before
-            // deserializing the inner struct, so no leaf path is recorded.
-            (r#"{"required":"ok","extra":"bad"}"#, None),
-            (r#"{}"#, None),
-            (r#"{"required":"ok","temperature":"#, None),
-        ];
-        for (payload, expected_param) in cases {
-            let rejection = Json::<Body>::from_bytes(payload.as_bytes()).unwrap_err();
-            let api_error = ApiError::from(rejection);
-            assert_eq!(
-                api_error.status_code(),
-                StatusCode::BAD_REQUEST,
-                "{payload}"
-            );
-            let response = api_error.to_error_response();
-            assert_eq!(response.error.error_type, "Bad Request", "{payload}");
-            assert_eq!(
-                response.error.param.as_deref(),
-                expected_param,
-                "{payload} -> {:?}",
-                response.error
-            );
-        }
     }
 }

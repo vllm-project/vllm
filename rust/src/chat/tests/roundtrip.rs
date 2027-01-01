@@ -24,12 +24,12 @@ use futures::{Stream, StreamExt as _, stream};
 use serde::ser::Error as _;
 use serde::{Serialize, Serializer};
 use serde_json_fmt::JsonFormat as JsonFmt;
-use serial_test::file_serial;
 use vllm_chat::{
     AssistantContentBlock, AssistantMessage, AssistantMessageExt as _, AssistantToolCall,
     ChatEvent, ChatMessage, ChatRequest, ChatRole, ChatTool, ChatToolChoice, FinishReason,
-    GenerationPromptMode, LoadModelBackendsOptions, NewChatOutputProcessorOptions, ParserSelection,
-    RendererSelection, ToolStrictLevel, load_model_backends,
+    GenerationPromptMode, LoadModelBackendsOptions, ModelRegistry, NewChatOutputProcessorOptions,
+    ParserSelection, RendererSelection, ToolStrictLevel, load_model_backends,
+    register_builtin_models,
 };
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 use vllm_parser::output_grammar::BuiltOutputGrammar;
@@ -65,8 +65,8 @@ struct RoundtripCase {
     /// every case runs the variants without one. The variants answered with
     /// content need a template that renders a final turn without tool calls
     /// back to its completion (some templates drop its reasoning or its stop
-    /// suffix); the variant answered with calls needs a tool grammar, which
-    /// holds the calls next to the schema.
+    /// suffix); the `auto` variants need a tool grammar, which holds the calls
+    /// next to the schema (without one the request is refused).
     with_schema: &'static [ToolCallMixVariant],
 }
 
@@ -283,12 +283,9 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The MiniMax M3 tool parser builds no tool grammar, so the schema
-            // excludes the calls.
-            with_schema: &[
-                ToolCallMixVariant::NoneSchema,
-                ToolCallMixVariant::AutoSchemaContent,
-            ],
+            // The MiniMax M3 tool parser builds no tool grammar, so `auto` with a
+            // schema is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 
@@ -344,12 +341,9 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Toggleable { default: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The GLM-4.5 tool parser builds no tool grammar, so the schema
-            // excludes the calls.
-            with_schema: &[
-                ToolCallMixVariant::NoneSchema,
-                ToolCallMixVariant::AutoSchemaContent,
-            ],
+            // The GLM-4.5 tool parser builds no tool grammar, so `auto` with a
+            // schema is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 
@@ -391,7 +385,10 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: true,
-            with_schema: &[ToolCallMixVariant::AutoSchemaCalls],
+            // The Gemma 4 parser builds no tool grammar, so `auto` with a
+            // schema is refused, and a final turn without tool calls does not
+            // render back to its completion (no `<|tool_response>` suffix).
+            with_schema: &[],
         }
     }
 
@@ -453,12 +450,9 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::DisableReasoning { default: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The Muse parser builds no tool grammar, so the schema excludes the
-            // calls.
-            with_schema: &[
-                ToolCallMixVariant::NoneSchema,
-                ToolCallMixVariant::AutoSchemaContent,
-            ],
+            // The Muse parser builds no tool grammar, so `auto` with a schema
+            // is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 
@@ -468,19 +462,16 @@ impl RoundtripCase {
         Self {
             model_id: "meta-models/Muse-Glimmer-30B",
             assistant_stop_suffix: "<|eot|>",
-            tool_call_parser: ParserSelection::Explicit("muse".to_owned()),
-            reasoning_parser: ParserSelection::Explicit("muse".to_owned()),
+            tool_call_parser: ParserSelection::Explicit("muse_glimmer".to_owned()),
+            reasoning_parser: ParserSelection::Explicit("muse_glimmer".to_owned()),
             // The template has no thinking switch; `reasoning_strength` only
             // tunes the hint.
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The Muse parser builds no tool grammar, so the schema excludes the
-            // calls.
-            with_schema: &[
-                ToolCallMixVariant::NoneSchema,
-                ToolCallMixVariant::AutoSchemaContent,
-            ],
+            // The Muse parser builds no tool grammar, so `auto` with a schema
+            // is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 
@@ -502,6 +493,25 @@ impl RoundtripCase {
         }
     }
 
+    /// HY4's compact tool-call markers, with the suffix discovered from the
+    /// tokenizer as for HY3.
+    fn hy_v4() -> Self {
+        Self {
+            model_id: "tencent/Hy4",
+            assistant_stop_suffix: "<｜hy_end:opensource｜>",
+            tool_call_parser: ParserSelection::Auto,
+            reasoning_parser: ParserSelection::Auto,
+            thinking_behavior: ThinkingBehavior::ReasoningEffort {
+                default: true,
+                enabled: "high",
+                disabled: "no_think",
+            },
+            json_style: JsonStyle::Spaced,
+            sort_json_keys: false,
+            with_schema: ToolCallMixVariant::WITH_SCHEMA,
+        }
+    }
+
     /// SeedOSS with `<seed:think>` / `</seed:think>` reasoning tags.
     fn seed_oss() -> Self {
         Self {
@@ -512,12 +522,9 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The Seed-OSS tool parser builds no tool grammar, so the schema
-            // excludes the calls.
-            with_schema: &[
-                ToolCallMixVariant::NoneSchema,
-                ToolCallMixVariant::AutoSchemaContent,
-            ],
+            // The Seed-OSS tool parser builds no tool grammar, so `auto` with a
+            // schema is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 
@@ -563,11 +570,12 @@ impl RoundtripCase {
         }
     }
 
-    /// GPT-OSS Harmony token-id renderer and native Harmony output processor.
+    /// GPT-OSS Harmony token-id renderer and Harmony unified parser.
     fn gpt_oss() -> Self {
         Self {
             model_id: "openai/gpt-oss-20b",
-            assistant_stop_suffix: "",
+            // Every fixture this case runs ends with a tool call.
+            assistant_stop_suffix: "<|call|>",
             tool_call_parser: ParserSelection::Auto,
             reasoning_parser: ParserSelection::Auto,
             thinking_behavior: ThinkingBehavior::Always { value: true },
@@ -587,6 +595,22 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Compact,
             sort_json_keys: true,
+            // Inkling builds no tool grammar and frames no answer, so `auto`
+            // with a schema is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
+        }
+    }
+
+    /// Ergo control-token turns (native token-id renderer + unified parser).
+    fn ergo() -> Self {
+        Self {
+            model_id: "Amazon-FMR/Ergo",
+            assistant_stop_suffix: "<ctrl100>",
+            tool_call_parser: ParserSelection::Auto,
+            reasoning_parser: ParserSelection::Auto,
+            thinking_behavior: ThinkingBehavior::Toggleable { default: true },
+            json_style: JsonStyle::Compact,
+            sort_json_keys: false,
             with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
     }
@@ -604,12 +628,9 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The v11+ Mistral tool parser builds no tool grammar, so the
-            // schema excludes the calls.
-            with_schema: &[
-                ToolCallMixVariant::NoneSchema,
-                ToolCallMixVariant::AutoSchemaContent,
-            ],
+            // The v11+ Mistral tool parser builds no tool grammar, so `auto`
+            // with a schema is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 }
@@ -619,7 +640,6 @@ macro_rules! roundtrip_tests {
         paste::paste! {
             $(
                 #[tokio::test]
-                #[file_serial([<hf_ $case>])]
                 $(#[$case_attr])*
                 async fn [<roundtrip_ $case>]() -> Result<()> {
                     let case = RoundtripCase::$case();
@@ -658,11 +678,20 @@ roundtrip_tests! {
     // HY3's final plain-assistant history omits EOS; tool-call history keeps it
     // and exercises both stages of the tokenizer-derived unified parser.
     hy_v3 => [tool_call_mix],
+    hy_v4 => [reasoning_and_content, tool_call_mix],
     muse_spark => [reasoning_and_content, tool_call_mix],
     muse_glimmer => [reasoning_and_content], // Glimmer drops content on tool-call turns in history
     gpt_oss => [tool_call_mix], // Harmony strips reasoning in history if there's no tool call
     inkling => [reasoning_and_content, tool_call_mix],
+    ergo => [reasoning_and_content, tool_call_mix],
     mistral_large4 => [reasoning_and_content, tool_call_mix],
+}
+
+/// The registry with the model families built into `vllm-chat`.
+fn builtin_registry() -> ModelRegistry {
+    let mut registry = ModelRegistry::new();
+    registry.register(register_builtin_models);
+    registry
 }
 
 /// Run the fixed reasoning+content fixture for one model/parser case.
@@ -894,6 +923,7 @@ async fn load_roundtrip_backends(case: &RoundtripCase) -> Result<vllm_chat::Load
             language_model_only: true,
             ..Default::default()
         },
+        &builtin_registry(),
     )
     .await
     .with_context(|| format!("failed to load HF model files for {}", case.model_id))
@@ -1108,6 +1138,7 @@ fn decoded_completion_stream(
 ) -> Result<Pin<Box<dyn Stream<Item = vllm_chat::Result<DecodedTextEvent>> + Send>>> {
     let mut events = vec![DecodedTextEvent::Start {
         prompt_token_ids: Arc::from(prompt_token_ids.clone().into_boxed_slice()),
+        prompt_cache_usage: Default::default(),
         prompt_logprobs: None,
         prompt_token_id_logprobs: None,
     }];
@@ -1162,6 +1193,7 @@ fn decoded_completion_stream(
                     spec_decode_metrics: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                     timestamps: Default::default(),
                 })),
             }
@@ -1177,6 +1209,7 @@ fn decoded_completion_stream(
                 spec_decode_metrics: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
                 timestamps: Default::default(),
             });
             events.push(DecodedTextEvent::TextDelta {
@@ -1419,6 +1452,18 @@ fn check_grammar_replay_file(
             CompletionBody::TokenIds(body) => (tokenizer.decode(body, false)?, body.to_vec()),
         };
         generation_token_ids.push(stop_token_id);
+        // The engine stops at the first stop token, such as Harmony's `<|call|>`
+        // after the first of several calls.
+        let (completion, generation_token_ids) = match generation_token_ids
+            .iter()
+            .position(|token_id| all_stop_token_ids.contains(token_id))
+        {
+            Some(stop) if stop + 1 < generation_token_ids.len() => (
+                tokenizer.decode(&generation_token_ids[..stop], false)?,
+                generation_token_ids[..=stop].to_vec(),
+            ),
+            _ => (completion, generation_token_ids),
+        };
         let generation = GrammarReplayGeneration {
             completion,
             generation_token_ids,

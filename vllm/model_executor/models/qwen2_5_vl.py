@@ -43,15 +43,10 @@ from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import (
 )
 from transformers.video_utils import VideoMetadata
 
-from vllm.compilation.decorators import (
-    should_torch_compile_mm_encoder,
-    support_torch_compile,
-)
 from vllm.config import VllmConfig
 from vllm.config.multimodal import VideoDummyOptions
 from vllm.distributed import parallel_state
 from vllm.distributed import utils as dist_utils
-from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import get_act_and_mul_fn
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.conv import Conv3dLayer
@@ -59,7 +54,7 @@ from vllm.model_executor.layers.fusion.mm_input_norm import (
     IdentityInputNorm,
     build_mm_input_norm,
 )
-from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -94,7 +89,6 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.cache import LRUCache
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
-from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from ...utils.gpu_sync_debug import gpu_sync_allowed
 from .encoder_cudagraph_utils import Qwen2VLEncoderCudaGraphMixin
@@ -111,8 +105,8 @@ from .interfaces import (
 )
 from .qwen2_vl import (
     Qwen2VLDummyInputsBuilder,
+    Qwen2VLFeatureProcessor,
     Qwen2VLMultiModalDataParser,
-    Qwen2VLMultiModalProcessor,
     Qwen2VLProcessingInfo,
 )
 from .utils import (
@@ -128,9 +122,6 @@ from .vision import (
     is_vit_use_data_parallel,
     run_dp_sharded_mrope_vision_model,
 )
-
-logger = init_logger(__name__)
-
 
 # === Vision Inputs === #
 
@@ -431,17 +422,6 @@ class Qwen2_5_VisionAttention(nn.Module):
         return output
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "x": 0,
-        "cu_seqlens": 0,
-        "sequence_lengths": 0,
-        "rotary_pos_emb_cos": 0,
-        "rotary_pos_emb_sin": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class Qwen2_5_VisionBlock(nn.Module):
     def __init__(
         self,
@@ -455,7 +435,7 @@ class Qwen2_5_VisionBlock(nn.Module):
     ) -> None:
         super().__init__()
         if norm_layer is None:
-            norm_layer = partial(nn.LayerNorm, eps=1e-6)
+            norm_layer = partial(LayerNorm, eps=1e-6, enforce_enable=True)
         self.norm1 = norm_layer(dim)
         self.norm2 = norm_layer(dim)
         self.attn = Qwen2_5_VisionAttention(
@@ -497,13 +477,6 @@ class Qwen2_5_VisionBlock(nn.Module):
         return x
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "x": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class Qwen2_5_VisionPatchEmbed(nn.Module):
     def __init__(
         self,
@@ -533,13 +506,6 @@ class Qwen2_5_VisionPatchEmbed(nn.Module):
         return x
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "x": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class Qwen2_5_VisionPatchMerger(nn.Module):
     def __init__(
         self,
@@ -639,7 +605,7 @@ class Qwen2_5_VisionTransformer(nn.Module):
         )
         self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
 
-        norm_layer = partial(RMSNorm, eps=norm_eps)
+        norm_layer = partial(RMSNorm, eps=norm_eps, enforce_enable=True)
         head_dim = self.hidden_size // self.num_heads
         # FP8 attention: Q/K/V become independent contiguous tensors after
         # quantization, so FlashInfer cu_seqlens uses uniform stride.
@@ -800,19 +766,6 @@ class Qwen2_5_VisionTransformer(nn.Module):
         )
         self._rope_by_thw_cache[cache_key] = result
         return result
-
-    def compute_attn_mask_seqlen(
-        self,
-        cu_seqlens: torch.Tensor,
-    ) -> torch.Tensor:
-        max_seqlen = torch.zeros([], device=cu_seqlens.device)
-        if self.attn_backend in {
-            AttentionBackendEnum.FLASH_ATTN,
-            AttentionBackendEnum.ROCM_AITER_FA,
-            AttentionBackendEnum.TRITON_ATTN,
-        }:
-            max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()
-        return max_seqlen
 
     @staticmethod
     def invert_permutation(perm: torch.Tensor) -> torch.Tensor:
@@ -1166,8 +1119,14 @@ class Qwen2_5_VLProcessingInfo(Qwen2VLProcessingInfo):
             allow_missing_mm_embeddings=self.allow_missing_mm_embeddings,
         )
 
+    def get_video_pruning_rate(self) -> float | None:
+        mm_config = self.ctx.get_mm_config()
+        if not mm_config.is_multimodal_pruning_enabled():
+            return None
+        return mm_config.video_pruning_rate
 
-class Qwen2_5_VLMultiModalProcessor(Qwen2VLMultiModalProcessor):
+
+class Qwen2_5_VLMultiModalProcessor(Qwen2VLFeatureProcessor):
     def _get_mm_fields_config(
         self,
         hf_inputs: BatchFeature,
