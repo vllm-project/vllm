@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING
 
@@ -301,3 +302,120 @@ class JsonMemberScan:
         ):
             return None
         return _open_value_extender(self.depth, self.in_string, self.escape)
+
+
+class JsonStringMemberScan:
+    """Scan a `{..., "<key>": "..."}` JSON object for a top-level string member.
+
+    Each character is read once. Tracks JSON nesting depth and string/escape
+    boundaries so nested members (e.g. `{"arguments": {"name": "Alice"},
+    "name": "create_contact"}`) and quoted text inside values cannot shadow
+    the top-level key.
+    """
+
+    def __init__(self, key: str) -> None:
+        self.key = key
+        self.parts_seen = 0
+        self.depth = 0
+        self.in_string = False
+        self.escape = False
+        self.expecting_key = False
+        self.after_key = False
+        self.matched_key = False
+        self.awaiting_value = False
+        self.capturing_value = False
+        self.done = False
+        self.str_parts: list[str] | None = None
+        self.value: str | None = None
+
+    @staticmethod
+    def _decode_json_string(raw: str) -> str:
+        if "\\" not in raw:
+            return raw
+        try:
+            decoded = json.loads(f'"{raw}"')
+        except json.JSONDecodeError:
+            return raw
+        return decoded if isinstance(decoded, str) else raw
+
+    def feed(self, text: str) -> None:
+        for ch in text:
+            if self.done:
+                return
+            if self.in_string:
+                if self.escape:
+                    self.escape = False
+                    if self.str_parts is not None:
+                        self.str_parts.append(ch)
+                    continue
+                if ch == "\\":
+                    self.escape = True
+                    if self.str_parts is not None:
+                        self.str_parts.append(ch)
+                    continue
+                if ch == '"':
+                    self.in_string = False
+                    if self.str_parts is not None:
+                        decoded = self._decode_json_string("".join(self.str_parts))
+                        self.str_parts = None
+                        if self.capturing_value:
+                            self.capturing_value = False
+                            self.value = decoded
+                            if decoded:
+                                self.done = True
+                        else:
+                            self.matched_key = decoded == self.key
+                            self.expecting_key = False
+                            self.after_key = True
+                    continue
+                if self.str_parts is not None:
+                    self.str_parts.append(ch)
+                continue
+
+            if ch in _JSON_WS:
+                continue
+
+            if self.awaiting_value:
+                self.awaiting_value = False
+                if ch == '"':
+                    self.in_string = True
+                    self.capturing_value = True
+                    self.str_parts = []
+                    continue
+
+            if self.after_key:
+                self.after_key = False
+                if ch == ":" and self.depth == 1:
+                    if self.matched_key:
+                        self.awaiting_value = True
+                    self.matched_key = False
+                    continue
+                self.matched_key = False
+
+            if ch == '"':
+                self.in_string = True
+                if self.depth == 1 and self.expecting_key:
+                    self.str_parts = []
+                continue
+            if ch in "{[":
+                if self.depth == 0:
+                    if ch == "{":
+                        self.depth = 1
+                        self.expecting_key = True
+                    else:
+                        # A root JSON array cannot have top-level object keys.
+                        self.done = True
+                else:
+                    self.depth += 1
+                continue
+            if ch in "}]":
+                if self.depth > 0:
+                    self.depth -= 1
+                    if self.depth == 0:
+                        self.done = True
+                continue
+            if ch == "," and self.depth == 1:
+                self.expecting_key = True
+                self.matched_key = False
+                self.after_key = False
+                self.awaiting_value = False
