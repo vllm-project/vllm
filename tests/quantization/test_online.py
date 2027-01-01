@@ -3918,6 +3918,7 @@ def _fp8_moe_source_method(
         (source, scheme)
         for source in ("fp8", "compressed_tensors", "quark")
         for scheme in (
+            "block_aligned",
             "block_partial",
             "block_small",
             "per_tensor",
@@ -3938,8 +3939,9 @@ def test_fp8_moe_dequantize_weight_numerics(
     per-tensor and per-channel scales, whatever the chunking."""
     import vllm.model_executor.layers.quantization.utils.fp8_utils as fp8_utils
 
-    # Partial trailing blocks: each w13 shard has its own block grid.
+    # Each w13 shard has its own block grid.
     block_size, inter, hidden = {
+        "block_aligned": ([64, 32], 128, 192),
         "block_partial": ([128, 128], 192, 320),
         "block_small": ([64, 32], 96, 96),
     }.get(scheme, (None, 64, 96))
