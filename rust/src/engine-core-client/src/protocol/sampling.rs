@@ -157,7 +157,7 @@ pub struct EngineCoreSamplingParams {
     /// cache; newly computed blocks may still populate the cache. `None`
     /// defers to engine-core defaults.
     pub skip_reading_prefix_cache: Option<bool>,
-    /// Additional request parameters for custom extensions (from `vllm_xargs`).
+    /// Additional request parameters for custom extensions.
     pub extra_args: Option<HashMap<String, serde_json::Value>>,
     /// Number of prompt tokens to skip from returned routed-expert data.
     /// A value of zero returns routing data for the entire prompt.
