@@ -7,17 +7,25 @@ is a regular draft KV cache layer; both are covered by their own tests and by
 tests/v1/e2e/spec_decode/test_dmtp.py.
 """
 
+import contextlib
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
 from safetensors.torch import save_file
 
+from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.models.qwen3_dmtp import MTPT1Residual
+from vllm.v1.worker.gpu.spec_decode.dmtp import speculator as dmtp_speculator
 from vllm.v1.worker.gpu.spec_decode.dmtp.native_mtp import NativeMTP, _native_weights
-from vllm.v1.worker.gpu.spec_decode.dmtp.speculator import greedy_selector_walk
+from vllm.v1.worker.gpu.spec_decode.dmtp.speculator import (
+    DMTPSpeculator,
+    greedy_selector_walk,
+)
 
 HIDDEN = 256
 VOCAB = 1000
@@ -122,6 +130,74 @@ def test_native_prepare_pairs_rows_with_successors():
     assert native.positions[:13].tolist() == [p + 1 for p in positions.tolist()]
     torch.testing.assert_close(native.hidden[:13], hidden)
     assert native.last_indices[:2].tolist() == [2, 12]
+
+
+def test_advance_native_uses_unpadded_rows_for_a_padded_target_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A FULL decode graph pads the target batch (e.g. 33 requests padded to
+    34). The native MTP layer runs eagerly with CUDAGraphMode.NONE, which
+    builds metadata for the real request/token counts, so it must receive
+    block tables and slot mappings cut to those counts too; padded rows
+    would fail FlashAttention's `seqused_k` / `block_table` shape checks."""
+    num_reqs, num_tokens = 33, 33 * 8
+    padded_reqs, padded_tokens = 34, 34 * 8
+    native = Mock()
+    native.forward.return_value = torch.zeros(num_reqs, HIDDEN)
+
+    speculator = object.__new__(DMTPSpeculator)
+    speculator.native_mtp = native
+    speculator.native_attn_groups = []
+    speculator.kv_cache_config = SimpleNamespace(kv_cache_groups=[])
+    speculator.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_size=1),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    speculator.model_state = Mock()
+    speculator.model_state.prepare_attn.return_value = {}
+    speculator.block_tables = SimpleNamespace(
+        input_block_tables=(torch.arange(padded_reqs * 2).view(padded_reqs, 2),),
+        slot_mappings=torch.arange(1 * padded_tokens).view(1, padded_tokens),
+    )
+    speculator._native_t1 = Mock()
+
+    query_start_loc_np = np.array(
+        [8 * i for i in range(num_reqs + 1)] + [num_tokens] * (padded_reqs - num_reqs),
+        dtype=np.int32,
+    )
+    input_batch = SimpleNamespace(
+        num_reqs=num_reqs,
+        num_tokens=num_tokens,
+        num_reqs_after_padding=padded_reqs,
+        num_tokens_after_padding=padded_tokens,
+        input_ids=torch.zeros(padded_tokens, dtype=torch.int64),
+        positions=torch.zeros(padded_tokens, dtype=torch.int64),
+        query_start_loc=torch.from_numpy(query_start_loc_np),
+        idx_mapping=torch.arange(num_reqs),
+    )
+    num_sampled = torch.ones(num_reqs, dtype=torch.int32)
+    num_rejected = torch.zeros(num_reqs, dtype=torch.int32)
+    last_sampled = torch.zeros(64, dtype=torch.int64)
+    next_prefill_tokens = torch.zeros(64, dtype=torch.int64)
+
+    monkeypatch.setattr(
+        dmtp_speculator, "set_forward_context", lambda *a, **k: contextlib.nullcontext()
+    )
+    speculator._advance_native(
+        input_batch,
+        torch.zeros(num_tokens, HIDDEN),
+        num_sampled,
+        num_rejected,
+        last_sampled,
+        next_prefill_tokens,
+    )
+
+    args = speculator.model_state.prepare_attn.call_args.args
+    assert args[1] == CUDAGraphMode.NONE
+    (block_tables, slot_mappings) = args[2], args[3]
+    assert all(bt.shape[0] == num_reqs for bt in block_tables)
+    assert slot_mappings.shape == (1, num_tokens)
+    native.forward.assert_called_once_with(num_reqs, num_tokens)
 
 
 def test_native_weights_reads_only_mtp_tensors(tmp_path):

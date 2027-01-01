@@ -174,13 +174,15 @@ class DMTPSpeculator(DFlash2Speculator):
         # Native row j sits at target row j's position, so the target batch's
         # query layout, block tables and slot mappings drive the native layer.
         # Read before DFlash2 overwrites the shared slot mappings.
+        # The native layer always runs eagerly on the real rows, even when the
+        # target batch was padded for a FULL decode graph; CUDAGraphMode.NONE
+        # below builds metadata for the unpadded counts, so the block tables
+        # and slot mappings must be unpadded too.
         block_tables = tuple(
-            block_table[: input_batch.num_reqs_after_padding]
+            block_table[:num_reqs]
             for block_table in self.block_tables.input_block_tables
         )
-        slot_mappings = self.block_tables.slot_mappings[
-            :, : input_batch.num_tokens_after_padding
-        ]
+        slot_mappings = self.block_tables.slot_mappings[:, :num_tokens]
         attn_metadata = self.model_state.prepare_attn(
             input_batch,
             CUDAGraphMode.NONE,
