@@ -496,11 +496,12 @@ def test_simple_cpu_offload_with_auto_numa(monkeypatch, enable_pickle):
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
     preflight = ParallelConfig(distributed_executor_backend="mp")
     preflight._numa_bind_auto = True
-    if not numa_utils._can_auto_bind(preflight, local_rank=0) or not (
-        numa_utils._probe_numactl_args(
-            numa_utils._get_numactl_worker_args(preflight, local_rank=0)
-        )
-    ):
+    if not numa_utils._can_auto_bind(preflight, local_rank=0):
+        pytest.skip("Host cannot engage automatic NUMA memory preference")
+    probe = numa_utils._probe_numactl_args(
+        numa_utils._get_numactl_worker_args(preflight, local_rank=0)
+    )
+    if probe is None or probe.returncode != 0:
         pytest.skip("Host cannot engage automatic NUMA memory preference")
 
     model = "Qwen/Qwen3-0.6B"
