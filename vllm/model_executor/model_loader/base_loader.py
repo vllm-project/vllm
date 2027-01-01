@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
+import os
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Generator
@@ -157,6 +158,11 @@ class BaseModelLoader(ABC):
                 if direct_reload_enabled():
                     track_loaded_params(model)  # what every update must load again
                 self.load_weights(model, model_config)
+                if (
+                    self.load_config.save_sharded_state_path is not None
+                    and model_config is vllm_config.model_config
+                ):
+                    self._save_sharded_state(model, model_config)
 
                 # Release transient tensors held by PyTorch's caching allocator
                 # before weight post-processing and raw CUDA driver allocations.
@@ -191,6 +197,36 @@ class BaseModelLoader(ABC):
         model = model.eval()
         bind_model_loader(model, self)
         return model
+
+    def _save_sharded_state(self, model: nn.Module, model_config: ModelConfig) -> None:
+        path = self.load_config.save_sharded_state_path
+        assert path is not None
+        if _has_online_quant(model):
+            raise ValueError(
+                "Saving sharded state during online quantization is not supported"
+            )
+
+        from vllm.model_executor.model_loader.sharded_state_loader import (
+            ShardedStateLoader,
+        )
+        from vllm.model_executor.model_loader.weight_tying import (
+            maybe_retie_word_embeddings,
+        )
+
+        # The checkpoint must have the same aliases as the model on reload.
+        # This helper runs only once per model, including normal post-processing.
+        maybe_retie_word_embeddings(model, model_config)
+        os.makedirs(path, exist_ok=True)
+        logger.info(
+            "Saving logical sharded state before weight post-processing to %s",
+            path,
+        )
+        ShardedStateLoader.save_model(
+            model,
+            path,
+            pattern=self.load_config.save_sharded_state_pattern,
+            max_size=self.load_config.save_sharded_state_max_size,
+        )
 
 
 _MODEL_LOADERS: WeakKeyDictionary[nn.Module, BaseModelLoader] = WeakKeyDictionary()

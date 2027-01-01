@@ -16,6 +16,7 @@ from safetensors.torch import save_file
 from vllm import LLM, SamplingParams
 from vllm.config import LoadConfig
 from vllm.model_executor.model_loader import ShardedStateLoader
+from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.transformers_utils.repo_utils import hf_api
 
 prompts = [
@@ -426,6 +427,57 @@ def test_save_model_rejects_bad_pattern_before_overwrite(monkeypatch, tmp_path):
     # The pre-existing shard is untouched and nothing new was written.
     assert colliding.read_bytes() == b"existing shard"
     assert sorted(p.name for p in tmp_path.iterdir()) == before
+
+
+def test_save_sharded_state_before_weight_postprocessing(tmp_path, monkeypatch):
+    from safetensors.torch import load_file
+
+    import vllm.model_executor.model_loader.base_loader as base_loader
+
+    class TestModelLoader(BaseModelLoader):
+        def download_model(self, model_config):
+            pass
+
+        def load_weights(self, model, model_config):
+            values = torch.arange(4, dtype=model.weight.dtype).reshape(2, 2)
+            model.weight.data.copy_(values)
+
+    model = torch.nn.Linear(2, 2, bias=False)
+    model.alias = torch.nn.Parameter(torch.zeros_like(model.weight))
+    save_path = tmp_path / "sharded_state"
+    load_config = LoadConfig(save_sharded_state_path=str(save_path))
+    vllm_config = SimpleNamespace(
+        device_config=SimpleNamespace(device="cpu"),
+        load_config=load_config,
+        quant_config=None,
+    )
+    model_config = SimpleNamespace(dtype=torch.float32)
+    vllm_config.model_config = model_config
+
+    def retie(model, model_config):
+        model.alias = model.weight
+
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.weight_tying.maybe_retie_word_embeddings",
+        retie,
+    )
+    monkeypatch.setattr(base_loader, "initialize_model", lambda **kwargs: model)
+
+    def reshape_weight(model, model_config, target_device):
+        model.weight = torch.nn.Parameter(model.weight.reshape(1, 4))
+
+    monkeypatch.setattr(base_loader, "process_weights_after_loading", reshape_weight)
+    _mock_pp_group(monkeypatch, 1)
+
+    loaded_model = TestModelLoader(load_config).load_model(vllm_config, model_config)
+
+    saved = load_file(
+        save_path / ShardedStateLoader.TP_ONLY_PATTERN.format(rank=0, part=0)
+    )
+    # The alias must already be tied when save_model filters shared storage.
+    assert set(saved) == {"alias"}
+    assert saved["alias"].shape == (2, 2)
+    assert loaded_model.weight.shape == (1, 4)
 
 
 @pytest.fixture(scope="module")
