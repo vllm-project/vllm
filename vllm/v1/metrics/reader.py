@@ -32,6 +32,7 @@ class Counter(Metric):
 _PER_POS_COUNTERS = (
     "vllm:spec_decode_num_accepted_tokens_per_pos",
     "vllm:spec_decode_num_draft_tokens_per_pos",
+    "vllm:spec_decode_num_verified_tokens_per_pos",
 )
 
 
