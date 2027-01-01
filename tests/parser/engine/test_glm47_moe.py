@@ -281,6 +281,40 @@ class TestStreamedToolArguments:
         assert len(result.tool_calls) == 2
         assert streamed == "".join(c.function.arguments for c in result.tool_calls)
 
+    @pytest.mark.parametrize(
+        "key",
+        [
+            "<arg_key>line_count</arg_key></arg_key>",
+            "<arg_key>line_count</arg_key> </arg_key>",
+            "<arg_key><arg_key>line_count</arg_key>",
+            "<arg_key>x</arg_key><arg_key>line_count</arg_key>",
+        ],
+        ids=[
+            "repeated_close",
+            "repeated_close_whitespace",
+            "repeated_open",
+            "key_without_value",
+        ],
+    )
+    def test_stray_arg_key_tags_stay_out_of_the_key(self, mock_request, key):
+        mock_request.tools = [WRITE_TOOL]
+        text = (
+            f"{LOOP_HEAD}{key}<arg_value>1</arg_value>\n"
+            f"<arg_key>content</arg_key><arg_value>ok</arg_value>{TOOL_CALL_END}"
+        )
+        streamed = _stream_arguments(
+            Glm47MoeParser(make_mock_tokenizer(VOCAB)), mock_request, _pieces(text, 7)
+        )
+        result = Glm47MoeParser(make_mock_tokenizer(VOCAB)).extract_tool_calls(
+            text, mock_request
+        )
+
+        assert (
+            streamed
+            == '{"file_path": "/repo/app.py", "line_count": 1, "content": "ok"}'
+        )
+        assert result.tool_calls[0].function.arguments == streamed
+
     def test_closed_pairs_are_parsed_once(self, mock_request, monkeypatch):
         """Streaming cost must not grow with the closed pairs already seen."""
         mock_request.tools = [WRITE_TOOL]
