@@ -453,9 +453,22 @@ def iter_store_chunks(
 
     # Leading nulls are safe only outside both the store mask and the reader's suffix.
     required_from = max(0, blocks_per_chunk - group_config.required_suffix_blocks)
+    check_pair = block_mask is None and blocks_per_chunk == 2
+    # Avoid copying a long slice when an early null can end the scan.
+    use_slice = block_mask is None and 2 < blocks_per_chunk <= 64
+    last_offset = blocks_per_chunk - 1
     for chunk_idx in range(start_chunk_idx, end_chunk_idx):
         start = chunk_idx * blocks_per_chunk
-        if block_ids[start + blocks_per_chunk - 1] == 0:
+        last = start + last_offset
+        if block_ids[last] == 0:
+            continue
+        if check_pair:
+            if block_ids[start]:
+                yield chunk_idx
+            continue
+        if use_slice:
+            if 0 not in block_ids[start:last]:
+                yield chunk_idx
             continue
         offset = (chunk_idx - start_chunk_idx) * blocks_per_chunk
         if block_mask is not None and not any(
