@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import random
+from pathlib import Path
 from typing import Any, NamedTuple, cast
 
 import numpy as np
 import pytest
-from transformers import AutoTokenizer, PreTrainedTokenizerBase
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+from transformers import AutoTokenizer, PreTrainedTokenizerBase, TokenizersBackend
 
 from vllm.benchmarks.datasets import (
+    BurstGPTDataset,
     RandomDataset,
     RandomMultiModalDataset,
     SampleRequest,
@@ -23,6 +28,25 @@ from vllm.benchmarks.datasets.datasets import (
 def hf_tokenizer() -> PreTrainedTokenizerBase:
     # Use a small, commonly available tokenizer
     return AutoTokenizer.from_pretrained("openai-community/gpt2")
+
+
+@pytest.mark.benchmark
+def test_burstgpt_preserves_trace_prompt_length(tmp_path: Path):
+    # A vocabulary entry can decode to more than one token when re-encoded.
+    backend = Tokenizer(
+        WordLevel({"a b": 0, "a": 1, "b": 2, "<unk>": 3}, unk_token="<unk>")
+    )
+    backend.pre_tokenizer = Whitespace()
+    tokenizer = TokenizersBackend(tokenizer_object=backend, unk_token="<unk>")
+    trace = tmp_path / "trace.csv"
+    trace.write_text("Timestamp,Model,Request tokens,Response tokens\n0,GPT-4,1,7\n")
+    dataset = BurstGPTDataset(dataset_path=str(trace), random_seed=42)
+
+    [request] = dataset.sample(tokenizer, num_requests=1)
+
+    assert request.prompt_len == 1
+    assert len(tokenizer.encode(request.prompt, add_special_tokens=False)) == 1
+    assert request.expected_output_len == 7
 
 
 class Params(NamedTuple):

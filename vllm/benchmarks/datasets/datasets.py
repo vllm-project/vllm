@@ -3170,6 +3170,8 @@ class BurstGPTDataset(BenchmarkDataset):
         **kwargs,
     ) -> list[SampleRequest]:
         samples = []
+        rng = np.random.default_rng(self.random_seed)
+        mismatched_requests = 0
         data = self._sample_loaded_data(num_requests=num_requests)
         for i in range(num_requests):
             input_len = int(data[i][2])
@@ -3184,15 +3186,24 @@ class BurstGPTDataset(BenchmarkDataset):
             # Generate a synthetic prompt: a list of token IDs computed as (i +
             # j) modulo vocab_size.
             token_ids = [(i + j) % vocab_size for j in range(input_len)]
-            prompt = tokenizer.decode(token_ids)
+            prompt, adjusted_ids, token_mismatch = gen_prompt_decode_to_target_len(
+                tokenizer, token_ids, input_len, rng=rng
+            )
+            mismatched_requests += int(token_mismatch != 0)
             samples.append(
                 SampleRequest(
                     prompt=prompt,
-                    prompt_len=input_len,
+                    prompt_len=len(adjusted_ids),
                     expected_output_len=output_len,
                     lora_request=lora_req,
                     request_id=request_id_prefix + str(i),
                 )
+            )
+        if mismatched_requests:
+            logger.warning(
+                "Could not match BurstGPT trace prompt lengths for %d requests "
+                "after decoding and re-encoding; using actual token lengths.",
+                mismatched_requests,
             )
         return samples
 
