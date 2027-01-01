@@ -60,6 +60,33 @@ def _mm_feature(offset: int, length: int) -> MultiModalFeatureSpec:
     )
 
 
+def test_anon_repr_hides_mm_data() -> None:
+    new_requests_data = _create_new_requests_data(None)
+    mm_position = PlaceholderRange(offset=0, length=4, is_embed=torch.ones(4).bool())
+    mm_position.get_num_embeds()  # Caches one integer per placeholder token.
+    new_requests_data.mm_features = [
+        MultiModalFeatureSpec(
+            data=MultiModalKwargsItem(
+                {
+                    "pixel_values": MultiModalFieldElem(
+                        data=torch.full((2, 3), 98765.0), field=MultiModalBatchedField()
+                    )
+                }
+            ),
+            mm_position=mm_position,
+            identifier="hash_0",
+            modality="image",
+        )
+    ]
+
+    dump = new_requests_data.anon_repr()
+
+    assert "98765" not in dump
+    assert "embeds_cumsum" not in dump
+    assert "Tensor(shape=torch.Size([2, 3])" in dump
+    assert "identifier='hash_0'" in dump
+
+
 def test_strip_covered_mm_data() -> None:
     """Items fully inside the computed prefix lose their data; items touching
     the uncomputed region keep it; already-None data stays None."""

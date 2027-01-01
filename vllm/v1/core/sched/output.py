@@ -150,6 +150,8 @@ class NewRequestData:
 
     # Version of __repr__ with the prompt data obfuscated
     def anon_repr(self) -> str:
+        from vllm.logging_utils.dump_input import prepare_object_to_dump
+
         prompt_token_ids_len = (
             len(self.prompt_token_ids) if self.prompt_token_ids is not None else None
         )
@@ -161,7 +163,7 @@ class NewRequestData:
             f"req_id={self.req_id},"
             f"prompt_token_ids_len={prompt_token_ids_len},"
             f"prefill_token_ids_len={len(self.prefill_token_ids)},"
-            f"mm_features={self.mm_features},"
+            f"mm_features={prepare_object_to_dump(self.mm_features)},"
             f"sampling_params={self.sampling_params},"
             f"packed_block_ids={self.packed_block_ids},"
             f"num_computed_tokens={self.num_computed_tokens},"
