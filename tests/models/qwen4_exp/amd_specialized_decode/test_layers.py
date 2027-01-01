@@ -4,6 +4,7 @@
 GDN, QSA model's steps, eager and as padded CUDA graphs, against vLLM's forward
 and a float64 reference on the same weights and caches."""
 
+import logging
 import os
 from contextlib import contextmanager
 from unittest.mock import patch
@@ -222,6 +223,17 @@ def _init_weights(model: torch.nn.Module, sh: L.Shard, seed: int = 42) -> None:
                 std = 0.20
             val = torch.randn(param.shape, generator=g, device="cpu") * std
             param.copy_(val.to(dtype=param.dtype, device=param.device))
+
+
+class _Messages(logging.Handler):
+    """The messages a logger emits."""
+
+    def __init__(self):
+        super().__init__()
+        self.messages: list[str] = []
+
+    def emit(self, record) -> None:
+        self.messages.append(record.getMessage())
 
 
 @contextmanager
@@ -970,10 +982,15 @@ def _worker(_index: int, port: int, late: bool = False) -> None:
         # modules run in the same order, bit for bit up to the first MoE kernel,
         # which does not repeat its own output (rel L2 3.0e-2 to 4.5e-2 between
         # two stock runs of these steps)
-        for fb_rows, mode in (
-            (7, CUDAGraphMode.NONE),
-            (sh.MAX_TOKENS + 1, CUDAGraphMode.NONE),
-            (8, CUDAGraphMode.PIECEWISE),
+        logged = _Messages()
+        logger = logging.getLogger(SpecializedDecode.__module__)
+        logger.setLevel(logging.INFO)  # no engine configured vLLM's logging
+        logger.addHandler(logged)
+        no_build = "no kernels for this number of rows"
+        for fb_rows, mode, why in (
+            (7, CUDAGraphMode.NONE, no_build),
+            (sh.MAX_TOKENS + 1, CUDAGraphMode.NONE, no_build),
+            (8, CUDAGraphMode.PIECEWISE, "PIECEWISE graph"),
         ):
             ids, pos, md = _make_step_inputs(model, fb_rows, seed=500 + fb_rows)
             snap = _snapshot_caches(model)
@@ -1006,6 +1023,9 @@ def _worker(_index: int, port: int, late: bool = False) -> None:
             ):
                 assert all(map(torch.equal, fb, stock)), f"{step}: {name}"
             assert _row_rel_l2(fb_out, stock_out) < T2_EXACT_RTOL, step
+            # the reason is logged at its first step only
+            logs = [m for m in logged.messages if m.endswith(f"steps with: {why}")]
+            assert len(logs) == 1, step
 
         # a captured width with auxiliary hidden states: vLLM's forward, which
         # returns them

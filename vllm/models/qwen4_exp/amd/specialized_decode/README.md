@@ -134,6 +134,10 @@ with the following intentional differences vs stock `main`:
   `17-64` (MI350P: `17-128`; batch-tiled GEMMs + regular MoE); wider steps run
   vLLM's forward.
 
+Each reason for running vLLM's forward is logged once ("vLLM's forward runs steps
+with: not pure decode"), also when it first occurs in the warm-up or a graph
+capture: a replayed graph does not plan its steps again.
+
 ### Failure
 
 Every in-kernel wait (grid barrier, TP exchange line, tagged hand-off) gives up

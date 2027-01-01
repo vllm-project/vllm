@@ -150,18 +150,26 @@ class SpecializedDecode:
         Every predicate is the same on all TP ranks. Under FULL graphs this runs at
         capture only; a replay with fewer requests pads rows with NULL_BLOCK_ID state
         slots, which the kernels leave alone."""
-        if intermediate_tensors is not None or self._kv is None or input_ids is None:
+        if self._kv is None:  # memory profiling, before the caches exist
             return None
-        # the kernels do not return the layers' (auxiliary) hidden states
-        if self.model.aux_hidden_state_layers:
-            return None
-        if not is_forward_context_available() or in_piecewise_cudagraph():
-            return None
-        width = input_ids.size(0)
-        if width not in self.config.widths:
-            return None
-        md = get_forward_context().attn_metadata
-        if step_reason(md, self.gdn_prefix, width) is not None:
+        reason, md = None, None
+        if intermediate_tensors is not None or input_ids is None:
+            reason = "no input ids"
+        elif self.model.aux_hidden_state_layers:
+            # the kernels do not return the layers' (auxiliary) hidden states
+            reason = "auxiliary hidden states"
+        elif not is_forward_context_available():
+            reason = "no forward context"
+        elif in_piecewise_cudagraph():
+            reason = "PIECEWISE graph"
+        else:
+            width = input_ids.size(0)
+            md = get_forward_context().attn_metadata
+            reason = step_reason(md, self.gdn_prefix, width)
+            if reason is None and width not in self.config.widths:
+                reason = "no kernels for this number of rows"
+        if reason is not None:
+            logger.info_once("%s: vLLM's forward runs steps with: %s", NAME, reason)
             return None
         assert isinstance(md, dict)  # by `step_reason`
         if self._kv_key() != self._kv:
