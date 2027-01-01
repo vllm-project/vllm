@@ -93,12 +93,16 @@ steps:
       VLLM_TEST_DEVICE: "xpu"
     source_file_dependencies:
       - vllm/
+      - tests/v1/e2e/test_replayssm_decode.py
       - .buildkite/intel_jobs/test-intel.yaml
     commands:
       - export PYTEST_ADDOPTS="--num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB"
       - pytest -v -s tests/v1/structured_output
       - pytest -v -s tests/v1/test_serial_utils.py
       - pytest -v -s tests/v1/e2e/general/test_correctness_sliding_window.py
+      - >-
+        pytest -v -s tests/v1/e2e/test_replayssm_decode.py
+        -k gdn_spec_decode
       - >-
         pytest -v -s tests/v1/spec_decode
         --ignore=tests/v1/spec_decode/test_max_len.py

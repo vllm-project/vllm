@@ -24,6 +24,7 @@ from vllm.model_executor.layers.mamba.ops.replayssm_config import (
     GDN_DECODE_TIERS,
     _is_blackwell,
 )
+from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops import (
     fused_recurrent_gated_delta_rule_packed_decode,
     fused_recurrent_gated_delta_rule_replayssm,
@@ -390,7 +391,10 @@ def test_replayssm_standard_decode_gdn_batch_tiers(tier: int, state_dtype: torch
     )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Need CUDA device")
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() or torch.xpu.is_available()),
+    reason="Requires a CUDA, ROCm or XPU device",
+)
 @pytest.mark.parametrize("precision", _PRECISIONS)
 def test_replayssm_standard_decode_gdn_per_row_write_pos(
     precision: tuple[torch.dtype, torch.dtype],
@@ -400,7 +404,7 @@ def test_replayssm_standard_decode_gdn_per_row_write_pos(
     # kernel reads a per-row write_pos (independent cache cursors per sequence --
     # the continuous-batching case the main test's uniform write_pos misses).
     state_dtype, act_dtype = precision
-    device = "cuda"
+    device = current_platform.device_type
     o_rtol, o_atol = _output_tolerances(act_dtype)
     set_random_seed(1)
 
