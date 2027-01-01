@@ -18,6 +18,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+import vllm.envs as envs
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.distributed import get_dcp_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
@@ -222,8 +223,10 @@ class KimiK3DSAIndexer(nn.Module):
             vllm_config.attention_config.resolve_indexer_logits_dtype("float32")
         ]
         # PCP gathers the unquantized key inside the op.
+        # Batch invariance needs the same layer norm across prefill and decode.
         self.use_fused_k_insert = (
-            not self.use_pcp
+            not envs.VLLM_BATCH_INVARIANT
+            and not self.use_pcp
             and index_k_norm_type == "layernorm"
             and index_rope_dim == 0
         )

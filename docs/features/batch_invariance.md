@@ -174,6 +174,15 @@ For multimodal vision attention, `VLLM_BATCH_INVARIANT=1` disables Split-KV when
 the `FLASH_ATTN` encoder backend uses FlashAttention 3 on Hopper. On B200,
 the FlashAttention version selector uses FlashAttention 2 in this mode.
 
+On SM100, SM103 and SM107, `FLASHINFER_MLA_SPARSE` requires FlashInfer 0.7.7
+or later for batch invariance. With both `flashinfer_sparse_mla_kernel` and
+`sparse_indexer_topk_backend` set to `auto`, prefill and decode share the
+sparse MQA kernel and stable top-k ordering. This path supports BF16 models
+with BF16 or FP8 KV caches, `kv_lora_rank=512`, `qk_rope_head_dim` in `{0, 64}`,
+up to 128 query heads per rank, DCP=PCP=1, attention PCP auto/off, and HiSparse
+disabled (`nvfp4_ds_mla` and Kimi K3 FP4 indexers are not supported). Non-SM10x
+GPUs, DCP, and explicit non-`auto` top-k backends keep the existing fallback.
+
 !!! note
     Enabling batch invariance may impact performance compared to the default non-deterministic mode. This trade-off is intentional to guarantee reproducibility.
 

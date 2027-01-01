@@ -380,7 +380,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
             device=device,
         )
         self.topk_mask_workspace: torch.Tensor | None = None
-        if _is_masked_mha_available(
+        if layer_prefill_backend is not None and _is_masked_mha_available(
             self.model_config.model_arch_config.total_num_attention_heads,
             self.mla_dims.kv_lora_rank,
             self.mla_dims.qk_nope_head_dim,

@@ -34,6 +34,83 @@ AUTO_COOPERATIVE_MAX_ROWS = 64
 # Decode rows per torch.topk call under VLLM_BATCH_INVARIANT.
 BATCH_INVARIANT_TOPK_ROWS = 256
 
+
+@triton.jit
+def _bi_score_key(ptr, valid):
+    # Smaller keys win; merge +/-0 and rank all NaNs first.
+    vals = tl.load(ptr, mask=valid, other=0.0).to(tl.float32)
+    bits = vals.to(tl.int32, bitcast=True)
+    mag = bits & 0x7FFFFFFF
+    key = tl.where(mag == 0, 0x7FFFFFFF, tl.where(bits < 0, bits, bits ^ 0x7FFFFFFF))
+    return tl.where(mag > 0x7F800000, 0, key).to(tl.uint32)
+
+
+@triton.jit
+def _bi_topk_kernel(x, ends, out, width, sx, so, K: tl.constexpr, B: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    end = tl.minimum(tl.maximum(tl.load(ends + row), 0), width)
+    out_row = out + row * so
+    offs = tl.arange(0, B)
+    if end <= K:
+        for start in range(0, K, B):
+            cols = start + offs
+            tl.store(out_row + cols, tl.where(cols < end, cols, -1), mask=cols < K)
+        return
+    x_row = x + row * sx
+    prefix = tl.full((), 0, tl.uint32)
+    need = K
+    for shift in tl.static_range(24, -1, -8):
+        hist = tl.full((256,), 0, tl.int32)
+        for start in range(0, end, B):
+            cols = start + offs
+            key = _bi_score_key(x_row + cols, cols < end) >> shift
+            match = (cols < end) & ((key >> 8) == prefix)
+            hist += tl.histogram((key & 255).to(tl.int32), 256, mask=match)
+        before = tl.cumsum(hist, 0) < need
+        prefix = (prefix << 8) | tl.sum(before.to(tl.int32), 0).to(tl.uint32)
+        need -= tl.sum(tl.where(before, hist, 0), 0)
+    written = 0
+    for start in range(0, end, B):
+        cols = start + offs
+        key = _bi_score_key(x_row + cols, cols < end)
+        equal = (cols < end) & (key == prefix)
+        rank = tl.cumsum(equal.to(tl.int32), 0)
+        keep = (cols < end) & ((key < prefix) | (equal & (rank <= need)))
+        tl.store(
+            out_row + written + tl.cumsum(keep.to(tl.int32), 0) - 1, cols, mask=keep
+        )
+        written += tl.sum(keep.to(tl.int32), 0)
+        need -= tl.sum(equal.to(tl.int32), 0)
+
+
+def top_k_per_row_batch_invariant(
+    logits: torch.Tensor, ends: torch.Tensor, out: torch.Tensor, k: int
+) -> None:
+    """Select by descending score then smaller column, padding with -1."""
+    if logits.dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError(f"Unsupported dtype for BI top-k: {logits.dtype}")
+    if logits.stride(1) != 1 or out.stride(1) != 1:
+        raise ValueError("BI top-k inputs must have contiguous last dimension")
+    if k < 0:
+        raise ValueError(f"BI top-k requires k >= 0, got {k}")
+    rows, width = logits.shape
+    if rows and k:
+        ends = ends.reshape(-1).contiguous()
+        if (
+            out.dtype != torch.int32
+            or out.shape[0] < rows
+            or out.shape[1] < k
+            or ends.numel() < rows
+        ):
+            raise ValueError(
+                f"BI top-k shape/dtype mismatch: out={tuple(out.shape)} {out.dtype}, "
+                f"ends={ends.numel()}, need >= ({rows}, {k}) int32 / {rows}"
+            )
+        b, w = (4096, 16) if rows <= 128 else (1024, 4)
+        sx, so = logits.stride(0), out.stride(0)
+        _bi_topk_kernel[(rows,)](logits, ends, out, width, sx, so, k, b, num_warps=w)
+
+
 # ---------------------------------------------------------------------------
 # DeepSelect (vllm._deepselect_C)
 # ---------------------------------------------------------------------------
@@ -387,13 +464,13 @@ class SparseIndexerTopk(torch.nn.Module):
         self, logits: torch.Tensor, topk_tokens: int, num_rows: int
     ) -> bool:
         """Whether this decode call can consume BF16 without a full FP32 copy."""
-        if (
-            logits.dtype != torch.bfloat16
-            or logits.stride(1) != 1
+        if logits.dtype != torch.bfloat16 or logits.stride(1) != 1:
+            return False
+        if self._backend == "batch_invariant":
+            return True
+        if envs.VLLM_BATCH_INVARIANT:
             # Which backend runs, and so the logits' precision, follows the
             # row count.
-            or envs.VLLM_BATCH_INVARIANT
-        ):
             return False
         if self._backend == "deep_select":
             return (
@@ -549,6 +626,12 @@ class SparseIndexerTopk(torch.nn.Module):
         writes indices relative to the row start (int32, -1 fill for rows
         shorter than topk_tokens)."""
         num_rows = logits.shape[0]
+        if self._backend == "batch_invariant":
+            if row_starts is not None:
+                raise ValueError("batch_invariant top-k does not support row_starts")
+            return top_k_per_row_batch_invariant(
+                logits, row_ends, topk_indices, topk_tokens
+            )
         backend = self.resolve_prefill_backend(logits, topk_tokens, row_starts)
         if backend == "flashinfer_gvr2":
             logger.info_once("Sparse indexer prefill top-k backend: flashinfer_gvr2")
@@ -689,6 +772,11 @@ class SparseIndexerTopk(torch.nn.Module):
         """Run the resolved decode top-k implementation, writing into
         topk_indices (int32, -1 fill for rows shorter than topk_tokens).
         """
+        if self._backend == "batch_invariant":
+            ends = self._row_ends(seq_lens, next_n, logits.size(0))
+            return top_k_per_row_batch_invariant(
+                logits[:, :max_seq_len], ends, topk_indices, topk_tokens
+            )
         if envs.VLLM_BATCH_INVARIANT:
             self._forward_batch_invariant(
                 logits, seq_lens, next_n, topk_indices, topk_tokens, max_seq_len

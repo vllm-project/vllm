@@ -33,6 +33,7 @@ from torch import nn
 from transformers import DeepseekV2Config, DeepseekV3Config
 
 import vllm._custom_ops as ops
+import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import (
@@ -919,6 +920,7 @@ class DeepSeekV2FusedQkvAProjLinear(MergedColumnParallelLinear):
             and self.weight.dtype == torch.bfloat16
             and self.weight.shape[0] == 2112
             and self.weight.shape[1] == 7168
+            and not envs.VLLM_BATCH_INVARIANT  # fused path switches at 16 tokens
             and current_platform.is_cuda()
             and (
                 current_platform.is_device_capability(90)
