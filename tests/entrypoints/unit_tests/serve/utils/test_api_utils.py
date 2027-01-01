@@ -60,6 +60,66 @@ async def test_load_aware_call_tracks_json_response_until_completion():
     assert app.state.server_load_metrics == 0
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("counted", [False, True])
+@pytest.mark.parametrize("on_cancel", ["raise", "return_response"])
+async def test_disconnect_restores_server_load(counted, on_cancel):
+    """Uncounted routes must not go negative; counted ones release only once."""
+    app = FastAPI()
+    app.state.enable_server_load_tracking = True
+    app.state.server_load_metrics = 1  # Another request is in flight
+    started = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def handler(raw_request: Request):
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            if on_cancel == "raise":
+                raise
+            # Chat and completions turn the cancellation into an error response
+            return JSONResponse({"error": "Client disconnected"}, status_code=400)
+        finally:
+            finished.set()
+
+    async def receive():
+        await started.wait()
+        assert app.state.server_load_metrics == (2 if counted else 1)
+        return {"type": "http.disconnect"}
+
+    if counted:
+        handler = api_utils.load_aware_call(handler)
+    request = Request({"type": "http", "app": app}, receive)
+    await asyncio.wait_for(
+        api_utils.with_cancellation(handler)(raw_request=request), timeout=5
+    )
+    await asyncio.wait_for(finished.wait(), timeout=5)
+
+    assert app.state.server_load_metrics == 1
+
+
+@pytest.mark.asyncio
+async def test_disconnect_racing_with_response_releases_load_once():
+    app = FastAPI()
+    app.state.enable_server_load_tracking = True
+    app.state.server_load_metrics = 0
+
+    @api_utils.with_cancellation
+    @api_utils.load_aware_call
+    async def handler(raw_request: Request):
+        return JSONResponse({})
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    response = await handler(raw_request=Request({"type": "http", "app": app}, receive))
+    if response.background is not None:
+        await response.background()
+
+    assert app.state.server_load_metrics == 0
+
+
 @pytest.mark.parametrize("container", [None, list, tuple])
 def test_create_json_response_serializes_models(container):
     model = JsonPayload(text="测试模型", values={1: 2})
