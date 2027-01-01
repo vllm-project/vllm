@@ -445,6 +445,24 @@ class HybridKvType(enum.Enum):
         )
 
 
+def _blob_limit_override_hint(required_bytes: int) -> str:
+    if required_bytes > HARD_MAX_MONGREL_KV_BLOB_BYTES:
+        return f"exceeds hard maximum {HARD_MAX_MONGREL_KV_BLOB_BYTES} bytes"
+    return (
+        f"set MONGRELKV_MAX_BLOB_BYTES to at least {required_bytes} "
+        f"or pass max_blob_bytes={required_bytes} to override"
+    )
+
+
+def _decoded_limit_override_hint(required_bytes: int) -> str:
+    if required_bytes > HARD_MAX_MONGREL_KV_DECODED_BYTES:
+        return f"exceeds hard maximum {HARD_MAX_MONGREL_KV_DECODED_BYTES} bytes"
+    return (
+        f"set MONGRELKV_MAX_DECODED_BYTES to at least {required_bytes} "
+        f"or pass max_decoded_bytes={required_bytes} to override"
+    )
+
+
 def _validate_byte_limit(limit: int, hard_max: int, label: str) -> int:
     if (
         isinstance(limit, bool)
@@ -2329,7 +2347,8 @@ def decode_mkkv(
     total_len = len(raw)
     if total_len > max_blob_bytes:
         raise MongrelKVCodecError(
-            f"MKKV blob length {total_len} exceeds {max_blob_bytes} B limit"
+            f"MKKV blob length {total_len} exceeds {max_blob_bytes} B limit "
+            f"({_blob_limit_override_hint(total_len)})"
         )
     if total_len < MONGREL_KV_HEADER_BYTES:
         raise MongrelKVCodecError(
@@ -2519,11 +2538,6 @@ def decode_mkkv(
             )
 
         decoded_f32_bytes += n_tokens * n_kv_heads * head_dim * 2 * 4
-        if decoded_f32_bytes > max_decoded_bytes:
-            raise MongrelKVCodecError(
-                f"MKKV decoded FP32 size {decoded_f32_bytes} exceeds "
-                f"{max_decoded_bytes} B limit"
-            )
 
         payload_len = k_len + v_len + ks_len + vs_len
         if pos + payload_len > total_len:
@@ -2555,6 +2569,12 @@ def decode_mkkv(
     if pos != total_len:
         raise MongrelKVCodecError(
             f"MKKV trailing bytes after payload: {total_len - pos} unexpected byte(s)"
+        )
+    if decoded_f32_bytes > max_decoded_bytes:
+        raise MongrelKVCodecError(
+            f"MKKV decoded FP32 size {decoded_f32_bytes} exceeds "
+            f"{max_decoded_bytes} B limit "
+            f"({_decoded_limit_override_hint(decoded_f32_bytes)})"
         )
 
     # Pass 2: zero-copy memoryview slices over verified layer buffers.
@@ -2674,17 +2694,19 @@ def encode_mkkv_v1(
                 )
         dlen, slen = expected_mkkv_layer_lengths(q, n_tokens, n_kv_heads, head_dim)
         total_decoded += n_tokens * n_kv_heads * head_dim * 2 * 4
-        if total_decoded > max_decoded_bytes:
-            raise MongrelKVCodecError(
-                f"Encoded MKKV v1 decoded FP32 size {total_decoded} exceeds "
-                f"{max_decoded_bytes} B limit"
-            )
         total_wire += MONGREL_KV_V1_DESC_BYTES + 2 * dlen + 2 * slen
-        if total_wire > max_blob_bytes:
-            raise MongrelKVCodecError(
-                f"Encoded MKKV v1 blob exceeds {max_blob_bytes} B limit"
-            )
         prepared.append((lid, head_dim, is_glob, k_f32, v_f32))
+    if total_decoded > max_decoded_bytes:
+        raise MongrelKVCodecError(
+            f"Encoded MKKV v1 decoded FP32 size {total_decoded} exceeds "
+            f"{max_decoded_bytes} B limit "
+            f"({_decoded_limit_override_hint(total_decoded)})"
+        )
+    if total_wire > max_blob_bytes:
+        raise MongrelKVCodecError(
+            f"Encoded MKKV v1 blob size {total_wire} exceeds {max_blob_bytes} B limit "
+            f"({_blob_limit_override_hint(total_wire)})"
+        )
 
     out = bytearray(
         struct.pack(
@@ -2809,17 +2831,19 @@ def encode_mkkv_v2(
                 )
         dlen, slen = expected_mkkv_layer_lengths(q, n_tokens, n_kv_heads, head_dim)
         total_decoded += n_tokens * n_kv_heads * head_dim * 2 * 4
-        if total_decoded > max_decoded_bytes:
-            raise MongrelKVCodecError(
-                f"Encoded MKKV v2 decoded FP32 size {total_decoded} exceeds "
-                f"{max_decoded_bytes} B limit"
-            )
         total_wire += MONGREL_KV_V2_DESC_BYTES + 2 * dlen + 2 * slen
-        if total_wire > max_blob_bytes:
-            raise MongrelKVCodecError(
-                f"Encoded MKKV v2 blob exceeds {max_blob_bytes} B limit"
-            )
         prepared.append((lid, head_dim, q, k_f32, v_f32))
+    if total_decoded > max_decoded_bytes:
+        raise MongrelKVCodecError(
+            f"Encoded MKKV v2 decoded FP32 size {total_decoded} exceeds "
+            f"{max_decoded_bytes} B limit "
+            f"({_decoded_limit_override_hint(total_decoded)})"
+        )
+    if total_wire > max_blob_bytes:
+        raise MongrelKVCodecError(
+            f"Encoded MKKV v2 blob size {total_wire} exceeds {max_blob_bytes} B limit "
+            f"({_blob_limit_override_hint(total_wire)})"
+        )
 
     out = bytearray(
         struct.pack(
