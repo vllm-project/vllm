@@ -8,7 +8,6 @@ validated by this test module.
 """
 
 from dataclasses import replace
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -33,6 +32,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.scheduler import (
     NixlConnectorScheduler,
 )
+from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.utils.hashing import sha256
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -53,7 +53,6 @@ from .test_mooncake_connector import (
     mooncake_register_worker,
 )
 from .utils import (
-    HandoffCore,
     create_request,
     create_scheduler,
     create_vllm_config,
@@ -117,28 +116,52 @@ def allocate_hybrid_gdn_kv_caches(
     )
 
 
-def make_hybrid_gdn_scheduler(
+def make_hybrid_gdn_handoff(
     kv_role: str,
     mamba_checkpoint_backoff: bool = False,
-) -> MooncakeConnectorScheduler:
-    extra_config = (
-        {"mamba_checkpoint_backoff": True} if mamba_checkpoint_backoff else None
-    )
-    vllm_config = create_vllm_config(
+    lookahead: int = 0,
+) -> HandoffPlanner:
+    config = create_vllm_config(
         kv_connector="MooncakeConnector",
         kv_role=kv_role,
-        kv_connector_extra_config=extra_config,
+        kv_connector_extra_config={
+            "mamba_checkpoint_backoff": mamba_checkpoint_backoff
+        },
+        disable_hybrid_kv_cache_manager=False,
     )
-    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
-    assert vllm_config.kv_transfer_config is not None
-    return MooncakeConnectorScheduler(
-        connector_config=resolve_connector_config(vllm_config.kv_transfer_config),
-        vllm_config=vllm_config,
-        engine_id="test-engine",
-        kv_cache_config=make_hybrid_gdn_kv_cache_config(
-            vllm_config.cache_config.block_size
-        ),
+    if lookahead:
+        set_mtp_config(config, lookahead)
+    cache = make_hybrid_gdn_kv_cache_config(
+        config.cache_config.block_size, enable_prefix_caching=True
     )
+    scheduler = create_scheduler(
+        config, num_blocks=cache.num_blocks, kv_cache_config=cache
+    )
+    assert scheduler.handoff is not None
+    return scheduler.handoff
+
+
+def _mooncake_decode_request(num_tokens: int) -> Request:
+    request = create_request(num_tokens=num_tokens, do_remote_prefill=True)
+    assert request.kv_transfer_params is not None
+    request.kv_transfer_params.update(
+        transfer_id="xfer-0", remote_bootstrap_addr="prefill-host:8998"
+    )
+    return request
+
+
+@pytest.mark.cpu_test
+def test_hybrid_gdn_remote_prefill_uses_mamba_n_minus_one():
+    handoff = make_hybrid_gdn_handoff(kv_role="kv_consumer")
+    request = _mooncake_decode_request(10)
+    handoff.on_new_request(request)
+
+    num_new_tokens, is_async = handoff.get_num_new_matched_tokens(
+        request, num_computed_tokens=0
+    )
+
+    assert num_new_tokens == request.num_prompt_tokens - 1
+    assert is_async is True
 
 
 @pytest.mark.cpu_test
@@ -222,6 +245,57 @@ def test_hybrid_gdn_remote_prefill_keeps_local_attention_prefix(
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
+    "offset,length,prompt_end,loaded,keep_image",
+    [
+        (0, 50, 50, 0, True),
+        (40, 10, 40, 40, False),
+        (40, 9, 49, 49, True),  # Only the optional checkpoint at 48 splits it.
+    ],
+)
+def test_hybrid_prefill_preserves_whole_image(
+    offset, length, prompt_end, loaded, keep_image
+):
+    """An optional checkpoint should not move a complete image onto D."""
+    producer = make_hybrid_gdn_handoff("kv_producer", mamba_checkpoint_backoff=True)
+    consumer = make_hybrid_gdn_handoff("kv_consumer", mamba_checkpoint_backoff=True)
+    image = MultiModalFeatureSpec(
+        data=None,
+        mm_position=PlaceholderRange(offset=offset, length=length),
+        identifier="image",
+        modality="image",
+    )
+    p = create_request(num_tokens=50, do_remote_decode=True)
+    d = _mooncake_decode_request(50)
+    p.mm_features = [image]
+    d.mm_features = [image]
+    producer.on_new_request(p)
+    assert p.num_prompt_tokens == prompt_end
+    assert bool(p.mm_features) == keep_image
+    consumer.on_new_request(d)
+    assert consumer.get_num_new_matched_tokens(d, 0) == (loaded, loaded > 0)
+
+
+@pytest.mark.cpu_test
+def test_hybrid_gdn_remote_decode_truncates_prefill_before_cache_lookup():
+    handoff = make_hybrid_gdn_handoff("kv_producer")
+    request = create_request(num_tokens=10, do_remote_decode=True)
+    original_tokens = list(request.prompt_token_ids)
+
+    handoff.on_new_request(request)
+    assert request.prompt_token_ids == original_tokens[:-1]
+    assert list(request.all_token_ids) == original_tokens[:-1]
+    assert request.num_prompt_tokens == len(original_tokens) - 1
+    assert request.max_tokens == 1
+    assert request.kv_transfer_params is not None
+    assert request.kv_transfer_params["_p_side_truncated"] is True
+
+    # Prefix-cache matching must not mutate the request after its local lookup.
+    assert handoff.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert request.prompt_token_ids == original_tokens[:-1]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
     "hash_block_size, num_lookahead, nixl_kept",
     [(16, 0, 2), (16, 1, 2), (16, 5, 2), (4, 9, 1), (4, 17, 0)],
 )
@@ -262,12 +336,8 @@ def test_lookahead_hashes_follow_truncated_prefill(
         )
     else:
         scheduler = scheduler_cls(config, "test-engine", kv_config)
-    # No Mamba checkpoint cut: only the lookahead backoff truncates.
-    kv_cache_manager = SimpleNamespace(get_state_checkpoint_tokens=lambda num_tokens: 0)
     # Core truncates the prefills a handoff connector hands off.
-    on_new_request = HandoffPlanner(
-        config, kv_config, scheduler, kv_cache_manager
-    ).on_new_request
+    on_new_request = HandoffPlanner(config, kv_config, scheduler).on_new_request
     init_none_hash(sha256)
     hasher = get_request_block_hasher(hash_block_size, sha256, num_lookahead)
     tokens = list(range(3 * hash_block_size + num_lookahead))
@@ -393,54 +463,35 @@ def test_logical_to_kernel_block_ids_expands_fa_not_gdn():
     assert sizes.tolist() == [64] * 17 + [256]
 
 
-def _mooncake_core(kv_role: str, backoff: bool = True) -> HandoffCore:
-    """Core over a Mooncake scheduler with `mamba_checkpoint_backoff` set to
-    `backoff`, and a stand-in KVCacheManager that checkpoints every block."""
-    scheduler = make_hybrid_gdn_scheduler(kv_role, mamba_checkpoint_backoff=backoff)
-    block_size = scheduler.block_size
-    return HandoffCore(
-        scheduler,
-        SimpleNamespace(
-            get_state_checkpoint_tokens=lambda num_tokens: (
-                (num_tokens - 1) // block_size * block_size
-            )
-        ),
-    )
-
-
-def _mooncake_decode_request(num_tokens: int) -> Request:
-    request = create_request(num_tokens=num_tokens, do_remote_prefill=True)
-    assert request.kv_transfer_params is not None
-    request.kv_transfer_params.update(
-        transfer_id="xfer-0", remote_bootstrap_addr="prefill-host:8998"
-    )
-    return request
-
-
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("backoff", [False, True], ids=["default", "backoff"])
 @pytest.mark.parametrize(
-    "num_tokens,expected_backoff,expected_default",
-    [(50, 48, 49), (49, 48, 48), (10, 9, 9)],
-    ids=["cut_to_checkpoint", "n1_is_checkpoint", "no_checkpoint"],
+    "num_tokens,lookahead,backoff,expected",
+    [
+        (50, 0, False, 49),
+        (50, 0, True, 48),
+        (49, 0, False, 48),
+        (49, 0, True, 48),
+        (10, 0, False, 9),
+        (10, 0, True, 9),
+        # Three lookahead tokens let D cache the first 48 tokens.
+        (51, 3, False, 49),
+        (51, 3, True, 48),
+    ],
 )
 def test_mooncake_mamba_checkpoint_cut(
-    num_tokens: int, expected_backoff: int, expected_default: int, backoff: bool
+    num_tokens: int, lookahead: int, backoff: bool, expected: int
 ):
-    """With `mamba_checkpoint_backoff`, P stops at the Mamba checkpoint a
-    local prefill would cache, and D loads up to it without relying on P's
-    `remote_num_tokens`. By default both stop at N-1 so D stays decode-only."""
-    expected = expected_backoff if backoff else expected_default
-    p_core = _mooncake_core("kv_producer", backoff)
-    d_core = _mooncake_core("kv_consumer", backoff)
+    """Both peers choose the same prefix when P has not reported its count."""
+    producer = make_hybrid_gdn_handoff("kv_producer", backoff, lookahead)
+    consumer = make_hybrid_gdn_handoff("kv_consumer", backoff, lookahead)
 
     p_req = create_request(num_tokens=num_tokens, do_remote_decode=True)
-    p_core.on_new_request(p_req)
+    producer.on_new_request(p_req)
     assert p_req.num_prompt_tokens == expected
 
     d_req = _mooncake_decode_request(num_tokens)
-    d_core.on_new_request(d_req)
-    assert d_core.get_num_new_matched_tokens(d_req, 0) == (expected, True)
+    consumer.on_new_request(d_req)
+    assert consumer.get_num_new_matched_tokens(d_req, 0) == (expected, True)
 
 
 @pytest.mark.cpu_test
@@ -454,13 +505,13 @@ def test_mooncake_mamba_checkpoint_cut_d_follows_prefiller(
 ):
     """D loads what P computed when `remote_num_tokens` disagrees with D's cut,
     and recomputes locally when P's recurrent state is past D's backoff."""
-    d_core = _mooncake_core("kv_consumer")
+    d_handoff = make_hybrid_gdn_handoff("kv_consumer", mamba_checkpoint_backoff=True)
     req = _mooncake_decode_request(50)
     assert req.kv_transfer_params is not None
     req.kv_transfer_params["remote_num_tokens"] = remote_num_tokens
-    d_core.on_new_request(req)
+    d_handoff.on_new_request(req)
 
-    count, _ = d_core.get_num_new_matched_tokens(req, num_computed_tokens=0)
+    count, _ = d_handoff.get_num_new_matched_tokens(req, num_computed_tokens=0)
     assert count == expected
 
 

@@ -4,7 +4,7 @@
 its connector's handoff side and calls it next to the connector."""
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
     GPUBlocks,
@@ -16,10 +16,12 @@ from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
+    get_prefill_backoff,
+    get_prefill_stop,
     sliding_window_transfer_blocks,
     ssm_state_block_index,
+    truncate_prompt_for_prefill,
 )
-from vllm.logger import init_logger
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -30,8 +32,6 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
-
-logger = init_logger(__name__)
 
 
 class HandoffBlocks:
@@ -111,21 +111,8 @@ class HandoffPlanner:
         self._kv_cache_config = kv_cache_config
         self._connector = connector
         self._kv_cache_manager = kv_cache_manager
-        self._has_mamba = kv_cache_config.has_mamba_layers
-        # Trailing prompt tokens a handed-off prefill never computes. Mamba
-        # needs h(N-1) so the decoder can derive h(N) itself. A sliding window
-        # under bounded replay is not replayed after a load, so it must be laid
-        # out for the token the decoder recomputes. Multi-module MTP keeps its
-        # whole lookahead window off the prefill, which would otherwise embed
-        # the unverified drafts in the MTP layer's KV cache. The decoder would
-        # never rebuild them, because the update is sized by the rejection
-        # count, which is zero for the first decode.
-        bounded_replay = any(
-            g.prefix_replay_tokens > 0 for g in kv_cache_config.kv_cache_groups
-        )
-        self._min_backoff = max(
-            int(self._has_mamba or bounded_replay),
-            vllm_config.num_reprefillable_tokens,
+        self._min_backoff = get_prefill_backoff(
+            kv_cache_config, vllm_config.num_reprefillable_tokens
         )
         self.transfer_blocks = HandoffBlocks(vllm_config, kv_cache_config)
         # Offers of requests whose load is not planned yet.
@@ -147,7 +134,12 @@ class HandoffPlanner:
         if not params:
             return
         if params.get("do_remote_decode"):
-            self._truncate(request, params)
+            truncate_prompt_for_prefill(
+                request,
+                self._prefill_stop(request),
+                self._kv_cache_config.hash_block_size,
+                self._vllm_config.num_hash_lookahead_tokens,
+            )
         transfer = self._connector.incoming(RequestInfo(request.request_id, params))
         if transfer is not None:
             self._incoming[request.request_id] = transfer
@@ -237,58 +229,21 @@ class HandoffPlanner:
     ) -> dict[CacheHitSource, int]:
         return {CacheHitSource.P2P: num_external_tokens} if num_external_tokens else {}
 
-    def _num_backoff_tokens(self, num_prompt_tokens: int) -> int:
-        """Trailing prompt tokens a handed-off prefill skips and its decoder
-        recomputes: `_min_backoff`. With `mamba_checkpoint_backoff`, it is
-        widened for a prefix-cached Mamba model down to the last checkpoint a
-        local prefill would cache. P then backs off up to one block and sends
-        a state that sits on a checkpoint; D recomputes the tail and caches
-        that state, so later D-local turns of the conversation hit it. Without
-        it, D holds no prefix-cached state for the prompt, but its steps stay
-        decode-only."""
-        backoff = self._min_backoff
-        if backoff and num_prompt_tokens <= backoff:
-            return 0
-        if not self._connector.mamba_checkpoint_backoff:
-            return backoff
-        assert self._kv_cache_manager is not None
-        # A prefill of n tokens checkpoints at or below n - 1; shift n so the
-        # cut also clears a wider backoff window (multi-module MTP).
-        checkpoint = self._kv_cache_manager.get_state_checkpoint_tokens(
-            num_prompt_tokens - backoff + 1
+    def _prefill_stop(
+        self, request: "Request", *, remote_num_tokens: int | None = None
+    ) -> int:
+        get_checkpoint = (
+            self._kv_cache_manager.get_state_checkpoint_tokens
+            if self._connector.mamba_checkpoint_backoff
+            and self._kv_cache_manager is not None
+            else None
         )
-        if checkpoint > 0:
-            return num_prompt_tokens - checkpoint
-        return backoff
-
-    def _truncate(self, request: "Request", params: dict[str, Any]) -> None:
-        """Drop the trailing `_num_backoff_tokens()` prompt tokens of a
-        prefill handed off to a peer, which stops short of what the decoder
-        recomputes, and mark it `_p_side_truncated`."""
-        backoff = self._num_backoff_tokens(request.num_prompt_tokens)
-        if (
-            not backoff
-            or params.get("_p_side_truncated")
-            # A request that skips reading external KV (prompt logprobs)
-            # loads nothing on the decoder, which recomputes past its local hit.
-            or request.skip_reading_external_kv
-        ):
-            return
-        if request.prompt_token_ids is not None:
-            del request.prompt_token_ids[-backoff:]
-        elif request.prompt_embeds is not None:
-            request.prompt_embeds = request.prompt_embeds[:-backoff]
-        else:
-            return
-        del request._all_token_ids[-backoff:]
-        request.num_prompt_tokens -= backoff
-        request.max_tokens = 1
-        hash_block_size = self._kv_cache_config.hash_block_size
-        assert hash_block_size is not None
-        request.truncate_block_hashes(
-            hash_block_size, self._vllm_config.num_hash_lookahead_tokens
+        return get_prefill_stop(
+            request,
+            self._min_backoff,
+            get_checkpoint,
+            remote_num_tokens=remote_num_tokens,
         )
-        params["_p_side_truncated"] = True
 
     def _num_incoming_tokens(
         self, request: "Request", transfer: IncomingTransfer
@@ -296,47 +251,17 @@ class HandoffPlanner:
         """The prompt tokens to load from the peer.
 
         A prefill (`do_remote_decode`) loading the decoder's KV of an earlier
-        turn takes what the peer offers of its prompt, which already stops at
-        the handoff point. A decoder mirrors the cut of its prefill. The
-        prefill's own count, if it reports one, wins when the two disagree
-        (e.g. a heterogeneous P that cuts at a different Mamba checkpoint);
-        that only costs a prefix-cache entry.
+        turn takes what the peer offers of its prompt when it fits. A decoder
+        stops where the prefill did (or where this engine would stop one).
         """
         assert request.kv_transfer_params is not None
         if request.kv_transfer_params.get("do_remote_decode"):
-            return min(transfer.num_tokens or 0, request.num_prompt_tokens)
-        num_prompt_tokens = len(request.prompt_token_ids or [])
-        backoff = self._min_backoff
-        max_tokens = num_prompt_tokens - (backoff if num_prompt_tokens > backoff else 0)
-        if request.skip_reading_external_kv:
-            # P doesn't truncate these, see `_truncate`.
-            return max_tokens
-        expected = num_prompt_tokens - self._num_backoff_tokens(num_prompt_tokens)
-        remote_num_tokens = transfer.num_tokens
-        if not remote_num_tokens or remote_num_tokens == expected:
-            return expected
-        if remote_num_tokens <= max_tokens or not self._has_mamba:
-            # Attention KV is valid for any prefix of what P computed, and a
-            # recurrent state is valid exactly at P's count.
-            logger.warning_once(
-                "Prefiller stopped at %d of %d prompt tokens, but this decoder "
-                "expected %d; outputs are correct but the transferred state may "
-                "not be prefix-cached. Check that P and D run the same vLLM "
-                "version, block size, speculative config and "
-                "mamba_checkpoint_backoff setting.",
-                remote_num_tokens,
-                num_prompt_tokens,
-                expected,
-            )
-            return min(remote_num_tokens, max_tokens)
-        # The recurrent state sits past the tokens this decoder must recompute
-        # and can't be rewound.
-        logger.warning_once(
-            "Prefiller computed %d of %d prompt tokens, more than this decoder "
-            "can load (%d) for a recurrent model; recomputing the prompt "
-            "locally. Check that P and D agree on the speculative config.",
-            remote_num_tokens,
-            num_prompt_tokens,
-            max_tokens,
-        )
-        return 0
+            remote = transfer.num_tokens or 0
+            prompt_len = request.num_prompt_tokens
+            # Blocks are matched from the end, so capping a longer previous
+            # turn could load the wrong blocks. A full hit also makes P
+            # recompute the last token, which is unsafe when backoff > 0.
+            if remote > prompt_len or (remote == prompt_len and self._min_backoff):
+                return 0
+            return remote
+        return self._prefill_stop(request, remote_num_tokens=transfer.num_tokens)
