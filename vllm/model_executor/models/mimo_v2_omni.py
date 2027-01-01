@@ -1609,6 +1609,12 @@ class MiMoV2OmniForCausalLM(
     ) -> torch.Tensor | None:
         return self.language_model.compute_logits(hidden_states)
 
+    def compute_logits_local(
+        self,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.language_model.compute_logits_local(hidden_states)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         audio_loaded: set[str] = set()
 
