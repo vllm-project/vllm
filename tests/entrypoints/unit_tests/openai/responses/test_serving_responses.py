@@ -8,6 +8,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import anyio
 import pytest
 import pytest_asyncio
 from openai.types.responses import (
@@ -74,7 +75,7 @@ from vllm.entrypoints.openai.responses.streaming_events import (
     StreamingState,
 )
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
-from vllm.exceptions import VLLMValidationError
+from vllm.exceptions import RetryableRequestError, VLLMValidationError
 from vllm.inputs import tokens_input
 from vllm.logprobs import Logprob as SampleLogprob
 from vllm.outputs import CompletionOutput, RequestOutput
@@ -2726,3 +2727,31 @@ async def test_streaming_parallel_tool_calls(
         if event.type == "response.output_item.done"
     ] == args[:num_calls]
     assert [item.arguments for item in events[-1].response.output] == args[:num_calls]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [RetryableRequestError, VLLMValidationError])
+async def test_engine_error_is_not_wrapped_by_tool_session(monkeypatch, error_type):
+    """An MCP session holds a task group, which wraps errors passing through it."""
+    monkeypatch.setattr(envs, "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT", False)
+    serving, tokenizer = _make_qwen3_serving()
+
+    async def open_tool_session(request, context, exit_stack):
+        await exit_stack.enter_async_context(anyio.create_task_group())
+
+    async def failing_result_generator():
+        raise error_type("boom")
+        yield
+
+    monkeypatch.setattr(serving, "_initialize_tool_sessions", open_tool_session)
+
+    with pytest.raises(error_type):
+        await serving.responses_full_generator(
+            request=ResponsesRequest(input="hi", tools=[], stream=False),
+            sampling_params=SamplingParams(max_tokens=16),
+            result_generator=failing_result_generator(),
+            context=MockConversationContext(),
+            model_name="test-model",
+            tokenizer=tokenizer,
+            request_metadata=RequestResponseMetadata(request_id="req"),
+        )
