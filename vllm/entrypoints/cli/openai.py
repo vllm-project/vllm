@@ -38,7 +38,19 @@ def _interactive_cli(args: argparse.Namespace) -> tuple[str, OpenAI]:
         model_name = args.model_name
     else:
         available_models = openai_client.models.list()
-        model_name = available_models.data[0].id
+        if not available_models.data:
+            raise ValueError(
+                f"No models found on the server at {base_url}. "
+                "Make sure the server is running and has models loaded, "
+                "or pass --model-name explicitly."
+            )
+        first_model = available_models.data[0]
+        model_name = getattr(first_model, "id", None)
+        if not model_name:
+            raise ValueError(
+                f"Server at {base_url} returned a model entry without a valid id. "
+                "Pass --model-name explicitly."
+            )
 
     print(f"Using model: {model_name}")
 
