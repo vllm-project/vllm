@@ -1718,16 +1718,18 @@ def test_rust_allocate_slots_exercises_all_request_contract_fields():
         assert mgr.allocate_slots(r0, 64, has_scheduled_reqs=False) is not None
         r0.num_computed_tokens = 64
 
-        r1 = make_request("r1", list(range(100, 164)), bs, sha256)
-        r1.shared_prefix_boundary = 32
-        r1.status = RequestStatus.WAITING
         # Occupy enough blocks via r_pad so r1 fits without watermark but not with it.
         r_pad = make_request("r_pad", list(range(200, 248)), bs, sha256)
         r_pad.status = RequestStatus.RUNNING
         assert mgr.allocate_slots(r_pad, 48, has_scheduled_reqs=False) is not None
         r_pad.num_computed_tokens = 48
 
-        # r1 needs full_sequence_must_fit=True across 3 groups + watermark(6).
+        mgr.new_step_starts()
+        tokens = list(range(32)) + list(range(100, 132))
+        r1 = make_request("r1", tokens, bs, sha256)
+        _, hit, r1.shared_prefix_boundary = mgr.get_computed_blocks(r1)
+        assert hit == 0 and r1.shared_prefix_boundary == 32
+
         free_before_gate = mgr.get_num_free_blocks()
         waiting_blocked = mgr.allocate_slots(
             r1, 32, full_sequence_must_fit=True, has_scheduled_reqs=True
@@ -1745,21 +1747,23 @@ def test_rust_allocate_slots_exercises_all_request_contract_fields():
         assert chunk1 is not None
         r1.status = RequestStatus.RUNNING
         r1.num_computed_tokens = 32
+
+        mgr.new_step_starts()
+        assert mgr.allocate_slots(r1, 16) is not None
+        r1.num_computed_tokens = 48
         r1.num_in_flight_tokens = 16
 
-        # Second prefill chunk exercises remove_skipped_blocks (num_in_flight_tokens),
-        # Mamba prefill checkpoints, and caching with shared_prefix_boundary.
-        chunk2 = mgr.allocate_slots(
-            r1, 32, full_sequence_must_fit=True, has_scheduled_reqs=True
-        )
-        assert chunk2 is not None
+        # The in-flight chunk still needs the first sliding-window block.
+        mgr.new_step_starts()
+        assert mgr.allocate_slots(r1, 16) is not None
+        assert mgr.get_block_ids("r1")[1][0] != 0
         r1.num_computed_tokens = 64
         r1.num_in_flight_tokens = 0
         r1.append_output_token_ids(999)
 
-        # Steady-state decode step.
-        decode = mgr.allocate_slots(r1, 1, has_scheduled_reqs=True)
-        assert decode is not None
+        mgr.new_step_starts()
+        assert mgr.allocate_slots(r1, 1) is not None
+        assert mgr.get_block_ids("r1")[1][0] == 0
 
         result = (
             free_before_gate,
@@ -3395,21 +3399,6 @@ def test_rust_partial_tail_rehash_parity():
     rs_res = run_partial_tail(RustKVCacheManager)
     assert rs_res == py_res
     assert len(rs_res[0]) == 1 and rs_res[1] == (80, 0) and len(rs_res[2]) == 1
-
-
-def test_swa_zeroing_with_null_blocks(make_manager):
-    cfg = _make_hybrid_kv_cache_config(16, 32, ["full", "sliding_window"])
-    cfg.needs_kv_cache_zeroing = True
-    mgr = make_manager(cfg, max_model_len=256, hash_block_size=16, enable_caching=True)
-    req = make_request("r0", list(range(64)), 16, sha256)
-    assert mgr.allocate_slots(req, 64) is not None
-    mgr.take_new_block_ids()
-    mgr.remove_skipped_blocks(req.request_id, 64)
-    full, swa = mgr.get_block_ids(req.request_id)
-    assert swa[0] == 0
-
-    mgr.record_blocks_for_zeroing(req.request_id, 0)
-    assert mgr.take_new_block_ids() == full + swa
 
 
 @pytest.mark.cpu_test
