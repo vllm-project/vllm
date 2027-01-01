@@ -3,7 +3,8 @@
 """The specialized decode executor over the stock Muse Spark backbone: one plan per
 captured decode graph, then every layer's providers in one loop.
 
-One step of b rows (one request verifying 1 + 7 tokens):
+One step of b = q rows (one request: one token, or verifying 1 + 7 DSpark
+tokens):
 
     embedding  token ids -> embedded tokens: the stock embedding, eagerly before
                forward on the Omni class, in the graph on the text class
@@ -42,15 +43,15 @@ from ..cutedsl.common import policy
 from ..cutedsl.moe.pooler_gather import Pooler, pooler_layer
 from ..cutedsl.moe.tail import MoETail, TpTail
 from ..cutedsl.oproj.batt import AttentionBoundary
-from . import DecodeConfig, flashinfer_ops
+from . import DecodeConfig, cute_ops, flashinfer_ops, query_len
 from .providers import (
-    BATCHES,
     HIDDEN,
     PREPARED_MAX,
     BuildContext,
     QkvAttention,
     RoutedMoE,
     Step,
+    StockAttention,
 )
 
 logger = init_logger(__name__)
@@ -84,6 +85,12 @@ LAYOUT = Layout(
 LAYOUTS: dict[int, Layout] = {4: LAYOUT, 8: LAYOUT, 16: LAYOUT}
 
 
+def attention_provider(layout: Layout, q: int) -> type[QkvAttention | StockAttention]:
+    """attn2 serves the 8-token verify step only; other query lengths run the
+    stock attention."""
+    return layout.attention if q == cute_ops.QUERY_LEN else StockAttention
+
+
 def provider_requirements(vllm_config) -> str | None:
     """The first failing requirement of the layout's providers, or None."""
     layout = LAYOUTS.get(vllm_config.parallel_config.tensor_parallel_size)
@@ -91,7 +98,7 @@ def provider_requirements(vllm_config) -> str | None:
         return "TP other than 4/8/16"
     providers = (
         layout.boundary,
-        layout.attention,
+        attention_provider(layout, query_len(vllm_config)),
         layout.attention_boundary,
         layout.moe,
         layout.final,
@@ -111,7 +118,7 @@ def layer_metadata(layer, context):
 
 
 def decode_metadata(layer, context, q: int, b: int):
-    """The layer's metadata if this step is one request verifying all b = q tokens,
+    """The layer's metadata if this step is one request of all b = q tokens,
     else None."""
     md = layer_metadata(layer, context)
     if md is None or md.num_prefills or md.num_decodes != 1:
@@ -126,7 +133,7 @@ class DecodeLayer(NamedTuple):
     # tokens, its front
     # (LayerFront: the embedded tokens into the stream and the attention input).
     boundary: Any
-    attention: QkvAttention
+    attention: QkvAttention | StockAttention
     attention_boundary: AttentionBoundary
     moe: RoutedMoE
     # This layer's aux state buffer (the drafter's input), or None.
@@ -139,6 +146,7 @@ class SpecializedDecode:
 
     def __init__(self, backbone: torch.nn.Module, config: DecodeConfig):
         self.backbone, self.q = backbone, config.q
+        self.batches = (config.q,)
         group = get_tp_group()
         self.tp, self.rank = group.world_size, group.rank_in_group
         assert self.tp == config.tp
@@ -165,6 +173,7 @@ class SpecializedDecode:
             self.aux_layers,
             config.max_context,
             all_reduce_order,
+            self.batches,
         )
         self.layout = layout = LAYOUTS[self.tp]
         self.build(ctx, layout)
@@ -195,7 +204,10 @@ class SpecializedDecode:
         # The routed expert ops of every layer (expert TP at
         # policy.EXPERT_TP_TPS) and, at TP16, the all-reduce.
         self.ops = ops = flashinfer_ops.build(
-            get_tp_group(), self.layers, use_expert_tp=tp in policy.EXPERT_TP_TPS
+            get_tp_group(),
+            self.layers,
+            rows=self.q,
+            use_expert_tp=tp in policy.EXPERT_TP_TPS,
         )
         all_reduce = (
             self.ops.all_reduce if tp in flashinfer_ops.ALL_REDUCE_TPS else None
@@ -206,7 +218,7 @@ class SpecializedDecode:
         # The first layer's front, the input boundary of every layer after it,
         # then the final boundary: the boundaries' mailboxes receive the
         # unpooler blocks of the layer before.
-        boundaries = [LayerFront.build(ctx, self.layers[0], max(BATCHES))] + [
+        boundaries = [LayerFront.build(ctx, self.layers[0], self.q)] + [
             layout.boundary.build(ctx, layer) for layer in self.layers[1:]
         ]
         self.final = layout.final.build(ctx, None)
@@ -221,7 +233,7 @@ class SpecializedDecode:
             layers=[
                 pooler_layer(layer.feed_forward, tp, rank) for layer in self.layers
             ],
-            batches=BATCHES,
+            batches=self.batches,
         )
         pooler.warm_up()
         # The EP tail for the layers whose experts stay EP (all of them
@@ -233,17 +245,18 @@ class SpecializedDecode:
             ep_tail = MoETail(ctx.group, tp=tp, rank=rank, device=device)
         if any(expert_tp):
             tp_tail = TpTail(
-                ctx.group, tp=tp, rank=rank, device=device, batches=BATCHES
+                ctx.group, tp=tp, rank=rank, device=device, batches=self.batches
             )
             logger.info(
                 "Muse Spark expert TP tail: TP%d, %d layers, %d bands per token "
                 "at %d tokens",
                 tp,
                 sum(expert_tp),
-                tp_tail.split(BATCHES[0]),
-                BATCHES[0],
+                tp_tail.split(self.batches[0]),
+                self.batches[0],
             )
 
+        attention = attention_provider(layout, self.q)
         layers = []
         for i, layer in enumerate(self.layers):
             index = layer.layer_idx
@@ -259,7 +272,7 @@ class SpecializedDecode:
             layers.append(
                 DecodeLayer(
                     boundary,
-                    layout.attention.build(ctx, layer),
+                    attention.build(ctx, layer),
                     layout.attention_boundary.build(ctx, layer, all_reduce=all_reduce),
                     layout.moe.build(
                         ctx,
@@ -297,11 +310,11 @@ class SpecializedDecode:
 
         Steps that run the stock forward:
         - pipeline-parallel stage inputs (`intermediate_tensors`);
-        - token counts other than `BATCHES`;
+        - token counts other than the executor's batches (q);
         - steps outside a CUDA graph capture (profiling, warmup and the warmup run
           before each capture), so every stock kernel runs before its capture;
         - PIECEWISE steps, keyed by token count alone and so captured as stock;
-        - steps other than one request verifying q tokens (prefills, several
+        - steps other than one request of q tokens (prefills, several
           requests, partial drafts);
         - decode metadata other than the TRT-LLM form attn2 reads;
         - steps whose QKV front call the kernel does not take (positions or slot
@@ -314,7 +327,7 @@ class SpecializedDecode:
         collectives need every rank to take the same path.
         """
         b = positions.shape[0]
-        if intermediate_tensors is not None or b not in BATCHES:
+        if intermediate_tensors is not None or b not in self.batches:
             return None
         if not torch.cuda.is_current_stream_capturing():
             return None
@@ -327,14 +340,12 @@ class SpecializedDecode:
             decode_metadata(layer, context, self.q, b) for layer in self.layers
         )
         if any(md is None for md in metadata):
-            return self.captured(b, "not one request verifying all tokens")
+            return self.captured(b, "not one request of all tokens")
         if not all(flashinfer_ops.trtllm_decode(md) for md in metadata):
             return self.captured(b, "decode metadata other than the TRT-LLM form")
         step = Step(self.q, positions, metadata, context.slot_mapping)
         x = self.attention_input[:b]
-        if any(
-            layer.attention.front_call(step, x) is None for layer in self.decode_layers
-        ):
+        if not all(layer.attention.accepts(step, x) for layer in self.decode_layers):
             return self.captured(b, "a step the QKV front does not take")
         return self.captured(b, None, step)
 

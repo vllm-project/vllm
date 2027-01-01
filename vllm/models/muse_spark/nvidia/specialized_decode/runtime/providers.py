@@ -23,8 +23,6 @@ from torch import nn
 if TYPE_CHECKING:
     from ..cutedsl.boundary.all_gather_dual_norm import MailboxSlot
 
-# Decode batches (tokens) the executor serves: one request verifying 1 + 7 tokens.
-BATCHES = (8,)
 # Rows every executor buffer and provider scratch is sized for.
 PREPARED_MAX = 16
 HIDDEN = 8192
@@ -65,6 +63,8 @@ class BuildContext(NamedTuple):
     # The sum order of the stock TP all-reduce, which the fused all-reduces
     # take (``policy.FUSED_TPS``; ``flashinfer_ops.stock_sum_order``), else None.
     all_reduce_order: str | None
+    # Decode batches (tokens) the executor serves: one request of q tokens.
+    batches: tuple[int, ...]
 
 
 class Provider(Protocol):
@@ -147,8 +147,8 @@ class RoutedExpertsOps(Protocol):
     library."""
 
     def build(self, group: Any, layers: tuple[nn.Module, ...]) -> None:
-        """Asserts and one warm-up call per op at b = 8; raises where an op is not
-        allowed (all_reduce off TP16)."""
+        """Asserts and one warm-up call per op at the decode batch; raises where
+        an op is not allowed (all_reduce off TP16)."""
         ...
 
     def nvfp4_plan(self, layer: int, inputs: ExpertsInput, topk: RoutedTopk) -> Any:
@@ -269,7 +269,7 @@ class QkvAttention:
             assert workspace.shape == (size,), "attn2_workspace"
         return cls(
             attn,
-            OProjection.build(ctx, layer),
+            OProjection.build(ctx, layer, rows=ctx.batches),
             qkv,
             out,
             partial,
@@ -294,7 +294,7 @@ class QkvAttention:
                 "read (16-byte aligned dense pages of 16 or 32 slots)"
             )
         layout = cute_ops.kv_layout(attention, kv_cache)
-        cute_ops.prepare_qkv_front(self.weight.shape[0], BATCHES, layout)
+        cute_ops.prepare_qkv_front(self.weight.shape[0], (cute_ops.QUERY_LEN,), layout)
         cute_ops.prepare_attn2(
             self.max_context,
             self.window,
@@ -331,6 +331,9 @@ class QkvAttention:
         ):
             return None
         return kv_cache, slot_mapping
+
+    def accepts(self, step: Step, x: torch.Tensor) -> bool:
+        return self.front_call(step, x) is not None
 
     def run(self, step: Step, metadata: Any, x: torch.Tensor) -> torch.Tensor:
         from . import cute_ops
@@ -376,6 +379,39 @@ class QkvAttention:
             kv_quant=kv_quant,
         )
         return self.oproj.run(out, self.partial[:b])
+
+
+class StockAttention:
+    """The attention of steps whose query length attn2 does not take: the stock
+    layer up to o_proj (QKV GEMM, QK-norm, RoPE and KV insert, the
+    attention backend, the o-norm and gate), then the o_proj partial
+    (`OProjection`, as QkvAttention's)."""
+
+    def __init__(self, attn: nn.Module, oproj: Any, partial: torch.Tensor):
+        self.attn, self.oproj, self.partial = attn, oproj, partial
+
+    @classmethod
+    def unsupported(cls, vllm_config) -> str | None:
+        return None
+
+    @classmethod
+    def build(cls, ctx: BuildContext, layer: nn.Module | None) -> "StockAttention":
+        from ..cutedsl.oproj.batt import OProjection
+
+        assert layer is not None
+        partial = _scratch(ctx, "partial", (PREPARED_MAX, HIDDEN), torch.bfloat16)
+        oproj = OProjection.build(ctx, layer, rows=ctx.batches)
+        return cls(layer.self_attn, oproj, partial)
+
+    def prepare_kv(self) -> None:
+        pass
+
+    def accepts(self, step: Step, x: torch.Tensor) -> bool:
+        return True
+
+    def run(self, step: Step, metadata: Any, x: torch.Tensor) -> torch.Tensor:
+        out = self.attn._attend(step.positions, x)
+        return self.oproj.run(out, self.partial[: x.shape[0]])
 
 
 def router_tier(router: nn.Module) -> str | None:
@@ -465,7 +501,7 @@ class RoutedMoE:
             raise ValueError(f"layer {layer.layer_idx}: {reason}")
         # The stock layer feeds the router the bf16 MoE input at decode batches
         # (an fp32 copy only above 32 tokens); the router here reads the same.
-        if any(moe.wants_fp32_router_input(b) for b in BATCHES):
+        if any(moe.wants_fp32_router_input(b) for b in ctx.batches):
             raise ValueError(
                 f"layer {layer.layer_idx}: an fp32 router input at the decode batch"
             )
@@ -483,9 +519,8 @@ class RoutedMoE:
         unpooler = Unpooler.from_moe(moe, ctx.tp, ctx.rank, mailbox=mailbox)
         tail_layer = tail.bind(moe.post_expert_norm)
         # The router's kernel for the decode batch, before capture.
-        moe.router(
-            torch.zeros(BATCHES[0], HIDDEN, dtype=torch.bfloat16, device=ctx.device)
-        )
+        for b in ctx.batches:
+            moe.router(torch.zeros(b, HIDDEN, dtype=torch.bfloat16, device=ctx.device))
         provider = cls(
             layer.layer_idx,
             moe,
@@ -498,10 +533,11 @@ class RoutedMoE:
             buffers,
             aux_stream(),
         )
-        provider.warm_up()
+        for b in ctx.batches:
+            provider.warm_up(b)
         return provider
 
-    def warm_up(self) -> None:
+    def warm_up(self, b: int) -> None:
         """One eager pass, before capture, of the NVFP4 experts path a captured
         step runs: the plan, the routing, the experts and the tail, so that
         every first launch and first-use compile happens before capture. The
@@ -510,7 +546,6 @@ class RoutedMoE:
         order."""
         if self.routing is None:
             return
-        b = BATCHES[0]
         device = self.ids.device
         inputs = ExpertsInput(
             torch.zeros((b, POOLED // 2), dtype=torch.uint8, device=device),

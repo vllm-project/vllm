@@ -97,10 +97,6 @@ from ..common.primitives import (
     to_cute_dynamic,
 )
 
-# The executor's decode batch (runtime/providers.py BATCHES): the rows of the
-# build-time warm-up and of the stock gather decision.
-WARM_UP_ROWS = 8
-
 
 class MailboxSlot(NamedTuple):
     """One boundary's slot in its symmetric-memory Lamport buffer.
@@ -660,6 +656,8 @@ class GatherBoundary:
         if ctx.backbone.default_dtype != torch.bfloat16:
             raise ValueError("the boundary writes BF16 activations")
         aux = index in ctx.aux_layers
+        # The decode batch: the rows of the warm-up and the stock gather decision.
+        rows = ctx.batches[0]
         operands = boundary_operands(
             previous.post_ffn_norm, previous.add_ffn, next_norm
         )
@@ -673,20 +671,19 @@ class GatherBoundary:
             beta=operands.beta,
             post_weight=operands.post_weight,
             next_weight=operands.next_weight,
-            tree=not stock_gathers(previous, aux, WARM_UP_ROWS),
+            tree=not stock_gathers(previous, aux, rows),
             aux=aux,
         )
         provider = cls(index, mailbox, kernel)
         # Every rank compiles before any rank publishes: the warm-up's poll
         # traps after SPIN_TIMEOUT_NS, which a peer's compile could exceed.
         dist.barrier(group=ctx.group)
-        provider.warm_up(ctx.device)
+        provider.warm_up(ctx.device, rows)
         return provider
 
-    def warm_up(self, device: torch.device) -> None:
+    def warm_up(self, device: torch.device, rows: int) -> None:
         """One publish and gather of zeros at the decode batch, on every rank,
         so no module load happens under capture."""
-        rows = WARM_UP_ROWS
         cols = torch.zeros(
             rows, self.mailbox.width, dtype=torch.bfloat16, device=device
         )

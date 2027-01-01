@@ -41,9 +41,6 @@ from ..common.policy import ALL_REDUCE_TPS, FUSED_TPS, OPROJ, PACKAGE_GEMM_TPS
 from ..gemm.unpooler import Unpooler
 from .all_reduce_dual_norm import AllReduceDualNorm, H
 
-# Rows the o_proj GEMM warms up for at build: the executor's BATCHES.
-ROWS = (8,)
-
 AllReduce = Callable[[torch.Tensor], torch.Tensor]
 
 logger = init_logger(__name__)
@@ -66,7 +63,7 @@ class OProjection:
     def __init__(
         self,
         weight: torch.Tensor,
-        rows: Sequence[int] = ROWS,
+        rows: Sequence[int],
         mailbox: LamportMailbox | None = None,
     ) -> None:
         assert_not_capturing("OProjection")
@@ -86,9 +83,7 @@ class OProjection:
             torch.mm(weight.new_zeros(m, k), weight.t(), out=weight.new_empty(m, n))
 
     @classmethod
-    def build(
-        cls, ctx: Any, layer: nn.Module, *, rows: Sequence[int] = ROWS
-    ) -> "OProjection":
+    def build(cls, ctx: Any, layer: nn.Module, *, rows: Sequence[int]) -> "OProjection":
         """From a stock decoder layer's o_proj; with the model's fused boundary
         mailbox where it publishes into it (`producer_mailbox`)."""
         from vllm.model_executor.layers.linear import UnquantizedLinearMethod

@@ -1368,6 +1368,16 @@ class MuseSparkAttention(nn.Module):
         With `gather_input`, `hidden_states` is this rank's sequence shard;
         the all-gather is fused into the QKV GEMM.
         """
+        attn_output = self._attend(positions, hidden_states, gather_input)
+        return self._project_output(attn_output, reduce_output)
+
+    def _attend(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        gather_input: bool = False,
+    ) -> torch.Tensor:
+        """The attention output before o_proj, [tokens, heads * head_dim]."""
         if gather_input:
             qkv = sp_all_gather_matmul(hidden_states, self.qkv_proj.weight)
             qkv = qkv[: positions.shape[0]]
@@ -1410,8 +1420,7 @@ class MuseSparkAttention(nn.Module):
                     attn_output = attn_output.view(-1, self.num_heads, self.head_dim)
                 attn_output = og.sigmoid() * attn_output
 
-        attn_output = attn_output.view(-1, self.num_heads * self.head_dim)
-        return self._project_output(attn_output, reduce_output)
+        return attn_output.view(-1, self.num_heads * self.head_dim)
 
     def _project_output(
         self, attn_output: torch.Tensor, reduce_output: bool = True
