@@ -68,6 +68,13 @@ def _copy_plain_spec(spec: LoadStoreSpec) -> LoadStoreSpec:
     return copied
 
 
+def _store_output_type(spec_type: Any) -> Any:
+    # Subscript via Generic.__class_getitem__ so msgspec gets a
+    # typing._GenericAlias rather than a types.GenericAlias.
+    store_output: Any = PrepareStoreOutput
+    return store_output[spec_type]
+
+
 def _copy_result(result: Any, result_type: Any) -> Any:
     store = isinstance(result, PrepareStoreOutput)
     if not store and result_type is not LoadStoreSpec:
@@ -78,14 +85,14 @@ def _copy_result(result: Any, result_type: Any) -> Any:
     if not _is_plain_spec(spec):
         result_type = type(spec)
         if store:
-            result_type = GenericAlias(PrepareStoreOutput, result_type)
+            result_type = _store_output_type(result_type)
         return _round_trip(result, result_type)
 
     copied = _copy_plain_spec(spec)
     if not store:
         return copied
     output = _round_trip(
-        replace(result, store_spec=None), GenericAlias(PrepareStoreOutput, type(None))
+        replace(result, store_spec=None), _store_output_type(type(None))
     )
     output.store_spec = copied
     return output
