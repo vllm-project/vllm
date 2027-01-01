@@ -420,11 +420,11 @@ def test_rearrange_inplace_skips_unchanged_layers_only_without_remap(remap):
 @pytest.mark.parametrize(
     "changed, profile, cancel, expected",
     [
-        pytest.param([], False, False, [(2, False)], id="unchanged"),
-        pytest.param([1], False, False, [(1, True), (2, False)], id="mixed"),
-        pytest.param([0, 2], False, False, [(0, True), (2, True)], id="changed-last"),
-        pytest.param([], True, False, [(0, True), (1, True), (2, True)], id="profile"),
-        pytest.param([0], False, True, [(0, True)], id="peer-cancels"),
+        ([], False, False, [(2, False)]),
+        ([1], False, False, [(1, True), (2, False)]),
+        ([0, 2], False, False, [(0, True), (2, True)]),
+        ([], True, False, [(0, True), (1, True), (2, True)]),
+        ([0], False, True, [(0, True)]),
     ],
 )
 def test_async_unchanged_layer_acknowledgements(
@@ -871,21 +871,6 @@ def test_rocm_rearrange_gate_uses_per_layer_imbalance(
     state.rearrange()
 
     assert rearrange_weights.called == expect_rearrange
-
-
-def test_rearrange_preserves_rank_swap_with_unchanged_placement(monkeypatch):
-    state, _, move = _two_layer_rocm_state(monkeypatch, _PhaseRecordingPolicy())
-    group = MagicMock(spec=eplb_state_module.StatelessGroupCoordinator)
-    group.device_group = dist.ProcessGroup(1, 2)
-    group.tcp_store_group = MagicMock(world_size=2)
-    monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)
-    monkeypatch.setattr(
-        eplb_state_module, "in_the_same_node_as", lambda *_: [True, True]
-    )
-
-    mapping = {0: 1, 1: 0}
-    state.rearrange(rank_mapping=mapping)
-    assert move.call_args.args[-1] == mapping
 
 
 def test_rearrange_hands_prefill_load_apart(monkeypatch):

@@ -232,7 +232,7 @@ def _transfer_cycle(
                     "EPLB policy process failed on at least one rank"
                 ) from policy_error
             group_size = eplb_cpu_group.size()
-            if int(flag[0].item()) != group_size:
+            if flag[0].item() != group_size:
                 log = (
                     logger.debug if state.async_worker_stop.is_set() else logger.warning
                 )
@@ -241,7 +241,7 @@ def _transfer_cycle(
                     "(flag_sum=%d, group_size=%d)",
                     ep_rank,
                     layer_idx,
-                    int(flag[0].item()),
+                    flag[0].item(),
                     group_size,
                 )
                 if state.ft_reset_epoch == reset_epoch:
@@ -270,20 +270,14 @@ def _transfer_cycle(
                     is_profile=is_profile,
                     stream=stream,
                     layer_idx=layer_idx,
-                    enable_migration_batching=(
-                        state.parallel_config.eplb_config.migration_batching_enabled
-                    ),
+                    enable_migration_batching=migration_batches_by_layer is not None,
                     migration_batches=(
-                        # This is only the current layer's schedule; it does not
-                        # combine transfers from different layers.
                         migration_batches_by_layer[layer_idx]
                         if migration_batches_by_layer is not None
                         else None
                     ),
                 )
 
-                # Wait until all writes to expert_buffer have finished before
-                # making the AsyncEplbLayerResult visible to the main thread.
                 if stream is not None:
                     stream.synchronize()
 
