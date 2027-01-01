@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import uuid
+import secrets
 from collections.abc import Mapping
 from functools import cache
 from pathlib import Path
 from typing import Any, Literal, TypeAlias, TypeVar, final, overload
 
-import pybase64
 import torch
 from pydantic import (
     ConfigDict,
@@ -35,9 +34,8 @@ logger = init_logger(__name__)
 
 @cache
 def _generate_shm_name() -> str:
-    # Fit macOS's 30-character limit without truncating the UUID.
-    encoded_uuid = pybase64.urlsafe_b64encode(uuid.uuid4().bytes).decode("ascii")
-    return "vllm_mm_" + encoded_uuid.rstrip("=")
+    # macOS allows 30 characters; leave room for a DP rank suffix.
+    return "vllm_mm_" + secrets.token_urlsafe(12)
 
 
 def _get_default_shm_name() -> str:
@@ -411,7 +409,8 @@ class MultiModalConfig:
     `"shm"`."""
     mm_shm_cache_buffer_name: str = Field(default_factory=_get_default_shm_name)
     """Name of the shared memory buffer used by the multi-modal processor cache.
-    Only effective when `mm_processor_cache_type` is `"shm"`."""
+    Only effective when `mm_processor_cache_type` is `"shm"`. With
+    `--data-parallel-multi-port-external-lb`, each rank appends its local rank."""
     mm_encoder_only: bool = False
     """
     When enabled, skips the language component of the model.

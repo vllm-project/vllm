@@ -157,6 +157,10 @@ def _build_vllm_dp_server_args(
         child_args.numa_bind_nodes = args.numa_bind_nodes[start:stop]
     if args.numa_bind_cpus is not None:
         child_args.numa_bind_cpus = args.numa_bind_cpus[start:stop]
+    # The parser resolves one segment name, but every child creates its own.
+    shm_name = getattr(args, "mm_shm_cache_buffer_name", None)
+    if shm_name is not None:
+        child_args.mm_shm_cache_buffer_name = f"{shm_name}_{local_rank}"
     return child_args
 
 
