@@ -808,6 +808,17 @@ class KVCacheLayerConfig:
         return blocks * self.spec.page_size_bytes
 
 
+class KVCachePagePacking(NamedTuple):
+    """Layer-major pages shared by several logical layers, in placement order."""
+
+    page_size: int
+    pages: list[list[str]]
+
+    def for_layers(self, layers: Container[str]) -> KVCachePagePacking:
+        pages = [[name for name in page if name in layers] for page in self.pages]
+        return KVCachePagePacking(self.page_size, [page for page in pages if page])
+
+
 @dataclass(slots=True)
 class KVCacheGroup:
     """Represents a group of model layers that share the same KV cache block table.
@@ -829,8 +840,7 @@ class KVCacheGroup:
     # source group after a connector load.
     enable_kv_transfer: bool = True
     role: KVCacheGroupRole = KVCacheGroupRole.DEFAULT
-    # Layer-major packing keeps whole layers within each page of this size.
-    packed_page_size: int | None = None
+    packing: KVCachePagePacking | None = None
 
     @classmethod
     def from_layers(
@@ -867,6 +877,7 @@ class KVCacheGroup:
                 for name, spec in self.kv_cache_specs.items()
                 if name in layers
             },
+            packing=self.packing.for_layers(layers) if self.packing else None,
         )
 
     @property

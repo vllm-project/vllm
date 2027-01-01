@@ -43,6 +43,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheLayerConfig,
     KVCacheLayout,
+    KVCachePagePacking,
     KVCacheSpec,
     KVCacheStage,
     KVCacheTensor,
@@ -435,12 +436,36 @@ def _get_layer_block_stride(spec: KVCacheSpec) -> int:
     return round_up(spec.page_size_bytes, spec.get_block_stride_alignment())
 
 
-def pack_layers(specs: dict[str, KVCacheSpec], page_size: int) -> list[list[str]]:
-    """Pack whole layers in order without crossing a physical page boundary."""
+def pack_auxiliary_layers(
+    vllm_config: VllmConfig,
+    groups: list[KVCacheGroup],
+    layers: dict[str, KVCacheLayerConfig],
+) -> list[KVCacheGroup]:
+    """Fit private layers into the existing pool without widening its blocks."""
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    width = _get_kv_cache_bytes_per_block(groups, layout)
+    # A block-major row is one contiguous run. Layer-major rows have a
+    # separate run per physical page, so a layer must fit within one page.
+    page_size = width
+    if layout.is_layer_compact:
+        sizes = {
+            _get_layer_block_stride(spec)
+            for group in groups
+            for spec in group.kv_cache_specs.values()
+        }
+        if len(sizes) != 1:
+            raise ValueError("Packing auxiliary layers requires uniform page strides")
+        page_size = sizes.pop()
+    alignment = math.lcm(
+        *(lc.spec.get_block_stride_alignment() for lc in layers.values())
+    )
+    if not layout.is_block_compact or page_size % alignment:
+        raise ValueError(f"Expected compact pages aligned to {alignment} bytes")
+
     pages: list[list[str]] = []
     used = 0
-    for name, spec in specs.items():
-        size = spec.page_size_bytes
+    for name, lc in layers.items():
+        size = lc.spec.page_size_bytes
         if size > page_size:
             raise ValueError(
                 f"{name} requires {size} bytes, available {page_size} bytes"
@@ -450,7 +475,17 @@ def pack_layers(specs: dict[str, KVCacheSpec], page_size: int) -> list[list[str]
             used = 0
         pages[-1].append(name)
         used += size
-    return pages
+
+    return [
+        KVCacheGroup.from_layers(
+            {name: layers[name] for page in batch for name in page},
+            enable_kv_transfer=False,
+            packing=KVCachePagePacking(page_size, batch)
+            if layout.is_layer_compact
+            else None,
+        )
+        for batch in chunk_list(pages, width // page_size)
+    ]
 
 
 def _get_kv_cache_bytes_per_block(
@@ -460,9 +495,8 @@ def _get_kv_cache_bytes_per_block(
     if not layout.is_block_outermost:
         # Packed layers share one block stride per physical page.
         return max(
-            len(pack_layers(group.kv_cache_specs, group.packed_page_size))
-            * group.packed_page_size
-            if group.packed_page_size is not None
+            len(group.packing.pages) * group.packing.page_size
+            if group.packing is not None
             else sum(
                 _get_layer_block_stride(spec) for spec in group.kv_cache_specs.values()
             )
@@ -502,12 +536,14 @@ def validate_kv_cache_layout(
     indexer) declares block-outermost layouts there, so an inexpressible
     layout reaching this point is an error.
     """
+    # Auxiliary layers already fit inside the target groups' physical pages.
     page_sizes = {
-        group.packed_page_size or spec.page_size_bytes
+        spec.page_size_bytes
         for group in kv_cache_groups
+        if group.packing is None
         for spec in group.kv_cache_specs.values()
     }
-    if len(page_sizes) == 1:
+    if len(page_sizes) <= 1:
         # A rectangular layer dim exists; every layout can express it.
         return
 
@@ -569,9 +605,9 @@ def get_kv_cache_config_from_groups(
 
     kv_cache_tensors = []
     for group in kv_cache_groups:
-        if (page_size := group.packed_page_size) is not None:
+        if group.packing is not None:
             assert layout.is_layer_compact and layout.is_block_compact
-            pages = pack_layers(group.kv_cache_specs, page_size)
+            page_size, pages = group.packing
             for i, page in enumerate(pages):
                 offset = 0
                 for name in page:

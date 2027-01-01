@@ -21,7 +21,7 @@ from vllm.v1.kv_cache_interface import (
 class ReplayRingSpec(MultiComponentSpec):
     @property
     def component_alignment(self) -> int:
-        return 16
+        return self.get_block_stride_alignment()
 
 
 class ReplayRingGrouping:
@@ -34,9 +34,8 @@ class ReplayRingGrouping:
         layer_configs: dict[str, KVCacheLayerConfig],
     ) -> list[KVCacheGroup]:
         from vllm.v1.core.kv_cache_planning import (
-            _get_kv_cache_bytes_per_block,
             get_kv_cache_groups,
-            pack_layers,
+            pack_auxiliary_layers,
         )
 
         rings = {
@@ -48,31 +47,7 @@ class ReplayRingGrouping:
             return get_kv_cache_groups(vllm_config, layer_configs)
         target = {n: lc for n, lc in layer_configs.items() if n not in rings}
         groups = get_kv_cache_groups(vllm_config, target)
-        layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
-        width = _get_kv_cache_bytes_per_block(groups, layout)
-        page_size = width
-        if not layout.is_block_outermost:
-            sizes = {
-                s.page_size_bytes for g in groups for s in g.kv_cache_specs.values()
-            }
-            if len(sizes) != 1:
-                raise ValueError("Packing replay rings requires uniform target pages")
-            page_size = sizes.pop()
-        if not layout.is_block_compact or page_size % 16:
-            raise ValueError("Replay rings require compact, 16-byte aligned pages")
-
-        pages = pack_layers({n: lc.spec for n, lc in rings.items()}, page_size)
-        per_group = width // page_size
-        for start in range(0, len(pages), per_group):
-            batch = pages[start : start + per_group]
-            groups.append(
-                KVCacheGroup.from_layers(
-                    {n: rings[n] for page in batch for n in page},
-                    enable_kv_transfer=False,
-                    packed_page_size=None if layout.is_block_outermost else page_size,
-                )
-            )
-        return groups
+        return groups + pack_auxiliary_layers(vllm_config, groups, rings)
 
 
 class _RingBackend(AttentionBackend):
@@ -113,6 +88,7 @@ class ReplayRingBuffer(AttentionLayerBase):
         # physical ring length (including speculative rows).
         self.spec = ReplayRingSpec(
             block_size=1,
+            block_stride_alignment=16,
             component_specs=tuple(
                 (
                     name,

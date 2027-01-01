@@ -36,6 +36,7 @@ from vllm.v1.core.kv_cache_planning import (
     _pool_bytes_per_block,
     get_kv_cache_config_from_groups,
     get_kv_cache_groups,
+    pack_auxiliary_layers,
 )
 from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
@@ -994,6 +995,28 @@ class TestSWABoundedReplayGrouping:
             assert cached == (
                 2 if single.prefix_cacheable(single.manager_config) else 0
             )
+
+
+def test_packed_pages_follow_stage_layers():
+    from tests.config_utils import create_test_vllm_config
+    from vllm.config import DeviceConfig
+
+    config = create_test_vllm_config(device_config=DeviceConfig(device="cpu"))
+    config.cache_config.kv_cache_layout = "LBNHC"
+    stride = _full().page_size_bytes + 16
+    padded = replace(_full(), block_stride_alignment=stride)
+    target = _uniform_group({"a": padded, "b": padded})
+    small = replace(_full(), head_size=32, head_size_v=32)
+    layers = {name: full_layer(small) for name in ("x", "y", "z")}
+    (aux,) = pack_auxiliary_layers(config, [target], layers)
+    # Only the second page is present on this stage. It should occupy page 0.
+    local = [target.for_layers({"b"}), aux.for_layers({"z"})]
+    kv = get_kv_cache_config_from_groups(config, local, NUM_BLOCKS)
+    pages = _bind(kv, "LBNHC")
+    assert set(pages) == {"b", "z"}
+    assert pages["z"].data_ptr() == pages["b"].data_ptr()
+    assert {t.stride(0) * t.element_size() for t in pages.values()} == {stride}
+    assert {t.size for t in kv.kv_cache_tensors} == {NUM_BLOCKS * stride}
 
 
 @pytest.mark.parametrize(
