@@ -129,7 +129,9 @@ search for `from vllm` under the package and fix the one you touch.
    queued by `prepare_store_kv` for the next step (or drained in
    `start_kv_transfers` if `handle_preemptions` did not run). An async load
    makes the request wait for `finished_recving`; a sync load runs in the same
-   step.
+   step. The background stores of a preempted request are cut into jobs in the
+   order in which Core reuses its blocks, so a later step that reuses one waits
+   for few chunks.
 6. Completions flow back through the worker metadata, the output aggregator, and
    `update_connector_output` → `manager.on_step_end`; events and stats are
    drained from the connector.

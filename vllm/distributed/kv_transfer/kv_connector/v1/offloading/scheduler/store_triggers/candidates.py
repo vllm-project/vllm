@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
 from typing import NamedTuple
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.events import (
@@ -205,19 +204,26 @@ def select_store_candidates(
     )
 
 
-@dataclass(slots=True)
-class _StoreBucket:
-    chunks: list[list[tuple[int, OffloadKey]]]
-    positions: dict[OffloadKey, int]
-    spec_indices: list[int]
+# Chunks in the first job that _cut_in_reuse_order yields.
+_FIRST_JOB_CHUNKS = 8
 
-    @classmethod
-    def empty(cls, num_groups: int) -> "_StoreBucket":
-        return cls(
-            chunks=[[] for _ in range(num_groups)],
-            positions={},
-            spec_indices=[],
-        )
+
+def _cut_in_reuse_order(
+    spec_idxs: Sequence[int], positions: Sequence[int]
+) -> Iterator[list[int]]:
+    """Cut a store of a preempted request into jobs.
+
+    A step that writes to a source block waits for that block's job and the
+    jobs before it. Core reuses freed blocks from the last position on, so the
+    jobs start there. Each job is twice as large as the one before, so even a
+    long request needs few of them.
+    """
+    reuse_order = sorted(spec_idxs, key=positions.__getitem__, reverse=True)
+    start, size = 0, _FIRST_JOB_CHUNKS
+    while start < len(reuse_order):
+        yield sorted(reuse_order[start : start + size])
+        start += size
+        size *= 2
 
 
 def _emit_store_job(
@@ -298,73 +304,70 @@ def add_store_job(
     store_output: PrepareStoreOutput,
     sink: StoreJobSink,
     *,
-    write_candidate_block_ids: AbstractSet[int] = frozenset(),
+    write_candidate_block_ids: AbstractSet[int] | None = None,
 ) -> None:
     """Build GPU spec(s) and fencing lists for accepted keys and add job(s).
 
-    When `write_candidate_block_ids` is non-empty and `store_output.store_spec`
-    implements `SupportsChunkSelection`, accepted chunks whose source GPU
-    blocks intersect `write_candidate_block_ids` are emitted in a separate job
-    from untouched chunks so only conflicting chunks need an immediate flush.
+    A preempted request passes `write_candidate_block_ids`, the blocks that this
+    step may write to. If `store_output.store_spec` implements
+    `SupportsChunkSelection`, the accepted chunks that have such a source block
+    get a job of their own, since only they need an immediate flush. The other
+    chunks follow in the order in which Core reuses their blocks.
     """
-    # The manager can accept a subset. Keep its order and deduplicate keys.
     offered = {
         key: (pos, chunk)
         for key, pos, chunk in zip(
             offered_keys, offered_positions, offered_chunks, strict=True
         )
     }
-    can_split = bool(
-        write_candidate_block_ids
-        and isinstance(store_output.store_spec, SupportsChunkSelection)
-    )
-    num_groups = len(config.kv_group_configs)
-    blocks_per_chunk = config.blocks_per_chunk
-    bg = _StoreBucket.empty(num_groups)
-    urgent = _StoreBucket.empty(num_groups) if can_split else None
-
-    for spec_idx, key in enumerate(store_output.keys_to_store):
-        if key in bg.positions or (urgent is not None and key in urgent.positions):
-            continue
-        pos, (group_idx, chunk_idx) = offered[key]
-        bucket = bg
-        if urgent is not None:
+    keys = store_output.keys_to_store
+    store_spec = store_output.store_spec
+    # The manager can accept a subset. Keep its order and deduplicate keys.
+    first_idx: dict[OffloadKey, int] = {}
+    for spec_idx, key in enumerate(keys):
+        first_idx.setdefault(key, spec_idx)
+    jobs: list[tuple[Collection[int], LoadStoreSpec]] = [
+        (first_idx.values(), store_spec)
+    ]
+    if write_candidate_block_ids is not None and isinstance(
+        store_spec, SupportsChunkSelection
+    ):
+        blocks_per_chunk = config.blocks_per_chunk
+        urgent: list[int] = []
+        background: list[int] = []
+        for key, spec_idx in first_idx.items():
+            _, (group_idx, chunk_idx) = offered[key]
             block_ids = req_status.group_states[group_idx].block_ids
             start = chunk_idx * blocks_per_chunk
             if any(
                 bid != 0 and bid in write_candidate_block_ids
                 for bid in block_ids[start : start + blocks_per_chunk]
             ):
-                bucket = urgent
-        bucket.chunks[group_idx].append((chunk_idx, key))
-        bucket.positions[key] = pos
-        bucket.spec_indices.append(spec_idx)
-
-    if urgent is not None and urgent.positions and bg.positions:
-        store_spec = store_output.store_spec
-        assert isinstance(store_spec, SupportsChunkSelection)
-        for bucket in (urgent, bg):
-            _emit_store_job(
-                config,
-                events_tracker,
-                req_status,
-                bucket.chunks,
-                bucket.positions,
-                store_spec.select_chunks(bucket.spec_indices),
-                sink,
+                urgent.append(spec_idx)
+            else:
+                background.append(spec_idx)
+        jobs = [
+            (spec_idxs, store_spec.select_chunks(spec_idxs))
+            for spec_idxs in (
+                urgent,
+                *_cut_in_reuse_order(background, [offered[key][0] for key in keys]),
             )
-        return
+            if spec_idxs
+        ]
 
-    only = urgent if urgent is not None and urgent.positions else bg
-    _emit_store_job(
-        config,
-        events_tracker,
-        req_status,
-        only.chunks,
-        only.positions,
-        store_output.store_spec,
-        sink,
-    )
+    for spec_idxs, dst_spec in jobs:
+        chunks: list[list[tuple[int, OffloadKey]]] = [
+            [] for _ in config.kv_group_configs
+        ]
+        positions: dict[OffloadKey, int] = {}
+        for spec_idx in spec_idxs:
+            key = keys[spec_idx]
+            pos, (group_idx, chunk_idx) = offered[key]
+            chunks[group_idx].append((chunk_idx, key))
+            positions[key] = pos
+        _emit_store_job(
+            config, events_tracker, req_status, chunks, positions, dst_spec, sink
+        )
 
 
 def store_boundaries(
