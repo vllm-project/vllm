@@ -377,3 +377,79 @@ def test_hash_collision_empty_container_vs_omitted():
     assert _hash(size={}) != omitted
     assert _hash(size=[]) != omitted
     assert _hash(size={}) != _hash(size=[])
+
+
+def test_hash_nested_dict_key_order_invariant():
+    size_ab = _hash(size={"shortest_edge": 224, "longest_edge": 512})
+    size_ba = _hash(size={"longest_edge": 512, "shortest_edge": 224})
+    size_diff = _hash(size={"longest_edge": 512, "shortest_edge": 256})
+    assert size_ab == size_ba
+    assert size_ab != size_diff
+
+    deep_ab = _hash(cfg={"video": {"num_frames": 8, "fps": 2}, "image": "rgb"})
+    deep_ba = _hash(cfg={"image": "rgb", "video": {"fps": 2, "num_frames": 8}})
+    assert deep_ab == deep_ba
+
+
+def test_hash_media_io_config_key_order_invariant():
+    source = b"x" * 100
+    frames = np.zeros((4, 8, 8, 3), dtype=np.uint8)
+    metadata = {
+        "total_num_frames": 4,
+        "fps": 2.0,
+        "duration": 2.0,
+        "video_backend": "opencv",
+        "frames_indices": [0, 1, 2, 3],
+        "do_sample_frames": False,
+    }
+
+    def item_for_hash(io_config: dict[str, object]):
+        video = MediaWithBytes((frames, metadata), source, io_config)
+        items = MultiModalDataParser()._parse_video_data([video])
+        assert items is not None
+        return items.get_all_items_for_hash()[0]
+
+    hasher = MultiModalHasher
+    hash_ab = hasher.hash_kwargs(
+        "blake3", video=item_for_hash({"num_frames": 8, "fps": 2.0})
+    )
+    hash_ba = hasher.hash_kwargs(
+        "blake3", video=item_for_hash({"fps": 2.0, "num_frames": 8})
+    )
+    hash_diff = hasher.hash_kwargs(
+        "blake3", video=item_for_hash({"fps": 4.0, "num_frames": 8})
+    )
+    assert hash_ab == hash_ba
+    assert hash_ab != hash_diff
+
+
+def test_hash_dict_mixed_key_types_and_tensor_values():
+    t = torch.zeros((2, 2))
+    a = np.ones((2, 2))
+    d1 = {1: t, "2": a}
+    d2 = {"2": a, 1: t}
+    assert _hash(data=d1) == _hash(data=d2)
+
+
+def test_hash_dict_distinct_key_types_with_same_str():
+    # Distinct inputs whose keys stringify identically must not collide.
+    assert _hash(data={1: "a", "1": "b"}) != _hash(data={"1": "a", 1: "b"})
+    assert _hash(data={1: "a"}) != _hash(data={"1": "a"})
+    assert _hash(data={None: "a"}) != _hash(data={"None": "a"})
+    assert _hash(data={True: "a"}) != _hash(data={1: "a"})
+    assert _hash(data={True: "a"}) != _hash(data={"True": "a"})
+    assert _hash(data={1.0: "a"}) != _hash(data={1: "a"})
+    assert _hash(data={b"1": "a"}) != _hash(data={"1": "a"})
+    assert _hash(data={(1, "a"): "x"}) != _hash(data={("1", "a"): "x"})
+    assert _hash(data={(1, "a"): "x"}) != _hash(data={"(1, 'a')": "x"})
+    assert _hash(data={10**30: "a"}) != _hash(data={10**31: "a"})
+
+    # Reordering dicts with same-str keys of different types must hash equally.
+    assert _hash(data={1: "a", "1": "b"}) == _hash(data={"1": "b", 1: "a"})
+    assert _hash(data={(1, "a"): 1, ("1", "a"): 2}) == _hash(
+        data={("1", "a"): 2, (1, "a"): 1}
+    )
+    assert _hash(data={(1, "a"): 1, ("1", "a"): 2}) != _hash(
+        data={("1", "a"): 1, (1, "a"): 2}
+    )
+    assert _hash(data={-0.0: "a"}) == _hash(data={0.0: "a"})

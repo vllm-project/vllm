@@ -4,6 +4,7 @@
 import functools
 import hashlib
 import pickle
+import struct
 import uuid
 from collections.abc import Callable, Iterable
 
@@ -28,6 +29,12 @@ _TAG_NONE = b"\x00"
 _TAG_SEQUENCE = b"\x01"
 _TAG_MAPPING = b"\x02"
 _TAG_LEAF = b"\x03"
+_KEY_TAG_STR = b"\x04"
+_KEY_TAG_BOOL = b"\x05"
+_KEY_TAG_INT = b"\x06"
+_KEY_TAG_FLOAT = b"\x07"
+_KEY_TAG_BYTES = b"\x08"
+_KEY_TAG_OTHER = b"\x09"
 
 
 def _encode_length(value: int) -> bytes:
@@ -39,6 +46,62 @@ def _framed(chunk: bytes | memoryview) -> Iterable[bytes | memoryview]:
     size = chunk.nbytes if isinstance(chunk, memoryview) else len(chunk)
     yield _encode_length(size)
     yield chunk
+
+
+def _dict_key_sort_key(key: object) -> tuple[object, ...]:
+    """Total-order sort key that disambiguates dict keys by exact type."""
+    if type(key) is str:
+        return (_KEY_TAG_STR, key)
+    if key is None:
+        return (_TAG_NONE, b"")
+    if type(key) is bool:
+        return (_KEY_TAG_BOOL, key)
+    if type(key) is int:
+        return (_KEY_TAG_INT, key)
+    if type(key) is float:
+        return (_KEY_TAG_FLOAT, 0.0 if key == 0.0 else key)
+    if type(key) is bytes:
+        return (_KEY_TAG_BYTES, key)
+    if type(key) is tuple:
+        return (_TAG_SEQUENCE, tuple(_dict_key_sort_key(elem) for elem in key))
+    type_name = f"{type(key).__module__}.{type(key).__qualname__}"
+    return (_KEY_TAG_OTHER, type_name, str(key))
+
+
+def _iter_dict_key_to_bytes(key: object) -> Iterable[bytes | memoryview]:
+    """Yield a type-tagged, framed encoding for a dict key."""
+    if type(key) is str:
+        yield _KEY_TAG_STR
+        yield from _framed(key.encode("utf-8"))
+        return
+    if key is None:
+        yield _TAG_NONE
+        return
+    if type(key) is bool:
+        yield _KEY_TAG_BOOL
+        yield b"\x01" if key else b"\x00"
+        return
+    if type(key) is int:
+        yield _KEY_TAG_INT
+        yield from _framed(str(key).encode("utf-8"))
+        return
+    if type(key) is float:
+        yield _KEY_TAG_FLOAT
+        yield struct.pack("<d", 0.0 if key == 0.0 else key)
+        return
+    if type(key) is bytes:
+        yield _KEY_TAG_BYTES
+        yield from _framed(key)
+        return
+    if type(key) is tuple:
+        yield _TAG_SEQUENCE
+        yield _encode_length(len(key))
+        for elem in key:
+            yield from _iter_dict_key_to_bytes(elem)
+        return
+    yield _KEY_TAG_OTHER
+    yield from _framed(f"{type(key).__module__}.{type(key).__qualname__}".encode())
+    yield from _framed(str(key).encode("utf-8"))
 
 
 @functools.lru_cache(maxsize=3)
@@ -223,8 +286,8 @@ class MultiModalHasher:
         elif isinstance(obj, dict):
             yield _TAG_MAPPING
             yield _encode_length(len(obj))
-            for k, v in obj.items():
-                yield from _framed(str(k).encode("utf-8"))
+            for k, v in sorted(obj.items(), key=lambda kv: _dict_key_sort_key(kv[0])):
+                yield from _iter_dict_key_to_bytes(k)
                 yield from cls.iter_value_to_bytes(v)
         else:
             yield _TAG_LEAF
