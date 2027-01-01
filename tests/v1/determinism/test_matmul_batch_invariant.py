@@ -21,7 +21,6 @@ from vllm.model_executor.determinism.batch_invariant_configs import (
     set_config_max_num_seqs,
 )
 from vllm.platforms import current_platform
-from vllm.platforms.interface import DeviceCapability
 
 DEVICE_TYPE = current_platform.device_type
 
@@ -181,9 +180,10 @@ def test_get_matmul_config_pinned_to_max_num_seqs():
 
     # Verify configs are different (bucket switch happened)
     assert cfg_8 != cfg_9, "Test setup: configs should differ without pinning"
-    # Row 0 outputs are DIFFERENT due to different configs (different num_warps → different accumulation order)
+    # Row 0 outputs differ: different num_warps changes accumulation order.
     assert not torch.equal(out_8[0], out_9_row0[0]), (
-        "Kernel output should differ for M=8 vs M=9 when configs differ (this proves the bug exists)"
+        "Kernel output should differ for M=8 vs M=9 when configs differ "
+        "(this proves the bug exists)"
     )
 
     # With pinning to max_num_seqs=16, both must return the same config.

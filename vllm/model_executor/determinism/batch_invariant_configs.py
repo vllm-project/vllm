@@ -1453,7 +1453,6 @@ _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS: dict[
 _TUNED_MATMUL_CONFIGS_FOR_DEVICE: dict[tuple[int, int], _MatmulShapeConfig] | None = (
     None
 )
-_TUNED_MATMUL_ARCH_FAMILY: str | None = None
 _TUNED_MATMUL_CONFIGS_RESOLVED = False
 
 # When VLLM_BATCH_INVARIANT=1, kernel config selection is pinned to this bound
@@ -1541,7 +1540,6 @@ def _get_tuned_matmul_arch_family(capability: DeviceCapability | None) -> str | 
 
 def resolve_tuned_matmul_configs() -> None:
     global _TUNED_MATMUL_CONFIGS_FOR_DEVICE
-    global _TUNED_MATMUL_ARCH_FAMILY
     global _TUNED_MATMUL_CONFIGS_RESOLVED
 
     if _TUNED_MATMUL_CONFIGS_RESOLVED:
@@ -1552,7 +1550,6 @@ def resolve_tuned_matmul_configs() -> None:
         current_platform.get_device_capability() if current_platform.is_cuda() else None
     )
     arch_family = _get_tuned_matmul_arch_family(capability)
-    _TUNED_MATMUL_ARCH_FAMILY = arch_family
     if arch_family is None:
         _TUNED_MATMUL_CONFIGS_FOR_DEVICE = None
     else:
