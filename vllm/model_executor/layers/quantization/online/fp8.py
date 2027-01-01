@@ -27,9 +27,6 @@ from vllm.model_executor.kernels.linear.fp8 import (
 from vllm.model_executor.kernels.linear.fp8.cutlass import (
     CutlassFp8BlockLinearKernel,
 )
-from vllm.model_executor.kernels.linear.fp8.humming import (
-    HummingFp8LinearKernel,
-)
 from vllm.model_executor.kernels.linear.fp8.pytorch import (
     TorchW8A16Fp8LinearKernel,
 )
@@ -61,9 +58,14 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8DynamicTensorSym,
     kFp8DynamicTokenSym,
+    kFp8Static128BlockE8M0Sym,
     kFp8Static128BlockSym,
     kFp8StaticChannelSym,
     kFp8StaticTensorSym,
+    kMxfp4Static,
+    kMxfp6E2M3Static,
+    kMxfp6E3M2Static,
+    kMxfp8Static,
     weight_amax,
 )
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
@@ -117,6 +119,16 @@ def _fp8_quant_per_channel(weight: torch.Tensor, scale: torch.Tensor) -> torch.T
     return out
 
 
+# Weight formats with power-of-two (E8M0) scales.
+_POW2_SCALE_KEYS = (
+    kMxfp4Static,
+    kMxfp6E2M3Static,
+    kMxfp6E3M2Static,
+    kMxfp8Static,
+    kFp8Static128BlockE8M0Sym,
+)
+
+
 def _is_tp_sharded(layer: Module, *, reduces_output_dim: bool = True) -> bool:
     """Whether the weight is sharded along a dim its `amax` reduces over.
 
@@ -145,8 +157,9 @@ class OnlineLinearBase(OnlineRequantizationMixin, LinearMethodBase):
 
     def tie_weights(self, layer: torch.nn.Module, embed_tokens: torch.nn.Module):
         raise ValueError(
-            "Online quantization of a tied lm_head is not supported; remove "
-            "the lm_head from quantization_config.targets."
+            "Online quantization of a tied lm_head is not supported with "
+            f"{type(self).__name__}; use int4_per_group_32_asym, "
+            "int8_per_channel_static or int8_per_group_32."
         )
 
     def get_weight_for_quantization(self, layer: torch.nn.Module) -> torch.Tensor:
@@ -491,19 +504,6 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
                 out_dtype=self.out_dtype,
                 module_name=self.__class__.__name__,
             )
-            # PTPC requires per-token activation FP8; Marlin and Humming FP8
-            # are W8A16 and would silently produce a weight-only fp8 model.
-            if isinstance(
-                self.fp8_linear,
-                (MarlinFp8LinearKernel, HummingFp8LinearKernel),
-            ):
-                raise ValueError(
-                    "FP8 PTPC online quant requires a kernel that honors "
-                    "per-token activation quantization; "
-                    f"{type(self.fp8_linear).__name__} is W8A16 weight-only. "
-                    "Requires SM89+ for Cutlass FP8 or ROCm MI3xx "
-                    "for rowwise scaled_mm."
-                )
         else:
             # Weight-only (`activation: null`): the kernel table only holds
             # W8A16 kernels, so the activation key is a placeholder.
@@ -546,6 +546,8 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
         qweight = _fp8_quant_per_channel(weight, weight_scale)
 
         replace_parameter(layer, "weight", qweight.t())
+        # Transposed to (K, N); the param keeps its checkpoint dims.
+        layer.processed_weight_dims = (0, 1)
         replace_parameter(layer, "weight_scale", weight_scale)
 
         self.fp8_linear.process_weights_after_loading(layer)
@@ -841,16 +843,31 @@ class Fp8PerBlockOnlineMoEMethod(_Fp8OnlineMoEBase):
             device=w2.device,
         )
 
+        # Weights stored with power-of-two (E8M0) scales stay exact with
+        # power-of-two block scales. Fused shared experts come last and may be
+        # stored in another format than the routed experts.
+        shared_loader = getattr(layer, "shared_expert_online_loader", None)
+        pow2_routed = (
+            getattr(self.requantization_source, "weight_quant_key", None)
+            in _POW2_SCALE_KEYS
+        )
+        pow2_shared = (
+            shared_loader is not None and shared_loader.stored_key in _POW2_SCALE_KEYS
+        )
+        # Requantized layers with fused shared experts always have the loader.
+        num_shared = shared_loader.num_fused_shared_experts if shared_loader else 0
+        num_routed = num_experts - num_shared
         for expert in range(num_experts):
+            use_ue8m0 = pow2_routed if expert < num_routed else pow2_shared
             w13[expert], w13_scale[expert] = per_block_cast_to_fp8(
                 w13_weight[expert],
                 block_size=block_size,
-                use_ue8m0=False,
+                use_ue8m0=use_ue8m0,
             )
             w2[expert], w2_scale[expert] = per_block_cast_to_fp8(
                 w2_weight[expert],
                 block_size=block_size,
-                use_ue8m0=False,
+                use_ue8m0=use_ue8m0,
             )
 
         layer.weight_block_size = block_size

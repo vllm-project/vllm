@@ -14,6 +14,7 @@ use std::os::unix::net::UnixListener as StdUnixListener;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
+use anyhow::Context as _;
 use auto_enums::enum_derive;
 use socket2::Socket;
 use tls_listener::{AsyncAccept, AsyncListener};
@@ -49,18 +50,20 @@ pub enum ListenerAddr {
 }
 
 impl Listener {
-    /// Bind or adopt the listener described by the frontend configuration.
+    /// Bind or adopt the `role` listener described by the frontend
+    /// configuration.
     ///
     /// For inherited sockets, the concrete listener kind is detected from the
     /// socket family of the supplied file descriptor.
-    pub async fn bind(mode: &HttpListenerMode) -> Result<Self> {
-        match mode {
+    pub async fn bind(role: &str, mode: &HttpListenerMode) -> anyhow::Result<Self> {
+        let listener = match mode {
             HttpListenerMode::BindTcp { host, port } => {
-                Ok(Self::Tcp(TcpListener::bind((host.as_str(), *port)).await?))
+                TcpListener::bind((host.as_str(), *port)).await.map(Self::Tcp)
             }
-            HttpListenerMode::BindUnix { path } => Ok(Self::Unix(UnixListener::bind(path)?)),
+            HttpListenerMode::BindUnix { path } => UnixListener::bind(path).map(Self::Unix),
             HttpListenerMode::InheritedFd { fd } => Self::from_inherited_fd(*fd),
-        }
+        };
+        listener.with_context(|| format!("failed to bind {role} listener on {mode}"))
     }
 
     /// Return a log-friendly local address string for either TCP or Unix
@@ -276,6 +279,7 @@ impl futures::Stream for MaybeTlsListener {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::os::fd::IntoRawFd;
 
@@ -291,9 +295,9 @@ mod tests {
         socket.bind(&SockAddr::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).unwrap();
         let fd = socket.into_raw_fd();
 
-        let listener = Listener::bind(&HttpListenerMode::InheritedFd { fd }).await.unwrap();
+        let listener = Listener::bind("test", &HttpListenerMode::InheritedFd { fd }).await.unwrap();
 
-        assert!(matches!(listener, Listener::Tcp(_)));
+        assert_matches!(listener, Listener::Tcp(_));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -303,9 +307,9 @@ mod tests {
         socket.bind(&SockAddr::unix(&path).unwrap()).unwrap();
         let fd = socket.into_raw_fd();
 
-        let listener = Listener::bind(&HttpListenerMode::InheritedFd { fd }).await.unwrap();
+        let listener = Listener::bind("test", &HttpListenerMode::InheritedFd { fd }).await.unwrap();
 
-        assert!(matches!(listener, Listener::Unix(_)));
+        assert_matches!(listener, Listener::Unix(_));
         let _ = std::fs::remove_file(path);
     }
 }

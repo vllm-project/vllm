@@ -99,6 +99,7 @@ class BaseModelLoader(ABC):
             model,
             self.get_all_weights(model_config, model),
             is_checkpoint_format,
+            model_config=model_config,
         )
 
     def create_model(
@@ -251,18 +252,19 @@ def log_online_quantization(vllm_config: VllmConfig) -> None:
         "; ".join(quant_config.quantized_layer_summaries),
     )
     # With pipeline parallelism each rank builds only its own layers, and a
-    # drafter may resolve targets through a separate config, so a pattern can
+    # drafter may resolve targets through a separate config, so a selection can
     # match nowhere here yet be in use.
-    unmatched = quant_config.unmatched_target_patterns
+    unmatched = quant_config.unmatched_selections
     if (
         unmatched
         and vllm_config.parallel_config.pipeline_parallel_size == 1
         and vllm_config.speculative_config is None
     ):
         logger.warning(
-            "quantization_config.targets patterns matched no layers and have "
-            "no effect: %s. Check them against the model's layer names; layers "
-            "a model builds without a quantization config cannot be targeted.",
+            "quantization_config.lm_head or targets patterns matched no layers "
+            "and have no effect: %s. Check them against the model's layer names; "
+            "layers a model builds without a quantization config cannot be "
+            "selected.",
             ", ".join(unmatched),
         )
 

@@ -8,7 +8,7 @@ use prometheus_client::metrics::family::Family;
 use prometheus_client::registry::Registry;
 use serde::{Deserialize, Serialize};
 
-use crate::{EngineLabels, U64Counter};
+use crate::{CachingMetrics, EngineLabels, U64Counter};
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct CacheHitSourceLabels {
@@ -100,6 +100,9 @@ pub struct PrefixCacheMetrics {
     pub external_queries: Family<EngineLabels, U64Counter>,
     pub external_hits: Family<EngineLabels, U64Counter>,
     pub prompt_tokens_cached_by_source: Family<CacheHitSourceLabels, U64Counter>,
+    /// Non-Prometheus hit rates for the periodic text logs.
+    pub recent: Family<EngineLabels, CachingMetrics>,
+    pub external_recent: Family<EngineLabels, CachingMetrics>,
 }
 
 impl PrefixCacheMetrics {
@@ -145,6 +148,8 @@ impl PrefixCacheMetrics {
             external_queries,
             external_hits,
             prompt_tokens_cached_by_source,
+            recent: Family::default(),
+            external_recent: Family::default(),
         }
     }
 
@@ -161,6 +166,8 @@ impl PrefixCacheMetrics {
                     source,
                 })
             }),
+            recent: self.recent.get_or_create_owned(labels),
+            external_recent: self.external_recent.get_or_create_owned(labels),
         }
     }
 }
@@ -172,6 +179,8 @@ pub struct PrefixCacheHandles {
     external_hits: U64Counter,
     /// One handle per `CachedTokensBySource::SOURCES` entry.
     prompt_tokens_cached_by_source: [U64Counter; 5],
+    recent: CachingMetrics,
+    external_recent: CachingMetrics,
 }
 
 impl PrefixCacheHandles {
@@ -180,10 +189,12 @@ impl PrefixCacheHandles {
         self.hits.inc_by(local.base.hits);
         // Local prefix-cache hits are the `device` tier.
         self.prompt_tokens_cached_by_source[0].inc_by(local.base.hits);
+        self.recent.observe(&local.base);
 
         if let Some(connector) = connector {
             self.external_queries.inc_by(connector.base.queries);
             self.external_hits.inc_by(connector.base.hits);
+            self.external_recent.observe(&connector.base);
             let counts = connector.hits_by_source.counts();
             for (handle, count) in self.prompt_tokens_cached_by_source.iter().zip(counts) {
                 handle.inc_by(count);

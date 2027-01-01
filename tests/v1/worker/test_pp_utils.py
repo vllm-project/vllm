@@ -8,7 +8,9 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+import torch
 
+from vllm.distributed import parallel_state
 from vllm.distributed.pp_transport import NcclBroadcast, PPBroadcast
 from vllm.v1.worker.gpu import pp_utils
 
@@ -183,11 +185,13 @@ def _decode_batch(num_reqs):
 
 
 def _handler(posted, pp_size=2):
-    """A non-last rank's PPHandler whose `_post_recv` records the posts."""
+    """A non-last rank's PPHandler whose `_post_recv` records the posts, on a
+    broadcast whose receives may be deferred."""
     handler = Mock(
         is_last_rank=False,
-        _broadcast_ready=True,
-        broadcasts={"sampled": Mock(spec=NcclBroadcast)},
+        broadcasts={
+            "sampled": Mock(spec=PPBroadcast, **{"can_defer_recv.return_value": True})
+        },
         queue=deque([None] * pp_size),
         req_idx_gen_np=np.zeros(16, dtype=np.int32),
     )
@@ -219,31 +223,34 @@ def _step(handler, batch):
     return outputs
 
 
-def test_first_receive_initializes_broadcast_immediately():
-    """Only the first receive is posted before its outputs are consumed."""
+def test_receive_the_broadcast_cannot_defer_is_posted_immediately():
+    """A receive the broadcast cannot defer is posted at once, after the
+    deferred ones."""
     posted: list[int] = []
     handler = _handler(posted)
-    handler._broadcast_ready = False
 
     _step(handler, _decode_batch(3))
-    assert posted == [3]
-    assert isinstance(handler.queue[-1], pp_utils.PendingRecv)
+    assert posted == []
 
+    handler.broadcasts["sampled"].can_defer_recv.return_value = False
     _step(handler, _decode_batch(4))
-    assert posted == [3]
-    assert isinstance(handler.queue[-1], pp_utils.DeferredRecv)
-
-
-def test_copy_engine_receive_is_posted_immediately():
-    """A copy-engine receive is not deferred: the last rank's next send waits
-    until the receiver has read the previous step."""
-    posted: list[int] = []
-    handler = _handler(posted)
-    handler.broadcasts = {"sampled": Mock(spec=PPBroadcast)}
-
-    _step(handler, _decode_batch(3))
-    assert posted == [3]
+    assert posted == [3, 4]
     assert isinstance(handler.queue[-1], pp_utils.PendingRecv)
+
+
+def test_nccl_receive_is_deferred_only_after_one_on_the_device_group(monkeypatch):
+    """The first receive on a PP broadcast device group, also on one a platform
+    re-creates (e.g. after sleep), initializes its communicator."""
+    group = Mock(world_size=2)
+    monkeypatch.setattr(parallel_state, "get_pp_broadcast_group", lambda: group)
+    broadcast = NcclBroadcast({"tokens": (torch.int64, 4)}, torch.device("meta"))
+
+    assert not broadcast.can_defer_recv()
+    broadcast.recv({"tokens": (4,)})
+    assert broadcast.can_defer_recv()
+
+    group.device_group = Mock()
+    assert not broadcast.can_defer_recv()
 
 
 @pytest.mark.parametrize("pp_size", [2, 4])

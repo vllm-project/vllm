@@ -14,8 +14,6 @@ from vllm.config import VllmConfig
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
-    parse_chat_messages,
-    parse_chat_messages_async,
 )
 from vllm.tokenizers.ergo import (
     FUNCTION_END,
@@ -218,20 +216,29 @@ class ErgoRenderer(BaseRenderer[ErgoTokenizer]):
         super().__init__(config, tokenizer)
         self._render_async = make_async(self._render, executor=self._executor)
 
+    def continues_chat_message(
+        self, messages: list[ChatCompletionMessageParam], params: ChatParams
+    ) -> bool:
+        return (
+            params.continue_final_message
+            and bool(messages)
+            and messages[-1]["role"] == "assistant"
+        )
+
     def _render(
         self,
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> list[int]:
-        kwargs = params.chat_template_kwargs or {}
+        kwargs = params.chat_template_kwargs
         try:
             return encode_ergo_messages(
                 messages,
                 self.get_tokenizer(),
                 tools=kwargs.get("tools"),
                 thinking=resolve_thinking(kwargs),
-                add_generation_prompt=kwargs.get("add_generation_prompt", True),
-                continue_final_message=bool(kwargs.get("continue_final_message")),
+                add_generation_prompt=params.add_generation_prompt,
+                continue_final_message=params.continue_final_message,
             )
         except (TypeError, KeyError) as e:
             raise ValueError(f"Invalid Ergo chat request: {e}") from e
@@ -249,12 +256,8 @@ class ErgoRenderer(BaseRenderer[ErgoTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
-        conversation, _, _ = parse_chat_messages(
-            messages,
-            self.model_config,
-            content_format="string",
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
+        conversation, _, _ = self._parse_chat_messages(
+            messages, params, content_format="string"
         )
         return conversation, parse_dec_only_prompt(self._render(messages, params))
 
@@ -263,12 +266,8 @@ class ErgoRenderer(BaseRenderer[ErgoTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
-        conversation, _, _ = await parse_chat_messages_async(
-            messages,
-            self.model_config,
-            content_format="string",
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
+        conversation, _, _ = await self._parse_chat_messages_async(
+            messages, params, content_format="string"
         )
         token_ids = await self._render_async(messages, params)
         return conversation, parse_dec_only_prompt(token_ids)
