@@ -904,6 +904,14 @@ def test_unquantized_checkpoint_config_without_weights_raises(
         ModelConfig(model=str(tmp_path), quantization_config=quantization_config)
 
 
+def test_online_quantization_without_config_raises(tmp_path) -> None:
+    """`quantization="online"` alone names no weights to quantize, so it is
+    rejected when the config is built instead of failing in the model loader."""
+    _write_minimal_llama_config(tmp_path)
+    with pytest.raises(ValueError, match="needs a `quantization_config`"):
+        ModelConfig(model=str(tmp_path), quantization="online")
+
+
 @pytest.mark.parametrize(
     ("speculative_config", "error"),
     [
