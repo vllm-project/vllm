@@ -408,3 +408,18 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
+
+- label: ":nvidia: (B200) Qwen4 Tool References"
+  key: qwen4-tool-references
+  device: b200-k8s
+  timeout_in_minutes: 30
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_USE_RUST_FRONTEND: "0"
+  source_file_dependencies:
+  - vllm/renderers/qwen4.py
+  - vllm/renderers/chat_utils/
+  - vllm/entrypoints/anthropic/
+  - tests/entrypoints/e2e/qwen4/
+  commands:
+  - pytest -v -s tests/entrypoints/e2e/qwen4/test_tool_reference.py
