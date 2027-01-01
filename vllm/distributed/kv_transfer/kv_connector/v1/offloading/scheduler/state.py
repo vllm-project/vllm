@@ -433,9 +433,6 @@ class CommittedLoadPlan(NamedTuple):
 class RequestGroupState:
     offload_keys: Sequence[OffloadKey]
     block_ids: list[int] = field(default_factory=list)
-    # Chunks of the local prefix plus the offload hit adopted by Core at
-    # admission, used to start the store cursor
-    num_hit_chunks: int = 0
 
 
 def _parse_tier_filter(raw: Any) -> TierFilter:
@@ -506,6 +503,8 @@ class RequestOffloadState:
     max_offload_tokens: int | None = None
     # number of hits in the GPU cache
     num_locally_computed_tokens: int = 0
+    # Set while lookup is deferred or restarted, until the first scheduled step.
+    admission_pending: bool = False
     # Offload tokens beyond the locally computed prefix that this admission's
     # own lookup confirmed readable from the offload tiers and Core adopted.
     # 0 when lookup missed (e.g. when this connector cannot read the
@@ -539,8 +538,8 @@ class RequestOffloadState:
     # A load for this request failed; all its later lookups, including after
     # preemption, skip the offloaded cache so a faulting load is not retried.
     load_failed: bool = False
-    # Committed again instead of re-walked while its inputs hold; dropped once
-    # the load is prepared or the plan is released.
+    # Committed again instead of re-walked while its keys are pending and its
+    # inputs hold; dropped once it is readable or the plan is released.
     committed_plan: CommittedLoadPlan | None = None
     # Sources returned by the commit, kept for
     # get_external_cache_hit_sources().
@@ -730,11 +729,3 @@ class RequestOffloadState:
             )
             self.num_reported_boundary_keys = len(self.boundary_keys)
         return batches
-
-    def update_num_hit_chunks(self, num_cached_tokens: int) -> None:
-        for group_config, group_state in zip(
-            self.config.kv_group_configs, self.group_states
-        ):
-            group_state.num_hit_chunks = (
-                num_cached_tokens // group_config.tokens_per_chunk
-            )
