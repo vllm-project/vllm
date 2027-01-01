@@ -30,6 +30,7 @@ from vllm.model_executor.warmup.flashinfer_autotune_cache import (
     linear_kernels,
     resolve_flashinfer_autotune_v2_root,
     resolve_rank_flashinfer_autotune_file,
+    stored_rank_flashinfer_autotune_files,
     use_flashinfer_autotune_v2,
 )
 from vllm.model_executor.warmup.flashinfer_sparse_mla_warmup import (
@@ -663,20 +664,23 @@ def load_stored_flashinfer_tactics(runner: "GPUModelRunner") -> None:
         )
         return
     tune_group = get_tp_group() if get_pp_group().world_size > 1 else get_world_group()
-    cache_path = resolve_rank_flashinfer_autotune_file(runner)
-    if _load_shared_autotune_cache(cache_path, AutoTuner.get(), tune_group):
-        logger.info_once(
-            "CUDA graph persistence: FlashInfer tactics loaded from %s, not tuned.",
-            cache_path,
-        )
-    else:
-        logger.warning_once(
-            "CUDA graph persistence: no stored FlashInfer tactics for this "
-            "configuration on every rank (%s); FlashInfer uses its heuristics. "
-            "Start once without --cuda-graph-persistence to tune and store "
-            "them, then SAVE again.",
-            cache_path,
-        )
+    cache_paths = stored_rank_flashinfer_autotune_files(runner)
+    for cache_path in cache_paths:
+        if _load_shared_autotune_cache(cache_path, AutoTuner.get(), tune_group):
+            logger.info_once(
+                "CUDA graph persistence: FlashInfer tactics loaded from %s, not tuned.",
+                cache_path,
+            )
+            return
+    logger.warning_once(
+        "CUDA graph persistence: no stored FlashInfer tactics for this "
+        "configuration on every rank (%s). Ops that FlashInfer can tune use its "
+        "heuristics. If this configuration has not started without "
+        "--cuda-graph-persistence yet, start it once that way to tune and store "
+        "them, then SAVE again. A model without such ops stores nothing and "
+        "needs no action.",
+        cache_paths[0],
+    )
 
 
 @instrument(span_name="FlashInfer autotune")
