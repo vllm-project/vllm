@@ -28,6 +28,9 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
 )
+from vllm.model_executor.layers.fused_moe.modular_kernel import (
+    FusedMoEExpertsMonolithic,
+)
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (
     MoEPrepareAndFinalizeNoDPEPMonolithic,
@@ -669,12 +672,20 @@ class MoERunner(MoERunnerInterface):
         elif self.routed_experts.quant_method.is_monolithic:
             # Monolithic kernels: pass router_logits to routed_experts
             router_logits = self.router.prepare_monolithic_logits(router_logits)
-            fused_out = self.routed_experts.forward_monolithic(
-                x=hidden_states,
-                router_logits=router_logits,
-                input_ids=input_ids,
-                x_scale=hidden_states_scale,
-            )
+
+            def forward_monolithic() -> torch.Tensor | UnfinalizedMoEOutput:
+                return self.routed_experts.forward_monolithic(
+                    x=hidden_states,
+                    router_logits=router_logits,
+                    input_ids=input_ids,
+                    x_scale=hidden_states_scale,
+                )
+
+            if (experts := self._folding_experts) is not None:
+                return self._forward_monolithic_folded(
+                    experts, forward_monolithic, shared_experts_overlapping
+                )
+            fused_out = forward_monolithic()
         else:
             assert hidden_states_scale is None
             # Modular kernels: select experts first, then call routed_experts
@@ -701,6 +712,60 @@ class MoERunner(MoERunnerInterface):
             self._shared_experts.output if self._shared_experts is not None else None,
             fused_out,
         )
+
+    @property
+    def _folding_experts(self) -> FusedMoEExpertsMonolithic | None:
+        """The routed experts when they return `shared + routed * scale`
+        themselves (`_forward_monolithic_folded`), so `forward` skips the
+        routed scale and the shared add. Static per layer."""
+        kernel = self._quant_method.moe_kernel
+        experts = kernel.fused_experts if kernel is not None else None
+        if (
+            self._shared_experts is not None
+            and isinstance(experts, FusedMoEExpertsMonolithic)
+            and experts.supports_output_epilogue()
+            and self.routed_output_transform is None
+            and self.routed_scale_mode is not RoutedScaleMode.OUTPUT_FP16_GUARD
+            and self.moe_config.dp_size == 1
+            and self.moe_config.pcp_size == 1
+            and not self.moe_config.is_sequence_parallel
+            and self.moe_config.hidden_dim == self.moe_config.hidden_dim_unpadded
+            and not self._fused_output_is_reduced
+        ):
+            return experts
+        return None
+
+    def _forward_monolithic_folded(
+        self,
+        experts: FusedMoEExpertsMonolithic,
+        forward_monolithic: Callable[[], torch.Tensor | UnfinalizedMoEOutput],
+        shared_experts_overlapping: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`shared + routed * routed_scaling_factor`, in the routed experts'
+        output epilogue when it takes it, else as the same ops here."""
+        shared_experts = self._shared_experts
+        assert shared_experts is not None
+        addend = shared_experts.pending_output
+        consumed = False
+        if addend is None:
+            fused_out = forward_monolithic()
+        else:
+            with experts.output_epilogue(
+                addend,
+                self.routed_scaling_factor,
+                shared_experts.wait if shared_experts_overlapping else None,
+            ) as epilogue:
+                fused_out = forward_monolithic()
+            consumed = epilogue.consumed
+        assert isinstance(fused_out, torch.Tensor)
+        if shared_experts_overlapping and not consumed:
+            shared_experts.wait()
+        shared_output = shared_experts.output
+        if not consumed:
+            if self.routed_scaling_factor != 1.0:
+                fused_out = fused_out * self.routed_scaling_factor
+            fused_out = shared_output + fused_out
+        return shared_output, fused_out
 
     def _sequence_parallel_context(self):
         """Return a context manager for sequence-parallel token
@@ -830,9 +895,11 @@ class MoERunner(MoERunnerInterface):
             shared_output, fused_output_is_reduced
         )
 
-        shared_output, fused_output = self._maybe_apply_routed_scale_to_output(
-            shared_output, fused_output
-        )
+        folded = self._folding_experts is not None
+        if not folded:
+            shared_output, fused_output = self._maybe_apply_routed_scale_to_output(
+                shared_output, fused_output
+            )
 
         # Apply output transform (e.g. latent -> full dim). A transform that
         # sets `accumulates_residual` adds the shared output itself, e.g. in
@@ -846,7 +913,9 @@ class MoERunner(MoERunnerInterface):
         else:
             fused_output = self.apply_routed_output_transform(fused_output)
             result = (
-                fused_output if shared_output is None else shared_output + fused_output
+                fused_output
+                if shared_output is None or folded
+                else shared_output + fused_output
             )
 
         result = self._maybe_reduce_final_output(
