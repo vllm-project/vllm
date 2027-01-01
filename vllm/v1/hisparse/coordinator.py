@@ -728,6 +728,14 @@ class HiSparseCoordinator:
             )
         self._publish_if_host_synced(request_id)
 
+    def is_load_ready(self, request_id: str) -> bool:
+        """Only restores must finish before the request can use its device pages."""
+        state = self.request_states.get(request_id)
+        return state is None or not any(
+            self.pending_transfers[tid].is_restore
+            for tid in state.in_flight_transfers.values()
+        )
+
     def _promote_imported_pages(self, request_id: str, num_pages: int) -> list[int]:
         """Back an import's first `num_pages` host pages with new GPU pages.
 
@@ -1183,4 +1191,5 @@ def get_hisparse_coordinator(
     if coordinator.host_manager is None:
         raise ValueError("No HiSparse cache group is configured.")
     kv_cache_manager.reclaim_blocks = coordinator.try_preallocate_hot
+    kv_cache_manager.is_load_ready = coordinator.is_load_ready
     return coordinator

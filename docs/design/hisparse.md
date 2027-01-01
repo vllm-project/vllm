@@ -257,6 +257,9 @@ into the host tier; under a shared host pool, each node's host leader receives
 it. Admission reserves the import's host pages for its full sequence. After an
 import completes, the coordinator restores the tail page and promotes earlier
 imported pages using free GPU blocks above the read-from-host watermark.
+Each worker restores these pages on a separate stream. The scheduler keeps
+the importing request in `WAITING_FOR_REMOTE_KVS` until all participating
+workers report completion. Other requests can continue decoding meanwhile.
 Promoted pages keep their host backing and follow the normal residency policy.
 A cancelled import still publishes its host prefix but restores nothing.
 Indexer KV is transferred to its GPU cache group.

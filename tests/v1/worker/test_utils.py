@@ -836,12 +836,8 @@ def test_hisparse_tail_restore_preserves_imported_rows(
             for i in range(2)
         )
     )
-    record_transfer_completion = MagicMock()
-    monkeypatch.setattr(
-        worker, "_record_transfer_completion", record_transfer_completion
-    )
-    stream = torch.cuda.current_stream() if device == "cuda" else MagicMock()
-    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: stream)
+    worker._pending_transfer_events = deque()
+    worker._enqueued_transfer_ids = []
     transfer = HiSparsePageTransfer(7, 2, (1, 3), is_restore=True)
 
     restore_pages = worker._restore_pages
@@ -853,6 +849,10 @@ def test_hisparse_tail_restore_preserves_imported_rows(
         gpu_sync_debug.enable_gpu_sync_check()
         restore_pages = gpu_sync_debug.with_gpu_sync_check(restore_pages)
     restore_pages([transfer])
+    assert worker._restore_stream is not None
+    assert worker._restore_stream != torch.accelerator.current_stream()
+    worker._restore_stream.synchronize()
+    assert worker.take_transfer_updates() == ([7], [7])
 
     # Appending into unused capacity must preserve every imported prompt row.
     for cache, host, block in zip(
@@ -862,7 +862,6 @@ def test_hisparse_tail_restore_preserves_imported_rows(
         cache[block, 2:] = 999
         assert torch.equal(cache[block, :2].cpu(), host[8:10])
         assert torch.all(cache[0] == -1)
-    record_transfer_completion.assert_called_once_with([transfer], stream=stream)
 
 
 def test_hisparse_lazy_mirror_copies_transfer_pages(monkeypatch):

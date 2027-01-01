@@ -230,6 +230,7 @@ class HiSparseConnectorWorker:
     """Own HiSparse host/hot state and execute its worker-side transfers."""
 
     _in_step = False
+    _restore_stream: torch.Stream | None = None
     kv_sharing_handles: tuple[HiSparseCacheHandle, ...] = ()
 
     def __init__(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> None:
@@ -805,7 +806,7 @@ class HiSparseConnectorWorker:
         self._enqueued_transfer_ids.extend(transfer_ids)
 
     def _restore_pages(self, transfers: list[HiSparsePageTransfer]) -> None:
-        """Copy host pages into device pages on every rank before its forward.
+        """Restore imported pages on every rank while unrelated requests run.
 
         Covers imported tails and promoted imports. One batched H2D call per
         step, instead of one copy per page and layer, keeps a long promoted
@@ -848,12 +849,17 @@ class HiSparseConnectorWorker:
                 + device_blocks * destination.stride(0) * destination.element_size()
             )
             descriptors.sizes_np[descriptor_slice] = self.kernel_block_size * row_bytes
-        stream = torch.accelerator.current_stream()
-        self.backend.swap_blocks_batch(
-            descriptors.src[:descriptor_count],
-            descriptors.dst[:descriptor_count],
-            descriptors.sizes[:descriptor_count],
-        )
+        if self._restore_stream is None:
+            self._restore_stream = torch.Stream(device=self.device_caches[0].device)
+        stream = self._restore_stream
+        # Recycled blocks may still be in use by the preceding forward.
+        stream.wait_stream(torch.accelerator.current_stream())
+        with stream:
+            self.backend.swap_blocks_batch(
+                descriptors.src[:descriptor_count],
+                descriptors.dst[:descriptor_count],
+                descriptors.sizes[:descriptor_count],
+            )
         completion_event = torch.Event()
         completion_event.record(stream)
         self._pending_dma_descriptors.append((completion_event, descriptors))
@@ -1048,6 +1054,8 @@ class HiSparseConnectorWorker:
             self._slot_mapping_staging.stream.synchronize()
         if self.dma_stream is not None:
             self.dma_stream.synchronize()
+        if self._restore_stream is not None:
+            self._restore_stream.synchronize()
         release_pinned_state(
             self.pinned_host_pools,
             self.shared_host_region,
