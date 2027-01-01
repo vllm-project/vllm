@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, call
 import pytest
 
 from vllm import LLM, TokensPrompt
-from vllm.exceptions import ProfilerAlreadyActiveError
+from vllm.exceptions import ProfilerAlreadyActiveError, VLLMValidationError
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.engine.llm_engine import LLMEngine
 from vllm.v1.metrics.reader import Counter, Gauge, Histogram, Metric, Vector
@@ -368,3 +368,26 @@ def test_skip_tokenizer_initialization(model: str):
     assert len(completions) > 0
     assert completions[0].text == ""
     assert completions[0].token_ids
+
+
+def test_kv_sharing_fast_prefill_rejects_prompt_logprobs(vllm_runner):
+    """prompt_logprobs is incompatible with --kv-sharing-fast-prefill.
+
+    The sync LLM.generate() path must report the incompatibility before
+    model execution, matching the async request-admission validation.
+    """
+    with (
+        vllm_runner(
+            MODEL,
+            kv_sharing_fast_prefill=True,
+            enforce_eager=True,
+            dtype=DTYPE,
+            max_model_len=128,
+            gpu_memory_utilization=0.5,
+        ) as runner,
+        pytest.raises(VLLMValidationError, match="kv-sharing-fast-prefill"),
+    ):
+        runner.llm.generate(
+            "Hello, my name is",
+            SamplingParams(prompt_logprobs=5, max_tokens=5),
+        )
