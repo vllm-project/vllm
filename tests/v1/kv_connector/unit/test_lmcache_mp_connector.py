@@ -9,6 +9,9 @@ import pytest
 pytest.importorskip("lmcache")
 
 from vllm import SamplingParams  # noqa: E402
+from vllm.distributed.kv_transfer.kv_connector.v1.lmcache_integration import (  # noqa: E402
+    LMCacheMPWorkerAdapter,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.lmcache_mp_connector import (  # noqa: E402
     LMCacheMPRequestMetadata,
     LMCacheMPRequestState,
@@ -93,3 +96,92 @@ def test_dcp_model_name_uses_the_interleave_vllm_resolves():
 
     assert name.endswith(f"d2-interleave{BLOCK_SIZE}")
     assert parallel_config.cp_kv_cache_interleave_size == 1
+
+
+class _FakeFuture:
+    def __init__(self, *, ready: bool = False, value: object = True) -> None:
+        self.ready = ready
+        self.value = value
+
+    def query(self) -> bool:
+        return self.ready
+
+    def result(self) -> object:
+        return self.value
+
+
+def _make_worker_adapter() -> LMCacheMPWorkerAdapter:
+    adapter = object.__new__(LMCacheMPWorkerAdapter)
+    adapter.store_futures = {}
+    adapter.retrieve_futures = {}
+    adapter.finished_stores = set()
+    adapter.previously_finished = set()
+    return adapter
+
+
+def test_batched_store_non_lead_held_while_in_flight_and_drained():
+    """Non-lead requests in a batched store must wait for the future before release."""
+    adapter = _make_worker_adapter()
+    future = _FakeFuture(ready=False, value=True)
+    adapter.store_futures["req_0"] = (future, ["req_1", "req_2"])
+
+    # Engine finishes lead req_0, non-lead req_1, and an unrelated req_no_store
+    # while the batched store future is still in flight.
+    ret_stores, ret_retrieves = adapter.get_finished({"req_0", "req_1", "req_no_store"})
+    assert ret_stores == {"req_no_store"}
+    assert ret_retrieves == set()
+    assert adapter.previously_finished == {"req_0", "req_1"}
+
+    # Once the batched store completes, req_0 and req_1 are released and drained,
+    # while req_2 stays in finished_stores until the engine reports it finished.
+    future.ready = True
+    ret_stores, _ = adapter.get_finished(set())
+    assert ret_stores == {"req_0", "req_1"}
+    assert adapter.store_futures == {}
+    assert adapter.previously_finished == set()
+    assert adapter.finished_stores == {"req_2"}
+
+    # Engine reports req_2 finished on a later step; all state drains cleanly.
+    ret_stores, _ = adapter.get_finished({"req_2"})
+    assert ret_stores == {"req_2"}
+    assert adapter.finished_stores == set()
+    assert adapter.previously_finished == set()
+
+
+def test_batched_store_completion_keeps_other_in_flight_future_for_non_lead_key():
+    """Completing a batch must not pop another in-flight future keyed by a non-lead."""
+    adapter = _make_worker_adapter()
+    done_future = _FakeFuture(ready=True, value=True)
+    pending_future = _FakeFuture(ready=False, value=True)
+    adapter.store_futures["req_0"] = (done_future, ["req_1"])
+    adapter.store_futures["req_1"] = (pending_future, ["req_2"])
+
+    ret_stores, _ = adapter.get_finished({"req_0", "req_1", "req_2"})
+    assert ret_stores == {"req_0"}
+    assert "req_1" in adapter.store_futures
+    assert adapter.previously_finished == {"req_1", "req_2"}
+
+    pending_future.ready = True
+    ret_stores, _ = adapter.get_finished(set())
+    assert ret_stores == {"req_1", "req_2"}
+    assert adapter.store_futures == {}
+    assert adapter.finished_stores == set()
+    assert adapter.previously_finished == set()
+
+
+def test_batched_retrieve_completion_keeps_other_in_flight_future():
+    """Completing a retrieve batch must not pop an unrelated in-flight retrieve."""
+    adapter = _make_worker_adapter()
+    done_future = _FakeFuture(ready=True, value=[True, True])
+    pending_future = _FakeFuture(ready=False, value=[True, True])
+    adapter.retrieve_futures["req_0"] = (done_future, ["req_1"])
+    adapter.retrieve_futures["req_1"] = (pending_future, ["req_2"])
+
+    _, ret_retrieves = adapter.get_finished(set())
+    assert ret_retrieves == {"req_0", "req_1"}
+    assert "req_1" in adapter.retrieve_futures
+
+    pending_future.ready = True
+    _, ret_retrieves = adapter.get_finished(set())
+    assert ret_retrieves == {"req_1", "req_2"}
+    assert adapter.retrieve_futures == {}

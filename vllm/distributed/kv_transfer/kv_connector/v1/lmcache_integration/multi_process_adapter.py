@@ -604,13 +604,19 @@ class LMCacheMPWorkerAdapter:
             IDs that have not been returned before.
 
         """
-        finished_stores = set()
-        finished_retrieves = set()
+        finished_stores: set[str] = set()
+        finished_store_keys: list[str] = []
+        in_flight_stores: set[str] = set()
+        finished_retrieves: set[str] = set()
+        finished_retrieve_keys: list[str] = []
         for request_id, (s_future, other_reqs) in self.store_futures.items():
             if not s_future.query():
+                in_flight_stores.add(request_id)
+                in_flight_stores.update(other_reqs)
                 continue
 
             s_result = s_future.result()
+            finished_store_keys.append(request_id)
             finished_stores.add(request_id)
             finished_stores.update(other_reqs)
 
@@ -627,6 +633,7 @@ class LMCacheMPWorkerAdapter:
                 continue
 
             r_result = r_future.result()
+            finished_retrieve_keys.append(request_id)
             finished_retrieves.add(request_id)
             finished_retrieves.update(other_reqs)
 
@@ -639,10 +646,10 @@ class LMCacheMPWorkerAdapter:
                     r_result,
                 )
 
-        # Remove the finished requests from the tracking dicts
-        for request_id in finished_stores:
+        # Remove only the tracking entries whose futures actually completed
+        for request_id in finished_store_keys:
             self.store_futures.pop(request_id, None)
-        for request_id in finished_retrieves:
+        for request_id in finished_retrieve_keys:
             self.retrieve_futures.pop(request_id, None)
 
         # Update the internal states
@@ -650,13 +657,13 @@ class LMCacheMPWorkerAdapter:
 
         ret_stores = set()
         for req_id in finished_req_ids_from_engine:
-            if req_id in self.finished_stores or req_id in self.store_futures:
+            if req_id in self.finished_stores or req_id in in_flight_stores:
                 self.previously_finished.add(req_id)
             else:
                 ret_stores.add(req_id)
 
         # Calculate the final finished stores
-        ret_stores.update(self._update_and_get_finished_store())
+        ret_stores.update(self._update_and_get_finished_store(in_flight_stores))
 
         return ret_stores, finished_retrieves
 
@@ -672,12 +679,15 @@ class LMCacheMPWorkerAdapter:
     # Helper functions
     def _update_and_get_finished_store(
         self,
+        in_flight_stores: set[str] | None = None,
     ) -> set[str]:
         """Converge the internal states about finished stores
         and returns the 'safe finished store request ids' back
         """
         safe_finished_s = self.finished_stores.intersection(self.previously_finished)
-        self.finished_stores.difference_update(self.previously_finished)
+        if in_flight_stores:
+            safe_finished_s.difference_update(in_flight_stores)
+        self.finished_stores.difference_update(safe_finished_s)
         self.previously_finished.difference_update(safe_finished_s)
 
         return safe_finished_s
