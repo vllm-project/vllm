@@ -42,9 +42,7 @@ pub(crate) fn parse_runtime_args_json(value: &str) -> Result<SharedRuntimeArgs, 
     let value: Value = serde_json::from_str(value)
         .map_err(|error| ArgsJsonError::Malformed(format!("invalid JSON: {error}")))?;
     let Some(object) = value.as_object() else {
-        return Err(ArgsJsonError::Malformed(format!(
-            "expected a JSON object, got `{value}`"
-        )));
+        return Err(ArgsJsonError::Malformed("expected a JSON object".into()));
     };
     // Each group reads its own arguments from the one object. Flattening them
     // into a single struct would lose the paths of their errors.
