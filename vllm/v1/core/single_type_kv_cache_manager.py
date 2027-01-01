@@ -2187,11 +2187,15 @@ class MambaManager(SingleTypeKVCacheManager):
             # current state). Mamba and attention blocks normally have the same
             # token size, so in practice this happens only with DCP > 1, where
             # attention blocks are DCP times larger, or when the Mamba block was
-            # lowered below the attention block.
+            # lowered below the attention block. Not every connector holds the
+            # state, so with snapshots this is an upper bound.
             dcp_size = vllm_config.parallel_config.max_dcp_size
             attn_block_size = vllm_config.cache_config.block_size or block_size
             decode_hold = int(
-                not vllm_config.cache_config.enable_snapshot_cache
+                (
+                    not vllm_config.cache_config.enable_snapshot_cache
+                    or vllm_config.kv_transfer_config is not None
+                )
                 and vllm_config.cache_config.prefix_cache_retention_interval == 0
                 and attn_block_size * dcp_size > block_size
             )
@@ -2242,12 +2246,9 @@ class MambaManager(SingleTypeKVCacheManager):
         self.has_prefill_checkpoint_blocks = (
             self.enable_caching and params.num_prefill_checkpoint_blocks > 0
         )
-        # Sparse retention caches the latest decode state when freed.
-        self.keep_decode_resume_state = (
-            self.block_pool.use_block_based_apc
-            and self.enable_caching
-            and self.retention_interval == 0
-        )
+        self.keep_decode_resume_state = False
+        if self.block_pool.use_block_based_apc:
+            self.keep_decode_states()
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
         if self.prefix_caching:
             # Mapping from request ID to the index of the block
@@ -2937,6 +2938,12 @@ class MambaManager(SingleTypeKVCacheManager):
                     ):
                         self._record_cached_boundary(request.request_id, block)
 
+    def keep_decode_states(self) -> None:
+        """Hold each request's latest decode state until the request is freed."""
+        self.keep_decode_resume_state = (
+            self.enable_caching and self.retention_interval == 0
+        )
+
     def _decode_resume_block_idx(
         self, request_id: str, processed_tokens: int, num_prompt_tokens: int
     ) -> int | None:
@@ -2981,7 +2988,7 @@ class MambaManager(SingleTypeKVCacheManager):
     def cache_retained_blocks(self, request: Request) -> None:
         """Cache a partial tail or the held latest decode-crossed boundary state."""
         self.finalize_partial_tail_offload(request)
-        if not self.block_pool.use_block_based_apc:
+        if not (self.block_pool.use_block_based_apc or self.keep_decode_resume_state):
             return self._restore_decode_state(request)
         if self.keep_decode_resume_state:
             blocks = self.req_to_blocks.get(request.request_id, [])

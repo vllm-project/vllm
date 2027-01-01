@@ -917,6 +917,14 @@ class KVCacheManager:
 
         return self.create_kv_cache_blocks(new_blocks)
 
+    def keep_decode_states(self) -> None:
+        """Hold the latest decode states for connectors that store them at finish."""
+        for manager in self.coordinator.single_type_managers:
+            if isinstance(manager, MambaManager):
+                manager.keep_decode_states()
+                if manager.keep_decode_resume_state:
+                    self.coordinator.holds_decode_states = True
+
     def cache_retained_blocks(self, request: Request) -> None:
         """Publish retained checkpoint keys before a connector stores them."""
         if self.enable_caching:

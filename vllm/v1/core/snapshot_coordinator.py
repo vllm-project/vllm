@@ -97,12 +97,11 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             start = max(start, request.num_prompt_tokens)
         return range(round_down(start, step), end + 1, step)
 
-    def _refresh_prompt_snapshot(self, request: Request, num_tokens: int) -> None:
-        """Keep a long decode from aging the latest prompt snapshot."""
+    def _refresh_snapshot(self, request: Request, num_tokens: int) -> None:
+        """Keep a long decode from aging the latest snapshot up to `num_tokens`."""
         if self.snapshot_cache is not None and self.retention_interval is not None:
-            pos = min(request.num_prompt_tokens, num_tokens)
             node = self.snapshot_cache.find_snapshot(
-                request.block_hashes, round_down(pos, self.hit_granularity)
+                request.block_hashes, round_down(num_tokens, self.hit_granularity)
             )
             self.snapshot_cache.touch(node.key)
 
@@ -120,7 +119,7 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
         ):
             return
         end = min(tokens, len(request.block_hashes) * self.hash_block_size)
-        self._refresh_prompt_snapshot(request, end)
+        self._refresh_snapshot(request, min(request.num_prompt_tokens, end))
         boundaries = replay_boundaries(
             request.num_prompt_tokens, self.block_pool.num_hash_lookahead_tokens
         )
@@ -213,9 +212,11 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
                 if pos:
                     self.snapshot_cache.insert(request, pos, kv_only=True)
 
-            self._refresh_prompt_snapshot(request, processed)
-            # Only count completed requests that extended the shared prefix.
             prompt = min(request.num_prompt_tokens, processed)
+            self._refresh_snapshot(request, prompt)
+            if self.holds_decode_states:
+                self._refresh_snapshot(request, processed)
+            # Only count completed requests that extended the shared prefix.
             pos = round_down(prompt, self.hit_granularity)
             if pos > request.shared_prefix_boundary and request.status in (
                 RequestStatus.FINISHED_STOPPED,

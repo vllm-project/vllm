@@ -106,6 +106,7 @@ class KVCacheCoordinator(ABC):
     snapshot_cache: "SnapshotCache | None" = None
     # The connector can supply the recurrent state again on the next turn.
     cache_kv_only_after_remote_prefill = False
+    holds_decode_states = False
 
     def __init__(
         self,

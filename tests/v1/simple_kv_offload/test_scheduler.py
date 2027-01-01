@@ -3249,11 +3249,15 @@ def _make_dcp_hybrid_engine(
 
 
 def _run_engine_request(
-    engine: Scheduler | AsyncScheduler, prompt: list[int], max_tokens: int = 1
+    engine: Scheduler | AsyncScheduler,
+    prompt: list[int],
+    max_tokens: int = 1,
+    evict_at: int | None = None,
 ) -> int:
     """Run a request to completion; return the prefix-cache hit it started with.
 
-    Stores and loads complete one step after they are issued.
+    Stores and loads complete one step after they are issued. At `evict_at` computed
+    tokens, other requests briefly take every free GPU block.
     """
     assert isinstance(engine.connector, SimpleCPUOffloadConnector)
     sched = engine.connector.scheduler_manager
@@ -3270,6 +3274,9 @@ def _run_engine_request(
     loaded: set[str] = set()
     while not request.is_finished() or sched.has_pending_stores():
         output = engine.schedule()
+        if request.num_computed_tokens == evict_at:
+            pool = engine.kv_cache_manager.block_pool
+            pool.free_blocks(pool.get_new_blocks(pool.get_num_free_blocks()))
         for new_req in output.scheduled_new_reqs:
             hit_tokens = new_req.num_computed_tokens
         req_ids = list(output.num_scheduled_tokens)
@@ -3292,13 +3299,36 @@ def _run_engine_request(
 
 
 @pytest.mark.cpu_test
-def test_finished_mamba_decode_checkpoint_reaches_cpu() -> None:
-    """A replay reloads the retained decode state after GPU cache eviction."""
+@pytest.mark.parametrize("lazy", [False, True])
+def test_only_eager_mode_holds_decode_states(lazy: bool) -> None:
+    """Lazy mode stores states as they are evicted, so it must not pin them."""
+    fix = _make_hybrid_attention_mamba_scheduler(lazy=lazy)
+    fix.kv_cache_config.prefix_cache_retention_interval = 0
+    manager = _make_gpu_kv_cache_manager(
+        fix.kv_cache_config,
+        vllm_config=fix.vllm_config,
+        scheduler_block_size=4 * BLOCK_SIZE,
+        hash_block_size=4 * BLOCK_SIZE,
+    )
+    fix.scheduler.bind_kv_cache_manager(manager)
+    assert manager.coordinator.holds_decode_states is not lazy
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("max_tokens, evict_at", [(77, None), (95, 140)])
+def test_finished_mamba_decode_checkpoint_reaches_cpu(
+    max_tokens: int, evict_at: int | None
+) -> None:
+    """A replay reloads the last decode state from the CPU, even one that the GPU
+    cache evicted while the request was running."""
     engine = _make_dcp_hybrid_engine(draft_sliding_window=False)
     prompt = list(range(52))
-    assert _run_engine_request(engine, prompt, max_tokens=77) == 0
+    assert (
+        _run_engine_request(engine, prompt, max_tokens=max_tokens, evict_at=evict_at)
+        == 0
+    )
     assert engine.reset_prefix_cache(reset_connector=False)
-    replay = prompt + [99] * 77 + list(range(1000, 1010))
+    replay = prompt + [99] * max_tokens + list(range(1000, 1010))
     assert _run_engine_request(engine, replay) == 128
 
 

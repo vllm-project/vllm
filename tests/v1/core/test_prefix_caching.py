@@ -7622,7 +7622,9 @@ def test_mamba_decode_retains_only_latest_common_boundary(
     assert manager.get_computed_blocks(divergent)[1] == 48
 
 
-@pytest.mark.parametrize("enable_snapshot_cache", [True, False])
+@pytest.mark.parametrize(
+    "enable_snapshot_cache, connector", [(True, False), (True, True), (False, False)]
+)
 @pytest.mark.parametrize(
     "attn_block_size,dcp,retention_interval,expected_blocks",
     [
@@ -7634,9 +7636,14 @@ def test_mamba_decode_retains_only_latest_common_boundary(
     ],
 )
 def test_mamba_decode_common_boundary_capacity_reservation(
-    attn_block_size, dcp, retention_interval, expected_blocks, enable_snapshot_cache
+    attn_block_size,
+    dcp,
+    retention_interval,
+    expected_blocks,
+    enable_snapshot_cache,
+    connector,
 ):
-    """Only the block cache reserves a third state for unequal block sizes."""
+    """Snapshots reserve a third state for unequal block sizes only for connectors."""
     config = _make_hybrid_kv_cache_config(16, 200, ["full", "mamba"])
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(
@@ -7645,11 +7652,13 @@ def test_mamba_decode_common_boundary_capacity_reservation(
             prefix_cache_retention_interval=retention_interval,
         ),
         parallel_config=SimpleNamespace(max_dcp_size=dcp),
+        kv_transfer_config=object() if connector else None,
     )
     mamba_group = config.kv_cache_groups[1]
+    holds_state = connector or not enable_snapshot_cache
     assert mamba_group.max_allocated_blocks_per_request(
         vllm_config  # type: ignore[arg-type]
-    ) == (2 if enable_snapshot_cache else expected_blocks)
+    ) == (expected_blocks if holds_state else 2)
 
 
 def test_mamba_decode_free_skips_null_common_boundary_without_empty_event():
@@ -8896,6 +8905,61 @@ def test_dflash_refilled_tail_under_pressure(retention_interval, targets):
     held.extend(pool.get_new_blocks(pool.get_num_free_blocks()))
     assert manager.get_computed_blocks(short)[1] == 0
     pool.free_blocks(held)
+
+
+def test_held_state_after_accepted_draft_for_connector():
+    """A state completed by the last accepted draft is published at finish."""
+    config = _make_hybrid_kv_cache_config(16, 80, ["full", "mamba"])
+    _replace_group(config, 1, num_speculative_blocks=1)
+    manager = make_kv_cache_manager(
+        config, max_model_len=8192, hash_block_size=16, retention_interval=0
+    )
+    manager.keep_decode_states()
+    req = make_request("a", list(range(16)), 16, sha256)
+    assert manager.allocate_slots(req, 16) is not None
+    req.num_computed_tokens = 16
+    # The last step computes a sampled token at 30 and an accepted draft at 31.
+    for num_tokens in [1] * 14 + [2]:
+        req.append_output_token_ids(99)
+        manager.new_step_starts()
+        assert manager.allocate_slots(req, num_tokens) is not None
+        req.num_computed_tokens += num_tokens
+    req.append_output_token_ids([99, 99])
+    req.status = RequestStatus.FINISHED_STOPPED
+
+    manager.cache_retained_blocks(req)
+    state = manager.get_blocks("a").blocks[1][1]
+    assert state.block_hash_num_tokens == 32
+    manager.free(req)
+    assert manager.block_pool.get_num_free_blocks() == 79
+
+
+@pytest.mark.parametrize("held, expected", [(True, [48, 32, 0]), (False, [32, 32, 32])])
+def test_finished_decode_snapshot_is_recent_if_held(held, expected):
+    """Finishing refreshes the decode snapshot only when its state was held."""
+    manager = _make_hybrid_manager(["full", "mamba"], retention_interval=0)
+    if held:
+        manager.keep_decode_states()
+    req = make_request("a", [1] * 32, 16, sha256)
+    assert manager.allocate_slots(req, 32) is not None
+    req.num_computed_tokens = 32
+    other = make_request("other", [9] * 33, 16, sha256)
+    for token in range(100, 119):
+        if req.num_computed_tokens == 49:
+            _run_finished_request(manager, other, [32, 33])
+        req.append_output_token_ids(token)
+        manager.new_step_starts()
+        assert manager.allocate_slots(req, 1) is not None
+        req.num_computed_tokens += 1
+    req.status = RequestStatus.FINISHED_STOPPED
+    manager.cache_retained_blocks(req)
+    manager.free(req)
+
+    _allocate_past_uncached_blocks(manager.block_pool)
+    next_turn = make_request("next", req.all_token_ids, 16, sha256)
+    edited = make_request("edited", [1] * 32 + [7] * 20, 16, sha256)
+    hits = [manager.get_computed_blocks(r)[1] for r in (next_turn, edited, other)]
+    assert hits == expected
 
 
 @pytest.mark.parametrize("state", ["pending", "cached", "evicted"])
