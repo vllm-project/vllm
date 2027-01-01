@@ -305,6 +305,8 @@ class DFlash2BeamCandidateSelector(nn.Module):
         unary_logits: torch.Tensor,
         hidden_states: torch.Tensor,
         anchor_token_ids: torch.Tensor,
+        beta0: float = 1.0,
+        beta_deep: float = 1.0,
     ) -> torch.Tensor:
         """Edge scores `[requests, steps, top_k (predecessor), top_k]`."""
         assert hidden_states.dtype == torch.bfloat16
@@ -316,6 +318,8 @@ class DFlash2BeamCandidateSelector(nn.Module):
             self.hidden_projection(hidden_states),
             anchor_token_ids,
             self.top_k,
+            beta0=beta0,
+            beta_deep=beta_deep,
         )
 
 
