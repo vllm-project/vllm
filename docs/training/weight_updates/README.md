@@ -6,6 +6,7 @@ vLLM provides a pluggable weight update system for synchronizing model weights f
 
 | Topic | Document | Key Flags / Concepts |
 | --- | --- | --- |
+| **Updating a live server** | [Updating Weights While Serving](#updating-weights-while-serving) | Pause modes, cache invalidation, weight versions |
 | **Trainer without importing vLLM (HTTP-only)** | [Trainer Without Importing vLLM](#trainer-without-importing-vllm-http-only) | `VLLM_SERVER_DEV_MODE=1`, [NCCL](engines/nccl.md#trainer-without-vllm-over-http) & [IPC](engines/ipc.md#trainer-without-vllm-over-http) wire contracts |
 | **In-place reload (default)** | [Direct Weight Reload](direct_reload.md) | `VLLM_RELOAD_MODE=auto`, Known Limitations, online quantization |
 | **Layerwise reload & QeRL** | [Layerwise (Re)loading](layerwise.md) | `VLLM_RELOAD_MODE=layerwise`, online quantization, CUDA graph preservation |
@@ -50,18 +51,18 @@ applies, else [layerwise reload](layerwise.md).
 
 ## Available Backends
 
-| Backend | Transport | Use Case |
-| ------- | --------- | -------- |
-| [NCCL](engines/nccl.md) | NCCL broadcast | Separate GPUs for training and inference |
-| [IPC](engines/ipc.md) | CUDA IPC handles | Colocated training and inference on same GPU |
-| [inproc](engines/inproc.md) | Tensors passed by reference | Trainer and vLLM worker in the same process (`external_launcher`) |
-| [sparse_nccl](engines/nccl.md#sparse-nccl) | NCCL broadcast | Checkpoint-coordinate sparse weight patches |
-| [sparse_disk](engines/sparse_disk.md) | Shared storage and a host copy per worker | Sparse weight patches without an NCCL group, applied by a full reload |
-| [sharded_rdt](engines/sharded.md) | NIXL / Ray Direct Transport (pull-based) | Very large models where each worker needs only its own slice (MoE with expert parallelism) |
-| [sharded_nixl](engines/sharded.md#sharded_nixl) | NIXL (pull-based) | The same engine as sharded_rdt, with NIXL as the transport of a pull's messages |
-| [nccl_m2n](engines/m2n.md) | NCCL M2N reshard | Trainer and inference use different sharding layouts |
-| [ModelExpress](engines/modelexpress.md) | ModelExpress version-based transfer | Install immutable published weight versions, including object-storage checkpoints and deltas |
-| [Connex](engines/connex.md) | One-sided RDMA reads with tree fan-out | Elastic rollout pools where engines join, leave or fail during updates |
+| Backend | When to use it | What moves during a sync |
+| --- | --- | --- |
+| [inproc](engines/inproc.md) | Trainer and worker share a process | The trainer passes tensor references directly to the worker. |
+| [IPC](engines/ipc.md) | Separate processes share a GPU | Workers open CUDA IPC handles to the trainer's tensors. |
+| [NCCL](engines/nccl.md) | Training and inference use separate GPUs | The trainer broadcasts weights to all workers. `packed=True` batches small tensors. |
+| [sparse_nccl](engines/nccl.md#sparse-nccl) | Only some checkpoint coordinates change | The trainer broadcasts sparse patches over NCCL. |
+| [sparse_disk](engines/sparse_disk.md) | Workers can share storage but cannot form an NCCL group | Workers read patch files, update their host copies and reload their full shards. |
+| [sharded_rdt](engines/sharded.md#sharded_rdt) | Each Ray worker needs only its shard of a large model | Workers pull their slices over NIXL. Ray Direct Transport coordinates each pull. |
+| [sharded_nixl](engines/sharded.md#sharded_nixl) | Workers need the same sharded transfer without Ray | Workers pull their slices over NIXL and coordinate each pull with NIXL notifications. |
+| [nccl_m2n](engines/m2n.md) | Trainer and inference use different sharding layouts | NCCL M2N redistributes shards between the two GPU meshes. |
+| [ModelExpress](engines/modelexpress.md) | Workers install immutable published versions by ID | Workers fetch checkpoints or deltas, including from object storage. |
+| [Connex](engines/connex.md) | Engines can join or leave the rollout pool during updates | Workers pull a published version from the trainer or peers using one-sided RDMA reads. |
 
 ## Quickstart
 
@@ -149,6 +150,45 @@ Key invariants when driving NCCL directly over HTTP:
 
 - **Concurrency**: send `/init_weight_transfer_engine` and `/update_weights` in the background while the trainer joins/broadcasts on NCCL, otherwise both sides deadlock.
 - **Warm-up**: immediately after init, issue a matching `all_reduce` (sum) of `torch.zeros(1)` (`float32`) before any weight broadcast.
+
+### Reference Examples
+
+- [HTTP with IPC](../../../examples/rl/rlhf_http_ipc.py) shares a GPU between the trainer and server.
+- [HTTP with NCCL](../../../examples/rl/rlhf_http_nccl.py) runs the trainer and server on separate GPUs.
+- [Async RLHF](../../../examples/rl/rlhf_async_new_apis.py) pauses a rollout mid-generation, updates the weights and inspects the output versions.
+
+## Updating Weights While Serving
+
+An in-place reload preserves the tensor addresses used by captured CUDA graphs.
+You can reuse those graphs across weight updates. Account for both transport
+and worker-side loading when estimating how long to pause serving.
+
+With a trainer engine, `send_weights()` handles the pause and cache clear
+for you. It defaults to `pause_mode="keep"` and `pause_clear_cache=True`. If you
+already paused generation, the engine leaves it paused after a successful
+update. To label the new weights before generation resumes, bind
+`weight_version` to the client's `finish_weight_update` before calling
+`send_weights()`, as described in the [async RL guide](../async_rl.md#weight-versions-in-outputs).
+
+If you drive the update endpoints directly, coordinate the following steps
+on each independent server behind an external load balancer. With internal
+data parallel load balancing, a single pause and resume covers all ranks.
+
+1. **Pause generation** with `pause_generation(mode="keep", clear_cache=True)` or
+   `POST /pause?mode=keep`. Wait for the pause to complete. Use `keep` to continue in-flight
+   requests after the update, `wait` to let running requests finish first, or
+   `abort` (the default) to return partial results. See [pause modes](../async_rl.md#the-pause-and-resume-api).
+2. **Invalidate old KV entries** as part of the pause. `clear_cache=True` also
+   resets the KV connector cache. If you deliberately retain the connector cache,
+   [clear the local caches](../async_rl.md#pause_generation) and use a different
+   `cache_salt` for each weight version. Block hashes do not include the weights.
+3. **Transfer and label the weights.** Call `/start_weight_update`, send the
+   weights with `/update_weights`, then pass `weight_version` to
+   `/finish_weight_update`. If the transfer fails, complete a
+   [full retry](#api-endpoints) before resuming.
+4. **Resume generation** with `resume_generation()` or `POST /resume`. A request
+   kept across the pause can contain tokens from both versions. Inspect
+   [`weight_versions`](../async_rl.md#weight-versions-in-outputs) to identify the spans.
 
 ## Where Each Setting Lives
 
