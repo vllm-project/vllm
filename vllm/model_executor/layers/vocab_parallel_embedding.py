@@ -17,6 +17,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
 )
+from vllm.model_executor import utils as model_executor_utils
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.determinism.batch_invariant import (
     linear_batch_invariant,
@@ -183,11 +184,11 @@ class VocabParallelEmbeddingShardIndices:
 @torch.compile(dynamic=True, backend=current_platform.simple_compile_backend)
 def get_masked_input_and_mask(
     input_: torch.Tensor,
-    org_vocab_start_index: int,
-    org_vocab_end_index: int,
-    num_org_vocab_padding: int,
-    added_vocab_start_index: int,
-    added_vocab_end_index: int,
+    org_vocab_start_index: int | torch.Tensor,
+    org_vocab_end_index: int | torch.Tensor,
+    num_org_vocab_padding: int | torch.Tensor,
+    added_vocab_start_index: int | torch.Tensor,
+    added_vocab_end_index: int | torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # torch.compile will fuse all of the pointwise ops below
     # into a single kernel, making it very fast
@@ -365,7 +366,7 @@ class VocabParallelEmbedding(PluggableLayer):
 
         # The fused kernel masks, shifts and gathers in one pass; it assumes a
         # plain row-major shard, so it only applies to unquantized weights.
-        self.use_fused_embedding = (
+        self._use_fused_embedding = (
             self.tp_size > 1
             and current_platform.is_cuda()
             and isinstance(quant_method, UnquantizedEmbeddingMethod)
@@ -380,7 +381,61 @@ class VocabParallelEmbedding(PluggableLayer):
             params_dtype=params_dtype,
             weight_loader=self.weight_loader,
         )
+        # Register rank-specific shard bounds as non-persistent buffers so
+        # torch.compile / graph compilers produce rank-invariant graphs that
+        # can share compilation caches across TP ranks.
+        if is_embedding_layer and self.tp_size > 1 and not self._use_fused_embedding:
+            self._register_shard_index_buffers()
         self.update_param_tp_status()
+
+    _SHARD_INDEX_BUFFER_NAMES = (
+        "org_vocab_start_index",
+        "org_vocab_end_index",
+        "num_org_vocab_padding",
+        "added_vocab_start_index",
+        "added_vocab_end_index",
+    )
+
+    @property
+    def use_fused_embedding(self) -> bool:
+        return self._use_fused_embedding
+
+    @use_fused_embedding.setter
+    def use_fused_embedding(self, value: bool) -> None:
+        self._use_fused_embedding = value
+        if (
+            not value
+            and not isinstance(self, ParallelLMHead)
+            and self.tp_size > 1
+            and not hasattr(self, "org_vocab_start_index")
+        ):
+            param_device = next(
+                (p.device for p in self.parameters() if p.device.type != "meta"),
+                None,
+            )
+            self._register_shard_index_buffers(device=param_device)
+
+    def _register_shard_index_buffers(
+        self, device: torch.device | str | None = None
+    ) -> None:
+        """Register or re-materialize shard index bounds as non-persistent
+        0-d int64 buffers."""
+        if device is None:
+            get_scratch_device = getattr(
+                model_executor_utils, "get_runtime_scratch_device", None
+            )
+            if get_scratch_device is not None:
+                device = get_scratch_device()
+        for name in self._SHARD_INDEX_BUFFER_NAMES:
+            self.register_buffer(
+                name,
+                torch.tensor(
+                    getattr(self.shard_indices, name),
+                    dtype=torch.int64,
+                    device=device,
+                ),
+                persistent=False,
+            )
 
     def _finalize_cpu_embedding(self) -> None:
         if current_platform.is_cpu() and isinstance(
@@ -393,10 +448,23 @@ class VocabParallelEmbedding(PluggableLayer):
                 dispatch_cpu_unquantized_gemm(self, remove_weight=False)
 
     def update_param_tp_status(self):
+        param_device: torch.device | None = None
         for param in self.parameters():
             if isinstance(param, BasevLLMParameter):
                 param.tp_rank = self.tp_rank
                 param.tp_size = self.tp_size
+            if param_device is None and param.device.type != "meta":
+                param_device = param.device
+        # If the layer was initialized under torch.device("meta") and later
+        # populated with real weights (e.g. build_model_from_processed_weights),
+        # re-materialize shard buffers with their exact values before generic
+        # empty meta-tensor materialization runs.
+        if (
+            param_device is not None
+            and hasattr(self, "org_vocab_start_index")
+            and self.org_vocab_start_index.device.type == "meta"
+        ):
+            self._register_shard_index_buffers(device=param_device)
 
     @classmethod
     def _get_indices(
@@ -564,11 +632,11 @@ class VocabParallelEmbedding(PluggableLayer):
         else:
             masked_input, input_mask = get_masked_input_and_mask(
                 input_,
-                self.shard_indices.org_vocab_start_index,
-                self.shard_indices.org_vocab_end_index,
-                self.shard_indices.num_org_vocab_padding,
-                self.shard_indices.added_vocab_start_index,
-                self.shard_indices.added_vocab_end_index,
+                self.org_vocab_start_index,
+                self.org_vocab_end_index,
+                self.num_org_vocab_padding,
+                self.added_vocab_start_index,
+                self.added_vocab_end_index,
             )
             output_parallel = self.quant_method.embedding(self, masked_input.long())
 
