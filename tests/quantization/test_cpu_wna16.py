@@ -52,6 +52,53 @@ def test_cpu_gemm_wna16_3d_input():
     torch.testing.assert_close(out_3d.reshape(-1, N), out_2d)
 
 
+@pytest.mark.cpu_test
+def test_cpu_gemm_wna16_empty_scales_rejected():
+    """Empty scales (group_num == 0) must raise a validation error, not SIGFPE.
+
+    Regression test for https://github.com/vllm-project/vllm/issues/76685:
+    the kernel computed ``group_size = a_k_size / group_num`` before checking
+    that ``group_num > 0``, so an empty scales tensor killed the CPU worker
+    with SIGFPE (rc=136).
+    """
+    if not hasattr(torch.ops._C, "cpu_gemm_wna16"):
+        pytest.skip("cpu_gemm_wna16 op is not available")
+
+    M, K, N = 1, 64, 32
+    pack_factor = 8
+    dtype = torch.bfloat16
+    x = torch.randn(M, K, dtype=dtype)
+    q_weight = torch.zeros(N // 16, K * 16 // pack_factor, dtype=torch.int32)
+    out = torch.empty(M, N, dtype=dtype)
+    isa_hint = _get_isa_hint(dtype)
+
+    # control: scales.shape[0] = 2 -> kernel runs normally
+    scales = torch.ones(K // 32, N, dtype=dtype)
+    torch.ops._C.cpu_gemm_wna16(
+        x, q_weight, out, scales, None, None, pack_factor, isa_hint)
+
+    # trigger: scales.shape[0] = 0 -> must be rejected, not SIGFPE
+    empty_scales = torch.ones(0, N, dtype=dtype)
+    with pytest.raises((RuntimeError, torch.AcceleratorError)):
+        torch.ops._C.cpu_gemm_wna16(
+            x, q_weight, out, empty_scales, None, None, pack_factor,
+            isa_hint)
+
+    # same guard through the model_executor wrapper path
+    # (vllm/model_executor/kernels/linear/mixed_precision/cpu.py:208 calls
+    # ops.cpu_gemm_wna16 with the quantized layer's scales)
+    with pytest.raises((RuntimeError, torch.AcceleratorError)):
+        cpu_gemm_wna16(
+            input=x,
+            q_weight=q_weight,
+            scales=empty_scales,
+            zeros=None,
+            bias=None,
+            pack_factor=pack_factor,
+            isa_hint=isa_hint,
+        )
+
+
 MODELS = [
     "vllm/TinyLlama-1.1B-Chat-v1.0-AWQ",
     "Qwen/Qwen1.5-0.5B-Chat-GPTQ-Int4",  # without g_idx
