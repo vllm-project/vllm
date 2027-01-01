@@ -1605,6 +1605,7 @@ if _is_cpu():
 package_data = {
     "vllm": [
         "py.typed",
+        "v1/attention/ops/fp8e4nv_helper_sm75.bc",
         "libs/*.so*",
         "model_executor/layers/fused_moe/configs/*.json",
         # Tuned kernel configs must be explicit: the setuptools-scm git
