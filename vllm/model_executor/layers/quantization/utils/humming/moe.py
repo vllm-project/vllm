@@ -399,10 +399,12 @@ def _prepare_and_transform_sublayer(
     param_dtype: torch.dtype,
 ) -> "LayerConfig":
     """Prepare Humming configuration and transform one sublayer's tensors."""
+    from vllm.config import get_current_vllm_config
     from vllm.utils.humming import (
         prepare_and_transform_humming_tensors,
     )
 
+    vllm_config = get_current_vllm_config()
     source_tensors = _extract_sublayer_tensors(layer, sublayer_name)
     for name in ("input_scale", "input_scale_2"):
         if name != input_schema.static_tensor_scale_name:
@@ -419,11 +421,16 @@ def _prepare_and_transform_sublayer(
         num_experts=num_experts,
         torch_dtype=param_dtype,
         device=getattr(layer, f"{sublayer_name}_weight").device,
+        compress_weight_scale=vllm_config.kernel_config.humming_moe_compressed_scales
+        and not vllm_config.parallel_config.enable_eplb,
     )
     for name in ("input_scale", "input_scale_2"):
         if name in source_tensors:
             tensors[name] = source_tensors[name]
     _replace_layer_parameters(layer, sublayer_name, tensors)
+    if config.weight_scale_code_bits:
+        # Release the dense storage that replace_parameter keeps for reloading.
+        getattr(layer, f"{sublayer_name}_weight_scale").data = tensors["weight_scale"]
     return config
 
 
