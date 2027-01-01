@@ -711,6 +711,7 @@ steps:
   - vllm/models/hy_v4/common/mrope.py
   - vllm/models/hy_v4/common/sequence_parallel.py
   - vllm/models/hy_v4/weight_utils.py
+  - vllm/models/hy_v4_flash/
   - vllm/models/common/ops/sequence_parallel.py
   - vllm/model_executor/layers/attention/
   - vllm/model_executor/models/deepseek_v2.py
@@ -1416,7 +1417,10 @@ steps:
   commands:
   # Mooncake ships in the CI image (hash-locked); verify, never install.
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-  - pytest -v -s tests/model_executor/model_loader/test_weight_cache.py::test_engine_model_share_e2e
+  - >-
+    pytest -v -s
+    tests/model_executor/model_loader/test_weight_cache.py::test_engine_model_share_e2e
+    tests/model_executor/model_loader/test_weight_cache.py::test_engine_model_share_sleep_reload_e2e
   mirror:
     amd:
       automatic_shard: true
