@@ -26,7 +26,9 @@ VIEW_OPS = frozenset(
     {
         torch.Tensor.narrow,
         torch.Tensor.view,
+        torch.Tensor.view_as,
         torch.Tensor.reshape,
+        torch.Tensor.reshape_as,
         torch.Tensor.__getitem__,
         torch.Tensor.unsqueeze,
         torch.Tensor.squeeze,
@@ -39,6 +41,7 @@ VIEW_OPS = frozenset(
         torch.Tensor.chunk,
         torch.Tensor.split,
         torch.Tensor.unbind,
+        torch.Tensor.detach,  # the method only; `torch.detach` has no caller in vllm
     }
 )
 
@@ -85,6 +88,9 @@ class TraceTensor(torch.Tensor):
     _sink: "_PlanSink"
     _geom: torch.Tensor | None
     _lost: str | None
+    # after repeat_interleave: `_geom` views the repeated shape; this is
+    # (geometry before the repeat, dim, repeats)
+    _rep: tuple[torch.Tensor, int, int] | None
 
     @staticmethod
     def __new__(
@@ -95,6 +101,7 @@ class TraceTensor(torch.Tensor):
         sink: "_PlanSink",
         geom: torch.Tensor | None,
         lost: str | None = None,
+        rep: tuple[torch.Tensor, int, int] | None = None,
     ) -> "TraceTensor":
         t = torch.Tensor._make_wrapper_subclass(
             cls, shape, dtype=dtype, device="meta", requires_grad=False
@@ -103,6 +110,7 @@ class TraceTensor(torch.Tensor):
         t._sink = sink
         t._geom = geom
         t._lost = lost
+        t._rep = rep
         return t
 
     @classmethod
@@ -141,6 +149,10 @@ class TraceTensor(torch.Tensor):
         if isinstance(self_, cls):
             if func in VIEW_OPS:
                 return self_._view(func, args[1:], kwargs)
+            if func is torch.Tensor.repeat_interleave:
+                out = self_._repeat(*args[1:], **kwargs)
+                if out is not None:
+                    return out
             if func is torch.Tensor.to and self_._is_noop_to(args[1:], kwargs):
                 return self_
             if func in _VALUE_READS:
@@ -160,6 +172,34 @@ class TraceTensor(torch.Tensor):
         except (TypeError, RuntimeError):
             return False
         return dtype is None or dtype == self.dtype
+
+    def _repeat(
+        self, repeats: Any = None, dim: Any = None, *rest: Any, **kwargs: Any
+    ) -> "TraceTensor | None":
+        """`repeat_interleave(int, int)` as a view of a virtual repeated tensor
+        that `_rep` maps back to this one; `None` (dispatch) for any other."""
+        if (
+            rest
+            or kwargs
+            or self._geom is None
+            or self._rep is not None
+            or type(repeats) is not int
+            or type(dim) is not int
+            or repeats < 0
+            or not -self.dim() <= dim < self.dim()
+        ):
+            return None
+        if repeats == 1:
+            return self
+        dim = dim % self.dim()
+        shape = list(self.shape)
+        shape[dim] *= repeats
+        with torch._C.DisableTorchFunctionSubclass():
+            virtual = torch.empty(shape, dtype=self.dtype, device="meta")
+        rep = (self._geom, dim, repeats)
+        return TraceTensor(
+            self._name, virtual.shape, self.dtype, self._sink, virtual, rep=rep
+        )
 
     def _view(self, func: Callable, args: tuple, kwargs: dict) -> Any:
         """Run the view op on `_geom` for the children's shapes and
@@ -196,8 +236,11 @@ class TraceTensor(torch.Tensor):
                 return TraceTensor(
                     self._name, o.shape, o.dtype, self._sink, None, reason
                 )
-            geom = o if lost is None else None
-            return TraceTensor(self._name, o.shape, o.dtype, self._sink, geom, lost)
+            if lost is not None:
+                return TraceTensor(self._name, o.shape, o.dtype, self._sink, None, lost)
+            return TraceTensor(
+                self._name, o.shape, o.dtype, self._sink, o, rep=self._rep
+            )
 
         if isinstance(out, torch.Tensor):
             return child(out)
