@@ -10,13 +10,55 @@ import requests
 import urllib3
 from prometheus_client.parser import text_string_to_metric_families
 
-from vllm.benchmarks.serve import add_cli_args, compute_result_filename
+from vllm.benchmarks.serve import (
+    _write_result_json,
+    add_cli_args,
+    compute_result_filename,
+    main,
+)
 from vllm.entrypoints.cli.benchmark.serve import BenchmarkServingSubcommand
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 from ..utils import RemoteOpenAIServer
 
 MODEL_NAME = "meta-llama/Llama-3.2-1B-Instruct"
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+def test_result_json_indent() -> None:
+    parser = FlexibleArgumentParser()
+    add_cli_args(parser)
+    assert parser.parse_args([]).result_json_indent is None
+    args = parser.parse_args(["--save-result", "--result-json-indent", "4"])
+    assert args.result_json_indent == 4
+
+    with pytest.raises(ValueError, match="non-negative"):
+        main(parser.parse_args(["--result-json-indent", "-1"]))
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("indent", ["0", "4"])
+def test_append_result_rejects_json_indent(indent: str) -> None:
+    parser = FlexibleArgumentParser()
+    add_cli_args(parser)
+    args = parser.parse_args(["--append-result", "--result-json-indent", indent])
+    with pytest.raises(ValueError, match="--append-result"):
+        main(args)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
+def test_write_result_json(tmp_path: Path) -> None:
+    saved = tmp_path / "saved.json"
+    _write_result_json(str(saved), {"a": 1}, append=False, indent=2)
+    assert saved.read_text(encoding="utf-8") == '{\n  "a": 1\n}'
+
+    appended = tmp_path / "appended.jsonl"
+    for i in range(2):
+        _write_result_json(str(appended), {"i": i}, append=True, indent=None)
+    assert appended.read_text(encoding="utf-8") == '{"i": 0}\n{"i": 1}'
 
 
 @pytest.mark.cpu_test
