@@ -12462,18 +12462,37 @@ def test_long_context_capacity_profile_config_and_codecs(
         "VLLM_MONGRELKV_LONG_CONTEXT",
         "VLLM_MONGRELKV_MAX_BLOB_BYTES",
         "VLLM_MONGRELKV_MAX_DECODED_BYTES",
+        "MONGRELKV_MAX_BLOB_BYTES",
+        "MONGRELKV_MAX_DECODED_BYTES",
     ):
         monkeypatch.delenv(env_k, raising=False)
 
-    # 1) Normative default profile
+    # 1) Default profile (1 GiB wire / 4 GiB decoded)
     default_cfg = MongrelKVConnectorConfig.from_extra_config({})
     assert default_cfg.long_context is False
-    assert default_cfg.max_page_bytes == MAX_MONGREL_KV_BLOB_BYTES == 256 * 1024 * 1024
+    assert (
+        default_cfg.max_page_bytes
+        == MAX_MONGREL_KV_BLOB_BYTES
+        == 1 * 1024 * 1024 * 1024
+    )
     assert (
         default_cfg.max_decoded_bytes
         == MAX_MONGREL_KV_DECODED_BYTES
-        == 256 * 1024 * 1024
+        == 4 * 1024 * 1024 * 1024
     )
+
+    # Cross-engine MONGRELKV_MAX_* fallback env vars work and fail closed
+    monkeypatch.setenv("MONGRELKV_MAX_BLOB_BYTES", str(512 * 1024 * 1024))
+    monkeypatch.setenv("MONGRELKV_MAX_DECODED_BYTES", str(2 * 1024**3))
+    env_fb_cfg = MongrelKVConnectorConfig.from_extra_config({})
+    assert env_fb_cfg.max_page_bytes == 512 * 1024 * 1024
+    assert env_fb_cfg.max_decoded_bytes == 2 * 1024**3
+    monkeypatch.setenv("VLLM_MONGRELKV_MAX_BLOB_BYTES", str(256 * 1024 * 1024))
+    with pytest.raises(ValueError, match="Conflicting"):
+        MongrelKVConnectorConfig.from_extra_config({})
+    monkeypatch.delenv("VLLM_MONGRELKV_MAX_BLOB_BYTES")
+    monkeypatch.delenv("MONGRELKV_MAX_BLOB_BYTES")
+    monkeypatch.delenv("MONGRELKV_MAX_DECODED_BYTES")
 
     # 2) Opt-in long_context via extra_config and via env var
     lc_cfg = MongrelKVConnectorConfig.from_extra_config({"long_context": True})
@@ -12596,7 +12615,9 @@ def test_long_context_capacity_profile_config_and_codecs(
         decode_mkkv(mkkv_blob, max_decoded_bytes=HARD_MAX_MONGREL_KV_DECODED_BYTES + 1)
 
     # 5) Real >256 MiB decoded FP32 MKKV v2 (INT4_G32: ~35 MiB wire, ~260 MiB FP32):
-    #    fails closed at normative 256 MiB default, succeeds under long_context!
+    #    now succeeds out of the box under the raised 4 GiB default decoded cap
+    #    (unblocking 30B-35B models at 4K-24K context), while still failing closed
+    #    under an explicit tighter 256 MiB cap and succeeding under long_context!
     big_n_tokens = 16640  # 2 * 16640 * 4 * 512 * 4 = 272,629,760 B (> 256 MiB)
     big_kv = {
         0: (
@@ -12611,6 +12632,7 @@ def test_long_context_capacity_profile_config_and_codecs(
             layers_kv=big_kv,
             layer_quants={0: KvQuantKind.INT4_G32},
             n_kv_heads=4,
+            max_decoded_bytes=256 * 1024 * 1024,
         )
     big_blob = encode_mkkv_v2(
         scope=SCOPE_GENERIC_GLOBAL,
@@ -12618,11 +12640,14 @@ def test_long_context_capacity_profile_config_and_codecs(
         layers_kv=big_kv,
         layer_quants={0: KvQuantKind.INT4_G32},
         n_kv_heads=4,
-        max_blob_bytes=LONG_CONTEXT_MAX_MONGREL_KV_BLOB_BYTES,
-        max_decoded_bytes=LONG_CONTEXT_MAX_MONGREL_KV_DECODED_BYTES,
     )
     with pytest.raises(MongrelKVCodecError, match="decoded FP32 size"):
-        decode_mkkv(big_blob)
+        decode_mkkv(big_blob, max_decoded_bytes=256 * 1024 * 1024)
+    big_dec_default = decode_any_page_metadata(big_blob)
+    assert isinstance(big_dec_default, MkkvPage)
+    assert big_dec_default.n_tokens == big_n_tokens
+    assert big_dec_default.decoded_f32_bytes > 256 * 1024 * 1024
+    assert big_dec_default.decoded_f32_bytes <= MAX_MONGREL_KV_DECODED_BYTES
     big_dec = decode_any_page_metadata(
         big_blob,
         max_blob_bytes=LONG_CONTEXT_MAX_MONGREL_KV_BLOB_BYTES,
@@ -12630,7 +12655,7 @@ def test_long_context_capacity_profile_config_and_codecs(
     )
     assert isinstance(big_dec, MkkvPage)
     assert big_dec.n_tokens == big_n_tokens
-    assert big_dec.decoded_f32_bytes > MAX_MONGREL_KV_DECODED_BYTES
+    assert big_dec.decoded_f32_bytes <= LONG_CONTEXT_MAX_MONGREL_KV_DECODED_BYTES
 
     # 6) Policy digest distinguishes default vs long_context connectors
     cfg_def = _make_hybrid_vllm_config(

@@ -1524,6 +1524,7 @@ def _parse_bounded_byte_limit(
     key: str,
     env_name: str,
     *,
+    fallback_env_name: str | None = None,
     default: int,
     hard_max: int,
 ) -> int:
@@ -1537,18 +1538,30 @@ def _parse_bounded_byte_limit(
         ):
             raise ValueError(f"{key} must be an int in [1, {hard_max}], got {raw!r}")
         return raw
-    env_raw = os.environ.get(env_name)
-    if env_raw is not None and env_raw.strip() != "":
-        s = env_raw.strip()
-        if not s.isdigit():
+    env_candidates = (
+        (env_name, fallback_env_name) if fallback_env_name else (env_name,)
+    )
+    resolved_env: tuple[str, int] | None = None
+    for cand_name in env_candidates:
+        env_raw = os.environ.get(cand_name)
+        if env_raw is None:
+            continue
+        if not env_raw.isascii() or not env_raw.isdigit():
             raise ValueError(
-                f"{env_name} must be a base-10 positive int in [1, {hard_max}], "
+                f"{cand_name} must be a base-10 positive int in [1, {hard_max}], "
                 f"got {env_raw!r}"
             )
-        val = int(s, 10)
+        val = int(env_raw, 10)
         if val <= 0 or val > hard_max:
-            raise ValueError(f"{env_name} must be in [1, {hard_max}], got {val}")
-        return val
+            raise ValueError(f"{cand_name} must be in [1, {hard_max}], got {val}")
+        if resolved_env is not None and resolved_env[1] != val:
+            raise ValueError(
+                f"Conflicting byte limit env vars {resolved_env[0]}={resolved_env[1]} "
+                f"and {cand_name}={val}"
+            )
+        resolved_env = (cand_name, val)
+    if resolved_env is not None:
+        return resolved_env[1]
     return default
 
 
@@ -1725,6 +1738,7 @@ class MongrelKVConnectorConfig:
             extra,
             "max_page_bytes",
             "VLLM_MONGRELKV_MAX_BLOB_BYTES",
+            fallback_env_name="MONGRELKV_MAX_BLOB_BYTES",
             default=base_blob,
             hard_max=HARD_MAX_MONGREL_KV_BLOB_BYTES,
         )
@@ -1732,6 +1746,7 @@ class MongrelKVConnectorConfig:
             extra,
             "max_decoded_bytes",
             "VLLM_MONGRELKV_MAX_DECODED_BYTES",
+            fallback_env_name="MONGRELKV_MAX_DECODED_BYTES",
             default=base_decoded,
             hard_max=HARD_MAX_MONGREL_KV_DECODED_BYTES,
         )
