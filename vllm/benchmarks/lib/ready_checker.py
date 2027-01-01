@@ -32,10 +32,7 @@ async def wait_for_endpoint(
         retry_interval: Time between retries in seconds (default: 5 seconds)
 
     Returns:
-        RequestFuncOutput: The successful response
-
-    Raises:
-        ValueError: If the endpoint doesn't become available within the timeout
+        RequestFuncOutput: The successful response or a failed response on timeout.
 
     """
     deadline = time.perf_counter() + timeout_seconds
@@ -60,20 +57,26 @@ async def wait_for_endpoint(
 
             # ping the endpoint using request_func
             try:
-                output = await request_func(
-                    request_func_input=test_input, session=session
-                )
+                async with asyncio.timeout(remaining):
+                    output = await request_func(
+                        request_func_input=test_input, session=session
+                    )
                 if output.success:
                     pbar.close()
                     return output
                 else:
                     err_last_line = str(output.error).rstrip().rsplit("\n", 1)[-1]
                     logger.warning("Endpoint is not ready. Error='%s'", err_last_line)
+            except TimeoutError:
+                return RequestFuncOutput(
+                    success=False,
+                    error=f"Readiness check timed out after {timeout_seconds}s",
+                )
             except aiohttp.ClientConnectorError:
                 pass
 
             # retry after a delay
-            sleep_duration = min(retry_interval, remaining)
+            sleep_duration = min(retry_interval, deadline - time.perf_counter())
             if sleep_duration > 0:
                 await asyncio.sleep(sleep_duration)
 
