@@ -9,6 +9,7 @@ stored bytes back from the FS tier after a cache reset.
 """
 
 import time
+from collections import Counter
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from typing import Any
@@ -46,6 +47,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_offload.base import ReqContext, StoreTrigger, make_offload_key
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.tiering.base import TieringOffloadingMetrics
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -238,6 +240,30 @@ def _engine(
 def test_tiering_promotion_shrink(layout, prompt_chunks, expected_hit_tokens):
     with _engine(layout, HOLDS_EVERYTHING) as (scheduler, _):
         assert _serve(scheduler, prompt_chunks) == expected_hit_tokens
+
+
+def test_request_without_promotion_space_counts_once():
+    """A hit larger than the CPU tier is refused until the connector asks for
+    what fits. The exported counter rises once for the request."""
+    get_stats = OffloadingConnector.get_kv_connector_stats
+    requests = Counter()
+
+    def record_requests(self):
+        stats = get_stats(self)
+        if stats is not None:
+            requests.update(
+                stats.data["data"].get(
+                    TieringOffloadingMetrics.PROMOTION_FAILED_REQUESTS, {}
+                )
+            )
+        return stats
+
+    with (
+        patch.object(OffloadingConnector, "get_kv_connector_stats", record_requests),
+        _engine("full", HOLDS_EVERYTHING) as (scheduler, _),
+    ):
+        assert _serve(scheduler, 16) == CAPACITY_CHUNKS * BS
+    assert requests == {("no_space",): 1}
 
 
 @pytest.mark.parametrize("prompt_chunks", [16, 24])
