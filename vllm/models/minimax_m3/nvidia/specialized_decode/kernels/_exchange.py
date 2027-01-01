@@ -24,13 +24,16 @@ address, a producer stores each chunk once, to `mc_ptr` + slot (`peers[0]`
 = the multicast address, `ndst` = 1), and the fabric delivers it to the same
 slot of every rank; the unicast mode stores it `world` times. Consumers do
 not change (they poll and re-arm their local copy). `multicast_policy`
-picks the mode per exchange: multicast when it is available and the group
-spans more than 4 ranks or the bucket is above 8 rows (unicast fan-out
-costs world stores per chunk; NVLS one).
+picks the mode per exchange: multicast when it is available and the bucket
+is above 8 rows (unicast fan-out costs world stores per chunk; NVLS one).
+Groups of more than 4 ranks (TP8 over two trays) push unicast unless
+`MULTICAST_ENV` is 1 on every rank: the multicast push across trays is
+validated separately from the TP8 kernels.
 """
 
 from __future__ import annotations
 
+import os
 import struct
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -52,16 +55,28 @@ PUSH_PARAMS_FMT = (
     f"<{MAX_PEERS}qq5i"  # peers[16], flags, rank, world, maxt, cluster, ndst
 )
 PUSH_PARAMS_BYTES = 160  # the packed PushParams struct with 8-byte tail padding
-MULTICAST_MIN_WORLD = 5  # multicast from TP8 up ...
+MULTICAST_MIN_WORLD = 5  # multicast from TP8 up (opt-in, MULTICAST_ENV) ...
 MULTICAST_MIN_MAXT = 16  # ... or for buckets above 8 rows
+# Opt-in to the multicast push for groups of MULTICAST_MIN_WORLD or more ranks; set the
+# same on every rank.
+MULTICAST_ENV = "VLLM_MINIMAX_M3_SPECIALIZED_DECODE_MULTICAST"
 
 
-def multicast_policy(world: int, maxt: int, available: bool) -> bool:
+def multicast_opted_in() -> bool:
+    return os.getenv(MULTICAST_ENV, "0").strip().lower() in ("1", "true")
+
+
+def multicast_policy(
+    world: int, maxt: int, available: bool, opted_in: bool | None = None
+) -> bool:
     """Whether an exchange of `world` ranks and bucket `maxt` pushes
-    through its multicast address (the same answer on every rank)."""
+    through its multicast address (the same answer on every rank).
+    `opted_in`: `MULTICAST_ENV` (read when None)."""
     if not available or world == 1:
         return False
-    return world >= MULTICAST_MIN_WORLD or maxt >= MULTICAST_MIN_MAXT
+    if world >= MULTICAST_MIN_WORLD:
+        return multicast_opted_in() if opted_in is None else opted_in
+    return maxt >= MULTICAST_MIN_MAXT
 
 
 def bucket(rows: int) -> int:
@@ -185,6 +200,7 @@ __all__ = [
     "CLUSTER",
     "HIDDEN",
     "K_EMPTY",
+    "MULTICAST_ENV",
     "PUSH_PARAMS_BYTES",
     "PushWorkspace",
     "bucket",

@@ -1,7 +1,7 @@
 # MiniMax-M3.1 specialized decode (NVIDIA)
 
 A decode executor for small decode batches of MiniMax-M3.1-Flash on GB300
-(and B200/GB200), enabled with
+(and B200/GB200, VR200), enabled with
 `--additional-config '{"decode_backend": "latency_specialized"}'`. The default,
 `auto`, keeps the stock decode: the model then builds no executor, defines no
 model state of its own and runs exactly as without this package. The executor
@@ -18,13 +18,16 @@ MiniMax-M3 decode kernels.
 target model is built. `unsupported()` lists every requirement the deployment
 misses, and every TP rank raises with that list:
 
-- GPU: SM100 (B200/GB200) or SM103 (B300/GB300).
+- GPU: SM100 (B200/GB200), SM103 (B300/GB300) or SM107 (VR200). On SM107 the
+  kernels issue the block-scaled MMAs of FlashInfer's Rubin kernels
+  (`kernels/_arch.py` `block_scaled_mma`: MXFP8 K = 64, NVFP4 K = 128).
 - Kernels: every kernel is CuTe DSL (`nvidia-cutlass-dsl`, a vLLM
   dependency), compiled just in time for the live device during warm-up,
   before memory profiling and CUDA graph capture. No nvcc is needed.
 - Runner: Model Runner V2, async scheduling.
-- Parallelism: TP 4 (`SUPPORTED_TP_SIZES`) over the whole world; no pipeline,
-  data (DP attention), expert or context parallelism, no micro-batching.
+- Parallelism: TP 2, 4 or 8 (`SUPPORTED_TP_SIZES`) over the whole world; no
+  pipeline, data (DP attention), expert or context parallelism, no
+  micro-batching. TP8 spans two 4-GPU trays; see "TP8 and TP2".
 - Speculative decoding: none, or DSpark with at most 7 draft tokens and
   without adaptive verification.
 - Precision: fp8 (E4M3) KV cache (`--kv-cache-dtype fp8`) and fp8 (E4M3)
@@ -201,9 +204,9 @@ Mix rules (every mix `select` returns is correct):
 
 The kernel build (`KernelContext.build`, from the first kernel stage's
 `warm_up`) is collective and fail closed: peer memory first in a fixed order,
-then the CuTe DSL kernel modules, then the instances; after each phase the ranks agree
-(MIN over the TP CPU group), and a stage that failed anywhere runs stock
-everywhere (logged). The agreement on the stages to build comes before any
+then the CuTe DSL kernel modules, then the instances; after each phase the
+ranks agree (MIN over the TP CPU group), and a stage that failed anywhere runs
+stock everywhere (logged). The agreement on the stages to build comes before any
 collective: a rank-local failure (a failed kernel compile) drops those stages
 everywhere instead of sizing the collectives differently.
 
@@ -220,17 +223,14 @@ everywhere instead of sizing the collectives differently.
 3. Build in `KernelContext.build` (peer memory in the fixed-order phase,
    compiles in the local phase), never inside a capture. Size its grid from
    the live SM count (`kernels/geometry.py` holds every SM-count dependent
-   choice); a grid whose CTAs spin on each
-   other or on a co-running grid must pass `_arch.check_persistent_grid` /
-   `check_co_resident` with the runtime's occupancy (clusters:
-   `cudaOccupancyMaxActiveClusters`) at build, or it can deadlock.
+   choice); a grid whose CTAs spin on each other or on a co-running grid must
+   pass `_arch.check_persistent_grid` / `check_co_resident` with the runtime's
+   occupancy (clusters: `cudaOccupancyMaxActiveClusters`) at build, or it can
+   deadlock.
 4. Add it to `kernel_stage_lists` (ahead of the stock stage). Weight
    addresses may be bound at build (sleep mode is refused).
 5. Write it in CuTe DSL and compile every variant the stage uses at build,
    never inside a capture.
-
-Swapping a stage never changes the stock path: with the switch off nothing in
-this package runs.
 
 ## Serving
 
@@ -248,6 +248,47 @@ vllm serve MiniMaxAI/MiniMax-M3.1-Flash -tp 4 --block-size 128 \
 The log shows `MiniMax-M3.1 specialized decode on, for FULL-graph decode
 steps of up to 64 rows`.
 
+## TP8 and TP2
+
+Per rank against TP4 (`kernels.geometry.RankGeometry`): TP8 has 8 query heads
+per KV head (each KV and index head on two ranks), o_proj input 1024, 768
+folded-router residual columns, MoE intermediate 384; TP2 has two KV and two
+index heads of 16 query heads, o_proj input 4096, 3072 residual columns, MoE
+intermediate 1536. TP2's two ranks share a tray (CUDA IPC, unicast pushes).
+
+A kernel stage runs at a TP size once its registry entry (`kernels/__init__.py`,
+`tps`) lists it; until then it runs stock, which is correct at any TP size. The
+wide variants stay TP4-only. Where the front runs stock, the MoE returns its
+partial to the stock boundary. The MoE engine reads vLLM's full-width experts:
+with locality domains set `VLLM_MOE_LOCALIZE_FREE_FULL_WEIGHTS=0`.
+
+The peer transport spans the trays over torch symmetric memory (fabric
+handles: the container needs the IMEX channel). The exchanges push unicast
+(one store per rank) at TP8 unless
+`VLLM_MINIMAX_M3_SPECIALIZED_DECODE_MULTICAST=1` is set on every rank (one
+NVLS multicast store per chunk), which is validated separately. The kernel
+front polls the 8 ranks' partials four at a time (the TP4 build keeps its
+serial poll). The peer logits (`peer_logits.py`) agree over the TP group at
+warm-up and keep the NCCL gather on every rank if their setup fails anywhere.
+
+| stage | TP8 | TP2 |
+| --- | --- | --- |
+| front | kernel, 1..8 rows (12 head clusters: bucket 8 only; 9..64 rows stock), unicast push | kernel, 1..16 rows where its 39 head clusters of 4 CTAs (one per SM) are resident: 156 SMs (VR200, not GB300: stock) |
+| index_score, page_topk, sparse_decode | kernel, 1..64 rows (per rank the same KV and index head as at TP4; the sparse decode's 8-head build) | kernel, 1..64 rows (two KV and index heads: twice the grid) |
+| o_proj + allreduce_norm (pair) | kernel, 1 / 2 / 4 / 8 rows (o_proj K 1024: router CTAs with 32 KB of folded W'' and 32 KB of W' each; post at world 8) | kernel, 1 / 2 / 4 / 8 rows (o_proj K 4096: 128 KB of W'' and 96 KB of W' per router CTA, two W'' experts loaded with W' and six over it; post at world 2) |
+| moe | kernel, 1 / 2 / 4 / 8 rows behind the pair (I = 384: FC2 K is one full and one half 256-K tile; 24 shared CTAs) | kernel, 1 / 2 / 4 / 8 rows behind the pair (I = 1536: six full FC2 tiles; 24 or 48 shared CTAs) |
+| wide front / o_proj | stock (TP4 only) | stock |
+
+Serving at TP2: the TP4 command with `-tp 2` and `FULL_DECODE_ONLY` graphs.
+Serving at TP8 on two trays (one `vllm serve` per tray):
+
+```bash
+# both trays: the same arguments as at TP4, with
+#   -tp 8 --nnodes 2 --master-addr <tray 0 address> --master-port <port>
+#   --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
+# tray 0: --node-rank 0; tray 1: --node-rank 1 --headless
+```
+
 ## Not yet
 
 - Attention-metadata CUDA graphs (DeepSeek-V4.1's `metadata_graphs`): the
@@ -255,4 +296,4 @@ steps of up to 64 rows`.
   sparse decode's plan cache must be audited for host reads first.
 - A low-batch target LM head / fused rejection sampler.
 - The fused post + MoE engine above 8 rows (the c = 2..8 steps at K = 7).
-- TP 8/16 (`unsupported()` accepts TP 4 only).
+- TP 16 (`unsupported()` accepts TP 2, 4 and 8).

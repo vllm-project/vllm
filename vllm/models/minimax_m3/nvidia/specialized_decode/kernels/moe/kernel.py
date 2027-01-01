@@ -17,6 +17,9 @@ from cutlass._mlir.dialects import llvm as _llvm
 from cutlass._mlir.extras import types as _T
 from cutlass.cutlass_dsl import dsl_user_op
 
+# Absolute: host.py executes this file as a standalone module per configuration.
+from vllm.models.minimax_m3.nvidia.specialized_decode.kernels import _arch
+
 try:
     import cutlass.experimental.cuda as cuda
     from cutlass.experimental import primitives as prims
@@ -39,8 +42,8 @@ def _cfg(key: str, default):
 # =============================================================================
 H = 6144
 # routed intermediate per rank: 768 at TP4, 384 at TP8 (FC2 K = 1.5 256-K tiles: the
-# last tile's A box is half out of bounds, zero-filled by TMA, and only its first
-# KB2_LAST K-64 MMAs / scale atoms are issued; no padding, no extra bytes)
+# last tile's A box is half out of bounds, zero-filled by TMA, and only the MMAs and
+# scale atoms of its first KB2_LAST K-64 blocks are issued; no padding, no extra bytes)
 I_TP = _cfg("i_tp", 768)
 TWO_I = 2 * I_TP
 assert I_TP % 128 == 0 and 128 <= I_TP <= 1536, I_TP  # TP2 (1536) admitted
@@ -140,7 +143,6 @@ B1_QB_EFF = (
 # instruction-cache hot) instead of KT2 unrolled copies that each run once per block and
 # group (TP2: KT2 = 6, all tiles full)
 ROLL_FC2 = bool(_cfg("roll_fc2", 0))
-assert I_TP % 256 == 0, "FC2 k-tile loops take a dynamic t2 (full 256-K tiles only)"
 PF_CHUNK = _cfg("pf_chunk", 16384)
 PF_WHERE = _cfg(
     "pf_where", 1
@@ -201,6 +203,12 @@ SH_DT = SH_DROWS // 128  # down tiles per shared CTA
 assert SH_DROWS % 128 == 0 and SH_I % (NSH or 24) == 0
 # gate_up K slices (= m3_mx_gemv's cluster ranks, contiguous K ranges)
 SH_SPLIT = 128 // (2 * SH_ROWS)
+# the gate_up epilogue handles 1, 2 or 4 K slices (one warp per slice at 4): TP8 (I = 384) runs 24 shared CTAs
+assert SH_SPLIT in (1, 2, 4), (
+    "shared CTAs: SH_I / NSH positions must be 64, 32 or 16",
+    SH_I,
+    NSH,
+)
 SH_NB = 8 * SH_SPLIT  # gate_up B rows (8 q + t: token t's slice-q k-tile) = its MMA N
 SH_KB = H // 32  # gate_up K blocks
 SH_DKB = SH_I // 32  # down K blocks
@@ -271,6 +279,18 @@ KT2 = (I_TP + 255) // 256  # 3 (TP4), 2 (TP8)
 KB2_LAST = (I_TP - 256 * (KT2 - 1)) // 64
 
 
+def _nkb2(t2: int) -> int:
+    """K-64 MMA instructions (= scale atoms) of FC2 k-tile t2."""
+    return NUM_KB if t2 < KT2 - 1 else KB2_LAST
+
+
+# A partial last FC2 k-tile (TP8: KB2_LAST = 2) skips the MMAs and scale atoms past I_TP (the A box past I_TP is
+# zero-filled by TMA, the B bytes past it are never read). Only the SFA_CP scale path (every shipped build) knows it.
+FC2_PARTIAL = KB2_LAST < NUM_KB
+assert KB2_LAST >= 1 and I_TP % 64 == 0, (I_TP, KB2_LAST)
+assert not FC2_PARTIAL or (bool(_cfg("sfa_cp", 0)) and KB2_LAST % 2 == 0), (
+    "partial FC2 tile: sfa_cp, even KB2_LAST"
+)
 SF2_KA = I_TP // 64
 SF2_RB = H // 128
 N2 = max(8, (4 * M_MAX + 7) // 8 * 8)  # B rows j M + t
@@ -420,7 +440,10 @@ assert not bool(_cfg("sf2_w6", 0)) or (
 ), "sf2_w6 needs SFA_CP, B2IMG and warp 8"
 _RAW_STAGE = 0 if SFA_CP else NUM_BYTES_SFA_RAW
 _STAGE_SMEM = NUM_BYTES_A + _RAW_STAGE + NUM_BYTES_SFA
-_STAGES_FIT = (227 * 1024 - _FIXED_SMEM - (128 if SHARED else 0)) // _STAGE_SMEM
+# SMEM_BUDGET: the ring's shared-memory budget (TP8 keeps ~6 KB beside the engine for a co-resident post CTA: its
+# smaller FC2 B image would otherwise buy one more stage and fill the SM)
+SMEM_BUDGET = _cfg("smem_budget", 227 * 1024)
+_STAGES_FIT = (SMEM_BUDGET - _FIXED_SMEM - (128 if SHARED else 0)) // _STAGE_SMEM
 ACC1_COL = 0
 ACC2_COL = 2 * N1
 SFB1_COL = ACC2_COL + 2 * N2
@@ -1633,14 +1656,23 @@ def _sf2_cp(
                 + lane * cutlass.Int32(4)
                 + (blk & cutlass.Int32(3))
             )
-            # (a partial last k-tile has no atoms past I_TP)
+            # (a partial last k-tile has no atoms past I_TP: those are not copied, and their MMAs are not issued)
             for kb in cutlass.range_constexpr(NUM_KB):
-                prims.cp_async_shared_global(
-                    sSFA.subview(dst0 + cutlass.Int32(kb * 128 + jj)),
-                    s2w.subview(src0 + cutlass.Int32(kb * 128)),
-                    4,
-                    "ca",
-                )
+                if cutlass.const_expr(kb < KB2_LAST):
+                    prims.cp_async_shared_global(
+                        sSFA.subview(dst0 + cutlass.Int32(kb * 128 + jj)),
+                        s2w.subview(src0 + cutlass.Int32(kb * 128)),
+                        4,
+                        "ca",
+                    )
+                else:
+                    if t2 < cutlass.Int32(KT2 - 1):
+                        prims.cp_async_shared_global(
+                            sSFA.subview(dst0 + cutlass.Int32(kb * 128 + jj)),
+                            s2w.subview(src0 + cutlass.Int32(kb * 128)),
+                            4,
+                            "ca",
+                        )
     prims.cp_async_mbarrier_arrive(ab_full.subview(stage), noinc=True)
     cute.arch.sync_warp()
 
@@ -2181,13 +2213,17 @@ def _shared_cta(
             )
             _sh_issue(lane, sid, g, s_big, sh_full, tma_gu, tma_dn, gusf, dnsf)
     elif warp == 1:
-        # ---- MMA: gate_up (scale atoms spliced to the tile's row order), then down
+        # ---- MMA: gate_up (scale atoms spliced to the tile's row order), then down; per
+        # 128-K tile the target's mxf8f6f4 form (`_arch.block_scaled_mma`: four K = 32
+        # MMAs, two K = 64 ones on SM107)
+        f8 = _arch.block_scaled_mma("mxf8f6f4")
         idesc_gu = prims.Tcgen05MxInstrDesc.build(
             a_dtype=cutlass.Float8E4M3FN,
             b_dtype=cutlass.Float8E4M3FN,
             scale_format=1,
             n_dim=SH_NB,
             m_dim=128,
+            k_dim=f8.k_dim,
         )
         idesc_dn = prims.Tcgen05MxInstrDesc.build(
             a_dtype=cutlass.Float8E4M3FN,
@@ -2195,6 +2231,7 @@ def _shared_cta(
             scale_format=1,
             n_dim=8,
             m_dim=128,
+            k_dim=f8.k_dim,
         )
         s2t_shape, s2t_mc = prims.S2TCopyMode.S2T_32x128b_WARPX4
         desc_a0 = prims.Tcgen05SmemDesc.build(
@@ -2273,14 +2310,16 @@ def _shared_cta(
                     )
                     da = desc_a0 + cutlass.Int64(st * cutlass.Int32(NUM_BYTES_A >> 4))
                     db = desc_bx + cutlass.Int64(g * cutlass.Int32(SH_NB * 128 >> 4))
-                    for kb in cutlass.range_constexpr(4):
+                    for kb in cutlass.range_constexpr(f8.per_tile):
                         prims.tcgen05_mma_block_scale(
                             prims.MMABlockScaleKind.MXF8F6F4,
                             prims.CTAGroup.CTA_1,
                             cutlass.inttoptr(tcol + SH_ACC_GU, 6, cutlass.Float32),
-                            da + 2 * kb,
-                            db + 2 * kb,
-                            idesc_gu.set_sf_ids(a_sf_id=kb, b_sf_id=kb),
+                            da + f8.desc_step * kb,
+                            db + f8.desc_step * kb,
+                            idesc_gu.set_sf_ids(
+                                a_sf_id=f8.sf_ids[kb], b_sf_id=f8.sf_ids[kb]
+                            ),
                             (g > cutlass.Int32(0)) | cutlass.Boolean(kb > 0),
                             cutlass.inttoptr(
                                 tcol + SH_SFA + st * cutlass.Int32(4), 6, cutlass.Int32
@@ -2316,7 +2355,7 @@ def _shared_cta(
                     )
                     da = desc_a0 + cutlass.Int64(st * cutlass.Int32(NUM_BYTES_A >> 4))
                     db = desc_bh + cutlass.Int64(kt * cutlass.Int32(1024 >> 4))
-                    for kb in cutlass.range_constexpr(4):
+                    for kb in cutlass.range_constexpr(f8.per_tile):
                         prims.tcgen05_mma_block_scale(
                             prims.MMABlockScaleKind.MXF8F6F4,
                             prims.CTAGroup.CTA_1,
@@ -2325,9 +2364,11 @@ def _shared_cta(
                                 6,
                                 cutlass.Float32,
                             ),
-                            da + 2 * kb,
-                            db + 2 * kb,
-                            idesc_dn.set_sf_ids(a_sf_id=kb, b_sf_id=kb),
+                            da + f8.desc_step * kb,
+                            db + f8.desc_step * kb,
+                            idesc_dn.set_sf_ids(
+                                a_sf_id=f8.sf_ids[kb], b_sf_id=f8.sf_ids[kb]
+                            ),
                             (kt > cutlass.Int32(0)) | cutlass.Boolean(kb > 0),
                             cutlass.inttoptr(
                                 tcol + SH_SFA + st * cutlass.Int32(4), 6, cutlass.Int32
@@ -4644,12 +4685,21 @@ def m3_moe_kernel(
                     prims.tcgen05_commit(b2_ready.subview(buf))
         # ---- MMA (warp 7)
         if warp == MMA_WARP:
+            # Per 128-byte k-tile the target's mxf4nvf4 form (`_arch.block_scaled_mma`):
+            # NUM_KB K = 64 MMAs on one scale atom each, two K = 128 ones on two atoms
+            # each on SM107 (the TRT-LLM-gen MoE's instruction there).
+            f4 = _arch.block_scaled_mma("mxf4nvf4")
+            # A partial last FC2 k-tile (FC2_PARTIAL) issues the MMAs of its first KB2_LAST
+            # K-64 blocks: KB2_LAST K = 64 ones, KB2_LAST / 2 K = 128 ones on SM107.
+            f4_last = KB2_LAST * f4.per_tile // NUM_KB
+            assert f4_last * NUM_KB == KB2_LAST * f4.per_tile, (KB2_LAST, f4)
             idesc1 = prims.Tcgen05MxOmmaInstrDesc.build(
                 a_dtype=cutlass.Float4E2M1FN,
                 b_dtype=cutlass.Float4E2M1FN,
                 scale_format=0,
                 n_dim=N1,
                 m_dim=MMA_M,
+                k_dim=f4.k_dim,
                 sparsity_version=0,
             )
             idesc2 = prims.Tcgen05MxOmmaInstrDesc.build(
@@ -4658,6 +4708,7 @@ def m3_moe_kernel(
                 scale_format=0,
                 n_dim=N2,
                 m_dim=MMA_M,
+                k_dim=f4.k_dim,
                 sparsity_version=0,
             )
             desc_a0 = prims.Tcgen05SmemDesc.build(
@@ -4731,20 +4782,20 @@ def m3_moe_kernel(
                             if prims.elect_sync():
                                 if cutlass.const_expr(SFA_CP):
                                     _sfa_to_tmem(sSFA, stage, base_row, base_col)
-                                for kb in cutlass.range_constexpr(NUM_KB):
+                                for kb in cutlass.range_constexpr(f4.per_tile):
                                     prims.tcgen05_mma_block_scale(
                                         prims.MMABlockScaleKind.MXF4NVF4,
                                         prims.CTAGroup.CTA_1,
                                         acc_ptr,
-                                        da + INC_K * kb,
-                                        db + INC_K * kb,
+                                        da + f4.desc_step * kb,
+                                        db + f4.desc_step * kb,
                                         idesc1,
                                         (j > j0) | cutlass.Boolean(kb > 0),
                                         cutlass.inttoptr(
-                                            sfa_c + kb * 4, 6, cutlass.Int32
+                                            sfa_c + kb * f4.sf_cols, 6, cutlass.Int32
                                         ),
                                         cutlass.inttoptr(
-                                            sfb_c + kb * 4, 6, cutlass.Int32
+                                            sfb_c + kb * f4.sf_cols, 6, cutlass.Int32
                                         ),
                                         scale_vec_size=prims.Tcgen05MMABlockScale.BLOCK16,
                                     )
@@ -4806,24 +4857,76 @@ def m3_moe_kernel(
                             if prims.elect_sync():
                                 if cutlass.const_expr(SFA_CP):
                                     _sfa_to_tmem(sSFA, stage, base_row, base_col)
-                                for kb in cutlass.range_constexpr(NUM_KB):
-                                    prims.tcgen05_mma_block_scale(
-                                        prims.MMABlockScaleKind.MXF4NVF4,
-                                        prims.CTAGroup.CTA_1,
-                                        acc2_ptr,
-                                        da + INC_K * kb,
-                                        db + INC_K * kb,
-                                        idesc2,
-                                        cutlass.Boolean(t2 > cutlass.Int32(0))
-                                        | cutlass.Boolean(kb > 0),
-                                        cutlass.inttoptr(
-                                            sfa_c + kb * 4, 6, cutlass.Int32
-                                        ),
-                                        cutlass.inttoptr(
-                                            sfb_c + kb * 4, 6, cutlass.Int32
-                                        ),
-                                        scale_vec_size=prims.Tcgen05MMABlockScale.BLOCK16,
-                                    )
+                                if cutlass.const_expr(FC2_PARTIAL):
+                                    # the last k-tile issues its f4_last MMAs inside I_TP (no K past it)
+                                    for kb in cutlass.range_constexpr(f4.per_tile):
+                                        if cutlass.const_expr(kb < f4_last):
+                                            prims.tcgen05_mma_block_scale(
+                                                prims.MMABlockScaleKind.MXF4NVF4,
+                                                prims.CTAGroup.CTA_1,
+                                                acc2_ptr,
+                                                da + f4.desc_step * kb,
+                                                db + f4.desc_step * kb,
+                                                idesc2,
+                                                cutlass.Boolean(t2 > cutlass.Int32(0))
+                                                | cutlass.Boolean(kb > 0),
+                                                cutlass.inttoptr(
+                                                    sfa_c + kb * f4.sf_cols,
+                                                    6,
+                                                    cutlass.Int32,
+                                                ),
+                                                cutlass.inttoptr(
+                                                    sfb_c + kb * f4.sf_cols,
+                                                    6,
+                                                    cutlass.Int32,
+                                                ),
+                                                scale_vec_size=prims.Tcgen05MMABlockScale.BLOCK16,
+                                            )
+                                        else:
+                                            if t2 < cutlass.Int32(KT2 - 1):
+                                                prims.tcgen05_mma_block_scale(
+                                                    prims.MMABlockScaleKind.MXF4NVF4,
+                                                    prims.CTAGroup.CTA_1,
+                                                    acc2_ptr,
+                                                    da + f4.desc_step * kb,
+                                                    db + f4.desc_step * kb,
+                                                    idesc2,
+                                                    cutlass.Boolean(True),
+                                                    cutlass.inttoptr(
+                                                        sfa_c + kb * f4.sf_cols,
+                                                        6,
+                                                        cutlass.Int32,
+                                                    ),
+                                                    cutlass.inttoptr(
+                                                        sfb_c + kb * f4.sf_cols,
+                                                        6,
+                                                        cutlass.Int32,
+                                                    ),
+                                                    scale_vec_size=prims.Tcgen05MMABlockScale.BLOCK16,
+                                                )
+                                else:
+                                    for kb in cutlass.range_constexpr(f4.per_tile):
+                                        prims.tcgen05_mma_block_scale(
+                                            prims.MMABlockScaleKind.MXF4NVF4,
+                                            prims.CTAGroup.CTA_1,
+                                            acc2_ptr,
+                                            da + f4.desc_step * kb,
+                                            db + f4.desc_step * kb,
+                                            idesc2,
+                                            cutlass.Boolean(t2 > cutlass.Int32(0))
+                                            | cutlass.Boolean(kb > 0),
+                                            cutlass.inttoptr(
+                                                sfa_c + kb * f4.sf_cols,
+                                                6,
+                                                cutlass.Int32,
+                                            ),
+                                            cutlass.inttoptr(
+                                                sfb_c + kb * f4.sf_cols,
+                                                6,
+                                                cutlass.Int32,
+                                            ),
+                                            scale_vec_size=prims.Tcgen05MMABlockScale.BLOCK16,
+                                        )
                                 prims.tcgen05_commit(ab_empty.subview(stage))
                             stage, phase = _adv2(stage, phase)
                         if prims.elect_sync():

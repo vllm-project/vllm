@@ -58,12 +58,14 @@ class MiniMaxM3SpecializedDecodeModelState(DefaultModelState):
                 MAX_REQUESTS * (1 + MAX_SPECULATIVE_TOKENS),
                 "target_logits",
             )
-            logger.info("Target logits: through peer memory.")
         # Peer buffers, their handshake and kernel compiles now, on every rank in the
         # same order and before memory profiling: the target's, then the DSpark
-        # drafter's.
+        # drafter's. A setup that fails on any rank keeps the gather on every rank.
         if self._peer_logits is not None:
-            self._peer_logits.warm_up()
+            if self._peer_logits.warm_up():
+                logger.info("Target logits: through peer memory.")
+            else:
+                self._peer_logits = None
         spec = vllm_config.speculative_config
         if spec is not None and spec.num_speculative_tokens:
             from ..drafter import warm_up_drafters

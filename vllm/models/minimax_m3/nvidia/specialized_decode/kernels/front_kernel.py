@@ -15,7 +15,8 @@ Grid: 4 * (heads + meta) CTAs, cluster 4, 512 threads, one CTA per SM (~226 KB s
    producer pushed), poll every rank's partial, residual add, Gemma RMSNorm over the cluster (DSMEM), MXFP8 of the
    normed row into this rank's private hand-off buffer (two parities, sentinel-armed);
 3. every CTA: re-arm the other parity, poll its K slice of every row's MXFP8 activation into shared memory, 48
-   tcgen05 block-scaled MMAs (M 128 weight rows, N 8/16 rows, K 32), K-split reduce over the cluster (st.async);
+   tcgen05 block-scaled MMAs (M 128 weight rows, N 8/16 rows, K 32; on SM107 24 with K 64, `_arch.block_scaled_mma`),
+   K-split reduce over the cluster (st.async);
 4. warps 0..3: per-head Gemma RMSNorm + NeoX RoPE, FP8 Q / index-Q, FP8 K/V and index-K cache inserts;
 5. optionally one more cluster writes the step metadata of the layer.
 
@@ -30,6 +31,8 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.experimental.cuda as cuda
 from cutlass import dsl_user_op
+
+from . import _arch
 
 H = 6144
 CL = 4  # cluster = K split of the GEMV = boundary CTAs per row
@@ -590,6 +593,33 @@ def poll_empty(addr, w0, w1, w2, w3, pred, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def poll_empty_n(addrs, firsts, pred, *, loc=None, ip=None):
+    """Re-poll n <= 4 16-byte exchange items concurrently (first loads `firsts`, one 4-word list per item, at
+    `addrs`) while pred and any of their words is EMPTY: every round re-issues the load of every still-empty
+    item before checking any (one L2 round trip per round, not one per item); traps after SPIN_CAP rounds."""
+    n = len(addrs)
+    assert 1 <= n <= 4 and len(firsts) == n
+    o = 4 * n  # outputs $0 .. $(4n - 1); then n addresses, 4n first words, pred
+    pa = o + n + 4 * n
+    text = "{\n\t.reg .pred p, q, a;\n\t.reg .b64 sp;\n\t"
+    text += "".join(f"mov.b32 ${i}, ${o + n + i};\n\t" for i in range(o))
+    text += f"setp.ne.b32 a, ${pa}, 0;\n\t@!a bra PND;\n\tmov.b64 sp, 0;\n\tPNL:\n\tsetp.ne.b32 q, ${pa}, ${pa};\n\t"
+    for r in range(n):
+        w = [f"${4 * r + j}" for j in range(4)]
+        text += (
+            f"setp.eq.b32 p, {w[0]}, 0x80000000;\n\tsetp.eq.or.b32 p, {w[1]}, 0x80000000, p;\n\t"
+            f"setp.eq.or.b32 p, {w[2]}, 0x80000000, p;\n\tsetp.eq.or.b32 p, {w[3]}, 0x80000000, p;\n\t"
+            f"@p ld.volatile.global.v4.s32 {{{w[0]}, {w[1]}, {w[2]}, {w[3]}}}, [${o + r}];\n\tor.pred q, q, p;\n\t"
+        )
+    text += "@!q bra PND;\n\tadd.s64 sp, sp, 1;\n\tsetp.gt.s64 p, sp, 2147483648;\n\t@p trap;\n\tbra PNL;\n\tPND:\n\t}"
+    cons = ",".join(["=r"] * o + ["l"] * n + ["r"] * (4 * n) + ["r"])
+    args = [I64(a) for a in addrs] + [I32(w) for f in firsts for w in f] + [I32(pred)]
+    out = _asm(_struct(o), args, text, cons, loc=loc, ip=ip)
+    v = _outs(out, o, I32, loc, ip)
+    return [v[4 * r : 4 * r + 4] for r in range(n)]
+
+
+@dsl_user_op
 def cluster_ctarank(*, loc=None, ip=None):
     return I32(
         _asm(
@@ -792,6 +822,11 @@ def poll_x(pend, g0, g1, g2, g3, gw, s0, s1, s2, s3, sw, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
+
+
+def _s32(v: int) -> int:
+    """A 32-bit instruction descriptor as the signed value an Int32 holds."""
+    return v - (1 << 32) if v >= 1 << 31 else v
 
 
 def sdesc(saddr, lbo: int, sbo: int, layout: int):
@@ -1236,11 +1271,13 @@ def front_kernel(
         ptx("fence.proxy.async.shared::cta;")  # generic smem writes -> tcgen05 reads
         ptx("bar.sync 0;")
 
-        # 4. MMA: M = 128 weight rows, N = NN activation rows (B, smem), K = 32 per instruction, UE8M0 scales in TMEM
+        # 4. MMA: M = 128 weight rows, N = NN activation rows (B, smem), UE8M0 scales in TMEM; per 128-K tile the
+        # target's mxf8f6f4 form (`_arch.block_scaled_mma`: four K = 32 instructions, two K = 64 ones on SM107)
+        form = _arch.block_scaled_mma("mxf8f6f4")
         tmem = lds_b32(tmem_base_s)
         if tid == I32(THREADS - 32):
             ptx("tcgen05.fence::after_thread_sync;")
-            idesc0 = ((NN >> 3) << 17) | (1 << 23) | (8 << 24)
+            idesc0 = ((NN >> 3) << 17) | (1 << 23) | (8 << 24) | form.k_bits
             if cutlass.const_expr(L["on"]):
                 for i in cutlass.range_constexpr(
                     TILES
@@ -1254,13 +1291,14 @@ def front_kernel(
                 db = sdesc(s_x + I32(i * XTILE), 16, 1024, 2)
                 if cutlass.const_expr(L["on"]):
                     da = sdesc(s_w + I32(i * HD * 128), 16, 1024, 2)
-                    for kb in cutlass.range_constexpr(4):
-                        j = i * 4 + kb
+                    for kb in cutlass.range_constexpr(form.per_tile):
+                        j = i * form.per_tile + kb
+                        sf = form.sf_ids[kb]
                         tc_mma_ss(
                             tmem + I32((j % NACC) * NN),
-                            da + I64(2 * kb),
-                            db + I64(2 * kb),
-                            I32(idesc0 | (kb << 4) | (kb << 29)),
+                            da + I64(form.desc_step * kb),
+                            db + I64(form.desc_step * kb),
+                            I32(_s32(idesc0 | (sf << 4) | (sf << 29))),
                             I32(1 if j >= NACC else 0),
                             tmem + I32(L["sfa"] + 4 * i),
                             tmem + I32(L["sfb"] + 4 * i),
@@ -1271,13 +1309,14 @@ def front_kernel(
                         tmem + I32(L["sfb"]),
                         sdesc(s_xsf + I32(i * XATOM), 16, 128, 0),
                     )
-                    for kb in cutlass.range_constexpr(4):
-                        j = i * 4 + kb
+                    for kb in cutlass.range_constexpr(form.per_tile):
+                        j = i * form.per_tile + kb
+                        sf = form.sf_ids[kb]
                         tc_mma_ts(
                             tmem + I32((j % NACC) * NN),
-                            tmem + I32(L["ta"] + j * 8),
-                            db + I64(2 * kb),
-                            I32(idesc0 | (kb << 4) | (kb << 29)),
+                            tmem + I32(L["ta"] + j * form.a_cols),
+                            db + I64(form.desc_step * kb),
+                            I32(_s32(idesc0 | (sf << 4) | (sf << 29))),
                             I32(1 if j >= NACC else 0),
                             tmem + I32(L["sfa"] + 4 * i),
                             tmem + I32(L["sfb"]),
@@ -1566,9 +1605,23 @@ def _boundary(
     E = I32(EMPTY)
     first = [ldv_v4_pred(p0 + I64(r * (H // 2) * 4), act) for r in range(WORLD)]
     s = [F32(0.0)] * 8
+    landed = None
+    if WORLD > 4:
+        # TP8 (two trays): poll the ranks concurrently, four per round trip (the serial per-rank poll below waits
+        # one L2 round trip per rank once the pushes land: +4..5 us per layer at 8 ranks). The TP4 build keeps
+        # the serial poll (its PTX is unchanged).
+        landed = []
+        for g in range(0, WORLD, 4):
+            gr = range(g, min(g + 4, WORLD))
+            landed += poll_empty_n(
+                [p0 + I64(r * (H // 2) * 4) for r in gr], [first[r] for r in gr], act
+            )
     for r in range(WORLD):
         a = p0 + I64(r * (H // 2) * 4)
-        ww = poll_empty(a, first[r][0], first[r][1], first[r][2], first[r][3], act)
+        if landed is None:
+            ww = poll_empty(a, first[r][0], first[r][1], first[r][2], first[r][3], act)
+        else:
+            ww = landed[r]
         stg_v4(a, E, E, E, E, act)
         for q in range(4):
             if r == 0:

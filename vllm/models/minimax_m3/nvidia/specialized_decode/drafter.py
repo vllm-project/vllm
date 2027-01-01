@@ -478,8 +478,9 @@ class FusedMarkovSampler:
         """Collective, at start-up (`warm_up_drafters`): the draft LM head's
         peer logits, allocated and compiled before memory profiling."""
         peer = self._peer_logits(n_spec)
-        if peer is not None:
-            peer.warm_up()
+        if peer is not None and not peer.warm_up():
+            # Failed on some rank: every rank keeps the gather.
+            self._peer = None
 
     def _peer_logits(self, n_spec: int) -> "PeerPushedLogits | None":
         """The LM head through peer memory, or None for the NCCL gather."""

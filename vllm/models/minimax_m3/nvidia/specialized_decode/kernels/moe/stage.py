@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The `moe` stage: the fused MoE engine (TP4, 1..8 rows, mode Q) on the post's
-hand-off.
+"""The `moe` stage: the fused MoE engine (TP2 / TP4 / TP8, 1..8 rows, mode Q) on the
+post's hand-off.
+
+The per-rank intermediate (routed = shared: 768 at TP4, 384 at TP8, 1536 at TP2) comes
+from the weights (`MoeWeights.inter`); at 384 the FC2 K is one full 256-K tile plus a
+half one (the engine issues only its K-64 MMAs inside I), at 1536 six full tiles.
 
 - one explicit `FusedMoeConfig`;
 - CTA roles are blockIdx; the engine reads the full expert buffers vLLM holds;
@@ -47,11 +51,12 @@ VALID_N_SHARED = (
 )  # shared-expert CTA counts the kernel's shared tiling admits at I = 768
 
 
-def default_n_shared(rows: int, sm_count: int) -> int:
+def default_n_shared(rows: int, sm_count: int, inter: int = H.INTER) -> int:
     """Shared-expert CTAs for `rows` tokens on the live `sm_count`
     (`geometry.moe_n_shared`: a bytes-per-CTA
-    model, or a measured override)."""
-    return geometry.moe_n_shared(rows, sm_count)
+    model, or a measured override). TP8 (`inter` 384): 24; TP2 (1536): the
+    model over 24 and 48."""
+    return geometry.moe_n_shared(rows, sm_count, inter)
 
 
 @dataclass(frozen=True)
@@ -74,6 +79,7 @@ class FusedMoeConfig:
             raise ValueError(f"moe: rows {self.rows} outside 1..8")
         if self.ext_route not in (1, 2):
             raise ValueError("moe: ext_route 1 (post route lines) or 2 (static table)")
+        # (the per-intermediate check: FusedMoeStage)
         if self.n_shared is not None and self.n_shared not in VALID_N_SHARED:
             raise ValueError(f"moe: n_shared {self.n_shared} not in {VALID_N_SHARED}")
 
@@ -136,10 +142,19 @@ class FusedMoeStage:
                 raise ValueError("moe: mode Q needs the FC2 scale-16 weight prep")
         weights.validate()
         self.weights = weights
+        inter = weights.inter
+        if (
+            cfg.n_shared is not None
+            and cfg.n_shared not in geometry.MOE_VALID_N_SHARED_BY_INTER[inter]
+        ):
+            raise ValueError(
+                f"moe: n_shared {cfg.n_shared} not valid at I = {inter} "
+                f"({geometry.MOE_VALID_N_SHARED_BY_INTER[inter]})"
+            )
         nsh = (
             cfg.n_shared
             if cfg.n_shared is not None
-            else default_n_shared(cfg.rows, self.spec.sm_count)
+            else default_n_shared(cfg.rows, self.spec.sm_count, inter)
         )
         self.n_shared = nsh
         self.num_ctas = self.spec.sm_count - nsh
@@ -153,6 +168,8 @@ class FusedMoeStage:
             if transport is None:
                 raise ValueError("moe: push=True needs a PeerTransport")
             self.push_ws = push_workspace(transport, bucket(cfg.rows), "g3")
+        # 768 (TP4), 384 (TP8) or 1536 (TP2) per rank, routed and shared
+        self.inter = weights.inter
         self.state = H.M3MoeState(
             dev,
             cfg.rows,
@@ -161,6 +178,7 @@ class FusedMoeStage:
             n_shared=nsh,
             extra_cfg=engine_config(cfg),
             push_ws=self.push_ws,
+            inter=self.inter,
         )
         self._check_residency(co_resident)
         self.handoff = handoff
