@@ -1431,6 +1431,319 @@ def test_inproc_sleep_drains_before_keeping_connector_cache(reset_connector):
     core.model_executor.sleep.assert_called_once_with(1)
 
 
+@pytest.mark.parametrize("mode", ["abort", "keep"])
+@pytest.mark.parametrize(
+    "with_batch_queue,with_deferred_step",
+    [
+        pytest.param(False, False, id="sync"),
+        pytest.param(True, False, id="async-batch-queue"),
+        pytest.param(True, True, id="async-deferred-step"),
+    ],
+)
+def test_inproc_sleep_level0_drains_for_release_kv_cache_memory(
+    mode: str, with_batch_queue: bool, with_deferred_step: bool
+):
+    """In-process sleep(level=0) drains pending finished requests and in-flight
+    batches so release_kv_cache_memory() succeeds immediately afterwards."""
+    core = object.__new__(EngineCore)
+    core.vllm_config = VllmConfig()
+    core._checkpoint_state = CheckpointState.RUNNING
+    core._kv_cache_reclaimable = False
+    core.model_executor = MagicMock()
+    core.model_executor.is_sleeping = False
+    core.model_executor.vllm_config.cache_config.enable_extensible_kv_cache = False
+    core.check_for_draft_tokens = False
+    core.async_scheduling = with_batch_queue
+    core.deferred_step = (MagicMock(), MagicMock()) if with_deferred_step else None
+
+    pending_finished = True
+    scheduler = MagicMock()
+    scheduler.pause_state = PauseState.UNPAUSED
+
+    def _set_pause_state(ps: PauseState) -> None:
+        scheduler.pause_state = ps
+
+    scheduler.set_pause_state.side_effect = _set_pause_state
+    scheduler.has_requests.side_effect = lambda: pending_finished
+    core.scheduler = scheduler
+    core.batch_queue = (
+        deque([(MagicMock(), MagicMock(), MagicMock())]) if with_batch_queue else None
+    )
+
+    order: list[str] = []
+    core.model_executor.collective_rpc.side_effect = lambda method: order.append(method)
+
+    def _step():
+        nonlocal pending_finished
+        order.append("step")
+        if core.batch_queue:
+            core.batch_queue.pop()
+            if core.deferred_step is not None:
+                so, exec_fut = core.deferred_step
+                core.deferred_step = None
+                core.batch_queue.appendleft((MagicMock(), so, exec_fut))
+        else:
+            pending_finished = False
+        return {}, False
+
+    core.step_fn = _step
+    core._reset_caches = MagicMock()  # type: ignore[method-assign]
+
+    core.sleep(level=0, mode=mode)
+
+    expected_steps = 3 if with_deferred_step else (2 if with_batch_queue else 1)
+    assert order == ["step"] * expected_steps + ["synchronize_device"]
+    assert not scheduler.has_requests()
+    assert not core.batch_queue
+    assert core.deferred_step is None
+
+    core.release_kv_cache_memory()
+    core._reset_caches.assert_called_once_with(reset_connector=True)
+    core.model_executor.discard.assert_called_once_with(("kv_cache",))
+
+
+@pytest.mark.parametrize(
+    ("max_tokens", "emitted_tokens", "expect_finish_before_wake"),
+    [
+        (2, [101, 102], True),
+        (3, [101, 102, 103], False),
+    ],
+)
+def test_inproc_sleep_keep_async_preserves_drained_outputs(
+    max_tokens: int,
+    emitted_tokens: list[int],
+    expect_finish_before_wake: bool,
+):
+    """Draining in-flight batches during in-process sleep(level=0, mode="keep")
+    with AsyncScheduler must preserve drained tokens and finish_reason for
+    InprocClient.get_output() while still letting release_kv_cache_memory() pass."""
+    import queue
+
+    from tests.v1.core.utils import new_kv_cache_group
+    from vllm.config import CacheConfig, ParallelConfig, SchedulerConfig
+    from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+    from vllm.v1.engine import FinishReason
+    from vllm.v1.engine.core_client import InprocClient
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+    from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    cache_config = CacheConfig(block_size=16, enable_prefix_caching=False)
+    cache_config.num_gpu_blocks = 16
+    vllm_config = VllmConfig(
+        scheduler_config=SchedulerConfig(
+            max_num_batched_tokens=64,
+            max_num_seqs=4,
+            max_model_len=64,
+            is_encoder_decoder=False,
+            async_scheduling=True,
+        ),
+        cache_config=cache_config,
+        parallel_config=ParallelConfig(),
+    )
+    vllm_config.model_config = MagicMock(
+        uses_mrope=False,
+        uses_xdrope_dim=0,
+        is_multimodal_model=False,
+        supports_multimodal_inputs=False,
+        multimodal_config=None,
+        is_encoder_decoder=False,
+        skip_tokenizer_init=True,
+        max_model_len=64,
+        is_hybrid=False,
+        is_diffusion=False,
+        runner_type="generate",
+        disable_cascade_attn=False,
+        has_inner_state=False,
+        use_mla=False,
+        is_attention_free=False,
+        enable_sleep_mode=True,
+        encoder_config=None,
+        get_vocab_size=lambda: 1000,
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["layer0"],
+                AttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float32
+                ),
+            )
+        ],
+    )
+    som = MagicMock(spec=StructuredOutputManager)
+    scheduler = AsyncScheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        structured_output_manager=som,
+        block_size=16,
+        hash_block_size=16,
+    )
+    emitted_iter = iter(emitted_tokens)
+
+    class _FakeExecutor:
+        def __init__(self):
+            self.vllm_config = vllm_config
+            self.is_sleeping = False
+            self.discarded: list[tuple[str, ...]] = []
+
+        def execute_model(self, scheduler_output, non_block: bool = False):
+            req_ids = list(scheduler_output.num_scheduled_tokens.keys())
+            sampled = [[next(emitted_iter)] for _ in req_ids] if req_ids else []
+            self._last_mro = ModelRunnerOutput(
+                req_ids=req_ids,
+                sampled_token_ids=sampled,
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            )
+            fut: Future = Future()
+            fut.set_result(None if req_ids else EMPTY_MODEL_RUNNER_OUTPUT)
+            return fut
+
+        def sample_tokens(self, grammar_output, non_block: bool = False):
+            fut: Future = Future()
+            fut.set_result(self._last_mro)
+            return fut
+
+        def collective_rpc(self, method, args=()):
+            return None
+
+        def discard(self, tags):
+            self.discarded.append(tags)
+
+        def wake_up(self, tags=None):
+            self.is_sleeping = False
+
+        def reset_mm_cache(self):
+            return None
+
+        def reset_encoder_cache(self):
+            return None
+
+    core = object.__new__(EngineCore)
+    core.vllm_config = vllm_config
+    core._checkpoint_state = CheckpointState.RUNNING
+    core._kv_cache_reclaimable = False
+    core.model_executor = _FakeExecutor()
+    core.scheduler = scheduler
+    core.structured_output_manager = som
+    core.batch_queue_size = 2
+    core.batch_queue = deque(maxlen=2)
+    core.deferred_step = None
+    core._pending_outputs = deque()
+    core._pp_admission = False
+    core.step_fn = core.step_with_batch_queue
+    core.async_scheduling = True
+    core.prefill_schedule_interval = 0
+    core.num_executed_steps = 0
+    core.check_for_draft_tokens = False
+    core.kv_cache_config = kv_cache_config
+    core.mm_receiver_cache = None
+    core.is_mm_encoder_only = False
+    core.is_pooling_model = False
+    core.request_block_hasher = None
+    core.prefix_hash_config = None
+    core.log_stats = False
+    core.collect_stats = False
+    core.aborts_queue = queue.Queue()
+    core.engine_index = 0
+    core._weight_version = None
+    core.step_counter = 0
+
+    client = object.__new__(InprocClient)
+    client.engine_core = core
+    client.last_step_model_executed = False
+    client.add_request(
+        EngineCoreRequest(
+            request_id="req-1",
+            prompt_token_ids=[1, 2, 3, 4],
+            mm_features=None,
+            sampling_params=SamplingParams(max_tokens=max_tokens),
+            pooling_params=None,
+            arrival_time=0.0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+        )
+    )
+
+    delivered_tokens: list[int] = []
+    finish_reason: FinishReason | None = None
+
+    def _collect(out):
+        nonlocal finish_reason
+        for o in out.outputs:
+            delivered_tokens.extend(o.new_token_ids)
+            if o.finish_reason is not None:
+                finish_reason = o.finish_reason
+
+    # Two async steps deliver token 101 and leave token 102 in flight.
+    for _ in range(2):
+        _collect(client.get_output())
+    assert delivered_tokens == [101]
+    assert len(core.batch_queue) == 1
+
+    client.sleep(level=0, mode="keep")
+    client.release_kv_cache_memory()
+    assert core.model_executor.discarded == [("kv_cache",)]
+
+    # Buffered outputs drained during pause must still be delivered.
+    for _ in range(5):
+        out = client.get_output()
+        if not out.outputs:
+            break
+        _collect(out)
+
+    assert delivered_tokens == [101, 102]
+    if expect_finish_before_wake:
+        assert finish_reason == FinishReason.LENGTH
+    else:
+        assert finish_reason is None
+        client.wake_up()
+        for _ in range(5):
+            _collect(client.get_output())
+            if finish_reason is not None:
+                break
+        assert delivered_tokens == emitted_tokens
+        assert finish_reason == FinishReason.LENGTH
+
+
+def test_inproc_sleep_level1_still_drains_inflight_batches_on_reset_connector():
+    """Even when reset_connector=True skips connector-store draining, in-process
+    sleep(level=1) must still drain in-flight batches before sleeping."""
+    core = object.__new__(EngineCore)
+    core.vllm_config = VllmConfig()
+    core._checkpoint_state = CheckpointState.RUNNING
+    core._kv_cache_reclaimable = False
+    core.model_executor = MagicMock()
+    core.model_executor.vllm_config.cache_config.enable_extensible_kv_cache = False
+    core.scheduler = MagicMock()
+    core.scheduler.has_requests.return_value = False
+    core.batch_queue = deque([(MagicMock(), MagicMock(), MagicMock())])
+    core.deferred_step = None
+    core.check_for_draft_tokens = False
+    order: list[str] = []
+
+    def _step():
+        order.append("step")
+        core.batch_queue.pop()
+        return {}, True
+
+    core.step_fn = _step
+    core._reset_caches = lambda reset_connector, reset_mm_cache=True: order.append(
+        "reset_caches"
+    )
+
+    core.sleep(level=1, reset_connector=True)
+
+    assert order == ["step", "reset_caches"]
+    assert not core.batch_queue
+    core.model_executor.sleep.assert_called_once_with(1)
+
+
 @pytest.mark.parametrize("deferred", [False, True])
 def test_pause_synchronizes_device_before_cache_reset(deferred: bool):
     """A resolved pause promises an idle device: the barrier must run before
