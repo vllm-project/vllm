@@ -78,6 +78,119 @@ class FusedMoeWeightScaleSupported(Enum):
 
 
 @PluggableLayer.register("routed_experts")
+class _BF16ExpertSlabReloader:
+    """Bounded double-buffered BF16 pinned-host slab reloader for MoE weight updates.
+
+    Reuses two flat pinned-host pools across arbitrary `(rows, cols)` expert shapes
+    (zero repeated `cudaHostAlloc`), overlapping CPU staging with async H2D DMA.
+    """
+
+    def __init__(self, slab_size: int = 256) -> None:
+        self.slab_size = slab_size
+        self._bufs: list[torch.Tensor | None] = [None, None]
+        self._events: list[torch.cuda.Event | None] = [None, None]
+        self._cur = 0
+        self._key: tuple[int, str, int, int] | None = None
+        self._param: torch.nn.Parameter | None = None
+        self._dst_offset = 0
+        self._dst_size = 0
+        self._shard_dim = 0
+        self._shape: tuple[int, int] = (0, 0)
+        self._expert_ids: list[int] = []
+
+    def _ensure_buf(self, shape: tuple[int, int]) -> torch.Tensor:
+        need = self.slab_size * shape[0] * shape[1]
+        buf = self._bufs[self._cur]
+        if buf is None or buf.numel() < need:
+            buf = torch.empty(
+                need, dtype=torch.bfloat16, pin_memory=torch.cuda.is_available()
+            )
+            self._bufs[self._cur] = buf
+        elif (ev := self._events[self._cur]) is not None:
+            ev.synchronize()
+            self._events[self._cur] = None
+        return buf[:need].view(self.slab_size, shape[0], shape[1])
+
+    def stage(
+        self,
+        param: torch.nn.Parameter,
+        shard_id: str,
+        shard_dim: int,
+        expert_id: int,
+        loaded_weight: torch.Tensor,
+        tp_rank: int,
+        is_act_and_mul: bool,
+    ) -> bool:
+        if shard_id not in ("w1", "w2", "w3") or loaded_weight.ndim != 2:
+            return False
+        dst_offset = 0
+        dst_size = param.data.shape[1 + shard_dim]
+        if shard_id in ("w1", "w3") and is_act_and_mul:
+            half = dst_size // 2
+            dst_offset = 0 if shard_id == "w1" else half
+            dst_size = half
+        start = tp_rank * dst_size
+        if start + dst_size > loaded_weight.shape[shard_dim]:
+            return False
+        sliced = loaded_weight.narrow(shard_dim, start, dst_size)
+        if sliced.dtype != torch.bfloat16:
+            sliced = sliced.to(torch.bfloat16)
+        key = (id(param), shard_id, dst_offset, dst_size)
+        if self._key is not None and self._key != key:
+            self.flush()
+        self._key = key
+        self._param = param
+        self._dst_offset = dst_offset
+        self._dst_size = dst_size
+        self._shard_dim = shard_dim
+        self._shape = (sliced.shape[0], sliced.shape[1])
+        buf = self._ensure_buf(self._shape)
+        slot = len(self._expert_ids)
+        buf[slot].copy_(sliced)
+        self._expert_ids.append(expert_id)
+        if len(self._expert_ids) >= self.slab_size:
+            self.flush()
+        return True
+
+    def flush(self) -> None:
+        if not self._expert_ids or self._param is None:
+            self._key = None
+            self._param = None
+            self._expert_ids.clear()
+            return
+        n = len(self._expert_ids)
+        buf = self._bufs[self._cur]
+        assert buf is not None
+        r, c = self._shape
+        view = buf[: n * r * c].view(n, r, c)
+        device = self._param.device
+        dst = self._param.data.narrow(
+            1 + self._shard_dim, self._dst_offset, self._dst_size
+        )
+        e0 = self._expert_ids[0]
+        if self._expert_ids == list(range(e0, e0 + n)):
+            dst[e0 : e0 + n].copy_(view, non_blocking=True)
+        else:
+            gpu_slab = view.to(device, non_blocking=True)
+            idx = torch.tensor(self._expert_ids, dtype=torch.long, device=device)
+            dst.index_copy_(0, idx, gpu_slab)
+        ev = torch.cuda.Event()
+        ev.record()
+        self._events[self._cur] = ev
+        self._expert_ids.clear()
+        self._key = None
+        self._param = None
+        self._cur ^= 1
+
+
+_BF16_SLAB_RELOADER = _BF16ExpertSlabReloader()
+
+
+def flush_bf16_expert_slab_reloader() -> None:
+    """Flush any pending batched BF16 MoE expert reload slabs to GPU."""
+    _BF16_SLAB_RELOADER.flush()
+
+
 class RoutedExperts(PluggableLayer):
     """Container for routed expert weights and execution logic.
 
@@ -1020,6 +1133,29 @@ class RoutedExperts(PluggableLayer):
 
         # Case model weights
         if "weight" in weight_name:
+            from vllm.model_executor.model_loader.reload.lifecycle import (
+                weight_update_active,
+            )
+
+            if (
+                weight_update_active()
+                and self.quant_config is None
+                and param.dtype == torch.bfloat16
+                and param.is_cuda
+                and loaded_weight.device.type == "cpu"
+                and not self.moe_config.tp_shard_with_padding
+                and not is_transposed
+                and _BF16_SLAB_RELOADER.stage(
+                    param=param,
+                    shard_id=shard_id,
+                    shard_dim=shard_dim,
+                    expert_id=expert_id,
+                    loaded_weight=loaded_weight,
+                    tp_rank=self.moe_config.tp_rank,
+                    is_act_and_mul=self.moe_config.is_act_and_mul,
+                )
+            ):
+                return True if return_success else None
             self._load_model_weight_or_group_weight_scale(
                 shard_id=shard_id,
                 shard_dim=shard_dim,
