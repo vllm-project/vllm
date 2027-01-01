@@ -588,7 +588,9 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor state_indices, Tensor cu_seqlens, Tensor num_accepted_tokens, "
       "Tensor! state, Tensor output_gate, Tensor norm_weight, Tensor! out, "
       "float scale, float norm_eps=1e-5, "
-      "str output_gate_activation='silu', bool enable_pdl=False) -> ()");
+      "str output_gate_activation='silu', bool enable_pdl=False, "
+      "Tensor!? delta_rows=None, int block_size=0) -> ()");
+  ops.def("commit_gdn_delta(Tensor! state, Tensor rows, Tensor lengths) -> ()");
 #endif
 
 #ifdef VLLM_ENABLE_FUSED_KDA_CHUNK
@@ -974,6 +976,7 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
 #ifdef VLLM_ENABLE_FUSED_GDN_DECODE
   ops.impl("fused_gdn_decode_post_conv_mtp",
            TORCH_BOX(&fused_gdn_decode_post_conv_mtp));
+  ops.impl("commit_gdn_delta", TORCH_BOX(&commit_gdn_delta));
 #endif
 
 #ifdef VLLM_ENABLE_FUSED_KDA_CHUNK

@@ -581,3 +581,115 @@ def test_fused_post_conv_gating_matches_prep_bitwise(beta_scale: float) -> None:
 
     torch.testing.assert_close(g, g_ref, rtol=0, atol=0)
     torch.testing.assert_close(beta, beta_ref, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA GDN state stores")
+@pytest.mark.parametrize("k", range(2, 16))
+@torch.inference_mode()
+def test_gdn_delta_commit(k: int) -> None:
+    """Compare all accept lengths, then reuse the selected slot on graph replay."""
+    from vllm.v1.worker.gpu.model_states.gdn_delta import GDNDeltaState
+
+    torch.manual_seed(42)
+    n, width, block = 16, k + 1, 1152
+    tokens = n * width
+    with torch.device("cuda"), torch.cuda.stream(torch.cuda.Stream()):
+        slots = (torch.randperm(tokens, dtype=torch.int32) + 1).view(n, width)
+        starts = torch.arange(n + 1, dtype=torch.int32) * width
+        prev = torch.ones(n, dtype=torch.int32)
+        lengths = torch.arange(n, dtype=torch.int32) % width + 1
+        ends = torch.full_like(prev, 100)
+        shape = (tokens + 1, 32, 128, 128)
+        strides = (block * 512, 16384, 128, 1)
+        ref = torch.empty_strided(shape, strides).normal_()
+        state = torch.empty_strided(shape, strides).copy_(ref)
+        rows = torch.zeros(1, n, width + 1, dtype=torch.int32)
+        delta = GDNDeltaState([state], rows)
+        bf = torch.bfloat16
+        gate = torch.randn(tokens, 32, 128, dtype=bf)
+        out, expected = torch.empty_like(gate), torch.empty_like(gate)
+        args = dict(
+            mixed_qkv=torch.randn(tokens, 8192, dtype=bf),
+            a=torch.randn(tokens, 32, dtype=bf),
+            b=torch.randn(tokens, 32, dtype=bf),
+            A_log=torch.randn(32),
+            dt_bias=torch.randn(32, dtype=bf),
+            state_indices=slots,
+            cu_seqlens=starts,
+            num_accepted_tokens=prev,
+            output_gate=gate,
+            norm_weight=torch.randn(128, dtype=bf),
+        )
+        decode = ops.fused_gdn_decode_post_conv_mtp
+        if k in (2, 8, 15):
+            args["enable_pdl"] = True
+        delta.begin(ends)
+        if k == 8:
+            for bad_rows, bad_size in ((rows[0, :, :-1], block), (rows[0], 0)):
+                with pytest.raises(RuntimeError, match="invalid GDN delta rows"):
+                    decode(
+                        **args,
+                        state=state,
+                        out=out,
+                        delta_rows=bad_rows,
+                        block_size=bad_size,
+                    )
+        # Warm the exact launch before capture.
+        decode(**args, state=state, out=out, delta_rows=rows[0], block_size=block)
+        state.copy_(ref)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+            decode(**args, state=state, out=out, delta_rows=rows[0], block_size=block)
+        for step in range(3):
+            if step == 1:
+                lengths.fill_(2)
+            if step == 2:
+                # Reuse active rows for a crossing, a short row and padding.
+                ends[-3] = block
+                starts[-2:] = tokens - width - 1
+                lengths[-2:] = 1
+            delta.begin(ends)
+            decode(**args, state=ref, out=expected)
+            graph.replay()
+            active = n - 3 if step == 2 else n
+            valid = tokens - width - 1 if step == 2 else tokens
+            assert torch.equal(
+                out[:valid].view(torch.int16), expected[:valid].view(torch.int16)
+            )
+            assert torch.equal(rows[0, :active, 1:], slots[:active])
+            assert not torch.count_nonzero(rows[0, active:, 1:])
+            if step == 1:
+                delta.commit(2, n)
+            else:
+                delta.commit(lengths.long() if step == 0 else lengths, n)
+            selected = slots[torch.arange(active), lengths[:active] - 1]
+            idx = torch.cat([slots[:active, 0], slots[:active, -1], selected])
+            if step == 2:
+                idx = torch.cat([idx, slots[-3], slots[-2, :-1]])
+            assert torch.equal(state[idx].view(torch.int32), ref[idx].view(torch.int32))
+            assert torch.equal(state[0], ref[0])
+            # Step two reads the slot that previously held the records.
+            slots.copy_(slots.roll(1, 0))
+            prev.copy_(lengths.roll(1))
+            lengths.copy_(lengths.roll(2))
+            args["mixed_qkv"].normal_()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA GDN state stores")
+def test_gdn_delta_invalid_commit() -> None:
+    with torch.device("cuda"):
+        state = torch.randn(4, 32, 128, 128)
+        initial = state.clone()
+        rows = torch.tensor([[42, 1, 2, 3]], dtype=torch.int32)
+        lens = torch.tensor([2], dtype=torch.int32)
+        commit = torch.ops._C.commit_gdn_delta
+        for length in (-1, 0, 1, 3, 4):
+            commit(state, rows, lens.fill_(length))
+        for bad in (-1, 0, 4):
+            rows[0, 2] = bad
+            commit(state, rows, lens.fill_(2))
+        assert torch.equal(state, initial)
+        with pytest.raises(RuntimeError, match="invalid GDN delta rows"):
+            commit(state, rows[:, :3], lens)
+        with pytest.raises(RuntimeError, match="invalid GDN delta rows"):
+            commit(state, rows, lens.float())
