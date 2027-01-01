@@ -803,9 +803,10 @@ vllm bench serve \
 
 #### Running With Ramp-Up Request Rate
 
-The benchmark tool also supports ramping up the request rate over the
-duration of the benchmark run. This can be useful for stress testing the
-server or finding the maximum throughput that it can handle, given some latency budget.
+The Python benchmark interpolates the request rate by request index.
+For five requests, the third uses the midpoint of a linear ramp.
+The time at which it arrives depends on the sampled intervals.
+A single request uses the starting rate.
 
 Two ramp-up strategies are supported:
 

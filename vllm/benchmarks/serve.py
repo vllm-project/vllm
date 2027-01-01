@@ -522,7 +522,7 @@ async def get_request(
             The rate at which requests are generated (requests/s).
         burstiness (optional):
             The burstiness factor of the request generation.
-            Only takes effect when request_rate is not inf.
+            Applies to finite rates, including rates computed by ramp-up.
             Default value is 1, which follows a Poisson process.
             Otherwise, the request intervals follow a gamma distribution.
             A lower burstiness value (0 < burstiness < 1) results
@@ -1096,7 +1096,7 @@ async def benchmark(
             print(f"Traffic ramp-up strategy: {ramp_up_strategy}.")
             print(
                 f"Will increase RPS from {ramp_up_start_rps} to "
-                f"{ramp_up_end_rps} RPS over the duration of the benchmark."
+                f"{ramp_up_end_rps} RPS by request index."
             )
         else:
             print(f"Traffic request rate: {request_rate}")
@@ -1909,7 +1909,7 @@ def add_cli_args(parser: FlexibleArgumentParser):
         type=float,
         default=1.0,
         help="Burstiness factor of the request generation. "
-        "Only take effect when request_rate is not inf. "
+        "Applies to finite rates, including rates computed by ramp-up. "
         "Default value is 1, which follows Poisson process. "
         "Otherwise, the request intervals follow a gamma distribution. "
         "A lower burstiness value (0 < burstiness < 1) results in more "
@@ -1972,14 +1972,14 @@ def add_cli_args(parser: FlexibleArgumentParser):
         "--result-dir",
         type=str,
         default=None,
-        help="Specify directory to save benchmark json results."
+        help="Specify directory to save benchmark json results. "
         "If not specified, results are saved in the current directory.",
     )
     parser.add_argument(
         "--result-filename",
         type=str,
         default=None,
-        help="Specify the filename to save benchmark json results."
+        help="Specify the filename to save benchmark json results. "
         "If not specified, results will be saved in "
         "{label}-{args.request_rate}qps-{base_model_id}-{current_dt}.json"  # noqa
         " format.",
@@ -1987,7 +1987,7 @@ def add_cli_args(parser: FlexibleArgumentParser):
     parser.add_argument(
         "--ignore-eos",
         action="store_true",
-        help="Set ignore_eos flag when sending the benchmark request."
+        help="Set ignore_eos flag when sending the benchmark request. "
         "Warning: ignore_eos is not supported in deepspeed_mii and tgi.",
     )
     parser.add_argument(
@@ -2122,10 +2122,9 @@ def add_cli_args(parser: FlexibleArgumentParser):
         type=str,
         default=None,
         choices=["linear", "exponential"],
-        help="The ramp-up strategy. This would be used to "
-        "ramp up the request rate from initial RPS to final "
-        "RPS rate (specified by --ramp-up-start-rps and "
-        "--ramp-up-end-rps.) over the duration of the benchmark.",
+        help="Interpolate the request rate by request index from "
+        "--ramp-up-start-rps to --ramp-up-end-rps. A single request "
+        "uses the starting rate.",
     )
     parser.add_argument(
         "--ramp-up-start-rps",
@@ -2147,9 +2146,9 @@ def add_cli_args(parser: FlexibleArgumentParser):
         default=0,
         help="Maximum time to wait for the endpoint to become ready "
         "in seconds. Ready check will be skipped by default. The check sends "
-        "the first request with a unique cache_salt (unsalted if the server "
-        "rejects it with HTTP 400 or 422), so it does not prime the prefix "
-        "cache for the run.",
+        "the first request with a unique cache_salt. If the server rejects "
+        "it with HTTP 400 or 422, the retry omits the salt and may prime "
+        "the prefix cache for the first measured request.",
     )
 
     parser.add_argument(
@@ -2167,7 +2166,7 @@ def add_cli_args(parser: FlexibleArgumentParser):
     parser.add_argument(
         "--extra-body",
         help="A JSON string representing extra body parameters to include "
-        "in each request."
+        "in each request. "
         'Example: \'{"chat_template_kwargs":{"enable_thinking":false}}\'',
         type=json.loads,
         default=None,
