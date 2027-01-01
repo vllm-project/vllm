@@ -23,7 +23,12 @@ import copy
 import json
 from typing import Any
 
-from .content_parsers import STREAMABLE_PARSERS, process_field
+from .content_parsers import (
+    STREAMABLE_PARSERS,
+    _parse_finite_float,
+    _reject_non_rfc_constant,
+    process_field,
+)
 from .response_templates import (
     ResponseTemplate,
     ResponseTemplateField,
@@ -69,7 +74,11 @@ def _coerce(raw: str, types: tuple[str, ...]) -> Any:
             if type_name == "null" and raw.strip() in ("null", "None"):
                 return None
             if type_name in ("object", "array"):
-                decoded = json.loads(raw)
+                decoded = json.loads(
+                    raw,
+                    parse_constant=_reject_non_rfc_constant,
+                    parse_float=_parse_finite_float,
+                )
                 if isinstance(decoded, dict if type_name == "object" else list):
                     return decoded
         except ValueError:
