@@ -58,6 +58,7 @@ async def build_and_serve_renderer(
         ssl_ciphers=args.ssl_ciphers,
         h11_max_incomplete_event_size=args.h11_max_incomplete_event_size,
         h11_max_header_count=args.h11_max_header_count,
+        http2=getattr(args, "http2", False),
         **uvicorn_kwargs,
     )
 

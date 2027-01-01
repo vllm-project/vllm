@@ -125,6 +125,13 @@ def stub(monkeypatch):
         ),
         (
             "auto",
+            ["--http2"],
+            TEXT,
+            "unreached",
+            FrontendDecision("python", "auto", "http2"),
+        ),
+        (
+            "auto",
             [],
             POOLING,
             "unreached",
@@ -196,6 +203,7 @@ def test_resolve_frontend(stub, env, argv, facts, dry_run, expected):
         ("1", [], POOLING),
         ("1", [], TRANSCRIPTION),
         ("1", ["--grpc"], TEXT),
+        ("1", ["--http2"], TEXT),
         ("auto", ["--grpc-port", "50051"], POOLING),
         ("auto", ["--grpc"], RUST_ONLY),
         ("auto", [], dataclasses.replace(RUST_ONLY, supports_transcription=True)),
