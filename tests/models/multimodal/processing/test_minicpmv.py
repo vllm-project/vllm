@@ -15,6 +15,7 @@ from vllm.distributed.ec_transfer.ec_connector.utils import (
     PlaceholderMetadataResolver,
     collect_ec_item_metadata,
 )
+from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models.minicpmv import MiniCPMVProcessingInfo
 from vllm.model_executor.models.minicpmv4_6 import MiniCPMV4_6ProcessingInfo
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -147,13 +148,17 @@ def test_request_slice_limit_matches_image_features(model_id, max_slice_nums):
     assert results[0]["prompt_token_ids"] == results[1]["prompt_token_ids"]
 
 
-def test_minicpmo_accepts_metadata_only_images():
-    """`image_sizes` alone rebuilds the raw-image prompt when embeddings are absent."""
-    ctx = build_model_context("openbmb/MiniCPM-o-2_6", limit_mm_per_prompt={"image": 2})
+def _metadata_only_processor(model_id: str, limit_mm_per_prompt: dict[str, int]):
+    ctx = build_model_context(model_id, limit_mm_per_prompt=limit_mm_per_prompt)
     mm_config = ctx.model_config.multimodal_config
     mm_config.enable_mm_embeds = True
     mm_config.allow_missing_mm_embeddings = True
-    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    return MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+
+
+def test_minicpmo_accepts_metadata_only_images():
+    """`image_sizes` alone rebuilds the raw-image prompt when embeddings are absent."""
+    processor = _metadata_only_processor("openbmb/MiniCPM-o-2_6", {"image": 2})
     parse = processor.info.parse_mm_data
     prompt = processor.dummy_inputs.get_dummy_text({"image": 2})
     sizes = [(640, 480), (300, 1200)]
@@ -186,11 +191,8 @@ def test_epd_proxy_video_metadata_rebuilds_raw_prompt(model_id: str):
     """The per-frame sizes E reports survive the proxy and the chat parser."""
     from examples.disaggregated.disaggregated_encoder import disagg_epd_proxy
 
-    ctx = build_model_context(model_id, limit_mm_per_prompt={"video": 2})
-    mm_config = ctx.model_config.multimodal_config
-    mm_config.enable_mm_embeds = True
-    mm_config.allow_missing_mm_embeddings = True
-    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    processor = _metadata_only_processor(model_id, {"video": 2})
+    model_config = processor.info.ctx.model_config
     parse = processor.info.parse_mm_data
     prompt = processor.dummy_inputs.get_dummy_text({"video": 2})
     videos = [_video_item(4, 640, 480), _video_item(1, 320, 640)]
@@ -204,7 +206,7 @@ def test_epd_proxy_video_metadata_rebuilds_raw_prompt(model_id: str):
         )
     ]
     published = collect_ec_item_metadata(
-        features, PlaceholderMetadataResolver(ctx.model_config)
+        features, PlaceholderMetadataResolver(model_config)
     )
     content = [{"type": "video_url", "video_url": {"url": str(i)}} for i in range(2)]
     request = disagg_epd_proxy.rewrite_for_decode(
@@ -213,12 +215,46 @@ def test_epd_proxy_video_metadata_rebuilds_raw_prompt(model_id: str):
     )
     messages = json.loads(json.dumps(request["messages"]))
     _, metadata, _ = parse_chat_messages(
-        messages, ctx.model_config, "string", mm_processor=processor
+        messages, model_config, "string", mm_processor=processor
     )
     remote = processor(prompt, mm_items=parse(metadata))
 
     assert remote["prompt_token_ids"] == raw["prompt_token_ids"]
     assert remote["mm_placeholders"] == raw["mm_placeholders"]
+
+
+def test_minicpmv_accepts_metadata_only_videos():
+    """`video_image_sizes` alone rebuilds the raw-video prompt before 4.6 too."""
+    processor = _metadata_only_processor("openbmb/MiniCPM-V-4", {"video": 2})
+    parse = processor.info.parse_mm_data
+    prompt = processor.dummy_inputs.get_dummy_text({"video": 2})
+    videos = [_video_item(4, 640, 480), _video_item(1, 320, 640)]
+    raw = processor(prompt, mm_items=parse({"video": videos}))
+
+    sizes = [torch.tensor([[640, 480]] * 4), torch.tensor([[320, 640]])]
+    remote = processor(prompt, mm_items=parse({"video": {"video_image_sizes": sizes}}))
+
+    assert remote["prompt_token_ids"] == raw["prompt_token_ids"]
+    assert remote["mm_placeholders"] == raw["mm_placeholders"]
+
+
+@pytest.mark.parametrize("model_id", ["openbmb/MiniCPM-V-4", "openbmb/MiniCPM-V-4_6"])
+@pytest.mark.parametrize("sizes", [[], [640, 480], [[]], [[640]], [[640, 480, 3]]])
+def test_malformed_video_sizes_are_a_client_error(model_id: str, sizes: list):
+    """Sizes that are not one (width, height) per frame never reach the prompt."""
+    processor = _metadata_only_processor(model_id, {"video": 1})
+    part = {"type": "video_embeds", "video_embeds": {"video_image_sizes": sizes}}
+    _, metadata, _ = parse_chat_messages(
+        [{"role": "user", "content": [{**part, "uuid": "0"}]}],
+        processor.info.ctx.model_config,
+        "string",
+        mm_processor=processor,
+    )
+    with pytest.raises(VLLMValidationError, match="video_image_sizes must have shape"):
+        processor(
+            processor.info.video_pattern,
+            mm_items=processor.info.parse_mm_data(metadata),
+        )
 
 
 def _process_video(processor, video: tuple):
