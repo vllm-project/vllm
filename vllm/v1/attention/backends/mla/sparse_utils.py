@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from vllm.config import ParallelGroup, VllmConfig
+from vllm.config import VllmConfig
 from vllm.distributed import get_dcp_group
 from vllm.model_executor.warmup.jit_warmup import (
     kernel_launcher,
@@ -149,7 +149,10 @@ class ConvertReqIndexToGlobalIndexKernel(
         block_table_stride: int
 
     @staticmethod
-    @triton.jit(do_not_specialize=["max_num_blocks_per_req", "workspace_rank_stride"])
+    @triton.jit(
+        do_not_specialize=["max_num_blocks_per_req", "workspace_rank_stride"],
+        do_not_specialize_on_alignment=["req_id_ptr", "prefill_request_id_ptr"],
+    )
     def sparse_mla_index_remap_kernel(
         req_id_ptr,  # int32 [num_tokens]
         block_table_ptr,  # int32 [num_requests, max_num_blocks_per_req]
@@ -429,8 +432,7 @@ class ConvertReqIndexToGlobalIndexKernel(
             NUM_TOPK_TOKENS=num_topk_tokens,
             max_num_blocks_per_req=max_num_blocks_per_req,
         )
-        pcp_sizes = vllm_config.parallel_config.prefill_context_parallel_group_sizes
-        if dcp_size > 1 and pcp_sizes.get(ParallelGroup.ATTENTION, 1) > 1:
+        if dcp_size > 1 and vllm_config.parallel_config.use_attention_pcp:
             from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS, TABLE_PAGES_ALIGN
 
             # DCP ShardQ steps remap onto the gathered context's pages, without

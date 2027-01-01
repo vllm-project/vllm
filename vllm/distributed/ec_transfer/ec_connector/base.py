@@ -36,6 +36,9 @@ from vllm.v1.outputs import ECConnectorOutput
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.distributed.ec_transfer.ec_connector.async_loading import (
+        ECAsyncLoadScheduler,
+    )
     from vllm.distributed.ec_transfer.ec_connector.metrics import (
         ECConnectorPromMetrics,
         ECConnectorStats,
@@ -44,6 +47,11 @@ if TYPE_CHECKING:
     )
     from vllm.distributed.ec_transfer.ec_events import ECCacheEvent
     from vllm.v1.request import Request
+
+
+EncoderCacheReservation = Callable[
+    ["Request", list[int]], dict[str, Callable[[bool], None]] | None
+]
 
 
 class ECConnectorRole(enum.Enum):
@@ -91,6 +99,7 @@ class ECConnectorWorkerMetadata(ABC):
 class ECConnectorBase(ABC):
     def __init__(self, vllm_config: "VllmConfig", role: ECConnectorRole):
         self._connector_metadata: ECConnectorMetadata | None = None
+        self._encoder_cache_reservation: EncoderCacheReservation | None = None
         self._vllm_config = vllm_config
         self._role = role
         if vllm_config.ec_transfer_config is not None:
@@ -124,11 +133,12 @@ class ECConnectorBase(ABC):
         Called from `Scheduler.reset_encoder_cache` after the
         EncoderCacheManager is cleared, and from the worker
         `reset_encoder_cache` path after the local encoder cache is
-        cleared. The default is a no-op; connectors that mirror local
-        cache residency must drop that state so a later request cannot
-        skip a necessary Load or Encode.
+        cleared. Async loads must be drained first. The default clears the
+        optional async load scheduler; connectors that mirror local residency
+        must also drop that state so a later request cannot skip a needed load.
         """
-        return
+        if (loads := self.get_async_load_scheduler()) is not None:
+            loads.reset()
 
     # ==============================
     # Worker-side methods
@@ -281,11 +291,38 @@ class ECConnectorBase(ABC):
         """Notify the connector after a new request is queued."""
         return
 
+    def on_streaming_inputs_added(self, request: "Request", start_index: int) -> None:
+        """Notify the connector when a session appends features from start_index."""
+        return
+
     def bind_encoder_cache_query(
         self, query: Callable[["Request", int], int | None]
     ) -> None:
         """Provide a read-only query for each input's cached embedding count."""
-        return
+        if (loads := self.get_async_load_scheduler()) is not None:
+            loads.bind_encoder_cache_query(query)
+
+    def bind_encoder_cache_reservation(self, reserve: EncoderCacheReservation) -> None:
+        """Provide the Manager's encoder-cache reservation callback."""
+        self._encoder_cache_reservation = reserve
+
+    def reserve_encoder_cache(
+        self, request: "Request", input_ids: list[int]
+    ) -> dict[str, Callable[[bool], None]] | None:
+        """Reserve load capacity; settle callbacks with readiness or safe failure.
+
+        Return None if reservations are unavailable or capacity is insufficient.
+        """
+        reserve = self._encoder_cache_reservation
+        return reserve(request, input_ids) if reserve is not None else None
+
+    def get_async_load_scheduler(self) -> "ECAsyncLoadScheduler | None":
+        """Opt into shared async loading; report completion through this object.
+
+        Call its `request_finished` on cancellation/finish and `reset` only after
+        transfers drain. Existing connectors may retain their own loading path.
+        """
+        return None
 
     def set_waiting_lora_blocked(self, is_blocked: Callable[["Request"], bool]) -> None:
         """Supply this step's LoRA eligibility query until metadata is built."""
@@ -359,6 +396,21 @@ class ECConnectorBase(ABC):
 
         """
         return True
+
+    def prepare_encoder_inputs(
+        self,
+        request: "Request",
+        input_ids: list[int],
+        blocked_input_id: int | None = None,
+    ) -> bool:
+        """Prepare core-selected inputs; False defers execution until ready.
+
+        A blocked input may join an existing load but must not start a new one.
+        """
+        loads = self.get_async_load_scheduler()
+        return loads is None or loads.prepare(
+            request, input_ids, blocked_input_id, reserve=self.reserve_encoder_cache
+        )
 
     def requires_encoder_cache_readmission(
         self, request: "Request", input_id: int
@@ -450,6 +502,8 @@ class ECConnectorBase(ABC):
             get_finished().
 
         """
+        if (loads := self.get_async_load_scheduler()) is not None:
+            loads.request_finished(request.request_id)
         return False, None
 
     def has_pending_push_work(self) -> bool:
@@ -459,10 +513,10 @@ class ECConnectorBase(ABC):
         is reading it).
         This mirrors exactly the KV Connector's has_pending_push_work().
 
-        Connectors that don't implement push-based EC transfer should
-        leave this as False.
+        The default keeps stepping while optional async loads are pending.
         """
-        return False
+        loads = self.get_async_load_scheduler()
+        return loads is not None and loads.has_pending()
 
     def request_shutdown(self) -> None:
         """Called once when engine shutdown starts; stop idle keep-alive."""

@@ -2,10 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for translating vLLM cache metadata to native offloading config."""
 
+import ctypes
+import threading
 from dataclasses import replace
+from functools import partial
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -32,15 +36,22 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler.state import (
     SchedulerOffloadConfig,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+    OffloadingConnectorWorker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
-from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
+from vllm.v1.attention.backend import MultipleOf
+from vllm.v1.core.kv_cache_planning import (
+    get_kv_cache_config_from_groups,
+    kv_cache_groups_tp_replicas,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     HiSparseDeviceManager,
@@ -55,17 +66,30 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheGroupRole,
     KVCacheLayerConfig,
+    KVCacheLayout,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
 )
-from vllm.v1.kv_offload.base import OffloadingSpec, StoreTrigger
+from vllm.v1.kv_offload.base import (
+    GPULoadStoreSpec,
+    OffloadingSpec,
+    ReqContext,
+    StoreTrigger,
+    make_offload_key,
+)
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime, RuntimeCapabilities
+from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
 from vllm.v1.kv_offload.fs.worker import FSOffloadingWorker
+from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
+from vllm.v1.worker.utils import allocate_kv_cache
 
 
 def _make_vllm_config(
@@ -447,28 +471,84 @@ def _make_dsv3_2_kv_cache_config(num_blocks: int = 4) -> KVCacheConfig:
     )
 
 
-@pytest.mark.parametrize("stage_layers", [(3, 5), (5, 3)])
-def test_pipeline_stages_size_cpu_chunks_alike(stage_layers: tuple[int, int]):
+def test_pipeline_stages_agree_on_cpu_chunks_and_file_names():
     """The scheduler and the workers of every stage reserve CPU space per block
     for the stage with the largest blocks, so they agree on the number of
-    chunks and the row layout."""
+    chunks and the row layout. They name files alike, and differently for
+    another layer split, whose files hold other layers."""
     config = _make_vllm_config(
         extra_config={"cpu_bytes_to_use": 1 << 30}, pipeline_parallel_size=2
     )
-    layers = [[f"stage{s}.{i}" for i in range(n)] for s, n in enumerate(stage_layers)]
+    config.cache_config.kv_cache_layout = "LBNHC"
+    layers = [f"layer.{i}" for i in range(8)]
     spec = _full_attention_spec()
-    group = make_kv_cache_group(sum(layers, []), spec)
+    group = make_kv_cache_group(layers, spec)
+    largest = 5 * spec.page_size_bytes
+    base_paths = []
+    for split in (3, 5):
+        scheduler_config = as_pipeline_stage(
+            KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[group]),
+            [group],
+            [layers[:split], layers[split:]],
+        )
+        worker_configs = make_stage_configs(scheduler_config)
+        for kv_cache_config in (scheduler_config, *worker_configs):
+            offloading_config = build_offloading_config(config, kv_cache_config)
+            assert offloading_config.worker_kv_bytes_per_block == largest
+            mapper = FileMapper.from_offloading_spec(
+                "", MockOffloadingSpec(offloading_config)
+            )
+            base_paths.append(mapper.base_path)
+    first, second = base_paths[0], base_paths[3]
+    assert first != second
+    assert base_paths == [first] * 3 + [second] * 3
+
+
+@pytest.mark.parametrize(
+    "tensor_parallel_size,pipeline_parallel_size", [(1, 1), (2, 1), (1, 2), (2, 2)]
+)
+def test_fs_ranks_write_the_files_the_scheduler_probes(
+    tmp_path, tensor_parallel_size: int, pipeline_parallel_size: int
+):
+    """A Direct FS disk hit needs every rank's file, so each rank, which sees
+    only its stage's layers, must name a chunk's file in every group as the
+    scheduler, which sees every layer, probes it."""
+    config = _make_vllm_config(
+        extra_config={"spec_name": "FSOffloadingSpec", "root_dir": str(tmp_path)},
+        tensor_parallel_size=tensor_parallel_size,
+        pipeline_parallel_size=pipeline_parallel_size,
+    )
+    config.cache_config.kv_cache_layout = "LBNHC"
+    layers = [
+        [f"stage{s}.full", f"stage{s}.swa"] for s in range(pipeline_parallel_size)
+    ]
+    spec = _full_attention_spec()
+    groups = [
+        make_kv_cache_group([full for full, _ in layers], spec),
+        _swa_group([swa for _, swa in layers], spec),
+    ]
     scheduler_config = as_pipeline_stage(
-        KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[group]),
-        [group],
+        KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups),
+        groups,
         layers,
     )
+    stage_configs = make_stage_configs(scheduler_config)
 
-    largest = max(stage_layers) * spec.page_size_bytes
-    worker_configs = make_stage_configs(scheduler_config)
-    for kv_cache_config in (scheduler_config, *worker_configs):
+    def file_mapper(kv_cache_config: KVCacheConfig, rank: int) -> FileMapper:
+        config.parallel_config.rank = rank
         offloading_config = build_offloading_config(config, kv_cache_config)
-        assert offloading_config.worker_kv_bytes_per_block == largest
+        return FSOffloadingSpec(offloading_config).file_mapper
+
+    scheduler_mapper = file_mapper(scheduler_config, rank=0)
+    rank_mappers = [
+        file_mapper(stage_configs[rank // tensor_parallel_size], rank)
+        for rank in range(tensor_parallel_size * pipeline_parallel_size)
+    ]
+    for key in [make_offload_key(h, g) for h in (b"a", b"b") for g in (0, 1)]:
+        assert [
+            scheduler_mapper.get_file_names([key], rank)[0]
+            for rank in scheduler_mapper.ranks
+        ] == [rank_mapper.get_file_name(key) for rank_mapper in rank_mappers]
 
 
 def test_offloading_skips_scratch_group():
@@ -520,12 +600,19 @@ def test_sync_load_budget_is_disabled_for_mamba_models(mamba: bool):
     assert scheduler_config.sync_load_budget_bytes == (0 if mamba else 1 << 30)
 
 
-def test_sync_load_budget_must_not_be_negative():
+@pytest.mark.parametrize(
+    "budget,match",
+    [
+        (-1, r"sync_load_budget_bytes \(-1\)"),
+        ("1GiB", "sync_load_budget_bytes must be an integer, got '1GiB'"),
+    ],
+)
+def test_invalid_sync_load_budget_is_rejected(budget, match):
     kv_cache_config = as_single_stage(_make_kv_cache_config())
-    config = _make_vllm_config(extra_config={"sync_load_budget_bytes": -1})
+    config = _make_vllm_config(extra_config={"sync_load_budget_bytes": budget})
     offloading_config = build_offloading_config(config, kv_cache_config)
 
-    with pytest.raises(ValueError, match=r"sync_load_budget_bytes \(-1\)"):
+    with pytest.raises(ValueError, match=match):
         SchedulerOffloadConfig.from_spec(
             MockOffloadingSpec(offloading_config), config, kv_cache_config
         )
@@ -785,6 +872,16 @@ def test_group_carries_the_chunks_the_tier_keeps_per_request(
     assert offloading_config.groups[0].sliding_window_size_in_chunks == window_chunks
 
 
+def test_cache_config_carries_the_hash_algorithm():
+    """A tier that shares blocks compares it: equal seeds do not imply equal hashes."""
+    vllm_config = _make_vllm_config()
+    vllm_config.cache_config.prefix_caching_hash_algo = "sha256_cbor"
+
+    offloading_config = build_offloading_config(vllm_config, _make_kv_cache_config())
+
+    assert offloading_config.cache.hash_algo == "sha256_cbor"
+
+
 def test_model_config_carries_the_longest_request():
     """The capacity estimate of a tier holds at max_model_len, so it must travel.
 
@@ -990,7 +1087,7 @@ def test_replicated_layout_enabled_for_uniform_wrapper_mla():
         "mla-mamba-hybrid",
     ],
 )
-def test_replicated_layout_excludes_unproven_cache_shapes(
+def test_replicated_layout_summary_for_mixed_or_unsupported_specs(
     kv_cache_config: KVCacheConfig,
     case: str,
 ):
@@ -1171,7 +1268,6 @@ def test_model_dtype_identity_keeps_knob_without_spec_dtype_str():
     ("kwargs", "case"),
     [
         ({"tensor_parallel_size": 1}, "tp1"),
-        ({"use_mla": False}, "use-mla-false"),
         ({"pipeline_parallel_size": 2, "world_size": 4}, "pp2"),
         ({"prefill_context_parallel_size": 2, "world_size": 4}, "pcp2"),
         ({"decode_context_parallel_size": 2}, "dcp2"),
@@ -1183,7 +1279,6 @@ def test_model_dtype_identity_keeps_knob_without_spec_dtype_str():
     ],
     ids=[
         "tp1",
-        "use-mla-false",
         "pp2",
         "pcp2",
         "dcp2",
@@ -1202,6 +1297,10 @@ def test_multi_node_mla_replication_is_independent_of_backend():
     assert _replicated_layout(
         _make_mla_kv_cache_config(), nnodes=2, extra_config={"spec_name": "CustomSpec"}
     )
+
+
+def test_replicated_layout_does_not_require_mla():
+    assert _replicated_layout(_make_mla_kv_cache_config(), use_mla=False)
 
 
 _SWA_SPEC = SlidingWindowManager.layer_config(
@@ -1257,6 +1356,59 @@ def test_parallelism_agnostic_excluded(kv_cache_groups: list[KVCacheGroup]):
             [_uniform_group(_mla_spec(head_size=576), _mla_spec(tokens_per_state=2))],
             False,
             id="uniform-uncertifiable-inner",
+        ),
+        pytest.param(
+            _groups(
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=4,
+                    head_size=128,
+                    dtype=torch.float32,
+                    num_head_slots=2,
+                    state_content_bytes=4 * 128 * 4,
+                )
+            ),
+            False,
+            id="split-kv-head-slots",
+        ),
+        pytest.param(
+            _groups(
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=4,
+                    head_size=128,
+                    dtype=torch.float32,
+                    num_head_slots=2,
+                )
+            ),
+            False,
+            id="custom-num-head-slots",
+        ),
+        pytest.param(
+            _groups(
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=4,
+                    head_size=128,
+                    dtype=torch.float32,
+                    state_content_bytes=2 * 128 * 4,
+                )
+            ),
+            False,
+            id="custom-state-content-bytes",
+        ),
+        pytest.param(
+            _groups(
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=4,
+                    head_size=192,
+                    head_size_v=128,
+                    dtype=torch.float32,
+                )
+            ),
+            False,
+            id="asymmetric-kv-head-size",
         ),
     ],
 )
@@ -1324,11 +1476,25 @@ def test_canonical_layout_certifies_v2_model_runner():
     assert _parallelism_agnostic(groups, canonical=True)
 
 
-@pytest.mark.parametrize("tp_size", [1, 2, 4])
-def test_canonical_mla_dsa_rows_are_tp_independent(tp_size):
+@pytest.mark.parametrize(
+    "tp_size,dcp_size,backend",
+    [
+        (1, 1, "mp"),
+        (2, 1, "mp"),
+        (4, 1, "mp"),
+        (4, 1, "ray"),
+        (2, 2, "mp"),
+        (4, 2, "mp"),
+    ],
+)
+def test_canonical_mla_rows_are_tp_and_dcp_independent(tp_size, dcp_size, backend):
+    block_size = 64 // dcp_size
     specs = {
-        f"l{i}": _mla_spec(block_size=64, head_size=size, dtype=torch.uint8)
-        for i, size in enumerate([656] * 4 + [132] * 3)
+        f"l{i}": replace(
+            _mla_spec(block_size=block_size, head_size=656, dtype=torch.uint8),
+            cache_role=SparseCacheRole.SPARSE,
+        )
+        for i in range(4)
     }
     uniform = make_kv_cache_group_from_specs(specs)
     kv_cache_config = KVCacheConfig(
@@ -1343,41 +1509,146 @@ def test_canonical_mla_dsa_rows_are_tp_independent(tp_size):
         ],
         kv_cache_groups=[uniform],
     )
+    expected_row = round_up(167936, TieringOffloadingSpec.BLOCK_SIZE_ALIGNMENT)
     config = _make_vllm_config(
         tensor_parallel_size=tp_size,
-        extra_config={"canonical_layout": True, "cpu_bytes_to_use": 196608 * 8},
+        decode_context_parallel_size=dcp_size,
+        extra_config={"canonical_layout": True, "cpu_bytes_to_use": expected_row * 8},
     )
+    config.cache_config.block_size = block_size
     config.cache_config.kv_cache_layout = "LBHNC"
-    config.parallel_config.distributed_executor_backend = "mp"
+    config.parallel_config.distributed_executor_backend = backend
     offloading_config = build_offloading_config(
         config, as_single_stage(kv_cache_config)
     )
+    assert offloading_config.parallel.is_parallelism_agnostic
+    assert not offloading_config.replicated_layout
+    assert offloading_config.canonical_kv_replicas == tp_size // dcp_size
     spec = TieringOffloadingSpec(offloading_config)
-    assert spec.kv_bytes_per_chunk == 196608
+    assert spec.kv_bytes_per_chunk == expected_row
     assert spec.num_chunks == 8
     mapper = FileMapper.from_offloading_spec("/cache", spec, parallel_agnostic=True)
-    assert mapper.get_run_config()["tp_size"] == 1
-    assert mapper.get_run_config()["replicated_layout"] is True
+    run_cfg = mapper.get_run_config()
+    assert run_cfg["tp_size"] == 1
+    assert run_cfg["dcp_size"] == 1
+    assert "replicated_layout" not in run_cfg
+    assert run_cfg["kv_cache_groups"] == [
+        {"tokens_per_block": 64, "layer_names": list(specs)}
+    ]
+
+
+def test_canonical_dsa_indexer_portable_across_tp_at_dcp1_and_isolated_at_dcp2():
+    """DSA indexer (`[K_0..K_{bs-1}][S_0..S_{bs-1}]`) shares one canonical
+    namespace across TP sizes at DCP=1, and fails closed into an isolated
+    namespace at DCP>1."""
+
+    def build_dsa_spec(tp_size: int, dcp_size: int, backend: str = "mp"):
+        block_size = 128 // dcp_size
+        specs = {
+            f"mla_{i}": replace(
+                _mla_spec(block_size=block_size, head_size=656, dtype=torch.uint8),
+                cache_role=SparseCacheRole.SPARSE,
+            )
+            for i in range(4)
+        } | {
+            f"idx_{i}": replace(
+                _mla_spec(block_size=block_size, head_size=132, dtype=torch.uint8),
+                cache_role=SparseCacheRole.INDEXER,
+            )
+            for i in range(3)
+        }
+        uniform = make_kv_cache_group_from_specs(specs)
+        kv_cache_config = KVCacheConfig(
+            num_blocks=4,
+            kv_cache_tensors=[
+                KVCacheTensor(
+                    size=4 * uniform.page_size_bytes,
+                    layers=list(specs),
+                    layer_stride=0,
+                    block_stride=uniform.page_size_bytes,
+                )
+            ],
+            kv_cache_groups=[uniform],
+        )
+        expected_row = round_up(386560, TieringOffloadingSpec.BLOCK_SIZE_ALIGNMENT)
+        config = _make_vllm_config(
+            tensor_parallel_size=tp_size,
+            decode_context_parallel_size=dcp_size,
+            extra_config={
+                "canonical_layout": True,
+                "cpu_bytes_to_use": expected_row * 8,
+            },
+        )
+        config.cache_config.block_size = block_size
+        config.cache_config.kv_cache_layout = "LBHNC"
+        config.parallel_config.distributed_executor_backend = backend
+        off_cfg = build_offloading_config(config, as_single_stage(kv_cache_config))
+        spec = TieringOffloadingSpec(off_cfg)
+        mapper = FileMapper.from_offloading_spec("/cache", spec, parallel_agnostic=True)
+        return off_cfg, spec, mapper
+
+    tp1_cfg, tp1_spec, tp1_mapper = build_dsa_spec(1, 1, "mp")
+    tp4_mp_cfg, tp4_mp_spec, tp4_mp_mapper = build_dsa_spec(4, 1, "mp")
+    tp4_ray_cfg, tp4_ray_spec, tp4_ray_mapper = build_dsa_spec(4, 1, "ray")
+    assert tp1_cfg.parallel.is_parallelism_agnostic
+    assert tp4_mp_cfg.parallel.is_parallelism_agnostic
+    assert tp4_ray_cfg.parallel.is_parallelism_agnostic
+    assert (
+        tp1_spec.kv_bytes_per_chunk
+        == tp4_mp_spec.kv_bytes_per_chunk
+        == tp4_ray_spec.kv_bytes_per_chunk
+        == round_up(386560, TieringOffloadingSpec.BLOCK_SIZE_ALIGNMENT)
+    )
+    assert tp1_mapper.base_path == tp4_mp_mapper.base_path == tp4_ray_mapper.base_path
+
+    dcp2_cfg, _, dcp2_mapper = build_dsa_spec(2, 2, "mp")
+    assert not dcp2_cfg.parallel.is_parallelism_agnostic
+    assert dcp2_cfg.canonical_kv_replicas == 1
+    assert dcp2_mapper.base_path != tp1_mapper.base_path
+    assert dcp2_mapper.fields["tp_size"] == 2
+    assert dcp2_mapper.fields["dcp_size"] == 2
+    assert dcp2_mapper.fields["parallel_agnostic"] is False
 
 
 @pytest.mark.parametrize(
-    "total_kv_heads,tp_size,canonical",
-    [(4, 2, True), (1, 4, True), (2, 4, True), (1, 4, False)],
-    ids=["sharded", "fully-replicated", "partially-replicated", "noncanonical"],
+    "total_kv_heads,tp_size,dcp_size,canonical",
+    [
+        (4, 2, 1, True),
+        (1, 4, 1, True),
+        (2, 4, 1, True),
+        (1, 2, 2, True),
+        (1, 4, 2, True),
+        (2, 4, 2, True),
+        (1, 4, 1, False),
+    ],
+    ids=[
+        "sharded",
+        "fully-replicated",
+        "partially-replicated",
+        "dcp-no-residual-1h",
+        "dcp-residual-1h",
+        "dcp-sharded-2h",
+        "noncanonical",
+    ],
 )
-def test_canonical_gqa_file_size_matches_across_tp(total_kv_heads, tp_size, canonical):
-    """A shared file namespace must not grow when TP replicates KV heads."""
+def test_canonical_gqa_file_size_matches_across_tp_and_dcp(
+    total_kv_heads, tp_size, dcp_size, canonical
+):
+    """A shared file namespace must not grow across TP or DCP configurations."""
+    block_size = 16 // dcp_size
     config = _make_vllm_config(
         tensor_parallel_size=tp_size,
+        decode_context_parallel_size=dcp_size,
         extra_config={"canonical_layout": canonical, "cpu_bytes_to_use": 1 << 20},
     )
+    config.cache_config.block_size = block_size
     get_kv_heads = config.model_config.get_total_num_kv_heads
     assert isinstance(get_kv_heads, MagicMock)
     get_kv_heads.return_value = total_kv_heads
     config.cache_config.kv_cache_layout = "LBNHC"
     config.parallel_config.distributed_executor_backend = "mp"
     cache_spec = AttentionSpec(
-        block_size=16,
+        block_size=block_size,
         num_kv_heads=max(1, total_kv_heads // tp_size),
         head_size=128,
         dtype=torch.float16,
@@ -1389,15 +1660,176 @@ def test_canonical_gqa_file_size_matches_across_tp(total_kv_heads, tp_size, cano
     )
     off_config = build_offloading_config(config, as_single_stage(kv_config))
     off = TieringOffloadingSpec(off_config)
-    replicas = max(1, tp_size // total_kv_heads) if canonical else 1
+    replicas = max(1, tp_size // total_kv_heads) // dcp_size if canonical else 1
     assert off_config.canonical_kv_replicas == replicas
+    assert off_config.parallel.is_parallelism_agnostic is canonical
     expected_bytes = 8192 * (
-        total_kv_heads if canonical else max(total_kv_heads, tp_size)
+        total_kv_heads
+        if canonical or off_config.replicated_layout
+        else max(total_kv_heads, tp_size) // dcp_size
     )
     expected_bytes = round_up(expected_bytes, off.BLOCK_SIZE_ALIGNMENT)
     assert off.kv_bytes_per_chunk == expected_bytes
     assert off.num_chunks == (1 << 20) // expected_bytes
     assert off.cpu_page_size_per_worker == cache_spec.page_size_bytes
+    if canonical and total_kv_heads == 1:
+        ref_config = _make_vllm_config(
+            tensor_parallel_size=1,
+            extra_config={"canonical_layout": True, "cpu_bytes_to_use": 1 << 20},
+        )
+        ref_get_kv_heads = ref_config.model_config.get_total_num_kv_heads
+        assert isinstance(ref_get_kv_heads, MagicMock)
+        ref_get_kv_heads.return_value = 1
+        ref_config.cache_config.kv_cache_layout = "LBNHC"
+        ref_spec = TieringOffloadingSpec(
+            build_offloading_config(
+                ref_config,
+                as_single_stage(
+                    KVCacheConfig(
+                        num_blocks=16,
+                        kv_cache_tensors=[],
+                        kv_cache_groups=[
+                            make_kv_cache_group(
+                                ["layer"],
+                                AttentionSpec(
+                                    block_size=16,
+                                    num_kv_heads=1,
+                                    head_size=128,
+                                    dtype=torch.float16,
+                                ),
+                            )
+                        ],
+                    )
+                ),
+            )
+        )
+        assert (
+            FileMapper.from_offloading_spec(
+                "/cache", off, parallel_agnostic=True
+            ).base_path
+            == FileMapper.from_offloading_spec(
+                "/cache", ref_spec, parallel_agnostic=True
+            ).base_path
+        )
+
+
+def test_canonical_dcp_certification_gates():
+    """Static certification fails closed on unsharded DCP layers, bad interleave,
+    PCP, mixed layer replica counts, unsupported page layouts, or
+    per-worker padded pages under DCP > 1."""
+
+    def _certifies(
+        specs: list[KVCacheSpec | KVCacheLayerConfig],
+        *,
+        tp: int = 2,
+        dcp: int = 1,
+        pcp: int = 1,
+        interleave: int = 1,
+        total_kv_heads: int = 1,
+        kv_cache_layout: str | None = None,
+    ) -> bool:
+        cfg = _make_vllm_config(
+            tensor_parallel_size=tp,
+            decode_context_parallel_size=dcp,
+            prefill_context_parallel_size=pcp,
+            extra_config={"canonical_layout": True},
+        )
+        get_kv_heads = cfg.model_config.get_total_num_kv_heads
+        assert isinstance(get_kv_heads, MagicMock)
+        get_kv_heads.return_value = total_kv_heads
+        first = specs[0].spec if isinstance(specs[0], KVCacheLayerConfig) else specs[0]
+        cfg.cache_config.block_size = first.block_size
+        if kv_cache_layout is not None:
+            cfg.cache_config.kv_cache_layout = kv_cache_layout
+        cfg.parallel_config.cp_kv_cache_interleave_size = interleave
+        groups = [make_kv_cache_group([f"l{i}"], s) for i, s in enumerate(specs)]
+        kv_cfg = KVCacheConfig(
+            num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups
+        )
+        return build_offloading_config(
+            cfg, as_single_stage(kv_cfg)
+        ).parallel.is_parallelism_agnostic
+
+    attn_1h = AttentionSpec(
+        block_size=8, num_kv_heads=1, head_size=128, dtype=torch.float16
+    )
+    assert _certifies([attn_1h], tp=2, dcp=2, interleave=2)
+    assert not _certifies([replace(attn_1h, dcp_sharded=False)], tp=2, dcp=2)
+    assert _certifies([replace(attn_1h, dcp_sharded=False)], tp=2, dcp=1)
+    assert not _certifies([attn_1h], tp=2, dcp=2, interleave=3)
+    assert not _certifies([attn_1h], tp=2, dcp=1, pcp=2)
+    # Mixed MLA (num_writers=2) + head-sharded GQA (num_writers=1) at TP=2, DCP=1
+    attn_2h = AttentionSpec(
+        block_size=8, num_kv_heads=2, head_size=128, dtype=torch.float16
+    )
+    assert not _certifies(
+        [_mla_spec(block_size=8), attn_2h], tp=2, dcp=1, total_kv_heads=4
+    )
+    # Padded MLA page stays portable across TP at DCP=1, rejected under DCP > 1
+    padded_mla = MLAAttentionSpec(
+        block_size=8,
+        num_kv_heads=1,
+        max_tp_shards=1,
+        head_size=576,
+        dtype=torch.uint8,
+        alignment=1024,
+    )
+    assert padded_mla.page_size_bytes != padded_mla.real_page_size_bytes
+    assert _certifies([padded_mla], tp=2, dcp=1)
+    assert not _certifies([padded_mla], tp=2, dcp=2)
+    # Unpadded aligned MLA (e.g. DSv4 indexer when bs*head_dim % 512 == 0)
+    aligned_unpadded_mla = MLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        max_tp_shards=1,
+        head_size=132,
+        dtype=torch.uint8,
+        alignment=512,
+    )
+    assert (
+        aligned_unpadded_mla.page_size_bytes
+        == aligned_unpadded_mla.real_page_size_bytes
+    )
+    assert _certifies([aligned_unpadded_mla], tp=2, dcp=1)
+    assert not _certifies([aligned_unpadded_mla], tp=2, dcp=2)
+    # Packed MLA row blob (e.g. fp8_ds_mla state_content_bytes) remains valid
+    ds_mla = MLAAttentionSpec(
+        block_size=8,
+        num_kv_heads=1,
+        max_tp_shards=1,
+        head_size=576,
+        dtype=torch.uint8,
+        state_content_bytes=656,
+    )
+    assert _certifies([ds_mla], tp=2, dcp=2)
+    # Sliding-window MLA is rejected across both DCP=1 and DCP > 1
+    swa_mla = SlidingWindowManager.layer_config(
+        _mla_spec(block_size=8, head_size=576), sliding_window=128
+    )
+    assert not _certifies([swa_mla], tp=2, dcp=2)
+    # GQA requires a single contiguous span for each layer of a block.
+    for dcp in (1, 2):
+        assert not _certifies([replace(attn_1h, num_head_slots=2)], tp=2, dcp=dcp)
+        assert not _certifies(
+            [replace(attn_1h, state_content_bytes=512)], tp=2, dcp=dcp
+        )
+        assert not _certifies([replace(attn_1h, head_size_v=64)], tp=2, dcp=dcp)
+        assert not _certifies(
+            [replace(attn_1h, block_stride_alignment=MultipleOf(4))], tp=2, dcp=dcp
+        )
+        assert _certifies(
+            [replace(attn_1h, block_stride_alignment=MultipleOf(16))], tp=2, dcp=dcp
+        )
+        for layout in ("BLHNC", "BLNHC"):
+            assert _certifies([attn_1h], tp=2, dcp=dcp, kv_cache_layout=layout)
+        for layout in ("BHLNC", "LHBNC"):
+            assert not _certifies([attn_1h], tp=2, dcp=dcp, kv_cache_layout=layout)
+            assert _certifies([_mla_spec()], tp=2, dcp=dcp, kv_cache_layout=layout)
+        split_mla = replace(_mla_spec(), block_stride_alignment=MultipleOf(4))
+        assert _certifies([split_mla], tp=2, dcp=dcp)
+        assert not _certifies(
+            [replace(padded_mla, block_stride_alignment=MultipleOf(4))], tp=2, dcp=dcp
+        )
 
 
 def test_parallelism_agnostic_disabled_on_v2_model_runner():
@@ -1470,9 +1902,124 @@ def test_fs_spec_boolean_option_rejects_a_string(tmp_path):
         )
 
 
-def test_cpu_bytes_to_use_must_not_be_negative():
-    with pytest.raises(ValueError, match="cpu_bytes_to_use must be >= 0, got -1"):
-        _create_connector_spec(cpu_bytes_to_use=-1)
+@pytest.mark.parametrize("fs_index_size", [0, -1])
+def test_fs_index_size_must_be_positive(tmp_path, fs_index_size):
+    with pytest.raises(
+        ValueError, match=f"fs_index_size must be > 0, got {fs_index_size}"
+    ):
+        _create_connector_spec(
+            spec_name="FSOffloadingSpec",
+            root_dir=str(tmp_path),
+            fs_index_size=fs_index_size,
+        )
+
+
+@pytest.mark.parametrize("fs_index_size", [True, 0.5, 2.5, float("inf"), "4", None])
+def test_fs_index_size_must_be_an_integer(tmp_path, fs_index_size):
+    with pytest.raises(
+        ValueError, match=f"fs_index_size must be an integer, got {fs_index_size!r}"
+    ):
+        _create_connector_spec(
+            spec_name="FSOffloadingSpec",
+            root_dir=str(tmp_path),
+            fs_index_size=fs_index_size,
+        )
+
+
+@pytest.mark.parametrize(
+    "tier_poll_interval_s",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        "1.0",
+        True,
+        False,
+        threading.TIMEOUT_MAX * 2,
+        10**400,
+        None,
+        [],
+    ],
+)
+def test_tier_poll_interval_rejects_unwaitable_values(tier_poll_interval_s):
+    with pytest.raises(
+        ValueError, match="tier_poll_interval_s must be a finite number"
+    ) as exc_info:
+        _create_connector_spec(
+            spec_name="TieringOffloadingSpec",
+            cpu_bytes_to_use=1 << 20,
+            tier_poll_interval_s=tier_poll_interval_s,
+        )
+    assert str(exc_info.value).endswith(f"got {tier_poll_interval_s!r}")
+
+
+@pytest.mark.parametrize(
+    ("tier_poll_interval_s", "expected"),
+    [(-1, -1.0), (threading.TIMEOUT_MAX, threading.TIMEOUT_MAX)],
+)
+def test_tier_poll_interval_accepts_waitable_values(tier_poll_interval_s, expected):
+    spec = _create_connector_spec(
+        spec_name="TieringOffloadingSpec",
+        cpu_bytes_to_use=1 << 20,
+        tier_poll_interval_s=tier_poll_interval_s,
+    )
+    assert isinstance(spec, TieringOffloadingSpec)
+    assert spec.tier_poll_interval_s == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "65536",
+        "10GB",
+        float("nan"),
+        float("inf"),
+        [1],
+        True,
+        False,
+        "",
+        [],
+        {},
+        0.5,
+    ],
+)
+def test_cpu_bytes_to_use_must_be_a_whole_number(value):
+    with pytest.raises(
+        ValueError,
+        match=r"must be a whole number of bytes \(fractions >= 1 byte are floored\)",
+    ) as exc_info:
+        _create_connector_spec(cpu_bytes_to_use=value)
+    assert str(exc_info.value).endswith(f"got {value!r}")
+
+
+@pytest.mark.parametrize("value", [-1, -0.5, -1.5, float("-inf")])
+def test_cpu_bytes_to_use_must_not_be_negative(value):
+    with pytest.raises(ValueError, match=f"cpu_bytes_to_use must be >= 0, got {value}"):
+        _create_connector_spec(cpu_bytes_to_use=value)
+
+
+@pytest.mark.parametrize("too_small", [CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT - 1, 5.9])
+def test_cpu_bytes_to_use_must_fit_one_chunk(too_small):
+    chunk_bytes = CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT
+    with pytest.raises(
+        ValueError,
+        match=rf"at least one chunk \({chunk_bytes} bytes\), got {too_small!r}",
+    ):
+        _create_connector_spec(cpu_bytes_to_use=too_small)
+
+
+# --kv-offloading-size is in GiB, so it can yield a fractional byte count.
+@pytest.mark.parametrize(
+    "cpu_bytes_to_use",
+    [
+        CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT,
+        CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT + 0.5,
+    ],
+)
+def test_cpu_bytes_to_use_floors_fractional_bytes(cpu_bytes_to_use):
+    spec = _create_connector_spec(cpu_bytes_to_use=cpu_bytes_to_use)
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.num_chunks == 1
 
 
 def test_store_threshold_needs_a_tracker():
@@ -1480,6 +2027,15 @@ def test_store_threshold_needs_a_tracker():
         _create_connector_spec(
             cpu_bytes_to_use=1 << 20, store_threshold=2, max_tracker_size=0
         )
+
+
+def test_default_tracker_size_follows_the_cpu_tier():
+    small = _create_connector_spec(cpu_bytes_to_use=1 << 20)
+    assert isinstance(small, CPUOffloadingSpec)
+    assert small.max_tracker_size == 64_000 > 4 * small.num_chunks > 0
+    large = _create_connector_spec(cpu_bytes_to_use=1 << 30)
+    assert isinstance(large, CPUOffloadingSpec)
+    assert large.max_tracker_size == 4 * large.num_chunks > 64_000
 
 
 def test_tiering_rejects_store_threshold_first():
@@ -1666,3 +2222,380 @@ def test_fs_spec_uses_selected_backend_keys(tmp_path):
     assert spec.extra_config["custom_option"] is True
     with pytest.raises(ValueError, match="FSOffloadingSpec: gds_max_io_threads"):
         _create_connector_spec(**config, gds_max_io_threads=4)
+
+
+@pytest.mark.parametrize(
+    ("tensor_parallel_size", "backend", "expected"),
+    [(4, "mp", True), (1, "mp", False), (4, "ray", False)],
+)
+def test_replicated_groups_are_stored_once_when_supported(
+    tensor_parallel_size: int, backend: str, expected: bool
+):
+    def spec(max_tp_shards: int) -> AttentionSpec:
+        return AttentionSpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.float32,
+            max_tp_shards=max_tp_shards,
+        )
+
+    config = _make_vllm_config(tensor_parallel_size=tensor_parallel_size)
+    config.parallel_config.distributed_executor_backend = backend
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["replicated"], spec(1)),
+            make_kv_cache_group(["sharded"], spec(4)),
+        ],
+    )
+
+    offloading_config = build_offloading_config(
+        config, as_single_stage(kv_cache_config)
+    )
+
+    assert not offloading_config.replicated_layout
+    assert [group.replicated_layout for group in offloading_config.groups] == [
+        expected,
+        False,
+    ]
+
+
+@pytest.mark.parametrize("tiering", [False, True])
+def test_replicated_groups_mla_and_mamba(tiering: bool):
+    config = _make_vllm_config(
+        tensor_parallel_size=4,
+        use_mla=True,
+        extra_config={"spec_name": "TieringOffloadingSpec"} if tiering else {},
+    )
+    config.parallel_config.distributed_executor_backend = "mp"
+    config.cache_config.kv_cache_layout = "LBHNC"
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["attention"], _mla_spec()),
+            _mamba_group(["state"]),
+        ],
+    )
+    offload = build_offloading_config(config, as_single_stage(kv_cache_config))
+    assert [group.replicated_layout for group in offload.groups] == [
+        not tiering,
+        False,
+    ]
+    assert not offload.replicated_layout
+    mapper = FileMapper.from_offloading_spec(
+        "/tmp/kv", MockOffloadingSpec(offload), parallel_agnostic=True
+    )
+    assert mapper.fields["tp_size"] == 4
+    assert "replicated_layout" not in mapper.fields
+
+
+def test_replicated_groups_all_mla_preserve_layout():
+    config = _make_vllm_config(tensor_parallel_size=4, use_mla=True)
+    config.parallel_config.distributed_executor_backend = "mp"
+    config.cache_config.kv_cache_layout = "LBHNC"
+    kv_cache_config = _make_mla_kv_cache_config()
+    offload = build_offloading_config(config, as_single_stage(kv_cache_config))
+    assert offload.replicated_layout
+    assert offload.worker_kv_bytes_per_block == 2 * _MLA_PAGE
+    mapper = FileMapper.from_offloading_spec(
+        "/tmp/kv", MockOffloadingSpec(offload), parallel_agnostic=True
+    )
+    assert mapper.fields["tp_size"] == 1
+    assert mapper.fields["replicated_layout"] is True
+
+
+@pytest.mark.parametrize("total_heads", [1, 4])
+@pytest.mark.parametrize("max_tp_shards", [None, 1, 4])
+def test_replicated_groups_single_head_attention(total_heads, max_tp_shards):
+    config = _make_vllm_config(tensor_parallel_size=4)
+    config.parallel_config.distributed_executor_backend = "mp"
+    get_kv_heads = config.model_config.get_total_num_kv_heads
+    assert isinstance(get_kv_heads, MagicMock)
+    get_kv_heads.return_value = total_heads
+    kv_cache_config = _make_kv_cache_config()
+    base_spec = kv_cache_config.kv_cache_groups[0].kv_cache_specs["layer"]
+    assert isinstance(base_spec, AttentionSpec)
+    kv_cache_config.kv_cache_groups = [
+        make_kv_cache_group_from_specs(
+            {
+                "layer": replace(
+                    base_spec,
+                    max_tp_shards=max_tp_shards,
+                ),
+                "auxiliary": replace(_mla_spec(), dtype=torch.uint8),
+            }
+        )
+    ]
+    offload = build_offloading_config(config, as_single_stage(kv_cache_config))
+    # Only max_tp_shards marks a layer replicated: the model's head total may
+    # not be the layer's own, as for a draft layer.
+    expected = max_tp_shards == 1
+    assert offload.replicated_layout is expected
+    assert offload.groups[0].replicated_layout is expected
+
+
+@pytest.mark.parametrize("padded", ["attention", "state"])
+def test_replicated_groups_accept_padding(padded):
+    config = _make_vllm_config(tensor_parallel_size=4, use_mla=True)
+    config.parallel_config.distributed_executor_backend = "mp"
+    specs = {"attention": _mla_spec(), "state": _mamba_spec()}
+    specs[padded] = replace(
+        specs[padded], page_size_padded=2 * specs[padded].page_size_bytes
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["attention"], specs["attention"]),
+            make_kv_cache_group(["state"], specs["state"], MambaManager, _MAMBA_ALIGN),
+        ],
+    )
+    offload = build_offloading_config(config, as_single_stage(kv_cache_config))
+    assert not offload.replicated_layout
+    assert [group.replicated_layout for group in offload.groups] == [True, False]
+    assert [group.kv_bytes_per_block for group in offload.groups] == [
+        _MLA_PAGE,
+        _mamba_spec().page_size_bytes,
+    ]
+
+
+def test_replicated_groups_keep_padded_mla():
+    kv_cache_config = _make_mla_kv_cache_config()
+    kv_cache_config.kv_cache_groups = [
+        make_kv_cache_group(
+            ["layer"], replace(_mla_spec(), page_size_padded=2 * _MLA_PAGE)
+        )
+    ]
+    assert _replicated_layout(kv_cache_config)
+
+
+@pytest.mark.parametrize("case", ["host", "multi-node", "canonical"])
+def test_replicated_groups_exclude_unsupported_layouts(case):
+    config = _make_vllm_config(
+        tensor_parallel_size=4,
+        extra_config={"canonical_layout": case == "canonical"},
+    )
+    config.parallel_config.distributed_executor_backend = "mp"
+    if case == "multi-node":
+        config.parallel_config.nnodes = 2
+    kv_cache_config = _make_kv_cache_config()
+    group = kv_cache_config.kv_cache_groups[0]
+    base_spec = group.kv_cache_specs["layer"]
+    assert isinstance(base_spec, AttentionSpec)
+    kv_cache_config.kv_cache_groups = [
+        make_kv_cache_group(["layer"], replace(base_spec, max_tp_shards=1)),
+        _mamba_group(["state"]),
+    ]
+    kv_cache_config.global_kv_cache_groups = tuple(kv_cache_config.kv_cache_groups)
+    tensor = kv_cache_config.kv_cache_tensors[0]
+    if case == "host":
+        tensor.host_resident = True
+    offload = build_offloading_config(config, as_single_stage(kv_cache_config))
+    assert not offload.replicated_layout
+    assert not any(group.replicated_layout for group in offload.groups)
+
+
+@pytest.mark.parametrize("all_replicated", [False, True])
+@pytest.mark.parametrize("state_elements", [512, 2048])
+@pytest.mark.parametrize("blocks_per_chunk", [1, 2, 3])
+def test_block_outer_replicated_groups_roundtrip(
+    monkeypatch, tmp_path, all_replicated, state_elements, blocks_per_chunk
+):
+    """Packed group pages retain rank ownership through registration and copies."""
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec
+
+    runtime = MagicMock(spec=DeviceRuntime)
+    runtime.capabilities = RuntimeCapabilities(cpu_offload=True, shared_region=True)
+    monkeypatch.setattr(cpu_spec, "get_device_runtime", lambda: runtime)
+    monkeypatch.setattr(cpu_spec.CPUOffloadingSpec, "_shared_region_barrier", None)
+    monkeypatch.setattr(
+        cpu_spec,
+        "SharedOffloadRegion",
+        partial(SharedOffloadRegion, mmap_path=str(tmp_path / "cache.mmap")),
+    )
+    config = _make_vllm_config(
+        tensor_parallel_size=2,
+        extra_config={
+            "cpu_bytes_to_use": 1 << 20,
+            "blocks_per_chunk": blocks_per_chunk,
+        },
+    )
+    config.parallel_config.distributed_executor_backend = "mp"
+    config.attention_config.hisparse_config = None
+    config.cache_config.kv_cache_layout = KVCacheLayout.BLHNC
+    layout_resolver = config.cache_config.get_resolved_kv_cache_layout
+    assert isinstance(layout_resolver, MagicMock)
+    layout_resolver.return_value = KVCacheLayout.BLHNC
+    state: KVCacheSpec = MambaSpec(
+        block_size=16,
+        shapes=((state_elements,),),
+        dtypes=(torch.float32,),
+    )
+    if all_replicated:
+        state = MLAAttentionSpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=state_elements // 16,
+            dtype=torch.float32,
+            max_tp_shards=1,
+        )
+    groups = [
+        make_kv_cache_group_from_specs(
+            {
+                "attention": AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=1,
+                    head_size=64,
+                    dtype=torch.float32,
+                    max_tp_shards=1,
+                ),
+                "indexer": MLAAttentionSpec(
+                    block_size=16,
+                    num_kv_heads=1,
+                    head_size=64,
+                    dtype=torch.float32,
+                    max_tp_shards=1,
+                ),
+            }
+        ),
+        make_kv_cache_group(["state0", "state1"], state),
+    ]
+    kv_config = get_kv_cache_config_from_groups(config, groups, 4 * blocks_per_chunk)
+    workers: list = [None, None]
+    connectors: list = [None, None]
+    caches: list = [None, None]
+    try:
+        # Rank 0 removes the shared file name, so it opens the file last.
+        for rank in (1, 0):
+            config.parallel_config.rank = rank
+            offload = build_offloading_config(config, as_single_stage(kv_config))
+            assert [g.replicated_layout for g in offload.groups] == [
+                True,
+                all_replicated,
+            ]
+            spec = CPUOffloadingSpec(offload)
+            payloads = [g.page_size_bytes for g in groups]
+            row_bytes = (
+                offload.worker_kv_bytes_per_block if all_replicated else max(payloads)
+            ) * blocks_per_chunk
+            assert spec.kv_bytes_per_chunk == round_up(
+                row_bytes, SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+            )
+            assert spec.num_chunks == (1 << 20) // spec.kv_bytes_per_chunk
+            cache = allocate_kv_cache(
+                kv_config, torch.device("cpu"), KVCacheLayout.BLHNC
+            )
+            connector = OffloadingConnectorWorker(spec, config, kv_config)
+            connector.register_kv_caches(cache)
+            # Each group's pages sit back to back, so a block is one copy.
+            assert [len(r) for r in connector._kv_caches.group_data_refs] == [1, 1]
+            workers[rank] = spec.get_worker(connector._kv_caches)
+            connectors[rank] = connector
+            caches[rank] = cache
+
+        keys = [make_offload_key(bytes([i]), g) for g in range(2) for i in range(2)]
+        positions = [
+            16 * blocks_per_chunk * (i + 1) for _ in range(2) for i in range(2)
+        ]
+        store = spec.get_manager(None).prepare_store(
+            keys, positions, ReqContext("roundtrip"), trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert store is not None and store.keys_to_store == keys
+        cpu_spec = store.store_spec
+        assert isinstance(cpu_spec, CPULoadStoreSpec)
+        rank_chunk_ids = cpu_spec.rank_chunk_ids
+        count = blocks_per_chunk + 1
+
+        def transfer(rank, group_idx, store):
+            connector = connectors[rank]
+            if store and not connector._is_store_writer:
+                return 0
+            block_ids = list(
+                range(
+                    2 * group_idx * blocks_per_chunk,
+                    2 * group_idx * blocks_per_chunk + count,
+                )
+            )
+            cache = caches[rank]
+            for layer_idx, name in enumerate(groups[group_idx].layer_names):
+                for block_id in block_ids:
+                    cache[name][block_id].fill_(
+                        10 + 20 * rank + 3 * layer_idx + block_id if store else 0
+                    )
+            sizes = tuple(count if i == group_idx else 0 for i in range(2))
+            pointers = resolve_device_pointers(
+                GPULoadStoreSpec(block_ids, group_sizes=sizes, block_indices=(0, 0)),
+                connector._kv_caches,
+            )
+            worker = workers[rank]
+            planner = worker._store_handler if store else worker._load_handler
+            src, dst, lengths = [np.zeros(2 * count, dtype=np.uint64) for _ in range(3)]
+            ops, _ = planner._fill_ops(
+                pointers,
+                CPULoadStoreSpec(
+                    cpu_spec.block_ids[2 * group_idx : 2 * group_idx + 2].tolist(),
+                    rank_chunk_ids=(
+                        rank_chunk_ids[:, 2 * group_idx : 2 * group_idx + 2].tolist()
+                        if rank_chunk_ids is not None
+                        else None
+                    ),
+                ),
+                src,
+                dst,
+                lengths,
+            )
+            for source, target, length in zip(src[:ops], dst[:ops], lengths[:ops]):
+                ctypes.memmove(int(target), int(source), int(length))
+            return ops
+
+        for rank in range(2):
+            for group_idx in range(2):
+                ops = transfer(rank, group_idx, True)
+                assert bool(ops) == (
+                    rank == 0 or (group_idx == 1 and not all_replicated)
+                )
+        for rank in range(2):
+            for group_idx in range(2):
+                assert transfer(rank, group_idx, False)
+                writer = 0 if group_idx == 0 or all_replicated else rank
+                for layer_idx, name in enumerate(groups[group_idx].layer_names):
+                    start = 2 * group_idx * blocks_per_chunk
+                    for block_id in range(start, start + count):
+                        expected = 10 + 20 * writer + 3 * layer_idx + block_id
+                        assert torch.all(caches[rank][name][block_id] == expected)
+    finally:
+        for worker in workers:
+            if worker is not None:
+                worker.shutdown()
+
+
+@pytest.mark.parametrize(
+    "layout,expected",
+    [
+        ("LBNHC", "v3-nhd"),
+        ("LBHNC", "v3-hnd"),
+        ("BLHNC", "v3-blhnc"),
+        ("BLNHC", "v3-blnhc"),
+    ],
+)
+def test_build_offloading_config_resolves_canonical_format(layout, expected):
+    spec = _full_attention_spec()
+    groups = [make_kv_cache_group(["layer.0"], spec)]
+    kv_cfg = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups)
+
+    canonical_cfg = _make_vllm_config(extra_config={"canonical_layout": True})
+    canonical_cfg.cache_config.kv_cache_layout = layout
+    assert (
+        build_offloading_config(canonical_cfg, as_single_stage(kv_cfg)).canonical_format
+        == expected
+    )
+
+    direct_cfg = _make_vllm_config(extra_config={"canonical_layout": False})
+    direct_cfg.cache_config.kv_cache_layout = layout
+    assert (
+        build_offloading_config(direct_cfg, as_single_stage(kv_cfg)).canonical_format
+        is None
+    )
