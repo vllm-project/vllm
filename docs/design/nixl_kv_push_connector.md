@@ -183,7 +183,7 @@ handshake (`remote_physical_blocks_per_logical`). This matches the
 pull-mode contract — schedulers ship logical ids, workers expand to
 physical at submission.
 
-NIXL connector version 21 adds push abort notifications. When D has more
+NIXL connector version 22 adds push abort notifications. When D has more
 TP ranks than P, D includes ``decode_tp_rank`` in the registration.
 Each P rank accepts the copy from its first matching
 D rank only. This prevents a delayed copy from triggering a WRITE after

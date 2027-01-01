@@ -76,6 +76,7 @@ class LoRARequest(
     base_model_name: str | None = None
     load_inplace: bool = False
     is_3d_lora_weight: bool = False
+    lora_version: str | None = None
 
 
 class EngineCoreRequest(
@@ -135,7 +136,7 @@ class EngineCoreOutput(
     num_nans_in_logits: int = 0
     mm_cache_miss_hashes: list[str] | None = None
     new_sampling_mask: object | None = None
-    spec_decode_metrics: object | None = None
+    spec_decode_stats: tuple[int, bool, list[tuple[int, int, int]]] | None = None
     prompt_token_id_logprobs: object | None = None
     error: RequestError | None = None
     watermarking: bool | None = None
@@ -240,6 +241,7 @@ lora_request = EngineCoreRequest(
         base_model_name="base-model",
         load_inplace=True,
         is_3d_lora_weight=True,
+        lora_version="step-1",
     ),
 )
 inplace_lora_request = LoRARequest(
@@ -300,6 +302,7 @@ outputs = EngineCoreOutputs(
             new_token_ids=[7, 8],
             finish_reason=FinishReason.ERROR,
             error=RequestError("engine_paused", "Generation is paused.", True),
+            spec_decode_stats=(3, True, [(3, 1, 2)]),
             watermarking=True,
             aux_objects=[("job/@none/ab", 0, 16)],
             remaining_prefill_tokens=4,
@@ -549,6 +552,9 @@ class KVEventsConfig:
     hwm: int
     max_queue_size: int
     topic: str
+    snapshot_endpoint: str | None = None
+    snapshot_max_blocks: int = 1_000_000
+    snapshot_max_response_bytes: int = 256 * 1024 * 1024
 
 
 @dataclass(slots=True)
@@ -641,6 +647,7 @@ ready_response = EngineCoreReadyResponse(
         hwm=100_000,
         max_queue_size=100_000,
         topic="kv",
+        snapshot_endpoint="tcp://127.0.0.1:5559",
     ),
     vllm_config={
         "model_config": {"model": "test-model", "max_model_len": 32768},

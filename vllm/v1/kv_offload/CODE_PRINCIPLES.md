@@ -26,6 +26,7 @@ and boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Components
 
+- CPU endpoints own host row layouts and per-direction group refs.
 - One component, one role. When a change adds substantial complexity, extract it
   into a new component behind a clear boundary instead of growing the existing
   one.
@@ -75,6 +76,8 @@ and boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## State
 
+- A CPU key owns all its physical slots through one lifetime; admission and
+  atomic eviction account for slot counts, while policy ordering stays over keys.
 - One typed holder per layer. Which layer owns `ReqContext` and which owns
   `RequestOffloadState` is ARCHITECTURE **Ownership**.
 - `ReqContext` is a frozen value built per call; keep per-request state with

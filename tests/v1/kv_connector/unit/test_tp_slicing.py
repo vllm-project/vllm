@@ -320,3 +320,98 @@ def test_mamba_specs_split_real_model_conv_states(
     views = list(spec.slice_for_tp_transfer(block).values())
     conv_ranges = [view.numel() // (CONV_ROWS * 2) for view in views[:-1]]
     assert conv_ranges == list(expected_proj_dims)
+
+
+@pytest.mark.parametrize("p_tp,d_tp", [(2, 2), (2, 4), (4, 2)])
+@pytest.mark.parametrize("conv_layout", ["DS", "SD"])
+def test_mistral5_gdp_hetero_tp_transfer(p_tp, d_tp, conv_layout):
+    """MistralGDPAttention with householder H > 1 declares (q, H*k, H*v) conv
+    parts so hetero-TP transfers assemble each decode rank's state bit-for-bit."""
+    from unittest.mock import MagicMock, patch
+
+    from transformers import PreTrainedConfig
+
+    from tests.v1.kv_connector.unit.utils import create_vllm_config
+    from vllm.config import set_current_vllm_config
+    from vllm.distributed import parallel_state
+    from vllm.model_executor.layers.mamba import mamba_utils
+    from vllm.models.mistral.mistral5.nvidia.gdp import MistralGDPAttention
+
+    num_heads, head_k_dim, head_v_dim, num_householder = 4, 2, 2, 3
+    conv_kernel = CONV_ROWS + 1
+    hf_config = PreTrainedConfig(
+        hidden_size=16,
+        hidden_act="silu",
+        rms_norm_eps=1e-5,
+        linear_num_key_heads=num_heads,
+        linear_num_value_heads=num_heads,
+        linear_key_head_dim=head_k_dim,
+        linear_value_head_dim=head_v_dim,
+        linear_conv_kernel_dim=conv_kernel,
+        linear_num_householder=num_householder,
+        linear_decay_lower_bound=None,
+    )
+
+    q_dim = num_heads * head_k_dim
+    k_dim = num_heads * num_householder * head_k_dim
+    v_dim = num_heads * num_householder * head_v_dim
+    values = iter(range(1, 1 << 20))
+
+    def state(*shape: int, dtype: torch.dtype) -> torch.Tensor:
+        numel = torch.Size(shape).numel()
+        return torch.tensor([next(values) for _ in range(numel)], dtype=dtype).view(
+            shape
+        )
+
+    conv_parts = [
+        state(NUM_BLOCKS, dim, CONV_ROWS, dtype=torch.float16)
+        for dim in (q_dim, k_dim, v_dim)
+    ]
+    temporal = state(NUM_BLOCKS, num_heads, head_v_dim, head_k_dim, dtype=torch.float32)
+
+    def make_rank_page(tp_size: int, tp_rank: int, *, zero: bool = False):
+        vllm_config = create_vllm_config(block_size=BLOCK_SIZE)
+        vllm_config.model_config.hf_text_config = hf_config
+        vllm_config.model_config.dtype = torch.float16
+        vllm_config.cache_config.mamba_block_size = BLOCK_SIZE
+        vllm_config.cache_config.mamba_ssm_cache_dtype = "float32"
+        tp_group = MagicMock(world_size=tp_size, rank_in_group=tp_rank)
+        with (
+            set_current_vllm_config(vllm_config),
+            patch.object(parallel_state, "_TP", tp_group),
+            patch.object(
+                mamba_utils, "get_conv_state_layout", return_value=conv_layout
+            ),
+        ):
+            layer = MistralGDPAttention(
+                vllm_config=vllm_config, prefix="model.layers.0.self_attn"
+            )
+            spec = layer.get_kv_cache_spec(vllm_config)
+
+        def shard(t: torch.Tensor) -> torch.Tensor:
+            n = t.shape[1] // tp_size
+            out = t[:, tp_rank * n : (tp_rank + 1) * n]
+            return torch.zeros_like(out) if zero else out
+
+        local_conv = torch.cat([shard(p) for p in conv_parts], dim=1)
+        if conv_layout == "SD":
+            local_conv = local_conv.transpose(1, 2).contiguous()
+        local_temp = shard(temporal)
+        raw = torch.cat(
+            [
+                local_conv.flatten(1).view(torch.uint8),
+                local_temp.flatten(1).view(torch.uint8),
+            ],
+            dim=1,
+        ).flatten()
+        return spec, (raw, raw.view(torch.int8).view(NUM_BLOCKS, 1, 1, -1))
+
+    p_pages = [make_rank_page(p_tp, r) for r in range(p_tp)]
+    p_spec = p_pages[0][0]
+    for d_rank in range(d_tp):
+        d_spec, (expected, _) = make_rank_page(d_tp, d_rank)
+        _, d_page = make_rank_page(d_tp, d_rank, zero=True)
+        transfer_kv(
+            p_spec, [block for _, block in p_pages], p_tp, d_spec, d_page, d_tp, d_rank
+        )
+        assert torch.equal(d_page[0], expected)
