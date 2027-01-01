@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Shutdown deadline with endpoint plugin drains: plugin drains and engine
 shutdown share one `--shutdown-timeout`, so a streaming request still running
-when it expires ends with `finish_reason` `abort` and `[DONE]`.
+when it expires ends with a retryable error event.
 
 Needs `tests/plugins/vllm_add_dummy_endpoint_plugin` installed, as the Plugin
 Integration CI step does.
@@ -66,7 +66,7 @@ def _generated_text(chunk: dict) -> str:
 @pytest.mark.asyncio
 async def test_plugin_drain_and_engine_shutdown_share_the_shutdown_timeout():
     """A plugin drain holds shutdown until its own timeout, while streaming
-    requests keep generating. They are aborted when `--shutdown-timeout`
+    requests keep generating. They end with an error when `--shutdown-timeout`
     expires, counted from the signal, not from the start of engine shutdown,
     and the server exits within its documented margin."""
     long_request = {
@@ -128,12 +128,12 @@ async def test_plugin_drain_and_engine_shutdown_share_the_shutdown_timeout():
         for events in results:
             assert events[-1][1] == "[DONE]"
             chunks = [(t - start, json.loads(data)) for t, data in events[:-1]]
-            assert not [chunk for _, chunk in chunks if "error" in chunk]
+            assert not [chunk for _, chunk in chunks[:-1] if "error" in chunk]
             finished_at, final = chunks[-1]
-            assert final["choices"][0]["finish_reason"] == "abort"
+            assert final["error"]["code"] == 503
             assert _SHUTDOWN_TIMEOUT - 0.5 <= finished_at <= _SHUTDOWN_TIMEOUT + 3
             # The engine keeps generating while the plugin drains: a chunk
-            # before the terminal abort chunk carries generated text after the
+            # before the terminal error event carries generated text after the
             # drain deadline.
             assert any(
                 t > _DRAIN_TIMEOUT

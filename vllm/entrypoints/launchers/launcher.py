@@ -435,11 +435,14 @@ async def serve_http(
 
 async def _abort_at(engine_client: EngineClient, deadline: float) -> None:
     """Abort the client's unfinished requests at `deadline`, a
-    `time.monotonic()` value."""
+    `time.monotonic()` value, with the error that EngineCore gives requests at
+    its own shutdown deadline."""
+    from vllm.v1.engine.core import ENGINE_SHUTTING_DOWN_ERROR
+
     await asyncio.sleep(max(deadline - time.monotonic(), 0))
     logger.info("[shutdown] API server: shutdown timeout expired; aborting requests")
     try:
-        await engine_client.abort_all()
+        await engine_client.abort_all(ENGINE_SHUTTING_DOWN_ERROR.to_exception())
     except Exception:
         logger.exception("[shutdown] API server: failed to abort requests")
 

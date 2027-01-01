@@ -50,6 +50,7 @@ from vllm.entrypoints.launchers.launcher import (
     serve_http,
     terminate_if_errored,
 )
+from vllm.exceptions import RetryableRequestError
 from vllm.logger import configure_logging_from_args
 from vllm.plugins import (
     DEFAULT_PLUGINS_GROUP,
@@ -500,12 +501,14 @@ class _ServingEngineClient(_FakeEngineClient):
         self.is_running = True
         self.should_keep_api_server_alive = False
         self.aborted_at: float | None = None
+        self.abort_error: Exception | None = None
 
     async def check_health(self) -> None:
         pass
 
-    async def abort_all(self) -> None:
+    async def abort_all(self, error: Exception) -> None:
         self.aborted_at = time.monotonic()
+        self.abort_error = error
 
     def shutdown(self, timeout: float | None = None) -> None:
         self.shutdown_allowance = timeout
@@ -520,8 +523,8 @@ class _EngineWithRequests(_ServingEngineClient):
         super().__init__(events, shutdown_timeout)
         self.requests_aborted = threading.Event()
 
-    async def abort_all(self) -> None:
-        await super().abort_all()
+    async def abort_all(self, error: Exception) -> None:
+        await super().abort_all(error)
         self.events.append("abort_all")
         self.requests_aborted.set()
 
@@ -1962,6 +1965,7 @@ async def test_unfinished_requests_are_aborted_at_the_shutdown_deadline(
     ]
     assert engine.aborted_at is not None
     assert 3 <= engine.aborted_at - start < 4
+    assert isinstance(engine.abort_error, RetryableRequestError)
     assert engine.shutdown_allowance is not None
     assert 5.5 < engine.shutdown_allowance <= 6
 
