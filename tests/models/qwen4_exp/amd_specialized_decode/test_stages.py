@@ -1730,44 +1730,36 @@ def test_step_routing(change, why):
     assert step_reason({"gdn": md}, "gdn", 5) is not None
 
 
-def test_grid_barrier_give_up_records_the_wait():
-    """Fails if a workgroup missing at a grid barrier hangs the launch, or the
-    records do not name the barrier, its layer and launch and who is missing."""
+def _launch_wait(name, body, buf, out, health, layer):
+    """One launch of every workgroup running `body(g, buf, out)`, a wait, as layer
+    `layer` of a 4-row GDN launch."""
     import flydsl.compiler as flyc
     import flydsl.expr as fx
     from flydsl.expr.typing import Int32, Int64
 
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import (
-        FAILED,
-        decode_records,
-        health_words,
-        launch_id,
-    )
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.common.grid import (
-        FOLD_BASE,
-        PER_STRIPE,
-        SLOT_WORDS,
-        Grid,
-        grid_sync,
-        prologue,
-        sync_words,
-    )
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import BLOCKS, THREADS
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import launch_id
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.common import grid
 
-    skip = 5
     default_stream = fx.Stream(None)
 
     @fx.struct
     class Smem:
         word: fx.Array[fx.Int32, 4, 16]
 
-    @flyc.kernel(name="t_give_up", known_block_size=[THREADS, 1, 1])
-    def kern(s0: Int64, s1: Int64, folds: Int64, health: Int64, layer: Int32):
-        tid, bid = fx.thread_idx.x, fx.block_idx.x
+    @flyc.kernel(name=name, known_block_size=[L.THREADS, 1, 1])
+    def kern(
+        s0: Int64,
+        s1: Int64,
+        folds: Int64,
+        health: Int64,
+        layer: Int32,
+        buf: Int64,
+        out: Int64,
+    ):
         sm = fx.SharedAllocator().allocate(Smem).peek()
-        g = Grid(
-            tid,
-            bid,
+        g = grid.Grid(
+            fx.thread_idx.x,
+            fx.block_idx.x,
             s0,
             s1,
             folds,
@@ -1776,9 +1768,8 @@ def test_grid_barrier_give_up_records_the_wait():
             layer,
             launch_id("gdn", 4),
         )
-        prologue(g)
-        if fx.Int32(bid) != fx.Int32(skip):
-            grid_sync(g)
+        grid.prologue(g)
+        body(g, buf, out)
 
     @flyc.jit
     def launch(
@@ -1787,54 +1778,161 @@ def test_grid_barrier_give_up_records_the_wait():
         folds: Int64,
         health: Int64,
         layer: Int32,
+        buf: Int64,
+        out: Int64,
         stream: fx.Stream = default_stream,
     ):
-        kern(s0, s1, folds, health, layer).launch(
-            grid=(BLOCKS,), block=(THREADS,), stream=stream
+        kern(s0, s1, folds, health, layer, buf, out).launch(
+            grid=(L.BLOCKS,), block=(L.THREADS,), stream=stream
         )
 
-    sync = torch.zeros(sync_words(), dtype=torch.int32, device="cuda")
-    health = torch.zeros(health_words(BLOCKS), dtype=torch.int32, device="cuda")
+    sync = torch.zeros(grid.sync_words(), dtype=torch.int32, device="cuda")
     base = sync.data_ptr()
     launch(
         base,
-        base + 4 * SLOT_WORDS,
-        base + 4 * FOLD_BASE,
+        base + 4 * grid.SLOT_WORDS,
+        base + 4 * grid.FOLD_BASE,
         health.data_ptr(),
-        7,
+        layer,
+        buf.data_ptr(),
+        out.data_ptr(),
         torch.cuda.current_stream(),
     )
     torch.accelerator.synchronize()
+
+
+def _health():
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import health_words
+
+    return torch.zeros(health_words(L.BLOCKS), dtype=torch.int32, device="cuda")
+
+
+def test_grid_barrier_give_up_records_the_wait():
+    """Fails if a workgroup missing at a grid barrier hangs the launch, or the
+    records do not name the barrier, its layer and launch and who is missing."""
+    import flydsl.expr as fx
+
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import (
+        FAILED,
+        decode_records,
+    )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.common import grid, ops
+
+    skip = 5
+
+    @ops.traced
+    def body(g, buf, out):
+        if g.bid != fx.Int32(skip):
+            grid.grid_sync(g)
+
+    health, unused = _health(), torch.zeros(1, device="cuda")
+    _launch_wait("t_give_up_grid", body, unused, unused, health, 7)
     assert health[FAILED].item() == 1
     records = decode_records(health.tolist())
-    assert sorted(r["cta"] for r in records) == [b for b in range(BLOCKS) if b != skip]
+    assert sorted(r["cta"] for r in records) == [
+        b for b in range(L.BLOCKS) if b != skip
+    ]
     stripe = (skip % 8) * 8 + (skip // 8) % 8
     for r in records:
         assert (r["site"], r["layer"], r["launch"]) == ("grid barrier", 7, "gdn s4")
-        assert r["target"] == PER_STRIPE
+        assert r["target"] == grid.PER_STRIPE
         assert r["stripes_behind"] == [stripe]
 
 
+def _check_give_up(health, site, seen, target):
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.abi import (
+        FAILED,
+        decode_records,
+    )
+
+    assert health[FAILED].item() == 1
+    records = decode_records(health.tolist())
+    assert sorted(r["cta"] for r in records) == list(range(L.BLOCKS))
+    for r in records:
+        assert (r["site"], r["layer"], r["launch"]) == (site, 7, "gdn s4")
+        assert (r["seen"], r["target"]) == (seen, target)
+
+
+def test_tagged_give_up_records_the_wait():
+    """Fails if a (value, tag) pair that is never published hangs the launch, or the
+    records do not name the hand-off and the tags seen and waited for."""
+    import flydsl.expr as fx
+
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.common import ops
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import tagged
+
+    tag, stale, missing = 1000, 700, 5
+
+    @ops.traced
+    def body(g, buf, out):
+        got = tagged.poll(g, [(buf, g.lane, 1)], fx.Int32(tag))
+        ops.st(out, g.lane, got[0][0], ops.CM_DEV)
+
+    values = torch.arange(64, dtype=torch.int32, device="cuda") + 1
+    pairs = torch.stack([values, torch.full_like(values, tag)], dim=1)
+    pairs[missing, 1] = stale
+    out, health = torch.zeros_like(values), _health()
+    _launch_wait("t_give_up_tagged", body, pairs, out, health, 7)
+    _check_give_up(health, "tagged hand-off", stale, tag)
+    assert torch.equal(out, values)
+
+
+def test_exchange_give_up_stays_on_its_line():
+    """Fails if an exchange line whose flag is never set hangs the launch, if the
+    records do not name the wait, or if the payload loads after it, or after any
+    later wait of the failed rank, leave the line."""
+    import flydsl.expr as fx
+
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.common import ops
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import exchange as ex
+
+    # a lane reads 8 columns of token `wave` from the line of column group `lane // 8`
+    rows, slot, tag, stale, missing = ex.TOKENS, 1, 1000, 700, 3
+
+    @ops.traced
+    def body(g, buf, out):
+        xch = ex.Exchange([buf], buf, 0, 1, slot, tag, rows)
+        group = g.lane // 8
+        gates = ex.wait_lines(g, xch, [group])
+        got = xch.get(0, group, g.wave, g.lane % 8, gates[0])
+        low = fx.Vector.from_elements(got[:4], fx.Float32)
+        high = fx.Vector.from_elements(got[4:], fx.Float32)
+        ops.st(out, g.tid * 8, low, ops.CM_DEV)
+        ops.st(out, g.tid * 8 + 4, high, ops.CM_DEV)
+
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    words = ex.mailbox_bytes(1) // 4
+    payload = torch.randn(2 * words, generator=gen, device="cuda").to(torch.bfloat16)
+    mailbox = payload.clone().view(torch.int32)
+    row = slot * ex.row_words()
+    flags = mailbox[row + ex.FLAGS_AT :][: ex.flag_words(rows)]
+    flags.fill_(tag)
+    flags[missing] = stale
+
+    tid = torch.arange(L.THREADS, device="cuda")
+    lane, wave = tid % 64, tid // 64
+    first = row + lane // 8 * ex.LINE_DWORDS + wave * 32 + lane % 8 * 4
+    want = payload[(2 * first)[:, None] + torch.arange(8, device="cuda")].float()
+    health = _health()
+    for _ in range(2):  # the second launch finds the rank failed and does not wait
+        out = torch.zeros(L.THREADS, 8, device="cuda")
+        _launch_wait("t_give_up_exchange", body, mailbox, out, health, 7)
+        _check_give_up(health, "TP exchange line", stale, tag)
+        assert torch.equal(out, want)
+
+
 @pytest.mark.parametrize("hidden, wide", [(2560, True), (2048, False)])
-def test_serves_wide_dispatch(hidden, wide):
+def test_serves_wide_dispatch(deployment, hidden, wide):
     """Fails if `--monokernel` sends Qwen4-35B (hidden 2048) to the wide kernels,
     or Qwen3.8-Flash-Next (hidden 2560) to the Qwen4-35B ones."""
-    from types import SimpleNamespace
-
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.runtime import (
         serves_wide,
         specialized_decode_config,
     )
 
-    cfg = SimpleNamespace(
-        kernel_config=SimpleNamespace(monokernel=True),
-        model_config=SimpleNamespace(
-            hf_text_config=SimpleNamespace(hidden_size=hidden)
-        ),
-    )
-    assert serves_wide(cfg) is wide
-    if not wide:
-        assert specialized_decode_config(cfg) is None
+    deployment.model_config.hf_text_config.hidden_size = hidden
+    assert serves_wide(deployment) is wide
+    assert (specialized_decode_config(deployment) is not None) is wide
 
 
 def _qsa_proj_kernel(sh, rows):

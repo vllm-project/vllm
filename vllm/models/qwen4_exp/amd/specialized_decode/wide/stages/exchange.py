@@ -142,8 +142,9 @@ def _put_partial(xch, line_at, t8, seg, vals, live):
 def wait_lines(g, ex, lines):
     """Poll, from every lane, the flags of `lines` (a list of Int32 line
     indices, the lane's own) of every source rank until all carry the tag,
-    bounded. Returns the per (line, source) differences from the tag (zero
-    once the poll ends), to add to the lines' payload loads."""
+    bounded. Returns the per (line, source) differences from the tag, to add to the
+    lines' payload loads so that none is issued before the poll ends: zero, also
+    after a wait that failed, whose loads then read stale words of their own line."""
     idx = [
         ex.flag_index(fx.Int32(src), line)
         for line in lines
@@ -164,7 +165,7 @@ def wait_lines(g, ex, lines):
         why = late.select(fx.Int32(1), fx.Int32(0))
     if why == 1:
         give_up(g, SITE_PEER, seen[0], ex.tag)
-    return [v - ex.tag for v in seen]
+    return [(why == 0).select(v - ex.tag, fx.Int32(0)) for v in seen]
 
 
 class GroupTile(TraceInvariant):
