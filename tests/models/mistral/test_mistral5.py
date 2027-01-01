@@ -8,7 +8,10 @@ from typing import Any
 
 import pytest
 import torch
+from transformers import LlamaConfig
 
+from tests.config_utils import create_test_vllm_config
+from vllm.config import SpeculativeConfig, set_current_vllm_config
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization import get_quantization_config
 from vllm.models.mistral.common.layer_pattern import (
@@ -1070,6 +1073,37 @@ def test_mistral5_mtp_propagates_target_max_model_len(monkeypatch: pytest.Monkey
     assert observed["indexer_buf"] == 1_048_576 * (576 * 2 // 132) * 2
     assert vllm_config.model_config is target_model_config
     assert draft_model_config.max_model_len == 128_000
+
+
+def test_mistral5_mtp_top_tokens_match_full_argmax(
+    dist_init, monkeypatch: pytest.MonkeyPatch
+):
+    """`use_local_argmax_reduction` drafts the same tokens as the full logits."""
+    from vllm.models.mistral.mistral5.nvidia import mtp as mtp_mod
+
+    hf_config = LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        vocab_size=1000,
+        hidden_size=64,
+        num_attention_heads=4,
+        softmax_tanh_gating=30.0,
+    )
+    vllm_config = create_test_vllm_config(hf_config)
+    vllm_config.speculative_config = SpeculativeConfig(
+        model=vllm_config.model_config.model,
+        num_speculative_tokens=1,
+        target_model_config=vllm_config.model_config,
+        target_parallel_config=vllm_config.parallel_config,
+    )
+    monkeypatch.setattr(mtp_mod, "Mistral5MTPModel", lambda **_: torch.nn.Identity())
+    with set_current_vllm_config(vllm_config):
+        draft_model = mtp_mod.Mistral5MTP(vllm_config=vllm_config)
+
+    generator = torch.Generator().manual_seed(0)
+    torch.nn.init.normal_(draft_model.lm_head.weight, generator=generator)
+    hidden_states = torch.randn(32, hf_config.hidden_size, generator=generator)
+    logits = draft_model.compute_logits(hidden_states)
+    assert torch.equal(draft_model.get_top_tokens(hidden_states), logits.argmax(-1))
 
 
 @pytest.mark.parametrize(
