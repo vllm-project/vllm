@@ -462,6 +462,71 @@ class TestStreamingScheduler(unittest.TestCase):
             "block_hashes[0] still fingerprints the discarded sampled token"
         )
 
+    def test_second_streaming_turn_reports_prefill_stats(self):
+        scheduler = create_scheduler()
+
+        def run_turn(prompt):
+            params = SamplingParams(stop_token_ids=[STOP_TOKEN], max_tokens=16)
+            scheduler.add_request(Request("s", prompt, params, None, resumable=True))
+            scheduled = scheduler.schedule()
+            output = ModelRunnerOutput(
+                req_ids=["s"],
+                sampled_token_ids=[[STOP_TOKEN]],
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            )
+            result = scheduler.update_from_output(scheduled, output)[0].outputs[0]
+            return scheduled.num_scheduled_tokens["s"], result.prefill_stats
+
+        first_scheduled, first_stats = run_turn(list(range(40)))
+        second_scheduled, second_stats = run_turn(list(range(40, 80)))
+
+        assert first_scheduled == second_scheduled == 40
+        assert first_stats is not None
+        assert second_stats is not None
+        assert second_stats.num_prompt_tokens == 80
+        assert second_stats.num_cached_tokens == 40
+        assert second_stats.num_computed_tokens == 40
+
+    def test_streaming_prefill_stats_after_preempted_stop(self):
+        """A new turn reports the cache hits and compute from its actual admission."""
+        init_none_hash(sha256)
+        scheduler = create_async_scheduler(
+            async_scheduling=True, enable_prefix_caching=True
+        )
+        session = Request(
+            "x",
+            list(range(20)),
+            SamplingParams(stop_token_ids=[STOP_TOKEN], max_tokens=16),
+            None,
+            block_hasher=get_request_block_hasher(16, sha256),
+            resumable=True,
+        )
+        scheduler.add_request(session)
+        scheduler.update_from_output(scheduler.schedule(), _model_output("x", [20]))
+        in_flight = scheduler.schedule()
+
+        scheduler.running.remove(session)
+        scheduler._preempt_request(session, timestamp=0.0)
+        scheduler.update_from_output(in_flight, _model_output("x", [STOP_TOKEN]))
+
+        scheduler.add_request(DummyRequest("x", prompt_token_ids=[21, 22]))
+        assert session.num_computed_tokens == 0
+
+        scheduled = scheduler.schedule()
+        actual = scheduled.num_scheduled_tokens["x"]
+        assert actual == 7
+
+        outputs = scheduler.update_from_output(
+            scheduled, _model_output("x", [STOP_TOKEN])
+        )
+        stats = outputs[0].outputs[0].prefill_stats
+        assert stats.num_prompt_tokens == 23
+        assert stats.num_cached_tokens + stats.num_computed_tokens == 23
+        assert stats.num_computed_tokens == actual
+        assert stats.num_local_cached_tokens == 16
+
     def test_streaming_e2e_lifecycle(self):
         """Comprehensive integration test covering complete streaming request lifecycle
         including scheduler state management and aliasing bug prevention.
