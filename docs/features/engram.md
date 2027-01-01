@@ -23,6 +23,7 @@ Engram layers are declared by the checkpoint, not chosen at serve time:
 | `DeepseekV41ForCausalLM` | `engram_layer_ids` | e.g. `deepseek-ai/DeepSeek-V4.1-Flash` |
 | `Qwen4ExpForCausalLM` / `Qwen4ExpForConditionalGeneration` | `ple_layer_ids` | same mechanism, called PLE |
 | `Qwen4MoeForConditionalGeneration` | `ple_layer_ids` | same as Qwen4Exp |
+| `River1ForCausalLM` | `engram_config` | hash parameters come from the checkpoint's `engram.json`; BF16 tables (437 GiB) |
 
 Passing `--engram-config` for a model without n-gram embedding layers fails at
 startup. Engram runs on CUDA-alike platforms, and on XPU for the Qwen4Exp and

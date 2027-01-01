@@ -217,6 +217,7 @@ _TEXT_GENERATION_MODELS = {
     "Qwen3_5ForCausalLM": ("vllm.models.qwen3_5", "Qwen3_5ForCausalLM"),
     "Qwen3_5MoeForCausalLM": ("vllm.models.qwen3_5", "Qwen3_5MoeForCausalLM"),
     "RicursiveForCausalLM": ("ricursive", "RicursiveForCausalLM"),
+    "River1ForCausalLM": ("vllm.models.river1", "River1ForCausalLM"),
     "Step1ForCausalLM": ("step1", "Step1ForCausalLM"),
     "Step3TextForCausalLM": ("step3_text", "Step3TextForCausalLM"),
     "Step3p5ForCausalLM": ("step3p5", "Step3p5ForCausalLM"),
