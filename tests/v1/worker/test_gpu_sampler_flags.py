@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
 from collections.abc import Sequence
+from importlib.util import find_spec
 from types import SimpleNamespace
 
 import numpy as np
@@ -180,6 +182,37 @@ def test_loop_break_alone_needs_logits_processing(
     sampler.add_request(3, SamplingParams(thinking_loop_break=thinking_loop_break))
 
     assert sampler.needs_logits_processing[3] == expected
+
+
+@pytest.mark.parametrize(
+    ("sampling_params", "served"),
+    [
+        pytest.param(SamplingParams(), False, id="loop-break"),
+        pytest.param(SamplingParams(thinking_loop_break=False), True, id="opt-out"),
+        pytest.param(
+            SamplingParams(thinking_loop_break=False, thinking_token_budget=3),
+            False,
+            id="budget",
+        ),
+    ],
+)
+def test_amd_fused_lm_head_leaves_thinking_requests_to_the_sampler(
+    monkeypatch: pytest.MonkeyPatch, sampling_params: SamplingParams, served: bool
+):
+    """DeepSeek-V4.1's fused LM head has no thinking-budget or loop-break step."""
+    if find_spec("aiter") is None:
+        # Only the peer mailboxes need the ROCm library, not the request check.
+        monkeypatch.setitem(
+            sys.modules,
+            "aiter.ops.flydsl.quick_allreduce_int4_ipc",
+            SimpleNamespace(UncachedIpcHeap=None),
+        )
+    from vllm.models.deepseek_v41.amd.mono.lm_head.head import request_supported
+
+    sampler = _make_sampler(reasoning_config=MockLoopBreakReasoningConfig())
+    sampler.add_request(3, sampling_params)
+
+    assert request_supported(sampler, 3, sampling_params) == served
 
 
 def test_logits_processing_cache_is_overwritten_when_slot_is_reused():
