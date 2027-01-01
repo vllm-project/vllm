@@ -67,7 +67,8 @@ __device__ __forceinline__ void mbarrier_init(uint64_t& barrier,
   uint32_t const barrier_addr =
       static_cast<uint32_t>(__cvta_generic_to_shared(&barrier));
   asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(barrier_addr),
-               "r"(thread_count));
+               "r"(thread_count)
+               : "memory");
 }
 
 __device__ __forceinline__ void mbarrier_expect_tx(uint64_t& barrier,
@@ -76,7 +77,8 @@ __device__ __forceinline__ void mbarrier_expect_tx(uint64_t& barrier,
       static_cast<uint32_t>(__cvta_generic_to_shared(&barrier));
   asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(
                    barrier_addr),
-               "r"(bytes));
+               "r"(bytes)
+               : "memory");
 }
 
 __device__ __forceinline__ void mbarrier_wait(uint64_t& barrier, int phase) {

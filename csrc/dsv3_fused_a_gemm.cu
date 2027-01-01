@@ -121,7 +121,8 @@ __device__ void initialize_barrier(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   uint32_t smem_int_ptr = __nvvm_get_smem_pointer(smem_barrier);
   asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(smem_int_ptr),
-               "r"(thread_count));
+               "r"(thread_count)
+               : "memory");
 #endif
 }
 
@@ -141,7 +142,8 @@ __device__ void wait_barrier(
       "bra                   LAB_WAIT;\n"
       "DONE:\n"
       "}\n" ::"r"(smem_int_ptr),
-      "r"(phase_bit));
+      "r"(phase_bit)
+      : "memory");
 #endif
 }
 
@@ -156,7 +158,8 @@ __device__ bool try_wait_barrier(uint64_t* smem_ptr, int phase_bit) {
       "selp.b32 %0, 1, 0, P1; \n\t"
       "}"
       : "=r"(wait_complete)
-      : "r"(smem_int_ptr), "r"(phase_bit));
+      : "r"(smem_int_ptr), "r"(phase_bit)
+      : "memory");
   return static_cast<bool>(wait_complete);
 #endif
   return false;
@@ -172,7 +175,8 @@ __device__ void arrive_barrier(
       "{\n"
       ".reg .b64 state; \n"
       "mbarrier.arrive.shared::cta.b64   state, [%0];\n"
-      "}\n" ::"r"(smem_int_ptr));
+      "}\n" ::"r"(smem_int_ptr)
+      : "memory");
 #endif
 }
 
@@ -181,7 +185,8 @@ __device__ void ldgsts_arrive(uint64_t* smem_barrier) {
   uint32_t smem_int_ptr = __nvvm_get_smem_pointer(smem_barrier);
   asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];"
                :
-               : "r"(smem_int_ptr));
+               : "r"(smem_int_ptr)
+               : "memory");
 #endif
 }
 
