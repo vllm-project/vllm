@@ -39,8 +39,13 @@ from .utils.constants import (
 logger = init_logger(__name__)
 
 # A worker with more connections than another leaves a pending connection to
-# the less loaded one, rechecking every 1 ms, for up to 5 ms (it may be busy).
-_ACCEPT_DEFER_CHECKS = 5
+# the less loaded one, rechecking every 1 ms, for up to 5 ms per turn.
+_ACCEPT_DEFER_S = 0.005
+_ACCEPT_DEFER_INTERVAL_S = 0.001
+# While a worker is the least loaded, drain queued connections up to this
+# margin above the least-loaded peer so bursts do not stall at one accept per
+# event loop turn while still staying balanced across healthy workers.
+_ACCEPT_BURST_MARGIN = 1
 # The load of a worker that is not accepting (also the initial value of the
 # shared array), so it is never the least loaded.
 _NOT_ACCEPTING = 2**31 - 1
@@ -98,6 +103,11 @@ class NoSignalServer(uvicorn.Server):
         loads, index = self.peer_loads
         return loads[index] <= min(loads)
 
+    def _within_burst_margin(self) -> bool:
+        assert self.peer_loads is not None
+        loads, index = self.peer_loads
+        return loads[index] <= min(loads) + _ACCEPT_BURST_MARGIN
+
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
         try:
             await self._startup(sockets)
@@ -132,23 +142,32 @@ class NoSignalServer(uvicorn.Server):
             await _readable(loop, sock)
             # Connections closed since the last accept; peers refresh likewise.
             self._publish_load()
-            for _ in range(_ACCEPT_DEFER_CHECKS):
-                if self._least_loaded():
+            if not self._least_loaded():
+                # Give a lagging peer a second turn once we exceed the burst
+                # margin. Bound the wait even if that peer stops accepting.
+                turns = 1 if self._within_burst_margin() else 2
+                deadline = loop.time() + turns * _ACCEPT_DEFER_S
+                while not self._least_loaded() and loop.time() < deadline:
+                    await asyncio.sleep(_ACCEPT_DEFER_INTERVAL_S)
+            # A peer may just be busy for longer than the deferral. Make
+            # progress in that case, but yield after a single connection.
+            deferred = not self._least_loaded()
+            while True:
+                try:
+                    conn, _ = sock.accept()
+                except (BlockingIOError, InterruptedError, ConnectionAbortedError):
+                    break  # queue empty, or another worker took it
+                except OSError:
+                    # e.g. EMFILE; asyncio's own server also retries after 1 s.
+                    logger.exception("Error accepting a connection")
+                    await asyncio.sleep(1)
                     break
-                await asyncio.sleep(0.001)
-            try:
-                conn, _ = sock.accept()
-            except (BlockingIOError, InterruptedError, ConnectionAbortedError):
-                continue  # another worker took it
-            except OSError:
-                # e.g. EMFILE; asyncio's own server also retries after 1 s.
-                logger.exception("Error accepting a connection")
-                await asyncio.sleep(1)
-                continue
-            self._connecting += 1
-            self._publish_load()
-            # Its own task, so a TLS handshake does not hold up the next accept.
-            self._track(self._connect(loop, conn))
+                self._connecting += 1
+                self._publish_load()
+                # Its own task, so a TLS handshake does not hold up the next accept.
+                self._track(self._connect(loop, conn))
+                if deferred or not self._within_burst_margin():
+                    break
 
     async def _connect(self, loop: asyncio.AbstractEventLoop, conn: socket.socket):
         config = self.config
