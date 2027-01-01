@@ -41,11 +41,14 @@ import shutil
 import socket
 import subprocess
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import MISSING, asdict, dataclass, fields
 from datetime import datetime
 from pathlib import Path
 
-from utils import METRICS, GuideLLM, KVCacheCalibration, VLLMServer, compare
+if __package__:
+    from .utils import METRICS, GuideLLM, KVCacheCalibration, VLLMServer, compare
+else:
+    from utils import METRICS, GuideLLM, KVCacheCalibration, VLLMServer, compare
 
 FS_SCRATCH = "bench-scratch"
 
@@ -112,6 +115,15 @@ class Capacity:
             "exactly one of requests or bytes must be set"
         )
 
+    @classmethod
+    def from_dict(cls, data: dict) -> "Capacity":
+        # materialize() fills both units, but the constructor expects just one.
+        if data.get("requests") is None:
+            return cls(bytes=data["bytes"])
+        capacity = cls(requests=data["requests"])
+        capacity.bytes = data.get("bytes")
+        return capacity
+
     def get_num_requests(self) -> int:
         assert self.requests is not None, "not materialized"
         return self.requests
@@ -164,6 +176,36 @@ class Scenario:
     isl_tokens: int = BENCH_PROMPT_TOKENS  # per-turn prompt tokens
     phase: str = "prefill"  # PHASES key
     _per_group_block_bytes: float | None = None
+
+    @classmethod
+    def from_dict(cls, spec: dict) -> "Scenario | None":
+        """Restore a saved scenario, or return None for a partial legacy spec."""
+        data = {}
+        for field in fields(cls):
+            if field.name in spec:
+                data[field.name] = spec[field.name]
+            elif field.default is MISSING:
+                return None
+        for tier in ("gpu", "cpu"):
+            capacity = data[tier] or {}
+            if capacity.get("requests") is None and capacity.get("bytes") is None:
+                return None
+            data[tier] = Capacity.from_dict(capacity)
+        return cls(**data)
+
+    @classmethod
+    def workload_differences(cls, a: dict, b: dict) -> list[str]:
+        """Only compare recorded workload fields, not tier capacities or layout."""
+        left, right = cls.from_dict(a), cls.from_dict(b)
+        differences = []
+        for key in ("concurrency", "phase", "prefix_tokens", "isl_tokens"):
+            if key not in a or key not in b:
+                continue
+            old = getattr(left, key, a[key])
+            new = getattr(right, key, b[key])
+            if old != new:
+                differences.append(f"{key}={old} -> {new}")
+        return differences
 
     def max_per_request_bytes(self, per_group_block_bytes: float) -> float:
         """Worst-case KV bytes resident for one request at its last turn.
