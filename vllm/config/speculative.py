@@ -1449,14 +1449,17 @@ class SpeculativeConfig:
     @staticmethod
     def _select_draft_hf_overrides(
         overrides: Mapping[str, Any],
+        allowed_keys: frozenset[str] = _DRAFT_HF_OVERRIDE_KEYS,
     ) -> dict[str, Any]:
         """Keep draft-relevant keys, including those nested under VL wrappers."""
         selected: dict[str, Any] = {}
         for key, value in overrides.items():
-            if key in _DRAFT_HF_OVERRIDE_KEYS:
+            if key in allowed_keys:
                 selected[key] = copy.deepcopy(value)
             elif key in _NESTED_HF_CONFIG_KEYS and isinstance(value, Mapping):
-                nested = SpeculativeConfig._select_draft_hf_overrides(value)
+                nested = SpeculativeConfig._select_draft_hf_overrides(
+                    value, allowed_keys
+                )
                 if nested:
                     selected[key] = nested
         return selected
@@ -1467,15 +1470,16 @@ class SpeculativeConfig:
         hf_config: PreTrainedConfig,
         transformers_mtp_overrides: dict[str, Any] | None = None,
     ) -> PreTrainedConfig:
-        """Apply dict rope overrides, then the draft arch rewrite.
+        """Apply dict overrides, then the draft arch rewrite.
 
-        Dict patches run first so nested keys (`text_config.rope_parameters`)
-        apply before arch mapping may promote `text_config`. Nested wrappers
-        are skipped on flat draft configs, where setting them would create a
-        bare `text_config` dict that `get_text_config()` picks up instead.
+        Dict patches run first so top-level `quantization_config` and nested
+        keys (`text_config.rope_parameters`) apply before arch mapping may
+        promote `text_config`. Nested wrappers are skipped on flat draft
+        configs, where setting them would create a bare `text_config` dict
+        that `get_text_config()` picks up instead.
         """
         overrides = {
-            key: value
+            key: copy.deepcopy(value)
             for key, value in target_hf_overrides.items()
             if key not in _NESTED_HF_CONFIG_KEYS
             or getattr(hf_config, key, None) is not None
@@ -1489,6 +1493,8 @@ class SpeculativeConfig:
     def compose_draft_hf_overrides(
         target_hf_overrides: HfOverrides | None,
         transformers_mtp_overrides: dict[str, Any] | None = None,
+        *,
+        extra_keys: frozenset[str] = frozenset(),
     ) -> Callable[[PreTrainedConfig], PreTrainedConfig]:
         """Build the `hf_overrides` for the draft `ModelConfig`.
 
@@ -1498,8 +1504,9 @@ class SpeculativeConfig:
         target is instantiated at full size even when the target is shrunk.
 
         Dict overrides are target-specific by default. Only keys in
-        `_DRAFT_HF_OVERRIDE_KEYS` are forwarded to the draft, including those
-        nested under supported HF config wrappers.
+        `_DRAFT_HF_OVERRIDE_KEYS` (plus any speculator-supplied `extra_keys`)
+        are forwarded to the draft, including those nested under supported HF
+        config wrappers.
 
         The composed override must stay picklable: the draft `ModelConfig`
         is sent to spawned engine-core processes, so a local closure would
@@ -1521,7 +1528,7 @@ class SpeculativeConfig:
             )
 
         draft_overrides = SpeculativeConfig._select_draft_hf_overrides(
-            target_hf_overrides
+            target_hf_overrides, _DRAFT_HF_OVERRIDE_KEYS | extra_keys
         )
         if not draft_overrides:
             return functools.partial(

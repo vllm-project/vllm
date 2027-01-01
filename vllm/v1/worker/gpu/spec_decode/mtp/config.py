@@ -56,13 +56,16 @@ class MTPSpeculatorConfig(EagleSpeculatorConfig):
         return target.model_weights or target.model
 
     @classmethod
-    def draft_quantization_config(cls, spec: "SpeculativeConfig") -> Any:
+    def shares_target_quantization(cls, spec: "SpeculativeConfig") -> bool:
         # The draft layers come from the target checkpoint: with the target's
-        # quantization they also take its --quantization-config overrides.
+        # quantization they also take its quantization overrides.
         target = spec.target_model_config
-        if target is None or spec.quantization != target.quantization:
-            return None
-        return copy.deepcopy(target.quantization_config)
+        return (
+            target is not None
+            and getattr(spec, "model", None)
+            in (None, target.model, target.model_weights)
+            and spec.quantization == target.quantization
+        )
 
     @classmethod
     def transformers_backend_hf_overrides(
