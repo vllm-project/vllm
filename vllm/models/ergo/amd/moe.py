@@ -555,11 +555,8 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         ):
             self.akr_fused_ep = AkrFusedEp.prepare(self, experts)
         if self.use_fused_ep_prefill:
-            # The token-sharded steps hold the whole shared expert on every
-            # rank: with the fused EP MoE, and also where it does not serve the
-            # layer (64 experts per rank at TP4 + EP4). The staged path
-            # (all-gather x, this rank's experts, reduce-scatter) then needs no
-            # all-gather / reduce-scatter for the shared expert either.
+            # Token-sharded steps hold the whole shared expert on every rank,
+            # also where the fused EP MoE does not serve the layer (TP4 + EP4).
             self.replicated_shared = ReplicatedSharedExpert.prepare(
                 self.shared_up_proj,
                 self.shared_down_proj,
