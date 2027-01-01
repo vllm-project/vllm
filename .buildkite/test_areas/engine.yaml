@@ -360,6 +360,7 @@ steps:
   device: h100
   num_devices: 1
   key: replayssm-e2e-nightly-1gpu
+  gpu_memory_gib: 39
   optional: true
   automatic_shard: true
   timeout_in_minutes: 150
