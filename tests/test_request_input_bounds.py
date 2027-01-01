@@ -30,7 +30,7 @@ from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs.engine import embeds_input, mm_input
-from vllm.multimodal.inputs import PlaceholderRange
+from vllm.multimodal.inputs import MultiModalKwargsItem, PlaceholderRange
 from vllm.sampling_params import BeamSearchParams
 from vllm.tokenizers import (
     deepseek_v4_encoding,
@@ -155,7 +155,7 @@ def test_rejected_mm_request_invalidates_sender_cache(monkeypatch):
     )
     prompt = mm_input(
         prompt_token_ids=[0] * 1800,
-        mm_kwargs={},
+        mm_kwargs={"image": [MultiModalKwargsItem.dummy() for _ in range(3)]},
         mm_hashes={"image": ["a", "b", "c"]},
         mm_placeholders={
             "image": [PlaceholderRange(offset=o, length=576) for o in (0, 600, 1200)]
@@ -192,8 +192,7 @@ def test_rejected_mm_request_invalidates_sender_cache(monkeypatch):
 def test_rejected_mm_request_invalidates_sender_cache_all_validations(
     monkeypatch, case_id, params, kwargs
 ):
-    """Any validation failure in InputProcessor.process_inputs after rendering
-    a multimodal EngineInput must invalidate the sender cache."""
+    """Only the miss needs to be resent after a validation failure."""
     config = EngineArgs(
         model="llava-hf/llava-1.5-7b-hf",
         max_model_len=2048,
@@ -205,7 +204,7 @@ def test_rejected_mm_request_invalidates_sender_cache_all_validations(
     )
     prompt = mm_input(
         prompt_token_ids=[0] * 1800,
-        mm_kwargs={"image": [None, None]},
+        mm_kwargs={"image": [None, MultiModalKwargsItem.dummy()]},
         mm_hashes={"image": ["img-1", "img-2"]},
         mm_placeholders={
             "image": [
@@ -217,7 +216,7 @@ def test_rejected_mm_request_invalidates_sender_cache_all_validations(
     call_kwargs = {"supported_tasks": ("generate",), **kwargs}
     with pytest.raises(VLLMValidationError):
         processor.process_inputs(f"rejected-{case_id}", prompt, params, **call_kwargs)
-    assert invalidated == ["img-1", "img-2"]
+    assert invalidated == ["img-2"]
 
 
 def test_async_llm_rejected_mm_request_invalidates_sender_cache():
@@ -253,7 +252,7 @@ def test_async_llm_rejected_mm_request_invalidates_sender_cache():
 
     prompt = mm_input(
         prompt_token_ids=[1, 2, 3],
-        mm_kwargs={"image": [None]},
+        mm_kwargs={"image": [MultiModalKwargsItem.dummy()]},
         mm_hashes={"image": ["hash-fast-prefill"]},
         mm_placeholders={"image": [PlaceholderRange(offset=0, length=2)]},
     )
@@ -279,10 +278,16 @@ def test_async_llm_rejected_mm_request_invalidates_sender_cache():
                 MultiModalFeatureSpec(
                     data=None,
                     modality="image",
+                    identifier="cached",
+                    mm_position=PlaceholderRange(offset=0, length=1),
+                ),
+                MultiModalFeatureSpec(
+                    data=MultiModalKwargsItem.dummy(),
+                    modality="image",
                     identifier=mm_hash,
-                    mm_position=PlaceholderRange(offset=0, length=2),
+                    mm_position=PlaceholderRange(offset=1, length=2),
                     mm_hash=mm_hash,
-                )
+                ),
             ],
             sampling_params=SamplingParams(n=n),
             pooling_params=None,

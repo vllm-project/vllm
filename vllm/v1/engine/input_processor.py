@@ -53,22 +53,36 @@ def _has_multimodal_data(prompt: object) -> bool:
 
 
 def extract_mm_hashes(prompt: object) -> list[str]:
-    """Return string multimodal hashes from a rendered EngineInput or
-    EngineCoreRequest."""
+    """Return hashes whose payloads a rejected request would have sent.
+
+    An LRU hit has no payload and may still be needed for UUID-only requests.
+    """
     if isinstance(prompt, EngineCoreRequest):
-        if not prompt.mm_features:
-            return []
-        return [f.mm_hash or f.identifier for f in prompt.mm_features]
+        return [
+            f.mm_hash or f.identifier
+            for f in prompt.mm_features or ()
+            if f.data is not None and not f.skip_mm_cache
+        ]
     if not isinstance(prompt, dict) or "type" not in prompt:
         return []
-    encoder_input, decoder_input = split_enc_dec_input(cast(EngineInput, prompt))
-    return [
-        mm_hash
-        for singleton in (encoder_input, decoder_input)
-        if singleton is not None and singleton["type"] == "multimodal"
-        for mm_hash in json_iter_leaves(singleton["mm_hashes"])
-        if isinstance(mm_hash, str)
-    ]
+
+    pending: list[str] = []
+    for singleton in split_enc_dec_input(cast(EngineInput, prompt)):
+        if singleton is None or singleton["type"] != "multimodal":
+            continue
+        if singleton.get("skip_mm_cache"):
+            continue
+        metadata_only = singleton.get("mm_metadata_only", {})
+        for modality, hashes in singleton["mm_hashes"].items():
+            items = singleton["mm_kwargs"].get(modality, ())
+            for idx, (mm_hash, item) in enumerate(zip(hashes, items)):
+                if item is None or idx in metadata_only.get(modality, ()):
+                    continue
+                if isinstance(mm_hash, str) and not any(
+                    elem.skip_mm_cache for elem in item.values()
+                ):
+                    pending.append(mm_hash)
+    return pending
 
 
 class InputProcessor:
@@ -611,8 +625,7 @@ class InputProcessor:
                         )
                     )
         except Exception:
-            # Rendering recorded the multimodal items as sent to the engine,
-            # which a rejected request never does: resend them next time.
+            # Resend the payloads that never reached the engine.
             if rendered_input is not None and (
                 mm_hashes := extract_mm_hashes(rendered_input)
             ):

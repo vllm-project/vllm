@@ -744,6 +744,14 @@ async def test_completions_with_image_with_uuid(
                 ],
             },
         ]
+        with pytest.raises(openai.BadRequestError, match="logprobs"):
+            await client.chat.completions.create(
+                model=model_name,
+                messages=cached_messages,
+                logprobs=True,
+                top_logprobs=50,
+            )
+
         await complete_and_check(
             client,
             model_name,

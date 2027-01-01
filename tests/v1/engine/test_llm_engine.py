@@ -60,7 +60,11 @@ def test_add_request_lora_collision_invalidates_mm_sender_cache():
     collision must invalidate its sender MM cache hashes."""
     from vllm.exceptions import VLLMValidationError
     from vllm.lora.request import LoRARequest
-    from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+    from vllm.multimodal.inputs import (
+        MultiModalFeatureSpec,
+        MultiModalKwargsItem,
+        PlaceholderRange,
+    )
     from vllm.v1.engine import EngineCoreRequest
 
     engine = object.__new__(LLMEngine)
@@ -80,7 +84,7 @@ def test_add_request_lora_collision_invalidates_mm_sender_cache():
         prompt_token_ids=[1, 2, 3],
         mm_features=[
             MultiModalFeatureSpec(
-                data=None,
+                data=MultiModalKwargsItem.dummy(),
                 modality="image",
                 identifier="hash-lora-collision",
                 mm_position=PlaceholderRange(offset=0, length=2),
