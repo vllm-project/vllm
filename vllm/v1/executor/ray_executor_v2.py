@@ -182,6 +182,7 @@ class RayWorkerProc(WorkerProc):
             vllm_config.parallel_config.assigned_physical_gpu_ids = (
                 assigned_physical_gpu_ids
             )
+            vllm_config.parallel_config.assigned_visible_device_ids = None
 
         self._init_kwargs["distributed_init_method"] = distributed_init_method
         self.local_rank = local_rank
@@ -358,7 +359,7 @@ class RayExecutorV2(MultiprocExecutor):
         wt_cfg = self.vllm_config.weight_transfer_config
         extra_actor_options: dict[str, object] = {}
         if wt_cfg is not None and wt_cfg.backend == "sharded_rdt":
-            from vllm.distributed.weight_transfer.sharded_rdt_common import (
+            from vllm.distributed.weight_transfer.sharded_rdt_engine import (
                 check_ray_rdt_version,
             )
 

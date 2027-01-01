@@ -70,15 +70,41 @@ FlashInfer ReplaySSM has these limits:
 
 - Prefix caching requires BF16 model inputs for its replay rings. The SSM state dtype is independent. The example uses FP16 state with stochastic rounding.
 - The logical replay buffer cannot exceed 16 tokens. For speculative decoding, it must contain at least `1 + num_speculative_tokens` tokens.
-- Pipeline parallelism, microbatching, and KV connectors are not supported.
+- Pipeline parallelism, microbatching, and KV connectors other than `SimpleCPUOffloadConnector` are not supported.
 
 With `--mamba-backend triton` (for example on ROCm), ReplaySSM also supports speculative decoding with or without prefix caching. It has the same speculative-decoding buffer requirement and parallelism limits, has no 16-token buffer cap, and does not support stochastic rounding.
 
 Prefix reuse still requires a shared prefix with a saved Mamba checkpoint. The matching rules for hybrid Mamba models above also apply.
 
+### 8-bit SSM state
+
+`--mamba-ssm-cache-dtype int8` or `fp8` stores the Mamba2 SSM state in 8 bits, with one FP32 scale for each state row.
+The convolution cache and ReplaySSM replay inputs remain in BF16.
+Each Mamba backend declares the SSM state dtypes it supports, and vLLM rejects other combinations at startup.
+Currently, only FlashInfer ReplaySSM decoding declares 8-bit state, with Triton prefill (the default `--mamba-prefill-backend`).
+8-bit state fits more requests in the same cache memory, so it raises throughput when the cache caps the batch below the size where throughput saturates.
+Otherwise, throughput stays close to that of FP16 state.
+
+```bash
+vllm serve nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4 \
+    --dtype bfloat16 \
+    --mamba-cache-dtype bfloat16 \
+    --mamba-ssm-cache-dtype int8 \
+    --mamba-backend flashinfer \
+    --use-replayssm \
+    --enable-mamba-cache-stochastic-rounding \
+    --mamba-cache-philox-rounds 5 \
+    --enable-prefix-caching
+```
+
+Replace `int8` with `fp8` for FP8 E4M3FN state.
+The stochastic-rounding options control decode state writes. Prefill conversion uses nearest rounding.
+Quantization can change model output.
+The FlashInfer kernel requires Mamba2 head dimension 64, state size 128, BF16 activations, and the automatic SSU algorithm.
+
 ### Gated DeltaNet ReplaySSM
 
-Qwen3.5 and Qwen4Exp models (Gated DeltaNet hybrids) support ReplaySSM for standard decoding with `--mamba-backend triton`, with or without prefix caching:
+Qwen3.5 and Qwen4Exp models (Gated DeltaNet hybrids) support ReplaySSM for standard and speculative decoding with `--mamba-backend triton`, with or without prefix caching:
 
 ```bash
 vllm serve nvidia/Qwen3.5-122B-A10B-NVFP4 \
@@ -87,9 +113,21 @@ vllm serve nvidia/Qwen3.5-122B-A10B-NVFP4 \
     --enable-prefix-caching
 ```
 
-Speculative decoding, `--enable-mamba-cache-stochastic-rounding`, and a `--replayssm-buffer-len` above 32 are not supported. ReplaySSM pays off at serving batch sizes. On one GB300, Qwen3.5-122B-A10B-NVFP4 decodes 1.1–1.3x faster at 64–512 concurrent requests, and Qwen3.8-Flash-Next-NVFP4 1.1–1.2x faster at 256–512; with a single request both are 3–7% slower.
+To also offload the cache to CPU memory, use `SimpleCPUOffloadConnector`, the only KV connector that ReplaySSM supports:
 
-The replay rings add 8–9% of an FP32 SSM state to each request's state with the default 16-token buffer. Where the existing padding of the Mamba page cannot hold them, the attention block grows and the KV cache holds up to 7% fewer tokens. With BF16 models the rings keep the cached inputs in FP16, which is more precise than BF16 but has a smaller range.
+```bash
+vllm serve nvidia/Qwen3.5-122B-A10B-NVFP4 \
+    --mamba-backend triton \
+    --use-replayssm \
+    --enable-prefix-caching \
+    --kv-transfer-config '{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":68719476736}}'
+```
+
+`--kv-offloading-size` with the native backend selects this connector only when `VLLM_USE_SIMPLE_KV_OFFLOAD=1` is set.
+
+`--enable-mamba-cache-stochastic-rounding`, a `--replayssm-buffer-len` above 32, and more than 7 speculative tokens are not supported. With speculative decoding, each step verifies the whole draft window from the checkpoint and the cached rows instead of storing a state per draft token, and the rings hold `B + 1 + T` rows for `T` draft tokens. ReplaySSM pays off at serving batch sizes. On one GB300, Qwen3.5-122B-A10B-NVFP4 decodes 1.1–1.3x faster at 64–512 concurrent requests, and Qwen3.8-Flash-Next-NVFP4 1.1–1.2x faster at 256–512; with a single request both are 3–7% slower.
+
+The replay rings keep the cached inputs in the SSM state dtype, so the rebuilt state has the precision of `--mamba-ssm-cache-dtype`. With the default 16-token buffer they add 16–19% to each request's SSM state. Where the existing padding of the Mamba page cannot hold them, the attention block grows and the KV cache holds fewer tokens: up to 13% with an FP32 state and up to 7% with a 16-bit state.
 
 With `--prefix-match-unit`, a request can resume inside a Mamba block, so ReplaySSM also flushes its exact state at every prefix match unit. A unit that is a multiple of the buffer length adds no flushes.
 

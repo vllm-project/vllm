@@ -1321,25 +1321,46 @@ def test_arena_pickler_excludes_tensor_subclasses(monkeypatch):
 
 
 def test_arena_unregisters_pinned_memory_on_del(monkeypatch):
-    """A reader that cudaHostRegister-ed its mapping must cudaHostUnregister
-    the same pointer before the mapping is closed; an unpinned arena must not
+    """A reader that host-registered its mapping must unregister the same
+    pointer before the mapping is closed; an unpinned arena must not
     unregister memory it never registered."""
     writer, (reader,) = _make_arena(n_reader=1)
-    cudart = mock.MagicMock()
-    cudart.cudaHostRegister.return_value = 0
-    cudart.cudaHostUnregister.return_value = 0
+    register = mock.MagicMock(return_value=0)
+    unregister = mock.MagicMock(return_value=0)
     monkeypatch.setattr(
         shm_tensor_arena,
         "current_platform",
-        SimpleNamespace(is_cuda_alike=lambda: True, cudart=lambda: cudart),
+        SimpleNamespace(is_cuda_alike=lambda: True),
     )
+    monkeypatch.setattr(shm_tensor_arena, "register_host_range", register)
+    monkeypatch.setattr(shm_tensor_arena, "unregister_host_range", unregister)
     reader._ensure_pinned()
     assert reader._pinned
-    ptr = cudart.cudaHostRegister.call_args.args[0]
+    ptr = register.call_args.args[0]
     del reader
-    cudart.cudaHostUnregister.assert_called_once_with(ptr)
+    unregister.assert_called_once_with(ptr)
     del writer  # never pinned -> no unregister
-    cudart.cudaHostUnregister.assert_called_once()
+    unregister.assert_called_once()
+
+
+def test_arena_failed_registration_drains_error(monkeypatch):
+    """A failed host registration leaves the arena pageable and does not
+    attempt to unregister on cleanup."""
+    writer, (reader,) = _make_arena(n_reader=1)
+    register = mock.MagicMock(return_value=1)
+    unregister = mock.MagicMock(return_value=0)
+    monkeypatch.setattr(
+        shm_tensor_arena,
+        "current_platform",
+        SimpleNamespace(is_cuda_alike=lambda: True),
+    )
+    monkeypatch.setattr(shm_tensor_arena, "register_host_range", register)
+    monkeypatch.setattr(shm_tensor_arena, "unregister_host_range", unregister)
+    reader._ensure_pinned()
+    assert not reader._pinned
+    register.assert_called_once()
+    del reader, writer
+    unregister.assert_not_called()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

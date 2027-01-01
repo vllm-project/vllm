@@ -24,6 +24,7 @@ from vllm.models.hy_v4.common.mrope import fused_mrope_norm, rope_into
 from vllm.models.hy_v4.nvidia.attention import HYV4MLAAttention
 from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION
 from vllm.platforms import current_platform
+from vllm.v1.attention.backend import AttentionBackend
 
 from .compressed_indexer import FlashCompressedIndexer
 from .swa import FlashSparseBackend, FlashSWABackend, FlashWindowIndexer
@@ -40,8 +41,18 @@ class HYV4FlashAttention(HYV4MLAAttention):
     fused_qkv_a_proj: MergedColumnParallelLinear
     linear_gate: ColumnParallelLinear
 
-    def __init__(self, vllm_config, config, layer_idx, topk_indices_buffer, prefix):
+    def __init__(
+        self,
+        vllm_config,
+        config,
+        layer_idx,
+        topk_indices_buffer,
+        prefix,
+        *,
+        defer_reduction: bool = False,
+    ):
         nn.Module.__init__(self)
+        self.defer_reduction = defer_reduction
         self.is_window_layer = config.layer_types[layer_idx] == SLIDING_ATTENTION
         self.config = deepcopy(config)
         self.config.rope_parameters = config.rope_for_layer(layer_idx)
@@ -78,10 +89,17 @@ class HYV4FlashAttention(HYV4MLAAttention):
         self.gated_mla = config.gated_mla
         self.learnable_sink = config.learnable_sink
         capability = current_platform.get_device_capability()
-        if capability is None or capability.major not in (9, 10):
-            raise NotImplementedError(
-                "Flash MLA requires Hopper or Blackwell data-center GPUs"
-            )
+        if capability is None or capability.major not in (9, 10, 12):
+            raise NotImplementedError("Flash MLA requires Hopper or Blackwell GPUs")
+        sparse_backend: type[AttentionBackend]
+        swa_backend: type[AttentionBackend]
+        if capability.major == 12:
+            # RTX 50 / RTX PRO Blackwell and DGX Spark: FlashInfer's SM120 kernels
+            from .sm120 import FlashSM120SparseBackend, FlashSM120SWABackend
+
+            sparse_backend, swa_backend = FlashSM120SparseBackend, FlashSM120SWABackend
+        else:
+            sparse_backend, swa_backend = FlashSparseBackend, FlashSWABackend
         if self.kv_lora_rank != 512 or self.qk_rope_head_dim != 64:
             raise ValueError("Flash sparse MLA requires latent512 + rotary64 KV")
         if (
@@ -140,13 +158,13 @@ class HYV4FlashAttention(HYV4MLAAttention):
         has_post_proj_norm = config.sandwich_norm and (
             self.is_window_layer or not config.dsa_skip_attn_post_norm
         )
-        # With a post-projection norm, the all-reduce is fused into it.
+        # Skip o_proj's all-reduce when post-proj norm or SP reduction follows.
         self.o_proj = RowParallelLinear(
             self.num_heads * self.v_head_dim,
             config.hidden_size,
             bias=False,
             quant_config=quant,
-            reduce_results=not has_post_proj_norm,
+            reduce_results=not (has_post_proj_norm or defer_reduction),
             prefix=f"{prefix}.o_proj",
         )
         self.rotary_emb = get_rope(
@@ -184,9 +202,7 @@ class HYV4FlashAttention(HYV4MLAAttention):
             use_sparse=True,
             indexer=self.indexer,
             topk_indices_buffer=self.indexer.topk_indices_buffer,
-            attn_backend=FlashSWABackend
-            if self.is_window_layer
-            else FlashSparseBackend,
+            attn_backend=swa_backend if self.is_window_layer else sparse_backend,
             sliding_window=config.sliding_window if self.is_window_layer else None,
             sinks=self.learnable_sink_param,
         )
@@ -232,8 +248,8 @@ class HYV4FlashAttention(HYV4MLAAttention):
             assert hidden_states.is_contiguous() and out.is_contiguous()
             out = hpc_gated_mla_gemm(hidden_states, self.linear_gate.weight, out)
         else:
-            out = fused_sigmoid_gate_mul(out, self.linear_gate(hidden_states)[0])
+            out, _ = fused_sigmoid_gate_mul(out, self.linear_gate(hidden_states)[0])
         out = self.o_proj(out)[0]
-        if self.post_proj_norm is None:
+        if self.defer_reduction or self.post_proj_norm is None:
             return out
         return fused_allreduce_rms_norm(out, None, self.post_proj_norm)[0]

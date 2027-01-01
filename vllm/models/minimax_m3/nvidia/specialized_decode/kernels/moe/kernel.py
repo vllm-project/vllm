@@ -271,11 +271,6 @@ KT2 = (I_TP + 255) // 256  # 3 (TP4), 2 (TP8)
 KB2_LAST = (I_TP - 256 * (KT2 - 1)) // 64
 
 
-def _nkb2(t2: int) -> int:
-    """K-64 MMA instructions (= scale atoms) of FC2 k-tile t2."""
-    return NUM_KB if t2 < KT2 - 1 else KB2_LAST
-
-
 SF2_KA = I_TP // 64
 SF2_RB = H // 128
 N2 = max(8, (4 * M_MAX + 7) // 8 * 8)  # B rows j M + t
@@ -2016,33 +2011,6 @@ def _ar_in_reduce(
                         nw[2],
                         nw[3],
                     )
-
-
-@cute.jit
-def _ar_in_rearm(tidx, bx, desc, s_par: cutlass.Array):
-    """AR_IN teardown: re-arm this CTA's share of the consumed slots (every CTA has read them: counter)."""
-    buf = cutlass.Int64(_ld_relaxed_u64(desc))
-    maxt = cutlass.Int64(_ld_relaxed_u64(desc + cutlass.Int64(24)))
-    half = maxt * cutlass.Int64(AR_IN_W * (H // 2))
-    total = cutlass.Int32(M_MAX * AR_IN_W * ARIN_NCC)
-    q = bx * cutlass.Int32(THREADS) + tidx
-    E = cutlass.Int32(ARIN_EMPTY)
-    while q < total:
-        t = q // cutlass.Int32(AR_IN_W * ARIN_NCC)
-        rem = q - t * cutlass.Int32(AR_IN_W * ARIN_NCC)
-        r = rem // cutlass.Int32(ARIN_NCC)
-        cc = rem - r * cutlass.Int32(ARIN_NCC)
-        sl = cc // cutlass.Int32(ARIN_NCC // AR_IN_CL)
-        par = cutlass.Int64(s_par.load(idx=t * cutlass.Int32(AR_IN_CL) + sl))
-        a0 = buf + (
-            par * half
-            + (cutlass.Int64(t) * cutlass.Int64(AR_IN_W) + cutlass.Int64(r))
-            * cutlass.Int64(H // 2)
-            + cutlass.Int64(cc) * cutlass.Int64(4)
-        ) * cutlass.Int64(4)
-        for z in cutlass.range_constexpr(4):
-            _st_relaxed_u32(a0 + cutlass.Int64(4 * z), E)
-        q = q + cutlass.Int32(NCTA * THREADS)
 
 
 @cute.jit
