@@ -5,6 +5,8 @@ on:
     paths:
       - "rust/proto/**"
       - ".github/workflows/buf.yml"
+      - ".github/workflows/scripts/check_proto_version.py"
+      - ".github/workflows/scripts/test_proto_version.py"
 
 permissions:
   contents: read
@@ -18,6 +20,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2 # Include both parents of the pull request merge commit.
+          persist-credentials: false
       - uses: bufbuild/buf-action@85aebf73123b5c15fd5528aaecbf9129cddf7fa7 # v1.6.0
         with:
           version: 1.72.0
@@ -26,3 +31,15 @@ jobs:
           breaking: false
           pr_comment: false
           push: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.12"
+      - name: Test the vllm-proto version check
+        run: uv run --no-project --python 3.12 .github/workflows/scripts/test_proto_version.py
+      - name: Check the vllm-proto version
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          git archive "$BASE_SHA" rust/proto | tar -x -C "$RUNNER_TEMP"
+          uv run --no-project --python 3.12 .github/workflows/scripts/check_proto_version.py "$RUNNER_TEMP/rust/proto"
