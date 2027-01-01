@@ -41,6 +41,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.gpu.sample import topk_topp_triton
 from vllm.v1.worker.gpu.sample.batch_shard import batch_sharded_sampling_enabled
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
@@ -48,6 +49,7 @@ from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+from vllm.v1.worker.gpu.spec_decode.draft_sampling import DraftSamplingMask
 from vllm.v1.worker.gpu.spec_decode.utils import get_draft_vllm_config
 from vllm.v1.worker.utils import (
     AttentionGroup,
@@ -174,6 +176,9 @@ class BaseSpeculator(ABC):
 
 
 class DraftModelSpeculator(BaseSpeculator):
+    supports_draft_sampling_mask = False
+    draft_sampling_mask: DraftSamplingMask | None = None
+
     # Draft prefill runs on the target's batch, so it can reuse the target
     # forward's attention metadata. Otherwise the drafter rebuilds it.
     can_reuse_target_attn_metadata: bool = True
@@ -268,6 +273,18 @@ class DraftModelSpeculator(BaseSpeculator):
         self.draft_logits: DraftLogitsCache | None = None
         self.use_draft_logits = (
             self.speculative_config.draft_sample_method == "probabilistic"
+        )
+        self.draft_sampling_mask = (
+            DraftSamplingMask(
+                self.max_num_reqs,
+                self.vocab_size,
+                vllm_config.model_config.get_vocab_size(),
+                device,
+            )
+            if self.use_draft_logits
+            and self.supports_draft_sampling_mask
+            and topk_topp_triton.is_supported(self.vocab_size)
+            else None
         )
 
         self.draft_watermarker: DraftWatermarker | None = None
@@ -657,6 +674,10 @@ class DraftModelSpeculator(BaseSpeculator):
             if logits_as_input
             else self.compute_draft_logits(hidden_states, spec_step_idx)
         )
+        # Keep the estimator's confidence features independent of sampling masks.
+        self._maybe_predict_acceptance(logits, idx_mapping, draft_step)
+        if draft_logits is not None and self.draft_sampling_mask is not None:
+            self.draft_sampling_mask.apply(logits, idx_mapping, temperature)
         if draft_logits is not None and self.draft_watermarker is not None:
             sampled = self.draft_watermarker.sample(
                 logits,
@@ -687,7 +708,6 @@ class DraftModelSpeculator(BaseSpeculator):
             )
         else:
             sampled = greedy_argmax(logits)
-        self._maybe_predict_acceptance(logits, idx_mapping, draft_step)
         return sampled
 
     def _maybe_predict_acceptance(
@@ -755,6 +775,10 @@ class DraftModelSpeculator(BaseSpeculator):
             self.draft_logits.assign(
                 input_batch.idx_mapping, input_batch.idx_mapping_np
             )
+        if self.draft_sampling_mask is not None:
+            self.draft_sampling_mask.prepare(
+                sampler.sampling_states, input_batch.idx_mapping_np
+            )
 
     def _copy_request_inputs(
         self,
@@ -768,11 +792,6 @@ class DraftModelSpeculator(BaseSpeculator):
         dummy_run: bool = False,
     ) -> None:
         # Copy temperature, seeds, and idx mapping to the pre-allocated buffers.
-        # NOTE(woosuk): For draft sampling, we only consider the temperature
-        # and ignore the other sampling parameters such as top_k and top_p,
-        # for simplicity and performance.
-        # While this may slightly degrade the acceptance rate, it does not
-        # affect the output distribution after rejection sampling.
         self.temperature.copy_(temperature)
         self.seeds.copy_(seeds)
         # idx_mapping == -1 marks a row the drafter must not act on: sampling
