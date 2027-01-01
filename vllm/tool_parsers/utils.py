@@ -6,12 +6,14 @@ import json
 import keyword as _python_keyword
 import math
 import warnings
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from json import JSONDecodeError, JSONDecoder
 from typing import Any, TypeAlias
 
 import partial_json_parser
+import regex as re
 from openai.types.responses import (
     CustomTool,
     FunctionTool,
@@ -883,6 +885,8 @@ def normalize_leading_zero_ints(text: str) -> str:
 
 
 _QUOTE_FOLLOWERS = {",", ")", "]", "}", ":"}
+_QUOTE_RE = re.compile(r"""['"]""")
+_ESCAPE_OR_QUOTE_RE = re.compile(r"""\\.|['"]""", re.DOTALL)
 
 
 def escape_nested_quotes_in_strings(text: str) -> tuple[str, bool]:
@@ -908,17 +912,10 @@ def escape_nested_quotes_in_strings(text: str) -> tuple[str, bool]:
     move raw control chars inside the string.
     """
 
-    def unescaped_quotes(start: int, quote: str) -> list[int]:
-        positions = []
-        j = start
-        while j < len(text):
-            if text[j] == "\\":
-                j += 2
-                continue
-            if text[j] == quote:
-                positions.append(j)
-            j += 1
-        return positions
+    def unescaped_quotes(start: int, quote: str) -> Iterator[int]:
+        for match in _ESCAPE_OR_QUOTE_RE.finditer(text, start):
+            if match.group() == quote:
+                yield match.start()
 
     def is_closer(pos: int) -> bool:
         k = pos + 1
@@ -926,31 +923,26 @@ def escape_nested_quotes_in_strings(text: str) -> tuple[str, bool]:
             k += 1
         return k < len(text) and text[k] in _QUOTE_FOLLOWERS
 
-    prefix: list[str] = []
     index = 0
-    while index < len(text):
-        char = text[index]
-        if char not in {"'", '"'}:
-            prefix.append(char)
-            index += 1
-            continue
+    while opening := _QUOTE_RE.search(text, index):
+        index, char = opening.start(), opening.group()
         quotes = unescaped_quotes(index + 1, char)
-        if not quotes:
+        first = next(quotes, None)
+        if first is None:
             return text, False
-        if is_closer(quotes[0]):
+        if is_closer(first):
             # The normal reading closes this string; move past it.
-            prefix.append(text[index : quotes[0] + 1])
-            index = quotes[0] + 1
+            index = first + 1
             continue
-        winners = []
-        for close in (j for j in quotes if is_closer(j)):
+        winners: list[str] = []
+        for close in (j for j in chain([first], quotes) if is_closer(j)):
             interior: list[str] = []
             for j in range(index + 1, close):
                 if text[j] == char and not _is_escaped(text, j):
                     interior.append("\\")
                 interior.append(text[j])
             candidate = "".join(
-                ["".join(prefix), char, "".join(interior), char, text[close + 1 :]]
+                [text[:index], char, "".join(interior), char, text[close + 1 :]]
             )
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", SyntaxWarning)
@@ -959,6 +951,8 @@ def escape_nested_quotes_in_strings(text: str) -> tuple[str, bool]:
                 except (SyntaxError, ValueError):
                     continue
             winners.append(candidate)
+            if len(winners) > 1:
+                break
         if len(winners) == 1:
             return winners[0], True
         return text, False
