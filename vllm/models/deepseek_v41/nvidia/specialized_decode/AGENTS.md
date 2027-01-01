@@ -1,10 +1,10 @@
 # DeepSeek-V4.1 specialized decode (NVIDIA)
 
-A decode executor for small decode batches of DeepSeek-V4.1 on GB300, enabled
-with `--additional-config '{"decode_backend": "latency_specialized"}'` (the
-default, `auto`, keeps the stock decode). With it off, the model runs exactly as
-without this package. One executor runs the target model and another the
-DSpark draft model, on the target's kernels and streams.
+A decode executor for small decode batches of DeepSeek-V4.1 on B200 and GB300,
+enabled with `--additional-config '{"decode_backend": "latency_specialized"}'`
+(the default, `auto`, keeps the stock decode). With it off, the model runs
+exactly as without this package. One executor runs the target model and another
+the DSpark draft model, on the target's kernels and streams.
 
 ## Scope
 
@@ -12,10 +12,11 @@ DSpark draft model, on the target's kernels and streams.
 target model is built. Any deployment other than the one below raises at
 startup on every TP rank with the missing requirements:
 
-- GPU: GB300 (SM103).
+- GPU: B200 or GB300 (SM100 or SM103).
 - Parallelism: TP=4; no pipeline, data, expert or context parallelism, no
   micro-batching.
-- Speculative decoding: DSpark, without adaptive verification.
+- Speculative decoding: DSpark; adaptive verification only with the checkpoint's
+  confidence head.
 - Attention: `FLASHINFER_MLA_SPARSE_DSV41`, fp8 KV cache, MXFP4 indexer with
   sparse logits.
 - CUDA graphs: FULL graphs for decode batches only (`FULL_AND_PIECEWISE` or
@@ -32,8 +33,8 @@ are therefore combined with a MIN all-reduce over the TP group: if any rank
 misses a requirement, every rank raises, rather than some ranks running the
 specialized decode and others the stock one, which issue different
 collectives and would hang. Which forward steps use the executor depends
-only on the batch, which every TP rank receives identically, so that needs no
-collective.
+only on the batch, which every TP rank receives identically (under adaptive
+verification, rank 0 broadcasts its size), so that needs no collective here.
 
 The check does not cover the toolchain: the warm-up builds a CUDA extension
 with `torch.utils.cpp_extension` (`attention/sparse_topk_small.py`), so the
@@ -108,20 +109,20 @@ graph.
 | The fused kernel's consumers let their PDL dependents launch early: the MXFP8 one at its start, the plain one after its poll, the MoE finalize-publish after its wait | steps below `BT_MIN_ROWS` rows; the finalize-publish up to 8 rows |
 | A boundary's main-stream successor is captured before the side-stream kernels forked beside it: the router GEMM before the shared expert, `fused_wqa_wkv` before the side projections | the router GEMM: 1-192 rows (the draft's: 1-8 rows); `fused_wqa_wkv`: up to `VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD` rows |
 | DSpark draft layers through the same steps, finalizing their MoE in the layer; the last layer's output in the fused kernel's residual-only variant | all draft executor steps |
-| DSpark Markov sampling on the fused loop of `ops/fused_markov.py`, as with `dspark_fused_markov` | probabilistic drafting without adaptive verification, watermarking, FP64 Gumbel or batch-sharded sampling |
+| DSpark Markov sampling on the fused loop of `ops/fused_markov.py`, as with `dspark_fused_markov` | probabilistic drafting without watermarking, FP64 Gumbel or batch-sharded sampling |
 | The whole Markov chain in one cooperative kernel per rank, the Markov head sharded by vocabulary over the TP ranks (`sampling/sharded_markov.py`) | the same, at up to 8 request rows (4 at 8 ranks) |
 | Aux hidden-state means on the mHC side stream | all executor steps |
 | Routed experts on CuTe DSL routing and `tcgen05` GEMM kernels (`moe/routed_expert_gemm.py`); the persistent GEMMs leave `RESERVED_SMS` SMs to the shared expert, and GEMM1 lets GEMM2 launch after `GEMM1_TRIGGER_K_TILE` k tiles | 1-192 rows; the DSpark draft's, with a finalize kernel, 1-8 rows |
-| `fused_wqa_wkv`, `wq_b` and `wo_b` on FlashInfer's low-latency CuTe DSL MXFP8 GEMM with pinned tactics | 1-8 rows |
-| `fused_wqa_wkv`, `wq_b` and `wo_b` on the low-latency GEMM with a 16-, 32- or 48-row activation tile where its shape has a wide tactic, else on FlashInfer's `cute-dsl` MXFP8 GEMM with pinned tactics | 9-48 rows |
-| `fused_wqa_wkv`, `wq_b` and `wo_b` on FlashInfer's `cute-dsl` MXFP8 GEMM with pinned tactics instead of per-start autotuning | 49-384 rows |
+| `fused_wqa_wkv`, `wq_b` and `wo_b` on FlashInfer's low-latency CuTe DSL MXFP8 GEMM with pinned tactics | 1-8 rows; the tactics pinned on SM103 only |
+| `fused_wqa_wkv`, `wq_b` and `wo_b` on the low-latency GEMM with a 16-, 32- or 48-row activation tile where its shape has a wide tactic, else on FlashInfer's `cute-dsl` MXFP8 GEMM with pinned tactics | 9-48 rows on SM103; elsewhere the stock layer |
+| `fused_wqa_wkv`, `wq_b` and `wo_b` on FlashInfer's `cute-dsl` MXFP8 GEMM with pinned tactics instead of per-start autotuning | 49-384 rows on SM103; elsewhere the stock layer |
 | Compressor, indexer-weight and indexer `wk` projections on a low-batch BF16 GEMM; the index key store reads `wk`'s FP32 output | 1-8 rows |
 | `wo_b` stores its output into the fused kernel's mailbox, which then only collects | 1-8 rows |
 | The decode Q/KV norm and the fused `wo_a` trigger their PDL dependents (`wq_b`, `wo_b`) early, as those load their weights before their own wait | 1-48 rows |
 | The embedding and the first layer's hc streams looked up from a full copy of the table on every rank (1.32 GB a GPU), without the all-reduce | all executor steps |
 | Indexer query, compressor and index key on side streams, each joined at its first reader | all executor steps; the side projections up to `VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD` rows |
 | Candidate consumers' candidate expansion and MQA-logits schedule on a side stream after the candidate source's indexer | all executor steps |
-| Dense indexer rows sharded over the TP ranks, a contiguous even slice per rank (the last ones may be short or empty), and all-gathered with the executor's Lamport all-gather (`ops/cute_dsl/all_gather.py`), over NCCL above its 4 MiB a rank | uniform decode steps of at least 12 rows |
+| Dense indexer rows sharded over the TP ranks, a contiguous even slice per rank (the last ones may be short or empty), and all-gathered with the executor's Lamport all-gather (`ops/cute_dsl/all_gather.py`), over NCCL above its 4 MiB a rank | decode steps of at least 12 rows |
 | Token top-k, and the candidate source's blocks, selected from the BF16 logits with `decode_topk` (`attention/decode_topk_cute.py`) | up to 64 rows per rank; the candidate source while its 16-CTA rows fit two waves (14 rows on a GB300) |
 | Otherwise the candidate blocks selected with `cooperative_topk` on the upcast logits | up to 64 rows per rank |
 | The candidate source's block selection on the expansion's side stream, after the token top-k, in launches of `DEFERRED_BLOCKS_MAX_ROWS` rows without PDL | replicated steps whose expansion forks |
@@ -134,7 +135,7 @@ graph.
 | A compressed run's first layer attends on the indexer's request-local top-k (`LocalIndices`); the run's sparse-index tables build on the side stream | the same |
 | A layer whose table an earlier layer built prefetches its KV rows into L2 on a side stream (`SparseMlaPrefetch`) | the same |
 | Engram WKV chain on a side stream right after each layer's lookup | all executor steps, with host-offloaded TP-only tables and a CuTe DSL MXFP8 `wkv` |
-| Attention metadata builds recorded at CUDA graph capture, one per batch shape the FULL decode graphs serve, and replayed | FULL-graph uniform decode |
+| Attention metadata builds recorded at CUDA graph capture, one per batch shape the FULL decode graphs serve, and replayed | FULL-graph uniform decode; under adaptive verification, steps that fill their graph or verify every draft |
 | LM head on FlashInfer's CuTe DSL BF16 GEMM | 1-16 rows |
 | Logits gathered with the executor's Lamport all-gather | up to 4 MiB a rank (at TP4, 32 FP32 or 64 BF16 rows) |
 
