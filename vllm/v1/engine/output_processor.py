@@ -262,6 +262,9 @@ class RequestState:
         self.input_chunk_queue: deque[StreamingUpdate] | None = (
             deque() if stream_input else None
         )
+        # A completed chunk may be followed by the final input marker later.
+        self.pending_finish_reason: FinishReason | None = None
+        self.pending_stop_reason: int | str | None = None
 
     def apply_streaming_update(self, update: StreamingUpdate) -> None:
         # Keep the previous prompt until the scheduler accepts this turn.
@@ -782,11 +785,20 @@ class OutputProcessor:
             # Final request - just mark completion, don't add its dummy tokens.
             if req_state.input_chunk_queue is None:
                 # Engine already finished - emit final output and clean up.
+                final_output = None
+                if req_state.pending_finish_reason is not None:
+                    final_output = req_state.make_request_output(
+                        new_token_ids=[],
+                        pooling_output=None,
+                        finish_reason=req_state.pending_finish_reason,
+                        stop_reason=req_state.pending_stop_reason,
+                    )
                 self._finish_request(req_state)
                 if req_state.queue is not None:
-                    # Emit a final output with finished=True
-                    # to unblock the generate() loop.
-                    req_state.queue.put(STREAM_FINISHED)
+                    if final_output is not None:
+                        req_state.queue.put(final_output)
+                    else:
+                        req_state.queue.put(STREAM_FINISHED)
             elif req_state.input_chunk_queue:
                 req_state.input_chunk_queue[-1].final = True
             else:
@@ -947,6 +959,9 @@ class OutputProcessor:
             streaming_chunk_boundary = req_state.streaming_input and (
                 finish_reason not in (FinishReason.ABORT, FinishReason.ERROR)
             )
+            if streaming_chunk_boundary and finish_reason is not None:
+                req_state.pending_finish_reason = finish_reason
+                req_state.pending_stop_reason = stop_reason
 
             # 4) Create and handle RequestOutput objects.
             if request_output := req_state.make_request_output(
