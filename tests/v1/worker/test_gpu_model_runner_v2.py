@@ -556,6 +556,7 @@ def _make_capture_runner(
     runner.cudagraph_manager = SimpleNamespace(
         needs_capture=lambda: captured,
         capture=lambda *args, **kwargs: None,
+        activate=Mock(),
         capture_stream=object(),
     )
     runner.lora_config = None
@@ -662,8 +663,11 @@ def test_capture_model_excludes_adaptive_verification_profiling_cache(
         set_initial_cost_curves=curves.append,
     )
     total, cached = 16 << 30, [0]
+    activate = runner.cudagraph_manager.activate
+    assert isinstance(activate, Mock)
 
     def _dummy_run(num_tokens, **kwargs):
+        activate.assert_called_once()
         cached[0] = 2 << 30
 
     monkeypatch.setattr(runner, "_dummy_run", _dummy_run)
@@ -679,6 +683,8 @@ def test_capture_model_excludes_adaptive_verification_profiling_cache(
     monkeypatch.setattr(model_runner_module, "lock_workspace", lambda: None)
 
     assert runner.capture_model(profile_only=profile_only) == 0
+    if profile_only:
+        activate.assert_not_called()
     assert curves == ([] if profile_only else [[]])
 
 
