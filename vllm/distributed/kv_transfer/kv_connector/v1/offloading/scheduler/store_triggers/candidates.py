@@ -139,9 +139,7 @@ def select_store_candidates(
             decode_tail = _decode_window(config, req_status, config_group_idx)
             if decode_tail is not None:
                 start_chunk_idx = min(start_chunk_idx, decode_tail.start)
-        if config.retention_interval is not None:
-            store_horizon_chunks = None
-        elif num_hit_tokens is not None or finished:
+        if num_hit_tokens is not None or finished:
             store_horizon_chunks = num_chunks
         elif num_chunks <= prompt_horizon_chunks:
             store_horizon_chunks = prompt_horizon_chunks
@@ -172,9 +170,7 @@ def select_store_candidates(
                 group_config=group_config,
                 start_chunk_idx=start_chunk_idx,
                 end_chunk_idx=num_chunks,
-                final_segment_end_chunk_idx=(
-                    prompt_horizon_chunks if config.retention_interval is None else None
-                ),
+                final_segment_end_chunk_idx=prompt_horizon_chunks,
                 reachable_boundaries=reachable_boundaries,
             )
 
@@ -407,9 +403,7 @@ def window_is_masked(
         group_config,
         start_chunk_idx=start,
         end_chunk_idx=end,
-        final_segment_end_chunk_idx=(
-            num_chunks if config.retention_interval is None else None
-        ),
+        final_segment_end_chunk_idx=num_chunks,
         reachable_boundaries=reachable_boundaries,
     )
     if mask is None:
@@ -482,6 +476,9 @@ def _reachable_store_block_mask(
     reachable_boundaries: tuple[int, ...],
 ) -> list[bool] | None:
     """Build the block mask for a range of candidate offload chunks."""
+    if config.retention_interval is not None:
+        # Only dense retention keeps the segment that ends at the last chunk.
+        final_segment_end_chunk_idx = None
     blocks_per_chunk = config.blocks_per_chunk
     manager_config = group_config.manager_config
     if (
