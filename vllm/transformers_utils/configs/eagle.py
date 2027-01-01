@@ -70,7 +70,12 @@ class EAGLEConfig(PreTrainedConfig):
                 arch
                 if arch.startswith("DFlash")
                 or arch.endswith("DFlash")
-                or arch in ("LiLiCorrDraftModel", "DSpineDraftModel")
+                or arch
+                in (
+                    "LiLiCorrDraftModel",
+                    "DSpineDraftModel",
+                    "Qwen4DSpine2DraftModel",
+                )
                 else f"DFlash{arch}"
                 for arch in self.model.architectures
             ]

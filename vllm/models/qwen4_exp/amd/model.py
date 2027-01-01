@@ -29,7 +29,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.models.interfaces import (
-    EagleModelMixin,
     HasInnerState,
     IsHybrid,
     MambaStateShapes,
@@ -84,6 +83,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from ..common.hyperconnection import (
+    Qwen4AuxMixin,
     is_hc_sequence_parallel_enabled,
     resolve_aux_hidden_state_source,
 )
@@ -409,9 +409,8 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
             moe.experts.update_expert_map()
 
 
-class Qwen4ExpModel(EagleModelMixin, nn.Module):
+class Qwen4ExpModel(Qwen4AuxMixin, nn.Module):
     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
-    supports_aux_hidden_states_over_pp = False
     _aux_hidden_state_source: str = "hc_mean"
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -431,7 +430,11 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
             and getattr(config, "indexer_n_heads", None) is not None
         )
         self.embed_tokens: VocabParallelEmbedding | PPMissingLayer
-        if get_pp_group().is_first_rank:
+        self._configure_local_aux(vllm_config)
+        pp = get_pp_group()
+        if pp.is_first_rank or (
+            pp.is_last_rank and self.supports_aux_hidden_states_over_pp
+        ):
             self.embed_tokens = VocabParallelEmbedding(
                 self.vocab_size, config.hidden_size
             )

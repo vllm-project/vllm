@@ -17,6 +17,18 @@ from vllm.v1.worker.gpu.spec_decode.draft_logits import (
 )
 
 
+def context_anchor_rows(
+    num_reqs: int, query_start_loc: torch.Tensor, num_rejected: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return last verified row indices and committed query lengths on device.
+
+    An index for an empty query is a placeholder. Mask it using the length.
+    """
+    ends = query_start_loc[1 : num_reqs + 1] - num_rejected[:num_reqs]
+    committed = (ends - query_start_loc[:num_reqs]).clamp_min(0)
+    return (ends - 1).clamp_min(0).long(), committed
+
+
 @triton.jit
 def _selector_walk_kernel(
     scores_ptr,
