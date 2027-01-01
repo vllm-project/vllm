@@ -978,6 +978,29 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         output, _ = self.o_proj(flat_output)
         return output
 
+    def forward_core_only(
+        self,
+        qkv: torch.Tensor,
+        positions: torch.Tensor,
+        attn_output: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run QSA indexer + sparse attention core only (qkv_proj & o_proj fused)."""
+        assert self.fuse_indexer_projection and self.use_fused_qsa_prepare
+        qkv_part, projected_qk = qkv.split(
+            [2 * self.q_size + 2 * self.kv_size, self.index_qk_size], dim=-1
+        )
+        self._run_qsa(
+            projected_qk,
+            positions,
+            None,
+            None,
+            None,
+            attn_output,
+            None,
+            qkv_part,
+        )
+        return attn_output
+
 
 __all__ = [
     "QSAIndexer",

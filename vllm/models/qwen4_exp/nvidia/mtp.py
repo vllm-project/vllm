@@ -65,6 +65,7 @@ from .model import (
     Qwen4ExpSparseMoeBlock,
     get_qsa_topk_buffer_width,
 )
+from .specialized_decode.runtime import build_specialized_mtp_decode
 
 
 def _remap_ignored_layers(
@@ -295,6 +296,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states"], self.hidden_size * self.hc_count
         )
+        self.mono = build_specialized_mtp_decode(self, draft_vllm_config)
 
     def _iter_qsa_attentions(self):
         """Yield MTP attention modules that own a QSA indexer."""
@@ -320,16 +322,16 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
 
     def process_weights_after_loading(self) -> None:
         buffers = (self.topk_indices_buffer, self.topk_positions_buffer)
-        if all(buffer is None or not buffer.is_meta for buffer in buffers):
-            return
-        device = next((p.device for p in self.parameters() if p.is_cuda), None)
-        if device is None:
-            return
-        for buffer in buffers:
-            if buffer is not None and buffer.is_meta:
-                torch.utils.swap_tensors(
-                    buffer, torch.empty_like(buffer, device=device)
-                )
+        if not all(buffer is None or not buffer.is_meta for buffer in buffers):
+            device = next((p.device for p in self.parameters() if p.is_cuda), None)
+            if device is not None:
+                for buffer in buffers:
+                    if buffer is not None and buffer.is_meta:
+                        torch.utils.swap_tensors(
+                            buffer, torch.empty_like(buffer, device=device)
+                        )
+        if self.mono is not None:
+            self.mono.build()
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         assert self.embed_tokens is not None, (
@@ -353,9 +355,24 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         if inputs_embeds is None:
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)
+        num_tokens = hidden_states.shape[0]
+        current_step_idx = spec_step_idx % self.num_mtp_layers
+        if (
+            self.mono is not None
+            and self.mono.fuse_mtp_pre
+            and not self.use_hc_sequence_parallel
+        ):
+            mono_out = self.mono.try_forward(
+                hidden_states=hidden_states.view(num_tokens, hc_count * hidden_size),
+                prev_block_output=inputs_embeds,
+                positions=positions,
+                layer_idx=current_step_idx,
+                raw_inputs=True,
+            )
+            if mono_out is not None:
+                return mono_out
         # Both pre-FC norms in one launch; the hidden norm is independent of
         # fc_embedding, so it can be hoisted above it.
-        num_tokens = hidden_states.shape[0]
         inputs_embeds, hidden_states = fused_pre_fc_norms_split(
             inputs_embeds,
             hidden_states.view(num_tokens, hc_count * hidden_size),
@@ -375,8 +392,16 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         hidden_states = hidden_states.flatten(-2)
         prev_block_output = inputs_embeds
 
-        current_step_idx = spec_step_idx % self.num_mtp_layers
         full_num_tokens = positions.shape[-1]
+        if self.mono is not None and not self.use_hc_sequence_parallel:
+            mono_out = self.mono.try_forward(
+                hidden_states=hidden_states,
+                prev_block_output=prev_block_output,
+                positions=positions,
+                layer_idx=current_step_idx,
+            )
+            if mono_out is not None:
+                return mono_out
         if self.use_hc_sequence_parallel:
             if (
                 self.use_sequence_parallel
@@ -479,6 +504,8 @@ class Qwen4ExpMTP(
         self.lm_head: ParallelLMHead | None = None
 
         self.logits_processor = LogitsProcessor(config.vocab_size)
+        if self.model.mono is not None:
+            self.model.mono.attach_parent(self)
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
         )
@@ -512,7 +539,25 @@ class Qwen4ExpMTP(
         assert self.lm_head is not None, (
             "lm_head must be shared from the target model before inference"
         )
+        if self.model.mono is not None:
+            fused = self.model.mono.try_consume_fused_logits(
+                hidden_states, self.logits_processor, self.lm_head
+            )
+            if fused is not None:
+                return fused
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def get_top_tokens(
+        self, hidden_states: torch.Tensor, spec_step_idx: int = 0
+    ) -> torch.Tensor:
+        assert self.lm_head is not None, (
+            "lm_head must be shared from the target model before inference"
+        )
+        if self.model.mono is not None:
+            fused = self.model.mono.try_consume_fused_argmax(hidden_states)
+            if fused is not None:
+                return fused
+        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
 
     @classmethod
     def is_unused_checkpoint_weight(cls, name: str) -> bool:
