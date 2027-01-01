@@ -349,10 +349,13 @@ def test_flashinfer_cutedsl_fp4_moe(
         experts = FlashInferCuteDSLExperts(
             moe_config, quant_config, per_token_activation=per_token_activation
         )
+        fake_layer.w13_weight_scale = w1_scale_cutedsl
+        fake_layer.w2_weight_scale = w2_scale_cutedsl
         fake_layer.w13_weight_scale_2 = w1_alpha
         fake_layer.w2_weight_scale_2 = w2_alpha
         fake_layer.w13_input_scale = a1_scale
         fake_layer.w2_input_scale = a2_scale
+        experts.keep_constants(fake_layer)
         experts.process_weights_after_loading(fake_layer)
 
         cutedsl_experts = mk.FusedMoEKernel(
@@ -463,6 +466,7 @@ def test_localization_arguments_initialized_after_loading(
     import vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_moe as mod
 
     scale = torch.ones(1)
+    block_scale = torch.ones(2, 128, 8)
     config = FusedMoEConfig(
         num_experts=2,
         experts_per_token=1,
@@ -495,6 +499,8 @@ def test_localization_arguments_initialized_after_loading(
         for name in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
     }
     layer = SimpleNamespace(
+        w13_weight_scale=block_scale,
+        w2_weight_scale=block_scale,
         w13_weight_scale_2=scale.clone(),
         w2_weight_scale_2=scale.clone(),
         w13_input_scale=scale,
@@ -512,6 +518,7 @@ def test_localization_arguments_initialized_after_loading(
         "VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_MEMSET_OVERLAP", str(int(overlap))
     )
     monkeypatch.setenv("VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_FREE_FULL_WEIGHTS", "1")
+    experts.keep_constants(layer)
     experts.process_weights_after_loading(layer)
     lookup.assert_called_once_with()
     lookup.side_effect = AssertionError(

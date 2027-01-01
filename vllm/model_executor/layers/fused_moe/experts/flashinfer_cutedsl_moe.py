@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import TYPE_CHECKING, cast
+
 import torch
 
 import vllm.envs as envs
@@ -15,6 +17,9 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
+)
+from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
+    nvfp4_swizzled_scale_to_cutedsl_mma_view,
 )
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     NVFP4_PER_TOKEN_BASE_GLOBAL_SCALE,
@@ -32,6 +37,9 @@ from vllm.utils.flashinfer import (
     flashinfer_cute_dsl_fused_moe_nvfp4,
     has_flashinfer_cutedsl_moe_nvfp4,
 )
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
 logger = init_logger(__name__)
 
@@ -95,6 +103,29 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
             )
         self.autotune_use_cuda_graph = moe_config.max_capture_size > 0
         self._localized_kwargs: dict = {}
+
+    # Read from the layer at each call: CPU offloading without UVA replaces its
+    # parameters by GPU copies for the time of a forward.
+    @property
+    def w1_scale(self) -> torch.Tensor | None:
+        return self._layer.w13_weight_scale
+
+    @property
+    def w2_scale(self) -> torch.Tensor | None:
+        return self._layer.w2_weight_scale
+
+    @property
+    def g1_alphas(self) -> torch.Tensor | None:
+        return self._layer.w13_weight_scale_2
+
+    @property
+    def g2_alphas(self) -> torch.Tensor | None:
+        return self._layer.w2_weight_scale_2
+
+    def keep_constants(self, layer: torch.nn.Module, prefix: str = "_experts_") -> None:
+        super().keep_constants(layer, prefix)
+        # Not in process_weights_after_loading: Quark skips it.
+        self._layer = cast("RoutedExperts", layer)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         layer.w13_weight_scale_2.data.mul_(layer.w13_input_scale)
@@ -288,11 +319,11 @@ class FlashInferCuteDSLExperts(mk.FusedMoEExpertsModular):
             token_selected_experts=topk_ids.to(torch.int32),
             token_final_scales=topk_weights.float(),
             w1_weight=w1,
-            w1_weight_sf=self.w1_scale,
+            w1_weight_sf=nvfp4_swizzled_scale_to_cutedsl_mma_view(self.w1_scale),
             w1_alpha=self.g1_alphas,
             fc2_input_scale=fc2_input_scale,
             w2_weight=w2,
-            w2_weight_sf=self.w2_scale,
+            w2_weight_sf=nvfp4_swizzled_scale_to_cutedsl_mma_view(self.w2_scale),
             w2_alpha=self.g2_alphas,
             num_experts=self.global_num_experts,
             top_k=self.topk,

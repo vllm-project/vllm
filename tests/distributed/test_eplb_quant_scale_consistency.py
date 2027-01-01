@@ -242,8 +242,7 @@ def test_nvfp4_eplb_rearrangement_matches_reload(backend: str) -> None:
         for name in params:
             _assert_tensors_equal(params[name], ref_params[name], name)
 
-        # And so must the kernel-visible quant config tensors (the CuteDSL
-        # MMA scale views alias the registered Parameters' storage).
+        # And so must the kernel-visible quant config tensors.
         ref_quant_config = ref_method.moe_quant_config
         assert ref_quant_config is not None
         for name in QUANT_CONFIG_TENSORS:
