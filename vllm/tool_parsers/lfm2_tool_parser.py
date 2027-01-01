@@ -76,6 +76,13 @@ class Lfm2ToolParser(ToolParser):
         # call body after the first <|tool_call_end|> while still
         # allowing legitimate post-call prose through.
         self._trailing_emitted: str = ""
+        # Incremental scanner state for streaming <|tool_call_end|> detection
+        # so long argument values containing <|tool_call_end|> are never
+        # re-scanned from the beginning on every delta.
+        self._stream_scan_text: str = ""
+        self._stream_scan_body_start: int = -1
+        self._stream_scan_pos: int = 0
+        self._stream_end_idx: int = -1
 
     def adjust_request(
         self, request: ChatCompletionRequest | ResponsesRequest
@@ -110,11 +117,168 @@ class Lfm2ToolParser(ToolParser):
         return tool_call
 
     @staticmethod
-    def _strip_echo(raw_after: str) -> str:
+    def _is_closed_call_list_body(body: str) -> bool:
+        """Return whether ``body`` parses (with LFM2's progressive quote/ctrl/int
+        /keyword rewrites) as a closed ``[...]`` list of function calls."""
+        stripped = body.strip()
+        if not (stripped.startswith("[") and stripped.endswith("]")):
+            return False
+
+        try:
+            module = ast.parse(stripped)
+        except (SyntaxError, ValueError):
+            escaped = escape_ctrl_chars_in_strings(
+                normalize_leading_zero_ints(stripped)
+            )
+            candidates = [escaped]
+            requoted, requote_changed = escape_nested_quotes_in_strings(escaped)
+            if requote_changed:
+                candidates.append(escape_ctrl_chars_in_strings(requoted))
+            renamed, kw_renamed = rename_reserved_kwargs(candidates[-1])
+            if kw_renamed:
+                candidates.append(renamed)
+            module = None
+            for candidate in candidates:
+                try:
+                    module = ast.parse(candidate)
+                    break
+                except (SyntaxError, ValueError):
+                    continue
+            if module is None:
+                return False
+
+        if len(module.body) != 1:
+            return False
+        parsed = getattr(module.body[0], "value", None)
+        return isinstance(parsed, ast.List) and all(
+            isinstance(e, ast.Call) for e in parsed.elts
+        )
+
+    @classmethod
+    def _can_continue_in_string_arg(cls, body: str) -> bool:
+        """Return whether a ``<|tool_call_end|>`` immediately after ``body``
+        can belong to an unclosed string literal inside a ``[...]`` call list.
+        """
+        stripped = body.lstrip()
+        if not stripped.startswith("["):
+            return False
+
+        norm = escape_ctrl_chars_in_strings(
+            normalize_leading_zero_ints(stripped + TOOL_CALL_END)
+        )
+        renamed, _ = rename_reserved_kwargs(norm)
+        try:
+            completed = make_valid_python(renamed)
+        except UnexpectedAstError:
+            completed = None
+        if completed is not None:
+            comp_text, added = completed
+            if (
+                added
+                and added[0] in ("'", '"')
+                and cls._is_closed_call_list_body(comp_text)
+            ):
+                return True
+
+        for quote in ("'", '"', "'''", '"""'):
+            for closers in (")]", "])]", "})]", "])])]", "})])]"):
+                if cls._is_closed_call_list_body(
+                    stripped + TOOL_CALL_END + quote + closers
+                ):
+                    return True
+        return False
+
+    @classmethod
+    def _find_tool_call_end(cls, text: str, start: int = 0) -> int:
+        """Find the first ``<|tool_call_end|>`` at or after ``start`` that
+        terminates the tool-call block rather than appearing inside a string
+        argument."""
+        first_marker = text.find(TOOL_CALL_END, start)
+        if first_marker == -1:
+            return -1
+        lstripped = text[start:].lstrip()
+        if lstripped and not lstripped.startswith("["):
+            return first_marker
+
+        cand_idx = first_marker
+        while cand_idx != -1:
+            prefix = text[start:cand_idx]
+            if cls._is_closed_call_list_body(
+                prefix
+            ) or not cls._can_continue_in_string_arg(prefix):
+                return cand_idx
+            cand_idx = text.find(TOOL_CALL_END, cand_idx + len(TOOL_CALL_END))
+        return -1
+
+    def _find_tool_call_end_streaming(
+        self,
+        previous_text: str,
+        current_text: str,
+        body_start: int,
+    ) -> tuple[int, bool]:
+        """Incrementally locate the closing ``<|tool_call_end|>`` during
+        streaming in O(len(delta_text)) amortized time."""
+        lstripped = current_text[body_start:].lstrip()
+        if lstripped and not lstripped.startswith("["):
+            end_idx = current_text.find(TOOL_CALL_END, body_start)
+            has_prev = end_idx != -1 and len(previous_text) >= end_idx + len(
+                TOOL_CALL_END
+            )
+            return end_idx, has_prev
+
+        if self._stream_scan_body_start != body_start or not current_text.startswith(
+            self._stream_scan_text
+        ):
+            self._stream_scan_text = ""
+            self._stream_scan_body_start = body_start
+            self._stream_scan_pos = body_start
+            self._stream_end_idx = -1
+
+        if self._stream_end_idx == -1:
+            cand_idx = current_text.find(TOOL_CALL_END, self._stream_scan_pos)
+            while cand_idx != -1:
+                prefix = current_text[body_start:cand_idx]
+                if self._is_closed_call_list_body(
+                    prefix
+                ) or not self._can_continue_in_string_arg(prefix):
+                    self._stream_end_idx = cand_idx
+                    break
+                # current_text[body_start:cand_idx] is immutable across future
+                # streaming appends, so a marker inside an open argument can
+                # never become the outer call terminator later.
+                self._stream_scan_pos = cand_idx + len(TOOL_CALL_END)
+                cand_idx = current_text.find(TOOL_CALL_END, self._stream_scan_pos)
+            if self._stream_end_idx == -1:
+                self._stream_scan_pos = max(
+                    self._stream_scan_pos,
+                    len(current_text) - len(TOOL_CALL_END) + 1,
+                )
+
+        self._stream_scan_text = current_text
+        end_idx = self._stream_end_idx
+        has_end_in_previous = end_idx != -1 and len(previous_text) >= end_idx + len(
+            TOOL_CALL_END
+        )
+        return end_idx, has_end_in_previous
+
+    @classmethod
+    def _strip_echo(cls, raw_after: str) -> str:
         """Drop any orphan <|tool_call_end|> (and the preceding text) from
         trailing content. LFM2 occasionally echoes the call body after the
         first end token and caps it with a second end token; everything
         through the last such orphan is model garbage, not user content."""
+        if raw_after.lstrip().startswith("["):
+            pos = 0
+            last_unquoted = -1
+            while True:
+                found = cls._find_tool_call_end(raw_after, pos)
+                if found == -1:
+                    break
+                last_unquoted = found
+                pos = found + len(TOOL_CALL_END)
+            if last_unquoted != -1:
+                return raw_after[last_unquoted + len(TOOL_CALL_END) :]
+            return raw_after
         last_orphan = raw_after.rfind(TOOL_CALL_END)
         if last_orphan != -1:
             return raw_after[last_orphan + len(TOOL_CALL_END) :]
@@ -133,15 +297,16 @@ class Lfm2ToolParser(ToolParser):
         if start_idx == -1:
             return None, model_output
 
-        end_idx = model_output.find(TOOL_CALL_END, start_idx)
+        body_start = start_idx + len(TOOL_CALL_START)
+        end_idx = cls._find_tool_call_end(model_output, body_start)
         if end_idx == -1:
             # Incomplete — treat entire text after start as tool call
-            tool_text = model_output[start_idx + len(TOOL_CALL_START) :]
+            tool_text = model_output[body_start:]
             content_before = model_output[:start_idx].strip()
             content = content_before or None
             return tool_text, content
 
-        tool_text = model_output[start_idx + len(TOOL_CALL_START) : end_idx]
+        tool_text = model_output[body_start:end_idx]
         content_before = model_output[:start_idx].strip()
         content_after = cls._strip_echo(
             model_output[end_idx + len(TOOL_CALL_END) :]
@@ -259,15 +424,18 @@ class Lfm2ToolParser(ToolParser):
         # prefix and the start token land in the same delta the prefix is
         # silently dropped — token-by-token streaming masked the bug because
         # the prefix tokens always arrived in earlier deltas.
+        start_idx = current_text.find(TOOL_CALL_START)
+        body_start = start_idx + len(TOOL_CALL_START)
         leading_content = ""
         if TOOL_CALL_START not in previous_text:
-            start_idx = current_text.find(TOOL_CALL_START)
             # previous_text contained no start token, so it has already been
             # streamed via the no-start-token branch above.
             leading_content = current_text[len(previous_text) : start_idx]
 
-        has_end_in_current = TOOL_CALL_END in current_text
-        has_end_in_previous = TOOL_CALL_END in previous_text
+        end_idx, has_end_in_previous = self._find_tool_call_end_streaming(
+            previous_text, current_text, body_start
+        )
+        has_end_in_current = end_idx != -1
 
         # Compute trailing content (after <|tool_call_end|>) not yet
         # streamed. LFM2 frequently echoes the tool call body again
@@ -280,8 +448,7 @@ class Lfm2ToolParser(ToolParser):
         #     arrived yet, buffer it instead of emitting.
         trailing_content = ""
         if has_end_in_current:
-            end_idx = current_text.find(TOOL_CALL_END) + len(TOOL_CALL_END)
-            full_trailing = current_text[end_idx:]
+            full_trailing = current_text[end_idx + len(TOOL_CALL_END) :]
             stripped_trailing = self._strip_echo(full_trailing)
             if stripped_trailing == full_trailing:
                 # No second end token yet — possibly mid-echo.
@@ -305,10 +472,11 @@ class Lfm2ToolParser(ToolParser):
             return DeltaMessage(content="")
 
         # Extract the pythonic text between start and end tokens.
-        tool_text = current_text.split(TOOL_CALL_START, 1)[1]
-        # Strip the end token if present (entire call arrived at once).
-        if TOOL_CALL_END in tool_text:
-            tool_text = tool_text.split(TOOL_CALL_END, 1)[0]
+        tool_text = (
+            current_text[body_start:end_idx]
+            if has_end_in_current
+            else current_text[body_start:]
+        )
         # Leading whitespace after the start token would make every completion
         # candidate an IndentationError (the non-streaming path strips it too).
         tool_text = tool_text.lstrip()

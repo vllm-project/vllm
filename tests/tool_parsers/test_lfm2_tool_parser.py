@@ -125,6 +125,11 @@ NUL_BYTE_FUNCTION_CALL = FunctionCall(
     name="exec",
     arguments='{"command": "printf a\\u0000b"}',
 )
+END_MARKER_IN_ARG_FUNCTION_OUTPUT = f'write_file(text="see {TOOL_CALL_END} here")'
+END_MARKER_IN_ARG_FUNCTION_CALL = FunctionCall(
+    name="write_file",
+    arguments=f'{{"text": "see {TOOL_CALL_END} here"}}',
+)
 
 
 @pytest.fixture(scope="module")
@@ -383,6 +388,21 @@ TEST_CASES = [
         [NUL_BYTE_FUNCTION_CALL],
         None,
         id="nul_byte_string_arg_nonstreaming",
+    ),
+    # <|tool_call_end|> marker inside a quoted string argument (#77918)
+    pytest.param(
+        True,
+        _wrap(END_MARKER_IN_ARG_FUNCTION_OUTPUT),
+        [END_MARKER_IN_ARG_FUNCTION_CALL],
+        None,
+        id="end_marker_in_string_arg_streaming",
+    ),
+    pytest.param(
+        False,
+        _wrap(END_MARKER_IN_ARG_FUNCTION_OUTPUT),
+        [END_MARKER_IN_ARG_FUNCTION_CALL],
+        None,
+        id="end_marker_in_string_arg_nonstreaming",
     ),
 ]
 
@@ -681,3 +701,219 @@ def test_regex_timeout_handling(streaming: bool, lfm2_tokenizer: TokenizerLike):
         assert content == fake_input
         assert len(tool_calls) == 0
         mock_regex.match.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "body, expected_text",
+    [
+        (
+            f'[write_file(text="see {TOOL_CALL_END} here")]',
+            f"see {TOOL_CALL_END} here",
+        ),
+        (
+            f"[write_file(text='It\\'s {TOOL_CALL_END} fine')]",
+            f"It's {TOOL_CALL_END} fine",
+        ),
+        (
+            f'[write_file(text="line1\n{TOOL_CALL_END}\nline2")]',
+            f"line1\n{TOOL_CALL_END}\nline2",
+        ),
+    ],
+)
+def test_end_marker_in_string_arg_special_and_subtoken_streaming(
+    body: str,
+    expected_text: str,
+    lfm2_tokenizer: TokenizerLike,
+):
+    """<|tool_call_end|> inside a quoted string argument must not truncate the
+    call in non-streaming mode, when streamed as a single special-token delta,
+    when split across sub-token/char deltas, or when LFM2 echoes the body."""
+    import json
+
+    cls = ToolParserManager.get_tool_parser("lfm2")
+    full_output = f"{TOOL_CALL_START}{body}{TOOL_CALL_END}\nDone."
+
+    # 1. Non-streaming
+    content_ns, calls_ns = run_tool_extraction(
+        cls(lfm2_tokenizer), full_output, streaming=False
+    )
+    assert content_ns == "Done."
+    assert len(calls_ns) == 1
+    assert json.loads(calls_ns[0].function.arguments) == {"text": expected_text}
+
+    # 2. Streaming where the inner <|tool_call_end|> arrives as a single token
+    inner_idx = full_output.index(TOOL_CALL_END)
+    single_token_deltas = [
+        full_output[:inner_idx],
+        TOOL_CALL_END,
+        full_output[inner_idx + len(TOOL_CALL_END) : -len(f"{TOOL_CALL_END}\nDone.")],
+        TOOL_CALL_END,
+        "\nDone.",
+    ]
+    rec_special = run_tool_extraction_streaming(
+        cls(lfm2_tokenizer), single_token_deltas, assert_one_tool_per_delta=False
+    )
+    assert len(rec_special.tool_calls) == 1
+    assert json.loads(rec_special.tool_calls[0].function.arguments) == {
+        "text": expected_text
+    }
+    assert rec_special.other_content.strip() == "Done."
+
+    # 3. Sub-token/char streaming (inner marker split across chunks)
+    char_deltas = [TOOL_CALL_START, *list(body), TOOL_CALL_END, *list("\nDone.")]
+    rec_chars = run_tool_extraction_streaming(
+        cls(lfm2_tokenizer), char_deltas, assert_one_tool_per_delta=False
+    )
+    assert len(rec_chars.tool_calls) == 1
+    assert json.loads(rec_chars.tool_calls[0].function.arguments) == {
+        "text": expected_text
+    }
+    assert rec_chars.other_content.strip() == "Done."
+
+    # 4. Echoed body containing <|tool_call_end|> inside string argument
+    echoed_output = f"{TOOL_CALL_START}{body}{TOOL_CALL_END}{body}{TOOL_CALL_END}"
+    content_echo_ns, calls_echo_ns = run_tool_extraction(
+        cls(lfm2_tokenizer), echoed_output, streaming=False
+    )
+    assert content_echo_ns in (None, "")
+    assert len(calls_echo_ns) == 1
+    assert json.loads(calls_echo_ns[0].function.arguments) == {"text": expected_text}
+
+    echo_deltas = [
+        TOOL_CALL_START,
+        *list(body),
+        TOOL_CALL_END,
+        *list(body),
+        TOOL_CALL_END,
+    ]
+    rec_echo = run_tool_extraction_streaming(
+        cls(lfm2_tokenizer), echo_deltas, assert_one_tool_per_delta=False
+    )
+    assert len(rec_echo.tool_calls) == 1
+    assert json.loads(rec_echo.tool_calls[0].function.arguments) == {
+        "text": expected_text
+    }
+    assert rec_echo.other_content in ("", None)
+
+
+def test_unescaped_apostrophe_with_echo_and_inner_end_marker(
+    lfm2_tokenizer: TokenizerLike,
+):
+    """Regression test for unescaped inner apostrophes combined with echoed
+    call bodies or inner <|tool_call_end|> markers (both non-streaming,
+    single-chunk streaming, and multi-chunk streaming)."""
+    import json
+
+    cls = ToolParserManager.get_tool_parser("lfm2")
+
+    # 1. Unescaped apostrophe + echoed call body + trailing prose
+    echoed_apostrophe = (
+        f"{TOOL_CALL_START}[f(a='don't stop')]{TOOL_CALL_END}"
+        f"[f(a='don't stop')]{TOOL_CALL_END}Done."
+    )
+    content_ns, calls_ns = run_tool_extraction(
+        cls(lfm2_tokenizer), echoed_apostrophe, streaming=False
+    )
+    assert content_ns == "Done."
+    assert len(calls_ns) == 1
+    assert calls_ns[0].function.name == "f"
+    assert json.loads(calls_ns[0].function.arguments) == {"a": "don't stop"}
+
+    # Single-chunk streaming
+    rec_one = run_tool_extraction_streaming(
+        cls(lfm2_tokenizer), [echoed_apostrophe], assert_one_tool_per_delta=False
+    )
+    assert len(rec_one.tool_calls) == 1
+    assert json.loads(rec_one.tool_calls[0].function.arguments) == {"a": "don't stop"}
+    assert rec_one.other_content.strip() == "Done."
+
+    # 4-char chunk streaming (after special start token)
+    tail_echoed = echoed_apostrophe[len(TOOL_CALL_START) :]
+    chunks_4 = [
+        TOOL_CALL_START,
+        *(tail_echoed[i : i + 4] for i in range(0, len(tail_echoed), 4)),
+    ]
+    rec_4 = run_tool_extraction_streaming(
+        cls(lfm2_tokenizer), chunks_4, assert_one_tool_per_delta=False
+    )
+    assert len(rec_4.tool_calls) == 1
+    assert json.loads(rec_4.tool_calls[0].function.arguments) == {"a": "don't stop"}
+    assert rec_4.other_content.strip() == "Done."
+
+    # 2. Unescaped apostrophe + <|tool_call_end|> in the same string value
+    unescaped_with_marker = (
+        f"{TOOL_CALL_START}[f(a='it's {TOOL_CALL_END} y')]{TOOL_CALL_END}Done."
+    )
+    content_m, calls_m = run_tool_extraction(
+        cls(lfm2_tokenizer), unescaped_with_marker, streaming=False
+    )
+    assert content_m == "Done."
+    assert len(calls_m) == 1
+    assert json.loads(calls_m[0].function.arguments) == {"a": f"it's {TOOL_CALL_END} y"}
+
+    tail_m = unescaped_with_marker[len(TOOL_CALL_START) :]
+    chunks_m = [
+        TOOL_CALL_START,
+        *(tail_m[i : i + 3] for i in range(0, len(tail_m), 3)),
+    ]
+    rec_m = run_tool_extraction_streaming(
+        cls(lfm2_tokenizer), chunks_m, assert_one_tool_per_delta=False
+    )
+    assert len(rec_m.tool_calls) == 1
+    assert json.loads(rec_m.tool_calls[0].function.arguments) == {
+        "a": f"it's {TOOL_CALL_END} y"
+    }
+    assert rec_m.other_content.strip() == "Done."
+
+    # 3. Unescaped quotes before `:`, `,`, `]`, `}` (e.g. dict/JSON/list text)
+    # both without and with an inner <|tool_call_end|> marker.
+    for body_expr, expected_val in [
+        ("[write_file(text='{'k': 'v'}')]", "{'k': 'v'}"),
+        ('[write_file(text="{"k": "v"}")]', '{"k": "v"}'),
+        ("[write_file(text='['x', 'y']')]", "['x', 'y']"),
+        (
+            f"[write_file(text='{{'k': '{TOOL_CALL_END}'}}')]",
+            f"{{'k': '{TOOL_CALL_END}'}}",
+        ),
+    ]:
+        sample = f"{TOOL_CALL_START}{body_expr}{TOOL_CALL_END}Done."
+        c_ns, tc_ns = run_tool_extraction(cls(lfm2_tokenizer), sample, streaming=False)
+        assert c_ns == "Done."
+        assert len(tc_ns) == 1
+        assert json.loads(tc_ns[0].function.arguments) == {"text": expected_val}
+
+        tail_s = sample[len(TOOL_CALL_START) :]
+        chunks_s = [
+            TOOL_CALL_START,
+            *(tail_s[i : i + 4] for i in range(0, len(tail_s), 4)),
+        ]
+        rec_s = run_tool_extraction_streaming(
+            cls(lfm2_tokenizer), chunks_s, assert_one_tool_per_delta=False
+        )
+        assert len(rec_s.tool_calls) == 1
+        assert json.loads(rec_s.tool_calls[0].function.arguments) == {
+            "text": expected_val
+        }
+        assert rec_s.other_content.strip() == "Done."
+
+    # 4. Unparseable call body (e.g. missing closing `]`) must still treat
+    # <|tool_call_end|> as the call boundary so trailing prose is streamed.
+    malformed_missing_bracket = (
+        f'{TOOL_CALL_START}[get_weather(location="Paris")'
+        f"{TOOL_CALL_END}Trailing explanation."
+    )
+    c_bad, tc_bad = run_tool_extraction(
+        cls(lfm2_tokenizer), malformed_missing_bracket, streaming=False
+    )
+    assert tc_bad == []
+    assert "Trailing explanation." in (c_bad or "")
+
+    tail_bad = malformed_missing_bracket[len(TOOL_CALL_START) :]
+    chunks_bad = [
+        TOOL_CALL_START,
+        *(tail_bad[i : i + 4] for i in range(0, len(tail_bad), 4)),
+    ]
+    rec_bad = run_tool_extraction_streaming(
+        cls(lfm2_tokenizer), chunks_bad, assert_one_tool_per_delta=False
+    )
+    assert rec_bad.other_content.strip() == "Trailing explanation."
