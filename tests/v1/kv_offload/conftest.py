@@ -16,6 +16,8 @@ from vllm.v1.kv_offload.config import (
 )
 from vllm.v1.kv_offload.stats import MetricType, OffloadingStats, StatsKey
 
+TEST_HASH_ALGO = "sha256"
+
 
 def positions_for(keys: Sized) -> range:
     """End-token positions for a prefix of 16-token chunks."""
@@ -74,6 +76,7 @@ def make_offloading_config(
     per_rank_engine: bool = False,
     replicated_layout: bool = False,
     canonical_layout: bool = False,
+    canonical_format: str | None = None,
     extra_config: dict[str, Any] | None = None,
     default_num_blocks: int | None = None,
 ) -> OffloadingConfig:
@@ -99,6 +102,7 @@ def make_offloading_config(
         cache=OffloadingCacheConfig(
             tokens_per_hash=tokens_per_hash,
             blocks_per_chunk=blocks_per_chunk,
+            hash_algo=TEST_HASH_ALGO,
         ),
         parallel=OffloadingParallelConfig(
             rank=rank,
@@ -117,6 +121,11 @@ def make_offloading_config(
             per_rank_engine=per_rank_engine,
         ),
         replicated_layout=replicated_layout,
+        canonical_format=(
+            canonical_format
+            if canonical_format is not None
+            else ("v3-nhd" if canonical_layout else None)
+        ),
         kv_cache_layout="LBNHC",
         canonical_slots=(
             ((0, worker_kv_bytes_per_block * world_size),) if canonical_layout else ()

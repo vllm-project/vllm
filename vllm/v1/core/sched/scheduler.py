@@ -90,7 +90,6 @@ from vllm.v1.metrics.stats import (
     KV_FETCH_STAGES,
     KV_FETCH_WAITING_TO_START,
     PrefixCacheStats,
-    RequestSpecDecodeMetrics,
     SchedulerStats,
 )
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
@@ -2227,7 +2226,11 @@ class Scheduler(SchedulerInterface):
                 mm_feature.mm_position = replace(
                     mm_feature.mm_position, offset=mm_feature.mm_position.offset + base
                 )
+            start_index = len(session.mm_features)
             session.mm_features.extend(update.mm_features)
+            # Another request sharing the push can finish before we schedule.
+            if self.ec_connector is not None:
+                self.ec_connector.on_streaming_inputs_added(session, start_index)
 
         session._all_token_ids.extend(update.prompt_token_ids or ())
         session.prompt_token_ids.extend(update.prompt_token_ids or ())
@@ -2867,12 +2870,9 @@ class Scheduler(SchedulerInterface):
                     num_accepted_tokens=num_accepted,
                     num_verified_tokens=num_verified,
                 )
-                if request.spec_decode_metrics is not None:
-                    request.spec_decode_metrics.observe(
-                        num_draft_tokens=num_draft_tokens,
-                        num_accepted=num_accepted,
-                        detailed=self.spec_decode_metrics_level == "detailed",
-                        num_verified_tokens=num_verified,
+                if request.pending_spec_decode_steps is not None:
+                    request.pending_spec_decode_steps.append(
+                        (num_draft_tokens, num_accepted, num_verified)
                     )
 
             # Frees inputs held back by pending output placeholders.
@@ -3037,10 +3037,9 @@ class Scheduler(SchedulerInterface):
                         stop_reason=request.stop_reason,
                         events=request.take_events(),
                         prefill_stats=prefill_stats,
-                        spec_decode_metrics=(
-                            request.spec_decode_metrics
-                            if finish_reason is not None
-                            else None
+                        spec_decode_stats=request.take_spec_decode_stats(
+                            self.num_spec_tokens,
+                            self.spec_decode_metrics_level == "detailed",
                         ),
                         kv_transfer_params=kv_transfer_params,
                         ec_transfer_params=ec_transfer_params,
@@ -3579,9 +3578,7 @@ class Scheduler(SchedulerInterface):
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
             if self.spec_decode_metrics_level != "none":
-                request.spec_decode_metrics = RequestSpecDecodeMetrics.new(
-                    self.num_spec_tokens
-                )
+                request.pending_spec_decode_steps = []
             if self.connector is not None:
                 kv_transfer_params = request.kv_transfer_params
                 if kv_transfer_params and kv_transfer_params.get("do_remote_prefill"):
@@ -3838,10 +3835,22 @@ class Scheduler(SchedulerInterface):
         )
 
     def _has_decode_awaiting_cadence(self) -> bool:
-        """Whether a running request still needs a decode but awaits the cadence."""
+        """Whether a running request awaits the cadence for another decode, or for
+        earlier PP stages to save its last Mamba state (speculative decoding)."""
+        saves_mamba_state = (
+            self.need_mamba_block_aligned_split and self.num_spec_tokens > 0
+        )
         return any(
-            self.current_step < r.next_decode_eligible_step
-            and not self._needs_no_more_steps(r)
+            (
+                self.current_step < r.next_decode_eligible_step
+                and not self._needs_no_more_steps(r)
+            )
+            # Stages save the state before freeing requests, so the eligible step
+            # may free this one. With one output token there are no decode steps.
+            or (
+                (saves_mamba_state and r.max_tokens > 1)
+                and self.current_step + 1 < r.next_decode_eligible_step
+            )
             for r in self.running
         )
 
@@ -3883,16 +3892,18 @@ class Scheduler(SchedulerInterface):
                 )
             # For logging.
             timestamp = time.monotonic()
-            # Invalidate all the current running requests KV's by pushing them to
-            # the waiting queue. In this case, we can reduce the ref count of all
-            # the kv blocks to 0 and thus we can make sure the reset is successful.
             # Preempt in reverse order so the requests will be added back to the
             # running queue in FIFO order.
             while self.running:
                 request = self.running.pop()
                 self._preempt_request(request, timestamp, drop_stale_output=True)
 
-        reset_successful = self.kv_cache_manager.reset_prefix_cache()
+        deferred_blocks = [
+            block for _, blocks in self.deferred_frees for block in blocks
+        ]
+        reset_successful = self.kv_cache_manager.reset_prefix_cache(
+            deferred_blocks=deferred_blocks
+        )
         if reset_running_requests and not reset_successful:
             raise RuntimeError(
                 "Failed to reset KV cache even when all the running requests are "
