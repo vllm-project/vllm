@@ -89,7 +89,9 @@ def register_api_routers(
 
         register_pooling_api_routers(app, supported_tasks, model_config)
 
-    if getattr(args, "enable_fault_tolerance", False):
+    if getattr(args, "enable_fault_tolerance", False) or (
+        getattr(args, "fault_tolerance_config", None) is not None
+    ):
         from vllm.entrypoints.serve.fault_tolerance.api_router import (
             register_fault_tolerance_api_router,
         )
