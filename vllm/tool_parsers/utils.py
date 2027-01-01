@@ -8,6 +8,7 @@ import math
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from json import JSONDecodeError, JSONDecoder
 from typing import Any, TypeAlias
 
@@ -58,6 +59,68 @@ def custom_tool_parameters() -> dict[str, Any]:
     }
 
 
+MAX_CUSTOM_TOOL_GRAMMAR_LENGTH = 64 * 1024
+
+
+def custom_tools_with_grammar(tools: Sequence[Tool] | None) -> dict[str, CustomTool]:
+    """Return custom tools whose input uses a declared grammar, keyed by name."""
+    return {
+        tool.name: tool
+        for tool in tools or ()
+        if isinstance(tool, CustomTool)
+        and tool.format is not None
+        and tool.format.type == "grammar"
+    }
+
+
+@lru_cache(maxsize=128)
+def _compile_custom_tool_grammar(syntax: str, definition: str) -> Any:
+    import xgrammar as xgr
+
+    grammar = (
+        xgr.Grammar.from_lark(definition)
+        if syntax == "lark"
+        else xgr.Grammar.from_regex(definition)
+    )
+    return xgr.GrammarCompiler(xgr.TokenizerInfo([])).compile_grammar(grammar)
+
+
+def compile_custom_tool_grammar(
+    syntax: str, definition: str, tool_name: str = ""
+) -> Any:
+    """Compile a custom-tool grammar so malformed definitions fail as a 4xx.
+
+    Callers that constrain sampling reuse the compiled artifact; request
+    validation only needs the raise-on-failure behavior.
+    """
+    name = tool_name or "<unnamed>"
+    if len(definition) > MAX_CUSTOM_TOOL_GRAMMAR_LENGTH:
+        raise VLLMValidationError(
+            f"The custom tool {name!r} grammar definition is longer than "
+            f"{MAX_CUSTOM_TOOL_GRAMMAR_LENGTH} characters.",
+            parameter="tools",
+        )
+    try:
+        return _compile_custom_tool_grammar(syntax, definition)
+    except (ValueError, RuntimeError) as error:
+        raise VLLMValidationError(
+            f"Invalid {syntax} grammar for custom tool {name!r}: {error}",
+            parameter="tools",
+        ) from error
+
+
+def warn_custom_tool_grammar_fallback(tools: Sequence[Tool] | None) -> None:
+    """Warn when a custom tool's grammar is guidance rather than a constraint."""
+    if not custom_tools_with_grammar(tools):
+        return
+    logger.warning_once(
+        "A custom tool declares a grammar; the grammar is included in the tool "
+        "description but it is not enforced by the sampler. Tool call arguments "
+        "are generated as free-form text.",
+        scope="local",
+    )
+
+
 def custom_tool_as_function_dict(tool: CustomTool) -> dict[str, Any]:
     """A `custom` tool shown to the model as a single-string function.
 
@@ -71,13 +134,18 @@ def custom_tool_as_function_dict(tool: CustomTool) -> dict[str, Any]:
             f"{tool.format.syntax} grammar:\n{tool.format.definition}"
         )
         description = f"{description}\n\n{guidance}" if description else guidance
-    return {
+    function: dict[str, Any] = {
         "type": "function",
         "name": tool.name,
         "description": description,
         "parameters": custom_tool_parameters(),
         "defer_loading": tool.defer_loading,
     }
+    if tool.format is not None and tool.format.type == "grammar":
+        # Strict keeps the single-string `input` object pinned; it also turns on
+        # the structural-tag envelope for tool_choice="auto".
+        function["strict"] = True
+    return function
 
 
 # Name of the function a client-executed `tool_search` tool is shown as.

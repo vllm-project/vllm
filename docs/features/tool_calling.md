@@ -129,6 +129,12 @@ For parsers using schema-derived JSON constraints, required and named calls cont
 !!! note
     Responses API custom tools' `format` schema is currently not enforced. Custom tools only receive broad syntax constraints even with strict level `parameter`.
 
+### Custom Tool Input Grammars
+
+Responses API custom tools may declare a `format` with `type: "grammar"` and either Lark or regex syntax. vLLM validates the definition and rejects malformed grammars with HTTP 400. A valid grammar is included in the function shim description.
+
+A grammar custom tool is marked `strict`. As with any strict tool, that raises the structural-tag floor for the whole request, so `tool_choice="auto"` starts constraining the call envelope of every tool in it. The grammar itself is not enforced during sampling: tool call arguments are generated as free-form text, and vLLM logs a warning once when such a request reaches tool-call handling. Native grammar enforcement is left to the parsers that support it.
+
 ### Strict Mode
 
 Structural-tag constraints have two layers. The tool-call *envelope* (markup and function name) is constrained whenever a structural tag applies: always for `tool_choice="required"` and named function calling, and for `tool_choice="auto"` once at least one tool sets `strict: true` or the server raises the floor. The *argument schema* of an individual tool is pinned only when that tool sets `strict: true` (or under `--tool-strict-level parameter`); a tool that omits `strict` keeps its arguments unconstrained, even when another tool in the same request is strict. The `strict` field is supported across all three API surfaces: Chat Completion, Responses, and Anthropic Messages.
