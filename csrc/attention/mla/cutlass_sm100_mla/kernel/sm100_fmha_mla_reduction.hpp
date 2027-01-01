@@ -101,7 +101,7 @@ struct Sm100FmhaMlaReductionKernel {
 
   static bool can_implement(Arguments const& args) {
     if (args.num_batches <= 0) return false;
-    if (args.split_kv <= 0) return false;
+    if (args.split_kv <= 0 || args.split_kv > kMaxSplits) return false;
     return true;
   }
 
@@ -122,8 +122,12 @@ struct Sm100FmhaMlaReductionKernel {
     auto dim_k = params.ptr_seq == nullptr ?  params.dim_k : params.ptr_seq[get<2>(blk_coord)];
     auto local_split_kv = params.ptr_split_kv == nullptr ? params.split_kv : params.ptr_split_kv[get<2>(blk_coord)];
     auto k_tile_total = ceil_div(dim_k, params.tile_shape_s);
-    auto k_tile_per_cta = ceil_div(k_tile_total, local_split_kv);
-    local_split_kv = ceil_div(k_tile_total, k_tile_per_cta);
+    if (k_tile_total <= 0 || local_split_kv <= 0) {
+      local_split_kv = 0;
+    } else {
+      auto k_tile_per_cta = ceil_div(k_tile_total, local_split_kv);
+      local_split_kv = ceil_div(k_tile_total, k_tile_per_cta);
+    }
 
     int warp_idx = cutlass::canonical_warp_idx_sync();
     if (warp_idx == 0) {
