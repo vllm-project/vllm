@@ -11,6 +11,9 @@ from vllm.distributed.device_communicators.all2all import (
 )
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
+from vllm.model_executor.layers.fused_moe.prepare_finalize.lora import (
+    LoRADispatchMixin,
+)
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
@@ -30,7 +33,9 @@ def get_local_sizes() -> list[int] | None:
     return dp_metadata.get_chunk_sizes_across_dp_rank()
 
 
-class FlashInferNVLinkOneSidedPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
+class FlashInferNVLinkOneSidedPrepareAndFinalize(
+    LoRADispatchMixin, mk.FusedMoEPrepareAndFinalizeModular
+):
     """FlashInfer implementation using the MoE EP communication wrapper."""
 
     all2all_manager: FlashInferNVLinkOneSidedManager
@@ -139,6 +144,7 @@ class FlashInferNVLinkOneSidedPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeMo
                 mx_alignment=quant_config.mx_alignment,
             )
 
+        lora_ids = self._token_lora_ids(a1.shape[0])
         communication = self.all2all_manager.get_communication()
         received = communication.dispatch(
             dispatch_x,
@@ -146,7 +152,10 @@ class FlashInferNVLinkOneSidedPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeMo
             topk_weights,
             hidden_states_scale=dispatch_x_sf,
             runtime_max_tokens_per_rank=self.runtime_max_tokens_per_rank,
+            extra_payloads=() if lora_ids is None else (lora_ids[:, None],),
         )
+        if lora_ids is not None:
+            self._set_dispatched_lora_ids(received.extra_payloads[0].view(-1))
         recv_x_sf = received.hidden_states_scale
         if recv_x_sf is not None:
             x_sf_width = recv_x_sf.shape[-1]

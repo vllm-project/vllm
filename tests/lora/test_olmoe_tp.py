@@ -13,6 +13,7 @@ from safetensors.torch import load_file, save_file
 import vllm
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.lora.request import LoRARequest
+from vllm.platforms import current_platform
 from vllm.v1.engine.async_llm import AsyncLLM
 
 from ..utils import multi_gpu_test
@@ -204,7 +205,7 @@ def _check(outputs: list[str], expected: list) -> None:
         assert _output_matches(out, exp), f"Output {i}: {out!r} vs {exp!r}"
 
 
-async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
+async def _run_dp2_ep(lora_path: str, ep: bool, all2all_backend: str) -> None:
     engine = AsyncLLM.from_engine_args(
         AsyncEngineArgs(
             MODEL_PATH,
@@ -214,6 +215,7 @@ async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
             hf_overrides={"head_dtype": "float32"},
             data_parallel_size=2,
             enable_expert_parallel=ep,
+            all2all_backend=all2all_backend,
         )
     )
     try:
@@ -232,8 +234,83 @@ async def _run_dp2_ep(lora_path: str, ep: bool) -> None:
         engine.shutdown()
 
 
-@pytest.mark.parametrize("ep", [False, True])
+async def _run_dp2_ep_multi_lora(
+    lora_path: str, zero_lora_path: str, all2all_backend: str
+) -> None:
+    engine = AsyncLLM.from_engine_args(
+        AsyncEngineArgs(
+            MODEL_PATH,
+            max_model_len=1024,
+            enable_lora=True,
+            max_loras=4,
+            enforce_eager=True,
+            hf_overrides={"head_dtype": "float32"},
+            data_parallel_size=2,
+            enable_expert_parallel=True,
+            all2all_backend=all2all_backend,
+        )
+    )
+    try:
+        # Alternate the real and a zeroed adapter over all four slots, so a token
+        # computed with a neighboring slot's weights changes its output.
+        loras = [
+            LoRARequest(str(i), i, lora_path if i % 2 else zero_lora_path)
+            for i in range(1, 5)
+        ]
+        # Opposite orders per rank put tokens of every slot in the same batch.
+        jobs = [
+            (rank, lora)
+            for rank, order in enumerate((1, -1))
+            for lora in [*loras, None][::order]
+        ]
+        outputs = await asyncio.gather(
+            *(
+                _generate_on_rank(
+                    engine, f"r{rank}-{lora and lora.lora_name}", rank, lora
+                )
+                for rank, lora in jobs
+            )
+        )
+        for (_, lora), out in zip(jobs, outputs):
+            real = lora is not None and lora.lora_path == lora_path
+            _check(out, EXPECTED_LORA_OUTPUT if real else EXPECTED_BASE_MODEL_OUTPUT)
+    finally:
+        engine.shutdown()
+
+
+_needs_nvlink_a2a = pytest.mark.skipif(
+    not current_platform.has_device_capability(90),
+    reason="FlashInfer NVLink all-to-all needs SM90+",
+)
+
+
+@pytest.mark.parametrize(
+    "ep,all2all_backend",
+    [
+        (False, "allgather_reducescatter"),
+        (True, "allgather_reducescatter"),
+        pytest.param(True, "flashinfer_nvlink_two_sided", marks=_needs_nvlink_a2a),
+        pytest.param(True, "flashinfer_nvlink_one_sided", marks=_needs_nvlink_a2a),
+    ],
+)
 @multi_gpu_test(num_gpus=2)
-def test_olmoe_lora_dp2_ep(olmoe_lora_files, ep):
+def test_olmoe_lora_dp2_ep(olmoe_lora_files, ep, all2all_backend):
     """LoRA must work when the other DP rank is idle or serving base requests."""
-    asyncio.run(_run_dp2_ep(olmoe_lora_files, ep))
+    asyncio.run(_run_dp2_ep(olmoe_lora_files, ep, all2all_backend))
+
+
+@_needs_nvlink_a2a
+@pytest.mark.parametrize(
+    "all2all_backend", ["flashinfer_nvlink_two_sided", "flashinfer_nvlink_one_sided"]
+)
+@multi_gpu_test(num_gpus=2)
+def test_olmoe_multi_lora_dp2_ep(olmoe_lora_files, tmp_path, all2all_backend):
+    """Tokens dispatched across EP ranks keep their own adapter's slot."""
+    zero_lora_path = tmp_path / "zero_lora"
+    shutil.copytree(olmoe_lora_files, zero_lora_path)
+    weights_path = zero_lora_path / "adapter_model.safetensors"
+    weights = load_file(str(weights_path))
+    save_file({k: torch.zeros_like(v) for k, v in weights.items()}, str(weights_path))
+    asyncio.run(
+        _run_dp2_ep_multi_lora(olmoe_lora_files, str(zero_lora_path), all2all_backend)
+    )
