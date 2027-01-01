@@ -1275,6 +1275,19 @@ class SamplingParams(
         if structured_outputs_config is None or self.structured_outputs is None:
             return
 
+        if (
+            self.thinking_token_budget is not None
+            and structured_outputs_config.enable_in_reasoning
+            and not self.structured_outputs.all_constraints_none()
+        ):
+            raise VLLMValidationError(
+                "thinking_token_budget is not supported with "
+                "structured_outputs_config.enable_in_reasoning=True. "
+                "Disable enable_in_reasoning or omit thinking_token_budget.",
+                parameter="thinking_token_budget",
+                value=self.thinking_token_budget,
+            )
+
         if model_config.is_diffusion:
             # Diffusion LLMs denoise a whole canvas of tokens in parallel
             # rather than sampling left-to-right, which the grammar FSM
