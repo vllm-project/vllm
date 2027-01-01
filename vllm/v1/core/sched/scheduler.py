@@ -45,7 +45,11 @@ from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
 )
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.kv_cache_manager import (
+    KVAllocationFailure,
+    KVCacheBlocks,
+    KVCacheManager,
+)
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
@@ -1190,6 +1194,7 @@ class Scheduler(SchedulerInterface):
 
             step_skipped_waiting: deque[Request] = deque()
             step_skipped_kv_holding: deque[Request] = deque()
+            failure = KVAllocationFailure()
             step_skipped_async_kv: deque[Request] = deque()
             # Async loads started this step: newer than any block-holder.
             step_started_kv_loads: list[Request] = []
@@ -1670,6 +1675,7 @@ class Scheduler(SchedulerInterface):
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     num_tokens_past_hit,
+                    failure=failure,
                     num_new_computed_tokens=num_new_local_computed_tokens,
                     new_computed_blocks=new_computed_blocks,
                     num_lookahead_tokens=effective_lookahead_tokens,
@@ -1698,7 +1704,15 @@ class Scheduler(SchedulerInterface):
                     if request.has_encoder_inputs and not self.is_encoder_decoder:
                         self.encoder_cache_manager.free(request)
                     stopped_on_kv = True
-                    break
+                    if not failure.shortfall or not self._try_reclaim_streaming_kv(
+                        request,
+                        scheduled_timestamp,
+                        failure.shortfall,
+                        step_skipped_kv_holding,
+                    ):
+                        break
+                    # Retry the head. The victim now has no computed tokens.
+                    continue
 
                 if num_recyclable_hit_blocks:
                     for parked in self._parked_reservations:
@@ -2115,13 +2129,21 @@ class Scheduler(SchedulerInterface):
         assert request.status == RequestStatus.RUNNING, (
             "Only running requests can be preempted"
         )
+        self._release_request_state(request, timestamp, drop_stale_output)
+        request.status = RequestStatus.PREEMPTED
+        self.waiting.prepend_request(request)
+
+    def _release_request_state(
+        self, request: Request, timestamp: float, drop_stale_output: bool = False
+    ) -> None:
+        """Discard computed state without changing queue membership or status."""
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
         self._free_request_blocks(request)
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
         self._inflight_prefills.discard(request)
-        request.status = RequestStatus.PREEMPTED
+        self._unreserve_parked(request)
         request.num_computed_tokens = 0
         if request.spec_token_ids:
             request.spec_token_ids = []
@@ -2142,10 +2164,66 @@ class Scheduler(SchedulerInterface):
         if self.collect_stats:
             self._num_preempted_reqs += 1
             request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
-
-        # Put the request back to the waiting queue.
-        self.waiting.prepend_request(request)
         self.reset_preempted_req_ids.add(request.request_id)
+
+    def _try_reclaim_streaming_kv(
+        self,
+        request: Request,
+        timestamp: float,
+        shortfall: int,
+        skipped_holders: deque[Request],
+    ) -> bool:
+        """Reclaim one idle session without ending its stream."""
+        # skip_request moves holders out of the queue for this pass.
+        if not self.kv_holding_waiting and not skipped_holders:
+            return False
+        candidates = [
+            r
+            for r in itertools.chain(self.kv_holding_waiting, skipped_holders)
+            if r is not request
+            and r.resumable
+            and r.status
+            in (RequestStatus.WAITING_FOR_STREAMING_REQ, RequestStatus.WAITING)
+            and r.num_computed_tokens > 0
+            and not r.num_in_flight_tokens
+            and self._request_blocks_can_be_freed(r)
+        ]
+        if not candidates:
+            return False
+
+        # Running requests can release KV on a future step. If even freeing
+        # every candidate cannot admit the head now, keep their history.
+        # Count references as an upper bound: shared and null blocks can
+        # overestimate the gain, but can never rule out a feasible retry.
+        # A custom reclaimer may provide extra capacity on the next attempt.
+        if self.running and self.kv_cache_manager.reclaim_blocks is None:
+            remaining = shortfall
+            for candidate in candidates:
+                blocks = self.kv_cache_manager.get_blocks(candidate.request_id)
+                remaining -= sum(map(len, blocks.blocks))
+                if remaining <= 0:
+                    break
+            else:
+                return False
+
+        # Prefer paused sessions, then lower priority and more recent arrivals.
+        victim = max(
+            candidates,
+            key=lambda r: (
+                r.status == RequestStatus.WAITING_FOR_STREAMING_REQ,
+                r.priority,
+                r.arrival_time,
+            ),
+        )
+        # A victim can be readmitted before the skipped holders are requeued.
+        if victim in skipped_holders:
+            skipped_holders.remove(victim)
+        else:
+            self.kv_holding_waiting.remove_request(victim)
+        self.deferred_waiting.discard(victim)
+        self._release_request_state(victim, timestamp)
+        self._enqueue_waiting_request(victim)
+        return True
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
         # Advance the number of computed tokens for the request AFTER

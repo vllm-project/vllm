@@ -4,17 +4,12 @@
 import unittest
 from collections import deque
 from typing import TypedDict
-from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
-import torch
 
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
-from tests.v1.core.utils import create_scheduler as create_async_scheduler
-from tests.v1.core.utils import create_scheduler as create_spec_scheduler
-from tests.v1.core.utils import new_kv_cache_group
-from vllm.config import DeviceConfig, VllmConfig
+from tests.v1.core.utils import create_scheduler, mock_kv
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
     MultiModalKwargsItem,
@@ -27,15 +22,14 @@ from vllm.v1.core.kv_cache_utils import (
     hash_block_tokens,
     init_none_hash,
 )
-from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreOutput, FinishReason
-from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
-    KVCacheConfig,
+from vllm.v1.outputs import (
+    DraftTokenIds,
+    KVConnectorOutput,
+    LogprobsLists,
+    ModelRunnerOutput,
 )
-from vllm.v1.outputs import DraftTokenIds, LogprobsLists, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
-from vllm.v1.structured_output import StructuredOutputManager
 
 STOP_TOKEN = 128001
 
@@ -70,42 +64,164 @@ class DummyRequest(Request):
         )
 
 
-def create_scheduler(max_model_len: int = 1024) -> Scheduler:
-    vllm_config = VllmConfig(device_config=DeviceConfig("cpu"))
-    vllm_config.model_config = MagicMock()
-    vllm_config.model_config.skip_tokenizer_init = True
-    vllm_config.model_config.is_multimodal_model = False
-    vllm_config.model_config.supports_multimodal_inputs = False
-    vllm_config.model_config.is_encoder_decoder = False
-    vllm_config.model_config.is_diffusion = False
-    vllm_config.model_config.max_model_len = max_model_len
-    vllm_config.model_config.enable_return_routed_experts = False
-    vllm_config.cache_config = MagicMock()
-    vllm_config.cache_config.num_gpu_blocks = 1000
-    vllm_config.cache_config.enable_prefix_caching = False
-    kv_cache_config = KVCacheConfig(
-        num_blocks=1000,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            new_kv_cache_group(
-                ["layer"],
-                AttentionSpec(
-                    block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
-                ),
-            )
-        ],
-    )
-    return Scheduler(
-        vllm_config=vllm_config,
-        kv_cache_config=kv_cache_config,
-        collect_stats=True,
-        structured_output_manager=StructuredOutputManager(vllm_config),
-        block_size=16,
-        hash_block_size=16,
+def _stop_output(*request_ids: str) -> ModelRunnerOutput:
+    return ModelRunnerOutput(
+        req_ids=list(request_ids),
+        sampled_token_ids=[[STOP_TOKEN] for _ in request_ids],
     )
 
 
 class TestStreamingScheduler(unittest.TestCase):
+    def test_resumed_sessions_make_progress_under_kv_pressure(self):
+        """Sessions whose continuations cannot all fit must not deadlock:
+        one is scheduled while a peer's retained blocks are reclaimed."""
+        scheduler = create_scheduler(num_blocks=6)
+        sessions = [
+            DummyRequest(f"session-{i}", prompt_token_ids=[i + 1] * 32)
+            for i in range(2)
+        ]
+        for session in sessions:
+            scheduler.add_request(session)
+
+        first = scheduler.schedule()
+        assert set(first.num_scheduled_tokens) == {s.request_id for s in sessions}
+        scheduler.update_from_output(
+            first, _stop_output(*(s.request_id for s in sessions))
+        )
+        assert all(
+            s.status == RequestStatus.WAITING_FOR_STREAMING_REQ for s in sessions
+        )
+
+        # Both sessions resume with continuations that do not fit together.
+        for session in sessions:
+            scheduler.add_request(
+                DummyRequest(session.request_id, prompt_token_ids=[9] * 32)
+            )
+        assert all(s.status == RequestStatus.WAITING for s in sessions)
+        assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() < 2
+
+        # One session is scheduled; the other's retained blocks are reclaimed.
+        resumed = scheduler.schedule()
+        assert set(resumed.num_scheduled_tokens) == {sessions[0].request_id}
+        assert resumed.preempted_req_ids == {sessions[1].request_id}
+        victim = sessions[1]
+        assert victim.num_computed_tokens == 0
+        assert victim in scheduler.waiting
+        assert victim not in scheduler.kv_holding_waiting
+
+        # The scheduled session stops and parks; the reclaimed session then
+        # fully recomputes with its tokens intact.
+        scheduler.update_from_output(resumed, _stop_output(sessions[0].request_id))
+        assert list(victim.all_token_ids) == [2] * 32 + [9] * 32
+        recomputed = scheduler.schedule()
+        assert recomputed.num_scheduled_tokens == {victim.request_id: 64}
+        assert recomputed.preempted_req_ids == {sessions[0].request_id}
+        scheduler.update_from_output(recomputed, _stop_output(victim.request_id))
+        assert list(victim.all_token_ids) == [2] * 32 + [9] * 32 + [STOP_TOKEN]
+
+        # Close the victim's stream; the other session (paused, reclaimed)
+        # resumes and recomputes from scratch as well.
+        scheduler.add_request(
+            DummyRequest(
+                victim.request_id, prompt_token_ids=[0], resumable=False, max_tokens=1
+            )
+        )
+        assert victim.status == RequestStatus.FINISHED_ABORTED
+
+        paused = sessions[0]
+        scheduler.add_request(
+            DummyRequest(paused.request_id, prompt_token_ids=[7] * 16)
+        )
+        assert list(paused.all_token_ids) == [1] * 32 + [9] * 32 + [7] * 16
+        final = scheduler.schedule()
+        assert final.num_scheduled_tokens == {paused.request_id: 80}
+        scheduler.update_from_output(final, _stop_output(paused.request_id))
+        assert list(paused.all_token_ids) == [1] * 32 + [9] * 32 + [7] * 16 + [
+            STOP_TOKEN
+        ]
+
+    def test_paused_session_reclaimed_for_new_request(self):
+        """A paused session's blocks are reclaimed for a new request; the
+        session stays WAITING_FOR_STREAMING_REQ and recomputes from scratch
+        when its continuation arrives."""
+        scheduler = create_scheduler(num_blocks=6)
+        session = DummyRequest("session", prompt_token_ids=[1] * 32)
+        scheduler.add_request(session)
+        scheduler.update_from_output(scheduler.schedule(), _stop_output("session"))
+        assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+        assert scheduler.num_waiting_for_streaming_input == 1
+
+        # A new request that only fits if the paused session's blocks are
+        # freed.
+        request = DummyRequest("req", resumable=False, prompt_token_ids=[5] * 64)
+        scheduler.add_request(request)
+        scheduled = scheduler.schedule()
+        assert scheduled.num_scheduled_tokens == {"req": 64}
+        assert scheduled.preempted_req_ids == {"session"}
+        assert session.num_computed_tokens == 0
+        # The reclaim does not touch the streaming-input accounting.
+        assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+        assert scheduler.num_waiting_for_streaming_input == 1
+        assert session in scheduler.waiting
+        assert session not in scheduler.kv_holding_waiting
+
+        scheduler.update_from_output(scheduled, _stop_output("req"))
+        assert request.status == RequestStatus.FINISHED_STOPPED
+
+        # The continuation folds onto the reclaimed session, which has
+        # num_computed_tokens == 0; its prior tokens must be kept.
+        scheduler.add_request(DummyRequest("session", prompt_token_ids=[9] * 16))
+        assert scheduler.num_waiting_for_streaming_input == 0
+        assert list(session.all_token_ids) == [1] * 32 + [9] * 16
+        scheduled = scheduler.schedule()
+        assert scheduled.num_scheduled_tokens == {"session": 48}
+        scheduler.update_from_output(scheduled, _stop_output("session"))
+        assert session.num_computed_tokens == 48
+        assert list(session.all_token_ids) == [1] * 32 + [9] * 16 + [STOP_TOKEN]
+
+    def test_allocation_failure_without_reclaim_victim(self):
+        """Allocation failure with no idle resumable session leaves the
+        request waiting and yields an empty schedule."""
+        scheduler = create_scheduler(num_blocks=3)
+        request = DummyRequest("req", resumable=False, prompt_token_ids=[1] * 48)
+        scheduler.add_request(request)
+
+        scheduled = scheduler.schedule()
+        assert scheduled.num_scheduled_tokens == {}
+        assert not scheduled.preempted_req_ids
+        assert request.status == RequestStatus.WAITING
+        assert request in scheduler.waiting
+
+    def test_streaming_input_counter_survives_reclaim(self):
+        """num_waiting_for_streaming_input and the unfinished-request count
+        stay balanced through park, reclaim, resume, and abort."""
+        scheduler = create_scheduler(num_blocks=6)
+        session = DummyRequest("session", prompt_token_ids=[1] * 32)
+        scheduler.add_request(session)
+        scheduler.update_from_output(scheduler.schedule(), _stop_output("session"))
+        assert scheduler.num_waiting_for_streaming_input == 1
+        # A paused session has no runnable work.
+        assert scheduler.get_num_unfinished_requests() == 0
+
+        request = DummyRequest("req", resumable=False, prompt_token_ids=[5] * 64)
+        scheduler.add_request(request)
+        scheduled = scheduler.schedule()
+        assert scheduled.preempted_req_ids == {"session"}
+        assert scheduler.num_waiting_for_streaming_input == 1
+        assert scheduler.get_num_unfinished_requests() == 1
+        scheduler.update_from_output(scheduled, _stop_output("req"))
+
+        scheduler.add_request(DummyRequest("session", prompt_token_ids=[9] * 16))
+        assert scheduler.num_waiting_for_streaming_input == 0
+        assert scheduler.get_num_unfinished_requests() == 1
+
+        scheduler.finish_requests("session", RequestStatus.FINISHED_ABORTED)
+        assert scheduler.num_waiting_for_streaming_input == 0
+        assert scheduler.get_num_unfinished_requests() == 0
+        assert not scheduler.waiting
+        assert not scheduler.kv_holding_waiting
+        assert not scheduler.deferred_waiting
+
     def test_chunk_logprobs_do_not_depend_on_continuation_arrival(self):
         """A queued continuation must not change the finishing chunk's logprobs."""
         for continuation_queued in (False, True):
@@ -736,7 +852,7 @@ def test_next_chunk_fully_computed_after_stop_on_accepted_draft(async_scheduling
     """A stop on an accepted draft trims the step's later tokens. The next
     chunk must still be computed in full rather than landing on positions
     whose KV belongs to the trimmed drafts."""
-    scheduler = create_spec_scheduler(
+    scheduler = create_scheduler(
         num_speculative_tokens=2,
         async_scheduling=async_scheduling,
         speculative_method="ngram_gpu" if async_scheduling else None,
@@ -762,7 +878,7 @@ def test_next_chunk_fully_computed_after_stop_on_accepted_draft(async_scheduling
 def test_session_resumes_after_stop_while_preempted(chunk_queued_before_stop):
     """A session preempted with a step in flight can stop when that step's
     output is delivered. It must stay schedulable and keep its tokens."""
-    scheduler = create_async_scheduler(async_scheduling=True)
+    scheduler = create_scheduler(async_scheduling=True)
     session = DummyRequest("session", prompt_token_ids=list(range(10)))
     scheduler.add_request(session)
     scheduler.update_from_output(scheduler.schedule(), _model_output("session", [10]))
@@ -792,7 +908,7 @@ def test_session_resumes_after_stop_while_preempted(chunk_queued_before_stop):
 def test_non_resumable_request_stays_dequeued_after_stop_while_preempted():
     """Only resumable requests continue after a stop; a request that finishes
     while preempted must not be put back in a queue."""
-    scheduler = create_async_scheduler(async_scheduling=True)
+    scheduler = create_scheduler(async_scheduling=True)
     request = DummyRequest("req", resumable=False, prompt_token_ids=list(range(10)))
     scheduler.add_request(request)
     scheduler.update_from_output(scheduler.schedule(), _model_output("req", [10]))
@@ -811,7 +927,7 @@ def test_non_resumable_request_stays_dequeued_after_stop_while_preempted():
 
 def test_overflow_update_is_dropped_and_session_resumes():
     """Regression test for #62707."""
-    scheduler = create_async_scheduler(
+    scheduler = create_scheduler(
         max_num_seqs=4,
         max_model_len=16,
         max_num_batched_tokens=5,
@@ -856,3 +972,185 @@ def test_overflow_update_is_dropped_and_session_resumes():
     assert dropped_output.finish_reason == FinishReason.LENGTH
     assert resumed_output.new_token_ids == [13]
     assert list(session.all_token_ids)[-4:] == [40, 41, 42, 13]
+
+
+@pytest.mark.parametrize("tokens", [64, 176, 304, 305, 320])
+def test_reclaim_only_if_waiter_can_fit_this_step(tokens: int):
+    """With one decode in progress, reclaiming the parked stream gives 19 blocks."""
+    scheduler = create_scheduler(num_blocks=33)
+    parked = DummyRequest("parked", prompt_token_ids=[1] * 192)
+    active = DummyRequest("active", resumable=False, prompt_token_ids=[2] * 192)
+    scheduler.add_request(parked)
+    scheduler.add_request(active)
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(
+            req_ids=["parked", "active"], sampled_token_ids=[[STOP_TOKEN], [42]]
+        ),
+    )
+
+    scheduler.add_request(
+        DummyRequest("waiter", resumable=False, prompt_token_ids=[3] * tokens)
+    )
+    scheduled = scheduler.schedule()
+    # Active needs 13 of 32 usable blocks. With parked resident only 7 remain.
+    fits = tokens <= 19 * 16
+    reclaim = fits and tokens > 7 * 16
+    assert scheduled.preempted_req_ids == ({"parked"} if reclaim else set())
+    assert ("waiter" in scheduled.num_scheduled_tokens) == fits
+    assert parked.num_computed_tokens == (0 if reclaim else 192)
+    scheduler.update_from_output(
+        scheduled, _stop_output(*scheduled.num_scheduled_tokens)
+    )
+    if not fits:
+        retry = scheduler.schedule()
+        assert retry.num_scheduled_tokens == {"waiter": tokens}
+        assert not retry.preempted_req_ids
+        scheduler.update_from_output(retry, _stop_output("waiter"))
+
+    scheduler.add_request(DummyRequest("parked", prompt_token_ids=[4] * 64))
+    resumed = scheduler.schedule()
+    assert resumed.num_scheduled_tokens == {"parked": 256 if reclaim else 64}
+    assert list(parked.all_token_ids) == [1] * 192 + [4] * 64
+
+
+def test_reclaimed_stream_readmitted_in_same_step():
+    """A skipped stream can return as a partial prefill after reclaim."""
+    init_none_hash(sha256)
+    scheduler = create_scheduler(
+        num_blocks=6,
+        enable_prefix_caching=True,
+        max_num_batched_tokens=64,
+        max_model_len=128,
+        long_prefill_token_threshold=48,
+        disable_chunked_mm_input=True,
+    )
+    scheduler.scheduler_reserve_full_isl = False
+    stream = Request(
+        request_id="stream",
+        prompt_token_ids=[1] * 48,
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(16, sha256),
+        resumable=True,
+    )
+    scheduler.add_request(stream)
+    scheduler.update_from_output(scheduler.schedule(), _stop_output("stream"))
+
+    # The image can't be split at the 48-token prefill limit. Reclaiming
+    # the stream lets the waiter take three of the five usable blocks.
+    scheduler.add_request(
+        Request(
+            request_id="stream",
+            prompt_token_ids=[2] * 64,
+            mm_features=[
+                MultiModalFeatureSpec(
+                    data=MultiModalKwargsItem.dummy(),
+                    modality="image",
+                    identifier="image",
+                    mm_position=PlaceholderRange(offset=0, length=64),
+                )
+            ],
+            sampling_params=SamplingParams(
+                prompt_logprobs=1,
+                prompt_logprob_start=16,
+                skip_reading_prefix_cache=False,
+            ),
+            pooling_params=None,
+            resumable=True,
+        )
+    )
+    scheduler.add_request(
+        DummyRequest("waiter", resumable=False, prompt_token_ids=[3] * 48)
+    )
+    output = scheduler.schedule()
+    # The hit covers one block. The remaining budget replays one more.
+    assert output.preempted_req_ids == {"stream"}
+    assert output.num_scheduled_tokens == {"waiter": 48, "stream": 16}
+    assert stream in scheduler.running
+    assert stream not in scheduler.kv_holding_waiting
+
+
+def test_reclaimed_stream_can_reload_after_async_kv_hit():
+    # Nine usable blocks. The stream loads four and reserves five for the image.
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        block_size=128,
+        num_blocks=10,
+        max_num_batched_tokens=576,
+        max_model_len=2048,
+        disable_chunked_mm_input=True,
+        enable_prefix_caching=False,
+        use_kv_connector=mock_kv(matched_tokens=512, is_async=True),
+    )
+    stream = DummyRequest(
+        "stream",
+        prompt_token_ids=[1] * (512 + 576),
+        mm_features=[
+            MultiModalFeatureSpec(
+                data=MultiModalKwargsItem.dummy(),
+                modality="image",
+                identifier="image",
+                mm_position=PlaceholderRange(offset=512, length=576),
+            )
+        ],
+    )
+
+    def local_request(name: str, length: int) -> Request:
+        return Request(
+            request_id=name,
+            prompt_token_ids=[2] * length,
+            sampling_params=SamplingParams(
+                skip_reading_prefix_cache=True, stop_token_ids=[STOP_TOKEN]
+            ),
+            pooling_params=None,
+        )
+
+    scheduler.add_request(stream)
+    scheduler.add_request(local_request("decode", 16))
+    first = scheduler.schedule()
+    assert stream.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    received = KVConnectorOutput(finished_recving={"stream"})
+    scheduler.update_from_output(
+        first,
+        ModelRunnerOutput(
+            req_ids=["decode"], sampled_token_ids=[[42]], kv_connector_output=received
+        ),
+    )
+
+    # One decode token leaves too little room for the unsplittable image.
+    # The five-block waiter can only run by reclaiming the skipped stream.
+    scheduler.add_request(local_request("waiter", 513))
+    step = scheduler.schedule()
+    assert step.preempted_req_ids == {"stream"}
+    assert step.num_scheduled_tokens == {"decode": 1, "waiter": 513}
+    scheduler.update_from_output(step, _stop_output("decode", "waiter"))
+
+    # The stream must be able to use all nine blocks, including its old reservation.
+    reload_step = scheduler.schedule()
+    assert stream.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    scheduler.update_from_output(
+        reload_step,
+        ModelRunnerOutput(
+            req_ids=[],
+            kv_connector_output=KVConnectorOutput(finished_recving={"stream"}),
+        ),
+    )
+    assert scheduler.schedule().num_scheduled_tokens == {"stream": 576}
+
+
+def test_reclaim_requires_enough_blocks_across_sessions():
+    scheduler = create_scheduler(num_blocks=9)
+    for i in range(3):
+        scheduler.add_request(DummyRequest(str(i), prompt_token_ids=[i] * 32))
+    scheduler.update_from_output(scheduler.schedule(), _stop_output("0", "1", "2"))
+    scheduler.add_request(
+        DummyRequest("waiter", resumable=False, prompt_token_ids=[4] * 96)
+    )
+    scheduled = scheduler.schedule()
+    assert scheduled.num_scheduled_tokens == {"waiter": 96}
+    assert len(scheduled.preempted_req_ids or ()) == 2
+    assert scheduler.num_waiting_for_streaming_input == 3
+    scheduler.finish_requests(list(scheduler.requests), RequestStatus.FINISHED_ABORTED)
+    assert scheduler.num_waiting_for_streaming_input == 0
+    assert scheduler.kv_cache_manager.get_num_free_blocks() == 8
