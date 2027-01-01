@@ -193,6 +193,14 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 self.sampling_mask_tensors = (
                     sampler_output.sampling_mask_tensors.to_cpu_nonblocking()
                 )
+            self.copula_output: tuple[list[int], list[int], np.ndarray] | None = None
+            if sampler_output.copula_output is not None:
+                c = sampler_output.copula_output
+                self.copula_output = (
+                    c.req_batch_indices,
+                    c.draw_offsets,
+                    async_copy_to_np(c.sampled_token_ids),
+                )
             self.prompt_logprobs_dict = {
                 k: v.to_cpu_nonblocking() if v is not None else None
                 for k, v in self.model_runner_output.prompt_logprobs_dict.items()
@@ -244,6 +252,17 @@ class AsyncOutput(AsyncModelRunnerOutput):
             self.model_runner_output.sampling_masks = (
                 self.sampling_mask_tensors.tolists(self.num_sampled_tokens_np)
             )
+
+        if self.copula_output is not None:
+            batch_indices, offsets, tokens_np = self.copula_output
+            req_ids = self.model_runner_output.req_ids
+            copula_tokens = {
+                req_ids[b]: tokens_np[offsets[m] : offsets[m + 1]].tolist()
+                for m, b in enumerate(batch_indices)
+                if num_sampled_tokens[b] > 0
+            }
+            if copula_tokens:
+                self.model_runner_output.copula_sampled_token_ids = copula_tokens
 
         if self.num_nans is not None:
             self.model_runner_output.num_nans_in_logits = dict(

@@ -48,6 +48,7 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.sched.copula import CopulaGroupManager
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
@@ -247,6 +248,7 @@ class Scheduler(SchedulerInterface):
 
         # req_id -> Request
         self.requests: dict[str, Request] = {}
+        self.copula_manager = CopulaGroupManager()
         # Scheduling policy
         try:
             self.policy = SchedulingPolicy(self.scheduler_config.policy)
@@ -2074,6 +2076,8 @@ class Scheduler(SchedulerInterface):
 
         if hold is not None:
             hold.on_scheduled(scheduler_output, self.requests)
+        if self.copula_manager.has_groups:
+            self.copula_manager.prepare_scheduled_step(scheduler_output)
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
         if (
@@ -2751,6 +2755,8 @@ class Scheduler(SchedulerInterface):
         # Per client: (output index, request index, num positions) of the
         # outputs with sample logprobs, gathered into one batch per client.
         logprob_rows: dict[int, list[tuple[int, int, int]]] = defaultdict(list)
+        copula_snapshot = self.copula_manager.pop_step_snapshot(scheduler_output)
+        copula_forked_requests: list[Request] = []
         # Updates dropped on arrival precede outputs of any later update.
         self._emit_dropped_streaming_updates(outputs)
         spec_decoding_stats: SpecDecodingStats | None = None
@@ -2891,6 +2897,7 @@ class Scheduler(SchedulerInterface):
             status_before_stop = request.status
 
             # Check for stop and update request status.
+            prefix_output_len = request.num_output_tokens
             if new_token_ids:
                 has_output_placeholders = request.num_output_placeholders > 0
                 new_token_ids, stopped = self._update_request_with_output(
@@ -3051,6 +3058,22 @@ class Scheduler(SchedulerInterface):
                         aux_objects=aux_objects,
                     )
                 )
+                if (
+                    copula_snapshot is not None
+                    and new_token_ids
+                    and (follower_ids := copula_snapshot.get(req_id)) is not None
+                ):
+                    self.copula_manager.process_leader_step(
+                        leader=request,
+                        leader_output=client_outputs[-1],
+                        prefix_output_len=prefix_output_len,
+                        leader_stopped=stopped,
+                        scheduled_follower_ids=follower_ids,
+                        copula_tokens=model_runner_output.copula_sampled_token_ids,
+                        max_model_len=self.max_model_len,
+                        client_outputs=client_outputs,
+                        forked_requests=copula_forked_requests,
+                    )
             else:
                 # Invariant: EngineCore returns no partial prefill outputs.
                 assert not prompt_logprobs_tensors
@@ -3077,6 +3100,8 @@ class Scheduler(SchedulerInterface):
             self.deferred_waiting.difference_update(stopped_preempted_reqs)
         for request in continuing_reqs:
             self._enqueue_waiting_request(request)
+        for fork_req in copula_forked_requests:
+            self.add_request(fork_req)
 
         request_errors = self.grammar_compile_error_reqs
         self.grammar_compile_error_reqs = {}
@@ -3553,7 +3578,9 @@ class Scheduler(SchedulerInterface):
         return self.kv_cache_manager.usage
 
     def has_request(self, request_id: str) -> bool:
-        return request_id in self.requests
+        return request_id in self.requests or self.copula_manager.has_follower(
+            request_id
+        )
 
     def add_request(self, request: Request) -> None:
         self._idle_step = None
@@ -3571,6 +3598,8 @@ class Scheduler(SchedulerInterface):
                 # Streaming-input session finished.
                 self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
         else:
+            if request.copula_lanes:
+                self.copula_manager.register_request(request)
             if request.resumable:
                 request.streaming_queue = deque()
             if self.connector is not None:
@@ -3635,7 +3664,11 @@ class Scheduler(SchedulerInterface):
             request_ids = (request_ids,)
         elif request_ids is not None:
             request_ids = set(request_ids)
-        else:
+
+        copula_promoted = self.copula_manager.handle_finish_requests(
+            request_ids, self.requests
+        )
+        if request_ids is None:
             request_ids = self.requests.keys()
 
         running_requests_to_remove = set()
@@ -3682,6 +3715,9 @@ class Scheduler(SchedulerInterface):
             self._free_request(request, delay_free_blocks=delay_free_blocks)
             if delay_free_blocks:
                 self._aborted_kv_loads.add(request.request_id)
+
+        for promoted_req in copula_promoted:
+            self.add_request(promoted_req)
 
         return valid_requests
 

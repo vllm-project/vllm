@@ -1368,6 +1368,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.encoder_cache.remove_request(req_id)
         if self.prompt_logprobs_worker is not None:
             self.prompt_logprobs_worker.remove_request(req_id)
+        if self.sampler is not None:
+            self.sampler.copula_state.remove_request(req_idx)
         self.lora_state.remove_request(req_id)
         return True
 
@@ -1481,6 +1483,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.req_states.prefill_len.np,
             out=self.req_states.num_computed_prefill_tokens,
         )
+
+        if (
+            self.is_last_pp_rank
+            and self.sampler is not None
+            and scheduler_output.copula_follower_seeds
+        ):
+            for req_id, seeds in scheduler_output.copula_follower_seeds.items():
+                req_index = self.req_states.req_id_to_index.get(req_id)
+                if req_index is not None:
+                    self.sampler.copula_state.set_follower_seeds(req_index, seeds)
 
         # Zero GPU memory for freshly allocated cache blocks to prevent
         # stale NaN/data from corrupting attention or SSM computation.
@@ -1836,7 +1848,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
         shard_metadata = None
         global_input_batch = input_batch
-        if self.batch_sharder is not None:
+        has_copula = (
+            self.sampler is not None
+            and self.sampler.copula_state.has_active_requests(
+                input_batch.idx_mapping_np
+            )
+        )
+        if self.batch_sharder is not None and not has_copula:
             # Shard the inputs along the batch dimension to sample in parallel
             # across TP ranks.
             input_batch, sorted_logits_indices, grammar_output, shard_metadata = (

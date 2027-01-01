@@ -393,6 +393,10 @@ class SchedulerOutput:
     encoder_cache_events: "list[ECCacheEvent] | None" = None
     encoder_cache_epoch: int = 0
 
+    # Sparse updates for strict-independence Copula follower seeds on workers:
+    # leader req_id -> list of follower int64 seeds (empty list clears tracking).
+    copula_follower_seeds: dict[str, list[int]] | None = None
+
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
         return cls(

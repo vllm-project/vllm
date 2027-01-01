@@ -362,6 +362,9 @@ class ModelRunnerOutput:
     # ``None`` when ``return_sampling_mask`` is off.
     sampling_masks: SamplingMaskLists | None = None
 
+    # Strict-independence Copula follower draws per active leader req_id.
+    copula_sampled_token_ids: dict[str, list[int]] | None = None
+
     # Iterations whose GPU timing has completed; see IterationTimer.
     iteration_records: list[SchedulerIterationDetails] = field(default_factory=list)
 

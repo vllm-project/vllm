@@ -606,6 +606,10 @@ class AsyncLLM(EngineClient):
                     child_request, prompt_text, parent_request, idx, queue
                 )
 
+            if parent_params.copula_mode == "independent":
+                child_requests = [
+                    parent_request.make_copula_leader_request(child_requests)
+                ]
             for child_request in child_requests:
                 await self.engine_core.add_request_async(child_request)
                 if self.log_requests:

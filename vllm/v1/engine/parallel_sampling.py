@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import secrets
 from copy import copy
 from typing import cast
 
@@ -102,6 +103,28 @@ class ParentRequest:
         child_req_id = f"{index}_{self.request_id}"
         self.child_requests.add(child_req_id)
         return child_req_id, self._get_child_sampling_params(index)
+
+    def make_copula_leader_request(
+        self,
+        child_requests: list[EngineCoreRequest],
+    ) -> EngineCoreRequest:
+        """Collapse `n > 1` children into one Copula leader EngineCoreRequest."""
+        leader = child_requests[0]
+        assert leader.sampling_params is not None
+
+        if (base_seed := self.sampling_params.seed) is not None:
+            seeds = [base_seed + i for i in range(len(child_requests))]
+        else:
+            seeds = [secrets.randbits(63) for _ in child_requests]
+            leader_params = copy(leader.sampling_params)
+            leader_params.seed = seeds[0]
+            leader.sampling_params = leader_params
+
+        leader.copula_lanes = [
+            (req.request_id, seed)
+            for req, seed in zip(child_requests[1:], seeds[1:], strict=True)
+        ]
+        return leader
 
     @property
     def n(self) -> int:

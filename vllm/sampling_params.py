@@ -8,7 +8,7 @@ import math
 from dataclasses import field
 from enum import Enum, IntEnum
 from functools import cached_property
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import msgspec
 import numpy as np
@@ -100,6 +100,10 @@ class SamplingType(IntEnum):
     GREEDY = 0
     RANDOM = 1
     RANDOM_SEED = 2
+
+
+CopulaMode = Literal["off", "independent"]
+_VALID_COPULA_MODES = ("off", "independent")
 
 
 # maybe make msgspec?
@@ -329,6 +333,13 @@ class SamplingParams(
     Set to 0 to disable this."""
     seed: int | None = None
     """Random seed to use for the generation."""
+    copula_mode: CopulaMode = "off"
+    """Controls how sampling randomness is shared across parallel samples
+    (`n > 1`). `"off"` (default) fans out `n` independent requests up front.
+    `"independent"` shares model evaluations across identical prefixes, draws
+    strictly independent next tokens on GPU from the shared processed
+    distribution, and forks only upon divergence, preserving exact conditional
+    distributions and full joint independence across all `n` outputs."""
     stop: str | list[str] | None = None
     """String(s) that stop the generation when they are generated. The returned
     output will not contain the stop strings. Requires a tokenizer."""
@@ -484,6 +495,7 @@ class SamplingParams(
         top_k: int = 0,
         min_p: float = 0.0,
         seed: int | None = None,
+        copula_mode: CopulaMode = "off",
         stop: str | list[str] | None = None,
         stop_token_ids: list[int] | None = None,
         bad_words: list[str] | None = None,
@@ -554,6 +566,7 @@ class SamplingParams(
             top_k=top_k,
             min_p=min_p,
             seed=seed,
+            copula_mode=copula_mode,
             stop=stop,
             stop_token_ids=stop_token_ids,
             bad_words=bad_words,
@@ -688,6 +701,13 @@ class SamplingParams(
 
     def _verify_args(self) -> None:
         _verify_num_sequences(self.n, "n")
+        if self.copula_mode not in _VALID_COPULA_MODES:
+            raise VLLMValidationError(
+                f"copula_mode must be one of {_VALID_COPULA_MODES}, "
+                f"got {self.copula_mode!r}.",
+                parameter="copula_mode",
+                value=self.copula_mode,
+            )
         for name in ("aux_output_start", "aux_output_end"):
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value < 0):
