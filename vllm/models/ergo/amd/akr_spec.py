@@ -474,8 +474,7 @@ def draft_attention_reason(attn_module, ql: int) -> str | None:
     attn = attn_module.attn
     if attn.attn_backend.get_name() != "TRITON_ATTN":
         return f"backend {attn.attn_backend.get_name()}"
-    # The kernel takes 8 query heads on one KV head; a rank with more KV heads
-    # (TP4: 16 / 2) runs it once per KV head on that head's pages.
+    # 8 query heads per KV head; one KV head per rank at TP8, two at TP4
     if (
         attn_module.head_dim != 128
         or attn_module.num_kv_heads not in (1, 2)
@@ -646,11 +645,10 @@ def draft_block_attention(
     causal: bool,
     output: torch.Tensor,  # [reqs * ql, 8 * kv_heads, 128]
 ) -> None:
-    """`swa_draft_block_bf16kv` for this rank's KV heads. The kernel takes 8
-    query heads on one KV head (TP8). With more KV heads per rank (TP4: 16 / 2)
-    every (request, KV head) is a request of one launch: query heads
-    8 h .. 8 h + 7 of request r are its rows, and KV head h of page p is page
-    `p * kv_heads + h` of the cache seen as single-head pages."""
+    """`swa_draft_block_bf16kv` (8 query heads on one KV head) for this rank's
+    KV heads. With several, every (request, KV head) pair is a request of one
+    launch: KV head h of page p is page `p * kv_heads + h` of the cache seen
+    as single-head pages."""
     from amd_kernels.attention.swa_draft_block_bf16kv_gqa8_d128_w32k import (
         swa_draft_block_bf16kv,
     )

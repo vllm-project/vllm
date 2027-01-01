@@ -426,10 +426,8 @@ class AmdKernelsConfig:
 
 
 ROUTE_COVERAGE = 2
-"""Bumped when a route starts to bind where it fell back before (2:
-`ergo_draft_attention` with 2 KV heads per rank, TP4). A graph that was compiled
-while the route fell back passes the compile cache's traced-source check, since
-the route's code was not traced then, and would keep calling the stock path."""
+"""Bumped when a route binds where it fell back before, so that a graph
+compiled with the fallback is not reused."""
 
 
 def _amd_kernels_version() -> str | None:
