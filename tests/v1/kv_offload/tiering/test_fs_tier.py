@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.kv_offload.conftest import TEST_HASH_ALGO
 from tests.v1.kv_offload.tiering.conftest import (
     make_gqa_offloading_spec,
     run_eviction_and_cross_tp_restart_promotion,
@@ -89,7 +90,9 @@ def _make_offloading_spec(
         extra_config={},
         engine_id="test-engine",
         model=OffloadingModelConfig(name="test-model", dtype="float32"),
-        cache=OffloadingCacheConfig(tokens_per_hash=16, blocks_per_chunk=1),
+        cache=OffloadingCacheConfig(
+            tokens_per_hash=16, blocks_per_chunk=1, hash_algo=TEST_HASH_ALGO
+        ),
         parallel=OffloadingParallelConfig(
             rank=rank,
             world_size=world_size,
@@ -872,6 +875,63 @@ def test_finished_at_is_each_jobs_last_task():
     assert finished[2].finished_at < gate_opened_at < finished[1].finished_at
 
 
+@pytest.mark.parametrize(
+    ("n_read_threads", "n_write_threads"),
+    [(0, 0), (-1, 2), (2, -1), (1.5, 2), (2, True)],
+)
+def test_fs_tier_rejects_invalid_thread_counts(
+    tmp_path, n_read_threads, n_write_threads
+):
+    tensor = _page_aligned_zero_tensor(_NUM_BLOCKS, _BLOCK_ELEMENTS)
+    mock_view = memoryview(tensor.numpy())
+    with pytest.raises(
+        ValueError,
+        match=f"n_read_threads={n_read_threads}, n_write_threads={n_write_threads}",
+    ):
+        FileSystemTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=_parent_ctx(mock_view),
+            tier_type="fs",
+            root_dir=str(tmp_path),
+            n_read_threads=n_read_threads,
+            n_write_threads=n_write_threads,
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("root_dir", "message"),
+    [
+        (None, "root_dir must be specified"),
+        ("", "root_dir must be specified"),
+        (True, "root_dir must be a path, got True"),
+        (False, "root_dir must be a path, got False"),
+        (0, "root_dir must be a path, got 0"),
+        (123, "root_dir must be a path, got 123"),
+        ([], r"root_dir must be a path, got \[\]"),
+        (
+            np.array(["a", "b"]),
+            r"root_dir must be a path, got array\(\['a', 'b'\], dtype='<U1'\)",
+        ),
+        ("/tmp/kv\x00x", r"root_dir must be a path, got '/tmp/kv\\x00x'"),
+    ],
+)
+def test_fs_tier_rejects_invalid_root_dir(monkeypatch, root_dir, message):
+    monkeypatch.setattr(
+        os,
+        "makedirs",
+        MagicMock(side_effect=AssertionError("should not create directories")),
+    )
+    tensor = _page_aligned_zero_tensor(_NUM_BLOCKS, _BLOCK_ELEMENTS)
+    with pytest.raises(ValueError, match=message):
+        FileSystemTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+            tier_type="fs",
+            root_dir=root_dir,
+        )
+
+
 def test_batch_lookup_c_extension(tmp_path):
     """Validates batch_lookup_C: empty, single, all-existing, all-missing,
     mixed ordering, and input type validation."""
@@ -1436,28 +1496,25 @@ def test_canonical_fs_upgrade_isolates_legacy_files(
     tmp_path, monkeypatch, layout, family
 ):
     """Rolling-upgrade peers cannot overwrite or delete the other format's files."""
-    new_spec = _canonical_gqa_spec(2, layout)
-    old_spec = _canonical_gqa_spec(2, layout)
-    tensors = [
-        _page_aligned_zero_tensor(4, spec.kv_bytes_per_chunk, torch.uint8)
-        for spec in (old_spec, new_spec)
-    ]
-    tensors[0][0].fill_(17)
-    tensors[1][0].fill_(93)
     tiers = []
+    tensors = []
     try:
         versions = (2, canonical_mapping.CANONICAL_FORMAT_VERSION)
-        for version, spec, tensor in zip(versions, (old_spec, new_spec), tensors):
+        for version, fill_value in zip(versions, (17, 93)):
             with monkeypatch.context() as patch:
                 patch.setattr(canonical_mapping, "CANONICAL_FORMAT_VERSION", version)
-                tiers.append(
-                    FileSystemTierManager(
-                        offloading_spec=spec,
-                        parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
-                        tier_type="fs",
-                        root_dir=str(tmp_path),
-                    )
+                spec = _canonical_gqa_spec(2, layout)
+            tensor = _page_aligned_zero_tensor(4, spec.kv_bytes_per_chunk, torch.uint8)
+            tensor[0].fill_(fill_value)
+            tensors.append(tensor)
+            tiers.append(
+                FileSystemTierManager(
+                    offloading_spec=spec,
+                    parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+                    tier_type="fs",
+                    root_dir=str(tmp_path),
                 )
+            )
         old, new = tiers
         # Each reader misses the other version's key; both files remain intact.
         for i, tier in enumerate(tiers):
@@ -1630,12 +1687,13 @@ def test_canonical_fs_isolates_incompatible_kv_layouts(
         other_reader.shutdown()
 
 
-def test_canonical_fs_eviction_and_cross_tp_restart_promotion(tmp_path, manager_lock):
+def test_canonical_fs_eviction_and_cross_tp_restart_promotion(
+    tmp_path, manager_lock, cross_tp_restart
+):
     """Canonical blocks cascaded to FS survive CPU eviction (promoted back on
     the same engine) and a restart under a different TP size."""
-    tp1_spec = make_gqa_offloading_spec(1, canonical=True, total_kv_heads=4)
-    tp2_spec = make_gqa_offloading_spec(2, canonical=True, total_kv_heads=4)
-    chunk_bytes = tp1_spec.kv_bytes_per_chunk
+    writer, reader, target_keys = cross_tp_restart
+    chunk_bytes = writer.kv_bytes_per_chunk
     expected = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
     expected = ((expected % 241) + 5).to(torch.uint8)
 
@@ -1649,10 +1707,10 @@ def test_canonical_fs_eviction_and_cross_tp_restart_promotion(tmp_path, manager_
             n_write_threads=2,
         ),
         alloc_tensor_fn=lambda n, size: _page_aligned_zero_tensor(n, size, torch.uint8),
-        tp1_spec=tp1_spec,
-        tp2_spec=tp2_spec,
+        writer_spec=writer,
+        reader_spec=reader,
         manager_lock=manager_lock,
-        target_keys=[key(30), key(31)],
+        target_keys=target_keys,
         evict_keys=[key(32), key(33)],
         expected=expected,
     )
@@ -1803,8 +1861,8 @@ def test_canonical_fs_cross_dcp_restart_promotion_and_chunk_isolation(
             n_write_threads=2,
         ),
         alloc_tensor_fn=lambda n, size: _page_aligned_zero_tensor(n, size, torch.uint8),
-        tp1_spec=dcp2_spec,
-        tp2_spec=dcp1_spec,
+        writer_spec=dcp2_spec,
+        reader_spec=dcp1_spec,
         manager_lock=manager_lock,
         target_keys=target_keys,
         evict_keys=[key(42), key(43)],
