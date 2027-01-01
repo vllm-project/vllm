@@ -133,6 +133,29 @@ def _keep_k3_message_tools(
             message["tools"] = cast("list[ChatCompletionFunctionToolParam]", tools)
 
 
+def _keep_k3_tool_call_arguments(
+    messages: list[ChatCompletionMessageParam],
+    conversation: list[ConversationMessage],
+) -> None:
+    """Pass assistant tool-call arguments to the encoder as the request sent them.
+
+    Parsing decodes `function.arguments` into a mapping for Jinja chat templates,
+    which re-serializes the model's literals (`1e2`, `[1, 2]`, nested objects)
+    and replaces a string that is not a JSON object with `{}`. K3's encoder
+    takes the JSON string instead: it keeps non-string values as written and
+    renders a malformed or non-object string as a raw `<json>` block.
+    """
+    for request_message, message in zip(messages, conversation, strict=True):
+        if message["role"] != "assistant":
+            continue
+        request_tool_calls = request_message.get("tool_calls") or []
+        tool_calls = message.get("tool_calls") or []
+        for request_tool_call, tool_call in zip(request_tool_calls, tool_calls):
+            arguments = request_tool_call["function"].get("arguments")
+            if isinstance(arguments, str):
+                tool_call["function"]["arguments"] = arguments
+
+
 def _prepare_k3_conversation(
     messages: list[ChatCompletionMessageParam],
     conversation: list[ConversationMessage],
@@ -349,6 +372,7 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
 
         _prepare_k3_conversation(messages, conversation, tool_attrs)
         _keep_k3_message_tools(messages, conversation)
+        _keep_k3_tool_call_arguments(messages, conversation)
         prompt = parse_dec_only_prompt(self._apply_chat_template(conversation, params))
         if mm_data is not None:
             prompt["multi_modal_data"] = mm_data
@@ -369,6 +393,7 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
 
         _prepare_k3_conversation(messages, conversation, tool_attrs)
         _keep_k3_message_tools(messages, conversation)
+        _keep_k3_tool_call_arguments(messages, conversation)
         token_ids = await self._apply_chat_template_async(conversation, params)
         prompt = parse_dec_only_prompt(token_ids)
         if mm_data is not None:

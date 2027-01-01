@@ -480,6 +480,40 @@ def test_render_messages_ignores_client_supplied_xtml_tool_attrs():
     assert "index" not in conversation[1]
 
 
+def test_render_messages_keeps_tool_call_arguments_as_sent():
+    tokenizer = StubTokenizer([1, 2, 3])
+    renderer = _make_renderer(tokenizer)
+    arguments = [
+        # Non-string literals keep their spelling; a dict would be re-serialized.
+        '{"base": 1e2, "exp": [1, 2]}',
+        # Not a well-formed JSON object; the parser coerces this to {}.
+        '{"base": 1e2, "exp": [1, 2',
+    ]
+
+    conversation, _ = renderer.render_messages(
+        [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": f"power:{i}",
+                        "type": "function",
+                        "function": {"name": "power", "arguments": args},
+                    }
+                    for i, args in enumerate(arguments)
+                ],
+            },
+        ],
+        ChatParams(),
+    )
+
+    # K3's encoder takes the JSON string: it keeps `1e2` and `[1, 2]` as
+    # written and renders a malformed string as a raw <json> block.
+    rendered = conversation[0]["tool_calls"] or []
+    assert [call["function"]["arguments"] for call in rendered] == arguments
+
+
 @pytest.mark.asyncio
 async def test_render_messages_async_returns_token_prompt():
     renderer = _make_renderer(StubTokenizer([4, 5]))
