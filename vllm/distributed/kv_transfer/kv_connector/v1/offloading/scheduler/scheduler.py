@@ -1238,7 +1238,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # A recurrent group holds state only at a producer's tail, so the
         # full-attention prefix, not the complete hit, bounds the search.
         anchor_boundary = max(complete_boundary, full_attention_hit_boundary or 0)
-        anchor_pending = anchor_boundary > complete_boundary and any(
+        loading = anchor_boundary > complete_boundary and any(
             key in (self._chunks_being_loaded or ())
             for group_config, group_state in zip(
                 self.config.kv_group_configs, req_status.group_states
@@ -1248,7 +1248,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 complete_boundary // block_size : anchor_boundary // block_size
             ]
         )
-        if anchor_pending:
+        if loading:
             anchor_boundary = complete_boundary
         block_end = anchor_boundary + block_size
         max_boundary = min(
@@ -1287,7 +1287,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         # Search in descending order, fetching lower siblings only if no
         # extension wins. A retry must still queue the fallback this step.
-        pending = anchor_pending
         retry = False
         for boundaries in (
             range(max_boundary, anchor_boundary, -tokens_per_hash),
@@ -1299,6 +1298,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         ):
             candidates = {}
             for boundary in boundaries:
+                # Skip aligned tails only below or at the anchor. Above it,
+                # bridge_boundary itself is a valid candidate.
                 if boundary <= anchor_boundary and boundary % block_size == 0:
                     continue
                 keys = bridge.copy() if boundary >= bridge_boundary else {}
@@ -1314,15 +1315,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
             )
 
             for boundary, keys in candidates.items():
-                busy = unresolved = False
+                candidate_retry = False
                 for key, group in keys.items():
                     result = results[key]
                     if result is LookupResult.MISS:
                         # A retry in another group cannot rescue a miss.
                         break
-                    busy |= key in (self._chunks_being_loaded or ())
                     if result is LookupResult.RETRY:
-                        unresolved = True
+                        candidate_retry = True
                         continue
                     if result is LookupResult.HIT:
                         probe.readable_keys.add(key)
@@ -1336,9 +1336,15 @@ class OffloadingConnectorScheduler(OffloadingParent):
                                 req_status.req, group, boundary, key
                             )
                 else:
-                    if busy or unresolved:
-                        pending = True
-                        retry |= unresolved
+                    if candidate_retry:
+                        retry = True
+                        continue
+                    # Even a HIT may be loading for another request.
+                    if (
+                        self._chunks_being_loaded
+                        and not self._chunks_being_loaded.isdisjoint(keys)
+                    ):
+                        loading = True
                         continue
                     # A shorter hit cannot win while a longer one is viable.
                     if retry:
@@ -1346,7 +1352,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     req_status.partial_tail_boundary = boundary
                     return boundary - local_tokens
 
-        if retry or (pending and complete_hit == 0):
+        if retry or (loading and complete_hit == 0):
             return None
         return complete_hit
 
