@@ -41,6 +41,7 @@ from typing import Any, Literal
 
 import aiohttp
 import numpy as np
+from prometheus_client.parser import text_string_to_metric_families
 from tqdm.asyncio import tqdm
 
 from vllm.benchmarks.datasets import SampleRequest, add_dataset_parser, get_samples
@@ -268,6 +269,22 @@ class SpecDecodeMetrics:
     draft_per_pos: dict[int, int]
 
 
+def _counter_samples(text: str, prefix: str) -> list[Any]:
+    """Prometheus counter samples whose name starts with `prefix`.
+
+    Text that is not a metrics response has none.
+    """
+    try:
+        return [
+            sample
+            for family in text_string_to_metric_families(text)
+            for sample in family.samples
+            if sample.name.startswith(prefix) and sample.name.endswith("_total")
+        ]
+    except ValueError:
+        return []
+
+
 def parse_spec_decode_metrics(text: str) -> SpecDecodeMetrics | None:
     """Parse speculative decoding counters from Prometheus text.
 
@@ -281,29 +298,19 @@ def parse_spec_decode_metrics(text: str) -> SpecDecodeMetrics | None:
     num_verified_tokens = 0
     found_spec_decode = False
 
-    for line in text.split("\n"):
-        line = line.strip()
-        if not line.startswith("vllm:spec_decode"):
-            continue
-        # Extract metric name (before labels) to avoid matching
-        # substrings inside label values.
-        parts = line.split(None, 1)
-        metric_name = parts[0].split("{")[0]
-        if not metric_name.endswith("_total"):
-            continue
+    for sample in _counter_samples(text, "vllm:spec_decode"):
+        metric_name = sample.name
         found_spec_decode = True
         with contextlib.suppress(ValueError):
-            val = int(float(parts[-1]))
+            val = int(sample.value)
             per_pos = None
             if "num_accepted_tokens_per_pos" in metric_name:
                 per_pos = accepted_per_pos
             elif "num_draft_tokens_per_pos" in metric_name:
                 per_pos = draft_per_pos
             if per_pos is not None:
-                pos_label = 'position="'
-                if pos_label in line:
-                    start = line.index(pos_label) + len(pos_label)
-                    pos = int(line[start : line.index('"', start)])
+                if "position" in sample.labels:
+                    pos = int(sample.labels["position"])
                     per_pos[pos] = per_pos.get(pos, 0) + val
             elif "num_drafts" in metric_name:
                 num_drafts += val
@@ -372,26 +379,17 @@ async def fetch_diffusion_metrics(
             num_committed_tokens = 0
             found_diffusion = False
 
-            for line in text.split("\n"):
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-
-                if line.startswith("vllm:diffusion"):
-                    # Extract metric name (before labels) to avoid matching
-                    # substrings inside label values.
-                    parts = line.split(None, 1)
-                    metric_name = parts[0].split("{")[0]
-                    if not metric_name.endswith("_total"):
-                        continue
-                    found_diffusion = True
-                    with contextlib.suppress(ValueError):
-                        if "num_denoising_steps" in metric_name:
-                            num_denoising_steps += int(float(parts[-1]))
-                        elif "num_canvas_positions" in metric_name:
-                            num_canvas_positions += int(float(parts[-1]))
-                        elif "num_committed_tokens" in metric_name:
-                            num_committed_tokens += int(float(parts[-1]))
+            for sample in _counter_samples(text, "vllm:diffusion"):
+                metric_name = sample.name
+                found_diffusion = True
+                with contextlib.suppress(ValueError):
+                    val = int(sample.value)
+                    if "num_denoising_steps" in metric_name:
+                        num_denoising_steps += val
+                    elif "num_canvas_positions" in metric_name:
+                        num_canvas_positions += val
+                    elif "num_committed_tokens" in metric_name:
+                        num_committed_tokens += val
 
             if not found_diffusion:
                 return None
