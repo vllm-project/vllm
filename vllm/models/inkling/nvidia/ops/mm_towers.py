@@ -26,6 +26,8 @@ def _dmel_embed_sum_norm_kernel(
     eps,
     D,
     stride_idx_t,
+    stride_w_row,
+    stride_w_col: tl.constexpr,
     NB: tl.constexpr,
     VOCAB: tl.constexpr,
     D_P2: tl.constexpr,
@@ -40,7 +42,8 @@ def _dmel_embed_sum_norm_kernel(
     for b in tl.static_range(NB):
         v = tl.load(idx_ptr + t * stride_idx_t + b)
         row = (b * VOCAB + v).to(tl.int64)
-        acc += tl.load(w_ptr + row * D + offs, mask=mask, other=0.0).to(tl.float32)
+        ptrs = w_ptr + row * stride_w_row + offs * stride_w_col
+        acc += tl.load(ptrs, mask=mask, other=0.0).to(tl.float32)
     h = acc.to(tl.bfloat16)
     if HAS_NORM:
         # Match ir.ops.rms_norm: fp32 variance/normalize, then a single-rounded
@@ -77,6 +80,8 @@ def dmel_embed_sum_norm(
         eps,
         D,
         dmel_idx.stride(0),
+        weight.stride(0),
+        weight.stride(1),
         NB=nb,
         VOCAB=vocab,
         D_P2=d_p2,

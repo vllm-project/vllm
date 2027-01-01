@@ -128,6 +128,15 @@ def test_dmel_embed_sum_norm(num_frames: int, with_norm: bool) -> None:
     _assert_close_ulps(got, ref)
 
 
+def test_dmel_embed_sum_norm_sliced_table() -> None:
+    idx = torch.tensor([[1, 0]], device="cuda", dtype=torch.int32)
+    table = torch.full((4, 128), float("nan"), device="cuda", dtype=DTYPE)
+    weight = table[:, :64]
+    weight.fill_(1)
+    got = dmel_embed_sum_norm(idx, weight, None, 0.0)
+    torch.testing.assert_close(got, torch.full_like(got, 2))
+
+
 def test_empty_inputs() -> None:
     x = torch.empty(0, 320, device="cuda", dtype=DTYPE)
     w = torch.randn(320, device="cuda", dtype=DTYPE)
