@@ -207,6 +207,9 @@ In a [disaggregated prefill](../features/disagg_prefill.md) deployment, a prefil
 {"decode_cudagraph_capture_request_sizes": []}
 ```
 
+To restore the captured graphs in later starts instead of capturing them, see
+[CUDA Graph Persistence](../features/cuda_graph_persistence.md).
+
 For an offline run, enable statistics explicitly. This example captures only full decode graphs. The mixed batch in the walkthrough would run without replay.
 
 ```python

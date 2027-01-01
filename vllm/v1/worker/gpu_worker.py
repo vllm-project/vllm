@@ -157,6 +157,10 @@ from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm.v1.worker.workspace import current_workspace_manager, init_workspace_manager
 
 from ...model_executor.model_loader import TensorizerLoader
+from .gpu.cudagraph_persistence import (
+    get_cuda_graph_persistence,
+    init_cuda_graph_persistence,
+)
 from .gpu.cudagraph_utils import has_compiled_submodule
 from .gpu.warmup import (
     preserve_serving_state,
@@ -244,6 +248,7 @@ class Worker(WorkerBase):
             is_driver_worker=is_driver_worker,
         )
         self._external_weight_charges = ExternalWeightCharges()
+        init_cuda_graph_persistence(vllm_config)
 
         # configure float32 matmul precision according to vLLM env.
         precision = envs.VLLM_FLOAT32_MATMUL_PRECISION
@@ -610,6 +615,7 @@ class Worker(WorkerBase):
             # memory snapshot
             # This ensures NCCL buffers are allocated before we measure
             # available memory
+            get_cuda_graph_persistence().before_distributed_init(self.vllm_config)
             init_worker_distributed_environment(
                 self.vllm_config,
                 self.rank,
@@ -617,6 +623,7 @@ class Worker(WorkerBase):
                 self.local_rank,
                 current_platform.dist_backend,
             )
+            get_cuda_graph_persistence().after_distributed_init(self.vllm_config)
 
             warn_if_flashinfer_kernels_missing()
 
@@ -872,10 +879,13 @@ class Worker(WorkerBase):
                 "correspondingly."
             )
             logger.info(msg)
-            return reserve_mm_ipc_gpu_memory(
-                kv_cache_memory_bytes,
-                self.model_config.multimodal_config,
-                getattr(self.parallel_config, "_api_process_count", 1),
+            # Persisted CUDA graphs: SAVE records the budget, LOAD returns SAVE's.
+            return get_cuda_graph_persistence().record_kv_budget(
+                reserve_mm_ipc_gpu_memory(
+                    kv_cache_memory_bytes,
+                    self.model_config.multimodal_config,
+                    getattr(self.parallel_config, "_api_process_count", 1),
+                )
             )
 
         # Execute a forward pass with dummy inputs to profile the memory usage
@@ -1015,10 +1025,13 @@ class Worker(WorkerBase):
                 "re-enabling it (the default as of v0.21.0)."
             )
 
-        return reserve_mm_ipc_gpu_memory(
-            int(self.available_kv_cache_memory_bytes),
-            self.model_config.multimodal_config,
-            getattr(self.parallel_config, "_api_process_count", 1),
+        # Persisted CUDA graphs: SAVE records the budget, LOAD returns SAVE's.
+        return get_cuda_graph_persistence().record_kv_budget(
+            reserve_mm_ipc_gpu_memory(
+                int(self.available_kv_cache_memory_bytes),
+                self.model_config.multimodal_config,
+                getattr(self.parallel_config, "_api_process_count", 1),
+            )
         )
 
     def get_kv_connector_handshake_metadata(

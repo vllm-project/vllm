@@ -78,7 +78,10 @@ def linear_kernels(
 
 
 def _flashinfer_autotune_skip_ops(
-    vllm_config: VllmConfig, model: "torch.nn.Module"
+    vllm_config: VllmConfig,
+    model: "torch.nn.Module",
+    *,
+    extensible_kv_cache: bool | None = None,
 ) -> set[str] | None:
     if envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS is not None:
         return set(envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS) or None
@@ -87,11 +90,9 @@ def _flashinfer_autotune_skip_ops(
 
     skip_ops: set[str] = set()
     model_config = vllm_config.model_config
-    if (
-        vllm_config.cache_config.enable_extensible_kv_cache
-        and model_config is not None
-        and model_config.use_mla
-    ):
+    if extensible_kv_cache is None:
+        extensible_kv_cache = vllm_config.cache_config.enable_extensible_kv_cache
+    if extensible_kv_cache and model_config is not None and model_config.use_mla:
         # The trtllm-gen MLA decode sweep reads arbitrary block ids, which
         # an extensible KV cache has not committed yet.
         skip_ops.add("trtllm_batch_decode_mla")
@@ -146,6 +147,11 @@ def _normalize_config_factors_for_hash(
     cache_factors = cast(dict[str, object], factors["cache"])
     cache_factors["mamba_block_size"] = None
     cache_factors["kv_cache_layout"] = None
+    # torch.compile and CUDA graph settings, and the IR op providers they pick, do
+    # not change which FlashInfer ops are tuned. --enable-cuda-graph-persistence
+    # turns torch.compile off and must find the table of a start without it.
+    factors.pop("compilation", None)
+    cast(dict[str, object], factors["kernel"]).pop("ir_op_priority", None)
     if vllm_config.model_config is not None:
         model_factors = cast(dict[str, object], factors["model"])
         for name in (
@@ -159,7 +165,10 @@ def _normalize_config_factors_for_hash(
 
 
 def flashinfer_autotune_config_hash(
-    vllm_config: VllmConfig, model: "torch.nn.Module"
+    vllm_config: VllmConfig,
+    model: "torch.nn.Module",
+    *,
+    extensible_kv_cache: bool | None = None,
 ) -> str:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
@@ -194,7 +203,12 @@ def flashinfer_autotune_config_hash(
     factors = {
         **factors,
         "flashinfer": _flashinfer_identity(),
-        "skip_ops": sorted(_flashinfer_autotune_skip_ops(vllm_config, model) or ()),
+        "skip_ops": sorted(
+            _flashinfer_autotune_skip_ops(
+                vllm_config, model, extensible_kv_cache=extensible_kv_cache
+            )
+            or ()
+        ),
     }
     return hash_factors(factors)
 
@@ -239,6 +253,20 @@ def resolve_rank_flashinfer_autotune_file(runner: "GPUModelRunner") -> Path:
     return path.with_name(
         flashinfer_autotune_filename(dp_rank, get_world_group().rank_in_group)
     )
+
+
+def stored_rank_flashinfer_autotune_files(runner: "GPUModelRunner") -> list[Path]:
+    """The tables a start that does not tune itself can serve, best first.
+
+    --enable-cuda-graph-persistence turns the extensible KV cache off. A plain
+    start has it on, and then leaves MLA decode out of its table and its key.
+    """
+    path = resolve_rank_flashinfer_autotune_file(runner)
+    plain_hash = flashinfer_autotune_config_hash(
+        runner.vllm_config, runner.get_model(), extensible_kv_cache=True
+    )
+    plain_path = flashinfer_autotune_root() / plain_hash / path.name
+    return [path] if plain_path == path else [path, plain_path]
 
 
 def is_flashinfer_autotune_enabled(vllm_config: VllmConfig) -> bool:

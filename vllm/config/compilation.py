@@ -776,6 +776,17 @@ class CompilationConfig:
     envs.VLLM_USE_BREAKABLE_CUDAGRAPH so standalone CompilationConfig users
     keep working. Stored per-config (and pickled to workers) rather than
     written back to os.environ."""
+    cuda_graph_persistence: Literal["auto", "save", "load"] | None = None
+    """Persist CUDA graphs across starts with Foundry. Use
+    `--enable-cuda-graph-persistence` for `auto` mode, which saves on the
+    first start and restores on later starts. Explicit `save` replaces the
+    archive and `load` only reads it. Without Foundry or for unsupported
+    configurations, vLLM captures natively. Enabling persistence disables
+    torch.compile, extensible KV cache and custom all-reduce. FlashInfer
+    replays stored tactics. Defaults to off."""
+    cuda_graph_persistence_config: str | None = None
+    """Path of the persistence backend's configuration (a Foundry TOML: the
+    archive directory and address region). None: the backend's defaults."""
     cudagraph_num_of_warmups: int = 0
     """Number of warmup runs for cudagraph.
     It means the first several runs will be treated as warmup runs.
@@ -998,6 +1009,9 @@ class CompilationConfig:
             "static_forward_context",
             "cudagraph_copy_inputs",
             "compile_mm_encoder",
+            # SAVE and LOAD of one archive must hash alike.
+            "cuda_graph_persistence",
+            "cuda_graph_persistence_config",
         }
 
         if self.mode == CompilationMode.NONE:

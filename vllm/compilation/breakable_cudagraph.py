@@ -13,7 +13,7 @@ attention / kv-cache custom ops at the dispatcher to end the current
 stream capture, run the op eagerly, and resume capture.
 
 The captured artifact is a list of zero-arg callables -- the bound
-`CUDAGraph.replay` for graph segments, or the user fn for eager
+`CUDAGraph.replay` for graph segments, or an `EagerStep` for eager
 segments -- replayed in order at inference time.
 
 Eager segments must operate on the same static buffers used during
@@ -72,6 +72,19 @@ def _weak_ref_capture_arg(arg: Any) -> Any:
     return weak_ref_tensor(arg)
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class EagerStep:
+    """An eager segment of a breakable capture: `fn(*args, **kwargs)`, kept
+    as values so a CUDA graph persistence backend can archive and rebuild it."""
+
+    fn: Callable[..., Any]
+    args: tuple[Any, ...]
+    kwargs: dict[str, Any]
+
+    def __call__(self) -> Any:
+        return self.fn(*self.args, **self.kwargs)
+
+
 def eager_break_during_capture(fn: F) -> F:
     """Decorator that turns a custom-op Python kernel into a "break point"
     for the breakable cudagraph capture.
@@ -121,7 +134,7 @@ def eager_break_during_capture(fn: F) -> F:
         # weak_ref is safe to deref on replay.
         weak_args = tuple(_weak_ref_capture_arg(a) for a in args)
         weak_kwargs = {k: _weak_ref_capture_arg(v) for k, v in kwargs.items()}
-        return capture.add_eager(lambda: fn(*weak_args, **weak_kwargs))
+        return capture.add_eager(EagerStep(fn, weak_args, weak_kwargs))
 
     return wrapper  # type: ignore[return-value]
 
@@ -156,8 +169,31 @@ class BreakableCUDAGraphCapture:
     def is_active(cls) -> bool:
         return cls.current() is not None
 
-    def __init__(self, pool: Any | None = None) -> None:
+    @classmethod
+    def from_segments(
+        cls, segments: list[Callable[[], Any]]
+    ) -> BreakableCUDAGraphCapture:
+        """A finished capture made of `segments` (graph replays and
+        `EagerStep`s, in replay order), e.g. restored by a persistence
+        backend."""
+        capture = cls()
+        capture.segments = list(segments)
+        capture._num_eager_breaks = sum(isinstance(s, EagerStep) for s in segments)
+        capture._num_graphs = len(segments) - capture._num_eager_breaks
+        return capture
+
+    def __init__(
+        self,
+        pool: Any | None = None,
+        graph_factory: Callable[[], torch.cuda.CUDAGraph] | None = None,
+        eager_collectives: bool = False,
+    ) -> None:
         self.pool = pool
+        # Builds each segment's graph (a CUDA graph persistence backend
+        # supplies its own); `eager_collectives` asks NCCL collectives to run
+        # as eager steps instead of being captured.
+        self.graph_factory = graph_factory or torch.cuda.CUDAGraph
+        self.eager_collectives = eager_collectives
         self.segments: list[Callable[[], Any]] = []
         self._num_graphs: int = 0
         self._num_eager_breaks: int = 0
@@ -170,6 +206,10 @@ class BreakableCUDAGraphCapture:
         if getattr(BreakableCUDAGraphCapture._tls, "active", None) is not None:
             raise RuntimeError("Nested BreakableCUDAGraphCapture is not supported.")
         BreakableCUDAGraphCapture._tls.active = self
+        if self.eager_collectives:
+            from vllm.distributed.device_communicators import pynccl
+
+            pynccl.eager_collectives_capture.active = self
         self._begin_segment()
         return self
 
@@ -178,12 +218,16 @@ class BreakableCUDAGraphCapture:
             self._end_segment()
         finally:
             BreakableCUDAGraphCapture._tls.active = None
+            if self.eager_collectives:
+                from vllm.distributed.device_communicators import pynccl
+
+                pynccl.eager_collectives_capture.active = None
 
     # --- segment management ----------------------------------------------
 
     def _begin_segment(self) -> None:
         assert not self._capturing
-        g = torch.cuda.CUDAGraph()
+        g = self.graph_factory()
         if self.pool is not None:
             g.capture_begin(pool=self.pool)
         else:
@@ -374,8 +418,38 @@ class BreakableCUDAGraphWrapper:
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
-        entry.input_addresses = self._collect_tensor_addresses(args, kwargs)
+        from vllm.v1.worker.gpu.cudagraph_persistence import (
+            get_cuda_graph_persistence,
+        )
 
+        entry.input_addresses = self._collect_tensor_addresses(args, kwargs)
+        # A CUDA graph persistence backend (--cuda-graph-persistence) runs the
+        # capture below with its own segment graphs (SAVE), or returns a
+        # restored capture without running it (LOAD). Entries split by
+        # `key_fn` are not keyed by their descriptor alone: captured natively.
+        result = None
+        if self.key_fn is None:
+            result = get_cuda_graph_persistence().capture_one_breakable(
+                entry.batch_descriptor,
+                functools.partial(self._run_capture, entry, args, kwargs),
+                pool=self.graph_pool,
+                model=self.unwrap(),
+                input_addresses=entry.input_addresses,
+            )
+        if result is None:
+            result = self._run_capture(entry, args, kwargs)
+        entry.capture, output = result
+        entry.output = weak_ref_tensors(output)
+        return output
+
+    def _run_capture(
+        self,
+        entry: _BreakableEntry,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        graph_factory: Callable[[], torch.cuda.CUDAGraph] | None = None,
+        eager_collectives: bool = False,
+    ) -> tuple[BreakableCUDAGraphCapture, Any]:
         # Match torch.cuda.graph()'s pre-capture cleanup, which we bypass.
         # Skip it when gc is disabled: bulk capture runs under
         # freeze_gc_for_cudagraph_capture, which already did this cleanup,
@@ -389,7 +463,11 @@ class BreakableCUDAGraphWrapper:
 
         with (
             capture_pool(self.graph_pool, self.vllm_config) as pool,
-            BreakableCUDAGraphCapture(pool=pool) as capture,
+            BreakableCUDAGraphCapture(
+                pool=pool,
+                graph_factory=graph_factory,
+                eager_collectives=eager_collectives,
+            ) as capture,
         ):
             output = self.runnable(*args, **kwargs)
             # Join the offloader's copy stream while we still hold the last
@@ -402,9 +480,6 @@ class BreakableCUDAGraphWrapper:
             # the next batch descriptor's capture.
             output = weak_ref_tensors(output)
 
-        entry.capture = capture
-        entry.output = weak_ref_tensors(output)
-
         logger.debug(
             "Captured breakable cudagraph for %s: %r",
             entry.batch_descriptor,
@@ -412,7 +487,7 @@ class BreakableCUDAGraphWrapper:
         )
         # Return the (already-weak) output from the captured run so the
         # caller of model(...) gets a tensor pointing at the cudagraph pool's memory
-        return output
+        return capture, output
 
     def _replay(
         self,
