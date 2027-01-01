@@ -552,6 +552,43 @@ class TestParseDelta:
         assert delta.reasoning is None
         assert not delta.tool_calls
 
+    @pytest.mark.parametrize("tokens_per_delta", [1, 4, None])
+    def test_consecutive_messages_match_parse(
+        self, harmony_parser, gpt_oss_tokenizer, chat_request, tokens_per_delta
+    ):
+        output = (
+            "<|channel|>analysis<|message|>Think A.<|end|>"
+            "<|start|>assistant<|channel|>analysis<|message|>Think B.<|end|>"
+            "<|start|>assistant<|channel|>final<|message|>Part one.<|end|>"
+            "<|start|>assistant<|channel|>final<|message|>Part two.<|return|>"
+        )
+        token_ids = encode_output(output)
+        step = tokens_per_delta or len(token_ids)
+        chunks = [token_ids[i : i + step] for i in range(0, len(token_ids), step)]
+
+        parser = HarmonyParser(gpt_oss_tokenizer)
+        streamed_reasoning = ""
+        streamed_content = ""
+        for i, chunk in enumerate(chunks):
+            delta = parser.parse_delta(
+                delta_text="",
+                delta_token_ids=chunk,
+                request=chat_request,
+                finished=i == len(chunks) - 1,
+            )
+            if delta is not None:
+                streamed_reasoning += delta.reasoning or ""
+                streamed_content += delta.content or ""
+
+        reasoning, content, _ = harmony_parser.parse(
+            "", chat_request, model_output_token_ids=token_ids
+        )
+        assert reasoning == "Think A.\nThink B."
+        assert content == "Part one.\nPart two."
+        assert streamed_reasoning == reasoning
+        assert streamed_content == content
+        assert_parser_is_reset(parser)
+
     def test_malformed_msgs_recovers_raw_content(
         self, gpt_oss_tokenizer, chat_request, malformed_msgs_str
     ):
@@ -576,7 +613,9 @@ class TestParseDelta:
         )
 
         assert last_delta is not None
-        assert last_delta.content == malformed_msgs_str[-1]
+        # The recovered raw output follows the earlier commentary message, so
+        # it is separated by "\n", as in `parse` (see TestParse above).
+        assert last_delta.content == "\n" + malformed_msgs_str[-1]
         assert last_delta.reasoning is None
         assert not last_delta.tool_calls
         assert_parser_is_reset(parser)

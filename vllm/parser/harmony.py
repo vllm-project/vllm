@@ -132,6 +132,10 @@ class HarmonyParser(DelegatingParser):
         # For error recovery
         self._current_message_tokens: list[int] = []
 
+        # Segment types whose next streamed text must be preceded by "\n",
+        # matching how `parse` joins consecutive messages of the same type.
+        self._pending_separator: set[_SegmentType] = set()
+
     @property
     def _harmony_parser(self) -> StreamableParser:
         """Lazily initializes the Harmony parser."""
@@ -249,6 +253,14 @@ class HarmonyParser(DelegatingParser):
         content = "\n".join(content_parts) or None
         return reasoning, content, tool_calls or None
 
+    def _separated_delta(self, segment_type: _SegmentType, delta: str) -> str:
+        """Prefix the first text of a message with "\n" if an earlier message
+        of the same type was already streamed in this turn."""
+        if delta and segment_type in self._pending_separator:
+            self._pending_separator.discard(segment_type)
+            return "\n" + delta
+        return delta
+
     def parse_delta(
         self,
         delta_text: str,
@@ -271,8 +283,14 @@ class HarmonyParser(DelegatingParser):
         tool_messages: list[DeltaToolCall] = []
 
         for segment in result.segments:
-            if segment.completed_message is not None:
+            if (msg := segment.completed_message) is not None:
                 prev_recipient = None
+                if msg.content and msg.content[0].text:
+                    self._pending_separator.add(
+                        _SegmentType.from_channel_and_recipient(
+                            msg.channel, msg.recipient
+                        )
+                    )
                 continue
 
             segment_type = _SegmentType.from_channel_and_recipient(
@@ -280,9 +298,13 @@ class HarmonyParser(DelegatingParser):
             )
             match segment_type:
                 case _SegmentType.REASONING if self.reasoning_parser:
-                    combined_reasoning += segment.delta
+                    combined_reasoning += self._separated_delta(
+                        segment_type, segment.delta
+                    )
                 case _SegmentType.CONTENT:
-                    combined_content += segment.delta
+                    combined_content += self._separated_delta(
+                        segment_type, segment.delta
+                    )
                 case _SegmentType.TOOL if self.tool_parser:
                     assert segment.recipient is not None
                     if prev_recipient != segment.recipient:
@@ -320,6 +342,7 @@ class HarmonyParser(DelegatingParser):
 
         if finished:
             self._next_tool_call_index = 0
+            self._pending_separator.clear()
 
         if not combined_content and not combined_reasoning and not tool_messages:
             return None
