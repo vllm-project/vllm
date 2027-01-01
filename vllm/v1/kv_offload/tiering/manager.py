@@ -348,7 +348,10 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         Cascade reads and commit pins are implementation details of tiering,
         not request accesses, so they must not alter request-scoped recency.
         """
-        return self._prepare_load(keys, {}, req_context, record_access=False)
+        chunks = self._get_ready_chunks(keys)
+        for key, chunk in zip(keys, chunks):
+            self._pin(key, chunk)
+        return self._get_load_store_spec(keys, chunks)
 
     def defer_write_release(self, keys: Collection[OffloadKey]) -> list[int]:
         """Fail pending writes like `complete_write(False)`, deferring the release.
