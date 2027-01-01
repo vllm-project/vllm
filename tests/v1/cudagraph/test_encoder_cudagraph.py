@@ -432,6 +432,18 @@ class TestExecuteLocalDispatch:
         assert runs == []
         assert mgr.graph_misses == 4
 
+    def test_incompatible_item_runs_eager(self):
+        mgr = _make_manager_with_budgets([1024, 4096])
+        specs = [
+            self._spec(100),
+            EncoderItemSpec(
+                input_size=100, output_tokens=100, cudagraph_compatible=False
+            ),
+        ]
+        runs = _run_packing(mgr, specs)
+        assert runs == []
+        assert mgr.graph_misses == 2
+
     def test_one_replay_per_path(self):
         mgr = _make_manager_with_budgets([256, 4096, 8192])
         mgr.path_token_budgets = {
