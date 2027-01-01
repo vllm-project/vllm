@@ -1324,6 +1324,7 @@ def test_inductor_passes_resolves_qualified_name(qualname: str):
     [
         "vllm.utils.import_utils.does_not_exist",
         "vllm.no_such_module.MyPass",
+        "MyPass",
     ],
 )
 def test_inductor_passes_rejects_invalid_qualified_name(qualname: str):
