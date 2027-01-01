@@ -116,6 +116,39 @@ def _silu_and_mul_fp8_dynamic_128(
     return _silu_and_mul_fp8_dynamic_block(x, linear, 128, kFp8Dynamic128Sym)
 
 
+def _silu_and_mul_fp8_dynamic_128_aiter(
+    x: torch.Tensor, linear: LinearBase
+) -> QuantizedActivation:
+    """SiluAndMul + FP8 dynamic per-group (group=128) quantization with AITER's
+    Triton kernel (the one RocmAiterSiluMulFp8GroupQuantFusionPass fuses to).
+    It writes the scales row-major, as AITER's block-FP8 linear reads them."""
+    d = x.shape[-1] // 2
+    out_shape = x.shape[:-1] + (d,)
+    data, scale = torch.ops.vllm.rocm_aiter_act_mul_and_fp8_group_quant(
+        x.reshape(-1, x.shape[-1]), 128
+    )
+    return QuantizedActivation(
+        data=data.view(out_shape),
+        scale=scale.view(out_shape[:-1] + (d // 128,)),
+        orig_dtype=x.dtype,
+        orig_shape=out_shape,
+        quant_key=kFp8Dynamic128Sym,
+    )
+
+
+def _silu_and_mul_fp8_dynamic_128_aiter_supported(
+    act_fn: torch.nn.Module,
+    x: torch.Tensor,
+    linear: LinearBase,
+) -> bool:
+    return (
+        x.dtype in (torch.bfloat16, torch.float16)
+        and x.ndim in (2, 3)
+        and x.is_contiguous()
+        and x.shape[-1] % 256 == 0
+    )
+
+
 def _silu_and_mul_nvfp4_dynamic(
     x: torch.Tensor, linear: LinearBase
 ) -> QuantizedActivation:
@@ -286,8 +319,16 @@ if current_platform.is_rocm():
     )
 
 # Add CUDA-specific entries for dynamic block quantization
-if current_platform.is_cuda_alike():
+if current_platform.is_cuda():
     _FUSED_ACT_QUANT[(SiluAndMul, kFp8Dynamic128Sym)] = _silu_and_mul_fp8_dynamic_128
+elif current_platform.is_rocm():
+    # AITER's block-FP8 linear, the only ROCm consumer of the key, reads
+    # row-major scales; the CUDA producer writes column-major ones (CUTLASS).
+    _SILU_BLOCK_FP8_KEY = (SiluAndMul, kFp8Dynamic128Sym)
+    _FUSED_ACT_QUANT[_SILU_BLOCK_FP8_KEY] = _silu_and_mul_fp8_dynamic_128_aiter
+    _FUSED_ACT_QUANT_SUPPORT[_SILU_BLOCK_FP8_KEY] = (
+        _silu_and_mul_fp8_dynamic_128_aiter_supported
+    )
 
 # Add NVFP4 if supported (requires SM100+)
 if current_platform.is_cuda() and hasattr(torch.ops._C, "silu_and_mul_nvfp4_quant"):
