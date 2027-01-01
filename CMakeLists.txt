@@ -736,6 +736,14 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     COMPILE_OPTIONS --use_fast_math
   )
 
+  # This tile and its dispatch are specialized for Hopper.
+  optional_cuda_sources(gdn_replayssm_verify
+    ARCHS 9.0a
+    SRCS
+      "csrc/gdn/gdn_replayssm_verify.cu"
+      "csrc/gdn/gdn_replayssm_verify.cpp"
+  )
+
   # Beam's kernels use NVLink multicast and thread-block clusters. Their norms
   # must not contract into FMAs to keep the FP32 boundary exact.
   optional_cuda_sources(beam
