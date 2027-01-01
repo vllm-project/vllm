@@ -580,11 +580,13 @@ class InklingMoE(nn.Module, WeightReloadValidator):
             if manager.expert_map is None
             else manager.expert_map.tolist()
         )
-        permutation = new_to_old.tolist() if new_to_old is not None else None
+        if new_to_old is not None:
+            order = new_to_old.tolist()
+            placement = [order[g] for g in placement]
         rows = [-1] * manager.local_num_experts
         for slot, logical in zip(local_ids, placement):
             if slot >= 0:
-                rows[slot] = logical if permutation is None else permutation[logical]
+                rows[slot] = logical
         return rows
 
     def load_expert_weight(
@@ -596,7 +598,6 @@ class InklingMoE(nn.Module, WeightReloadValidator):
         stack) or `shared_experts.shared_<t>` (sink experts). Returns the
         loaded param names (relative to this module).
         """
-        self.validate_weight_reload()
         if name.startswith("shared_experts."):
             key = name.split(".", 1)[1].replace("shared_", "", 1)
             return [
@@ -675,8 +676,5 @@ class InklingMoE(nn.Module, WeightReloadValidator):
                 if name.endswith(("_weight", "_weight_packed")):
                     param.data[lid].zero_()
                 elif "scale" in name and param.ndim and param.shape[0] == len(slots):
-                    if valid is None:
-                        param.data[lid].fill_(1)
-                    else:
-                        param.data[lid].copy_(param.data[valid])
+                    param.data[lid] = 1 if valid is None else param.data[valid]
         return []

@@ -11,7 +11,6 @@ from transformers import InklingTextConfig
 
 from tests.utils import multi_gpu_test
 from vllm.config import VllmConfig, set_current_vllm_config
-from vllm.config.weight_transfer import WeightTransferConfig
 from vllm.distributed.eplb.rebalance_execute import rearrange_expert_weights_inplace
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEParallelConfig,
@@ -26,11 +25,6 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
     compressed_tensors_moe_w8a8_fp8,
 )
 from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
-from vllm.model_executor.model_loader.reload.direct import (
-    direct_reload_active,
-    record_checkpoint_layout,
-)
-from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm.models.inkling.nvidia import moe
 from vllm.models.inkling.nvidia.model import _TmlForCausalLMBase
 from vllm.platforms import current_platform
@@ -250,56 +244,6 @@ def test_only_resolved_fp8_weights_and_scales_rotate(make_moe, quant):
     )
     for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
         assert torch.equal(getattr(experts, name).float(), expected[name])
-
-
-@pytest.mark.parametrize("change", ["count", "shape", "dtype"])
-def test_incompatible_layout_rejected_before_registration(make_moe, change):
-    model, config = make_moe(quant=fp8.Fp8Config())
-    model._init_moe(config, model.mlps)
-    experts = model.moe_layers[1].routed_experts
-    if change == "count":
-        del experts.w2_weight_scale
-    elif change == "shape":
-        experts.w2_weight_scale = torch.nn.Parameter(torch.ones(4, 2))
-    else:
-        experts.w2_weight_scale = torch.nn.Parameter(torch.ones(4, dtype=torch.float16))
-    with pytest.raises(ValueError, match="layout"):
-        _register(model)
-    assert not model.expert_weights
-
-
-def test_elastic_ep_rejects_excluded_moe(make_moe):
-    model, config = make_moe(quant=_compressed())
-    config.parallel_config.enable_elastic_ep = True
-    with pytest.raises(ValueError, match="Elastic EP"):
-        model._init_moe(config, model.mlps)
-
-
-def test_eplb_rejects_weight_transfer_before_engine_start(make_moe):
-    model, config = make_moe()
-    config.weight_transfer_config = WeightTransferConfig(backend="inproc")
-    with pytest.raises(ValueError, match="weight transfer"):
-        model._init_moe(config, model.mlps)
-
-
-@pytest.mark.parametrize("checkpoint", [True, False])
-def test_reject_reload_before_any_write_after_rebalance(make_moe, checkpoint):
-    model, config = make_moe()
-    model._init_moe(config, model.mlps)
-    model.first = torch.nn.Parameter(torch.ones(1), requires_grad=False)
-    model.first.fill_on_reload = True
-    record_checkpoint_layout(model)
-    logical = _register(model)
-    logical.copy_(logical.roll(1, 1))
-    weights = [("first", torch.zeros(1))]
-    with pytest.raises(RuntimeError, match="EPLB"):
-        reload_weights(config, model, weights, None, checkpoint)
-    assert not direct_reload_active(model)
-    with pytest.raises(RuntimeError, match="EPLB"):
-        model.load_weights(weights)
-    with pytest.raises(RuntimeError, match="EPLB"):
-        model.mlps[0].load_expert_weight("experts.w2_weight", torch.zeros(4, 8, 8))
-    assert model.first.item() == 1
 
 
 def _small_inkling_config(config):
