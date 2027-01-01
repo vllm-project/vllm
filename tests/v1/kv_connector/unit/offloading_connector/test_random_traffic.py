@@ -56,8 +56,8 @@ SLIDING_WINDOW = 12
 NUM_REQUESTS = 100
 MAX_STEPS = 2000
 
-# What the slots of one KV block hold: a number that stands for all tokens up to the
-# slot's position, or None.
+# What the slots of one KV block hold: a number that stands for the KV group and all
+# tokens up to the slot's position, or None.
 Slots = list[int | None]
 
 
@@ -72,8 +72,8 @@ class Transfer:
 @dataclass
 class KVModel:
     blocks_per_chunk: int
-    # The value of each token position, per request.
-    values: dict[str, list[int]] = field(default_factory=dict)
+    # The value of each token position, per request and KV group.
+    values: dict[str, list[list[int]]] = field(default_factory=dict)
     gpu: dict[int, Slots] = field(default_factory=dict)
     cpu: dict[tuple[int, int], Slots] = field(default_factory=dict)
     transfers: dict[int, Transfer] = field(default_factory=dict)
@@ -81,40 +81,44 @@ class KVModel:
     def slots(self, block_id: int) -> Slots:
         return self.gpu.setdefault(block_id, [None] * BLOCK_SIZE)
 
-    def _blocks(self, transfer: Transfer) -> Iterator[tuple[int, tuple[int, int]]]:
-        """Each copied GPU block with its place in the CPU tier."""
+    def _blocks(self, transfer: Transfer) -> Iterator[tuple[int, int, tuple[int, int]]]:
+        """Each copied GPU block with its KV group and its place in the CPU tier."""
         job = transfer.job
         gpu, cpu = job.src_spec, job.dst_spec
         if not transfer.is_store:
             gpu, cpu = cpu, gpu
         assert isinstance(gpu, GPULoadStoreSpec) and isinstance(cpu, CPULoadStoreSpec)
         block_ids, chunk_ids = iter(gpu.block_ids), iter(cpu.block_ids)
-        for size, first in zip(gpu.group_sizes, gpu.block_indices):
+        for group_idx, (size, first) in enumerate(
+            zip(gpu.group_sizes, gpu.block_indices)
+        ):
             chunk_id = -1
             for idx in range(first, first + size):
                 offset = idx % self.blocks_per_chunk
                 if idx == first or offset == 0:
                     chunk_id = int(next(chunk_ids))
                 if block_id := int(next(block_ids)):
-                    yield block_id, (chunk_id, offset)
+                    yield group_idx, block_id, (chunk_id, offset)
 
     def copy(self, transfer: Transfer) -> None:
         if transfer.copied:
             return
         transfer.copied = True
         req_id = transfer.job.req_id
-        values = self.values[req_id]
-        own = [values[i : i + BLOCK_SIZE] for i in range(0, len(values), BLOCK_SIZE)]
-        for block_id, place in self._blocks(transfer):
+        own = [
+            [values[i : i + BLOCK_SIZE] for i in range(0, len(values), BLOCK_SIZE)]
+            for values in self.values[req_id]
+        ]
+        for group_idx, block_id, place in self._blocks(transfer):
             if transfer.is_store:
                 slots = self.slots(block_id)
-                assert slots in own, (
+                assert slots in own[group_idx], (
                     f"{req_id} stores KV from block {block_id}, not its own"
                 )
                 self.cpu[place] = list(slots)
             else:
                 slots = self.cpu[place]
-                assert slots in own, f"{req_id} loads KV that is not its own"
+                assert slots in own[group_idx], f"{req_id} loads KV that is not its own"
                 self.gpu[block_id] = list(slots)
 
 
@@ -233,9 +237,16 @@ class Traffic:
         )
         self.requests[request.request_id] = request
         self.outputs[request.request_id] = output
-        self.kv.values[request.request_id] = list(
-            accumulate(prompt + output, lambda prefix, token: hash((prefix, token)))
-        )
+        self.kv.values[request.request_id] = [
+            list(
+                accumulate(
+                    prompt + output,
+                    lambda prefix, token: hash((prefix, token)),
+                    initial=group_idx,
+                )
+            )[1:]
+            for group_idx in range(1 + self.setup.window)
+        ]
         self.scheduler.add_request(request)
 
     def forward(self, output: SchedulerOutput) -> None:
@@ -246,19 +257,20 @@ class Traffic:
         }
         for req_id, num_tokens in output.num_scheduled_tokens.items():
             end = self.requests[req_id].num_computed_tokens
-            for block_ids in tables[req_id]:
+            for block_ids, values in zip(tables[req_id], self.kv.values[req_id]):
                 for pos in range(end - num_tokens, end):
                     slots = self.kv.slots(block_ids[pos // BLOCK_SIZE])
-                    slots[pos % BLOCK_SIZE] = self.kv.values[req_id][pos]
+                    slots[pos % BLOCK_SIZE] = values[pos]
         for req_id, groups in tables.items():
             end = self.requests[req_id].num_computed_tokens
             # The first scheduled token reaches back the furthest.
             first = end - output.num_scheduled_tokens[req_id]
             for group_idx, block_ids in enumerate(groups):
+                values = self.kv.values[req_id][group_idx]
                 start = max(0, first + 1 - SLIDING_WINDOW) if group_idx else 0
                 for pos in range(start, end):
                     slots = self.kv.slots(block_ids[pos // BLOCK_SIZE])
-                    assert slots[pos % BLOCK_SIZE] == self.kv.values[req_id][pos], (
+                    assert slots[pos % BLOCK_SIZE] == values[pos], (
                         f"{req_id} reads wrong KV at token {pos} of {end}, "
                         f"group {group_idx}"
                     )
