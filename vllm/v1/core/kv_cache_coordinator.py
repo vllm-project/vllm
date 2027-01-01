@@ -995,7 +995,7 @@ def get_kv_cache_coordinator(
     enable_snapshot_cache: bool = False,
 ) -> KVCacheCoordinator:
     unitary_cls, hybrid_cls = UnitaryKVCacheCoordinator, HybridKVCacheCoordinator
-    if enable_snapshot_cache:
+    if enable_snapshot_cache and prefix_lookup_groups(kv_cache_config.kv_cache_groups):
         from vllm.v1.core.snapshot_coordinator import (
             HybridSnapshotCoordinator,
             UnitarySnapshotCoordinator,
