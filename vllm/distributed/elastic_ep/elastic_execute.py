@@ -12,7 +12,6 @@ import torch
 import torch.nn as nn
 from torch.distributed import P2POp
 
-from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.compilation.wrapper import reset_compile_wrapper
 from vllm.config import ParallelConfig, set_current_vllm_config
@@ -57,7 +56,6 @@ from vllm.platforms import current_platform
 from vllm.utils import is_moe_layer
 from vllm.v1.engine import ReconfigureDistributedRequest, ReconfigureRankType
 from vllm.v1.worker.dp_utils import skip_dp_coordination
-from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 from vllm.v1.worker.workspace import lock_workspace, unlock_workspace
 
 logger = init_logger(__name__)
@@ -467,59 +465,19 @@ class ElasticEPScalingExecutor:
 
     def _release_cuda_graphs(self) -> None:
         runner = self.worker.model_runner
-        if runner.cudagraph_manager is not None:
-            runner.cudagraph_manager.release_graphs()
-        speculator = runner.speculator
-        for attr in vars(speculator).values() if speculator else ():
-            if isinstance(attr, CudaGraphManager):
-                attr.release_graphs()
-        # release_graph_buffers() below needs every graph gone.
-        if runner.model_state.supports_mm_inputs:
-            runner.model_state.encoder_runner.clear()
+        runner.release_graphs()
+        # release_graph_buffers() below also needs the compiled graphs gone.
         CUDAGraphWrapper.clear_all_graphs()
-        BreakableCUDAGraphWrapper.clear_all_graphs()
 
         torch.compiler.reset()
         with set_current_vllm_config(self.worker.vllm_config):
             reset_compile_wrapper(self.worker.model_runner.get_model())
-            if draft_model := getattr(speculator, "model", None):
+            if draft_model := getattr(runner.speculator, "model", None):
                 reset_compile_wrapper(draft_model)
 
         gc.collect()
-        torch.accelerator.synchronize()
         release_graph_buffers()
         torch.accelerator.empty_cache()
-        self._switch_to_fresh_graph_pool()
-
-    def _switch_to_fresh_graph_pool(self) -> None:
-        # Libraries may keep capture-time tensors alive after their graphs are
-        # released (e.g. FlyDSL retains the last launch's DLPack arguments), so
-        # the old pool cannot be erased. Re-capturing into that pool trips the
-        # allocator's "use_count > 0" assert; capture into a fresh one instead.
-        platform_cls = type(current_platform)
-        if platform_cls._global_graph_pool is None:
-            return
-        new_pool = current_platform.graph_pool_handle()
-        platform_cls._global_graph_pool = new_pool
-
-        model_runner = self.worker.model_runner
-        manager = model_runner.cudagraph_manager
-        speculator = model_runner.speculator
-        managers = [manager] + [
-            attr
-            for attr in (vars(speculator).values() if speculator else ())
-            if isinstance(attr, CudaGraphManager)
-        ]
-        for m in managers:
-            if m is not None and m.pool is not None:
-                m.pool = new_pool
-
-        wrappers: list[CUDAGraphWrapper | BreakableCUDAGraphWrapper] = [
-            *CUDAGraphWrapper._all_instances,
-            *BreakableCUDAGraphWrapper._all_instances,
-        ]
-        for wrapper in wrappers:
-            wrapper.graph_pool = new_pool
 
     def switch_and_remove(self) -> None:
         # Removing ranks skipped preparation, so wait for prior cleanup here.

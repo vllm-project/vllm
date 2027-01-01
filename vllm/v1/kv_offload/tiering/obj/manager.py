@@ -61,6 +61,9 @@ _PROBE_LEN: int = 1
 _PROBE_DEV_ID: int = 0
 _CUOBJ_MAX_MEMORY_REG_SIZE_BYTES = 4 * 1024 * 1024 * 1024 - 64 * 1024
 
+_SHUTDOWN_DRAIN_TIMEOUT_S = 3.0
+_SLOW_DRAIN_WARNING_S = 5.0
+
 # Object store client -> store_config schema.
 _CLIENTS: dict[
     str, type[ObjStoreConfig] | type[AzureBlobStoreConfig] | type[InfiniaStoreConfig]
@@ -142,6 +145,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
     """
 
     medium: ClassVar[Medium] = Medium.STORAGE
+    backpressure_profile: ClassVar[str | None] = "obj"
 
     def __init__(
         self,
@@ -496,43 +500,38 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         `_pending_results` and are surfaced by the next
         `get_finished_jobs()` call.
         """
-        start = time.monotonic()
-        warned = False
-        while self._transfers:
-            self._poll_active_transfers()
-            if not self._transfers:
-                break
-            if not warned and time.monotonic() - start > 5.0:
-                logger.warning(
-                    "ObjectStoreSecondaryTierManager.drain_jobs: still "
-                    "draining after 5s (%d transfers in flight); a stuck "
-                    "transfer will block the engine.",
-                    len(self._transfers),
-                )
-                warned = True
+        self._drain_transfers(_SLOW_DRAIN_WARNING_S)
+        if self._transfers:
+            logger.warning(
+                "ObjectStoreSecondaryTierManager.drain_jobs: still "
+                "draining after %ss (%d transfers in flight); a stuck "
+                "transfer will block the engine.",
+                _SLOW_DRAIN_WARNING_S,
+                len(self._transfers),
+            )
+            self._drain_transfers(None)
+
+    def _drain_transfers(self, timeout_s: float | None) -> None:
+        """Poll until no transfer is in flight, for at most `timeout_s` if set."""
+        deadline = None if timeout_s is None else time.monotonic() + timeout_s
+        self._poll_active_transfers()
+        while self._transfers and (deadline is None or time.monotonic() < deadline):
             time.sleep(0.001)
+            self._poll_active_transfers()
 
     def shutdown(self) -> None:
         super().shutdown()
         if not self.is_ready():
             return
         self._lookup_manager.shutdown()
-        for job_id, entry in self._transfers.items():
-            try:
-                self._agent.release_xfer_handle(entry.xfer_handle)
-            except Exception as exc:
-                logger.warning("release_xfer_handle failed for job %d: %s", job_id, exc)
-            try:
-                self._agent.release_dlist_handle(entry.obj_handle)
-            except Exception as exc:
-                logger.warning(
-                    "release_dlist_handle failed for job %d: %s", job_id, exc
-                )
-            try:
-                self._agent.deregister_memory(entry.files_desc)
-            except Exception as exc:
-                logger.warning("deregister_memory failed for job %d: %s", job_id, exc)
-        self._transfers.clear()
+        # Releasing the handle of an in-flight transfer may leave its I/O running,
+        # so wait for it. Raising makes the parent keep the primary memory mapped.
+        self._drain_transfers(_SHUTDOWN_DRAIN_TIMEOUT_S)
+        if self._transfers:
+            raise TimeoutError(
+                f"{len(self._transfers)} object store transfers still in flight "
+                f"after {_SHUTDOWN_DRAIN_TIMEOUT_S}s"
+            )
         if self._dram_prepped_handle is not None:
             try:
                 self._agent.release_dlist_handle(self._dram_prepped_handle)
