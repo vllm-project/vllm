@@ -1295,7 +1295,11 @@ class DeepGemmMegaMoEExperts(nn.Module):
         shared_block_m = None
         if self.shared_spec is not None and self.shared_spec.scale_group_k:
             shared_x_sf = symm_buffer.shared_l1_acts_sf
-            shared_block_m = self.get_block_m(block_m_num_tokens)
+            compact_sf = (
+                fmt.sm90 and shared_x_sf.shape[0] == symm_buffer.num_max_tokens_per_rank
+            )
+            if not compact_sf:
+                shared_block_m = self.get_block_m(block_m_num_tokens)
         if fmt.uses_nvfp4_api:
             l2_activation_scale = self.l2_activation_scale
             prepare_megamoe_nvfp4_inputs(
