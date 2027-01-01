@@ -95,11 +95,13 @@ def _supported(monkeypatch, cls, supported: bool = True) -> None:
         {"sp_size": 2},
         {"enable_eplb": True},
         {"all2all_backend": "deepep_low_latency"},
+        {"all2all_backend": "flashinfer_nvlink_one_sided"},
         {"placement": "round_robin"},
     ],
 )
 def test_expert_parallel_rejects_dispatching_tokens(override):
-    """The experts run every token, so EP must not redistribute tokens."""
+    """The experts run every token, so EP must not redistribute tokens. Only
+    the NVFP4 experts take the one-sided all-to-all, not these BF16 ones."""
     options = dict(
         use_ep=True,
         dp_size=1,
@@ -253,6 +255,39 @@ def test_nvfp4_expert_parallel_requires_even_partitions(
     assert experts.clamp == 4.0
 
 
+@pytest.mark.parametrize(
+    "backend,accepted",
+    [
+        ("allgather_reducescatter", True),
+        ("flashinfer_nvlink_one_sided", True),
+        ("deepep_high_throughput", False),
+    ],
+)
+def test_nvfp4_experts_take_tokens_with_global_routes(monkeypatch, backend, accepted):
+    """The NVFP4 experts compute each received token's routes into the local
+    expert interval, so they accept the dispatchers that deliver tokens with
+    their global routes and refuse the others."""
+    monkeypatch.setattr(moe_flashinfer, "has_cute_dsl_options", lambda *_: True)
+    parallel = replace(
+        FusedMoEParallelConfig.make_no_parallel(),
+        use_ep=True,
+        ep_size=2,
+        ep_rank=1,
+        dp_size=2,
+        dp_rank=1,
+        all2all_backend=backend,
+    )
+    config = _moe_config(
+        experts_per_token=2, num_local_experts=32, moe_parallel_config=parallel
+    )
+    quant = FusedMoEQuantConfig.make(quant_dtype="nvfp4")
+    if accepted:
+        moe_flashinfer.NemotronShortcutCuteDslNvFp4Experts(config, quant)
+        return
+    with pytest.raises(NotImplementedError, match="flashinfer_nvlink_one_sided"):
+        moe_flashinfer.NemotronShortcutCuteDslNvFp4Experts(config, quant)
+
+
 def test_experts_claim_only_the_non_gated_relu2():
     for cls in (
         moe_experts.NemotronShortcutTritonExperts,
@@ -262,3 +297,72 @@ def test_experts_claim_only_the_non_gated_relu2():
     ):
         assert cls._supports_activation(MoEActivation.RELU2_NO_MUL)
         assert not cls._supports_activation(MoEActivation.SILU)
+
+
+def _flashinfer_experts(monkeypatch, sizing):
+    """Replace FlashInfer workspace sizing for the CPU test."""
+    fused_moe = pytest.importorskip("flashinfer.fused_moe")
+    monkeypatch.setattr(fused_moe, "cutlass_fused_moe_workspace_size", sizing)
+    monkeypatch.setattr(
+        moe_flashinfer,
+        "_activation_type",
+        lambda: SimpleNamespace(ClampedRelu2="clamped_relu2"),
+    )
+    monkeypatch.setattr(moe_flashinfer, "_cutlass_workspaces", {})
+    config = _moe_config(max_num_tokens=96, num_local_experts=8)
+    return moe_flashinfer.NemotronShortcutFlashInferExperts(
+        config, FusedMoEQuantConfig.make()
+    )
+
+
+# [local experts, hidden, intermediate], as FlashInfer's FC2 takes it.
+_W2_SHAPE = (8, 256, 1024)
+
+
+@pytest.mark.parametrize("chunk_size", [0, 2, 5, 10])
+def test_flashinfer_experts_split_batches_past_the_chunk_size(
+    monkeypatch, default_vllm_config, chunk_size
+):
+    """Each chunk reuses the same workspace, including the final partial chunk."""
+    default_vllm_config.additional_config = {"cutlass_moe_chunk_size": chunk_size}
+    sizing = Mock(return_value=4096)
+    experts = _flashinfer_experts(monkeypatch, sizing)
+    fused_moe = Mock()
+    monkeypatch.setattr(moe_flashinfer, "flashinfer_cutlass_fused_moe", fused_moe)
+    w2 = torch.empty(_W2_SHAPE, dtype=torch.bfloat16)
+    output = torch.empty(5, 256, dtype=torch.bfloat16)
+    x = torch.randn_like(output)
+    weights = torch.rand(5, 4)
+    ids = torch.arange(weights.numel(), dtype=torch.int32).view_as(weights) % 8
+    experts.apply(
+        output=output,
+        hidden_states=x,
+        w1=torch.empty(8, 1024, 256, dtype=torch.bfloat16),
+        w2=w2,
+        topk_weights=weights,
+        topk_ids=ids,
+        activation=MoEActivation.RELU2_NO_MUL,
+        global_num_experts=8,
+        expert_map=None,
+        a1q_scale=None,
+        a2_scale=None,
+        workspace13=None,
+        workspace2=None,
+        expert_tokens_meta=None,
+        apply_router_weight_on_input=False,
+    )
+    assert sizing.call_args.args[0] == (chunk_size or 96)
+    workspace = moe_flashinfer._cutlass_workspaces[(w2.device, 4096)]
+    calls = [call.kwargs for call in fused_moe.call_args_list]
+    sizes = [2, 2, 1] if chunk_size == 2 else [5]
+    assert [call["input"].size(0) for call in calls] == sizes
+    start = 0
+    for call, size in zip(calls, sizes, strict=True):
+        rows = slice(start, start + size)
+        assert call["workspace_buffer"] is workspace
+        assert torch.equal(call["input"], x[rows])
+        assert torch.equal(call["token_selected_experts"], ids[rows])
+        assert torch.equal(call["token_final_scales"], weights[rows])
+        assert call["output"].data_ptr() == output[rows].data_ptr()
+        assert call["output"].shape == output[rows].shape
+        start += size

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -2379,6 +2380,7 @@ def ihc_boundary_supported(hc_mult: int, hidden_size: int) -> bool:
         and hidden_size % 64 == 0
         and hidden_size <= 8192
         and hasattr(torch.ops._C, "ihc_boundary")
+        and current_platform.has_device_capability(90)
     )
 
 
@@ -2581,7 +2583,12 @@ def grouped_topk(
             bias,
             scoring_func,
         )
-    return torch.ops._moe_C.grouped_topk(
+    op = (
+        torch.ops.glm_bi_router.grouped_topk
+        if _glm_bi_router_library
+        else torch.ops._moe_C.grouped_topk
+    )
+    return op(
         scores,
         num_expert_group,
         topk_group,
@@ -2594,7 +2601,7 @@ def grouped_topk(
     )
 
 
-if hasattr(torch.ops, "_moe_C") and hasattr(torch.ops._moe_C, "grouped_topk"):
+if hasattr(torch.ops._moe_C, "grouped_topk"):
 
     @register_fake("_moe_C::grouped_topk")
     def _grouped_topk_fake(
@@ -2613,6 +2620,12 @@ if hasattr(torch.ops, "_moe_C") and hasattr(torch.ops._moe_C, "grouped_topk"):
             scores.new_empty((num_tokens, topk), dtype=torch.float32),
             scores.new_empty((num_tokens, topk), dtype=torch.int32),
         )
+
+
+_glm_bi_router_library = os.environ.get("GLM_BI_GROUPED_TOPK_LIBRARY")
+if _glm_bi_router_library:
+    torch.ops.load_library(_glm_bi_router_library)
+    register_fake("glm_bi_router::grouped_topk")(_grouped_topk_fake)
 
 
 def moe_wna16_marlin_gemm(
@@ -2671,7 +2684,7 @@ def moe_wna16_marlin_gemm(
     )
 
 
-if hasattr(torch.ops, "_moe_C") and hasattr(torch.ops._moe_C, "moe_wna16_marlin_gemm"):
+if hasattr(torch.ops._moe_C, "moe_wna16_marlin_gemm"):
 
     @register_fake("_moe_C::moe_wna16_marlin_gemm")
     def moe_wna16_marlin_gemm_fake(

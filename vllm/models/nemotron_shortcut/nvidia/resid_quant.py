@@ -35,7 +35,7 @@ moves one of them into its producer and is bit-identical to the separate pass
 The kernels compute each output byte as the replaced kernels do (same
 statements per element, same reduction trees); only the work per thread, the
 NVFP4 packing and the store width differ: the gated norm loads and multiplies
-each element once and handles two (row, head) slots per thread, both quant
+each element once and handles up to two (row, head) slots per thread, both quant
 kernels convert E2M1 pairs in one instruction and store 32-bit words, and the
 boundary kernel is capped at 128 registers where it holds two residual writes
 (the MoE end), which fits two CTAs per SM.
@@ -908,6 +908,8 @@ def _relu2_q2_kernel(
 
 RELU2_Q2_BLOCK_G = 256
 RELU2_Q2_WARPS = 4
+RELU2_SHORT_MAX_ELEMENTS = 2**20
+RELU2_SHORT_BLOCK_G = {(10, 0): 32, (10, 3): 64}
 
 
 def relu2_quant(x: torch.Tensor, gs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -918,9 +920,14 @@ def relu2_quant(x: torch.Tensor, gs: torch.Tensor) -> tuple[torch.Tensor, torch.
     if T == 0:
         return q, sf
     kt = H // 64
-    n_main = triton.cdiv(T * (H // 16), RELU2_Q2_BLOCK_G)
+    # Smaller tiles keep more SMs busy on short projections.
+    block_g = RELU2_Q2_BLOCK_G
+    if x.numel() <= RELU2_SHORT_MAX_ELEMENTS:
+        capability = torch.cuda.get_device_capability(x.device)
+        block_g = RELU2_SHORT_BLOCK_G.get(capability, block_g)
+    n_main = triton.cdiv(T * (H // 16), block_g)
     _relu2_q2_kernel[(n_main + _round128(T) - T,)](
-        x, gs, q, sf, T, x.stride(0), H=H, BLOCK_G=RELU2_Q2_BLOCK_G, KT=kt,
+        x, gs, q, sf, T, x.stride(0), H=H, BLOCK_G=block_g, KT=kt,
         NKP2=triton.next_power_of_2(kt * 4), num_warps=RELU2_Q2_WARPS,
     )  # fmt: skip
     return q, sf
@@ -970,6 +977,7 @@ def _gnorm_q2_kernel(
     XBLOCK: tl.constexpr,
     KT: tl.constexpr,
     NKP2: tl.constexpr,
+    PDL: tl.constexpr,
 ):
     """RMSNormGated(norm_before_gate=False, group 64) of x * silu(z) as the
     Inductor kernel triton_per_fused__to_copy_add_mean_mul_pow_rsqrt_
@@ -981,13 +989,16 @@ def _gnorm_q2_kernel(
     second time ((index) % (W_N * T), the same elements) and recomputes the
     product for the output (tmp15 .. tmp23), the same value as tmp9. The
     reduction keeps its [XBLOCK, 64] tile with 8 lanes x 8 values per (row,
-    head) slot (the layout fixes the tree), here with 2 slots per thread. The
-    NVFP4 bytes come from _q4_groups_pk and leave as 32-bit words."""
+    head) slot (the layout fixes the tree), here with one or two slots per
+    thread. The NVFP4 bytes come from _q4_groups_pk and leave as 32-bit words."""
     R0_BLOCK: tl.constexpr = 64
     W_N: tl.constexpr = NG * 64
     pid = tl.program_id(0)
     xnumel = T * NG
     n_main = (xnumel + XBLOCK - 1) // XBLOCK
+    # The recurrence can signal before it writes the final token.
+    if PDL:
+        tl.extra.cuda.gdc_wait()
     if pid < n_main:
         xoffset = pid * XBLOCK
         xindex = xoffset + tl.arange(0, XBLOCK)[:, None]
@@ -1049,6 +1060,7 @@ def _gnorm_q2_kernel(
 
 GNORM_Q2_XBLOCK = 32  # 2 (row, head) slots per thread at 4 warps
 GNORM_Q2_WARPS = 4
+GNORM_SHORT_MAX_ELEMENTS = 2**21
 
 
 def gated_norm_quant(
@@ -1065,12 +1077,20 @@ def gated_norm_quant(
     if T == 0:
         return q, sf
     ng = H // 64
-    kt = H // 64
-    n_main = triton.cdiv(T * ng, GNORM_Q2_XBLOCK)
+    # One slot per thread keeps the eight-lane reduction and gives short
+    # Blackwell launches twice as many programs for non-padding rows.
+    xblock = GNORM_Q2_XBLOCK
+    pdl = False
+    if x.numel() <= GNORM_SHORT_MAX_ELEMENTS and torch.cuda.get_device_capability(
+        x.device
+    ) in ((10, 0), (10, 3)):
+        xblock = 16
+        pdl = ng in (10, 40)
+    n_main = triton.cdiv(T * ng, xblock)
     _gnorm_q2_kernel[(n_main + _round128(T) - T,)](
-        x, z, weight, gs, q, sf, T, NG=ng, EPS=float(eps), XBLOCK=GNORM_Q2_XBLOCK,
-        KT=kt, NKP2=triton.next_power_of_2(kt * 4), num_warps=GNORM_Q2_WARPS,
-        num_stages=1,
+        x, z, weight, gs, q, sf, T, NG=ng, EPS=float(eps), XBLOCK=xblock,
+        KT=ng, NKP2=triton.next_power_of_2(ng * 4), num_warps=GNORM_Q2_WARPS,
+        num_stages=1, PDL=pdl, launch_pdl=pdl,
     )  # fmt: skip
     return q, sf
 
@@ -1438,15 +1458,13 @@ def _layer_fast_q(layer, streams, pre, spec: _SpecQ, store: bool):
     return o[0], _pre_from_q(spec, o)
 
 
-def forward_backbone(model, streams: torch.Tensor) -> torch.Tensor:
+def forward_backbone(
+    model, streams: torch.Tensor, aux_hidden_states: list[torch.Tensor]
+) -> torch.Tensor:
     """resid_fast.forward_backbone with the folds."""
-    layers = list(model.layers)
-    pre = _rf._orig_pre(layers[0], streams)
-    for i, layer in enumerate(layers):
-        nxt = layers[i + 1] if i + 1 < len(layers) else None
-        spec = _next_spec_q(model, nxt)
-        streams, pre = _layer_fast_q(layer, streams, pre, spec, store=nxt is not None)
-    return pre[0]
+    return _rf.forward_backbone(
+        model, streams, aux_hidden_states, _next_spec_q, _layer_fast_q
+    )
 
 
 # ----------------------------------------------------------------------------- latent fc2 norm + quant
