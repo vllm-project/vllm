@@ -142,8 +142,8 @@ class FunctionGemmaToolParser(ToolParser):
 
     # Regex patterns
     tool_call_regex: re.Pattern = re.compile(
-        r"<start_function_call>call:(\w+)\{(.*?)\}<end_function_call>"
-        r"|<start_function_call>call:(\w+)\{(.*)",
+        r"<start_function_call>call:([\w.-]+)\{(.*?)\}<end_function_call>"
+        r"|<start_function_call>call:([\w.-]+)\{(.*)",
         re.DOTALL,
     )
 
