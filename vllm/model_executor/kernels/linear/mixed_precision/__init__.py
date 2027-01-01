@@ -32,6 +32,9 @@ from vllm.model_executor.kernels.linear.mixed_precision.MPLinearKernel import (
 from vllm.model_executor.kernels.linear.mixed_precision.pytorch import (
     TorchInt4W4A16LinearKernel,
 )
+from vllm.model_executor.kernels.linear.mixed_precision.quack_w4a16 import (
+    QuackW4A16LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mixed_precision.rdna3_w4a16 import (
     RDNA3W4A16LinearKernel,
 )
@@ -60,6 +63,7 @@ __all__ = [
     "HummingLinearKernel",
     "MacheteLinearKernel",
     "MarlinLinearKernel",
+    "QuackW4A16LinearKernel",
     "TorchInt4W4A16LinearKernel",
     "RDNA3W4A16LinearKernel",
     "RDNAHybridW4A16LinearKernel",
