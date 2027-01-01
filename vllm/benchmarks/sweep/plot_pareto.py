@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 def _first_present(run_data: dict[str, object], keys: list[str]):
     for key in keys:
-        for candidate in {key, key.replace("_", "-"), key.replace("-", "_")}:
+        for candidate in (key, key.replace("_", "-"), key.replace("-", "_")):
             if candidate in run_data:
                 return run_data[candidate]
     return None
