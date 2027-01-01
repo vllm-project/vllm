@@ -137,7 +137,8 @@ impl FrontendCommand {
 }
 
 /// Arguments for the engine-free text renderer.
-#[derive(Debug, Args, PartialEq, Eq)]
+#[derive(Educe, Args, PartialEq, Eq)]
+#[educe(Debug)]
 pub struct RenderArgs {
     /// The model and the sources of its tokenizer and config files.
     #[command(flatten)]
@@ -267,6 +268,15 @@ pub struct RenderArgs {
     /// TLS options for HTTPS/mTLS.
     #[command(flatten)]
     ssl: SslArgs,
+    /// Bearer keys accepted by protected HTTP endpoints.
+    #[arg(
+        long,
+        env = "VLLM_API_KEY",
+        value_delimiter = ' ',
+        hide_env_values = true
+    )]
+    #[educe(Debug(ignore))]
+    api_key: Vec<String>,
 }
 
 impl RenderArgs {
@@ -315,6 +325,7 @@ impl RenderArgs {
             media_access: self.media.media_access(),
             media_concurrency: self.media.media_concurrency(),
             tls,
+            api_keys: self.api_key,
         }
     }
 }
@@ -676,10 +687,14 @@ pub struct ServerArgs {
     #[serde(default)]
     pub fingerprint_value: Option<String>,
 
-    /// If provided, the server will require one of these keys to be presented
-    /// in the Authorization header.
+    /// Bearer keys accepted by protected HTTP endpoints.
+    #[arg(
+        long,
+        env = "VLLM_API_KEY",
+        value_delimiter = ' ',
+        hide_env_values = true
+    )]
     #[educe(Debug(ignore))]
-    #[arg(long, env = "VLLM_API_KEY", value_delimiter = ' ')]
     #[serde_as(as = "DefaultOnNull<OneOrMany<_>>")]
     #[serde(default)]
     pub api_key: Vec<String>,
