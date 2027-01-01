@@ -8,6 +8,7 @@ from typing import Any, Literal
 from pydantic import ConfigDict, Field, StrictBool, model_validator
 
 from vllm.entrypoints.generate.base.protocol import validate_cache_salt
+from vllm.entrypoints.openai.decisions.protocol import InputTokensDetails
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
 from vllm.utils import random_uuid
 
@@ -70,6 +71,7 @@ class StructuredDecisionRequest(OpenAIBaseModel):
 
 class DecisionUsage(OpenAIBaseModel):
     input_tokens: int
+    input_tokens_details: InputTokensDetails
     output_tokens: int
 
 
