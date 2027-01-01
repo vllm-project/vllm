@@ -379,6 +379,14 @@ def maybe_pad_weight_avoid_cache_aliasing(weight: torch.Tensor) -> torch.Tensor:
     return torch.nn.functional.pad(weight, (0, pad))[..., :-pad]
 
 
+def load_rocm_decode_gemm(weight: torch.Tensor) -> None:
+    """Let AITER's decode GEMM take the row counts where it matches F.linear."""
+    if rocm_aiter_ops.is_decode_gemm_enabled():
+        from aiter.ops.asm.gemm_a16w16_decode import gemm_a16w16_decode_load
+
+        gemm_a16w16_decode_load(weight)
+
+
 _skinny_guard_warned: set[tuple[tuple[int, ...], int]] = set()
 
 # Cap used when the L3 size cannot be read: the MI355X value, the part
@@ -602,6 +610,12 @@ def rocm_unquantized_gemm_impl(
         x_view = x.reshape(-1, x.size(-1)).contiguous()
         out = ops.LLMM1(weight, x_view, 4)
         return out.reshape(*x.shape[:-1], weight.shape[0])
+
+    if bias is None and rocm_aiter_ops.is_decode_gemm_enabled():
+        from aiter.ops.asm import gemm_a16w16_decode as decode
+
+        if decode.gemm_a16w16_decode_supports(x, weight):
+            return decode.gemm_a16w16_decode(x, weight)
 
     # AITER's gfx950 FlyDSL A16W16 kernel addresses C with int32 offsets and
     # reads A/B through 4 GiB buffer descriptors (ROCm/aiter#6853).

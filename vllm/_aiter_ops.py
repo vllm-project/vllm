@@ -3001,6 +3001,25 @@ class rocm_aiter_ops:
 
     @staticmethod
     @functools.cache
+    def _decode_gemm_importable() -> bool:
+        try:
+            from aiter.ops.asm.gemm_a16w16_decode import (  # noqa: F401
+                gemm_a16w16_decode,
+            )
+
+            return True
+        except ImportError:
+            return False
+
+    @classmethod
+    def is_decode_gemm_enabled(cls) -> bool:
+        """AITER's gfx942 BF16 GEMM for decode batches (same bits as F.linear)."""
+        from vllm.platforms.rocm import on_gfx942
+
+        return cls.is_linear_enabled() and on_gfx942() and cls._decode_gemm_importable()
+
+    @staticmethod
+    @functools.cache
     def _kda_gluon_prefill_importable() -> bool:
         try:
             from aiter.ops.triton.attention.chunk_kda import chunk_kda  # noqa: F401

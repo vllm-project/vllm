@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
 from unittest.mock import MagicMock
 
 import pytest
@@ -435,3 +436,37 @@ def test_rocm_unquantized_gemm_gfx950_wvsplitkrc_fits_reported_cus(
     grids = [call.args[2] for call in wvsplitkrc_mock.call_args_list]
     assert grids == ([cu_count] if takes_wvsplitkrc else [])
     assert torch.equal(out, ref)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("supported", [True, False])
+@pytest.mark.parametrize("with_bias", [True, False])
+def test_rocm_unquantized_gemm_gfx942_decode_path(
+    monkeypatch, enabled, supported, with_bias
+):
+    x = torch.randn(8, 64, dtype=torch.bfloat16)
+    weight = torch.randn(32, 64, dtype=torch.bfloat16)
+    bias = torch.ones(32, dtype=torch.bfloat16) if with_bias else None
+    linear = torch.nn.functional.linear
+
+    decode = MagicMock()
+    decode.gemm_a16w16_decode_supports.return_value = supported
+    decode.gemm_a16w16_decode.side_effect = linear
+    asm = MagicMock(gemm_a16w16_decode=decode)
+    monkeypatch.setitem(sys.modules, "aiter.ops.asm", asm)
+    monkeypatch.setitem(sys.modules, "aiter.ops.asm.gemm_a16w16_decode", decode)
+    monkeypatch.setattr(utils, "use_aiter_triton_gemm", lambda *args: False)
+    monkeypatch.setattr(utils.rocm_aiter_ops, "is_tgemm_enabled", lambda: False)
+    monkeypatch.setattr(utils.rocm_aiter_ops, "is_decode_gemm_enabled", lambda: enabled)
+    for name in ("on_gfx1x", "on_rdna4", "on_gfx11", "on_gfx950", "on_gfx1250"):
+        monkeypatch.setattr(f"vllm.platforms.rocm.{name}", lambda: False)
+    monkeypatch.setattr(utils, "num_compute_units", lambda: 304)
+
+    utils.load_rocm_decode_gemm(weight)
+    out = utils.rocm_unquantized_gemm_impl(x, weight, bias)
+
+    assert decode.gemm_a16w16_decode_load.call_count == enabled
+    assert decode.gemm_a16w16_decode.call_count == (
+        enabled and supported and not with_bias
+    )
+    assert torch.equal(out, linear(x, weight, bias))
