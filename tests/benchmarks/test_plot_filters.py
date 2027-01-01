@@ -126,6 +126,31 @@ class TestPlotFilters:
         assert not_equal["request_rate"].tolist() == [10]
 
     @pytest.mark.parametrize(
+        "filter_str,expected_rates",
+        [
+            ("enabled!=false", [10]),
+            ("request_rate>=20,enabled!=true", [20]),
+            ("request_rate>=30,enabled!=false", []),
+            ("enabled!=false,request_rate>=30", []),
+        ],
+    )
+    def test_boolean_inequality_excludes_missing_sweep_parameters(
+        self, filter_str, expected_rates
+    ):
+        df = pd.DataFrame.from_records(
+            [
+                {"request_rate": 10, "enabled": True},
+                {"request_rate": 20, "enabled": False},
+                {"request_rate": 30, "enabled": None},
+                {"request_rate": 40},
+            ]
+        )
+
+        result = PlotFilters.parse_str(filter_str).apply(df)
+
+        assert result["request_rate"].tolist() == expected_rates
+
+    @pytest.mark.parametrize(
         "target,expected_count",
         [
             ("10.0", 2),  # 1.0, 5.0
