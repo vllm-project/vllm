@@ -506,28 +506,51 @@ def test_async_step_skips_sampling_for_mm_encoder_only(encoder_only):
 
 
 @pytest.mark.parametrize("step_fn", [EngineCore.step, EngineCore.step_with_batch_queue])
-def test_prefill_interval_counts_only_executed_steps(step_fn):
-    """Prefills run every Nth executed step; empty schedules don't advance it."""
+@pytest.mark.parametrize(
+    "steps,expected",
+    [
+        # Empty schedules don't advance the interval.
+        (
+            [(16, True), (0, False), (0, False), (1, False), (1, False), (16, True)],
+            [False, True, True, True, True, False],
+        ),
+        # Back-to-back prefills run every third step.
+        (
+            [(16, True), (1, False), (1, False), (16, True), (1, False), (1, False)],
+            [False, True, True, False, True, True],
+        ),
+        # Decode-only steps past the interval leave prefill open, whatever the step
+        # number; the next prefill restarts the interval.
+        (
+            [(16, True), *[(1, False)] * 4, (16, True), (1, False), (1, False)],
+            [False, True, True, False, False, False, True, True],
+        ),
+    ],
+)
+def test_prefill_interval_timed_from_last_prefill(step_fn, steps, expected):
+    """Prefills are held until N executed steps after the last one with prefill."""
     core = _mock_batch_queue_core()
     core.is_mm_encoder_only = False
     core.is_pooling_model = False
     core.prefill_schedule_interval = 3
     core.num_executed_steps = 0
+    core.last_prefill_step = -3
     core.scheduler.has_requests.return_value = True
     core.scheduler.should_schedule.return_value = True
     core._should_throttle_prefills = lambda: EngineCore._should_throttle_prefills(core)
+    core._count_executed_step = lambda: EngineCore._count_executed_step(core)
 
-    scheduled_tokens = [16, 0, 0, 16, 16, 16]
     core.scheduler.schedule.side_effect = [
         MagicMock(total_num_scheduled_tokens=n, pending_structured_output_tokens=False)
-        for n in scheduled_tokens
+        for n, _ in steps
     ]
-    for _ in scheduled_tokens:
+    for _, had_prefill in steps:
         core.batch_queue.clear()
+        core.scheduler.last_schedule_had_prefill = had_prefill
         step_fn(core)
 
     throttled = [call.args[0] for call in core.scheduler.schedule.call_args_list]
-    assert throttled == [False, True, True, True, True, False]
+    assert throttled == expected
 
 
 @multi_gpu_test(num_gpus=2)

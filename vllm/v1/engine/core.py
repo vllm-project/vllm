@@ -290,6 +290,9 @@ class EngineCore:
         self.prefill_schedule_interval = scheduler_config.prefill_schedule_interval
         # Steps that scheduled tokens; empty schedule() calls don't count.
         self.num_executed_steps = 0
+        # Executed step that last carried prefill; a full interval back, so the
+        # first step is never held.
+        self.last_prefill_step = -self.prefill_schedule_interval
 
         self.aborts_queue = queue.Queue[list[str]]()
 
@@ -700,10 +703,18 @@ class EngineCore:
             eco.weight_version = self._weight_version.current
 
     def _should_throttle_prefills(self) -> bool:
-        """Whether to defer prefills this step, to run them every Nth step.
-        Overridden by the DP engine core to align across ranks."""
+        """Whether to defer prefills this step, to run them at most every Nth step.
+        Timed from the last step that carried prefill, so a request arriving after
+        N decode-only steps is not held. Overridden by the DP engine core to align
+        across ranks."""
         interval = self.prefill_schedule_interval
-        return interval > 1 and self.num_executed_steps % interval != 0
+        next_step = self.num_executed_steps + 1
+        return interval > 1 and next_step - self.last_prefill_step < interval
+
+    def _count_executed_step(self) -> None:
+        self.num_executed_steps += 1
+        if self.scheduler.last_schedule_had_prefill:
+            self.last_prefill_step = self.num_executed_steps
 
     def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
         """Schedule, execute, and make output.
@@ -717,7 +728,7 @@ class EngineCore:
             return {}, False
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
         if scheduler_output.total_num_scheduled_tokens > 0:
-            self.num_executed_steps += 1
+            self._count_executed_step()
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
         with self.log_error_detail(scheduler_output):
@@ -802,7 +813,7 @@ class EngineCore:
             if not self.is_mm_encoder_only:
                 model_executed = scheduler_output.total_num_scheduled_tokens > 0
             if model_executed:
-                self.num_executed_steps += 1
+                self._count_executed_step()
 
             if self.is_pooling_model or not model_executed:
                 # No sampling required (no requests scheduled).

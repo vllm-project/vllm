@@ -50,6 +50,10 @@ class SchedulerInterface(ABC):
     ) -> None:
         raise NotImplementedError
 
+    # Whether the last schedule() call scheduled prompt tokens to compute. The engine
+    # core times `prefill_schedule_interval` from it.
+    last_schedule_had_prefill: bool = False
+
     @abstractmethod
     def schedule(self, throttle_prefills: bool = False) -> "SchedulerOutput":
         """Schedule the requests to process in this scheduling step.
@@ -71,8 +75,9 @@ class SchedulerInterface(ABC):
         preparing inputs to the model.
 
         Args:
-            throttle_prefills: When True (set by the engine core on steps between
-                `prefill_schedule_interval` multiples), new prefill compute is
+            throttle_prefills: When True (set by the engine core within
+                `prefill_schedule_interval` steps of the last prefill, or between
+                its multiples under data parallelism), new prefill compute is
                 deferred to a later step; automatically overridden when the
                 engine is saturated.
 

@@ -1583,6 +1583,43 @@ def test_schedule_prefills_gating(has_running: bool):
     assert any(r.req_id == "new0" for r in output.scheduled_new_reqs)
 
 
+def test_last_schedule_had_prefill():
+    """Set by admissions and running chunks with prompt left, not by decode or a
+    full prefix hit."""
+
+    def step(scheduler, sampled):
+        output = scheduler.schedule()
+        req_ids = list(output.num_scheduled_tokens)
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=req_ids,
+                sampled_token_ids=[[0] if r in sampled else [] for r in req_ids],
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            ),
+        )
+        return output
+
+    scheduler = create_scheduler(max_num_batched_tokens=32, enable_prefix_caching=True)
+    first, second = create_requests(
+        num_requests=2, num_tokens=49, same_prompt=True, max_tokens=8
+    )
+    scheduler.add_request(first)
+    step(scheduler, [])  # first chunk, admitted from waiting
+    assert scheduler.last_schedule_had_prefill
+    step(scheduler, [first.request_id])  # last chunk, running
+    assert scheduler.last_schedule_had_prefill
+    step(scheduler, [first.request_id])  # decode
+    assert not scheduler.last_schedule_had_prefill
+    scheduler.add_request(second)
+    output = step(scheduler, [first.request_id, second.request_id])
+    # 48 of 49 prompt tokens are cached: one token left.
+    assert output.num_scheduled_tokens[second.request_id] == 1
+    assert not scheduler.last_schedule_had_prefill
+
+
 def _setup_cache_aware(num_tokens: int = 48, **kwargs):
     """A scheduler where `warm`'s prompt is already cached and `cold`'s is not.
 
