@@ -225,15 +225,16 @@ def test_w8a8_block_fp8_matmul_rows_past_int32_offsets(M, N, K):
 )
 @pytest.mark.parametrize(
     # 65/66/67 cover all M%4 residue classes above the SM100 swapAB
-    # threshold (m <= 64); 1026 crosses multiple 128-row SF atoms.
-    "M",
-    [32, 65, 66, 67, 1026],
+    # threshold (m <= 64); 1026 crosses multiple 128-row SF atoms. (40, 7232)
+    # runs the SM100 non-swapAB path at 16 < M <= 64 (on 148 SMs) with N not
+    # a multiple of 128.
+    "M,N",
+    [(32, 576), (65, 576), (66, 576), (67, 576), (1026, 576), (40, 7232)],
 )
 @torch.inference_mode()
-def test_w8a8_block_fp8_cutlass_matmul(M):
+def test_w8a8_block_fp8_cutlass_matmul(M, N):
     # Test simple case where weight.shape % 128 != 0,
     # like in DSV3 kv_a_proj_with_mqa
-    N = 576
     K = 7168
     block_size = [128, 128]
     out_dtype = torch.bfloat16

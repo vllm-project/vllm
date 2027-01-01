@@ -237,7 +237,18 @@ void cutlass_gemm_blockwise_sm100_fp8_dispatch(torch::stable::Tensor& out,
   // TODO: better heuristics
   // swapAB only wins for small M; misaligned M >= 65 is faster on the
   // non-swapAB path with padded activation scales (measured on GB300).
-  bool swap_ab = (m <= 64);
+  // The swapAB kernel tiles M by 16, so it reads every weight tile
+  // ceil(m / 16) times; the non-swapAB kernel reads it once, with 64-row tiles
+  // (one CTA per 128 columns of N) while n_tiles <= sms, otherwise with
+  // 256-row tiles in 2-CTA clusters. Above m = 16, use non-swapAB once its
+  // CTAs cover the SMs as well as swapAB's would (n_tiles * passes >= sms).
+  // Below m = 49 also require n_tiles <= sms: past that, the 256-row tiles do
+  // not beat swapAB's 2-3x reads by more than 10 %. Thresholds measured on
+  // 148-SM cards (B200, B300).
+  int n_tiles = div_ceil(n, 128);
+  int passes = div_ceil(m, 16);
+  bool swap_ab = m <= 16 || (m <= 64 && (n_tiles * passes < sms ||
+                                         (passes < 4 && n_tiles > sms)));
   bool use_tma_epilogue = (m * n) % 4 == 0;
   if (!swap_ab) {
     constexpr int TILE_N = 128;
