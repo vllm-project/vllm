@@ -325,27 +325,37 @@ class LLMEngine:
 
         n = params.n if isinstance(params, SamplingParams) else 1
 
-        if n == 1:
-            # Make a new RequestState and queue.
-            self.output_processor.add_request(request, prompt_text, None, 0)
-            # Add the request to EngineCore.
-            self.engine_core.add_request(request)
-            return req_id
+        added_request_ids: list[str] = []
+        try:
+            if n == 1:
+                # Make a new RequestState and queue.
+                self.output_processor.add_request(request, prompt_text, None, 0)
+                added_request_ids.append(req_id)
+                # Add the request to EngineCore.
+                self.engine_core.add_request(request)
+                return req_id
 
-        # Fan out child requests (for n>1).
-        parent_req = ParentRequest(request)
-        for idx in range(n):
-            request_id, child_params = parent_req.get_child_info(idx)
-            child_request = request if idx == n - 1 else copy(request)
-            child_request.request_id = request_id
-            child_request.sampling_params = child_params
+            # Fan out child requests (for n>1).
+            parent_req = ParentRequest(request)
+            for idx in range(n):
+                request_id, child_params = parent_req.get_child_info(idx)
+                child_request = request if idx == n - 1 else copy(request)
+                child_request.request_id = request_id
+                child_request.sampling_params = child_params
 
-            # Make a new RequestState and queue.
-            self.output_processor.add_request(
-                child_request, prompt_text, parent_req, idx
-            )
-            # Add the request to EngineCore.
-            self.engine_core.add_request(child_request)
+                # Make a new RequestState and queue.
+                self.output_processor.add_request(
+                    child_request, prompt_text, parent_req, idx
+                )
+                added_request_ids.append(request_id)
+                # Add the request to EngineCore.
+                self.engine_core.add_request(child_request)
+        except BaseException:
+            # The in-process engine core raises when it rejects a request. Abort
+            # by child ID: another request's child may have the parent's ID.
+            self.abort_request(added_request_ids, internal=True)
+            self.output_processor.parent_requests.pop(req_id, None)
+            raise
 
         return req_id
 

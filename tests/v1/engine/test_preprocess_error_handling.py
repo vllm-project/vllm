@@ -7,7 +7,7 @@ import pytest
 import torch
 from transformers import Qwen2VLConfig
 
-from vllm import LLM, RequestOutput, SamplingParams
+from vllm import LLM, RequestOutput, SamplingParams, envs
 from vllm.config import (
     KVTransferConfig,
     ModelConfig,
@@ -19,8 +19,11 @@ from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.platforms import current_platform
+from vllm.sampling_params import RequestOutputKind
+from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.engine.core import EngineCore
+from vllm.v1.engine.core_client import InprocClient
 from vllm.v1.request import Request
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
@@ -76,16 +79,8 @@ def test_preprocess_error_handling(monkeypatch: pytest.MonkeyPatch):
     assert outputs[0].outputs[0].finish_reason in ("stop", "length")
 
 
-def test_malformed_placeholder_range_fails_only_its_request(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """An engine client can send a placeholder range that vLLM's frontends would
-    never build. The engine must end that request with an error and keep
-    serving, instead of failing in the scheduler."""
-    # The engine core process runs the validation under test.
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
-    llm = LLM(model=MODEL_NAME)
-
+def _malformed_request(n: int) -> EngineCoreRequest:
+    """A request whose placeholder range vLLM's frontends would never build."""
     empty_mask = torch.zeros(0, dtype=torch.bool)
     feature = MultiModalFeatureSpec(
         data=None,
@@ -93,17 +88,29 @@ def test_malformed_placeholder_range_fails_only_its_request(
         identifier="item",
         mm_position=PlaceholderRange(offset=0, length=2, is_embed=empty_mask),
     )
-    request = EngineCoreRequest(
+    return EngineCoreRequest(
         request_id="malformed",
         prompt_token_ids=[1, 2, 3],
         mm_features=[feature],
-        sampling_params=SamplingParams(max_tokens=4),
+        sampling_params=SamplingParams(max_tokens=4, n=n),
         pooling_params=None,
         arrival_time=0.0,
         lora_request=None,
         cache_salt=None,
         data_parallel_rank=None,
     )
+
+
+def test_malformed_placeholder_range_fails_only_its_request(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The engine must end a malformed request with an error and keep serving,
+    instead of failing in the scheduler."""
+    # The engine core process runs the validation under test.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
+    llm = LLM(model=MODEL_NAME)
+
+    request = _malformed_request(n=1)
     engine = llm.llm_engine
     engine.add_request(request.request_id, request, request.params)
     finish_reasons: list[str | None] = []
@@ -117,6 +124,72 @@ def test_malformed_placeholder_range_fails_only_its_request(
     greedy = SamplingParams(temperature=0.0, max_tokens=10)
     outputs = llm.generate("Hello, my name is", greedy)
     assert outputs[0].outputs[0].finish_reason in ("stop", "length")
+
+
+class TwoRequestScheduler(AsyncScheduler):
+    """Rejects a request while two others are unfinished."""
+
+    def add_request(self, request: Request) -> None:
+        if self.get_num_unfinished_requests() == 2:
+            raise VLLMValidationError("The scheduler is full")
+        super().add_request(request)
+
+
+def test_in_process_rejection_leaves_no_unfinished_request(
+    vllm_runner, monkeypatch: pytest.MonkeyPatch
+):
+    """The in-process engine core raises a rejection to the caller. The rejected
+    request must not stay registered, or later generations never finish."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with vllm_runner(
+        MODEL_NAME, enforce_eager=True, scheduler_cls=TwoRequestScheduler
+    ) as runner:
+        engine = runner.llm.llm_engine
+        client = engine.engine_core
+        assert isinstance(client, InprocClient)
+        greedy = SamplingParams(temperature=0.0, max_tokens=10)
+
+        def check_engine_is_idle_and_serves():
+            assert engine.get_num_unfinished_requests() == 0
+            assert not engine.output_processor.parent_requests
+            assert not client.engine_core.scheduler.has_unfinished_requests()
+            (output,) = runner.llm.generate("Hello, my name is", greedy)
+            assert output.outputs[0].finish_reason in ("stop", "length")
+            assert not engine.has_unfinished_requests()
+
+        for n in (1, 2):
+            request = _malformed_request(n)
+            with pytest.raises(VLLMValidationError, match="placeholder range"):
+                engine.add_request(request.request_id, request, request.params)
+            check_engine_is_idle_and_serves()
+
+        # The scheduler accepts two children and rejects the third.
+        with pytest.raises(VLLMValidationError, match="scheduler is full"):
+            engine.add_request("partial", "Hello", SamplingParams(n=3, seed=0))
+        check_engine_is_idle_and_serves()
+
+        # The rejected parent has the ID of a running request's first child.
+        envs.disable_envs_cache()
+        monkeypatch.setenv("VLLM_DISABLE_REQUEST_ID_RANDOMIZATION", "1")
+        params = SamplingParams(
+            n=2,
+            seed=0,
+            max_tokens=4,
+            ignore_eos=True,
+            output_kind=RequestOutputKind.FINAL_ONLY,
+        )
+        engine.add_request("x", "Hello, my name is", params)
+        request = _malformed_request(n=2)
+        request.request_id = "0_x"
+        with pytest.raises(VLLMValidationError, match="placeholder range"):
+            engine.add_request(request.request_id, request, request.params)
+        assert client.engine_core.scheduler.get_num_unfinished_requests() == 2
+        outputs = []
+        while engine.has_unfinished_requests():
+            outputs += engine.step()
+        (output,) = outputs
+        assert output.request_id == "x"
+        assert [o.finish_reason for o in output.outputs] == ["length", "length"]
 
 
 @pytest.fixture
