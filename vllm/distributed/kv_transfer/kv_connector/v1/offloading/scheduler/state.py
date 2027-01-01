@@ -401,6 +401,14 @@ class KeyBatch(NamedTuple):
     positions: Sequence[int]
 
 
+class TailRetryWindow(NamedTuple):
+    """Largest prefix and search limit already granted a retry before admission."""
+
+    local_tokens: int
+    max_boundary: int
+    last_block_hash: BlockHash
+
+
 class LoadPlanInputs(NamedTuple):
     """What a committed load plan was computed from; a change re-plans."""
 
@@ -514,8 +522,7 @@ class RequestOffloadState:
     # time.monotonic() of this request's first deferred offload lookup;
     # None once consumed (observed) or while no lookup is pending.
     deferred_lookup_start_time: float | None = None
-    # Local prefix, aligned search limit and request hash that used the retry turn.
-    deferred_tail: tuple[int, int, BlockHash] | None = None
+    deferred_tail: TailRetryWindow | None = None
     # Fine-grained token boundary selected beyond the last complete offload
     # chunk. It is consumed when the corresponding load is scheduled.
     partial_tail_boundary: int | None = None
@@ -583,6 +590,20 @@ class RequestOffloadState:
                 self.req.request_id,
                 self.max_offload_tokens,
             )
+
+    def defer_tail_once(self, max_boundary: int) -> bool:
+        """Allow one scheduling turn for a new or extended tail search."""
+        local = self.num_locally_computed_tokens
+        last_hash = self.req.block_hashes[-1]
+        prev = self.deferred_tail
+        if prev is not None and prev.last_block_hash == last_hash:
+            if local <= prev.local_tokens and max_boundary <= prev.max_boundary:
+                return False
+            # Keep both maxima when one grows and the other shrinks.
+            local = max(local, prev.local_tokens)
+            max_boundary = max(max_boundary, prev.max_boundary)
+        self.deferred_tail = TailRetryWindow(local, max_boundary, last_hash)
+        return True
 
     def freeze_context(self) -> None:
         self.finished_context = self.make_req_context()

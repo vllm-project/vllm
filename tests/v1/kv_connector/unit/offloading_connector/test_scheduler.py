@@ -3292,6 +3292,55 @@ def test_partial_tail_retry_after_replan(local, cap, commit_fallback):
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("local,cap", [(0, 12), (8, 12)])
+def test_partial_tail_retry_does_not_rearm_on_oscillation(local, cap):
+    """Revisiting a smaller budget or local prefix must not starve a hit."""
+    scheduler = _make_partial_tail_scheduler()
+    request = create_request(num_tokens=22, block_size=4)
+    scheduler.on_new_request(request)
+
+    def lookup(key, ctx):
+        end = _end_token(scheduler, request, key)
+        if end == 16 and get_offload_group_idx(key) == 1:
+            return LookupResult.MISS
+        if end == 20 or (not local and end == 12):
+            return LookupResult.RETRY
+        return LookupResult.HIT
+
+    _as_mock(scheduler.manager.lookup).side_effect = _as_batched(lookup)
+    poll = scheduler.get_num_new_matched_tokens
+    assert poll(request, local, cap) == (None, False)
+    # Increasing the search limit gets one turn. A shorter local prefix does not.
+    if not local:
+        assert poll(request, 0, 20) == (None, False)
+    assert poll(request, 0, 20) == (8 if not local else 12, True)
+    assert poll(request, local, cap) == (8 if not local else 4, True)
+
+
+@pytest.mark.cpu_test
+def test_partial_tail_retry_survives_refused_fallback():
+    """A refused commit must not cost another turn once capacity returns."""
+    scheduler = _make_partial_tail_scheduler()
+    request = create_request(num_tokens=22, block_size=4)
+    scheduler.on_new_request(request)
+
+    def lookup(key, ctx):
+        if ctx.load_tier_filter is not TierFilter.ALL:
+            return LookupResult.MISS
+        end = _end_token(scheduler, request, key)
+        if end == 16 and get_offload_group_idx(key) == 1:
+            return LookupResult.MISS
+        return LookupResult.RETRY if end == 20 else LookupResult.HIT
+
+    _as_mock(scheduler.manager.lookup).side_effect = _as_batched(lookup)
+    poll = scheduler.get_num_new_matched_tokens
+    assert poll(request, 0) == (None, False)
+    with patch.object(scheduler.manager, "commit_hits", return_value=None):
+        assert poll(request, 0) == (0, False)
+    assert poll(request, 0) == (12, True)
+
+
+@pytest.mark.cpu_test
 def test_deferred_load_keeps_its_plan_live():
     """An accepted async load whose callback the core defers keeps its plan
     live, so the end-of-step hook does not release the pins it will rely on."""

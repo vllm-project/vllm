@@ -1361,13 +1361,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         # Give a step-end lookup one scheduling turn to beat a usable hit.
         # A background refresh must not commit the fallback ahead of that turn.
-        if retry:
-            if not probe.scheduling:
-                return None
-            window = (local_tokens, max_boundary, req_status.req.block_hashes[-1])
-            if req_status.deferred_tail != window:
-                req_status.deferred_tail = window
-                return None
+        if retry and (not probe.scheduling or req_status.defer_tail_once(max_boundary)):
+            return None
         if selected is not None:
             req_status.partial_tail_boundary = selected
             return selected - local_tokens
@@ -1520,8 +1515,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     req_status.deferred_lookup_start_time = lookup_start
             else:
                 self._maybe_observe_lookup_async_delay(req_status)
-        if num_hit_tokens is not None:
-            req_status.deferred_tail = None
         if num_hit_tokens == 0:
             self._release_plan(req_status)
         req_status.update_num_hit_chunks(num_computed_tokens + (num_hit_tokens or 0))
@@ -1551,7 +1544,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
             req_status.load_sources = {}
         req_status.committed_plan = None
         req_status.partial_tail_boundary = None
-        req_status.deferred_tail = None
 
     def _plan_load(
         self,
