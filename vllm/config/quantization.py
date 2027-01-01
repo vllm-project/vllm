@@ -358,6 +358,13 @@ ONLINE_QUANT_SHORTHAND_NAMES: tuple[str, ...] = (
 _DEFERRED_ONLINE_SHORTHANDS = frozenset(("mxfp4", "mxfp8"))
 
 
+ONLINE_QUANTIZATION_CONFIG_REQUIRED = (
+    "--quantization online requires --quantization-config "
+    "(or use an online quantization shorthand such as "
+    "fp8_per_tensor, fp8_per_channel, or mxfp4)."
+)
+
+
 def resolve_quantization_config(
     quantization: str | None,
     quantization_config: dict[str, Any] | QuantizationConfigArgs | None,
@@ -388,6 +395,8 @@ def resolve_quantization_config(
     base = _ONLINE_SHORTHANDS.get(quantization) if quantization else None
 
     if quantization_config is None:
+        if quantization == "online":
+            raise ValueError(ONLINE_QUANTIZATION_CONFIG_REQUIRED)
         if quantization in _DEFERRED_ONLINE_SHORTHANDS:
             return None
         return base
