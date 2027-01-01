@@ -247,21 +247,38 @@ class CopyPlanner:
 
         num_blocks = len(page_ids)
         num_bytes = 0
+        cached_writer_key: tuple[int, int] | None = None
+        cached_filtered: tuple[np.ndarray, np.ndarray, int] | None = None
         for run in self._canonical_plan_runs[g_idx]:
-            # 1. On store, keep only the blocks this rank is elected to write
-            writer_mask = None
-            num_active_blocks = num_blocks
-            if run.writer_mapping is not None:
-                writer_mask = run.writer_mapping.is_writer(page_ids)
-                num_active_blocks = int(np.count_nonzero(writer_mask))
-                if num_active_blocks == 0:
+            # 1. On store, keep only the blocks this rank is elected to write,
+            #    reusing filtered pointers across runs sharing a writer rotation
+            if run.writer_mapping is None:
+                run_src, run_dst, num_active_blocks = src_ptrs, dst_ptrs, num_blocks
+            else:
+                writer_key = (
+                    run.writer_mapping.num_writers,
+                    run.writer_mapping.writer_index,
+                )
+                if writer_key != cached_writer_key:
+                    writer_mask = run.writer_mapping.is_writer(page_ids)
+                    num_active_blocks = int(np.count_nonzero(writer_mask))
+                    if num_active_blocks == 0:
+                        cached_filtered = None
+                    elif num_active_blocks == num_blocks:
+                        cached_filtered = (src_ptrs, dst_ptrs, num_blocks)
+                    else:
+                        cached_filtered = (
+                            src_ptrs[:, writer_mask],
+                            dst_ptrs[:, writer_mask],
+                            num_active_blocks,
+                        )
+                    cached_writer_key = writer_key
+                if cached_filtered is None:
                     continue
+                run_src, run_dst, num_active_blocks = cached_filtered
 
-            src_slice = src_ptrs[run.start : run.stop]
-            dst_slice = dst_ptrs[run.start : run.stop]
-            if writer_mask is not None and num_active_blocks < num_blocks:
-                src_slice = src_slice[:, writer_mask]
-                dst_slice = dst_slice[:, writer_mask]
+            src_slice = run_src[run.start : run.stop]
+            dst_slice = run_dst[run.start : run.stop]
 
             # 2. Expand (block base + fragment offset) across all layers in the
             #    run in (layer, block, fragment) order, writing straight into

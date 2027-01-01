@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for the CPU offload copy planner."""
 
+from unittest.mock import patch
+
 import numpy as np
 import pytest
 import torch
@@ -486,11 +488,13 @@ def test_canonical_plan_runs_and_writer_masks(device_to_cpu: bool) -> None:
     stride = 0x40
     rows = [
         TensorRows(base=0x1000 + i * 0x400, stride=stride, size=stride)
-        for i in range(6)
+        for i in range(7)
     ]
 
-    def mk(i: int, runs: tuple[CopyRun, ...], wi: int = 0) -> CanonicalKVCacheRef:
-        return _ref(CanonicalPageMapping(stride, stride, runs, 2, wi, True), i)
+    def mk(
+        i: int, runs: tuple[CopyRun, ...], wi: int = 0, nw: int = 2
+    ) -> CanonicalKVCacheRef:
+        return _ref(CanonicalPageMapping(stride, stride, runs, nw, wi, True), i)
 
     def check(
         refs: list[CanonicalKVCacheRef],
@@ -498,6 +502,7 @@ def test_canonical_plan_runs_and_writer_masks(device_to_cpu: bool) -> None:
         expected_runs: list[tuple[int, int]],
         *,
         empty_prefix: bool = False,
+        expected_mask_calls: int | None = None,
     ) -> None:
         groups = [[], refs] if empty_prefix else [refs]
         planner = CopyPlanner(rows, 1, groups, device_to_cpu, canonical_layout=True)
@@ -519,11 +524,19 @@ def test_canonical_plan_runs_and_writer_masks(device_to_cpu: bool) -> None:
             group_data_ref_counts=(0, len(refs)) if empty_prefix else (len(refs),),
             block_indices=(0, 0) if empty_prefix else (0,),
         )
-        src, dst, sizes = _plan(
-            planner,
-            dev_ptrs,
-            CPULoadStoreSpec([9, *block_ids] if empty_prefix else block_ids),
-        )
+        with patch.object(
+            CanonicalPageMapping,
+            "is_writer",
+            autospec=True,
+            wraps=CanonicalPageMapping.is_writer,
+        ) as is_writer_spy:
+            src, dst, sizes = _plan(
+                planner,
+                dev_ptrs,
+                CPULoadStoreSpec([9, *block_ids] if empty_prefix else block_ids),
+            )
+        if expected_mask_calls is not None:
+            assert is_writer_spy.call_count == expected_mask_calls
         expected = [
             (
                 (dev_b + j * stride + r.local_offset)
@@ -551,12 +564,17 @@ def test_canonical_plan_runs_and_writer_masks(device_to_cpu: bool) -> None:
         mk(1, plan_a, 0),
         mk(2, (), 0),
         mk(3, plan_a, 0),
-        mk(4, plan_a, 1),
-        mk(5, plan_b, 0),
+        mk(4, plan_b, 0, nw=1),
+        mk(5, plan_a, 0),
+        mk(6, plan_a, 1),
     ]
-    check(
-        mixed_refs,
-        [0, 1, 2],
-        [(0, 2), (3, 4), (4, 5), (5, 6)] if device_to_cpu else [(0, 2), (3, 5), (5, 6)],
-        empty_prefix=True,
-    )
+    for block_ids in ([0, 1, 2], [1, 3], [0, 2]):
+        check(
+            mixed_refs,
+            block_ids,
+            [(0, 2), (3, 4), (4, 5), (5, 6), (6, 7)]
+            if device_to_cpu
+            else [(0, 2), (3, 4), (4, 5), (5, 7)],
+            empty_prefix=True,
+            expected_mask_calls=2 if device_to_cpu else 0,
+        )
