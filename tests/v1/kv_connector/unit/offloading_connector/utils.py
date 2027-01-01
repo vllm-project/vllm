@@ -339,6 +339,7 @@ class RequestRunner:
         kv_cache_groups: list[KVCacheGroup] | None = None,
         extra_config_overrides: dict[str, Any] | None = None,
         worker_count: int = 1,
+        distributed_executor_backend: str | None = None,
         retention_interval: int | None = None,
         speculative_config: Any | None = None,
         enable_prefix_caching: bool = True,
@@ -361,6 +362,10 @@ class RequestRunner:
         )
         vllm_config.scheduler_config.async_scheduling = async_scheduling
         vllm_config.parallel_config.world_size = worker_count
+        if distributed_executor_backend is not None:
+            vllm_config.parallel_config.distributed_executor_backend = (
+                distributed_executor_backend
+            )
         vllm_config.cache_config.prefix_cache_retention_interval = retention_interval
         vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
         if speculative_config is not None:
@@ -862,6 +867,7 @@ def request_runner():
         kv_cache_groups=None,
         extra_config_overrides=None,
         worker_count=1,
+        distributed_executor_backend=None,
         retention_interval=None,
         speculative_config=None,
         enable_prefix_caching=True,
@@ -874,6 +880,7 @@ def request_runner():
             kv_cache_groups=kv_cache_groups,
             extra_config_overrides=extra_config_overrides,
             worker_count=worker_count,
+            distributed_executor_backend=distributed_executor_backend,
             retention_interval=retention_interval,
             speculative_config=speculative_config,
             enable_prefix_caching=enable_prefix_caching,
