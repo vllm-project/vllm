@@ -232,7 +232,19 @@ pub(super) fn prepare_completion_request(
                 ..text_request
             };
             if batched {
-                text_request.request_id = format!("{request_id}-{index}");
+                let suffix = format!("-{index}");
+                text_request.request_id.push_str(&suffix);
+                // Prefill and decode pair on the router's transfer ID.
+                if let Some(serde_json::Value::String(id)) = text_request
+                    .sampling_params
+                    .vllm_xargs
+                    .as_mut()
+                    .and_then(|args| args.get_mut("kv_transfer_params"))
+                    .and_then(|params| params.get_mut("transfer_id"))
+                    && !id.is_empty()
+                {
+                    id.push_str(&suffix);
+                }
             }
             let echo = completion_echo_text(
                 &mut text_request,
