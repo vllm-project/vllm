@@ -1250,9 +1250,20 @@ def test_quant_key_str_supports_scalar_type_dtypes():
     )
 
 
+def _has_mxfp6a8_linear_kernel() -> bool:
+    # Humming is registered only on CUDA, and the native ROCm MXFP6 kernel
+    # rejects quantized activations, so on ROCm this checkpoint needs the
+    # emulation fallback, which uses amd-quark.
+    if current_platform.is_rocm():
+        return has_quark()
+    if current_platform.is_cuda():
+        return has_humming() or has_quark()
+    return False
+
+
 @pytest.mark.skipif(
-    not current_platform.is_cuda_alike() or not (has_humming() or has_quark()),
-    reason="MXFP6 requires CUDA or ROCm, and humming or amd-quark (emulation)",
+    not _has_mxfp6a8_linear_kernel(),
+    reason="MXFP6A8 requires amd-quark on ROCm, or humming or amd-quark on CUDA",
 )
 def test_compressed_tensors_mxfp6(vllm_runner):
     model_path = "nm-testing/Qwen3-0.6B-MXFP6A8"

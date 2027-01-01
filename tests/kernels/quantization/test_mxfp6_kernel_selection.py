@@ -85,7 +85,7 @@ def test_emulation_kernel_rejects_without_quark(weight_quant_key, monkeypatch):
     )
     can_implement, reason = EmulationMxfp6LinearKernel.can_implement(config)
     assert not can_implement
-    assert "amd-quark" in reason
+    assert reason is not None and "amd-quark" in reason
 
 
 @pytest.mark.parametrize("weight_quant_key", _WEIGHT_QUANT_KEYS)
