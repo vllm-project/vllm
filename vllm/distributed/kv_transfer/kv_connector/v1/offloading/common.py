@@ -65,6 +65,8 @@ class OffloadingConnectorMetadata(KVConnectorMetadata):
     jobs_to_flush: set[int] | None = None
     # False until every worker reported ready under async_init.
     offloading_enabled: bool = True
+    # Subset of jobs_to_flush whose sources a peer can overwrite off-stream.
+    jobs_to_wait: set[int] = field(default_factory=set)
 
 
 @dataclass

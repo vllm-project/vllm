@@ -15,6 +15,7 @@ from collections.abc import (
 from collections.abc import Set as AbstractSet
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
+from itertools import chain
 from typing import Any, NamedTuple
 
 from vllm.config import VllmConfig
@@ -214,8 +215,15 @@ class _FlushedResetJob:
     """A pre-reset transfer job awaiting worker completion reports."""
 
     fence: _ResetFence
-    pending_count: int
-    keys: tuple[OffloadKey, ...]
+    job: TransferJobStatus
+
+
+class _LoadAllocation(NamedTuple):
+    """An allocation that may include another connector's load."""
+
+    state: RequestOffloadState
+    groups: tuple[list[int], ...]
+    own_destinations: Sequence[int] = ()
 
 
 @dataclass(slots=True)
@@ -452,6 +460,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # A scheduled forward, including a same-step sync load, also adds
         # every post-prefix block in its block table, including MTP reservations.
         self._current_batch_write_candidate_block_ids: set[int] = set()
+        # Core finalizes the adopted prefix and request status after allocation.
+        self._possible_peer_loads: list[_LoadAllocation] = []
         # if GPU prefix caching is enabled,
         # Track loaded chunks to avoid redundant loads.
         self._chunks_being_loaded: set[OffloadKey] | None = (
@@ -2179,6 +2189,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         req_status = self._req_status[request.request_id]
         local = req_status.num_locally_computed_tokens
         window_group_ids = load_range.window_group_ids if load_range is not None else ()
+        shared_groups: tuple[list[int], ...] = ()
         if (load_range is not None or num_external_tokens == 0) and (
             self.access_mode.can_write or self._block_id_to_pending_jobs
         ):
@@ -2186,14 +2197,23 @@ class OffloadingConnectorScheduler(OffloadingParent):
             # Record whenever can_write is enabled (even while async_init has not
             # flipped _offloading_enabled yet) so sliding-window stores see them.
             group_ids = self._groups_sharing_offload_pool
-            for group_idx, group_blocks in zip(
-                group_ids, blocks.get_block_ids(group_ids=group_ids), strict=True
-            ):
+            shared_groups = blocks.get_block_ids(group_ids=group_ids)
+            for group_idx, group_blocks in zip(group_ids, shared_groups, strict=True):
                 num_prefix_blocks = self._num_prefix_blocks(group_idx, local)
                 self._current_batch_write_candidate_block_ids.update(
                     bid for bid in group_blocks[num_prefix_blocks:] if bid != 0
                 )
         if num_external_tokens == 0 and not window_group_ids:
+            # Core skips lookup when resuming with resident KV. A deferred
+            # async load is already parked when this hook first runs.
+            may_load = (
+                request.num_computed_tokens == 0
+                or request.status is RequestStatus.WAITING_FOR_REMOTE_KVS
+            )
+            if may_load and shared_groups and self._offloading_enabled:
+                self._possible_peer_loads.append(
+                    _LoadAllocation(req_status, shared_groups)
+                )
             self._release_plan(req_status)
             return
 
@@ -2346,6 +2366,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if load_range is None:
             self._current_batch_write_candidate_block_ids.update(
                 bid for bid in dst_block_ids if bid != 0
+            )
+        elif shared_groups:
+            self._possible_peer_loads.append(
+                _LoadAllocation(req_status, shared_groups, dst_block_ids)
             )
 
         load_job_id = self._generate_job_id()
@@ -2648,6 +2672,53 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     self._current_batch_jobs_to_flush.add(job_id)
         return job_id
 
+    def _peer_load_destinations(self, output: SchedulerOutput) -> set[int]:
+        """Return the blocks a peer may write outside our own load."""
+        destinations: set[int] = set()
+        for state, groups, own in self._possible_peer_loads:
+            req = state.req
+            local = state.num_locally_computed_tokens
+            if req.status is RequestStatus.RUNNING and (
+                not output.has_sync_kv_loads or req.num_computed_tokens <= local
+            ):
+                continue
+            for group_idx, blocks in zip(
+                self._groups_sharing_offload_pool, groups, strict=True
+            ):
+                prefix = self._num_prefix_blocks(group_idx, local)
+                # A sync peer can also write the block of a recomputed tail token.
+                destinations.update(blocks[prefix:])
+            # A sibling may own either side of our range.
+            destinations.difference_update(own)
+        self._possible_peer_loads.clear()
+        destinations.discard(0)
+        return destinations
+
+    def _stores_before_peer_loads(
+        self, output: SchedulerOutput, store_jobs: dict[int, TransferJob]
+    ) -> set[int]:
+        if not self._possible_peer_loads:
+            return set()
+        destinations = self._peer_load_destinations(output)
+        if not destinations:
+            return set()
+
+        # Use the original job sources even after a preemption, resume or reset.
+        flushed = ((jid, entry.job) for jid, entry in self._reset_fence.items())
+        waits: set[int] = set()
+        for job_id, job in chain(self._job_statuses.items(), flushed):
+            if not job.is_store:
+                continue
+            # A fresh store of this forward must run after its KV is produced.
+            if job_id in store_jobs and job_id not in self._current_batch_jobs_to_flush:
+                continue
+            sources = chain(
+                job.fenced_block_ids or (), job.deferred_fence_block_ids or ()
+            )
+            if not destinations.isdisjoint(sources):
+                waits.add(job_id)
+        return waits
+
     def _live_plan_req_ids(self, scheduler_output: SchedulerOutput) -> Collection[str]:
         """Requests whose committed plan must keep its pins this step.
 
@@ -2745,6 +2816,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 handler.build_store_jobs(scheduler_output, self._req_status, sink)
                 store_jobs |= sink.jobs
 
+        # A spill may have been created in this very step.
+        jobs_to_wait = self._stores_before_peer_loads(scheduler_output, store_jobs)
+        self._current_batch_jobs_to_flush.update(jobs_to_wait)
         previous_drains = self._draining_req_ids
         self._draining_req_ids = frozenset(
             req_id
@@ -2756,6 +2830,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             load_jobs=self._current_batch_load_jobs,
             store_jobs=store_jobs,
             jobs_to_flush=self._current_batch_jobs_to_flush,
+            jobs_to_wait=jobs_to_wait,
             offloading_enabled=self._offloading_enabled,
         )
 
@@ -2851,12 +2926,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
         flushed = self._reset_fence.get(job_id)
         if flushed is None:
             return
-        assert count <= flushed.pending_count
+        job = flushed.job
+        assert count <= job.pending_count
         fence = flushed.fence
         if fatal:
-            fence.fatal_keys.update(flushed.keys)
-        flushed.pending_count -= count
-        if flushed.pending_count > 0:
+            fence.fatal_keys.update(job.keys)
+        job.pending_count -= count
+        if job.pending_count > 0:
             return
         del self._reset_fence[job_id]
         fence.pending_jobs -= 1
@@ -3131,6 +3207,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # set if no step ran since; the new ids are merged into it.
         assert not self._current_batch_load_jobs
         assert not self._current_batch_sync_loads
+        assert not self._possible_peer_loads
         assert not self._current_batch_write_candidate_block_ids
         # Checked before anything is reset, so an unbound scheduler fails
         # without leaving the manager and request state half reset.
@@ -3196,11 +3273,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 since=time.monotonic(),
             )
             for job_id, job in self._job_statuses.items():
-                self._reset_fence[job_id] = _FlushedResetJob(
-                    fence=fence,
-                    pending_count=job.pending_count,
-                    keys=job.keys,
-                )
+                self._reset_fence[job_id] = _FlushedResetJob(fence, job)
                 if job.fatal:
                     fence.fatal_keys.update(job.keys)
             logger.info(

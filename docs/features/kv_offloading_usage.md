@@ -935,6 +935,8 @@ Implement `SecondaryTierManager` (`vllm/v1/kv_offload/tiering/base.py`) in your 
 
 `type` is checked against the built-in registry first; if it isn't a registered name, vLLM imports `module_path` and looks up `type` as a class name in that module.
 
+Subclasses of `FileSystemTierManager` and `ObjectStoreSecondaryTierManager` inherit the `fs` and `obj` backpressure profiles, respectively. The factory passes the tier's `backpressure_profile` to the detector's `default_config()`, falling back to the configured `type` when no profile is set. Explicit backpressure settings still take precedence.
+
 A `submit_load()` implementation receives its `TransferJob` un-materialized: promotion jobs allocate their primary-tier CPU slots lazily, so the tier must call `job_metadata.materialize()` before reading `keys` or `chunk_ids`, which raise `ValueError` until then. A `False` return means the primary tier could not fit the promotion. In that case, complete the job without transferring. The manager lets the request promote once more, then leaves those chunks to recomputation. The extra promotion comes back once a later promotion gets its slots, when the request is preempted, and on a cache reset. `job_metadata.materialize()` must be called under the `manager_lock`. It is safe to call `job_metadata.materialize()` inside `submit_load()`, without explicit lock acquisition, as `submit_load()` is called with the lock held. If materializing from a tier worker thread,
 
 - The lock must be explicitly acquired and protected against deadlocks (see the FS tier's `_materialize_under_lock`).
