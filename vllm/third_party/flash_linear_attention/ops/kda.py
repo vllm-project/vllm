@@ -453,6 +453,27 @@ def rms_norm_gated(
     return y if not prenorm else (y, residual_out.reshape(x_shape_og))
 
 
+def _validate_token_indices(
+    x: torch.Tensor,
+    token_indices: torch.Tensor | None,
+    residual: torch.Tensor | None,
+    prenorm: bool,
+) -> None:
+    if token_indices is None:
+        return
+    if residual is not None or prenorm:
+        raise NotImplementedError(
+            "token_indices requires residual=None and prenorm=False"
+        )
+    if x.ndim < 3:
+        raise ValueError("token_indices requires x with shape [..., T, H, D]")
+    if token_indices.ndim != 1 or token_indices.dtype not in (
+        torch.int32,
+        torch.int64,
+    ):
+        raise ValueError("token_indices must be a 1-D int32 or int64 tensor")
+
+
 @CustomOp.register("fused_rms_norm_gated")
 class FusedRMSNormGated(CustomOp):
     def __init__(
@@ -489,13 +510,23 @@ class FusedRMSNormGated(CustomOp):
         residual: torch.Tensor | None = None,
         prenorm: bool = False,
         residual_in_fp32: bool = False,
+        *,
+        token_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Decomposed PyTorch ops for torch.compile/inductor fusion."""
+        _validate_token_indices(x, token_indices, residual, prenorm)
         # TODO(https://github.com/vllm-project/vllm/issues/36175): implement
         # native residual/prenorm path and unify with RMSNormGated.
         # For now, fall back to the triton kernel.
         if residual is not None or prenorm:
-            return self.forward_cuda(x, g, residual, prenorm, residual_in_fp32)
+            return self.forward_cuda(
+                x,
+                g,
+                residual,
+                prenorm,
+                residual_in_fp32,
+                token_indices=token_indices,
+            )
         x_float = x.float()
         variance = x_float.pow(2).mean(dim=-1, keepdim=True)
         x_normed = x_float * torch.rsqrt(variance + self.eps)
@@ -506,7 +537,10 @@ class FusedRMSNormGated(CustomOp):
             out = x_normed * g_float * torch.sigmoid(g_float)
         else:  # sigmoid
             out = x_normed * torch.sigmoid(g_float)
-        return out.to(x.dtype)
+        out = out.to(x.dtype)
+        if token_indices is not None:
+            out = out[..., token_indices, :, :]
+        return out
 
     def forward_cuda(
         self,
@@ -515,8 +549,11 @@ class FusedRMSNormGated(CustomOp):
         residual: torch.Tensor | None = None,
         prenorm: bool = False,
         residual_in_fp32: bool = False,
+        *,
+        token_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return rms_norm_gated(
+        _validate_token_indices(x, token_indices, residual, prenorm)
+        out = rms_norm_gated(
             x,
             g,
             self.weight,
@@ -527,6 +564,9 @@ class FusedRMSNormGated(CustomOp):
             prenorm=prenorm,
             residual_in_fp32=residual_in_fp32,
         )
+        if token_indices is not None:
+            out = out[..., token_indices, :, :]
+        return out
 
     def forward_xpu(
         self,
@@ -535,6 +575,8 @@ class FusedRMSNormGated(CustomOp):
         residual: torch.Tensor | None = None,
         prenorm: bool = False,
         residual_in_fp32: bool = False,
+        *,
+        token_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self.forward_cuda(
             x,
@@ -542,6 +584,7 @@ class FusedRMSNormGated(CustomOp):
             residual=residual,
             prenorm=prenorm,
             residual_in_fp32=residual_in_fp32,
+            token_indices=token_indices,
         )
 
 
