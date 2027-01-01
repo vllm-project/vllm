@@ -163,12 +163,15 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
     def load(self, request: RequestInfo, num_tokens: int, blocks: GPUBlocks) -> None:
         """D stores registration data for the worker to send to P via NIXL
         notification (deferred to `build_connector_meta`)."""
-        # Tracked as needing recv; with blocks, the worker waits for P's WRITE.
-        self._reqs_need_recv[request.request_id] = (request, blocks, False)
         if not num_tokens:
-            # Nothing to receive: a full prefix-cache hit on D, or a request
-            # that finished first. No registration to stage.
+            # Nothing to receive: a full prefix-cache hit on D, another
+            # source loaded the tokens, or a request that finished first.
+            # Push has no release-only notification, so skip receive tracking
+            # and stop renewing P's lease.
+            self._stop_heartbeat(request.request_id)
             return
+        # Tracked as needing recv; the worker waits for P's WRITE.
+        self._reqs_need_recv[request.request_id] = (request, blocks, False)
         logger.debug(
             "KV PUSH mode: D node storing registration for request %s",
             request.request_id,

@@ -62,9 +62,11 @@ def _planner(
     vllm_config = create_vllm_config(
         block_size=BLOCK_SIZE, disable_hybrid_kv_cache_manager=not hybrid
     )
+    kv_cache_config = make_kv_cache_config(BLOCK_SIZE, **config)
+    kv_cache_config.hash_block_size = BLOCK_SIZE
     return HandoffPlanner(
         vllm_config,
-        make_kv_cache_config(BLOCK_SIZE, **config),
+        kv_cache_config,
         connector or _Connector(),
     )
 

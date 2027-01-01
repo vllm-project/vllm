@@ -115,6 +115,8 @@ def _make_request(
     req.request_id = request_id
     req.num_computed_tokens = 64
     req.prompt_token_ids = list(range(64))
+    req.num_prompt_tokens = 64
+    req.mm_features = ()
     req.skip_reading_external_kv = False
 
     if is_d_side:
@@ -1472,7 +1474,7 @@ class TestPushSchedulerNegative:
         assert sched._reqs_need_recv == {}
 
     def test_update_state_after_alloc_zero_external_tokens_does_not_register(self):
-        """num_external_tokens=0 should not stage a D registration."""
+        """A full local hit skips registration, recv tracking, and heartbeats."""
         sched = make_nixl_push_scheduler()
 
         core = HandoffCore(sched)
@@ -1485,6 +1487,26 @@ class TestPushSchedulerNegative:
 
         assert sched._push_pending_registrations == {}
         assert sched._push_registration_deadlines == {}
+        assert sched._reqs_need_recv == {}
+        assert sched._heartbeat_req_engine == {}
+        assert sched._heartbeat_by_engine == {}
+
+    def test_d_side_abort_before_alloc_skips_recv_tracking(self):
+        """A D-side request aborted before allocation does not queue a recv."""
+        sched = make_nixl_push_scheduler()
+
+        core = HandoffCore(sched)
+        request = _make_request(request_id="req-abort-early", finished=False)
+        core.on_new_request(request)
+        request.status = RequestStatus.FINISHED_ABORTED
+        delay, params = core.request_finished(request, ((),))
+
+        assert (delay, params) == (False, None)
+        assert sched._push_pending_registrations == {}
+        assert sched._push_registration_deadlines == {}
+        assert sched._reqs_need_recv == {}
+        assert sched._heartbeat_req_engine == {}
+        assert sched._heartbeat_by_engine == {}
 
     def test_request_finished_unfinished_status_does_not_stage(self):
         """If a request is still RUNNING, request_finished must not stash
