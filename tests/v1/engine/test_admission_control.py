@@ -35,6 +35,7 @@ from vllm.exceptions import (
     GracefulHTTPError,
     MaxQueuedTokensError,
     QueueOverflowError,
+    RequestExceedsQueueLimitError,
     VLLMError,
 )
 from vllm.lora.dp_manager import DPLoRAManager
@@ -326,6 +327,21 @@ def test_admission_reqs_allows_n_at_boundary():
     llm.check_admission(3)
 
 
+@pytest.mark.parametrize("num_unfinished", [0, 3])
+def test_admission_reqs_rejects_request_larger_than_limit(num_unfinished: int):
+    """Alone above the limit: never admissible, idle or not, so not an overload."""
+    llm = _make_async_llm(max_num_queued_reqs=4, num_unfinished=num_unfinished)
+    _attach_prometheus_logger(llm)
+    with pytest.raises(RequestExceedsQueueLimitError, match=r"5 slots.*\(4\)"):
+        llm.check_admission(5)
+    assert _admission_rejection_count("max_num_queued_reqs") == 0
+
+
+def test_admission_reqs_allows_request_at_limit():
+    llm = _make_async_llm(max_num_queued_reqs=4)
+    llm.check_admission(4)
+
+
 def test_admission_reqs_rejects_when_zero_limit():
     llm = _make_async_llm(max_num_queued_reqs=0, num_unfinished=0)
     with pytest.raises(QueueOverflowError):
@@ -528,6 +544,12 @@ def test_max_queued_tokens_maps_to_503():
     assert resp.error.type == HTTPStatus.SERVICE_UNAVAILABLE.phrase
     msg = resp.error.message.lower()
     assert "backlog" in msg or "try again" in msg
+
+
+def test_request_exceeds_queue_limit_maps_to_400():
+    resp = create_error_response(RequestExceedsQueueLimitError(5, 4))
+    assert resp.error.code == HTTPStatus.BAD_REQUEST.value
+    assert resp.error.type == "BadRequestError"
 
 
 def test_custom_graceful_error_maps_to_its_status():
