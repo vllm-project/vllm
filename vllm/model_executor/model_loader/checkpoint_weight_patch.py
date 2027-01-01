@@ -13,7 +13,7 @@ parameter, multi-stage loaders, and custom-write loaders are unsupported.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import NamedTuple
 
 import torch
@@ -251,6 +251,8 @@ def load_checkpoint_weight_patches(
     model: torch.nn.Module,
     patches: Iterable[CheckpointWeightPatch],
     *,
+    sparse_filter: Callable[[list[CheckpointWeightPatch]], list[CheckpointWeightPatch]]
+    | None = None,
     max_chunk_bytes: int = _DEFAULT_PATCH_CHUNK_BYTES,
     validate_unique_indices: bool = True,
 ) -> set[str]:
@@ -279,6 +281,8 @@ def load_checkpoint_weight_patches(
     Args:
         model: Model whose native `load_weights` method applies the patches.
         patches: Dense replacements or sparse updates in checkpoint coordinates.
+        sparse_filter: Restrict validated sparse patches to this rank. Preserve
+            patch order, checkpoint coordinates and the full tensor shapes.
         max_chunk_bytes: Target checkpoint tensor bytes per
             `model.load_weights` call and patch bytes per sparse validation
             batch. A single tensor may exceed this target.
@@ -304,6 +308,9 @@ def load_checkpoint_weight_patches(
 
     if sparse:
         _validate_sparse_patches(patch_list, max_chunk_bytes, validate_unique_indices)
+        if sparse_filter is not None:
+            patch_list = sparse_filter(patch_list)
+            patch_numels = [math.prod(p.shape) for p in patch_list]
 
     loaded_names: set[str] = set()
     # Collect checkpoint tensors for one model.load_weights() call.

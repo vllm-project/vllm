@@ -359,6 +359,48 @@ def _loader_attrs(t: torch.Tensor) -> dict:
     return {k: t.__dict__[k] for k in _LOADER_ATTRS if k in t.__dict__}
 
 
+def check_layerwise_layout_kept(model: torch.nn.Module) -> None:
+    """Check the cold-start metadata without entering layerwise reload."""
+    from .layerwise import LAYERWISE_INFO
+    from .meta import SKIP_TENSORS
+    from .types import WeightReloadValidator
+
+    if reason := _module_refusal(model):
+        raise RuntimeError(f"sparse load plan: unsupported {reason}")
+    for prefix, layer in model.named_modules():
+        if isinstance(layer, WeightReloadValidator):
+            layer.validate_weight_reload()
+        info = LAYERWISE_INFO.get(layer)
+        if info is None:
+            if layer is model or next(loadable_tensors(layer), None) is not None:
+                raise RuntimeError(
+                    f"sparse plan: missing layerwise reload metadata for {prefix!r}"
+                )
+            continue
+        params, buffers = info.restore_metadata
+        for registry, recorded, skipped in (
+            (layer._parameters, params, SKIP_TENSORS),
+            (layer._buffers, buffers, SKIP_TENSORS | layer._non_persistent_buffers_set),
+        ):
+            for name, tensor in registry.items():
+                if tensor is not None and name not in recorded and name not in skipped:
+                    raise RuntimeError(
+                        "sparse plan: missing layerwise reload metadata "
+                        f"for {prefix}.{name}"
+                    )
+            for name, before in recorded.items():
+                live = registry.get(name)
+                if (
+                    not isinstance(live, torch.Tensor)
+                    or _layout(live) != _layout(before)
+                    or _loader_attrs(live) != _loader_attrs(before)
+                ):
+                    raise RuntimeError(
+                        "sparse load plan: post-load processing changed the layout "
+                        f"or loader attributes of {prefix}.{name}"
+                    )
+
+
 def check_checkpoint_layout_kept(model: torch.nn.Module) -> None:
     """Raise unless post-load processing kept every checkpoint tensor's
     parameter object, layout and loader attributes."""

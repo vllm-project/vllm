@@ -27,12 +27,14 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.model_loader.checkpoint_weight_patch import (
     CheckpointWeightPatch,
+    load_checkpoint_weight_patches,
 )
 from vllm.model_executor.model_loader.reload import (
     finish_reload,
     lifecycle,
     load_planned,
     plan_loads,
+    record_metadata_for_reloading,
     start_reload,
 )
 from vllm.model_executor.model_loader.reload import plan as plan_module
@@ -908,6 +910,172 @@ def test_layerwise_mode_is_refused(monkeypatch):
         plan_loads(model, _metadata(shapes))
 
 
+@pytest.mark.parametrize("stop", ["propagate", "caught", "early_return"])
+def test_layerwise_sparse_filter_incomplete_trace(stop):
+    """An interrupted loader can leave local names on either side of the stop."""
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            for name in "abc":
+                self.register_parameter(name, _param(2))
+
+        def load_weights(self, weights):
+            if stop == "early_return":
+                name, weight = next(iter(weights))
+                getattr(self, name).copy_(weight)
+                return
+            for name, weight in sorted(weights, key=lambda pair: pair[0] != "b"):
+                if name == "b":
+                    try:
+                        weight[0].item()
+                    except Exception:
+                        if stop == "caught":
+                            return
+                        raise
+                getattr(self, name).copy_(weight)
+
+    native, model = Model(), Model()
+    record_metadata_for_reloading(model)
+    plan = plan_module.SparseFilterPlan(
+        model, [ParamMeta(n, BF16, (2,)) for n in "abc"]
+    )
+    assert all(p.eq(0).all() for p in model.parameters())
+    patches = [
+        CheckpointWeightPatch(
+            n, (2,), BF16, torch.tensor([v], dtype=BF16), torch.tensor([0])
+        )
+        for v, n in enumerate("abc", 1)
+    ]
+    # The early-return loader consumes a single name per native call.
+    batches = [[p] for p in patches] if stop == "early_return" else [patches]
+    for batch in batches:
+        load_checkpoint_weight_patches(native, batch)
+        plan.apply(model, batch)
+    for i, name in enumerate("abc", 1):
+        assert getattr(native, name).tolist() == [i, 0]
+        assert torch.equal(getattr(model, name), getattr(native, name))
+
+
+def test_layerwise_sparse_filter_keeps_global_indices_and_order(monkeypatch):
+    """A non-local name and an empty intersection never reach the loader."""
+    seen = []
+
+    def load(param, weight):
+        seen.append(weight)
+        param[:2].copy_(weight[:, 1])
+        param[2:].copy_(weight[:, 3])
+
+    make, shapes = _single(load, shape=(2, 4), param_shape=(4,))
+    model = make()
+    model.layer.other = _param(4, loader=load)
+    shapes["layer.other"] = shapes["layer.weight"]
+    model.skipped = frozenset({"remote"})
+    shapes["remote"] = shapes["layer.weight"]
+    record_metadata_for_reloading(model)
+    monkeypatch.setattr(plan_module, "_SCATTER_CHUNK", 2)
+    plan = plan_module.SparseFilterPlan(model, _metadata(shapes))
+    seen.clear()
+
+    def patch(name, indices):
+        index = torch.tensor(indices, dtype=torch.int32)
+        return CheckpointWeightPatch(name, (2, 4), BF16, (index + 1).to(BF16), index)
+
+    last = patch("layer.weight", [5])
+    plan.apply(
+        model,
+        [
+            patch("remote", [0]),
+            patch("layer.weight", [6, 0]),
+            patch("layer.weight", [7, 2, 5, 1]),
+            patch("layer.other", [1, 4, 3]),
+            patch("layer.weight", [2]),
+            last._replace(values=torch.tensor([22], dtype=BF16)),
+        ],
+    )
+    assert len(seen) == 3
+    assert (~seen[0].isnan()).flatten().nonzero().flatten().tolist() == [1, 5, 7]
+    assert model.layer.weight.tolist() == [2, 22, 0, 8]
+    assert model.layer.other.tolist() == [2, 0, 4, 0]
+
+
+def test_layerwise_sparse_filter_protects_weights_and_rejects_relayout():
+    def load(param, weight):
+        param.zero_()
+        param.copy_(weight)
+
+    make, shapes = _single(load, shape=(2, 3))
+    model = make()
+    model.layer.weight.fill_(7)
+    with pytest.raises(RuntimeError, match="missing layerwise reload metadata"):
+        plan_module.SparseFilterPlan(model, _metadata(shapes))
+    record_metadata_for_reloading(model)
+    with pytest.raises(RuntimeError, match="reloads layerwise"):
+        plan_loads(model, _metadata(shapes), in_place=True)
+    plan_module.SparseFilterPlan(model, _metadata(shapes))
+    assert model.layer.weight.eq(7).all()
+    model.layer.weight.data = model.layer.weight.data.t()
+    with pytest.raises(RuntimeError, match="changed the layout"):
+        plan_module.SparseFilterPlan(model, _metadata(shapes))
+
+
+def test_layerwise_sparse_filter_requires_recorded_parameters():
+    make, shapes = _single(None)
+    model = make()
+    record_metadata_for_reloading(model)
+    model.layer.extra = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+    with pytest.raises(RuntimeError, match="missing layerwise reload metadata"):
+        plan_module.SparseFilterPlan(model, _metadata(shapes))
+
+
+def test_layerwise_sparse_filter_checks_persistent_buffers():
+    make, shapes = _single(None)
+    model = make()
+    model.layer.register_buffer("scale", torch.ones(2, 3))
+    record_metadata_for_reloading(model)
+    model.layer.register_buffer("cache", torch.zeros(1), persistent=False)
+    plan_module.SparseFilterPlan(model, _metadata(shapes))
+    model.layer.register_buffer("extra", model.layer.scale)
+    with pytest.raises(RuntimeError, match="missing layerwise reload metadata"):
+        plan_module.SparseFilterPlan(model, _metadata(shapes))
+    del model.layer.extra
+    model.layer.scale = model.layer.scale.t()
+    with pytest.raises(RuntimeError, match="changed the layout"):
+        plan_module.SparseFilterPlan(model, _metadata(shapes))
+
+
+def test_layerwise_sparse_filter_respects_reload_refusal():
+    from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
+
+    class Refused(torch.nn.Module, WeightReloadValidator):
+        def validate_weight_reload(self):
+            raise RuntimeError("cannot refresh derived weights")
+
+    make, shapes = _single(None)
+    model = make()
+    model.child = Refused()
+    record_metadata_for_reloading(model)
+    with pytest.raises(RuntimeError, match="cannot refresh derived weights"):
+        plan_module.SparseFilterPlan(model, _metadata(shapes))
+
+
+def test_layerwise_sparse_filter_preserves_untraceable_loader():
+    """A transformation requires the native loader and the full source patch."""
+
+    def transform(param, weight):
+        param.copy_(weight.flip(0) * 2)
+
+    make, shapes = _single(transform)
+    model = make()
+    record_metadata_for_reloading(model)
+    plan = plan_module.SparseFilterPlan(model, _metadata(shapes))
+    patch = CheckpointWeightPatch(
+        "layer.weight", (4,), BF16, torch.tensor([5.0], dtype=BF16), torch.tensor([1])
+    )
+    plan.apply(model, [patch])
+    assert model.layer.weight.tolist() == [0, 0, 10, 0]
+
+
 def test_duplicate_names_are_refused():
     make, shapes = _single(None)
     model = _cold_start(make, _checkpoint(shapes, 0))
@@ -965,7 +1133,8 @@ def test_sparse_plan_in_tensors_past_the_int32_range(shape, box, indices, expect
         ("quantized", "quant method"),
     ],
 )
-def test_check_sparse_plannable(case, refusal):
+@pytest.mark.parametrize("layerwise", [False, True])
+def test_check_sparse_plannable(case, refusal, layerwise):
     from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
         UnquantizedMoeBackend,
     )
@@ -979,7 +1148,10 @@ def test_check_sparse_plannable(case, refusal):
 
     model = torch.nn.Module()
     model.w = torch.nn.Parameter(torch.zeros(2, 3), requires_grad=False)
-    record_checkpoint_layout(model)
+    if layerwise:
+        record_metadata_for_reloading(model)
+    else:
+        record_checkpoint_layout(model)
     if case == "layout_changed":
         model.w.data = model.w.data.t()
     elif case.startswith("moe_"):
@@ -990,10 +1162,10 @@ def test_check_sparse_plannable(case, refusal):
     else:
         model.quant_method = _PwalMethod(lambda layer: None)
     if refusal is None:
-        check_sparse_plannable(model)
+        check_sparse_plannable(model, allow_layerwise=layerwise)
     else:
         with pytest.raises(RuntimeError, match=refusal):
-            check_sparse_plannable(model)
+            check_sparse_plannable(model, allow_layerwise=layerwise)
 
 
 @pytest.mark.parametrize("in_place", [False, True])
