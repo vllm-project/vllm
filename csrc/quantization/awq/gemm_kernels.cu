@@ -348,14 +348,25 @@ __global__ void __launch_bounds__(64)
 #endif
 }
 
+template <bool Linear = false>
 __global__ void __launch_bounds__(64)
     dequantize_weights(int* __restrict__ B, half* __restrict__ scaling_factors,
-                       int* __restrict__ zeros, half* __restrict__ C, int G) {
+                       int* __restrict__ zeros, half* __restrict__ C, int G,
+                       int packed_cols = 0, int num_packed = 0) {
   static constexpr uint32_t ZERO = 0x0;
 
-  int N = blockDim.x * gridDim.x;  // 2
-  int col = (blockIdx.x * blockDim.x + threadIdx.x);
-  int row = blockIdx.y * blockDim.y + threadIdx.y;
+  int N, col, row;
+  if constexpr (Linear) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num_packed) return;
+    N = packed_cols;
+    row = idx / N;
+    col = idx % N;
+  } else {
+    N = blockDim.x * gridDim.x;
+    col = blockIdx.x * blockDim.x + threadIdx.x;
+    row = blockIdx.y * blockDim.y + threadIdx.y;
+  }
   int index1 = 8 * col + 8 * row * N;
   half* C_ptr2 = C + index1;
 
@@ -450,8 +461,20 @@ torch::stable::Tensor awq_dequantize(torch::stable::Tensor _kernel,
   dim3 threads_per_block(x_thread, y_thread);
 
   const cudaStream_t stream = get_current_cuda_stream();
-  vllm::awq::dequantize_weights<<<num_blocks, threads_per_block, 0, stream>>>(
-      kernel, scaling_factors, zeros, de_kernel, G);
+  // The 2-D kernel infers the packed width from its launch geometry.
+  // Use flat indexing for partial tiles or when grid.y would exceed CUDA's
+  // limit.
+  if (thx == 0 && thy == 0 &&
+      (qout_c % 8 != 0 || in_c % 8 != 0 || y_blocks > 65535)) {
+    int num_packed = in_c * qout_c;
+    vllm::awq::dequantize_weights<true>
+        <<<(num_packed + 63) / 64, 64, 0, stream>>>(
+            kernel, scaling_factors, zeros, de_kernel, G, qout_c, num_packed);
+  } else {
+    vllm::awq::dequantize_weights<false>
+        <<<num_blocks, threads_per_block, 0, stream>>>(kernel, scaling_factors,
+                                                       zeros, de_kernel, G);
+  }
 
   return _de_kernel;
 }
