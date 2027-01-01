@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import cached_property
 from typing import Any, TypeAlias, cast
 
@@ -15,6 +15,7 @@ from vllm.renderers import RawChatParams, TokenizeParams, merge_kwargs
 from vllm.renderers.chat_utils import (
     ChatTemplateContentFormat,
     ChatTemplateContentFormatOption,
+    ConversationMessage,
 )
 from vllm.renderers.hf import (
     resolve_chat_template,
@@ -816,6 +817,39 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
             priorities=render_params["priorities"],
         )
 
+    def _is_score_template_document_first(
+        self,
+        render: Callable[[list[ConversationMessage]], str] | None = None,
+        content_format: ChatTemplateContentFormat = "string",
+    ) -> bool:
+        query_marker = "__VLLM_SCORE_QUERY__"
+        doc_marker = "__VLLM_SCORE_DOC__"
+        if render is None:
+            if not (self.supports_score_template and self.model is not None):
+                return False
+            template = self.model.get_score_template(query_marker, doc_marker)
+        else:
+            # Render role markers without fetching or decoding any media.
+            markers: list[ConversationMessage] = [
+                {
+                    "role": role,
+                    "content": [{"type": "text", "text": marker}]
+                    if content_format == "openai"
+                    else marker,
+                }
+                for role, marker in (("query", query_marker), ("document", doc_marker))
+            ]
+            try:
+                template = render(markers)
+            except (ChatTemplateResolutionError, VLLMValidationError):
+                # A template may require media. Let the real render handle errors.
+                return False
+        if template is None:
+            return False
+        doc_idx = template.find(doc_marker)
+        query_idx = template.find(query_marker)
+        return doc_idx != -1 and query_idx != -1 and doc_idx < query_idx
+
     def get_score_prompt(
         self,
         data_1: ScoreData,
@@ -850,6 +884,11 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
         given_format = chat_params.chat_template_content_format
         content_format: ChatTemplateContentFormat = "string"
         if chat_template is not None:
+            if reserved := {"tools", "tokenize"} & chat_template_kwargs.keys():
+                raise ValueError(
+                    "chat_template_kwargs contains reserved keys that "
+                    f"conflict with fixed scorer arguments: {reserved}"
+                )
             content_format = (
                 resolve_chat_template_content_format(
                     chat_template,
@@ -862,6 +901,17 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 else given_format
             )
 
+        def render_template(messages: list[ConversationMessage]) -> str:
+            return safe_apply_chat_template(
+                model_config,
+                tokenizer,
+                messages,
+                chat_template=chat_template,
+                tools=None,
+                tokenize=False,
+                **chat_template_kwargs,
+            )
+
         conversation, mm_data, mm_uuids = parse_score_messages(
             data_1,
             data_2,
@@ -869,6 +919,11 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
             content_format,
             media_io_kwargs,
             self.renderer.mm_processor,
+            document_first=isinstance(data_1, list)
+            and isinstance(data_2, list)
+            and self._is_score_template_document_first(
+                render_template if chat_template is not None else None, content_format
+            ),
         )
 
         # Limit text before composing the pair, preserving image blocks.
@@ -945,20 +1000,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
             # If that fails because there is no such template,
             # fall back to the default implementation.
             try:
-                if reserved := {"tools", "tokenize"} & chat_template_kwargs.keys():
-                    raise ValueError(
-                        "chat_template_kwargs contains reserved keys that "
-                        f"conflict with fixed scorer arguments: {reserved}"
-                    )
-                full_prompt = safe_apply_chat_template(
-                    model_config,
-                    tokenizer,
-                    conversation,
-                    chat_template=chat_template,
-                    tools=None,
-                    tokenize=False,
-                    **chat_template_kwargs,
-                )
+                full_prompt = render_template(conversation)
                 self._validate_text_length(len(full_prompt), "prompt")
                 prompt_inputs = tokenizer(full_prompt, **encode_kwargs)
             except ChatTemplateResolutionError:
@@ -968,6 +1010,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                     model_config,
                     media_io_kwargs=media_io_kwargs,
                     mm_processor=self.renderer.mm_processor,
+                    document_first=self._is_score_template_document_first(),
                 )
                 prompt_1, prompt_2 = (message["content"] for message in conversation)
                 assert isinstance(prompt_1, str) and isinstance(prompt_2, str)

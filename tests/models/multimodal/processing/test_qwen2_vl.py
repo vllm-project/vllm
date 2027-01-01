@@ -14,6 +14,7 @@ from transformers import AutoConfig, AutoProcessor
 
 from vllm.config import ModelConfig, SchedulerConfig, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
+from vllm.entrypoints.pooling.scoring.io_processor import CrossEncoderIOProcessor
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.models.qwen2_vl import Qwen2VLProcessingInfo
@@ -22,7 +23,10 @@ from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import batched_tensors_equal
 from vllm.multimodal.processing.context import InputProcessingContext
+from vllm.multimodal.utils import encode_image_url
 from vllm.platforms import current_platform
+from vllm.renderers.chat_utils import ChatTemplateConfig
+from vllm.renderers.hf import HfRenderer
 from vllm.v1.core.encoder_cache_manager import compute_mm_encoder_budget
 
 from ....conftest import ImageTestAssets
@@ -253,12 +257,46 @@ def test_get_vision_info_reads_merged_modality_scope(
     assert seen == [merged[scope]]
 
 
+def test_jina_vl_explicit_score_template() -> None:
+    ctx = build_model_context(
+        "jinaai/jina-reranker-m0", runner="pooling", limit_mm_per_prompt={"image": 3}
+    )
+    config = VllmConfig(model_config=ctx.model_config)
+    tokenizer = ctx.get_tokenizer()
+    renderer = HfRenderer(config, tokenizer)
+
+    def image(uuid: str, color: str):
+        return {
+            "type": "image_url",
+            "image_url": {"url": encode_image_url(Image.new("RGB", (32, 32), color))},
+            "uuid": uuid,
+        }
+
+    try:
+        scorer = CrossEncoderIOProcessor(config, renderer, ChatTemplateConfig())
+        prompt, inputs = scorer.get_score_prompt(
+            [image("q0", "blue")],
+            [image("d0", "red"), image("d1", "green")],
+            {},
+            chat_template=tokenizer.get_chat_template(),
+        )
+        assert prompt.index("**Document**:") < prompt.index("**Query**:")
+        assert inputs["multi_modal_uuids"] == {"image": ["d0", "d1", "q0"]}
+        assert [im.getpixel((0, 0)) for im in inputs["multi_modal_data"]["image"]] == [
+            (255, 0, 0),
+            (0, 128, 0),
+            (0, 0, 255),
+        ]
+    finally:
+        renderer.shutdown()
+
+
 def test_jina_vl_processing_order() -> None:
-    """Jina's document-first prompt keeps cached features and hashes aligned."""
+    """Jina's multimodal processor preserves prompt placeholder order."""
     ctx = build_model_context(
         "jinaai/jina-reranker-m0",
         runner="pooling",
-        limit_mm_per_prompt={"image": 2},
+        limit_mm_per_prompt={"image": 4},
         mm_processor_cache_gb=1,
     )
     cache = MultiModalProcessorOnlyCache(ctx.model_config)
@@ -268,8 +306,9 @@ def test_jina_vl_processing_order() -> None:
     )
 
     placeholder = "<|vision_start|><|image_pad|><|vision_end|>"
-    query_image = Image.new("RGB", (128, 160), color=(255, 0, 0))
-    document_image = Image.new("RGB", (192, 128), color=(0, 255, 0))
+    first_image = Image.new("RGB", (128, 160), color=(255, 0, 0))
+    second_image = Image.new("RGB", (192, 128), color=(0, 255, 0))
+    third_image = Image.new("RGB", (160, 128), color=(0, 0, 255))
 
     def process(images: list[Image.Image]):
         return processor(
@@ -278,26 +317,33 @@ def test_jina_vl_processing_order() -> None:
             cache=cache,
         )
 
-    query = process([query_image])
-    document = process([document_image])
-    pair = process([query_image, document_image])
+    first = process([first_image])
+    second = process([second_image])
+    third = process([third_image])
+    seq = process([first_image, second_image, third_image])
 
-    pair_items = pair["mm_kwargs"]["image"]
-    assert pair["mm_hashes"]["image"] == [
-        document["mm_hashes"]["image"][0],
-        query["mm_hashes"]["image"][0],
+    seq_items = seq["mm_kwargs"]["image"]
+    assert seq["mm_hashes"]["image"] == [
+        first["mm_hashes"]["image"][0],
+        second["mm_hashes"]["image"][0],
+        third["mm_hashes"]["image"][0],
     ]
     assert batched_tensors_equal(
-        pair_items[0].get_data(),
-        document["mm_kwargs"]["image"][0].get_data(),
+        seq_items[0].get_data(),
+        first["mm_kwargs"]["image"][0].get_data(),
     )
     assert batched_tensors_equal(
-        pair_items[1].get_data(),
-        query["mm_kwargs"]["image"][0].get_data(),
+        seq_items[1].get_data(),
+        second["mm_kwargs"]["image"][0].get_data(),
     )
-    assert [item.length for item in pair["mm_placeholders"]["image"]] == [
-        document["mm_placeholders"]["image"][0].length,
-        query["mm_placeholders"]["image"][0].length,
+    assert batched_tensors_equal(
+        seq_items[2].get_data(),
+        third["mm_kwargs"]["image"][0].get_data(),
+    )
+    assert [item.length for item in seq["mm_placeholders"]["image"]] == [
+        first["mm_placeholders"]["image"][0].length,
+        second["mm_placeholders"]["image"][0].length,
+        third["mm_placeholders"]["image"][0].length,
     ]
 
 
