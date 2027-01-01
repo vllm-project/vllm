@@ -109,6 +109,7 @@ class StructuredOutputBackend(ABC):
         request_type: StructuredOutputOptions,
         grammar_spec: str,
         stop_token_ids: set[int] | None = None,
+        cache_salt: str | None = None,
     ) -> StructuredOutputGrammar:
         """Compiles a grammar specification into a structured output grammar.
 
@@ -119,6 +120,8 @@ class StructuredOutputBackend(ABC):
             stop_token_ids (set[int] | None): The request's EOS and user
                 stop-token ids (`SamplingParams.all_stop_token_ids`), masked
                 until the grammar terminates.
+            cache_salt (str | None): Scope of any compilation cache. Calls
+                with different salts must not share cached work.
 
         Returns:
             StructuredOutputGrammar: The compiled structured output grammar.

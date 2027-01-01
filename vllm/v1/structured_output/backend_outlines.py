@@ -3,6 +3,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass, field
 from re import _constants, _parser  # type: ignore[attr-defined]
@@ -41,9 +42,16 @@ class OutlinesBackend(StructuredOutputBackend):
         self.cache = get_outlines_cache()
 
     def _compile_index(
-        self, regex_string: str, vocabulary: OutlinesVocabulary
+        self,
+        regex_string: str,
+        vocabulary: OutlinesVocabulary,
+        cache_salt: str | None,
     ) -> oc.Index:
         cache_key = f"{vocabulary._hash}_{regex_string}"
+        if cache_salt:
+            # The key may be written to disk, so it must not contain the salt.
+            salt_hash = hashlib.sha256(cache_salt.encode()).hexdigest()
+            cache_key = f"{salt_hash}_{cache_key}"
         if cache_key in self.cache:
             return self.cache[cache_key]
 
@@ -60,6 +68,7 @@ class OutlinesBackend(StructuredOutputBackend):
         request_type: StructuredOutputOptions,
         grammar_spec: str,
         stop_token_ids: set[int] | None = None,
+        cache_salt: str | None = None,
     ) -> StructuredOutputGrammar:
         if request_type == StructuredOutputOptions.JSON:
             regex = json_schema.build_regex_from_schema(grammar_spec)
@@ -73,7 +82,7 @@ class OutlinesBackend(StructuredOutputBackend):
             raise ValueError(
                 f"Invalid request type for Outlines backend ({request_type!s})"
             )
-        index = self._compile_index(regex, self.vocabulary)
+        index = self._compile_index(regex, self.vocabulary, cache_salt)
         max_rollback_tokens = (
             self.vllm_config.speculative_config.num_speculative_tokens
             if self.vllm_config.speculative_config is not None

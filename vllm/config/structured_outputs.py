@@ -36,6 +36,11 @@ class StructuredOutputsConfig:
     loaded and registered."""
     enable_in_reasoning: bool = False
     """Whether to use structured input for reasoning."""
+    grammar_cache_salt_isolation: bool = True
+    """If `True`, only requests with the same `cache_salt` share compiled
+    grammars. If `False`, all requests share them, which avoids compiling a
+    grammar once per salt but reveals through timing whether another salt
+    already used it."""
 
     def compile_factors(self) -> CompileFactors:
         """This config does not affect the compiled graph.

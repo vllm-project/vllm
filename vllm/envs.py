@@ -1938,6 +1938,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Control the cache sized used by the xgrammar compiler. The default
     # of 512 MB should be enough for roughly 1000 JSON schemas.
     # It can be changed with this variable if needed for some reason.
+    # Requests with a cache_salt use other caches, which share a second limit of
+    # this size.
     "VLLM_XGRAMMAR_CACHE_MB": lambda: int(os.getenv("VLLM_XGRAMMAR_CACHE_MB", "512")),
     # Maximum time in seconds allowed for regex compilation in structured
     # output backends (xgrammar, outlines). Prevents ReDoS attacks where

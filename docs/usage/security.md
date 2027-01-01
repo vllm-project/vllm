@@ -691,6 +691,8 @@ vLLM accepts an optional `cache_salt` parameter on requests. The salt is mixed i
 
 `cache_salt` is accepted by the OpenAI-compatible chat completions, completions, responses, and pooling (embeddings, classification, scoring) endpoints, the Anthropic `/v1/messages` endpoint, the structured decisions `/v1/systemone` endpoint, and the generative scoring `/generative_scoring` endpoint.
 
+The salt also scopes the cache of compiled [structured output](../features/structured_outputs.md) grammars, whose compilation time would otherwise reveal that another tenant recently used the same schema. A grammar is then compiled once per salt. To share compiled grammars across salts, set `--structured-outputs-config.grammar_cache_salt_isolation=False`.
+
 #### Usage with the OpenAI Python client
 
 ```python

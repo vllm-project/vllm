@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 import time
+import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from threading import Event
 
 import numpy as np
 import pytest
+import xgrammar as xgr
 from transformers import AutoTokenizer
 
 from vllm.config import (
@@ -316,6 +319,7 @@ def _create_manager(
     num_spec_tokens: int = NUM_SPEC_TOKENS,
     skip_verification: bool = False,
     use_reasoner: bool = True,
+    **structured_outputs_config,
 ) -> StructuredOutputManager:
     vllm_config = VllmConfig(
         model_config=ModelConfig(tokenizer=TOKENIZER),
@@ -323,6 +327,7 @@ def _create_manager(
         structured_outputs_config=StructuredOutputsConfig(
             backend="auto",
             enable_in_reasoning=enable_in_reasoning,
+            **structured_outputs_config,
         ),
         speculative_config=SpeculativeConfig(
             model="[ngram]",
@@ -355,6 +360,7 @@ def _build_request(
     reasoning_ended: bool | None = None,
     reasoning_parser_kwargs: dict | None = None,
     structured_outputs: StructuredOutputsParams | None = None,
+    cache_salt: str | None = None,
 ) -> Request:
     sampling_params = SamplingParams(
         structured_outputs=structured_outputs
@@ -372,6 +378,7 @@ def _build_request(
         pooling_params=None,
         reasoning_ended=reasoning_ended,
         reasoning_parser_kwargs=reasoning_parser_kwargs,
+        cache_salt=cache_salt,
     )
     manager.grammar_init(request)
 
@@ -1051,3 +1058,102 @@ def test_clear_backend_without_grammar(skip_tokenizer_init, max_num_seqs):
     for executor in executors:
         with pytest.raises(RuntimeError, match="cannot schedule new futures"):
             executor.submit(int, 0)
+
+
+@pytest.fixture
+def xgrammar_cache_bytes(monkeypatch):
+    """Return the total cache size of the xgrammar compilers that are alive."""
+    compilers = []
+
+    class TrackedCompiler(xgr.GrammarCompiler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            compilers.append(weakref.ref(self))
+
+    monkeypatch.setattr(xgr, "GrammarCompiler", TrackedCompiler)
+    return lambda: sum(c.get_cache_size_bytes() for ref in compilers if (c := ref()))
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        pytest.param({}, [None, "a", "b"], id="default"),
+        pytest.param({"grammar_cache_salt_isolation": False}, [None], id="shared"),
+    ],
+)
+@pytest.mark.parametrize("backend", ["xgrammar", "outlines"])
+def test_compiled_grammars_are_cached_per_salt(
+    tokenizer, xgrammar_cache_bytes, backend, config, expected
+):
+    """A cache hit across salts reveals which grammars another tenant uses."""
+    manager = _create_manager(use_reasoner=False, **config)
+
+    def cache_size() -> int:
+        if backend == "outlines":
+            outlines = manager._get_backend(backend)
+            assert isinstance(outlines, OutlinesBackend)
+            return len(outlines.cache)
+        return xgrammar_cache_bytes()
+
+    compiled = []
+    try:
+        for i, salt in enumerate([None, "a", "b", "a", None, "b"]):
+            size = cache_size()
+            _build_request(
+                manager,
+                tokenizer,
+                request_id=str(i),
+                backend=backend,
+                structured_outputs=StructuredOutputsParams(regex=DIGITS_REGEX),
+                cache_salt=salt,
+            )
+            if cache_size() != size:
+                compiled.append(salt)
+    finally:
+        manager.clear_backend()
+    assert compiled == expected
+
+
+def test_salted_xgrammar_caches_share_one_memory_limit(
+    tokenizer, xgrammar_cache_bytes, monkeypatch
+):
+    """Clients choose the salts, so their number must not grow the memory use."""
+    monkeypatch.setenv("VLLM_XGRAMMAR_CACHE_MB", "1")
+    schema = json.dumps(
+        {"properties": {f"p{i}": {"type": "string"} for i in range(20)}}
+    )
+    manager = _create_manager(use_reasoner=False)
+    try:
+        for i in range(8):
+            _build_request(
+                manager,
+                tokenizer,
+                request_id=str(i),
+                backend="xgrammar",
+                structured_outputs=StructuredOutputsParams(json=schema),
+                cache_salt=str(i),
+            )
+        # Each salt caches about 0.3 MiB: some are kept, but not all eight.
+        assert 0.5 * 2**20 < xgrammar_cache_bytes() <= 2**20
+    finally:
+        manager.clear_backend()
+
+
+def test_outlines_disk_cache_does_not_store_salt(tokenizer, monkeypatch, tmp_path):
+    monkeypatch.setenv("VLLM_V1_USE_OUTLINES_CACHE", "1")
+    monkeypatch.setenv("OUTLINES_CACHE_DIR", str(tmp_path))
+    manager = _create_manager(use_reasoner=False)
+    try:
+        _build_request(
+            manager,
+            tokenizer,
+            request_id="salted",
+            backend="outlines",
+            structured_outputs=StructuredOutputsParams(regex=DIGITS_REGEX),
+            cache_salt="tenant-secret",
+        )
+    finally:
+        manager.clear_backend()
+    stored = b"".join(path.read_bytes() for path in tmp_path.iterdir())
+    assert DIGITS_REGEX.encode() in stored
+    assert b"tenant-secret" not in stored

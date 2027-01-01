@@ -112,6 +112,9 @@ class StructuredOutputManager:
         self.enable_in_reasoning = (
             self.vllm_config.structured_outputs_config.enable_in_reasoning
         )
+        self.salt_grammar_cache = (
+            self.vllm_config.structured_outputs_config.grammar_cache_salt_isolation
+        )
 
     def _get_reasoner(self, request: "Request") -> "ReasoningParser | None":
         structured_req = request.structured_output_request
@@ -183,9 +186,8 @@ class StructuredOutputManager:
                 grammar.set_exception(e)
         request.structured_output_request.grammar = grammar
 
-    @staticmethod
     def _create_grammar(
-        request: "Request", backend: StructuredOutputBackend
+        self, request: "Request", backend: StructuredOutputBackend
     ) -> StructuredOutputGrammar:
         struct_request = request.structured_output_request
         assert struct_request is not None
@@ -201,7 +203,10 @@ class StructuredOutputManager:
                 else None
             )
             return backend.compile_grammar(
-                request_type, grammar_spec, stop_token_ids=stop_token_ids
+                request_type,
+                grammar_spec,
+                stop_token_ids=stop_token_ids,
+                cache_salt=request.cache_salt if self.salt_grammar_cache else None,
             )
         except Exception:
             logger.exception(
