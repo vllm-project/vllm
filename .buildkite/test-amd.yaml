@@ -6671,6 +6671,79 @@ steps:
   - pytest -v -s tests/kernels/attention/test_triton_unified_attention.py
   - pytest -v -s tests/quantization/test_per_token_kv_cache.py tests/kernels/ultraquant
 
+- label: ":amd: (Strix Halo) Linear Kernels"
+  timeout_in_minutes: 60
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1151
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - CMakeLists.txt
+  - csrc/rocm/
+  - vllm/_custom_ops.py
+  - vllm/platforms/rocm.py
+  - vllm/model_executor/kernels/linear/
+  - vllm/model_executor/layers/fused_moe/experts/rdna3_int4_int8_moe.py
+  - vllm/model_executor/layers/mamba/
+  - vllm/third_party/flash_linear_attention/
+  - tests/kernels/quant_utils.py
+  - tests/kernels/moe/utils.py
+  - tests/kernels/quantization/test_rdna3_compile_guards.py
+  - tests/kernels/quantization/test_rdna3_moe_int4_int8.py
+  - tests/kernels/quantization/test_rdna_hybrid_w4a16.py
+  - tests/kernels/quantization/test_rdna_w8a16.py
+  - tests/kernels/quantization/test_rocm_skinny_gemms.py
+  - tests/kernels/quantization/test_w4a16_kernel_selection.py
+  - tests/kernels/quantization/test_triton_w4a16.py
+  - tests/kernels/quantization/test_rocm_compressed_tensors_w4a16.py
+  - tests/kernels/mamba/test_gdn_chunked_rocm.py
+  commands:
+  - >-
+    pytest -v -s
+    tests/kernels/quantization/test_rdna3_compile_guards.py
+    tests/kernels/quantization/test_rdna3_moe_int4_int8.py
+    tests/kernels/quantization/test_rdna_hybrid_w4a16.py
+    tests/kernels/quantization/test_rdna_w8a16.py
+    tests/kernels/quantization/test_rocm_skinny_gemms.py
+  - pytest -v -s tests/kernels/mamba/test_gdn_chunked_rocm.py
+  - >-
+    pytest -v -s
+    tests/kernels/quantization/test_w4a16_kernel_selection.py
+    tests/kernels/quantization/test_triton_w4a16.py
+    tests/kernels/quantization/test_rocm_compressed_tensors_w4a16.py
+
+- label: ":amd: (R9700) Linear Kernels"
+  timeout_in_minutes: 30
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1201
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/rocm/
+  - vllm/_custom_ops.py
+  - vllm/platforms/rocm.py
+  - vllm/model_executor/kernels/linear/
+  - tests/kernels/quant_utils.py
+  - tests/kernels/quantization/test_rdna_hybrid_w4a16.py
+  - tests/kernels/quantization/test_rdna_w8a16.py
+  - tests/kernels/quantization/test_rocm_skinny_gemms.py
+  - tests/kernels/quantization/test_w4a16_kernel_selection.py
+  - tests/kernels/quantization/test_triton_w4a16.py
+  - tests/kernels/quantization/test_rocm_compressed_tensors_w4a16.py
+  commands:
+  - >-
+    pytest -v -s
+    tests/kernels/quantization/test_rdna_hybrid_w4a16.py
+    tests/kernels/quantization/test_rdna_w8a16.py
+    tests/kernels/quantization/test_rocm_skinny_gemms.py
+  - >-
+    pytest -v -s
+    tests/kernels/quantization/test_w4a16_kernel_selection.py
+    tests/kernels/quantization/test_triton_w4a16.py
+    tests/kernels/quantization/test_rocm_compressed_tensors_w4a16.py
+
 - label: ":amd: (Strix Halo) GSM8K Eval (GPT-OSS)"
   timeout_in_minutes: 60
   mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
