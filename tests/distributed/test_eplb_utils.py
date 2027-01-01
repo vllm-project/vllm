@@ -816,6 +816,7 @@ def _add_planned_model(
     initial: torch.Tensor | None,
     rebalance: bool = True,
     initial_placement: str | None = None,
+    is_draft: bool = False,
 ) -> tuple[EplbState, EplbModelState]:
     monkeypatch.setattr(
         parallel_config_module.current_platform, "supports_eplb", lambda: True
@@ -848,7 +849,7 @@ def _add_planned_model(
     monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
     state = EplbState(parallel_config, torch.device("cpu"))
     model_config = _EplbTestModelConfig("planned")
-    state.add_model(_PlannedEplbTestModel(initial), model_config)
+    state.add_model(_PlannedEplbTestModel(initial), model_config, is_draft=is_draft)
     model_state = state.model_states[hash_config_cached(model_config)]
     assert (model_state.communicator is not None) == rebalance == bool(created)
     return state, model_state
@@ -892,6 +893,15 @@ def test_initial_placement_needs_a_model_that_loads_it(monkeypatch):
     compute with the wrong experts."""
     with pytest.raises(ValueError, match="does not load its experts"):
         _add_planned_model(monkeypatch, None, initial_placement="plan.npz")
+
+
+def test_draft_keeps_default_placement_under_initial_placement(monkeypatch):
+    """The target's plan does not apply to a draft model, which loads its
+    experts in the default placement."""
+    _, model_state = _add_planned_model(
+        monkeypatch, None, initial_placement="plan.npz", is_draft=True
+    )
+    assert model_state.physical_to_logical_map.tolist() == [[0, 1, 2, 3, 0, 1]] * 2
 
 
 def test_initial_placement_needs_eplb():

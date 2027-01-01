@@ -5,6 +5,7 @@
 #include <torch/csrc/stable/library.h>
 #include <torch/headeronly/core/ScalarType.h>
 
+#include <algorithm>
 #include <cstdio>
 
 #include "dcp_direct_common.cuh"
@@ -160,7 +161,16 @@ void direct_dcp_q_gather(const torch::stable::Tensor& local_query,
   const torch::stable::accelerator::DeviceGuard device_guard(device_index);
   cudaStream_t stream = get_current_cuda_stream();
   constexpr int kThreads = 256;
-  int64_t blocks = num_tokens < world_size ? num_tokens : world_size;
+  // Each block publishes one token at a time. Scale long prefills across
+  // the SMs while keeping the single-block epoch update for one token.
+  int64_t blocks = num_tokens;
+  if (num_tokens > world_size) {
+    int sm_count = 0;
+    const auto error = cudaDeviceGetAttribute(
+        &sm_count, cudaDevAttrMultiProcessorCount, device_index);
+    STD_TORCH_CHECK(error == cudaSuccess, cudaGetErrorString(error));
+    blocks = std::min<int64_t>(num_tokens, sm_count);
+  }
   if (blocks > 1) {
     increment_epoch_kernel<<<1, 1, 0, stream>>>(
         epoch.mutable_data_ptr<int64_t>());

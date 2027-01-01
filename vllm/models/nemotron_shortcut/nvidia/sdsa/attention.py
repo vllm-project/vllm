@@ -18,11 +18,14 @@ from vllm.config import (
 from vllm.distributed import get_tp_group
 from vllm.distributed.parallel_state import get_dcp_world_size_and_rank
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
+from vllm.models.nemotron_shortcut.nvidia.gdp import (
+    ShortcutAttention,
+    attention_config,
+)
 from vllm.models.nemotron_shortcut.nvidia.sdsa.backend import (
     SDSA_CORE_HEAD_SIZE,
     SdsaAttentionBackend,
@@ -133,7 +136,9 @@ class SdsaIndexerCache(DeepseekV32IndexerCache):
         spec = layer_config.spec.copy_with_new_block_size(
             vllm_config.cache_config.block_size
         )
-        return dataclasses.replace(layer_config, spec=spec)
+        return attention_config(
+            dataclasses.replace(layer_config, spec=spec), vllm_config
+        )
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return SdsaIndexerBackend
@@ -387,7 +392,7 @@ class SdsaAttention(nn.Module):
         # model's attention pages with the first attention backend it finds,
         # which must be the core's (NVFP4 K/V pack its pages), not the indexer's.
         indexer_cache_name = f"{prefix}{SDSA_INDEXER_CACHE_SUFFIX}"
-        self.core = Attention(
+        self.core = ShortcutAttention(
             num_heads,
             SDSA_CORE_HEAD_SIZE,
             scale if scale is not None else SDSA_CORE_HEAD_SIZE**-0.5,

@@ -509,6 +509,38 @@ def layer_norm_fwd(
     return out, mean, rstd
 
 
+def rms_norm_gated_per_head(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    norm_before_gate: bool,
+    activation: str,
+    bias: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Per-head gated RMSNorm over `[T, H, V]`: a row per token, a group per head."""
+    num_tokens, num_heads, head_dim = x.shape
+    assert z.shape == x.shape
+    if out is not None:
+        assert out.shape == x.shape
+    cols = num_heads * head_dim
+    with torch.accelerator.device_index(x.device.index):
+        y, _, _ = layer_norm_fwd(
+            x.view(num_tokens, cols),
+            weight.expand(num_heads, head_dim),
+            None if bias is None else bias.expand(num_heads, head_dim),
+            eps,
+            z=z.flatten(-2),
+            out=None if out is None else out.view(num_tokens, cols),
+            group_size=head_dim,
+            norm_before_gate=norm_before_gate,
+            is_rms_norm=True,
+            activation=activation,
+        )
+    return y.view_as(x)
+
+
 def _layer_norm_fn_impl(
     x,
     weight,

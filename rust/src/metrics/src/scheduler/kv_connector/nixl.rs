@@ -10,6 +10,9 @@ use crate::{EngineLabels, Histogram, HistogramFamily, U64Counter};
 /// NIXL connector transfer telemetry.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NixlStats {
+    /// Seconds per successful make_prepped_xfer call, independent of completion.
+    #[serde(default)]
+    pub prepare_duration: Vec<f64>,
     /// Time spent transferring each successful request.
     pub transfer_duration: Vec<f64>,
     /// Time spent posting each successful transfer.
@@ -37,6 +40,10 @@ pub struct NixlStats {
 
 // Buckets copied verbatim from the Python `NixlPromMetrics` class so
 // dashboards built against either frontend are interchangeable.
+const PREPARE_TIME_BUCKETS: [f64; 16] = [
+    0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05,
+    0.1, 0.25, 0.5, 1.0,
+];
 const XFER_TIME_BUCKETS: [f64; 12] = [
     0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.2, 0.3, 0.5, 0.75, 1.0, 5.0,
 ];
@@ -63,6 +70,10 @@ const NUM_DESCRIPTORS_BUCKETS: [f64; 14] = [
     50000.0,
 ];
 
+fn prepare_time_histogram() -> Histogram {
+    Histogram::new(PREPARE_TIME_BUCKETS.iter().copied())
+}
+
 pub(super) fn xfer_time_histogram() -> Histogram {
     Histogram::new(XFER_TIME_BUCKETS.iter().copied())
 }
@@ -82,6 +93,7 @@ pub(super) fn num_descriptors_histogram() -> Histogram {
 /// NIXL connector telemetry. Mirrors `NixlPromMetrics`.
 #[derive(Clone)]
 pub(super) struct NixlMetrics {
+    prepare_time_seconds: HistogramFamily,
     xfer_time_seconds: HistogramFamily,
     post_time_seconds: HistogramFamily,
     bytes_transferred: HistogramFamily,
@@ -95,6 +107,14 @@ pub(super) struct NixlMetrics {
 
 impl NixlMetrics {
     pub(super) fn register(registry: &mut Registry) -> Self {
+        let prepare_time_seconds =
+            Family::new_with_constructor(prepare_time_histogram as fn() -> Histogram);
+        registry.register(
+            "vllm:nixl_prepare_time_seconds",
+            "Time spent in successful NIXL make_prepped_xfer calls in seconds",
+            prepare_time_seconds.clone(),
+        );
+
         let xfer_time_seconds =
             Family::new_with_constructor(xfer_time_histogram as fn() -> Histogram);
         registry.register(
@@ -172,6 +192,7 @@ impl NixlMetrics {
         );
 
         Self {
+            prepare_time_seconds,
             xfer_time_seconds,
             post_time_seconds,
             bytes_transferred,
@@ -185,6 +206,10 @@ impl NixlMetrics {
     }
 
     pub(super) fn record(&self, labels: &EngineLabels, stats: &NixlStats) {
+        let prepare_time_seconds = self.prepare_time_seconds.get_or_create(labels);
+        for value in &stats.prepare_duration {
+            prepare_time_seconds.observe(*value);
+        }
         let xfer_time_seconds = self.xfer_time_seconds.get_or_create(labels);
         for value in &stats.transfer_duration {
             xfer_time_seconds.observe(*value);

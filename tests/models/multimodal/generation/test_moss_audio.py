@@ -1,10 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import replace
+
 import pytest
+import torch
 
 from vllm.assets.audio import AudioAsset
-from vllm.model_executor.models.moss_audio import MOSS_AUDIO_PLACEHOLDER
+from vllm.model_executor.models.moss_audio import (
+    MOSS_AUDIO_PLACEHOLDER,
+    MossAudioEncoder,
+    MossAudioEncoderConfig,
+)
 from vllm.platforms import current_platform
 
 from ...registry import HF_EXAMPLE_MODELS
@@ -37,6 +44,64 @@ HF_ACCURACY_SKIP_REASON = (
     "HF AutoModelForCausalLM cannot load remote MOSS-Audio configs; "
     "vLLM generation coverage is provided by the smoke tests below."
 )
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Requires CUDA sync debug mode"
+)
+@torch.inference_mode()
+def test_moss_audio_encoder_without_host_sync(dist_init) -> None:
+    """Batches match per-clip encoding without blocking on the GPU."""
+    torch.manual_seed(0)
+    config = MossAudioEncoderConfig(
+        d_model=64,
+        output_dim=64,
+        num_mel_bins=16,
+        encoder_layers=2,
+        encoder_attention_heads=2,
+        encoder_ffn_dim=128,
+        downsample_hidden_size=8,
+        n_window=16,
+        conv_chunksize=2,
+        deepstack_encoder_layer_indexes=[0, 1],
+    )
+    encoder = MossAudioEncoder(config).to(current_platform.device_type).eval()
+    for parameter in encoder.parameters():
+        parameter.normal_(std=0.2)
+
+    # Capturing one layer each keeps the expected values independent of layer order.
+    references = []
+    for layer_idx in config.deepstack_encoder_layer_indexes:
+        reference = MossAudioEncoder(
+            replace(config, deepstack_encoder_layer_indexes=[layer_idx])
+        )
+        reference.load_state_dict(encoder.state_dict())
+        references.append(reference.to(current_platform.device_type).eval())
+
+    def encode_clip(clip: torch.Tensor, length: int) -> list[torch.Tensor]:
+        outputs = [ref(clip[None], torch.tensor([length])) for ref in references]
+        return [outputs[0][0], *(deepstack[0] for _, deepstack in outputs)]
+
+    # Multiples of 8 keep the strided convolutions from reading past a clip's end.
+    lengths = [8, 24, 40, 64]
+    features = torch.randn(
+        4, config.num_mel_bins, 64, device=current_platform.device_type
+    )
+    for args, clip_lengths in (
+        ((features, torch.tensor(lengths)), lengths),
+        ((features,), [64] * 4),
+        ((features[0],), [64]),
+    ):
+        clips = [encode_clip(*clip) for clip in zip(features, clip_lengths)]
+        expected = [torch.cat(parts, dim=1) for parts in zip(*clips)]
+        previous_mode = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            hidden, deepstack = encoder(*args)
+        finally:
+            torch.cuda.set_sync_debug_mode(previous_mode)
+        torch.testing.assert_close([hidden, *deepstack], expected, rtol=1e-4, atol=1e-4)
 
 
 @pytest.mark.core_model

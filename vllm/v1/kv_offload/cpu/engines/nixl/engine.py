@@ -132,6 +132,10 @@ class NixlCopyStream(CopyStream):
 class NixlCopyEngine(CopyEngine):
     """NIXL implementation of `CopyEngine` over one local agent and N regions."""
 
+    # Prepped descriptor lists address fixed entry_size slots, so descriptors
+    # must stay at entry granularity and must not be coalesced.
+    supports_coalescing: bool = False
+
     def __init__(self, config: NixlEngineConfig, *, device_to_cpu: bool):
         self.config = config
         self.device_to_cpu = device_to_cpu

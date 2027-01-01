@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import collections
+import errno
 import select
 import socket
 import time
@@ -313,6 +315,184 @@ class TestZmqTransportConnectivity:
             assert time.monotonic() - start < 1.0
         finally:
             transport.close()
+
+    def test_poll_partial_inbound_failure_does_not_wedge_subsequent_polls(
+        self, monkeypatch
+    ):
+        """A ZMQError while accepting one inbound peer must not orphan earlier
+        accepted peers, wedge subsequent polls, or drop later peers in the batch."""
+        client_ctx = zmq.Context()
+        transport, port, proxy = _make_fault_transport(monkeypatch)
+
+        peer_a, dealer_a, listener_a = _fake_peer(client_ctx, port)
+        peer_b, dealer_b, listener_b = _fake_peer(client_ctx, port)
+        peer_c, dealer_c, listener_c = _fake_peer(client_ctx, port)
+        dealer_by_peer = {peer_a: dealer_a, peer_b: dealer_b, peer_c: dealer_c}
+        seq_by_peer = {peer_a: 1, peer_b: 2, peer_c: 3}
+        try:
+            sock_a = dealer_a(1, 0)
+            sock_b = dealer_b(1, 0)
+            sock_c = dealer_c(1, 0)
+            _send(sock_a, 1)
+            _send(sock_b, 2)
+            _send(sock_c, 3)
+            proxy.stage_router_frames(3)
+
+            # Peer 1 uses DEALER + PAIR (2 sockets); fail peer 2's DEALER (#3).
+            proxy.fail_on_socket_call(3, zmq.ZMQError(errno.EMFILE))
+            accepted = transport.poll()
+            proxy.clear_fault()
+
+            accepted_ids = {c.peer_id for c in accepted}
+            assert len(accepted) == 2
+            assert accepted_ids < {peer_a, peer_b, peer_c}
+            for conn in accepted:
+                assert list(conn.recv()) == [{"n": seq_by_peer[conn.peer_id]}]
+
+            # Subsequent polls stay healthy instead of raising AssertionError.
+            assert list(transport.poll()) == []
+
+            # The failed peer can reconnect once resources recover.
+            failed_peer = ({peer_a, peer_b, peer_c} - accepted_ids).pop()
+            sock_retry = dealer_by_peer[failed_peer](1, 1)
+            _send(sock_retry, 4)
+            reconnected = _wait_for_inbound(transport)
+            assert [c.peer_id for c in reconnected] == [failed_peer]
+            assert _wait_for_messages(transport, reconnected[0], 1) == [{"n": 4}]
+            _ = (listener_a, listener_b, listener_c)
+        finally:
+            transport.close()
+            client_ctx.destroy(linger=0)
+
+    @pytest.mark.parametrize("fail_at", ["pair_socket", "dealer_connect"])
+    def test_open_connection_closes_sockets_on_setup_failure(
+        self, monkeypatch, fail_at
+    ):
+        """A setup error inside connect() closes any sockets already created
+        and leaves the peer unconnected so a later retry succeeds."""
+        transport, _, proxy = _make_fault_transport(monkeypatch)
+        expected_errno = errno.EMFILE if fail_at == "pair_socket" else errno.EINVAL
+        try:
+            proxy.fail_next_connect(fail_at, zmq.ZMQError(expected_errno), monkeypatch)
+            with pytest.raises(zmq.ZMQError) as exc_info:
+                transport.connect("127.0.0.1:1")
+            proxy.clear_fault()
+
+            assert exc_info.value.errno == expected_errno
+            assert len(proxy.dealers) == 1
+            assert proxy.dealers[0].closed
+            if fail_at == "dealer_connect":
+                assert len(proxy.monitors) == 1
+                assert proxy.monitors[0].closed
+
+            # Public API check: a subsequent connect does not hit a duplicate entry.
+            conn = transport.connect("127.0.0.1:1")
+            assert conn.alive
+        finally:
+            transport.close()
+
+
+def _make_fault_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[ZmqTransport, int, _FaultInjectingContext]:
+    real_context = zmq.Context
+    proxies: list[_FaultInjectingContext] = []
+
+    def make_ctx() -> _FaultInjectingContext:
+        proxies.append(_FaultInjectingContext(real_context))
+        return proxies[-1]
+
+    with monkeypatch.context() as m:
+        m.setattr(zmq, "Context", make_ctx)
+        transport, port = _make_transport()
+    return transport, port, proxies[-1]
+
+
+class _StagedRouterSocket:
+    """Wraps a real ROUTER socket so tests can stage N frames before poll()."""
+
+    def __init__(self, sock: zmq.Socket) -> None:
+        self._sock = sock
+        self._staged: collections.deque[list[bytes]] = collections.deque()
+
+    def stage_frames(self, count: int, deadline: float = 2.0) -> None:
+        poller = zmq.Poller()
+        poller.register(self._sock, zmq.POLLIN)
+        end = time.monotonic() + deadline
+        while len(self._staged) < count and time.monotonic() < end:
+            if poller.poll(50):
+                while len(self._staged) < count:
+                    try:
+                        self._staged.append(self._sock.recv_multipart(zmq.NOBLOCK))
+                    except zmq.Again:
+                        break
+        assert len(self._staged) == count
+
+    def recv_multipart(self, flags: int = 0):
+        if self._staged:
+            return self._staged.popleft()
+        return self._sock.recv_multipart(flags)
+
+    def __getattr__(self, name: str):
+        return getattr(self._sock, name)
+
+
+class _FaultInjectingContext:
+    """Wraps a real zmq.Context for external-boundary fault injection."""
+
+    def __init__(self, context_cls: type[zmq.Context]) -> None:
+        self._ctx = context_cls()
+        self._router: _StagedRouterSocket | None = None
+        self.dealers: list[zmq.Socket] = []
+        self.monitors: list[zmq.Socket] = []
+        self._socket_calls = 0
+        self._fail_call: tuple[int, zmq.ZMQError] | None = None
+        self._connect_fault: tuple[str, zmq.ZMQError, pytest.MonkeyPatch] | None = None
+
+    def stage_router_frames(self, count: int) -> None:
+        assert self._router is not None
+        self._router.stage_frames(count)
+
+    def fail_on_socket_call(self, call_num: int, err: zmq.ZMQError) -> None:
+        self._socket_calls = 0
+        self._fail_call = (call_num, err)
+
+    def fail_next_connect(
+        self, fail_at: str, err: zmq.ZMQError, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._connect_fault = (fail_at, err, monkeypatch)
+
+    def clear_fault(self) -> None:
+        self._fail_call = None
+        self._connect_fault = None
+
+    def socket(self, sock_type: int):
+        if sock_type == zmq.ROUTER:
+            self._router = _StagedRouterSocket(self._ctx.socket(sock_type))
+            return self._router
+        if self._fail_call is not None:
+            self._socket_calls += 1
+            if self._socket_calls == self._fail_call[0]:
+                raise self._fail_call[1]
+        if self._connect_fault is not None:
+            fail_at, err, _ = self._connect_fault
+            if fail_at == "pair_socket" and sock_type == zmq.PAIR:
+                raise err
+        sock = self._ctx.socket(sock_type)
+        if sock_type == zmq.DEALER:
+            self.dealers.append(sock)
+            if self._connect_fault is not None:
+                fail_at, err, monkeypatch = self._connect_fault
+                if fail_at == "dealer_connect":
+                    monkeypatch.setattr(
+                        sock, "connect", lambda _addr: (_ for _ in ()).throw(err)
+                    )
+        elif sock_type == zmq.PAIR:
+            self.monitors.append(sock)
+        return sock
+
+    def __getattr__(self, name: str):
+        return getattr(self._ctx, name)
 
 
 class TestZmqReconnect:

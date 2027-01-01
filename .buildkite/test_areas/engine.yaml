@@ -371,9 +371,12 @@ steps:
     - vllm/v1/worker/utils.py
     - vllm/v1/kv_cache_interface.py
     - vllm/config/cache.py
+    - vllm/config/kv_transfer.py
     - vllm/config/vllm.py
     - vllm/config/mamba.py
+    - vllm/distributed/kv_transfer/kv_connector/v1/simple_cpu_offload_connector.py
     - vllm/engine/arg_utils.py
+    - vllm/v1/simple_kv_offload/
     - vllm/model_executor/layers/mamba/
     - vllm/model_executor/models/config.py
     - vllm/model_executor/models/interfaces.py
