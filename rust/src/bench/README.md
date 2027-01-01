@@ -674,6 +674,10 @@ Runs the benchmark once per value, then prints a summary table comparing through
 
 With `--multi-turn`, `--num-prompts` controls the number of **conversations**, not individual requests.
 
+With `--goodput`, each report divides the number of requests meeting all SLOs
+by the full benchmark duration. The overall and per-turn JSON results use
+`request_goodput: null` when no SLO is set and `0` when no request meets the SLOs.
+
 **How it works:**
 
 - Turn 1: send `[user_1]`, get `assistant_1`
