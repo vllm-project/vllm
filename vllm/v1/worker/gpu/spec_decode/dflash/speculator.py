@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
+from collections.abc import Mapping
 from typing import Any
 
 import torch
@@ -86,36 +87,16 @@ class DFlashSpeculator(DraftModelSpeculator):
         if self.context_kv_only:
             self.use_draft_logits = False
 
+        # Resolved from the built draft attention layers in load_model();
+        # 0 disables out-of-window eager context skipping.
         self._ctx_skip_window: int = 0
         self._ctx_skip_block_size: int = int(vllm_config.cache_config.block_size)
-        self._ctx_skip_retention_interval: int | None = None
-        if (
-            not self._has_target_pcp
-            and self.dcp_size == 1
-            and type(self).prepare_context_anchor
-            is DFlashSpeculator.prepare_context_anchor
-        ):
-            draft_hf = self.draft_model_config.hf_config
-            sw = getattr(draft_hf, "sliding_window", None)
-            layer_types = getattr(draft_hf, "layer_types", None)
-            all_swa = (
-                sw is not None
-                and int(sw) > 0
-                and (
-                    layer_types is None
-                    or all(lt == "sliding_attention" for lt in layer_types)
-                )
-            )
-            if all_swa:
-                self._ctx_skip_window = int(sw)
-                cache_cfg = vllm_config.cache_config
-                if not cache_cfg.enable_prefix_caching:
-                    self._ctx_skip_retention_interval = 0
-                else:
-                    ri = getattr(cache_cfg, "prefix_cache_retention_interval", None)
-                    self._ctx_skip_retention_interval = (
-                        int(ri) if ri is not None else None
-                    )
+        cache_cfg = vllm_config.cache_config
+        if not cache_cfg.enable_prefix_caching:
+            self._ctx_skip_retention_interval: int | None = 0
+        else:
+            ri = getattr(cache_cfg, "prefix_cache_retention_interval", None)
+            self._ctx_skip_retention_interval = int(ri) if ri is not None else None
 
         self.hidden_states = torch.zeros(
             self.max_num_tokens, self.hidden_size, dtype=self.dtype, device=device
@@ -456,17 +437,37 @@ class DFlashSpeculator(DraftModelSpeculator):
             freed_bytes / (1 << 30),
         )
 
+    def _resolve_ctx_skip_window(
+        self, draft_layers: Mapping[str, AttentionLayerBase]
+    ) -> int:
+        if (
+            self._has_target_pcp
+            or self.dcp_size != 1
+            or type(self).prepare_context_anchor
+            is not DFlashSpeculator.prepare_context_anchor
+            or not draft_layers
+        ):
+            return 0
+        windows: list[int] = []
+        for layer in draft_layers.values():
+            sw = getattr(layer, "sliding_window", None)
+            if isinstance(sw, bool) or not isinstance(sw, int) or sw <= 0:
+                return 0
+            windows.append(sw)
+        return max(windows)
+
     def load_model(self, target_model: nn.Module) -> None:
         super().load_model(target_model)
-        if self.dcp_size == 1:
-            return
-        # The default draft DCP is resolved from config; catch drafts whose built
-        # layers disagree instead of failing inside the attention kernel.
         draft_layers = get_layers_from_vllm_config(
             self.vllm_config,
             AttentionLayerBase,  # type: ignore[type-abstract]
             self.draft_attn_layer_names,
         )
+        self._ctx_skip_window = self._resolve_ctx_skip_window(draft_layers)
+        if self.dcp_size == 1:
+            return
+        # The default draft DCP is resolved from config; catch drafts whose built
+        # layers disagree instead of failing inside the attention kernel.
         windowed = sorted(
             name
             for name, layer in draft_layers.items()

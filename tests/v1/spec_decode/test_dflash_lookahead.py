@@ -405,3 +405,154 @@ def test_run_eager_context_slices_gathers_disjoint_slices_identically():
     torch.testing.assert_close(hs, aux_a[expected_idx] + aux_b[expected_idx])
     torch.testing.assert_close(pos, spec.context_positions[expected_idx])
     torch.testing.assert_close(slots, spec._context_slot_mappings[0][expected_idx])
+
+
+def test_oow_ctx_skip_window_resolves_from_draft_layers():
+    """Skip window must come from the built draft layers' resolved windows:
+    honor `dflash_config.swa_window_size` over top-level `sliding_window`, use
+    the largest resolved window across layers, and disable skipping if any
+    draft layer resolves to full attention."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from vllm.model_executor.models.qwen3_dflash import _resolve_layer_attention
+    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+
+    def _make_spec() -> DFlashSpeculator:
+        spec = object.__new__(DFlashSpeculator)
+        spec._has_target_pcp = False
+        spec.dcp_size = 1
+        spec._ctx_skip_block_size = 64
+        spec._ctx_skip_retention_interval = 0
+        return spec
+
+    batch_8k = SimpleNamespace(
+        has_prefill=True,
+        query_start_loc_np=np.array([0, 8192], dtype=np.int32),
+        num_computed_tokens_np=np.array([0], dtype=np.int32),
+        prefill_len_np=np.array([8192], dtype=np.int32),
+        is_prefilling_np=np.array([True]),
+        num_reqs=1,
+    )
+
+    # 1) Explicit sliding layer with swa_window_size=4096 overriding
+    #    sliding_window=2048: must retain [8192 - (4096 + 64), 8192) = [4032, 8192).
+    cfg_swa_override = SimpleNamespace(
+        layer_types=["sliding_attention"],
+        sliding_window=2048,
+        dflash_config={"swa_window_size": 4096},
+    )
+    resolved_sw, _ = _resolve_layer_attention(cfg_swa_override, 0)
+    assert resolved_sw == 4096
+    spec = _make_spec()
+    spec._ctx_skip_window = spec._resolve_ctx_skip_window(
+        {"draft.layers.0.attn": SimpleNamespace(sliding_window=resolved_sw)}
+    )
+    assert spec._ctx_skip_window == 4096
+    assert spec._needed_eager_ctx_slices(batch_8k, 0, 8192) == [(4032, 8192)]
+
+    # 2) layer_types=None without use_swa resolves to full attention even when
+    #    top-level sliding_window is positive: skipping must stay disabled.
+    cfg_full = SimpleNamespace(
+        layer_types=None,
+        sliding_window=2048,
+        dflash_config={},
+    )
+    full_sw, _ = _resolve_layer_attention(cfg_full, 0)
+    assert full_sw is None
+    spec._ctx_skip_window = spec._resolve_ctx_skip_window(
+        {"draft.layers.0.attn": SimpleNamespace(sliding_window=full_sw)}
+    )
+    assert spec._ctx_skip_window == 0
+    assert spec._needed_eager_ctx_slices(batch_8k, 0, 8192) is None
+
+    # 3) Mixed sliding + full layers disable skipping.
+    assert (
+        spec._resolve_ctx_skip_window(
+            {
+                "draft.layers.0.attn": SimpleNamespace(sliding_window=2048),
+                "draft.layers.1.attn": SimpleNamespace(sliding_window=None),
+            }
+        )
+        == 0
+    )
+
+    # 4) Multiple sliding layers use the largest resolved window.
+    assert (
+        spec._resolve_ctx_skip_window(
+            {
+                "draft.layers.0.attn": SimpleNamespace(sliding_window=2048),
+                "draft.layers.1.attn": SimpleNamespace(sliding_window=4096),
+            }
+        )
+        == 4096
+    )
+
+    # 5) Empty draft layers, PCP, or DCP > 1 disable skipping.
+    assert spec._resolve_ctx_skip_window({}) == 0
+    spec._has_target_pcp = True
+    assert (
+        spec._resolve_ctx_skip_window(
+            {"draft.layers.0.attn": SimpleNamespace(sliding_window=4096)}
+        )
+        == 0
+    )
+    spec._has_target_pcp = False
+    spec.dcp_size = 2
+    assert (
+        spec._resolve_ctx_skip_window(
+            {"draft.layers.0.attn": SimpleNamespace(sliding_window=4096)}
+        )
+        == 0
+    )
+
+
+def test_oow_ctx_skip_load_model_populates_window_from_draft_layers(monkeypatch):
+    """`DFlashSpeculator.load_model` must resolve `_ctx_skip_window` from the
+    built draft attention layers even when `dcp_size == 1`."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+    from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash_mod
+    from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+
+    class _FakeDraftAttn(AttentionLayerBase):
+        def __init__(self, sliding_window: int | None):
+            self.sliding_window = sliding_window
+
+        def get_attn_backend(self):
+            return None
+
+        def get_kv_cache_config(self, vllm_config):
+            return None
+
+    layer_map = {
+        "draft.layers.0.attn": _FakeDraftAttn(2048),
+        "draft.layers.1.attn": _FakeDraftAttn(4096),
+        "target.layers.0.attn": _FakeDraftAttn(None),
+    }
+
+    def _fake_super_load(self, target_model):
+        self.draft_attn_layer_names = {
+            "draft.layers.0.attn",
+            "draft.layers.1.attn",
+        }
+
+    monkeypatch.setattr(DraftModelSpeculator, "load_model", _fake_super_load)
+
+    spec = object.__new__(dflash_mod.DFlashSpeculator)
+    spec._has_target_pcp = False
+    spec.dcp_size = 1
+    spec._ctx_skip_window = 0
+    spec.vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context=layer_map)
+    )
+
+    spec.load_model(target_model=SimpleNamespace())
+    assert spec._ctx_skip_window == 4096
+
+    # Adding a full-attention draft layer disables skipping.
+    layer_map["draft.layers.1.attn"] = _FakeDraftAttn(None)
+    spec.load_model(target_model=SimpleNamespace())
+    assert spec._ctx_skip_window == 0
