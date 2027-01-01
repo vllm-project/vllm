@@ -692,6 +692,8 @@ struct TensorListMeta {
 void shm_send_tensor_list_impl(ThreadSHMContext* ctx, int64_t dst,
                                const std::vector<torch::Tensor>& tensor_list) {
   CPU_KERNEL_GUARD_IN(shm_send_tensor_list_impl)
+  TORCH_CHECK(dst >= 0 && dst < ctx->group_size, "shm_send: invalid dst rank ",
+              dst);
   std::vector<torch::Tensor> tensor_list_with_metadata;
   tensor_list_with_metadata.reserve(1 + tensor_list.size());
 
@@ -731,6 +733,8 @@ void shm_send_tensor_list_impl(ThreadSHMContext* ctx, int64_t dst,
 std::vector<torch::Tensor> shm_recv_tensor_list_impl(ThreadSHMContext* ctx,
                                                      int64_t src) {
   CPU_KERNEL_GUARD_IN(shm_recv_tensor_list_impl)
+  TORCH_CHECK(src >= 0 && src < ctx->group_size, "shm_recv: invalid src rank ",
+              src);
   auto options = torch::TensorOptions().dtype(torch::kInt8).device(torch::kCPU);
   torch::Tensor metadata_tensor =
       torch::empty({sizeof(TensorListMeta)}, options);
@@ -809,6 +813,7 @@ void shm_all_gather(int64_t handle, const torch::Tensor& data,
 
   const int64_t input_elem_num = data.numel();
   const int64_t output_elem_num = output.numel();
+  TORCH_CHECK(input_elem_num > 0, "shm_all_gather: input must not be empty");
   TORCH_CHECK_EQ(output_elem_num % input_elem_num, 0);
   const int world_size = output_elem_num / input_elem_num;
 
