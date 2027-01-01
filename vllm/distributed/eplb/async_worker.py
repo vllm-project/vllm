@@ -106,11 +106,11 @@ def run_rebalance_experts(
     assert model_state.eplb_stats is not None
     eplb_stats = model_state.eplb_stats
 
+    # Move the global expert load window to CPU for computation.
     with device_stream(stream):
-        if not eplb_stats.global_expert_load_window.is_cpu:
-            eplb_stats.global_expert_load_window = (
-                eplb_stats.global_expert_load_window.cpu()
-            )
+        eplb_stats.global_expert_load_window = (
+            eplb_stats.global_expert_load_window.cpu()
+        )
         if isinstance(eplb_stats, PhasedEplbStats):
             eplb_stats.prefill_expert_load_window = (
                 eplb_stats.prefill_expert_load_window.cpu()

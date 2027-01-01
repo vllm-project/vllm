@@ -961,9 +961,8 @@ def pinned_allocations(monkeypatch):
 
         return allocate
 
-    monkeypatch.setattr(torch, "empty", track(torch.empty))
-    monkeypatch.setattr(torch, "empty_like", track(torch.empty_like))
-    monkeypatch.setattr(torch, "tensor", track(torch.tensor))
+    for name in ("empty", "empty_like", "tensor"):
+        monkeypatch.setattr(torch, name, track(getattr(torch, name)))
     return allocations
 
 
@@ -1004,9 +1003,9 @@ def test_copy_rows_updates_selected_rows():
     src = [torch.arange(24, dtype=torch.float32).view(6, 4)]
     dst = [torch.zeros((6, 4), dtype=torch.float32)]
     copy_rows(dst, [1, 4], src, [3, 0])
-    assert torch.equal(dst[0][1], src[0][3])
-    assert torch.equal(dst[0][4], src[0][0])
-    assert (dst[0][0] == 0).all() and (dst[0][2] == 0).all()
+    expected = torch.zeros_like(src[0])
+    expected[[1, 4]] = src[0][[3, 0]]
+    assert torch.equal(dst[0], expected)
 
 
 def test_copy_rows_preserves_pending_indices(monkeypatch, pinned_allocations):
