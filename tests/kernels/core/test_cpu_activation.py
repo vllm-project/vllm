@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+from collections.abc import Callable
+
 import pytest
 import torch
 
@@ -106,8 +108,9 @@ def test_cpu_unary_activation(
     torch.testing.assert_close(
         out, ref_out, atol=get_default_atol(out), rtol=get_default_rtol(out)
     )
-    # gelu with activation_lut_bf16 only makes sense for BF16
-    if not (activation_cls is GELU and dtype != torch.bfloat16):
+    # gelu with activation_lut_bf16 only makes sense for BF16, and the op is not
+    # built on Apple silicon, where get_cpu_architecture() still reports ARM.
+    if fn is not None and not (activation_cls is GELU and dtype != torch.bfloat16):
         raw_out = torch.empty_like(x)
         opcheck(fn, (raw_out, x, *op_args))
 
@@ -210,3 +213,48 @@ def test_cpu_gelu_tanh_and_mul(
     atol = get_default_atol(kernel_out)
     rtol = get_default_rtol(kernel_out)
     torch.testing.assert_close(kernel_out, torch_ref, atol=atol, rtol=rtol)
+
+
+ACTIVATION_ENTRY_POINTS = [
+    (torch.ops._C.silu_and_mul, True),
+    (torch.ops._C.gelu_and_mul, True),
+    (torch.ops._C.gelu_tanh_and_mul, True),
+    (torch.ops._C.gelu_tanh, False),
+    (torch.ops._C.gelu_new, False),
+    (torch.ops._C.gelu_fast, False),
+    (torch.ops._C.gelu_quick, False),
+]
+
+
+@pytest.mark.parametrize(("fn", "is_gated"), ACTIVATION_ENTRY_POINTS)
+@torch.inference_mode()
+def test_cpu_activation_rejects_undersized_out(
+    default_vllm_config,
+    fn: Callable[..., object],
+    is_gated: bool,
+) -> None:
+    """`out` must be able to hold num_tokens * d elements.
+
+    The kernels write d columns per token, so an `out` with fewer columns was
+    written past the end of its allocation instead of being rejected.
+    """
+    num_tokens, d = 4, 512
+    x = torch.randn(num_tokens, 2 * d if is_gated else d)
+    out = torch.empty(num_tokens, d // 2)
+
+    with pytest.raises(RuntimeError, match="out shape must be"):
+        fn(out, x)
+
+
+@pytest.mark.parametrize("fn", [fn for fn, _ in ACTIVATION_ENTRY_POINTS])
+@torch.inference_mode()
+def test_cpu_activation_rejects_empty_last_dim(
+    default_vllm_config,
+    fn: Callable[..., object],
+) -> None:
+    """A zero-size last dimension must be rejected rather than divided by."""
+    x = torch.randn(4, 0)
+    out = torch.empty(4, 0)
+
+    with pytest.raises(RuntimeError, match="input last dimension must be positive"):
+        fn(out, x)

@@ -82,11 +82,23 @@ FORCE_INLINE vec_op::FP32Vec8 gelu_tanh_act(const vec_op::FP32Vec8& x) {
   const vec_op::FP32Vec8 inner = w1 * (x + x_3 * w3);
   return x * w2 * (ones + inner.tanh());
 }
+
+// The activation kernels write d columns per token into `output`, so `out` must
+// hold exactly num_tokens * d elements. Returns num_tokens.
+int activation_num_tokens(const char* name, const torch::Tensor& out,
+                          const torch::Tensor& input, int d) {
+  const int64_t last_dim = input.size(-1);
+  TORCH_CHECK(last_dim > 0, name, ": input last dimension must be positive");
+  const int64_t num_tokens = input.numel() / last_dim;
+  TORCH_CHECK(out.size(-1) == d && out.numel() == num_tokens * d, name,
+              ": out shape must be [num_tokens, ", d, "]");
+  return static_cast<int>(num_tokens);
+}
 };  // namespace
 
 void silu_and_mul(torch::Tensor& out, torch::Tensor& input) {
-  int num_tokens = input.numel() / input.size(-1);
   int d = input.size(-1) / 2;
+  int num_tokens = activation_num_tokens("silu_and_mul", out, input, d);
 
   VLLM_DISPATCH_FLOATING_TYPES(input.scalar_type(), "silu_and_mul_impl", [&] {
     CPU_KERNEL_GUARD_IN(silu_and_mul_impl)
@@ -99,8 +111,8 @@ void silu_and_mul(torch::Tensor& out, torch::Tensor& input) {
 void gelu_and_mul(torch::Tensor& out,    // [..., d]
                   torch::Tensor& input)  // [..., 2 * d]
 {
-  int num_tokens = input.numel() / input.size(-1);
   int d = input.size(-1) / 2;
+  int num_tokens = activation_num_tokens("gelu_and_mul", out, input, d);
 
   VLLM_DISPATCH_FLOATING_TYPES(input.scalar_type(), "gelu_and_mul_impl", [&] {
     CPU_KERNEL_GUARD_IN(gelu_and_mul_impl)
@@ -113,8 +125,8 @@ void gelu_and_mul(torch::Tensor& out,    // [..., d]
 void gelu_tanh_and_mul(torch::Tensor& out,    // [..., d]
                        torch::Tensor& input)  // [..., 2 * d]
 {
-  int num_tokens = input.numel() / input.size(-1);
   int d = input.size(-1) / 2;
+  int num_tokens = activation_num_tokens("gelu_tanh_and_mul", out, input, d);
 
   VLLM_DISPATCH_FLOATING_TYPES(
       input.scalar_type(), "gelu_tanh_and_mul_impl", [&] {
@@ -127,8 +139,8 @@ void gelu_tanh_and_mul(torch::Tensor& out,    // [..., d]
 }
 
 void gelu_tanh(torch::Tensor& out, torch::Tensor& input) {
-  int num_tokens = input.numel() / input.size(-1);
   int d = input.size(-1);
+  int num_tokens = activation_num_tokens("gelu_tanh", out, input, d);
 
   VLLM_DISPATCH_FLOATING_TYPES(input.scalar_type(), "gelu_tanh_impl", [&] {
     CPU_KERNEL_GUARD_IN(gelu_tanh_impl)
@@ -139,8 +151,8 @@ void gelu_tanh(torch::Tensor& out, torch::Tensor& input) {
 }
 
 void gelu_new(torch::Tensor& out, torch::Tensor& input) {
-  int num_tokens = input.numel() / input.size(-1);
   int d = input.size(-1);
+  int num_tokens = activation_num_tokens("gelu_new", out, input, d);
 
   VLLM_DISPATCH_FLOATING_TYPES(input.scalar_type(), "gelu_new_impl", [&] {
     CPU_KERNEL_GUARD_IN(gelu_new_impl)
@@ -151,8 +163,8 @@ void gelu_new(torch::Tensor& out, torch::Tensor& input) {
 }
 
 void gelu_fast(torch::Tensor& out, torch::Tensor& input) {
-  int num_tokens = input.numel() / input.size(-1);
   int d = input.size(-1);
+  int num_tokens = activation_num_tokens("gelu_fast", out, input, d);
 
   VLLM_DISPATCH_FLOATING_TYPES(input.scalar_type(), "gelu_fast_impl", [&] {
     CPU_KERNEL_GUARD_IN(gelu_fast_impl)
@@ -163,8 +175,8 @@ void gelu_fast(torch::Tensor& out, torch::Tensor& input) {
 }
 
 void gelu_quick(torch::Tensor& out, torch::Tensor& input) {
-  int num_tokens = input.numel() / input.size(-1);
   int d = input.size(-1);
+  int num_tokens = activation_num_tokens("gelu_quick", out, input, d);
 
   VLLM_DISPATCH_FLOATING_TYPES(input.scalar_type(), "gelu_quick_impl", [&] {
     CPU_KERNEL_GUARD_IN(gelu_quick_impl)
