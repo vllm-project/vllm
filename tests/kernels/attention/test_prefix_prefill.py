@@ -430,6 +430,52 @@ def test_contexted_kv_attention_window_v_cache_over_2gb(device: str) -> None:
     )
 
 
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm unroll choice")
+@pytest.mark.parametrize("sliding_window", [0, 16])
+@pytest.mark.parametrize(
+    "cdna, head_size, cache_gb, expected",
+    [(3, 256, 1, 1), (3, 192, 1, 1), (3, 256, 3, 4), (3, 128, 1, 4), (4, 256, 1, 4)],
+)
+def test_cache_unroll_choice(
+    monkeypatch, sliding_window, cdna, head_size, cache_gb, expected
+):
+    from vllm.v1.attention.ops import prefix_prefill
+
+    chosen = []
+
+    class FakeKernel:
+        def __getitem__(self, grid):
+            return lambda *args, num_unroll_cache, **kwargs: chosen.append(
+                num_unroll_cache
+            )
+
+    monkeypatch.setattr(prefix_prefill, "_fwd_kernel", FakeKernel())
+    monkeypatch.setattr("vllm.platforms.rocm.get_cdna_version", lambda: cdna)
+    q, kv = (torch.empty(8, h, head_size, dtype=torch.bfloat16) for h in (4, 2))
+    pool = torch.empty(cache_gb << 29, dtype=torch.bfloat16, device="meta")
+    k_cache = pool[: 2 * 2 * 16 * head_size].view(2, 2, head_size // 8, 16, 8)
+    v_cache = pool[: 2 * 2 * 16 * head_size].view(2, 2, head_size, 16)
+    index = torch.zeros(1, 2, dtype=torch.int32)
+    context_attention_fwd(
+        q,
+        kv,
+        kv,
+        torch.empty_like(q),
+        "auto",
+        k_cache,
+        v_cache,
+        b_loc=index,
+        b_start_loc=torch.tensor([0, 8], dtype=torch.int32),
+        b_seq_len=torch.tensor([24], dtype=torch.int32),
+        max_seq_len=24,
+        max_input_len=8,
+        k_scale=torch.ones(1),
+        v_scale=torch.ones(1),
+        sliding_window=sliding_window,
+    )
+    assert chosen == [expected]
+
+
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm backend")
 @pytest.mark.parametrize("sliding_window", [None, 1, 4])
 @pytest.mark.parametrize("query_len", [1, 3])
