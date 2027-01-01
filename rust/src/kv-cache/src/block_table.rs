@@ -227,8 +227,8 @@ impl BlockTable {
         &self.blocks[idx..]
     }
 
-    pub(crate) fn count_nonzero_from(&self, start: usize) -> usize {
-        self.live_from(start).iter().filter(|&&id| id != 0).count()
+    pub(crate) fn count_nonzero(&self) -> usize {
+        self.live_slice().iter().filter(|&&id| id != 0).count()
     }
 }
 

@@ -15,8 +15,8 @@ use crate::error::{Result, bail_invalid_config, bail_invariant};
 use crate::managers::{
     AllocCheckContext, CacheContext, CachePlan, CoordConfig, FreeContext, LookupKey,
     SingleTypeManager, StepOutputs, adopt_local_blocks, allocate_external_blocks_in_table,
-    apply_consumer_cow, estimate_table_cached_tokens, remove_blocks_in_range,
-    standard_blocks_to_allocate, truncate_computed_table,
+    apply_consumer_cow, blocks_to_allocate, estimate_table_cached_tokens, remove_blocks_in_range,
+    truncate_computed_table,
 };
 
 pub type PendingCheckpointGroup = (usize, Vec<(String, usize, u32)>);
@@ -315,19 +315,16 @@ impl SingleTypeManager for MambaManager {
         if !self.enable_prefix_caching {
             let is_cached_tracked = req_opt.is_some_and(|r| r.cached_blocks.is_some());
             let eff_tokens = p.num_tokens + self.block_size * self.num_speculative_blocks;
-            let num_skipped = self.num_skipped_tokens(p.total_computed_tokens) / self.block_size;
-            return standard_blocks_to_allocate(
+            return blocks_to_allocate(
+                self,
                 pool,
-                self.block_size,
-                self.max_admission_blocks,
+                p,
+                computed_blocks,
                 held,
                 is_cached_tracked,
                 eff_tokens,
                 0,
-                num_skipped,
                 false,
-                p,
-                computed_blocks,
             );
         }
 

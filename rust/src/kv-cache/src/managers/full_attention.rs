@@ -12,7 +12,7 @@ use crate::block_table::{BlockHashSource, BlockTable, ReqId, reusable_prefix_len
 use crate::error::{Result, bail_invalid_config};
 use crate::managers::{
     AllocCheckContext, CacheContext, CachePlan, CachedBlockState, CoordConfig, LookupKey,
-    SingleTypeManager, StepOutputs, adopt_local_blocks, allocate_external_blocks_in_table,
+    SingleTypeManager, StepOutputs, allocate_external_blocks_in_table,
     estimate_table_cached_tokens, record_table_blocks_for_zeroing, remove_blocks_in_range,
     scan_groups_forward, standard_blocks_to_allocate,
 };
@@ -64,22 +64,8 @@ impl SingleTypeManager for FullAttentionManager {
         p: &AllocCheckContext<'_>,
         computed_blocks: &BlockTable,
     ) -> Result<usize> {
-        let req_opt = p.req_id.and_then(|id| self.requests.get(&id));
-        let held = req_opt.map_or(&[][..], |r| r.table.as_slice());
-        let is_cached_tracked = req_opt.is_some_and(|r| r.cached_blocks.is_some());
-        standard_blocks_to_allocate(
-            pool,
-            self.block_size,
-            self.max_admission_blocks,
-            held,
-            is_cached_tracked,
-            p.num_tokens,
-            0,
-            0,
-            true,
-            p,
-            computed_blocks,
-        )
+        let state = p.req_id.and_then(|id| self.requests.get(&id));
+        standard_blocks_to_allocate(self, pool, p, computed_blocks, state, 0)
     }
 
     fn add_local_computed_blocks(
@@ -92,18 +78,14 @@ impl SingleTypeManager for FullAttentionManager {
         _num_external_computed_tokens: usize,
     ) -> Result<()> {
         let state = self.requests.entry(req_id).or_default();
-        let (cached_blocks, partial_hit) = adopt_local_blocks(
+        state.adopt_local_blocks(
             pool,
             coord.enable_caching,
             self.block_size,
             computed,
             0,
             num_local_computed_tokens,
-            &mut state.table,
-        )?;
-        state.cached_blocks = Some(cached_blocks);
-        state.partial_hit = partial_hit;
-        Ok(())
+        )
     }
 
     fn allocate_external_computed_blocks(

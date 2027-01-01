@@ -282,6 +282,29 @@ pub(crate) struct CachedBlockState {
 }
 
 impl CachedBlockState {
+    fn adopt_local_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        enable_caching: bool,
+        block_size: usize,
+        computed: &BlockTable,
+        num_skipped_blocks: usize,
+        num_local_computed_tokens: usize,
+    ) -> Result<()> {
+        let (cached_blocks, partial_hit) = adopt_local_blocks(
+            pool,
+            enable_caching,
+            block_size,
+            computed,
+            num_skipped_blocks,
+            num_local_computed_tokens,
+            &mut self.table,
+        )?;
+        self.cached_blocks = Some(cached_blocks);
+        self.partial_hit = partial_hit;
+        Ok(())
+    }
+
     fn allocate_new_blocks(
         &mut self,
         pool: &mut BlockPool,
@@ -418,22 +441,41 @@ pub(crate) fn num_recyclable_blocks(pool: &BlockPool, blocks: &[u32]) -> usize {
     count
 }
 
-/// Standard `blocks_to_allocate` formula shared by `FullAttention`, `Rswa`,
-/// `SlidingWindow`, `DFlashSlidingWindow` (non-capped), `ChunkedLocal`, and
-/// non-cached `Mamba`.
-pub(crate) fn standard_blocks_to_allocate(
+fn standard_blocks_to_allocate(
+    manager: &impl SingleTypeManager,
     pool: &BlockPool,
-    block_size: usize,
-    max_admission_blocks: usize,
+    p: &AllocCheckContext<'_>,
+    computed_blocks: &BlockTable,
+    state: Option<&CachedBlockState>,
+    unbacked: usize,
+) -> Result<usize> {
+    blocks_to_allocate(
+        manager,
+        pool,
+        p,
+        computed_blocks,
+        state.map_or(&[], |r| r.table.as_slice()),
+        state.is_some_and(|r| r.cached_blocks.is_some()),
+        p.num_tokens,
+        unbacked,
+        true,
+    )
+}
+
+/// Shared by standard attention and Mamba without prefix caching.
+fn blocks_to_allocate(
+    manager: &impl SingleTypeManager,
+    pool: &BlockPool,
+    p: &AllocCheckContext<'_>,
+    computed_blocks: &BlockTable,
     held_blocks: &[u32],
     is_cached_tracked: bool,
     eff_tokens: usize,
     unbacked: usize,
-    num_skipped_blocks: usize,
     count_partial_cow: bool,
-    p: &AllocCheckContext<'_>,
-    computed_blocks: &BlockTable,
 ) -> Result<usize> {
+    let block_size = manager.block_size();
+    let max_admission_blocks = manager.max_admission_blocks();
     let req = eff_tokens.div_ceil(block_size);
     let table_len = held_blocks.len();
     let uncapped = if is_cached_tracked {
@@ -442,6 +484,7 @@ pub(crate) fn standard_blocks_to_allocate(
         }
         req.saturating_sub(table_len.max(unbacked))
     } else {
+        let num_skipped_blocks = manager.num_skipped_tokens(p.total_computed_tokens) / block_size;
         let mut new_blocks = req.saturating_sub(
             num_skipped_blocks.max(computed_blocks.total_len() + table_len).max(unbacked),
         );
