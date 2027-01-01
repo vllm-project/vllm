@@ -51,7 +51,8 @@ use super::{
     UnifiedParserOutput,
 };
 use crate::output_grammar::arguments::{
-    self, ArgumentOptions, ArgumentSyntax, JsonType, ParameterKey, Parameters, ValueOption, one_of,
+    self, ArgumentOptions, ArgumentSyntax, ParameterKey, Parameters, ValueOption, one_of,
+    untyped_value,
 };
 use crate::output_grammar::{
     self, BuiltOutputGrammar, OutputGrammarContext, tool_grammar_applies, tool_params,
@@ -160,7 +161,7 @@ impl UnifiedParser for BeamUnifiedParser {
         self.inner.finish()
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.inner.reset()
     }
 }
@@ -523,28 +524,18 @@ impl ArgumentSyntax for BeamArguments {
             Self::Closed => &["</rfl:parameter>"],
             Self::Joined | Self::Last => &["</rfl:parameter>", NEXT_PARAMETER],
         };
-        let values = options
-            .iter()
-            .filter_map(|option| match option.ty {
-                JsonType::String => option.raw_string(terminators),
-                _ => Some(option.json()),
-            })
-            .collect::<Vec<_>>();
-        (!values.is_empty()).then(|| {
-            let value = one_of(values);
-            match self {
-                Self::Closed => Format::sequence(vec![
-                    separator(),
-                    key.tag(PARAMETER_OPEN, PARAMETER_NAME_CLOSE, value, PARAMETER_CLOSE),
-                ]),
-                Self::Joined => key.tag(
-                    "",
-                    PARAMETER_NAME_CLOSE,
-                    value,
-                    NEXT_PARAMETER_ENDS.to_vec(),
-                ),
-                Self::Last => key.tag("", PARAMETER_NAME_CLOSE, value, PARAMETER_CLOSE),
-            }
+        untyped_value(options, terminators).map(|value| match self {
+            Self::Closed => Format::sequence(vec![
+                separator(),
+                key.tag(PARAMETER_OPEN, PARAMETER_NAME_CLOSE, value, PARAMETER_CLOSE),
+            ]),
+            Self::Joined => key.tag(
+                "",
+                PARAMETER_NAME_CLOSE,
+                value,
+                NEXT_PARAMETER_ENDS.to_vec(),
+            ),
+            Self::Last => key.tag("", PARAMETER_NAME_CLOSE, value, PARAMETER_CLOSE),
         })
     }
 }

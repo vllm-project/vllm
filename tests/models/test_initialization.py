@@ -198,15 +198,25 @@ def can_initialize(
     ):
         from vllm.platforms import current_platform
 
+        cuda_supported = current_platform.is_cuda() and (
+            current_platform.is_device_capability_family(100)
+            or current_platform.is_device_capability(90)
+            or current_platform.is_device_capability_family(120)
+        )
+        if not (cuda_supported or current_platform.is_xpu()):
+            pytest.skip("Inkling2 requires Hopper, Blackwell or an Intel GPU")
+
+    if model_arch in ("Mistral5ForConditionalGeneration", "Mistral5MTP"):
+        from vllm.platforms import current_platform
+
         if not (
             current_platform.is_cuda()
             and (
-                current_platform.is_device_capability_family(100)
-                or current_platform.is_device_capability(90)
-                or current_platform.is_device_capability_family(120)
+                current_platform.is_device_capability(90)
+                or current_platform.is_device_capability_family(100)
             )
         ):
-            pytest.skip("Inkling2 requires Hopper or Blackwell")
+            pytest.skip("Mistral 5 requires Hopper or datacenter Blackwell")
 
     if model_arch == "DeepseekV4ForConditionalGeneration":
         from vllm.platforms import current_platform

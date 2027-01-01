@@ -527,8 +527,9 @@ class Glm5NextDecoderLayer(nn.Module):
                 topk_indices_buffer=topk_indices_buffer,
                 skip_rope=config.mla_use_nope,
                 # MTP draft steps reuse each token slot's top-k, which
-                # ShardQ's compact per-rank layout would break.
-                shardq_eligible=not is_mtp_layer,
+                # ShardQ's compact per-rank layout would break. The ROCm kpool
+                # indexer ignores shardq_gather_indices and scores every token.
+                shardq_eligible=not is_mtp_layer and not current_platform.is_rocm(),
             )
 
         # MTP layers sit past the base model's hidden layers (layer_idx >=
@@ -1171,10 +1172,6 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                 if ("mlp.experts." in name) and name not in params_dict:
                     continue
                 name_mapped = name.replace(weight_name, param_name)
-                if name_mapped not in params_dict:
-                    wrapped = _lora_base_layer_name(name_mapped)
-                    if wrapped in params_dict:
-                        name_mapped = wrapped
                 # QKV fusion: skip if fused module doesn't exist in model
                 if param_name == ".fused_qkv_a_proj" and name_mapped not in params_dict:
                     continue
@@ -1228,12 +1225,8 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                         and not _is_linear_attn(self.config)
                     ):  # noqa: E501
                         continue
-                    if name not in params_dict:
-                        wrapped = _lora_base_layer_name(name)
-                        if wrapped in params_dict:
-                            name = wrapped
                     # Remapping the name of FP8 kv-scale.
-                    remapped_name = maybe_remap_kv_scale_name(name, params_dict)
+                    remapped_name = _remap_glm5next_kv_scale_name(name, params_dict)
                     if remapped_name is None:
                         continue
                     name = remapped_name
@@ -1650,20 +1643,33 @@ def _fused_shared_expert_name(name: str, n_routed_experts: int) -> str:
     return name.replace("mlp.shared_experts.", f"mlp.experts.{n_routed_experts}.", 1)
 
 
-def _lora_base_layer_name(name: str) -> str:
-    """Where a LoRA wrapper keeps parameter `name`: on its `base_layer`."""
-    module, _, leaf = name.rpartition(".")
-    return f"{module}.base_layer.{leaf}"
+def _remap_glm5next_kv_scale_name(name: str, params_dict: dict) -> str | None:
+    """Map GLM5Next checkpoint cache scales to its nested MLA parameters.
+
+    GLM checkpoints use `self_attn.attn` (or bare `self_attn`) scale
+    names, while vLLM registers them under `self_attn.mla_attn.mla_attn`.
+    Keep this format-specific mapping here so other models using the shared
+    KV-scale remapper retain their existing naming behavior.
+    """
+    for scale in ("q", "k", "v"):
+        mla_suffix = f".self_attn.mla_attn.mla_attn.{scale}_scale"
+        for checkpoint_suffix in (
+            f".self_attn.attn.{scale}_scale",
+            f".self_attn.{scale}_scale",
+        ):
+            if name.endswith(checkpoint_suffix):
+                mla_name = name[: -len(checkpoint_suffix)] + mla_suffix
+                if mla_name in params_dict:
+                    return mla_name
+
+    return maybe_remap_kv_scale_name(name, params_dict)
 
 
 def _find_unique_weight_name(params_dict, name):
-    """Resolve a checkpoint weight by exact suffix through LoRA wrappers."""
-    names = (name, _lora_base_layer_name(name))
-    for candidate in names:
-        if candidate in params_dict:
-            return candidate
-    suffixes = tuple(f".{candidate}" for candidate in names)
-    matches = [candidate for candidate in params_dict if candidate.endswith(suffixes)]
+    """Resolve a checkpoint weight by exact suffix."""
+    if name in params_dict:
+        return name
+    matches = [candidate for candidate in params_dict if candidate.endswith(f".{name}")]
     return matches[0] if len(matches) == 1 else None
 
 

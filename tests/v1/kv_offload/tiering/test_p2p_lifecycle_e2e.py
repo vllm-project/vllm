@@ -139,7 +139,10 @@ def test_inference_continues_during_secondary_memory_registration(
 def test_tier_construction_error_fails_startup(
     vllm_runner, monkeypatch, tmp_path, async_init
 ):
+    from glob import glob
+
     from vllm.config import KVTransferConfig
+    from vllm.distributed.device_communicators.shm_broadcast import SHM_PATH
 
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     invalid_root = tmp_path / "not-a-directory"
@@ -167,6 +170,9 @@ def test_tier_construction_error_fails_startup(
         ),
     ):
         pass
+    assert config.engine_id is not None
+    leftover = glob(f"{SHM_PATH}/vllm_offload_{config.engine_id}.mmap*")
+    assert leftover == []
 
 
 @pytest.fixture
@@ -430,7 +436,7 @@ def test_inference_uses_completion_buffered_after_disconnect(
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     ports = reserve_ports(2)
-    source_id = f"127.0.0.1:{ports[0]}".encode()
+    source_peer_id = f"127.0.0.1:{ports[0]}".encode()
     target_endpoint = f"tcp://127.0.0.1:{ports[1]}".encode()
     buffered = threading.Event()
     recv = zmq.Socket.recv_multipart
@@ -442,7 +448,7 @@ def test_inference_uses_completion_buffered_after_disconnect(
         if (
             sock.getsockopt(zmq.TYPE) == zmq.ROUTER
             and sock.getsockopt(zmq.LAST_ENDPOINT) == target_endpoint
-            and frames[0] == source_id
+            and frames[0].startswith(source_peer_id + b"#")
             and msgspec.msgpack.decode(frames[-1]).get("type") == "transfer_done"
         ):
             buffered.set()
