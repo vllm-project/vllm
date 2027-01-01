@@ -43,6 +43,7 @@ from vllm.v1.hisparse.types import HiSparsePageTransfer, HiSparseRowMirror
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
 )
+from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
 from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
 
 if TYPE_CHECKING:
@@ -390,6 +391,9 @@ class HiSparseConnectorWorker:
             None,
         )
         self._pending_invalid_block_ids: list[int] = []
+        self.request_hashes = cache_handles[0].runtime.request_hashes
+        if self.request_hashes is not None:
+            self._request_hash_staging = UvaBufferPool(max_num_reqs, torch.int64)
         # Destination block ids of host copies this worker has run.
         self._completed_host_copy_dst_ids: list[int] = []
         self._post_forward_transfers: list[HiSparsePageTransfer] = []
@@ -425,6 +429,17 @@ class HiSparseConnectorWorker:
         if self._pending_invalid_block_ids:
             self.invalidate_blocks(self._pending_invalid_block_ids, indices)
             self._pending_invalid_block_ids.clear()
+
+    def set_request_hashes(self, request_ids: list[str]) -> None:
+        """Identify the current request in each batch row for RPLRU takeover."""
+        if self.request_hashes is None or self.backend.is_current_stream_capturing():
+            return
+        # Hashes are process-local. Reserve -1 for unused batch rows.
+        hashes = [hash(request_id) & ((1 << 63) - 1) for request_id in request_ids]
+        n = len(hashes)
+        staged = self._request_hash_staging.copy_to_uva(hashes)
+        self.request_hashes[:n].copy_(staged, non_blocking=True)
+        self.request_hashes[n:].fill_(-1)
 
     def _init_dma(self) -> None:
         host_caches = tuple(cache.runtime.host_cache for cache in self.cache_handles)
@@ -490,6 +505,8 @@ class HiSparseConnectorWorker:
         self._pending_invalid_block_ids.extend(metadata.host_block_ids)
         if request_state_indices is not None:
             self.set_request_state_indices(request_state_indices)
+            if request_ids is not None:
+                self.set_request_hashes(request_ids)
         if metadata.residency_updates:
             assert self.residency is not None
             assert request_state_indices is not None and request_ids is not None

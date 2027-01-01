@@ -8,7 +8,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 import numpy as np
 import psutil
@@ -142,6 +142,8 @@ class ResolvedHiSparseConfig:
     # verification row's top-k.
     max_union_rows: int
     eager_host_mirror: bool = True
+    eviction_policy: Literal["lru", "rplru"] = "lru"
+    rplru_initial_age: int = 8
 
     @classmethod
     def from_vllm_config(
@@ -198,6 +200,8 @@ class ResolvedHiSparseConfig:
             device_buffer_size=device_buffer_size,
             max_union_rows=min_device_buffer_size,
             eager_host_mirror=config.eager_host_mirror,
+            eviction_policy=config.eviction_policy,
+            rplru_initial_age=config.rplru_initial_age,
         )
 
     def in_units(self, rows_per_unit: int) -> ResolvedHiSparseConfig:
@@ -227,7 +231,7 @@ def _check_residency_shared_memory(
     # The kernel uses remaining shared memory to lower the hash-table load.
     hot_size = config.device_buffer_size
     num_chunks = cdiv(hot_size, 32)
-    required = 4 * (2 * (config.max_union_rows + 1) + 3 * num_chunks + 7) + 2 * hot_size
+    required = 4 * (2 * (config.max_union_rows + 1) + 3 * num_chunks + 8) + 2 * hot_size
     device_index = (
         device.index
         if device.index is not None
@@ -690,6 +694,7 @@ class HiSparseIndexGroup:
         top_k: int,
         copy_stream: torch.Stream | None = None,
         logical_topk_ready: torch.Event | None = None,
+        eviction_policy: Literal["lru", "rplru"] = "lru",
     ) -> None:
         self.device_global_indices = torch.full(
             (max_num_reqs, hot_buffer_stride),
@@ -702,6 +707,28 @@ class HiSparseIndexGroup:
             hot_buffer_stride, dtype=torch.int32, device=device
         ).to(torch.int16)
         self.lru_slots = self.lru_init.repeat(max_num_reqs, 1).contiguous()
+        # RPLRU orders slots by priority (step - age) instead of recency.
+        # Empty slots start at the lowest priority so they are evicted first;
+        # request_steps counts decode steps per request state row.
+        self.slot_priorities: torch.Tensor | None = None
+        self.request_steps: torch.Tensor | None = None
+        self.state_request_hashes: torch.Tensor | None = None
+        # A KV-sharing reader group aliases the owner's RPLRU state; only
+        # the owner advances the step clock.
+        self.shares_owner_state = False
+        if eviction_policy == "rplru":
+            self.slot_priorities = torch.full(
+                (max_num_reqs, hot_buffer_stride),
+                torch.iinfo(torch.int32).min,
+                dtype=torch.int32,
+                device=device,
+            )
+            self.request_steps = torch.zeros(
+                max_num_reqs, dtype=torch.int32, device=device
+            )
+            self.state_request_hashes = torch.full(
+                (max_num_reqs,), -1, dtype=torch.int64, device=device
+            )
         self.shared_topk = _create_shared_topk_state(device, max_swap_rows, top_k)
         self.copy_stream = (
             copy_stream if copy_stream is not None else _create_copy_stream(device)
@@ -756,6 +783,7 @@ class HiSparseRuntime:
         # block table and need not be contiguous in the shared slab.
         self.hot_buffer_stride = config.device_buffer_size
         self.max_union_rows = config.max_union_rows
+        self.rplru_initial_age = config.rplru_initial_age
         if self.device.type == "cuda":
             _check_residency_shared_memory(self.device, config)
 
@@ -775,6 +803,7 @@ class HiSparseRuntime:
                 config.top_k,
                 copy_stream,
                 logical_topk_ready,
+                config.eviction_policy,
             )
             index_group.leader = self
         else:
@@ -798,6 +827,7 @@ class HiSparseRuntime:
         self.cache_ops: Any = None
         self.host_pool: HiSparseHostPool | None = None
         self.request_state_indices: torch.Tensor | None = None
+        self.request_hashes: torch.Tensor | None = None
         self.device_group_index = -1
         self._swap_step.clear()
         self._swap_staged.clear()
@@ -840,6 +870,10 @@ class HiSparseRuntime:
             group, owner_group = self.index_group, owner.index_group
             group.device_global_indices = owner_group.device_global_indices
             group.lru_slots = owner_group.lru_slots
+            group.slot_priorities = owner_group.slot_priorities
+            group.request_steps = owner_group.request_steps
+            group.state_request_hashes = owner_group.state_request_hashes
+            group.shares_owner_state = True
             group.swap_stats = owner_group.swap_stats
         self.hot = PagedCacheView.bind(
             raw_tensor,
@@ -958,6 +992,12 @@ class HiSparseRuntime:
         compute_stream.wait_stream(group.copy_stream)
         group.device_global_indices.fill_(-1)
         group.lru_slots.copy_(group.lru_init.expand_as(group.lru_slots))
+        if group.slot_priorities is not None:
+            group.slot_priorities.fill_(torch.iinfo(torch.int32).min)
+            assert group.request_steps is not None
+            group.request_steps.zero_()
+            assert group.state_request_hashes is not None
+            group.state_request_hashes.fill_(-1)
         group.swap_stats.zero_()
         group.copy_stream.wait_stream(compute_stream)
 
@@ -1014,6 +1054,7 @@ class HiSparseRuntime:
         return_valid_counts: bool = False,
         shared_rows: slice,
         first_request: int = 0,
+        advance_rplru_step: bool = False,
         attention_indices_out: torch.Tensor | None = None,
         valid_counts_out: torch.Tensor | None = None,
     ) -> None:
@@ -1048,6 +1089,12 @@ class HiSparseRuntime:
         swap_device_physical_rows = shared.swap_device_physical_rows[shared_rows]
         swap_counts = shared.swap_counts[shared_rows]
 
+        request_hashes = (
+            self.request_hashes[first_request:]
+            if group.slot_priorities is not None and self.request_hashes is not None
+            else None
+        )
+
         # Rows past num_valid_rows and rows without request state come out as
         # -1 so the attention kernel masks them.
         self.cache_ops.hisparse_resolve_residency(
@@ -1076,6 +1123,12 @@ class HiSparseRuntime:
             if device_handle is not None and device_handle.view is not None
             else 0,
             num_valid_rows,
+            group.slot_priorities,
+            group.request_steps,
+            group.state_request_hashes if request_hashes is not None else None,
+            request_hashes,
+            self.rplru_initial_age,
+            advance_rplru_step,
         )
 
     def _swap_rows(self, shared_rows: slice) -> None:
@@ -1099,6 +1152,7 @@ class HiSparseRuntime:
         block_size: int,
         return_valid_counts: bool,
         shared_rows: slice,
+        advance_rplru_step: bool,
         attention_indices_out: torch.Tensor | None,
         valid_counts_out: torch.Tensor | None,
         num_valid_rows: torch.Tensor,
@@ -1120,6 +1174,7 @@ class HiSparseRuntime:
                 return_valid_counts=return_valid_counts,
                 shared_rows=shared_rows,
                 first_request=device_handle.forward.request_offset,
+                advance_rplru_step=advance_rplru_step,
                 attention_indices_out=attention_indices_out,
                 valid_counts_out=valid_counts_out,
             )
@@ -1165,6 +1220,8 @@ class HiSparseRuntime:
     ) -> HiSparseTopKResult:
         """Resolve once per group and ensure this layer's rows are available."""
         num_tokens = logical_topk_indices.shape[0]
+        key = _ubatch_key()
+        first_call = self._swap_step[key] == 0
         shared_rows = self._step_rows(num_tokens, device_handle.forward.token_offset)
         group = self.index_group
         hot = self.hot
@@ -1183,12 +1240,14 @@ class HiSparseRuntime:
                 block_size=block_size,
                 return_valid_counts=return_valid_counts,
                 shared_rows=shared_rows,
+                # Only the KV owner advances the clock once per microbatch.
+                advance_rplru_step=first_call and not group.shares_owner_state,
                 attention_indices_out=attention_indices_out,
                 valid_counts_out=valid_counts_out,
                 num_valid_rows=num_valid_rows,
             )
 
-        if not self._swap_staged[_ubatch_key()]:
+        if not self._swap_staged[key]:
             self._stage_this_layer(shared_rows)
         self.wait_for_staged_swap()
 
@@ -1454,8 +1513,16 @@ def initialize_hisparse_runtime_buffers(
     request_state_indices = torch.full(
         (max_num_reqs,), -1, dtype=torch.int32, device=device
     )
+    request_hashes = None
+    if any(
+        cache.runtime.index_group.slot_priorities is not None for cache in cache_handles
+    ):
+        request_hashes = torch.full(
+            (max_num_reqs,), -1, dtype=torch.int64, device=device
+        )
     for cache_handle in cache_handles:
         cache_handle.runtime.request_state_indices = request_state_indices
+        cache_handle.runtime.request_hashes = request_hashes
 
 
 def create_hisparse_cache_handle(
