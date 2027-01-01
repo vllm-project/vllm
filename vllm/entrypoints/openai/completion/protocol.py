@@ -537,6 +537,25 @@ class CompletionRequest(OpenAIBaseModel):
             return data
         validate_beam_search_request(data)
 
+        # These fields are integers, but `mode="before"` runs on the raw
+        # request data, so non-integer values (e.g. JSON booleans or strings)
+        # would otherwise be coerced by Pydantic (`bool` is an `int` subclass)
+        # or match/fail in the comparisons below (e.g. `False == 0`).
+        for field_name in (
+            "prompt_logprobs",
+            "logprobs",
+            "max_tokens",
+            "min_tokens",
+            "n",
+            "seed",
+            "top_k",
+            "truncate_prompt_tokens",
+            "priority",
+            "routed_experts_prompt_start",
+            "stream_interval",
+        ):
+            validate_integer_input(data.get(field_name), field_name)
+
         if (
             data.get("use_beam_search")
             and data.get("echo")
@@ -565,12 +584,6 @@ class CompletionRequest(OpenAIBaseModel):
                 parameter="logprob_token_ids",
             )
 
-        # These fields are integers, but `mode="before"` runs on the raw
-        # request data, so a non-numeric value (e.g. a JSON string) would
-        # reach the comparisons below and raise TypeError -> HTTP 500. Reject
-        # it here so the client gets a clean 400 instead.
-        for field_name in ("prompt_logprobs", "logprobs"):
-            validate_integer_input(data.get(field_name), field_name)
         if (prompt_logprobs := data.get("prompt_logprobs")) is not None:
             if data.get("stream") and (prompt_logprobs > 0 or prompt_logprobs == -1):
                 raise VLLMValidationError(
