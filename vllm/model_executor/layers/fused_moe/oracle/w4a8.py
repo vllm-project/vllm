@@ -7,13 +7,17 @@ from typing import TYPE_CHECKING
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.config.kernel import MoEBackend
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEQuantConfig,
     int4_w4afp8_moe_quant_config,
 )
-from vllm.model_executor.layers.fused_moe.oracle.base import make_moe_kernel
+from vllm.model_executor.layers.fused_moe.oracle.base import (
+    MoEKernelOracle,
+    make_moe_kernel,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8DynamicTokenSym,
@@ -29,6 +33,8 @@ logger = init_logger(__name__)
 class W4A8MoeBackend(Enum):
     CUTLASS = "CUTLASS"
     HUMMING = "HUMMING"
+    # No compute backend: requantization sources only dequantize weights.
+    NONE = "NONE"
 
 
 def backend_to_kernel_cls(
@@ -56,40 +62,55 @@ def backend_to_kernel_cls(
         raise ValueError(f"Unknown W4A8 MoE backend: {backend.value}")
 
 
+def map_w4a8_backend(runner_backend: MoEBackend) -> W4A8MoeBackend:
+    """Map user's MoEBackend to W4A8MoeBackend."""
+    mapping = {
+        "cutlass": W4A8MoeBackend.CUTLASS,
+        "humming": W4A8MoeBackend.HUMMING,
+    }
+    if backend := mapping.get(runner_backend):
+        return backend
+    raise ValueError(
+        f"moe_backend='{runner_backend}' is not supported for W4A8 MoE. "
+        f"Expected one of {list(mapping)}."
+    )
+
+
+class W4A8MoEKernelOracle(MoEKernelOracle[W4A8MoeBackend]):
+    """W4A8 (INT4, FP8) MoE backend selection for one deployment configuration."""
+
+    name = "W4A8"
+    placeholder_backend = W4A8MoeBackend.NONE
+
+    def backend_to_kernel_cls(
+        self, backend: W4A8MoeBackend
+    ) -> list[type[mk.FusedMoEExperts]]:
+        return backend_to_kernel_cls(backend)
+
+
 def select_w4a8_moe_backend(
     config: FusedMoEConfig,
     weight_key: QuantKey | None = kInt4Static,
     activation_key: QuantKey | None = kFp8DynamicTokenSym,
 ) -> tuple[W4A8MoeBackend, type[mk.FusedMoEExperts]]:
-    backends = [W4A8MoeBackend.CUTLASS, W4A8MoeBackend.HUMMING]
+    source = W4A8MoEKernelOracle.maybe_skip_for_requantization_source()
+    if source is not None:
+        return source
+
+    available_backends = [W4A8MoeBackend.CUTLASS, W4A8MoeBackend.HUMMING]
+    oracle = W4A8MoEKernelOracle(config, weight_key, activation_key)
+
     if config.moe_backend != "auto":
-        backend_map = {
-            "cutlass": W4A8MoeBackend.CUTLASS,
-            "humming": W4A8MoeBackend.HUMMING,
-        }
-        if config.moe_backend not in backend_map:
-            raise ValueError(
-                f"moe_backend='{config.moe_backend}' is not supported for W4A8 MoE. "
-                f"Expected one of {list(backend_map)}."
-            )
-        backends = [backend_map[config.moe_backend]]
+        requested_backend = map_w4a8_backend(config.moe_backend)
+        return oracle.return_or_raise(requested_backend, available_backends)
 
-    activation_format = config.activation_format
-
-    reasons = []
-    for backend in backends:
-        for kernel_cls in backend_to_kernel_cls(backend):
-            supported, reason = kernel_cls.is_supported_config(
-                kernel_cls,
-                config,
-                weight_key,
-                activation_key,
-                activation_format,
-            )
-            if supported:
-                logger.debug_once("Using %s W4A8 MoE backend.", backend.value)
-                return backend, kernel_cls
-            reasons.append(f"{kernel_cls.__name__}: {reason}")
+    reasons: list[str] = []
+    for backend in available_backends:
+        kernel_cls, rejected = oracle.try_backend(backend)
+        if kernel_cls is not None:
+            logger.debug_once(oracle.make_log_backend(backend, available_backends))
+            return backend, kernel_cls
+        reasons.extend(f"{cls.__name__}: {reason}" for cls, reason in rejected)
 
     raise NotImplementedError(
         "No W4A8 MoE backend supports the deployment configuration: "
