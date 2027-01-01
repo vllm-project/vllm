@@ -8,7 +8,7 @@ is three grouped GEMMs over those segments with no permute/unpermute:
 
     gate = grouped_mm(x, w_gate[E+B])      # [NvS, I]
     up   = grouped_mm(x, w_up[E+B])        # [NvS, I]
-    act  = silu(gate) * up * route_weight  # route weights applied here
+    act  = silu(gate) * up                # optionally weighted here
     out  = grouped_mm(act, w_down[E+B])    # [NvS, H]
 
 Rows `[E, E+B)` are the redundant-expert prefetch slots that
@@ -31,6 +31,9 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
+)
+from vllm.model_executor.layers.fused_moe.prepare_finalize.moonep import (
+    MoonEPWeightedCombineMetadata,
 )
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
@@ -191,11 +194,7 @@ class MoonEPExperts(mk.FusedMoEExpertsModular):
             "process_weights_after_loading() not called"
         )
         assert expert_tokens_meta is not None
-        # MoonEPPrepareAndFinalize returns route weights in NvS order as the
-        # dispatched topk_weights, and per-row segment lengths as
-        # expert_tokens_meta.
-        route_weights_nvs = topk_weights
-        assert route_weights_nvs.dim() == 1
+        assert expert_tokens_meta.expert_num_tokens is not None
         cu_seqlens = torch.cumsum(
             expert_tokens_meta.expert_num_tokens, dim=0, dtype=torch.int32
         )
@@ -208,9 +207,11 @@ class MoonEPExperts(mk.FusedMoEExpertsModular):
         )
         act = torch.nn.functional.silu(gate)
         act.mul_(up)
-        if not apply_router_weight_on_input:
-            # Input-weighted routing (top-1, e.g. Llama 4) was already
-            # applied to the activations by prepare(), before dispatch.
-            act.mul_(route_weights_nvs.to(act.dtype).unsqueeze(-1))
+        if not apply_router_weight_on_input and not isinstance(
+            expert_tokens_meta, MoonEPWeightedCombineMetadata
+        ):
+            # Only the original output-weighted path has weights in NvS order.
+            assert topk_weights.dim() == 1
+            act.mul_(topk_weights.to(act.dtype).unsqueeze(-1))
         # Padding rows past the last segment come out zero-filled.
         output.copy_(moonep_grouped_gemm(act, w2, cu_seqlens))
