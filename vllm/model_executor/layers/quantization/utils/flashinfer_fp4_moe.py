@@ -170,12 +170,16 @@ def _shard_nvfp4_moe_weights_per_die(layer, res, w13, w13_scale, w2, w2_scale):
             replace_parameter(layer, param_name, shard[name])
             shard[name] = getattr(layer, param_name)
 
-        # Views preserve visibility of EPLB's in-place updates.
+        # Views preserve visibility of EPLB's in-place updates. Build them
+        # from the parameter's data, not the parameter: a view of an
+        # nn.Parameter keeps the parameter (and thus the layer, via the
+        # weight loader bound method) alive through a C++ reference the
+        # garbage collector cannot traverse, leaking the layer.
         shard["w13_weight_scale"] = nvfp4_swizzled_scale_to_cutedsl_mma_view(
-            shard["w13_weight_scale_param"]
+            shard["w13_weight_scale_param"].data
         )
         shard["w2_weight_scale"] = nvfp4_swizzled_scale_to_cutedsl_mma_view(
-            shard["w2_weight_scale_param"]
+            shard["w2_weight_scale_param"].data
         )
         shards.append(shard)
     return shards

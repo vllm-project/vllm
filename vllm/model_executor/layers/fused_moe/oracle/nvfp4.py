@@ -594,8 +594,14 @@ def make_nvfp4_moe_quant_config(
         )
 
     if backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL:
-        w13_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(w13_scale)
-        w2_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(w2_scale)
+        # Build the views from the parameter's data, not the parameter
+        # itself: a view of an nn.Parameter keeps the parameter (and thus
+        # the layer, via the weight loader bound method) alive through a
+        # C++ reference the garbage collector cannot traverse, leaking
+        # the layer. A view of .data aliases the same storage, so
+        # in-place reloads and EPLB updates stay visible.
+        w13_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(w13_scale.data)
+        w2_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(w2_scale.data)
 
     a1_gscale = 1.0 / a13_scale
     a2_gscale = 1.0 / a2_scale
