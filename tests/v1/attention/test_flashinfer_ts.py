@@ -227,3 +227,73 @@ def test_metadata_tensors_keep_their_addresses_across_builds():
         ptrs.add((lens.data_ptr(), table.data_ptr(), tuple(table.shape)))
 
     assert len(ptrs) == 1, f"metadata moved between builds: {ptrs}"
+
+
+@pytest.mark.parametrize(
+    ("kv_cache_dtype", "q_dtype", "apply_q_scale"),
+    [
+        ("auto", torch.bfloat16, False),
+        ("bfloat16", torch.bfloat16, False),
+        ("float16", torch.float16, False),
+        ("fp8", torch.bfloat16, False),
+        ("fp8", torch.float8_e4m3fn, True),
+        ("fp8_e4m3", torch.float8_e4m3fn, True),
+    ],
+)
+def test_forward_applies_q_scale_only_to_fp8_queries(
+    kv_cache_dtype: str, q_dtype: torch.dtype, apply_q_scale: bool
+):
+    """Only FP8 queries are divided by q_scale; unquantized queries must not
+    fold layer._q_scale_float into softmax_scale."""
+    from types import SimpleNamespace
+
+    from vllm.v1.attention.backends.flashinfer_ts import (
+        FlashInferTSImpl,
+        FlashInferTSMetadata,
+    )
+
+    class _StubWrapper:
+        def __init__(self) -> None:
+            self.kwargs: dict = {}
+
+        def run(self, **kwargs) -> None:
+            self.kwargs = kwargs
+
+    h, d, b, sq = 2, 64, 1, 1
+    scale = d**-0.5
+    impl = FlashInferTSImpl(
+        num_heads=h,
+        head_size=d,
+        scale=scale,
+        num_kv_heads=h,
+        kv_cache_dtype=kv_cache_dtype,
+    )
+    is_fp8_kv = kv_cache_dtype.startswith("fp8")
+    layer = SimpleNamespace(
+        _q_scale_float=0.05,
+        _k_scale_float=0.25,
+        _v_scale_float=0.5,
+    )
+    wrapper = _StubWrapper()
+    md = FlashInferTSMetadata(
+        seq_lens=torch.ones(b, dtype=torch.int32),
+        block_table=torch.zeros((b, 1), dtype=torch.int32),
+        num_reqs=b,
+        num_actual_tokens=b * sq,
+        query_len=sq,
+        wrapper=wrapper,
+    )
+    q = torch.zeros(b * sq, h * d, dtype=q_dtype)
+    out_dtype = torch.bfloat16 if apply_q_scale else q_dtype
+    out = torch.zeros(b * sq, h * d, dtype=out_dtype)
+    kv_dtype = torch.uint8 if is_fp8_kv else q_dtype
+    kv = torch.zeros(1, h, 16, 2 * d, dtype=kv_dtype)
+    impl.forward(layer, q, q, q, kv, md, out)
+
+    expected_q_scale = layer._q_scale_float if (is_fp8_kv and apply_q_scale) else 1.0
+    expected_k_scale = layer._k_scale_float if is_fp8_kv else 1.0
+    expected_v_scale = layer._v_scale_float if is_fp8_kv else 1.0
+    assert wrapper.kwargs["softmax_scale"] == pytest.approx(
+        scale * expected_q_scale * expected_k_scale
+    )
+    assert wrapper.kwargs["output_scale"] == pytest.approx(expected_v_scale)

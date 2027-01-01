@@ -47,7 +47,11 @@ from vllm.v1.attention.backend import (
     MultipleOf,
     max_decode_query_len,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheSpec,
+    is_quantized_kv_cache,
+)
 
 if TYPE_CHECKING:
     from vllm.config.cache import CacheDType
@@ -427,13 +431,23 @@ class FlashInferTSImpl(AttentionImpl[FlashInferTSMetadata]):
         needs_cast = kernel_dtype is not out.dtype
         kernel_out = torch.empty_like(out, dtype=kernel_dtype) if needs_cast else out
 
+        if is_quantized_kv_cache(self.kv_cache_dtype):
+            q_scale = (
+                layer._q_scale_float
+                if q.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+                else 1.0
+            )
+            k_scale = layer._k_scale_float
+            v_scale = layer._v_scale_float
+        else:
+            q_scale = k_scale = v_scale = 1.0
         attn_metadata.wrapper.run(
             q=q,
             paged_kv_cache=(k_cache, v_cache),
             seq_lens_kv=attn_metadata.seq_lens,
             block_tables=attn_metadata.block_table,
-            softmax_scale=self.scale * layer._q_scale_float * layer._k_scale_float,
-            output_scale=layer._v_scale_float,
+            softmax_scale=self.scale * q_scale * k_scale,
+            output_scale=v_scale,
             out=kernel_out,
             validate=False,
         )
