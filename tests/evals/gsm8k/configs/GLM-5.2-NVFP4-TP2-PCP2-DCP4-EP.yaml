@@ -3,19 +3,25 @@ accuracy_threshold: 0.90
 num_questions: 1319
 num_fewshot: 5
 max_concurrency: 100
-# Bound the DCP-aware FlashInfer workspace to 2.39 GiB at the 4,096-token
-# scheduler cap.
+startup_max_wait_seconds: 2400
+expect_prefix_cache_hits: true
 server_args: >-
   --compilation-config '{"cudagraph_mode":"PIECEWISE"}'
   --max-model-len 4096
   --max-num-batched-tokens 4096
   --safetensors-load-strategy prefetch
   --moe-backend flashinfer_cutlass
-  --prefill-context-parallel-size 4
+  --tensor-parallel-size 2
+  --prefill-context-parallel-size 2
   --decode-context-parallel-size 4
   --dcp-comm-backend ag_rs
   --enable-expert-parallel
-  --kv-cache-dtype fp8
+  --attention-backend FLASHMLA_SPARSE
+  --kv-cache-dtype fp8_ds_mla
+  --block-size 64
+  --cp-kv-cache-interleave-size 1
+  --enable-prefix-caching
+  --enable-chunked-prefill
 env:
   PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
   VLLM_LOGGING_LEVEL: "DEBUG"
