@@ -2935,10 +2935,11 @@ def test_schedule_concurrent_batches(
     scheduler.update_from_output(scheduler_output1, model_runner_output)
 
 
-def test_full_sequence_admission_covers_the_first_decode_step():
+@pytest.mark.parametrize(("max_tokens", "waits"), [(4, True), (1, False)])
+def test_full_sequence_admission_covers_the_first_decode_step(max_tokens, waits):
     """Admission counts the first spec decode step, so a request whose step
     needs a block the pool lacks waits instead of being preempted after its
-    prefill runs."""
+    prefill runs. A request that finishes with its prefill has no such step."""
     scheduler = create_scheduler(
         block_size=16,
         num_blocks=7,  # Six usable blocks after the null block.
@@ -2978,9 +2979,11 @@ def test_full_sequence_admission_covers_the_first_decode_step():
         step()
 
     [request] = create_requests(
-        num_requests=1, num_tokens=30, max_tokens=4, req_ids=["v"]
+        num_requests=1, num_tokens=30, max_tokens=max_tokens, req_ids=["v"]
     )
     scheduler.add_request(request)
+    step()
+    assert (request in scheduler.waiting) is waits
     for _ in range(100):
         if not scheduler.requests:
             break
@@ -2988,6 +2991,46 @@ def test_full_sequence_admission_covers_the_first_decode_step():
 
     assert not scheduler.requests
     assert request.num_preemptions == 0
+
+
+@pytest.mark.parametrize(("num_tokens", "admitted"), [(29, True), (30, False)])
+def test_full_sequence_admission_keeps_lookahead_without_a_decode_step(
+    num_tokens, admitted
+):
+    """The last prefill chunk allocates the lookahead even when it ends the
+    request, so a chunked prompt is admitted only if both fit."""
+    model_config = ModelConfig(
+        model="Qwen/Qwen3-Next-80B-A3B-Instruct",
+        max_model_len=128,
+        skip_tokenizer_init=True,
+    )
+    scheduler = create_scheduler(
+        model=model_config.model,
+        max_model_len=128,
+        max_num_batched_tokens=20,
+        block_size=16,
+        num_blocks=3,  # 32 usable slots after the null block.
+        speculative_config=SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=3,
+            target_model_config=model_config,
+            target_parallel_config=ParallelConfig(),
+        ),
+    )
+    assert scheduler.num_lookahead_tokens == 3
+    [request] = create_requests(num_requests=1, num_tokens=num_tokens, max_tokens=1)
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    if not admitted:
+        assert not output.num_scheduled_tokens
+        return
+    assert output.num_scheduled_tokens == {request.request_id: 20}
+    _model_output(scheduler, output, [[]])
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {request.request_id: num_tokens - 20}
+    _model_output(scheduler, output, [[7]])
+    assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
 
 
 @pytest.mark.parametrize("enable_chunked_prefill", [True, False])
@@ -4347,13 +4390,12 @@ def _runner_output(
     )
 
 
-@pytest.mark.parametrize(
-    "load_done_before_pause", [False, True], ids=["load-in-flight", "load-done"]
-)
-def test_pause_new_drains_async_kv_loads(load_done_before_pause: bool):
-    """A PAUSED_NEW (pause mode="wait") drain must finish requests that hold KV
-    blocks for an async load, keep blockless queued requests queued, and leave
-    no blocks behind, so the post-drain cache reset succeeds."""
+@pytest.mark.parametrize("pause_state", [PauseState.PAUSED_NEW, PauseState.PAUSED_ALL])
+@pytest.mark.parametrize("load", ["in-flight", "done", "promoted"])
+def test_clearing_pause_drains_async_kv_loads(load: str, pause_state: PauseState):
+    """The drain of a pause that clears the KV cache must finish async loads and,
+    under PAUSED_NEW (mode="wait"), their requests; keep blockless queued requests
+    queued; and leave no blocks behind, so the post-drain cache reset succeeds."""
     block_size = 16
     scheduler = create_scheduler(
         enable_prefix_caching=True,
@@ -4371,13 +4413,20 @@ def test_pause_new_drains_async_kv_loads(load_done_before_pause: bool):
     output = scheduler.schedule()
     assert loading.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     pending_recv = {"loading"}
-    if load_done_before_pause:
+    if load == "in-flight":
+        scheduler.update_from_output(output, _runner_output([]))
+    else:
         scheduler.update_from_output(output, _runner_output([], pending_recv))
         pending_recv = None
-    else:
-        scheduler.update_from_output(output, _runner_output([]))
+    if load == "promoted":
+        assert scheduler._handle_blocked_waiting_request(loading)
 
-    scheduler.set_pause_state(PauseState.PAUSED_NEW)
+    keep = pause_state == PauseState.PAUSED_ALL
+    if keep:
+        # A keep pause that does not clear the KV cache does not wait.
+        scheduler.set_pause_state(pause_state)
+        assert not scheduler.has_requests()
+    scheduler.set_pause_state(pause_state, drain_kv_loads=True)
     scheduler.add_request(queued)
 
     num_steps = 0
@@ -4385,7 +4434,7 @@ def test_pause_new_drains_async_kv_loads(load_done_before_pause: bool):
         num_steps += 1
         assert num_steps <= 4, "pause drain did not finish"
         output = scheduler.schedule()
-        assert set(output.num_scheduled_tokens) <= {"loading"}
+        assert set(output.num_scheduled_tokens) <= (set() if keep else {"loading"})
         scheduler.update_from_output(
             output, _runner_output(list(output.num_scheduled_tokens), pending_recv)
         )
@@ -4393,14 +4442,21 @@ def test_pause_new_drains_async_kv_loads(load_done_before_pause: bool):
 
     # What pause runs once drained; it raises if the load still holds blocks.
     assert scheduler.reset_prefix_cache(reset_running_requests=True)
-    assert loading.status == RequestStatus.FINISHED_LENGTH_CAPPED
-    assert loading.request_id not in scheduler.requests
-    assert list(scheduler.waiting) == [queued]
+    if keep:
+        assert loading.status == RequestStatus.PREEMPTED
+    else:
+        assert loading.status == RequestStatus.FINISHED_LENGTH_CAPPED
+        assert loading.request_id not in scheduler.requests
+    kept = [loading, queued] if keep else [queued]
+    assert list(scheduler.waiting) == kept
     assert queued.status == RequestStatus.WAITING
+    assert not scheduler.deferred_waiting
+    assert not scheduler._parked_reserved_blocks
 
+    # The kept requests look their KV up again.
     scheduler.set_pause_state(PauseState.UNPAUSED)
     scheduler.schedule()
-    assert queued.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert all(r.status == RequestStatus.WAITING_FOR_REMOTE_KVS for r in kept)
 
 
 def test_pause_new_ignores_streaming_session_waiting_for_input():
@@ -11177,6 +11233,16 @@ def test_diffusion_prompt_logprobs_arrive_with_first_tokens(async_scheduling, tm
     assert output.new_prompt_logprobs_tensors is None
     assert output.prefill_stats is None
     assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+
+
+def test_diffusion_admission_covers_the_canvas_of_a_single_token_request():
+    """A diffusion prefill samples no token, so even `max_tokens=1` needs room
+    for a canvas step."""
+    # 32 usable slots hold the prompt but not the prompt and its canvas.
+    scheduler = _diffusion_scheduler(async_scheduling=False, num_blocks=3)
+    [request] = create_requests(num_requests=1, num_tokens=30, max_tokens=1)
+    scheduler.add_request(request)
+    assert not scheduler.schedule().num_scheduled_tokens
 
 
 def test_diffusion_scheduler_narrows_the_canvas_per_request():

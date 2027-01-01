@@ -15,6 +15,7 @@ from collections import defaultdict
 from collections.abc import Collection, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from time import perf_counter_ns
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
@@ -1021,6 +1022,8 @@ class NixlBaseConnectorWorker:
         self.consumer_notification_counts_by_req = defaultdict[ReqId, int](int)
         self.expected_consumer_notifications_by_req: dict[ReqId, int] = {}
         self.xfer_stats = NixlKVConnectorStats()
+        # The push writer can record preparation while the main thread takes a snapshot.
+        self._xfer_stats_lock = threading.Lock()
 
         self._physical_blocks_per_logical_kv_block = 1
         self._sync_block_size_with_kernel()
@@ -2697,6 +2700,15 @@ class NixlBaseConnectorWorker:
                     new_expiry,
                 )
 
+    def _make_prepped_xfer(self, *args: Any, **kwargs: Any) -> TransferHandle:
+        """Time a successful preparation independently of transfer completion."""
+        start_ns = perf_counter_ns()
+        handle = self.nixl_wrapper.make_prepped_xfer(*args, **kwargs)
+        duration_s = (perf_counter_ns() - start_ns) / 1e9
+        with self._xfer_stats_lock:
+            self.xfer_stats.record_prepare(duration_s)
+        return handle
+
     def _pop_done_transfers(
         self, transfers: dict[str, list[int]]
     ) -> tuple[set[str], set[str]]:
@@ -2763,8 +2775,8 @@ class NixlBaseConnectorWorker:
             return self.nixl_wrapper.get_xfer_telemetry(handle)
         except Exception as e:
             logger.warning_once(
-                "NIXL transfer telemetry is unavailable (%s); KV transfer "
-                "stats will be omitted. Transfers are unaffected.",
+                "NIXL transfer telemetry is unavailable (%s). Native transfer "
+                "stats will be omitted. Transfers and prepare times are unaffected.",
                 type(e).__name__,
             )
             return None
@@ -3107,10 +3119,10 @@ class NixlBaseConnectorWorker:
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
         """Get the KV transfer stats for the connector."""
-        # Clear stats for next iteration
-        if not self.xfer_stats.is_empty():
+        with self._xfer_stats_lock:
+            if self.xfer_stats.is_empty():
+                return None
             return self.xfer_stats.clone_and_reset()
-        return None
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Return and clear the set of block IDs that failed to load.
