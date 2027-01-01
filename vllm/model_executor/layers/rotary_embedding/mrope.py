@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import math
+
 import torch
 
 from vllm.platforms import current_platform
@@ -439,7 +441,8 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
                 )
 
         query_shape = query.shape
-        query = query.view(num_tokens, -1, self.head_size)
+        num_heads = math.prod(query_shape[1:]) // self.head_size
+        query = query.view(num_tokens, num_heads, self.head_size)
         query_rot = query[..., : self.rotary_dim]
         query_pass = query[..., self.rotary_dim :]
         query_rot = self.apply_rotary_emb.forward_native(
@@ -450,7 +453,8 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
         query = torch.cat((query_rot, query_pass), dim=-1).reshape(query_shape)
 
         key_shape = key.shape
-        key = key.view(num_tokens, -1, self.head_size)
+        num_kv_heads = math.prod(key_shape[1:]) // self.head_size
+        key = key.view(num_tokens, num_kv_heads, self.head_size)
         key_rot = key[..., : self.rotary_dim]
         key_pass = key[..., self.rotary_dim :]
         key_rot = self.apply_rotary_emb.forward_native(
@@ -474,7 +478,8 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
         query_shape = query.shape
         key_shape = key.shape
 
-        query = query.view(num_tokens, -1, self.head_size)
+        num_heads = math.prod(query_shape[1:]) // self.head_size
+        query = query.view(num_tokens, num_heads, self.head_size)
         query_rot = query[..., : self.rotary_dim]
         query_pass = query[..., self.rotary_dim :]
         query_rot = self.apply_rotary_emb(
@@ -484,7 +489,8 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
         )
         query = torch.cat((query_rot, query_pass), dim=-1).reshape(query_shape)
 
-        key = key.view(num_tokens, -1, self.head_size)
+        num_kv_heads = math.prod(key_shape[1:]) // self.head_size
+        key = key.view(num_tokens, num_kv_heads, self.head_size)
         key_rot = key[..., : self.rotary_dim]
         key_pass = key[..., self.rotary_dim :]
         key_rot = self.apply_rotary_emb(

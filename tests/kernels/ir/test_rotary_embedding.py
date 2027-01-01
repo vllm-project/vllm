@@ -329,3 +329,238 @@ def test_query_only_functional_overload(provider, rotary_ratio):
     out = impl.func_impl_fn(positions, q_view, hs, cos_sin_cache, neox)
     assert_close(ir.ops.rotary_embedding_query_only, out, ref)
     torch.testing.assert_close(qkv, qkv_before, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("is_neox", [True, False])
+@pytest.mark.parametrize("positions_shape", [(0,), (0, 4), (2, 0)])
+def test_rotary_embedding_empty_batch(
+    monkeypatch: pytest.MonkeyPatch,
+    dtype: torch.dtype,
+    is_neox: bool,
+    positions_shape: tuple[int, ...],
+) -> None:
+    """Empty (0-token) batches return empty tensors without reshape ambiguity errors."""
+    from vllm.kernels.vllm_c import (
+        rotary_embedding_functional,
+        rotary_embedding_query_only_functional,
+    )
+
+    head_size = 64
+    rotary_dim = 32
+    num_heads, num_kv_heads = 8, 2
+    target_device = DEVICE if IS_GPGPU_DEVICE else "cpu"
+    _, _, _, _, cos_sin_cache, _ = ir.ops.rotary_embedding.generate_inputs(
+        num_tokens=1,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        rotary_dim=rotary_dim,
+        dtype=dtype,
+        is_neox=is_neox,
+        device=target_device,
+    )
+    positions = torch.empty(positions_shape, dtype=torch.int64, device=target_device)
+    query = torch.empty(
+        (*positions_shape, num_heads * head_size), dtype=dtype, device=target_device
+    )
+    key = torch.empty(
+        (*positions_shape, num_kv_heads * head_size), dtype=dtype, device=target_device
+    )
+
+    q_static, k_static = RotaryEmbedding.forward_static(
+        positions, query, key, head_size, rotary_dim, cos_sin_cache, is_neox
+    )
+    assert q_static.shape == query.shape and q_static.dtype == dtype
+    assert k_static is not None and k_static.shape == key.shape
+
+    from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+
+    with set_current_vllm_config(
+        VllmConfig(device_config=DeviceConfig(device=target_device))
+    ):
+        rope = RotaryEmbedding(head_size, rotary_dim, 4096, 10000, is_neox, dtype).to(
+            target_device
+        )
+    q_native_layer, k_native_layer = rope.forward_native(positions, query, key)
+    assert q_native_layer.shape == query.shape
+    assert k_native_layer is not None and k_native_layer.shape == key.shape
+    q_only_layer, k_none_layer = rope.forward_native(positions, query, None)
+    assert q_only_layer.shape == query.shape and k_none_layer is None
+
+    out_q, out_k = rope_native(positions, query, key, head_size, cos_sin_cache, is_neox)
+    assert out_q.shape == query.shape and out_k.shape == key.shape
+    out_q_only = rope_query_only_native(
+        positions, query, head_size, cos_sin_cache, is_neox
+    )
+    assert out_q_only.shape == query.shape
+
+    # Also verify per-head strided layout (*positions_shape, num_heads, head_size).
+    query_3d = torch.empty(
+        (*positions_shape, num_heads, head_size), dtype=dtype, device=target_device
+    )
+    key_3d = torch.empty(
+        (*positions_shape, num_kv_heads, head_size), dtype=dtype, device=target_device
+    )
+    out_q_3d, out_k_3d = rope_native(
+        positions, query_3d, key_3d, head_size, cos_sin_cache, is_neox
+    )
+    assert out_q_3d.shape == query_3d.shape and out_k_3d.shape == key_3d.shape
+
+    # Verify functional Inductor lowerings reshape 0-token tensors cleanly
+    # before invoking the C++ out-of-place kernel.
+    recorded_shapes: list[tuple[torch.Size, torch.Size | None]] = []
+
+    def _stub_rotary_embedding_out(
+        pos: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor | None,
+        q_out: torch.Tensor,
+        k_out: torch.Tensor | None,
+        hs: int,
+        cache: torch.Tensor,
+        neox: bool,
+    ) -> None:
+        recorded_shapes.append((q.shape, None if k is None else k.shape))
+
+    import vllm._custom_ops as custom_ops
+
+    monkeypatch.setattr(
+        custom_ops, "rotary_embedding_out", _stub_rotary_embedding_out, raising=False
+    )
+    func_q, func_k = rotary_embedding_functional(
+        positions, query, key, head_size, cos_sin_cache, is_neox
+    )
+    assert func_q.shape == query.shape and func_k.shape == key.shape
+    func_q_only = rotary_embedding_query_only_functional(
+        positions, query_3d, head_size, cos_sin_cache, is_neox
+    )
+    assert func_q_only.shape == query_3d.shape
+    assert recorded_shapes == [
+        (
+            torch.Size([0, num_heads, head_size]),
+            torch.Size([0, num_kv_heads, head_size]),
+        ),
+        (torch.Size([0, num_heads, head_size]), None),
+    ]
+
+
+@pytest.mark.parametrize("positions_shape", [(0,), (3, 0)])
+def test_multimodal_and_long_rope_empty_batch(
+    positions_shape: tuple[int, ...],
+) -> None:
+    """Multimodal and scaled Python RoPE layers handle 0-token batches."""
+    from types import SimpleNamespace
+
+    from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.rotary_embedding.bailing_mrope import (
+        BailingMRotaryEmbedding,
+    )
+    from vllm.model_executor.layers.rotary_embedding.ernie45_vl_rope import (
+        Ernie4_5_VLRotaryEmbedding,
+    )
+    from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
+    from vllm.model_executor.layers.rotary_embedding.phi3_long_rope_scaled_rope import (
+        Phi3LongRoPEScaledRotaryEmbedding,
+    )
+
+    target_device = DEVICE if IS_GPGPU_DEVICE else "cpu"
+    dtype = torch.float16
+    head_size = 64
+    num_heads, num_kv_heads = 4, 2
+    positions = torch.empty(positions_shape, dtype=torch.int64, device=target_device)
+    query = torch.empty((0, num_heads * head_size), dtype=dtype, device=target_device)
+    key = torch.empty((0, num_kv_heads * head_size), dtype=dtype, device=target_device)
+
+    vllm_cfg = VllmConfig(device_config=DeviceConfig(device=target_device))
+    vllm_cfg.model_config = SimpleNamespace(max_model_len=256)  # type: ignore[assignment]
+    with set_current_vllm_config(vllm_cfg):
+        for interleaved in (False, True):
+            mrope = MRotaryEmbedding(
+                head_size,
+                head_size,
+                4096,
+                10000,
+                True,
+                dtype,
+                mrope_section=[8, 12, 12],
+                mrope_interleaved=interleaved,
+            ).to(target_device)
+            mq, mk = mrope.forward_native(positions, query, key)
+            assert mq.shape == query.shape and mk is not None and mk.shape == key.shape
+            if len(positions_shape) == 1:
+                tq, tk = mrope._forward_text_rope(positions, query, key)
+                assert tq.shape == query.shape and tk.shape == key.shape
+
+        bailing = BailingMRotaryEmbedding(
+            head_size,
+            head_size,
+            4096,
+            10000,
+            True,
+            dtype,
+            mrope_section=[16, 8, 8],
+        ).to(target_device)
+        bq, bk = bailing.forward_native(positions, query, key)
+        assert bq.shape == query.shape and bk is not None and bk.shape == key.shape
+
+        ernie = Ernie4_5_VLRotaryEmbedding(
+            head_size,
+            head_size,
+            4096,
+            10000,
+            True,
+            dtype,
+            mrope_section=[12, 12, 8],
+            mrope_interleaved=False,
+        ).to(target_device)
+        eq, ek = ernie.forward_native(positions, query, key)
+        assert eq.shape == query.shape and ek is not None and ek.shape == key.shape
+
+        if len(positions_shape) == 1:
+            phi3 = Phi3LongRoPEScaledRotaryEmbedding(
+                head_size,
+                head_size,
+                256,
+                512,
+                10000,
+                True,
+                dtype,
+                short_factor=[1.0] * (head_size // 2),
+                long_factor=[1.0] * (head_size // 2),
+            ).to(target_device)
+            pq, pk = phi3.forward(positions, query, key)
+            assert pq.shape == query.shape and pk is not None and pk.shape == key.shape
+
+
+def test_rotary_embedding_torch_compile_dynamic_empty_batch() -> None:
+    """Piecewise dynamic torch.compile handles non-empty followed by 0-token batches."""
+    target_device = DEVICE if IS_GPGPU_DEVICE else "cpu"
+    dtype = torch.float16
+    head_size = 64
+    num_heads, num_kv_heads = 8, 2
+    _, _, _, _, cos_sin_cache, _ = ir.ops.rotary_embedding.generate_inputs(
+        num_tokens=1,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        rotary_dim=head_size,
+        dtype=dtype,
+        is_neox=True,
+        device=target_device,
+    )
+    compiled_rope = torch.compile(rope_native, dynamic=True)
+    compiled_q_only = torch.compile(rope_query_only_native, dynamic=True)
+
+    for n_tok in (7, 0):
+        pos = torch.zeros((n_tok,), dtype=torch.int64, device=target_device)
+        q = torch.zeros(
+            (n_tok, num_heads * head_size), dtype=dtype, device=target_device
+        )
+        k = torch.zeros(
+            (n_tok, num_kv_heads * head_size), dtype=dtype, device=target_device
+        )
+        out_q, out_k = compiled_rope(pos, q, k, head_size, cos_sin_cache, True)
+        assert out_q.shape == q.shape and out_k.shape == k.shape
+        out_q_only = compiled_q_only(pos, q, head_size, cos_sin_cache, True)
+        assert out_q_only.shape == q.shape

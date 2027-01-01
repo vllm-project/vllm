@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Rotary Positional Embeddings Base Class."""
 
+import math
+
 import torch
 
 import vllm.kernels  # noqa: F401
@@ -175,13 +177,15 @@ class RotaryEmbedding(RotaryEmbeddingBase):
 
         Also the reference for fusion matchers and kernel tests.
         """
+        positions_ndim = positions.dim()
         positions = positions.flatten()
         num_tokens = positions.shape[0]
         cos_sin = cos_sin_cache.index_select(0, positions)
         cos, sin = cos_sin.chunk(2, dim=-1)
 
         query_shape = query.shape
-        query = query.view(num_tokens, -1, head_size)
+        num_heads = math.prod(query_shape[positions_ndim:]) // head_size
+        query = query.reshape(num_tokens, num_heads, head_size)
         query_rot = query[..., :rotary_dim]
         query_pass = query[..., rotary_dim:]
         query_rot = ApplyRotaryEmb.forward_static(
@@ -195,7 +199,8 @@ class RotaryEmbedding(RotaryEmbeddingBase):
         # key may be None in some cases, e.g. cross-layer KV sharing
         if key is not None:
             key_shape = key.shape
-            key = key.view(num_tokens, -1, head_size)
+            num_kv_heads = math.prod(key_shape[positions_ndim:]) // head_size
+            key = key.reshape(num_tokens, num_kv_heads, head_size)
             key_rot = key[..., :rotary_dim]
             key_pass = key[..., rotary_dim:]
             key_rot = ApplyRotaryEmb.forward_static(
