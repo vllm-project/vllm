@@ -115,6 +115,16 @@ class BaseFrontendArgs:
     with request values taking precedence. Useful for setting default
     behavior for reasoning models. Example: '{"enable_thinking": false}'
     to disable thinking mode by default for Qwen3/DeepSeek models."""
+    constitution: str | None = None
+    """The file path to a constitution (markdown), or the constitution text
+    inline. Injected server-side at the start of every chat-like request,
+    before the chat template renders. Clients cannot inspect, alter, or
+    disable it."""
+    constitution_mode: Literal["auto", "prepend"] = "auto"
+    """How the constitution is applied when the request already starts with a
+    system or developer message: 'auto' merges it into that message, 'prepend'
+    adds a separate leading system message. Harmony renderers merge into
+    instructions regardless."""
     reasoning_effort_map: dict[str, str] | None = None
     """JSON mapping that rewrites a request's reasoning effort to a value the
     chat template supports, for templates that silently fall back on efforts

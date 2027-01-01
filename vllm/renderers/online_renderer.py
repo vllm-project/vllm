@@ -59,6 +59,10 @@ from vllm.renderers.chat_utils import (
     ConversationMessage,
     has_non_text_content,
 )
+from vllm.renderers.constitution import (
+    apply_constitution,
+    merge_with_constitution,
+)
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.inputs.preprocess import (
     extract_prompt_components,
@@ -535,6 +539,9 @@ class OnlineRenderer:
                 instructions, request_input = extract_instructions_from_messages(
                     request_input
                 )
+            instructions = merge_with_constitution(
+                self.chat_template_config.constitution, instructions
+            )
             descriptions = self._get_harmony_builtin_tool_descriptions(
                 request.tools,
                 tool_types,
@@ -671,7 +678,11 @@ class OnlineRenderer:
         # for more info: see comment in `maybe_serialize_tool_calls`
         _mt.maybe_serialize_tool_calls(request)  # type: ignore[arg-type]
 
+        harmony_config = self.chat_template_config
         chat_messages = list(request.messages)
+        chat_messages = apply_constitution(
+            chat_messages, harmony_config.constitution, harmony_config.constitution_mode
+        )
         instructions, chat_messages = extract_instructions_from_messages(chat_messages)
 
         # Add system message.
@@ -920,6 +931,11 @@ class OnlineRenderer:
         tok_params: TokenizeParams | None = None,
     ) -> tuple[list[ConversationMessage], list[EngineInput]]:
         """Render messages and apply parser adjustments to generation requests."""
+        config = self.chat_template_config
+        if config.constitution:
+            messages = apply_constitution(
+                messages, config.constitution, config.constitution_mode
+            )
         renderer = self.renderer
         if tok_params is None:
             tok_params = request.build_tok_params(self.model_config)

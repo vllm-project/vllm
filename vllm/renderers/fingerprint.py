@@ -306,6 +306,8 @@ def _builtin_chat_template(renderer: "BaseRenderer[Any]") -> str | None:
 def _flags(
     renderer: "BaseRenderer[Any]", settings: RenderFingerprintSettings
 ) -> dict[str, Any]:
+    from vllm.renderers.constitution import constitution_sha256
+
     # The template settings as the renderer applies them.
     template = renderer.chat_template_config
     model_config = renderer.model_config
@@ -324,6 +326,12 @@ def _flags(
         ),
         "chat_template_content_format": template.chat_template_content_format,
         "default_chat_template_kwargs": template.default_chat_template_kwargs or None,
+        "constitution_sha256": (
+            constitution_sha256(template.constitution)
+            if getattr(template, "constitution", None)
+            else None
+        ),
+        "constitution_mode": getattr(template, "constitution_mode", None) or None,
         "reasoning_parser": settings.reasoning_parser,
         "reasoning_effort_map": template.reasoning_effort_map or None,
         "anthropic_disabled_thinking_effort": (
