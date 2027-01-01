@@ -33,6 +33,7 @@ import torch
 from cutlass import Float32, Int64, Uint32
 
 from .cutedsl.host import (
+    layout,
     stream,
     to_cute,
 )
@@ -294,6 +295,10 @@ GATE_UP_SHAPE = (3, 4, 1)
 DOWN_SHAPE = (2, 4, 1)
 
 
+# Compiled kernels by weight layout, shared by every layer.
+_compiled: dict = {}
+
+
 class DenseMlp:
     """FP8 block-scaled gate_up with the clamped SwiGLU, then the down projection
     of a TP shard of `Glm5NextMLP` (output still TP-partial)."""
@@ -312,7 +317,10 @@ class DenseMlp:
             else block_scales(w2_scale, self.n2, self.inter)
         )  # fmt: skip
         self.limit, self.ue8m0 = limit, ue8m0
-        self.compiled: dict = {}
+        weights = (self.w13, self.s13, self.w2, self.s2)
+        self.compiled = _compiled.setdefault(
+            (*(layout(t) for t in weights), limit, ue8m0), {}
+        )
 
     def supports(self, tokens: int) -> bool:
         shapes = ((self.n1, self.k, GATE_UP_SHAPE), (self.n2, self.inter, DOWN_SHAPE))
