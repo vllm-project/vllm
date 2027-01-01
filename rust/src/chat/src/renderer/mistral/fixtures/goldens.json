@@ -2661,5 +2661,162 @@
    }
   ],
   "reasoning_effort": "high"
+ },
+ {
+  "name": "v15-flash/default",
+  "version": "v15-flash",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hello"
+   }
+  ],
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]"
+ },
+ {
+  "name": "v15-flash/low",
+  "version": "v15-flash",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hello"
+   }
+  ],
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Hello[/INST]",
+  "reasoning_effort": "low"
+ },
+ {
+  "name": "v15-flash/high",
+  "version": "v15-flash",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hello"
+   }
+  ],
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]",
+  "reasoning_effort": "high"
+ },
+ {
+  "name": "v15-flash/max",
+  "version": "v15-flash",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hello"
+   }
+  ],
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]Hello[/INST]",
+  "reasoning_effort": "max"
+ },
+ {
+  "name": "v15-flash/json_object",
+  "version": "v15-flash",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hello"
+   }
+  ],
+  "text": "<s>[MODEL_SETTINGS]{\"json_schema\": {\"anyOf\": [{\"type\": \"object\"}, {\"type\": \"array\"}]}, \"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]",
+  "response_format": {
+   "type": "json_object"
+  }
+ },
+ {
+  "name": "v15-flash/json_schema",
+  "version": "v15-flash",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hello"
+   }
+  ],
+  "text": "<s>[MODEL_SETTINGS]{\"json_schema\": {\"type\": \"object\", \"properties\": {\"z\": {\"type\": \"string\", \"description\": \"Café\"}, \"a\": {\"type\": \"number\", \"minimum\": 1e-05}}, \"required\": [\"z\", \"a\"]}, \"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]",
+  "response_format": {
+   "type": "json_schema",
+   "json_schema": {
+    "name": "o",
+    "schema": {
+     "type": "object",
+     "properties": {
+      "z": {
+       "type": "string",
+       "description": "Café"
+      },
+      "a": {
+       "type": "number",
+       "minimum": 1e-05
+      }
+     },
+     "required": [
+      "z",
+      "a"
+     ]
+    }
+   }
+  }
+ },
+ {
+  "name": "v15-flash/json_schema/tools/max",
+  "version": "v15-flash",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hello"
+   }
+  ],
+  "text": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"nop\", \"description\": \"d\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"json_schema\": {\"type\": \"object\", \"properties\": {\"z\": {\"type\": \"string\", \"description\": \"Café\"}, \"a\": {\"type\": \"number\", \"minimum\": 1e-05}}, \"required\": [\"z\", \"a\"]}, \"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]Hello[/INST]",
+  "response_format": {
+   "type": "json_schema",
+   "json_schema": {
+    "name": "o",
+    "schema": {
+     "type": "object",
+     "properties": {
+      "z": {
+       "type": "string",
+       "description": "Café"
+      },
+      "a": {
+       "type": "number",
+       "minimum": 1e-05
+      }
+     },
+     "required": [
+      "z",
+      "a"
+     ]
+    }
+   }
+  },
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "nop",
+     "description": "d",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "reasoning_effort": "max"
+ },
+ {
+  "name": "v15-flash/text",
+  "version": "v15-flash",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hello"
+   }
+  ],
+  "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]",
+  "response_format": {
+   "type": "text"
+  }
  }
 ]

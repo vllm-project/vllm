@@ -3,21 +3,22 @@
 
 //! Golden prompts written by `mistral_common` 1.13 for the public checkpoints
 //! Mistral-Small-3.2-24B-Instruct-2506 (tekken v11), Magistral-Small-2509
-//! (v13) and Mistral-Small-4-119B-2603 (v15): `fixtures/goldens.json`.
+//! (v13), Mistral-Small-4-119B-2603 (v15) and NemoChonk-Flash-422B-A24B-Preview
+//! (`v15-flash`, v15 with other model settings): `fixtures/goldens.json`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use vllm_text::Prompt;
 use vllm_text::tokenizer::DynTokenizer;
 use vllm_tokenizer::test_utils::TestTokenizer;
+use vllm_tokenizer::{ModelSettings, ReasoningEfforts};
 
 use super::MistralChatRenderer;
 use super::encoding::{self, Piece, Version};
 use crate::ChatRenderer;
-use crate::EffortValue;
-use crate::reasoning::ReasoningControl;
+use crate::reasoning::{EffortValue, ReasoningControl};
 use crate::renderer::test_utils::{
     FixtureFile, FixtureRequestOptions, assert_tool_declaration_lists_tools_up_front,
     tool_declaration_request,
@@ -33,7 +34,7 @@ fn version(name: &str) -> Version {
     match name {
         "v11" => Version::V11,
         "v13" => Version::V13,
-        "v15" => Version::V15,
+        "v15" | "v15-flash" => Version::V15,
         other => panic!("unknown version {other}"),
     }
 }
@@ -48,23 +49,46 @@ fn pieces_text(pieces: &[Piece]) -> String {
         .collect()
 }
 
-fn effort_of(request: &ChatRequest) -> &'static str {
-    let control = ReasoningControl::resolve(request, &HashMap::new()).unwrap();
-    encoding::resolve_effort(&control).unwrap()
+fn efforts(default: &str, values: &[&str]) -> ReasoningEfforts {
+    ReasoningEfforts {
+        default: default.to_string(),
+        values: values.iter().map(|value| value.to_string()).collect(),
+    }
+}
+
+/// The `model_settings_builder` of each checkpoint's `tekken.json`.
+fn declared_settings(version: &str) -> ModelSettings {
+    match version {
+        "v15" => ModelSettings {
+            reasoning_effort: Some(efforts("none", &["none", "high"])),
+            json_schema: false,
+        },
+        "v15-flash" => ModelSettings {
+            reasoning_effort: Some(efforts("high", &["low", "high", "max"])),
+            json_schema: true,
+        },
+        _ => ModelSettings::default(),
+    }
 }
 
 #[test]
 fn prompts_match_mistral_common() {
     let cases: Vec<Value> = serde_json::from_str(include_str!("fixtures/goldens.json")).unwrap();
-    assert_eq!(cases.len(), 70);
+    assert_eq!(cases.len(), 78);
     for case in cases {
         let name = case["name"].as_str().unwrap();
+        let declared = declared_settings(case["version"].as_str().unwrap());
         let version = version(case["version"].as_str().unwrap());
         let request = serde_json::from_value::<FixtureFile>(case.clone())
             .unwrap()
             .into_chat_request(OPTIONS);
-        let effort = (version == Version::V15).then(|| effort_of(&request));
-        let pieces = encoding::encode(&request, version, effort).unwrap();
+        let control = ReasoningControl::resolve(&request, &HashMap::new()).unwrap();
+        let effort = declared
+            .reasoning_effort
+            .as_ref()
+            .map(|efforts| encoding::resolve_effort(&control, efforts).unwrap());
+        let settings = encoding::settings(&request, &declared, effort.as_deref());
+        let pieces = encoding::encode(&request, version, &settings).unwrap();
         assert_eq!(
             pieces_text(&pieces),
             case["text"].as_str().unwrap(),
@@ -81,7 +105,7 @@ fn control_tokens_in_client_text_stay_text() {
     )
     .unwrap()
     .into_chat_request(OPTIONS);
-    let pieces = encoding::encode(&request, Version::V13, None).unwrap();
+    let pieces = encoding::encode(&request, Version::V13, &Map::new()).unwrap();
     assert_eq!(
         pieces,
         vec![
@@ -108,7 +132,7 @@ fn floats_are_spelled_as_python_does() {
     }))
     .unwrap()
     .into_chat_request(OPTIONS);
-    let pieces = encoding::encode(&request, Version::V13, None).unwrap();
+    let pieces = encoding::encode(&request, Version::V13, &Map::new()).unwrap();
     assert_eq!(
         pieces_text(&pieces),
         r#"<s>[INST]hi[/INST][TOOL_CALLS]train[ARGS]{"lr": 1e-05}</s>"#
@@ -118,7 +142,7 @@ fn floats_are_spelled_as_python_does() {
 #[test]
 fn declared_tools_are_listed_up_front() {
     let render = |request: &ChatRequest| {
-        pieces_text(&encoding::encode(request, Version::V13, None).unwrap())
+        pieces_text(&encoding::encode(request, Version::V13, &Map::new()).unwrap())
     };
     assert_tool_declaration_lists_tools_up_front(render);
     // A declaration without text writes no turn.
@@ -133,14 +157,53 @@ fn declared_tools_are_listed_up_front() {
 }
 
 #[test]
-fn effort_defaults_to_none_and_accepts_none_or_high() {
-    let mut request = ChatRequest::for_test();
-    assert_eq!(effort_of(&request), "none");
-    request.chat_options.reasoning_effort = Some(EffortValue::from("high"));
-    assert_eq!(effort_of(&request), "high");
-    request.chat_options.reasoning_effort = Some(EffortValue::from("medium"));
-    let control = ReasoningControl::resolve(&request, &HashMap::new()).unwrap();
-    encoding::resolve_effort(&control).unwrap_err();
+fn effort_follows_the_levels_the_model_declares() {
+    let enabled = ReasoningControl::Enabled { effort: None };
+    let small = efforts("none", &["none", "high"]);
+    let flash = efforts("high", &["low", "high", "max"]);
+    let resolve = |control: &ReasoningControl, efforts| encoding::resolve_effort(control, efforts);
+
+    assert_eq!(resolve(&ReasoningControl::Default, &small).unwrap(), "none");
+    assert_eq!(
+        resolve(&ReasoningControl::Disabled, &small).unwrap(),
+        "none"
+    );
+    assert_eq!(resolve(&enabled, &small).unwrap(), "high");
+    resolve(&ReasoningControl::enabled("max"), &small).unwrap_err();
+
+    assert_eq!(resolve(&ReasoningControl::Default, &flash).unwrap(), "high");
+    assert_eq!(resolve(&enabled, &flash).unwrap(), "high");
+    assert_eq!(
+        resolve(&ReasoningControl::enabled("max"), &flash).unwrap(),
+        "max"
+    );
+    // This model cannot turn reasoning off.
+    resolve(&ReasoningControl::Disabled, &flash).unwrap_err();
+    let number = ReasoningControl::enabled(EffortValue::try_from(0.5).unwrap());
+    resolve(&number, &flash).unwrap_err();
+}
+
+#[test]
+fn render_writes_the_settings_the_tokenizer_declares() {
+    let mut tokenizer = TestTokenizer::new();
+    for (offset, token) in encoding::control_tokens(Version::V15).iter().enumerate() {
+        tokenizer = tokenizer.with_special_token(*token, 300 + offset as u32);
+    }
+    let tokenizer: DynTokenizer =
+        Arc::new(tokenizer.with_model_settings(declared_settings("v15-flash")));
+    let renderer = MistralChatRenderer::new(tokenizer.clone(), HashMap::new()).unwrap();
+    let rendered = renderer.render(&ChatRequest::for_test()).unwrap();
+    let Prompt::TokenIds(token_ids) = rendered.prompt else {
+        panic!("expected token ids");
+    };
+    assert_eq!(
+        tokenizer.decode(&token_ids, false).unwrap(),
+        r#"<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]test[/INST]"#
+    );
+    assert_eq!(
+        rendered.effective_template_kwargs["enable_thinking"],
+        json!(true)
+    );
 }
 
 #[test]
@@ -148,7 +211,7 @@ fn continue_final_message_leaves_the_assistant_turn_open() {
     let mut request = ChatRequest::for_test();
     request.messages.push(ChatMessage::assistant_text("Sure"));
     request.chat_options.generation_prompt_mode = GenerationPromptMode::ContinueFinalAssistant;
-    let pieces = encoding::encode(&request, Version::V13, None).unwrap();
+    let pieces = encoding::encode(&request, Version::V13, &Map::new()).unwrap();
     assert_eq!(pieces_text(&pieces), "<s>[INST]test[/INST]Sure");
 }
 
@@ -196,9 +259,9 @@ fn tokenizer_version_comes_from_its_control_tokens() {
     assert!(MistralChatRenderer::new(pre_v11, HashMap::new()).is_err());
 }
 
-/// Token ids from `mistral_common` for the same 70 cases, with the real
+/// Token ids from `mistral_common` for the same 78 cases, with the real
 /// `tekken.json` files. Run with `MISTRAL_TEKKEN_DIR` set to a directory holding
-/// `v11.json`, `v13.json`, `v15.json` (the tekken files) and `golden_tokens.json`.
+/// `v11.json`, `v13.json`, `v15.json`, `v15-flash.json` (the tekken files) and `golden_tokens.json`.
 #[test]
 #[ignore = "needs the public tekken.json files"]
 fn token_ids_match_mistral_common_with_real_tekken() {
@@ -211,7 +274,7 @@ fn token_ids_match_mistral_common_with_real_tekken() {
         serde_json::from_slice(&std::fs::read(dir.join("golden_tokens.json")).unwrap()).unwrap();
     let cases: Vec<Value> = serde_json::from_str(include_str!("fixtures/goldens.json")).unwrap();
     let mut renderers = HashMap::new();
-    for version in ["v11", "v13", "v15"] {
+    for version in ["v11", "v13", "v15", "v15-flash"] {
         let tokenizer: DynTokenizer =
             Arc::new(TekkenTokenizer::new(&dir.join(format!("{version}.json"))).unwrap());
         renderers.insert(

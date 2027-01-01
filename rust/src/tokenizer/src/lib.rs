@@ -23,7 +23,7 @@ pub use checkpoint_json::{
 pub use error::{Result, TokenizerError};
 pub use hf::HuggingFaceTokenizer;
 pub use incremental::{DecodedText, IncrementalDecoder, TokenAnchor, TokenAttribution};
-pub use tekken::TekkenTokenizer;
+pub use tekken::{ModelSettings, ReasoningEfforts, TekkenTokenizer};
 pub use tiktoken::{TiktokenOptions, TiktokenTokenizer};
 pub use unavailable::UnavailableTokenizer;
 
@@ -122,6 +122,12 @@ pub trait Tokenizer: Send + Sync {
     /// Return whether the given token ID is special.
     fn is_special_id(&self, _token_id: u32) -> bool {
         false
+    }
+
+    /// The settings the model takes in its prompt, when the tokenizer file
+    /// declares them (Mistral tekken v15).
+    fn model_settings(&self) -> Option<&ModelSettings> {
+        None
     }
 
     /// Create a stateful incremental decoder primed with the given prompt

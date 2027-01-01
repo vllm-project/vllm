@@ -96,21 +96,24 @@ impl MistralChatRenderer {
 impl ChatRenderer for MistralChatRenderer {
     fn render(&self, request: &ChatRequest) -> Result<RenderedPrompt> {
         request.validate()?;
-        // Only v15 has a reasoning-effort control, written as [MODEL_SETTINGS].
-        let (effort, effective_template_kwargs) = if self.version == Version::V15 {
-            let control = ReasoningControl::resolve(request, &self.default_template_kwargs)?;
-            let effort = encoding::resolve_effort(&control)?;
-            let lowered = ReasoningControl::enabled(effort);
-            let lowered = if effort == "none" {
-                ReasoningControl::Disabled
-            } else {
-                lowered
-            };
-            (Some(effort), lowered.template_kwargs(request))
-        } else {
-            (None, request.chat_options.template_kwargs.clone())
+        // Only v15 files declare settings, written as [MODEL_SETTINGS].
+        let declared = self.tokenizer.model_settings();
+        let effort = declared
+            .and_then(|declared| declared.reasoning_effort.as_ref())
+            .map(|efforts| {
+                let control = ReasoningControl::resolve(request, &self.default_template_kwargs)?;
+                encoding::resolve_effort(&control, efforts)
+            })
+            .transpose()?;
+        let effective_template_kwargs = match effort.as_deref() {
+            Some("none") => ReasoningControl::Disabled.template_kwargs(request),
+            Some(effort) => ReasoningControl::enabled(effort).template_kwargs(request),
+            None => request.chat_options.template_kwargs.clone(),
         };
-        let pieces = encoding::encode(request, self.version, effort)?;
+        let settings = declared
+            .map(|declared| encoding::settings(request, declared, effort.as_deref()))
+            .unwrap_or_default();
+        let pieces = encoding::encode(request, self.version, &settings)?;
         Ok(RenderedPrompt {
             prompt: Prompt::TokenIds(self.token_ids(&pieces)?),
             media_order: None,
