@@ -99,7 +99,7 @@ def _should_pin_worker_slots(
     region: SharedOffloadRegion, worker_slot_only: bool
 ) -> tuple[bool, str | None]:
     """Return `(pin_worker_slots, full_region_reason)` for `region`."""
-    stride, slot, page = region._row_stride, region.cpu_page_size, region.page_size
+    stride, slot, page = region.row_stride, region.cpu_page_size, region.page_size
     min_savings = max(page, MIN_HOST_REGISTER_SAVED_BYTES)
     if region.layer_major and region.rank is not None:
         worker_pin_bytes = sum(length for _, length in region.iter_worker_slot_ranges())
@@ -134,7 +134,7 @@ def _iter_pin_ranges(
     if pin_worker_slots:
         # Round each slot out to pages; the worker's next slot is a page away.
         return region.iter_worker_slot_ranges()
-    stride = region._row_stride
+    stride = region.row_stride
     total_size = region.total_size_bytes
     rows_per_chunk = max(max_chunk_bytes // stride, 1)
     chunk_size = rows_per_chunk * stride
@@ -160,9 +160,7 @@ def pin_mmap_region(
     """
     registrar = region.registrar
     rank = region.rank
-    base = region._base
-    assert base is not None
-    base_ptr = base.data_ptr()
+    base_ptr = region.base_tensor.data_ptr()
     total_size = region.total_size_bytes
     # Chunks end on block-row boundaries, which are page aligned, so neither the
     # driver's page rounding nor any single block transfer straddles two
@@ -173,7 +171,7 @@ def pin_mmap_region(
         logger.info(
             "Registering full CPU offload region rank=%s (row=%d, slot=%d bytes): %s",
             rank,
-            region._row_stride,
+            region.row_stride,
             region.cpu_page_size,
             reason,
         )
