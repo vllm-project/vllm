@@ -1908,13 +1908,21 @@ def test_qsa_decode_selection_correctness(
 @pytest.mark.parametrize("seq_len_slack", [0, 1792])
 @pytest.mark.parametrize("force_chunk", [False, True])
 @pytest.mark.parametrize(
-    ("query_lens", "sequence_lens"),
+    ("query_lens", "sequence_lens", "page_size"),
     [
-        ([3, 33], [5120, 4224]),
-        ([1030, 64], [5120, 4224]),
-        ([1030, 64], [140_000, 139_264]),
+        ([3, 33], [5120, 4224], 24),
+        ([1030, 64], [5120, 4224], 24),
+        ([1030, 64], [140_000, 139_264], 24),
+        ([513], [8192], 144),
+        ([769], [16384], 272),
     ],
-    ids=["small-chunk", "large-chunk", "large-chunk-wide"],
+    ids=[
+        "small-chunk",
+        "large-chunk",
+        "large-chunk-wide",
+        "single-page144",
+        "single-page272",
+    ],
 )
 def test_qsa_prefill_selection_correctness(
     monkeypatch: pytest.MonkeyPatch,
@@ -1923,8 +1931,9 @@ def test_qsa_prefill_selection_correctness(
     dtype: torch.dtype,
     query_lens: list[int],
     sequence_lens: list[int],
+    page_size: int,
 ) -> None:
-    # page_size=24 (does not divide the 64-aligned clipped width) and an
+    # Use page sizes that do not divide the 64-aligned clipped width and an
     # oversized page table, so the clipped logits width comes from
     # max_seq_len, not page geometry. seq_len_slack > 0 simulates the
     # spec-decode case where the bound is an over-estimate. force_chunk
@@ -1937,10 +1946,10 @@ def test_qsa_prefill_selection_correctness(
     q = torch.randn(rows, heads, head_dim, device="cuda", dtype=torch.bfloat16).to(
         dtype
     )
-    pages_per_request = max(64, -(-max(sequence_lens) // (4 * 24)) + 1)
+    pages_per_request = max(64, -(-max(sequence_lens) // (4 * page_size)) + 1)
     num_pages = len(query_lens) * pages_per_request
     cache = torch.randn(
-        num_pages, 24, 1, head_dim, device="cuda", dtype=torch.bfloat16
+        num_pages, page_size, 1, head_dim, device="cuda", dtype=torch.bfloat16
     ).to(dtype)
     page_table = torch.randperm(num_pages, device="cuda", dtype=torch.int32).reshape(
         len(query_lens), -1
