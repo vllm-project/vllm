@@ -14,7 +14,7 @@ source, 2 a ratio-2 consumer with an Engram, 3 ratio-1 KV, index and
 candidate source, 4 a ratio-1 index source over 3's candidates. Twelve
 requests decode together once the last prefill is done, finish one by one
 and leave the last on its own: FULL decode graphs of 12 down to 1 requests
-(6 rows each), above 48 rows (the pinned projections), padded,
+(6 rows each), above 48 rows (the pinned projections on GB300), padded,
 row-sharded (from two requests) and low-batch (one request). The draft samples
 probabilistically (the requests at temperature 0), so the specialized-decode
 run samples on the vocabulary-sharded Markov chain and, above its batch limit,
@@ -28,7 +28,7 @@ they arrive, and two stock runs already differ. Prefill
 positions are compared before the decoder's bounded replay only, which runs
 the later layers of a prefill step on each request's last tokens.
 
-Needs four GB300 (SM103) GPUs; about 10 minutes, mostly two engine starts.
+Needs four B200 or GB300 GPUs; about 10 minutes, mostly three engine starts.
 """
 
 import zlib
@@ -40,6 +40,7 @@ import torch
 from vllm.model_executor.model_loader import register_model_loader
 from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.platforms import current_platform
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
@@ -322,7 +323,7 @@ class StepRecorder:
             return
         self._prompt_lens = prompt_lens
         self._steps: list[dict] = []
-        self._full = False
+        self._full = self._replayed_metadata = False
         manager = runner.cudagraph_manager
         assert manager is not None
         run_fullgraph = manager.run_fullgraph
@@ -332,14 +333,25 @@ class StepRecorder:
             return run_fullgraph(desc)
 
         manager.run_fullgraph = run_and_flag  # type: ignore[method-assign]
+        graphs = getattr(runner.model_state, "graphs", None)
+        if graphs is not None:
+            replay = graphs.replay
+
+            def replay_and_flag(key):
+                metadata = replay(key)
+                self._replayed_metadata = metadata is not None
+                return metadata
+
+            graphs.replay = replay_and_flag
         execute_model = runner.execute_model
 
         def execute_and_record(*args, **kwargs):
-            self._full = False
+            self._full = self._replayed_metadata = False
             output = execute_model(*args, **kwargs)
             state = runner.execute_model_state
             if not kwargs.get("dummy_run") and state is not None:
-                self._record(state.input_batch)
+                with gpu_sync_allowed():
+                    self._record(state.input_batch)
             return output
 
         runner.execute_model = execute_and_record
@@ -350,18 +362,21 @@ class StepRecorder:
         n, padded = batch.num_tokens, batch.num_tokens_after_padding
         positions = batch.positions[:n].tolist()
         input_ids = batch.input_ids[:n].tolist()
+        # Adaptive verification splits the drafts over the requests on the device.
+        query_starts = batch.query_start_loc.tolist()
         step = {
             "rows": n,
             "padded_rows": padded,
             "requests": batch.num_reqs,
             "full": self._full,
+            "replayed_metadata": self._replayed_metadata,
             "has_prefill": batch.has_prefill,
         }
         kept = []
         for i in range(batch.num_reqs):
             prompt = self._prompt_lens.index(int(batch.prefill_len_np[i]))
             decode = not batch.is_prefilling_np[i]
-            start, end = batch.query_start_loc_np[i : i + 2]
+            start, end = query_starts[i : i + 2]
             for row in range(start, end):
                 key = (prompt, positions[row])
                 if decode:
@@ -388,7 +403,14 @@ class StepRecorder:
             torch.save(self._steps, path)
 
 
-def _serve(vllm_runner, specialized_decode: bool, prompts, max_tokens, path: str):
+def _serve(
+    vllm_runner,
+    specialized_decode: bool,
+    adaptive: bool,
+    prompts,
+    max_tokens,
+    path: str,
+):
     """Greedy decode of `prompts`: each prompt's output tokens and the
     paths each rank took; the steps' rows saved under `path`."""
     from vllm import SamplingParams
@@ -407,7 +429,7 @@ def _serve(vllm_runner, specialized_decode: bool, prompts, max_tokens, path: str
             "method": "dspark",
             "num_speculative_tokens": DRAFTS,
             "draft_sample_method": "probabilistic",
-            "enable_adaptive_verification": False,
+            "enable_adaptive_verification": adaptive,
         },
         attention_config={
             "backend": "FLASHINFER_MLA_SPARSE_DSV41",
@@ -491,12 +513,9 @@ def _check_close(got: dict, want: dict, keys: list, layers, output: bool) -> Non
     assert len(flipped) <= len(keys) // 4, sorted(flipped)
 
 
-@pytest.mark.distributed(num_gpus=4)
-@pytest.mark.skipif(
-    not current_platform.is_device_capability(103),
-    reason="decode_backend=latency_specialized runs on GB300 (SM103)",
-)
-def test_specialized_decode_matches_the_model(vllm_runner, tmp_path):
+@pytest.fixture(scope="module")
+def stock(vllm_runner, tmp_path_factory):
+    """The prompts, their output lengths and the stock decode path's run of them."""
     if torch.accelerator.device_count() < 4:
         pytest.skip("needs four GPUs")
     g = torch.Generator().manual_seed(0)
@@ -507,8 +526,26 @@ def test_specialized_decode_matches_the_model(vllm_runner, tmp_path):
     # requests decode together; the last runs on alone.
     max_tokens = [60 + 2 * i for i in range(len(prompts) - 1)] + [120]
 
-    on, paths_on = _serve(vllm_runner, True, prompts, max_tokens, f"{tmp_path}/on")
-    off, paths_off = _serve(vllm_runner, False, prompts, max_tokens, f"{tmp_path}/off")
+    path = f"{tmp_path_factory.mktemp('stock')}/off"
+    off, paths_off = _serve(vllm_runner, False, False, prompts, max_tokens, path)
+    return prompts, max_tokens, off, paths_off, torch.load(path)
+
+
+@pytest.mark.distributed(num_gpus=4)
+@pytest.mark.skipif(
+    not (
+        current_platform.is_device_capability(100)
+        or current_platform.is_device_capability(103)
+    ),
+    reason="decode_backend=latency_specialized runs on SM100 or SM103",
+)
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_specialized_decode_matches_the_model(vllm_runner, tmp_path, stock, adaptive):
+    prompts, max_tokens, off, paths_off, want_steps = stock
+    lens = [len(p) for p in prompts]
+    on, paths_on = _serve(
+        vllm_runner, True, adaptive, prompts, max_tokens, f"{tmp_path}/on"
+    )
 
     # The executors run the target and DSpark draft models over their stock
     # layers, with every MoE layer on the low-batch GEMMs (the target's
@@ -544,16 +581,19 @@ def test_specialized_decode_matches_the_model(vllm_runner, tmp_path):
     assert paths_on[0]["attention"] == ["DeepseekV4FlashInferMLAAttention"] * 5
 
     got_steps = torch.load(f"{tmp_path}/on")
-    want_steps = torch.load(f"{tmp_path}/off")
 
     # The decode steps covered every per-step gate on the specialized-decode run.
     full = [s for s in got_steps if s["full"]]
     assert {s["requests"] for s in full} >= {1, 12}, full
-    # 5 to 8 requests replay the 48-row graph, the largest whose next mHC
-    # coefficients run on the side stream.
-    assert any(5 <= s["requests"] <= 8 for s in full), "no 48-row FULL step"
-    assert any(s["padded_rows"] > s["rows"] for s in full), "no padded FULL step"
-    assert any(s["rows"] > 48 for s in full), "no FULL step above 48 rows"
+    if adaptive:
+        # How many drafts a step verifies follows from measured step times.
+        assert any(s["rows"] % s["requests"] and s["replayed_metadata"] for s in full)
+    else:
+        # 5 to 8 requests replay the 48-row graph, the largest whose next mHC
+        # coefficients run on the side stream.
+        assert any(5 <= s["requests"] <= 8 for s in full), "no 48-row FULL step"
+        assert any(s["padded_rows"] > s["rows"] for s in full), "no padded FULL step"
+        assert any(s["rows"] > 48 for s in full), "no FULL step above 48 rows"
 
     def merged(steps):
         rows: dict = {}

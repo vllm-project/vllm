@@ -323,13 +323,9 @@ def test_basic_interface():
     assert request_id in kv_connector_metadata.reqs_to_recv
     req_meta = kv_connector_metadata.reqs_to_recv[request_id]
 
-    for block_id, block in zip(
-        req_meta.local_block_ids[0],
-        scheduler.kv_cache_manager.coordinator.single_type_managers[0].req_to_blocks[
-            request_id
-        ],
-    ):
-        assert block_id == block.block_id
+    assert tuple(req_meta.local_block_ids) == scheduler.kv_cache_manager.get_block_ids(
+        request_id
+    )
 
 
 def test_prompt_less_than_block_size():
@@ -1984,6 +1980,7 @@ def test_kv_connector_stats(default_vllm_config, dist_init):
     # Verify stats values are recorded
     assert not stats_after_transfer.is_empty()
     assert stats_after_transfer.num_successful_transfers == 1
+    assert len(stats_after_transfer.data["prepare_duration"]) == 1
 
     # Verify stats are reset after retrieval
     stats_after_reset = connector.get_kv_connector_stats()
@@ -2140,10 +2137,8 @@ def test_kv_connector_stats_failure_grouping():
     assert reduced["Num declined expired reads"] == 1
 
 
-def test_nixl_prom_metrics_group_handshake_with_transfer_failures():
-    """vllm:nixl_num_failed_transfers counts handshake and notification
-    failures too, while vllm:nixl_num_kv_expired_reqs stays a separate
-    counter."""
+@pytest.fixture
+def nixl_prom_metrics():
     from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
@@ -2176,7 +2171,31 @@ def test_nixl_prom_metrics_group_handshake_with_transfer_failures():
         labelnames=["engine"],
         per_engine_labelvalues={0: ["engine-0"]},
     )
+    return prom, registry
 
+
+def test_nixl_prepare_metrics_before_completion(nixl_prom_metrics):
+    prom, registry = nixl_prom_metrics
+    stats = NixlKVConnectorStats()
+    stats.record_prepare(0.0001)
+    stats.record_prepare(0.0003)
+
+    reduced = stats.reduce()
+    assert reduced["Avg prepare time (ms)"] == 0.2
+    assert reduced["P90 prepare time (ms)"] == 0.28
+
+    prom.observe(stats.data)
+    name = "vllm:nixl_prepare_time_seconds"
+    labels = {"engine": "engine-0"}
+    assert registry.get_sample_value(name + "_count", labels) == 2
+    assert registry.get_sample_value(name + "_sum", labels) == pytest.approx(0.0004)
+
+
+def test_nixl_prom_metrics_group_handshake_with_transfer_failures(nixl_prom_metrics):
+    """vllm:nixl_num_failed_transfers counts handshake and notification
+    failures too, while vllm:nixl_num_kv_expired_reqs stays a separate
+    counter."""
+    prom, registry = nixl_prom_metrics
     stats = NixlKVConnectorStats()
     stats.record_failed_transfer()
     stats.record_failed_handshake()
@@ -2470,9 +2489,7 @@ def _run_abort_timeout_test(llm: LLM, timeout: int):
     assert isinstance(engine_core_client, InprocClient)
     scheduler = engine_core_client.engine_core.scheduler
     assert isinstance(scheduler, Scheduler)
-    req_to_blocks = scheduler.kv_cache_manager.coordinator.single_type_managers[
-        0
-    ].req_to_blocks
+    manager = scheduler.kv_cache_manager
 
     id_mapper = RequestIdMapper(llm.llm_engine.output_processor)
 
@@ -2489,19 +2506,19 @@ def _run_abort_timeout_test(llm: LLM, timeout: int):
     )
 
     # Request finished but not freed
-    assert req0_id in scheduler.finished_req_ids and req0_id in req_to_blocks
+    assert req0_id in scheduler.finished_req_ids and any(manager.get_block_ids(req0_id))
     # Some other request, 0 still not freed
     req1_id = req_id(
         llm.generate([f"What is the capital of Italy? {padding}"], sampling_params)
     )
-    assert req0_id in req_to_blocks
-    assert req1_id in scheduler.finished_req_ids and req1_id in req_to_blocks
+    assert any(manager.get_block_ids(req0_id))
+    assert req1_id in scheduler.finished_req_ids and any(manager.get_block_ids(req1_id))
 
     # Wait for timeout and trigger another scheduler loop
     time.sleep(timeout)
     _ = llm.generate([f"What is the capital of France? {padding}"], sampling_params)
     # Request-0 times out and is cleared!
-    assert req0_id not in req_to_blocks
+    assert not any(manager.get_block_ids(req0_id))
     # Need to shutdown the background thread to release NIXL side channel port
     llm.llm_engine.engine_core.shutdown()
 
@@ -2597,12 +2614,17 @@ def recv_worker():
     worker._skip_dram_xfer = False
     worker._log_failure = MagicMock()  # type: ignore[method-assign]
     worker.xfer_stats = NixlKVConnectorStats()
+    worker._xfer_stats_lock = threading.Lock()
     worker.nixl_wrapper = MagicMock()
     worker.nixl_wrapper.get_xfer_telemetry.return_value = get_default_xfer_telemetry()
     return worker
 
 
-def test_mixed_memory_read_notifies_after_both_transfers_finish(recv_worker):
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.perf_counter_ns",
+    side_effect=[0, 100_000, 500_000, 800_000],
+)
+def test_mixed_memory_read_notifies_after_both_transfers_finish(clock, recv_worker):
     worker = recv_worker
     local_descs = _LocalDescs(
         20, {}, 10, np.array([True, True, False, False]), np.array([0, 1, 0, 1])
@@ -2631,7 +2653,11 @@ def test_mixed_memory_read_notifies_after_both_transfers_finish(recv_worker):
     np.testing.assert_array_equal(device_read.args[4], [7])
     worker.nixl_wrapper.send_notif.assert_not_called()
 
+    prepared = worker.get_kv_connector_stats()
+    assert prepared.data["prepare_duration"] == [0.0001, 0.0003]
+    assert prepared.num_successful_transfers == 0
     assert worker.get_finished() == (set(), {"request"})
+    assert worker.get_kv_connector_stats().data["prepare_duration"] == []
     worker.nixl_wrapper.send_notif.assert_called_once_with(
         "prefill", notif_msg=b"request:1"
     )
@@ -4572,6 +4598,10 @@ def test_transfer_setup_failure_returns_finished(
     reports_blocks = not is_hma and not multiple_kv_cache_groups
     assert invalid_blocks == ({7, 8, 9} if reports_blocks else set())
 
+    stats = connector.get_kv_connector_stats()
+    assert isinstance(stats, NixlKVConnectorStats)
+    assert stats.data["prepare_duration"] == []
+
 
 class _ScriptedXferWrapper(FakeNixlWrapper):
     """Scripts per-handle xfer states; forbids releasing in-flight handles."""
@@ -5021,6 +5051,21 @@ def test_kv_cache_dtype_recipe_changes_compatibility_hash():
     assert recipe_hash == compute_nixl_compatibility_hash(
         create_vllm_config(cache_dtype="nvfp4_swa_fp8"), "FLASHINFER"
     )
+
+
+def test_kv_cache_dtype_per_layer_changes_compatibility_hash():
+    config = create_vllm_config()
+    default_hash = compute_nixl_compatibility_hash(config, "FLASH_ATTN")
+
+    hashes = []
+    for layers in ("0-1", "0,1", "2"):
+        config.cache_config = replace(
+            config.cache_config, kv_cache_dtype_per_layer={"fp8_ds_mla": layers}
+        )
+        hashes.append(compute_nixl_compatibility_hash(config, "FLASH_ATTN"))
+
+    assert hashes[0] == hashes[1]
+    assert len({default_hash, hashes[0], hashes[2]}) == 3
 
 
 @pytest.mark.skip_global_cleanup

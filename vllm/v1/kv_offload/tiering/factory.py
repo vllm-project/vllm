@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import Locality
+from vllm.v1.kv_offload.config import check_bool_option
 from vllm.v1.kv_offload.factory import resolve_enable_kv_events
 from vllm.v1.kv_offload.tiering.base import ParentContext, SecondaryTierManager
 
@@ -77,7 +78,7 @@ class SecondaryTierFactory:
         if "enable_kv_events" in config:
             config["enable_kv_events"] = resolve_enable_kv_events(
                 offloading_spec.kv_events_config,
-                bool(config["enable_kv_events"]),
+                check_bool_option("enable_kv_events", config["enable_kv_events"]),
                 f"secondary tier '{tier_type}'",
             )
         bp_config = config.pop("backpressure", None)
@@ -93,7 +94,8 @@ class SecondaryTierFactory:
             policy_cls_name = bp_config.pop("policy_cls", None)
             policy = _import_class(policy_cls_name)() if policy_cls_name else None
             detector_cls: type[BackpressureDetector] = _import_class(bp_cls_name)
-            defaults = detector_cls.default_config(tier_type, locality=locality)
+            profile = tier_cls.backpressure_profile or tier_type
+            defaults = detector_cls.default_config(profile, locality=locality)
             if defaults:
                 for k, v in defaults.items():
                     bp_config.setdefault(k, v)

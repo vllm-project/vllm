@@ -14,11 +14,32 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+from vllm.v1.kv_offload.stats import MetricType, OffloadingStats, StatsKey
+
+TEST_HASH_ALGO = "sha256"
 
 
 def positions_for(keys: Sized) -> range:
     """End-token positions for a prefix of 16-token chunks."""
     return range(16, 16 * len(keys) + 1, 16)
+
+
+def flatten_stats(stats: OffloadingStats) -> dict[str, int | float]:
+    """Map `name` or `name:labelvalues` to the value of each metric.
+
+    A histogram maps to its `_count` and `_sum`.
+    """
+    flat: dict[str, int | float] = {}
+    for name, samples in stats.data[StatsKey.DATA].items():
+        is_histogram = stats.data[StatsKey.TYPES][name] == MetricType.HISTOGRAM
+        for labelvalues, value in samples.items():
+            key = f"{name}:{labelvalues}" if labelvalues else name
+            if is_histogram:
+                flat[f"{key}_count"] = len(value)
+                flat[f"{key}_sum"] = sum(value)
+            else:
+                flat[key] = value
+    return flat
 
 
 def elapse_p2p_retention_window(monkeypatch):
@@ -55,6 +76,7 @@ def make_offloading_config(
     per_rank_engine: bool = False,
     replicated_layout: bool = False,
     canonical_layout: bool = False,
+    canonical_format: str | None = None,
     extra_config: dict[str, Any] | None = None,
     default_num_blocks: int | None = None,
 ) -> OffloadingConfig:
@@ -66,11 +88,6 @@ def make_offloading_config(
 
     if groups is None:
         groups = (OffloadingGroupConfig(16, ("layer",), 0),)
-
-    resolved_local_world_size = (
-        world_size if local_world_size is None else local_world_size
-    )
-    resolved_tp_size = world_size if tp_size is None else tp_size
 
     return OffloadingConfig(
         groups=groups,
@@ -84,12 +101,15 @@ def make_offloading_config(
         cache=OffloadingCacheConfig(
             tokens_per_hash=tokens_per_hash,
             blocks_per_chunk=blocks_per_chunk,
+            hash_algo=TEST_HASH_ALGO,
         ),
         parallel=OffloadingParallelConfig(
             rank=rank,
             world_size=world_size,
-            local_world_size=resolved_local_world_size,
-            tp_size=resolved_tp_size,
+            local_world_size=(
+                world_size if local_world_size is None else local_world_size
+            ),
+            tp_size=world_size if tp_size is None else tp_size,
             pp_size=pp_size,
             pcp_size=pcp_size,
             dcp_size=dcp_size,
@@ -101,6 +121,11 @@ def make_offloading_config(
         ),
         replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,
+        canonical_format=(
+            canonical_format
+            if canonical_format is not None
+            else ("v3-nhd" if canonical_layout else None)
+        ),
         kv_cache_layout="LBNHC",
         default_num_blocks=default_num_blocks,
     )

@@ -4,11 +4,12 @@ import contextlib
 import ctypes
 import errno
 import functools
+import math
 import mmap
 import os
 import shutil
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from ctypes import c_int, c_long, c_size_t, c_void_p
 from typing import Protocol
 
@@ -145,6 +146,114 @@ def _libc_madvise() -> Callable[[int, int, int], int]:
     return madvise_fn
 
 
+def _layer_major_slabs_end(
+    start_offset: int,
+    num_chunks: int,
+    tensor_page_sizes: Sequence[int],
+    page_size: int = mmap.PAGESIZE,
+) -> int:
+    """Exclusive end byte offset for one worker's layer-major slabs with each
+    slab aligned to `gcd(page_size, tensor_page_size)` so interior page-aligned
+    cuts exist."""
+    offset = start_offset
+    for tensor_page_size in tensor_page_sizes:
+        if tensor_page_size > 0:
+            offset = (
+                round_up(offset, math.gcd(page_size, tensor_page_size))
+                + num_chunks * tensor_page_size
+            )
+    return offset
+
+
+def _layer_major_worker_area_end(
+    num_chunks: int,
+    row_stride: int,
+    cpu_page_size: int,
+    rank: int,
+    *,
+    private: bool,
+) -> int:
+    """Exclusive byte bound for `rank`'s slabs in a layer-major region."""
+    if private or (rank == 0 and row_stride < 2 * cpu_page_size):
+        return num_chunks * row_stride
+    return (rank + 1) * num_chunks * cpu_page_size
+
+
+def _layer_major_fits_region(
+    num_chunks: int,
+    row_stride: int,
+    cpu_page_size: int,
+    rank: int,
+    tensor_page_sizes: Sequence[int] | None,
+    page_size: int,
+    *,
+    private: bool,
+) -> bool:
+    """Return True if aligned layer-major slabs fit safely without cross-rank
+    layout divergence.
+
+    In a multi-slot shared region (`not private` with room for multiple ranks),
+    peers cannot verify one another's `tensor_page_sizes` locally (or whether a
+    peer passed them at all), so every rank falls back to chunk-major together.
+    """
+    if not (private or (rank == 0 and row_stride < 2 * cpu_page_size)):
+        return False
+    total_size = num_chunks * row_stride
+    worker_start = rank * num_chunks * cpu_page_size
+    worker_end = _layer_major_worker_area_end(
+        num_chunks, row_stride, cpu_page_size, rank, private=private
+    )
+    if worker_end > total_size:
+        return False
+    if tensor_page_sizes is None:
+        return True
+    return (
+        _layer_major_slabs_end(worker_start, num_chunks, tensor_page_sizes, page_size)
+        <= worker_end
+    )
+
+
+def _find_layer_major_pin_cut(
+    pos: int,
+    target: int,
+    end: int,
+    page_size: int,
+    slabs: list[tuple[int, int, int]],
+) -> int:
+    """Return a page-aligned cut in (pos, end] that does not split any block
+    of any layer-major tensor slab.
+
+    Prefers the largest safe cut <= target; if none exists in (pos, target],
+    advances to the first safe cut > pos (at most end).
+    """
+    # Search earlier slabs before allowing a registration to exceed its limit.
+    for backward in (True, False):
+        cut = target
+        for start, stop, block_bytes in reversed(slabs) if backward else slabs:
+            if not start < cut < stop:
+                continue
+            g = math.gcd(page_size, block_bytes)
+            if start % g == 0:
+                # Aligned block boundaries repeat every lcm(page, block) bytes.
+                step = math.lcm(page_size, block_bytes)
+                mod = page_size // g
+                k = (-(start // g) * pow(block_bytes // g, -1, mod)) % mod
+                first = start + k * block_bytes
+                candidate = (
+                    cut - (cut - first) % step
+                    if backward
+                    else cut + (first - cut) % step
+                )
+                if start <= candidate <= stop:
+                    cut = candidate
+                    break
+            # Rounding out of this slab may place the cut inside its neighbor.
+            cut = start - start % page_size if backward else round_up(stop, page_size)
+        if cut > pos:
+            return min(cut, end)
+    return end
+
+
 class SharedOffloadRegion:
     """Single mmap-backed memory region shared across all workers for a
     vLLM instance.  Workers coordinate via the filesystem: the first worker
@@ -176,6 +285,7 @@ class SharedOffloadRegion:
     """
 
     BLOCK_SIZE_ALIGNMENT: int = mmap.PAGESIZE
+    layer_major: bool = False
 
     def __init__(
         self,
@@ -195,6 +305,8 @@ class SharedOffloadRegion:
         populate: bool = True,
         mmap_path: str | None = None,
         registrar: HostRegistrar | None = None,
+        layer_major: bool = False,
+        tensor_page_sizes: Sequence[int] | None = None,
     ) -> None:
         assert not private or (
             unlink_owner and barrier is None and populate_shard is None
@@ -235,14 +347,50 @@ class SharedOffloadRegion:
         self._mmap_view: memoryview | None = None
         self._base: torch.Tensor | None = None
         self._views: list[torch.Tensor] = []
-        self._canonical_offset = 0
         self.is_pinned = False
         self.pinned_addresses: list[int] = []
         if rank is not None:
-            # byte offset to this worker's first slot within each chunk row
-            self._worker_offset = rank * cpu_page_size
-            # exclusive upper bound for this worker's area within each row
-            self._worker_area_end = (rank + 1) * cpu_page_size
+            if layer_major:
+                # Worker owns one contiguous slab holding all tensor slabs:
+                # [tensor0 (num_chunks * t0_size) | tensor1 (...) | ...]
+                worker_bytes = self.num_chunks * cpu_page_size
+                worker_start = rank * worker_bytes
+                worker_area_end = _layer_major_worker_area_end(
+                    self.num_chunks,
+                    self._row_stride,
+                    cpu_page_size,
+                    rank,
+                    private=private,
+                )
+                if not _layer_major_fits_region(
+                    self.num_chunks,
+                    self._row_stride,
+                    cpu_page_size,
+                    rank,
+                    tensor_page_sizes,
+                    self.page_size,
+                    private=private,
+                ):
+                    logger.info(
+                        "Falling back to chunk-major CPU offload layout: "
+                        "layer-major slabs do not fit safely in this region"
+                    )
+                    layer_major = False
+            self.layer_major = layer_major
+            if self.layer_major:
+                self._worker_offset = worker_start
+                self._worker_area_end = worker_area_end
+                assert self._worker_area_end <= self.total_size_bytes, (
+                    f"Layer-major worker area end {self._worker_area_end} "
+                    f"exceeds total region size {self.total_size_bytes}"
+                )
+            else:
+                # byte offset to this worker's first slot within each chunk row
+                self._worker_offset = rank * cpu_page_size
+                # exclusive upper bound for this worker's area within each row
+                self._worker_area_end = (rank + 1) * cpu_page_size
+        else:
+            self.layer_major = layer_major
         created_path = False
         barriers_remaining = 2 if populate_shard is not None else 1
         try:
@@ -371,7 +519,6 @@ class SharedOffloadRegion:
             self._mmap_view = memoryview(self.mmap_obj)
             self._base = torch.frombuffer(self._mmap_view, dtype=torch.int8)
             self._views = []
-            self._canonical_offset = 0
             self.is_pinned = False
             self.pinned_addresses = []
 
@@ -477,6 +624,16 @@ class SharedOffloadRegion:
     def iter_worker_slot_ranges(self) -> Iterator[tuple[int, int]]:
         """Yield this worker's slots as page-aligned (offset, length) ranges."""
         assert self.rank is not None
+        if self.layer_major:
+            worker_bytes = self.num_chunks * self.cpu_page_size
+            if worker_bytes == 0:
+                return
+            start = self.rank * worker_bytes
+            aligned = start - start % self.page_size
+            used_end = max(start + worker_bytes, self._worker_offset)
+            end = round_up(used_end, self.page_size)
+            yield aligned, end - aligned
+            return
         worker_offset = self.rank * self.cpu_page_size
         first = 0
         if len(self._segments) > 1:
@@ -491,9 +648,54 @@ class SharedOffloadRegion:
             end = round_up(start + self.cpu_page_size, self.page_size)
             yield aligned, end - aligned
 
+    def iter_layer_major_pin_ranges(
+        self,
+        max_chunk_bytes: int,
+        *,
+        worker_slot_only: bool,
+    ) -> Iterator[tuple[int, int]]:
+        """Yield page-aligned (offset, length) ranges of at most
+        `max_chunk_bytes` (unless a block-safe boundary lies further) so no
+        single tensor block straddles two host-memory registrations."""
+        assert self.layer_major
+        chunk_limit = max(max_chunk_bytes // self.page_size, 1) * self.page_size
+        slabs = sorted(
+            (
+                v.storage_offset(),
+                v.storage_offset() + v.shape[0] * v.shape[1],
+                v.shape[1],
+            )
+            for v in self._views
+            if v.shape[0] > 0 and v.shape[1] > 0
+        )
+        base_ranges: Iterator[tuple[int, int]] | tuple[tuple[int, int], ...] = (
+            self.iter_worker_slot_ranges()
+            if worker_slot_only
+            else ((0, self.total_size_bytes),)
+        )
+        for start, length in base_ranges:
+            end = start + length
+            pos = start
+            while pos < end:
+                if end - pos <= chunk_limit:
+                    yield pos, end - pos
+                    break
+                target = pos + chunk_limit
+                cut = (
+                    _find_layer_major_pin_cut(pos, target, end, self.page_size, slabs)
+                    if slabs
+                    else target
+                )
+                yield pos, cut - pos
+                pos = cut
+
     @property
     def registrar(self) -> HostRegistrar:
         return self._registrar
+
+    @property
+    def row_stride(self) -> int:
+        return self._row_stride
 
     @property
     def base_tensor(self) -> torch.Tensor:
@@ -501,52 +703,78 @@ class SharedOffloadRegion:
             raise RuntimeError("Shared offload region has been released.")
         return self._base
 
-    def create_next_worker_view(self, tensor_page_size: int) -> torch.Tensor:
+    def create_next_worker_view(
+        self, tensor_page_size: int, *, offset: int | None = None
+    ) -> torch.Tensor:
         """Allocate a strided int8 view for this worker, one canonical tensor.
 
-        Must be called once per canonical tensor. The full mmap layout is:
+        Must be called once per canonical tensor.
+
+        In chunk-major layout (`layer_major=False`), the full mmap layout is:
 
             worker0_chunk0 | worker1_chunk0 | ... | worker{M-1}_chunk0
             worker0_chunk1 | worker1_chunk1 | ... | worker{M-1}_chunk1
             ...
 
         Each worker_chunk cell is cpu_page_size bytes and holds all canonical
-        tensors for that worker and chunk concatenated:
-            [ tensor0_data | tensor1_data | ... | tensor{L-1}_data ]
+        tensors for that worker and chunk concatenated. Returns shape
+        (num_chunks, tensor_page_size) with stride (row_stride, 1).
+        Direct FS files (fs/worker.py) use the same cell layout.
 
-        Consecutive rows are separated by row_stride = cpu_page_size * M.
+        In layer-major layout (`layer_major=True`), each worker owns one
+        contiguous slab and each tensor occupies a contiguous sub-slab of
+        `num_chunks * tensor_page_size` bytes. Returns shape
+        (num_chunks, tensor_page_size) with stride (tensor_page_size, 1),
+        enabling contiguous multi-chunk transfers per layer.
 
-        Returns an int8 tensor of shape (num_chunks, tensor_page_size) with stride
-        (row_stride, 1).  Using int8 keeps stride == bytes, so swap_blocks
-        address arithmetic works without any dtype conversion.
+        Using int8 keeps stride == bytes, so swap_blocks address arithmetic
+        works without any dtype conversion.
 
         Args:
             tensor_page_size: Bytes per chunk for this tensor.
+            offset: Start a group at this byte offset within the worker's slot.
 
         """
         assert self.rank is not None
-        new_offset = self._worker_offset + tensor_page_size
+        if self.layer_major:
+            assert offset is None
+            align = (
+                math.gcd(self.page_size, tensor_page_size)
+                if tensor_page_size > 0
+                else 1
+            )
+            start_offset = round_up(self._worker_offset, align)
+            advance = self.num_chunks * tensor_page_size
+        else:
+            if offset is None:
+                start_offset = self._worker_offset
+            else:
+                assert 0 <= offset <= self.cpu_page_size
+                start_offset = self.rank * self.cpu_page_size + offset
+            advance = tensor_page_size
+        new_offset = start_offset + advance
         assert new_offset <= self._worker_area_end, (
             f"Worker offset {new_offset} exceeds worker area end "
             f"{self._worker_area_end} (overflowed by "
             f"{new_offset - self._worker_area_end} bytes)"
         )
+        row_stride = tensor_page_size if self.layer_major else self._row_stride
         worker_layer_view = torch.as_strided(
             self._base,
             size=(self.num_chunks, tensor_page_size),
-            stride=(self._row_stride, 1),
-            storage_offset=self._worker_offset,
+            stride=(row_stride, 1),
+            storage_offset=start_offset,
         )
         self._worker_offset = new_offset
         self._views.append(worker_layer_view)
         return worker_layer_view
 
-    def create_next_canonical_view(self, tensor_page_size: int) -> torch.Tensor:
-        """Allocate a strided int8 view shared by all workers for one
-        canonical tensor (canonical layout).
+    def create_canonical_view(self, offset: int, tensor_page_size: int) -> torch.Tensor:
+        """Allocate a strided int8 view shared by all workers at an explicit
+        byte offset within each chunk row (canonical layout).
 
-        Must be called once per canonical tensor, instead of
-        create_next_worker_view. The full mmap layout is:
+        Must be called instead of `create_next_worker_view`. The full mmap
+        layout is:
 
             |<-------- canonical area ------->|<-------- unused ------->|
             |  all workers share this area    |                         |
@@ -554,35 +782,37 @@ class SharedOffloadRegion:
             | [ canonical_t0 | canonical_t1 ] |                         |
             | [ canonical_t0 | canonical_t1 ] |                         |
             | [ canonical_t0 | canonical_t1 ] |                         |
-            ^                ^
-            _canonical_offset=0, then advances by each tensor's size
 
-        Each canonical_t{i} cell is that tensor's canonical page for the
-        chunk. Canonical areas are carved consecutively from the start of
-        each chunk row; consecutive rows are separated by row_stride. Every
-        worker gets the identical byte ranges and writes only its disjoint
-        bytes within them, as described by its canonical mappings — unlike
-        create_next_worker_view, which gives each worker a private
-        cpu_page_size slot per row.
+        Each `canonical_t{i}` cell is that tensor's canonical page for the
+        chunk; consecutive rows are separated by `row_stride`. Every worker
+        gets the identical byte ranges and writes only its disjoint bytes
+        within them, as described by its canonical mappings, unlike
+        `create_next_worker_view`, which gives each worker a private
+        `cpu_page_size` slot per row.
 
         The trailing unused bytes exist only when the canonical pages sum to
-        less than row_stride: page-alignment padding of the row, or
+        less than `row_stride`: page-alignment padding of the row, or
         deduplication of KV replicated across workers (e.g. the MLA latent),
-        where one canonical copy replaces world_size worker copies.
+        where one canonical copy replaces `world_size` worker copies.
 
         Args:
+            offset: Byte offset within each chunk row where this tensor starts.
             tensor_page_size: Canonical bytes per chunk for this tensor.
 
         """
-        new_offset = self._canonical_offset + tensor_page_size
-        assert new_offset <= self._row_stride
+        if self.layer_major:
+            raise ValueError(
+                "create_canonical_view() requires chunk-major layout "
+                "(layer_major=False)"
+            )
+        assert offset >= 0
+        assert offset + tensor_page_size <= self._row_stride
         view = torch.as_strided(
             self._base,
             size=(self.num_chunks, tensor_page_size),
             stride=(self._row_stride, 1),
-            storage_offset=self._canonical_offset,
+            storage_offset=offset,
         )
-        self._canonical_offset = new_offset
         self._views.append(view)
         return view
 
@@ -592,6 +822,10 @@ class SharedOffloadRegion:
         Shape: (num_chunks, row_stride_bytes). Secondary tiers address
         chunk *b* as `view[b]`.
         """
+        if self.layer_major:
+            raise ValueError(
+                "create_kv_memoryview() requires chunk-major layout (layer_major=False)"
+            )
         assert self._base is not None
         kv_tensor = self._base.view(self.num_chunks, self._row_stride)
         np_arr = kv_tensor.numpy()

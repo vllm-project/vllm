@@ -83,6 +83,7 @@ class MockModelConfig:
     is_multimodal_model: bool = False
     supports_multimodal_inputs: bool = False
     renderer_num_workers: int = 1
+    renderer_prefix_token_cache_tokens: int = 0
 
     def get_diff_sampling_param(self):
         return self.diff_sampling_param or {}
@@ -1305,6 +1306,28 @@ def test_beam_search_echo_logprobs_rejected(max_tokens):
             use_beam_search=True,
             echo=True,
             logprobs=1,
+        )
+
+
+@pytest.mark.parametrize("flag", ["do_remote_prefill", "do_remote_decode"])
+def test_pd_kv_transfer_rejects_several_prompts(flag):
+    """One P/D KV transfer covers one prompt."""
+    kv_transfer_params = {flag: True}
+    for prompt in ("one prompt", ["one prompt"], [1, 2, 3]):
+        CompletionRequest(
+            model=MODEL_NAME, prompt=prompt, kv_transfer_params=kv_transfer_params
+        )
+    for prompt in (["first", "second"], [[1, 2], [3, 4]]):
+        with pytest.raises(VLLMValidationError, match="cannot serve 2 prompts"):
+            CompletionRequest(
+                model=MODEL_NAME, prompt=prompt, kv_transfer_params=kv_transfer_params
+            )
+    with pytest.raises(VLLMValidationError, match="cannot serve 2 prompts"):
+        CompletionRequest(
+            model=MODEL_NAME,
+            prompt="one prompt",
+            prompt_embeds=b"one embedding",
+            kv_transfer_params=kv_transfer_params,
         )
 
 
