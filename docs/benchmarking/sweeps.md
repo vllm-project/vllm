@@ -143,6 +143,12 @@ The algorithm for exploring different workload levels can be summarized as follo
 
 You can override the number of iterations in the algorithm by setting `--workload-iters`.
 
+With `--workload-var max_concurrency`, a sweep can revisit the same result
+directory when an intermediate value rounds to an endpoint or both endpoints
+coincide. When both endpoints have successful runs, `summary.csv` counts each
+cached run once per parameter combination. Runs in different directories remain
+separate even at the same concurrency.
+
 !!! tip
     This is our equivalent of [GuideLLM's `--profile sweep`](https://github.com/vllm-project/guidellm/blob/v0.5.3/src/guidellm/benchmark/profiles.py#L575).
 
