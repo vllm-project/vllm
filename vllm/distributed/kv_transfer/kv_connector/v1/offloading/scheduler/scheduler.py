@@ -664,6 +664,21 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 max_hit_size_tokens,
                 num_computed_tokens + req_status.max_load_tokens,
             )
+        if (
+            self._chunks_being_loaded
+            and len(self.config.kv_group_configs) == 1
+            and self._full_attention_groups
+        ):
+            tokens_per_chunk = self.config.kv_group_configs[0].tokens_per_chunk
+            chunk_idx, offset = divmod(num_computed_tokens, tokens_per_chunk)
+            first_key = req_status.group_states[0].offload_keys[
+                chunk_idx : chunk_idx + 1
+            ]
+            if not offset and not self._chunks_being_loaded.isdisjoint(first_key):
+                # The request waits for that load, so one chunk settles the lookup.
+                max_hit_size_tokens = min(
+                    max_hit_size_tokens, num_computed_tokens + tokens_per_chunk
+                )
         if self._sliding_window_groups and self._mamba_align_size is not None:
             # Constrain hit-window to the mamba block size.
             max_hit_size_tokens = round_down(

@@ -6894,20 +6894,20 @@ def test_concurrent_lookups_of_the_same_prefix(request_runner, async_scheduling:
         blocks_per_chunk=blocks_per_chunk,
     )
 
-    # store 1 blocks
-    runner.new_request(token_ids=[0] * tokens_per_chunk)
+    # store 2 chunks
+    prompt = [0] * (2 * tokens_per_chunk)
+    runner.new_request(token_ids=prompt)
     runner.manager.prepare_store.side_effect = (
         lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
     )
     runner.run(
         decoded_tokens=[EOS_TOKEN_ID],
-        expected_stored=(0, 1, 2),
+        expected_stored=(0, 1, 2, 3, 4, 5),
     )
 
-    # start a request to load the first block, but don't complete
+    # start a request to load both chunks, but don't complete
     runner.scheduler.reset_prefix_cache()
-    runner.new_request(token_ids=[0] * tokens_per_chunk)
-    runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(1)
+    runner.new_request(token_ids=prompt)
     runner.manager.lookup.side_effect = _lookup_all(LookupResult.HIT)
     runner.run(
         decoded_tokens=[],
@@ -6918,14 +6918,16 @@ def test_concurrent_lookups_of_the_same_prefix(request_runner, async_scheduling:
     transfer_jobs = list(runner.offloading_spec.handler.transfer_specs)
     assert transfer_jobs
 
-    # start a new request to load the same first block
-    runner.new_request(token_ids=[0] * tokens_per_chunk)
-    runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(1)
-    runner.manager.lookup.side_effect = _lookup_all(LookupResult.HIT)
+    # start a new request to load the same chunks
+    runner.new_request(token_ids=prompt)
+    runner.manager.lookup.reset_mock()
     runner.run(
         decoded_tokens=[],
         complete_transfers=False,
     )
+
+    # the chunk being loaded settles the lookup
+    assert [len(call.args[0]) for call in runner.manager.lookup.call_args_list] == [1]
 
     # request did not trigger a load
     assert transfer_jobs == list(runner.offloading_spec.handler.transfer_specs)
@@ -6936,7 +6938,7 @@ def test_concurrent_lookups_of_the_same_prefix(request_runner, async_scheduling:
     )
     runner.run(
         decoded_tokens=[EOS_TOKEN_ID],
-        expected_loaded=(0, 1, 2),
+        expected_loaded=(0, 1, 2, 3, 4, 5),
     )
 
     # second request will use the GPU prefix cache
