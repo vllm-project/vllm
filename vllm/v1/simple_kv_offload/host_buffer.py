@@ -10,6 +10,7 @@ import torch
 from vllm.logger import init_logger
 from vllm.utils.host_memory import exclude_from_core_dump
 from vllm.utils.math_utils import round_up
+from vllm.v1.kv_offload.cpu.memory import parse_hugepage_size as parse_hugepage_size
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     _get_populate_write_fn,
     _madvise_populate_write,
@@ -17,23 +18,8 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
 
 logger = init_logger(__name__)
 
-HUGEPAGE_SIZES = {"2MB": 2 << 20, "1GB": 1 << 30}
-
 _MAP_HUGETLB = 0x40000
 _MAP_HUGE_SHIFT = 26
-
-
-def parse_hugepage_size(value: object) -> int | None:
-    """Parse `cpu_hugepage_block_size`; `None` or `"none"` disables it."""
-    key = str(value or "none").upper()
-    if key == "NONE":
-        return None
-    if key not in HUGEPAGE_SIZES:
-        raise ValueError(
-            f"Unsupported cpu_hugepage_block_size {value!r}; "
-            f"expected one of {sorted(HUGEPAGE_SIZES)} or none"
-        )
-    return HUGEPAGE_SIZES[key]
 
 
 def alloc_host_buffer(nbytes: int, hugepage_size: int | None = None) -> torch.Tensor:

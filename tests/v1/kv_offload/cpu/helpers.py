@@ -12,6 +12,7 @@ from vllm.v1.kv_offload.base import (
     CopyRun,
 )
 from vllm.v1.kv_offload.cpu.common import GroupSlotLayout
+from vllm.v1.kv_offload.cpu.memory import CPUOffloadMemoryConfig
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 PAGE_SIZE = mmap.PAGESIZE
@@ -30,6 +31,7 @@ def _make_region(
     num_segments: int = 1,
     populate: bool = True,
     mmap_path: str | None = None,
+    memory_config: CPUOffloadMemoryConfig | None = None,
 ) -> SharedOffloadRegion:
     assert cpu_page_size % PAGE_SIZE == 0
     if unlink_owner is None:
@@ -48,6 +50,7 @@ def _make_region(
         num_segments=num_segments,
         populate=populate,
         mmap_path=mmap_path,
+        memory_config=memory_config,
     )
 
 

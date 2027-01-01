@@ -6,7 +6,10 @@ from typing import Any
 from typing_extensions import override
 
 from vllm import envs
-from vllm.distributed.device_communicators.shm_broadcast import check_shm_free_space
+from vllm.distributed.device_communicators.shm_broadcast import (
+    SHM_PATH,
+    check_shm_free_space,
+)
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.kv_offload.base import (
@@ -33,6 +36,7 @@ from vllm.v1.kv_offload.cpu.common import (
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.hints import DEFAULT_RETENTION_TTL_S, MAX_RETENTION_TTL_S
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+from vllm.v1.kv_offload.cpu.memory import CPUOffloadMemoryConfig
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
@@ -85,6 +89,9 @@ class CPUOffloadingSpec(OffloadingSpec):
         "async_init_pin_pace",
         "cache_policy_module_path",
         "cpu_bytes_to_use",
+        "cpu_hugepage_block_size",
+        "cpu_memory_backend",
+        "cpu_memory_path",
         "default_retention_ttl_s",
         "eviction_policy",
         "max_tracker_size",
@@ -213,6 +220,12 @@ class CPUOffloadingSpec(OffloadingSpec):
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
         self._runtime = get_device_runtime()
+        self.cpu_memory_config = CPUOffloadMemoryConfig.from_extra_config(
+            self.extra_config
+        )
+        self.cpu_memory_config.validate(shared_region=self._uses_shared_region())
+        self.use_thp = self.cpu_memory_config.use_thp
+        self.use_hugetlbfs = self.cpu_memory_config.use_hugetlbfs
 
         # Pre-fault and pin the region in the background; the engine serves
         # without offloading until every worker is ready.
@@ -458,12 +471,15 @@ class CPUOffloadingSpec(OffloadingSpec):
                 )
                 # Every rank checks its node's aggregate before any pre-faults.
                 try:
-                    check_shm_free_space(
-                        self.num_chunks
-                        * row_bytes
-                        * self.config.parallel.local_world_size,
-                        allocation_name="CPU KV offload regions in /dev/shm",
-                    )
+                    if not self.use_hugetlbfs:
+                        directory = self.cpu_memory_config.path or SHM_PATH
+                        check_shm_free_space(
+                            self.num_chunks
+                            * row_bytes
+                            * self.config.parallel.local_world_size,
+                            shm_path=directory,
+                            allocation_name=f"CPU KV offload regions in {directory}",
+                        )
                 finally:
                     self._shared_region_barrier()
 
@@ -479,6 +495,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                 unlink_owner=prefault_shard is None or prefault_shard[0] == 0,
                 populate_shard=None if self.async_init else prefault_shard,
                 populate=not self.async_init,
+                memory_config=self.cpu_memory_config,
                 registrar=runtime,
                 # Mixed groups use explicit offsets within shared chunk rows.
                 layer_major=not self._group_slot_layouts,

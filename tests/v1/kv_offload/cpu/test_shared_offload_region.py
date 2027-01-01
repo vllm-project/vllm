@@ -7,6 +7,7 @@ import ctypes
 import errno
 import mmap
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -25,7 +26,12 @@ from tests.v1.kv_offload.cpu.helpers import (
     _region,
 )
 from vllm.utils.system_utils import get_mp_context
+from vllm.v1.kv_offload.cpu import memory as memory_module
 from vllm.v1.kv_offload.cpu import shared_offload_region as region_module
+from vllm.v1.kv_offload.cpu.memory import (
+    CPUOffloadMemoryBackend,
+    CPUOffloadMemoryConfig,
+)
 from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
@@ -557,6 +563,7 @@ def test_mmap_path_places_every_segment_file(iid, region_dir, monkeypatch):
 def test_restart_with_orphaned_segment(iid, tmp_path, monkeypatch, custom_path):
     monkeypatch.setattr(region_module, "_MIN_SEGMENT_BYTES", PAGE_SIZE)
     monkeypatch.setattr(region_module, "SHM_PATH", str(tmp_path))
+    monkeypatch.setattr(memory_module, "SHM_PATH", str(tmp_path))
     path = str(tmp_path / "caller.mmap") if custom_path else None
     with _region(iid, mmap_path=path, num_segments=2, unlink_owner=False) as old:
         old.mmap_obj[-1] = 42
@@ -1478,6 +1485,35 @@ def test_base_tensor_failure_after_barrier_aborts_region(iid, monkeypatch):
     assert not os.path.exists(path)
 
 
+def test_initialize_buffer_failure_closes_mapping(iid, monkeypatch):
+    """A failed base buffer setup must not keep the mmap exported."""
+    path = f"/dev/shm/vllm_offload_{iid}.mmap"
+    real_mmap = mmap.mmap
+    mapped_fds: list[int] = []
+    mapped_objects: list[mmap.mmap] = []
+
+    def record_mmap(fd, *args, **kwargs):
+        mapped_fds.append(fd)
+        mapped_obj = real_mmap(fd, *args, **kwargs)
+        mapped_objects.append(mapped_obj)
+        return mapped_obj
+
+    def fail_initialize(self, rank, cpu_page_size):
+        raise RuntimeError("initialize buffer failed")
+
+    monkeypatch.setattr(region_module.mmap, "mmap", record_mmap)
+    monkeypatch.setattr(SharedOffloadRegion, "_initialize_buffer", fail_initialize)
+
+    with pytest.raises(RuntimeError, match="initialize buffer failed"):
+        _make_region(iid, barrier=lambda: None, unlink_owner=False)
+
+    assert len(mapped_objects) == 1
+    assert mapped_objects[0].closed
+    with pytest.raises(OSError):
+        os.fstat(mapped_fds[0])
+    assert not os.path.exists(path)
+
+
 def test_unlink_owner_tolerates_path_removed_by_peer(iid):
     """An already-unlinked path is a successful ownership handoff."""
     path = f"/dev/shm/vllm_offload_{iid}.mmap"
@@ -1514,6 +1550,7 @@ def test_join_only_refuses_to_create(iid):
 def test_join_only_maps_an_existing_file(iid, tmp_path, monkeypatch):
     """A join-only opener maps a file someone else already created."""
     monkeypatch.setattr(region_module, "SHM_PATH", str(tmp_path))
+    monkeypatch.setattr(memory_module, "SHM_PATH", str(tmp_path))
     path = tmp_path / f"vllm_offload_{iid}.mmap"
     with path.open("xb") as existing:
         existing.truncate(4 * PAGE_SIZE)
@@ -1526,6 +1563,7 @@ def test_join_only_maps_an_existing_file(iid, tmp_path, monkeypatch):
 def test_joiner_owner_unlinks_ready_file(iid, tmp_path, monkeypatch, barrier):
     """The designated owner must unlink even if the creator has already exited."""
     monkeypatch.setattr(region_module, "SHM_PATH", str(tmp_path))
+    monkeypatch.setattr(memory_module, "SHM_PATH", str(tmp_path))
     path = tmp_path / f"vllm_offload_{iid}.mmap"
     with path.open("xb") as stale:
         stale.truncate(4 * PAGE_SIZE)
@@ -1967,3 +2005,405 @@ def test_shared_layer_major_fallback_is_consistent_across_ranks(
         r1.cleanup()
         r0.cleanup()
         _cleanup_file(f"/dev/shm/vllm_offload_{iid}.mmap")
+
+def test_smaps_thp_eligible(tmp_path, monkeypatch):
+    smaps = tmp_path / "smaps"
+    smaps.write_text(
+        "00400000-00600000 rw-s 00000000 00:01 1 /dev/shm/a\n"
+        "Size: 2048 kB\n"
+        "Anonymous: 0 kB\n"
+        "AnonHugePages: 0 kB\n"
+        "THPeligible: 0\n"
+        "00600000-00800000 rw-s 00000000 00:01 2 /dev/shm/b\n"
+        "Size: 2048 kB\n"
+        "Anonymous: 0 kB\n"
+        "THPeligible: 1\n",
+        encoding="ascii",
+    )
+    monkeypatch.setattr(region_module, "_SMAPS_PATH", str(smaps))
+
+    assert region_module._smaps_thp_eligible(0x400000, 0x200000) is False
+    assert region_module._smaps_thp_eligible(0x600000, 0x200000) is True
+    assert region_module._smaps_thp_eligible(0x400000, 0x400000) is True
+    assert region_module._smaps_thp_eligible(0x800000, 0x1000) is None
+
+
+def test_smaps_thp_eligible_unavailable(tmp_path, monkeypatch):
+    monkeypatch.setattr(region_module, "_SMAPS_PATH", str(tmp_path / "missing"))
+    assert region_module._smaps_thp_eligible(0x400000, 0x200000) is None
+
+
+@pytest.mark.parametrize(
+    ("backend", "expected"),
+    [
+        ("default", False),
+        pytest.param(
+            "thp",
+            True,
+            marks=pytest.mark.skipif(
+                not sys.platform.startswith("linux")
+                or getattr(mmap, "MADV_HUGEPAGE", None) is None,
+                reason="THP requires Linux mmap.MADV_HUGEPAGE",
+            ),
+        ),
+    ],
+)
+def test_parse_use_thp(backend, expected):
+    assert region_module.parse_use_thp({"cpu_memory_backend": backend}) is expected
+
+
+@pytest.mark.parametrize("backend", ["hugepages", "shm"])
+def test_parse_use_thp_rejects_unknown_backend(backend):
+    with pytest.raises(ValueError, match="Invalid cpu_memory_backend"):
+        region_module.parse_use_thp({"cpu_memory_backend": backend})
+
+
+def test_parse_use_thp_rejects_non_linux(monkeypatch):
+    monkeypatch.setattr("sys.platform", "darwin")
+    with pytest.raises(ValueError, match="only supported on Linux"):
+        region_module.parse_use_thp({"cpu_memory_backend": "thp"})
+
+
+def test_enable_thp_restores_process_flag_on_madvise_failure(monkeypatch):
+    restored = []
+    monkeypatch.setattr(region_module, "_MADV_HUGEPAGE", -1)
+    monkeypatch.setattr(region_module, "_thp_pmd_size", lambda: 2 << 20)
+    monkeypatch.setattr(region_module, "_clear_process_thp_disable", lambda: True)
+    monkeypatch.setattr(
+        region_module, "_restore_process_thp_disable", lambda: restored.append(True)
+    )
+    mapping = mmap.mmap(-1, 4 << 20)
+    try:
+        with pytest.raises(RuntimeError, match="Could not request") as exc_info:
+            region_module._enable_thp(mapping, len(mapping))
+    finally:
+        mapping.close()
+    assert restored == [True]
+    assert "huge=" not in str(exc_info.value)
+
+
+def test_enable_thp_warns_when_mapping_is_not_eligible(monkeypatch, caplog):
+    monkeypatch.setattr(region_module, "_MADV_HUGEPAGE", 14)
+    monkeypatch.setattr(region_module, "_thp_pmd_size", lambda: 2 << 20)
+    monkeypatch.setattr(region_module, "_clear_process_thp_disable", lambda: False)
+    monkeypatch.setattr(
+        region_module, "_smaps_thp_eligible", lambda _address, _length: False
+    )
+    mapping = mmap.mmap(-1, 4 << 20)
+    try:
+        with caplog.at_level("WARNING", logger=region_module.logger.name):
+            region_module._enable_thp(mapping, len(mapping))
+    finally:
+        mapping.close()
+    assert any("THPeligible: 0" in record.message for record in caplog.records)
+
+
+def test_enable_thp_skips_region_smaller_than_pmd(monkeypatch):
+    monkeypatch.setattr(region_module, "_MADV_HUGEPAGE", 14)
+    monkeypatch.setattr(region_module, "_thp_pmd_size", lambda: 2 << 20)
+    monkeypatch.setattr(
+        region_module,
+        "_clear_process_thp_disable",
+        MagicMock(side_effect=AssertionError("must not clear PR_SET_THP_DISABLE")),
+    )
+    mapping = mmap.mmap(-1, mmap.PAGESIZE)
+    try:
+        region_module._enable_thp(mapping, len(mapping))
+    finally:
+        mapping.close()
+
+
+THP_CONFIG = CPUOffloadMemoryConfig(backend=CPUOffloadMemoryBackend.THP)
+
+
+def test_thp_restored_before_failed_barrier(iid, monkeypatch):
+    restore = MagicMock()
+    monkeypatch.setattr(region_module, "_clear_process_thp_disable", lambda: True)
+    monkeypatch.setattr(region_module, "_restore_process_thp_disable", restore)
+    monkeypatch.setattr(region_module, "_thp_pmd_size", lambda: PAGE_SIZE)
+
+    def fail_barrier():
+        restore.assert_called_once()
+        raise RuntimeError("barrier failed")
+
+    with pytest.raises(RuntimeError, match="barrier failed"):
+        _make_region(iid, memory_config=THP_CONFIG, barrier=fail_barrier)
+    restore.assert_called_once()
+
+
+def test_overlapping_thp_scopes_restore_once(monkeypatch):
+    clear = MagicMock(return_value=True)
+    restore = MagicMock()
+    monkeypatch.setattr(region_module, "_clear_process_thp_disable", clear)
+    monkeypatch.setattr(region_module, "_restore_process_thp_disable", restore)
+    with (
+        pytest.raises(RuntimeError, match="population failed"),
+        region_module._thp_scope(),
+    ):
+        with region_module._thp_scope():
+            clear.assert_called_once()
+        restore.assert_not_called()
+        raise RuntimeError("population failed")
+    restore.assert_called_once()
+
+
+def test_region_restores_thp_before_cleanup(iid, monkeypatch):
+    restore = MagicMock()
+    monkeypatch.setattr(region_module, "_clear_process_thp_disable", lambda: True)
+    monkeypatch.setattr(region_module, "_restore_process_thp_disable", restore)
+    monkeypatch.setattr(region_module, "_enable_thp", lambda *_: None)
+    with _region(iid, memory_config=THP_CONFIG) as region:
+        restore.assert_called_once()
+        region.prefault(0, PAGE_SIZE)
+        assert restore.call_count == 2
+    assert restore.call_count == 2
+
+
+def test_region_requests_thp_when_enabled(iid, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        region_module,
+        "_enable_thp",
+        lambda _mmap_obj, total_size, offset=0: calls.append((total_size, offset)),
+    )
+
+    with _region(iid, memory_config=THP_CONFIG) as region:
+        assert region.use_thp
+        total_size = region.total_size_bytes
+        mmap_offset = region._mmap_offset
+
+    assert calls == [(total_size, mmap_offset)]
+
+
+def test_thp_region_aligns_base_and_segment_starts(iid, monkeypatch):
+    alignment = 2 << 20
+    monkeypatch.setattr(region_module, "_thp_pmd_size", lambda: alignment)
+    monkeypatch.setattr(region_module, "_MIN_SEGMENT_BYTES", PAGE_SIZE)
+    monkeypatch.setattr(
+        region_module,
+        "_enable_thp",
+        lambda _mmap_obj, total_size, offset=0: None,
+    )
+
+    with _region(
+        iid,
+        memory_config=THP_CONFIG,
+        num_chunks=4,
+        num_workers=1,
+        cpu_page_size=1 << 20,
+        num_segments=4,
+    ) as region:
+        assert len(region._segments) == 2
+        assert all(offset % alignment == 0 for _, offset, _ in region._segments)
+        assert region.base_tensor.data_ptr() % alignment == 0
+        assert region._mmap_offset % PAGE_SIZE == 0
+
+
+def test_thp_worker_and_scheduler_views_share_logical_byte_zero(iid, monkeypatch):
+    """A nonzero mmap offset must not shift worker/canonical views into padding."""
+    alignment = 2 << 20
+    monkeypatch.setattr(region_module, "_thp_pmd_size", lambda: alignment)
+    monkeypatch.setattr(
+        region_module,
+        "_enable_thp",
+        lambda _mmap_obj, total_size, offset=0: None,
+    )
+
+    # Force a nonzero _mmap_offset while keeping a legal PMD alignment. If the
+    # OS returns an aligned mapping, shift the address used to compute the
+    # offset (mapping and _base slicing still use the actual mmap address).
+    real_ctypes = region_module.ctypes
+    real_addressof = real_ctypes.addressof
+    addressof_state = {"calls": 0}
+
+    class _CtypesProxy:
+        def __getattr__(self, name):
+            return getattr(real_ctypes, name)
+
+        def addressof(self, obj):
+            address = real_addressof(obj)
+            addressof_state["calls"] += 1
+            if addressof_state["calls"] == 1 and address % alignment == 0:
+                return address + PAGE_SIZE
+            return address
+
+    monkeypatch.setattr(region_module, "ctypes", _CtypesProxy())
+    path = f"/dev/shm/vllm_offload_{iid}.mmap"
+    kwargs = dict(
+        engine_id=iid,
+        num_chunks=4,
+        kv_bytes_per_chunk=PAGE_SIZE,
+        cpu_page_size=PAGE_SIZE,
+        num_segments=1,
+        unlink_owner=False,
+        populate=False,
+        mmap_path=path,
+        memory_config=THP_CONFIG,
+    )
+    scheduler = worker = None
+    try:
+        addressof_state["calls"] = 0
+        scheduler = SharedOffloadRegion(rank=None, **kwargs)
+        addressof_state["calls"] = 0
+        worker = SharedOffloadRegion(rank=0, **kwargs)
+        assert scheduler._mmap_offset != 0
+        assert worker._mmap_offset != 0
+
+        worker_view = worker.create_next_worker_view(PAGE_SIZE)
+        scheduler_view = scheduler.create_kv_memoryview()
+        assert worker_view.data_ptr() == worker.base_tensor.data_ptr()
+        worker_view[0, 0] = 42
+        assert scheduler_view[0, 0] == 42
+
+        canonical_view = worker.create_canonical_view(0, PAGE_SIZE)
+        canonical_view[0, 0] = 43
+        assert scheduler_view[0, 0] == 43
+    finally:
+        if worker is not None:
+            worker.cleanup()
+        if scheduler is not None:
+            scheduler.cleanup()
+        _cleanup_file(path)
+
+
+def test_region_does_not_request_thp_by_default(iid, monkeypatch):
+    monkeypatch.setattr(
+        region_module,
+        "_enable_thp",
+        MagicMock(side_effect=AssertionError("THP must stay opt-in")),
+    )
+
+    with _region(iid) as region:
+        assert not region.use_thp
+
+
+HUGE_CONFIG = CPUOffloadMemoryConfig.from_extra_config(
+    {"cpu_memory_backend": "hugetlbfs", "cpu_memory_path": "/mnt/huge"}
+)
+
+
+def test_hugetlbfs_region_rounds_mapping_and_keeps_logical_view(iid, tmp_path):
+    mmap_path = str(tmp_path / "vllm_offload_hugetlb.mmap")
+    with _region(
+        iid,
+        num_chunks=1,
+        cpu_page_size=PAGE_SIZE,
+        mmap_path=mmap_path,
+        memory_config=HUGE_CONFIG,
+        populate=False,
+    ) as region:
+        assert region.use_hugetlbfs
+        assert region.total_size_bytes == PAGE_SIZE
+        assert region.mapped_size_bytes == 2 << 20
+        assert region.base_tensor.numel() == PAGE_SIZE
+        assert os.path.getsize(mmap_path) == 2 << 20
+
+
+def test_hugetlbfs_mmap_enomem_raises_actionable_error(iid, tmp_path, monkeypatch):
+    def fail_mmap(*args, **kwargs):
+        raise OSError(errno.ENOMEM, "No space left on device")
+
+    monkeypatch.setattr(region_module.mmap, "mmap", fail_mmap)
+    mmap_path = str(tmp_path / "vllm_offload_hugetlb.mmap")
+
+    with pytest.raises(RuntimeError, match="HugeTLB pages"):
+        _make_region(
+            iid,
+            num_chunks=1,
+            cpu_page_size=PAGE_SIZE,
+            mmap_path=mmap_path,
+            memory_config=HUGE_CONFIG,
+        )
+
+
+def test_relocated_region_cleanup(iid, tmp_path):
+    config = CPUOffloadMemoryConfig(path=str(tmp_path))
+    region = _make_region(iid, memory_config=config, unlink_owner=False)
+    try:
+        assert os.path.exists(config.mmap_path(iid))
+    finally:
+        region.cleanup()
+    assert not os.path.exists(config.mmap_path(iid))
+
+
+@pytest.mark.parametrize("err", [errno.ENOMEM, errno.ENOSPC, errno.EFAULT])
+def test_hugetlbfs_prefault_failure(err, iid, tmp_path, monkeypatch):
+    mapping = MagicMock()
+    mapping.madvise.side_effect = OSError(err, os.strerror(err))
+    with pytest.raises(RuntimeError, match="HugeTLB pages"):
+        region_module._populate_hugetlbfs(mapping, 0, PAGE_SIZE)
+
+    with _region(
+        iid, mmap_path=str(tmp_path / "huge"), memory_config=HUGE_CONFIG, populate=False
+    ) as region:
+        assert region._population_method().func is region_module._populate_hugetlbfs
+        monkeypatch.setattr(region_module, "_libc_madvise", lambda: lambda *_: -1)
+        monkeypatch.setattr(region_module.ctypes, "get_errno", lambda: err)
+        with pytest.raises(RuntimeError, match="HugeTLB pages"):
+            region.prefault(0, PAGE_SIZE)
+
+
+def test_hugetlbfs_prefault_falls_back_to_fallocate_on_einval(
+    iid, tmp_path, monkeypatch
+):
+    calls = []
+
+    def fake_fallocate(fd, offset, length, hugepage_size):
+        calls.append((fd, offset, length, hugepage_size))
+
+    monkeypatch.setattr(region_module, "_fallocate_hugetlbfs", fake_fallocate)
+    mapping = MagicMock()
+    mapping.madvise.side_effect = OSError(errno.EINVAL, os.strerror(errno.EINVAL))
+    region_module._populate_hugetlbfs(
+        mapping, 3 * PAGE_SIZE, PAGE_SIZE, fd=7, hugepage_size=2 << 20
+    )
+    assert calls == [(7, 3 * PAGE_SIZE, PAGE_SIZE, 2 << 20)]
+
+    with _region(
+        iid, mmap_path=str(tmp_path / "huge"), memory_config=HUGE_CONFIG, populate=False
+    ) as region:
+        assert region._population_method().func is region_module._populate_hugetlbfs
+        monkeypatch.setattr(region_module, "_libc_madvise", lambda: lambda *_: -1)
+        monkeypatch.setattr(region_module.ctypes, "get_errno", lambda: errno.EINVAL)
+        calls.clear()
+        expected = (
+            region.fd,
+            region._mmap_offset + PAGE_SIZE,
+            PAGE_SIZE,
+            region.hugepage_size,
+        )
+        region.prefault(PAGE_SIZE, PAGE_SIZE)
+    assert calls == [expected]
+
+
+@pytest.mark.parametrize("err", [errno.ENOMEM, errno.ENOSPC])
+def test_fallocate_hugetlbfs_reports_pool_exhaustion(err, monkeypatch):
+    monkeypatch.setattr(region_module, "_libc_fallocate", lambda: lambda *_: -1)
+    monkeypatch.setattr(region_module.ctypes, "get_errno", lambda: err)
+    with pytest.raises(RuntimeError, match="HugeTLB pages"):
+        region_module._fallocate_hugetlbfs(3, 0, PAGE_SIZE, 2 << 20)
+
+
+def test_fallocate_hugetlbfs_retries_on_eintr(monkeypatch):
+    calls = []
+
+    def fake_fallocate(fd, mode, offset, length):
+        calls.append((fd, mode, offset, length))
+        return -1 if len(calls) == 1 else 0
+
+    monkeypatch.setattr(region_module, "_libc_fallocate", lambda: fake_fallocate)
+    monkeypatch.setattr(region_module.ctypes, "get_errno", lambda: errno.EINTR)
+    region_module._fallocate_hugetlbfs(3, 0, PAGE_SIZE, 2 << 20)
+    assert calls == [(3, 0, 0, 2 << 20), (3, 0, 0, 2 << 20)]
+
+
+def test_fallocate_hugetlbfs_aligns_range(monkeypatch):
+    calls = []
+
+    def fake_fallocate(fd, mode, offset, length):
+        calls.append((fd, mode, offset, length))
+        return 0
+
+    monkeypatch.setattr(region_module, "_libc_fallocate", lambda: fake_fallocate)
+    region_module._fallocate_hugetlbfs(3, PAGE_SIZE, PAGE_SIZE, 2 << 20)
+    assert calls == [(3, 0, 0, 2 << 20)]

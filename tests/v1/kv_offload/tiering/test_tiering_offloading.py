@@ -12,6 +12,7 @@ These tests verify:
 
 import mmap
 import os
+import sys
 import threading
 import time
 import uuid
@@ -62,6 +63,7 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+from vllm.v1.kv_offload.cpu import memory as memory_module
 from vllm.v1.kv_offload.cpu import shared_offload_region as region_module
 from vllm.v1.kv_offload.cpu.common import (
     CPULoadStoreSpec,
@@ -5413,6 +5415,64 @@ def test_spec_rejects_invalid_access_mode():
                 extra_config={"access_mode": "both"},
             )
         )
+
+
+@pytest.mark.parametrize(
+    ("backend", "expected"),
+    [
+        ("default", False),
+        pytest.param(
+            "thp",
+            True,
+            marks=pytest.mark.skipif(
+                not sys.platform.startswith("linux")
+                or getattr(mmap, "MADV_HUGEPAGE", None) is None,
+                reason="THP requires Linux mmap.MADV_HUGEPAGE",
+            ),
+        ),
+    ],
+)
+def test_spec_parses_cpu_memory_backend(backend, expected):
+    spec = TieringOffloadingSpec(
+        make_offloading_config(
+            spec_name="TieringOffloadingSpec",
+            extra_config={"cpu_memory_backend": backend},
+        )
+    )
+    assert spec.use_thp is expected
+
+
+def test_spec_rejects_invalid_cpu_memory_backend():
+    with pytest.raises(ValueError, match="Invalid cpu_memory_backend"):
+        TieringOffloadingSpec(
+            make_offloading_config(
+                spec_name="TieringOffloadingSpec",
+                extra_config={"cpu_memory_backend": "hugepages"},
+            )
+        )
+
+
+def test_spec_parses_hugetlbfs_backend(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        memory_module, "_validate_hugetlbfs_directory", lambda *args: None
+    )
+    spec = TieringOffloadingSpec(
+        make_offloading_config(
+            spec_name="TieringOffloadingSpec",
+            extra_config={
+                "cpu_memory_backend": "hugetlbfs",
+                "cpu_memory_path": str(tmp_path),
+                "cpu_hugepage_block_size": "1GB",
+            },
+        )
+    )
+
+    assert spec.use_hugetlbfs
+    assert not spec.use_thp
+    assert spec.cpu_memory_config.hugepage_size == 1 << 30
+    assert spec.cpu_memory_config.mmap_path("engine-1") == str(
+        tmp_path / "vllm_offload_engine-1.mmap"
+    )
 
 
 @pytest.mark.parametrize(
