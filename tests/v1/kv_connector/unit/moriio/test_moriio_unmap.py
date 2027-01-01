@@ -20,6 +20,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio import (
     moriio_connector as mc,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
+    MoRIIOConnectorMetadata,
     MoRIIOMode,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_connector import (
@@ -134,7 +135,7 @@ def test_write_consumer_abort_while_waiting(
 ):
     scheduler = create_scheduler(create_moriio_config(role="kv_consumer"))
     connector = _moriio_scheduler(scheduler)
-    monkeypatch.setattr(connector, "send_notify_block", lambda **kw: None)
+    monkeypatch.setattr(connector, "_queue_notify_block", lambda **kw: None)
     release = MagicMock()
     monkeypatch.setattr(connector, "_send_transfer_release", release)
     manager = scheduler.kv_cache_manager
@@ -216,6 +217,32 @@ def test_write_consumer_rejection_without_receive_releases_prefill(monkeypatch):
 
 @pytest.mark.cpu_test
 @pytest.mark.skip_global_cleanup
+def test_write_allocation_travels_with_the_step():
+    """The producer writes as soon as it has the block ids. A sibling connector
+    may still read those blocks, so the scheduler must not send them itself."""
+    scheduler = create_scheduler(create_moriio_config(role="kv_consumer"))
+    connector = _moriio_scheduler(scheduler)
+    request = create_request(
+        num_tokens=4 * scheduler.block_size, do_remote_prefill=True
+    )
+    _setup_kv_transfer_request(request, fake_transfer_id="xfer-step")
+    scheduler.add_request(request)
+
+    metadata = scheduler.schedule().kv_connector_metadata
+    next_metadata = scheduler.schedule().kv_connector_metadata
+
+    assert isinstance(metadata, MoRIIOConnectorMetadata)
+    assert isinstance(next_metadata, MoRIIOConnectorMetadata)
+    (allocation,) = metadata.write_allocations
+    (block_ids,) = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+    assert allocation.transfer_id == "xfer-step"
+    assert allocation.fields["block_notify_list"] == block_ids
+    assert not next_metadata.write_allocations
+    assert not connector.paths
+
+
+@pytest.mark.cpu_test
+@pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("already_in_flight", [False, True])
 def test_write_allocation_without_remote_prefill_preserves_receive_tracking(
     already_in_flight, monkeypatch
@@ -228,11 +255,11 @@ def test_write_allocation_without_remote_prefill_preserves_receive_tracking(
     request.kv_transfer_params["do_remote_prefill"] = False
     pending = {request.request_id: False} if already_in_flight else {}
     connector._write_recvs_in_flight.update(pending)
-    send_notify_block = MagicMock()
-    monkeypatch.setattr(connector, "send_notify_block", send_notify_block)
+    queue_notify_block = MagicMock()
+    monkeypatch.setattr(connector, "_queue_notify_block", queue_notify_block)
 
     connector.update_state_after_alloc(request, MagicMock(), num_external_tokens=16)
 
     assert connector._write_recvs_in_flight == pending
     assert connector.transfer_id_to_request_id == {"xfer-local": request.request_id}
-    send_notify_block.assert_not_called()
+    queue_notify_block.assert_not_called()

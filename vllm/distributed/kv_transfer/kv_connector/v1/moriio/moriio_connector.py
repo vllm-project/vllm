@@ -57,6 +57,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     TransferBatchState,
     TransferError,
     TransferId,
+    WriteAllocation,
     WriteTask,
     WriteTransferState,
     fill_remote_pod_from_config,
@@ -1047,6 +1048,8 @@ class MoRIIOConnectorScheduler:
         self._pending_sent_acks: dict[ReqId, float] = {}
         self._unfinished_write_sends: set[ReqId] = set()
         self.paths: dict[str, zmq.Socket] = {}
+        # WRITE consumer: allocations of this step, sent by the worker.
+        self._write_allocations: list[WriteAllocation] = []
         self.transfer_id_to_request_id: dict[TransferId, ReqId] = {}
         self.request_id_to_transfer_id: dict[ReqId, TransferId] = {}
         # WRITE consumer: requests whose producer push has not been reported
@@ -1250,26 +1253,23 @@ class MoRIIOConnectorScheduler:
             )
             params["_p_side_truncated"] = True
 
-    def send_notify_block(
+    def _queue_notify_block(
         self,
         req_id: ReqId,
         transfer_id: TransferId,
         block_notify_list: list,
-        host=None,
-        port=None,
+        host: str,
+        port: int,
         num_skip_blocks: int | list[int] = 0,
     ):
-        path = make_zmq_path("tcp", host, port)
-        if path not in self.paths:
-            ctx = zmq.Context.instance()
-            sock = make_zmq_socket(
-                ctx=ctx, path=path, socket_type=zmq.DEALER, bind=False
-            )
-            self.paths[path] = sock
+        """Hand an allocation to the worker, which sends it in `start_load_kv`.
 
-        data = {
+        P can write as soon as it has the block ids. Another connector may
+        still read what the blocks held before, and its worker waits for those
+        reads right before the loads of the step start.
+        """
+        fields: dict[str, Any] = {
             "req_id": req_id,
-            "transfer_id": transfer_id,
             "block_notify_list": block_notify_list or [],
             # GLOBAL decode dp rank: producer derives the per-pod notify offset
             # (% dp_local), owning pod index (// dp_local), and write-target
@@ -1277,15 +1277,13 @@ class MoRIIOConnectorScheduler:
             # like master rank 0 and hang in WAITING_FOR_REMOTE_KVS. Single-pod:
             # local == global.
             "decode_rank": self._global_dp_rank,
-            "type": "remote_blocks",
         }
         if isinstance(num_skip_blocks, list):
             # An older P reads only the int key and writes every block.
-            data["num_skip_blocks_per_group"] = num_skip_blocks
+            fields["num_skip_blocks_per_group"] = num_skip_blocks
         elif num_skip_blocks:
-            data["num_skip_blocks"] = num_skip_blocks
-        serialized_data = msgpack.dumps(data)
-        self.paths[path].send(serialized_data)
+            fields["num_skip_blocks"] = num_skip_blocks
+        self._write_allocations.append(WriteAllocation(host, port, transfer_id, fields))
 
     def _send_transfer_release(self, transfer_id: TransferId, host: str, port: int):
         path = make_zmq_path("tcp", host, port)
@@ -1364,9 +1362,9 @@ class MoRIIOConnectorScheduler:
     ):
         """Scheduler-side post-allocation hook (decode leg in WRITE mode).
 
-        In WRITE mode this fires the decode->prefill "blocks ready" notify
+        In WRITE mode this queues the decode->prefill "blocks ready" notify
         that lets the producer RDMA-Write its KV into the freshly allocated
-        decode blocks.
+        decode blocks. The decode worker sends it in `start_load_kv`.
 
         In hybrid READ mode `blocks` must be the request's complete block
         table (`KVCacheManager.get_blocks`), locally cached prefix included,
@@ -1720,7 +1718,7 @@ class MoRIIOConnectorScheduler:
                             _remote_dp_rank_for_port, tp_index, peer_tp_size
                         )
 
-                        self.send_notify_block(
+                        self._queue_notify_block(
                             req_id=request.request_id,
                             transfer_id=request.kv_transfer_params["transfer_id"],
                             block_notify_list=block_notify_list,
@@ -2073,6 +2071,8 @@ class MoRIIOConnectorScheduler:
             )
         # Clear the list once workers start the transfers
 
+        meta.write_allocations = self._write_allocations
+        self._write_allocations = []
         meta.reqs_to_send = self._reqs_need_send
         meta.reqs_to_abort = self._reqs_need_abort
         self._reqs_need_abort = {}
@@ -4344,6 +4344,16 @@ class MoRIIOConnectorWorker:
             self.moriio_wrapper.async_wait_reqid()
             return
         if self.mode == MoRIIOMode.WRITE:
+            # Exactly one decode rank sends, to every prefill rank.
+            if self.tp_rank == 0 and self.pp_rank == 0:
+                for allocation in metadata.write_allocations:
+                    self.moriio_wrapper.send_notify(
+                        allocation.transfer_id,
+                        allocation.host,
+                        allocation.port,
+                        message_type="remote_blocks",
+                        message_fields=allocation.fields,
+                    )
             return
         self._unzeroed_read_block_ids = metadata.unzeroed_read_block_ids
 

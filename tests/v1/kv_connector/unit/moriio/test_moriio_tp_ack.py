@@ -901,6 +901,7 @@ def _consumer_worker(events: list[str], mode: MoRIIOMode) -> MoRIIOConnectorWork
     worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
     worker.is_producer = False
     worker.mode = mode
+    worker.tp_rank = worker.pp_rank = 0
     worker.moriio_config = SimpleNamespace(transfer_timeout=30.0)
     worker._eager_handshaked_engines = {"127.0.0.1:6000"}
     worker._remote_agents = {}

@@ -681,12 +681,22 @@ class MoRIIOConnectorWorkerMetadata(KVConnectorWorkerMetadata):
         )
 
 
+class WriteAllocation(NamedTuple):
+    """Decode blocks that a prefill rank fills in WRITE mode."""
+
+    host: str
+    port: int
+    transfer_id: TransferId
+    fields: dict[str, Any]
+
+
 class MoRIIOConnectorMetadata(KVConnectorMetadata):
     def __init__(self):
         self.reqs_to_recv: dict[ReqId, ReqMeta] = {}
         self.reqs_to_save: dict[ReqId, ReqMeta] = {}
         self.reqs_to_abort: dict[ReqId, ReqMeta] = {}
         self.reqs_to_send: dict[ReqId, float] = {}
+        self.write_allocations: list[WriteAllocation] = []
         self.transfer_id_to_request_id: dict[TransferId, ReqId] = {}
         self.order_reads_after_compute_stream = False
         self.unzeroed_read_block_ids: set[int] = set()
@@ -697,6 +707,7 @@ class MoRIIOConnectorMetadata(KVConnectorMetadata):
             f"reqs_to_save={self.reqs_to_save}, "
             f"reqs_to_abort={self.reqs_to_abort}, "
             f"reqs_to_send={self.reqs_to_send}, "
+            f"write_allocations={self.write_allocations}, "
             f"transfer_id_to_request_id={self.transfer_id_to_request_id}, "
             f"order_reads_after_compute_stream="
             f"{self.order_reads_after_compute_stream}, "
