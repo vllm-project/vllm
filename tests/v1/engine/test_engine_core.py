@@ -1431,6 +1431,23 @@ def test_inproc_sleep_drains_before_keeping_connector_cache(reset_connector):
     core.model_executor.sleep.assert_called_once_with(1)
 
 
+def test_weight_update_rejected_while_sleeping():
+    """Weight updates must be rejected while weights are offloaded."""
+    core, _ = _pausable_engine_core_proc()
+    core.model_executor.is_sleeping = True
+
+    for method in (
+        "start_weight_update",
+        "start_draft_weight_update",
+        "update_weights",
+        "stage_weights",
+    ):
+        with pytest.raises(RuntimeError, match="while the engine is sleeping"):
+            core.collective_rpc(method)
+
+    core.model_executor.collective_rpc.assert_not_called()
+
+
 @pytest.mark.parametrize("deferred", [False, True])
 def test_pause_synchronizes_device_before_cache_reset(deferred: bool):
     """A resolved pause promises an idle device: the barrier must run before
