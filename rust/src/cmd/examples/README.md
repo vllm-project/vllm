@@ -63,3 +63,10 @@ with the engine keeps its whole value in `ServerArgs`: the server reads only `ba
 The flags are plain clap arguments. The Python spellings that `vllm-rs serve` rewrites before clap
 sees them, such as `--structured-outputs-config.backend guidance`, are not accepted; pass nested
 options as JSON, such as `--structured-outputs-config '{"backend": "guidance"}'`.
+
+The application needs only the `frontend` feature of `vllm-cmd`, which leaves out the benchmark
+client and its dependencies:
+
+```toml
+vllm-cmd = { path = "...", default-features = false, features = ["frontend"] }
+```
