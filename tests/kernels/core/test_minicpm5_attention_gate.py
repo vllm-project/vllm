@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import inspect
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -9,11 +12,31 @@ from vllm.models.minicpm5_moe.nvidia.attention import (
     apply_attention_gate,
 )
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import set_random_seed
+
+
+def _has_nvidia_triton_compiler() -> bool:
+    if not HAS_TRITON or current_platform.is_rocm() or current_platform.is_xpu():
+        return False
+    from triton.backends import backends
+
+    backend = backends.get("nvidia")
+    if backend is None or backend.compiler is None:
+        return False
+    nvidia_dir = Path(inspect.getfile(backend.compiler)).resolve().parent
+    return (nvidia_dir / "bin" / "ptxas").is_file() and (
+        nvidia_dir / "lib" / "libdevice.10.bc"
+    ).is_file()
+
 
 requires_cuda = pytest.mark.skipif(
     not current_platform.is_cuda(),
     reason="MiniCPM5 _attention_gate_kernel requires an NVIDIA CUDA device",
+)
+requires_nvidia_triton_compiler = pytest.mark.skipif(
+    not _has_nvidia_triton_compiler(),
+    reason="Requires Triton with the NVIDIA ptxas and libdevice compiler backend",
 )
 
 _TOLS = {
@@ -36,6 +59,7 @@ def _make_interleaved_out_and_gate(
     return out, gate
 
 
+@requires_nvidia_triton_compiler
 def test_attention_gate_kernel_reuses_cubin_across_token_counts(tmp_path, monkeypatch):
     """_attention_gate_kernel must not specialize or recompile on N = out.numel()."""
     from triton.backends.compiler import GPUTarget
