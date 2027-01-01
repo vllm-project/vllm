@@ -234,13 +234,15 @@ fn fixture_message_to_chat_message(index: usize, message: FixtureMessage) -> Cha
             match content {
                 FixtureContent::Text(text) => {
                     if !text.is_empty() {
-                        blocks.push(AssistantContentBlock::Text { text });
+                        blocks.push(AssistantContentBlock::Text { text, phase: None });
                     }
                 }
                 // One text block per part, as the server lowers them.
                 FixtureContent::Parts(parts) => {
                     blocks.extend(parts.into_iter().map(|part| match part {
-                        FixtureContentPart::Text { text } => AssistantContentBlock::Text { text },
+                        FixtureContentPart::Text { text } => {
+                            AssistantContentBlock::Text { text, phase: None }
+                        }
                         _ => panic!("assistant fixture content parts must be text"),
                     }))
                 }

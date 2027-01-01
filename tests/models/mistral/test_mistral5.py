@@ -354,6 +354,33 @@ def test_mistral5_dsa_sharing_pattern_and_packed_block_size():
     assert bs_shared > bs_all_full
 
 
+def test_mistral5_indexer_head_padding_follows_scoring_deep_gemm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.models.mistral.mistral5.nvidia import indexer
+    from vllm.utils import deep_gemm
+
+    monkeypatch.setenv("VLLM_USE_DEEP_GEMM", "0")
+    monkeypatch.setattr(
+        indexer, "current_platform", SimpleNamespace(is_cuda=lambda: True)
+    )
+    monkeypatch.setattr(deep_gemm, "has_deep_gemm", lambda: True)
+
+    assert indexer._padded_indexer_num_heads(8) == 32
+    assert indexer._padded_indexer_num_heads(24) == 32
+    assert indexer._padded_indexer_num_heads(48) == 64
+    assert indexer._padded_indexer_num_heads(64) == 64
+
+    monkeypatch.setattr(deep_gemm, "has_deep_gemm", lambda: False)
+    assert indexer._padded_indexer_num_heads(24) == 24
+
+    monkeypatch.setattr(
+        indexer, "current_platform", SimpleNamespace(is_cuda=lambda: False)
+    )
+    monkeypatch.setattr(deep_gemm, "has_deep_gemm", lambda: True)
+    assert indexer._padded_indexer_num_heads(24) == 24
+
+
 def test_mistral5_interleaved_is_moe_layer():
     # Interleaved pattern: block 0 dense, block 1 none, block 2 moe,
     # block 3 none, block 4 none, block 5 moe.
@@ -500,6 +527,39 @@ def test_mistral5_kv_connector_and_ar_wide_geometry():
             _, cs, th = pick_geometry(hidden_size, num_tokens)
             assert cs in (1, 2, 4, 8)
             assert 32 <= th <= 1024 and th % 32 == 0
+
+
+def test_mistral5_fused_ar_wide_residual_needs_symmetric_memory(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """TP ranks without a shared symmetric-memory fabric (e.g. multi-node over
+    RoCE) keep the unfused path instead of rendezvousing across nodes."""
+    from vllm.distributed.device_communicators.nvlink_fabric import (
+        SymmetricMemoryTopology,
+    )
+    from vllm.models.mistral.mistral5.nvidia import all_reduce_wide_residual as fused
+
+    group = SimpleNamespace(world_size=4, device_group=object(), cpu_group=object())
+    monkeypatch.setattr(fused, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(fused, "get_tp_group", lambda: group)
+    monkeypatch.setattr(fused, "get_dcp_world_size_and_rank", lambda: (1, 0))
+    monkeypatch.setattr(
+        fused, "is_fused_allreduce_wide_residual_enabled", lambda *a, **k: True
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    classified = []
+
+    def topology(cpu_group):
+        classified.append(cpu_group)
+        return SymmetricMemoryTopology.UNSUPPORTED
+
+    monkeypatch.setattr(fused, "get_symmetric_memory_topology", topology)
+    monkeypatch.setattr(fused, "_WORKSPACE_CACHE", {})
+
+    assert fused._get_or_create_workspace(5632, 3) is None
+    # Later steps reuse the decision without another collective.
+    assert fused._get_or_create_workspace(5632, 3) is None
+    assert classified == [group.cpu_group]
 
 
 # Model-variant coverage: behavior that differs between Mistral 5 nano and flash, and

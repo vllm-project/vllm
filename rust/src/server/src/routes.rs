@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-mod abort_requests;
 mod anthropic;
 mod cache;
 mod checkpoint;
@@ -16,16 +15,13 @@ mod lora;
 mod metrics;
 pub(crate) mod openai;
 mod output_log;
-mod pause;
 mod profile;
 pub(super) mod render;
+mod rl;
 mod server_info;
 mod sleep;
 mod tokenize;
 mod version;
-mod weight_checker;
-mod weight_transfer;
-mod world_size;
 
 use std::sync::Arc;
 
@@ -40,6 +36,7 @@ use tracing::{info, warn};
 
 use crate::middleware;
 use crate::routes::openai::utils::types::{ErrorDetail, ErrorResponse};
+use crate::routes::rl::{abort_requests, pause, weight_checker, weight_transfer, world_size};
 use crate::state::AppState;
 use crate::utils::Json;
 
@@ -107,7 +104,8 @@ impl RouteGates {
     fn resolve(state: &AppState) -> Self {
         Self {
             dev_mode: state.api_server_options.server_dev_mode,
-            runtime_lora_updating: state.api_server_options.allow_runtime_lora_updating,
+            runtime_lora_updating: (state.engine_core())
+                .is_some_and(|engine_core| engine_core.config.allow_runtime_lora_updating),
             scale_out: state.api_server_options.enable_scale_out,
         }
     }
@@ -123,7 +121,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
     // Admin, LoRA lifecycle, checkpoint, and KV event routes drive the
     // engine-core client directly, so they are only served over an
     // `EngineCoreLlm`.
-    let has_engine_core = state.has_engine_core_client();
+    let has_engine_core = state.engine_core().is_some();
     gates.dev_mode &= has_engine_core;
     gates.runtime_lora_updating &= has_engine_core;
 
@@ -253,6 +251,10 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
     }
 
     if gates.dev_mode {
+        warn!(
+            "SECURITY WARNING: Development endpoints are enabled! This should NOT be used in \
+             production!"
+        );
         // Development-only
         router = router
             .route("/reset_prefix_cache", post(cache::reset_prefix_cache))
@@ -267,6 +269,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
                 "/shutdown_weight_transfer_engine",
                 post(weight_transfer::shutdown_weight_transfer_engine),
             )
+            .route("/stage_weights", post(weight_transfer::stage_weights))
             .route(
                 "/start_weight_update",
                 post(weight_transfer::start_weight_update),
@@ -305,7 +308,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         router = router.route("/kv_event_sources", get(kv_event_sources::kv_event_sources));
     }
 
-    if let Some(profiler) = &state.profiler {
+    if let Some(profiler) = state.profiler() {
         warn!(
             mode = profiler,
             "profiler is enabled in the API server; \

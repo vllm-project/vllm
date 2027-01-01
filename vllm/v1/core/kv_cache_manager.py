@@ -3,9 +3,9 @@
 
 import itertools
 from array import array
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import Literal, overload
+from typing import Literal, NamedTuple, overload
 
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
@@ -18,6 +18,7 @@ from vllm.v1.core.kv_cache_coordinator import (
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    BlockHashWithGroupId,
     KVCacheBlock,
     KVCacheBlockCopy,
     trim_null_head,
@@ -145,6 +146,13 @@ class KVCacheBlocks:
             for group in self.blocks
         ]
 
+    def get_unhashed_block_mask(self) -> list[list[bool]]:
+        """Mark non-null, unhashed slots without dropping or shifting positions."""
+        return [
+            [not block.is_null and block.block_hash is None for block in group]
+            for group in self.blocks
+        ]
+
     def get_num_hashed_blocks_per_group(self) -> tuple[int, ...]:
         """Return the number of non-null hashed blocks in each KV cache group."""
         return tuple(
@@ -159,6 +167,19 @@ class KVCacheBlocks:
     def new_empty(self) -> "KVCacheBlocks":
         """Creates a new KVCacheBlocks instance with no blocks."""
         return KVCacheBlocks(tuple(() for _ in range(len(self.blocks))))
+
+
+class BlockHashInfo(NamedTuple):
+    """Prefix-cache hash metadata for a physical KV cache block.
+
+    Used by KV connectors to inspect block hashes without accessing
+    `BlockPool` internals.
+    """
+
+    block_id: int
+    block_hash: BlockHashWithGroupId | None
+    secondary_hashes: tuple[BlockHashWithGroupId, ...] = ()
+    num_tokens: int | None = None
 
 
 class KVCacheManager:
@@ -321,9 +342,53 @@ class KVCacheManager:
         their remaining blocks by as many."""
         return self.coordinator.num_recyclable_hit_blocks(new_computed_blocks.blocks)
 
+    def get_cached_block_id(self, block_hash: BlockHash, group_id: int) -> int | None:
+        """Return a cached block ID for `(block_hash, group_id)`, or None."""
+        blocks = self.block_pool.get_cached_block(block_hash, [group_id])
+        return blocks[0].block_id if blocks else None
+
+    def is_block_unmaterialized(self, block_id: int) -> bool:
+        """Return whether `block_id` was cached in the current step and does not
+        yet hold materialized contents before forward()."""
+        return self.block_pool.is_block_unmaterialized(self.block_pool.blocks[block_id])
+
     def has_cached_block(self, block_hash: BlockHash, group_id: int) -> bool:
         """Return whether `block_hash` is currently prefix-cached in `group_id`."""
-        return self.block_pool.get_cached_block(block_hash, [group_id]) is not None
+        return self.get_cached_block_id(block_hash, group_id) is not None
+
+    def get_block_ref_count(self, block_id: int) -> int:
+        """Return the current reference count of a physical GPU block."""
+        return self.block_pool.blocks[block_id].ref_cnt
+
+    def get_block_hash_info(self, block_id: int) -> BlockHashInfo:
+        """Return prefix-cache hash metadata for `block_id`."""
+        pool = self.block_pool
+        block = pool.blocks[block_id]
+        aliases = pool.cached_block_hashes_by_block.get(block_id)
+        return BlockHashInfo(
+            block_id=block_id,
+            block_hash=block.block_hash,
+            secondary_hashes=tuple(aliases) if aliases else (),
+            num_tokens=block.block_hash_num_tokens,
+        )
+
+    def iter_free_block_hashes(self, max_blocks: int) -> Iterator[BlockHashInfo]:
+        """Yield hash metadata for up to `max_blocks` free blocks in eviction order."""
+        if max_blocks <= 0:
+            return
+        pool = self.block_pool
+        aliases = pool.cached_block_hashes_by_block
+        for block in itertools.islice(
+            pool.free_block_queue.iter_blocks_after(None), max_blocks
+        ):
+            bid = block.block_id
+            secondary = aliases.get(bid) if aliases else None
+            yield BlockHashInfo(
+                block_id=bid,
+                block_hash=block.block_hash,
+                secondary_hashes=tuple(secondary) if secondary else (),
+                num_tokens=block.block_hash_num_tokens,
+            )
 
     def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
         """Get (and reset) the prefix cache stats.
@@ -878,6 +943,13 @@ class KVCacheManager:
         pool = self.block_pool
         pool.free_blocks(pool.blocks[bid] for bid in block_ids)
 
+    def deprioritize_block_ids(self, block_ids: Iterable[int]) -> None:
+        """Move free cached GPU blocks ahead of normal LRU blocks for eviction."""
+        pool = self.block_pool
+        pool.deprioritize_blocks(
+            b for bid in block_ids if (b := pool.blocks[bid]).block_hash is not None
+        )
+
     def evict_blocks(self, block_ids: set[int]) -> None:
         """Evict blocks from the prefix cache by their block IDs.
 
@@ -893,7 +965,7 @@ class KVCacheManager:
         """Evict cached blocks for `request_id` past `num_computed_tokens`."""
         self.coordinator.evict_uncomputed_blocks(request_id, num_computed_tokens)
 
-    def reset_prefix_cache(self) -> bool:
+    def reset_prefix_cache(self, deferred_blocks: Sequence[KVCacheBlock] = ()) -> bool:
         """Reset prefix cache. This function may be used in RLHF
         flows to invalidate prefix caching after the weights are updated,
         or used for resetting prefix caching status for benchmarking.
@@ -903,7 +975,7 @@ class KVCacheManager:
             False otherwise.
 
         """
-        if not self.coordinator.reset_prefix_cache():
+        if not self.coordinator.reset_prefix_cache(deferred_blocks):
             return False
         if self.collect_stats:
             assert self.prefix_cache_stats is not None
@@ -938,12 +1010,21 @@ class KVCacheManager:
         return events
 
     def get_blocks(self, request_id: str) -> KVCacheBlocks:
-        """Get the blocks of a request."""
-        return self.create_kv_cache_blocks(self.coordinator.get_blocks(request_id))
+        """Snapshot block positions. Individual blocks retain live pool metadata."""
+        groups = self.coordinator.get_blocks(request_id)
+        return self.create_kv_cache_blocks(tuple(group.copy() for group in groups))
 
     def get_block_ids(self, request_id: str) -> tuple[list[int], ...]:
         """Get the block ids of a request."""
-        return self.get_blocks(request_id).get_block_ids()
+        return KVCacheBlocks(self.coordinator.get_blocks(request_id)).get_block_ids()
+
+    def get_num_skipped_blocks(self, num_computed_tokens: int) -> tuple[int, ...]:
+        """Return the number of leading whole blocks skipped by each group."""
+        return tuple(
+            max(0, manager.get_num_skipped_tokens(num_computed_tokens))
+            // manager.block_size
+            for manager in self.coordinator.single_type_managers
+        )
 
     def get_block_ids_for_computed_tokens(
         self,
@@ -979,7 +1060,7 @@ class KVCacheManager:
         block_ids: list[list[int]] = []
         for manager, blocks in zip(
             self.coordinator.single_type_managers,
-            self.get_blocks(request_id).blocks,
+            self.coordinator.get_blocks(request_id),
         ):
             if not isinstance(manager, CrossAttentionManager):
                 # The manager's block size includes DCP sharding.
@@ -996,7 +1077,7 @@ class KVCacheManager:
         first_token: int | None = None
         for manager, blocks, group_block_ids in zip(
             self.coordinator.single_type_managers,
-            self.get_blocks(request_id).blocks,
+            self.coordinator.get_blocks(request_id),
             block_ids,
         ):
             for idx, block in enumerate(blocks):

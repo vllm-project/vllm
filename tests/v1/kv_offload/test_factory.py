@@ -14,6 +14,12 @@ import pytest
 import torch
 
 from tests.v1.kv_offload.conftest import make_offloading_config
+from vllm.config import DeviceConfig, VllmConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+    OffloadingConnectorWorker,
+)
+from vllm.utils.math_utils import cdiv, round_up
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
@@ -240,6 +246,153 @@ def test_cpu_config_info_capacity_dedups_a_replicated_layout(
     assert _capacity_tokens(spec) == chunks * tokens_per_block
 
 
+@pytest.mark.parametrize("shared_region", [False, True])
+@pytest.mark.parametrize("replicated_bytes,split_bytes", [(16384, 1024), (1024, 8192)])
+@pytest.mark.parametrize("blocks_per_chunk", [1, 3])
+def test_cpu_mixed_groups_size_slots_for_one_copy(
+    monkeypatch, shared_region, replicated_bytes, split_bytes, blocks_per_chunk
+):
+    _install_runtime(monkeypatch, shared_region=shared_region)
+    spec = _create_spec(
+        cpu_bytes_to_use=1 << 20,
+        worker_kv_bytes_per_block=max(replicated_bytes, split_bytes),
+        world_size=4,
+        blocks_per_chunk=blocks_per_chunk,
+        groups=(
+            OffloadingGroupConfig(
+                16,
+                ("replicated",),
+                0,
+                kv_bytes_per_block=replicated_bytes,
+                replicated_layout=True,
+            ),
+            OffloadingGroupConfig(16, ("split",), 1, kv_bytes_per_block=split_bytes),
+        ),
+    )
+    assert isinstance(spec, CPUOffloadingSpec)
+    if shared_region:
+        expected = max(replicated_bytes, split_bytes) * blocks_per_chunk
+    else:
+        expected = 4 * max(replicated_bytes, split_bytes) * blocks_per_chunk
+    expected = round_up(expected, spec.BLOCK_SIZE_ALIGNMENT)
+    assert spec.kv_bytes_per_chunk == expected
+    if shared_region:
+        assert spec.cpu_page_size_per_worker == expected
+    assert spec.num_chunks == (1 << 20) // expected
+    assert spec.replicated_layout is shared_region
+    slots_per_request = cdiv(4096, 16 * blocks_per_chunk) * (
+        sum(layout.num_slots for layout in spec._group_slot_layouts.values())
+        if shared_region
+        else 2
+    )
+    assert _capacity_tokens(spec) == spec.num_chunks * 4096 // slots_per_request
+
+
+def test_cpu_mixed_groups_pack_split_slices_into_aligned_slots(monkeypatch):
+    _install_runtime(monkeypatch, shared_region=True)
+    monkeypatch.setattr(CPUOffloadingSpec, "BLOCK_SIZE_ALIGNMENT", 8192)
+    spec = _create_spec(
+        cpu_bytes_to_use=1 << 20,
+        worker_kv_bytes_per_block=6144,
+        world_size=4,
+        groups=(
+            OffloadingGroupConfig(
+                16, ("replicated",), 0, kv_bytes_per_block=6144, replicated_layout=True
+            ),
+            OffloadingGroupConfig(16, ("split",), 1, kv_bytes_per_block=4096),
+        ),
+    )
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.kv_bytes_per_chunk == 8192
+    assert spec.cpu_page_size_per_worker == 8192
+    # Two 4 KiB slices fit in one 8 KiB slot, so four ranks need two slots.
+    layouts = spec._group_slot_layouts
+    assert {g: layout.num_slots for g, layout in layouts.items()} == {0: 1, 1: 2}
+    assert layouts[1].rank_slot_ids == (0, 0, 1, 1)
+    assert layouts[1].rank_offsets == (0, 4096, 0, 4096)
+
+
+def test_cpu_mixed_groups_without_chunks_use_the_tensor_path(monkeypatch):
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
+
+    _install_runtime(monkeypatch, shared_region=True)
+    spec = _create_spec(
+        cpu_bytes_to_use=None,
+        default_num_blocks=0,
+        worker_kv_bytes_per_block=8192,
+        world_size=4,
+        groups=(
+            OffloadingGroupConfig(
+                16, ("replicated",), 0, kv_bytes_per_block=8192, replicated_layout=True
+            ),
+            OffloadingGroupConfig(16, ("split",), 1, kv_bytes_per_block=1024),
+        ),
+    )
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.num_chunks == 0
+    endpoint_calls: list[dict[str, Any]] = []
+
+    def fake_endpoint_ctor(**kwargs):
+        endpoint_calls.append(kwargs)
+        return MagicMock()
+
+    monkeypatch.setattr(cpu_spec_module, "LocalCPUEndpoint", fake_endpoint_ctor)
+    monkeypatch.setattr(cpu_spec_module, "CPUOffloadingWorker", MagicMock())
+    spec.create_worker(MagicMock())
+    assert endpoint_calls[0]["mmap_region"] is None
+    assert endpoint_calls[0]["groups"] == ()
+
+
+@pytest.mark.parametrize("group_count", [1, 2])
+@pytest.mark.parametrize("replicated", [False, True])
+def test_uniform_groups_keep_their_existing_slot_layout(
+    monkeypatch, group_count, replicated
+):
+    _install_runtime(monkeypatch, shared_region=True)
+    page_bytes = 8192
+    spec = _create_spec(
+        cpu_bytes_to_use=1 << 20,
+        worker_kv_bytes_per_block=page_bytes * group_count,
+        world_size=4,
+        replicated_layout=replicated,
+        groups=tuple(
+            OffloadingGroupConfig(
+                16,
+                (f"layer{i}",),
+                i,
+                kv_bytes_per_block=page_bytes,
+                replicated_layout=replicated,
+            )
+            for i in range(group_count)
+        ),
+    )
+    assert isinstance(spec, CPUOffloadingSpec)
+    copies = 1 if replicated else 4
+    row = round_up(page_bytes * group_count, spec.BLOCK_SIZE_ALIGNMENT) * copies
+    assert spec.kv_bytes_per_chunk == row
+    assert spec.num_chunks == (1 << 20) // row
+
+
+def test_cpu_replicated_groups_keep_split_group_writers(monkeypatch):
+    _install_runtime(monkeypatch, shared_region=True)
+    spec = _create_spec(
+        rank=1,
+        world_size=2,
+        groups=(
+            OffloadingGroupConfig(
+                16, ("replicated",), 0, kv_bytes_per_block=8, replicated_layout=True
+            ),
+            OffloadingGroupConfig(16, ("split",), 1, kv_bytes_per_block=8),
+        ),
+    )
+    worker = OffloadingConnectorWorker(
+        spec,
+        VllmConfig(device_config=DeviceConfig(device="cpu")),
+        KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]),
+    )
+    assert worker._is_store_writer
+
+
 def test_cpu_config_info_mirrors_spec_sizing():
     """The published labels are the facts of the spec, not a second derivation.
 
@@ -422,6 +575,22 @@ def test_tiering_spec_replicated_sizing_removes_world_factor(world_size: int):
     assert spec.num_chunks == 8
 
 
+def test_tiering_spec_replicated_minimum_covers_every_host(monkeypatch):
+    _install_runtime(monkeypatch, shared_region=True)
+    chunk_bytes = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    with pytest.raises(
+        ValueError, match=rf"cpu_bytes_to_use must fit .*\({2 * chunk_bytes} bytes\)"
+    ):
+        _create_spec(
+            spec_name="TieringOffloadingSpec",
+            cpu_bytes_to_use=2 * chunk_bytes - 1,
+            worker_kv_bytes_per_block=chunk_bytes,
+            world_size=4,
+            local_world_size=2,
+            replicated_layout=True,
+        )
+
+
 def test_tiering_spec_create_worker_uses_single_slot_for_replicated_layout(monkeypatch):
     import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
 
@@ -474,23 +643,26 @@ def test_tiering_spec_create_worker_uses_single_slot_for_replicated_layout(monke
 
 
 @pytest.mark.parametrize(
-    "rank,local_rank,per_rank_engine,replicas,expected_slot,unlink_owner",
+    "rank,local_rank,world_size,per_rank_engine,replicas,expected_slot,unlink_owner,expected_populate_shard",
     [
-        (1, 0, False, 1, 1, True),  # first worker on a second Ray host
-        (2, 1, False, 1, 2, False),
-        (2, 0, True, 1, 0, False),  # per-rank scheduler unlinks
-        (2, 0, False, 2, 1, True),  # two canonical KV heads
-        (3, 3, False, 4, 0, False),  # one canonical KV head
+        (1, 0, 4, False, 1, 1, True, None),  # first worker on a second Ray host
+        (2, 1, 4, False, 1, 2, False, None),
+        (2, 0, 4, True, 1, 0, False, None),  # per-rank scheduler unlinks
+        (2, 0, 4, False, 2, 1, True, None),  # two canonical KV heads
+        (3, 3, 4, False, 4, 0, False, (3, 4)),  # single canonical copy shards prefault
+        (0, 0, 1, False, 1, 0, True, None),  # single local worker needs no shard split
     ],
 )
 def test_tiering_spec_create_sharded_worker(
     monkeypatch,
     rank,
     local_rank,
+    world_size,
     per_rank_engine,
     replicas,
     expected_slot,
     unlink_owner,
+    expected_populate_shard,
 ):
     import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
 
@@ -498,8 +670,8 @@ def test_tiering_spec_create_sharded_worker(
         spec_name="TieringOffloadingSpec",
         worker_kv_bytes_per_block=SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
         rank=rank,
-        world_size=4,
-        tp_size=2 if per_rank_engine else 4,
+        world_size=world_size,
+        tp_size=2 if per_rank_engine else world_size,
         per_rank_engine=per_rank_engine,
         canonical_layout=replicas > 1,
     )
@@ -517,7 +689,7 @@ def test_tiering_spec_create_sharded_worker(
     assert args["rank"] == expected_slot
     assert (args["rank"] + 1) * args["cpu_page_size"] <= args["kv_bytes_per_chunk"]
     assert args["unlink_owner"] is unlink_owner
-    assert args["populate_shard"] is None
+    assert args["populate_shard"] == expected_populate_shard
 
 
 @pytest.mark.parametrize(
@@ -1115,6 +1287,15 @@ def test_cpu_spec_default_num_blocks_sizes_without_cpu_bytes(blocks_per_chunk):
     assert spec.num_chunks == -(-37 // blocks_per_chunk)
 
 
+@pytest.mark.parametrize("cpu_bytes_to_use", [False, "", [], {}, 0.5])
+def test_cpu_spec_invalid_cpu_bytes_does_not_use_default_num_blocks(cpu_bytes_to_use):
+    with pytest.raises(
+        ValueError,
+        match=r"must be a whole number of bytes \(fractions >= 1 byte are floored\)",
+    ):
+        _create_spec(cpu_bytes_to_use=cpu_bytes_to_use, default_num_blocks=37)
+
+
 def test_cpu_spec_cpu_bytes_to_use_overrides_default_num_blocks():
     spec = _create_spec(cpu_bytes_to_use=65536, default_num_blocks=1)
     baseline = _create_spec(cpu_bytes_to_use=65536)
@@ -1122,6 +1303,17 @@ def test_cpu_spec_cpu_bytes_to_use_overrides_default_num_blocks():
     assert isinstance(spec, CPUOffloadingSpec)
     assert isinstance(baseline, CPUOffloadingSpec)
     assert spec.num_chunks == baseline.num_chunks
+
+
+@pytest.mark.parametrize("ttl_s", [0, -1, 3601, float("nan"), float("inf")])
+def test_cpu_spec_rejects_out_of_range_default_retention_ttl(ttl_s):
+    with pytest.raises(ValueError, match="default_retention_ttl_s"):
+        _create_spec(extra_config={"default_retention_ttl_s": ttl_s})
+
+
+@pytest.mark.parametrize("spec_cls", [CPUOffloadingSpec, TieringOffloadingSpec])
+def test_default_retention_ttl_is_an_accepted_extra_config_key(spec_cls):
+    assert "default_retention_ttl_s" in spec_cls.get_extra_config_keys({})
 
 
 def test_duplicate_registration_raises():
@@ -1237,3 +1429,61 @@ def test_tiering_spec_rejects_secondary_tiers_across_nodes(
     # them every group is queried, even after one spans nodes, since each
     # query is a collective that the group's other ranks also join.
     assert sorted(queried) == (["pcp", "pp", "tp"] if secondary_tiers else [])
+
+
+@pytest.mark.parametrize("mixed_groups", [False, True])
+def test_cpu_spec_selects_region_layout(
+    monkeypatch: pytest.MonkeyPatch, mixed_groups: bool
+) -> None:
+    """Only mixed groups require fixed offsets within each shared chunk row."""
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
+
+    _install_runtime(monkeypatch, shared_region=True, async_init=True)
+    page = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    page_sizes = [page // 2, 4 * page, page // 2]
+    cpu_page_size = sum(page_sizes)
+    spec = _create_spec(
+        cpu_bytes_to_use=64 * cpu_page_size,
+        worker_kv_bytes_per_block=cpu_page_size,
+        groups=(
+            OffloadingGroupConfig(
+                16,
+                ("replicated",),
+                0,
+                kv_bytes_per_block=4 * page,
+                replicated_layout=True,
+            ),
+            OffloadingGroupConfig(16, ("split",), 1, kv_bytes_per_block=page),
+        )
+        if mixed_groups
+        else None,
+        blocks_per_chunk=2,
+        extra_config={"async_init": True},
+    )
+    assert isinstance(spec, CPUOffloadingSpec)
+
+    region_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        cpu_spec_module,
+        "SharedOffloadRegion",
+        lambda **kwargs: region_calls.append(kwargs) or MagicMock(),
+    )
+    monkeypatch.setattr(cpu_spec_module, "CPUOffloadingWorker", MagicMock())
+    monkeypatch.setattr(cpu_spec_module, "LocalCPUEndpoint", MagicMock())
+    monkeypatch.setattr(cpu_spec_module, "check_shm_free_space", MagicMock())
+    monkeypatch.setattr(spec, "_shared_region_barrier", MagicMock())
+    _patch_local_rank(monkeypatch, 0)
+
+    kv_caches = CanonicalKVCaches(
+        tensors=[
+            CanonicalKVCacheTensor(
+                tensor=torch.empty(0, dtype=torch.int8), page_size_bytes=sz
+            )
+            for sz in page_sizes
+        ],
+        group_data_refs=[],
+    )
+    spec.create_worker(kv_caches)
+    assert len(region_calls) == 1
+    assert region_calls[0]["layer_major"] is not mixed_groups
+    assert region_calls[0]["tensor_page_sizes"] == [sz * 2 for sz in page_sizes]

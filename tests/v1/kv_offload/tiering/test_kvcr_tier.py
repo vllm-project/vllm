@@ -28,17 +28,17 @@ from kvcr.types import (
     QueryStatus,
 )
 
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
-    OffloadingConnectorStats,
-)
+from tests.v1.kv_offload.conftest import flatten_stats
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     LookupResult,
     Medium,
     OffloadKey,
     ReqContext,
+    ScheduleEndContext,
     make_offload_key,
 )
+from vllm.v1.kv_offload.stats import OffloadingStats
 from vllm.v1.kv_offload.tiering.backpressure import EMABackpressureDetector
 from vllm.v1.kv_offload.tiering.base import (
     ClaimResult,
@@ -92,7 +92,7 @@ class RecordingKVCR:
         self.framework_control: _StubControlChannel | None = None
         self.inventory_sink = None
         self.query_status = QueryStatus.MISS
-        self.stats: OffloadingConnectorStats | None = None
+        self.stats: OffloadingStats | None = None
         self.submit_hint_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         self.discard_hint_calls: list[str] = []
         self.align_sequence_calls: list[tuple[list[BlockKey], bool]] = []
@@ -162,7 +162,7 @@ class RecordingKVCR:
         self.completed = []
         return completed
 
-    def get_stats(self) -> OffloadingConnectorStats | None:
+    def get_stats(self) -> OffloadingStats | None:
         stats = self.stats
         self.stats = None
         return stats
@@ -209,6 +209,13 @@ def _store_job(
         chunk_ids=chunk_ids,
         positions={key: position} if position is not None else {},
     )
+
+
+def _deliver_raises(
+    blocks: Mapping[BlockKey, list[MemoryRef]],
+    request_id: str | None = None,
+) -> OpHandle:
+    raise RuntimeError("deliver rejected")
 
 
 def _make_tier(
@@ -329,6 +336,61 @@ def test_startup_failure_cleanup(monkeypatch, error_type, secondary_g2_slots):
     retained.clear()
     for region in mappings:
         region.close()
+
+
+@pytest.mark.parametrize("close_fails", [False, True], ids=["close_ok", "close_fails"])
+def test_shutdown_after_drain_failure(monkeypatch, close_fails: bool):
+    """Close is always attempted; a failed close keeps registered buffers alive."""
+    retained: list[object] = []
+    monkeypatch.setattr(kvcr_manager, "_RETAINED_NATIVE_BUFFERS", retained)
+    mapping = mmap.mmap(-1, mmap.PAGESIZE)
+    primary_kv_view = memoryview(mapping)
+    local_mapping = mmap.mmap(-1, mmap.PAGESIZE)
+    monkeypatch.setattr(
+        kvcr_manager, "mmap", SimpleNamespace(mmap=lambda *_: local_mapping)
+    )
+
+    kvcr = RecordingKVCR()
+    tier = _make_tier(
+        monkeypatch,
+        kvcr,
+        primary_kv_view=primary_kv_view,
+        secondary_g2_slots=1,
+    )
+    tier.submit_load(_job(12, ReqContext(req_id="req"), OffloadKey(b"k0"), 2))
+    close_calls: list[bool] = []
+
+    def poll_raises():
+        raise RuntimeError("progress thread died")
+
+    def close():
+        close_calls.append(True)
+        if close_fails:
+            raise RuntimeError("close failed")
+
+    monkeypatch.setattr(kvcr, "poll_completed", poll_raises)
+    monkeypatch.setattr(kvcr, "close", close)
+    try:
+        with pytest.raises(RuntimeError, match="progress thread died"):
+            tier.shutdown()
+
+        assert close_calls == [True]
+        if close_fails:
+            primary_kv_view.release()
+            assert retained
+            assert not local_mapping.closed
+            for region in (mapping, local_mapping):
+                with pytest.raises(BufferError):
+                    region.close()
+        else:
+            assert not retained
+            assert local_mapping.closed
+    finally:
+        primary_kv_view.release()
+        retained.clear()
+        for region in (mapping, local_mapping):
+            if not region.closed:
+                region.close()
 
 
 def test_kvcr_tier_configures_service_for_local_dp_rank(monkeypatch):
@@ -530,7 +592,7 @@ def test_kvcr_tier_maps_query_status(monkeypatch, status, expected):
     kvcr.query_status = status
     tier = _make_tier(monkeypatch, kvcr)
 
-    assert tier.lookup(OffloadKey(b"k0"), ReqContext(req_id="req")) is expected
+    assert tier.lookup([OffloadKey(b"k0")], ReqContext(req_id="req"))[0] is expected
 
 
 @pytest.mark.parametrize(
@@ -557,8 +619,11 @@ def test_kvcr_tier_serves_primary_pin_request(
             lifecycle.append("new")
             return SimpleNamespace()
 
-        def lookup(self, key, req_context):
-            return LookupResult.HIT if key in hit_keys else LookupResult.MISS
+        def lookup(self, keys, req_context):
+            return [
+                LookupResult.HIT if key in hit_keys else LookupResult.MISS
+                for key in keys
+            ]
 
         def claim_hits(self, requested_keys, req_context, *, promote=True):
             assert promote is False
@@ -674,7 +739,7 @@ def test_kvcr_telemetry_is_opt_in_and_namespaced_at_vllm_boundary(
     returned = tier.get_stats()
 
     assert returned is stats
-    assert returned.reduce() == {f"{namespaced_name}:{labels}": value}
+    assert flatten_stats(returned) == {f"{namespaced_name}:{labels}": value}
 
 
 @pytest.mark.parametrize(
@@ -777,6 +842,74 @@ def test_kvcr_tier_reports_failed_store_when_deposit_raises(monkeypatch):
     tier.submit_store(_store_job(11, ReqContext(req_id="req"), OffloadKey(b"k0"), 2))
 
     assert list(tier.get_finished_jobs()) == [JobResult(11, False)]
+
+
+def test_kvcr_tier_reports_failed_load_when_deliver_raises(monkeypatch):
+    """A deliver failure is reported as a failed JobResult."""
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr)
+
+    monkeypatch.setattr(kvcr, "deliver", _deliver_raises)
+    tier.submit_load(_job(12, ReqContext(req_id="req"), OffloadKey(b"k0"), 2))
+
+    assert list(tier.get_finished_jobs()) == [JobResult(12, False)]
+
+
+def test_kvcr_tier_skips_lookups_after_failed_delivery(monkeypatch):
+    """A failed delivery suppresses only that request until it finishes."""
+    kvcr = RecordingKVCR()
+    kvcr.query_status = QueryStatus.HIT
+    tier = _make_tier(monkeypatch, kvcr)
+    ctx = ReqContext(req_id="req")
+    other_ctx = ReqContext(req_id="other")
+    key = OffloadKey(b"k0")
+
+    monkeypatch.setattr(kvcr, "deliver", _deliver_raises)
+    assert tier.lookup([key], ctx)[0] is LookupResult.HIT
+    assert tier.lookup([key], other_ctx)[0] is LookupResult.HIT
+
+    tier.submit_load(_job(12, ctx, key, 2))
+    assert tier.lookup([key], ctx)[0] is LookupResult.MISS
+    assert tier.lookup([key], other_ctx)[0] is LookupResult.HIT
+
+    tier.on_request_finished(ctx)
+    assert tier.lookup([key], ctx)[0] is LookupResult.HIT
+
+
+def test_kvcr_tier_clears_failed_delivery_for_preempted_request(monkeypatch):
+    """Preemption clears only the failed request so it can be re-admitted."""
+    kvcr = RecordingKVCR()
+    kvcr.query_status = QueryStatus.HIT
+    tier = _make_tier(monkeypatch, kvcr)
+    ctx = ReqContext(req_id="req")
+    other_ctx = ReqContext(req_id="other")
+    key = OffloadKey(b"k0")
+
+    monkeypatch.setattr(kvcr, "deliver", _deliver_raises)
+    tier.submit_load(_job(12, ctx, key, 2))
+    tier.submit_load(_job(13, other_ctx, key, 3))
+    assert tier.lookup([key], ctx)[0] is LookupResult.MISS
+    assert tier.lookup([key], other_ctx)[0] is LookupResult.MISS
+
+    tier.on_schedule_end(ScheduleEndContext((), ("req",), ()))
+    assert tier.lookup([key], ctx)[0] is LookupResult.HIT
+    assert tier.lookup([key], other_ctx)[0] is LookupResult.MISS
+
+
+def test_kvcr_tier_clears_failed_delivery_on_drain(monkeypatch):
+    """A cache reset can retry a request after drain_jobs returns."""
+    kvcr = RecordingKVCR()
+    kvcr.query_status = QueryStatus.HIT
+    tier = _make_tier(monkeypatch, kvcr)
+    ctx = ReqContext(req_id="req")
+    key = OffloadKey(b"k0")
+
+    monkeypatch.setattr(kvcr, "deliver", _deliver_raises)
+    tier.submit_load(_job(12, ctx, key, 2))
+    assert tier.lookup([key], ctx)[0] is LookupResult.MISS
+
+    tier.drain_jobs()
+    assert tier.lookup([key], ctx)[0] is LookupResult.HIT
 
 
 @pytest.mark.parametrize(

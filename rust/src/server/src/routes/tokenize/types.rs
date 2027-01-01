@@ -59,7 +59,7 @@ impl TokenizeCompletionRequest {
         TextRequest {
             request_id,
             prompt: Prompt::Text(self.prompt),
-            mm_features: None,
+            mm_inputs: None,
             sampling_params: SamplingParams::default(),
             decode_options: TextDecodeOptions::default(),
             intermediate: false,
@@ -161,6 +161,7 @@ impl TokenizeChatRequest {
             lora_request: None,
             return_prompt_text: false,
             attach_logprobs_to_blocks: false,
+            label_commentary: false,
         })
     }
 }

@@ -27,7 +27,7 @@ Now supports 9 types of connectors:
   --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_both", "kv_buffer_device":"cuda", "kv_connector_extra_config":{"backends":["UCX", "GDS"]}}'
   ```
 
-- **MooncakeConnector**: refer to [examples/disaggregated/mooncake_connector/run_mooncake_connector.sh](../../examples/disaggregated/mooncake_connector/run_mooncake_connector.sh) for the example usage of MooncakeConnector disaggregated prefilling. For detailed usage guide, see [MooncakeConnector Usage Guide](mooncake_connector_usage.md). For multimodal encoder-cache transfer, see [ECMooncakeConnector Usage Guide](mooncake_ec_connector_usage.md).
+- **MooncakeConnector**: refer to [examples/disaggregated/mooncake_connector/run_mooncake_connector.sh](../../examples/disaggregated/mooncake_connector/run_mooncake_connector.sh) for the example usage of MooncakeConnector disaggregated prefilling. For detailed usage guide, see [MooncakeConnector Usage Guide](mooncake_connector_usage.md). For multimodal encoder-cache transfer, see [ECMooncakeConnector Usage Guide](disagg_encoder.md#ecmooncakeconnector).
 - **MoRIIOConnector** (ROCm only): see [MoRI-IO Usage Guide](moriio_connector_usage.md) for example usage and detailed documentation.
 - **MultiConnector** accepts an ordered list of connector configurations in `kv_connector_extra_config`. This test configuration combines `NixlConnector` with the testing-only `ExampleConnector`.
 
@@ -52,6 +52,8 @@ Now supports 9 types of connectors:
   --kv-transfer-config '{"kv_connector":"FlexKVConnectorV1","kv_role":"kv_both"}'
   ```
 
+A prefill or decode request carries one prompt. When `kv_transfer_params` sets `do_remote_prefill` or `do_remote_decode`, a `/v1/completions` request with several prompts, or a `/v1/chat/completions/batch` request with several conversations, fails with HTTP 400; send one request per prompt.
+
 ## Benchmarking long-prefix prefill
 
 `PrefillBenchConnector` fills a synthetic KV prefix so a fixed prompt suffix can attend to a long context.
@@ -72,7 +74,8 @@ By default, `MultiConnector` loads from the first child with a positive hit and
 saves through all children. Set `"load_policy": "range_aware"` in
 `kv_connector_extra_config` to let ordered children load adjacent ranges of one
 prefix. A suffix loader must implement `supports_load_range` and
-`update_state_after_alloc_for_range`.
+`update_state_after_alloc_for_range`. Each child then sees
+`"range_aware_load": true` in its `kv_connector_extra_config`.
 
 Load ranges follow the scheduler's and each child's alignment requirements.
 Multi-source loading is used when compatible ranges cover the longest hit and
@@ -87,8 +90,17 @@ cache group independently selects a source that provides its complete window.
 The scheduler finalizes the load plan and window sources using the adopted
 prefix length.
 
-Recurrent state and legacy hybrid loaders use the existing single-source load
-path, with bounded replay handled by the backend.
+A Mamba cache group, or a ring-buffer group such as the DeepSeek-V4.1 KV
+compressor state, selects a source the same way: that source restores the
+group's state at the end of the prefix. Models without a full-attention group,
+and legacy hybrid loaders, use the existing single-source load path, with
+bounded replay handled by the backend.
+
+## Where NIXL and Mooncake resume decoding
+
+For a model with sliding-window, chunked local attention, or Mamba cache groups, the prefiller stops before the last prompt token. The decoder computes that token with the window or recurrent state it needs. MTP, a Mamba checkpoint, or a trailing multimodal item can move the cut earlier. If no prefix can be transferred, the decoder processes the prompt locally.
+
+Use the decoder's response for generated tokens. A token sampled by the prefiller can come from a shortened prompt. Upgrade both peers together. For push transfers, use matching MTP and Mamba checkpoint settings on both peers. For multimodal prompts, both peers need the same placeholder ranges and the decoder must be able to process any items in the remaining prompt.
 
 ## Reusing prefill token ids on decode
 

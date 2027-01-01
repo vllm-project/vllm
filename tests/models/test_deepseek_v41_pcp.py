@@ -151,6 +151,9 @@ def test_replay_kv_publishes_all_pcp_owners(pcp_size, pcp_partitioned, monkeypat
         indexer_rotary_emb=rotary,
         kv_mxfp8=False,
     )
+    layer._kv_rope_insert = MethodType(
+        attention_module.DeepseekV4Attention._kv_rope_insert, layer
+    )
     context = ForwardContext(
         no_compile_layers={},
         attn_metadata={"swa": metadata},  # type: ignore[dict-item]
