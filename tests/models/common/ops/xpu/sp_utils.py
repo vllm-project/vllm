@@ -104,6 +104,12 @@ def build_linear(
             act_bits=8,
         ),
     }.get(kind)
+    if kind == "fp8_e8m0":
+        from vllm.models.deepseek_v41.quant_config import DeepseekV4FP8Config
+
+        quant_config = DeepseekV4FP8Config(
+            weight_block_size=[BLOCK_SIZE, BLOCK_SIZE], scale_fmt="ue8m0"
+        )
     if quant_config is None and quant == "mxfp8":
         quant_config = CompressedTensorsConfig.from_config(MXFP8_CONFIG)
     vllm_config = VllmConfig(

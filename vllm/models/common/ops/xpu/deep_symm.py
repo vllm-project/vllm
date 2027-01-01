@@ -145,6 +145,11 @@ def prepare_scaled_inputs(
         b_scale = params.block_scale.t()
         if b_scale.dtype == torch.uint8:
             b_scale = b_scale.view(torch.float8_e8m0fnu)
+        # XPU scaled_mm_v2 requires matching block scale dtypes. Widen
+        # E8M0 rather than rounding dynamic FP32 scales to powers of two.
+        if a_scale.dtype != b_scale.dtype:
+            a_scale = a_scale.float()
+            b_scale = b_scale.float()
         return (
             a_q,
             b_q,

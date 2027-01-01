@@ -21,6 +21,7 @@ CASES = [
     ("deepsymm", "bf16", True),
     ("torchsymm", "bf16", True),
     ("deepsymm", "fp8", True),
+    ("deepsymm", "fp8_e8m0", True),
     ("deepsymm", "fp8_online", True),
     ("torchsymm", "fp8", False),
     ("torchsymm", "fp8", True),

@@ -20,6 +20,7 @@ pytestmark = pytest.mark.skipif(
 CASES = [
     ("deepsymm", "bf16"),
     ("deepsymm", "fp8"),
+    ("deepsymm", "fp8_e8m0"),
     ("deepsymm", "mxfp8_xpu"),
     ("unfused", "bf16"),
     ("unfused", "fp8"),
