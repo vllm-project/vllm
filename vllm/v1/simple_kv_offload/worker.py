@@ -9,6 +9,7 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.utils.host_memory import (
     host_registration_ranges,
     pin_tensor,
@@ -124,6 +125,20 @@ class SimpleCPUOffloadWorker:
             self.disk_capacity_bytes if self.disk_mode else self.cpu_capacity_bytes,
             total_bytes_per_block,
         )
+
+        # Disk mode stages every transfer through registered pinned
+        # buffers and copy streams. Registration goes through
+        # host_memory (cudaHostRegister on CUDA, hipHostRegister on
+        # ROCm) and the batch DMA through cuda_mem_ops; both run on
+        # cuda-alike platforms. This gate must precede stream
+        # creation: on a platform without them, torch.cuda.Stream
+        # fails first with an opaque error.
+        if self.disk_mode and not current_platform.is_cuda_alike():
+            raise RuntimeError(
+                "kv_offload_backend='disk' requires pinned staging "
+                "buffers and copy streams (CUDA or ROCm); this platform "
+                "has neither. Use kv_offload_backend='cpu'."
+            )
 
         # Use lowest priority so KV cache I/O yields to compute streams.
         low_pri, _ = torch.cuda.Stream.priority_range()
