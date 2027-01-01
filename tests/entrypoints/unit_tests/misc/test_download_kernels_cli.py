@@ -188,12 +188,14 @@ def test_download_kernels_skips_without_flashinfer(monkeypatch: pytest.MonkeyPat
             ),
         ),
         (["collect-env", "--help"], "Start collecting environment information."),
+        (["preload", "--help"], "Run a zero-CUDA WeightVault"),
     ],
-    ids=["download-kernels", "collect-env"],
+    ids=["download-kernels", "collect-env", "preload"],
 )
 def test_setup_commands_run_without_a_device(args: list[str], output: str):
-    """Environments are often set up on login nodes and image builders, where
-    vLLM detects no platform."""
+    """Environments are often set up on login nodes and image builders, and the
+    weight vault can run in a container without GPUs, where vLLM detects no
+    platform."""
     script = (
         "import vllm.platforms as platforms\n"
         "from vllm.platforms.interface import UnspecifiedPlatform\n"
