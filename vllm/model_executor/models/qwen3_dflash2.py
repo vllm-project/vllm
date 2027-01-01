@@ -79,6 +79,54 @@ def _dflash2_grouped_conv_kernel(
     )
 
 
+@triton.jit
+def _dflash2_grouped_conv_2d_kernel(
+    x_ptr,
+    delta_ptr,
+    base_ptr,
+    output_ptr,
+    x_stride_row,
+    delta_stride_row,
+    delta_stride_tap,
+    base_stride_tap,
+    output_stride_row,
+    NUM_GROUPS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    TAPS: tl.constexpr,
+    GROUPS_PER_BLOCK: tl.constexpr,
+) -> None:
+    """Contiguous 2D (group, channel) load + broadcast avoiding scalar gathers."""
+    n_gblocks: tl.constexpr = NUM_GROUPS // GROUPS_PER_BLOCK
+    pid = tl.program_id(0)
+    row = pid // n_gblocks
+    g_blk = pid % n_gblocks
+    g_offs = g_blk * GROUPS_PER_BLOCK + tl.arange(0, GROUPS_PER_BLOCK)
+    c_offs = g_offs[:, None] * GROUP_SIZE + tl.arange(0, GROUP_SIZE)[None, :]
+    position = row % BLOCK_SIZE
+
+    delta_row = delta_ptr + row * delta_stride_row
+    x_row = x_ptr + row * x_stride_row
+    d0 = tl.load(delta_row + g_offs).to(tl.float32)[:, None]
+    accumulator = (
+        tl.load(base_ptr + c_offs).to(tl.float32) + d0
+    ) * tl.load(x_row + c_offs).to(tl.float32)
+
+    for tap in tl.static_range(1, TAPS):
+        if position >= tap:
+            dt = tl.load(delta_row + tap * delta_stride_tap + g_offs).to(tl.float32)[
+                :, None
+            ]
+            bt = tl.load(base_ptr + tap * base_stride_tap + c_offs).to(tl.float32)
+            xt = tl.load(x_ptr + (row - tap) * x_stride_row + c_offs).to(tl.float32)
+            accumulator += (bt + dt) * xt
+
+    tl.store(
+        output_ptr + row * output_stride_row + c_offs,
+        accumulator.to(output_ptr.dtype.element_ty),
+    )
+
+
 def dflash2_grouped_conv_impl(
     x: torch.Tensor,
     delta: torch.Tensor,
@@ -91,6 +139,38 @@ def dflash2_grouped_conv_impl(
     output = torch.empty_like(x)
     if num_rows == 0:
         return output
+
+    # Fast 2D contiguous group-load + broadcast path when channels/group align.
+    if num_channels % group_size == 0 and (group_size & (group_size - 1)) == 0:
+        num_groups = num_channels // group_size
+        groups_per_block = next(
+            (
+                cand
+                for cand in (128, 64, 32, 16)
+                if num_groups % cand == 0 and cand * group_size <= 2048
+            ),
+            None,
+        )
+        if groups_per_block is not None:
+            grid = (num_rows * (num_groups // groups_per_block),)
+            _dflash2_grouped_conv_2d_kernel[grid](
+                x,
+                delta,
+                base,
+                output,
+                x.stride(0),
+                delta.stride(0),
+                delta.stride(1),
+                base.stride(0),
+                output.stride(0),
+                NUM_GROUPS=num_groups,
+                BLOCK_SIZE=block_size,
+                GROUP_SIZE=group_size,
+                TAPS=base.shape[0],
+                GROUPS_PER_BLOCK=groups_per_block,
+                num_warps=4,
+            )
+            return output
 
     element_block = 1024 if num_rows >= 128 and num_channels % 1024 == 0 else 512
     grid = (num_rows * triton.cdiv(num_channels, element_block),)
