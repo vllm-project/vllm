@@ -469,8 +469,24 @@ def test_compressed_slot_mapping_warmup_includes_index_kpool():
         parallel_config=ParallelConfig(),
     )
 
-    keys = CompressedSlotMappingKernel().get_warmup_keys(config)
-    assert {(key.compress_ratio, key.block_size) for key in keys} == {(32, 2)}
+    kernel = CompressedSlotMappingKernel()
+    keys = kernel.get_warmup_keys(config)
+    assert len(keys) == 2
+    assert {
+        (
+            key.compress_ratio,
+            key.block_size,
+            key.input_variant.is_aligned("slot_mapping"),
+        )
+        for key in keys
+    } == {(32, 2, False), (32, 2, True)}
+    for key in keys:
+        warmup_inputs = kernel.warmup_inputs(key)
+        slot_mapping = warmup_inputs["slot_mapping"]
+        assert slot_mapping.dtype == torch.int64
+        assert slot_mapping.aligned == key.input_variant.is_aligned("slot_mapping")
+        assert (slot_mapping.data_ptr() % 16 == 0) == slot_mapping.aligned
+        assert warmup_inputs["compressed_slot_mapping"].aligned
 
 
 @requires_accelerator
