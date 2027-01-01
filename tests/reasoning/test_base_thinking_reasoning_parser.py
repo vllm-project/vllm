@@ -434,3 +434,68 @@ class TestBaseThinkingReasoningParserEdgeCases:
         # Should treat as regular content since tokens don't match exactly
         assert reasoning == ("<test:thinking>Not a real token</test:thinking>Content")
         assert content is None
+
+    def test_streaming_preserves_literal_tags_after_reasoning_end(self, test_tokenizer):
+        """After reasoning closes, literal start/end tags in subsequent deltas
+        must stay in content rather than being dropped or misrouted into reasoning."""
+        parser = TestThinkingReasoningParser(test_tokenizer)
+        s = parser.start_token_id
+        e = parser.end_token_id
+
+        prev_ids = [s, 10, e]
+        # Single literal start/end token after reasoning ended
+        for tid, text in [(s, parser.start_token), (e, parser.end_token)]:
+            delta = parser.extract_reasoning_streaming(
+                previous_text=f"{parser.start_token}plan{parser.end_token}",
+                current_text=f"{parser.start_token}plan{parser.end_token}{text}",
+                delta_text=text,
+                previous_token_ids=prev_ids,
+                current_token_ids=[*prev_ids, tid],
+                delta_token_ids=[tid],
+            )
+            assert delta is not None
+            assert delta.content == text
+            assert delta.reasoning is None
+
+        # Multi-token delta carrying literal tags after reasoning ended
+        delta_text = f"Use {parser.start_token} and {parser.end_token} tags"
+        delta_ids = [11, s, 12, e, 13]
+        delta = parser.extract_reasoning_streaming(
+            previous_text=f"{parser.start_token}plan{parser.end_token}",
+            current_text=f"{parser.start_token}plan{parser.end_token}{delta_text}",
+            delta_text=delta_text,
+            previous_token_ids=prev_ids,
+            current_token_ids=[*prev_ids, *delta_ids],
+            delta_token_ids=delta_ids,
+        )
+        assert delta is not None
+        assert delta.content == delta_text
+        assert delta.reasoning is None
+
+        # Same guarantee when no opening start token preceded </think>
+        prev_no_start = [10, e]
+        delta_no_start = parser.extract_reasoning_streaming(
+            previous_text=f"plan{parser.end_token}",
+            current_text=f"plan{parser.end_token}Use {parser.start_token} tag",
+            delta_text=f"Use {parser.start_token} tag",
+            previous_token_ids=prev_no_start,
+            current_token_ids=[*prev_no_start, 11, s, 12],
+            delta_token_ids=[11, s, 12],
+        )
+        assert delta_no_start is not None
+        assert delta_no_start.content == f"Use {parser.start_token} tag"
+        assert delta_no_start.reasoning is None
+
+        # Separate post-reasoning deltas: literal <think> followed by lone </think>
+        prev_after_literal_start = [s, 10, e, 11, s]
+        delta_after_literal_start = parser.extract_reasoning_streaming(
+            previous_text=f"{parser.start_token}plan{parser.end_token}Use {parser.start_token}",
+            current_text=f"{parser.start_token}plan{parser.end_token}Use {parser.start_token}{parser.end_token}",
+            delta_text=parser.end_token,
+            previous_token_ids=prev_after_literal_start,
+            current_token_ids=[*prev_after_literal_start, e],
+            delta_token_ids=[e],
+        )
+        assert delta_after_literal_start is not None
+        assert delta_after_literal_start.content == parser.end_token
+        assert delta_after_literal_start.reasoning is None

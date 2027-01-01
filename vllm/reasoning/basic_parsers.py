@@ -99,6 +99,12 @@ class BaseThinkingReasoningParser(ReasoningParser):
         Handles streaming output where previous + delta = current.
         Uses token IDs for faster processing.
         """
+        # Once reasoning has closed, emit all remaining tokens verbatim as
+        # content. Check for any earlier end token rather than the last marker,
+        # so a literal start tag in the answer does not reopen reasoning.
+        if self.end_token_id in previous_token_ids:
+            return DeltaMessage(content=delta_text)
+
         # Skip single special tokens
         if len(delta_token_ids) == 1 and (
             delta_token_ids[0] in [self.start_token_id, self.end_token_id]
