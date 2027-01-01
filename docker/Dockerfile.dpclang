@@ -1,0 +1,93 @@
+# Xe2 validation environment. Use the Intel CI artifacts as the build context
+# (see README.md), not the source checkout.
+ARG BASE_IMAGE=vllm/vllm-openai-xpu@sha256:be3a9aea234be64ffc2816ac561c597e0f0b1f44a61a7f4912780e4d77450086
+FROM ${BASE_IMAGE} AS dpclang
+
+# The base image's ocloc 26.27 miscompiles some Xe2 AOT kernels.
+ARG NEO=26.40.40196.8
+ARG IGC=2.42.6
+RUN set -eu; \
+    mkdir /tmp/neo && cd /tmp/neo; \
+    for pkg in intel-igc-core-2 intel-igc-opencl-2; do \
+        curl -fSL --retry 3 -O "https://github.com/intel/intel-graphics-compiler/releases/download/v${IGC}/${pkg}_${IGC}+23070_amd64.deb"; \
+    done; \
+    for pkg in "intel-ocloc_${NEO}-0" "intel-opencl-icd_${NEO}-0" \
+               "libze-intel-gpu1_${NEO}-0" libigdgmm12_22.10.2; do \
+        curl -fSL --retry 3 -O "https://github.com/intel/compute-runtime/releases/download/${NEO}/${pkg}_amd64.deb"; \
+    done; \
+    dpkg -i ./*.deb && rm ./*.deb && ocloc --version
+
+# Isolate the CI wheel from the base image's release Torch and SYCL runtime.
+ENV VIRTUAL_ENV=/opt/dpclang-venv \
+    CMPLR_ROOT=/opt/dpclang \
+    XPU_SYCL_COMPILER=dpclang
+ENV PATH="${VIRTUAL_ENV}/bin:${CMPLR_ROOT}/bin:${PATH}" \
+    LD_LIBRARY_PATH="${CMPLR_ROOT}/lib"
+ADD dpclang/install-dpclang.tgz /opt/dpclang/
+ARG WHEEL_DIR=Torch-XPU-Wheel-5950-41099398586-1-dpclang
+COPY ${WHEEL_DIR}/torch-*.whl ${WHEEL_DIR}/triton_xpu-*.whl /tmp/wheels/
+RUN uv venv --python /usr/bin/python3.12 "$VIRTUAL_ENV" && \
+    uv pip install --no-cache --no-config --default-index https://pypi.org/simple \
+        /tmp/wheels/*.whl 'cmake>=3.26' ninja pkgconf 'setuptools>=77.0.3,<80' \
+        setuptools-scm wheel packaging regex jinja2 psutil numpy scipy pytest && \
+    rm /tmp/wheels/*.whl && \
+    dpclang++ --version && python -c 'import torch; print(torch.__version__, torch.version.xpu)'
+
+# Pre-fetch the revision pinned in CMakeLists.txt for offline GPU runners.
+ARG CUTLASS_REVISION=7b112378bc05c5155a61f71156de3aa08bc153f9
+ENV VLLM_CUTLASS_SRC_DIR=/opt/sycl-tla
+RUN curl -fsSL --retry 3 "https://github.com/intel/sycl-tla/archive/${CUTLASS_REVISION}.tar.gz" -o /tmp/tla.tar.gz && \
+    mkdir "$VLLM_CUTLASS_SRC_DIR" && \
+    tar -xzf /tmp/tla.tar.gz --strip-components=1 -C "$VLLM_CUTLASS_SRC_DIR" && \
+    rm /tmp/tla.tar.gz
+
+ENV MAX_JOBS=8 \
+    VLLM_XPU_ENABLE_XE2=ON \
+    VLLM_XPU_ENABLE_XE3P=OFF \
+    VLLM_XPU_ENABLE_ONEDNN=OFF \
+    FA2_KERNELS_ENABLED=ON \
+    VLLM_CHUNK_PREFILL_CONFIG=chunk_prefill_default.conf \
+    VLLM_PAGED_DECODE_CONFIG=paged_decode_default.conf
+WORKDIR /workspace/kernels
+ENTRYPOINT []
+CMD ["/bin/bash"]
+
+FROM dpclang AS kernel-build
+ARG XPU_KERNEL_REVISION=165614c325378ece67f61b33dbd033e4c2ee8051
+RUN curl -fsSL --retry 3 "https://github.com/vllm-project/vllm-xpu-kernels/archive/${XPU_KERNEL_REVISION}.tar.gz" -o /tmp/kernels.tar.gz && \
+    tar -xzf /tmp/kernels.tar.gz --strip-components=1 && \
+    VLLM_VERSION_OVERRIDE="0.0.0+g${XPU_KERNEL_REVISION}" \
+    uv build --wheel --no-build-isolation --out-dir /kernel-wheels && \
+    grep -E '^CMAKE_CXX_COMPILER:[^=]+=/opt/dpclang/bin/dpclang\+\+$' build/temp-dpclang/CMakeCache.txt
+
+FROM dpclang AS vllm-ci
+ARG WHEEL_DIR
+ARG BUILDKITE_COMMIT
+WORKDIR /vllm-workspace
+ENV VLLM_TARGET_DEVICE=xpu \
+    PKG_CONFIG_PATH="${CMPLR_ROOT}/lib/pkgconfig" \
+    VLLM_WORKER_MULTIPROC_METHOD=spawn
+COPY --from=vllm-source . .
+RUN --mount=type=bind,source=${WHEEL_DIR},target=/tmp/wheels \
+    --mount=type=bind,from=kernel-build,source=/kernel-wheels,target=/tmp/kernels \
+    set -eu; \
+    cp requirements/test/kv_connectors_xpu.overrides /tmp/dpclang-overrides.txt; \
+    for wheel in /tmp/wheels/torch-*.whl; do printf 'torch @ file://%s\n' "$wheel"; done >> /tmp/dpclang-overrides.txt; \
+    for wheel in /tmp/wheels/triton_xpu-*.whl; do printf 'triton-xpu @ file://%s\n' "$wheel"; done >> /tmp/dpclang-overrides.txt; \
+    for wheel in /tmp/kernels/vllm_xpu_kernels-*.whl; do printf 'vllm-xpu-kernels @ file://%s\n' "$wheel"; done >> /tmp/dpclang-overrides.txt; \
+    sed '/^triton==/d' requirements/xpu.txt > requirements/xpu-dpclang.txt; \
+    uv pip install --overrides /tmp/dpclang-overrides.txt --index-strategy unsafe-best-match \
+        -r requirements/xpu-dpclang.txt -r requirements/test/xpu.in \
+        -r requirements/test/kv_connectors_xpu.in \
+        /tmp/wheels/triton_xpu-*.whl grpcio-tools nanobind; \
+    rm requirements/xpu-dpclang.txt /tmp/dpclang-overrides.txt; \
+    # setup.py reads these pins again when generating vLLM wheel metadata.
+    for pkg in torch vllm_xpu_kernels; do \
+        version=$(python -c 'import sys, importlib.metadata as m; print(m.version(sys.argv[1]))' "$pkg"); \
+        sed -i "s/^${pkg}==.*/${pkg}==${version}/" requirements/xpu.txt; \
+    done; \
+    SETUPTOOLS_SCM_PRETEND_VERSION="0.0.0+g${BUILDKITE_COMMIT}" uv pip install --no-build-isolation --no-deps .; \
+    uv pip install --no-deps -e tests/vllm_test_utils; \
+    python -c 'import torch, triton, vllm, vllm.platforms.xpu, vllm_xpu_kernels._vllm_fa2_C; print(torch.__version__, torch.version.xpu, triton.__version__, vllm.__version__)'
+
+FROM dpclang AS dpclang-validation
