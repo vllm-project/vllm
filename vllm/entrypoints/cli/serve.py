@@ -365,6 +365,18 @@ def run_multi_api_server(args: argparse.Namespace):
         warn_if_rust_frontend_stale(rust_frontend_path)
 
     if num_api_servers > 1:
+        if envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING:
+            raise ValueError(
+                "VLLM_ALLOW_RUNTIME_LORA_UPDATING cannot be used with "
+                "api_server_count > 1"
+            )
+        if envs.VLLM_ENABLE_RESPONSES_API_STORE:
+            raise ValueError(
+                "VLLM_ENABLE_RESPONSES_API_STORE cannot be used with "
+                "api_server_count > 1 because the Responses API store is "
+                "in-memory per API server process. Pass --api-server-count 1 "
+                "or disable VLLM_ENABLE_RESPONSES_API_STORE."
+            )
         setup_multiprocess_prometheus()
 
     shutdown_requested = False
@@ -400,11 +412,6 @@ def run_multi_api_server(args: argparse.Namespace):
 
     usage_context = UsageContext.OPENAI_API_SERVER
     vllm_config = engine_args.create_engine_config(usage_context=usage_context)
-
-    if num_api_servers > 1 and envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING:
-        raise ValueError(
-            "VLLM_ALLOW_RUNTIME_LORA_UPDATING cannot be used with api_server_count > 1"
-        )
 
     executor_class = Executor.get_class(vllm_config)
     # Tracing reads the collected stats without enabling stat logging.
