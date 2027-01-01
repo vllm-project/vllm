@@ -32,6 +32,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingWorkerMetadata,
     TransferJob,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+    OffloadingConnector,
+)
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -39,6 +42,7 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.kv_offload.base import GPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -324,8 +328,22 @@ class Traffic:
             self.step(now)
             self.interfere()
             if not self.scheduler.requests and len(self.requests) == NUM_REQUESTS:
-                return
-        pytest.fail(f"{len(self.scheduler.requests)} requests are stuck")
+                break
+        else:
+            pytest.fail(f"{len(self.scheduler.requests)} requests are stuck")
+        while self.kv.transfers:
+            now += 1
+            self.step(now)
+
+    def check_nothing_is_pinned(self) -> None:
+        """Once every request and transfer is done, each CPU chunk is free or
+        evictable."""
+        connector = self.scheduler.connector
+        assert isinstance(connector, OffloadingConnector)
+        assert connector.connector_scheduler is not None
+        manager = connector.connector_scheduler.manager
+        assert isinstance(manager, CPUOffloadingManager)
+        assert manager.get_num_available_chunks() == self.setup.cpu_chunks
 
 
 @pytest.mark.cpu_test
@@ -350,6 +368,7 @@ def test_requests_read_their_own_kv(
     )
     try:
         traffic.run()
+        traffic.check_nothing_is_pinned()
     finally:
         traffic.scheduler.shutdown()
     assert traffic.seen["stores"] and traffic.seen["loads"], traffic.seen
