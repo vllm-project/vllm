@@ -78,6 +78,9 @@ class _RequestCacheAccess:
     # per request: a retry of a failed offer, or a re-offer after preemption,
     # is not another use of the content.
     counted_keys: set[OffloadKey] = field(default_factory=set)
+    # Set when the next chunk to evict is one of the request's own prefix. What
+    # it stored after that could not be hit, so it stores nothing until preempted.
+    stores_ended: bool = False
 
 
 class CPUOffloadingManager(OffloadingManager):
@@ -102,9 +105,13 @@ class CPUOffloadingManager(OffloadingManager):
         info: CPUOffloadingInfo | None = None,
         group_slot_layouts: Mapping[int, GroupSlotLayout] | None = None,
         default_retention_ttl_s: float = DEFAULT_RETENTION_TTL_S,
+        keep_request_prefix: bool = False,
     ):
         self.medium: Medium = Medium.CPU
         self._num_chunks: int = num_chunks
+        # Whether a store ends where it would evict its own request's prefix.
+        # For a cache that is the last tier, where an evicted chunk is lost.
+        self._keep_request_prefix = keep_request_prefix
         self._config_info: ConfigInfoMapping = (
             info.as_config_info() if info is not None else {}
         )
@@ -611,6 +618,43 @@ class CPUOffloadingManager(OffloadingManager):
             drain=drain,
         )
 
+    def _cut_store(
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Mapping[OffloadKey, int],
+        keys_to_store: Iterable[OffloadKey],
+        num_slots: int,
+    ) -> tuple[list[OffloadKey], list[OffloadKey]]:
+        """Split an offer of keys into the keys_to_store that fit into num_slots,
+        and the keys to offer again."""
+        # Store the lowest positions, so that the groups stay aligned.
+        order = {
+            key: (
+                math.inf if (position := positions.get(key)) is None else position,
+                offer_idx,
+            )
+            for offer_idx, key in enumerate(keys)
+        }
+        keys_by_position = sorted(keys_to_store, key=order.__getitem__)
+        # Retry each group from its first key that does not fit, resident
+        # keys included, as the connector offers all of them again.
+        group_cuts: dict[int, tuple[float, int]] = {}
+        for key in keys_by_position:
+            group_idx = get_offload_group_idx(key)
+            cost = self._slots_per_key(key)
+            if group_idx in group_cuts or cost > num_slots:
+                group_cuts.setdefault(group_idx, order[key])
+            else:
+                num_slots -= cost
+        keys_to_retry = [
+            key
+            for key in keys
+            if (cut := group_cuts.get(get_offload_group_idx(key))) is not None
+            and order[key] >= cut
+        ]
+        retried_keys = set(keys_to_retry)
+        return [k for k in keys_to_store if k not in retried_keys], keys_to_retry
+
     def _prepare_store(
         self,
         keys: Collection[OffloadKey],
@@ -681,7 +725,7 @@ class CPUOffloadingManager(OffloadingManager):
             state=state,
         )
 
-        if not keys_to_store:
+        if not keys_to_store or state.stores_ended:
             return PrepareStoreOutput(
                 keys_to_store=[],
                 store_spec=self._get_load_store_spec([], []),
@@ -727,35 +771,9 @@ class CPUOffloadingManager(OffloadingManager):
                 )
             num_storable_slots = num_available - num_evictable_protected_slots
             if needed_slots > num_storable_slots:
-                # Store the lowest positions, so that the groups stay aligned.
-                order = {
-                    key: (
-                        math.inf
-                        if (position := positions.get(key)) is None
-                        else position,
-                        offer_idx,
-                    )
-                    for offer_idx, key in enumerate(keys)
-                }
-                keys_by_position = sorted(keys_to_store, key=order.__getitem__)
-                # Retry each group from its first key that does not fit, resident
-                # keys included, as the connector offers all of them again.
-                group_cuts: dict[int, tuple[float, int]] = {}
-                for key in keys_by_position:
-                    group_idx = get_offload_group_idx(key)
-                    cost = self._slots_per_key(key)
-                    if group_idx in group_cuts or cost > num_storable_slots:
-                        group_cuts.setdefault(group_idx, order[key])
-                    else:
-                        num_storable_slots -= cost
-                keys_to_retry = [
-                    key
-                    for key in keys
-                    if (cut := group_cuts.get(get_offload_group_idx(key))) is not None
-                    and order[key] >= cut
-                ]
-                retried_keys = set(keys_to_retry)
-                keys_to_store = [k for k in keys_to_store if k not in retried_keys]
+                keys_to_store, keys_to_retry = self._cut_store(
+                    keys, positions, keys_to_store, num_storable_slots
+                )
                 if not keys_to_store:
                     return PrepareStoreOutput(
                         keys_to_store=[],
@@ -769,8 +787,29 @@ class CPUOffloadingManager(OffloadingManager):
             if has_layouts
             else len(keys_to_store)
         )
-        self.allocation_sizes_in_current_batch.append(num_slots)
         num_chunks_to_evict = num_slots - self._get_num_free_chunks()
+        if self._keep_request_prefix and not drain and num_chunks_to_evict > 0:
+            # Chunks of every group count. A request gives up its chunks from the
+            # end, so its next window or Mamba chunk is the one that a hit needs.
+            num_evictable = self._policy.num_evictable_before(
+                state.seen_keys, num_chunks_to_evict, protected
+            )
+            if num_evictable < num_chunks_to_evict:
+                state.stores_ended = True
+                num_storable_slots = self._get_num_free_chunks() + num_evictable
+                keys_to_store, _ = self._cut_store(
+                    keys, positions, keys_to_store, num_storable_slots
+                )
+                if not keys_to_store:
+                    return PrepareStoreOutput(
+                        keys_to_store=[],
+                        store_spec=self._get_load_store_spec([], []),
+                        evicted_keys=[],
+                    )
+                keys_to_retry = []
+                num_slots = sum(map(self._slots_per_key, keys_to_store))
+                num_chunks_to_evict = num_slots - self._get_num_free_chunks()
+        self.allocation_sizes_in_current_batch.append(num_slots)
 
         to_evict: list[OffloadKey] = []
         if num_chunks_to_evict > 0:
@@ -999,6 +1038,10 @@ class CPUOffloadingManager(OffloadingManager):
                 req_id for req_id in self._commit_pins if req_id not in live
             ]:
                 self._release_commit_pins(req_id)
+        for req_id in context.preempted_req_ids:
+            # Its next run offers the whole prefix again.
+            if (state := self._request_accesses.get(req_id)) is not None:
+                state.stores_ended = False
         self._retention.sweep_expired()
         return False
 

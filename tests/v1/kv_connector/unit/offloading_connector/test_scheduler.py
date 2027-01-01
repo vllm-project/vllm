@@ -12566,6 +12566,66 @@ def _make_sparse_mamba_offload_engine(
     )
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("tokens_per_step", [64, 1024])
+@pytest.mark.parametrize("cache_policy", ["lru", "arc"])
+def test_prompt_larger_than_the_cpu_tier_fills_it(cache_policy, tokens_per_step):
+    """The leading chunks of a prompt that is larger than the CPU tier stay in
+    it, however many steps the prefill takes: a second request with that prompt
+    loads as many chunks as the tier has."""
+    num_cpu_chunks = 8
+    config = create_vllm_config(
+        block_size=16,
+        max_num_batched_tokens=tokens_per_step,
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": num_cpu_chunks * CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT,
+            "eviction_policy": cache_policy,
+        },
+    )
+    config.scheduler_config.async_scheduling = False
+    engine = create_scheduler(config, num_blocks=64)
+    try:
+        loaded_tokens = []
+        for request_id in (1, 2):
+            request = create_request(
+                request_id=request_id,
+                num_tokens=20 * 16 + 1,
+                common_prefix_len=20 * 16 + 1,
+                block_size=16,
+                max_tokens=2,
+            )
+            engine.add_request(request)
+            for _ in range(64):
+                output = engine.schedule()
+                loaded_tokens += [
+                    new.num_computed_tokens for new in output.scheduled_new_reqs
+                ]
+                meta = output.kv_connector_metadata
+                assert isinstance(meta, OffloadingConnectorMetadata)
+                running = request.request_id in output.num_scheduled_tokens
+                result = create_model_runner_output(
+                    [request] if running else [],
+                    finished_recving=meta.load_jobs and {request.request_id},
+                    kv_connector_worker_meta=OffloadingWorkerMetadata(
+                        completed_jobs=dict.fromkeys(
+                            [*meta.load_jobs, *meta.store_jobs], 1
+                        ),
+                    ),
+                )
+                if running and request.num_computed_tokens < request.num_tokens:
+                    result.sampled_token_ids = [[]]
+                engine.update_from_output(output, result)
+                if not engine.has_requests():
+                    break
+            assert request.is_finished()
+            assert engine.reset_prefix_cache()
+        assert loaded_tokens == [0, num_cpu_chunks * 16]
+    finally:
+        engine.shutdown()
+
+
 def _sparse_mamba_runner_output(request, completed_stores=()):
     result = create_model_runner_output(
         [request],

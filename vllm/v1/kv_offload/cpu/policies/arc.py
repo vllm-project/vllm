@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import bisect
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from typing_extensions import override
@@ -317,7 +317,56 @@ class ARCCachePolicy(CachePolicy):
     ) -> list[tuple[OffloadKey, ChunkStatus]] | None:
         if n <= 0:
             return []
+        candidates, num_slots = self._select_victims(n, protected)
+        if num_slots < n:
+            return None
 
+        # Apply all evictions now that we have enough slots.
+        result: list[tuple[OffloadKey, ChunkStatus]] = []
+        for key, chunk, from_t1 in candidates:
+            self._unindex(key)
+            del self._ranks[key]
+            if from_t1:
+                self._release_running(key)
+                del self.t1[key]
+                self.b1[key] = chunk.num_slots
+                self._t1_slots -= chunk.num_slots
+                self._b1_slots += chunk.num_slots
+            else:
+                del self.t2[key]
+                self.b2[key] = chunk.num_slots
+                self._b2_slots += chunk.num_slots
+            result.append((key, chunk))
+
+        # Bound ghost history in the same physical-slot units as capacity.
+        for ghost, slot_count in (
+            (self.b1, self._b1_slots),
+            (self.b2, self._b2_slots),
+        ):
+            while slot_count > self.cache_capacity:
+                _, removed_slots = ghost.popitem(last=False)
+                slot_count -= removed_slots
+                if ghost is self.b1:
+                    self._b1_slots = slot_count
+                else:
+                    self._b2_slots = slot_count
+
+        return result
+
+    @override
+    def num_evictable_before(
+        self, keys: Container[OffloadKey], n: int, protected: set[OffloadKey]
+    ) -> int:
+        return self._select_victims(n, protected, keys)[1]
+
+    def _select_victims(
+        self,
+        n: int,
+        protected: set[OffloadKey],
+        stop_at: Container[OffloadKey] = (),
+    ) -> tuple[list[tuple[OffloadKey, ChunkStatus, bool]], int]:
+        """Return the next (key, chunk, from_t1) to evict and their slots: at
+        least n, or fewer if nothing is left or a chunk of stop_at is next."""
         # Collect candidates atomically: simulate T1 size changes as we select,
         # but do not modify actual data structures until enough slots are found.
         candidates: list[
@@ -464,6 +513,8 @@ class ARCCachePolicy(CachePolicy):
                     break
 
                 key, chunk = entry
+                if key in stop_at:
+                    return candidates, num_slots
                 candidates.append((key, chunk, from_t1))
                 num_slots += chunk.num_slots
                 if from_t1:
@@ -471,38 +522,4 @@ class ARCCachePolicy(CachePolicy):
 
             if num_slots >= n:
                 break
-
-        if num_slots < n:
-            return None
-
-        # Apply all evictions now that we have enough slots.
-        result: list[tuple[OffloadKey, ChunkStatus]] = []
-        for key, chunk, from_t1 in candidates:
-            self._unindex(key)
-            del self._ranks[key]
-            if from_t1:
-                self._release_running(key)
-                del self.t1[key]
-                self.b1[key] = chunk.num_slots
-                self._t1_slots -= chunk.num_slots
-                self._b1_slots += chunk.num_slots
-            else:
-                del self.t2[key]
-                self.b2[key] = chunk.num_slots
-                self._b2_slots += chunk.num_slots
-            result.append((key, chunk))
-
-        # Bound ghost history in the same physical-slot units as capacity.
-        for ghost, slot_count in (
-            (self.b1, self._b1_slots),
-            (self.b2, self._b2_slots),
-        ):
-            while slot_count > self.cache_capacity:
-                _, removed_slots = ghost.popitem(last=False)
-                slot_count -= removed_slots
-                if ghost is self.b1:
-                    self._b1_slots = slot_count
-                else:
-                    self._b2_slots = slot_count
-
-        return result
+        return candidates, num_slots

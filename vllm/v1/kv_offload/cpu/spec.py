@@ -400,6 +400,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             self._manager = CPUOffloadingManager(
                 num_chunks=self.num_chunks,
                 group_slot_layouts=self._group_slot_layouts,
+                keep_request_prefix=True,
                 **self._cpu_manager_kwargs(),
             )
         return self._manager
