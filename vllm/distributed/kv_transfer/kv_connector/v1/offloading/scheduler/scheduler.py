@@ -1979,9 +1979,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             num_cached_tokens == partial_tail_boundary
             or (
                 not group_config.requires_cow_source
-                and round_down(partial_tail_boundary, stride)
-                < num_cached_tokens
-                <= partial_tail_boundary
+                and num_chunks * stride > partial_tail_boundary
             )
         ):
             tail = partial_tail_boundary
