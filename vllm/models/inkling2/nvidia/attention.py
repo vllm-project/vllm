@@ -80,10 +80,6 @@ class Inkling2AttentionMetadata(FlashAttentionMetadata):
     # Host copies for planning FA4 splits (exact for prefill requests).
     query_lens_cpu: np.ndarray = field(default_factory=lambda: np.empty(0, np.int64))
     seq_lens_cpu: np.ndarray = field(default_factory=lambda: np.empty(0, np.int64))
-    # Layers with matching attention geometry share a plan for this step.
-    plans: dict[tuple[int, ...], _AttentionPlan] = field(
-        default_factory=dict, repr=False, compare=False
-    )
 
 
 class Inkling2AttentionMetadataBuilder(FlashAttentionMetadataBuilder):
@@ -474,7 +470,14 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
     def _plan_attention(
         self, md: Inkling2AttentionMetadata, num_tokens: int
     ) -> _AttentionPlan:
+        # Warmup and capture may reuse metadata. Keep derived offsets local
+        # to this forward and share them only within the same attention group.
+        kwargs = get_forward_context().additional_kwargs
+        plans: dict[tuple[int, ...], _AttentionPlan] = kwargs.setdefault(
+            "inkling2_attention_plans", {}
+        )
         key = (
+            id(md),
             self.is_local,
             self.num_heads,
             self.num_kv_heads,
@@ -482,7 +485,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             self.max_decode_query_len,
             num_tokens,
         )
-        plan = md.plans.get(key)
+        plan = plans.get(key)
         if plan is None:
             plan = _AttentionPlan(*self._plan_decode(md, num_tokens))
             if plan.num_decode_tokens < md.num_actual_tokens:
@@ -496,7 +499,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 )
                 starts = md.query_start_loc[n:]
                 plan.prefill_starts = starts - plan.num_decode_tokens if n else starts
-            md.plans[key] = plan
+            plans[key] = plan
         return plan
 
     @eager_break_during_capture
