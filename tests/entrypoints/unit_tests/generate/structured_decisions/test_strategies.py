@@ -1173,6 +1173,10 @@ def decision_server(engine_and_renderer):
             logprobs = {i: Logprob(-math.log(len(ids))) for i in ids}
             if self.failure == "missing_label":
                 logprobs.pop(ids[-1])
+            elif self.failure == "nonfinite":
+                logprobs = dict.fromkeys(ids, Logprob(-math.inf))
+            elif self.failure == "nan_label":
+                logprobs[ids[-1]] = Logprob(math.nan)
             output = CompletionOutput(
                 index=0,
                 text="A",
@@ -1388,6 +1392,18 @@ def test_generation_failures_are_server_errors(decision_server, endpoint, failur
         "BadRequestError" if status == 400 else "InternalServerError"
     )
     assert len(server.engine.generated) == 1
+
+
+@pytest.mark.parametrize("endpoint", ["decisions", "systemone"])
+@pytest.mark.parametrize("failure", ["nonfinite", "nan_label"])
+def test_nonfinite_label_logprobs_are_server_errors(decision_server, endpoint, failure):
+    server = decision_server
+    server.engine.failure = failure
+    response = server.client.post(f"/v1/{endpoint}", json=decision_body(endpoint))
+    assert response.status_code == 500, response.text
+    error = response.json()["error"]
+    assert error["type"] == "InternalServerError"
+    assert "no finite label logprob" in error["message"]
 
 
 @pytest.mark.parametrize("endpoint", ["decisions", "systemone"])
@@ -1993,8 +2009,12 @@ def knowline_reader(knowline_context, request):
             t: Logprob(math.log(weights.get(t, 0.0001)))
             for t in params.logprob_token_ids or []
         }
-        if getattr(request, "param", None) == "nonfinite":
+        param = getattr(request, "param", None)
+        if param == "nonfinite":
             lps = dict.fromkeys(lps, Logprob(-math.inf))
+        elif param == "nan_label":
+            token_id = next(iter(lps))
+            lps[token_id] = Logprob(math.nan)
         output = CompletionOutput(0, "", [189643], None, [lps], finish_reason="length")
         yield RequestOutput(
             request_id, None, prompt["prompt_token_ids"], None, [output], finished=True
@@ -2133,7 +2153,7 @@ async def test_knowline_data_parallel_rank_reaches_the_warm_and_every_read(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("knowline_reader", ["nonfinite"], indirect=True)
+@pytest.mark.parametrize("knowline_reader", ["nonfinite", "nan_label"], indirect=True)
 async def test_knowline_rejects_nonfinite_logprobs(knowline_reader):
     with pytest.raises(GenerationError, match="no finite label logprob"):
         await read_knowline(knowline_reader, [knowline_question("noul")])
