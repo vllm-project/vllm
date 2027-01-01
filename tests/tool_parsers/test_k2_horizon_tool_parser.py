@@ -217,7 +217,14 @@ def test_invalid_request_format_rejected_before_generation(tokenizer, tool_forma
         (_request(), _json_call("ping", {})),
         (_request("json"), _xml_call("ping", [])),
         (_request("xml"), _xml_call("lookup", [("query", "x")], typed=True)),
-        (_request("xml_typed"), _xml_call("lookup", [("query", "x")])),
+        (
+            _request("xml_typed"),
+            (
+                "<ifm|tool_call>lookup<ifm|arg_key>query</ifm|arg_key>"
+                "<ifm|arg_type>   </ifm|arg_type>"
+                "<ifm|arg_value>x</ifm|arg_value></ifm|tool_call>"
+            ),
+        ),
     ],
 )
 def test_mismatched_formats_fail_closed(tokenizer, tool_request, call):
@@ -354,3 +361,121 @@ def test_named_tool_resolves_custom_choice():
         tool_choice={"type": "custom", "name": "emit_command"},
     )
     assert K2HorizonToolParser._named_tool(request) == "emit_command"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_xml_typed_falls_back_to_schema_when_type_tag_omitted(tokenizer, streaming):
+    request = _request("xml_typed")
+    parser = K2HorizonToolParser(tokenizer, request.tools)
+    output = _group(
+        "<ifm|tool_call>lookup\n"
+        "<ifm|arg_key>query</ifm|arg_key>\n"
+        "<ifm|arg_value>123</ifm|arg_value>\n"
+        "<ifm|arg_key>limit</ifm|arg_key>\n"
+        "<ifm|arg_value>5</ifm|arg_value>\n"
+        "<ifm|arg_key>enabled</ifm|arg_key>\n"
+        "<ifm|arg_value>true</ifm|arg_value>\n"
+        "</ifm|tool_call>"
+    )
+
+    expected = {"query": "123", "limit": 5, "enabled": True}
+    if streaming:
+        content, calls = _collect_stream(parser, request, output)
+        assert content == ""
+        assert calls == [("lookup", expected)]
+    else:
+        result = parser.extract_tool_calls(output, request)
+        assert result.tools_called
+        assert result.content is None
+        assert len(result.tool_calls) == 1
+        assert result.tool_calls[0].function.name == "lookup"
+        assert json.loads(result.tool_calls[0].function.arguments) == expected
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    "call_body",
+    [
+        (
+            '{"name": "lookup", "arguments": '
+            '{"query": "milk, eggs, bread\\n", "limit": "3"}}'
+            "</ifm|arg_value>\n"
+        ),
+        (
+            '<ifm|arg_value>{"name": "lookup", "arguments": '
+            '{"query": "milk, eggs, bread\\n", "limit": "3"}}'
+            "</ifm|arg_value>\n"
+        ),
+    ],
+)
+def test_json_format_ignores_stray_arg_value_tags(tokenizer, streaming, call_body):
+    request = _request("json")
+    parser = K2HorizonToolParser(tokenizer, request.tools)
+    output = _group(f"<ifm|tool_call>{call_body}</ifm|tool_call>")
+    expected = {"query": "milk, eggs, bread\n", "limit": 3}
+
+    if streaming:
+        content, calls = _collect_stream(parser, request, output)
+        assert content == ""
+        assert calls == [("lookup", expected)]
+    else:
+        result = parser.extract_tool_calls(output, request)
+        assert result.tools_called
+        assert result.content is None
+        assert len(result.tool_calls) == 1
+        assert result.tool_calls[0].function.name == "lookup"
+        assert json.loads(result.tool_calls[0].function.arguments) == expected
+
+
+@pytest.mark.parametrize("tool_format", ["xml", "xml_typed"])
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    "malformed_call",
+    [
+        (
+            "<ifm|tool_call>lookup\n"
+            "<ifm|arg_key>limit</ifm|arg_key>\n"
+            "<ifm|arg_type>integer\n"
+            "<ifm|arg_value>1</ifm|arg_value>\n"
+            "<ifm|arg_key>query</ifm|arg_key>\n"
+            "<ifm|arg_value>hello</ifm|arg_value>\n"
+            "</ifm|tool_call>"
+        ),
+        (
+            "<ifm|tool_call>lookup\n"
+            "<ifm|arg_key>limit</ifm|arg_key>\n"
+            "<ifm|arg_type>integer\n"
+            "<ifm|arg_value>1</ifm|arg_value>\n"
+            "<ifm|arg_key>query</ifm|arg_key>\n"
+            "<ifm|arg_type>string</ifm|arg_type>\n"
+            "<ifm|arg_value>hello</ifm|arg_value>\n"
+            "</ifm|tool_call>"
+        ),
+        (
+            "<ifm|tool_call>lookup\n"
+            "<ifm|arg_key>limit\n"
+            "<ifm|arg_value>1</ifm|arg_value>\n"
+            "<ifm|arg_key>query</ifm|arg_key>\n"
+            "<ifm|arg_value>hello</ifm|arg_value>\n"
+            "</ifm|tool_call>"
+        ),
+    ],
+)
+def test_unclosed_arg_key_or_type_tag_fails_closed(
+    tokenizer,
+    tool_format,
+    streaming,
+    malformed_call,
+):
+    request = _request(tool_format)
+    parser = K2HorizonToolParser(tokenizer, request.tools)
+    output = _group(malformed_call)
+
+    if streaming:
+        content, calls = _collect_stream(parser, request, output)
+        assert content == output
+        assert calls == []
+    else:
+        result = parser.extract_tool_calls(output, request)
+        assert not result.tools_called
+        assert result.content == output
