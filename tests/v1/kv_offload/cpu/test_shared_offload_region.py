@@ -5,6 +5,7 @@
 import contextlib
 import ctypes
 import errno
+import io
 import mmap
 import os
 import tempfile
@@ -1293,6 +1294,29 @@ def test_hugetlbfs_rejects_mount_page_size_mismatch(
         _region(iid, memory_config=config),
     ):
         pass
+
+
+@pytest.mark.parametrize("top_first", [False, True])
+def test_hugetlbfs_validates_visible_stacked_mount(monkeypatch, tmp_path, top_first):
+    mount_point = tmp_path / "hugepages"
+    mount_point.mkdir()
+    mounts = [
+        f"40 1 0:40 / {mount_point} rw - hugetlbfs none rw,pagesize=1024M\n",
+        f"41 40 0:41 / {mount_point} rw - hugetlbfs none rw,pagesize=2M\n",
+    ]
+    if top_first:
+        mounts.reverse()
+    mounts.append(f"1 1 0:1 / {tmp_path} rw - tmpfs none rw\n")
+    monkeypatch.setattr(
+        memory_module,
+        "open",
+        lambda *args, **kwargs: io.StringIO("".join(mounts)),
+        raising=False,
+    )
+
+    CPUOffloadMemoryConfig(
+        backend=CPUOffloadMemoryBackend.HUGETLBFS, path=str(mount_point)
+    ).validate()
 
 
 def test_hugetlbfs_accepts_kernel_1gb_page_size(monkeypatch, tmp_path):

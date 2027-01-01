@@ -192,7 +192,8 @@ def _get_mount_info(path: str) -> MountInfo | None:
     except (OSError, UnicodeError):
         return None
 
-    best_match: MountInfo | None = None
+    best_matches: dict[str, MountInfo] = {}
+    parent_ids: set[str] = set()
     best_match_len = -1
     real_path = os.path.realpath(path)
     for line in mount_lines:
@@ -207,19 +208,29 @@ def _get_mount_info(path: str) -> MountInfo | None:
         mount_point = os.path.realpath(_decode_mountinfo_path(fields[4]))
         if not _path_is_under(real_path, mount_point):
             continue
-        if len(mount_point) <= best_match_len:
+        if len(mount_point) < best_match_len:
             continue
+        if len(mount_point) > best_match_len:
+            best_matches.clear()
+            parent_ids.clear()
+            best_match_len = len(mount_point)
 
+        mount_id, parent_id = fields[:2]
+        if mount_id != parent_id:
+            parent_ids.add(parent_id)
         options: list[str] = []
         options.extend(fields[5].split(","))
         options.extend(fields[separator + 3].split(","))
-        best_match = MountInfo(
+        best_matches[mount_id] = MountInfo(
             mount_point=mount_point,
             fs_type=fields[separator + 1],
             options=tuple(options),
         )
-        best_match_len = len(mount_point)
-    return best_match
+    # A stacked mount names the mount it covers as its parent.
+    for mount_id, mount_info in reversed(best_matches.items()):
+        if mount_id not in parent_ids:
+            return mount_info
+    return None
 
 
 def _get_hugetlbfs_page_size(mount_info: MountInfo) -> int | None:
