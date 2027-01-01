@@ -1035,6 +1035,18 @@ def test_decode_graph_must_hold_every_request(monkeypatch):
     assert (rank_b.cg_mode, rank_b.num_tokens) == (CUDAGraphMode.FULL, 8)
 
 
+def test_pcp_decode_graph_uses_local_capacity_and_syncs_global_requests(monkeypatch):
+    manager = _make_spec_decode_manager(
+        monkeypatch, decode_query_len=4, decode_sizes=[1, 2, 4]
+    )
+    manager.vllm_config.parallel_config.prefill_context_parallel_size = 2
+    # Two and three global requests need one and two local rows respectively.
+    for desc, sync in _dispatch_dp_pair(manager, [(2, 4, 4), (3, 8, 4)]):
+        assert desc.cg_mode == CUDAGraphMode.FULL
+        assert (desc.num_reqs, desc.num_tokens) == (2, 8)
+        assert sync is not None and sync.num_reqs == 3
+
+
 def _dispatch_dp_pair(manager, batches, parallel_config=None):
     allow_ubatching = parallel_config is not None
     votes = []
