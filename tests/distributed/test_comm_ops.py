@@ -7,6 +7,7 @@ Run `pytest tests/distributed/test_comm_ops.py`.
 
 from collections import deque
 from collections.abc import Callable
+from datetime import timedelta
 from typing import Any
 from unittest.mock import Mock
 
@@ -922,13 +923,13 @@ def test_isend_tensor_dict_self_retains_for_fire_and_forget(
     g.isend_tensor_dict(td, dst=1)
     assert len(g._pending_isends) == 2
 
-    # metadata-only send (no tensors) is dropped best-effort on the next
-    # reap, since it has no reliable completion signal.
+    # metadata-only send (no tensors).
     g.isend_tensor_dict({"meta": "no-tensors"}, dst=1)
     assert len(g._pending_isends) == 3
+    metadata_only_handles, _ = g._pending_isends[2]
 
     # complete every posted work; the next call reaps all three old entries
-    # (the metadata-only one unconditionally) and keeps only its own.
+    # and keeps only its own.
     for w in works:
         w.completed = True
     g.isend_tensor_dict(td, dst=1)
@@ -936,6 +937,39 @@ def test_isend_tensor_dict_self_retains_for_fire_and_forget(
     # reaped entries had their metadata handles waited as a backstop.
     assert isinstance(handles0[0], _RetainedHandle)
     assert handles0[0]._retained == ()
+    assert isinstance(metadata_only_handles[0], _RetainedHandle)
+    assert metadata_only_handles[0]._retained == ()
+
+
+def _isend_empty_tensors_worker(rank: int, init_file: str, num_steps: int) -> None:
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=20),
+    )
+    g = _make_group_for_unit_test(rank_in_group=rank, world_size=2)
+    g.cpu_group = g.device_group = torch.distributed.group.WORLD
+    if rank == 0:
+        for step in range(num_steps):
+            g.isend_tensor_dict({"x": torch.empty(0, 4), "step": step}, dst=1)
+        torch.distributed.barrier()
+    else:
+        for step in range(num_steps):
+            received, handles, _ = g.irecv_tensor_dict(src=0)
+            assert received is not None
+            assert received["step"] == step
+            assert received["x"].shape == (0, 4)
+            assert not handles
+        torch.distributed.barrier()
+    torch.distributed.destroy_process_group()
+
+
+def test_isend_tensor_dict_delivers_consecutive_empty_tensors(tmp_path) -> None:
+    torch.multiprocessing.spawn(
+        _isend_empty_tensors_worker, args=(str(tmp_path / "init"), 4), nprocs=2
+    )
 
 
 def test_send_tensor_dict_sync_path_does_not_self_retain(

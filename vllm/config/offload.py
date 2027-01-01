@@ -33,9 +33,9 @@ class UVAOffloadConfig:
 
     cpu_offload_params: set[str] = Field(default_factory=set)
     """The set of parameter name segments to target for CPU offloading.
-    Unmatched parameters are not offloaded. If this set is empty, parameters
-    are offloaded non-selectively until the memory limit defined by
-    `cpu_offload_gb` is reached.
+    Unmatched parameters and parameters already on CPU stay in place.
+    If this set is empty, accelerator parameters are offloaded up to the
+    memory limit defined by `cpu_offload_gb`.
     Examples:
         - For parameter name "mlp.experts.w2_weight":
             - "experts" or "experts.w2_weight" will match.
@@ -69,8 +69,9 @@ class PrefetchOffloadConfig:
 
     offload_params: set[str] = Field(default_factory=set)
     """The set of parameter name segments to target for prefetch offloading.
-    Unmatched parameters are not offloaded. If this set is empty, ALL
-    parameters of each offloaded layer are offloaded.
+    Unmatched parameters are not offloaded. If this set is empty, all
+    accelerator parameters of each selected layer are offloaded. Parameters
+    already on CPU, such as host embedding tables, stay there.
     Uses segment matching: "w13_weight" matches "mlp.experts.w13_weight"
     but not "mlp.experts.w13_weight_scale".
     """

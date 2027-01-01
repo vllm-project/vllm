@@ -509,6 +509,18 @@ When multiple worker processes are involved (e.g., when TP > 1), a
 on `P0`, while the cache data itself lives in shared memory accessible by all
 processes.
 
+For online serving with the shared-memory cache, `--renderer-num-workers`
+controls how many multimodal requests can be preprocessed concurrently. More
+workers can improve throughput when preprocessing is the bottleneck, but also
+increase CPU use and transient memory for in-flight requests. Set
+`--renderer-num-workers 1` to serialize preprocessing.
+
+This applies when SHM caching is active: the processor cache must be enabled,
+with one API process and either one data-parallel replica or external load
+balancing. Configurations that fall back to processor-only caching, use the
+LRU cache, or disable the cache retain one multimodal preprocessing worker.
+The offline `LLM` entrypoint continues to preprocess prompts serially.
+
 ### Configuration
 
 You can adjust the size of the cache by setting the value of `mm_processor_cache_gb` (default 4 GiB).

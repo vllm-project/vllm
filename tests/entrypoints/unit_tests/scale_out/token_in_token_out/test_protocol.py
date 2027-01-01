@@ -118,6 +118,16 @@ def test_multimodal_features_reject_mismatched_parallel_fields():
         )
 
 
+def test_cache_only_features_reject_empty_mm_hash():
+    with pytest.raises(ValidationError, match=r"mm_hashes\.image\.1"):
+        MultiModalFeatures(
+            mm_hashes={"image": ["a", ""]},
+            mm_placeholders={
+                "image": [PlaceholderRangeInfo(offset=i, length=1) for i in range(2)]
+            },
+        )
+
+
 def _features(placeholders: dict[str, list[tuple[int, int, list[bool] | None]]]):
     return MultiModalFeatures(
         mm_hashes={

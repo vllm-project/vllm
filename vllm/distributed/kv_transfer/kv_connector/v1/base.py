@@ -293,6 +293,13 @@ class KVConnectorBase_V1(ABC):
         return False
 
     @classmethod
+    def supports_replayssm(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        """Whether this connector copies only whole, hashed Mamba pages after
+        postprocess/KV finalize, without splitting state components or
+        transferring a running request's state."""
+        return False
+
+    @classmethod
     def requests_sliding_window_replay(
         cls, kv_transfer_config: "KVTransferConfig"
     ) -> bool:

@@ -50,6 +50,9 @@ class ModelState(ABC):
     Only the first PP stage runs the encoder, so later stages take the
     positions from it."""
 
+    postprocess_writes_kv: bool = False
+    """Whether `postprocess_state` writes to KV cache pages."""
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -143,6 +146,9 @@ class ModelState(ABC):
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
     ) -> None:
         """Hook run after the KV cache tensors are allocated and bound."""
+        return None
+
+    def release_inner_cudagraphs(self) -> None:
         return None
 
     def capture_inner_cudagraphs(
@@ -287,6 +293,16 @@ class ModelState(ABC):
         the DFlash draft's KV cache. False, with nothing done, to leave it to
         the speculator."""
         return False
+
+    def draft_context_rows(self) -> torch.Tensor | None:
+        """Rows of the last target forward that a draft model's context K/V
+        needs, as row indices of the batch, or None for every row.
+
+        A model that runs its last layers on a subset of the rows (DeepSeek-V4.1's
+        decoder SWA bounded replay) leaves the other rows' hidden states
+        uncomputed, and a sliding-window drafter whose window fits that subset
+        reads no context K/V of the other rows."""
+        return None
 
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         """Wrap or replace the default sampler.

@@ -13,7 +13,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use std::{fmt, fs};
+use std::{assert_matches, fmt, fs};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
@@ -61,7 +61,7 @@ use vllm_engine_core_client::{
 };
 use vllm_llm::{
     BoxGenerateOutputStream, EngineCoreLlm, GenerateRequest, GenerationTask, Llm, LlmFingerprint,
-    LlmInfo,
+    LlmInfo, MmInputFormat,
 };
 use vllm_metrics::METRICS;
 use vllm_mm_cache::{MmCacheConfig, MmHandouts, MmProcessorShmCache};
@@ -937,7 +937,7 @@ fn test_render_state(max_model_len: Option<u32>) -> RenderState {
         served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
         max_model_len,
         text: TextRequestProcessor::new(backend.clone(), max_model_len.unwrap_or(u32::MAX)),
-        chat: ChatRequestProcessor::new(backend, None, None),
+        chat: ChatRequestProcessor::new(backend, MmInputFormat::for_test(), None),
         lora_modules: Vec::new(),
     }
 }
@@ -1376,7 +1376,7 @@ async fn dev_routes_follow_api_server_options() {
     for (server_dev_mode, expected) in [(false, StatusCode::NOT_FOUND), (true, StatusCode::OK)] {
         let (chat, engine_task) = test_chat_with_engine_handle().await;
         let app = build_router(Arc::new(
-            (AppState::new(vec!["model".to_string()], chat).with_engine_core_client())
+            (AppState::new(vec!["model".to_string()], chat).with_test_engine_core(|_| {}))
                 .with_api_server_options(ApiServerOptions {
                     server_dev_mode,
                     ..Default::default()
@@ -1403,10 +1403,10 @@ async fn dev_routes_follow_api_server_options() {
 }
 
 /// `VLLM_ALLOW_RUNTIME_LORA_UPDATING` reaches the router through
-/// `ApiServerOptions`.
+/// `EngineCoreConfig`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn lora_routes_follow_api_server_options() {
+async fn lora_routes_follow_engine_core_config() {
     // A registered POST-only route answers GET with 405.
     for (allow_runtime_lora_updating, expected) in [
         (false, StatusCode::NOT_FOUND),
@@ -1414,11 +1414,9 @@ async fn lora_routes_follow_api_server_options() {
     ] {
         let (chat, engine_task) = test_chat_with_engine_handle().await;
         let app = build_router(Arc::new(
-            (AppState::new(vec!["model".to_string()], chat).with_engine_core_client())
-                .with_api_server_options(ApiServerOptions {
-                    allow_runtime_lora_updating,
-                    ..Default::default()
-                }),
+            AppState::new(vec!["model".to_string()], chat).with_test_engine_core(|config| {
+                config.allow_runtime_lora_updating = allow_runtime_lora_updating;
+            }),
         ));
 
         for uri in ["/v1/load_lora_adapter", "/v1/unload_lora_adapter"] {
@@ -2138,7 +2136,7 @@ pub(super) async fn test_dev_mode_app_with_ready(
     let app = build_router_with_gates(
         Arc::new(
             AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
-                .with_engine_core_client(),
+                .with_test_engine_core(|_| {}),
         ),
         RouteGates {
             dev_mode: true,
@@ -2373,7 +2371,7 @@ where
     (
         Arc::new(configure(
             AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
-                .with_engine_core_client(),
+                .with_test_engine_core(|_| {}),
         )),
         engine_task,
     )
@@ -2718,7 +2716,7 @@ async fn static_lora_module_requires_lora_enabled_engine() {
         is_3d_lora_weight: false,
     };
     let error = state.load_static_lora(&module).await.expect_err("engine has no lora");
-    assert!(matches!(error, LoadLoraError::Disabled(_)), "{error:?}");
+    assert_matches!(error, LoadLoraError::Disabled(_), "{error:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2737,10 +2735,7 @@ async fn static_lora_module_fails_when_engine_rejects_it() {
         is_3d_lora_weight: false,
     };
     let error = state.load_static_lora(&module).await.expect_err("engine rejected");
-    assert!(
-        matches!(error, LoadLoraError::NotLoaded { .. }),
-        "{error:?}"
-    );
+    assert_matches!(error, LoadLoraError::NotLoaded { .. }, "{error:?}");
     assert!(state.served_loras().await.is_empty());
 }
 
@@ -2766,10 +2761,7 @@ async fn static_lora_module_rejects_empty_name_or_path() {
             is_3d_lora_weight: false,
         };
         let error = state.load_static_lora(&module).await.expect_err("empty field");
-        assert!(
-            matches!(error, LoadLoraError::InvalidAdapter { .. }),
-            "{error:?}"
-        );
+        assert_matches!(error, LoadLoraError::InvalidAdapter { .. }, "{error:?}");
     }
 }
 
@@ -3570,7 +3562,7 @@ fn completion_suffix_render_app(chat_renderer: DynChatRenderer) -> axum::Router 
         served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
         max_model_len: Some(128),
         text: TextRequestProcessor::new(backend.clone(), 128),
-        chat: ChatRequestProcessor::new(backend, None, None),
+        chat: ChatRequestProcessor::new(backend, MmInputFormat::for_test(), None),
         lora_modules: Vec::new(),
     }))
 }
@@ -3831,7 +3823,7 @@ async fn render_chat_classifies_renderer_errors_by_fault() {
         )));
         let mut app = build_render_router(Arc::new(RenderState {
             text: TextRequestProcessor::new(backend.clone(), 128),
-            chat: ChatRequestProcessor::new(backend, None, None),
+            chat: ChatRequestProcessor::new(backend, MmInputFormat::for_test(), None),
             ..test_render_state(Some(128))
         }));
 
@@ -3935,19 +3927,7 @@ async fn render_chat_accepts_assistant_turn_without_content() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(
-        dir.path().join("config.json"),
-        r#"{"model_type":"glm_moe_dsa"}"#,
-    )
-    .unwrap();
-    fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
-    let files = vllm_text::backend::hf::ResolvedModelFiles::new(dir.path().to_str().unwrap(), None)
-        .await
-        .unwrap();
+fn glm_test_tokenizer() -> TestTokenizer {
     let mut tokenizer = TestTokenizer::new();
     for (index, token) in "[gMASK] <sop> <|system|> <|user|> <|assistant|> <|observation|> \
         <think> </think> <tool_call> </tool_call> <arg_key> </arg_key> <arg_value> </arg_value> \
@@ -3958,27 +3938,57 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
     {
         tokenizer = tokenizer.with_regular_token(token, 256 + index as u32);
     }
-    let backend = Arc::new(
+    tokenizer
+}
+
+async fn glm_test_backend(
+    dir: &std::path::Path,
+    tokenizer: &TestTokenizer,
+    options: vllm_chat::LoadModelBackendsOptions,
+) -> Arc<vllm_chat::HfChatBackend> {
+    fs::write(dir.join("tokenizer.json"), "{}").unwrap();
+    let files = vllm_text::backend::hf::ResolvedModelFiles::new(dir.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    Arc::new(
         vllm_chat::HfChatBackend::from_resolved_model_files(
             files,
             "glm-test".into(),
-            vllm_chat::LoadModelBackendsOptions {
-                renderer: vllm_chat::RendererSelection::Explicit("glm5_next".to_string()),
-                language_model_only: true,
-                ..Default::default()
-            },
+            options,
             Arc::new(tokenizer.clone()),
             &crate::builtin_registry(),
         )
         .unwrap(),
-    );
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.json"),
+        r#"{"model_type":"glm_moe_dsa"}"#,
+    )
+    .unwrap();
+    let tokenizer = glm_test_tokenizer();
+    let backend = glm_test_backend(
+        dir.path(),
+        &tokenizer,
+        vllm_chat::LoadModelBackendsOptions {
+            renderer: vllm_chat::RendererSelection::Explicit("glm5_next".to_string()),
+            language_model_only: true,
+            ..Default::default()
+        },
+    )
+    .await;
     for exclude in [false, true] {
         let mut app = build_render_router(Arc::new(RenderState {
             model: "glm-test".into(),
             served_model_names: ServedModelNames::new(vec!["glm-test".into()]),
             max_model_len: Some(4096),
             text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), 4096),
-            chat: ChatRequestProcessor::new(backend.clone(), None, None)
+            chat: ChatRequestProcessor::new(backend.clone(), MmInputFormat::for_test(), None)
                 .with_exclude_tools_when_tool_choice_none(exclude),
             lora_modules: Vec::new(),
         }));
@@ -4006,12 +4016,71 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
     }
 }
 
+#[tokio::test]
+async fn glm_loop_render_places_the_image_after_literal_placeholder_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokenizer = glm_test_tokenizer();
+    let image_id = tokenizer.token_to_id("<|image|>").unwrap();
+    fs::write(
+        dir.path().join("config.json"),
+        json!({"model_type": "glm_loop", "image_token_id": image_id}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("preprocessor_config.json"),
+        r#"{"min_image_tokens":16,"max_image_tokens":128}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("chat_template.jinja"),
+        include_str!("../../../chat/src/renderer/glm5_next/fixtures/glm_5_3_flash.jinja"),
+    )
+    .unwrap();
+    let backend = glm_test_backend(dir.path(), &tokenizer, Default::default()).await;
+    let mut app = build_render_router(Arc::new(RenderState {
+        chat: ChatRequestProcessor::new(
+            backend,
+            MmInputFormat::Features {
+                dtype: ModelDtype::BFloat16,
+            },
+            None,
+        ),
+        ..test_render_state(None)
+    }));
+    let literal = "This is the literal <|image|>. Here is the photo:";
+    let (status, json) = post_json(
+        &mut app,
+        "/v1/chat/completions/render",
+        json!({"model": "render-model", "messages": [{"role": "user", "content": [
+            {"type": "text", "text": literal},
+            {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}},
+            {"type": "text", "text": "Caption it."}
+        ]}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+
+    let ids: Vec<u32> = serde_json::from_value(json["token_ids"].clone()).unwrap();
+    let slots = json["features"]["mm_placeholders"]["image"].as_array().unwrap();
+    let [slot] = slots.as_slice() else {
+        panic!("expected one image slot");
+    };
+    let offset = slot["offset"].as_u64().unwrap() as usize;
+    let end = offset + slot["length"].as_u64().unwrap() as usize;
+    let mut before = tokenizer.encode_ordinary(literal).unwrap();
+    before.push(tokenizer.token_to_id("<|begin_of_image|>").unwrap());
+    let after = tokenizer.encode("<|end_of_image|>Caption it.", false).unwrap();
+    assert!(ids[..offset].ends_with(&before));
+    assert!(end > offset && ids[offset..end].iter().all(|&id| id == image_id));
+    assert!(ids[end..].starts_with(&after));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn render_chat_handles_strftime_formats() {
     let backend = hf_chat_backend("{{ strftime_now(date_format) }}").await;
     let mut app = build_render_router(Arc::new(RenderState {
-        chat: ChatRequestProcessor::new(backend, None, None),
+        chat: ChatRequestProcessor::new(backend, MmInputFormat::for_test(), None),
         ..test_render_state(Some(128))
     }));
     let request = |format: &str| {
@@ -4889,6 +4958,7 @@ async fn kv_event_sources_reports_each_ready_engine() {
                 publisher: "zmq".to_string(),
                 endpoint: "tcp://10.0.0.2:41233".to_string(),
                 replay_endpoint: None,
+                snapshot_endpoint: Some("tcp://10.0.0.2:41235".to_string()),
                 buffer_steps: 10_000,
                 hwm: 100_000,
                 max_queue_size: 100_000,
@@ -4920,6 +4990,7 @@ async fn kv_event_sources_reports_each_ready_engine() {
                 "publisher": "zmq",
                 "endpoint": "tcp://10.0.0.2:41233",
                 "replay_endpoint": null,
+                "snapshot_endpoint": "tcp://10.0.0.2:41235",
                 "buffer_steps": 10000,
                 "hwm": 100000,
                 "max_queue_size": 100000,
@@ -5203,23 +5274,6 @@ async fn load_lora_adapter_registers_model_and_forwards_lora_request() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn server_info_endpoint_returns_not_found_without_snapshot() {
-    let (mut app, _engine_task) = test_app_with_dev_mode(true).await;
-    let response = app
-        .call(
-            Request::builder()
-                .uri("/server_info")
-                .body(Body::empty())
-                .expect("build request"),
-        )
-        .await
-        .expect("call app");
-
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
 async fn unload_lora_adapter_succeeds_when_engine_already_evicted_it() {
     let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
         boxed_test_future(async move {
@@ -5409,6 +5463,7 @@ async fn load_lora_adapter_inplace_does_not_reach_generate_requests() {
                 let lora: LoraRequest =
                     rmpv::ext::from_value(Value::Array(lora.to_vec())).expect("decode lora");
                 assert!(lora.load_inplace, "the reload itself carries load_inplace");
+                assert_eq!(lora.lora_version.as_deref(), Some("step-1"));
             })(dealer, push)
             .await;
 
@@ -5424,10 +5479,12 @@ async fn load_lora_adapter_inplace_does_not_reach_generate_requests() {
             .await;
 
             assert_adapter_a_lora_request(&request);
+            let lora = request.lora_request.as_ref().expect("lora request");
             assert!(
-                !request.lora_request.as_ref().expect("lora request").load_inplace,
+                !lora.load_inplace,
                 "a generate request must not make the engine reload the adapter"
             );
+            assert_eq!(lora.lora_version.as_deref(), Some("step-1"));
         })
     })
     .await;
@@ -5442,7 +5499,8 @@ async fn load_lora_adapter_inplace_does_not_reach_generate_requests() {
                     json!({
                         "lora_name": "adapter-a",
                         "lora_path": "org/adapter-a",
-                        "load_inplace": true
+                        "load_inplace": true,
+                        "lora_version": "step-1"
                     })
                     .to_string(),
                 ))
@@ -7594,7 +7652,13 @@ fn multimodal_render_app_with_media_access(
     ));
     build_render_router(Arc::new(RenderState {
         text: TextRequestProcessor::new(backend.clone(), u32::MAX),
-        chat: ChatRequestProcessor::new(backend, Some(ModelDtype::BFloat16), None),
+        chat: ChatRequestProcessor::new(
+            backend,
+            MmInputFormat::Features {
+                dtype: ModelDtype::BFloat16,
+            },
+            None,
+        ),
         ..test_render_state(None)
     }))
 }
@@ -7619,7 +7683,13 @@ async fn render_startup_mm_processor_kwargs_control_engine_features() {
         ));
         let mut app = build_render_router(Arc::new(RenderState {
             text: TextRequestProcessor::new(backend.clone(), u32::MAX),
-            chat: ChatRequestProcessor::new(backend, Some(ModelDtype::BFloat16), None),
+            chat: ChatRequestProcessor::new(
+                backend,
+                MmInputFormat::Features {
+                    dtype: ModelDtype::BFloat16,
+                },
+                None,
+            ),
             ..test_render_state(None)
         }));
         let (status, result) = post_json(&mut app, "/v1/chat/completions/render", json!({
@@ -9051,7 +9121,13 @@ async fn chat_rejects_media_the_template_renders_no_placeholder_for() {
     )));
     let render_app = build_render_router(Arc::new(RenderState {
         text: TextRequestProcessor::new(backend.clone(), u32::MAX),
-        chat: ChatRequestProcessor::new(backend, Some(ModelDtype::BFloat16), None),
+        chat: ChatRequestProcessor::new(
+            backend,
+            MmInputFormat::Features {
+                dtype: ModelDtype::BFloat16,
+            },
+            None,
+        ),
         ..test_render_state(None)
     }));
 
@@ -9182,19 +9258,19 @@ async fn non_stream_chat_image_url_reaches_engine_step5_vl_mm_features() {
             let pixel_values = tensor("pixel_values");
             assert_eq!(pixel_values.dtype, TensorDtype::F32);
             assert_eq!(pixel_values.shape, vec![3, 728, 728]);
-            assert!(matches!(data["pixel_values"].field, MmField::Batched(_)));
+            assert_matches!(data["pixel_values"].field, MmField::Batched(_));
 
             // No patches for a 1x1 image: the flat patch tensors are empty
             // but still carry the step3_vl patch_size layout.
             let patch_pixel_values = tensor("patch_pixel_values");
             assert_eq!(patch_pixel_values.dtype, TensorDtype::F32);
             assert_eq!(patch_pixel_values.shape, vec![0, 3, 504, 504]);
-            assert!(matches!(data["patch_pixel_values"].field, MmField::Flat(_)));
+            assert_matches!(data["patch_pixel_values"].field, MmField::Flat(_));
 
             let patch_newline_mask = tensor("patch_newline_mask");
             assert_eq!(patch_newline_mask.dtype, TensorDtype::U32);
             assert_eq!(patch_newline_mask.shape, vec![0]);
-            assert!(matches!(data["patch_newline_mask"].field, MmField::Flat(_)));
+            assert_matches!(data["patch_newline_mask"].field, MmField::Flat(_));
 
             // Batched fields drop the batch axis, leaving the scalar count.
             let num_patches = tensor("num_patches");
@@ -9204,7 +9280,7 @@ async fn non_stream_chat_image_url_reaches_engine_step5_vl_mm_features() {
                 num_patches.data.as_raw_view().expect("inline num_patches").as_ref(),
                 0_i64.to_ne_bytes()
             );
-            assert!(matches!(data["num_patches"].field, MmField::Batched(_)));
+            assert_matches!(data["num_patches"].field, MmField::Batched(_));
         },
     )
     .await;
@@ -9832,6 +9908,37 @@ async fn http_metrics_exclude_metrics_route() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn metrics_route_defaults_to_prometheus_text() {
+    let (mut app, _engine_task) = test_app().await;
+    // The `Accept` header that the Prometheus server sends.
+    let prometheus = "application/openmetrics-text;version=1.0.0;escaping=allow-utf-8;q=0.5,\
+                      application/openmetrics-text;version=0.0.1;q=0.4,\
+                      text/plain;version=1.0.0;escaping=allow-utf-8;q=0.3,\
+                      text/plain;version=0.0.4;q=0.2,*/*;q=0.1";
+    let mut get = async |uri: &str, accept: &str| {
+        let request = Request::builder().uri(uri).header("accept", accept);
+        let response = app.call(request.body(Body::empty()).unwrap()).await.unwrap();
+        let content_type = response.headers()["content-type"].to_str().unwrap().to_owned();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (content_type, String::from_utf8(body.to_vec()).unwrap())
+    };
+    // Give the `http_requests` counter a series; `/metrics` itself is not counted.
+    get("/v1/models", "*/*").await;
+
+    let (content_type, body) = get("/metrics", "*/*").await;
+    assert_eq!(content_type, "text/plain; version=0.0.4; charset=utf-8");
+    assert!(body.contains("# TYPE http_requests_total counter\n"));
+
+    let (content_type, body) = get("/metrics", prometheus).await;
+    assert_eq!(
+        content_type,
+        "application/openmetrics-text; version=1.0.0; charset=utf-8"
+    );
+    assert!(body.contains("# TYPE http_requests counter\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn http_metrics_group_error_statuses() {
     let (mut app, _engine_task) = test_app().await;
     let before = METRICS.render().unwrap();
@@ -10001,10 +10108,10 @@ async fn health_endpoint_returns_503_after_engine_core_dead_sentinel() {
     let (status, body) = health_status(&app).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(body.is_empty(), "expected empty body, got {:?}", body);
-    assert!(matches!(
+    assert_matches!(
         state.engine_core_client().health_error().as_deref(),
         Some(vllm_engine_core_client::Error::EngineCoreDead)
-    ));
+    );
 
     engine_task.await.expect("mock engine task");
 }
@@ -12632,7 +12739,7 @@ async fn openai_non_stream_responses_report_orca_load_metrics() {
                 ChatLlm::from_shared_backend(test_llm(client), Arc::new(FakeChatBackend::new()));
             let mut state = AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat);
             if case.engine_core_client {
-                state = state.with_engine_core_client();
+                state = state.with_test_engine_core(|_| {});
             }
             let mut app = build_router(Arc::new(state));
 
@@ -15612,7 +15719,7 @@ async fn admin_routes_are_hidden_when_dev_mode_is_disabled() {
     let app = build_router_with_gates(
         Arc::new(
             AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
-                .with_engine_core_client(),
+                .with_test_engine_core(|_| {}),
         ),
         RouteGates::default(),
     );
@@ -15728,7 +15835,7 @@ impl Llm for UnavailableLlm {
 fn test_llm_info() -> LlmInfo {
     LlmInfo {
         max_model_len: 4096,
-        model_dtype: None,
+        mm_input_format: MmInputFormat::for_test(),
         supports_lora: true,
         allow_missing_mm_embeddings: false,
         is_kv_consumer: false,
@@ -15941,6 +16048,7 @@ async fn llm_without_engine_core_serves_generation_routes_only() {
         ("POST", "/reset_prefix_cache"),
         ("POST", "/v1/load_lora_adapter"),
         ("GET", "/kv_event_sources"),
+        ("GET", "/server_info"),
     ] {
         let response = app
             .clone()
@@ -16026,20 +16134,28 @@ async fn provided_engine_core_llm_is_opaque() {
         Arc::new(AppState::new(vec!["test-model".to_string()], chat)),
         RouteGates {
             dev_mode: true,
+            runtime_lora_updating: true,
             ..RouteGates::default()
         },
     );
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/reset_prefix_cache")
-                .body(Body::empty())
-                .expect("build request"),
-        )
-        .await
-        .expect("call app");
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    for uri in [
+        "/reset_prefix_cache",
+        "/v1/load_lora_adapter",
+        "/start_profile",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+    }
 
     engine_task.abort_and_join().await;
 }
@@ -17150,7 +17266,7 @@ where
     (
         build_router(Arc::new(
             AppState::new(vec!["test-model".to_string()], chat)
-                .with_profiler(Some("torch".to_string())),
+                .with_test_engine_core(|config| config.profiler = Some("torch".to_string())),
         )),
         engine_task,
     )

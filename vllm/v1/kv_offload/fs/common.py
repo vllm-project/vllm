@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from vllm.v1.kv_offload.base import LoadStoreSpec, OffloadKey
@@ -14,3 +15,6 @@ class FSLoadStoreSpec(LoadStoreSpec):
     """
 
     keys: list[OffloadKey]
+
+    def select_chunks(self, indices: Sequence[int]) -> "FSLoadStoreSpec":
+        return FSLoadStoreSpec([self.keys[i] for i in indices])

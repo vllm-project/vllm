@@ -91,6 +91,19 @@ class MTPSpeculatorConfig(EagleSpeculatorConfig):
                 "and carry no e_proj/h_proj/enorm/hnorm/hc_head weights. Use "
                 "speculative method 'dspark' instead of 'mtp'."
             )
+
+        draft = spec.draft_model_config
+        hf = draft.hf_config
+        if hf.model_type == "qwen3_5_mtp" and draft.hf_text_config is hf:
+            # Flat checkpoints need the same 1D RoPE as Qwen3_5ForCausalLM.
+            rope = getattr(hf, "rope_parameters", None)
+            if isinstance(rope, dict):
+                rope.pop("mrope_section", None)
+                rope.pop("mrope_interleaved", None)
+            # MTP dispatch overrides the instance type, not the HF class default.
+            draft.hf_text_config = copy.copy(hf)
+            draft.hf_text_config.model_type = type(hf).model_type
+
         if (
             spec.num_speculative_tokens > 1
             and spec.draft_model_config.hf_config.model_type

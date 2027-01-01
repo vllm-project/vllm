@@ -135,6 +135,9 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "Glm5NextForCausalLM",
         "Glm5NextForConditionalGeneration",
         "Glm5NextMTPModel",
+        "GlmLoopForCausalLM",
+        "GlmLoopForConditionalGeneration",
+        "GlmLoopMTPModel",
         "GlmMoeDsaForCausalLM",
         "HYV4ForCausalLM",
         "HYV4FlashForCausalLM",
@@ -600,9 +603,10 @@ class VllmConfig:
     shutdown_timeout: int = Field(default=0, ge=0)
     """Shutdown grace period for in-flight requests. Shutdown will be delayed for
     up to this amount of time to allow already-running requests to complete. Any
-    remaining requests are aborted once the timeout is reached. The process can
-    take several more seconds to exit, so set any external kill timeout (such as
-    Kubernetes `terminationGracePeriodSeconds`) at least 10 seconds higher.
+    remaining requests fail with a retryable error once the timeout is reached.
+    The process can take several more seconds to exit, so set any external kill
+    timeout (such as Kubernetes `terminationGracePeriodSeconds`) at least 10
+    seconds higher.
     """
 
     def compile_factors(self, include_version: bool = True) -> CompileFactors:
@@ -1461,15 +1465,27 @@ class VllmConfig:
                 "--enable-return-routed-experts is incompatible with "
                 "pipeline parallelism (PP > 1)."
             )
-        # DCP shards only the KV cache: every DCP rank routes the full batch, and
-        # rows are keyed by logical token position and DCP-scaled block hashes.
-        # PCP shards the tokens themselves, which capture cannot restore.
-        if self.parallel_config.prefill_context_parallel_size > 1:
+        if (
+            self.aux_output_config.intermediate_hidden_state_layers
+            and self.parallel_config.pipeline_parallel_size > 1
+        ):
             raise ValueError(
-                "AuxOutput Connector is incompatible with "
-                "prefill context parallelism (PCP > 1): auxiliary capture "
-                "does not gather PCP-sharded token rows."
+                "Nonnegative hidden_state_layer_ids are incompatible with "
+                "pipeline parallelism (PP > 1)."
             )
+        if self.parallel_config.prefill_context_parallel_size > 1:
+            if self.aux_output_config.aux_fields:
+                raise ValueError(
+                    "AuxOutput Connector is incompatible with "
+                    "prefill context parallelism (PCP > 1): auxiliary field "
+                    "capture does not gather PCP-sharded token rows."
+                )
+            if self.parallel_config.distributed_executor_backend == "external_launcher":
+                raise ValueError(
+                    "--enable-return-routed-experts is incompatible with "
+                    "external_launcher and prefill context parallelism "
+                    "(PCP > 1)."
+                )
 
     def _verify_direct_reload_compat(self) -> None:
         """Reject configurations that direct weight reload cannot support."""
@@ -1853,6 +1869,13 @@ class VllmConfig:
         # Model hooks derive values from max_model_len, so apply the draft's
         # limit first.
         self._limit_max_model_len_to_draft()
+        # Draft loaders can rebuild this config with the target's model_config.
+        spec = self.speculative_config
+        is_target = self.model_config is not None and (
+            spec is None or self.parallel_config is spec.target_parallel_config
+        )
+        if is_target:
+            self.parallel_config.apply_deprecated_dcp_q_replicate(self.model_config)
         self.try_verify_and_update_config()
         self._reject_mismatched_float_kv_cache()
         self._resolve_and_verify_engram_config()
@@ -1900,25 +1923,18 @@ class VllmConfig:
         self._verify_trace_replay_config()
         self._verify_prefill_hold()
 
-        # A NIXL side is either fully replicated or fully DCP-sharded; MLA only.
         if (
             self.kv_transfer_config is not None
             and self.kv_transfer_config.has_connector("NixlPullConnector")
+            and self.model_config is not None
         ):
-            dcp_size = self.parallel_config.decode_context_parallel_size
-            transfer_tp_size = max(
-                self.parallel_config.tensor_parallel_size,
-                self.parallel_config.prefill_context_parallel_size,
+            assert (
+                self.model_config.use_mla
+                or self.parallel_config.decode_context_parallel_size == 1
+            ), (
+                "PD with decode_context_parallel_size > 1 is only "
+                "supported for MLA models."
             )
-            assert dcp_size in (1, transfer_tp_size), (
-                f"decode_context_parallel_size={dcp_size} must be 1 or equal "
-                f"to the NIXL transfer parallel size={transfer_tp_size}."
-            )
-            if self.model_config is not None:
-                assert self.model_config.use_mla or dcp_size == 1, (
-                    "PD with decode_context_parallel_size > 1 is only "
-                    "supported for MLA models."
-                )
         if self.lora_config is not None:
             self.lora_config.verify_with_parallel_config(self.parallel_config)
             self.lora_config.verify_with_kernel_config(self.kernel_config)
@@ -2255,6 +2271,9 @@ class VllmConfig:
                     "HiSparse is only supported for DSA models with index_topk "
                     "and QSA models with indexer_budget."
                 )
+
+        if is_target:
+            self.attention_config.set_shardq_defaults(self)
 
         self._normalize_piecewise_cudagraph_mode(
             breakable_cudagraph_enabled=breakable_cudagraph_enabled
@@ -3627,8 +3646,6 @@ class VllmConfig:
                 unsupported.append("prompt embeddings")
             if self.model_config.is_diffusion:
                 unsupported.append("diffusion models")
-            if self.model_config.logits_processors:
-                unsupported.append("custom logits processors")
 
         if self.parallel_config.decode_context_parallel_size > 1:
             unsupported.append("decode context parallelism")
@@ -3674,8 +3691,8 @@ class VllmConfig:
             else self.kv_transfer_config.kv_cache_access()
         )
         unsupported = None
-        if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
-            unsupported = "it is only supported on CUDA, ROCm and XPU"
+        if current_platform.get_vmm_driver_cls() is None:
+            unsupported = "the current platform does not provide a VMM driver"
         elif cache_config.kv_cache_memory_bytes is not None:
             unsupported = (
                 "it sizes the KV cache from measured memory, which "
@@ -4113,7 +4130,7 @@ class VllmConfig:
 
         # Runs after adjust_dcp_kv_cache_interleave_size, so an auto-resolved NIXL
         # interleave is already the local block size here.
-        if self.parallel_config.decode_context_parallel_size > 1:
+        if self.parallel_config.max_dcp_size > 1:
             assert (
                 self.parallel_config.cp_kv_cache_interleave_size <= block_size
                 and block_size % self.parallel_config.cp_kv_cache_interleave_size == 0
@@ -4353,10 +4370,24 @@ class VllmConfig:
             # cache), so KV connectors transfer it as usual.
             and not self.cache_config.use_kda_recoverssm
         ):
-            raise ValueError(
-                "--use-replayssm is incompatible with KV connectors "
-                "(P/D disaggregation, KV cache offload)"
+            from vllm.distributed.kv_transfer.kv_connector.factory import (
+                KVConnectorFactory,
             )
+
+            connector_cls = KVConnectorFactory.get_connector_class(
+                self.kv_transfer_config
+            )
+            if not connector_cls.supports_replayssm(self.kv_transfer_config):
+                hint = (
+                    " For --kv-offloading-size with the native backend, set "
+                    "VLLM_USE_SIMPLE_KV_OFFLOAD=1."
+                    if self.kv_transfer_config.has_connector("OffloadingConnector")
+                    else ""
+                )
+                raise ValueError(
+                    "--use-replayssm is not supported by KV connector "
+                    f"{self.kv_transfer_config.kv_connector}.{hint}"
+                )
         return self
 
 

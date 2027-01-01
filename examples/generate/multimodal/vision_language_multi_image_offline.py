@@ -612,6 +612,29 @@ def load_llava_onevision(question: str, image_urls: list[str]) -> ModelRequestDa
     )
 
 
+def load_llava_onevision2_5(question: str, image_urls: list[str]) -> ModelRequestData:
+    model_name = "lmms-lab-encoder/LLaVA-OneVision-2.5-4B-Instruct"
+    engine_args = EngineArgs(
+        model=model_name,
+        trust_remote_code=True,
+        max_model_len=16384,
+        limit_mm_per_prompt={"image": len(image_urls)},
+    )
+    placeholders = [{"type": "image"} for _ in image_urls]
+    messages = [
+        {"role": "user", "content": [*placeholders, {"type": "text", "text": question}]}
+    ]
+    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
+    prompt = tokenizer.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True
+    )
+    return ModelRequestData(
+        engine_args=engine_args,
+        prompt=prompt,
+        image_data=[fetch_image(url) for url in image_urls],
+    )
+
+
 def load_mistral3(question: str, image_urls: list[str]) -> ModelRequestData:
     model_name = "mistralai/Mistral-Small-3.1-24B-Instruct-2503"
 
@@ -1261,6 +1284,7 @@ model_example_map = {
     "llava": load_llava,
     "llava-next": load_llava_next,
     "llava-onevision": load_llava_onevision,
+    "llava-onevision2-5": load_llava_onevision2_5,
     "mistral3": load_mistral3,
     "molmo2": load_molmo2,
     "NVLM_D": load_nvlm_d,

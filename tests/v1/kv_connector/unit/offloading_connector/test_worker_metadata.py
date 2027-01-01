@@ -4,9 +4,7 @@
 import pytest
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
-    DirectionalTransferStats,
     OffloadingWorkerMetadata,
-    TransferStats,
 )
 
 pytestmark = pytest.mark.cpu_test
@@ -49,20 +47,17 @@ def test_aggregate_keeps_a_failure_reported_by_any_worker():
 
 
 def test_aggregate_transfer_stats():
-    meta1 = OffloadingWorkerMetadata(
-        transfer_stats=TransferStats(
-            load=DirectionalTransferStats(bytes=10, time=0.5, sizes=[10])
-        )
-    )
-    meta2 = OffloadingWorkerMetadata(
-        transfer_stats=TransferStats(
-            load=DirectionalTransferStats(bytes=20, time=1.0, sizes=[20, 30])
-        )
-    )
+    meta1 = OffloadingWorkerMetadata()
+    meta2 = OffloadingWorkerMetadata()
+    for meta, size in ((meta1, 10), (meta2, 20)):
+        meta.transfer_stats.increase_counter("bytes", size)
+        meta.transfer_stats.observe_histogram("size", size)
 
     result = meta1.aggregate(meta2)
 
     assert isinstance(result, OffloadingWorkerMetadata)
-    assert result.transfer_stats.load.bytes == 30
-    assert result.transfer_stats.load.time == 1.5
-    assert result.transfer_stats.load.sizes == [10, 20, 30]
+    _, values = result.transfer_stats.metric_sections()
+    assert values == {"bytes": {(): 30}, "size": {(): [10, 20]}}
+    for meta, size in ((meta1, 10), (meta2, 20)):
+        _, original = meta.transfer_stats.metric_sections()
+        assert original == {"bytes": {(): size}, "size": {(): [size]}}
