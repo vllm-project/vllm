@@ -640,7 +640,7 @@ def test_mrope_prep_writes_the_latent_cache(
         layer = HYV4FlashAttention(
             vllm_config, config, 0, buffer, "model.layers.0.self_attn"
         )
-    for name in ("q_a_proj", "kv_a_proj_with_mqa", "q_b_proj"):
+    for name in ("fused_qkv_a_proj", "q_b_proj"):
         weight = getattr(layer, name).weight
         weight.data.copy_(torch.randn_like(weight) * 0.5 * weight.shape[1] ** -0.5)
     mla = layer.mla_attn
@@ -834,7 +834,7 @@ def test_attention_prepares_normed_rotated_qkv(
     )
     hidden = torch.randn(num_tokens, config.hidden_size, device=DEVICE).bfloat16()
     for layer in layers:
-        for name in ("q_a_proj", "kv_a_proj_with_mqa", "q_b_proj"):
+        for name in ("fused_qkv_a_proj", "q_b_proj"):
             weight = getattr(layer, name).weight
             weight.data.copy_(torch.randn_like(weight) * 0.5 * weight.shape[1] ** -0.5)
         for norm in (layer.q_a_layernorm, layer.kv_a_layernorm):
@@ -847,8 +847,12 @@ def test_attention_prepares_normed_rotated_qkv(
     for layer, theta in zip(layers, _LAYER_THETAS.values(), strict=True):
         prepared = _prepared_qkv(layer, positions, hidden, monkeypatch)
         nope = layer.qk_nope_head_dim
-        kv = layer.kv_a_proj_with_mqa(hidden)[0]
-        q_c = _rms(layer.q_a_proj(hidden)[0], layer.q_a_layernorm.weight, eps)
+        # The fused projection holds q_a_proj's rows, then kv_a_proj_with_mqa's.
+        q_a, kv_a = layer.fused_qkv_a_proj.weight.split(
+            [layer.q_lora_rank, layer.kv_lora_rank + layer.qk_rope_head_dim]
+        )
+        kv = hidden @ kv_a.t()
+        q_c = _rms(hidden @ q_a.t(), layer.q_a_layernorm.weight, eps)
         kv_c = _rms(kv[:, :512], layer.kv_a_layernorm.weight, eps)
         q = layer.q_b_proj(prepared["q_c"])[0]
         q = q.view(num_tokens, layer.num_local_heads, layer.qk_head_dim)
@@ -859,3 +863,27 @@ def test_attention_prepares_normed_rotated_qkv(
         torch.testing.assert_close(prepared["q"][..., :nope], q[..., :nope])
         torch.testing.assert_close(prepared["q"][..., nope:].float(), q_pe, **close)
         torch.testing.assert_close(prepared["k_pe"].float(), k_pe, **close)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="requires ROCm")
+def test_checkpoint_q_kv_a_projections_load_into_fused_projection():
+    """The checkpoint's separate `q_a_proj` and `kv_a_proj_with_mqa` weights
+    load as shards 0 and 1 of the layer's `fused_qkv_a_proj`."""
+    from vllm.models.hy_v4_flash.amd.model import HYV4FlashForCausalLM
+
+    mapper = HYV4FlashForCausalLM.hf_to_vllm_mapper
+    prefix = "model.layers.3.self_attn"
+    weights = [
+        (f"{prefix}.q_a_proj.weight", torch.zeros(2, 4)),
+        (f"{prefix}.kv_a_proj_with_mqa.weight", torch.ones(3, 4)),
+        (f"{prefix}.q_b_proj.weight", torch.zeros(5, 2)),
+    ]
+    mapped = [
+        (name, tensor.shape, getattr(tensor, "shard_id", None))
+        for name, tensor in mapper.apply(weights)
+    ]
+    assert mapped == [
+        (f"{prefix}.fused_qkv_a_proj.weight", (2, 4), 0),
+        (f"{prefix}.fused_qkv_a_proj.weight", (3, 4), 1),
+        (f"{prefix}.q_b_proj.weight", (5, 2), None),
+    ]
