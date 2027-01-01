@@ -378,17 +378,15 @@ def has_xgrammar_unsupported_json_features(schema: dict[str, Any]) -> bool:
         ):
             return True
 
-        # string + format with unsupported keywords
-        # is unsupported by xgrammar
-        # Tracking issue: https://github.com/mlc-ai/xgrammar/issues/967
-        # See tests on this in test_backend_xgrammar.py
-        # unsupported_string_schemas
-        if (
-            "string" in schema_types
-            and "format" in obj
-            and obj["format"] not in STRING_SUPPORTED_FORMATS
-        ):
-            return True
+        if "string" in schema_types and "format" in obj:
+            if not isinstance(obj["format"], str):
+                return True
+            if obj["format"] not in STRING_SUPPORTED_FORMATS:
+                logger.warning_once(
+                    "Ignoring unsupported JSON Schema string format %r; "
+                    "treating the field as a plain string.",
+                    obj["format"],
+                )
 
         # string + format/pattern + length constraint is unsupported by xgrammar
         # Tracking issue: https://github.com/mlc-ai/xgrammar/issues/966

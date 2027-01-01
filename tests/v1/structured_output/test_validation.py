@@ -5,6 +5,7 @@
 import json
 
 import pytest
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 from transformers import MistralCommonBackend, TokenizersBackend
 
 from vllm.config import StructuredOutputsConfig
@@ -46,6 +47,15 @@ GUIDANCE_JSON_SCHEMA = {
 class _StubModelConfig:
     def __init__(self, is_diffusion: bool):
         self.is_diffusion = is_diffusion
+
+
+def _make_fast_tokenizer():
+    backend = Tokenizer(
+        models.WordLevel({"[EOS]": 0, "hello": 1, "world": 2}, unk_token="[EOS]")
+    )
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    backend.decoder = decoders.ByteLevel()
+    return TokenizersBackend(tokenizer_object=backend, eos_token="[EOS]")
 
 
 def test_structured_outputs_rejected_for_diffusion_models():
@@ -335,15 +345,54 @@ def test_unhandled_spec_is_a_validation_error(validate):
 def test_auto_backend_falls_back_on_unsupported_schema(schema, expected_backend):
     """`auto` falls back on rejection, so it must catch what the validators raise."""
     params = SamplingParams(structured_outputs=StructuredOutputsParams(json=schema))
-    # trick to create tokenizer that guidance backend accepts
-    tokenizer = object.__new__(TokenizersBackend)
     params._validate_structured_outputs(
         _StubModelConfig(is_diffusion=False),
         StructuredOutputsConfig(backend="auto"),
-        tokenizer=tokenizer,
+        tokenizer=_make_fast_tokenizer(),
     )
     assert params.structured_outputs is not None
     assert params.structured_outputs._backend == expected_backend
+
+
+@pytest.mark.parametrize(
+    "backend, expected_backend",
+    [
+        ("auto", "xgrammar"),
+        ("xgrammar", "xgrammar"),
+        ("guidance", "guidance"),
+    ],
+)
+def test_unknown_pydantic_string_formats_are_ignored(backend, expected_backend):
+    """Pydantic's Path, SecretStr and bytes formats annotate a plain string."""
+    schema = {
+        "type": "object",
+        "properties": {
+            "file": {"type": "string", "format": "path"},
+            "secret": {"type": "string", "format": "password"},
+            "payload": {"type": "string", "format": "binary"},
+        },
+    }
+    params = SamplingParams(structured_outputs=StructuredOutputsParams(json=schema))
+    params._validate_structured_outputs(
+        _StubModelConfig(is_diffusion=False),
+        StructuredOutputsConfig(backend=backend),
+        tokenizer=_make_fast_tokenizer(),
+    )
+    assert params.structured_outputs is not None
+    assert params.structured_outputs._backend == expected_backend
+
+
+@pytest.mark.parametrize("backend", ["auto", "xgrammar", "guidance"])
+def test_non_string_string_format_is_rejected(backend):
+    params = SamplingParams(
+        structured_outputs=StructuredOutputsParams(json={"type": "string", "format": 7})
+    )
+    with pytest.raises(VLLMValidationError):
+        params._validate_structured_outputs(
+            _StubModelConfig(is_diffusion=False),
+            StructuredOutputsConfig(backend=backend),
+            tokenizer=_make_fast_tokenizer(),
+        )
 
 
 # ================================================
@@ -385,7 +434,7 @@ class TestValidateStructuredOutputs:
             if tokenizer_id == "vllm-mistral-non-tekken":
                 return self._StubVllmMistralTokenizer(is_tekken=False)
             if tokenizer_id == "fast-hf":
-                return object.__new__(TokenizersBackend)
+                return _make_fast_tokenizer()
             if tokenizer_id == "vllm-mistral-tekken":
                 return self._StubVllmMistralTokenizer(is_tekken=True)
             raise ValueError(tokenizer_id)
