@@ -89,9 +89,9 @@ struct MfuLogStats {
 /// Periodic stats logger that mirrors Python vLLM's `LoggingStatLogger`.
 ///
 /// Spawns a background task that logs throughput and scheduler state at a fixed
-/// interval. When idle (both current and previous throughputs are zero), logs
-/// at DEBUG level. When load drops to zero, emits one final INFO-level line
-/// before going quiet.
+/// interval. When idle (both current and previous throughputs are zero and no
+/// request is running or waiting), logs at DEBUG level. When load drops to zero,
+/// emits one final INFO-level line before going quiet.
 pub(crate) struct StatsLogger {
     _task: AbortOnDropHandle<()>,
 }
@@ -228,11 +228,17 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
         let generation_throughput =
             curr.generation_tokens.wrapping_sub(prev.generation_tokens) as f64 / elapsed;
 
-        // Idle = both current and previous throughputs are zero.
+        // Read scheduler gauges (aggregate across engines).
+        let (num_running, num_waiting, kv_cache_usage) = read_scheduler_gauges(&engines);
+
+        // Idle = both current and previous throughputs are zero and no request is
+        // running or waiting.
         let is_idle = prompt_throughput == 0.0
             && generation_throughput == 0.0
             && last_prompt_throughput == 0.0
-            && last_generation_throughput == 0.0;
+            && last_generation_throughput == 0.0
+            && num_running == 0
+            && num_waiting == 0;
 
         /// Emit one stats line at DEBUG while idle and INFO while active.
         macro_rules! log_stats_line {
@@ -245,8 +251,6 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
             };
         }
 
-        // Read scheduler gauges (aggregate across engines).
-        let (num_running, num_waiting, kv_cache_usage) = read_scheduler_gauges(&engines);
         let num_deferred = read_deferred_waiting(&engines);
         let [
             kv_fetch_waiting_to_start,
@@ -582,8 +586,12 @@ mod tests {
         }
     }
 
-    /// Log one interval with traffic and one without, 10 s each.
-    async fn log_two_intervals(model_name: &str, engine_indices: &[u32]) -> String {
+    /// Run the logger every 10 s until `traffic` ends and return its INFO lines.
+    async fn capture_logs(
+        model_name: &str,
+        engine_indices: &[u32],
+        traffic: impl Future<Output = ()>,
+    ) -> String {
         let buffer = LogBuffer::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer({
@@ -597,6 +605,21 @@ mod tests {
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
 
+        tokio::select! {
+            _ = run_stats_logger(
+                model_name.to_string(),
+                engine_indices.to_vec(),
+                Duration::from_secs(10),
+            ) => unreachable!("the stats logger runs until it is aborted"),
+            _ = traffic => {}
+        }
+
+        let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        logs.lines().map(str::trim_start).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Log one interval with traffic and one without, 10 s each.
+    async fn log_two_intervals(model_name: &str, engine_indices: &[u32]) -> String {
         let engines = resolve_engine_metrics(model_name, engine_indices);
         let traffic = async {
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -633,17 +656,28 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_secs(10)).await;
         };
-        tokio::select! {
-            _ = run_stats_logger(
-                model_name.to_string(),
-                engine_indices.to_vec(),
-                Duration::from_secs(10),
-            ) => unreachable!("the stats logger runs until it is aborted"),
-            _ = traffic => {}
-        }
+        capture_logs(model_name, engine_indices, traffic).await
+    }
 
-        let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-        logs.lines().map(str::trim_start).collect::<Vec<_>>().join("\n")
+    /// A stalled engine keeps its stats line until the requests are gone.
+    #[tokio::test(start_paused = true)]
+    async fn quiet_intervals_stay_at_info_with_unfinished_requests() {
+        for (model_name, num_running, num_waiting) in [
+            ("stats-lines-stalled-running", 1, 0),
+            ("stats-lines-stalled-waiting", 0, 1),
+        ] {
+            let engines = resolve_engine_metrics(model_name, &[0]);
+            let traffic = async {
+                engines[0].scheduler_running.set(num_running);
+                engines[0].scheduler_waiting.set(num_waiting);
+                tokio::time::sleep(Duration::from_secs(35)).await;
+                engines[0].scheduler_running.set(0);
+                engines[0].scheduler_waiting.set(0);
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            };
+            let logs = capture_logs(model_name, &[0], traffic).await;
+            assert_eq!(logs.lines().count(), 3, "{logs}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -271,6 +271,9 @@ class LoggingStatLogger(StatLoggerBase):
                 generation_throughput,
                 self.last_prompt_throughput,
                 self.last_generation_throughput,
+                self.last_scheduler_stats.num_running_reqs,
+                self.last_scheduler_stats.num_waiting_reqs,
+                self.last_scheduler_stats.num_skipped_waiting_reqs,
             )
         )
         self.last_prompt_throughput = prompt_throughput
@@ -282,8 +285,8 @@ class LoggingStatLogger(StatLoggerBase):
 
     def log(self):
         now = time.monotonic()
-        self._calc_throughput(now)
         self.aggregate_scheduler_stats()
+        self._calc_throughput(now)
         # Avoid log noise on an idle production system
         log_fn = logger.debug if self.engine_is_idle else logger.info
         # Format and print output.
