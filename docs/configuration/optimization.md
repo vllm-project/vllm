@@ -24,6 +24,26 @@ Beyond the optimization levels, three mechanisms reduce time-to-first-token on r
 - **Skip memory profiling with `--kv-cache-memory`.** On startup, vLLM logs the exact `--kv-cache-memory` value that reproduces the current allocation. Passing it back on the next boot skips the memory-profiling measurement and the CUDA-graph memory estimation pass. Note that this has performance implications: the KV cache is sized to exactly the given value instead of being measured, so a conservative value caps batch concurrency (and therefore throughput), while an optimistic one fails at allocation time. The value is only valid on the same GPU with the same initial free memory; if a boot OOMs after hardware or co-tenant changes, remove the flag to re-profile. On CUDA and ROCm, the flag also turns off the extensible KV cache (see [GPU Memory Utilization](#gpu-memory-utilization)), whose measured sizing already skips the CUDA-graph memory estimation pass.
 - **Serve without CUDA graphs using `--enforce-eager`.** Skips both compilation and CUDA-graph capture for the fastest possible startup, at the cost of steady-state decode performance. Useful for development loops and for measuring how much of a boot is compile/capture.
 
+### Cold DeepGEMM cache
+
+On a single SM90 node, set `VLLM_DEEP_GEMM_PRECOMPILE_THREADS=16` to try
+compiling FP8 block linear kernels while loading weights. This is disabled
+by default. It requires the bundled DeepGEMM and either `relax` or `full`
+warmup. With tensor parallelism, only rank zero launches a helper. Use a
+shared local DeepGEMM cache so the other ranks can reuse its kernels.
+Each rank still warms its own shapes, including shapes unique to that rank.
+
+The helper may run once for an existing or partially populated cache.
+DeepGEMM reuses valid entries. A local hint records the last successful
+helper plan and cache directory modification time. It can suppress a
+redundant launch but never replaces regular warmup or cache validation.
+
+The helper uses an additional CUDA context and temporary tensors during
+loading. Allow GPU memory headroom and reserve CPU capacity for loading.
+The compiler thread limit reserves one available CPU per TP rank. Fewer
+than two remaining CPUs disables the helper. The loader waits up to 90
+seconds after loading weights before falling back to ordinary warmup.
+
 ## GPU Memory Utilization
 
 On CUDA and ROCm, vLLM sizes the KV cache from the memory actually free after

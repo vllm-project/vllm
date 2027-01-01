@@ -4,6 +4,7 @@ import gc
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Generator
+from contextlib import AbstractContextManager, nullcontext
 from weakref import WeakKeyDictionary
 
 import torch
@@ -156,7 +157,17 @@ class BaseModelLoader(ABC):
                 logger.debug("Loading weights on %s ...", load_device)
                 if direct_reload_enabled():
                     track_loaded_params(model)  # what every update must load again
-                self.load_weights(model, model_config)
+                precompile: AbstractContextManager = nullcontext()
+                if envs.VLLM_DEEP_GEMM_PRECOMPILE_THREADS > 0:
+                    from vllm.model_executor.warmup.deep_gemm_precompile import (
+                        precompile_during_load,
+                    )
+
+                    precompile = precompile_during_load(
+                        model, vllm_config, target_device
+                    )
+                with precompile:
+                    self.load_weights(model, model_config)
 
                 # Release transient tensors held by PyTorch's caching allocator
                 # before weight post-processing and raw CUDA driver allocations.
