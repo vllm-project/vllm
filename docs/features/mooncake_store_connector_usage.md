@@ -469,6 +469,14 @@ booleans, negatives, strings, and floats, are ignored with a warning.
 - **kv_consumer**: For instances that load KV caches from the pool.
 - **kv_both**: The instance both stores and loads KV caches. Use this for single-node CPU offloading or prefiller instances.
 
+### Discover the Store layout
+
+With lookup enabled and a static Master, call `Control.GetKvEventSources` with
+`include_mooncake_store_layouts=true`. No KV event publisher is required.
+`MultiConnector` returns a layout only when exactly one child reports one.
+Restrict gRPC access to trusted clients. Any client on that port can request the
+Master address, tenant ID and object key prefixes.
+
 ### Lookup timeout and circuit breaker
 
 Prefix lookups (blocking, async, and arrival-time prefetch) wait at most

@@ -231,8 +231,29 @@ message StopProfileResponse {}
 // KV discovery
 // ======================================================================================
 
-message GetKvEventSourcesRequest {}
-message GetKvEventSourcesResponse { repeated KvEventSource sources = 1; }
+message GetKvEventSourcesRequest {
+  // Request Store bindings even when the engine publishes no KV events.
+  bool include_mooncake_store_layouts = 1;
+}
+message GetKvEventSourcesResponse {
+  repeated KvEventSource sources = 1;
+  repeated MooncakeStoreLayout mooncake_store_layouts = 2;
+}
+
+message MooncakeStoreLayout {
+  uint32 data_parallel_rank = 1;
+  string data_master = 2;
+  string tenant_id = 3;
+  reserved 4;
+  repeated MooncakeStoreGroup groups = 5;
+}
+
+message MooncakeStoreGroup {
+  uint32 group_idx = 1;
+  uint32 chunk_tokens = 2;
+  // Append the block hash in hex to each prefix to form the required object keys.
+  repeated string object_prefixes = 3;
+}
 
 message KvEventSource {
   string transport = 1;

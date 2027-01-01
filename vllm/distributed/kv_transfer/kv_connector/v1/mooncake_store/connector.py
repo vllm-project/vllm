@@ -28,6 +28,7 @@ from vllm.distributed.kv_events import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
+    KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
     KVConnectorRole,
     KVConnectorTransferResults,
@@ -52,7 +53,7 @@ from vllm.v1.request import Request
 from .data import MooncakeStoreConnectorMetadata
 from .metrics import MooncakeStoreConnectorStats, MooncakeStorePromMetrics
 from .scheduler import MooncakeStoreScheduler
-from .worker import MooncakeStoreWorker, _is_mla_group
+from .worker import MooncakeStoreWorker, _is_mla_group, _StoreLookup
 
 
 class MooncakeStoreKVEvents(KVConnectorKVEvents):
@@ -235,6 +236,7 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             self._validate_kv_cache_config(vllm_config, kv_cache_config)
         self._kv_cache_config = kv_cache_config
         self._kv_cache_events: MooncakeStoreKVEvents | None = None
+        self._kv_connector_layout: dict[str, Any] | None = None
 
         self.connector_scheduler: MooncakeStoreScheduler | None = None
         self.connector_worker: MooncakeStoreWorker | None = None
@@ -266,6 +268,29 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     # Scheduler-side methods
     # ============================================================
 
+    @property
+    def kv_connector_layout(self) -> dict[str, Any] | None:
+        return self._kv_connector_layout
+
+    def set_xfer_handshake_metadata_pp_aware(
+        self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
+    ) -> None:
+        if type(self) is not MooncakeStoreConnector:
+            return super().set_xfer_handshake_metadata_pp_aware(metadata)
+        owner = metadata.get((0, 0))
+        manager = self._kv_cache_manager
+        self._kv_connector_layout = None
+        if (
+            self.connector_scheduler is not None
+            and self.connector_scheduler.enable_lookup
+            and len(metadata) == 1
+            and isinstance(owner, _StoreLookup)
+            and manager is not None
+            and owner.hash_block_size == manager.hash_block_size
+            and owner.partial_hash_hits == manager.enable_partial_hash_hits
+        ):
+            self._kv_connector_layout = {"mooncake_store": owner.layout}
+
     def on_new_request(self, request: Request) -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.start_lookup_prefetch(request)
@@ -293,6 +318,7 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
         assert self.connector_scheduler is not None
+        super().bind_kv_cache_manager(kv_cache_manager)
         self.connector_scheduler.bind_kv_cache_manager(kv_cache_manager)
 
     def has_pending_push_work(self) -> bool:
@@ -394,6 +420,12 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if self.connector_worker is None:
             return None
         return self.connector_worker.get_mem_pool_context()
+
+    def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
+        if type(self) is not MooncakeStoreConnector:
+            return super().get_handshake_metadata()
+        worker = self.connector_worker
+        return worker.lookup_metadata if worker and worker.store is not None else None
 
     def register_kv_caches(self, kv_caches: KVCacheViews):
         assert self.connector_worker is not None

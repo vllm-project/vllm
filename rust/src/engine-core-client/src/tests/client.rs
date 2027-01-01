@@ -4675,6 +4675,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     legacy_ready.as_object_mut().unwrap().remove("max_mm_embeds_per_request");
     legacy_ready.as_object_mut().unwrap().remove("device_type");
     legacy_ready.as_object_mut().unwrap().remove("kv_connectors");
+    legacy_ready.as_object_mut().unwrap().remove("kv_connector_layout");
     legacy_ready.as_object_mut().unwrap().remove("kv_cache_metrics");
     legacy_ready.as_object_mut().unwrap().remove("supported_tasks");
     legacy_ready.as_object_mut().unwrap().remove("pooling_task");
@@ -4688,6 +4689,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(legacy_ready.max_mm_embeds_per_request.is_none());
     assert!(legacy_ready.device_type.is_none());
     assert!(legacy_ready.kv_connectors.is_empty());
+    assert!(legacy_ready.kv_connector_layout.is_none());
     assert!(!legacy_ready.kv_cache_metrics);
     assert_eq!(legacy_ready.kv_cache_device(), "GPU");
     assert!(legacy_ready.supported_tasks.is_empty());

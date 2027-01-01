@@ -728,10 +728,15 @@ async fn wait_for_input_registrations(
             );
         }
 
-        let ready_response: EngineCoreReadyResponse = decode_msgpack(&frames[1])?;
+        // READY can contain sensitive metadata. Never dump its payload on error.
+        let ready_response: EngineCoreReadyResponse =
+            rmp_serde::from_slice(&frames[1]).map_err(|error| Error::Decode {
+                target_type: std::any::type_name::<EngineCoreReadyResponse>(),
+                message: error.to_string(),
+            })?;
         debug!(
             ?actual_id,
-            ?ready_response,
+            data_parallel_rank = ready_response.data_parallel_rank,
             "received input registration from engine"
         );
         ready_responses.insert(actual_id, ready_response);

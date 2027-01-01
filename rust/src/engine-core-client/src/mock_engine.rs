@@ -90,6 +90,7 @@ pub fn default_ready_response() -> EngineCoreReadyResponse {
         max_mm_embeds_per_request: None,
         device_type: None,
         kv_connectors: Vec::new(),
+        kv_connector_layout: None,
         kv_cache_metrics: false,
         supported_tasks: vec![GenerationTask::Generate.into()],
         pooling_task: None,

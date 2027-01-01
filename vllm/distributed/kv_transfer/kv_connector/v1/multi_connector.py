@@ -1064,6 +1064,15 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 self._sub_connector_handshake_metadata(metadata, i)
             )
 
+    @property
+    def kv_connector_layout(self) -> dict[str, Any] | None:
+        layouts = [
+            layout
+            for child in self._connectors
+            if (layout := child.kv_connector_layout) is not None
+        ]
+        return layouts[0] if len(layouts) == 1 else None
+
     def _aggregate_request_finished(
         self,
         request: "Request",

@@ -334,11 +334,24 @@ impl pb::control_server::Control for ControlServiceImpl {
 
     async fn get_kv_event_sources(
         &self,
-        _request: Request<pb::GetKvEventSourcesRequest>,
+        request: Request<pb::GetKvEventSourcesRequest>,
     ) -> Result<Response<pb::GetKvEventSourcesResponse>, Status> {
-        let client = self.state.engine_core_client();
-        let sources = client.ready_responses().into_iter().flat_map(kv_event_sources).collect();
-        Ok(Response::new(pb::GetKvEventSourcesResponse { sources }))
+        use prost::Message as _;
+
+        let engines = self.client().ready_responses();
+        let mut response = pb::GetKvEventSourcesResponse {
+            sources: engines.iter().flat_map(|engine| kv_event_sources(engine)).collect(),
+            ..Default::default()
+        };
+        if request.into_inner().include_mooncake_store_layouts {
+            response.mooncake_store_layouts =
+                engines.into_iter().filter_map(mooncake_store_layout).collect();
+            // Keep event discovery usable within tonic's default receive limit.
+            if response.encoded_len() > 4 * 1024 * 1024 {
+                response.mooncake_store_layouts.clear();
+            }
+        }
+        Ok(Response::new(response))
     }
 
     async fn pause_generation(
@@ -616,6 +629,24 @@ pub(super) fn kv_event_sources(response: &EngineCoreReadyResponse) -> Vec<pb::Kv
         });
     }
     sources
+}
+
+fn mooncake_store_layout(engine: &EngineCoreReadyResponse) -> Option<pb::MooncakeStoreLayout> {
+    let store = engine.kv_connector_layout.as_ref()?.mooncake_store.as_ref()?;
+    Some(pb::MooncakeStoreLayout {
+        data_parallel_rank: engine.data_parallel_rank,
+        data_master: store.data_master.clone(),
+        tenant_id: store.tenant_id.clone(),
+        groups: store
+            .groups
+            .iter()
+            .map(|group| pb::MooncakeStoreGroup {
+                group_idx: group.group_idx,
+                chunk_tokens: group.chunk_tokens,
+                object_prefixes: group.object_prefixes.clone(),
+            })
+            .collect(),
+    })
 }
 
 #[cfg(test)]

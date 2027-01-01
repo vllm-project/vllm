@@ -603,6 +603,7 @@ class EngineCoreReadyResponse:
     max_mm_embeds_per_request: int | None = None
     device_type: str | None = None
     kv_connectors: list[str] = field(default_factory=list)
+    kv_connector_layout: dict | None = None
     kv_cache_metrics: bool = False
     supported_tasks: tuple[str, ...] = ()
     pooling_task: str | None = None

@@ -183,6 +183,8 @@ pub struct EngineCoreReadyResponse {
     /// `MultiConnector`'s children in its place.
     #[serde(default)]
     pub kv_connectors: Vec<String>,
+    #[serde(default)]
+    pub kv_connector_layout: Option<KvConnectorLayout>,
     /// Whether `--kv-cache-metrics` enables the sampled KV-cache residency
     /// metrics.
     #[serde(default)]
@@ -208,6 +210,25 @@ impl EngineCoreReadyResponse {
             Some(device_type) => device_type.to_uppercase(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KvConnectorLayout {
+    pub mooncake_store: Option<MooncakeStoreLayout>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MooncakeStoreLayout {
+    pub data_master: String,
+    pub tenant_id: String,
+    pub groups: Vec<MooncakeStoreGroup>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MooncakeStoreGroup {
+    pub group_idx: u32,
+    pub chunk_tokens: u32,
+    pub object_prefixes: Vec<String>,
 }
 
 fn supports_prompt_logprobs_default() -> bool {

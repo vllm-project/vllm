@@ -2250,6 +2250,7 @@ class EngineCoreProc(EngineCore):
         scheduler_config = self.vllm_config.scheduler_config
         mm_config = self.vllm_config.model_config.multimodal_config
         supported_tasks = self.get_supported_tasks()
+        connector = self.scheduler.get_kv_connector()
         return EngineCoreReadyResponse(
             max_model_len=self.vllm_config.model_config.max_model_len,
             num_gpu_blocks=self.vllm_config.cache_config.num_gpu_blocks or 0,
@@ -2330,6 +2331,7 @@ class EngineCoreProc(EngineCore):
                 self.scheduler, "max_mm_embeds_per_request", None
             ),
             device_type=self.vllm_config.device_config.device_type,
+            kv_connector_layout=connector.kv_connector_layout if connector else None,
             kv_connectors=(
                 self.vllm_config.kv_transfer_config.connector_names()
                 if self.vllm_config.kv_transfer_config is not None

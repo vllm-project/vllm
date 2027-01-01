@@ -3943,6 +3943,16 @@ async fn control_aggregates_multi_engine_capacity() {
         ready_1.pipeline_parallel_size = 3;
         ready_1.world_size = 12;
         ready_1.data_parallel_rank = start_rank + 1;
+        ready_1.kv_connector_layout = Some(
+            serde_json::from_value(serde_json::json!({
+                "mooncake_store": {
+                    "data_master": "master:50051",
+                    "tenant_id": "tenant",
+                    "groups": [{"group_idx": 2, "chunk_tokens": 64, "object_prefixes": ["a@", "b@"]}]
+                }
+            }))
+            .unwrap(),
+        );
         // Both engines hash blocks, but with different lookaheads.
         ready_1.prefix_hash_config = Some(PrefixHashConfig {
             num_lookahead_tokens: 2,
@@ -4017,6 +4027,31 @@ async fn control_aggregates_multi_engine_capacity() {
         assert_eq!(parallelism.data_parallel_rank, start_rank);
         assert_eq!(parallelism.data_parallel_size_local, 2);
         assert_eq!(parallelism.world_size, 12);
+
+        for include_mooncake_store_layouts in [false, true] {
+            let request = pb::GetKvEventSourcesRequest {
+                include_mooncake_store_layouts,
+            };
+            let response =
+                pb::control_server::Control::get_kv_event_sources(&service, Request::new(request))
+                    .await
+                    .unwrap()
+                    .into_inner();
+            assert!(response.sources.is_empty());
+            if !include_mooncake_store_layouts {
+                assert!(response.mooncake_store_layouts.is_empty());
+                continue;
+            }
+            let [layout] = response.mooncake_store_layouts.as_slice() else {
+                panic!("only the second engine has a Store layout");
+            };
+            assert_eq!(layout.data_parallel_rank, start_rank + 1);
+            assert_eq!(layout.data_master, "master:50051");
+            assert_eq!(layout.tenant_id, "tenant");
+            assert_eq!(layout.groups[0].group_idx, 2);
+            assert_eq!(layout.groups[0].chunk_tokens, 64);
+            assert_eq!(layout.groups[0].object_prefixes, ["a@", "b@"]);
+        }
 
         drop(engine_sockets);
     }

@@ -202,6 +202,7 @@ class EngineCoreReadyResponse:
     # `--kv-cache-metrics`, which decide the metric series a frontend without
     # a VllmConfig (the Rust frontend) creates at startup, as Python does.
     kv_connectors: list[str] = field(default_factory=list)
+    kv_connector_layout: dict[str, Any] | None = field(default=None, repr=False)
     kv_cache_metrics: bool = False
     # Empty for models without a KV cache.
     kv_cache_groups: list[KVCacheGroupMetadata] = field(default_factory=list)
