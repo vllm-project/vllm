@@ -1023,6 +1023,50 @@ def test_capture_gets_the_memory_warmup_committed(vmm, vllm_runner, monkeypatch)
     assert outputs[True] == outputs[False]
 
 
+def _rewarm_and_get_committed_blocks(worker):
+    worker.model_runner.release_graphs()
+    worker.rewarm_model()
+    return worker.model_runner.extensible_kv_cache.num_committed_blocks
+
+
+@requires_vmm_device
+def test_rewarm_preserves_cached_prefix(vmm, vllm_runner, enable_pickle):
+    """Rewarming must keep both the scheduler's blocks and their cached KV."""
+    from vllm import SamplingParams
+    from vllm.config import CompilationMode
+
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        max_model_len=512,
+        max_num_seqs=4,
+        enable_prefix_caching=True,
+        enable_extensible_kv_cache=True,
+        compilation_config={
+            "mode": CompilationMode.NONE,
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "cudagraph_capture_sizes": [1],
+        },
+    ) as runner:
+        llm = runner.llm
+        blocks = llm.llm_engine.vllm_config.cache_config.num_gpu_blocks
+        prompt = (
+            "The archive number is 31415926. " * 4
+            + "This document is stored in the town library. " * 12
+            + "The archive number is"
+        )
+        sampling = SamplingParams(temperature=0, max_tokens=8)
+        # Compare two cache hits with the same prefill shape.
+        llm.generate([prompt], sampling)
+        (before,) = llm.generate([prompt], sampling)
+        assert before.num_cached_tokens > 0
+
+        (committed,) = llm.collective_rpc(_rewarm_and_get_committed_blocks)
+        assert committed == blocks
+        (after,) = llm.generate([prompt], sampling)
+        assert after.num_cached_tokens == before.num_cached_tokens
+        assert after.outputs[0].token_ids == before.outputs[0].token_ids
+
+
 @requires_vmm_device
 def test_sizing_warmup_gets_the_memory_kernel_warmup_committed(
     vmm, vllm_runner, monkeypatch

@@ -740,6 +740,9 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
     attention-bearing dummy forward before `enable_gpu_sync_check()`, so state
     built on the first forward is not built in a checked step. Only the last
     rank warms up the sampler."""
+    from tests.config_utils import create_test_vllm_config
+    from vllm.v1.worker.gpu.eplb_utils import EPLBController
+
     log: list[str] = []
     monkeypatch.setattr(
         gpu_worker, "get_pp_group", lambda: SimpleNamespace(is_last_rank=is_last_rank)
@@ -755,39 +758,71 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
         log.append("forward")
         return (None, torch.zeros(num_tokens)) if is_last_rank else (None, None)
 
-    compilation_config = SimpleNamespace(
-        mode=gpu_worker.CompilationMode.NONE,
-        compilation_time=0.0,
-        encoder_compilation_time=0.0,
+    config = create_test_vllm_config(model_config_kwargs={"enforce_eager": True})
+    config.cache_config.enable_extensible_kv_cache = False
+    config.kernel_config.enable_jit_warmup = False
+    worker = gpu_worker.Worker(
+        config, local_rank=0, rank=0, distributed_init_method="env://"
     )
-    worker = SimpleNamespace(
-        vllm_config=SimpleNamespace(
-            compilation_config=compilation_config,
-            kernel_config=SimpleNamespace(enable_jit_warmup=False),
-        ),
-        cache_config=SimpleNamespace(
-            enable_extensible_kv_cache=False, kv_cache_memory_bytes=None
-        ),
-        model_config=SimpleNamespace(enforce_eager=True, seed=0),
-        parallel_config=SimpleNamespace(data_parallel_index=0),
-        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=64),
-        compilation_config=compilation_config,
-        model_runner=SimpleNamespace(
-            model=None,
-            is_pooling_model=False,
-            maybe_remove_all_loras=lambda lora_config: None,
-            lora_config=None,
-            _dummy_run=dummy_run,
-            _dummy_sampler_run=lambda hidden_states: log.append("sampler"),
-        ),
-        model_share_engine=None,
-        _maybe_activate_jit_monitor=lambda: None,
+    worker.model_runner = SimpleNamespace(
+        model=None,
+        is_pooling_model=False,
+        eplb=EPLBController(config.parallel_config, torch.device("cpu")),
+        maybe_remove_all_loras=lambda lora_config: None,
+        lora_config=None,
+        _dummy_run=dummy_run,
+        _dummy_sampler_run=lambda hidden_states: log.append("sampler"),
     )
 
-    gpu_worker.Worker._compile_or_warm_up_model(worker)
+    worker.compile_or_warm_up_model()
 
     sampler = ["sampler"] if is_last_rank else []
     assert log == ["forward", *sampler, "sync_check"]
+
+
+def _count_warmup_forwards(worker, is_existing_worker):
+    count = 0
+
+    def count_forward(module, args):
+        nonlocal count
+        count += 1
+
+    with worker.get_model().register_forward_pre_hook(count_forward):
+        worker.elastic_ep_execute(
+            "warm_and_capture", is_existing_worker=is_existing_worker
+        )
+    return count
+
+
+def test_elastic_ep_warmup_across_ranks(vllm_runner, monkeypatch):
+    """Both roles must run the same collective forwards. Only a joining
+    rank should start its request seed stream from the configured seed."""
+    import numpy as np
+
+    from vllm.config import CompilationMode
+
+    # Observe the worker's RNG in this process.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        max_model_len=16,
+        max_num_seqs=4,
+        max_num_batched_tokens=16,
+        # Only one request fits if warmup uses real KV blocks.
+        block_size=16,
+        num_gpu_blocks_override=2,
+        enable_extensible_kv_cache=False,
+        kernel_config={"enable_jit_warmup": True},
+        compilation_config={"mode": CompilationMode.NONE, "cudagraph_mode": "NONE"},
+    ) as runner:
+        runner.generate_greedy(["Hello"], max_tokens=2)
+        reference = np.random.RandomState(0)
+        reference.set_state(np.random.get_state())
+        (existing,) = runner.collective_rpc(_count_warmup_forwards, args=(True,))
+        assert np.random.bytes(16) == reference.bytes(16)
+        (joining,) = runner.collective_rpc(_count_warmup_forwards, args=(False,))
+        assert joining == existing > 0
+        assert np.random.bytes(16) == np.random.RandomState(0).bytes(16)
 
 
 def test_jit_monitor_activation_follows_enable_jit_warmup(

@@ -4,6 +4,7 @@ import atexit
 import contextlib
 import logging
 import tempfile
+from collections.abc import Generator
 from typing import Any
 
 import torch
@@ -63,6 +64,17 @@ def is_symmetric_memory_tensor(tensor: torch.Tensor):
 def set_graph_pool_id(graph_pool_id: Any) -> None:
     global _graph_pool_id
     _graph_pool_id = graph_pool_id
+
+
+@contextlib.contextmanager
+def use_graph_pool(graph_pool_id: Any) -> Generator[None]:
+    """Restore the previous pool when the capture ends."""
+    previous = _graph_pool_id
+    set_graph_pool_id(graph_pool_id)
+    try:
+        yield
+    finally:
+        set_graph_pool_id(previous)
 
 
 def compile_nccl_allocator():

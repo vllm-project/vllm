@@ -12,8 +12,6 @@ import torch
 import torch.nn as nn
 from torch.distributed import P2POp
 
-from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
-from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.compilation.wrapper import reset_compile_wrapper
 from vllm.config import ParallelConfig, set_current_vllm_config
 from vllm.config.utils import hash_config_cached
@@ -56,7 +54,6 @@ from vllm.platforms import current_platform
 from vllm.utils import is_moe_layer
 from vllm.v1.engine import ReconfigureDistributedRequest, ReconfigureRankType
 from vllm.v1.worker.dp_utils import skip_dp_coordination
-from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 from vllm.v1.worker.workspace import lock_workspace, unlock_workspace
 
 logger = init_logger(__name__)
@@ -466,53 +463,16 @@ class ElasticEPScalingExecutor:
 
     def _release_cuda_graphs(self) -> None:
         runner = self.worker.model_runner
-        if runner.cudagraph_manager is not None:
-            runner.cudagraph_manager.release_graphs()
-        speculator = runner.speculator
-        for attr in vars(speculator).values() if speculator else ():
-            if isinstance(attr, CudaGraphManager):
-                attr.release_graphs()
+        runner.release_graphs()
 
         torch.compiler.reset()
         with set_current_vllm_config(self.worker.vllm_config):
             reset_compile_wrapper(self.worker.model_runner.get_model())
-            if draft_model := getattr(speculator, "model", None):
+            if draft_model := getattr(runner.speculator, "model", None):
                 reset_compile_wrapper(draft_model)
 
         gc.collect()
-        torch.accelerator.synchronize()
         torch.accelerator.empty_cache()
-        self._switch_to_fresh_graph_pool()
-
-    def _switch_to_fresh_graph_pool(self) -> None:
-        # Libraries may keep capture-time tensors alive after their graphs are
-        # released (e.g. FlyDSL retains the last launch's DLPack arguments), so
-        # the old pool cannot be erased. Re-capturing into that pool trips the
-        # allocator's "use_count > 0" assert; capture into a fresh one instead.
-        platform_cls = type(current_platform)
-        if platform_cls._global_graph_pool is None:
-            return
-        new_pool = current_platform.graph_pool_handle()
-        platform_cls._global_graph_pool = new_pool
-
-        model_runner = self.worker.model_runner
-        manager = model_runner.cudagraph_manager
-        speculator = model_runner.speculator
-        managers = [manager] + [
-            attr
-            for attr in (vars(speculator).values() if speculator else ())
-            if isinstance(attr, CudaGraphManager)
-        ]
-        for m in managers:
-            if m is not None and m.pool is not None:
-                m.pool = new_pool
-
-        wrappers: list[CUDAGraphWrapper | BreakableCUDAGraphWrapper] = [
-            *CUDAGraphWrapper._all_instances,
-            *BreakableCUDAGraphWrapper._all_instances,
-        ]
-        for wrapper in wrappers:
-            wrapper.graph_pool = new_pool
 
     def switch_and_remove(self) -> None:
         # Removing ranks skipped preparation, so wait for prior cleanup here.
@@ -655,7 +615,7 @@ class ElasticEPScalingExecutor:
             self.worker.model_runner.setup_eplb_from_mapping(mapping)
         if not self._can_reuse_fused_moe_kernel():
             # warm_and_capture's dummy run warms the deferred dp/ep groups.
-            self.warm_and_capture()
+            self.warm_and_capture(is_existing_worker=is_existing_worker)
         elif current_platform.is_rocm():
             # Reuse path skips warm_and_capture; warm the deferred groups here.
             self._warm_target_groups(get_dp_group(), get_ep_group())
@@ -670,7 +630,7 @@ class ElasticEPScalingExecutor:
         else:
             retired_groups = self.switch_and_prepare()
             if not self._can_reuse_fused_moe_kernel():
-                self.warm_and_capture()
+                self.warm_and_capture(is_existing_worker=True)
             elif current_platform.is_rocm():
                 # Reuse path skips warm_and_capture; warm the deferred groups here.
                 self._warm_target_groups(get_dp_group(), get_ep_group())
@@ -749,12 +709,9 @@ class ElasticEPScalingExecutor:
         with set_current_vllm_config(self.worker.vllm_config):
             kernel_warmup(self.worker, process_local_only=True)
         if self._can_reuse_fused_moe_kernel():
-            self.warm_and_capture()
+            self.warm_and_capture(is_existing_worker=False)
 
-    def warm_and_capture(self) -> None:
-        # Not at module level: the frontend imports this module too.
-        from vllm.v1.worker.gpu.warmup import preserve_serving_state
-
+    def warm_and_capture(self, *, is_existing_worker: bool) -> None:
         # _ensure_workspace_size allocates a fresh tensor on grow, leaving
         # any captured CUDA graph with a stale data pointer; drop graphs
         # before re-warm so captures realign with the resized buffer.
@@ -762,21 +719,25 @@ class ElasticEPScalingExecutor:
         unlock_workspace()
 
         runner = self.worker.model_runner
-        all2all_manager = get_ep_all2all_manager()
         reuse_kernel = self._can_reuse_fused_moe_kernel()
         with (
             skip_dp_coordination() if reuse_kernel else nullcontext(),
-            all2all_manager.mask_remote_ranks() if reuse_kernel else nullcontext(),
+            get_ep_all2all_manager().mask_remote_ranks()
+            if reuse_kernel
+            else nullcontext(),
             self._disable_flashinfer_autotune() if reuse_kernel else nullcontext(),
             self._suppress_eplb(),
-            preserve_serving_state(runner),
         ):
+            # This forward uses dummy block tables and doesn't add requests.
             runner._dummy_run(
                 runner.max_num_tokens,
                 is_profile=True,
                 skip_eplb=True,
                 randomize_inputs=self.worker.randomize_dummy_inputs,
             )
-            self.worker.compile_or_warm_up_model()
+            # Both ranks must use the null block. Otherwise the KV budget
+            # can shorten kernel warmup on ranks joining the collectives.
+            # Joining workers skipped startup warmup in EngineCore.
+            self.worker.rewarm_model(finish_startup=not is_existing_worker)
 
         lock_workspace()
