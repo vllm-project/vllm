@@ -243,7 +243,7 @@ class BatchResponseData(OpenAIBaseModel):
     request_id: str
 
     # The body of the response.
-    body: AllResponse | None = None
+    body: AllResponse | ErrorResponse | None = None
 
 
 class BatchRequestOutput(OpenAIBaseModel):
@@ -619,19 +619,33 @@ async def download_bytes_from_url(
         )
 
 
-def make_error_request_output(
-    request: BatchRequestInput, error_msg: str
+def make_error_response_output(
+    request: BatchRequestInput, error: ErrorResponse
 ) -> BatchRequestOutput:
-    batch_output = BatchRequestOutput(
+    # Like the OpenAI Batch API, an HTTP error is the response body.
+    return BatchRequestOutput(
         id=f"vllm-{random_uuid()}",
         custom_id=request.custom_id,
         response=BatchResponseData(
-            status_code=HTTPStatus.BAD_REQUEST,
+            status_code=error.error.code,
             request_id=f"vllm-batch-{random_uuid()}",
+            body=error,
         ),
-        error=error_msg,
+        error=None,
     )
-    return batch_output
+
+
+def make_error_request_output(
+    request: BatchRequestInput, error_msg: str
+) -> BatchRequestOutput:
+    error = ErrorResponse(
+        error=ErrorInfo(
+            message=error_msg,
+            type="BadRequestError",
+            code=HTTPStatus.BAD_REQUEST.value,
+        )
+    )
+    return make_error_response_output(request, error)
 
 
 async def make_async_error_request_output(
@@ -655,15 +669,7 @@ async def run_request(
         )
 
     if isinstance(response, ErrorResponse):
-        return BatchRequestOutput(
-            id=f"vllm-{random_uuid()}",
-            custom_id=request.custom_id,
-            response=BatchResponseData(
-                status_code=response.error.code,
-                request_id=f"vllm-batch-{random_uuid()}",
-            ),
-            error=response,
-        )
+        return make_error_response_output(request, response)
 
     if isinstance(response, AllResponse):
         return BatchRequestOutput(
@@ -1054,7 +1060,8 @@ async def dispatch_batch(
                 return
             # A dead engine answers every request with an error; keep a prefix.
             if (
-                response.error is not None
+                response.response is not None
+                and isinstance(response.response.body, ErrorResponse)
                 and engine_client is not None
                 and engine_client.errored
             ):
