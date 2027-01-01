@@ -10,7 +10,7 @@ services such tiers between steps and the exclusion that makes it safe.
 
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import nullcontext
 from typing import ClassVar
 from unittest.mock import MagicMock
@@ -35,6 +35,7 @@ from vllm.v1.kv_offload.tiering.base import (
     ParentManager,
     SecondaryTierManager,
     SecondaryTierRequestContext,
+    TieringOffloadingMetrics,
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.manager import (
@@ -73,8 +74,12 @@ class _FakeTier(SecondaryTierManager):
         self.shutdown_saw_live_thread: bool | None = None
         self.on_serve = None
 
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
-        return LookupResult.MISS
+    def lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+    ) -> Sequence[LookupResult]:
+        return [LookupResult.MISS] * len(keys)
 
     def submit_store(self, job_metadata: TransferJob) -> None:
         pass
@@ -318,7 +323,7 @@ class _LookingUpTier(_FakeTier):
     def _look_up(self, parent: ParentManager) -> None:
         self.in_serve = True
         try:
-            parent.lookup(OffloadKey(b"\x01" * 8), ReqContext(req_id="peer"))
+            parent.lookup([OffloadKey(b"\x01" * 8)], ReqContext(req_id="peer"))[0]
         finally:
             self.in_serve = False
 
@@ -366,7 +371,7 @@ def test_parent_lookup_while_serving_keeps_the_round_contained(manager_lock):
             assert quiet.polls == 0, "quiet tier was polled off-thread"
 
             # The next step's first lookup still does its poll.
-            manager.lookup(OffloadKey(b"\x02" * 8), _CTX)
+            manager.lookup([OffloadKey(b"\x02" * 8)], _CTX)[0]
             assert quiet.polls == 1
     finally:
         manager.shutdown()
@@ -377,8 +382,12 @@ class _HitTier(_FakeTier):
 
     tolerates_off_thread_polling: ClassVar[bool] = False
 
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
-        return LookupResult.HIT
+    def lookup(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+    ) -> Sequence[LookupResult]:
+        return [LookupResult.HIT] * len(keys)
 
 
 class _PromotingTier(_FakeTier):
@@ -400,7 +409,7 @@ class _PromotingTier(_FakeTier):
         key = OffloadKey(b"\x07" * 8)
         ctx = ReqContext(req_id="peer")
         parent.on_new_request(ctx)
-        assert parent.lookup(key, ctx) is LookupResult.HIT_PENDING
+        assert parent.lookup([key], ctx)[0] is LookupResult.HIT_PENDING
         # Discovery never promotes; the claim queues the promotion.
         claim = parent.claim_hits([key], ctx)
         assert claim.pending_keys == [key]
@@ -556,6 +565,92 @@ def test_shutdown_tears_down_under_the_lock_when_the_thread_is_stuck(
     assert tier.shutdown_saw_live_thread is not None
     assert manager.lock.acquire(timeout=0.5), "lock leaked by shutdown"
     manager.lock.release()
+
+
+class _PollAcquireLock:
+    """Lock wrapper that gates the tier-poll thread once before acquire()."""
+
+    def __init__(self, *, armed: bool = True) -> None:
+        self._lock = threading.Lock()
+        self.armed = threading.Event()
+        self.entered = threading.Event()
+        self.allow = threading.Event()
+        if armed:
+            self.armed.set()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if (
+            threading.current_thread().name == "vllm_offload_tier_poll"
+            and self.armed.is_set()
+            and not self.entered.is_set()
+        ):
+            self.entered.set()
+            self.allow.wait(timeout=5.0)
+        if timeout < 0:
+            return self._lock.acquire(blocking)
+        return self._lock.acquire(blocking, timeout)
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __enter__(self) -> bool:
+        return self._lock.acquire()
+
+    def __exit__(self, *args) -> None:
+        self._lock.release()
+
+
+def test_shutdown_timeout_stops_resumed_poll_thread_before_polling_tiers(monkeypatch):
+    """A poll thread stalled before acquire() must not poll closed tiers."""
+    lock = _PollAcquireLock()
+    monkeypatch.setattr(tiering_manager, "_TIER_POLL_JOIN_TIMEOUT_S", 0.05)
+    manager, tier = _make_manager(lock)
+    poll_thread = manager._tier_poll_thread
+    assert poll_thread is not None
+    try:
+        assert lock.entered.wait(timeout=5.0)
+        manager.shutdown()
+        assert tier.shutdown_saw_live_thread is True
+        polls_at_shutdown, serves_at_shutdown = tier.polls, tier.serves
+    finally:
+        lock.allow.set()
+
+    poll_thread.join(timeout=5.0)
+    assert not poll_thread.is_alive()
+    assert (tier.polls, tier.serves) == (polls_at_shutdown, serves_at_shutdown)
+    assert manager.lock.acquire(timeout=0.5), "lock leaked by exited poll thread"
+    manager.lock.release()
+    manager.shutdown()
+
+
+def test_shutdown_while_poll_thread_waits_for_lock_skips_extra_round():
+    """A poll thread blocked in acquire() when stop is set skips poll_tiers()."""
+    lock = _PollAcquireLock(armed=False)
+    manager, tier = _make_manager(lock)
+    assert tier.served.wait(_SETTLE_S)
+    shutdown_done = threading.Event()
+
+    def run_shutdown() -> None:
+        manager.shutdown()
+        shutdown_done.set()
+
+    shutdown_thread = threading.Thread(target=run_shutdown, daemon=True)
+    try:
+        lock.armed.set()
+        assert lock.entered.wait(timeout=5.0)
+        shutdown_thread.start()
+        deadline = time.monotonic() + 5.0
+        while not manager._tier_poll_stop.is_set() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert manager._tier_poll_stop.is_set()
+        polls_before, serves_before = tier.polls, tier.serves
+    finally:
+        lock.allow.set()
+
+    shutdown_thread.join(timeout=5.0)
+    assert shutdown_done.is_set()
+    assert tier.shutdown_saw_live_thread is False
+    assert (tier.polls, tier.serves) == (polls_before, serves_before)
 
 
 def test_shutdown_raises_when_the_caller_holds_the_lock(manager_and_tier, monkeypatch):
@@ -859,7 +954,7 @@ def test_commit_hits_pins_readable_keys():
         write = manager.primary_tier.prepare_write([key], {}, ctx)
         assert write is not None
         manager.primary_tier.complete_write(write.keys_to_store, {}, ctx, True)
-        assert manager.primary_tier.lookup(key, ctx) is LookupResult.HIT
+        assert manager.primary_tier.lookup([key], ctx)[0] is LookupResult.HIT
 
         committed = manager.commit_hits([key], [16], ctx)
         assert committed == CommittedHits({key: CacheHitSource.HOST}, readable=True)
@@ -922,6 +1017,43 @@ def test_failed_submit_after_materialize_releases_primary_write():
         assert primary.get_num_available_chunks() == 8
         assert primary._num_write_pending_chunks == 0
         assert manager._metrics._tier_states[0].primary_write_chunk_count == 0
+    finally:
+        manager.shutdown()
+
+
+class _FailingSubmitWithoutSpaceTier(_FakeTier):
+    def submit_load(self, job_metadata) -> None:
+        assert not job_metadata.materialize()
+        raise RuntimeError("submit failed without space")
+
+
+@pytest.mark.parametrize(
+    "tier_cls,num_keys,reason",
+    [
+        (_FailingSubmitTier, 1, "transfer_error"),
+        (_MaterializingFailingSubmitTier, 1, "transfer_error"),
+        # More chunks than the primary tier has: counts only as no_space.
+        (_FailingSubmitWithoutSpaceTier, 9, "no_space"),
+    ],
+)
+def test_failed_submit_counts_its_request(tier_cls, num_keys, reason):
+    """No tier reports a promotion whose submit raised, so the manager counts it."""
+    manager, _ = _make_manager(
+        threading.Lock(), tier_cls=tier_cls, tier_poll_interval_s=0
+    )
+    try:
+        ctx = ReqContext(req_id="req-1")
+        manager.on_new_request(ctx)
+        for idx in range(num_keys):
+            manager._queue_promotion(0, OffloadKey(b"k%d" % idx), 16, ctx)
+
+        with pytest.raises(RuntimeError):
+            manager._flush_pending_promotions()
+
+        stats = manager._metrics.take_stats()
+        assert stats is not None
+        counted = stats.data["data"][TieringOffloadingMetrics.PROMOTION_FAILED_REQUESTS]
+        assert counted == {(reason,): 1}
     finally:
         manager.shutdown()
 

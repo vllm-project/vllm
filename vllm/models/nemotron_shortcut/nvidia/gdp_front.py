@@ -148,6 +148,10 @@ if HAS_TRITON:
         w3 = gl.expand_dims(gl.load(wp + 3), 0)
         return w0, w1, w2, w3
 
+    @gluon.jit
+    def _add_chunks(x, y):
+        return x + y
+
     # Slicing off speculative rows changes gate and metadata alignment.
     # Preserve the alignment hints for the wide convolution and state loads.
     @gluon.jit(
@@ -207,6 +211,7 @@ if HAS_TRITON:
         ASYNC_COPY: gl.constexpr,
         PDL: gl.constexpr,
         ROWMAP: gl.constexpr,
+        MAX_SEQS: gl.constexpr,
     ):
         if PDL:
             _gdc()
@@ -215,7 +220,8 @@ if HAS_TRITON:
         if cid == 0:
             # gates of rows [pid * BT, pid * BT + BT) of the flat token range
             if GATES:
-                for gs in gl.static_range(BT // GS):
+                # Keep one copy of the libdevice-heavy gate code.
+                for gs in range(BT // GS):
                     _front_gates(
                         a_ptr,
                         s_a,
@@ -237,20 +243,17 @@ if HAS_TRITON:
                         ROWMAP,
                     )
         else:
-            # (sequence, chunk) of this program: scan of query_start_loc
-            zero = pid * 0
-            seq = zero - 1
-            chunk = zero
-            base = zero
-            lo = gl.load(qsl_ptr)
-            for s in range(nseq):
-                hi = gl.load(qsl_ptr + s + 1)
-                n = (hi - lo + (BT - 1)) // BT
-                hit = (pid >= base) & (pid < base + n)
-                seq = gl.where(hit, s, seq)
-                chunk = gl.where(hit, pid - base, chunk)
-                base = base + n
-                lo = hi
+            # A warp scans two sequences per lane. Empty intervals never match.
+            layout: gl.constexpr = gl.BlockedLayout([2], [32], [gl.num_warps()], [0])
+            rows = gl.arange(0, MAX_SEQS, layout=layout)
+            lo = gl.load(qsl_ptr + rows, mask=rows < nseq, other=0)
+            hi = gl.load(qsl_ptr + rows + 1, mask=rows < nseq, other=0)
+            counts = gl.cdiv(hi - lo, BT)
+            end = gl.associative_scan(counts, 0, _add_chunks)
+            start = end - counts
+            hit = (start <= pid) & (pid < end)
+            seq = gl.sum(gl.where(hit, rows + 1, 0), 0) - 1
+            chunk = pid - gl.sum(gl.where(hit, start, 0), 0)
             if seq >= 0:
                 coord = gl.load(cidx_ptr + seq * s_cidx).to(gl.int64)
                 if coord != NULL_ID:
@@ -447,14 +450,14 @@ if HAS_TRITON:
 def layouts(warps: int, bt: int):
     """(L, LH, LG, SUB): L = split-norm's row layout (8 bf16 per thread, 16 lanes
     along the 128-wide row, warps along the rows); LH the [4, 128] halo tile; LG
-    the gates tile; SUB rows per compute step (one row per thread)."""
+    the gates tile; SUB rows per compute step (two rows per thread)."""
     L = gl.BlockedLayout([1, 8], [2, 16], [warps, 1], [1, 0])
     if warps == 4:
         LH = gl.BlockedLayout([1, 4], [1, 32], [4, 1], [1, 0])
     else:
         LH = gl.BlockedLayout([1, 2], [1, 32], [4, 2], [1, 0])
     LG = gl.BlockedLayout([1, 4], [1, 32], [warps, 1], [1, 0])
-    return L, LH, LG, 2 * warps
+    return L, LH, LG, 4 * warps
 
 
 # ---------------------------------------------------------------------------
@@ -487,7 +490,8 @@ def _tiles(nums8: torch.Tensor, bt: int) -> int:
 @functools.cache
 def config():
     """Tile geometry, layouts and main tile load policy."""
-    return BT, WARPS, *layouts(WARPS, BT), current_platform.is_device_capability(100)
+    use_async_copy = current_platform.get_device_capability() in ((10, 0), (10, 3))
+    return BT, WARPS, *layouts(WARPS, BT), use_async_copy
 
 
 def front(
@@ -645,6 +649,7 @@ def front(
             ASYNC_COPY=use_async_copy and s_x % 16 == 0,
             PDL=pdl,
             ROWMAP=phase_rows is not None,
+            MAX_SEQS=MAX_SEQS,
             num_warps=warps,
             enable_fp_fusion=True,
             enable_reflect_ftz=False,

@@ -990,14 +990,17 @@ class OpenAIServingChat(GenerateBaseServing):
                 logprobs = None
 
             if parser is not None:
-                reasoning, content, tool_calls = parser.parse(
+                reasoning, content, tool_calls = await asyncio.to_thread(
+                    parser.parse,
                     output.text,
                     request,
                     enable_auto_tools=self.online_renderer.enable_auto_tools,
                     model_output_token_ids=token_ids,
                 )
                 suppress_metadata = not request.include_reasoning and parser is not None
-                total_reasoning_tokens += parser.count_reasoning_tokens(token_ids)
+                total_reasoning_tokens += await asyncio.to_thread(
+                    parser.count_reasoning_tokens, token_ids
+                )
                 if suppress_metadata:
                     logprobs = None
             else:

@@ -81,6 +81,19 @@ Caveats to keep in mind when interpreting them:
 
 --8<-- "gen:metrics-simple-kv-offload"
 
+## Offloading Connector Metrics
+
+The `OffloadingConnector` metrics (`vllm:kv_offload_*`) are described in the KV
+offloading guide:
+
+- [transfers and lookups](../features/kv_offloading_usage.md#transfer-and-lookup-metrics)
+- [CPU tier occupancy](../features/kv_offloading_usage.md#cpu-cache-occupancy-metrics)
+- [CPU chunk evictions](../features/kv_offloading_usage.md#cpu-chunk-eviction-metrics)
+- [KV hint actions](../features/kv_offloading_usage.md#kv-hint-action-metrics) and [keys](../features/kv_offloading_usage.md#kv-hint-key-metrics)
+- [tiering](../features/kv_offloading_usage.md#tiering-metrics)
+- [readiness](../features/kv_offloading_usage.md#readiness-metrics)
+- [configuration](../features/kv_offloading_usage.md#info-metric-labels)
+
 ## Model Flops Utilization (MFU) Performance Metrics
 
 These metrics are available via `--enable-mfu-metrics`:
@@ -141,3 +154,7 @@ Currently deprecated:
   deprecated in v0.36.0. For the mean blocking lookup time per key, divide
   `vllm:kv_offload_tiering_lookup_sync_time_seconds` by
   `vllm:kv_offload_tiering_lookup_keys_queried`, both labeled by tier.
+- `vllm:kv_offload_tiering_promotion_allocation_failures` (tiered KV offloading),
+  deprecated in v0.37.0. It misses the promotions that are refused before they
+  start. `vllm:kv_offload_tiering_promotion_failed_requests` with `reason="no_space"`
+  counts each request without space once.

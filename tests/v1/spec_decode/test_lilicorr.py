@@ -14,6 +14,7 @@ from vllm.config import (
     CompilationMode,
     DeviceConfig,
     LoadConfig,
+    ParallelConfig,
     VllmConfig,
     set_current_vllm_config,
 )
@@ -765,7 +766,9 @@ def owned_head_model(monkeypatch):
             dflash_config={},
         )
         vllm_config = SimpleNamespace(
+            parallel_config=ParallelConfig(),
             speculative_config=SimpleNamespace(
+                draft_tensor_parallel_size=None,
                 draft_model_config=SimpleNamespace(
                     hf_config=config, dtype=torch.float32
                 ),

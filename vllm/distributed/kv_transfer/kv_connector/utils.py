@@ -35,6 +35,8 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_checksum.checksum import KVChecksumRecord
     from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBase
     from vllm.sampling_params import SamplingParams
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.request import Request
     from vllm.v1.worker.worker_base import WorkerBase
 
@@ -158,6 +160,18 @@ def get_mrope_position_limit(
     )
 
 
+def reject_mixed_dcp_sizes(vllm_config: VllmConfig) -> None:
+    """Check for connectors that apply one DCP size to every KV cache."""
+    parallel_config = vllm_config.parallel_config
+    group_sizes = parallel_config.decode_context_parallel_group_sizes.values()
+    if {*group_sizes} - {parallel_config.decode_context_parallel_size}:
+        assert vllm_config.kv_transfer_config is not None
+        raise ValueError(
+            f"{vllm_config.kv_transfer_config.kv_connector} does not support "
+            "different DCP sizes per parallelism group."
+        )
+
+
 def get_max_offload_tokens(kv_transfer_params: dict[str, Any] | None) -> int | None:
     """Parse the request's offload cap, preserving zero and rejecting booleans."""
     raw = kv_transfer_params.get("max_offload_tokens") if kv_transfer_params else None
@@ -168,6 +182,86 @@ def get_max_offload_tokens(kv_transfer_params: dict[str, Any] | None) -> int | N
             "max_offload_tokens must be a non-negative int, got %r; ignoring", raw
         )
     return None
+
+
+def get_prefill_backoff(
+    kv_cache_config: KVCacheConfig, num_reprefillable_tokens: int
+) -> int:
+    """Minimum number of prompt tokens the prefiller must leave for the decoder."""
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        ChunkedLocalAttentionManager,
+        SlidingWindowManager,
+    )
+
+    # Processing the last token on P can overwrite the Mamba state or drop
+    # the oldest block in the window that D needs to recompute that token.
+    needs_last_token = kv_cache_config.has_mamba_layers or any(
+        issubclass(g.manager_cls, (SlidingWindowManager, ChunkedLocalAttentionManager))
+        for g in kv_cache_config.kv_cache_groups
+    )
+    # MTP can require a longer suffix to rebuild unverified draft KV.
+    return max(int(needs_last_token), num_reprefillable_tokens)
+
+
+def _align_to_mm_item(request: "Request", stop: int) -> int:
+    """Keep a multimodal placeholder whole so the model can parse it."""
+    for feature in reversed(request.mm_features):
+        pos = feature.mm_position
+        if pos.offset < stop < pos.offset + pos.length:
+            stop = pos.offset
+    return stop
+
+
+def get_prefill_stop(
+    request: "Request",
+    backoff: int,
+    get_checkpoint: Callable[[int], int] | None,
+) -> int:
+    """Return the prefix length P offers and D can load. Zero skips transfer."""
+    limit = request.num_prompt_tokens - backoff
+    if request.skip_reading_external_kv or limit <= 0:
+        return 0
+
+    # On D, remote_num_tokens is where P stopped this turn.
+    # On P, it describes the previous turn's KV and does not set this limit.
+    params = request.kv_transfer_params or {}
+    remote = (
+        params.get("remote_num_tokens") if params.get("do_remote_prefill") else None
+    )
+    if remote is not None:
+        if remote > limit or _align_to_mm_item(request, remote) != remote:
+            logger.warning_once(
+                "Cannot resume at the prefiller's stop (%d tokens). "
+                "Recomputing locally.",
+                remote,
+            )
+            return 0
+        return remote
+
+    # Match a local prefill of the full prompt. The manager already accounts
+    # for hash lookahead when choosing the checkpoint.
+    checkpoint = (
+        get_checkpoint(request.num_prompt_tokens) if get_checkpoint is not None else 0
+    )
+    # Skip the optional checkpoint if it would split a multimodal item.
+    if checkpoint > 0 and _align_to_mm_item(request, checkpoint) == checkpoint:
+        return checkpoint
+    return _align_to_mm_item(request, limit)
+
+
+def truncate_prompt_for_prefill(
+    request: "Request", stop: int, hash_block_size: int | None, hash_lookahead: int
+) -> None:
+    """Shorten P's prompt once, before its local cache lookup."""
+    params = request.kv_transfer_params
+    assert params is not None
+    if params.get("_p_side_truncated") or not 0 < stop < request.num_prompt_tokens:
+        return
+
+    assert hash_block_size is not None
+    request.truncate_prompt(stop, hash_block_size, hash_lookahead)
+    request.max_tokens = 1
+    params["_p_side_truncated"] = True
 
 
 def clip_ssm_state_blocks(blocks: list[int], num_spec_blocks: int) -> list[int]:
@@ -942,11 +1036,7 @@ class TransferTopology:
 
     @property
     def dcp_rank(self) -> int:
-        """This rank's DCP coverage rank.
-
-        with `dcp_size in (1, tp_size)` enforced at the connector boundary, a
-        rank's DCP identity is always exactly `tp_rank % dcp_size`.
-        """
+        """This rank's DCP rank: DCP groups are contiguous TP ranks."""
         return self.tp_rank % self.dcp_size
 
     # ============================================================
@@ -996,11 +1086,6 @@ class TransferTopology:
     ) -> bool:
         # MLA is always replicated as the hidden dim can't be split.
         return self.is_mla or self.is_kv_replicated(remote_engine_id, remote_pp_rank)
-
-    @property
-    def local_replicates_kv_cache(self) -> bool:
-        """Whether the local engine's KV cache is replicated."""
-        return self.is_mla or self.tp_size > self.total_num_kv_heads
 
     def handshake_target_ranks(
         self, remote_tp_size: int, remote_dcp_size: int = 1
@@ -1146,3 +1231,77 @@ class CircuitBreaker:
     def record_success(self) -> None:
         self._failures = 0
         self._open_until = 0.0
+
+
+class ForwardAnchoredSends:
+    """Producer sends armed on a request's last prefill step, gated on a
+    forward-completion CUDA event and reported once `request_finished()`
+    commits or cancels."""
+
+    def __init__(self, kv_cache_config: KVCacheConfig, enabled: bool):
+        self.enabled = (
+            enabled
+            and getattr(kv_cache_config, "hisparse_host_num_blocks", None) is None
+        )
+        self._pending: dict[str, Request] = {}
+        self._armed: set[str] = set()
+
+    def can_preempt(self, request_id: str) -> bool:
+        return request_id not in self._armed
+
+    def track(self, request: "Request") -> None:
+        if self.enabled and request.max_tokens == 1 and not request.resumable:
+            self._pending[request.request_id] = request
+
+    def arm(
+        self,
+        scheduler_output: "SchedulerOutput",
+        kv_cache_manager: "KVCacheManager | None",
+    ) -> list[tuple["Request", tuple[list[int], ...]]]:
+        """Return tracked requests finishing prefill this step with prompt blocks."""
+        if not self._pending:
+            return []
+        block_state = getattr(scheduler_output, "kv_connector_block_state", None)
+        if scheduler_output.has_sync_kv_loads or (
+            block_state is not None and block_state.has_inflight_sync_kv_loads
+        ):
+            self._pending.clear()
+            return []
+        assert kv_cache_manager is not None
+        checksum_reqs = (
+            scheduler_output.kv_checksum_scheduled.reqs_to_send
+            if scheduler_output.kv_checksum_scheduled is not None
+            else None
+        )
+        armed: list[tuple[Request, tuple[list[int], ...]]] = []
+        for req_id, req in list(self._pending.items()):
+            num_tokens = scheduler_output.num_scheduled_tokens.get(req_id)
+            if (
+                num_tokens is None
+                or req.num_computed_tokens + num_tokens < req.num_prompt_tokens
+            ):
+                continue
+            del self._pending[req_id]
+            if checksum_reqs is not None and req_id in checksum_reqs:
+                continue
+            prompt_blocks = kv_cache_manager.get_block_ids_for_computed_tokens(
+                req_id, req.num_prompt_tokens
+            )
+            # Keep block positions aligned with the consumer.
+            skipped = kv_cache_manager.get_num_skipped_blocks(req.num_prompt_tokens)
+            for blocks, count in zip(prompt_blocks, skipped, strict=True):
+                if count:
+                    count = min(count, len(blocks))
+                    blocks[:count] = [0] * count
+            if not any(prompt_blocks):
+                continue
+            self._armed.add(req_id)
+            armed.append((req, prompt_blocks))
+        return armed
+
+    def finish(self, request: "Request") -> bool:
+        """Stop tracking `request`; return whether its send was armed."""
+        self._pending.pop(request.request_id, None)
+        was_armed = request.request_id in self._armed
+        self._armed.discard(request.request_id)
+        return was_armed

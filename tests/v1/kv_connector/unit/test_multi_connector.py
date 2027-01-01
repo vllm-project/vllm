@@ -3,6 +3,7 @@
 import filecmp
 import shutil
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -11,17 +12,21 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from tests.v1.kv_connector.umbp_test_utils import _hybrid_kv_cache_config
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from tests.v1.kv_connector.unit.utils import (
+    as_single_stage,
     create_model_runner_output,
     create_request,
     create_scheduler,
     create_vllm_config,
+    kv_cache_views,
+    make_kv_cache_config,
     maybe_update_block_size,
     set_mtp_config,
 )
-from vllm import LLM, SamplingParams
-from vllm.config import KVTransferConfig
+from vllm import LLM, SamplingParams, TokensPrompt
+from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -50,15 +55,37 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlKVConnectorStats,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    OffloadingConnectorMetadata,
+    OffloadingWorkerMetadata,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+    OffloadingConnector,
+)
+from vllm.distributed.kv_transfer.kv_transfer_state import get_kv_transfer_group
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    ChunkedLocalAttentionManager,
+    MambaManager,
+    RSWAManager,
+    SlidingWindowManager,
+)
 from vllm.v1.engine.core_client import InprocClient
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec
+from vllm.v1.kv_offload.base import (
+    GPULoadStoreSpec,
+    ReqContext,
+    StoreTrigger,
+    make_offload_key,
+)
+from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, KVConnectorWorkerMetadata
 from vllm.v1.request import RequestStatus
+from vllm.v1.worker.gpu import kv_connector as gpu_kv_connector
 
 MODEL_NAME = "meta-llama/Llama-3.2-1B-Instruct"
 
@@ -290,6 +317,14 @@ def mc() -> MultiConnector:
     return mc
 
 
+def test_preemption_requires_all_connectors(mc: MultiConnector):
+    first, second = cast(list[MagicMock], mc._connectors)
+    first.can_preempt.return_value = True
+    second.can_preempt.side_effect = lambda rid: rid != "busy"
+    assert not mc.can_preempt("busy")
+    assert mc.can_preempt("idle")
+
+
 @pytest.mark.parametrize("chosen", [0, 1])
 def test_loaded_groups_follow_the_connector_serving_the_request(mc, chosen):
     request = MagicMock(request_id="request")
@@ -355,6 +390,7 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
         super().__init__(config, role, kv_cache_config)
         self.options = config.kv_transfer_config.kv_connector_extra_config
         self.loads = []
+        self.last_blocks: KVCacheBlocks | None = None
         self.lookups = []
         self.completions = KVConnectorTransferResults()
 
@@ -391,12 +427,15 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
         return ()
 
     def get_external_cache_hit_sources(self, request, num_external_tokens):
-        return {CacheHitSource.DISK: num_external_tokens} if num_external_tokens else {}
+        source = self.options.get("source", CacheHitSource.DISK)
+        return {source: num_external_tokens} if num_external_tokens else {}
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
+        self.last_blocks = blocks
         self.loads.append(num_external_tokens)
 
     def update_state_after_alloc_for_range(self, request, blocks, load_range):
+        self.last_blocks = blocks
         self.loads.append(load_range)
 
     def get_transfer_results(self, finished_req_ids):
@@ -525,17 +564,25 @@ def _range_config(options, policy="range_aware"):
     )
 
 
-def _range_cache(kind="full"):
+def _range_cache(kind="full", *, num_blocks=1000, sliding_window=32):
     full = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
     )
     groups = [make_kv_cache_group(["full"], full)]
-    if kind != "full":
+    if kind == "mamba":
+        layer = MambaManager.layer_config(
+            MambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.float32,)),
+            enable_prefix_caching=True,
+        )
+        groups.append(make_kv_cache_group(["mamba"], layer))
+    elif kind != "full":
         layer = SlidingWindowManager.layer_config(
-            full, sliding_window=32, bounded_replay=kind == "bounded"
+            full, sliding_window=sliding_window, bounded_replay=kind == "bounded"
         )
         groups.append(make_kv_cache_group(["swa"], layer))
-    return KVCacheConfig(num_blocks=1000, kv_cache_tensors=[], kv_cache_groups=groups)
+    return KVCacheConfig(
+        num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=groups
+    )
 
 
 def _range_loads(connector: MultiConnector):
@@ -671,6 +718,665 @@ def test_range_assignments(options, local, adopted, expected):
         assert connector.get_external_cache_hit_sources(request, adopted) == {
             CacheHitSource.DISK: adopted
         }
+
+
+def _cpu_range_config(peer, cpu_index=0, **cpu_options):
+    config = _range_config([peer])
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.kv_connector_extra_config["connectors"].insert(
+        cpu_index,
+        {
+            "kv_connector": "OffloadingConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {"cpu_bytes_to_use": 1 << 22, **cpu_options},
+        },
+    )
+    return config
+
+
+def _seed_offload_keys(
+    manager: CPUOffloadingManager, keys: list[bytes], positions: list[int]
+) -> None:
+    writer = ReqContext("writer")
+    manager.on_new_request(writer)
+    assert manager.prepare_store(
+        keys, positions, writer, trigger=StoreTrigger.ON_COMPUTE
+    )
+    manager.complete_store(keys, positions, writer, trigger=StoreTrigger.ON_COMPUTE)
+    manager.on_request_finished(writer)
+
+
+@contextmanager
+def _open_cpu_range(config, cache, cpu_index=0):
+    multi = MultiConnector(config, KVConnectorRole.SCHEDULER, as_single_stage(cache))
+    try:
+        cpu = multi.sub_connectors[cpu_index]
+        assert isinstance(cpu, OffloadingConnector)
+        manager = cpu.scheduler.manager
+        assert isinstance(manager, CPUOffloadingManager)
+        yield multi, cpu, manager
+    finally:
+        multi.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "cpu_index,local,peer_end,adopted,cpu_range,peer_load",
+    [
+        (0, 0, 128, 128, (0, 96), KVLoadRange(96, 128)),
+        (0, 16, 128, 112, (16, 96), KVLoadRange(96, 128)),
+        (0, 0, 128, 48, (0, 48), 0),
+        (0, 0, 128, 0, None, 0),
+        (1, 0, 128, 128, None, 128),
+        (1, 0, 32, 32, None, KVLoadRange(0, 32)),
+        (1, 0, 32, 96, (32, 96), KVLoadRange(0, 32)),
+        (1, 0, 16, 79, (16, 79), KVLoadRange(0, 16)),
+    ],
+)
+def test_cpu_offload_loads_only_assigned_blocks(
+    cpu_index, local, peer_end, adopted, cpu_range, peer_load
+):
+    """A CPU hit can be shortened or share the GPU table with another source."""
+    config = _cpu_range_config({"endpoint": peer_end}, cpu_index, blocks_per_chunk=2)
+    multi = MultiConnector(
+        config, KVConnectorRole.SCHEDULER, as_single_stage(_range_cache())
+    )
+    try:
+        cpu = multi.sub_connectors[cpu_index]
+        peer = multi.sub_connectors[1 - cpu_index]
+        assert isinstance(cpu, OffloadingConnector)
+        assert isinstance(peer, RangeTransport)
+        manager = cpu.scheduler.manager
+        assert isinstance(manager, CPUOffloadingManager)
+        request = create_request(num_tokens=160)
+        keys = [make_offload_key(h, 0) for h in request.block_hashes[1:6:2]]
+        positions = [32, 64, 96]
+        _seed_offload_keys(manager, keys, positions)
+
+        multi.on_new_request(request)
+        assert multi.get_num_new_matched_tokens(request, local) == (
+            max(peer_end, 96) - local,
+            True,
+        )
+        ids = [8, 2, 5, 1, 7, 4, 3, 6]
+        blocks = KVCacheBlocks(([KVCacheBlock(i) for i in ids],))
+        multi.update_state_after_alloc(request, blocks, adopted)
+        assert peer.loads == [peer_load]
+        if cpu_range is not None:
+            start, end = cpu_range
+            sources = {CacheHitSource.HOST: end - start}
+            if peer_load:
+                sources[CacheHitSource.DISK] = peer_load.num_tokens
+            assert multi.get_external_cache_hit_sources(request, adopted) == sources
+        if adopted:
+            # A subsequent no-load update must preserve the original transfer.
+            multi.update_state_after_alloc(request, blocks, 0)
+        if cpu_range is None:
+            # A declined plan must release its pins even before step cleanup.
+            assert all(manager.is_evictable(key) for key in keys)
+        meta = multi.build_connector_meta(SchedulerOutput.make_empty())
+        cpu_meta = meta.metadata[cpu_index]
+        assert isinstance(cpu_meta, OffloadingConnectorMetadata)
+        if cpu_range is None:
+            assert not cpu_meta.load_jobs
+            return
+
+        start, end = cpu_range
+        ((job_id, job),) = cpu_meta.load_jobs.items()
+        assert isinstance(job.dst_spec, GPULoadStoreSpec)
+        assert job.dst_spec.block_indices == [start // 16]
+        assert job.dst_spec.block_ids.tolist() == ids[start // 16 : (end + 15) // 16]
+        for key, pos in zip(keys, positions):
+            assert manager.is_evictable(key) == (pos <= start or pos - 32 >= end)
+        report = OffloadingWorkerMetadata()
+        report.mark_completed(job_id)
+        cpu.update_connector_output(KVConnectorOutput(kv_connector_worker_meta=report))
+        assert all(manager.is_evictable(key) for key in keys)
+    finally:
+        multi.shutdown()
+
+
+@pytest.mark.cpu_test
+def test_cpu_offload_tiering_supports_range_loads():
+    config = _cpu_range_config(
+        {"endpoint": 32},
+        spec_name="TieringOffloadingSpec",
+        # No secondary tiers so the scheduler can run without a worker mmap.
+        secondary_tiers=[],
+    )
+    multi = MultiConnector(
+        config, KVConnectorRole.SCHEDULER, as_single_stage(_range_cache())
+    )
+    try:
+        assert multi.sub_connectors[0].supports_load_range
+    finally:
+        multi.shutdown()
+
+
+def _prefill_cpu_store(
+    scheduler: Scheduler, length: int, prefix: int, *, cpu_index=0, complete_store: bool
+):
+    seed = create_request(num_tokens=length, common_prefix_len=prefix, max_tokens=1)
+    scheduler.add_request(seed)
+    output = scheduler.schedule()
+    meta = output.kv_connector_metadata
+    assert isinstance(meta, MultiKVConnectorMetadata)
+    cpu = meta.metadata[cpu_index]
+    assert isinstance(cpu, OffloadingConnectorMetadata)
+    done = (
+        OffloadingWorkerMetadata(completed_jobs=dict.fromkeys(cpu.store_jobs, 1))
+        if complete_store
+        else None
+    )
+    worker_meta = (
+        MultiKVConnectorWorkerMetadata((None, done) if cpu_index else (done, None))
+        if done
+        else None
+    )
+    scheduler.update_from_output(
+        output,
+        create_model_runner_output([seed], kv_connector_worker_meta=worker_meta),
+    )
+    return cpu.store_jobs
+
+
+@pytest.fixture
+def range_scheduler(request):
+    def prepare(*, cpu_index=0, sync_load_budget_bytes=0):
+        peer_first = cpu_index == 1
+        config = _cpu_range_config(
+            {
+                "lookup_responses": [0, 0, 32] if peer_first else [0, 0, 63],
+                "source": CacheHitSource.P2P,
+            },
+            cpu_index=cpu_index,
+            sync_load_budget_bytes=sync_load_budget_bytes,
+        )
+        scheduler = create_scheduler(config, num_blocks=5)
+        request.addfinalizer(scheduler.shutdown)
+
+        prefix = 64 if peer_first else 32
+        _prefill_cpu_store(
+            scheduler, prefix, prefix, cpu_index=cpu_index, complete_store=True
+        )
+        assert scheduler.reset_prefix_cache(reset_connector=False)
+        # Hold the CPU destinations so the peer gets the store's blocks first.
+        pool = scheduler.kv_cache_manager.block_pool
+        reserved = pool.get_new_blocks(2) if peer_first else []
+        ((store_id, store),) = _prefill_cpu_store(
+            scheduler, 32, 0, cpu_index=cpu_index, complete_store=False
+        ).items()
+        pool.free_blocks(reserved)
+
+        length = 64 if peer_first else 63
+        req = create_request(num_tokens=length, common_prefix_len=length)
+        scheduler.add_request(req)
+        output = scheduler.schedule()
+        assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        multi = scheduler.connector
+        assert isinstance(multi, MultiConnector)
+        peer = multi.sub_connectors[1 - cpu_index]
+        assert isinstance(peer, RangeTransport)
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, MultiKVConnectorMetadata)
+        cpu = meta.metadata[cpu_index]
+        assert isinstance(cpu, OffloadingConnectorMetadata)
+        (blocks,) = scheduler.kv_cache_manager.get_block_ids(req.request_id)
+        assert peer.last_blocks is not None
+        assert peer.last_blocks.get_block_ids() == (blocks,)
+        return scheduler, req, output, peer, cpu, blocks, store_id, store
+
+    return prepare
+
+
+def _finish_range_load(scheduler, req, output, report, *, failed=False):
+    scheduler.update_from_output(
+        output,
+        create_model_runner_output(
+            [],
+            finished_recving={req.request_id},
+            failed_recving={req.request_id} if failed else None,
+            kv_connector_worker_meta=MultiKVConnectorWorkerMetadata((report, None)),
+        ),
+    )
+
+
+@pytest.mark.cpu_test
+def test_cpu_offload_split_load_flushes_peer_suffix_and_resumes(range_scheduler):
+    scheduler, req, output, peer, cpu, blocks, store_id, store = range_scheduler()
+    assert isinstance(store.src_spec, GPULoadStoreSpec)
+    assert set(store.src_spec.block_ids.tolist()) == set(blocks[2:])
+    assert cpu.jobs_to_flush == {store_id}
+    assert cpu.jobs_to_wait == {store_id}
+    ((load_id, load),) = cpu.load_jobs.items()
+    assert isinstance(load.dst_spec, GPULoadStoreSpec)
+    assert load.dst_spec.block_ids.tolist() == blocks[:2]
+    assert peer.loads[-1] == KVLoadRange(32, 63)
+    assert output.kv_connector_metadata.pending_async_loads == {req.request_id: (0, 1)}
+    assert scheduler.connector.get_external_cache_hit_sources(req, 63) == {
+        CacheHitSource.HOST: 32,
+        CacheHitSource.P2P: 31,
+    }
+    report = OffloadingWorkerMetadata(completed_jobs={store_id: 1})
+    report.mark_completed(load_id)
+    _finish_range_load(scheduler, req, output, report)
+    assert scheduler.schedule().num_scheduled_tokens == {req.request_id: 1}
+
+
+@pytest.mark.cpu_test
+def test_cpu_offload_split_load_flushes_store_reused_only_by_peer_prefix(
+    range_scheduler,
+):
+    _, _, _, peer, cpu, blocks, store_id, store = range_scheduler(cpu_index=1)
+    assert peer.loads[-1] == KVLoadRange(0, 32)
+    ((_, load),) = cpu.load_jobs.items()
+    assert isinstance(load.dst_spec, GPULoadStoreSpec)
+    assert load.dst_spec.block_ids.tolist() == blocks[2:]
+    assert isinstance(store.src_spec, GPULoadStoreSpec)
+    assert set(store.src_spec.block_ids.tolist()) == set(blocks[:2])
+    assert cpu.jobs_to_flush == {store_id}
+    assert cpu.jobs_to_wait == {store_id}
+
+
+def _offload_metadata(output: SchedulerOutput) -> OffloadingConnectorMetadata:
+    meta = output.kv_connector_metadata
+    assert isinstance(meta, MultiKVConnectorMetadata)
+    cpu = meta.metadata[0]
+    assert isinstance(cpu, OffloadingConnectorMetadata)
+    return cpu
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("load", ["async", "sync", "miss"])
+@pytest.mark.parametrize("reset", [False, True])
+def test_peer_load_waits_only_for_overlapping_stores(request, load, reset):
+    """A sync peer can write the tail block even when we recompute its token."""
+    config = _cpu_range_config(
+        {
+            "lookup_responses": [0, 0, 0, 0 if load == "miss" else 16],
+            "async": load == "async",
+        }
+    )
+    config.scheduler_config.async_scheduling = False
+    scheduler = create_scheduler(config, num_blocks=4)
+    request.addfinalizer(scheduler.shutdown)
+    stores = {}
+    for _ in range(3):
+        ((job_id, job),) = _prefill_cpu_store(
+            scheduler, 16, 0, complete_store=False
+        ).items()
+        assert isinstance(job.src_spec, GPULoadStoreSpec)
+        (source,) = job.src_spec.block_ids.tolist()
+        stores[source] = job_id
+    assert len(stores) == 3
+
+    if reset:
+        assert scheduler.reset_connector_cache()
+    reader = create_request(num_tokens=17)
+    scheduler.add_request(reader)
+    output = scheduler.schedule()
+    cpu = _offload_metadata(output)
+    (targets,) = scheduler.kv_cache_manager.get_block_ids(reader.request_id)
+    assert len(targets) == (1 if load == "async" else 2)
+    overlaps = {stores[block] for block in targets}
+    assert cpu.jobs_to_flush == (set(stores.values()) if reset else overlaps)
+    assert cpu.jobs_to_wait == (set() if load == "miss" else overlaps)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("resume", ["streaming", "async_load"])
+def test_peer_load_ignores_resumed_requests(request, resume):
+    """Only the sync peer needs a host wait. The resumed request just computes."""
+    config = _cpu_range_config({"lookup_responses": [0, 0, 0, 0, 16], "async": False})
+    config.scheduler_config.async_scheduling = False
+    scheduler = create_scheduler(config, num_blocks=5)
+    request.addfinalizer(scheduler.shutdown)
+    _prefill_cpu_store(scheduler, 16, 16, complete_store=True)
+    assert scheduler.reset_prefix_cache(reset_connector=False)
+    # Leave one block without a pending store for the session. Its continuation
+    # reuses the first store's block and the sync peer reuses the other two.
+    (compute_store,) = _prefill_cpu_store(scheduler, 16, 0, complete_store=False)
+    (peer_store,) = _prefill_cpu_store(scheduler, 32, 0, complete_store=False)
+    if resume == "streaming":
+        session = create_request(request_id=0, num_tokens=16, max_tokens=1)
+        session.resumable = True
+        scheduler.add_request(session)
+        output = scheduler.schedule()
+        assert _offload_metadata(output).store_jobs
+        scheduler.update_from_output(output, create_model_runner_output([session]))
+        assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+        continuation = create_request(request_id=0, num_tokens=1)
+        continuation.resumable = True
+        scheduler.add_request(continuation)
+    else:
+        session = create_request(num_tokens=17, common_prefix_len=16)
+        scheduler.add_request(session)
+        output = scheduler.schedule()
+        assert session.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        (load_id,) = _offload_metadata(output).load_jobs
+        report = OffloadingWorkerMetadata(completed_jobs={load_id: 1})
+        _finish_range_load(scheduler, session, output, report)
+
+    reader = create_request(num_tokens=17)
+    scheduler.add_request(reader)
+    output = scheduler.schedule()
+    assert output.has_sync_kv_loads
+    assert output.num_scheduled_tokens == {session.request_id: 1, reader.request_id: 1}
+    cpu = _offload_metadata(output)
+    assert cpu.jobs_to_wait == {peer_store}
+    assert cpu.jobs_to_flush == {compute_store, peer_store}
+
+
+@pytest.mark.cpu_test
+def test_peer_load_keeps_hybrid_eviction_order(request):
+    """An offload fence must preserve Core's cross-group tail-first order."""
+    config = _cpu_range_config({"lookup_responses": [0, 64], "groups": [0, 1]})
+    config.scheduler_config.async_scheduling = False
+    cache = make_kv_cache_config(16, swa_enabled=True, sw_size=32, num_blocks=17)
+    scheduler = create_scheduler(config, num_blocks=17, kv_cache_config=cache)
+    request.addfinalizer(scheduler.shutdown)
+    manager = scheduler.kv_cache_manager
+    writer = create_request(num_tokens=128, common_prefix_len=128, max_tokens=1)
+    scheduler.add_request(writer)
+    output = scheduler.schedule()
+    stores = _offload_metadata(output).store_jobs
+    scheduler.update_from_output(output, create_model_runner_output([writer]))
+    order = [block.block_id for block in manager.iter_free_block_hashes(16)]
+    reader = create_request(num_tokens=65)
+    scheduler.add_request(reader)
+    output = scheduler.schedule()
+    assert reader.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    targets = {
+        bid
+        for group in manager.get_block_ids(reader.request_id)
+        for bid in group
+        if bid
+    }
+    assert targets == set(order[: len(targets)])
+    waits = _offload_metadata(output).jobs_to_wait
+    assert waits and waits <= stores.keys()
+    replay = create_request(num_tokens=129, common_prefix_len=128)
+    assert manager.get_computed_blocks(replay)[1] >= 64
+
+
+@pytest.mark.cpu_test
+def test_cpu_offload_sync_load_falls_back_to_async_peer(range_scheduler):
+    scheduler, req, output, peer, cpu, _, store_id, _ = range_scheduler(
+        sync_load_budget_bytes=1 << 20
+    )
+    assert not cpu.load_jobs
+    assert peer.loads[-1] == 63
+    assert output.kv_connector_metadata.pending_async_loads == {req.request_id: (1,)}
+    assert scheduler.connector.get_external_cache_hit_sources(req, 63) == {
+        CacheHitSource.P2P: 63
+    }
+    report = OffloadingWorkerMetadata(completed_jobs={store_id: 1})
+    _finish_range_load(scheduler, req, output, report)
+    assert scheduler.schedule().num_scheduled_tokens == {req.request_id: 1}
+
+
+@pytest.mark.cpu_test
+def test_cpu_offload_abort_during_split_load_releases_blocks(range_scheduler):
+    scheduler, req, output, _, cpu, _, store_id, _ = range_scheduler()
+    (load_id,) = cpu.load_jobs
+    report = OffloadingWorkerMetadata(completed_jobs={store_id: 1})
+    report.mark_completed(load_id)
+    scheduler.finish_requests(req.request_id, RequestStatus.FINISHED_ABORTED)
+    _finish_range_load(scheduler, req, output, report)
+    assert req.status == RequestStatus.FINISHED_ABORTED
+    assert req.request_id not in scheduler.requests
+    assert scheduler.reset_prefix_cache(reset_connector=False)
+
+
+@pytest.mark.cpu_test
+def test_cpu_offload_failure_releases_split_load_blocks(range_scheduler):
+    scheduler, req, output, _, cpu, _, store_id, _ = range_scheduler()
+    (load_id,) = cpu.load_jobs
+    report = OffloadingWorkerMetadata(completed_jobs={store_id: 1})
+    report.mark_completed(load_id, success=False)
+    _finish_range_load(scheduler, req, output, report, failed=True)
+    assert req.status == RequestStatus.FINISHED_ERROR
+    assert req.request_id not in scheduler.requests
+    assert scheduler.reset_prefix_cache(reset_connector=False)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("layout", ["swa_only", "mamba_only", "chunked_local", "rswa"])
+def test_cpu_offload_hybrid_rejects_unsupported_range_layouts(layout):
+    cache = _range_cache("mamba" if "mamba" in layout else "swa", num_blocks=64)
+    full = cache.kv_cache_groups[0].kv_cache_specs["full"]
+    assert isinstance(full, AttentionSpec)
+    if layout.endswith("_only"):
+        cache.kv_cache_groups = cache.kv_cache_groups[1:]
+    elif layout == "chunked_local":
+        cfg = ChunkedLocalAttentionManager.layer_config(full, attention_chunk_size=32)
+        cache.kv_cache_groups[1] = make_kv_cache_group(["chunked"], cfg)
+    else:
+        cfg = RSWAManager.layer_config(full, rswa_window=32)
+        cache.kv_cache_groups[0] = make_kv_cache_group(["rswa"], cfg)
+    with _open_cpu_range(_cpu_range_config({"endpoint": 32}), cache) as (_, cpu, _):
+        assert not cpu.supports_load_range
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "kind,cpu_idx,cpu_end,peer_end,peer_groups,cpu_range,owns_win,swa_window",
+    [
+        ("swa", 0, 64, 96, [0, 1], (0, 64), False, 32),  # prefix-only on CPU
+        ("mamba", 0, 64, 96, [0, 1], (0, 64), False, 32),
+        ("swa", 1, 96, 80, [0], (80, 96), True, 32),  # peer-first; SWA starts before 80
+        ("mamba", 1, 96, 80, [0], (80, 96), True, 32),
+        ("swa", 1, 96, 96, [0], None, True, 32),  # window-only on CPU
+        ("mamba", 1, 96, 96, [0], None, True, 32),
+        ("swa", 1, 96, 96, [0], None, True, 1),  # window-only, zero retained blocks
+    ],
+)
+def test_cpu_offload_hybrid_range_loads(
+    kind, cpu_idx, cpu_end, peer_end, peer_groups, cpu_range, owns_win, swa_window
+):
+    cfg = _cpu_range_config({"endpoint": peer_end, "groups": peer_groups}, cpu_idx)
+    cache = _range_cache(kind, num_blocks=64, sliding_window=swa_window)
+    with _open_cpu_range(cfg, cache, cpu_idx) as (multi, _, manager):
+        request = create_request(num_tokens=160)
+        n = cpu_end // 16
+        full_keys = [make_offload_key(h, 0) for h in request.block_hashes[:n]]
+        win_keys = [make_offload_key(h, 1) for h in request.block_hashes[:n]]
+        _seed_offload_keys(
+            manager, full_keys + win_keys, [16 * (i + 1) for i in range(n)] * 2
+        )
+        multi.on_new_request(request)
+        assert multi.get_num_new_matched_tokens(request, 0) == (96, True)
+        w_start = 6 if swa_window == 1 else (4 if kind == "swa" else 5)
+        full_ids = list(range(10, 16))
+        win_ids = [20 + i if i >= w_start else 0 for i in range(6)]
+        blocks = KVCacheBlocks(
+            ([KVCacheBlock(i) for i in full_ids], [KVCacheBlock(i) for i in win_ids])
+        )
+        multi.update_state_after_alloc(request, blocks, 96)
+
+        cpu_meta = multi.build_connector_meta(SchedulerOutput.make_empty()).metadata[
+            cpu_idx
+        ]
+        assert isinstance(cpu_meta, OffloadingConnectorMetadata)
+        ((_, job),) = cpu_meta.load_jobs.items()
+        assert isinstance(job.dst_spec, GPULoadStoreSpec)
+        s_blk, e_blk = (
+            (0, 0) if cpu_range is None else (cpu_range[0] // 16, cpu_range[1] // 16)
+        )
+        exp_full = full_ids[s_blk:e_blk]
+        exp_win = win_ids[w_start:] if owns_win else []
+        assert job.dst_spec.group_sizes == [len(exp_full), len(exp_win)]
+        assert job.dst_spec.block_indices == [
+            s_blk if exp_full else 0,
+            w_start if owns_win else 0,
+        ]
+        assert job.dst_spec.block_ids.tolist() == exp_full + exp_win
+        pinned = set(full_keys[s_blk:e_blk]) | (
+            set(win_keys[w_start:]) if owns_win else set()
+        )
+        assert all(
+            manager.is_evictable(k) == (k not in pinned) for k in full_keys + win_keys
+        )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("commit_readable_hits", [True, False])
+@pytest.mark.parametrize(
+    "kind,swa_window,bpc,hit_end,query_end,expected",
+    [
+        ("swa", 32, 1, 96, 80, ()),
+        ("swa", 64, 1, 48, 32, (1,)),
+        ("swa", 32, 4, 128, 96, ()),  # leading blocks in stored chunk may be null
+        ("mamba", 32, 1, 96, 64, ()),
+    ],
+)
+def test_cpu_offload_hybrid_window_ids_shortened_prefix(
+    commit_readable_hits, kind, swa_window, bpc, hit_end, query_end, expected
+):
+    cfg = _cpu_range_config({"endpoint": 128, "groups": [0, 1]}, blocks_per_chunk=bpc)
+    cache = _range_cache(kind, num_blocks=64, sliding_window=swa_window)
+    with _open_cpu_range(cfg, cache) as (_, cpu, manager):
+        request = create_request(num_tokens=160)
+        stride = 16 * bpc
+        n = hit_end // stride
+        keys = [
+            make_offload_key(request.block_hashes[(i + 1) * bpc - 1], g)
+            for g in (0, 1)
+            for i in range(n)
+        ]
+        _seed_offload_keys(manager, keys, [stride * (i + 1) for i in range(n)] * 2)
+        cpu.on_new_request(request)
+        if commit_readable_hits:
+            assert cpu.get_num_new_matched_tokens(request, 0) == (hit_end, True)
+        else:
+            assert cpu.scheduler.get_num_new_matched_tokens(
+                request, 0, commit_readable_hits=False
+            ) == (hit_end, True)
+        assert cpu.get_loadable_window_group_ids(request, query_end) == expected
+
+
+@pytest.mark.cpu_test
+def test_cpu_offload_hybrid_misaligned_mamba_not_advertised():
+    """A hit that SWA ends inside a Mamba chunk falls back to the previous state."""
+    cache = _range_cache("swa", num_blocks=64)
+    full = AttentionSpec(
+        block_size=32, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
+    )
+    mamba = MambaManager.layer_config(
+        MambaSpec(block_size=32, shapes=((4,),), dtypes=(torch.float32,)),
+        enable_prefix_caching=True,
+    )
+    cache.kv_cache_groups[0] = make_kv_cache_group(["full"], full)
+    cache.kv_cache_groups.append(make_kv_cache_group(["mamba"], mamba))
+    cfg = _cpu_range_config({"endpoint": 96, "groups": [0, 1, 2]})
+    cfg.cache_config.block_size = 32
+    cfg.cache_config.mamba_block_size = 32
+    with _open_cpu_range(cfg, cache) as (_, cpu, manager):
+        request = create_request(num_tokens=128)
+        keys = (
+            [make_offload_key(request.block_hashes[i], 0) for i in (1, 3, 5)]
+            + [make_offload_key(request.block_hashes[i], 1) for i in (2, 3, 4)]
+            + [make_offload_key(request.block_hashes[i], 2) for i in (3, 5)]
+        )
+        _seed_offload_keys(manager, keys, [32, 64, 96, 48, 64, 80, 64, 96])
+        cpu.on_new_request(request)
+        assert cpu.get_num_new_matched_tokens(request, 0) == (64, True)
+        assert cpu.get_loadable_window_group_ids(request, 64) == (1, 2)
+        assert 2 not in cpu.get_loadable_window_group_ids(request, 48)
+
+
+@pytest.mark.cpu_test
+def test_cpu_offload_hybrid_partial_tail_truncated_range():
+    """A Mamba partial-tail hit shortened to a block boundary loads complete chunks."""
+    cache = _range_cache("mamba", num_blocks=64)
+    full = AttentionSpec(
+        block_size=32, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
+    )
+    cache.kv_cache_groups[0] = make_kv_cache_group(["full"], full)
+    cache.cache_hit_alignment_tokens = 16
+    config = _cpu_range_config({"endpoint": 64, "groups": [0, 1]})
+    config.cache_config.block_size = 32
+    config.cache_config.mamba_block_size = 16
+    with _open_cpu_range(config, cache) as (multi, cpu, manager):
+        assert cpu.scheduler.config.supports_partial_tail
+        request = create_request(num_tokens=96)
+        keys = [
+            make_offload_key(request.block_hashes[i], g) for i in (1, 2) for g in (0, 1)
+        ]
+        _seed_offload_keys(manager, keys, [32, 32, 48, 48])
+        multi.on_new_request(request)
+        assert multi.get_num_new_matched_tokens(request, 0) == (64, True)
+        assert not manager.is_evictable(keys[2]) and not manager.is_evictable(keys[3])
+        blocks = KVCacheBlocks(
+            (
+                [KVCacheBlock(10), KVCacheBlock(11)],
+                [KVCacheBlock(i) for i in (0, 0, 0, 23)],
+            )
+        )
+        multi.update_state_after_alloc(request, blocks, 64)
+        cpu_meta = multi.build_connector_meta(SchedulerOutput.make_empty()).metadata[0]
+        assert isinstance(cpu_meta, OffloadingConnectorMetadata)
+        ((_, job),) = cpu_meta.load_jobs.items()
+        assert isinstance(job.dst_spec, GPULoadStoreSpec)
+        assert job.dst_spec.group_sizes == [1, 0]
+        assert job.dst_spec.block_ids.tolist() == [10]
+        assert not manager.is_evictable(keys[0])
+        assert manager.is_evictable(keys[2]) and manager.is_evictable(keys[3])
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("kind", ["swa", "mamba", "bounded"])
+def test_cpu_offload_hybrid_split_load_scheduler_and_fence(kind):
+    # Sized so only the skipped/unoffloaded window group reuses pending-store blocks.
+    num_blocks = 10 if kind == "swa" else 9
+    peer = {
+        "lookup_responses": [0, 0, 64],
+        "groups": [0, 1],
+        "windows": {"64": [1]},
+        "source": CacheHitSource.P2P,
+    }
+    scheduler = create_scheduler(
+        _cpu_range_config(peer),
+        num_blocks=num_blocks,
+        kv_cache_config=_range_cache(kind, num_blocks=num_blocks),
+    )
+    try:
+        _prefill_cpu_store(scheduler, 33, 33, complete_store=True)
+        assert scheduler.reset_prefix_cache(reset_connector=False)
+        pending = _prefill_cpu_store(scheduler, 49, 0, complete_store=False)
+        assert pending
+        pending_blocks = {
+            b
+            for job in pending.values()
+            if isinstance(job.src_spec, GPULoadStoreSpec)
+            for b in job.src_spec.block_ids.tolist()
+            if b != 0
+        }
+
+        req = create_request(num_tokens=65, common_prefix_len=65)
+        scheduler.add_request(req)
+        output = scheduler.schedule()
+        assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        full_blocks, win_blocks = scheduler.kv_cache_manager.get_block_ids(
+            req.request_id
+        )
+        assert set(full_blocks).isdisjoint(pending_blocks)
+        assert set(win_blocks) & pending_blocks
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, MultiKVConnectorMetadata)
+        cpu = meta.metadata[0]
+        assert isinstance(cpu, OffloadingConnectorMetadata)
+        assert cpu.jobs_to_flush and set(pending) & cpu.jobs_to_flush
+        assert cpu.jobs_to_wait == cpu.jobs_to_flush
+        ((load_id, load),) = cpu.load_jobs.items()
+        assert isinstance(load.dst_spec, GPULoadStoreSpec)
+        assert load.dst_spec.group_sizes == ([2] if kind == "bounded" else [2, 0])
+        report = OffloadingWorkerMetadata(completed_jobs=dict.fromkeys(pending, 1))
+        report.mark_completed(load_id)
+        _finish_range_load(scheduler, req, output, report)
+        assert scheduler.schedule().num_scheduled_tokens == {req.request_id: 1}
+    finally:
+        scheduler.shutdown()
 
 
 @pytest.mark.cpu_test
@@ -817,8 +1523,9 @@ def test_recurrent_load_uses_single_source(multi_layer, range_capable):
 
 
 @pytest.mark.cpu_test
-def test_range_hybrid_block_alignment():
-    cache = _range_cache("swa")
+@pytest.mark.parametrize("kind", ["swa", "mamba"])
+def test_range_hybrid_block_alignment(kind):
+    cache = _hybrid_kv_cache_config() if kind == "mamba" else _range_cache("swa")
     cache.kv_cache_groups[0] = make_kv_cache_group(
         ["full"],
         AttentionSpec(
@@ -1171,6 +1878,77 @@ def test_failed_load_with_persistent_hit_makes_progress(
     scheduler.add_request(next_request)
     scheduler.schedule()
     assert next_request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+
+@pytest.mark.timeout(180)
+def test_queued_store_survives_peer_admission_and_cancellation(
+    vllm_runner, monkeypatch
+):
+    """Admit Y immediately, then restore X from its queued CPU store."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    transfer = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "OffloadingConnector",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {"cpu_bytes_to_use": 64 << 20},
+                },
+                {
+                    "kv_connector": "RangeTransport",
+                    "kv_connector_module_path": __name__,
+                    "kv_role": "kv_consumer",
+                    "kv_connector_extra_config": {"lookup_responses": [0, 64, 0]},
+                },
+            ]
+        },
+    )
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        revision="c1899de289a04d12100db370d81485cdf75e47ca",
+        block_size=16,
+        max_model_len=80,
+        max_num_seqs=1,
+        num_gpu_blocks_override=6,
+        kv_cache_memory_bytes=128 << 20,
+        kv_transfer_config=transfer,
+        enable_prefix_caching=True,
+        async_scheduling=False,
+        enforce_eager=True,
+    ) as runner:
+        llm = runner.llm
+        engine = llm.llm_engine
+        client = engine.engine_core
+        assert isinstance(client, InprocClient)
+        scheduler = client.engine_core.scheduler
+        assert isinstance(scheduler, Scheduler)
+        params = SamplingParams(temperature=0, max_tokens=1)
+        x = TokensPrompt(prompt_token_ids=[3] * 65)
+        y = TokensPrompt(prompt_token_ids=[7] * 65)
+        (cold,) = llm.generate(x, params, use_tqdm=False)
+        reader = engine.add_request("reader", y, params)
+        engine.step()
+        assert scheduler.requests[reader].status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        (targets,) = scheduler.kv_cache_manager.get_block_ids(reader)
+        assert len(targets) == 4
+        engine.abort_request(["reader"])
+
+        # Cancellation retains a dispatched receive until its peer reports done.
+        group = get_kv_transfer_group()
+        assert isinstance(group, MultiConnector)
+        peer = group.sub_connectors[1]
+        assert isinstance(peer, RangeTransport)
+        peer.completions = KVConnectorTransferResults(finished_recving={reader})
+        engine.step()
+        peer.completions = KVConnectorTransferResults()
+        assert reader not in scheduler.requests
+        assert llm.reset_prefix_cache()
+        (restored,) = llm.generate(x, params, use_tqdm=False)
+        assert restored.num_cached_tokens == 64
+        assert restored.outputs[0].token_ids == cold.outputs[0].token_ids
 
 
 @pytest.mark.parametrize("load_policy", ["first_hit", "range_aware"])
@@ -2610,6 +3388,43 @@ def test_nixl_has_unordered_loads(multi, kv_role, bidirectional, expected):
     )
     assert scheduler.connector is not None
     assert scheduler.connector.has_unordered_loads is expected
+
+
+@pytest.mark.parametrize("parent_role", [None, "kv_producer"])
+def test_simple_cpu_loads_wait_for_inflight_steps(monkeypatch, parent_role):
+    """SimpleCPU loads CPU hits even as `kv_producer`, so with overlapping batches
+    a page must not be reused while an earlier step can still write it."""
+    # Async scheduling is off on CPU, so force overlapping batches.
+    monkeypatch.setattr(VllmConfig, "max_concurrent_batches", 2)
+    connector = "SimpleCPUOffloadConnector"
+    kv_role = "kv_producer"
+    extra_config: dict[str, Any] = {"num_cpu_blocks": 8}
+    if parent_role is not None:
+        child = {
+            "kv_connector": connector,
+            "kv_role": kv_role,
+            "kv_connector_extra_config": extra_config,
+        }
+        connector = "MultiConnector"
+        extra_config = {"connectors": [child]}
+    config = create_vllm_config(
+        kv_connector=connector,
+        kv_role=kv_role,
+        kv_connector_extra_config=extra_config,
+    )
+    scheduler = create_scheduler(config)
+    assert scheduler.defer_block_free
+    assert not scheduler.requires_kv_delivery
+
+    kv_cache_config = scheduler.kv_cache_config
+    worker = KVConnectorFactory.create_connector(
+        config, KVConnectorRole.WORKER, kv_cache_config
+    )
+    monkeypatch.setattr(gpu_kv_connector, "get_kv_transfer_group", lambda: worker)
+    active = gpu_kv_connector.ActiveKVConnector(
+        config, kv_cache_config, kv_cache_views(kv_cache_config, {}), MagicMock()
+    )
+    assert active.requires_step_completion
 
 
 @pytest.mark.skipif(

@@ -458,6 +458,33 @@ def _input_batch(
 
 
 @pytest.mark.parametrize(
+    "use_replayssm,use_recoverssm,prefix_caching,num_speculative_tokens,expected",
+    [
+        pytest.param(False, False, True, 0, False, id="prefix-caching"),
+        pytest.param(True, False, True, 0, True, id="replayssm-trackers"),
+        pytest.param(False, True, False, 0, True, id="recoverssm"),
+        pytest.param(False, False, True, 2, True, id="prefix-caching-spec"),
+        pytest.param(False, False, False, 2, False, id="spec-without-prefix-caching"),
+    ],
+)
+def test_postprocess_writes_kv(
+    use_replayssm, use_recoverssm, prefix_caching, num_speculative_tokens, expected
+):
+    config = create_vllm_config(max_num_seqs=4, max_num_batched_tokens=16)
+    config.cache_config.enable_prefix_caching = prefix_caching
+    config.cache_config.use_replayssm = use_replayssm
+    config.cache_config.use_kda_recoverssm = use_recoverssm
+    config.mamba_config.backend = MambaBackendEnum.FLASHINFER
+    if num_speculative_tokens:
+        config.speculative_config = SpeculativeConfig(
+            method="ngram", num_speculative_tokens=num_speculative_tokens
+        )
+    assert config.use_replayssm_trackers == use_replayssm
+    state = MambaHybridModelState(config, torch.nn.Module(), None, DEVICE)
+    assert state.postprocess_writes_kv == expected
+
+
+@pytest.mark.parametrize(
     "query_lens,seq_lens,prefilling,prompt_tail,for_capture,expected",
     [
         ([4, 8], [68, 72], [False, False], None, False, [False, True]),

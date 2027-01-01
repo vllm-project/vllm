@@ -1,0 +1,16 @@
+model_name: "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+accuracy_threshold: 0.97
+tolerance: 0.02
+min_acceptance_length: 2.4
+num_questions: 1319
+num_fewshot: 5
+max_tokens: 2048
+use_chat_completions: true
+server_args: >-
+  --tokenizer-mode mistral
+  --config-format mistral
+  --load-format mistral
+  --reasoning-parser mistral
+  --max-model-len 8192
+  --spec-method mtp
+  --spec-tokens 3

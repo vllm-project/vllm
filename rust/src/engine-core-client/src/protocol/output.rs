@@ -139,10 +139,9 @@ pub struct EngineCoreOutput {
     pub mm_cache_miss_hashes: Option<Vec<String>>,
     #[serde(default)]
     pub new_sampling_mask: Option<MaybeWireSamplingMask>,
-    /// Per-request speculative-decoding acceptance metrics, set on the final
-    /// output when `--per-request-spec-decode-metrics` is enabled.
+    /// Verification steps for this request since its previous output.
     #[serde(default)]
-    pub spec_decode_metrics: Option<Box<RequestSpecDecodeMetrics>>,
+    pub spec_decode_stats: Option<Box<SpecDecodeOutputStats>>,
     /// Log probabilities of `SamplingParams.prompt_logprob_token_ids`, set on
     /// the first output of a request that asked for them.
     #[serde(default)]
@@ -206,6 +205,22 @@ impl RequestError {
     }
 }
 
+/// One verification step, serialized in the engine's (drafted, accepted, verified) order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize_tuple, Deserialize_tuple)]
+pub struct SpecDecodeStep {
+    pub drafted: u64,
+    pub accepted: u32,
+    pub verified: u64,
+}
+
+/// Compact engine wire format for speculative decoding statistics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize_tuple, Deserialize_tuple)]
+pub struct SpecDecodeOutputStats {
+    pub num_spec_tokens: u32,
+    pub detailed: bool,
+    pub steps: Vec<SpecDecodeStep>,
+}
+
 /// Raw per-sequence speculative-decoding accumulator.
 ///
 /// Python models this as a plain `@dataclass`, so it is serialized by msgspec
@@ -249,7 +264,7 @@ impl EngineCoreOutput {
     /// `remaining_prefill_tokens` and no token, pooling output, or finish.
     ///
     /// The scheduler sends such an output for a prefill step that produces
-    /// nothing else; otherwise the progress rides on the step's output.
+    /// nothing else.
     pub fn is_progress_only(&self) -> bool {
         self.remaining_prefill_tokens.is_some()
             && self.new_token_ids.is_empty()
@@ -584,6 +599,36 @@ mod tests {
     use crate::protocol::{decode_msgpack, encode_msgpack};
 
     #[test]
+    fn invalid_acceptance_count_does_not_break_batch_decode() {
+        let outputs = WireEngineCoreOutputs {
+            outputs: vec![
+                EngineCoreOutput {
+                    request_id: "bad".into(),
+                    spec_decode_stats: Some(Box::new(SpecDecodeOutputStats {
+                        num_spec_tokens: 1,
+                        detailed: false,
+                        steps: vec![SpecDecodeStep {
+                            drafted: 2,
+                            accepted: 2,
+                            verified: 2,
+                        }],
+                    })),
+                    ..Default::default()
+                },
+                EngineCoreOutput {
+                    request_id: "healthy".into(),
+                    new_token_ids: vec![42],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let decoded: WireEngineCoreOutputs =
+            decode_msgpack(&encode_msgpack(&outputs).unwrap()).unwrap();
+        assert_eq!(decoded.outputs, outputs.outputs);
+    }
+
+    #[test]
     fn engine_core_outputs_roundtrip_finished_fields() {
         let outputs = WireEngineCoreOutputs {
             outputs: vec![EngineCoreOutput {
@@ -651,7 +696,7 @@ mod tests {
         ] {
             let wire = (0, vec![OpaqueValue::Array(fields)]);
             let frames = [Bytes::from(encode_msgpack(&wire).unwrap())];
-            assert!(EngineCoreOutputs::from_frames(&frames).is_err());
+            EngineCoreOutputs::from_frames(&frames).unwrap_err();
         }
         let wire = (0, vec![("req-1", vec![42_u32])]);
         let frames = [Bytes::from(encode_msgpack(&wire).unwrap())];
@@ -726,7 +771,7 @@ mod tests {
                             num_nans_in_logits: 0,
                             mm_cache_miss_hashes: None,
                             new_sampling_mask: None,
-                            spec_decode_metrics: None,
+                            spec_decode_stats: None,
                             prompt_token_id_logprobs: None,
                             error: None,
                             watermarking: None,
@@ -912,7 +957,7 @@ mod tests {
 
         // Start rows that do not split the batched rows across the outputs fail.
         for starts in [vec![1, 2, 2], vec![0, 2, 1], vec![0, 2, 4], vec![0, 2]] {
-            assert!(decode(&packed(starts)).is_err());
+            decode(&packed(starts)).unwrap_err();
         }
     }
 
@@ -958,7 +1003,7 @@ mod tests {
             assert_eq!(EngineCoreOutputs::from_frames(&frames).unwrap(), sent);
         }
         // Every output's rows go in one batch, so they must have the same width.
-        assert!(batch([3, 2]).into_frames(usize::MAX).is_err());
+        batch([3, 2]).into_frames(usize::MAX).unwrap_err();
 
         // An engine hands over row slices of its step's arrays, in their own
         // dtypes (int32 here, as NumPy has them): they are packed as bytes, and

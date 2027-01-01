@@ -11,10 +11,10 @@ meta:
     - multimodal
   related_recipes:
     - "tencent/Hy4-preview"
-  # The ROCm sparse MLA path requires gfx950, so MI300X and MI325X (gfx942) cannot run it.
+  # gfx942 (MI300X / MI325X) runs without DFly, which needs gfx950.
   hardware:
-    mi300x: unsupported
-    mi325x: unsupported
+    mi300x: supported
+    mi325x: supported
     mi350x: supported
     mi355x: verified
 
@@ -64,6 +64,8 @@ features:
       - "hy_v4"
   spec_decoding:
     description: "DFly speculative decoding with the checkpoint's built-in five-layer draft (5 speculative tokens)"
+    # The DFly verifier on ROCm requires gfx950.
+    hardware: { "arch:gfx942": unsupported }
     args:
       - "--speculative-config"
       - '{"num_speculative_tokens":5,"method":"dfly"}'
@@ -135,8 +137,9 @@ guide: |
   - [HY4 Flash BF16](https://huggingface.co/tencent/Hy4-flash) — the default variant
   - [HY4 Flash FP8](https://huggingface.co/tencent/Hy4-flash-FP8) — the FP8 variant
 
-  DFly speculative decoding is on by default; turn off speculative decoding to
-  serve the target model alone. MTP is not supported by this implementation.
+  DFly speculative decoding is on by default, except on MI300X and MI325X
+  (gfx942), where it is unavailable; turn off speculative decoding to serve the
+  target model alone. MTP is not supported by this implementation.
 
   ## Prerequisites
 
@@ -164,8 +167,8 @@ guide: |
 
   Both checkpoints are verified on 8x MI355X with TP8 and DFly; TEP has not
   been run on AMD. MI350X is the same gfx950 architecture and is supported,
-  but has not been run. The ROCm path needs gfx950, so MI300X and MI325X are
-  not supported.
+  but has not been run. MI300X and MI325X (gfx942) are supported without DFly,
+  which needs gfx950: drop `--speculative-config` from the command below.
 
   ```bash
   docker run --device=/dev/kfd --device=/dev/dri --group-add video \

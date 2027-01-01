@@ -10,7 +10,8 @@ from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
-from vllm.preload.protocol import WeightCacheKey, WeightCacheState
+from vllm.preload.fingerprint import WeightCacheKey
+from vllm.preload.protocol import WeightCacheState
 from vllm.preload.transport import Seedable, SeedTransport
 from vllm.preload.weight_seed.core import (
     MOONCAKE_BACKEND,
@@ -167,10 +168,8 @@ class WeightShardSeed(Seedable):
             }
 
     def request_params(self, ctx: Any = None) -> dict[str, Any]:
-        """Ask the source for the shard, over the fitting mover."""
-        source = self.transport.source if self.transport is not None else None
-        backend = PEER_IPC_BACKEND if isinstance(source, str) else MOONCAKE_BACKEND
-        return {"seed_backend": backend}
+        """Ask the source for the shard over the remote mover."""
+        return {"seed_backend": MOONCAKE_BACKEND}
 
     def validate_payload(self, payload: Any) -> WeightsSeedPayload:
         """Structural checks plus the shard fingerprint against this rank."""

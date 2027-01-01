@@ -955,6 +955,12 @@ def _is_xqa_head_dim_supported(head_dim: int) -> bool:
     return 16 <= head_dim <= 256 and head_dim % 16 == 0
 
 
+def _is_xqa_kv_cache_dtype_supported(cache_dtype: str) -> bool:
+    # As of FlashInfer 0.7.6, XQA reads a 1-byte KV cache as e4m3 and any
+    # other dtype as the query's.
+    return cache_dtype != "fp8_e5m2"
+
+
 @dataclass(slots=True)
 class TRTLLMPrefill:
     """Metadata for the TRTLLM prefill pathway."""
@@ -1237,6 +1243,18 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             self.use_trtllm_decode_attention = False
             self.flashinfer_trtllm_api_decode_kernel = None
         if (
+            self.flashinfer_trtllm_api_decode_kernel == FlashInferDecodeKernel.XQA
+            and not _is_xqa_kv_cache_dtype_supported(self.cache_dtype)
+        ):
+            logger.warning_once(
+                "FlashInfer XQA decode cannot read a %s KV cache; reverting "
+                "to native FlashInfer decode. Use --kv-cache-dtype fp8 to "
+                "keep XQA decode.",
+                self.cache_dtype,
+            )
+            self.use_trtllm_decode_attention = False
+            self.flashinfer_trtllm_api_decode_kernel = None
+        if (
             self.use_dcp
             and self.flashinfer_trtllm_api_decode_kernel == FlashInferDecodeKernel.XQA
         ):
@@ -1254,10 +1272,10 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             vllm_config, self.flashinfer_trtllm_api_decode_kernel, self.use_dcp
         )
         # Fused draft steps advance seq_lens in place and keep block tables fixed,
-        # so one trtllm-gen decode build serves every step (not DCP-local seq_lens).
+        # so one trtllm-gen/XQA decode build serves every step (not DCP-local seq_lens).
         self.supports_draft_decode_metadata_update = (
             self.flashinfer_trtllm_api_decode_kernel
-            == FlashInferDecodeKernel.TRTLLM_GEN
+            in (FlashInferDecodeKernel.TRTLLM_GEN, FlashInferDecodeKernel.XQA)
             and not self.use_dcp
         )
         self.use_fa2_native_decode = _use_fa2_native_decode()
@@ -1464,8 +1482,9 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             # above with model-dtype Q, while SM100 uses trtllm-gen.
             # Architectures with only fa2 (e.g. SM89, SM120) cannot
             # consume FP8 queries, so keep the model dtype for Q there.
-            if current_platform.is_device_capability(
-                90
+            # Queries are only ever quantized to e4m3.
+            if (
+                current_platform.is_device_capability(90) and cache_dtype != "fp8_e5m2"
             ) or current_platform.is_device_capability_family(100):
                 return FlashInferBackend.get_dtype_for_flashinfer(cache_dtype)
             return self.model_config.dtype
@@ -1487,7 +1506,8 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         if vllm_config.parallel_config.decode_context_parallel_size > 1:
             return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
 
-        use_non_causal = vllm_config.attention_config.use_non_causal
+        attn_config = vllm_config.attention_config
+        use_non_causal = attn_config.use_non_causal
         if _use_fa2_native_decode():
             # fa2 decodes uniform causal spec queries.
             if not use_non_causal:
@@ -1513,11 +1533,28 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                         and not current_platform.is_device_capability_family(120)
                     )
                     or not _is_xqa_head_dim_supported(kv_cache_spec.head_size)
+                    or (
+                        kv_cache_spec.kv_quant_mode != KVQuantMode.NONE
+                        and not _is_xqa_kv_cache_dtype_supported(
+                            vllm_config.cache_config.cache_dtype
+                        )
+                    )
                 )
             )
         )
 
-        if has_uniform_batch_support and (not use_non_causal or is_xqa_arch):
+        # Non-causal NVFP4 uses TRTLLM-gen context with persistent
+        # device offsets and sequence lengths, even for uniform draft batches.
+        if has_uniform_batch_support and (
+            not use_non_causal
+            or is_xqa_arch
+            or (
+                kv_cache_spec.kv_quant_mode.is_nvfp4
+                and current_platform.is_device_capability_family(100)
+                and supports_trtllm_attention(is_prefill=True)
+                and attn_config.flashinfer_paged_backend == "trtllm-gen"
+            )
+        ):
             return AttentionCGSupport.UNIFORM_BATCH
         else:
             return AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE
@@ -1534,6 +1571,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         # The native fa2 decode wrapper takes only uniform query lengths.
         if (
             _use_fa2_native_decode()
+            or vllm_config.attention_config.use_non_causal
             or cls.get_cudagraph_support(vllm_config, kv_cache_spec)
             != AttentionCGSupport.UNIFORM_BATCH
         ):
@@ -1948,7 +1986,9 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         prefill_force_trtllm = (
             True if page_size >= 128 else self.attention_config.use_trtllm_attention
         )
-        prefill_use_trtllm = (dynamic_causal or causal) and use_trtllm_attention(
+        # The native non-causal wrapper cannot read an NVFP4 cache.
+        trtllm_context = dynamic_causal or causal or self.nvfp4_trtllm
+        prefill_use_trtllm = trtllm_context and use_trtllm_attention(
             self.num_qo_heads,
             self.num_kv_heads,
             num_prefill_tokens,
@@ -1976,13 +2016,13 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             raise NotImplementedError(
                 "FlashInfer non-causal prefill is not supported with DCP yet."
             )
-        if not dynamic_causal and not causal and self.use_trtllm_decode_attention:
+        if not trtllm_context and self.use_trtllm_decode_attention:
             logger.warning_once(
                 "Using FlashInfer for draft model non-causal attention; TRTLLM "
                 "can still be used for target model causal attention."
             )
         all_uses_trtllm = dynamic_causal or (
-            causal
+            trtllm_context
             and (num_prefills == 0 or prefill_use_trtllm)
             and (num_decodes == 0 or decode_with_flashinfer_trtllm_api)
         )
@@ -3110,6 +3150,10 @@ class FlashInferImpl(AttentionImpl):
                     variable_window_token_starts=variable_window_starts,
                     variable_window_token_ends=variable_window_ends,
                     causal=attn_metadata.causal is not False,
+                    # A non-causal sliding window is symmetric.
+                    window_right=(
+                        trtllm_window_left if attn_metadata.causal is False else -1
+                    ),
                     out=out,
                 )
                 if token_causal is not None:

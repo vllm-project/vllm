@@ -19,11 +19,8 @@ from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.tasks import PoolingTask, SupportedTask
 from vllm.v1.kv_hints import KvHintsEnvelope
-from vllm.v1.metrics.stats import (
-    PrefillStats,
-    RequestSpecDecodeMetrics,
-    SchedulerStats,
-)
+from vllm.v1.metrics.spec_decode import SpecDecodeOutputStats
+from vllm.v1.metrics.stats import PrefillStats, SchedulerStats
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors, SamplingMaskLists
 from vllm.v1.serial_utils import UtilityResult
 
@@ -351,9 +348,7 @@ class EngineCoreOutput(
 
     new_sampling_mask: SamplingMaskLists | None = None
 
-    # Per-request spec-decode acceptance; attached only on the final output.
-    # Appended last so `array_like` positional serialization stays compatible.
-    spec_decode_metrics: RequestSpecDecodeMetrics | None = None
+    spec_decode_stats: SpecDecodeOutputStats | None = None
 
     # [num_scored_rows, num_token_ids]; appended last for array_like compatibility.
     prompt_token_id_logprobs: torch.Tensor | None = None

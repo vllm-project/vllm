@@ -16,6 +16,8 @@
 # limitations under the License.
 """Transformers modeling backend mixin for multi-modal models."""
 
+import copy
+import inspect
 import math
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -39,6 +41,7 @@ from vllm.model_executor.models.interfaces import (
     _require_is_multimodal,
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
+from vllm.model_executor.models.vision import get_vit_attn_backend
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalKwargsItems
 from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalFieldConfig
 from vllm.multimodal.parse import ImageSize, MultiModalDataItems, MultiModalDataParser
@@ -62,8 +65,11 @@ from vllm.multimodal.utils import get_load_audio_from_video
 from vllm.renderers.hf import resolve_chat_template
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d, token_ids_to_tensor
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from .base import Base
+from .fusers import MMEncoderAttentionFuser
+from .fusers.attention import VLLM_MM_ENCODER_ATTN_IMPL
 
 if TYPE_CHECKING:
     from transformers import BatchFeature, PreTrainedModel
@@ -74,6 +80,8 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _MODALITY_TO_TOKEN_TYPE_ID = {"image": 1, "video": 2, "audio": 3}
+# Prefixes the HF processor's own kwargs that are carried along with the images
+_PROCESSOR_KWARG_PREFIX = "hf_processor_kwarg_"
 _MODALITY_SIZE_KEYS = {
     "audio": "num_audio_tokens",
     "image": "num_image_patches",
@@ -126,6 +134,15 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
     @cached_property
     def _is_audio_model(self) -> bool:
         return self._get_audio_processor() is not None
+
+    @cached_property
+    def _own_processor_kwargs(self) -> frozenset[str]:
+        """Kwargs the HF processor takes for itself rather than for one of its
+        sub-processors, such as Granite Docling's `fine_route`."""
+        base = transformers.processing_utils.ProcessingKwargs
+        valid = self.get_hf_processor().valid_processor_kwargs
+        keys = valid.__required_keys__ | valid.__optional_keys__
+        return keys - base.__required_keys__ - base.__optional_keys__
 
     @cached_property
     def _is_image_model(self) -> bool:
@@ -217,23 +234,16 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
         return ids[0] if len(ids) == 1 else None
 
     @cached_property
-    def _template_placeholders(self) -> dict[str, _TemplatePlaceholder | None]:
-        """Filled by `_get_template_placeholder`, one modality at a time, because the
-        chat frontend builds a processor for each request and asks for one."""
-        return {}
-
-    def _get_template_placeholder(self, modality: str) -> _TemplatePlaceholder | None:
-        """The text the chat template writes for one `modality` item and the part of
-        it the HF processor replaces. Both can be more than `<modality>_token`:
-        HunYuanVL requires its image start/end markers, and Qwen3-VL replaces the
-        whole `<|vision_start|><|video_pad|><|vision_end|>`."""
-        if modality not in self._template_placeholders:
-            self._template_placeholders[modality] = (
-                self._render_placeholder(modality)
-                if modality in self._get_supported_modalities()
-                else None
-            )
-        return self._template_placeholders[modality]
+    def _template_placeholders(self) -> dict[str, _TemplatePlaceholder]:
+        """For each modality, the text the chat template writes for one item and the
+        part of it the HF processor replaces. Both can be more than
+        `<modality>_token`: HunYuanVL requires its image start/end markers, and
+        Qwen3-VL replaces the whole `<|vision_start|><|video_pad|><|vision_end|>`."""
+        return {
+            modality: placeholder
+            for modality in self._get_supported_modalities()
+            if (placeholder := self._render_placeholder(modality))
+        }
 
     def _render_placeholder(self, modality: str) -> _TemplatePlaceholder | None:
         processor = self.get_hf_processor()
@@ -284,7 +294,7 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
         return f"{start}{matched}{end}"
 
     def _get_placeholder_text(self, modality: str) -> str:
-        if placeholder := self._get_template_placeholder(modality):
+        if placeholder := self._template_placeholders.get(modality):
             return placeholder.text
         return getattr(self.get_hf_processor(), f"{modality}_token", "")
 
@@ -293,7 +303,7 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
         return self._get_placeholder_text(modality.removesuffix("_embeds")) or None
 
     def _get_prompt_target(self, modality: str) -> list[int]:
-        if placeholder := self._get_template_placeholder(modality):
+        if placeholder := self._template_placeholders.get(modality):
             tokenizer, target = self.get_tokenizer(), placeholder.target
             return cached_encode(tokenizer, target, add_special_tokens=False)
         return self._get_placeholder_ids(modality)
@@ -754,6 +764,10 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             "audio_feature_lengths",
             "use_audio_in_video",
         }
+        processor_kwargs = [
+            key for key in hf_inputs if key.startswith(_PROCESSOR_KWARG_PREFIX)
+        ]
+        own_keys |= set(processor_kwargs)
         keys = [key for key in hf_inputs if key not in own_keys]
         owned = self._partition_keys_by_modality(keys, modalities)
 
@@ -795,6 +809,11 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             mm_fields["num_image_tokens"] = MultiModalFieldConfig.batched(
                 "image", keep_on_cpu=True
             )
+            for key in processor_kwargs:
+                # One value for all the images of a request, so batches split on it
+                mm_fields[key] = MultiModalFieldConfig.shared(
+                    "image", len(sizes["image"]), keep_on_cpu=True
+                )
         if "video" in modalities:
             mm_fields["video_grid_thw"] = MultiModalFieldConfig.batched(
                 "video", keep_on_cpu=True
@@ -824,6 +843,10 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             # Only read to drop padding, which would sync if this was on the GPU
             keep_on_cpu = key == "padding_mask"
             return MultiModalFieldConfig.batched(modality, keep_on_cpu=keep_on_cpu)
+
+        # `num_image_patches` only counts the global views, not the crops
+        if key == "pixel_values_local":
+            sizes = torch.as_tensor(hf_inputs["num_local_patches"])
 
         total = int(sizes.sum())
         dim = self._get_slice_dim(data, total)
@@ -1154,6 +1177,14 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         self._unpad_images(hf_inputs)
         self._unpad_audios(hf_inputs, hf_data, unfused_kwargs)
 
+        # The HF processor's own kwargs can change how many tokens an image takes,
+        # as Granite Docling's `fine_route` does, so its model takes them too
+        if hf_data.get("images"):
+            merged_kwargs = self.info.ctx.get_merged_mm_kwargs(request_kwargs)
+            for key in self.info._own_processor_kwargs & merged_kwargs.keys():
+                if isinstance(value := merged_kwargs[key], bool | int | float):
+                    hf_inputs[_PROCESSOR_KWARG_PREFIX + key] = torch.tensor(value)
+
         feature_attention_mask = hf_inputs.get("feature_attention_mask")
         # Qwen-Omni's `get_rope_index` takes these lengths as `audio_seqlens`
         if feature_attention_mask is not None:
@@ -1424,6 +1455,32 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
                 stack.enter_context(tower)
             yield
 
+    def _create_model(self) -> "PreTrainedModel":
+        """Encoders batching images by `cu_seqlens` are switched to attend to them all
+        in one call, as by default they sync to split them and call once per image."""
+        model = super()._create_model()
+        # When building a model, Transformers imports a flash attention package for any
+        # implementation with "flash" in its name, so set it afterwards, on a copy as
+        # `self.config` may be used to build others
+        # TODO: set it in place once `VLLM_MM_ENCODER_ATTN_IMPL` doesn't need "flash"
+        for module in model.modules():
+            if MMEncoderAttentionFuser.match(None, module) is None:
+                continue
+            config = module.config
+            if config._attn_implementation == VLLM_MM_ENCODER_ATTN_IMPL:
+                continue
+            # FlashInfer needs a `cu_seqlens` layout only native models precompute
+            backend = get_vit_attn_backend(module.head_dim, torch.get_default_dtype())
+            if backend == AttentionBackendEnum.FLASHINFER:
+                continue
+            packed_config = copy.deepcopy(config)
+            packed_config._attn_implementation = VLLM_MM_ENCODER_ATTN_IMPL
+            # The whole encoder shares it, to compute `max_seqlen` once for all layers
+            for other in model.modules():
+                if getattr(other, "config", None) is config:
+                    other.config = packed_config
+        return model
+
     def get_language_model(self) -> torch.nn.Module:
         """Transformers modeling backend multimodal classes do not contain a separate
         vLLM language model class. Therefore, in order to return a language model vLLM
@@ -1571,8 +1628,23 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
             return None
 
         kwargs.pop("num_image_patches")
+        # Transformers takes `None`, not an empty tensor, if no image has crops
+        # TODO: Remove once the minimum Transformers version accepts an empty tensor
+        crops = kwargs.get("pixel_values_local")
+        if crops is not None and len(crops) == 0:
+            del kwargs["pixel_values_local"]
+        num_image_tokens = kwargs.pop("num_image_tokens")
+        # Pass on those of the HF processor's own kwargs that the encoder takes
+        if keys := [key for key in kwargs if key.startswith(_PROCESSOR_KWARG_PREFIX)]:
+            encoder = self._get_modality_embeddings("image")
+            params = inspect.signature(encoder).parameters
+            for key in keys:
+                value = kwargs.pop(key)
+                name = key.removeprefix(_PROCESSOR_KWARG_PREFIX)
+                if name in params:
+                    kwargs[name] = value.item()
         return self._process_vision_input(
-            "image", pixel_values, kwargs.pop("num_image_tokens"), **kwargs
+            "image", pixel_values, num_image_tokens, **kwargs
         )
 
     def _process_video_input(self, **kwargs) -> list[torch.Tensor] | None:
@@ -1741,8 +1813,6 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
 
         # `get_rope_index` doesn't always accept arbitrary `kwargs`
         if not hasattr(self, "_get_rope_index_kwarg_names"):
-            import inspect
-
             params = inspect.signature(self.model.get_rope_index).parameters
             self._get_rope_index_kwarg_names = (
                 None

@@ -6,7 +6,6 @@ pynvml. However, it should not initialize cuda context.
 
 from __future__ import annotations
 
-import contextlib
 import os
 import platform
 from collections.abc import Callable
@@ -20,7 +19,7 @@ from torch.distributed.distributed_c10d import is_nccl_available
 from typing_extensions import ParamSpec
 
 # import custom ops, trigger op registration
-import vllm._C_stable_libtorch  # noqa
+import vllm._C  # noqa
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.utils.import_utils import import_pynvml
@@ -34,6 +33,7 @@ if TYPE_CHECKING:
     from vllm.config.cache import CacheDType
     from vllm.config.compilation import CUDAGraphCaptureDefaults
     from vllm.config.kernel import IrOpPriorityConfig
+    from vllm.device_allocator import MemAllocator
     from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.attention.selector import AttentionSelectorConfig
 else:
@@ -276,20 +276,12 @@ class CudaPlatformBase(Platform):
         return "vllm.v1.hisparse.backend.CUDAHiSparseBackend"
 
     @classmethod
-    def is_confidential_compute(cls) -> bool:
-        return _detect_confidential_compute()
+    def get_vmm_driver_cls(cls) -> str | None:
+        return "vllm.utils.vmm_driver.CudaVmmDriver"
 
     @classmethod
-    def import_kernels(cls) -> None:
-        """Import CUDA kernel extensions (_C_stable_libtorch)."""
-        try:
-            import vllm._C_stable_libtorch  # noqa: F401
-        except ImportError as e:
-            logger.warning_once(
-                "Failed to import from vllm._C_stable_libtorch: %s", repr(e)
-            )
-        with contextlib.suppress(ImportError):
-            import vllm._moe_C_stable_libtorch  # noqa: F401
+    def is_confidential_compute(cls) -> bool:
+        return _detect_confidential_compute()
 
     @classmethod
     def check_runner_kv_caches_multi_layer(cls) -> None:
@@ -341,6 +333,12 @@ class CudaPlatformBase(Platform):
     @classmethod
     def is_fully_connected(cls, device_ids: list[int]) -> bool:
         raise NotImplementedError
+
+    @classmethod
+    def get_mem_allocator_instance(cls) -> MemAllocator:
+        from vllm.device_allocator.cumem import CuMemAllocator
+
+        return CuMemAllocator.get_instance()
 
     @classmethod
     def is_pin_memory_available(cls) -> bool:
