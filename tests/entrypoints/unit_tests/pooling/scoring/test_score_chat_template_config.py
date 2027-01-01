@@ -51,3 +51,16 @@ def test_score_uses_constructor_template_config(vllm_runner):
             "Updated " + expected_prompt.replace("Rerank", "1 2", 1),
             add_special_tokens=False,
         )
+        template = "Nested {{ prefix | join(' ') }} {{ messages | tojson }}"
+        (scored,) = runner.llm.score(
+            query,
+            document,
+            pooling_params=PoolingParams(
+                extra_kwargs={"chat_template_kwargs": {"chat_template": template}}
+            ),
+            tokenization_kwargs={"add_special_tokens": False},
+            use_tqdm=False,
+        )
+        assert scored.prompt_token_ids == runner.llm.get_tokenizer().encode(
+            "Nested " + expected_prompt, add_special_tokens=False
+        )

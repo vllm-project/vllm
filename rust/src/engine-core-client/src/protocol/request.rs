@@ -9,8 +9,10 @@ use serde_default::DefaultFromSerde;
 use serde_tuple::{Deserialize_tuple, Serialize_tuple};
 use serde_with::serde_as;
 
+use crate::prompt_block_hasher::{HashRequest, LoraKey};
 use crate::protocol::kv_hints::KvHintsEnvelope;
 use crate::protocol::multimodal::MmFeatures;
+use crate::protocol::pooling::EngineCorePoolingParams;
 use crate::protocol::sampling::EngineCoreSamplingParams;
 use crate::protocol::tensor::WireNdArray;
 use crate::protocol::{OpaqueValue, decode_msgpack, lora};
@@ -83,9 +85,7 @@ pub struct EngineCoreRequest {
     /// Multimodal features attached to the request.
     pub mm_features: Option<MmFeatures>,
     pub sampling_params: Option<EngineCoreSamplingParams>,
-    /// Pooling parameters are preserved in the schema but not yet strongly
-    /// typed.
-    pub pooling_params: Option<OpaqueValue>,
+    pub pooling_params: Option<EngineCorePoolingParams>,
     pub arrival_time: f64,
     #[serde(default)]
     pub lora_request: Option<lora::LoraRequest>,
@@ -149,7 +149,28 @@ pub struct EngineCoreRequest {
 #[serde(transparent)]
 pub struct BlockHash(#[serde_as(as = "serde_with::Bytes")] pub Vec<u8>);
 
+impl<'a> From<&'a lora::LoraRequest> for LoraKey<'a> {
+    fn from(lora: &'a lora::LoraRequest) -> Self {
+        Self {
+            name: &lora.lora_name,
+            path: &lora.lora_path,
+            version: lora.lora_version.as_deref(),
+        }
+    }
+}
+
 impl EngineCoreRequest {
+    pub(crate) fn to_hash_request(&self) -> Option<HashRequest<'_>> {
+        Some(HashRequest {
+            token_ids: self.prompt_token_ids.as_ref()?.to_u32_vec()?.into(),
+            cache_salt: self.cache_salt.as_deref(),
+            lora: self.lora_request.as_ref().map(Into::into),
+            has_mm_features: self.mm_features.as_ref().is_some_and(|features| !features.is_empty()),
+            has_prompt_embeds: self.prompt_embeds.is_some(),
+            is_mixed_prompt: self.prompt_is_token_ids.is_some(),
+        })
+    }
+
     /// Validate fields intentionally not supported in the first-stage client.
     pub fn validate(&self) -> Result<()> {
         if self.prompt_embeds.is_some() {
@@ -219,6 +240,8 @@ impl EngineCoreRequest {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use rmpv::Value;
 
     use super::*;
@@ -274,7 +297,7 @@ mod tests {
         assert_eq!(array[10], Value::Nil);
         assert_eq!(array[11], Value::from(7));
         assert_eq!(array[20], Value::from("session-1"));
-        assert!(matches!(&array[21], Value::Map(_)));
+        assert_matches!(&array[21], Value::Map(_));
         // `block_hashes`, filled in by the client.
         assert_eq!(array[22], Value::Nil);
     }
@@ -399,7 +422,7 @@ mod tests {
         else {
             panic!("expected inline tensor");
         };
-        assert!(matches!(inline.data, WireArrayData::RawView(_)));
+        assert_matches!(inline.data, WireArrayData::RawView(_));
         let MmKwargValue::List(nested) =
             feature.data.as_ref().unwrap()["nested"].data.as_ref().unwrap()
         else {

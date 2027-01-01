@@ -89,7 +89,7 @@ def test_triton_kernel_accumulates_into_each_layers_column():
         )
         for number, kv in layers.items()
     ]
-    launch = checksum_worker._FusedLayers(views, columns=[1, 3])
+    launch = checksum_worker._FusedLayers(views, [1, 3], checksum_worker._NO_DCP)
     block_ids = torch.tensor([3, 1, 4], device="cuda")
     first_tokens = torch.tensor([0, 16, 32], device="cuda")
     valid_tokens = torch.tensor([16, 16, 8], device="cuda")

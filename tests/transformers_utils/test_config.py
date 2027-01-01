@@ -227,6 +227,7 @@ def _mistral_large_4_params() -> dict:
             "qscheme_weight": "BLOCK",
             "block_size_out": 128,
             "block_size_in": 128,
+            "use_ue8m0_for_qscales": True,
         },
         "yarn": {
             "original_max_position_embeddings": 512,
@@ -308,6 +309,21 @@ def test_mistral_large_4_per_layer_patterns(dsa_keys):
     assert [s.has_indexer for s in specs] == [True, False, True, True] * 2
     assert [s.is_moe for s in specs] == [False] + [True] * 7
     assert [s.use_rope for s in specs] == [True, True, True, False] * 2
+
+
+@pytest.mark.parametrize("use_ue8m0", [True, False, None])
+def test_mistral_ue8m0_qscales_maps_to_scale_fmt(use_ue8m0):
+    """`use_ue8m0_for_qscales` requests power-of-two activation scales, which
+    Fp8Config reads as `scale_fmt: "ue8m0"`."""
+    params = _mistral_large_4_params()
+    params["quantization"].pop("use_ue8m0_for_qscales")
+    if use_ue8m0 is not None:
+        params["quantization"]["use_ue8m0_for_qscales"] = use_ue8m0
+
+    config = adapt_config_dict(params, defaults={})
+
+    expected = "ue8m0" if use_ue8m0 else None
+    assert config.quantization_config.get("scale_fmt") == expected
 
 
 def test_mistral_large_4_dsa_key_spellings():

@@ -17,12 +17,10 @@ from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.outputs import RequestError
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
+from vllm.tasks import PoolingTask, SupportedTask
 from vllm.v1.kv_hints import KvHintsEnvelope
-from vllm.v1.metrics.stats import (
-    PrefillStats,
-    RequestSpecDecodeMetrics,
-    SchedulerStats,
-)
+from vllm.v1.metrics.spec_decode import SpecDecodeOutputStats
+from vllm.v1.metrics.stats import PrefillStats, SchedulerStats
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors, SamplingMaskLists
 from vllm.v1.serial_utils import UtilityResult
 
@@ -207,6 +205,12 @@ class EngineCoreReadyResponse:
     kv_cache_metrics: bool = False
     # Empty for models without a KV cache.
     kv_cache_groups: list[KVCacheGroupMetadata] = field(default_factory=list)
+    # Tasks the model runner supports, for frontends without a VllmConfig (the
+    # Rust frontend).
+    supported_tasks: tuple[SupportedTask, ...] = ()
+    # Pooling task the frontend serves by default (`get_pooling_task`), which
+    # selects the `/v1/embeddings` handler, for the same frontends.
+    pooling_task: PoolingTask | None = None
 
 
 class EngineCoreRequest(
@@ -344,9 +348,7 @@ class EngineCoreOutput(
 
     new_sampling_mask: SamplingMaskLists | None = None
 
-    # Per-request spec-decode acceptance; attached only on the final output.
-    # Appended last so `array_like` positional serialization stays compatible.
-    spec_decode_metrics: RequestSpecDecodeMetrics | None = None
+    spec_decode_stats: SpecDecodeOutputStats | None = None
 
     # [num_scored_rows, num_token_ids]; appended last for array_like compatibility.
     prompt_token_id_logprobs: torch.Tensor | None = None
@@ -360,6 +362,9 @@ class EngineCoreOutput(
     watermarking: bool | None = None
 
     aux_objects: list[tuple[str, int, int]] | None = None
+    # Prefill work still to compute for this request, while it prefills.
+    # Appended last for `array_like` compatibility.
+    remaining_prefill_tokens: int | None = None
 
     @property
     def finished(self) -> bool:

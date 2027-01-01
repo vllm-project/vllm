@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::assert_matches;
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Once};
@@ -21,7 +22,7 @@ use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmModality, PlaceholderRange};
 use vllm_engine_core_client::protocol::output::{
     EngineCoreEvent, EngineCoreEventType, EngineCoreFinishReason, EngineCoreOutput,
-    EngineCoreOutputs, RequestBatchOutputs,
+    EngineCoreOutputs, RequestBatchOutputs, SpecDecodeOutputStats, SpecDecodeStep,
 };
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
@@ -34,7 +35,7 @@ use vllm_engine_core_client::test_utils::{
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, EngineId};
 use vllm_llm::{
     AdmissionLimits, EngineCoreLlm, Error, FinishReason, GenerateOutputStreamExt as _,
-    GeneratePromptInfo, GenerateRequest, WeightVersionSpan, WeightVersions,
+    GeneratePromptInfo, GenerateRequest, MmInputs, WeightVersionSpan, WeightVersions,
 };
 use vllm_metrics::METRICS;
 use zeromq::prelude::{SocketRecv, SocketSend};
@@ -171,7 +172,7 @@ fn sample_generate_request(request_id: &str, max_tokens: u32) -> GenerateRequest
             max_tokens,
             ..EngineCoreSamplingParams::for_test()
         },
-        mm_features: None,
+        mm_inputs: None,
         arrival_time: Some(42.5),
         cache_salt: None,
         trace_headers: None,
@@ -253,6 +254,10 @@ async fn generate_streams_outputs() {
                     push,
                     RequestBatchOutputs {
                         outputs: vec![
+                            EngineCoreOutput {
+                                remaining_prefill_tokens: Some(1),
+                                ..request_output(&request.request_id, vec![], None)
+                            },
                             request_output_with_logprobs(
                                 &request.request_id,
                                 vec![1, 2],
@@ -281,6 +286,11 @@ async fn generate_streams_outputs() {
     let llm = connect_async_llm_with_ipc(handshake_address, 7, "test-model", &ipc).await;
     let mut stream = llm.generate(sample_generate_request("req-delta", 3)).await.unwrap();
     let internal_id = stream.request_id().to_string();
+
+    let progress = stream.next().await.unwrap().unwrap();
+    assert!(progress.remaining_prefill_tokens.is_some());
+    assert!(progress.prompt_info.is_none());
+    assert!(progress.token_ids.is_empty());
 
     let first = stream.next().await.unwrap().unwrap();
     assert_eq!(first.request_id, internal_id);
@@ -373,6 +383,15 @@ async fn check_merged_stream_outputs(server_interval: u32, request_interval: Opt
                         Some(token_logprobs(token_ids)),
                         None,
                     );
+                    output.spec_decode_stats = Some(Box::new(SpecDecodeOutputStats {
+                        num_spec_tokens: 3,
+                        detailed: true,
+                        steps: vec![SpecDecodeStep {
+                            drafted: 3,
+                            accepted: step as u32 % 3,
+                            verified: 2,
+                        }],
+                    }));
                     // One [layer, top_k] = [1, 2] routing row per token.
                     let rows: Vec<u8> = token_ids.iter().flat_map(|&id| [id as u8, 0]).collect();
                     output.routed_experts = Some(Box::new(WireNdArray::from_raw(
@@ -441,6 +460,30 @@ async fn check_merged_stream_outputs(server_interval: u32, request_interval: Opt
         start,
         end,
     };
+    let collect_steps = |end: usize, trim: usize| {
+        let mut totals = None;
+        for (i, output) in outputs[..=end].iter().enumerate() {
+            let mut chunks = output.spec_decode_chunks.clone();
+            if i == end {
+                chunks.drop_trailing(trim);
+            }
+            chunks.fold_into(&output.request_id, &mut totals).unwrap();
+        }
+        totals.unwrap()
+    };
+    let all = collect_steps(2, 0);
+    assert_eq!(all.histogram, [2, 2, 2, 0]);
+    assert_eq!(all.per_step_accepted, [0, 1, 2, 0, 1, 2]);
+    // Stop on token 2 of [2, 3, 4, 5], excluding later verify steps.
+    let stopped = collect_steps(1, 3);
+    assert_eq!(stopped.histogram, [1, 1, 0, 0]);
+    assert_eq!(stopped.per_step_accepted, [0, 1]);
+    assert_eq!(
+        (stopped.num_draft_tokens, stopped.num_verified_tokens),
+        (6, 4)
+    );
+    // Token 4 shares its step with token 5. Keep the whole step.
+    assert_eq!(collect_steps(1, 1).per_step_accepted, [0, 1, 2, 0]);
     // Each output carries the labels of its own tokens, merged like the tokens.
     let labels = |runs: &[(&str, usize)]| {
         let mut labels = WeightVersions::default();
@@ -612,22 +655,23 @@ async fn collect_output_rejects_partial_sampling_mask() {
         sampling_mask: Some(SamplingMask {
             rows: vec![vec![1, 33, 99]],
         }),
-        spec_decode_metrics: None,
+        spec_decode_chunks: Default::default(),
         weight_versions: WeightVersions::new(None, 2),
         routed_experts: Default::default(),
         aux_objects: None,
+        remaining_prefill_tokens: None,
         timestamps: Default::default(),
     };
 
     let error = futures::stream::iter([Ok(output)]).collect_output().await.unwrap_err();
-    assert!(matches!(
+    assert_matches!(
         error,
         Error::SamplingMaskTokenCountMismatch {
             token_count: 2,
             row_count: 1,
             ..
         }
-    ));
+    );
 }
 
 /// Prefiller reuse controls response usage while decoder metrics retain KV work.
@@ -771,12 +815,12 @@ async fn generate_propagates_unexpected_close_errors() {
     let internal_id = stream.request_id().to_string();
 
     let error = stream.next().await.unwrap().unwrap_err();
-    assert!(matches!(
+    assert_matches!(
         error,
         Error::EngineCoreClient(vllm_engine_core_client::Error::RequestStreamClosed {
             request_id
         }) if request_id == internal_id
-    ));
+    );
     assert!(stream.next().await.is_none());
 
     let _ = shutdown_tx.send(());
@@ -827,7 +871,7 @@ async fn mm_items_exceeding_encoder_cache_rejected_before_submission() {
     let mm_request = |request_id: &str, identifiers: [&str; 2]| {
         let mut request = sample_generate_request(request_id, 1);
         request.prompt_token_ids = vec![11; 1300];
-        request.mm_features = Some(
+        request.mm_inputs = Some(MmInputs::Features(
             identifiers
                 .iter()
                 .zip([0, 650])
@@ -844,7 +888,7 @@ async fn mm_items_exceeding_encoder_cache_rejected_before_submission() {
                     is_metadata_only: false,
                 })
                 .collect(),
-        );
+        ));
         request
     };
 
@@ -853,14 +897,12 @@ async fn mm_items_exceeding_encoder_cache_rejected_before_submission() {
         .await
         .map(|_| ())
         .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            Error::MmEmbedsExceedEncoderCache {
-                num_embeds: 1200,
-                max_embeds: 1000
-            }
-        ),
+    assert_matches!(
+        error,
+        Error::MmEmbedsExceedEncoderCache {
+            num_embeds: 1200,
+            max_embeds: 1000
+        },
         "{error:?}"
     );
 
@@ -930,11 +972,9 @@ async fn prompt_logprobs_rejected_when_engine_lacks_them() {
         (prompt_logprob_token_ids, "prompt_logprob_token_ids"),
     ] {
         let error = llm.generate(request).await.map(|_| ()).unwrap_err();
-        assert!(
-            matches!(
-                error,
-                Error::PromptLogprobsUnsupported { parameter } if parameter == expected
-            ),
+        assert_matches!(
+            error,
+            Error::PromptLogprobsUnsupported { parameter } if parameter == expected,
             "{error:?}"
         );
     }
@@ -1612,6 +1652,7 @@ async fn generate_without_engine_stats_exports_only_frontend_observed_metrics() 
         base_model_name: None,
         load_inplace: false,
         is_3d_lora_weight: false,
+        lora_version: None,
     });
     let mut stream = llm.generate(request).await.unwrap();
 
@@ -1803,7 +1844,7 @@ async fn queue_limits_follow_engine_outputs_not_stream_reads() {
     let error = (llm.generate(sample_generate_request("req-b", 2)).await)
         .map(|_| ())
         .unwrap_err();
-    assert!(matches!(error, Error::PrefillBacklogFull), "{error:?}");
+    assert_matches!(error, Error::PrefillBacklogFull, "{error:?}");
     let progress = batch(&[(first.request_id(), false), (barrier.request_id(), false)]);
     outputs_tx.send(progress).unwrap();
     barrier.next().await.unwrap().unwrap();
@@ -1814,7 +1855,7 @@ async fn queue_limits_follow_engine_outputs_not_stream_reads() {
     let error = (llm.generate(sample_generate_request("req-c", 2)).await)
         .map(|_| ())
         .unwrap_err();
-    assert!(matches!(error, Error::QueueFull), "{error:?}");
+    assert_matches!(error, Error::QueueFull, "{error:?}");
     let finish = batch(&[
         (first.request_id(), true),
         (second.request_id(), false),

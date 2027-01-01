@@ -42,8 +42,6 @@ from vllm.multimodal.processing.processor import (
 from vllm.renderers.chat_utils import (
     PROMPT_EMBEDS_PLACEHOLDER_TOKEN,
     load_chat_template,
-    parse_chat_messages,
-    parse_chat_messages_async,
     validate_chat_template,
 )
 from vllm.renderers.chat_utils.content_parser import (
@@ -52,6 +50,8 @@ from vllm.renderers.chat_utils.content_parser import (
 from vllm.tokenizers.hf import (
     HfTokenizer,
     encode_with_special_tokens_mask,
+    get_encoding_added_token_mask,
+    get_encoding_offsets,
 )
 from vllm.tokenizers.protocol import TokenizerLike
 from vllm.transformers_utils.chat_templates import (
@@ -59,11 +59,11 @@ from vllm.transformers_utils.chat_templates import (
     get_chat_template_override_path,
 )
 from vllm.transformers_utils.processor import cached_get_processor
-from vllm.utils.async_utils import make_async
 from vllm.utils.func_utils import supports_kw
 
 from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS, BaseRenderer
 from .inputs.preprocess import parse_dec_only_prompt
+from .prefix_token_cache import PrefixTokenCache
 from .types import LiteralChatTemplate
 
 if TYPE_CHECKING:
@@ -116,6 +116,19 @@ _TOKENIZE_OVERRIDE_WARNING: Final[str] = (
     "Overriding `tokenize=False` to `True` because `prompt_embeds` "
     "post-processing requires tokenized IDs."
 )
+# `apply_chat_template` arguments that change how the rendered text is encoded,
+# with their defaults. Any other value (compared by identity, so `0`, `""` and
+# `None` do not pass for `False`) keeps the HF path.
+_CHAT_TEMPLATE_ENCODE_DEFAULTS: Final[dict[str, Any]] = {
+    "padding": False,
+    "truncation": False,
+    "max_length": None,
+    "return_tensors": None,
+    "return_dict": False,
+    "tokenizer_kwargs": None,
+    "return_assistant_tokens_mask": False,
+    "sanitize_control_tokens": None,
+}
 
 
 def _filter_prompt_embeds_by_template(
@@ -909,6 +922,7 @@ def safe_apply_chat_template(
     tools: list[dict[str, Any]] | None = None,
     chat_template: str | None = None,
     tokenize: bool = True,
+    prefix_token_cache: PrefixTokenCache | None = None,
     **kwargs,
 ) -> str | list[int]:
     chat_template = resolve_chat_template(
@@ -946,14 +960,38 @@ def safe_apply_chat_template(
     if tokenize and "return_dict" not in resolved_kwargs:
         resolved_kwargs["return_dict"] = False
 
+    # `apply_chat_template(tokenize=True)` encodes the rendered text without
+    # special tokens; encode it here instead so long prompts reuse cached ids.
+    # A tokenizer that sanitizes control tokens by default (set in its config)
+    # also renders differently when tokenizing, so it keeps the HF path.
+    cache = prefix_token_cache
+    if (
+        cache is None
+        or not cache.enabled
+        or not tokenize
+        or getattr(tokenizer, "sanitize_control_tokens", False)
+        or any(
+            resolved_kwargs.get(k, v) is not v
+            for k, v in _CHAT_TEMPLATE_ENCODE_DEFAULTS.items()
+        )
+    ):
+        cache = None
+
     try:
         plain = tokenizer.apply_chat_template(
             conversation=conversation,  # type: ignore[arg-type]
             tools=tools,  # type: ignore[arg-type]
             chat_template=chat_template,
-            tokenize=tokenize,
+            tokenize=tokenize and cache is None,
             **resolved_kwargs,
         )
+        if cache is not None:
+            text = cast(str, plain)
+            plain = (
+                cache.encode(text)
+                if cache.applies(text)
+                else tokenizer(text, add_special_tokens=False)["input_ids"]
+            )
     except Exception as e:
         # Chat templates reject invalid user input (e.g. an unsupported
         # `reasoning_effort` value) by raising from within the template.
@@ -1087,25 +1125,36 @@ def tokenize_prompt(
         params.needs_detokenization
         or (params.truncation_side is not None and params.add_special_tokens)
     )
+    text = prompt["prompt"]
+    explicit = want_offsets and params.return_token_offsets
     kwargs = params.get_encode_kwargs()
-    if want_offsets:
+    if explicit:
         kwargs["return_offsets_mapping"] = True
     if want_special_tokens_mask:
         encoding = encode_with_special_tokens_mask(
-            tokenizer, prompt["prompt"], **kwargs
+            tokenizer, text, allow_value_error=want_offsets and not explicit, **kwargs
         )
     else:
-        encoding = tokenizer(prompt["prompt"], **kwargs)
-
+        encoding = tokenizer(text, **kwargs)
+    offsets = (
+        get_encoding_offsets(encoding, tokenizer, text, required=explicit)
+        if want_offsets
+        else None
+    )
     tokenized = cast(
         HfTokensPrompt,
         BaseRenderer._build_tokens_prompt(
-            encoding["input_ids"],
-            prompt,
-            offset_mapping=encoding["offset_mapping"] if want_offsets else None,
+            encoding["input_ids"], prompt, offset_mapping=offsets
         ),
     )
     token_ids = tokenized["prompt_token_ids"]
+    if (
+        want_offsets
+        and params.retain_token_offsets
+        and (added := get_encoding_added_token_mask(encoding))
+        and any(added)
+    ):
+        tokenized["prompt_added_token_mask"] = added
     if (
         want_special_tokens_mask
         and (mask := encoding.get("special_tokens_mask")) is not None
@@ -1176,10 +1225,9 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         self, tools: list[dict[str, Any]] | None = None
     ) -> str | None:
         """Resolve the configured HF template for the given tool definitions."""
-        config = self.chat_template_config
         return resolve_chat_template(
             self.get_tokenizer(),
-            config.chat_template if config is not None else None,
+            self.chat_template_config.chat_template,
             tools,
             model_config=self.model_config,
         )
@@ -1195,9 +1243,10 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             config.model_config.hf_config, "use_unified_vision_chunk", False
         )
 
-        self._apply_chat_template_async = make_async(
-            safe_apply_chat_template, executor=self._executor
-        )
+        if self.tokenizer is not None:
+            self._prefix_token_cache = PrefixTokenCache.maybe_create(
+                self.tokenizer, self.model_config.renderer_prefix_token_cache_tokens
+            )
 
     def _prepare_tokenizer(self, tokenizer: HfTokenizer) -> None:
         # Skip for mock configs
@@ -1222,19 +1271,29 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             self.model_config.renderer_num_workers,
         )
 
-    async def _render_with_timeout(self, coro):
-        """Run a template-rendering coroutine with a timeout.
-
-        On timeout, replaces the executor so subsequent renders are not
-        permanently blocked by the stuck thread.
-        """
+    async def _render_with_timeout(self, *args, **kwargs):
+        """Keep the queue and execution time under a single deadline."""
+        pool = self._executor._inner
+        job = pool.submit(safe_apply_chat_template, *args, **kwargs)
+        work = asyncio.wrap_future(job)
         timeout = envs.VLLM_CHAT_TEMPLATE_RENDER_TIMEOUT
         if timeout <= 0:
-            return await coro
+            return await work
         try:
-            return await asyncio.wait_for(coro, timeout=timeout)
+            return await asyncio.wait_for(work, timeout=timeout)
         except TimeoutError:
-            self._replace_executor()
+            if not work.cancelled():
+                raise  # The template itself raised TimeoutError.
+            # Only a job that never started can be cancelled. A late timeout
+            # from an abandoned pool must not replace its successor.
+            if job.cancel():
+                if pool is self._executor._inner:
+                    self._executor.replace_inner(queued_timeout=True)
+                raise TimeoutError(
+                    f"Chat template render timed out in the queue after {timeout}s."
+                ) from None
+            if job.running() and pool is self._executor._inner:
+                self._replace_executor()
             raise TimeoutError(
                 f"Chat template rendering timed out after "
                 f"{timeout}s. This may indicate a malicious or "
@@ -1245,6 +1304,22 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
     def _can_produce_offsets(self) -> bool:
         # Only fast tokenizers expose offset_mapping.
         return self.tokenizer is not None and self.tokenizer.is_fast
+
+    def supports_tool_reference(self, params: ChatParams) -> bool:
+        """String content flattens tool references before the template sees them."""
+        if self.tokenizer is None:
+            return False
+        template = resolve_chat_template(
+            self.tokenizer,
+            params.chat_template,
+            params.chat_template_kwargs.get("tools"),
+            model_config=self.model_config,
+        )
+        return (
+            template is not None
+            and "tool_reference" in template
+            and self._resolve_content_format(params) != "string"
+        )
 
     def _resolve_content_format(self, params: ChatParams) -> ChatTemplateContentFormat:
         return resolve_chat_template_content_format(
@@ -1269,12 +1344,8 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 _ensure_prompt_embeds_placeholder_token(tokenizer)
             )
 
-        conversation, mm_data, mm_uuids = parse_chat_messages(
-            messages,
-            model_config,
-            content_format=self._resolve_content_format(params),
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
+        conversation, mm_data, mm_uuids = self._parse_chat_messages(
+            messages, params, content_format=self._resolve_content_format(params)
         )
 
         # prompt_embeds tensors are carried by the tracker through mm_data,
@@ -1316,6 +1387,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             model_config,
             tokenizer,
             conversation,
+            prefix_token_cache=self._prefix_token_cache,
             **chat_template_kwargs,
         )
 
@@ -1386,12 +1458,8 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 _ensure_prompt_embeds_placeholder_token(tokenizer)
             )
 
-        conversation, mm_data, mm_uuids = await parse_chat_messages_async(
-            messages,
-            model_config,
-            content_format=self._resolve_content_format(params),
-            media_io_kwargs=params.media_io_kwargs,
-            mm_processor_kwargs=params.mm_processor_kwargs,
+        conversation, mm_data, mm_uuids = await self._parse_chat_messages_async(
+            messages, params, content_format=self._resolve_content_format(params)
         )
 
         prompt_embeds_tensors: list[torch.Tensor] | None = None
@@ -1408,12 +1476,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             visibility_check_kwargs = chat_template_kwargs.copy()
             visibility_check_kwargs["tokenize"] = False
             rendered = await self._render_with_timeout(
-                self._apply_chat_template_async(
-                    model_config,
-                    tokenizer,
-                    conversation,
-                    **visibility_check_kwargs,
-                )
+                model_config, tokenizer, conversation, **visibility_check_kwargs
             )
             assert isinstance(rendered, str)
             prompt_embeds_tensors, conversation = _filter_prompt_embeds_by_template(
@@ -1429,12 +1492,11 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
             chat_template_kwargs["tokenize"] = True
 
         prompt_raw = await self._render_with_timeout(
-            self._apply_chat_template_async(
-                model_config,
-                tokenizer,
-                conversation,
-                **chat_template_kwargs,
-            )
+            model_config,
+            tokenizer,
+            conversation,
+            prefix_token_cache=self._prefix_token_cache,
+            **chat_template_kwargs,
         )
 
         # NOTE: use_unified_vision_chunk is currently specific to Kimi-K2.5
