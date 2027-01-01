@@ -20,7 +20,7 @@ from vllm.utils.math_utils import cdiv, next_power_of_2
         "USE_LOWER_BOUND": lambda args: args["lower_bound"] is not None,
     }
 )
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def _kda_gate_beta_fwd_kernel(
     raw_g,
     raw_beta,
@@ -40,48 +40,100 @@ def _kda_gate_beta_fwd_kernel(
     BD: tl.constexpr,
     HAS_DT_BIAS: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
+    EVEN_D: tl.constexpr,
 ):
-    i_t, i_h = tl.program_id(0), tl.program_id(1)
-    o_t = i_t * BT + tl.arange(0, BT)
+    # Scalar int64 CTA base-pointer rebasing prevents int32 overflow on
+    # long/strided sequences (e.g. T >= 58,255 at stride_g_token = 3*96*128)
+    # while keeping intra-CTA offsets in 32-bit for CDNA3 buffer_load/store.
+    i_t = tl.program_id(0).to(tl.int64)
+    i_h = tl.program_id(1).to(tl.int64)
+    t_start = i_t * BT
+    o_t = tl.arange(0, BT)
     o_d = tl.arange(0, BD)
-    m_t = o_t < T
-    m_d = o_d < D
+    full_t = t_start + BT <= T
 
-    p_g = raw_g + o_t[:, None] * stride_g_token + i_h * D + o_d[None, :]
-    b_g = tl.load(p_g, mask=m_t[:, None] & m_d[None, :], other=0.0).to(tl.float32)
+    g_base = raw_g + t_start * stride_g_token + i_h * D
+    gate_base = gate + (t_start * H + i_h) * D
+    beta_in_base = raw_beta + t_start * stride_beta_token + i_h
+    beta_out_base = beta_out + t_start * H + i_h
+
+    off_g = o_t[:, None] * stride_g_token + o_d[None, :]
+    off_gate = o_t[:, None] * (H * D) + o_d[None, :]
+
+    a_val = tl.load(A_log + i_h).to(tl.float32)
+
+    if EVEN_D:
+        if full_t:
+            b_g = tl.load(g_base + off_g).to(tl.float32)
+            b_beta = tl.load(beta_in_base + o_t * stride_beta_token).to(tl.float32)
+        else:
+            m_t = o_t < (T - t_start)
+            b_g = tl.load(g_base + off_g, mask=m_t[:, None], other=0.0).to(tl.float32)
+            b_beta = tl.load(
+                beta_in_base + o_t * stride_beta_token, mask=m_t, other=0.0
+            ).to(tl.float32)
+    else:
+        m_d = o_d[None, :] < D
+        if full_t:
+            b_g = tl.load(g_base + off_g, mask=m_d, other=0.0).to(tl.float32)
+            b_beta = tl.load(beta_in_base + o_t * stride_beta_token).to(tl.float32)
+        else:
+            m_t = o_t < (T - t_start)
+            b_g = tl.load(g_base + off_g, mask=m_t[:, None] & m_d, other=0.0).to(
+                tl.float32
+            )
+            b_beta = tl.load(
+                beta_in_base + o_t * stride_beta_token, mask=m_t, other=0.0
+            ).to(tl.float32)
+
     if HAS_DT_BIAS:
-        b_bias = tl.load(
-            dt_bias + i_h * D + o_d,
-            mask=m_d,
-            other=0.0,
-        ).to(tl.float32)
+        if EVEN_D:
+            b_bias = tl.load(dt_bias + i_h * D + o_d).to(tl.float32)
+        else:
+            b_bias = tl.load(
+                dt_bias + i_h * D + o_d,
+                mask=o_d < D,
+                other=0.0,
+            ).to(tl.float32)
         b_g += b_bias[None, :]
 
-    b_a = exp(tl.load(A_log + i_h).to(tl.float32))
+    b_a = exp(a_val)
     if USE_LOWER_BOUND:
         b_gate = lower_bound * tl.sigmoid(b_a * b_g)
     else:
-        b_scaled = b_g * softplus_beta
-        b_softplus = tl.where(
-            b_scaled > softplus_threshold,
-            b_g,
-            log(1.0 + tl.exp(b_scaled)) / softplus_beta,
-        )
+        if softplus_beta == 1.0:
+            use_linear = b_g > softplus_threshold
+            safe_g = tl.where(use_linear, 0.0, b_g)
+            b_softplus = tl.where(use_linear, b_g, log(1.0 + tl.exp(safe_g)))
+        else:
+            b_scaled = b_g * softplus_beta
+            use_linear = b_scaled > softplus_threshold
+            safe_g = tl.where(use_linear, 0.0, b_scaled)
+            b_softplus = tl.where(
+                use_linear,
+                b_g,
+                log(1.0 + tl.exp(safe_g)) / softplus_beta,
+            )
         b_gate = -b_a * b_softplus
 
-    p_gate = gate + (o_t[:, None] * H + i_h) * D + o_d[None, :]
-    tl.store(
-        p_gate,
-        b_gate,
-        mask=m_t[:, None] & m_d[None, :],
-    )
-
-    b_beta = tl.load(
-        raw_beta + o_t * stride_beta_token + i_h,
-        mask=m_t,
-        other=0.0,
-    ).to(tl.float32)
-    tl.store(beta_out + o_t * H + i_h, tl.sigmoid(b_beta), mask=m_t)
+    b_beta_sig = tl.sigmoid(b_beta)
+    if EVEN_D:
+        if full_t:
+            tl.store(gate_base + off_gate, b_gate)
+            tl.store(beta_out_base + o_t * H, b_beta_sig)
+        else:
+            m_t = o_t < (T - t_start)
+            tl.store(gate_base + off_gate, b_gate, mask=m_t[:, None])
+            tl.store(beta_out_base + o_t * H, b_beta_sig, mask=m_t)
+    else:
+        m_d = o_d[None, :] < D
+        if full_t:
+            tl.store(gate_base + off_gate, b_gate, mask=m_d)
+            tl.store(beta_out_base + o_t * H, b_beta_sig)
+        else:
+            m_t = o_t < (T - t_start)
+            tl.store(gate_base + off_gate, b_gate, mask=m_t[:, None] & m_d)
+            tl.store(beta_out_base + o_t * H, b_beta_sig, mask=m_t)
 
 
 def _fused_kda_gate_beta(
@@ -98,8 +150,17 @@ def _fused_kda_gate_beta(
     assert raw_beta.stride(2) == 1
     gate = torch.empty((B, T, H, D), dtype=torch.float32, device=raw_g.device)
     beta = torch.empty((B, T, H), dtype=torch.float32, device=raw_beta.device)
+    if T == 0:
+        return gate, beta
 
-    BT = 16
+    bd = next_power_of_2(D)
+    if T <= 16:
+        BT, num_warps = 4, 1
+    elif T <= 64:
+        BT, num_warps = 16, 2
+    else:
+        BT, num_warps = 16, 4
+
     _kda_gate_beta_fwd_kernel[(cdiv(T, BT), H)](
         raw_g=raw_g,
         raw_beta=raw_beta,
@@ -116,8 +177,10 @@ def _fused_kda_gate_beta(
         H=H,
         D=D,
         BT=BT,
-        BD=next_power_of_2(D),
-        num_warps=4,
+        BD=bd,
+        EVEN_D=bd == D,
+        num_warps=num_warps,
+        num_stages=1,
     )
     return gate, beta
 
@@ -168,11 +231,11 @@ def fused_recurrent_kda_fwd_kernel(
     SEQUENCE_LENGTH: tl.constexpr,
     num_stages: tl.constexpr,
 ):
-    pid = tl.program_id(0)
-    i_v = pid % tl.cdiv(V, BV)
+    pid = tl.program_id(0).to(tl.int64)
+    i_v = (pid % tl.cdiv(V, BV)).to(tl.int32)
     i_nh = pid // tl.cdiv(V, BV)
     if IS_SINGLE_SEQUENCE:
-        i_n, i_h = 0, i_nh
+        i_n, i_h = tl.full((), 0, tl.int64), i_nh
     else:
         i_n, i_h = i_nh // H, i_nh % H
     if SEQUENCE_LENGTH:
@@ -556,7 +619,8 @@ def fused_recurrent_kda_packed_decode_kernel(
     SOFTPLUS_THRESHOLD: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
 ):
-    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    i_v = tl.program_id(0)
+    i_nh = tl.program_id(1).to(tl.int64)
     i_n, i_h = i_nh // H, i_nh % H
 
     o_k = tl.arange(0, BK)
