@@ -168,13 +168,21 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         router = router.merge(generation_routes(&state, gates.scale_out));
     }
 
-    // Like Python, `/v1/embeddings` serves token embeddings when they are the
-    // model's default pooling task, and otherwise needs the `embed` task.
+    // Like Python, `/v1/embeddings` serves the model's default pooling task,
+    // `embed` or `token_embed`. A model that supports `embed` but defaults to
+    // another task gets a 501.
     if info.pooling_task == Some(PoolingTask::TokenEmbed) {
         // TODO: implement token embeddings.
         router = router.route("/v1/embeddings", post(not_supported));
     } else if (info.supported_tasks).contains(&EngineTask::Pooling(PoolingTask::Embed)) {
-        router = router.route("/v1/embeddings", post(openai::embeddings));
+        let handler = match info.pooling_task {
+            // Engines that predate the field report no default.
+            Some(PoolingTask::Embed) | None => post(openai::embeddings),
+            Some(_) => post(|| async {
+                not_implemented("The model does not support Embeddings API".to_owned())
+            }),
+        };
+        router = router.route("/v1/embeddings", handler);
     }
 
     // Process checkpoint lifecycle, which requires sleep mode.

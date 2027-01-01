@@ -3178,6 +3178,85 @@ async fn embeddings_returns_openai_response_and_pooling_usage() {
     engine_task.finish().await;
 }
 
+/// Like Python, a model that supports `embed` but defaults to another pooling
+/// task, as BGE-M3 does, has no embeddings API.
+#[tokio::test]
+async fn embeddings_route_requires_embed_as_the_default_pooling_task() {
+    for pooling_task in [
+        PoolingTask::TokenClassify,
+        PoolingTask::EmbedAndTokenClassify,
+    ] {
+        let ready = EngineCoreReadyResponse {
+            supported_tasks: vec![PoolingTask::Embed.into(), pooling_task.into()],
+            pooling_task: Some(pooling_task),
+            ..default_ready_response()
+        };
+        let (state, engine_task) = test_admin_state_with_ready_and_engine_script(ready, |_, _| {
+            boxed_test_future(std::future::pending())
+        })
+        .await;
+        let mut app = build_router(state);
+
+        // A request that is wrongly accepted would wait for the engine.
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            embeddings_request(&mut app, json!({"input": "hi"})),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("submitted to the engine: {pooling_task:?}"));
+        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        expect_test::expect![[r#"{"error":{"message":"The model does not support Embeddings API","type":"NotImplementedError","param":null,"code":501}}"#]].assert_eq(std::str::from_utf8(&body).unwrap());
+        engine_task.abort_and_join().await;
+    }
+}
+
+/// Like Python, an embeddings request takes its priority from the body only, and
+/// the headers that steer generation requests are not even validated.
+#[tokio::test]
+async fn embeddings_ignores_generation_headers() {
+    let (app, engine_task) = test_embedding_app(|dealer, push| {
+        boxed_test_future(async move {
+            let request = decode_add_request(&recv_engine_message(dealer).await);
+            assert_eq!(request.priority, 2);
+            assert_eq!(request.data_parallel_rank, None);
+            assert_eq!(request.session_id, None);
+            send_outputs(
+                push,
+                RequestBatchOutputs {
+                    outputs: vec![EngineCoreOutput {
+                        request_id: request.request_id.clone(),
+                        pooling_output: Some(Box::new(
+                            WireTensor::from_f32(vec![1], vec![0.5]).expect("embedding tensor"),
+                        )),
+                        finish_reason: Some(EngineCoreFinishReason::Stop),
+                        ..Default::default()
+                    }],
+                    finished_requests: Some(BTreeSet::from([request.request_id])),
+                    ..Default::default()
+                }
+                .into(),
+            )
+            .await;
+        })
+    })
+    .await;
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/embeddings")
+        .header("content-type", "application/json")
+        .header("X-Vllm-Priority", "high")
+        .header("X-data-parallel-rank", "7")
+        .header("X-Session-ID", "session")
+        .body(Body::from(
+            json!({"input": "hi", "priority": 2}).to_string(),
+        ))
+        .expect("build request");
+    let response = app.oneshot(request).await.expect("call app");
+    assert_eq!(response.status(), StatusCode::OK);
+    engine_task.finish().await;
+}
+
 /// Each input of a batch is its own engine request, with the input index
 /// appended to the request ID, and the response keeps the input order whatever
 /// order the engine finishes in.
@@ -3312,6 +3391,7 @@ async fn embeddings_rejects_invalid_requests() {
         json!({"input": "a", "embed_dtype": "float16"}),
         json!({"input": "a", "padding": "max_length"}),
         json!({"input": "a", "normalize": false}),
+        json!({"input": "a", "normalize": null}),
     ] {
         // A request that is wrongly accepted would wait for the engine.
         let response = tokio::time::timeout(
@@ -3337,6 +3417,7 @@ async fn embeddings_rejects_invalid_requests() {
             "truncate_prompt_tokens: invalid truncate_prompt_tokens=-2; must be >= -1",
             "embed_dtype: The Rust frontend currently supports only embed_dtype=\"float32\".",
             "padding: The Rust frontend currently supports only padding=\"do_not_pad\".",
+            "normalize: Parameter `normalize` was removed; use `use_activation` instead.",
             "normalize: Parameter `normalize` was removed; use `use_activation` instead.",
         ]
     "#]].assert_debug_eq(&errors);

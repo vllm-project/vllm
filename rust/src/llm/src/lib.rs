@@ -217,9 +217,14 @@ impl EngineCoreLlm {
             )),
             supported_tasks: client.ready_response().supported_tasks.clone(),
             pooling_task: client.ready_response().pooling_task,
-            max_embed_len: match client.ready_response().max_embed_len {
-                Some(len) => Some(u32::try_from(len).unwrap_or(u32::MAX)),
-                None => (client.ready_response().enable_chunked_processing).then_some(u32::MAX),
+            max_embed_len: {
+                let ready = client.ready_response();
+                match ready.max_embed_len {
+                    // Like Python, 0 counts as unset without chunked processing.
+                    None | Some(0) if !ready.enable_chunked_processing => None,
+                    None => Some(u32::MAX),
+                    Some(len) => Some(u32::try_from(len).unwrap_or(u32::MAX)),
+                }
             },
         };
         let admission = Admission::new(client.model_name(), AdmissionLimits::default());

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use vllm_text::TruncationSide;
 
@@ -64,7 +64,9 @@ pub(crate) struct EmbeddingRequest {
     /// Whether to pad the prompt. Only `do_not_pad`, the default, is
     /// implemented.
     pub padding: Option<Padding>,
-    /// Removed from the API in favor of `use_activation`, and rejected.
+    /// Removed from the API in favor of `use_activation`, and rejected whenever
+    /// the key is present, even as `null`.
+    #[serde(default, deserialize_with = "deserialize_present")]
     pub normalize: Option<Value>,
     /// Request ID used throughout inference and returned in the response.
     pub request_id: Option<String>,
@@ -78,6 +80,13 @@ pub(crate) struct EmbeddingRequest {
     /// Byte order used for base64-encoded output.
     #[serde(default)]
     pub endianness: Endianness,
+}
+
+/// Deserialize a present key as `Some`, including an explicit `null`.
+fn deserialize_present<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Serialize)]

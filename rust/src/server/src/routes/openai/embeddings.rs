@@ -21,7 +21,7 @@ use super::completions::validate_prompt_count;
 use super::utils::types::Usage;
 use crate::error::{ApiError, bail_invalid_request, engine_error, text_request_error};
 use crate::state::AppState;
-use crate::utils::{Json, resolve_request_context, unix_timestamp};
+use crate::utils::{Json, resolve_request_id, unix_timestamp};
 
 /// Serve one OpenAI-compatible embeddings request through the shared text
 /// facade.
@@ -30,7 +30,9 @@ pub async fn embeddings(
     headers: HeaderMap,
     Json(request): Json<EmbeddingRequest>,
 ) -> Result<Response, ApiError> {
-    let ctx = resolve_request_context(&headers, "embd-", request.request_id.as_deref())?;
+    // Like Python, pooling requests ignore the priority, data-parallel rank and
+    // session headers that generation requests accept.
+    let response_id = resolve_request_id(&headers, "embd-", request.request_id.as_deref())?;
     let lora_resolution = state.resolve_model_with_loras(request.model.as_deref()).await;
     lora_resolution.model_names.check(request.model.as_deref())?;
     validate_prompt_count(
@@ -52,13 +54,11 @@ pub async fn embeddings(
         .transpose()
         .map_err(|error| text_request_error("invalid prompt truncation", error))?;
 
-    let response_id = ctx.request_id.clone();
     let request_span = tracing::info_span!("embeddings", request_id = %response_id);
     let params = EmbeddingParams {
         dimensions: request.dimensions,
         use_activation: request.use_activation,
     };
-    let priority = ctx.priority.or(request.priority).unwrap_or(0);
     let text = state.chat.text();
 
     // Prepare every input before submitting any, so a request that fails
@@ -73,11 +73,11 @@ pub async fn embeddings(
                 params: params.clone(),
                 prompt_truncation,
                 add_special_tokens: request.add_special_tokens.unwrap_or(true),
-                priority,
+                priority: request.priority.unwrap_or(0),
                 cache_salt: request.cache_salt.clone(),
                 trace_headers: None,
-                data_parallel_rank: ctx.data_parallel_rank,
-                session_id: ctx.session_id.clone(),
+                data_parallel_rank: None,
+                session_id: None,
                 lora_request: lora_resolution.lora_request.clone(),
                 arrival_time: None,
             };
