@@ -1315,8 +1315,7 @@ class TieringOffloadingManager(OffloadingManager):
         """Release the request's plan and find its first key that has no space.
 
         Any load that reaches that key also reads the ones before it, so it
-        does not fit either. Without a key to promote, a load always fits. If
-        each key needs a slot of its own, the free slots limit the next load.
+        does not fit either. Without a key to promote, a load always fits.
         """
         self._release_plan(req_id)
         others = self._pending_evictable_residents()
@@ -1327,23 +1326,22 @@ class TieringOffloadingManager(OffloadingManager):
         )
         num_needed = 0
         promotes = False
-        only_new_promotions = True
-        first_without_space = None
-        keys = sorted(position_of, key=position_of.__getitem__)
-        for key in keys:
+        for key in sorted(position_of, key=position_of.__getitem__):
             evictable = self.primary_tier.is_evictable(key)
             if evictable is None:
                 promotes = True
-                takes_slot = key not in self._unallocated_promotion_keys
+                num_needed += self.is_new_key(key)
             else:
-                takes_slot = evictable and key not in others
-            only_new_promotions &= evictable is None and takes_slot
-            num_needed += takes_slot
-            if first_without_space is None and promotes and num_needed > num_free:
-                first_without_space = key
-        return NoSpace(
-            max_position=position_of[first_without_space or keys[-1]] - 1,
-            max_num_keys=num_free if only_new_promotions else None,
+                num_needed += evictable and key not in others
+            if promotes and num_needed > num_free:
+                break
+        return NoSpace(position_of[key] - 1, max_num_new_keys=max(num_free, 0))
+
+    @override
+    def is_new_key(self, key: OffloadKey) -> bool:
+        return (
+            self.primary_tier.is_evictable(key) is None
+            and key not in self._unallocated_promotion_keys
         )
 
     def _pin_readable(self, state: RequestState, keys: Collection[OffloadKey]) -> None:

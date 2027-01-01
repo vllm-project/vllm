@@ -116,6 +116,9 @@ def _groups(layout):
             full_layer(AttentionSpec(**kw)),
             full_layer(AttentionSpec(**dict(kw, block_size=2 * BS))),
         ],
+        "swa4": lambda: [
+            sliding_window_layer(AttentionSpec(**kw), sliding_window=4 * BS),
+        ],
         "full/swa2": lambda: [
             full_layer(AttentionSpec(**kw)),
             sliding_window_layer(AttentionSpec(**kw), sliding_window=2 * BS),
@@ -349,7 +352,14 @@ def test_second_request_adds_to_the_chunks_the_first_promotes():
     """The first request promotes 7 + 2 chunks and leaves two slots free. The
     second one shares them, so 8 + 2 chunks fit."""
     commits = _run("full/swa2", 7, 28, 64, cpu_chunks=11, second_prompt_chunks=16)
-    assert commits[:4] == [(9, True), (18, False), (11, False), (10, True)]
+    assert commits[:3] == [(9, True), (18, False), (10, True)]
+
+
+def test_window_pinned_by_another_request_needs_no_room():
+    """The first request promotes the window of chunks 5 to 8 and leaves two slots
+    free. A load of 10 chunks shares two of them, so one retry finds it."""
+    commits = _run("swa4", 8, 32, 64, cpu_chunks=6, second_prompt_chunks=16)
+    assert commits[:3] == [(4, True), (4, False), (4, True)]
 
 
 def test_longer_load_can_read_fewer_chunks():

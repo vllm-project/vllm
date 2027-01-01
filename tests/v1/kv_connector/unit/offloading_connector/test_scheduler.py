@@ -2736,7 +2736,7 @@ def test_refused_commit_loads_the_primary_tier_hit(commit_readable_hits):
             if resident(key, req_context) is not LookupResult.HIT
         ]
         if absent:
-            return NoSpace(min(absent) - 1, None)
+            return NoSpace(min(absent) - 1, max_num_new_keys=0)
         return CommittedHits(dict.fromkeys(keys, CacheHitSource.HOST), readable=True)
 
     manager = scheduler.manager
@@ -2750,7 +2750,7 @@ def test_refused_commit_loads_the_primary_tier_hit(commit_readable_hits):
     assert hit[0] == 28
     calls = commit.call_args_list
     if not commit_readable_hits:
-        assert [commit_hits(*call.args) for call in calls] == [NoSpace(31, None)]
+        assert [commit_hits(*call.args) for call in calls] == [NoSpace(31, 0)]
         return
     refused, committed = calls
     for attempt in calls:
@@ -2784,7 +2784,7 @@ def test_refused_load_retries_a_partial_tail_that_is_already_pinned():
             if pinned(key, req_context) is not LookupResult.HIT
         )
         if len(need_slot) > 1:
-            return NoSpace(need_slot[1] - 1, max_num_keys=1)
+            return NoSpace(need_slot[1] - 1, max_num_new_keys=1)
         return CommittedHits(dict.fromkeys(keys, CacheHitSource.DISK), readable=False)
 
     manager = scheduler.manager

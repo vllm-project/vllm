@@ -14,6 +14,7 @@ from collections.abc import (
 from collections.abc import Set as AbstractSet
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
+from itertools import accumulate
 from typing import Any, NamedTuple
 
 from vllm.config import VllmConfig
@@ -1712,9 +1713,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             if not self.config.supports_partial_tail:
                 groups = self.config.kv_group_configs
                 end = round_down(end, min(group.tokens_per_chunk for group in groups))
-                if result.max_num_keys is not None:
-                    # The windows below that chunk need space too.
-                    end = self._largest_load_of(req_status, end, result.max_num_keys)
+                # The windows below that chunk need space too.
+                end = self._skip_loads_without_space(req_status, end, result)
             max_num_new_tokens = end - start
 
     def _recommit_pending_plan(
@@ -1830,30 +1830,32 @@ class OffloadingConnectorScheduler(OffloadingParent):
             )
         )
 
-    def _num_keys_to_commit(
-        self, req_status: RequestOffloadState, num_cached_tokens: int
+    def _skip_loads_without_space(
+        self, req_status: RequestOffloadState, boundary: int, no_space: NoSpace
     ) -> int:
-        """Return how many keys a load to num_cached_tokens reads."""
-        return sum(
-            max(cdiv(num_cached_tokens, group.tokens_per_chunk) - start_chunk_idx, 0)
-            for group, _, start_chunk_idx in self._load_ranges(
-                req_status, num_cached_tokens
-            )
-        )
-
-    def _largest_load_of(
-        self, req_status: RequestOffloadState, boundary: int, max_num_keys: int
-    ) -> int:
-        """Return the largest end up to `boundary` that reads at most
-        `max_num_keys` keys, or the local prefix if there is none."""
+        """Return the largest end up to `boundary` that reads few enough new keys
+        to fit, or the local prefix if there is none."""
         start = req_status.num_locally_computed_tokens
         groups = self.config.kv_group_configs
         chunk_size = min(group.tokens_per_chunk for group in groups)
+        # For each group, the number of new keys before each chunk.
+        num_new_before = [
+            list(
+                accumulate(map(self.manager.is_new_key, state.offload_keys), initial=0)
+            )
+            for state in req_status.group_states
+        ]
         end = boundary
         # A bisect does not work here: a longer load can read fewer keys, as
         # chunked local attention reads none at the end of an attention chunk.
         while end > start:
-            num_extra = self._num_keys_to_commit(req_status, end) - max_num_keys
+            num_extra = -no_space.max_num_new_keys
+            for (group, _, start_chunk_idx), num_new in zip(
+                self._load_ranges(req_status, end), num_new_before
+            ):
+                end_chunk_idx = cdiv(end, group.tokens_per_chunk)
+                if start_chunk_idx < end_chunk_idx:
+                    num_extra += num_new[end_chunk_idx] - num_new[start_chunk_idx]
             if num_extra <= 0:
                 return end
             # Each chunk less drops at most one key per group.

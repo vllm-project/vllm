@@ -212,10 +212,8 @@ class NoSpace(NamedTuple):
 
     # No shorter load that ends past this token position fits now.
     max_position: int
-    # A hint: try at most this many keys next. None if the manager cannot tell.
-    # A shorter load can read earlier window keys that another request already
-    # pins, and those need no space.
-    max_num_keys: int | None
+    # No load fits that reads more new keys than this (`is_new_key`).
+    max_num_new_keys: int
 
 
 class LoadStoreSpec:
@@ -516,6 +514,14 @@ class OffloadingManager(ABC):
 
         """
         pass
+
+    def is_new_key(self, key: OffloadKey) -> bool:
+        """Whether a commit of `key` needs a slot that nothing holds for it yet.
+
+        The caller asks after NoSpace: a shorter load can read earlier window
+        keys that another request already pins or promotes.
+        """
+        return True
 
     @abstractmethod
     def prepare_load(

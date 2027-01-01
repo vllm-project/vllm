@@ -1863,7 +1863,7 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits(secondary, [16, 32, 48], _CTX).sources
         plan = secondary + resident
         assert self.manager.commit_hits(plan, positions_for(plan), waiter) == NoSpace(
-            95, None
+            95, 5 if req_id == _CTX.req_id else 2
         )
         plan = secondary + resident[:2]
         assert self.manager.commit_hits(plan, positions_for(plan), waiter).sources
@@ -1915,7 +1915,7 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits(first[:1], [16], other).sources
         assert self.manager.commit_hits(
             combined, positions_for(combined), _CTX
-        ) == NoSpace(95, None)
+        ) == NoSpace(95, 4)
         self._simulate_on_schedule_end()
         assert self.primary_tier.lookup([first[0]], other)[0] is not LookupResult.MISS
 
@@ -2846,7 +2846,7 @@ class TestTieringOffloadingManager:
         assert resident in self.manager._req_state[_CTX.req_id].commit_pins
         assert self.manager.commit_hits(
             [resident, secondary], [16, 32], _CTX
-        ) == NoSpace(31, None)
+        ) == NoSpace(31, 1)
 
     def test_recommit_repins_readable_keys(self, manager_setup):
         chunk = to_keys([47])[0]
@@ -3025,7 +3025,7 @@ class TestTieringOffloadingManager:
         # The next step reads the failed claim back; the write still holds the slot.
         self._simulate_on_schedule_end()
         assert self.manager.commit_hits(plan, positions_for(plan), _CTX) == NoSpace(
-            79, None
+            79, 4
         )
 
     def _lose_promotion_room(
@@ -3292,7 +3292,7 @@ class TestTieringOffloadingManager:
 
         plan = [*residents, secondary]
         assert self.manager.commit_hits(plan, positions_for(plan), _CTX) == NoSpace(
-            79, None
+            79, 4
         )
         assert not self.manager._pending_load_submissions
         assert self.manager._req_state[_CTX.req_id].commit_pins == set()
@@ -3337,7 +3337,7 @@ class TestTieringOffloadingManager:
         plan_b = [*residents_b, secondary_b]
         assert self.manager.commit_hits(
             plan_b, positions_for(plan_b), ctx_b
-        ) == NoSpace(47, None)
+        ) == NoSpace(47, 1)
         assert self.manager._req_state[ctx_b.req_id].commit_pins == set()
         assert secondary_b not in self.manager._inflight_promotion_keys
 
@@ -3984,7 +3984,7 @@ class TestTieringOffloadingManager:
         assert self.manager.lookup([resident], _CTX)[0] is LookupResult.HIT
         plan = [resident, *secondary]
         assert self.manager.commit_hits(plan, positions_for(plan), _CTX) == NoSpace(
-            79, None
+            79, 3
         )
         assert not self.manager._pending_load_submissions
         assert not self.manager._inflight_promotion_keys
@@ -4007,17 +4007,17 @@ class TestTieringOffloadingManager:
         self._start_request(other)
         self._write_primary(residents, other)
         if taken == "pinned":
-            theirs, num_fitting = residents, 5
+            theirs, num_fitting, num_free = residents, 5, 3
         else:
             # Its promotions will take every chunk but the two residents.
-            theirs, num_fitting = secondary[5:], 2
+            theirs, num_fitting, num_free = secondary[5:], 2, 2
         assert self.manager.commit_hits(theirs, positions_for(theirs), other).sources
 
         self._start_request()
         plan = residents + secondary[:5]
         positions = positions_for(plan)
         refused = self.manager.commit_hits(plan, positions, _CTX)
-        assert refused == NoSpace(positions[num_fitting] - 1, None)
+        assert refused == NoSpace(positions[num_fitting] - 1, num_free)
         fitting = plan[:num_fitting]
         assert self.manager.commit_hits(fitting, positions[:num_fitting], _CTX).sources
 
