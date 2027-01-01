@@ -33,6 +33,7 @@ class NixlKVConnectorStats(KVConnectorStats):
     def reset(self):
         # Must be serializable
         self.data: dict[str, list[float | int]] = {
+            "prepare_duration": [],
             "transfer_duration": [],
             "post_duration": [],
             "d2h_duration": [],
@@ -46,6 +47,9 @@ class NixlKVConnectorStats(KVConnectorStats):
             "num_notifications_after_expiry": [],
             "num_declined_expired_reads": [],
         }
+
+    def record_prepare(self, duration_s: float) -> None:
+        self.data["prepare_duration"].append(duration_s)
 
     def record_transfer(self, res: "nixlXferTelemetry | None"):
         # Keep metrics units consistent with rest of the code: time us->s
@@ -90,13 +94,14 @@ class NixlKVConnectorStats(KVConnectorStats):
         return old
 
     def is_empty(self) -> bool:
-        # A pull producer can report host copies without initiating a transfer.
+        # Preparation, staging and failures can arrive without a completed transfer.
         return not any(self.data.values())
 
     def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
         if not other.is_empty():
             for k, v in other.data.items():
-                accumulator = self.data[k]
+                # Older workers omit preparation timings.
+                accumulator = self.data.setdefault(k, [])
                 assert isinstance(accumulator, list)
                 accumulator.extend(v)
         return self
@@ -123,8 +128,14 @@ class NixlKVConnectorStats(KVConnectorStats):
                 interval_stats[f"Avg {direction.upper()} time (ms)"] = round(
                     sum(copies) * 1e3 / len(copies), 3
                 )
+        prepare_stats = {}
+        if durations := self.data.get("prepare_duration"):
+            prepare_ms = np.asarray(durations) * 1e3
+            prepare_stats = {
+                "Avg prepare time (ms)": round(prepare_ms.mean().item(), 3),
+                "P90 prepare time (ms)": round(np.percentile(prepare_ms, 90).item(), 3),
+            }
         if self.num_successful_transfers == 0:
-            # Local copies and failures can occur without a successful transfer.
             return {
                 "Num successful transfers": 0,
                 "Avg xfer time (ms)": 0,
@@ -134,6 +145,7 @@ class NixlKVConnectorStats(KVConnectorStats):
                 "Avg MB per transfer": 0,
                 "Throughput (MB/s)": 0,
                 "Avg number of descriptors": 0,
+                **prepare_stats,
                 **interval_stats,
             }
 
@@ -160,6 +172,7 @@ class NixlKVConnectorStats(KVConnectorStats):
             "Avg MB per transfer": round(avg_mb.item(), 3),
             "Throughput (MB/s)": round(throughput_mb_s.item(), 3),
             "Avg number of descriptors": round(descs.mean().item(), 1),
+            **prepare_stats,
             **interval_stats,
         }
 
@@ -224,6 +237,33 @@ class NixlPromMetrics(KVConnectorPromMetrics):
             self.host_copy_time[direction] = create_metric_per_engine(
                 histogram, self.per_engine_labelvalues
             )
+        nixl_histogram_prepare_time = self._histogram_cls(
+            name="vllm:nixl_prepare_time_seconds",
+            documentation="Time spent in successful NIXL make_prepped_xfer calls "
+            "in seconds.",
+            buckets=[
+                0.00001,
+                0.000025,
+                0.00005,
+                0.0001,
+                0.00025,
+                0.0005,
+                0.001,
+                0.0025,
+                0.005,
+                0.01,
+                0.025,
+                0.05,
+                0.1,
+                0.25,
+                0.5,
+                1.0,
+            ],
+            labelnames=labelnames,
+        )
+        self.nixl_histogram_prepare_time = create_metric_per_engine(
+            nixl_histogram_prepare_time, self.per_engine_labelvalues
+        )
         # uniform 2kb to 16gb range
         buckets = [2 ** (10 + i) for i in range(1, 25, 2)]
         nixl_histogram_bytes_transferred = self._histogram_cls(
@@ -321,6 +361,8 @@ class NixlPromMetrics(KVConnectorPromMetrics):
         for direction, metrics in self.host_copy_time.items():
             for value in transfer_stats_data.get(f"{direction}_duration", ()):
                 metrics[engine_idx].observe(value)
+        for duration in transfer_stats_data.get("prepare_duration", ()):
+            self.nixl_histogram_prepare_time[engine_idx].observe(duration)
         for prom_obj, list_item_key in zip(
             [
                 self.nixl_histogram_xfer_time,

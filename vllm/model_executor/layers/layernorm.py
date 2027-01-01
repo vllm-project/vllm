@@ -16,6 +16,7 @@ from vllm.kernels.triton.fused_add_layer_norm import (
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.determinism.batch_invariant import rms_norm_batch_invariant
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
 
@@ -486,6 +487,10 @@ class RMSNormGated(CustomOp):
         return self.forward_cuda(x, z)
 
 
+# CUDA caps grid[1] at 65,535 blocks.
+_CUDA_MAX_GRID_DIM = 65535
+
+
 def _fla_rms_norm_gated(
     x: torch.Tensor,
     z: torch.Tensor | None,
@@ -496,8 +501,25 @@ def _fla_rms_norm_gated(
     activation: str,
 ) -> torch.Tensor:
     from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
+        rms_norm_gated_per_head,
         rmsnorm_fn,
     )
+
+    if (
+        current_platform.is_cuda()
+        and group_size is None
+        and z is not None
+        and x.ndim == 3
+        and 0 < x.shape[1] <= _CUDA_MAX_GRID_DIM
+        and x.shape[1] * max(x.shape[0], x.shape[2]) < 2**31
+        and z.shape == x.shape
+        and x.is_contiguous()
+        and z.stride(-1) == 1
+        and z.stride(-2) == x.shape[-1]
+        and weight.shape == (x.shape[-1],)
+        and weight.stride(-1) == 1
+    ):
+        return rms_norm_gated_per_head(x, z, weight, eps, norm_before_gate, activation)
 
     return rmsnorm_fn(
         x,

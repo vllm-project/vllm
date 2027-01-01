@@ -486,6 +486,7 @@ def _fanout_save_worker(remote_agents: set[str]) -> _FanoutSaveWorker:
     worker.pp_size = 1
     worker.use_mla = True
     worker._has_mamba = False
+    worker.layer_to_spec = {}
     worker._transfer_layer_names = {"layer0"}
     worker._remote_agents = {engine_id: {"agent"} for engine_id in remote_agents}
     # Set by the handshake callback even when one of the targets failed.
@@ -978,7 +979,7 @@ def write_producer(monkeypatch, producer_role):
         scheduler=scheduler,
         connector=scheduler.connector.connector_scheduler,
         worker=worker,
-        free_blocks=scheduler.kv_cache_manager.block_pool.get_num_free_blocks,
+        free_blocks=scheduler.kv_cache_manager.get_num_free_blocks,
     )
 
 
