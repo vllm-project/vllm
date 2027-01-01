@@ -7,6 +7,7 @@ import pytest
 from tests.models.registry import HF_EXAMPLE_MODELS
 from vllm import SamplingParams
 from vllm.assets.audio import AudioAsset
+from vllm.assets.image import ImageAsset
 
 from ...utils import check_logprobs_close
 
@@ -165,4 +166,39 @@ def test_audio_dtype_differs_from_checkpoint(vllm_runner) -> None:
         outputs_1_lst=outputs["float16"],
         name_0="bfloat16",
         name_1="float16",
+    )
+
+
+@pytest.mark.core_model
+def test_gemma3n_dtype_differs_from_checkpoint(vllm_runner) -> None:
+    """Image and audio work when `dtype` is not the BF16 of the checkpoint's config."""
+    prompts = [
+        f"<start_of_turn>user\n{placeholder}{text}<end_of_turn>\n<start_of_turn>model\n"
+        for placeholder, text in (
+            ("<image_soft_token>", "Describe the image."),
+            ("<audio_soft_token>", "Transcribe this audio."),
+        )
+    ]
+    images = [ImageAsset("stop_sign").pil_image, None]
+    audios = [None, [AudioAsset("mary_had_lamb").audio_and_sample_rate]]
+
+    outputs = {}
+    for dtype in ("bfloat16", "float32"):
+        with vllm_runner(
+            MODELS["Gemma3nForConditionalGeneration"],
+            dtype=dtype,
+            enforce_eager=True,
+            # Profile 4 images instead of 32 so float32 fits a 35 GB GPU.
+            max_num_batched_tokens=1024,
+            limit_mm_per_prompt={"image": 1, "audio": 1},
+        ) as vllm_model:
+            outputs[dtype] = vllm_model.generate_greedy_logprobs(
+                prompts, max_tokens=32, num_logprobs=5, images=images, audios=audios
+            )
+
+    check_logprobs_close(
+        outputs_0_lst=outputs["bfloat16"],
+        outputs_1_lst=outputs["float32"],
+        name_0="bfloat16",
+        name_1="float32",
     )
