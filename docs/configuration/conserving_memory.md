@@ -75,6 +75,21 @@ from vllm import LLM
 llm = LLM(model="meta-llama/Llama-3.1-8B-Instruct", enforce_eager=True)
 ```
 
+### Long KV prefill graphs
+
+With an FA4 build supporting SM100 BF16 paged SplitKV prefill for head
+dimension 512, you can opt into extra FULL graphs for frequently reused
+long prefixes. For example, with a prefill capture size of 64, use
+`--attention-config '{"backend":"FLASH_ATTN","flash_attn_version":4,"flash_attn_long_kv_graphs":[[64,1],[64,4]]}'`.
+Each pair specifies the graph's token capacity and exact number of live
+requests. The two variants consume additional graph memory.
+
+This option defaults to an empty list. On a single GPU with speculative
+decoding disabled, a batch containing prefill can use a variant when all
+live KV lengths reach 8192 tokens. A batch with 49 tokens and four requests
+can reuse the 64-token graph. A shorter KV row or pure decode uses the
+ordinary graph. Older FA4 builds do not capture these variants.
+
 ## Sparse indexer decode logits
 
 On SM100, the sparse indexer computes decode logits in chunks of query rows whose

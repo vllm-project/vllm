@@ -3,6 +3,8 @@
 
 from typing import Any
 
+import torch
+
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -72,6 +74,16 @@ elif current_platform.is_rocm():
     reshape_and_cache_flash = ops.reshape_and_cache_flash
 
 
+def _supports_long_kv_prefill() -> bool:
+    # Older FA4 accepts min_seqlen_k for masking but lacks the SM100
+    # hd512 paged prefill scheduler that consumes it.
+    try:
+        from vllm.vllm_flash_attn.cute.config import FwdHeuristicInputs
+    except ImportError:
+        return False
+    return hasattr(FwdHeuristicInputs, "min_seqlen_k")
+
+
 def get_flash_attn_version(
     requires_alibi: bool = False,
     head_size: int | None = None,
@@ -79,6 +91,7 @@ def get_flash_attn_version(
     has_sinks: bool = False,
     requires_softcap: bool = False,
     fp8_kv_cache: bool = False,
+    has_sliding_window: bool = False,
 ) -> int | None:
     if current_platform.is_xpu():
         return 2
@@ -196,6 +209,20 @@ def get_flash_attn_version(
             and not (
                 (head_size == 256 and head_size_v in (None, 256))
                 or (head_size == 192 and head_size_v == 128)
+                or (
+                    device_capability.to_int() == 100
+                    and head_size == 512
+                    and head_size_v in (None, 512)
+                    and vllm_config is not None
+                    and vllm_config.attention_config.flash_attn_long_kv_graphs
+                    and vllm_config.model_config is not None
+                    and vllm_config.model_config.dtype == torch.bfloat16
+                    and not fp8_kv_cache
+                    and not has_sinks
+                    and not requires_softcap
+                    and not has_sliding_window
+                    and _supports_long_kv_prefill()
+                )
             )
         ):
             logger.warning_once(

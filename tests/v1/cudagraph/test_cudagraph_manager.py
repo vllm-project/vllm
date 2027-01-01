@@ -73,6 +73,31 @@ def _create_vllm_config() -> MagicMock:
     return vllm_config
 
 
+@pytest.mark.parametrize(
+    ("lengths", "prefill", "use_long_graph"),
+    [
+        ([8192, 8192, 8192, 8192], True, True),
+        ([32768, 8191, 32768, 32768], True, False),
+        ([32768, 32768], True, False),
+        ([32768] * 4, False, False),
+    ],
+)
+def test_long_kv_graph_checks_live_rows(lengths, prefill, use_long_graph):
+    """A padded prefill may use the compact graph only for its exact row count."""
+    desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, num_tokens=64, num_reqs=8)
+    compact = replace(desc, num_reqs=4, min_kv_len=8192)
+    batch = InputBatch.make_dummy(
+        num_reqs=len(lengths),
+        num_tokens=49 if prefill else len(lengths),
+        input_buffers=InputBuffers(8, 64, torch.device("cpu")),
+        num_reqs_after_padding=8,
+        is_prefill=prefill,
+    )
+    batch.seq_lens_cpu_upper_bound[: len(lengths)] = torch.tensor(lengths)
+    actual = gpu_cudagraph_utils.select_long_kv_graph(desc, batch, {(desc, 4): compact})
+    assert actual == (compact if use_long_graph else desc)
+
+
 def test_full_capture_sets_graph_pool_id_before_cuda_graph(monkeypatch):
     """FULL capture must set graph_pool_id before entering torch.cuda.graph().
 
