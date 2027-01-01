@@ -150,3 +150,27 @@ tests:
       - equal:
           path: spec.template.spec.initContainers[1].ports[0].containerPort
           value: 8080
+
+  - it: should render imagePullSecrets and serviceAccountName when configured
+    set:
+      imagePullSecrets:
+        - name: acr-pull-secret
+      serviceAccountName: vllm-workload-identity
+    asserts:
+      - equal:
+          path: spec.template.spec.imagePullSecrets
+          value:
+            - name: acr-pull-secret
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: vllm-workload-identity
+
+  - it: should omit runtimeClassName and gpuModels nodeAffinity when cleared
+    set:
+      runtimeClassName: ""
+      gpuModels: []
+    asserts:
+      - notExists:
+          path: spec.template.spec.runtimeClassName
+      - notExists:
+          path: spec.template.spec.affinity
