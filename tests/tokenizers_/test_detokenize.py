@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import io
 import json
 from collections.abc import Generator
 from typing import Any, cast
 
 import pybase64 as base64
 import pytest
+import sentencepiece as spm
 from tokenizers import AddedToken, Tokenizer, decoders, models
 from transformers import AutoTokenizer, PythonBackend, TokenizersBackend
 from transformers.convert_slow_tokenizer import bytes_to_unicode
@@ -15,6 +17,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.tokenizers.detokenizer_utils import (
     convert_ids_list_to_tokens,
     convert_prompt_ids_to_tokens,
+    decode_sentencepiece_with_offsets,
     decode_token_ids_with_offsets,
     detokenize_incrementally,
 )
@@ -209,6 +212,29 @@ def test_decode_offsets_kimi_audio(tmp_path, raw, text, starts, skip_special_tok
         )
         == expected
     )
+
+
+def test_decode_offsets_sentencepiece_real_processor():
+    """Prompt spans stay exact on sentencepiece 0.2.3's proto-only API."""
+    model = io.BytesIO()
+    spm.SentencePieceTrainer.train(
+        sentence_iterator=iter(
+            ["hello world", "the quick brown fox", "你好 世界", "world peace"] * 50
+        ),
+        model_writer=model,
+        vocab_size=120,
+        model_type="bpe",
+        character_coverage=1.0,
+        hard_vocab_limit=False,
+        minloglevel=2,
+    )
+    sp = spm.SentencePieceProcessor(model_proto=model.getvalue())
+    for text in ["hello world", "你好 世界"]:
+        ids = sp.encode(text, out_type=int)
+        assert decode_sentencepiece_with_offsets(sp, ids) == (
+            sp.decode(ids),
+            [len(sp.decode(ids[:i])) for i in range(len(ids))],
+        )
 
 
 def _run_incremental_decode(
