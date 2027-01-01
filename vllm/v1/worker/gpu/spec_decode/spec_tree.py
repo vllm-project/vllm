@@ -110,10 +110,11 @@ class SpecTreeInputs:
         move verify rows to their depth (see `_gather_parents_kernel`). Must
         run after slot mappings are computed from the chain positions."""
         num_reqs_padded = input_batch.num_reqs_after_padding
+        # Every step, as speculators may read it to draft chains.
+        chain_only = self.chain_only.copy_to_uva()
         if dummy or input_batch.num_draft_tokens == 0:
             input_batch.spec_tree_parents = self.chain[:num_reqs_padded]
             return
-        chain_only = self.chain_only.copy_to_uva()
         # num_speculative_tokens + 1: the root and its drafts.
         tree_size = self.parents.shape[1]
         _gather_parents_kernel[(num_reqs_padded,)](
