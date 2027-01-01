@@ -6,12 +6,18 @@ from collections.abc import Sequence
 
 import torch
 
+import vllm.envs as envs
 from vllm._aiter_ops import (
+    find_gemm_mid_m,
+    has_gemm_mid_m,
     rocm_aiter_ops,
 )
+from vllm.config import CompilationMode, get_current_vllm_config
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+    _maybe_pad_fp8_weight,
     _upcast_e8m0_to_fp32,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -30,9 +36,86 @@ from .block_base import (
     Fp8BlockLinearKernel,
     FP8BlockParams,
 )
+from .pytorch import RowWiseTorchFp8LinearKernel
 from .rocm import ROCmFp8LinearKernel
 
 logger = init_logger(__name__)
+
+
+class AiterMidBatchPerTokenFp8LinearKernel(RowWiseTorchFp8LinearKernel):
+    """AITER's prebuilt gfx942 kernels for graph-captured batches of up to 64 tokens.
+    Everything else goes to `RowWiseTorchFp8LinearKernel`."""
+
+    backend = "aiter"
+
+    @classmethod
+    def is_supported(
+        cls, compute_capability: int | None = None
+    ) -> tuple[bool, str | None]:
+        if not (current_platform.is_rocm() and rocm_aiter_ops.is_linear_fp8_enabled()):
+            return False, "requires ROCm with AITER linear kernels enabled."
+        if not envs.VLLM_ROCM_USE_AITER_GEMM_MID_M:
+            return False, "requires `VLLM_ROCM_USE_AITER_GEMM_MID_M=1`."
+        return super().is_supported(compute_capability)
+
+    @classmethod
+    def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
+        if get_current_vllm_config().compilation_config.mode != CompilationMode.NONE:
+            return False, "requires running without torch.compile."
+        if c.out_dtype != torch.bfloat16:
+            return False, "requires bfloat16 output dtype."
+        if c.activation_quant_key != kFp8DynamicTokenSym:
+            return False, "requires dynamic per token activation scales."
+        if not c.weight_quant_key.scale.group_shape.is_per_channel():
+            return False, "requires per channel weight scales."
+        if c.weight_shape is None or not has_gemm_mid_m("channel", *c.weight_shape):
+            return False, f"AITER has no prebuilt kernel for {c.weight_shape}."
+        return True, None
+
+    def __init__(
+        self, c: Fp8LinearLayerConfig, layer_param_names: Sequence[str]
+    ) -> None:
+        super().__init__(c, layer_param_names)
+        self.torch_kernel = RowWiseTorchFp8LinearKernel(c, layer_param_names)
+
+    def get_output_padding(self) -> int | None:
+        return None
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        w_name, *_ = self.layer_param_names
+        w, *_ = self._get_layer_params(layer)
+        replace_parameter(layer, w_name, _maybe_pad_fp8_weight(w.t()).t())
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor | QuantizedActivation,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        data = x.data if isinstance(x, QuantizedActivation) else x
+        num_tokens = data.numel() // data.shape[-1]
+        if (
+            bias is not None
+            or not data.is_contiguous()
+            or find_gemm_mid_m("channel", num_tokens, *self.config.weight_shape) is None
+        ):
+            return self.torch_kernel.apply_weights(layer, x, bias)
+        return super().apply_weights(layer, x)
+
+    def apply_scaled_mm(
+        self,
+        *,
+        A: torch.Tensor,
+        B: torch.Tensor,
+        out_dtype: torch.dtype,
+        As: torch.Tensor,
+        Bs: torch.Tensor,
+        bias: torch.Tensor | None,
+        output_shape: list,
+    ) -> torch.Tensor:
+        gemm = find_gemm_mid_m("channel", A.shape[0], *self.config.weight_shape)
+        assert gemm is not None
+        return gemm(A, B.t(), As.flatten(), Bs.flatten()).view(*output_shape)
 
 
 class AiterPreshuffledPerTokenFp8LinearKernel(Fp8LinearKernel):
