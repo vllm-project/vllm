@@ -460,6 +460,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._is_hma_required = False
         w.remote_group_ids = {}
         w.xfer_stats = NixlKVConnectorStats()
+        w._xfer_stats_lock = threading.Lock()
         w._has_packed_cache = False
         w._reqs_to_process = set()
         w._reqs_to_send = {}
@@ -1312,6 +1313,7 @@ class TestPushWriterNotifs:
     ):
         """A submission error remains a failure even if later polls succeed."""
         w = self._pollable_worker()
+        w.xfer_stats = NixlKVConnectorStats()
         request_id = self._make_sending_req(w)
         assert isinstance(w.transfer_topo, MagicMock)
         w.transfer_topo.block_size_ratio.return_value = 1
@@ -1341,6 +1343,7 @@ class TestPushWriterNotifs:
             stage=stage,
         )
         assert handle == (101 if release_fails else None)
+        assert len(w.xfer_stats.data["prepare_duration"]) == 1
         w._sending_transfers[request_id] = [102]
         if handle is not None:
             w._sending_transfers[request_id].append(handle)
@@ -2000,6 +2003,7 @@ class TestPushPrefixCaching:
         local, remote = self._written_block_ids(w)
         assert local == [10, 11, 12]
         assert remote == [500, 501, 502]
+        assert len(w.xfer_stats.data["prepare_duration"]) == 1
 
     @pytest.mark.parametrize("groups_match", [False, True])
     def test_push_requires_each_layer_in_the_same_cache_group(

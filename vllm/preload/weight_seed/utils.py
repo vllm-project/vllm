@@ -3,14 +3,13 @@
 """Helpers for weight shard seeding (manifest format and fingerprint)."""
 
 from collections.abc import Mapping
-from dataclasses import fields
 from typing import Any, TypedDict, cast
 
 import torch
 from pydantic import TypeAdapter
 
+from vllm.preload.fingerprint import WeightCacheKey
 from vllm.preload.ipc_backends.base import TensorKind, storage_bytes
-from vllm.preload.protocol import WeightCacheKey
 from vllm.preload.utils import EXPORTED_MODEL_ATTRS
 
 
@@ -165,8 +164,11 @@ def seed_mismatches(
 ) -> list[str]:
     """Fields on which a seed source's shard differs (model-path fallback)."""
     mismatched = local.mismatched_fields(source)
-    if "checkpoint" in mismatched and local.checkpoint == model == source_model:
-        mismatched.remove("checkpoint")
+    if (
+        "model.checkpoint" in mismatched
+        and local.model.checkpoint == model == source_model
+    ):
+        mismatched.remove("model.checkpoint")
     return mismatched
 
 
@@ -202,16 +204,14 @@ def validate_weights_payload(
     cache_config = payload.get("cache_config")
     if not isinstance(cache_config, dict):
         raise ValueError("Seed daemon returned a malformed cache key")
-    declared = {f.name for f in fields(WeightCacheKey)}
-    if unknown := set(cache_config) - declared:
-        raise ValueError(f"Unknown WeightCacheKey fields: {sorted(unknown)}")
     source_key = TypeAdapter(WeightCacheKey).validate_python(cache_config)
     mismatched = seed_mismatches(expected_key, source_key, model, source_model)
     if mismatched:
         hint = (
             f"; no safetensors under {model} to fingerprint here, so the "
             "mirror needs the source's --model path or the checkpoint files"
-            if mismatched == ["checkpoint"] and expected_key.checkpoint == model
+            if mismatched == ["model.checkpoint"]
+            and expected_key.model.checkpoint == model
             else ""
         )
         raise ValueError(
