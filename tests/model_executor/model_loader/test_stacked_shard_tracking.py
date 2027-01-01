@@ -7,6 +7,8 @@ loaded once any one shard is written. These tests pin the shard-level check
 that closes that gap for `QKVParallelLinear` and `MergedColumnParallelLinear`.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch import nn
@@ -18,6 +20,11 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
 )
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+from vllm.model_executor.model_loader.reload.layerwise import (
+    finalize_layerwise_reload,
+    initialize_layerwise_reload,
+    record_metadata_for_reloading,
+)
 
 HIDDEN = 8
 HEAD = 2
@@ -165,3 +172,24 @@ def test_loader_lists_missing_shards_as_weights_not_loaded():
         loader.track_weights_loading(model, loaded)
     assert "'layer.qkv_proj.weight.k'" in str(exc.value)
     assert "'layer.qkv_proj.weight.v'" in str(exc.value)
+
+
+def test_layerwise_reload_reports_a_missing_stacked_shard():
+    """A reload that leaves a shard out must not zero-fill and process it."""
+    layer = MergedColumnParallelLinear(HIDDEN, [4, 4], bias=False)
+    weight = torch.arange(8 * HIDDEN, dtype=torch.float32).reshape(8, HIDDEN)
+    with torch.no_grad():
+        layer.weight.copy_(weight)
+    # Cold start did not run the loader's shard check, so its record is stale.
+    load(
+        layer,
+        ("weight", shard((4, HIDDEN), 0)),
+        ("weight", shard((4, HIDDEN), 1)),
+    )
+
+    record_metadata_for_reloading(layer)
+    initialize_layerwise_reload(layer)
+    layer.weight.weight_loader(layer.weight, weight[4:] + 1, 1)
+    with pytest.raises(ValueError, match=r"weight\.0"):
+        finalize_layerwise_reload(layer, SimpleNamespace(dtype=torch.float32))
+    assert layer.weight.is_meta
