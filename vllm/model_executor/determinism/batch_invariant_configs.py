@@ -1457,12 +1457,21 @@ _TUNED_MATMUL_ARCH_FAMILY: str | None = None
 _TUNED_MATMUL_CONFIGS_RESOLVED = False
 
 # When VLLM_BATCH_INVARIANT=1, kernel config selection is pinned to this bound
-# instead of the runtime M.  Async scheduling can include zombie requests that
-# inflate M by ±1, crossing m_bucket thresholds and changing Triton kernel
-# parameters (num_warps, BLOCK_SIZE_N, etc.), which alters the float32
-# accumulation order for every row and breaks bitwise reproducibility.
-# Pinning to max_num_seqs (a fixed config value) makes the selected config
-# independent of runtime batch size, eliminating the source of non-determinism.
+# instead of the runtime M. Continuous batching (with or without async
+# scheduling) changes the occupied M from step to step as requests are
+# admitted and retired; if that crosses an m_bucket threshold, a different
+# Triton kernel config is selected (num_warps, BLOCK_SIZE_N, etc.), which
+# alters the float32 accumulation order for every row and breaks bitwise
+# reproducibility. This is set once at worker init to scheduler_config's
+# max_num_seqs, so lookup_m is a worker-lifetime constant applied to every
+# call, prefill and decode alike.
+#
+# A single hardcoded config would also be constant, but would force every
+# deployment onto the same tile size regardless of its configured
+# concurrency (wasteful at max_num_seqs=16, possibly under-provisioned at
+# max_num_seqs=256). Keying off max_num_seqs instead lets each deployment
+# get a bucket sized to its own scale while still being constant within
+# that deployment's lifetime, which is all determinism requires.
 _config_max_num_seqs: int = 0
 
 
