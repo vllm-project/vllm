@@ -29,6 +29,13 @@ def init_entrypoints_middleware(
         allow_headers=args.allowed_headers,
     )
 
+    # Decode compressed request bodies before they reach the routes. Added
+    # before authentication so the authentication middleware stays outermost
+    # and rejects unauthenticated requests before any decompression work.
+    from .decompress import RequestDecompressionMiddleware
+
+    app.add_middleware(RequestDecompressionMiddleware)
+
     # Ensure --api-key option from CLI takes precedence over VLLM_API_KEY
     if tokens := [key for key in (args.api_key or [envs.VLLM_API_KEY]) if key]:
         from .authenticate import AuthenticationMiddleware
