@@ -12,6 +12,8 @@ steps:
   - "!vllm/distributed/kv_transfer/"
   - rust/
   - tests/benchmarks/
+  - benchmarks/kernels/benchmark_moonep_planning.py
+  - benchmarks/kernels/moonep_planning_triton.py
   working_dir: "/vllm-workspace/"
   commands:
   - pytest -v -s tests/benchmarks/
