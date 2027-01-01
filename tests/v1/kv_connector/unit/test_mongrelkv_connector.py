@@ -15985,3 +15985,485 @@ def test_stat_verified_fast_path_torn_read_guard_and_hydrated_miss_eviction(
     assert worker._worker_stat_path_cache.entry_count == 1
     assert worker.stats()["worker_stat_path_cache"]["stat_misses"] == 2
     assert worker.stats()["worker_stat_path_cache"]["stat_hits"] == 0
+
+
+def test_async_capture_bit_exact_parity_mkkv_and_mhsp(tmp_path: Path):
+    """Verify bit-exact identical .mkkv and .mhsp bytes (and manifests) between
+    sync capture (async_capture=False) and async capture (async_capture=True),
+    even when live KV blocks are immediately overwritten after wait_for_save()."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector import (
+        MongrelKVCaptureTask,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_page import (
+        HybridKvType,
+        HybridRecurrentQuant,
+        Qwen4Header,
+        decode_any_page,
+    )
+
+    # --- Part A: MKKV v2 sync vs async bit-exact parity ---
+    cap_sync_dir = tmp_path / "mkkv_sync"
+    cap_async_dir = tmp_path / "mkkv_async"
+    cap_sync_dir.mkdir()
+    cap_async_dir.mkdir()
+
+    n_tokens = 16
+    syn_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=n_tokens, seed=411)
+
+    def _run_mkkv_cap(
+        cap_dir: Path, *, async_mode: bool
+    ) -> tuple[bytes, dict[str, Any]]:
+        vllm_cfg = _make_hybrid_vllm_config(
+            kv_connector_extra_config={
+                "allowed_page_dirs": [str(cap_dir)],
+                "allowed_capture_dirs": [str(cap_dir)],
+                "require_manifest": False,
+                "async_capture": async_mode,
+                "async_capture_workers": 2,
+            },
+            block_size=16,
+        )
+        kv_cfg, caches = _make_bolt_hybrid_kv_cache_config(
+            vllm_cfg, num_blocks=16, dtype=torch.float32
+        )
+        worker = MongrelKVConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg)
+        worker.register_kv_caches(caches)
+        blk_id = 1
+        for lid, (k_arr, v_arr) in syn_kv.items():
+            cache = caches[f"model.layers.{lid}.self_attn.attn"]
+            kv_cat = np.concatenate([k_arr, v_arr], axis=-1)
+            cache[blk_id] = torch.from_numpy(
+                np.ascontiguousarray(kv_cat.transpose(1, 0, 2))
+            )
+        task = MongrelKVCaptureTask(
+            req_id="cap-mkkv-1",
+            page_format="mkkv",
+            start_token=0,
+            n_tokens=n_tokens,
+            block_ids_by_group=((blk_id,), (blk_id,)),
+            output_path="page_v2.mkkv",
+            write_manifest=True,
+            raw_source_bytes=b"hello mongrelkv",
+            scope="fa_5_11_17_23",
+            mkkv_version=2,
+            mkkv_quant="int4_g32",
+            mkkv_layer_quants=(
+                (23, "int8_g32"),
+                (5, "int4_g32"),
+                (11, "int4_g32"),
+                (17, "int4_g32"),
+            ),
+        )
+        worker.bind_connector_metadata(MongrelKVConnectorMetadata(captures=[task]))
+        worker.wait_for_save()
+        # Immediately poison live KV cache blocks after wait_for_save() returns!
+        # Async capture MUST already have detached its host snapshot.
+        for lid in syn_kv:
+            caches[f"model.layers.{lid}.self_attn.attn"][blk_id].fill_(-999.0)
+        xfer = worker.get_transfer_results(set())
+        assert xfer.finished_sending == set()
+        worker.clear_connector_metadata()
+
+        if async_mode:
+            assert worker.wait_for_async_captures(timeout=10.0) is True
+            done_send, done_recv = worker.get_finished(set())
+            assert done_send == {"cap-mkkv-1"}
+            assert done_recv is None
+            assert worker.get_finished(set()) == (None, None)
+            assert worker.stats()["async_capture"]["completed"] == 1
+            assert worker.stats()["async_capture"]["failed"] == 0
+        else:
+            assert worker.get_finished(set()) == (None, None)
+
+        res = worker.get_captured_result("cap-mkkv-1")
+        assert res is not None
+        worker.shutdown()
+        return (cap_dir / "page_v2.mkkv").read_bytes(), res
+
+    sync_mkkv_bytes, sync_mkkv_res = _run_mkkv_cap(cap_sync_dir, async_mode=False)
+    async_mkkv_bytes, async_mkkv_res = _run_mkkv_cap(cap_async_dir, async_mode=True)
+    assert async_mkkv_bytes == sync_mkkv_bytes
+    assert async_mkkv_res["sha256"] == sync_mkkv_res["sha256"]
+    assert async_mkkv_res["crc32"] == sync_mkkv_res["crc32"]
+    assert (cap_async_dir / "page_v2.manifest.json").read_bytes() == (
+        cap_sync_dir / "page_v2.manifest.json"
+    ).read_bytes()
+    assert decode_any_page(async_mkkv_bytes).n_tokens == n_tokens
+
+    # --- Part B: MHSP v2 sync vs async bit-exact parity ---
+    mhsp_sync_dir = tmp_path / "mhsp_sync"
+    mhsp_async_dir = tmp_path / "mhsp_async"
+    mhsp_sync_dir.mkdir()
+    mhsp_async_dir.mkdir()
+
+    rng = np.random.default_rng(412)
+    tok_hist = tuple(range(100, 100 + n_tokens))
+    hdr = Qwen4Header(
+        hidden=16,
+        n_layers=2,
+        n_qsa=1,
+        n_gdn=1,
+        n_kv_heads=1,
+        head_dim=32,
+        idx_hd=16,
+        idx_kpool=4,
+        ple_index=0,
+        hc=1,
+        gdn_nk=1,
+        gdn_nv=1,
+        gdn_dk=4,
+        gdn_dv=4,
+        gdn_dconv=4,
+        ple_conv_k=2,
+        ple_ngram=1,
+        vocab=256,
+        kv_type=HybridKvType.F16,
+        has_mtp=0,
+        enable_thinking=0,
+        reserved=0,
+    )
+    qsa_kv = rng.standard_normal((1, n_tokens, 64)).astype(np.float32) * 0.25
+    gdn_conv = rng.standard_normal((hdr.gdn_dconv - 1, hdr.gdn_c)).astype(np.float32)
+    gdn_ssm = rng.standard_normal((hdr.gdn_nv, hdr.gdn_dv, hdr.gdn_dk)).astype(
+        np.float32
+    )
+
+    def _run_mhsp_cap(cap_dir: Path, *, async_mode: bool) -> bytes:
+        qsa_spec = AttentionSpec(
+            block_size=16, num_kv_heads=1, head_size=32, dtype=torch.float32
+        )
+        gdn_spec = MambaSpec(
+            shapes=(
+                (hdr.gdn_dconv - 1, hdr.gdn_c),
+                (hdr.gdn_nv, hdr.gdn_dv, hdr.gdn_dk),
+            ),
+            dtypes=(torch.float32, torch.float32),
+            block_size=16,
+            mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+        )
+        max_pg = max(qsa_spec.page_size_bytes, gdn_spec.page_size_bytes)
+        qsa_spec = replace(qsa_spec, page_size_padded=max_pg)
+        gdn_spec = replace(gdn_spec, page_size_padded=max_pg)
+        groups = [
+            make_kv_cache_group(
+                ["model.layers.0.self_attn"],
+                qsa_spec,
+                manager_cls=FullAttentionManager,
+            ),
+            make_kv_cache_group(
+                ["model.layers.1.linear_attn"],
+                gdn_spec,
+                manager_config=MambaManager.config(enable_prefix_caching=True),
+            ),
+        ]
+        vllm_cfg = _make_hybrid_vllm_config(
+            kv_connector_extra_config={
+                "allowed_page_dirs": [str(cap_dir)],
+                "allowed_capture_dirs": [str(cap_dir)],
+                "require_manifest": False,
+                "async_capture": async_mode,
+            },
+            block_size=16,
+        )
+        kv_cfg, caches = allocate_kv_caches(
+            vllm_cfg, groups, num_blocks=8, device="cpu"
+        )
+        worker = MongrelKVConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg)
+        worker.register_kv_caches(caches)
+        caches["model.layers.0.self_attn"][1] = torch.from_numpy(qsa_kv.copy())
+        c_view, s_view = gdn_spec.split_states(caches["model.layers.1.linear_attn"])
+        c_view[1].copy_(torch.from_numpy(gdn_conv))
+        s_view[1].copy_(torch.from_numpy(gdn_ssm))
+
+        task = MongrelKVCaptureTask(
+            req_id="cap-mhsp-1",
+            page_format="mhsp",
+            start_token=0,
+            n_tokens=n_tokens,
+            block_ids_by_group=((1,), (1,)),
+            output_path="page_v2.mhsp",
+            write_manifest=True,
+            kv_type="f16",
+            recurrent_quant=HybridRecurrentQuant.INT8_G32.value,
+            tmax=64,
+            tok_hist=tok_hist,
+            model_fingerprint=b"\x41" * 32,
+            tokenizer_fingerprint=b"\x42" * 32,
+            hidden=hdr.hidden,
+            vocab=hdr.vocab,
+            hc=hdr.hc,
+            ple_conv_k=hdr.ple_conv_k,
+            ple_ngram=hdr.ple_ngram,
+            idx_hd=hdr.idx_hd,
+            idx_kpool=hdr.idx_kpool,
+            gdn_nk=hdr.gdn_nk,
+            gdn_nv=hdr.gdn_nv,
+            gdn_dk=hdr.gdn_dk,
+            gdn_dv=hdr.gdn_dv,
+            gdn_dconv=hdr.gdn_dconv,
+        )
+        worker.bind_connector_metadata(MongrelKVConnectorMetadata(captures=[task]))
+        worker.wait_for_save()
+        caches["model.layers.0.self_attn"][1].fill_(-777.0)
+        c_view[1].fill_(-777.0)
+        s_view[1].fill_(-777.0)
+        worker.clear_connector_metadata()
+        if async_mode:
+            assert worker.wait_for_async_captures(timeout=10.0) is True
+        worker.shutdown()
+        return (cap_dir / "page_v2.mhsp").read_bytes()
+
+    sync_mhsp = _run_mhsp_cap(mhsp_sync_dir, async_mode=False)
+    async_mhsp = _run_mhsp_cap(mhsp_async_dir, async_mode=True)
+    assert async_mhsp == sync_mhsp
+    assert decode_any_page(async_mhsp).envelope.n_pos == n_tokens
+
+
+def test_async_capture_backpressure_atomic_publish_and_inline_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify:
+    1) wait_for_save() returns non-blocking while background write is gated.
+    2) No partial target file is visible before atomic rename completes.
+    3) Bounded backpressure strictly caps peak_inflight_tasks and
+       peak_inflight_bytes under burst load.
+    4) Oversized single snapshot drains and falls back inline without deadlock."""
+    import threading
+    import time
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector import (
+        MongrelKVCaptureTask,
+    )
+
+    cap_dir = tmp_path / "bp_caps"
+    cap_dir.mkdir()
+    n_tokens = 16
+    syn_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=n_tokens, seed=413)
+    one_snap_bytes = sum(k.nbytes + v.nbytes for k, v in syn_kv.values())
+
+    vllm_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(cap_dir)],
+            "allowed_capture_dirs": [str(cap_dir)],
+            "require_manifest": False,
+            "async_capture": True,
+            "async_capture_workers": 2,
+            "async_capture_max_inflight_tasks": 2,
+            "async_capture_max_inflight_bytes": one_snap_bytes * 2,
+        },
+        block_size=16,
+    )
+    kv_cfg, caches = _make_bolt_hybrid_kv_cache_config(
+        vllm_cfg, num_blocks=16, dtype=torch.float32
+    )
+    worker = MongrelKVConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(caches)
+    for lid, (k_arr, v_arr) in syn_kv.items():
+        cache = caches[f"model.layers.{lid}.self_attn.attn"]
+        kv_cat = np.concatenate([k_arr, v_arr], axis=-1)
+        cache[1] = torch.from_numpy(np.ascontiguousarray(kv_cat.transpose(1, 0, 2)))
+
+    gate = threading.Event()
+    started = threading.Event()
+    orig_write = worker._write_confined_file_atomic
+
+    def _gated_write(rel_path: str, payload: bytes) -> Path:
+        started.set()
+        gate.wait(timeout=5.0)
+        return orig_write(rel_path, payload)
+
+    monkeypatch.setattr(worker, "_write_confined_file_atomic", _gated_write)
+
+    def _make_task(idx: int) -> MongrelKVCaptureTask:
+        return MongrelKVCaptureTask(
+            req_id=f"bp-{idx}",
+            page_format="mkkv",
+            start_token=0,
+            n_tokens=n_tokens,
+            block_ids_by_group=((1,), (1,)),
+            output_path=f"bp_{idx}.mkkv",
+            scope="fa_5_11_17_23",
+            mkkv_version=1,
+            mkkv_quant="bf16",
+        )
+
+    # First 2 submissions return immediately (non-blocking) while gated!
+    t0 = time.monotonic()
+    for i in range(2):
+        worker.bind_connector_metadata(
+            MongrelKVConnectorMetadata(captures=[_make_task(i)])
+        )
+        worker.wait_for_save()
+        worker.clear_connector_metadata()
+    assert (time.monotonic() - t0) < 1.0
+    assert started.wait(timeout=2.0)
+    # Atomic publish guarantee: neither final target file exists while gated!
+    assert not (cap_dir / "bp_0.mkkv").exists()
+    assert not (cap_dir / "bp_1.mkkv").exists()
+    assert worker.stats()["async_capture"]["inflight_tasks"] == 2
+    assert worker.stats()["async_capture"]["inflight_bytes"] == one_snap_bytes * 2
+
+    # 3rd..5th submissions in a producer thread hit backpressure until gate opens.
+    producer_done = threading.Event()
+
+    def _submit_more() -> None:
+        for i in range(2, 5):
+            worker.bind_connector_metadata(
+                MongrelKVConnectorMetadata(captures=[_make_task(i)])
+            )
+            worker.wait_for_save()
+            worker.clear_connector_metadata()
+        producer_done.set()
+
+    prod = threading.Thread(target=_submit_more)
+    prod.start()
+    deadline = time.monotonic() + 5.0
+    while (
+        worker.stats()["async_capture"]["backpressure_waits"] < 1
+        and time.monotonic() < deadline
+    ):
+        time.sleep(0.01)
+    assert worker.stats()["async_capture"]["backpressure_waits"] >= 1
+    assert not producer_done.is_set()
+    # Release gate -> all 5 captures drain cleanly within strict caps!
+    gate.set()
+    prod.join(timeout=10.0)
+    assert producer_done.is_set()
+    assert worker.wait_for_async_captures(timeout=10.0) is True
+
+    st = worker.stats()["async_capture"]
+    assert st["completed"] == 5
+    assert st["failed"] == 0
+    assert st["inflight_tasks"] == 0
+    assert st["inflight_bytes"] == 0
+    assert st["peak_inflight_tasks"] <= 2
+    assert st["peak_inflight_bytes"] <= one_snap_bytes * 2
+    assert st["backpressure_waits"] >= 1
+    for i in range(5):
+        p = cap_dir / f"bp_{i}.mkkv"
+        assert p.is_file()
+        assert decode_mkkv(p.read_bytes()).n_tokens == n_tokens
+    # Zero leftover temp files in capture directory.
+    assert not [f for f in cap_dir.iterdir() if ".tmp." in f.name]
+    worker.shutdown()
+
+    # Tiny byte budget (< 1 snapshot) -> drains and runs inline fallback cleanly.
+    vllm_cfg_tiny = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(cap_dir)],
+            "allowed_capture_dirs": [str(cap_dir)],
+            "require_manifest": False,
+            "async_capture": True,
+            "async_capture_max_inflight_bytes": 64,
+        },
+        block_size=16,
+    )
+    worker_tiny = MongrelKVConnector(vllm_cfg_tiny, KVConnectorRole.WORKER, kv_cfg)
+    worker_tiny.register_kv_caches(caches)
+    worker_tiny.bind_connector_metadata(
+        MongrelKVConnectorMetadata(
+            captures=[
+                replace(_make_task(99), req_id="bp-inline", output_path="inline.mkkv")
+            ]
+        )
+    )
+    worker_tiny.wait_for_save()
+    worker_tiny.clear_connector_metadata()
+    assert worker_tiny.stats()["async_capture"]["sync_fallbacks"] == 1
+    assert worker_tiny.stats()["async_capture"]["completed"] == 1
+    assert (cap_dir / "inline.mkkv").is_file()
+    worker_tiny.shutdown()
+
+
+def test_async_capture_error_isolation_and_shutdown_drain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify:
+    1) A background write error is isolated (does not crash live steps or
+       sibling captures, leaves zero partial files, releases byte budget, and
+       is recorded in get_capture_failure()).
+    2) shutdown() drains pending background captures cleanly and is idempotent."""
+    import time
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.mongrelkv_connector import (
+        MongrelKVCaptureTask,
+    )
+
+    cap_dir = tmp_path / "err_caps"
+    cap_dir.mkdir()
+    n_tokens = 16
+    syn_kv = _make_bolt_synthetic_kv(scope="fa_5_11_17_23", n_tokens=n_tokens, seed=414)
+
+    vllm_cfg = _make_hybrid_vllm_config(
+        kv_connector_extra_config={
+            "allowed_page_dirs": [str(cap_dir)],
+            "allowed_capture_dirs": [str(cap_dir)],
+            "require_manifest": False,
+            "async_capture": True,
+            "async_capture_workers": 2,
+        },
+        block_size=16,
+    )
+    kv_cfg, caches = _make_bolt_hybrid_kv_cache_config(
+        vllm_cfg, num_blocks=16, dtype=torch.float32
+    )
+    worker = MongrelKVConnector(vllm_cfg, KVConnectorRole.WORKER, kv_cfg)
+    worker.register_kv_caches(caches)
+    for lid, (k_arr, v_arr) in syn_kv.items():
+        cache = caches[f"model.layers.{lid}.self_attn.attn"]
+        kv_cat = np.concatenate([k_arr, v_arr], axis=-1)
+        cache[1] = torch.from_numpy(np.ascontiguousarray(kv_cat.transpose(1, 0, 2)))
+
+    orig_write = worker._write_confined_file_atomic
+
+    def _flaky_write(rel_path: str, payload: bytes) -> Path:
+        if rel_path == "fail_me.mkkv":
+            raise OSError("simulated disk full")
+        if rel_path == "slow_drain.mkkv":
+            time.sleep(0.08)
+        return orig_write(rel_path, payload)
+
+    monkeypatch.setattr(worker, "_write_confined_file_atomic", _flaky_write)
+
+    t_fail = MongrelKVCaptureTask(
+        req_id="cap-fail",
+        page_format="mkkv",
+        start_token=0,
+        n_tokens=n_tokens,
+        block_ids_by_group=((1,), (1,)),
+        output_path="fail_me.mkkv",
+        scope="fa_5_11_17_23",
+        mkkv_version=1,
+        mkkv_quant="bf16",
+    )
+    t_ok = replace(t_fail, req_id="cap-ok", output_path="ok_page.mkkv")
+
+    worker.bind_connector_metadata(MongrelKVConnectorMetadata(captures=[t_fail, t_ok]))
+    worker.wait_for_save()
+    worker.clear_connector_metadata()
+    assert worker.wait_for_async_captures(timeout=10.0) is True
+
+    assert not (cap_dir / "fail_me.mkkv").exists()
+    assert (cap_dir / "ok_page.mkkv").is_file()
+    assert worker.get_capture_failure("cap-fail") is not None
+    assert "simulated disk full" in (worker.get_capture_failure("cap-fail") or "")
+    assert worker.get_captured_result("cap-ok") is not None
+    st = worker.stats()["async_capture"]
+    assert st["failed"] == 1
+    assert st["completed"] == 1
+    assert st["inflight_tasks"] == 0
+    assert st["inflight_bytes"] == 0
+
+    # Submit a delayed capture and immediately call shutdown() -> MUST drain!
+    t_drain = replace(t_fail, req_id="cap-drain", output_path="slow_drain.mkkv")
+    worker.bind_connector_metadata(MongrelKVConnectorMetadata(captures=[t_drain]))
+    worker.wait_for_save()
+    worker.clear_connector_metadata()
+    assert not (cap_dir / "slow_drain.mkkv").exists()
+    worker.shutdown()
+    assert (cap_dir / "slow_drain.mkkv").is_file()
+    assert decode_mkkv((cap_dir / "slow_drain.mkkv").read_bytes()).n_tokens == n_tokens
+    # Idempotent double shutdown
+    worker.shutdown()
+    # Zero leftover temp files
+    assert not [f for f in cap_dir.iterdir() if ".tmp." in f.name]

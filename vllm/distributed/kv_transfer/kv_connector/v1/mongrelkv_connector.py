@@ -50,6 +50,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
@@ -1503,6 +1504,21 @@ def _parse_nonneg_int_extra(extra: Mapping[str, Any], key: str, default: int) ->
     return raw
 
 
+def _parse_pos_int_extra(
+    extra: Mapping[str, Any],
+    key: str,
+    default: int,
+    *,
+    max_val: int | None = None,
+) -> int:
+    raw = extra.get(key, default)
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        raise ValueError(f"{key} must be a positive int, got {raw!r}")
+    if max_val is not None and raw > max_val:
+        raise ValueError(f"{key} must be in [1, {max_val}], got {raw!r}")
+    return raw
+
+
 def _parse_bounded_byte_limit(
     extra: Mapping[str, Any],
     key: str,
@@ -1634,6 +1650,25 @@ class _BoundedReadBufferPool:
                             self._owner_tenant_id = tenant_id
 
 
+DEFAULT_ASYNC_CAPTURE_WORKERS: int = 2
+MAX_ASYNC_CAPTURE_WORKERS: int = 16
+DEFAULT_ASYNC_CAPTURE_MAX_INFLIGHT_BYTES: int = 512 * 1024 * 1024
+DEFAULT_ASYNC_CAPTURE_MAX_INFLIGHT_TASKS: int = 16
+
+
+@dataclass(frozen=True, slots=True)
+class _CapturedHostSnapshot:
+    """Detached host-memory snapshot extracted on the worker step thread for
+    either synchronous or bounded background encoding + atomic disk publish."""
+
+    task: MongrelKVCaptureTask
+    tp_rank: int
+    payload_kind: str  # "mkkv" | "mhsp" | "chsp"
+    payload: dict[str, Any]
+    mtp_payload: dict[str, Any] | None
+    estimated_bytes: int
+
+
 @dataclass(frozen=True, slots=True)
 class MongrelKVConnectorConfig:
     """Strict typed configuration flags parsed from ``kv_connector_extra_config``."""
@@ -1654,6 +1689,10 @@ class MongrelKVConnectorConfig:
     max_page_bytes: int = MAX_MONGREL_KV_BLOB_BYTES
     max_decoded_bytes: int = MAX_MONGREL_KV_DECODED_BYTES
     enable_mtp_sidecar: bool = True
+    async_capture: bool = False
+    async_capture_workers: int = DEFAULT_ASYNC_CAPTURE_WORKERS
+    async_capture_max_inflight_bytes: int = DEFAULT_ASYNC_CAPTURE_MAX_INFLIGHT_BYTES
+    async_capture_max_inflight_tasks: int = DEFAULT_ASYNC_CAPTURE_MAX_INFLIGHT_TASKS
 
     @classmethod
     def from_extra_config(cls, extra: Mapping[str, Any]) -> MongrelKVConnectorConfig:
@@ -1735,6 +1774,23 @@ class MongrelKVConnectorConfig:
             max_page_bytes=max_page_bytes,
             max_decoded_bytes=max_decoded_bytes,
             enable_mtp_sidecar=_parse_bool_extra(extra, "enable_mtp_sidecar", True),
+            async_capture=_parse_bool_extra(extra, "async_capture", False),
+            async_capture_workers=_parse_pos_int_extra(
+                extra,
+                "async_capture_workers",
+                DEFAULT_ASYNC_CAPTURE_WORKERS,
+                max_val=MAX_ASYNC_CAPTURE_WORKERS,
+            ),
+            async_capture_max_inflight_bytes=_parse_pos_int_extra(
+                extra,
+                "async_capture_max_inflight_bytes",
+                DEFAULT_ASYNC_CAPTURE_MAX_INFLIGHT_BYTES,
+            ),
+            async_capture_max_inflight_tasks=_parse_pos_int_extra(
+                extra,
+                "async_capture_max_inflight_tasks",
+                DEFAULT_ASYNC_CAPTURE_MAX_INFLIGHT_TASKS,
+            ),
         )
 
 
@@ -2049,6 +2105,30 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._loaded_layers_this_step: set[str] = set()
         self._captured_results: dict[str, dict[str, Any]] = {}
         self._failed_captures: dict[str, str] = {}
+        self._capture_state_lock = threading.Lock()
+        self._capture_io_lock = threading.Lock()
+        self._async_capture: bool = self._connector_config.async_capture
+        self._async_capture_workers: int = self._connector_config.async_capture_workers
+        self._async_capture_max_inflight_bytes: int = (
+            self._connector_config.async_capture_max_inflight_bytes
+        )
+        self._async_capture_max_inflight_tasks: int = (
+            self._connector_config.async_capture_max_inflight_tasks
+        )
+        self._async_cond = threading.Condition()
+        self._async_executor: ThreadPoolExecutor | None = None
+        self._async_futures: set[Future[None]] = set()
+        self._async_shutdown: bool = False
+        self._async_inflight_tasks: int = 0
+        self._async_inflight_bytes: int = 0
+        self._async_peak_inflight_tasks: int = 0
+        self._async_peak_inflight_bytes: int = 0
+        self._async_submitted: int = 0
+        self._async_completed: int = 0
+        self._async_failed: int = 0
+        self._async_sync_fallbacks: int = 0
+        self._async_backpressure_waits: int = 0
+        self._async_finished_captures: set[str] = set()
 
     def _get_hf_text_config(self) -> Any:
         mc = getattr(self._vllm_config, "model_config", None)
@@ -5572,8 +5652,9 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._prepared_captures.pop(request.request_id, None)
         self._rejected_requests.pop(request.request_id, None)
         self._recompute_cleared_req_ids.discard(request.request_id)
-        cap_res = self._captured_results.pop(request.request_id, None)
-        self._failed_captures.pop(request.request_id, None)
+        with self._capture_state_lock:
+            cap_res = self._captured_results.pop(request.request_id, None)
+            self._failed_captures.pop(request.request_id, None)
         return False, cap_res
 
     def request_finished_all_groups(
@@ -5586,8 +5667,9 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         self._prepared_captures.pop(request.request_id, None)
         self._rejected_requests.pop(request.request_id, None)
         self._recompute_cleared_req_ids.discard(request.request_id)
-        cap_res = self._captured_results.pop(request.request_id, None)
-        self._failed_captures.pop(request.request_id, None)
+        with self._capture_state_lock:
+            cap_res = self._captured_results.pop(request.request_id, None)
+            self._failed_captures.pop(request.request_id, None)
         return False, cap_res
 
     # -----------------------------------------------------------------------
@@ -5684,12 +5766,29 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         sched_stat.update(sched_stat_extra)
         worker_stat = self._worker_stat_path_cache.stats()
         worker_stat.update(worker_stat_extra)
+        with self._async_cond:
+            async_stat = {
+                "enabled": int(self._async_capture),
+                "workers": self._async_capture_workers,
+                "inflight_tasks": self._async_inflight_tasks,
+                "inflight_bytes": self._async_inflight_bytes,
+                "max_inflight_tasks": self._async_capture_max_inflight_tasks,
+                "max_inflight_bytes": self._async_capture_max_inflight_bytes,
+                "peak_inflight_tasks": self._async_peak_inflight_tasks,
+                "peak_inflight_bytes": self._async_peak_inflight_bytes,
+                "submitted": self._async_submitted,
+                "completed": self._async_completed,
+                "failed": self._async_failed,
+                "sync_fallbacks": self._async_sync_fallbacks,
+                "backpressure_waits": self._async_backpressure_waits,
+            }
         return {
             "worker_hydrated_cache": self._worker_hydrated_cache.stats(),
             "immutable_path_cache": self._immutable_path_cache.stats(),
             "scheduler_digest_cache": self._scheduler_digest_cache.stats(),
             "scheduler_stat_path_cache": sched_stat,
             "worker_stat_path_cache": worker_stat,
+            "async_capture": async_stat,
         }
 
     def stats(self) -> dict[str, dict[str, int]]:
@@ -9811,8 +9910,12 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             v_full: np.ndarray | None = None
             try:
                 kv_full = np.concatenate(kv_shards, axis=1)
-                k_full = np.ascontiguousarray(kv_full[:, :, :head_size_k])
-                v_full = np.ascontiguousarray(kv_full[:, :, head_size_k:])
+                k_full = np.array(
+                    kv_full[:, :, :head_size_k], dtype=np.float32, copy=True, order="C"
+                )
+                v_full = np.array(
+                    kv_full[:, :, head_size_k:], dtype=np.float32, copy=True, order="C"
+                )
             except Exception as exc:
                 post_err = exc
             _tp_sync_local_error(
@@ -9822,8 +9925,12 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             )
             assert k_full is not None and v_full is not None
             return k_full, v_full
-        k_full = np.ascontiguousarray(kv_local[:, :, :head_size_k])
-        v_full = np.ascontiguousarray(kv_local[:, :, head_size_k:])
+        k_full = np.array(
+            kv_local[:, :, :head_size_k], dtype=np.float32, copy=True, order="C"
+        )
+        v_full = np.array(
+            kv_local[:, :, head_size_k:], dtype=np.float32, copy=True, order="C"
+        )
         return k_full, v_full
 
     def _read_qsa_indexer_f32(
@@ -10079,7 +10186,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                     and (raw_ssm.shape[2], raw_ssm.shape[1]) == expected_ssm_inner
                 ):
                     raw_ssm = np.transpose(raw_ssm, (0, 2, 1))
-                ssm_out = np.ascontiguousarray(raw_ssm)
+                ssm_out = np.array(raw_ssm, dtype=np.float32, copy=True, order="C")
             if conv_shards is not None:
                 assert conv_component_spec is not None
                 conv_sd = self._unshard_conv_states_from_tp(
@@ -10087,7 +10194,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                     component_spec=conv_component_spec,
                     layer_name=binding.layer_name,
                 )
-            conv_out = np.ascontiguousarray(conv_sd)
+            conv_out = np.array(conv_sd, dtype=np.float32, copy=True, order="C")
         except Exception as exc:
             post_err = exc
         _tp_sync_local_error(
@@ -10098,7 +10205,94 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         assert conv_out is not None
         return conv_out, ssm_out
 
-    def extract_mkkv_page(
+    def _read_attention_kv_f32_batch_cuda(
+        self,
+        resolved_bindings: Sequence[tuple[int, _LayerBinding]],
+        block_ids_by_group: Sequence[Sequence[int]],
+        *,
+        start_token: int,
+        n_tokens: int,
+    ) -> list[tuple[int, np.ndarray, np.ndarray]]:
+        """Fast single-sync GPU->pinned-host D2H batch extraction for TP=1 CUDA
+        attention layers, yielding bit-exact float32 parity with
+        ``_read_attention_kv_f32``."""
+        assert self._kv_caches is not None
+        staged_pinned: list[tuple[int, str, int, torch.Tensor]] = []
+        devices_to_sync: set[torch.device] = set()
+        slot_cache: dict[
+            tuple[int, int, int, int, torch.device], tuple[torch.Tensor, torch.Tensor]
+        ] = {}
+        for lid, binding in resolved_bindings:
+            kv_cache = self._kv_caches.get(binding.layer_name)
+            if kv_cache is None:
+                raise MongrelKVCodecError(
+                    f"Attention layer {binding.layer_name!r} missing from KVCacheViews"
+                )
+            _check_supported_attn_cache_dtype(binding, kv_cache)
+            spec = binding.spec
+            assert isinstance(spec, AttentionSpec)
+            if kv_cache.ndim != 4:
+                raise MongrelKVCodecError(
+                    f"Expected 4D [B, H, N, C] KV cache view for {binding.layer_name}"
+                )
+            num_kblocks, local_heads, kernel_bs, content_dim = kv_cache.shape
+            if local_heads != spec.num_kv_heads or content_dim != (
+                spec.head_size + spec.head_size_v
+            ):
+                raise MongrelKVCodecError(
+                    f"KV cache shape {tuple(kv_cache.shape)} mismatches AttentionSpec"
+                )
+            dev = kv_cache.device
+            skey = (
+                binding.group_id,
+                binding.group_block_size,
+                kernel_bs,
+                num_kblocks,
+                dev,
+            )
+            idx_pair = slot_cache.get(skey)
+            if idx_pair is None:
+                kb_cpu, so_cpu = self._compute_attn_slot_indices(
+                    tuple(block_ids_by_group[binding.group_id]),
+                    binding.group_block_size,
+                    kernel_bs,
+                    start_token,
+                    n_tokens,
+                    num_kblocks,
+                )
+                idx_pair = (
+                    kb_cpu.to(dev, non_blocking=True),
+                    so_cpu.to(dev, non_blocking=True),
+                )
+                slot_cache[skey] = idx_pair
+            kblk_dev, slot_dev = idx_pair
+            src_bn_hc = kv_cache.transpose(1, 2)
+            gathered_gpu = (
+                src_bn_hc[kblk_dev, slot_dev].detach().to(dtype=torch.float32)
+            )
+            host_t = torch.empty(
+                gathered_gpu.shape, dtype=torch.float32, pin_memory=True
+            )
+            host_t.copy_(gathered_gpu, non_blocking=True)
+            devices_to_sync.add(dev)
+            staged_pinned.append((lid, binding.layer_name, spec.head_size, host_t))
+
+        for dev in devices_to_sync:
+            torch.cuda.current_stream(dev).synchronize()
+
+        out: list[tuple[int, np.ndarray, np.ndarray]] = []
+        for lid, _lname, head_size_k, host_t in staged_pinned:
+            arr = host_t.numpy()
+            k_full = np.array(
+                arr[:, :, :head_size_k], dtype=np.float32, copy=True, order="C"
+            )
+            v_full = np.array(
+                arr[:, :, head_size_k:], dtype=np.float32, copy=True, order="C"
+            )
+            out.append((lid, k_full, v_full))
+        return out
+
+    def _snapshot_mkkv_page(
         self,
         block_ids_by_group: Sequence[Sequence[int]],
         *,
@@ -10118,8 +10312,9 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         ext_factor: float = 0.0,
         strict_bolt_geometry: bool = False,
         enable_thinking: bool = False,
-    ) -> bytes:
-        """Atomically extract live attention KV caches into canonical ``MKKV`` v1/v2."""
+    ) -> dict[str, Any]:
+        """Stage A (worker step thread): validate bindings and extract detached
+        host float32 KV arrays (including any TP collectives)."""
         self._check_supported_execution_topology()
         if not isinstance(enable_thinking, bool) or enable_thinking is not False:
             raise MongrelKVSecurityError(
@@ -10152,8 +10347,6 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             raise MongrelKVCodecError(f"Unsupported MKKV version {version}")
 
         _, tp_size = _get_tp_rank_and_size()
-        layers_kv: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-        n_kv_heads: int | None = None
         delta_pos = (
             rope_rebase_to_origin - start_token
             if rope_rebase_to_origin is not None
@@ -10162,6 +10355,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
 
         # Phase 0: Validate all layer bindings before entering any TP collective.
         resolved_bindings: list[tuple[int, _LayerBinding]] = []
+        all_cuda = True
         for lid in exp_layers:
             binding = self._resolve_attention_binding(lid)
             if binding is None:
@@ -10173,42 +10367,84 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                     "Non-zero RoPE rebase during extraction is unsupported for "
                     "scopes containing local SWA layers"
                 )
+            kv_c = self._kv_caches.get(binding.layer_name)
+            if kv_c is None or kv_c.device.type != "cuda":
+                all_cuda = False
             resolved_bindings.append((lid, binding))
 
-        # Phase 1: Complete all TP collectives across all layers before any
-        # caller-side RoPE rebasing or encoding so a rank-local CPU failure
-        # can never strand peer ranks in a subsequent layer's collective.
-        raw_layers_kv: list[tuple[int, np.ndarray, np.ndarray]] = [
-            (
-                lid,
-                *self._read_attention_kv_f32(
-                    binding,
-                    block_ids_by_group,
-                    start_token=start_token,
-                    n_tokens=n_tokens,
-                    tp_size=tp_size,
-                ),
+        # Phase 1: Complete all GPU reads / TP collectives into owned CPU arrays.
+        if (
+            tp_size == 1
+            and all_cuda
+            and resolved_bindings
+            and "_read_attention_kv_f32" not in self.__dict__
+        ):
+            raw_layers_kv = self._read_attention_kv_f32_batch_cuda(
+                resolved_bindings,
+                block_ids_by_group,
+                start_token=start_token,
+                n_tokens=n_tokens,
             )
-            for lid, binding in resolved_bindings
-        ]
+        else:
+            raw_layers_kv = [
+                (
+                    lid,
+                    *self._read_attention_kv_f32(
+                        binding,
+                        block_ids_by_group,
+                        start_token=start_token,
+                        n_tokens=n_tokens,
+                        tp_size=tp_size,
+                    ),
+                )
+                for lid, binding in resolved_bindings
+            ]
 
-        # Phase 2: Pure post-collective CPU rebasing & encoding (no collectives).
-        for lid, k_f32, v_f32 in raw_layers_kv:
+        est_bytes = sum(int(k.nbytes + v.nbytes) for _, k, v in raw_layers_kv)
+        return {
+            "resolved_scope": resolved_scope,
+            "exp_layers": tuple(exp_layers),
+            "n_tokens": n_tokens,
+            "version": version,
+            "quant": quant,
+            "layer_quants": dict(layer_quants) if layer_quants is not None else None,
+            "delta_pos": delta_pos,
+            "rope_style": self._default_rope_style
+            if rope_style is None
+            else rope_style,
+            "rope_dim": self._default_rope_dim if rope_dim is None else rope_dim,
+            "rope_base": self._default_rope_base if rope_base is None else rope_base,
+            "freq_scale": freq_scale,
+            "freq_factors": tuple(freq_factors) if freq_factors is not None else None,
+            "has_k_norm_after_rope": has_k_norm_after_rope,
+            "ext_factor": ext_factor,
+            "strict_bolt_geometry": strict_bolt_geometry,
+            "raw_layers_kv": raw_layers_kv,
+            "estimated_bytes": est_bytes,
+        }
+
+    def _encode_mkkv_snapshot(self, snap: dict[str, Any]) -> bytes:
+        """Stage B (pure CPU, safe on background thread): validate finiteness,
+        rebase RoPE if requested, and encode canonical MKKV v1/v2 bytes."""
+        layers_kv: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        n_kv_heads: int | None = None
+        delta_pos = int(snap["delta_pos"])
+        for lid, k_f32, v_f32 in snap["raw_layers_kv"]:
+            if not np.all(np.isfinite(k_f32)) or not np.all(np.isfinite(v_f32)):
+                raise MongrelKVCodecError(
+                    f"Extracted attention KV for layer {lid} contains non-finite values"
+                )
             if delta_pos != 0:
                 k_f32 = rebase_rope_keys_f32(
                     k_f32,
                     delta_pos=delta_pos,
-                    rope_dim=self._default_rope_dim if rope_dim is None else rope_dim,
-                    rope_base=(
-                        self._default_rope_base if rope_base is None else rope_base
-                    ),
-                    rope_style=(
-                        self._default_rope_style if rope_style is None else rope_style
-                    ),
-                    freq_scale=freq_scale,
-                    freq_factors=freq_factors,
-                    has_k_norm_after_rope=has_k_norm_after_rope,
-                    ext_factor=ext_factor,
+                    rope_dim=snap["rope_dim"],
+                    rope_base=snap["rope_base"],
+                    rope_style=snap["rope_style"],
+                    freq_scale=snap["freq_scale"],
+                    freq_factors=snap["freq_factors"],
+                    has_k_norm_after_rope=snap["has_k_norm_after_rope"],
+                    ext_factor=snap["ext_factor"],
                 )
             if n_kv_heads is None:
                 n_kv_heads = int(k_f32.shape[1])
@@ -10220,35 +10456,78 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             layers_kv[lid] = (k_f32, v_f32)
 
         assert n_kv_heads is not None
-        if version == 1:
+        if snap["version"] == 1:
             return encode_mkkv_v1(
-                scope=resolved_scope,
-                quant=quant,
-                n_tokens=n_tokens,
+                scope=snap["resolved_scope"],
+                quant=snap["quant"],
+                n_tokens=snap["n_tokens"],
                 layers_kv=layers_kv,
                 n_kv_heads=n_kv_heads,
-                strict_bolt_geometry=strict_bolt_geometry,
+                strict_bolt_geometry=snap["strict_bolt_geometry"],
                 max_blob_bytes=self._max_page_bytes,
                 max_decoded_bytes=self._max_decoded_bytes,
             )
-        if layer_quants is None:
+        if snap["layer_quants"] is None:
             resolved_lq: dict[int, KvQuantKind | str] = {
-                lid: quant for lid in exp_layers
+                lid: snap["quant"] for lid in snap["exp_layers"]
             }
         else:
-            resolved_lq = dict(layer_quants)
+            resolved_lq = dict(snap["layer_quants"])
         return encode_mkkv_v2(
-            scope=resolved_scope,
-            n_tokens=n_tokens,
+            scope=snap["resolved_scope"],
+            n_tokens=snap["n_tokens"],
             layers_kv=layers_kv,
             layer_quants=resolved_lq,
             n_kv_heads=n_kv_heads,
-            strict_bolt_geometry=strict_bolt_geometry,
+            strict_bolt_geometry=snap["strict_bolt_geometry"],
             max_blob_bytes=self._max_page_bytes,
             max_decoded_bytes=self._max_decoded_bytes,
         )
 
-    def extract_mhsp_page(
+    def extract_mkkv_page(
+        self,
+        block_ids_by_group: Sequence[Sequence[int]],
+        *,
+        scope: str = "auto",
+        n_tokens: int,
+        version: int = 2,
+        quant: KvQuantKind | str = KvQuantKind.INT4_G32,
+        layer_quants: Mapping[int, KvQuantKind | str] | None = None,
+        start_token: int = 0,
+        rope_rebase_to_origin: int | None = None,
+        rope_style: str | None = None,
+        rope_dim: int | None = None,
+        rope_base: float | None = None,
+        freq_scale: float = 1.0,
+        freq_factors: Sequence[float] | None = None,
+        has_k_norm_after_rope: bool = False,
+        ext_factor: float = 0.0,
+        strict_bolt_geometry: bool = False,
+        enable_thinking: bool = False,
+    ) -> bytes:
+        """Atomically extract live attention KV caches into canonical ``MKKV`` v1/v2."""
+        snap = self._snapshot_mkkv_page(
+            block_ids_by_group,
+            scope=scope,
+            n_tokens=n_tokens,
+            version=version,
+            quant=quant,
+            layer_quants=layer_quants,
+            start_token=start_token,
+            rope_rebase_to_origin=rope_rebase_to_origin,
+            rope_style=rope_style,
+            rope_dim=rope_dim,
+            rope_base=rope_base,
+            freq_scale=freq_scale,
+            freq_factors=freq_factors,
+            has_k_norm_after_rope=has_k_norm_after_rope,
+            ext_factor=ext_factor,
+            strict_bolt_geometry=strict_bolt_geometry,
+            enable_thinking=enable_thinking,
+        )
+        return self._encode_mkkv_snapshot(snap)
+
+    def _snapshot_mhsp_page(
         self,
         block_ids_by_group: Sequence[Sequence[int]],
         *,
@@ -10276,9 +10555,9 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         gdn_state_transpose: bool | None = None,
         pos_offset: int = 0,
         enable_thinking: bool = False,
-    ) -> bytes:
-        """Atomically extract live Qwen4 QSA + Indexer + GDN + PLE caches into
-        canonical ``MHSP`` v1 or v2 binary page bytes."""
+    ) -> dict[str, Any]:
+        """Stage A (worker step thread): extract live Qwen4 QSA + Indexer +
+        GDN + PLE caches into detached host arrays."""
         self._check_supported_execution_topology()
         if not isinstance(enable_thinking, bool) or enable_thinking is not False:
             raise MongrelKVSecurityError(
@@ -10592,9 +10871,56 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         else:
             ple_conv = np.zeros(header.ple_conv_elements(), dtype=np.float32)
 
-        # Phase 2: Pure post-collective CPU encoding (no TP collectives remain).
-        layer_states: list[Qwen4LayerState] = []
+        if last_h_nextn is not None:
+            nextn_arr = np.ascontiguousarray(last_h_nextn, dtype=np.float32).reshape(-1)
+            if nextn_arr.size != header.nextn_elements() or not np.all(
+                np.isfinite(nextn_arr)
+            ):
+                raise MongrelKVCodecError("Invalid MHSP last_h_nextn shape or values")
+        else:
+            nextn_arr = np.zeros(header.nextn_elements(), dtype=np.float32)
+
+        est_bytes = int(ple_conv.nbytes + tok_i32.nbytes + nextn_arr.nbytes)
         for item in raw_decoder_items:
+            if item[0] == "qsa":
+                est_bytes += int(item[4].nbytes + item[5].nbytes)
+                if item[6] is not None:
+                    est_bytes += int(item[6].ring.nbytes + item[6].pooled_keys.nbytes)
+            else:
+                est_bytes += int(item[2].nbytes + item[3].nbytes)
+
+        return {
+            "header": header,
+            "kv_t": kv_t,
+            "rq": rq,
+            "n_pos": n_pos,
+            "tmax": tmax,
+            "tok_i32": tok_i32,
+            "prefix_sha": prefix_sha,
+            "model_fp": normalize_fingerprint_32(
+                model_fingerprint, "model_fingerprint"
+            ),
+            "tokenizer_fp": normalize_fingerprint_32(
+                tokenizer_fingerprint, "tokenizer_fingerprint"
+            ),
+            "adapter_fp": normalize_fingerprint_32(
+                adapter_fingerprint, "adapter_fingerprint"
+            ),
+            "raw_decoder_items": raw_decoder_items,
+            "ple_conv": ple_conv,
+            "nextn_arr": nextn_arr,
+            "estimated_bytes": est_bytes,
+        }
+
+    def _encode_mhsp_snapshot(self, snap: dict[str, Any]) -> bytes:
+        """Stage B (pure CPU, safe on background thread): encode detached Qwen4
+        host arrays into canonical ``MHSP`` v1 or v2 binary page bytes."""
+        header: Qwen4Header = snap["header"]
+        kv_t: HybridKvType = snap["kv_t"]
+        rq: HybridRecurrentQuant = snap["rq"]
+        n_pos: int = snap["n_pos"]
+        layer_states: list[Qwen4LayerState] = []
+        for item in snap["raw_decoder_items"]:
             if item[0] == "qsa":
                 _, lid, presence, pool_stride, k_f32, v_f32, indexer_state = item
                 k_bytes = encode_hybrid_kv_tensor(k_f32, kv_t)
@@ -10631,15 +10957,6 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                     )
                 )
 
-        if last_h_nextn is not None:
-            nextn_arr = np.ascontiguousarray(last_h_nextn, dtype=np.float32).reshape(-1)
-            if nextn_arr.size != header.nextn_elements() or not np.all(
-                np.isfinite(nextn_arr)
-            ):
-                raise MongrelKVCodecError("Invalid MHSP last_h_nextn shape or values")
-        else:
-            nextn_arr = np.zeros(header.nextn_elements(), dtype=np.float32)
-
         page = Qwen4StatePage(
             envelope=HybridEnvelope(
                 magic=MHSP_MAGIC,
@@ -10648,23 +10965,17 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 header_bytes=HYBRID_ENVELOPE_BYTES,
                 payload_bytes=0,
                 n_pos=n_pos,
-                tmax=tmax,
-                model_fingerprint=normalize_fingerprint_32(
-                    model_fingerprint, "model_fingerprint"
-                ),
-                tokenizer_fingerprint=normalize_fingerprint_32(
-                    tokenizer_fingerprint, "tokenizer_fingerprint"
-                ),
-                adapter_fingerprint=normalize_fingerprint_32(
-                    adapter_fingerprint, "adapter_fingerprint"
-                ),
-                prefix_token_sha256=prefix_sha,
+                tmax=snap["tmax"],
+                model_fingerprint=snap["model_fp"],
+                tokenizer_fingerprint=snap["tokenizer_fp"],
+                adapter_fingerprint=snap["adapter_fp"],
+                prefix_token_sha256=snap["prefix_sha"],
             ),
             header=header,
             layers=tuple(layer_states),
-            ple_conv=ple_conv,
-            tok_hist=tok_i32,
-            last_h_nextn=nextn_arr,
+            ple_conv=snap["ple_conv"],
+            tok_hist=snap["tok_i32"],
+            last_h_nextn=snap["nextn_arr"],
         )
         return page.encode(
             rq,
@@ -10672,7 +10983,67 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             max_decoded_bytes=self._max_decoded_bytes,
         )
 
-    def extract_chsp_page(
+    def extract_mhsp_page(
+        self,
+        block_ids_by_group: Sequence[Sequence[int]],
+        *,
+        n_pos: int,
+        tmax: int,
+        tok_hist: Sequence[int] | np.ndarray,
+        model_fingerprint: bytes | str,
+        tokenizer_fingerprint: bytes | str,
+        adapter_fingerprint: bytes | str = b"\x00" * 32,
+        kv_type: HybridKvType | str = HybridKvType.Q8_0,
+        recurrent_quant: HybridRecurrentQuant | str = HybridRecurrentQuant.INT8_G32,
+        last_h_nextn: np.ndarray | None = None,
+        hidden: int | None = None,
+        vocab: int | None = None,
+        hc: int | None = None,
+        ple_conv_k: int | None = None,
+        ple_ngram: int | None = None,
+        idx_hd: int | None = None,
+        idx_kpool: int | None = None,
+        gdn_nk: int | None = None,
+        gdn_nv: int | None = None,
+        gdn_dk: int | None = None,
+        gdn_dv: int | None = None,
+        gdn_dconv: int | None = None,
+        gdn_state_transpose: bool | None = None,
+        pos_offset: int = 0,
+        enable_thinking: bool = False,
+    ) -> bytes:
+        """Atomically extract live Qwen4 QSA + Indexer + GDN + PLE caches into
+        canonical ``MHSP`` v1 or v2 binary page bytes."""
+        snap = self._snapshot_mhsp_page(
+            block_ids_by_group,
+            n_pos=n_pos,
+            tmax=tmax,
+            tok_hist=tok_hist,
+            model_fingerprint=model_fingerprint,
+            tokenizer_fingerprint=tokenizer_fingerprint,
+            adapter_fingerprint=adapter_fingerprint,
+            kv_type=kv_type,
+            recurrent_quant=recurrent_quant,
+            last_h_nextn=last_h_nextn,
+            hidden=hidden,
+            vocab=vocab,
+            hc=hc,
+            ple_conv_k=ple_conv_k,
+            ple_ngram=ple_ngram,
+            idx_hd=idx_hd,
+            idx_kpool=idx_kpool,
+            gdn_nk=gdn_nk,
+            gdn_nv=gdn_nv,
+            gdn_dk=gdn_dk,
+            gdn_dv=gdn_dv,
+            gdn_dconv=gdn_dconv,
+            gdn_state_transpose=gdn_state_transpose,
+            pos_offset=pos_offset,
+            enable_thinking=enable_thinking,
+        )
+        return self._encode_mhsp_snapshot(snap)
+
+    def _snapshot_chsp_page(
         self,
         block_ids_by_group: Sequence[Sequence[int]],
         *,
@@ -10694,9 +11065,9 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         ssm_n_groups: int | None = None,
         pos_offset: int = 0,
         enable_thinking: bool = False,
-    ) -> bytes:
-        """Atomically extract live Cascade 3 / Nemotron-H Mamba-2 + Attention
-        caches into canonical ``CHSP`` v1 or v2 binary page bytes."""
+    ) -> dict[str, Any]:
+        """Stage A (worker step thread): extract live Cascade 3 / Nemotron-H
+        Mamba-2 + Attention caches into detached host arrays."""
         self._check_supported_execution_topology()
         if not isinstance(enable_thinking, bool) or enable_thinking is not False:
             raise MongrelKVSecurityError(
@@ -10925,22 +11296,6 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             for ab in attn_bindings
         ]
 
-        # Phase 2: Pure post-collective CPU encoding (no TP collectives remain).
-        mamba_layers: list[CascadeMambaLayer] = [
-            CascadeMambaLayer(
-                conv_state=conv_sd.reshape(-1),
-                ssm_state=ssm_3d.reshape(-1),
-            )
-            for conv_sd, ssm_3d in raw_mamba_states
-        ]
-        attn_layers: list[CascadeAttnLayer] = [
-            CascadeAttnLayer(
-                k_bytes=encode_hybrid_kv_tensor(k_f32, kv_t),
-                v_bytes=encode_hybrid_kv_tensor(v_f32, kv_t),
-            )
-            for k_f32, v_f32 in raw_attn_states
-        ]
-
         if last_hidden is not None:
             lh_arr = np.ascontiguousarray(last_hidden, dtype=np.float32).reshape(-1)
             if lh_arr.size != eff_hidden or not np.all(np.isfinite(lh_arr)):
@@ -10948,6 +11303,54 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         else:
             lh_arr = np.zeros(eff_hidden, dtype=np.float32)
 
+        est_bytes = (
+            int(lh_arr.nbytes)
+            + sum(int(c.nbytes + s.nbytes) for c, s in raw_mamba_states)
+            + sum(int(k.nbytes + v.nbytes) for k, v in raw_attn_states)
+        )
+        return {
+            "header": header,
+            "kv_t": kv_t,
+            "rq": rq,
+            "n_pos": n_pos,
+            "tmax": tmax,
+            "model_fp": normalize_fingerprint_32(
+                model_fingerprint, "model_fingerprint"
+            ),
+            "tokenizer_fp": normalize_fingerprint_32(
+                tokenizer_fingerprint, "tokenizer_fingerprint"
+            ),
+            "adapter_fp": normalize_fingerprint_32(
+                adapter_fingerprint, "adapter_fingerprint"
+            ),
+            "prefix_sha": normalize_fingerprint_32(
+                prefix_token_sha256, "prefix_token_sha256"
+            ),
+            "raw_mamba_states": raw_mamba_states,
+            "raw_attn_states": raw_attn_states,
+            "lh_arr": lh_arr,
+            "estimated_bytes": est_bytes,
+        }
+
+    def _encode_chsp_snapshot(self, snap: dict[str, Any]) -> bytes:
+        """Stage B (pure CPU, safe on background thread): encode detached
+        Cascade host arrays into canonical ``CHSP`` v1 or v2 bytes."""
+        kv_t: HybridKvType = snap["kv_t"]
+        rq: HybridRecurrentQuant = snap["rq"]
+        mamba_layers: list[CascadeMambaLayer] = [
+            CascadeMambaLayer(
+                conv_state=conv_sd.reshape(-1),
+                ssm_state=ssm_3d.reshape(-1),
+            )
+            for conv_sd, ssm_3d in snap["raw_mamba_states"]
+        ]
+        attn_layers: list[CascadeAttnLayer] = [
+            CascadeAttnLayer(
+                k_bytes=encode_hybrid_kv_tensor(k_f32, kv_t),
+                v_bytes=encode_hybrid_kv_tensor(v_f32, kv_t),
+            )
+            for k_f32, v_f32 in snap["raw_attn_states"]
+        ]
         page = CascadeStatePage(
             envelope=HybridEnvelope(
                 magic=CHSP_MAGIC,
@@ -10955,31 +11358,71 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 flags=rq.wire_flags,
                 header_bytes=HYBRID_ENVELOPE_BYTES,
                 payload_bytes=0,
-                n_pos=n_pos,
-                tmax=tmax,
-                model_fingerprint=normalize_fingerprint_32(
-                    model_fingerprint, "model_fingerprint"
-                ),
-                tokenizer_fingerprint=normalize_fingerprint_32(
-                    tokenizer_fingerprint, "tokenizer_fingerprint"
-                ),
-                adapter_fingerprint=normalize_fingerprint_32(
-                    adapter_fingerprint, "adapter_fingerprint"
-                ),
-                prefix_token_sha256=normalize_fingerprint_32(
-                    prefix_token_sha256, "prefix_token_sha256"
-                ),
+                n_pos=snap["n_pos"],
+                tmax=snap["tmax"],
+                model_fingerprint=snap["model_fp"],
+                tokenizer_fingerprint=snap["tokenizer_fp"],
+                adapter_fingerprint=snap["adapter_fp"],
+                prefix_token_sha256=snap["prefix_sha"],
             ),
-            header=header,
+            header=snap["header"],
             mamba_layers=tuple(mamba_layers),
             attn_layers=tuple(attn_layers),
-            last_hidden=lh_arr,
+            last_hidden=snap["lh_arr"],
         )
         return page.encode(
             rq,
             max_blob_bytes=self._max_page_bytes,
             max_decoded_bytes=self._max_decoded_bytes,
         )
+
+    def extract_chsp_page(
+        self,
+        block_ids_by_group: Sequence[Sequence[int]],
+        *,
+        n_pos: int,
+        tmax: int,
+        prefix_token_sha256: bytes | str,
+        model_fingerprint: bytes | str,
+        tokenizer_fingerprint: bytes | str,
+        adapter_fingerprint: bytes | str = b"\x00" * 32,
+        kv_type: HybridKvType | str = HybridKvType.Q8_0,
+        recurrent_quant: HybridRecurrentQuant | str = HybridRecurrentQuant.INT8_G32,
+        last_hidden: np.ndarray | None = None,
+        hidden: int | None = None,
+        n_heads: int | None = None,
+        rope_dim: int | None = None,
+        position_contract: bytes | str | None = None,
+        layer_pattern: bytes | str | None = None,
+        ssm_conv_kernel: int | None = None,
+        ssm_n_groups: int | None = None,
+        pos_offset: int = 0,
+        enable_thinking: bool = False,
+    ) -> bytes:
+        """Atomically extract live Cascade 3 / Nemotron-H Mamba-2 + Attention
+        caches into canonical ``CHSP`` v1 or v2 binary page bytes."""
+        snap = self._snapshot_chsp_page(
+            block_ids_by_group,
+            n_pos=n_pos,
+            tmax=tmax,
+            prefix_token_sha256=prefix_token_sha256,
+            model_fingerprint=model_fingerprint,
+            tokenizer_fingerprint=tokenizer_fingerprint,
+            adapter_fingerprint=adapter_fingerprint,
+            kv_type=kv_type,
+            recurrent_quant=recurrent_quant,
+            last_hidden=last_hidden,
+            hidden=hidden,
+            n_heads=n_heads,
+            rope_dim=rope_dim,
+            position_contract=position_contract,
+            layer_pattern=layer_pattern,
+            ssm_conv_kernel=ssm_conv_kernel,
+            ssm_n_groups=ssm_n_groups,
+            pos_offset=pos_offset,
+            enable_thinking=enable_thinking,
+        )
+        return self._encode_chsp_snapshot(snap)
 
     def _write_confined_file_atomic(self, rel_path: str, payload: bytes) -> Path:
         """Atomically write ``payload`` inside the first configured
@@ -11200,12 +11643,21 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             )
         return manifest, raw_bytes
 
-    def _execute_capture_task(self, task: MongrelKVCaptureTask) -> dict[str, Any]:
+    def _snapshot_capture_task_on_worker(
+        self, task: MongrelKVCaptureTask
+    ) -> _CapturedHostSnapshot:
+        """Stage A (worker step thread): extract detached host arrays for all
+        layers (plus optional MTP draft state) before GPU blocks are reused."""
         if task.forced_error is not None:
             raise MongrelKVCodecError(task.forced_error)
+        mtp_payload: dict[str, Any] | None = None
         if task.page_format == "mkkv":
+            if task.capture_mtp is True:
+                raise MongrelKVCodecError(
+                    "capture_mtp=True is only supported for MHSP captures"
+                )
             lq_map = dict(task.mkkv_layer_quants) if task.mkkv_layer_quants else None
-            blob = self.extract_mkkv_page(
+            payload = self._snapshot_mkkv_page(
                 task.block_ids_by_group,
                 scope=task.scope,
                 n_tokens=task.n_tokens,
@@ -11216,7 +11668,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 strict_bolt_geometry=self._strict_bolt_geometry,
             )
         elif task.page_format == "mhsp":
-            blob = self.extract_mhsp_page(
+            payload = self._snapshot_mhsp_page(
                 task.block_ids_by_group,
                 n_pos=task.n_tokens,
                 tmax=task.tmax,
@@ -11241,12 +11693,38 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 gdn_state_transpose=task.gdn_state_transpose,
                 pos_offset=task.start_token,
             )
+            mtp_bindings = self._resolve_draft_mtp_bindings()
+            eligible_mtp = (
+                self._enable_mtp_sidecar
+                and self._is_speculative_decoding_enabled()
+                and task.output_path is not None
+                and task.start_token == 0
+                and task.n_tokens >= 2
+                and mtp_bindings is not None
+            )
+            if task.capture_mtp is True and not eligible_mtp:
+                raise MongrelKVCodecError(
+                    "capture_mtp=True requires enable_mtp_sidecar=True, a "
+                    "disk-backed zero-offset MHSP capture with n_tokens >= 2, "
+                    "and active MTP speculative decoding"
+                )
+            want_mtp = eligible_mtp if task.capture_mtp is None else task.capture_mtp
+            if want_mtp:
+                mtp_payload = self._snapshot_mtp_sidecar(
+                    task,
+                    n_pos=int(payload["n_pos"]),
+                    kv_type=payload["kv_t"],
+                )
         elif task.page_format == "chsp":
+            if task.capture_mtp is True:
+                raise MongrelKVCodecError(
+                    "capture_mtp=True is only supported for MHSP captures"
+                )
             if task.prefix_token_sha256 is None:
                 raise MongrelKVCodecError(
                     "CHSP capture requires prefix_token_sha256 or prompt_token_ids"
                 )
-            blob = self.extract_chsp_page(
+            payload = self._snapshot_chsp_page(
                 task.block_ids_by_group,
                 n_pos=task.n_tokens,
                 tmax=task.tmax,
@@ -11270,6 +11748,36 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 f"Unsupported capture format {task.page_format!r}"
             )
 
+        tp_rank, _ = _get_tp_rank_and_size()
+        est_bytes = int(payload.get("estimated_bytes", 0))
+        if mtp_payload is not None:
+            est_bytes += int(mtp_payload.get("estimated_bytes", 0))
+        return _CapturedHostSnapshot(
+            task=task,
+            tp_rank=tp_rank,
+            payload_kind=task.page_format,
+            payload=payload,
+            mtp_payload=mtp_payload,
+            estimated_bytes=est_bytes,
+        )
+
+    def _finalize_captured_snapshot(
+        self, snap: _CapturedHostSnapshot
+    ) -> dict[str, Any]:
+        """Stage B (pure CPU + atomic disk I/O, thread-safe): quantize, encode,
+        validate, hash, build manifest, and atomically publish page bytes."""
+        task = snap.task
+        if snap.payload_kind == "mkkv":
+            blob = self._encode_mkkv_snapshot(snap.payload)
+        elif snap.payload_kind == "mhsp":
+            blob = self._encode_mhsp_snapshot(snap.payload)
+        elif snap.payload_kind == "chsp":
+            blob = self._encode_chsp_snapshot(snap.payload)
+        else:
+            raise MongrelKVCodecError(
+                f"Unsupported capture format {snap.payload_kind!r}"
+            )
+
         page = decode_any_page(
             blob,
             strict_bolt_geometry=self._strict_bolt_geometry,
@@ -11283,33 +11791,12 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             manifest, raw_bytes = self._build_capture_manifest(task, blob, page)
 
         mtp_blob: bytes | None = None
-        if task.page_format == "mhsp" and isinstance(page, Qwen4StatePage):
-            mtp_bindings = self._resolve_draft_mtp_bindings()
-            eligible_mtp = (
-                self._enable_mtp_sidecar
-                and self._is_speculative_decoding_enabled()
-                and task.output_path is not None
-                and task.start_token == 0
-                and task.n_tokens >= 2
-                and mtp_bindings is not None
-            )
-            if task.capture_mtp is True and not eligible_mtp:
-                raise MongrelKVCodecError(
-                    "capture_mtp=True requires enable_mtp_sidecar=True, a "
-                    "disk-backed zero-offset MHSP capture with n_tokens >= 2, "
-                    "and active MTP speculative decoding"
-                )
-            want_mtp = eligible_mtp if task.capture_mtp is None else task.capture_mtp
-            if want_mtp:
-                mtp_blob = self._extract_mtp_sidecar_bytes(
-                    task, parent_blob=blob, parent_page=page
-                )
-        elif task.capture_mtp is True:
-            raise MongrelKVCodecError(
-                "capture_mtp=True is only supported for MHSP captures"
+        if snap.mtp_payload is not None:
+            assert isinstance(page, Qwen4StatePage)
+            mtp_blob = self._encode_mtp_sidecar_snapshot(
+                snap.mtp_payload, parent_blob=blob, parent_page=page
             )
 
-        tp_rank, _ = _get_tp_rank_and_size()
         stored_handle: str | None = None
         written_path: str | None = None
         mtp_written_path: str | None = None
@@ -11322,37 +11809,38 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 raw_sidecar_bytes=raw_bytes,
             )
             stored_handle = stored.handle
-        if task.output_path is not None and tp_rank == 0:
-            written = self._write_confined_file_atomic(task.output_path, blob)
-            written_path = str(written)
-            if task.page_format == "mhsp":
-                sidecar_rel = f"{task.output_path}{VLLM_MTP_SIDECAR_SUFFIX}"
-                if mtp_blob is not None:
-                    try:
-                        mtp_written = self._write_confined_file_atomic(
-                            sidecar_rel, mtp_blob
-                        )
-                        mtp_written_path = str(mtp_written)
-                    except Exception:
-                        with contextlib.suppress(Exception):
-                            self._unlink_confined_file_if_exists(sidecar_rel)
-                        raise
-                else:
-                    # Overwriting an MHSP page without an MTP sidecar must not
-                    # leave an obsolete sidecar whose parent_mhsp_sha256 would
-                    # fail closed on subsequent enabled loads.
-                    self._unlink_confined_file_if_exists(sidecar_rel)
-            if manifest is not None and raw_bytes is not None:
-                rel_p = Path(task.output_path)
-                m_rel = str(rel_p.with_suffix(".manifest.json"))
-                r_rel = str(rel_p.with_suffix(".raw"))
-                self._write_confined_file_atomic(r_rel, raw_bytes)
-                self._write_confined_file_atomic(
-                    m_rel,
-                    json.dumps(
-                        manifest, ensure_ascii=False, separators=(",", ":")
-                    ).encode("utf-8"),
-                )
+        if task.output_path is not None and snap.tp_rank == 0:
+            with self._capture_io_lock:
+                written = self._write_confined_file_atomic(task.output_path, blob)
+                written_path = str(written)
+                if task.page_format == "mhsp":
+                    sidecar_rel = f"{task.output_path}{VLLM_MTP_SIDECAR_SUFFIX}"
+                    if mtp_blob is not None:
+                        try:
+                            mtp_written = self._write_confined_file_atomic(
+                                sidecar_rel, mtp_blob
+                            )
+                            mtp_written_path = str(mtp_written)
+                        except Exception:
+                            with contextlib.suppress(Exception):
+                                self._unlink_confined_file_if_exists(sidecar_rel)
+                            raise
+                    else:
+                        # Overwriting an MHSP page without an MTP sidecar must not
+                        # leave an obsolete sidecar whose parent_mhsp_sha256 would
+                        # fail closed on subsequent enabled loads.
+                        self._unlink_confined_file_if_exists(sidecar_rel)
+                if manifest is not None and raw_bytes is not None:
+                    rel_p = Path(task.output_path)
+                    m_rel = str(rel_p.with_suffix(".manifest.json"))
+                    r_rel = str(rel_p.with_suffix(".raw"))
+                    self._write_confined_file_atomic(r_rel, raw_bytes)
+                    self._write_confined_file_atomic(
+                        m_rel,
+                        json.dumps(
+                            manifest, ensure_ascii=False, separators=(",", ":")
+                        ).encode("utf-8"),
+                    )
 
         out_meta: dict[str, Any] = {
             "format": task.page_format,
@@ -11368,16 +11856,19 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             out_meta["mtp_sidecar_path"] = mtp_written_path
         return out_meta
 
-    def _extract_mtp_sidecar_bytes(
+    def _execute_capture_task(self, task: MongrelKVCaptureTask) -> dict[str, Any]:
+        snap = self._snapshot_capture_task_on_worker(task)
+        return self._finalize_captured_snapshot(snap)
+
+    def _snapshot_mtp_sidecar(
         self,
         task: MongrelKVCaptureTask,
         *,
-        parent_blob: bytes,
-        parent_page: Qwen4StatePage,
-    ) -> bytes:
-        """Extract strictly suffix-independent MTP draft state ``[0 .. P-2]``
-        (KV + optional QSA compressed complete groups + open-group raw ring)
-        bound cryptographically to ``parent_blob``."""
+        n_pos: int,
+        kv_type: HybridKvType,
+    ) -> dict[str, Any]:
+        """Stage A (worker step thread): extract suffix-independent MTP draft
+        state ``[0 .. P-2]`` into detached host arrays."""
         if self._kv_caches is None:
             raise MongrelKVError("register_kv_caches must be called before capture")
         if task.start_token != 0 or task.n_tokens < 2:
@@ -11394,9 +11885,7 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
         attn_b, raw_idx_b, comp_idx_b = mtp_bindings
         _, tp_size = _get_tp_rank_and_size()
 
-        n_pos = parent_page.envelope.n_pos
         n_valid = n_pos - 1
-        kv_t = parent_page.header.kv_type
 
         k_f32, v_f32 = self._read_attention_kv_f32(
             attn_b,
@@ -11531,32 +12020,84 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                 context=f"draft QSA indexer {raw_idx_b.layer_name}",
             )
 
-        k_bytes = encode_hybrid_kv_tensor(k_f32, kv_t)
-        v_bytes = encode_hybrid_kv_tensor(v_f32, kv_t)
+        est_bytes = int(k_f32.nbytes + v_f32.nbytes)
+        if compressed_f32 is not None:
+            est_bytes += int(compressed_f32.nbytes)
+        if open_raw_f32 is not None:
+            est_bytes += int(open_raw_f32.nbytes)
+        return {
+            "n_pos": n_pos,
+            "n_valid": n_valid,
+            "n_kv_heads": n_kv_heads,
+            "head_dim": head_dim,
+            "kv_t": kv_type,
+            "has_indexer": has_indexer,
+            "idx_hd": idx_hd,
+            "idx_kpool": idx_kpool,
+            "n_complete_groups": n_complete_groups,
+            "n_open_raw": n_open_raw,
+            "k_f32": k_f32,
+            "v_f32": v_f32,
+            "compressed_f32": compressed_f32,
+            "open_raw_f32": open_raw_f32,
+            "estimated_bytes": est_bytes,
+        }
+
+    def _encode_mtp_sidecar_snapshot(
+        self,
+        snap: dict[str, Any],
+        *,
+        parent_blob: bytes,
+        parent_page: Qwen4StatePage,
+    ) -> bytes:
+        """Stage B (pure CPU, safe on background thread): encode detached MTP
+        draft arrays into canonical ``.vllm_mtp`` sidecar bytes."""
+        kv_t: HybridKvType = snap["kv_t"]
+        k_bytes = encode_hybrid_kv_tensor(snap["k_f32"], kv_t)
+        v_bytes = encode_hybrid_kv_tensor(snap["v_f32"], kv_t)
         sidecar = VllmMtpSidecar(
             parent_mhsp_sha256=hashlib.sha256(parent_blob).digest(),
             prefix_token_sha256=parent_page.envelope.prefix_token_sha256,
             model_fingerprint=parent_page.envelope.model_fingerprint,
             adapter_fingerprint=parent_page.envelope.adapter_fingerprint,
-            n_pos=n_pos,
-            n_valid_tokens=n_valid,
-            n_kv_heads=n_kv_heads,
-            head_dim=head_dim,
+            n_pos=snap["n_pos"],
+            n_valid_tokens=snap["n_valid"],
+            n_kv_heads=snap["n_kv_heads"],
+            head_dim=snap["head_dim"],
             kv_type=kv_t,
-            has_indexer=has_indexer,
-            idx_hd=idx_hd,
-            idx_kpool=idx_kpool,
-            n_complete_groups=n_complete_groups,
-            n_open_raw=n_open_raw,
+            has_indexer=snap["has_indexer"],
+            idx_hd=snap["idx_hd"],
+            idx_kpool=snap["idx_kpool"],
+            n_complete_groups=snap["n_complete_groups"],
+            n_open_raw=snap["n_open_raw"],
             k_bytes=k_bytes,
             v_bytes=v_bytes,
-            compressed_f32=compressed_f32,
-            open_raw_f32=open_raw_f32,
+            compressed_f32=snap["compressed_f32"],
+            open_raw_f32=snap["open_raw_f32"],
         )
         return encode_vllm_mtp_sidecar(
             sidecar,
             max_blob_bytes=self._max_page_bytes,
             max_decoded_bytes=self._max_decoded_bytes,
+        )
+
+    def _extract_mtp_sidecar_bytes(
+        self,
+        task: MongrelKVCaptureTask,
+        *,
+        parent_blob: bytes,
+        parent_page: Qwen4StatePage,
+    ) -> bytes:
+        """Extract strictly suffix-independent MTP draft state ``[0 .. P-2]``
+        (KV + optional QSA compressed complete groups + open-group raw ring)
+        bound cryptographically to ``parent_blob``."""
+        snap = self._snapshot_mtp_sidecar(
+            task,
+            n_pos=parent_page.envelope.n_pos,
+            kv_type=parent_page.header.kv_type,
+        )
+        return self._encode_mtp_sidecar_snapshot(
+            snap, parent_blob=parent_blob, parent_page=parent_page
         )
 
     # -----------------------------------------------------------------------
@@ -11608,18 +12149,143 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
     def _record_worker_capture_result(
         self, req_id: str, result: dict[str, Any]
     ) -> None:
-        self._captured_results.pop(req_id, None)
-        self._captured_results[req_id] = result
-        while len(self._captured_results) > _MAX_WORKER_CAPTURE_HISTORY:
-            oldest = next(iter(self._captured_results))
-            del self._captured_results[oldest]
+        with self._capture_state_lock:
+            self._captured_results.pop(req_id, None)
+            self._captured_results[req_id] = result
+            while len(self._captured_results) > _MAX_WORKER_CAPTURE_HISTORY:
+                oldest = next(iter(self._captured_results))
+                del self._captured_results[oldest]
 
     def _record_worker_capture_failure(self, req_id: str, err: str) -> None:
-        self._failed_captures.pop(req_id, None)
-        self._failed_captures[req_id] = err
-        while len(self._failed_captures) > _MAX_WORKER_CAPTURE_HISTORY:
-            oldest = next(iter(self._failed_captures))
-            del self._failed_captures[oldest]
+        with self._capture_state_lock:
+            self._failed_captures.pop(req_id, None)
+            self._failed_captures[req_id] = err
+            while len(self._failed_captures) > _MAX_WORKER_CAPTURE_HISTORY:
+                oldest = next(iter(self._failed_captures))
+                del self._failed_captures[oldest]
+
+    def _run_async_capture_finalize(
+        self, snap: _CapturedHostSnapshot, reserved_bytes: int
+    ) -> None:
+        req_id = snap.task.req_id
+        try:
+            res = self._finalize_captured_snapshot(snap)
+            self._record_worker_capture_result(req_id, res)
+            with self._async_cond:
+                self._async_completed += 1
+            with self._capture_state_lock:
+                self._async_finished_captures.add(req_id)
+        except Exception as exc:
+            logger.error(
+                "MongrelKV async state capture failed for request %s: %s",
+                req_id,
+                exc,
+            )
+            self._record_worker_capture_failure(req_id, str(exc))
+            with self._async_cond:
+                self._async_failed += 1
+        finally:
+            with self._async_cond:
+                self._async_inflight_tasks -= 1
+                self._async_inflight_bytes -= reserved_bytes
+                self._async_cond.notify_all()
+
+    def _submit_async_capture_snapshot(self, snap: _CapturedHostSnapshot) -> None:
+        nbytes = max(1, int(snap.estimated_bytes))
+        req_id = snap.task.req_id
+        run_inline = False
+        with self._async_cond:
+            if self._async_shutdown:
+                raise MongrelKVError(
+                    "MongrelKVConnector async capture executor is already shut down"
+                )
+            if nbytes > self._async_capture_max_inflight_bytes:
+                while self._async_inflight_tasks > 0:
+                    self._async_backpressure_waits += 1
+                    self._async_cond.wait()
+                self._async_sync_fallbacks += 1
+                run_inline = True
+            else:
+                while (
+                    self._async_inflight_tasks >= self._async_capture_max_inflight_tasks
+                    or self._async_inflight_bytes + nbytes
+                    > self._async_capture_max_inflight_bytes
+                ):
+                    self._async_backpressure_waits += 1
+                    self._async_cond.wait()
+                    if self._async_shutdown:
+                        raise MongrelKVError(
+                            "MongrelKVConnector shut down while waiting for "
+                            "async capture backpressure budget"
+                        )
+                self._async_inflight_tasks += 1
+                self._async_inflight_bytes += nbytes
+                if self._async_inflight_tasks > self._async_peak_inflight_tasks:
+                    self._async_peak_inflight_tasks = self._async_inflight_tasks
+                if self._async_inflight_bytes > self._async_peak_inflight_bytes:
+                    self._async_peak_inflight_bytes = self._async_inflight_bytes
+                self._async_submitted += 1
+                if self._async_executor is None:
+                    self._async_executor = ThreadPoolExecutor(
+                        max_workers=self._async_capture_workers,
+                        thread_name_prefix="mongrelkv-capture",
+                    )
+                fut = self._async_executor.submit(
+                    self._run_async_capture_finalize, snap, nbytes
+                )
+                self._async_futures.add(fut)
+                fut.add_done_callback(self._on_async_future_done)
+
+        if run_inline:
+            try:
+                res = self._finalize_captured_snapshot(snap)
+                self._record_worker_capture_result(req_id, res)
+                with self._async_cond:
+                    self._async_completed += 1
+                with self._capture_state_lock:
+                    self._async_finished_captures.add(req_id)
+            except Exception as exc:
+                logger.error(
+                    "MongrelKV async capture inline fallback failed for %s: %s",
+                    req_id,
+                    exc,
+                )
+                self._record_worker_capture_failure(req_id, str(exc))
+                with self._async_cond:
+                    self._async_failed += 1
+                if self._raise_on_worker_error:
+                    raise
+
+    def _on_async_future_done(self, fut: Future[None]) -> None:
+        with self._async_cond:
+            self._async_futures.discard(fut)
+
+    def wait_for_async_captures(self, timeout: float | None = None) -> bool:
+        """Block until all currently submitted background captures finish.
+        Returns ``True`` if drained, ``False`` if ``timeout`` elapsed."""
+        deadline = None if timeout is None else (time.monotonic() + max(0.0, timeout))
+        with self._async_cond:
+            while self._async_inflight_tasks > 0:
+                if deadline is None:
+                    self._async_cond.wait()
+                else:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        return False
+                    self._async_cond.wait(timeout=rem)
+            return True
+
+    def shutdown(self) -> None:
+        """Drain all in-flight background captures cleanly and release worker
+        pools. Safe to invoke multiple times."""
+        with self._async_cond:
+            self._async_shutdown = True
+            self._async_cond.notify_all()
+            executor = self._async_executor
+            self._async_executor = None
+        if executor is not None:
+            executor.shutdown(wait=True)
+        self._staging_pool.clear()
 
     def wait_for_save(self) -> None:
         if not self.has_connector_metadata():
@@ -11654,8 +12320,12 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
                     raise MongrelKVCodecError(err_msg)
                 continue
             try:
-                res = self._execute_capture_task(task)
-                self._record_worker_capture_result(task.req_id, res)
+                if self._async_capture:
+                    snap = self._snapshot_capture_task_on_worker(task)
+                    self._submit_async_capture_snapshot(snap)
+                else:
+                    res = self._execute_capture_task(task)
+                    self._record_worker_capture_result(task.req_id, res)
             except Exception as exc:
                 logger.error(
                     "MongrelKV state capture failed for request %s: %s",
@@ -11668,17 +12338,30 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
 
     def get_captured_result(self, req_id: str) -> dict[str, Any] | None:
         """Return worker-side capture metadata for ``req_id``, if completed."""
-        return self._captured_results.get(req_id)
+        with self._capture_state_lock:
+            return self._captured_results.get(req_id)
 
     def pop_captured_result(self, req_id: str) -> dict[str, Any] | None:
         """Pop worker-side capture metadata for ``req_id``, if present."""
-        return self._captured_results.pop(req_id, None)
+        with self._capture_state_lock:
+            return self._captured_results.pop(req_id, None)
+
+    def get_capture_failure(self, req_id: str) -> str | None:
+        """Return worker-side capture failure reason for ``req_id``, if any."""
+        with self._capture_state_lock:
+            return self._failed_captures.get(req_id)
 
     def get_finished(
         self, finished_req_ids: set[str]
     ) -> tuple[set[str] | None, set[str] | None]:
         for rid in finished_req_ids:
             self._failed_load_req_ids.discard(rid)
+        if self._async_capture:
+            with self._capture_state_lock:
+                if self._async_finished_captures:
+                    done = set(self._async_finished_captures)
+                    self._async_finished_captures.clear()
+                    return done, None
         return None, None
 
     def get_transfer_results(
@@ -11688,9 +12371,10 @@ class MongrelKVConnector(KVConnectorBase_V1, SupportsHMA):
             self._failed_load_req_ids.discard(rid)
         failed_sync = self._failed_sync_recving
         self._failed_sync_recving = set()
-        # Captures complete synchronously in wait_for_save() and
-        # request_finished*() returns delay_free_blocks=False; finished_sending
-        # is reserved for async sends whose blocks are retained by the scheduler.
+        # Both sync captures and async captures detach their host snapshot
+        # inside wait_for_save() so request_finished*() returns
+        # delay_free_blocks=False; finished_sending is reserved for transfers
+        # whose GPU KV blocks are retained by the scheduler until completion.
         return KVConnectorTransferResults(
             finished_sending=set(),
             finished_recving=set(),
