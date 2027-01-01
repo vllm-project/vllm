@@ -168,7 +168,11 @@ def gather_draft_sampled(
 
 
 class RejectionSampler(ABC):
-    """Verifies a step's drafts and samples the target's tokens."""
+    """Verifies a step's drafts and samples the target's tokens. Implemented
+    by `ChainRejectionSampler` and `TreeRejectionSampler`: a new sampling
+    feature (e.g. sampling masks, watermarking) must be added to every
+    implementation it is compatible with, and refused for the others (for
+    trees, in `VllmConfig._check_supports_spec_trees`)."""
 
     enable_adaptive_verification: bool = False
 
@@ -184,6 +188,10 @@ class RejectionSampler(ABC):
 
 
 class ChainRejectionSampler(RejectionSampler):
+    """Verifies chain drafts. Keep `TreeRejectionSampler._sample_target` in
+    sync with `_verify_in_chunks`: a sampling feature added here must be
+    added there too, or refused for trees."""
+
     def __init__(
         self,
         sampler: Sampler,

@@ -1638,7 +1638,7 @@ class VllmConfig:
     def _check_supports_spec_trees(self) -> None:
         """Refuse what tree verification doesn't support. Custom logits
         processors, model-specific samplers and attention backends are checked
-        by the model runner."""
+        by `DraftModelSpeculator`."""
         spec_config = self.speculative_config
         if spec_config is None or not spec_config.speculator_config.drafts_trees:
             return

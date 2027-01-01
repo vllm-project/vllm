@@ -545,6 +545,7 @@ class DraftModelSpeculator(BaseSpeculator):
             self.spec_tree.add_request(req_index, new_req_data.sampling_params)
 
     def update_input_batch(self, input_batch: InputBatch, dummy: bool) -> None:
+        super().update_input_batch(input_batch, dummy)
         if self.spec_tree is not None:
             assert self.spec_tree_parents is not None
             self.spec_tree.gather_parents(self.spec_tree_parents, input_batch, dummy)
