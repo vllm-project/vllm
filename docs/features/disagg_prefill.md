@@ -96,12 +96,18 @@ group's state at the end of the prefix. Models without a full-attention group,
 and legacy hybrid loaders, use the existing single-source load path, with
 bounded replay handled by the backend.
 
+## Where NIXL and Mooncake resume decoding
+
+For a model with sliding-window, chunked local attention, or Mamba cache groups, the prefiller stops before the last prompt token. The decoder computes that token with the window or recurrent state it needs. MTP, a Mamba checkpoint, or a trailing multimodal item can move the cut earlier. If no prefix can be transferred, the decoder processes the prompt locally.
+
+Use the decoder's response for generated tokens. A token sampled by the prefiller can come from a shortened prompt. Upgrade both peers together. For push transfers, use matching MTP and Mamba checkpoint settings on both peers. For multimodal prompts, both peers need the same placeholder ranges and the decoder must be able to process any items in the remaining prompt.
+
 ## Handing the decoder the prompt's last hidden states
 
 By default the decode instance recomputes the last prompt token (or more: one
-token for Mamba and DeepSeek-V4.1 sliding-window replay, the lookahead window
-for multi-module MTP) before it samples the first output token. Set
-`"hidden_state_handoff": true` in `kv_connector_extra_config` on both the
+token for Mamba, sliding-window, and chunked local attention models, the
+lookahead window for multi-module MTP) before it samples the first output token.
+Set `"hidden_state_handoff": true` in `kv_connector_extra_config` on both the
 prefill and the decode instance to have the prefill instance compute the whole
 prompt and send the hidden states of its last positions with the KV cache
 instead. The decode instance then samples the first token from them without
