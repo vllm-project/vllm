@@ -6,6 +6,7 @@
 //! metrics tracking.
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 use crate::error::{KVCacheError, Result, bail_invalid_config, bail_invariant};
 
@@ -59,6 +60,9 @@ struct BlockState {
     in_free_queue: bool,
 }
 
+// Most hashes map to a single physical block.
+type CachedBlockIds = SmallVec<[u32; 1]>;
+
 pub struct BlockPool {
     enable_caching: bool,
     track_metrics: bool,
@@ -68,7 +72,7 @@ pub struct BlockPool {
     free_tail: Option<u32>,
     cached_head: Option<u32>,
     num_free_blocks: usize,
-    cached_blocks: Vec<FxHashMap<Box<[u8]>, Vec<u32>>>,
+    cached_blocks: Vec<FxHashMap<Box<[u8]>, CachedBlockIds>>,
     secondary_cache_keys: FxHashMap<u32, Vec<CacheKey>>,
     /// Physical blocks whose cached KV/state contents are populated by the
     /// current step (via CoW or forward()) and therefore not yet materialized
