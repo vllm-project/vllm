@@ -250,6 +250,34 @@ class TestParameterSweepItemKeyNormalization:
         assert any("compilation-config.some_nested_param" in arg for arg in cmd)
 
 
+@pytest.mark.parametrize(
+    "serve,bench,link,matched",
+    [
+        ({"max-num-seqs": 2}, {"num_prompts": 2}, "max_num_seqs=num-prompts", True),
+        ({"max-num-seqs": 2}, {"num_prompts": 4}, "max_num_seqs=num-prompts", False),
+        ({"block-size": 2, "block_size": 4}, {"port": 4}, "block-size=port", True),
+        ({"config_a.x_y": 2}, {"port": 2}, "config-a.x_y=port", True),
+        ({"config_a.x_y": 2}, {"port": 2}, "config-a.x-y=port", False),
+        ({"model": "a-b"}, {"model": "a_b"}, "model=model", False),
+        ({}, {}, "max_num_seqs=max_concurrency", False),
+    ],
+)
+def test_run_comb_links_command_aliases(tmp_path: Path, serve, bench, link, matched):
+    (tmp_path / "run=0.json").write_text("{}")
+    measured = sweep_serve.run_comb(
+        None,
+        [],
+        serve_comb=ParameterSweepItem(serve),
+        bench_comb=ParameterSweepItem(bench),
+        link_vars=sweep_serve.SweepServeArgs.parse_link_vars(link),
+        base_path=tmp_path,
+        num_runs=1,
+        dry_run=False,
+    )
+    expected = [{"run_number": 0, **serve, **bench}] if matched else None
+    assert measured == expected
+
+
 def test_run_comb_excludes_warmup_from_measured_results(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
