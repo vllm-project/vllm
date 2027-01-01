@@ -78,6 +78,7 @@ from vllm.v1.engine.output_processor import (
     OutputProcessor,
     RequestOutputCollector,
     StreamingInputOutputCollector,
+    StreamingPoolingOutputCollector,
 )
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.executor import Executor
@@ -96,6 +97,20 @@ logger = init_logger(__name__)
 _STAGING_POLL_INTERVAL_S = 0.5
 
 
+async def _with_input_credits(
+    source: AsyncGenerator[StreamingInput, None], credits: asyncio.Semaphore
+) -> AsyncGenerator[StreamingInput, None]:
+    """Reserve space before pulling each update, including the read at EOF."""
+    while True:
+        await credits.acquire()
+        try:
+            update = await anext(source)
+        except StopAsyncIteration:
+            credits.release()
+            return
+        yield update
+
+
 class InputStreamError(Exception):
     """Wrapper for errors from the input stream generator.
 
@@ -103,7 +118,7 @@ class InputStreamError(Exception):
     without wrapping them in EngineGenerateError.
     """
 
-    def __init__(self, cause: Exception):
+    def __init__(self, cause: Exception | asyncio.CancelledError):
         self.cause = cause
         super().__init__(str(cause))
 
@@ -652,7 +667,28 @@ class AsyncLLM(EngineClient):
         kv_hints: KvHintsEnvelope | None = None,
     ) -> RequestOutputCollector:
         self._validate_resumable_request()
-        self._validate_streaming_input_sampling_params(sampling_params)
+        if isinstance(sampling_params, PoolingParams):
+            if tokenization_kwargs:
+                raise VLLMValidationError(
+                    "Streaming classification does not support tokenization options"
+                )
+            pooler = self.model_config.pooler_config
+            if (
+                sampling_params.task != "classify"
+                or pooler is None
+                or pooler.seq_pooling_type != "LAST"
+                or self.model_config.attn_type != "decoder"
+                or sampling_params.late_interaction_params is not None
+            ):
+                raise VLLMValidationError(
+                    "Streaming pooling requires causal LAST classification"
+                )
+            sampling_params = sampling_params.clone()
+        else:
+            self._validate_streaming_input_sampling_params(sampling_params)
+            if not sampling_params.skip_clone:
+                sampling_params = sampling_params.clone()
+                sampling_params.skip_clone = True
 
         inputs = dict(
             supported_tasks=await self.get_supported_tasks(),
@@ -666,10 +702,6 @@ class AsyncLLM(EngineClient):
             kv_hints=kv_hints,
         )
 
-        if not sampling_params.skip_clone:
-            sampling_params = sampling_params.clone()
-            sampling_params.skip_clone = True
-
         # Create request for validation, also used as the finished signal
         # once the input stream is closed.
         final_req = self.input_processor.process_inputs(
@@ -682,16 +714,31 @@ class AsyncLLM(EngineClient):
         self.input_processor.assign_request_id(final_req)
         internal_req_id = final_req.request_id
 
-        queue = StreamingInputOutputCollector(
-            sampling_params.output_kind, internal_req_id
-        )
+        queue: RequestOutputCollector
+        updates = input_stream
+        classifier = None
+        if isinstance(sampling_params, PoolingParams):
+            classifier = StreamingPoolingOutputCollector(
+                sampling_params.output_kind, internal_req_id
+            )
+            queue = classifier
+            updates = _with_input_credits(input_stream, classifier.input_credits)
+            self.output_processor.pending_classifiers[internal_req_id] = (
+                request_id,
+                classifier,
+            )
+        else:
+            queue = StreamingInputOutputCollector(
+                sampling_params.output_kind, internal_req_id
+            )
 
         async def handle_inputs():
+            prompt_len = 0
             cancelled = False
             errored = False
             any_added = False
             try:
-                async for input_chunk in input_stream:
+                async for input_chunk in updates:
                     # Stop once the session has finished (aborted or errored).
                     # There is no await between this check and the ADD send,
                     # so any chunk already sent precedes the engine abort.
@@ -700,6 +747,20 @@ class AsyncLLM(EngineClient):
                     ):
                         break
                     sp = input_chunk.sampling_params
+                    if classifier is not None:
+                        if classifier.stopped:
+                            break
+                        if sp is not None:
+                            raise VLLMValidationError(
+                                "Cannot override sampling params in classification"
+                            )
+                        if (
+                            not isinstance(input_chunk.prompt, dict)
+                            or "prompt_token_ids" not in input_chunk.prompt
+                        ):
+                            raise VLLMValidationError(
+                                "Streaming classification requires prompt_token_ids"
+                            )
                     if sp:
                         self._validate_streaming_input_sampling_params(sp)
                     else:
@@ -717,29 +778,67 @@ class AsyncLLM(EngineClient):
                         raise VLLMValidationError(
                             "prompt_embeds not supported for streaming inputs"
                         )
+                    if classifier is not None:
+                        if not req.prompt_token_ids:
+                            raise VLLMValidationError("Empty classification update")
+                        if not any_added:
+                            # The source may reuse its input buffer on the next read.
+                            req.prompt_token_ids = list(req.prompt_token_ids)
+                            self.output_processor.pending_classifiers.pop(
+                                internal_req_id, None
+                            )
+                        prompt_len += len(req.prompt_token_ids)
+                        if prompt_len > self.model_config.max_model_len:
+                            raise VLLMValidationError(
+                                "Streaming classification exceeds max_model_len"
+                            )
                     prompt_text, _, _ = extract_prompt_components(
                         self.model_config, input_chunk.prompt
                     )
                     await self._add_request(req, prompt_text, None, 0, queue)
                     any_added = True
+
+                if classifier is not None and not classifier.stopped:
+                    if not any_added:
+                        classifier.finish()
+                    elif self.output_processor.has_request(internal_req_id):
+                        # Signal EOF locally only after sending it to the core.
+                        await self.engine_core.add_request_async(final_req)
+                        if self.output_processor.has_request(internal_req_id):
+                            self.output_processor.add_request(final_req, None)
             except (asyncio.CancelledError, GeneratorExit):
                 cancelled = True
+                if classifier is not None and not classifier.stopped:
+                    queue.put(InputStreamError(asyncio.CancelledError()))
             except Exception as error:
-                # Wrap in InputStreamError so generate() can propagate it
-                # without wrapping in EngineGenerateError.
-                queue.put(InputStreamError(error))
+                if classifier is None or not classifier.stopped:
+                    queue.put(InputStreamError(error))
                 errored = True
             finally:
-                queue._input_stream_task = None
-                if not cancelled:
-                    if any_added:
-                        # Send empty final request to indicate that inputs have
-                        # finished. Don't send if cancelled or if the session
-                        # already finished (aborted or errored).
+                if classifier is not None:
+                    # Do not let the reader cancel the source's async cleanup.
+                    classifier.stopped = True
+                    self.output_processor.pending_classifiers.pop(internal_req_id, None)
+                    try:
+                        # Release the slot even if the consumer is paused or the
+                        # input generator has slow cleanup.
                         if self.output_processor.has_request(internal_req_id):
-                            await self._add_request(final_req, None, None, 0, queue)
-                    elif not errored:
-                        queue.put(STREAM_FINISHED)
+                            await self.abort(internal_req_id, internal=True)
+                    finally:
+                        try:
+                            await input_stream.aclose()
+                        except Exception:
+                            logger.exception("Failed to close classification input")
+                        finally:
+                            queue._input_stream_task = None
+                else:
+                    queue._input_stream_task = None
+                    if not cancelled:
+                        if any_added:
+                            if self.output_processor.has_request(internal_req_id):
+                                await self._add_request(final_req, None, None, 0, queue)
+                        elif not errored:
+                            queue.put(STREAM_FINISHED)
 
         # Ensure output handler is running.
         self._run_output_handler()
@@ -1098,7 +1197,7 @@ class AsyncLLM(EngineClient):
 
     async def encode(
         self,
-        prompt: PromptType | EngineInput,
+        prompt: PromptType | EngineInput | AsyncGenerator[StreamingInput, None],
         pooling_params: PoolingParams,
         request_id: str,
         lora_request: LoRARequest | None = None,
@@ -1107,17 +1206,10 @@ class AsyncLLM(EngineClient):
         tokenization_kwargs: dict[str, Any] | None = None,
         reasoning_ended: bool | None = None,
     ) -> AsyncGenerator[PoolingRequestOutput, None]:
-        """Main function called by the API server to kick off a request
-            * 1) Making an AsyncStream corresponding to the Request.
-            * 2) Processing the Input.
-            * 3) Adding the Request to the EngineCore (separate process).
+        """Yield one result for a prompt or one per incremental classification.
 
-        A separate output_handler loop runs in a background AsyncIO task,
-        pulling outputs from EngineCore and putting them into the
-        per-request AsyncStream.
-
-        The caller of generate() iterates the returned AsyncGenerator,
-        returning the RequestOutput back to the caller.
+        With causal LAST classification, each update appends to the previous
+        prompt. Closing the input stream ends iteration without a prediction.
         """
         q: RequestOutputCollector | None = None
         try:
@@ -1139,15 +1231,17 @@ class AsyncLLM(EngineClient):
                 # Note: drain queue without await if possible (avoids
                 # task switching under load which helps performance).
                 out = q.get_nowait() or await q.get()
+                if out is STREAM_FINISHED:
+                    break
                 assert isinstance(out, PoolingRequestOutput)
                 # Note: both OutputProcessor and EngineCore handle their
                 # own request cleanup based on finished.
                 finished = out.finished
                 yield out
 
-        # If the request is disconnected by the client, generate()
-        # is cancelled. So, we abort the request if we end up here.
-        except asyncio.CancelledError:
+        except InputStreamError as e:
+            raise e.cause from e
+        except (asyncio.CancelledError, GeneratorExit):
             if q is not None:
                 await self.abort(q.request_id, internal=True)
             if self.log_requests:
@@ -1174,7 +1268,9 @@ class AsyncLLM(EngineClient):
                 logger.info("Request %s failed.", request_id)
             raise EngineGenerateError() from e
         finally:
-            if q is not None:
+            if isinstance(q, StreamingPoolingOutputCollector):
+                await q.aclose()
+            elif q is not None:
                 q.close()
 
     @property

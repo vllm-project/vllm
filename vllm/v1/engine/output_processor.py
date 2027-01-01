@@ -126,6 +126,49 @@ class RequestOutputCollector:
             self._input_stream_task = None
 
 
+class StreamingPoolingOutputCollector(RequestOutputCollector):
+    """One prediction per update. Never merge two decisions for a slow reader."""
+
+    def __init__(self, output_kind: RequestOutputKind, request_id: str):
+        super().__init__(output_kind, request_id)
+        self.input_credits = asyncio.BoundedSemaphore(1)
+        self.stopped = False
+
+    def put(self, output: RequestOutput | PoolingRequestOutput | Exception) -> None:
+        super().put(output)
+        if isinstance(output, Exception):
+            self.finish()
+
+    def finish(self) -> None:
+        if not self.stopped:
+            self.stopped = True
+            task = self._input_stream_task
+            if task and task is not asyncio.current_task():
+                task.cancel()
+        if self.error is not None:
+            # Deliver any pending prediction before raising the error.
+            return
+        if isinstance(self.output, PoolingRequestOutput):
+            self.output.finished = True
+        elif self.output is None:
+            self.put(STREAM_FINISHED)
+
+    async def aclose(self) -> None:
+        task = self._input_stream_task
+        if task is not None:
+            if not self.stopped:
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self._input_stream_task = None
+
+    def get_nowait(self) -> RequestOutput | PoolingRequestOutput | None:
+        output = super().get_nowait()
+        # get() also goes through here. Only a prediction returns a credit.
+        if isinstance(output, PoolingRequestOutput):
+            self.input_credits.release()
+        return output
+
+
 def _is_chunk_boundary(output: RequestOutput | PoolingRequestOutput | None) -> bool:
     """Whether the output marks the end of a streaming-input chunk: a
     finish_reason on a request that has not finished."""
@@ -275,21 +318,18 @@ class RequestState:
             self.prompt = (
                 (self.prompt + update.prompt) if self.prompt else update.prompt
             )
-        assert self.detokenizer is not None
-        output_token_ids = self.detokenizer.output_token_ids
-        # Match the scheduler: keep all output tokens but the last sampled one.
-        # Build a new list since prior outputs hold a reference to the current one.
+        # Pooling only appends inputs. Generation also keeps all but the
+        # last sampled token, matching the scheduler.
+        kept: list[int] = []
+        if self.detokenizer is not None:
+            output_token_ids = self.detokenizer.output_token_ids
+            kept = output_token_ids[self.streaming_output_start : -1]
+            # Re-sending the dropped token leaves the decoder context intact.
+            self._restart_detokenizer = update.prompt_token_ids != output_token_ids[-1:]
+            self.streaming_output_start = len(output_token_ids)
         self.prompt_token_ids = gc_untrack(
-            [
-                *(self.prompt_token_ids or ()),
-                *output_token_ids[self.streaming_output_start : -1],
-                *(update.prompt_token_ids or ()),
-            ]
+            [*(self.prompt_token_ids or ()), *kept, *(update.prompt_token_ids or ())]
         )
-        # Re-sending the dropped token (as Voxtral realtime does) leaves the
-        # context as the detokenizer already has it.
-        self._restart_detokenizer = update.prompt_token_ids != output_token_ids[-1:]
-        self.streaming_output_start = len(output_token_ids)
         self.prompt_len = len(self.prompt_token_ids)
         if self.stats is not None:
             self.stats.arrival_time = update.arrival_time
@@ -518,6 +558,9 @@ class RequestState:
         first_output = outputs[0]
         if isinstance(first_output, PoolingOutput):
             assert len(outputs) == 1
+            if self.streaming_input:
+                # Callers may edit the result while we still need the prefix.
+                prompt_token_ids = list(prompt_token_ids)
             return PoolingRequestOutput(
                 request_id=external_req_id,
                 outputs=first_output,
@@ -646,6 +689,10 @@ class OutputProcessor:
         self.tokenizer = tokenizer
         self.stream_interval = stream_interval
         self.request_states: dict[str, RequestState] = {}
+        # Track cancellation before the first update, outside admission counts.
+        self.pending_classifiers: dict[
+            str, tuple[str, StreamingPoolingOutputCollector]
+        ] = {}
         self.parent_requests: dict[str, ParentRequest] = {}
         self.external_req_ids: defaultdict[str, list[str]] = defaultdict(list)
         self.lora_states = LoRARequestStates(collect_stats)
@@ -674,6 +721,9 @@ class OutputProcessor:
 
     def propagate_error(self, e: Exception):
         """Propagate error to all generate() tasks."""
+        for _, pending in self.pending_classifiers.values():
+            pending.put(e)
+        self.pending_classifiers.clear()
         for _, state in self.request_states.items():
             assert state.queue is not None
             state.queue.put(e)
@@ -695,6 +745,11 @@ class OutputProcessor:
         """
         internal_req_ids = []
         for request_id in request_ids:
+            if self.pending_classifiers:
+                for key, (external, queue) in list(self.pending_classifiers.items()):
+                    if request_id == (key if internal else external):
+                        self.pending_classifiers.pop(key)
+                        queue.finish()
             if internal:
                 # Internal ID - this may be a parent request
                 internal_req_ids.append(request_id)
@@ -717,6 +772,9 @@ class OutputProcessor:
                 self.lora_states.request_finished(request_id, req_state.lora_name)
                 request_ids_to_abort.append(request_id)
                 # Produce final abort output.
+                if isinstance(req_state.queue, StreamingPoolingOutputCollector):
+                    req_state.queue.finish()
+                    continue
                 if req_state.queue is not None and (
                     request_output := req_state.make_request_output(
                         new_token_ids=[],
@@ -915,6 +973,20 @@ class OutputProcessor:
                     retryable=True,
                 )
                 pooling_output = EMPTY_CPU_TENSOR
+            elif pooling_output is None and isinstance(
+                req_state.queue, StreamingPoolingOutputCollector
+            ):
+                if finish_reason != FinishReason.ABORT:
+                    req_state.queue.put(
+                        RequestError(
+                            code="classification_failed",
+                            message="Streaming classification ended without an output",
+                        ).to_exception()
+                    )
+                req_state.queue.finish()
+                self._finish_request(req_state)
+                reqs_to_abort.append(req_id)
+                continue
 
             if pooling_output is None:
                 assert req_state.detokenizer is not None
