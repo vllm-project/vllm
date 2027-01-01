@@ -511,6 +511,10 @@ class MooncakeStoreScheduler:
 
         if not self._capacity_only:
             self._reference_save_blocks(meta.requests)
+            if self.enable_lookup and self.lookup_async:
+                retry_expired = getattr(self.client, "retry_expired", None)
+                if retry_expired is not None:
+                    retry_expired()
         return meta
 
     def _apply_current_save_block_ids(
