@@ -16,6 +16,11 @@ OUTPUT_LEN=${OUTPUT_LEN:-16}
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-4096}
 MIN_CACHE_HIT_PCT=${MIN_CACHE_HIT_PCT:-0}
 MAX_LATENCY_ALLOWED_MS=${MAX_LATENCY_ALLOWED_MS:-100000000000}
+RATE_SEARCH_NUM_PROMPTS=${RATE_SEARCH_NUM_PROMPTS:-100}
+if [[ ! "$RATE_SEARCH_NUM_PROMPTS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "RATE_SEARCH_NUM_PROMPTS must be a positive integer" >&2
+    exit 1
+fi
 NUM_SEQS_LIST=${NUM_SEQS_LIST:-"128 256"}
 NUM_BATCHED_TOKENS_LIST=${NUM_BATCHED_TOKENS_LIST:-"512 1024 2048 4096"}
 # Optional. Unset on GPU: vLLM sizes the KV cache from measured memory there.
@@ -43,6 +48,7 @@ echo "MAX_MODEL_LEN=$MAX_MODEL_LEN"
 echo "GPU_MEMORY_UTILIZATION=$GPU_MEMORY_UTILIZATION"
 echo "MIN_CACHE_HIT_PCT=$MIN_CACHE_HIT_PCT"
 echo "MAX_LATENCY_ALLOWED_MS=$MAX_LATENCY_ALLOWED_MS"
+echo "RATE_SEARCH_NUM_PROMPTS=$RATE_SEARCH_NUM_PROMPTS"
 echo "NUM_SEQS_LIST=$NUM_SEQS_LIST"
 echo "NUM_BATCHED_TOKENS_LIST=$NUM_BATCHED_TOKENS_LIST"
 echo "VLLM_LOGGING_LEVEL=$VLLM_LOGGING_LEVEL"
@@ -213,7 +219,7 @@ run_benchmark() {
                 --request-rate $request_rate \
                 --percentile-metrics ttft,tpot,itl,e2el \
                 --goodput e2el:"$MAX_LATENCY_ALLOWED_MS" \
-                --num-prompts 100 \
+                --num-prompts "$RATE_SEARCH_NUM_PROMPTS" \
                 --random-prefix-len $prefix_len \
                 --host "$HOSTNAME" \
                 --port 8004 &> "$bm_log"
