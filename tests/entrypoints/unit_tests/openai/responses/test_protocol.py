@@ -649,6 +649,28 @@ def test_tools_loaded_by_tool_search_stay_out_of_the_template() -> None:
     assert [tool.name for tool in request.tools[1].tools] == ["open_pr", "close_pr"]
 
 
+def test_render_search_tools_preserves_declared_tools_and_response() -> None:
+    github = {"type": "namespace", "name": "github", "description": "GitHub"}
+    open_pr = {"type": "function", "name": "open_pr", "parameters": {}}
+    loaded = {**github, "tools": [open_pr, {**open_pr, "name": "close_pr"}]}
+    request = ResponsesRequest.model_validate(
+        {
+            "input": _tool_search_turn([loaded]),
+            "tools": [_TOOL_SEARCH, {**github, "tools": [open_pr]}],
+            "render_search_tools": True,
+        }
+    )
+    assert _template_names(request) == [
+        "tool_search",
+        "github__open_pr",
+        "github__close_pr",
+    ]
+    response = ResponsesResponse.from_request(
+        request, SamplingParams(), "model", 0, [], "completed"
+    )
+    assert [tool.name for tool in response.tools[1].tools] == ["open_pr"]
+
+
 def test_response_echoes_declared_tools_only() -> None:
     request = ResponsesRequest.model_validate(
         {"input": _tool_search_turn([_JIRA]), "tools": [_TOOL_SEARCH]}
