@@ -945,7 +945,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TRACE_FUNCTION": lambda: int(os.getenv("VLLM_TRACE_FUNCTION", "0")),
     # Whether to use the FlashInfer top-k / top-p sampler on CUDA. Enabled
     # by default when the hardware supports it — set to 0 to opt out
-    # explicitly, which forces the PyTorch-native (Triton for bs>=8) path.
+    # explicitly and use Triton when supported. The PyTorch fallback
+    # breaks ties at top-k and top-p cutoffs in favor of lower token IDs.
     "VLLM_USE_FLASHINFER_SAMPLER": lambda: (
         bool(int(os.environ["VLLM_USE_FLASHINFER_SAMPLER"]))
         if "VLLM_USE_FLASHINFER_SAMPLER" in os.environ

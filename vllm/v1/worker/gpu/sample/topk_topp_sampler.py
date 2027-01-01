@@ -235,37 +235,29 @@ def apply_top_k_top_p_pytorch(
     k: torch.Tensor | None,
     p: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Apply top-k and top-p masks to the logits.
-
-    If a top-p is used, this function will sort the logits tensor,
-    which can be slow for large batches.
-
-    The logits tensor may be updated in-place.
-    """
-    if p is None and k is None:
+    """Mask logits in place by descending score, breaking ties by lower token ID."""
+    if (k is None and p is None) or logits.numel() == 0:
         return logits
 
-    logits_sort, logits_idx = logits.sort(dim=-1, descending=False)
-
+    # NaNs would sort ahead of finite scores and poison the softmax.
+    logits.nan_to_num_(nan=-torch.inf, posinf=torch.inf, neginf=-torch.inf)
+    values, indices = logits.sort(dim=-1, descending=True, stable=True)
     if k is not None:
-        # Apply top-k.
-        top_k_mask = logits_sort.size(1) - k.to(torch.long)  # shape: B
-        # Get all the top_k values.
-        top_k_mask = logits_sort.gather(1, top_k_mask.unsqueeze(dim=1))
-        top_k_mask = logits_sort < top_k_mask
-        logits_sort.masked_fill_(top_k_mask, -float("inf"))
+        ranks = torch.arange(logits.shape[-1], device=logits.device)
+        values.masked_fill_(ranks >= k.unsqueeze(1), -torch.inf)
 
     if p is not None:
-        # Apply top-p.
-        probs_sort = logits_sort.softmax(dim=-1)
-        probs_sum = torch.cumsum(probs_sort, dim=-1, out=probs_sort)
-        top_p_mask = probs_sum <= 1 - p.unsqueeze(dim=1)
-        # at least one
-        top_p_mask[:, -1] = False
-        logits_sort.masked_fill_(top_p_mask, -float("inf"))
+        # Accumulate from the low end to preserve small tail probabilities.
+        # Using out= would bypass the batch-invariant softmax override.
+        probs = values.flip(-1).softmax(dim=-1)
+        torch.cumsum(probs, dim=-1, out=probs)
+        # At p=1 even a tail that underflowed to zero must survive.
+        threshold = torch.where(p < 1, 1 - p, -1.0)
+        discard = probs <= threshold.unsqueeze(1)
+        discard[:, -1] = False
+        values.masked_fill_(discard.flip(-1), -torch.inf)
 
-    # Re-sort the probabilities.
-    return logits.scatter_(dim=-1, index=logits_idx, src=logits_sort)
+    return logits.scatter_(dim=-1, index=indices, src=values)
 
 
 def flashinfer_sample(
