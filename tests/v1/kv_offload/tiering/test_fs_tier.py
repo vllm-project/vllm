@@ -30,11 +30,11 @@ from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
     Medium,
-    OffloadingEvent,
     OffloadingKVEventsConfig,
     OffloadKey,
     ReqContext,
     ScheduleEndContext,
+    StepEndContext,
     StoreTrigger,
     make_offload_key,
 )
@@ -55,6 +55,8 @@ from vllm.v1.kv_offload.tiering.manager import (
     TieringTransferJob,
 )
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
+
+from .test_tier_poll_thread import _FakeTier
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1363,9 +1365,9 @@ def test_events_disabled_by_default(fs_tier):
     assert list(tier.take_events()) == []
 
 
-def test_cascade_store_emits_fs_event_through_tiering_manager(tmp_path, manager_lock):
-    """A GPU->CPU->fs cascade surfaces the tier-owned FS stored event via the
-    TieringOffloadingManager's aggregated take_events()."""
+@pytest.fixture
+def fs_manager(tmp_path, manager_lock, request):
+    from vllm.v1.kv_offload.tiering.base import SecondaryTierManager
     from vllm.v1.kv_offload.tiering.manager import (
         CPUPrimaryTierOffloadingManager,
         TieringOffloadingManager,
@@ -1376,17 +1378,64 @@ def test_cascade_store_emits_fs_event_through_tiering_manager(tmp_path, manager_
     mock_region = MagicMock()
     mock_region.create_kv_memoryview.return_value = view
     primary = CPUPrimaryTierOffloadingManager(num_chunks=4, mmap_region=mock_region)
+    ctx = _parent_ctx(primary.get_kv_memoryview(), manager_lock)
+    spec = _make_offloading_spec(enable_kv_cache_events=True)
     tier = FileSystemTierManager(
-        offloading_spec=_make_offloading_spec(enable_kv_cache_events=True),
-        parent_ctx=_parent_ctx(primary.get_kv_memoryview(), manager_lock),
+        offloading_spec=spec,
+        parent_ctx=ctx,
         tier_type="fs",
         root_dir=str(tmp_path),
         enable_kv_events=True,
     )
+    tiers: list[SecondaryTierManager] = [tier]
+    if getattr(request, "param", None) == "with_peer":
+        tiers.append(_FakeTier(offloading_spec=spec, parent_ctx=ctx, tier_type="peer"))
+    parent = MagicMock()
     manager = TieringOffloadingManager(
-        primary_tier=primary, secondary_tiers=[tier], lock=manager_lock
+        primary_tier=primary,
+        secondary_tiers=tiers,
+        lock=manager_lock,
+        offloading_parent=parent,
     )
     try:
+        yield manager, tier, parent
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("fs_manager", ["alone", "with_peer"], indirect=True)
+def test_poll_refreshes_hit_completed_under_step_lock(fs_manager, monkeypatch):
+    manager, tier, parent = fs_manager
+    keys = [key(1)]
+    path = Path(tier.file_mapper.get_file_name(keys[0]))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch()
+    reading = threading.Event()
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.tiering.fs.manager.batch_load_block",
+        lambda *args: reading.set(),
+    )
+
+    def refresh(req_id):
+        assert threading.current_thread() is manager._tier_poll_thread
+        assert manager.lookup(keys, _CTX) == [LookupResult.HIT_PENDING]
+        assert manager.commit_hits(keys, [16], _CTX) is not None
+
+    parent.refresh_request.side_effect = refresh
+    with manager.lock:
+        manager.on_new_request(_CTX)
+        assert manager.lookup(keys, _CTX) == [LookupResult.RETRY]
+        # A scheduler lookup drains the hit before the poll thread gets the lock.
+        assert lookup_and_wait(tier, keys) == [LookupResult.HIT]
+        parent.refresh_request.assert_not_called()
+    assert reading.wait(timeout=5)
+    parent.refresh_request.assert_called_once_with(_CTX.req_id)
+
+
+def test_cascade_store_emits_fs_event_through_tiering_manager(fs_manager):
+    """A pending cascade must keep an otherwise idle engine stepping."""
+    manager, tier, _ = fs_manager
+    with manager.lock:
         keys = [key(1), key(2)]
         req_ctx = ReqContext(req_id="cascade")
         positions = [16, 32]
@@ -1397,28 +1446,23 @@ def test_cascade_store_emits_fs_event_through_tiering_manager(tmp_path, manager_
             )
             is not None
         )
+        manager.on_schedule_end(ScheduleEndContext((), (), ()))
         manager.complete_store(
             keys, positions, req_ctx, trigger=StoreTrigger.ON_COMPUTE
         )  # cascades to the fs tier
 
-        events: list[OffloadingEvent] = []
-        ctx = ScheduleEndContext(
-            new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
-        )
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and not events:
-            manager.on_schedule_end(ctx)
-            events.extend(manager.take_events())
-            time.sleep(0.01)
+        assert manager.on_step_end(StepEndContext()).pending
+        tier.drain_jobs()
+        manager.poll_tiers()
+        result = manager.on_step_end(StepEndContext())
+        assert not result.pending
 
-        fs_events = [e for e in events if e.medium == Medium.STORAGE]
+        fs_events = [e for e in result.events if e.medium == Medium.STORAGE]
         assert len(fs_events) == 1
         assert fs_events[0].keys == keys
         assert not fs_events[0].removed
         assert fs_events[0].req_id == "cascade"
         assert fs_events[0].positions == [16, 32]
-    finally:
-        tier.shutdown()
 
 
 def _canonical_gqa_spec(tp_size: int, layout: str = "LBNHC") -> TieringOffloadingSpec:

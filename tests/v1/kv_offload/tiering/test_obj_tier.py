@@ -469,6 +469,29 @@ def test_failed_descriptor_setup_releases_primary_registration(monkeypatch, asyn
     assert not registrations
 
 
+def test_lookup_hit_wakes_poll_after_deferred_init(make_tier):
+    spec = _make_events_spec(enable_kv_cache_events=False)
+    spec.async_init = True
+    tier, _ = make_tier(offloading_spec=spec)
+    parent = MagicMock()
+    wakeup = tier.poll_wakeup
+    assert tier.tolerates_off_thread_polling and wakeup is not None
+    tier.serve_external_requests(parent)
+    parent.refresh_request.assert_not_called()
+
+    tier.start_background_init()
+    tier._finish_background_init()
+    tier.submit_store(make_job(1, [key(1)], [0]))
+    assert drain(tier)[0].success
+    assert tier.lookup([key(1)], _CTX) == [LookupResult.RETRY]
+    tier.on_schedule_end(ScheduleEndContext((), (), ()))
+    assert wakeup.wait(timeout=5)
+
+    tier.serve_external_requests(parent)
+    tier.serve_external_requests(parent)
+    parent.refresh_request.assert_called_once_with(_CTX.req_id)
+
+
 @pytest.mark.parametrize("access_mode", ["both", "ro", ""])
 def test_invalid_access_mode_raises_at_construction(access_mode):
     with pytest.raises(ValueError, match="Invalid access_mode"):

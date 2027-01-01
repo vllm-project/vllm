@@ -3,6 +3,7 @@
 """Object store secondary tier implementation."""
 
 import ctypes
+import threading
 import time
 from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, ClassVar, NamedTuple
@@ -27,6 +28,7 @@ from vllm.v1.kv_offload.tiering.base import (
     JobId,
     JobResult,
     ParentContext,
+    ParentManager,
     ScheduleEndContext,
     TransferJob,
 )
@@ -144,6 +146,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
     primary tier. Object keys are formed as `{prefix}/{hash_shard}/{hash}.bin`.
     """
 
+    tolerates_off_thread_polling: ClassVar[bool] = True
     medium: ClassVar[Medium] = Medium.STORAGE
     backpressure_profile: ClassVar[str | None] = "obj"
 
@@ -226,6 +229,8 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         self._next_obj_dev_id: int = 1  # dev_id=0 is reserved for _exists() probes
 
         self._dram_prepped_handle: nixl_prepped_dlist_handle | None = None
+        # The parent selects its wakeup event before deferred registration.
+        self.poll_wakeup = threading.Event()
         self._init_region(self._register_primary_region)
 
     def _register_primary_region(self) -> None:
@@ -250,6 +255,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             self._lookup_manager = ObjAsyncLookupManager(
                 tier=self, tier_type=self.tier_type
             )
+            self._lookup_manager.hits_ready = self.poll_wakeup
         except Exception:
             if self._dram_prepped_handle is not None:
                 self._agent.release_dlist_handle(self._dram_prepped_handle)
@@ -399,6 +405,12 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         if self._finish_request(req_context):
             self._lookup_manager.cleanup(req_context.req_id)
 
+    def serve_external_requests(self, parent: ParentManager) -> None:
+        if not self.is_ready():
+            return
+        for req_id in self._lookup_manager.take_ready_requests():
+            parent.refresh_request(req_id)
+
     def on_schedule_end(self, context: ScheduleEndContext) -> None:
         if self.is_ready():
             self._lookup_manager.flush()
@@ -469,8 +481,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             )
 
     def get_finished_jobs(self) -> Iterable[JobResult]:
-        """Poll transfers; a failed promotion marks its cached verdicts False
-        here (scheduler thread)."""
+        """Poll transfers and mark failed promotions as cache misses."""
         self._poll_active_transfers()
         results = self._pending_results
         self._pending_results = []
