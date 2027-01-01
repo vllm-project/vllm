@@ -782,6 +782,12 @@ def np_cache_weights_iterator(
             ):
                 state = torch.load(bin_file, map_location="cpu", weights_only=True)
                 for name, param in state.items():
+                    # Names come from the checkpoint and must not leave np_folder.
+                    if os.path.basename(name) != name:
+                        raise ValueError(
+                            f"Tensor name {name!r} in {bin_file} is not a valid file "
+                            "name, which `--load-format npcache` requires."
+                        )
                     param_path = os.path.join(np_folder, name)
                     with open(param_path, "wb") as f:
                         np.save(f, param.cpu().detach().numpy())
