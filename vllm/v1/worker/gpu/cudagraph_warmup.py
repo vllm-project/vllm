@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Hashable, Sequence
-from dataclasses import fields
+from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, NamedTuple
 
 import vllm.envs as envs
@@ -89,3 +89,27 @@ def descs_to_warm(
                 seen.add(regime)
             to_warm.add(desc)
     return to_warm
+
+
+@dataclass(frozen=True, slots=True)
+class ForwardTimings:
+    """Host submission time and observed replay span, both in milliseconds."""
+
+    num_tokens: int
+    eager_host_ms: float
+    piecewise_device_ms: float
+
+
+def piecewise_cutoff(timings: Sequence[ForwardTimings]) -> float | None:
+    """Find the last crossing, extrapolating only below the sampled range."""
+    points = sorted(timings, key=lambda t: t.num_tokens)
+    gaps = [t.eager_host_ms - 1.05 * t.piecewise_device_ms for t in points]
+    if gaps[-1] > 0:
+        return None
+    # If all samples fit, extend the lowest segment to the left only
+    # when the gap decreases with increasing width.
+    i = 1 if gaps[1] > 0 else 0
+    left, right = points[i].num_tokens, points[i + 1].num_tokens
+    if gaps[i] <= gaps[i + 1]:
+        return left
+    return left + (right - left) * (gaps[i] / (gaps[i] - gaps[i + 1]))
