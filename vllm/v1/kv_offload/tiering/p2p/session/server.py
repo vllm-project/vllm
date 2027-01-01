@@ -290,6 +290,9 @@ class ServerRole:
         # finish popped their parked lookup). Drained via
         # ``parent.on_request_finished`` in ``serve_external_requests``.
         self._finished_lookup_ctxs: list[ReqContext] = []
+        # PD kv_request_ids whose last non-lookup outbound round closed;
+        # drained by P2PSession.poll() so the manager drops _kv_to_session.
+        self._finished_outbound_ids: list[str] = []
         # Keys a peer demanded and when, until report_demand().
         self._demands: list[tuple[list[OffloadKey], float]] = []
         self._lookup_id_counter: int = 0
@@ -1016,7 +1019,23 @@ class ServerRole:
         self._pending_aborts.clear()
         self._slow_aborts.clear()
         self._finished_lookup_ctxs.clear()
+        self._finished_outbound_ids.clear()
         return store_results, failed_serves, retained
+
+    def has_active_pd_outbound(self, kv_request_id: str) -> bool:
+        """True while *kv_request_id* has an open non-lookup outbound round."""
+        st = self._requests.get(kv_request_id)
+        return st is not None and any(
+            rnd.lookup_hits is None for rnd in st.outbound.values()
+        )
+
+    def drain_finished_outbound_ids(self) -> frozenset[str]:
+        """Return and clear PD kv_request_ids whose last outbound round closed."""
+        if not self._finished_outbound_ids:
+            return frozenset()
+        finished = frozenset(self._finished_outbound_ids)
+        self._finished_outbound_ids.clear()
+        return finished
 
     @property
     def has_pending_fetches(self) -> bool:
@@ -1166,6 +1185,10 @@ class ServerRole:
         )
         self._drop_pending_fetch(kv_request_id, round_key)
         del st.outbound[round_key]
+        if req.lookup_hits is None and not any(
+            rnd.lookup_hits is None for rnd in st.outbound.values()
+        ):
+            self._finished_outbound_ids.append(kv_request_id)
         if req.cancelled:
             success = False
         if success is None:
