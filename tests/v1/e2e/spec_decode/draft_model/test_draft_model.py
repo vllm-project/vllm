@@ -62,6 +62,59 @@ def some_high_acceptance_metrics() -> dict:
 
 
 @single_gpu_only
+def test_adaptive_draft_prefill_query_bound(vllm_runner, monkeypatch):
+    """A draft prefill outside the graph grid must cover uneven AV queries."""
+    from vllm.forward_context import get_forward_context
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadata
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    model = "Qwen/Qwen2.5-0.5B-Instruct"
+    with vllm_runner(
+        model,
+        max_model_len=128,
+        max_num_seqs=16,
+        enable_prefix_caching=False,
+        disable_log_stats=False,
+        async_scheduling=False,
+        attention_backend="TRITON_ATTN",
+        compilation_config={
+            "mode": 0,
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "max_decode_cudagraph_capture_requests": 8,
+        },
+        speculative_config={
+            "method": "draft_model",
+            "model": model,
+            "num_speculative_tokens": 4,
+            "draft_sample_method": "greedy",
+            "enable_adaptive_verification": True,
+        },
+    ) as runner:
+        worker = runner.llm.llm_engine.model_executor.driver_worker
+        # 28 target tokens + 13 correction slots exceed the 40-token grid.
+        worker.model_runner.adaptive_verification.set_cost_curves(
+            [(1, 1.0)], [(28, 1.0), (29, 1000.0)]
+        )
+        bounds = []
+
+        def check_prefill(module, args):
+            metadata = next(iter(get_forward_context().attn_metadata.values()))
+            assert isinstance(metadata, TritonAttentionMetadata)
+            if metadata.num_actual_tokens == 41:
+                bounds.append(metadata.max_query_len)
+
+        with worker.get_draft_model().register_forward_pre_hook(check_prefill):
+            runner.llm.generate(
+                [{"prompt_token_ids": [10, 11, i + 100]} for i in range(13)],
+                SamplingParams(temperature=0, max_tokens=8, ignore_eos=True),
+            )
+        # Any request can receive all four drafts, plus its own token and
+        # the correction slot, even though the CPU placeholder is shorter.
+        assert compute_acceptance_rate(runner.llm.get_metrics()) > 0
+        assert set(bounds) == {6}
+
+
+@single_gpu_only
 def test_draft_decode_padding_after_skipped_drafts(vllm_runner, monkeypatch):
     """A smaller batch can reuse a draft graph after a step that skipped drafts."""
     # Queue each whole batch before the scheduler takes its first step.

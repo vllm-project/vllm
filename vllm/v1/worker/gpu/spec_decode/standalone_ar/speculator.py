@@ -369,11 +369,11 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
                 max_num_reqs=self.max_num_reqs,
                 max_model_len=self.max_model_len,
             )
-            max_query_len = int(input_batch.num_scheduled_tokens.max())
+            max_query_len = int(input_batch.num_scheduled_tokens.max()) + 1
             uniform_token_count = get_uniform_decode_token_count(
                 num_reqs,
                 total_expanded,
-                max_query_len + 1,
+                max_query_len,
                 input_batch.decode_graph_eligible,
             )
             # Standalone AR prefill adds a correction-token slot per request,
@@ -413,6 +413,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
                 num_reqs=num_reqs,
                 batch_desc=prefill_batch_desc,
                 query_start_loc_np=query_start_loc_cpu,
+                max_query_len=max_query_len,
                 seq_lens_cpu_upper_bound=draft_seq_lens_cpu_upper_bound,
                 step=0,
                 slot_mappings=slot_mappings,
