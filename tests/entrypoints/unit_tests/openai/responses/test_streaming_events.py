@@ -3,6 +3,7 @@
 
 import json
 import random
+from types import SimpleNamespace
 
 import pytest
 from openai.types.responses import (
@@ -14,6 +15,7 @@ from openai.types.responses import (
     ResponseToolSearchCall,
     ToolSearchTool,
 )
+from openai.types.responses.response_output_text import Logprob
 from openai_harmony import Message, Role
 from pydantic import TypeAdapter
 
@@ -206,6 +208,145 @@ class TestProcessorCompoundDeltas:
         types = [e.type for e in events]
         assert "response.reasoning_text.delta" in types
         assert "response.output_text.delta" in types
+
+
+def _step(text: str, tokens: list[str]) -> SimpleNamespace:
+    return SimpleNamespace(text=text, tokens=tokens)
+
+
+def _token_logprobs(output: SimpleNamespace) -> list[Logprob]:
+    return [
+        Logprob(token=t, bytes=[], logprob=-1.0, top_logprobs=[]) for t in output.tokens
+    ]
+
+
+def _stream_steps(
+    processor: SimpleStreamingEventProcessor,
+    steps: list[tuple[str, list[str]] | tuple[str, list[str], str]],
+) -> list:
+    """Feed (text, tokens[, content]) steps the way serving.py does per engine
+    output. `content` is what the parser returns, `text` unless given."""
+    events = []
+    for text, tokens, *content in steps:
+        output = _step(text, tokens)
+        delta = DeltaMessage(content=content[0] if content else text)
+        if processor.resolve_target_state(delta)[0] == _StateType.NONE:
+            processor.defer_logprobs(output, _token_logprobs)
+            continue
+        if processor.needs_transition(_StateType.CONTENT, None):
+            events.extend(processor.close_current())
+            events.extend(processor.open(_StateType.CONTENT))
+        events.extend(processor.emit_delta(delta, output, _token_logprobs))
+    return events
+
+
+class TestDeferredLogprobs:
+    def test_empty_text_step_logprobs_join_next_content_delta(self):
+        """Regression for #66436: logprobs of tokens with empty text deltas
+        (e.g. a multi-token UTF-8 character) must not be dropped."""
+        processor = SimpleStreamingEventProcessor()
+        events = _stream_steps(
+            processor, [("", ["t1"]), ("", ["t2"]), ("\U0001fabf", ["t3"])]
+        )
+
+        deltas = [e for e in events if e.type == "response.output_text.delta"]
+        assert [d.delta for d in deltas] == ["\U0001fabf"]
+        assert [lp.token for lp in deltas[0].logprobs] == ["t1", "t2", "t3"]
+
+    def test_trailing_empty_text_logprobs_not_on_content_part(self):
+        """The content part has the logprobs of its text deltas, so a token
+        that produced no text after the last delta is left out."""
+        processor = SimpleStreamingEventProcessor()
+        _stream_steps(processor, [("hi", ["t1"]), ("", ["<|im_end|>"])])
+        processor.close_current()
+
+        assert [lp.token for lp in processor.state.accumulated_logprobs] == ["t1"]
+
+    def test_tool_call_markup_logprobs_not_on_content_part(self):
+        processor = SimpleStreamingEventProcessor()
+        _stream_steps(processor, [("Let me check.", ["t1"]), ("", ["<tool_call>"])])
+        tc = _make_tool_call(0, name="get_weather")
+        events = _run_through_processor(processor, DeltaMessage(tool_calls=[tc]))
+
+        done = [e for e in events if e.type == "response.content_part.done"]
+        assert [lp.token for lp in done[0].part.logprobs] == ["t1"]
+        assert processor.pending_logprobs == []
+
+    @pytest.mark.parametrize(
+        "steps,expected",
+        [
+            pytest.param(
+                [("</think>", ["</think>"], ""), ("\n\n", ["\n\n"])],
+                ["\n\n"],
+                id="consumed_markup_dropped",
+            ),
+            pytest.param(
+                [("<", ["<"], ""), ("3", ["3"], "<3")],
+                ["<", "3"],
+                id="buffered_text_kept",
+            ),
+            pytest.param(
+                [("<", ["<"], ""), ("", ["<|im_end|>"], "<")],
+                ["<", "<|im_end|>"],
+                id="buffered_text_flushed_at_end",
+            ),
+            pytest.param(
+                [
+                    ("</think>", ["</think>"], ""),
+                    ("", ["t1"]),
+                    ("", ["t2"]),
+                    ("\U0001fabf", ["t3"]),
+                ],
+                ["t1", "t2", "t3"],
+                id="empty_text_after_markup_kept",
+            ),
+            pytest.param(
+                [
+                    ("</think>", ["</think>"], ""),
+                    ("<", ["<"], ""),
+                    ("3 <", ["3", " <"], "<3 "),
+                ],
+                ["<", "3", " <"],
+                id="buffered_text_after_markup_kept",
+            ),
+            pytest.param(
+                [("</think>", ["</think>"], ""), ("\n\nHi", ["\n\n", "Hi"], "Hi")],
+                ["\n\n", "Hi"],
+                id="parser_strips_text_after_markup",
+            ),
+            pytest.param(
+                [("<a>", ["<a>"], ""), ("", ["t1"]), ("x", ["t2"], "rewritten")],
+                ["t1", "t2"],
+                id="rewritten_text_keeps_empty_steps_only",
+            ),
+        ],
+    )
+    def test_held_logprobs_follow_the_content_text(self, steps, expected):
+        processor = SimpleStreamingEventProcessor()
+        events = _stream_steps(processor, steps)
+        processor.close_current()
+
+        deltas = [e for e in events if e.type == "response.output_text.delta"]
+        assert [lp.token for lp in deltas[0].logprobs] == expected
+        assert [lp.token for lp in processor.state.accumulated_logprobs] == expected
+
+    def test_empty_step_inside_tool_call_is_not_deferred(self):
+        processor = SimpleStreamingEventProcessor()
+        tc = _make_tool_call(0, name="f", arguments="{}")
+        _run_through_processor(processor, DeltaMessage(tool_calls=[tc]))
+        assert processor.state.current_state == _StateType.TOOL_CALL
+
+        processor.defer_logprobs(_step("", ["t1"]), _token_logprobs)
+        assert processor.pending_logprobs == []
+
+    def test_logprobs_held_before_reasoning_stay_out_of_content(self):
+        processor = SimpleStreamingEventProcessor()
+        processor.defer_logprobs(_step("", ["<think>"]), _token_logprobs)
+        _run_through_processor(processor, DeltaMessage(reasoning="hmm"))
+        events = _stream_steps(processor, [("answer", ["t1"])])
+
+        deltas = [e for e in events if e.type == "response.output_text.delta"]
+        assert [lp.token for lp in deltas[0].logprobs] == ["t1"]
 
 
 class TestSimpleToolCallShapes:
