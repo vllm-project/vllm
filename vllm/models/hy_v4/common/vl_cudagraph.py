@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm.model_executor.models.encoder_cudagraph_utils import get_capture_grid_thw
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.transformers_utils.processors.hy_v4 import vision_token_count
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -280,11 +281,13 @@ class HYV4VLEncoderCudaGraphMixin:
 
         axis = axis_keys[0] if axis_keys else None
         if axis == "image" or (axis is None and max_frames_per_batch == 0):
-            # One frame per dummy item; add dummy items until each stays
-            # within the position-table capacity.
-            n_items = max(max_batch_size, -(-token_budget // patches_per_frame_cap))
-            t_per_item = [1] * n_items
-            cells = -(-token_budget // (n_items * patches_per_cell))
+            num_cells = -(-token_budget // patches_per_cell)
+            grids = get_capture_grid_thw(
+                num_cells,
+                min(max_batch_size, num_cells),
+                eff_merge,
+                visual.embeddings.position_edge,
+            )
         else:
             # Video-capable graph (the default when no capture axes are set).
             # The frame charge in the item specs bounds replay frames to
@@ -298,21 +301,21 @@ class HYV4VLEncoderCudaGraphMixin:
             base, rem = divmod(frames, max_batch_size)
             t_per_item = [base + (1 if i < rem else 0) for i in range(max_batch_size)]
 
-        # Split cells into rows/cols that fit the position/RoPE tables.
-        if cells <= side:
-            rows, cols = 1, cells
-        else:
-            cols = side
-            rows = -(-cells // side)
-            assert rows <= side, "cells is capped by side**2 by construction"
+            # Split cells into rows/cols that fit the position/RoPE tables.
+            if cells <= side:
+                rows, cols = 1, cells
+            else:
+                cols = side
+                rows = -(-cells // side)
+                assert rows <= side, "cells is capped by side**2 by construction"
 
-        grids = [[t, rows * eff_merge, cols * eff_merge] for t in t_per_item]
-        total_patches = sum(t_per_item) * rows * cols * patches_per_cell
+            grids = [[t, rows * eff_merge, cols * eff_merge] for t in t_per_item]
+        total_patches = sum(t * h * w for t, h, w in grids)
 
         # max_seqlen is baked into the graph at capture time; cover the worst
         # replay case (one item's frame filling the whole budget) as well as
         # the dummy frame length.
-        max_seqlen_override = max(token_budget, cells * patches_per_cell)
+        max_seqlen_override = max(token_budget, *(h * w for _, h, w in grids))
         metadata = visual.prepare_encoder_cudagraph_metadata(
             grids,
             device=device,
