@@ -349,6 +349,61 @@ The following Prometheus metrics are exported when MooncakeConnector is active, 
     engine exports its own set on a separate HTTP port; see the TENT section
     above.
 
+## Remote Device-to-Host (RD2H) Offloading
+
+Decode instances (`kv_consumer` or `kv_both`) can land remote KV directly into
+a host DRAM pool managed by `vllm.v1.kv_offload` (`CPUOffloadingSpec`), rather
+than holding decode GPU KV blocks while RDMA transfers are in flight. Stage 1
+pulls missing full blocks from the prefiller GPU into decode host DRAM; Stage 2
+loads them asynchronously from host DRAM into decode GPU blocks. Completed
+blocks stay warm in decode host DRAM for subsequent prefix reuse and
+post-preemption reloads with zero extra GPU-to-host copy.
+
+Configure RD2H on the decode instance with `kv_load_failure_policy="recompute"`:
+
+```bash
+vllm serve <model> \
+  --kv-transfer-config '{
+    "kv_connector": "MooncakeConnector",
+    "kv_role": "kv_consumer",
+    "kv_load_failure_policy": "recompute",
+    "kv_connector_extra_config": {
+      "rd2h": {
+        "cpu_bytes_to_use": 34359738368,
+        "eviction_policy": "lru"
+      }
+    }
+  }'
+```
+
+Options under `rd2h`:
+
+- `cpu_bytes_to_use` (required): Host DRAM budget in bytes for the CPU offload
+  pool (mapped via `/dev/shm` `SharedOffloadRegion` when supported). Must be a
+  positive integer that fits at least one aligned host chunk.
+- `eviction_policy` (default `"lru"`): Host pool eviction policy (`"lru"` or
+  `"arc"`).
+
+Requests that exceed host capacity fall back to direct device-to-device (D2D)
+pulls. D2D also handles a nonempty remote suffix shorter than one aligned block,
+including short prompts and short extensions of a GPU-cached prefix. If the suffix
+contains full blocks, RD2H stages those blocks and the decoder computes any
+remaining partial block.
+
+!!! note
+    RD2H pulls use Mooncake wire `protocol_version=2`. Upgrade prefillers before
+    enabling RD2H on decoders so prefillers recognize indexed host pulls; older
+    prefillers fail closed and trigger local recompute.
+
+Current constraints: RD2H requires `blocks_per_chunk=1`,
+`transfer_mode="request"` (not `"layerwise"`), `canonical_layout=False`,
+`enable_kv_checksum=False`, `kv_load_failure_policy="recompute"`, matching
+producer/consumer `block_size` with unsplit kernel blocks, no decode/prefill
+context parallelism (`dcp=1`, `pcp=1`), no HiSparse host pools, no mixed
+replicated/sharded KV groups or collapsed packed layouts, and models whose KV
+transfer groups are all full-retention prefix-cacheable (no sliding-window,
+chunked-local, RSWA, or Mamba/GDN groups).
+
 ## Example Scripts/Code
 
 Refer to these example scripts in the vLLM repository:

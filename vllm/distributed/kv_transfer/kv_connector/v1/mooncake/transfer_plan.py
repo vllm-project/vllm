@@ -67,6 +67,7 @@ class TransferPlan:
     splits: tuple[int, ...]
     mamba_groups: frozenset[int] = frozenset()
     remapped: bool = False
+    covered_layers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,6 +252,7 @@ def plan_layer_copies(
     consumer: TransferLayout,
     *,
     allow_partial: bool,
+    allow_remapped: bool = True,
     use_mla: bool,
     layer_specs: Mapping[str, KVCacheSpec],
     mamba_groups: frozenset[int],
@@ -258,6 +260,8 @@ def plan_layer_copies(
     pairs = pair_transfer_layers(producer, consumer, allow_partial=allow_partial)
     remapped = any(src.group_index != dst.group_index for src, dst in pairs)
     if remapped:
+        if not allow_remapped:
+            raise ValueError("RD2H requires matching producer and consumer KV groups")
         _validate_region_mapped_layout(
             use_mla=use_mla,
             layer_specs=layer_specs,
@@ -269,7 +273,13 @@ def plan_layer_copies(
         (src, dst, slice_layer_copies(src, dst, producer, consumer))
         for src, dst in pairs
     )
-    return TransferPlan(copies, tuple(producer.splits), mamba_groups, remapped)
+    return TransferPlan(
+        copies,
+        tuple(producer.splits),
+        mamba_groups,
+        remapped,
+        covered_layers=tuple(src.layer_name for src, _ in pairs),
+    )
 
 
 @dataclass(frozen=True)

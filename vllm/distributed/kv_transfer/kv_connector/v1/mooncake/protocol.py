@@ -4,6 +4,7 @@ import math
 from bisect import bisect_right
 from enum import IntEnum
 from itertools import pairwise
+from typing import Final
 
 import msgspec
 
@@ -13,6 +14,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.metadata import (
     TransferId,
     WorkerKey,
 )
+
+PROTOCOL_VERSION_REQUEST: Final[int] = 0
+PROTOCOL_VERSION_LAYERWISE: Final[int] = 1
+PROTOCOL_VERSION_RD2H: Final[int] = 2
 
 
 class TransferRegion(msgspec.Struct, frozen=True, array_like=True):
@@ -103,6 +108,13 @@ class MooncakeXferMetadata(
     # Per-request token counts assigned to this connector by D's scheduler.
     # Independent of layout caching; zero means a release-only notification.
     req_num_external_tokens: dict[ReqId, int] = msgspec.field(default_factory=dict)
+    # RD2H pulls only (protocol_version == PROTOCOL_VERSION_RD2H): exact
+    # logical producer block indices per transfer group, plus per-group block
+    # sizes sent with the layout so P validates block-size agreement once.
+    req_src_block_indices: dict[ReqId, list[list[int]]] = msgspec.field(
+        default_factory=dict
+    )
+    rd2h_block_sizes: list[int] = msgspec.field(default_factory=list)
 
     @property
     def worker_key(self) -> WorkerKey:
@@ -140,6 +152,9 @@ class MooncakeXferResponse(
     # D may omit the layout once P acknowledges its layout_id.
     layout_id: int = 0
     covered_layers: list[str] = msgspec.field(default_factory=list)
+    # Authoritative producer TP topology for RD2H shard-completeness checks.
+    producer_tp_size: int = 0
+    producer_tp_rank: int = 0
     # Producer KV checksums of ok_reqs, keyed by decode req id.
     kv_checksums: dict[ReqId, bytes] | None = None
 
