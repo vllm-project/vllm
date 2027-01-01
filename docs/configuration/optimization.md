@@ -250,7 +250,8 @@ desired NUMA policy from the beginning.
 
 By default, vLLM binds automatically when the environment supports it:
 CUDA-alike platform, multiple NUMA nodes, `numactl` installed, permission to
-set NUMA memory policy, unrestricted CPU affinity, a default NUMA memory policy,
+set NUMA memory policy, unrestricted CPU affinity (or an unconstrained
+multi-NUMA container cpuset), a default NUMA memory policy,
 the `spawn` multiprocessing start method (the CLI default), and a local `mp` or
 `uni` executor with multiprocessing DP, including supported prefill context
 parallelism (PCP) launches. Ray, external launchers and `--device-ids` remapping

@@ -11,6 +11,7 @@ import logging
 import multiprocessing
 import os
 import subprocess
+import threading
 from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
@@ -27,6 +28,188 @@ logger = logging.getLogger(__name__)
 _NUMACTL_ARGS_ENV = "_VLLM_INTERNAL_NUMACTL_ARGS"
 _NUMACTL_PYTHON_EXECUTABLE_ENV = "_VLLM_INTERNAL_NUMACTL_PYTHON_EXECUTABLE"
 _MPOL_DEFAULT = 0
+_SYS_NODE_ROOT = Path("/sys/devices/system/node")
+_SYS_CPU_ONLINE_PATH = Path("/sys/devices/system/cpu/online")
+_PROC_THREAD_CGROUP_PATH = Path("/proc/thread-self/cgroup")
+_PROC_SELF_MOUNTINFO_PATH = Path("/proc/self/mountinfo")
+
+
+def _read_cpulist_set(path: Path) -> set[int] | None:
+    """Read a Linux cpulist file into a set of CPU IDs, or None if unavailable."""
+    from vllm.utils.cpu_resource_utils import parse_id_list
+
+    try:
+        cpus = parse_id_list(path.read_text().strip())
+    except (OSError, ValueError):
+        return None
+    return set(cpus) if cpus else None
+
+
+def _get_current_cpu_affinity() -> set[int] | None:
+    """Return the calling thread's allowed CPU set, or None if unreadable."""
+    sched_getaffinity = getattr(os, "sched_getaffinity", None)
+    if sched_getaffinity is not None:
+        try:
+            return set(sched_getaffinity(0))
+        except OSError:
+            return None
+    try:
+        return set(psutil.Process(os.getpid()).cpu_affinity())
+    except (AttributeError, NotImplementedError, psutil.Error):
+        return None
+
+
+def _get_online_cpus() -> set[int] | None:
+    """Return the host's online logical CPU IDs, falling back to cpu_count."""
+    online_cpus = _read_cpulist_set(_SYS_CPU_ONLINE_PATH)
+    if online_cpus is not None:
+        return online_cpus
+    cpu_count = psutil.cpu_count()
+    if cpu_count is not None:
+        return set(range(cpu_count))
+    return None
+
+
+def _get_constrained_cpu_affinity() -> set[int] | None:
+    """Return the calling thread's affinity if narrower than online CPUs."""
+    cpu_affinity = _get_current_cpu_affinity()
+    online_cpus = _get_online_cpus()
+    if (
+        cpu_affinity is not None
+        and online_cpus is not None
+        and cpu_affinity != online_cpus
+    ):
+        return cpu_affinity
+    return None
+
+
+def _parse_cgroup_mounts() -> tuple[tuple[Path, str] | None, tuple[Path, str] | None]:
+    """Return (v2_mount, v1_cpuset_mount) as (mount_point, mount_root) pairs."""
+    v2_mount: tuple[Path, str] | None = None
+    v1_mount: tuple[Path, str] | None = None
+    try:
+        lines = _PROC_SELF_MOUNTINFO_PATH.read_text().splitlines()
+    except OSError:
+        return None, None
+    for line in lines:
+        if " - " not in line:
+            continue
+        left, right = line.split(" - ", 1)
+        left_fields = left.split()
+        right_fields = right.split()
+        if len(left_fields) < 5 or len(right_fields) < 3:
+            continue
+        mount_root = left_fields[3]
+        mount_point = Path(left_fields[4].replace("\\040", " "))
+        fs_type = right_fields[0]
+        super_opts = right_fields[2].split(",")
+        if fs_type == "cgroup2" and v2_mount is None:
+            v2_mount = (mount_point, mount_root)
+        elif fs_type == "cgroup" and "cpuset" in super_opts and v1_mount is None:
+            v1_mount = (mount_point, mount_root)
+    return v2_mount, v1_mount
+
+
+def _resolve_cgroup_dir(
+    mount_point: Path, mount_root: str, proc_rel_path: str
+) -> Path | None:
+    """Resolve a process's cgroup path relative to a mount point."""
+    if ".." in Path(proc_rel_path).parts or ".." in Path(mount_root).parts:
+        return None
+    norm_root = "/" + mount_root.strip("/")
+    norm_proc = "/" + proc_rel_path.strip("/")
+    if norm_root != "/":
+        if norm_proc == norm_root:
+            rel = ""
+        elif norm_proc.startswith(norm_root + "/"):
+            rel = norm_proc[len(norm_root) + 1 :]
+        else:
+            return None
+    else:
+        rel = norm_proc.lstrip("/")
+    return mount_point / rel if rel else mount_point
+
+
+def _read_cgroup_cpuset_upward(
+    start_dir: Path,
+    stop_dir: Path,
+    filenames: tuple[tuple[str, bool], ...],
+) -> set[int] | None:
+    """Walk from ``start_dir`` up to ``stop_dir`` reading the first non-empty cpuset."""
+    cur = start_dir
+    while True:
+        for filename, is_effective in filenames:
+            cpus = _read_cpulist_set(cur / filename)
+            if cpus is not None:
+                if not is_effective:
+                    online_cpus = _read_cpulist_set(_SYS_CPU_ONLINE_PATH)
+                    if online_cpus is not None:
+                        cpus = cpus.intersection(online_cpus)
+                return cpus or None
+        if cur == stop_dir or cur.parent == cur:
+            return None
+        cur = cur.parent
+
+
+def _get_cgroup_effective_cpus() -> set[int] | None:
+    """Return the calling thread's effective cgroup cpuset (online CPUs), or None."""
+    v2_rel: str | None = None
+    v1_rel: str | None = None
+    try:
+        for line in _PROC_THREAD_CGROUP_PATH.read_text().splitlines():
+            parts = line.split(":", 2)
+            if len(parts) != 3:
+                continue
+            _, controllers, rel_path = parts
+            if controllers == "":
+                v2_rel = rel_path
+            elif "cpuset" in controllers.split(","):
+                v1_rel = rel_path
+    except OSError:
+        return None
+
+    v2_mount, v1_mount = _parse_cgroup_mounts()
+    # On hybrid cgroup v1+v2 hosts, v1 owns cpuset when listed for this thread.
+    if v1_rel is not None:
+        if v1_mount is None:
+            return None
+        mount_point, mount_root = v1_mount
+        start_dir = _resolve_cgroup_dir(mount_point, mount_root, v1_rel)
+        if start_dir is None:
+            return None
+        return _read_cgroup_cpuset_upward(
+            start_dir,
+            mount_point,
+            (("cpuset.effective_cpus", True), ("cpuset.cpus", False)),
+        )
+
+    if v2_rel is not None:
+        if v2_mount is None:
+            return None
+        mount_point, mount_root = v2_mount
+        start_dir = _resolve_cgroup_dir(mount_point, mount_root, v2_rel)
+        if start_dir is None:
+            return None
+        return _read_cgroup_cpuset_upward(
+            start_dir, mount_point, (("cpuset.cpus.effective", True),)
+        )
+
+    return None
+
+
+def _count_active_numa_nodes(cpu_affinity: set[int]) -> int:
+    """Count NUMA nodes whose CPU lists intersect ``cpu_affinity``."""
+    active_nodes = 0
+    try:
+        for entry in _SYS_NODE_ROOT.iterdir():
+            if not entry.name.startswith("node") or not entry.name[4:].isdigit():
+                continue
+            node_cpus = _read_cpulist_set(entry / "cpulist")
+            if node_cpus is not None and cpu_affinity.intersection(node_cpus):
+                active_nodes += 1
+    except OSError:
+        return 0
+    return active_nodes
 
 
 @cache
@@ -82,24 +265,30 @@ def _is_auto_numa_available(
         log("Automatic NUMA binding requires multiple NUMA nodes.")
         return False
 
-    try:
-        process = psutil.Process(os.getpid())
-        cpu_affinity = process.cpu_affinity()
-        cpu_count = psutil.cpu_count()
-        if cpu_count is not None and set(cpu_affinity) != set(range(cpu_count)):
-            log(
-                "CPU affinity is already constrained for this process. "
-                "Skipping automatic NUMA binding; pass --numa-bind-nodes "
-                "explicitly to override."
-            )
-            return False
-        if cpu_count is None and require_unbound_process:
-            log("Could not determine CPU availability for automatic NUMA binding.")
-            return False
-    except (AttributeError, NotImplementedError, psutil.Error):
+    cpu_affinity = _get_current_cpu_affinity()
+    if cpu_affinity is None:
         if require_unbound_process:
             log("Could not check CPU affinity for automatic NUMA binding.")
             return False
+    else:
+        online_cpus = _get_online_cpus()
+        if online_cpus is None:
+            if require_unbound_process:
+                log("Could not determine CPU availability for automatic NUMA binding.")
+                return False
+        elif cpu_affinity != online_cpus:
+            cgroup_cpus = _get_cgroup_effective_cpus()
+            if not (
+                cgroup_cpus is not None
+                and cpu_affinity == cgroup_cpus
+                and _count_active_numa_nodes(cpu_affinity) > 1
+            ):
+                log(
+                    "CPU affinity is already constrained for this process. "
+                    "Skipping automatic NUMA binding; pass --numa-bind-nodes "
+                    "explicitly to override."
+                )
+                return False
 
     mempolicy = _get_mempolicy()
     if mempolicy is None:
@@ -169,7 +358,7 @@ def _can_auto_bind(
         return False
     try:
         from vllm.platforms import current_platform
-        from vllm.utils.cpu_resource_utils import parse_id_list
+        from vllm.utils.cpu_resource_utils import get_memory_affinity, parse_id_list
 
         if not _is_auto_numa_available(verbose=False, require_unbound_process=True):
             return False
@@ -199,9 +388,27 @@ def _can_auto_bind(
                 len(numa_nodes),
             )
             return False
+        allowed_cpus = _get_constrained_cpu_affinity()
+        allowed_mems: set[int] | None = None
+        try:
+            mems = get_memory_affinity(threading.get_native_id())
+            if mems:
+                allowed_mems = set(mems)
+        except (OSError, ValueError):
+            allowed_mems = None
+
         for node in set(numa_nodes):
-            cpulist_path = Path(f"/sys/devices/system/node/node{node}/cpulist")
-            if not parse_id_list(cpulist_path.read_text().strip()):
+            if allowed_mems is not None and node not in allowed_mems:
+                logger.debug(
+                    "NUMA node %d is not in Mems_allowed_list for automatic binding.",
+                    node,
+                )
+                return False
+            cpulist_path = _SYS_NODE_ROOT / f"node{node}" / "cpulist"
+            node_cpus = parse_id_list(cpulist_path.read_text().strip())
+            if not node_cpus or (
+                allowed_cpus is not None and not allowed_cpus.intersection(node_cpus)
+            ):
                 logger.debug("NUMA node %d has no CPUs for automatic binding.", node)
                 return False
         parallel_config.numa_bind_nodes = list(numa_nodes)
@@ -368,22 +575,33 @@ def _maybe_get_pct_cpu_binding(numa_nodes: list[int]) -> list[int] | None:
     from vllm.utils.cpu_resource_utils import parse_id_list
 
     stride = sku.priority_stride
+    allowed_cpus = _get_constrained_cpu_affinity()
     union_cpus: set[int] = set()
     for numa_node in numa_nodes:
-        cpulist_path = Path(f"/sys/devices/system/node/node{numa_node}/cpulist")
+        cpulist_path = _SYS_NODE_ROOT / f"node{numa_node}" / "cpulist"
         try:
             cpulist_raw = cpulist_path.read_text().strip()
         except OSError:
+            if allowed_cpus is not None:
+                return None
             continue
         if not cpulist_raw:
+            if allowed_cpus is not None:
+                return None
             continue
         try:
             node_cpus = parse_id_list(cpulist_raw)
         except ValueError:
+            if allowed_cpus is not None:
+                return None
             continue
 
         priority = [cpu for cpu in node_cpus if cpu % stride in (0, 1)]
+        if allowed_cpus is not None:
+            priority = [cpu for cpu in priority if cpu in allowed_cpus]
         if not priority:
+            if allowed_cpus is not None:
+                return None
             continue
         union_cpus.update(priority)
         logger.info(
