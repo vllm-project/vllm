@@ -23,6 +23,7 @@ fn parallel_sampling_request(n: u32) -> pb::GenerateRequest {
         }),
         response: Some(pb::ResponseOptions {
             prompt_token_ids: true,
+            prompt_logprobs: true,
             output_token_ids: true,
             output_logprobs: true,
             ..Default::default()
@@ -42,6 +43,21 @@ async fn expect_aborted_requests(dealer: &mut DealerSocket, mut pending: BTreeSe
     }
 }
 
+fn logprobs(tokens: &[u8], logprob: f32) -> MaybeWireLogprobs {
+    MaybeWireLogprobs::Direct(Logprobs {
+        positions: tokens
+            .iter()
+            .map(|&token| PositionLogprobs {
+                entries: vec![TokenLogprob {
+                    token_id: token.into(),
+                    logprob,
+                    rank: 1,
+                }],
+            })
+            .collect(),
+    })
+}
+
 fn sampled_output(request_id: &str, index: usize, token: u8, finished: bool) -> EngineCoreOutput {
     let (cached, created) = [(2, 3), (4, 1), (0, 5)][index];
     EngineCoreOutput {
@@ -51,15 +67,7 @@ fn sampled_output(request_id: &str, index: usize, token: u8, finished: bool) -> 
             num_cache_creation_tokens: created,
             ..Default::default()
         })),
-        new_logprobs: Some(MaybeWireLogprobs::Direct(Logprobs {
-            positions: vec![PositionLogprobs {
-                entries: vec![TokenLogprob {
-                    token_id: token.into(),
-                    logprob: -(index as f32 + 1.0),
-                    rank: 1,
-                }],
-            }],
-        })),
+        new_logprobs: Some(logprobs(&[token], -(index as f32 + 1.0))),
         new_sampling_mask: Some(MaybeWireSamplingMask::Direct(SamplingMask {
             rows: vec![vec![token.into()]],
         })),
@@ -87,7 +95,7 @@ async fn parallel_sampling_engine(
             request.sampling_params.as_ref().unwrap().seed,
             Some(17 + index)
         );
-        requests.push(request);
+        requests.push((request.request_id, Some(logprobs(b"ello", -0.5))));
     }
     for (index, token, finished) in [
         (1, b'B', false),
@@ -96,15 +104,13 @@ async fn parallel_sampling_engine(
         (1, b'D', true),
         (0, b'A', true),
     ] {
+        let (request_id, prompt_logprobs) = &mut requests[index];
+        let mut output = sampled_output(request_id, index, token, finished);
+        output.new_prompt_logprobs_tensors = prompt_logprobs.take();
         send_outputs(
             push,
             RequestBatchOutputs {
-                outputs: vec![sampled_output(
-                    &requests[index].request_id,
-                    index,
-                    token,
-                    finished,
-                )],
+                outputs: vec![output],
                 ..Default::default()
             }
             .into(),
@@ -163,6 +169,7 @@ async fn returns_indexed_sequences_for_unary_and_streaming() {
         assert_eq!(render_duration_count() - before, 1.0);
         let prompt = responses[0].prompt_info.as_ref().unwrap();
         assert_eq!(prompt.token_ids, b"hello".map(u32::from));
+        assert_eq!(prompt.logprobs, [0.0, -0.5, -0.5, -0.5, -0.5]);
         assert_eq!(
             (prompt.num_cached_tokens, prompt.num_cache_creation_tokens),
             if streaming {
