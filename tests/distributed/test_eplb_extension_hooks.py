@@ -119,6 +119,26 @@ def test_xpu_preserves_eplb_and_xccl_auto_selection():
     assert config.eplb_config.policy == "default"
 
 
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="Requires XPU")
+@pytest.mark.parametrize(
+    "all2all_backend, ok",
+    [("allgather_reducescatter", False), ("mooncake_ep", True)],
+)
+def test_xpu_nixl_requires_mooncake_ep(all2all_backend, ok):
+    from vllm.platforms.xpu import XPUPlatformBase
+
+    config = ParallelConfig(
+        all2all_backend=all2all_backend,
+        eplb_config=EPLBConfig(communicator="nixl"),
+    )
+    if ok:
+        XPUPlatformBase.check_and_update_eplb_config(config)
+        assert config.eplb_config.communicator == "nixl"
+    else:
+        with pytest.raises(ValueError, match="only with --all2all-backend"):
+            XPUPlatformBase.check_and_update_eplb_config(config)
+
+
 @pytest.mark.parametrize(
     "communicator, use_async",
     [
