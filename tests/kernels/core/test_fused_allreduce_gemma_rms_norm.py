@@ -57,7 +57,11 @@ def _worker_fused_ar_norm(
     partial = torch.randn(num_tokens, hidden_size, dtype=dtype, device=device)
 
     if current_platform.is_rocm() and world_size > 1:
-        assert _can_use_aiter_fused_ar_rms(partial) == (num_tokens <= 80)
+        from vllm.platforms.rocm import on_gfx1250
+
+        # gfx1250 keeps the unfused path at every size.
+        expect_fused = num_tokens <= 80 and not on_gfx1250()
+        assert _can_use_aiter_fused_ar_rms(partial) == expect_fused
 
     # Reference: the unfused model path.
     reduced = tensor_model_parallel_all_reduce(partial.clone())
