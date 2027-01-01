@@ -43,6 +43,12 @@ class BatchDescriptor:
     """
     True if all the requests in the batch have the same number of tokens.
     """
+    concept_phase: int | None = None
+    """
+    Concept-clock phase for models with `ModelConfig.concept_stride`. FULL
+    decode CUDA graphs are captured per phase because only closing phases
+    execute concept-clock layers. None for single-clock models.
+    """
     num_active_loras: int = 0
     """
     Number of distinct active LoRA adapters in this batch.
@@ -155,6 +161,9 @@ class ForwardContext:
 
     ubatch_slices: UBatchSlices | None = None
 
+    # Active concept-clock phase for models with ModelConfig.concept_stride.
+    concept_phase: int | None = None
+
     # Boolean mask over the token axis: True for padding rows that are not real
     # tokens. Consumers can use it to skip work for padded tokens. None when
     # the producer does not set it.
@@ -239,6 +248,7 @@ def create_forward_context(
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
     query_start_loc_cpu: torch.Tensor | None = None,
+    concept_phase: int | None = None,
 ):
     if vllm_config.compilation_config.fast_moe_cold_start:
         all_moe_layers = vllm_config.compilation_config.static_all_moe_layers
@@ -258,6 +268,7 @@ def create_forward_context(
         additional_kwargs=additional_kwargs or {},
         is_padding=is_padding,
         query_start_loc_cpu=query_start_loc_cpu,
+        concept_phase=concept_phase,
     )
 
 
@@ -289,6 +300,7 @@ def set_forward_context(
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
     query_start_loc_cpu: torch.Tensor | None = None,
+    concept_phase: int | None = None,
 ):
     """A context manager that stores the current forward context,
     can be attention metadata, etc.
@@ -357,6 +369,7 @@ def set_forward_context(
         skip_compiled,
         is_padding=is_padding,
         query_start_loc_cpu=query_start_loc_cpu,
+        concept_phase=concept_phase,
     )
 
     try:

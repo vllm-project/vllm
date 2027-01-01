@@ -147,6 +147,7 @@ class InputBatch:
         uniform_token_count: int | None = None,
         is_prefill: bool = False,
         num_reqs_after_padding: int | None = None,
+        concept_phase: int = 0,
     ) -> "InputBatch":
         assert 0 < num_reqs <= num_tokens
         device = input_buffers.device
@@ -175,9 +176,12 @@ class InputBatch:
             num_scheduled_tokens[-num_extra:] += 1
         assert int(num_scheduled_tokens.sum()) == num_tokens
 
-        # seq_len equals to query_len
-        input_buffers.seq_lens[: num_reqs - num_extra] = base_tokens
-        input_buffers.seq_lens[num_reqs - num_extra : num_reqs] = base_tokens + 1
+        # Add the concept-clock phase to seq_lens so a per-phase FULL
+        # decode capture matches the phase it was captured for.
+        input_buffers.seq_lens[: num_reqs - num_extra] = base_tokens + concept_phase
+        input_buffers.seq_lens[num_reqs - num_extra : num_reqs] = (
+            base_tokens + 1 + concept_phase
+        )
         # Pad for full CUDA graph mode.
         input_buffers.seq_lens[num_reqs:] = 0
         seq_lens = input_buffers.seq_lens[:num_reqs_after_padding]
@@ -206,10 +210,12 @@ class InputBatch:
         logits_indices = query_start_loc[1 : num_reqs + 1] - 1
         cu_num_logits = torch.arange(num_reqs + 1, device=device, dtype=torch.int32)
         cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
-        # Copy so set_dummy_context can add context in place without touching
-        # num_scheduled_tokens.
+        # Mirror it on the host upper bounds so they match device seq_lens.
         seq_lens_cpu_upper_bound = torch.from_numpy(
-            np.pad(num_scheduled_tokens, (0, num_reqs_after_padding - num_reqs))
+            np.pad(
+                num_scheduled_tokens + np.int32(concept_phase),
+                (0, num_reqs_after_padding - num_reqs),
+            )
         )
         if is_prefill:
             # PCP derives rank-local seq_lens from local_end_positions + 1;
@@ -227,7 +233,6 @@ class InputBatch:
             is_prefilling_np = np.zeros(num_reqs, dtype=np.bool_)
             has_prefill = False
             decode_graph_eligible = True
-
         return cls(
             req_ids=req_ids,
             num_reqs=num_reqs,
