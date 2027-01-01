@@ -1021,7 +1021,12 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         cached Mamba state before reusing them.
         BlockPool owns alias eviction and copy-on-write lifetime management.
         """
-        if request.num_computed_tokens >= request.num_prompt_tokens:
+        # Filling the prompt's last block during decode drops its partial
+        # aliases. Rebuild them on promotion, not on every decode step.
+        if (
+            request.num_computed_tokens >= request.num_prompt_tokens
+            and self.num_cached_block.get(request.request_id, 0) <= num_cached_blocks
+        ):
             return
         hash_size = self.block_pool.hash_block_size
         end = min(
