@@ -4,6 +4,7 @@
 
 from collections import deque
 from concurrent.futures import Future
+from datetime import timedelta
 from queue import Queue
 from types import SimpleNamespace
 from typing import cast
@@ -12,10 +13,11 @@ from unittest.mock import MagicMock
 import pytest
 import torch.distributed as dist
 
-from vllm.config import ParallelConfig
+from vllm.config import FaultToleranceConfig, ParallelConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import KVConnectorOutput
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.engine import EngineStatusType
+from vllm.v1.fault_tolerance import engine_core_sentinel as sentinel_mod
 from vllm.v1.fault_tolerance.engine_core_sentinel import EngineCoreSentinel
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
 from vllm.v1.outputs import ModelRunnerOutput
@@ -179,3 +181,59 @@ def test_recovery_vote_preserves_failure_context(
     else:
         assert sentinel.status_type == EngineStatusType.UNHEALTHY
     assert not sentinel.resumed.is_set()
+
+
+def test_reinit_dp_group_uses_recovery_timeout_until_vote_succeeds(monkeypatch):
+    """Rebuild dp_group with the recovery timeout and tighten after the vote."""
+    sentinel, _ = _make_sentinel(deque())
+    sentinel.parallel_config.cpu_distributed_timeout_seconds = 5.0
+    sentinel.parallel_config.fault_tolerance_config = FaultToleranceConfig(
+        engine_recovery_timeout_sec=120
+    )
+    sentinel.engine_recovery_timeout_sec = 120
+    monkeypatch.setattr(sentinel.engine, "dp_store", MagicMock(), raising=False)
+
+    events: list[tuple] = []
+    rebuilt_group = object()
+
+    def fake_init_gloo(*, prefix_store, group_rank, group_size, timeout):
+        events.append(("init", timeout))
+        return rebuilt_group
+
+    def fake_all_reduce(success, **kwargs):
+        events.append(("vote", kwargs["group"]))
+
+    def fake_set_timeout(group, timeout):
+        events.append(("tighten", group, timeout))
+
+    monkeypatch.setattr(sentinel_mod, "PrefixStore", lambda *args: object())
+    monkeypatch.setattr(sentinel_mod, "init_gloo_process_group", fake_init_gloo)
+    monkeypatch.setattr(
+        sentinel_mod,
+        "stateless_destroy_torch_distributed_process_group",
+        lambda group: None,
+    )
+    monkeypatch.setattr(
+        sentinel, "_coordinate_recovery_store_port", lambda *args, **kwargs: 29501
+    )
+    monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr(sentinel_mod, "set_gloo_backend_timeout", fake_set_timeout)
+
+    sentinel._recover_and_vote(
+        FaultToleranceRequest(
+            "scale_down",
+            {
+                "recovery_round": "round-1",
+                "dp_master_ip": "127.0.0.1",
+                "dp_group_rank": 0,
+                "dp_group_size": 2,
+            },
+        ),
+        terminal=True,
+    )
+
+    assert events == [
+        ("init", timedelta(seconds=120)),
+        ("vote", rebuilt_group),
+        ("tighten", rebuilt_group, timedelta(seconds=5)),
+    ]
