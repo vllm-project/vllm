@@ -7,15 +7,14 @@ from functools import lru_cache
 import torch
 
 from .. import reference
-from .config import select_schedule
-from .schedule import FractionalQ4RowSplitConfig
+from .config import SELECTORS, select_schedule
 from .types import Layout, Operation
 
 
 @lru_cache
 def resolve_arch(arch: str) -> str:
     arch = arch.partition(":")[0]
-    if arch not in ("gfx1100", "gfx1151", "gfx1200", "gfx1201"):
+    if arch not in SELECTORS:
         return ""
     try:
         import flydsl.compiler as flyc
@@ -67,28 +66,10 @@ def linear(
     )
     weights = qw, ws, off
 
-    def launch(cfg, start, end):
-        rows = x[start:end] if start or end != m else x
-        peaks = peak[start:end] if peak is not None else None
-        if arch in ("gfx1100", "gfx1151"):
-            from .rdna3.dispatch import run
+    if arch in ("gfx1100", "gfx1151"):
+        from .rdna3.dispatch import run
 
-            return run(cfg, rows, weights, peaks, is_strix=arch == "gfx1151")
-        from .rdna4.dispatch import run as run_rdna4
+        return run(schedule.config, x, weights, peak, is_strix=arch == "gfx1151")
+    from .rdna4.dispatch import run as run_rdna4
 
-        return run_rdna4(cfg, rows, weights, peaks)
-
-    config = schedule.config
-    if isinstance(config, FractionalQ4RowSplitConfig):
-        return torch.cat(
-            (
-                launch(config.bulk, 0, config.split_row),
-                launch(config.tail, config.split_row, m),
-            )
-        )
-    if 0 < schedule.chunk_rows < m:
-        step = schedule.chunk_rows
-        return torch.cat(
-            [launch(config, i, min(i + step, m)) for i in range(0, m, step)]
-        )
-    return launch(config, 0, m)
+    return run_rdna4(schedule.config, x, weights, peak)

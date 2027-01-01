@@ -18,8 +18,6 @@ def _pick_kw(n: int, k: int) -> int:
         return 6
     if groups == 39:  # down TP2 K=9984
         return 3
-    if groups == 26:  # qkv, ctx_kv, gate_up K=6656
-        return 1 if n >= 19968 else 2
     if groups in (16, 8):  # o TP1 K=4096, o TP2 K=2048
         return 4
     for cand in (6, 5, 4, 3, 2):

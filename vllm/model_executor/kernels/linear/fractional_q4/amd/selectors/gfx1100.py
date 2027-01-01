@@ -23,8 +23,7 @@ _W4A16_PINS = {
     ),
     (6656, 2048): (
         (4, 4, W4A16WmmaConfig(waves_n=4)),
-        (8, 15, W4A16WmmaConfig(waves_n=4)),
-        (16, 16, W4A16WmmaConfig(waves_n=4)),
+        (8, 16, W4A16WmmaConfig(waves_n=4)),
     ),
     (10240, 6656): (
         (8, 15, W4A16WmmaConfig(waves_n=8)),
@@ -49,16 +48,9 @@ _W4A16_PINS = {
 }
 
 
-def _pick_tiled_w4a16(m, n, k):
-    for lo, hi, tile in _W4A16_PINS.get((n, k), ()):
-        if lo <= m <= hi:
-            return tile
-    return None
-
-
 _PINNED_W4 = {
     (6656, 4096): (
-        (5, 32, Iu8ActivationConfig(tiles_m=1, waves_n=2)),
+        (5, 31, Iu8ActivationConfig(tiles_m=1, waves_n=2)),
         (
             65,
             255,
@@ -66,24 +58,12 @@ _PINNED_W4 = {
                 bm=64, bn=32, waves_m=2, waves_n=2, k_stage=64, group_n=2
             ),
         ),
-        (
-            256,
-            511,
-            Iu4Config(tiles_m=2, waves_n=4, lead=1),
-        ),
-        (
-            512,
-            1023,
-            Iu4Config(tiles_m=4, waves_n=4, lead=1),
-        ),
-        (
-            1024,
-            2048,
-            Iu4Config(tiles_m=4, waves_n=4, lead=2),
-        ),
+        (257, 511, Iu4Config(tiles_m=2, waves_n=4, lead=1)),
+        (512, 1023, Iu4Config(tiles_m=4, waves_n=4, lead=1)),
+        (1024, 2048, Iu4Config(tiles_m=4, waves_n=4, lead=2)),
     ),
     (6656, 19968): (
-        (5, 32, Iu8ActivationConfig(tiles_m=1, waves_n=2)),
+        (5, 31, Iu8ActivationConfig(tiles_m=1, waves_n=2)),
         (
             65,
             255,
@@ -91,11 +71,7 @@ _PINNED_W4 = {
                 bm=64, bn=32, waves_m=2, waves_n=2, k_stage=64, group_n=2
             ),
         ),
-        (
-            512,
-            1023,
-            Iu4Config(tiles_m=4, waves_n=4, lead=2),
-        ),
+        (512, 1023, Iu4Config(tiles_m=4, waves_n=4, lead=2)),
         (
             1024,
             2048,
@@ -105,39 +81,27 @@ _PINNED_W4 = {
         ),
     ),
     (8704, 6656): (
-        (5, 32, Iu8ActivationConfig(tiles_m=1, waves_n=2)),
+        (5, 31, Iu8ActivationConfig(tiles_m=1, waves_n=2)),
         (
             33,
-            64,
+            63,
             Iu8WeightLdsConfig(
                 bm=64, bn=64, waves_m=2, waves_n=4, k_stage=64, group_n=2
             ),
         ),
         (
-            65,
+            129,
             255,
             Iu8WeightLdsConfig(
                 bm=128, bn=64, waves_m=4, waves_n=4, k_stage=128, group_n=4
             ),
         ),
-        (
-            256,
-            1023,
-            Iu4Config(tiles_m=4, waves_n=4, lead=1),
-        ),
-        (
-            1024,
-            2048,
-            Iu4Config(tiles_m=4, waves_n=4, lead=2),
-        ),
+        (256, 1023, Iu4Config(tiles_m=4, waves_n=4, lead=1)),
+        (1024, 2048, Iu4Config(tiles_m=4, waves_n=4, lead=2)),
     ),
     (39936, 6656): (
-        (
-            5,
-            16,
-            Iu8ActivationConfig(tiles_m=1, waves_n=8, stage_x=True),
-        ),
-        (17, 32, Iu8ActivationConfig(tiles_m=1, waves_n=2)),
+        (5, 15, Iu8ActivationConfig(tiles_m=1, waves_n=8, stage_x=True)),
+        (17, 31, Iu8ActivationConfig(tiles_m=1, waves_n=2)),
         (
             33,
             64,
@@ -152,11 +116,7 @@ _PINNED_W4 = {
                 bm=128, bn=128, waves_m=4, waves_n=4, k_stage=64, group_n=4
             ),
         ),
-        (
-            256,
-            511,
-            Iu4Config(tiles_m=4, waves_n=4, lead=1),
-        ),
+        (256, 511, Iu4Config(tiles_m=4, waves_n=4, lead=1)),
         (
             512,
             2048,
@@ -166,19 +126,11 @@ _PINNED_W4 = {
         ),
     ),
     (202048, 6656): (
-        (
-            5,
-            16,
-            Iu8ActivationConfig(tiles_m=1, waves_n=8, stage_x=True),
-        ),
-        (
-            17,
-            32,
-            Iu8ActivationConfig(tiles_m=2, waves_n=8, stage_x=True),
-        ),
+        (5, 16, Iu8ActivationConfig(tiles_m=1, waves_n=8, stage_x=True)),
+        (17, 31, Iu8ActivationConfig(tiles_m=2, waves_n=8, stage_x=True)),
         (
             33,
-            64,
+            63,
             Iu8WeightLdsConfig(
                 bm=64, bn=128, waves_m=2, waves_n=4, k_stage=64, group_n=2
             ),
@@ -194,16 +146,8 @@ _PINNED_W4 = {
     (2048, 6656): (
         (5, 16, Iu8ActivationConfig(tiles_m=1, waves_n=1)),
         (17, 32, Iu8ActivationConfig(tiles_m=2, waves_n=1)),
-        (
-            256,
-            511,
-            Iu4Config(tiles_m=3, waves_n=4, lead=2),
-        ),
-        (
-            512,
-            1023,
-            Iu4Config(tiles_m=4, waves_n=4, lead=2),
-        ),
+        (256, 511, Iu4Config(tiles_m=3, waves_n=4, lead=2)),
+        (512, 1023, Iu4Config(tiles_m=4, waves_n=4, lead=2)),
         (
             1024,
             2048,
@@ -215,11 +159,7 @@ _PINNED_W4 = {
     (2304, 6656): (
         (5, 16, Iu8ActivationConfig(tiles_m=1, waves_n=1)),
         (17, 32, Iu8ActivationConfig(tiles_m=2, waves_n=1)),
-        (
-            256,
-            1023,
-            Iu4Config(tiles_m=2, waves_n=4, lead=2),
-        ),
+        (256, 1023, Iu4Config(tiles_m=2, waves_n=4, lead=2)),
         (
             1024,
             2048,
@@ -231,21 +171,9 @@ _PINNED_W4 = {
     (4352, 6656): (
         (5, 16, Iu8ActivationConfig(tiles_m=1, waves_n=1)),
         (17, 32, Iu8ActivationConfig(tiles_m=1, waves_n=2)),
-        (
-            65,
-            511,
-            Iu4Config(tiles_m=2, waves_n=4, lead=1),
-        ),
-        (
-            512,
-            1023,
-            Iu4Config(tiles_m=2, waves_n=4, lead=2),
-        ),
-        (
-            1024,
-            2048,
-            Iu4Config(tiles_m=4, waves_n=4, lead=2),
-        ),
+        (65, 511, Iu4Config(tiles_m=2, waves_n=4, lead=1)),
+        (512, 1023, Iu4Config(tiles_m=2, waves_n=4, lead=2)),
+        (1024, 2048, Iu4Config(tiles_m=4, waves_n=4, lead=2)),
     ),
     (6656, 2048): (
         (5, 32, Iu8ActivationConfig(tiles_m=1, waves_n=2)),
@@ -263,16 +191,8 @@ _PINNED_W4 = {
                 bm=64, bn=32, waves_m=2, waves_n=2, k_stage=64, group_n=2
             ),
         ),
-        (
-            512,
-            1023,
-            Iu4Config(tiles_m=3, waves_n=4, lead=2),
-        ),
-        (
-            1024,
-            2048,
-            Iu4Config(tiles_m=4, waves_n=4, lead=2),
-        ),
+        (513, 1023, Iu4Config(tiles_m=3, waves_n=4, lead=2)),
+        (1025, 2048, Iu4Config(tiles_m=4, waves_n=4, lead=2)),
     ),
     (6656, 9984): (
         (5, 32, Iu8ActivationConfig(tiles_m=1, waves_n=2)),
@@ -283,36 +203,20 @@ _PINNED_W4 = {
                 bm=64, bn=32, waves_m=2, waves_n=2, k_stage=64, group_n=2
             ),
         ),
-        (
-            256,
-            511,
-            Iu4Config(tiles_m=2, waves_n=4, lead=1),
-        ),
+        (256, 511, Iu4Config(tiles_m=2, waves_n=4, lead=1)),
     ),
     (19968, 6656): (
-        (
-            5,
-            16,
-            Iu8ActivationConfig(tiles_m=1, waves_n=8, stage_x=True),
-        ),
-        (17, 32, Iu8ActivationConfig(tiles_m=1, waves_n=2)),
+        (5, 15, Iu8ActivationConfig(tiles_m=1, waves_n=8, stage_x=True)),
+        (17, 31, Iu8ActivationConfig(tiles_m=1, waves_n=2)),
         (
             33,
-            64,
+            63,
             Iu8WeightLdsConfig(
                 bm=64, bn=128, waves_m=2, waves_n=4, k_stage=64, group_n=2
             ),
         ),
-        (
-            65,
-            255,
-            Iu4Config(tiles_m=2, waves_n=4, lead=1),
-        ),
-        (
-            256,
-            1023,
-            Iu4Config(tiles_m=4, waves_n=4, lead=2),
-        ),
+        (65, 255, Iu4Config(tiles_m=2, waves_n=4, lead=1)),
+        (256, 1023, Iu4Config(tiles_m=4, waves_n=4, lead=2)),
         (
             1024,
             2048,
@@ -322,11 +226,7 @@ _PINNED_W4 = {
         ),
     ),
     (101024, 6656): (
-        (
-            5,
-            16,
-            Iu8ActivationConfig(tiles_m=1, waves_n=8, stage_x=True),
-        ),
+        (5, 16, Iu8ActivationConfig(tiles_m=1, waves_n=8, stage_x=True)),
         (17, 32, Iu8ActivationConfig(tiles_m=2, waves_n=2)),
         (
             33,
@@ -339,18 +239,35 @@ _PINNED_W4 = {
 }
 
 
-def _pick_pinned_w4a8(m: int, n: int, k: int):
-    for first, last, config in _PINNED_W4.get((n, k), ()):
+def _pick_pinned(table, m: int, n: int, k: int):
+    for first, last, config in table.get((n, k), ()):
         if first <= m <= last:
             return config
     return None
 
 
-def _pick_w4a8(m, n, k):
-    if m == 16 and (n, k) in {(6656, 19968), (19968, 6656), (39936, 6656)}:
-        return PersistentPanelConfig(
-            waves_n=4, persistent_wgs=192, w_hint=0, lds_cap_kb=0
+def _pick_w4a8(m: int, n: int, k: int, split: int):
+    if m <= 4:
+        return DotConfig(rows=1 if m == 1 else 4, split=split)
+    if m in (32, 64) and (n, k) in {
+        (6656, 19968),
+        (8704, 6656),
+        (6656, 4096),
+        (202048, 6656),
+    }:
+        if m == 32 and (n, k) == (6656, 4096):
+            return Iu8ActivationConfig(tiles_m=2, waves_n=1)
+        return Iu8KSplitConfig(
+            tiles_m=m // 16,
+            tiles_n=1,
+            waves_m=1,
+            waves_n=4,
+            k_stage=128,
+            split_k=split,
+            w_depth=4,
         )
+    if m == 16 and (n, k) in {(6656, 19968), (19968, 6656), (39936, 6656)}:
+        return PersistentPanelConfig(persistent_wgs=192, w_hint=0)
     if (m, n, k) in {(32, 39936, 6656), (128, 39936, 6656), (1024, 6656, 2048)}:
         return Iu4LdsConfig(
             bm=32, bn=128, waves_m=2, waves_n=4, both_planes=True, group_n=4, w_hint=2
@@ -364,14 +281,14 @@ def _pick_w4a8(m, n, k):
     if (
         (m, n, k) in {(256, 6656, 4096), (64, 19968, 6656)}
         or (n, k) == (8704, 6656)
-        and 64 <= m <= 128
+        and 65 <= m <= 128
         or (n, k) == (6656, 2048)
         and 256 <= m <= 512
     ):
         return Iu4LdsConfig(bm=64, bn=64, waves_m=4, waves_n=2, both_planes=True)
     if (n, k) == (39936, 6656) and 4096 <= m <= 8192:
         return Iu4LdsConfig(bm=64, bn=128, waves_m=2, waves_n=4)
-    if pinned := _pick_pinned_w4a8(m, n, k):
+    if pinned := _pick_pinned(_PINNED_W4, m, n, k):
         return pinned
     if (n, k) == (6656, 19968) and 256 <= m < 512:
         return Iu4Config(packed_metadata=True, tiles_m=2, waves_n=4, lead=2)
@@ -396,29 +313,11 @@ def select_schedule(m: int, n: int, k: int, bits: int):
     # Preserve the FP32 reduction order across row counts.
     split = 1 if n > 16384 else 4
     if bits == 16:
-        if pinned := _pick_tiled_w4a16(m, n, k):
+        if pinned := _pick_pinned(_W4A16_PINS, m, n, k):
             return pinned
         if m <= 32:
             return pick_w4a16_config(m, n, k)
-    if bits == 8 and m <= 4:
-        return DotConfig(rows=1 if m == 1 else 4, split=split)
-    if (
-        bits == 8
-        and m in (32, 64)
-        and (n, k) in {(6656, 19968), (8704, 6656), (6656, 4096), (202048, 6656)}
-    ):
-        if m == 32 and (n, k) == (6656, 4096):
-            return Iu8ActivationConfig(tiles_m=2, waves_n=1)
-        return Iu8KSplitConfig(
-            tiles_m=m // 16,
-            tiles_n=1,
-            waves_m=1,
-            waves_n=4,
-            k_stage=128,
-            split_k=split,
-            w_depth=4,
-        )
-    if bits == 8 and (pinned := _pick_w4a8(m, n, k)):
+    elif pinned := _pick_w4a8(m, n, k, split):
         return pinned
     if m in (32, 64):
         return WmmaConfig(tiles_m=m // 32, split=split, waves_n=1, bits=bits)

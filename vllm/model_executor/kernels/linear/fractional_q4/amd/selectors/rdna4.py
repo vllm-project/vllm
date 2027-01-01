@@ -31,8 +31,6 @@ def pick_weight_lds(rows: int, n: int, k: int) -> WeightLdsConfig:
             bn=128,
             waves_m=8,
             waves_n=2,
-            k_stage=64,
-            mode="iu8",
             group_n=gn,
             db_b=True,
         )
@@ -41,205 +39,56 @@ def pick_weight_lds(rows: int, n: int, k: int) -> WeightLdsConfig:
         bn=128,
         waves_m=8,
         waves_n=2,
-        k_stage=64,
-        mode="iu8",
         group_n=gn,
-        db_b=False,
     )
 
 
-_R9700_MEASURED_TILES = {
-    (8704, 6656): {
-        48: WeightLdsConfig(
-            bm=32,
-            bn=144,
-            waves_m=2,
-            waves_n=3,
-            k_stage=64,
-            mode="iu8",
-            group_n=4,
-            db_b=False,
-            hint=0,
-        ),
-        64: WeightLdsConfig(
-            bm=64,
-            bn=128,
-            waves_m=4,
-            waves_n=2,
-            k_stage=64,
-            mode="iu8",
-            group_n=8,
-            db_b=False,
-            hint=0,
-        ),
-        96: None,
-        128: None,
-        512: None,
-        1024: None,
-        2048: None,
-    },
-    (6656, 4096): {
-        96: WeightLdsConfig(
-            bm=96,
-            bn=144,
-            waves_m=6,
-            waves_n=3,
-            k_stage=128,
-            mode="iu4",
-            group_n=4,
-            db_b=False,
-            hint=0,
-        ),
-        128: WeightLdsConfig(
-            bm=128,
-            bn=128,
-            waves_m=8,
-            waves_n=2,
-            k_stage=128,
-            mode="iu8",
-            group_n=8,
-            db_b=False,
-            hint=0,
-        ),
-        512: None,
-        1024: WeightLdsConfig(
-            bm=128,
-            bn=128,
-            waves_m=8,
-            waves_n=2,
-            k_stage=64,
-            mode="iu8",
-            group_n=8,
-            db_b=False,
-            hint=0,
-        ),
-        2048: WeightLdsConfig(
-            bm=128,
-            bn=128,
-            waves_m=8,
-            waves_n=2,
-            k_stage=64,
-            mode="iu8",
-            group_n=4,
-            db_b=False,
-            hint=0,
-        ),
-    },
-    (39936, 6656): {
-        96: WeightLdsConfig(
-            bm=96,
-            bn=144,
-            waves_m=6,
-            waves_n=3,
-            k_stage=128,
-            mode="iu4",
-            group_n=4,
-            db_b=False,
-            hint=0,
-        ),
-        128: WeightLdsConfig(
-            bm=128,
-            bn=128,
-            waves_m=8,
-            waves_n=2,
-            k_stage=64,
-            mode="iu8",
-            group_n=8,
-            db_b=False,
-            hint=0,
-        ),
-        256: WeightLdsConfig(
-            bm=128,
-            bn=128,
-            waves_m=8,
-            waves_n=2,
-            k_stage=64,
-            mode="iu8",
-            group_n=8,
-            db_b=False,
-            hint=0,
-        ),
-        512: WeightLdsConfig(
-            bm=128,
-            bn=128,
-            waves_m=8,
-            waves_n=2,
-            k_stage=64,
-            mode="iu8",
-            group_n=4,
-            db_b=False,
-            hint=0,
-        ),
-        1024: WeightLdsConfig(
-            bm=256,
-            bn=128,
-            waves_m=8,
-            waves_n=2,
-            k_stage=64,
-            mode="iu8",
-            group_n=8,
-            db_b=True,
-            hint=0,
-        ),
-        2048: WeightLdsConfig(
-            bm=128,
-            bn=128,
-            waves_m=8,
-            waves_n=2,
-            k_stage=64,
-            mode="iu8",
-            group_n=8,
-            db_b=False,
-            hint=0,
-        ),
-    },
-    (6656, 19968): {
-        96: WeightLdsConfig(
-            bm=96,
-            bn=144,
-            waves_m=6,
-            waves_n=3,
-            k_stage=128,
-            mode="iu4",
-            group_n=4,
-            db_b=False,
-            hint=0,
-        ),
-        512: WeightLdsConfig(
-            bm=128,
-            bn=128,
-            waves_m=8,
-            waves_n=2,
-            k_stage=64,
-            mode="iu8",
-            group_n=4,
-            db_b=False,
-            hint=0,
-        ),
-        1024: WeightLdsConfig(
-            bm=128,
-            bn=128,
-            waves_m=8,
-            waves_n=2,
-            k_stage=64,
-            mode="iu8",
-            group_n=8,
-            db_b=False,
-            hint=0,
-        ),
-        2048: WeightLdsConfig(
-            bm=128,
-            bn=128,
-            waves_m=8,
-            waves_n=2,
-            k_stage=64,
-            mode="iu8",
-            group_n=4,
-            db_b=False,
-            hint=0,
-        ),
-    },
-}
+def _measured_tiles() -> dict[tuple[int, int], dict[int, WeightLdsConfig]]:
+    iu4_96 = WeightLdsConfig(
+        bm=96, bn=144, waves_m=6, waves_n=3, k_stage=128, mode="iu4", group_n=4
+    )
+
+    # None uses the default weight-LDS tile. Missing buckets use the fallback.
+    measured = {
+        (8704, 6656): {
+            48: WeightLdsConfig(bm=32, bn=144, waves_m=2, waves_n=3, group_n=4),
+            64: WeightLdsConfig(bm=64, bn=128, waves_m=4, waves_n=2),
+            96: None,
+            128: None,
+            512: None,
+            1024: None,
+            2048: None,
+        },
+        (6656, 4096): {
+            96: iu4_96,
+            128: WeightLdsConfig(bm=128, bn=128, waves_m=8, waves_n=2, k_stage=128),
+            512: None,
+            1024: None,
+            2048: WeightLdsConfig(bm=128, bn=128, waves_m=8, waves_n=2, group_n=4),
+        },
+        (39936, 6656): {
+            96: iu4_96,
+            128: None,
+            256: None,
+            512: WeightLdsConfig(bm=128, bn=128, waves_m=8, waves_n=2, group_n=4),
+            1024: None,
+            2048: WeightLdsConfig(bm=128, bn=128, waves_m=8, waves_n=2),
+        },
+        (6656, 19968): {
+            96: iu4_96,
+            512: None,
+            1024: WeightLdsConfig(bm=128, bn=128, waves_m=8, waves_n=2),
+            2048: None,
+        },
+    }
+    return {
+        (n, k): {m: tile or pick_weight_lds(m, n, k) for m, tile in buckets.items()}
+        for (n, k), buckets in measured.items()
+    }
+
+
+_R9700_MEASURED_TILES = _measured_tiles()
+
 # TP2 sharded widths use the measured default tiles. QKV also lost at M=128.
 _TP2_FIRST_K3_ROW = {
     (4352, 6656): 512,
@@ -266,23 +115,18 @@ def _r9700_measured_tile(rows: int, n: int, k: int) -> WeightLdsConfig | None:
         bucket = 512
     else:
         bucket = rows
-    tiles = _R9700_MEASURED_TILES.get((n, k), {})
-    if bucket not in tiles:
-        return None
-    tile = tiles[bucket]
-    if tile is None:
-        return pick_weight_lds(bucket, n, k)
-    return tile
+    tiles = _R9700_MEASURED_TILES.get((n, k))
+    return tiles.get(bucket) if tiles is not None else None
 
 
-def select_schedule(m: int, n: int, k: int, bits: int, *, arch: str, tp_size: int):
+def select_schedule(m: int, n: int, k: int, bits: int, *, tp_size: int):
     if m < 1 or n < 1 or n % 32 or k < 1 or k % GROUP:
         return None
     if bits == 16 and k <= 33280:
         return W4A16Config()
     if bits != 8 or k > 32768:
         return None
-    if arch != "gfx1201" or tp_size > 2:
+    if tp_size > 2:
         return _select(m, n, k)
     if m <= 2 and (n, k) == (6656, 19968):
         return DecodeDotConfig(rows=m)
@@ -302,35 +146,16 @@ def select_schedule(m: int, n: int, k: int, bits: int, *, arch: str, tp_size: in
 
 
 def _select(rows: int, n: int, k: int):
-    # Cold-ring winners reproduced in both gfx1201 measurement sessions.
-    if (rows, n, k) == (32, 8704, 6656):
-        return StagedConfig(
-            tiles=8, rows=32, bands=1, wave_tiles=2, hint=0, double_buffer=False
-        )
+    if (rows, n, k) in ((32, 8704, 6656), (32, 6656, 19968), (64, 8704, 6656)):
+        return StagedConfig(tiles=8, rows=32, bands=1, double_buffer=False)
     if (rows, n, k) == (32, 6656, 4096):
-        return StagedConfig(
-            tiles=4, rows=32, bands=1, wave_tiles=2, hint=0, double_buffer=True
-        )
-    if (rows, n, k) == (32, 6656, 19968):
-        return StagedConfig(
-            tiles=8, rows=32, bands=1, wave_tiles=2, hint=0, double_buffer=False
-        )
-    if (rows, n, k) == (64, 8704, 6656):
-        return StagedConfig(
-            tiles=8, rows=32, bands=1, wave_tiles=2, hint=0, double_buffer=False
-        )
+        return StagedConfig(tiles=4, rows=32, bands=1)
     if (rows, n, k) == (64, 6656, 4096):
-        return StagedConfig(
-            tiles=8, rows=64, bands=2, wave_tiles=2, hint=1, double_buffer=True
-        )
+        return StagedConfig(tiles=8, hint=1)
     if n == 202048 and k == 6656 and 64 <= rows <= 2048:
-        return StagedConfig(
-            tiles=8,
-        )
+        return StagedConfig(tiles=8)
     if rows > 16 and n % 64 == 0:
-        return StagedConfig(
-            tiles=8 if n % 128 == 0 else 4,
-        )
+        return StagedConfig(tiles=8 if n % 128 == 0 else 4)
     band = rows if rows <= 2 else 16
     # Small grids split K to fill the 128 SIMDs with several waves each.
     segments = k // GROUP // segment_groups(k // GROUP)
