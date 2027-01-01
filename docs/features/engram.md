@@ -117,11 +117,13 @@ own table, even with `dp_shared_memory`.
 ## Disk offload (Qwen4Exp)
 
 `disk_offload` keeps Qwen4Exp PLE tables in the checkpoint files: no table
-is allocated in GPU or pinned host memory, and nothing is copied to an offload
-directory. Each step reads that step's rows from the safetensors files on the
-host. Use it where neither `cpu_offload` nor a resident table fits, for example
-on unified-memory GPUs such as DGX Spark, where pinned host memory comes out of
-the same pool as the weights and the KV cache:
+is allocated in GPU or pinned host memory (on CUDA with NVFP4, only the
+compact `weight_scale` plane stays in unpinned host RAM when space permits),
+and nothing is copied to an offload directory. Each step reads that step's
+rows from the safetensors files on the host. Use it where neither
+`cpu_offload` nor a resident table fits, for example on unified-memory GPUs
+such as DGX Spark, where pinned host memory comes out of the same pool as the
+weights and the KV cache:
 
 ```bash
 vllm serve <qwen4exp-checkpoint> --engram-config '{"disk_offload": true}'
@@ -133,12 +135,21 @@ It applies only to Qwen4Exp on CUDA or XPU and takes precedence over
 Rows are read with `preadv` and copied to fixed device buffers before the
 forward, so CUDA graphs replay unchanged. They stay in the checkpoint format
 (BF16, FP8 or NVFP4) and are decoded on the GPU, so an unquantized table must
-match `--dtype`. Rows that were read recently are served from the OS page
-cache, which is shared by co-located ranks, not counted in the worker's RSS,
-and reclaimed by the kernel under memory pressure.
+match `--dtype`. On CUDA, NVFP4 checkpoints keep `weight_scale` in host RAM
+(shared via `/dev/shm` across co-located ranks; DP sharing follows
+`dp_shared_memory`, on by default unless disabled via `dp_shared_memory: false`
+or `cpu_offload: false`), so only packed `weight` reads from disk, falling back
+to reading both planes from disk when `/dev/shm` cannot be shared across TP
+ranks or space is insufficient. `weight` rows that were read recently are
+served from the OS page cache, which is shared by co-located ranks, not counted
+in the worker's RSS, and reclaimed by the kernel under memory pressure.
 
 Costs and limits:
 
+- On CUDA with NVFP4, a host-resident `weight_scale` takes 1/9 of the table
+  bytes. Faulted `/dev/shm` pages count toward each mapped worker's RSS
+  (`RssShmem`) while using one physical copy on the node, and unlike clean
+  file-backed page cache they are not dropped under memory pressure.
 - The read needs the step's token ids, so it waits for the previous step on
   the GPU, and every TP rank reads all of its rows.
 - A row that is not in the page cache is read from disk. For a fast first

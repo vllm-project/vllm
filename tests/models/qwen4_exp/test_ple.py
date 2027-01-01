@@ -1477,6 +1477,9 @@ def test_host_staged_ple_matches_resident_table_under_graph_replay(
     if source == "disk":
         assert isinstance(gather.ngram_embedding, Qwen4ExpPLEDiskOffloadEmbedding)
         assert gather.ngram_embedding.weight.numel() == 0
+        if fmt == "nvfp4":
+            assert gather.ngram_embedding.weight_scale.device.type == "cpu"
+            assert not gather.ngram_embedding.weight_scale.is_pinned()
     else:
         assert isinstance(gather.ngram_embedding, Qwen4ExpPLEHostMemoryEmbedding)
         assert gather.ngram_embedding.weight.device.type == "cpu"
@@ -1515,39 +1518,67 @@ def test_host_staged_ple_matches_resident_table_under_graph_replay(
 
 
 @pytest.mark.parametrize(
-    ("corrupt", "error"),
+    ("fmt", "corrupt", "error"),
     [
         pytest.param(
-            lambda tensors: {k: v.float() for k, v in tensors.items()},
+            "bf16",
+            lambda t: [(k, v.float()) for k, v in t.items()],
             "must match the embedding dtype",
             id="dtype",
         ),
         pytest.param(
-            lambda tensors: {k: v for k, v in tensors.items() if "_2." not in k},
+            "bf16",
+            lambda t: [(k, v) for k, v in t.items() if "_2." not in k],
             "cover 18 of 24 rows",
             id="missing_shard",
         ),
         pytest.param(
-            lambda tensors: {k: v.clone() for k, v in tensors.items()},
+            "bf16",
+            lambda t: [(k, v.clone()) for k, v in t.items()],
             "not a file-backed view",
             id="copied",
+        ),
+        pytest.param(
+            "nvfp4",
+            lambda t: [
+                (k, v)
+                for k, v in t.items()
+                if k != "ngram_embedding.shard_2.weight_scale"
+            ],
+            "PLE weight_scale shards cover 18 of 24",
+            id="missing_scale_shard",
+        ),
+        pytest.param(
+            "nvfp4",
+            lambda t: (
+                [
+                    (
+                        "ngram_embedding.shard_0.weight_scale",
+                        t["ngram_embedding.shard_0.weight_scale"],
+                    )
+                ]
+                * 2
+            ),
+            "Duplicate PLE embedding shard 0",
+            id="duplicate_scale_shard",
         ),
     ],
 )
 def test_disk_offload_rejects_shards_it_cannot_serve_from_files(
-    monkeypatch, tmp_path, corrupt, error
+    monkeypatch, tmp_path, fmt, corrupt, error
 ) -> None:
     path = tmp_path / "model.safetensors"
-    _save_ple_checkpoint(path, "bf16")
+    _save_ple_checkpoint(path, fmt)
     module = _make_ple_from_checkpoint(
-        monkeypatch, path, "bf16", disk_offload=True, load=False
+        monkeypatch, path, fmt, disk_offload=True, load=False
     )
     embedding = module.ngram_embedding
     with safe_open(path, framework="pt") as checkpoint:
         tensors = {name: checkpoint.get_tensor(name) for name in checkpoint.keys()}  # noqa: SIM118
         with pytest.raises(ValueError, match=error):
-            module.load_weights(corrupt(tensors).items())
+            module.load_weights(corrupt(tensors))
             embedding.quant_method.process_weights_after_loading(embedding)
+    assert not embedding._sources and not embedding._fds
 
 
 def test_disk_offload_fails_closed_on_truncation_and_reload(
@@ -1566,6 +1597,358 @@ def test_disk_offload_fails_closed_on_truncation_and_reload(
         embedding.stage_rows(4)
     with pytest.raises(RuntimeError, match="does not support weight reload"):
         module.load_weights([("ngram_embedding.shard_0.weight", torch.zeros(6, 32))])
+
+
+def _maps_inode(address: int) -> int:
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            span, _, _, _, inode, *_ = line.split()
+            lo, hi = (int(b, 16) for b in span.split("-"))
+            if lo <= address < hi:
+                return int(inode)
+    raise AssertionError(f"Address {address:#x} not found in /proc/self/maps")
+
+
+def _nvfp4_disk_emb(ckpt: Path | None = None, *, zero_scale: bool = False):
+    emb = Qwen4ExpPLEDiskOffloadEmbedding(
+        24,
+        32,
+        params_dtype=torch.bfloat16,
+        padding_size=1,
+        prefix="t.ngram_embedding",
+        embedding_method=Qwen4ExpPLENvFp4EmbeddingMethod(),
+        num_ngram_heads=2,
+        max_total_tokens=4,
+    )
+    if ckpt is not None:
+        with safe_open(ckpt, framework="pt") as f:
+            for i in range(4):
+                emb.accept_checkpoint_shard(
+                    i, f.get_tensor(f"ngram_embedding.shard_{i}.weight"), 6, "weight"
+                )
+                sc = f.get_tensor(f"ngram_embedding.shard_{i}.weight_scale")
+                if zero_scale and emb._scale_in_host:
+                    sc = torch.zeros_like(sc)
+                emb.accept_checkpoint_shard(i, sc, 6, "weight_scale")
+            with torch.no_grad():
+                emb.weight_scale_2.copy_(
+                    f.get_tensor("ngram_embedding.weight_scale_2").reshape_as(
+                        emb.weight_scale_2
+                    )
+                )
+            emb.quant_method.process_weights_after_loading(emb)
+    return emb
+
+
+def _stage_and_read(emb: Qwen4ExpPLEDiskOffloadEmbedding, ids: torch.Tensor):
+    emb.copy_ids_to_host(ids)
+    emb.stage_rows(ids.shape[0])
+    return emb.staged_rows(ids.shape[0])
+
+
+def test_disk_offload_nvfp4_splits_planes(monkeypatch, tmp_path: Path) -> None:
+    w_path, s_path = tmp_path / "w.safetensors", tmp_path / "s.safetensors"
+    codes = torch.arange(24 * 16).reshape(24, 16).to(torch.uint8)
+    scales = (torch.arange(48).reshape(24, 2) / 8 + 0.25).to(torch.float8_e4m3fn)
+    save_file(
+        {
+            f"ngram_embedding.shard_{i}.weight": c.clone()
+            for i, c in enumerate(codes.chunk(4))
+        },
+        w_path,
+    )
+    save_file(
+        {
+            **{
+                f"ngram_embedding.shard_{i}.weight_scale": c.clone()
+                for i, c in enumerate(scales.chunk(4))
+            },
+            "ngram_embedding.weight_scale_2": torch.tensor(0.37),
+        },
+        s_path,
+    )
+    mod = _make_ple_from_checkpoint(
+        monkeypatch, w_path, "nvfp4", disk_offload=True, load=False
+    )
+    with (
+        safe_open(w_path, framework="pt") as wf,
+        safe_open(s_path, framework="pt") as sf,
+    ):
+        mod.load_weights(
+            [
+                (
+                    f"ngram_embedding.shard_{i}.{p}",
+                    fp.get_tensor(f"ngram_embedding.shard_{i}.{p}"),
+                )
+                for i in (2, 0, 3, 1)
+                for p, fp in (("weight_scale", sf), ("weight", wf))
+            ]
+            + [
+                (
+                    "ngram_embedding.weight_scale_2",
+                    sf.get_tensor("ngram_embedding.weight_scale_2"),
+                )
+            ]
+        )
+        emb = mod.ngram_embedding
+        emb.quant_method.process_weights_after_loading(emb)
+    assert isinstance(emb, Qwen4ExpPLEDiskOffloadEmbedding) and emb._scale_in_host
+    assert emb.weight.numel() == 0 and emb.weight_scale.shape == (24, 2)
+    assert not emb.weight_scale.is_pinned() and set(emb._fds) == {str(w_path)}
+    s_path.unlink()
+
+    reads: list[str] = []
+    orig = emb._read_rows
+    monkeypatch.setattr(
+        emb, "_read_rows", lambda n, *a: (reads.append(n), orig(n, *a))[1]
+    )
+    qsl = torch.tensor([0, 4, 6], dtype=torch.int32)
+    ctx = torch.tensor([[5], [1]], dtype=torch.int32)
+    ids = torch.tensor([7, 11, 13, 17, 19, 23])
+    stage_host_rows([(mod, emb)], ids, qsl, ctx)
+    nids = mod.compute_ngram_ids(ids, qsl, ctx)
+    assert reads == ["weight"] and torch.equal(
+        emb._planes["weight"][0][:6], codes[nids]
+    )
+    assert torch.equal(
+        emb._planes["weight_scale"][0][:6].view(torch.uint8),
+        scales[nids].view(torch.uint8),
+    )
+    reads.clear()
+    emb.stage_rows(0)
+    assert not reads and emb.staged_rows(0).shape == (0, 64)
+    for bad in (-1, 24):
+        with pytest.raises(IndexError, match="PLE id out of range"):
+            _stage_and_read(emb, torch.tensor([[0, bad]]))
+
+
+def test_disk_offload_nvfp4_fallbacks_and_dummy(monkeypatch, tmp_path: Path) -> None:
+    path = tmp_path / "nvfp4.safetensors"
+    _save_ple_checkpoint(path, "nvfp4")
+    ids = torch.tensor([[0, 11], [12, 23], [23, 0]])
+    expected = _stage_and_read(
+        _make_ple_from_checkpoint(
+            monkeypatch, path, "nvfp4", disk_offload=True
+        ).ngram_embedding,
+        ids,
+    ).view(torch.uint8)
+
+    dummy_cfg = SimpleNamespace(
+        load_config=SimpleNamespace(load_format="dummy"),
+        engram_config=EngramConfig(disk_offload=True),
+    )
+    monkeypatch.setattr(
+        nvidia_ngram_embedding_module, "get_current_vllm_config", lambda: dummy_cfg
+    )
+    for dev in ("meta", "cpu"):
+        with torch.device(dev):
+            dummy = _nvfp4_disk_emb()
+        assert (
+            not dummy._scale_in_host
+            and dummy.weight_scale.shape == (0, 2)
+            and dummy.weight_scale.device.type == dev
+        )
+    with torch.no_grad():
+        dummy.weight_scale_2.fill_(0.37)
+    dummy.quant_method.process_weights_after_loading(dummy)
+    assert torch.equal(
+        _stage_and_read(dummy, ids[:2]), torch.zeros(2, 64, dtype=torch.bfloat16)
+    )
+
+    auto_cfg = SimpleNamespace(
+        load_config=SimpleNamespace(load_format="auto"),
+        engram_config=EngramConfig(disk_offload=True, cpu_offload=False),
+    )
+    for low_ram in (True, False):
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(
+                nvidia_ngram_embedding_module,
+                "get_current_vllm_config",
+                lambda c=auto_cfg: c,
+            )
+            if low_ram:
+                mp.setattr(
+                    nvidia_ngram_embedding_module, "get_available_memory", lambda: 0
+                )
+            else:
+                tp = SimpleNamespace(
+                    world_size=2, rank_in_group=1, cpu_group=None, unique_name="tp:0"
+                )
+                mp.setattr(
+                    nvidia_ngram_embedding_module, "get_tp_group", lambda g=tp: g
+                )
+                mp.setattr(
+                    nvidia_ngram_embedding_module, "get_engram_dp_group", lambda: None
+                )
+                mp.setattr(
+                    nvidia_ngram_embedding_module,
+                    "in_the_same_node_as",
+                    lambda *_: [False, False],
+                )
+            fb = _nvfp4_disk_emb(path)
+            assert not fb._scale_in_host and fb.weight_scale.numel() == 0
+            assert torch.equal(_stage_and_read(fb, ids).view(torch.uint8), expected)
+
+
+@pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires /dev/shm")
+def test_map_host_shm_file_preallocates_post_unlink(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import errno
+
+    import vllm.models.deepseek_v41.common.engram as ds_engram
+
+    torch.distributed.init_process_group(
+        backend="gloo", init_method=f"file://{tmp_path / 'store'}", world_size=1, rank=0
+    )
+    try:
+        grp = SimpleNamespace(
+            world_size=1,
+            rank_in_group=0,
+            cpu_group=torch.distributed.group.WORLD,
+            unique_name="tp:0",
+            broadcast_object=lambda o, src=0: o,
+        )
+        committed, fail, orig = 0, False, os.posix_fallocate
+
+        def track(fd: int, off: int, length: int) -> None:
+            nonlocal committed
+            assert os.fstat(fd).st_nlink == 0
+            if fail:
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            orig(fd, off, length)
+            committed += os.fstat(fd).st_blocks * 512
+
+        monkeypatch.setattr(ds_engram.os, "posix_fallocate", track)
+        monkeypatch.setattr(ds_engram, "check_shm_free_space", lambda *_, **__: None)
+        before = {n for n in os.listdir("/dev/shm") if n.startswith("vllm_engram_")}
+        t0 = ds_engram.DPSharedEngramStorage.map_host_shm_file(64 * 1024, (grp,))
+        assert committed >= 64 * 1024 and _maps_inode(t0.data_ptr()) != 0
+        fail = True
+        with pytest.raises(RuntimeError, match="tp:0 rank 0: OSError"):
+            ds_engram.DPSharedEngramStorage.map_host_shm_file(64 * 1024, (grp,))
+        assert {
+            n for n in os.listdir("/dev/shm") if n.startswith("vllm_engram_")
+        } == before
+        del t0
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def _scale_shm_worker(rank: int, store: str, ckpt: str, fail_r3: bool) -> None:
+    import mmap as mmap_mod
+
+    import vllm.models.deepseek_v41.common.engram as ds_engram
+
+    torch.distributed.init_process_group(
+        backend="gloo", init_method=f"file://{store}", world_size=4, rank=rank
+    )
+    try:
+        tp_r, dp_r = rank % 2, rank // 2
+
+        def coord(groups: list[list[int]], local_r: int, name: str):
+            pg, mine = None, []
+            for ranks in groups:
+                g = torch.distributed.new_group(ranks=ranks, backend="gloo")
+                if rank in ranks:
+                    pg, mine = g, ranks
+            return SimpleNamespace(
+                world_size=len(mine),
+                rank_in_group=local_r,
+                cpu_group=pg,
+                unique_name=name,
+                broadcast_object=lambda o, src=0: (
+                    objs := [o] if local_r == src else [None],
+                    torch.distributed.broadcast_object_list(
+                        objs, src=mine[src], group=pg
+                    ),
+                    objs[0],
+                )[2],
+            )
+
+        tp_c, edp_c = (
+            coord([[0, 1], [2, 3]], tp_r, f"tp:{dp_r}"),
+            coord([[0, 2], [1, 3]], dp_r, f"edp:{tp_r}"),
+        )
+        cfg = SimpleNamespace(
+            load_config=SimpleNamespace(load_format="auto"),
+            engram_config=EngramConfig(
+                disk_offload=True, cpu_offload=True, dp_shared_memory=True
+            ),
+        )
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(
+                nvidia_ngram_embedding_module, "get_current_vllm_config", lambda: cfg
+            )
+            mp.setattr(
+                nvidia_ngram_embedding_module, "get_engram_dp_group", lambda: edp_c
+            )
+            for m in (nvidia_ngram_embedding_module, ngram_embedding_module):
+                mp.setattr(m, "get_tp_group", lambda: tp_c)
+                mp.setattr(m, "get_etp_group", lambda: tp_c)
+            for m in (embedding_module, parameter_module):
+                mp.setattr(m, "get_tensor_model_parallel_rank", lambda: tp_r)
+                mp.setattr(m, "get_tensor_model_parallel_world_size", lambda: 2)
+            warns: list[str] = []
+            mp.setattr(
+                nvidia_ngram_embedding_module.logger,
+                "warning_once",
+                lambda msg, *a: warns.append(msg % a if a else msg),
+            )
+            if fail_r3 and rank == 3:
+                mp.setattr(
+                    ds_engram,
+                    "mmap",
+                    SimpleNamespace(
+                        mmap=lambda *a, **k: (_ for _ in ()).throw(
+                            OSError("simulated mmap failure")
+                        ),
+                        MAP_SHARED=mmap_mod.MAP_SHARED,
+                    ),
+                )
+            emb = _nvfp4_disk_emb(Path(ckpt), zero_scale=rank != 0)
+            if fail_r3:
+                assert not emb._scale_in_host and emb.weight_scale.numel() == 0
+                assert any(
+                    "edp:1 rank 1/tp:1 rank 1: OSError: simulated mmap failure" in w
+                    for w in warns
+                )
+            else:
+                inos = [None] * 4
+                torch.distributed.all_gather_object(
+                    inos, _maps_inode(emb.weight_scale.data_ptr())
+                )
+                assert emb._scale_in_host and inos[0] != 0 and len(set(inos)) == 1
+            with safe_open(ckpt, framework="pt") as f:
+                exp = torch.cat(
+                    [
+                        f.get_tensor(f"ngram_embedding.shard_{i}.weight_scale")
+                        for i in range(4)
+                    ]
+                )
+            ids = torch.tensor([[0, 23], [5, 17], [12, 12], [23, 1]])
+            _stage_and_read(emb, ids)
+            assert torch.equal(
+                emb._planes["weight_scale"][0][:4].view(torch.uint8),
+                exp[ids].view(torch.uint8),
+            )
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+@pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires /dev/shm")
+@pytest.mark.parametrize(
+    "fail_r3",
+    [pytest.param(False, id="dp2_tp2_shm"), pytest.param(True, id="dp2_tp2_fallback")],
+)
+def test_disk_offload_nvfp4_weight_scale_shared_via_shm(
+    tmp_path: Path, fail_r3: bool
+) -> None:
+    ckpt = tmp_path / "nvfp4.safetensors"
+    _save_ple_checkpoint(ckpt, "nvfp4")
+    torch.multiprocessing.spawn(
+        _scale_shm_worker, args=(str(tmp_path / "store"), str(ckpt), fail_r3), nprocs=4
+    )
 
 
 @pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
