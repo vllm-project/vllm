@@ -616,13 +616,17 @@ class TestReasoningItemContentPriority:
         assert exc_info.value.parameter == "input"
 
     @patch("vllm.entrypoints.openai.responses.utils.logger")
-    def test_summary_with_multiple_entries_uses_first(self, mock_logger):
-        """When multiple summary entries exist, the first one is used."""
+    def test_summary_with_multiple_entries_joins_all(self, mock_logger):
+        """When multiple summary entries exist, all non-empty entries are joined."""
         item = ResponseReasoningItem(
             id="reasoning_7",
             summary=[
                 Summary(
                     text="First summary",
+                    type="summary_text",
+                ),
+                Summary(
+                    text="",
                     type="summary_text",
                 ),
                 Summary(
@@ -636,11 +640,104 @@ class TestReasoningItemContentPriority:
             status=None,
         )
         formatted = _single_chat_message(item)
-        assert formatted["reasoning"] == "First summary"
+        assert formatted["reasoning"] == "First summary\nSecond summary"
         mock_logger.warning.assert_called_once()
         assert (
             "summary text as reasoning content" in mock_logger.warning.call_args[0][0]
         )
+
+    @patch("vllm.entrypoints.openai.responses.utils.logger")
+    def test_content_with_multiple_entries_joins_all(self, mock_logger):
+        """When multiple content entries exist, all non-empty entries are joined."""
+        item = ResponseReasoningItem(
+            id="reasoning_multi_content",
+            summary=[
+                Summary(
+                    text="Ignored summary",
+                    type="summary_text",
+                )
+            ],
+            type="reasoning",
+            content=[
+                Content(
+                    text="First thought",
+                    type="reasoning_text",
+                ),
+                Content(
+                    text="",
+                    type="reasoning_text",
+                ),
+                Content(
+                    text="Second thought",
+                    type="reasoning_text",
+                ),
+            ],
+            encrypted_content=None,
+            status=None,
+        )
+        formatted = _single_chat_message(item)
+        assert formatted["reasoning"] == "First thought\nSecond thought"
+        mock_logger.warning.assert_not_called()
+
+    @patch("vllm.entrypoints.openai.responses.utils.logger")
+    def test_dict_reasoning_joins_multiple_entries(self, mock_logger):
+        """Dict-form reasoning items join all summary/content entries."""
+        summary_item = {
+            "id": "reasoning_dict_1",
+            "type": "reasoning",
+            "content": iter([]),
+            "summary": iter(
+                [
+                    {"type": "summary_text", "text": "First code is ALPHA-111"},
+                    {"type": "summary_text", "text": ""},
+                    {"type": "summary_text", "text": "Second code is BRAVO-222"},
+                ]
+            ),
+        }
+        formatted = _single_chat_message(summary_item)
+        assert (
+            formatted["reasoning"]
+            == "First code is ALPHA-111\nSecond code is BRAVO-222"
+        )
+        mock_logger.warning.assert_called_once()
+        assert (
+            "summary text as reasoning content" in mock_logger.warning.call_args[0][0]
+        )
+
+        mock_logger.reset_mock()
+        content_item = {
+            "id": "reasoning_dict_2",
+            "type": "reasoning",
+            "content": [
+                {"type": "reasoning_text", "text": "Step 1"},
+                {"type": "reasoning_text", "text": ""},
+                {"type": "reasoning_text", "text": "Step 2"},
+            ],
+            "summary": [{"type": "summary_text", "text": "Ignored"}],
+        }
+        formatted = _single_chat_message(content_item)
+        assert formatted["reasoning"] == "Step 1\nStep 2"
+        mock_logger.warning.assert_not_called()
+
+    @patch("vllm.entrypoints.openai.responses.utils.logger")
+    def test_dict_reasoning_does_not_consume_summary_when_content_present(
+        self, mock_logger
+    ):
+        """When dict-form content is non-empty, summary must not be iterated."""
+
+        def _failing_summary():
+            raise AssertionError("summary iterator should not be consumed")
+            yield  # pragma: no cover
+
+        item = {
+            "id": "reasoning_dict_lazy",
+            "type": "reasoning",
+            "content": [{"type": "reasoning_text", "text": "Primary thought"}],
+            "summary": _failing_summary(),
+        }
+        formatted = _single_chat_message(item)
+        assert formatted["reasoning"] == "Primary thought"
+        mock_logger.warning.assert_not_called()
 
     @patch("vllm.entrypoints.openai.responses.utils.logger")
     def test_no_warning_when_content_used(self, mock_logger):
