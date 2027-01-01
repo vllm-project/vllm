@@ -263,6 +263,7 @@ def _transfer_cycle(
                 )
                 layer_idx += len(transfer_metadata.physical_to_logical) - 1
             else:
+                batches = migration_batches_by_layer
                 transfer_metadata = transfer_layer(
                     old_layer_indices=physical_to_logical_map_cpu[layer_idx],
                     new_layer_indices=new_physical_to_logical_map[layer_idx],
@@ -273,12 +274,10 @@ def _transfer_cycle(
                     is_profile=is_profile,
                     stream=stream,
                     layer_idx=layer_idx,
-                    enable_migration_batching=migration_batches_by_layer is not None,
-                    migration_batches=(
-                        migration_batches_by_layer[layer_idx]
-                        if migration_batches_by_layer is not None
-                        else None
-                    ),
+                    enable_migration_batching=batches is not None,
+                    migration_batches=batches[layer_idx]
+                    if batches is not None
+                    else None,
                 )
 
             # Wait until all writes to expert_buffer have finished before making the

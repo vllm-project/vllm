@@ -575,8 +575,7 @@ def test_packed_async_restart_after_last_commit(
 
     models = list(state.model_states.values())
     restart = max(commits)
-    steps = restart + config.step_interval + 1
-    history = torch.arange(steps * 30).view(steps, 5, 6)
+    history = torch.arange((restart + config.step_interval + 1) * 30).view(-1, 5, 6)
     state.async_worker = threading.Thread(
         target=async_worker.transfer_run_periodically, args=(state, None)
     )

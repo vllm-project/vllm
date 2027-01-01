@@ -437,8 +437,7 @@ def test_packed_transfer_reuses_rows_across_layers_and_ranks():
             plan.commit([[w] for w in weights[:, rank]], [buffer[rank]])
             assert torch.equal(plan.physical_to_logical, new[start:end])
             assert torch.equal(plan.logical_to_physical, new[start:end].argsort())
-        expected = old.clone()
-        expected[:end] = new[:end]
+        expected = torch.cat((new[:end], old[end:]))
         assert torch.equal(weights.view_as(old), expected + tag)
 
 

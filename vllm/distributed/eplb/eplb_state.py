@@ -357,7 +357,6 @@ class EplbModelState:
         dst = self.physical_to_logical_map
         if src.shape[1] != dst.shape[1]:
             dst = self.physical_to_logical_map_buffer[:, : src.shape[1]]
-            assert dst.shape == src.shape
             self.physical_to_logical_map = dst
         self._commit_eplb_maps_for_layers(slice(0, len(dst)), src)
 
