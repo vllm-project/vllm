@@ -25,7 +25,10 @@ from vllm.model_executor.warmup.triton_autotune import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
-from vllm.utils.platform_utils import get_device_name_as_file_name
+from vllm.utils.platform_utils import (
+    get_device_name_as_file_name,
+    resolve_rocm_device_config_file_path,
+)
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 logger = init_logger(__name__)
@@ -106,7 +109,9 @@ def get_ssm_configs(
     user_defined_config_folder = envs.VLLM_TUNED_CONFIG_FOLDER
     if user_defined_config_folder is not None:
         config_file_paths.append(
-            os.path.join(user_defined_config_folder, json_file_name)
+            resolve_rocm_device_config_file_path(
+                os.path.join(user_defined_config_folder, json_file_name)
+            )
         )
 
     # Configs tuned at startup by --kernel-config.enable_triton_autotune
@@ -115,7 +120,9 @@ def get_ssm_configs(
             get_ssm_autotune_config_file_path(headdim, dstate, cache_dtype)
         )
     # Bundled default
-    config_file_paths.append(os.path.join(_CONFIGS_DIR, json_file_name))
+    config_file_paths.append(
+        resolve_rocm_device_config_file_path(os.path.join(_CONFIGS_DIR, json_file_name))
+    )
 
     for path in config_file_paths:
         if configs := _read_ssm_configs(path):
