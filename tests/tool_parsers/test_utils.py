@@ -473,6 +473,33 @@ class TestHandleSingleToolNegativeNumbers:
         assert json.loads(tool.function.arguments) == {"quantity_delta": -20}
 
 
+class TestHandleSingleToolPositionalArgs:
+    # Positional values have no parameter name to map onto JSON arguments
+    # and ``**`` unpacking has no literal key; both used to be silently
+    # dropped (``{}``) or corrupted (``{"null": {...}}``). They must raise
+    # UnexpectedAstError so callers fall back to plain text.
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "[get_weather('Paris', 3)]",
+            "[get_weather('Paris', days=3)]",
+            "[get_weather(**{'city': 'Paris'})]",
+            "[get_weather(city='Paris', **{'days': 3})]",
+        ],
+    )
+    def test_positional_and_unpacked_args_raise(self, text):
+        with pytest.raises(UnexpectedAstError):
+            handle_single_tool(_first_call(text))
+
+    def test_keyword_args_still_pass(self):
+        call = _first_call("[get_weather(city='Paris', days=3)]")
+        tool = handle_single_tool(call)
+        assert json.loads(tool.function.arguments) == {
+            "city": "Paris",
+            "days": 3,
+        }
+
+
 class TestGetParameterValueSet:
     # JSON has no set type; a set argument is decoded as a list (preserving
     # source order) instead of dropping the whole call, mirroring the tuple
