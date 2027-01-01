@@ -255,6 +255,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 self._drain_declines[req_id] = declines
             self._draining.add(req_id)
 
+        offload_prompt_only = self._config.offload_prompt_only
         next_offer_tokens = (
             self._next_offer_tokens if self.trigger is StoreTrigger.ON_COMPUTE else None
         )
@@ -264,12 +265,13 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             req_status = req_states.get(req_id)
             if req_status is None:
                 continue
-            if (
-                next_offer_tokens is not None
-                and req_status.req.num_computed_tokens + num_scheduled
-                < next_offer_tokens.get(req_id, 0)
-            ):
-                continue
+            if next_offer_tokens is not None:
+                next_tokens = next_offer_tokens.get(req_id, 0)
+                req = req_status.req
+                if req.num_computed_tokens + num_scheduled < next_tokens or (
+                    offload_prompt_only and req.num_prompt_tokens < next_tokens
+                ):
+                    continue
             self._offer(req_status, scheduler_output, sink, drain=False)
 
     @override
