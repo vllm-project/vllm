@@ -9,6 +9,7 @@ use tokio::sync::oneshot;
 use tracing::trace;
 
 use crate::EngineId;
+use crate::client::AbortRequest;
 use crate::client::output_channel::output_channel;
 pub(crate) use crate::client::output_channel::{OutputReceiver, OutputSender};
 use crate::client::stream::EngineCoreStreamOutput;
@@ -401,6 +402,16 @@ impl RequestRegistry {
             aborted.push(request_id.clone());
         }
         aborted
+    }
+
+    /// A terminal output can retire the stream and free its ID for reuse
+    /// before the abort worker handles the drop.
+    pub(super) fn take_auto_abort_target(&mut self, abort: &AbortRequest) -> Option<EngineId> {
+        let tracked = self.requests.get(&abort.request_id)?;
+        if !tracked.sender.matches(&abort.channel_id) {
+            return None;
+        }
+        self.remove(&abort.request_id).map(|(_, engine_id)| engine_id)
     }
 
     /// Remove one request from the local registry. Returns the tracked entry if

@@ -30,9 +30,13 @@ use crate::error::{Error, Result};
 /// Keep Tokio's 32-slot channel blocks pointer-sized.
 type QueuedOutput = Box<Result<Delivery>>;
 
+/// Identifies one registration without keeping its stream open.
+pub(super) type OutputChannelId = mpsc::WeakUnboundedSender<QueuedOutput>;
+
 /// Create the output channel for one request.
 pub(crate) fn output_channel(stream_interval: NonZeroU32) -> (OutputSender, OutputReceiver) {
     let (tx, rx) = mpsc::unbounded_channel();
+    let channel_id = tx.downgrade();
     let sender = OutputSender {
         tx,
         stream_interval: stream_interval.get() as usize,
@@ -40,12 +44,13 @@ pub(crate) fn output_channel(stream_interval: NonZeroU32) -> (OutputSender, Outp
         buffered: Vec::new(),
         buffered_tokens: 0,
     };
-    (sender, OutputReceiver { rx })
+    (sender, OutputReceiver { rx, channel_id })
 }
 
 /// Receiving half of a request's output channel.
 #[derive(Debug)]
 pub(crate) struct OutputReceiver {
+    pub(super) channel_id: OutputChannelId,
     rx: mpsc::UnboundedReceiver<QueuedOutput>,
 }
 
@@ -77,6 +82,10 @@ pub(crate) struct OutputSender {
 }
 
 impl OutputSender {
+    pub(super) fn matches(&self, channel_id: &OutputChannelId) -> bool {
+        channel_id.upgrade().is_some_and(|tx| self.tx.same_channel(&tx))
+    }
+
     /// Send one output, or hold it back until the held-back outputs reach the
     /// stream interval. The first output and the terminal output are always
     /// delivered immediately, the latter together with any held-back outputs.
