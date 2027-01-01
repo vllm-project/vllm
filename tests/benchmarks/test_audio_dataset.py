@@ -3,12 +3,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Protocol, cast
 
 import numpy as np
 import pytest
 import soundfile as sf
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+from transformers import TokenizersBackend
 
 import vllm.benchmarks.datasets.datasets as datasets_module
 import vllm.benchmarks.lib.endpoint_request_func as request_func_module
@@ -52,6 +57,46 @@ def _as_tokenizer(tokenizer: _Tokenizer) -> TokenizerLike:
 def _write_wav(path: Path, duration_s: float = 0.1, sample_rate: int = 16_000) -> None:
     num_samples = int(duration_s * sample_rate)
     sf.write(path, np.zeros(num_samples, dtype=np.float32), sample_rate)
+
+
+@pytest.mark.parametrize("prompts", [[None], ["transcribe", None]])
+def test_custom_audio_accepts_missing_prompt(
+    tmp_path: Path, prompts: list[str | None]
+) -> None:
+    audio_path = tmp_path / "recording.wav"
+    _write_wav(audio_path)
+    dataset_path = tmp_path / "audio.jsonl"
+    rows = [
+        {"audio": str(audio_path), **({"prompt": prompt} if prompt else {})}
+        for prompt in prompts
+    ]
+    dataset_path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    backend = Tokenizer(WordLevel({"transcribe": 0, "<unk>": 1}, unk_token="<unk>"))
+    backend.pre_tokenizer = Whitespace()
+    tokenizer = TokenizersBackend(tokenizer_object=backend, unk_token="<unk>")
+    dataset = datasets_module.CustomAudioDataset(
+        dataset_path=str(dataset_path), disable_shuffle=True
+    )
+
+    requests = dataset.sample(tokenizer, num_requests=len(rows), output_len=32)
+
+    assert [r.prompt for r in requests] == [prompt or "" for prompt in prompts]
+    for request in requests:
+        assert isinstance(request.multi_modal_data, dict)
+        audio_data = request.multi_modal_data["audio"]
+        assert isinstance(audio_data, tuple)
+        audio, sample_rate = audio_data
+        assert sample_rate == 16_000
+        assert isinstance(audio, np.ndarray)
+        assert audio.shape == (1600,)
+        assert request.expected_output_len == 32
+
+
+def test_custom_text_still_requires_prompt(tmp_path: Path) -> None:
+    dataset_path = tmp_path / "text.jsonl"
+    dataset_path.write_text('{"output_tokens": 32}\n')
+    with pytest.raises(ValueError, match="must contain a 'prompt' column"):
+        datasets_module.CustomDataset(dataset_path=str(dataset_path))
 
 
 class _FakeFormData:
