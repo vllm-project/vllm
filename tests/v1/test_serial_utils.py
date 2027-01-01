@@ -245,6 +245,66 @@ def test_tensor_serialization(dtype: torch.dtype, shape: tuple[int, ...]):
     assert torch.equal(raw, decoded.reshape(-1).view(torch.uint8))
 
 
+
+@pytest.mark.skip_global_cleanup
+def test_tensor_decode_inline_buffer_is_copied():
+    """Inline tensor decoding must use independent storage."""
+    tensor = torch.arange(4, dtype=torch.float32)
+    expected = tensor.clone()
+
+    encoder = MsgpackEncoder(size_threshold=1024)
+    decoder = MsgpackDecoder(torch.Tensor, share_mem=True)
+
+    encoded = encoder.encode(tensor)
+    assert len(encoded) == 1
+
+    decoded = decoder.decode(encoded)
+
+    decoded.add_(1)
+
+    assert torch.equal(tensor, expected)
+    assert torch.equal(decoded, expected + 1)
+
+
+@pytest.mark.skip_global_cleanup
+def test_tensor_decode_aux_buffer_shares_memory():
+    """Auxiliary tensor decoding shares storage when share_mem is enabled."""
+    tensor = torch.arange(1024, dtype=torch.float32)
+
+    encoder = MsgpackEncoder(size_threshold=1)
+    decoder = MsgpackDecoder(torch.Tensor, share_mem=True)
+
+    encoded = encoder.encode(tensor)
+    assert len(encoded) == 2
+
+    decoded = decoder.decode(encoded)
+
+    decoded.add_(1)
+
+    assert torch.equal(tensor, torch.arange(1024, dtype=torch.float32) + 1)
+
+
+@pytest.mark.skip_global_cleanup
+def test_tensor_decode_aux_buffer_copies_when_share_mem_disabled():
+    """Auxiliary tensor decoding copies storage when sharing is disabled."""
+    tensor = torch.arange(1024, dtype=torch.float32)
+    expected = tensor.clone()
+
+    encoder = MsgpackEncoder(size_threshold=1)
+    decoder = MsgpackDecoder(torch.Tensor, share_mem=False)
+    decoder.pin_tensors = False
+
+    encoded = encoder.encode(tensor)
+    assert len(encoded) == 2
+
+    decoded = decoder.decode(encoded)
+
+    decoded.add_(1)
+
+    assert torch.equal(tensor, expected)
+    assert torch.equal(decoded, expected + 1)
+
+
 def test_numpy_array_serialization():
     """Test encoding and decoding of a numpy array."""
     encoder = MsgpackEncoder()
