@@ -199,9 +199,13 @@ class Qwen3DSparkModel(DFlashQwen3Model):
         vllm_config: VllmConfig,
         start_layer_id: int = 0,
         prefix: str = "",
+        skip_embed_tokens_init: bool = False,
     ) -> None:
         super().__init__(
-            vllm_config=vllm_config, start_layer_id=start_layer_id, prefix=prefix
+            vllm_config=vllm_config,
+            start_layer_id=start_layer_id,
+            prefix=prefix,
+            skip_embed_tokens_init=skip_embed_tokens_init,
         )
         config = self.config
         draft_vocab_size = (
@@ -236,7 +240,14 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
     speculator_config_class = DSparkSpeculatorConfig
     model_cls = Qwen3DSparkModel
 
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+    def __init__(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+        skip_shared_vocab_init: bool = False,
+    ) -> None:
+        """Skip both allocations only when the caller will bind the target weights."""
         nn.Module.__init__(self)
         speculative_config = vllm_config.speculative_config
         assert speculative_config is not None
@@ -244,23 +255,38 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
         self.config = self.draft_model_config.hf_config
         if getattr(self.config, "draft_vocab_size", None) is None:
             self.config.draft_vocab_size = getattr(self.config, "vocab_size", None)
+        assert self.config.draft_vocab_size is not None
+        self.target_vocab_size = vllm_config.model_config.get_vocab_size()
+        self.skip_shared_vocab_init = skip_shared_vocab_init
+        if skip_shared_vocab_init and (
+            vllm_config.parallel_config.pipeline_parallel_size != 1
+            or self.config.vocab_size != self.target_vocab_size
+            or self.config.draft_vocab_size != self.target_vocab_size
+        ):
+            raise ValueError(
+                "skip_shared_vocab_init requires matching input and output "
+                "vocabularies and pipeline_parallel_size=1"
+            )
         target_layer_num = vllm_config.model_config.get_total_num_hidden_layers()
         self.model = self.model_cls(
             vllm_config=vllm_config,
             prefix=maybe_prefix(prefix, "model"),
             start_layer_id=target_layer_num,
+            **({"skip_embed_tokens_init": True} if skip_shared_vocab_init else {}),
         )
 
         logit_scale = getattr(self.config, "logit_scale", 1.0)
-        self.lm_head = ParallelLMHead(
-            self.config.draft_vocab_size,
-            self.config.hidden_size,
-            prefix=maybe_prefix(prefix, "lm_head"),
-        )
+        if skip_shared_vocab_init:
+            self.register_module("lm_head", None)
+        else:
+            self.lm_head = ParallelLMHead(
+                self.config.draft_vocab_size,
+                self.config.hidden_size,
+                prefix=maybe_prefix(prefix, "lm_head"),
+            )
         self.logits_processor = LogitsProcessor(
             self.config.draft_vocab_size, scale=logit_scale
         )
-        self.target_vocab_size = vllm_config.model_config.get_vocab_size()
         # Only a pruned draft (subset of the target vocab) needs a d2t mapping to
         # scatter ids up. A draft >= the target vocab (e.g. padded to the target's
         # physical embedding size) maps identically, so no d2t is needed.
@@ -336,6 +362,10 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
                 includes_embed_tokens = True
             if "lm_head" in name:
                 includes_lm_head = True
+            if self.skip_shared_vocab_init and (
+                includes_embed_tokens or includes_lm_head
+            ):
+                raise ValueError(f"Cannot load {name} with skip_shared_vocab_init=True")
             model_weights[name] = loaded_weight
             # Sets has_own_embed_tokens / has_own_lm_head so load_dspark_model
             # knows whether to keep these or alias the target's.

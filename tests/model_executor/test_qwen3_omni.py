@@ -329,9 +329,19 @@ def _dspark_vocab_stub(input_vocab_size: int, draft_vocab_size: int):
             draft_vocab_size=draft_vocab_size,
         ),
     )
+    model.skip_shared_vocab_init = False
     object.__setattr__(model, "target_vocab_size", 100)
     object.__setattr__(model, "model", Mock(confidence_head=None))
     return model
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("name", ["embed_tokens.weight", "lm_head.weight"])
+def test_shared_vocab_rejects_independent_weights(name):
+    draft = _dspark_vocab_stub(100, 100)
+    draft.skip_shared_vocab_init = True
+    with pytest.raises(ValueError, match="skip_shared_vocab_init"):
+        draft.load_weights([(name, torch.empty(100, 8))])
 
 
 @pytest.mark.skip_global_cleanup
@@ -349,7 +359,7 @@ def test_qwen3_dspark_accepts_draft_vocab_at_least_target(draft_vocab_size):
 
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize(
-    ("draft_vocab_size", "quantization"), [(99, None), (100, "fp8")]
+    ("draft_vocab_size", "quantization"), [(99, None), (100, None), (100, "fp8")]
 )
 def test_dspark_shares_target_embedding_with_smaller_draft_vocabulary(
     draft_vocab_size, quantization
@@ -358,7 +368,8 @@ def test_dspark_shares_target_embedding_with_smaller_draft_vocabulary(
     from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 
     target_embedding = nn.Embedding(100, 8)
-    draft_embedding = nn.Embedding(draft_vocab_size, 8)
+    deferred = draft_vocab_size == 100 and quantization is None
+    draft_embedding = None if deferred else nn.Embedding(draft_vocab_size, 8)
     target_model = SimpleNamespace(
         model=SimpleNamespace(embed_tokens=target_embedding),
         lm_head=nn.Linear(8, 100),
@@ -366,6 +377,7 @@ def test_dspark_shares_target_embedding_with_smaller_draft_vocabulary(
     )
     draft_model = nn.Module()
     draft_model.model = SimpleNamespace(embed_tokens=draft_embedding)
+    draft_model.lm_head = None
     draft_model.has_own_embed_tokens = False
     draft_model_config = SimpleNamespace(
         hf_config=SimpleNamespace(model_type="qwen3"),
@@ -426,6 +438,8 @@ def test_dspark_shares_target_embedding_with_smaller_draft_vocabulary(
         loaded_model = dspark_utils.load_dspark_model(target_model, vllm_config)
 
     assert loaded_model.model.embed_tokens is target_embedding
+    if deferred:
+        assert loaded_model.lm_head is target_model.lm_head
     if quantization is None:
         target_model.use_quantized_lm_head.assert_not_called()
     else:
