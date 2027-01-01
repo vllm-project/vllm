@@ -33,7 +33,7 @@ from vllm.multimodal.inputs import (
     MultiModalSharedField,
     NestedTensors,
 )
-from vllm.utils.torch_utils import PIN_MEMORY
+from vllm.utils.torch_utils import PIN_MEMORY, TORCH_DTYPE_TO_NUMPY_DTYPE
 from vllm.v1.utils import tensor_data
 
 logger = init_logger(__name__)
@@ -411,6 +411,13 @@ class MsgpackDecoder:
         if not buffer.nbytes:  # torch.frombuffer doesn't like empty buffers
             assert 0 in shape
             return torch.empty(shape, dtype=torch_dtype)
+        # Build through NumPy where possible: each torch op releases and
+        # re-acquires the GIL, which stalls this thread behind busy threads.
+        np_dtype = TORCH_DTYPE_TO_NUMPY_DTYPE.get(torch_dtype)
+        if np_dtype is not None and (not is_aux or self.share_mem):
+            np_arr = np.frombuffer(buffer, dtype=np_dtype)
+            np_arr = np_arr if is_aux else np_arr.copy()
+            return torch.from_numpy(np_arr.reshape(shape))
         # Create uint8 array
         arr = torch.frombuffer(buffer, dtype=torch.uint8)
         # Clone ensures tensor is backed by pytorch-owned memory for safe
