@@ -318,7 +318,6 @@ def _triton_w4a16_bf16_deferred_kernel(
     b_ptr,  # [N, K//8] int32 packed (ExLlama shuffle)
     scales_ptr,  # [N, K//G] bf16
     zp_ptr,  # [N//8, K//G] int32 zero-points (when HAS_ZP=True)
-    rowsum_ptr,  # [M, K//G] fp32 activation sums per group
     c_ptr,  # [M, N] bf16 output
     M,
     N,
@@ -327,7 +326,6 @@ def _triton_w4a16_bf16_deferred_kernel(
     stride_sn,
     stride_bn,
     stride_am,
-    stride_rm,
     group_size,
     ZP_BIAS: tl.constexpr,
     HAS_ZP: tl.constexpr,
@@ -336,17 +334,25 @@ def _triton_w4a16_bf16_deferred_kernel(
     BLOCK_K: tl.constexpr,
     UNROLL: tl.constexpr,
 ):
-    """bf16 W4A16 GEMM that applies scale and zero point to the output tile.
+    """bf16 W4A16 GEMM that applies the scale to the output tile.
 
-    The weights enter the dot as raw bf16 128 + q, one `v_and_or_b32` per
-    nibble pair, so the dequant costs no per-element FMA:
+    The weights enter the dot as bf16 `q - z`, so the accumulator never holds a
+    biased sum. Each nibble pair is unpacked as bf16 `128 + q` by one
+    `v_and_or_b32` (0x4300 is 128.0, whose ulp is 1, so `128 + q` is exact), the
+    biased zero point `128 + z` is subtracted in fp32, and the high half of the
+    result is kept. `q - z` is an integer in [-15, 15]: exact in bf16, with the
+    low 16 bits of its fp32 pattern zero, so the truncation loses nothing.
 
         sum_k a[m,k] * (q[n,k] - z[n]) * s[n]
-            = s[n] * (sum_k a[m,k] * (128 + q[n,k]) - (128 + z[n]) * rowsum[m])
+            = s[n] * sum_k a[m,k] * (q[n,k] - z[n])
 
-    s and z are constant within a group, so the affine runs once per group on
-    the BLOCK_M x BLOCK_N tile instead of on every BLOCK_N x BLOCK_K weight.
+    s is constant within a group, so the scale is applied once per group on the
+    BLOCK_M x BLOCK_N tile instead of on every BLOCK_N x BLOCK_K weight.
     BLOCK_K is the group size, so K block g is group g.
+
+    A biased form, s * (sum a * (128 + q) - (128 + z) * sum a), cancels
+    catastrophically: a large activation at a weight equal to the zero point
+    rounds away the small terms of its group in the fp32 accumulator.
     """
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -368,27 +374,30 @@ def _triton_w4a16_bf16_deferred_kernel(
         b_packed = tl.load(b_ptrs, mask=mask_b, other=0)
         bp_shift = tl.reshape(b_packed[:, :, None] >> shifts4, (BLOCK_N, BLOCK_K // 2))
         packed_hl = _int4_pair_to_bf16x2(bp_shift)
-        lo = (packed_hl & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True)
-        hi = (packed_hl >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True)
-        partial = tl.dot(a, tl.trans(tl.interleave(lo, hi)), out_dtype=tl.float32)
-
         # g itself (group_size == BLOCK_K) measured up to 1.4x slower at
         # M <= 32: the compiler schedules these loads differently.
         gs = (g * BLOCK_K) // group_size
-        scales = tl.load(
-            scales_ptr + offs_n * stride_sn + gs, mask=mask_n, other=0.0
-        ).to(tl.float32)
         if HAS_ZP:
             zp_word = tl.load(
                 zp_ptr + (offs_n // 8) * stride_sn + gs, mask=mask_n, other=0
             )
-            zp_off = 128.0 + ((zp_word >> (4 * (offs_n % 8))) & 0xF).to(tl.float32)
+            zp_off = (128.0 + ((zp_word >> (4 * (offs_n % 8))) & 0xF).to(tl.float32))[
+                :, None
+            ]
         else:
             zp_off = 128.0 + ZP_BIAS
-        row_sum = tl.load(rowsum_ptr + offs_m * stride_rm + g, mask=mask_m, other=0.0)
-        accumulator += (
-            partial * scales[None, :] - row_sum[:, None] * (zp_off * scales)[None, :]
+        lo_f = (packed_hl << 16).to(tl.float32, bitcast=True)
+        hi_f = (packed_hl & 0xFFFF0000).to(tl.float32, bitcast=True)
+        w_lo = ((lo_f - zp_off).to(tl.uint32, bitcast=True) >> 16).to(tl.uint16)
+        w_hi = ((hi_f - zp_off).to(tl.uint32, bitcast=True) >> 16).to(tl.uint16)
+        w = tl.interleave(
+            w_lo.to(tl.bfloat16, bitcast=True), w_hi.to(tl.bfloat16, bitcast=True)
         )
+        partial = tl.dot(a, tl.trans(w), out_dtype=tl.float32)
+        scales = tl.load(
+            scales_ptr + offs_n * stride_sn + gs, mask=mask_n, other=0.0
+        ).to(tl.float32)
+        accumulator += partial * scales[None, :]
 
     c_ptrs = c_ptr + offs_m[:, None] * N + offs_n[None, :]
     tl.store(
@@ -604,14 +613,12 @@ def _triton_w4a16_bf16_deferred_gemm(
     M, K = a.shape
     N = b_q.shape[0]
     BLOCK_M, BLOCK_N, num_warps, unroll, num_stages = tile
-    rowsum = a.unflatten(1, (K // group_size, group_size)).sum(-1, dtype=torch.float32)
     grid = (triton.cdiv(M, BLOCK_M), triton.cdiv(N, BLOCK_N))
     _triton_w4a16_bf16_deferred_kernel[grid](
         a,
         b_q,
         scales,
         zp if zp is not None else scales,  # dummy pointer when no zp (unused)
-        rowsum,
         c,
         M,
         N,
@@ -620,7 +627,6 @@ def _triton_w4a16_bf16_deferred_gemm(
         scales.stride(0),
         b_q.stride(0),
         a.stride(0),
-        rowsum.stride(0),
         group_size,
         ZP_BIAS=zp_bias,
         HAS_ZP=zp is not None,

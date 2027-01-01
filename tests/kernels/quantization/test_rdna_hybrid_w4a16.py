@@ -435,6 +435,34 @@ def test_gfx1151_bf16_deferred_gemm_matches_reference(has_zp, M, K, N, G):
     torch.testing.assert_close(out, ref, rtol=1e-2, atol=5e-2)
 
 
+@pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
+@pytest.mark.parametrize("big_first", [True, False])
+def test_gfx1151_bf16_deferred_gemm_zero_point_cancellation(big_first):
+    """A large activation at a weight equal to the zero point must not erase the
+    small terms of its group (M=16, K=2048, N=1024, g32, scale 0.25, zero 8).
+
+    Each group holds activations [2048, 1/128, 0, ...] and codes [8, 9, 8, ...],
+    so the exact result is 64 * (1/128) * 0.25 = 0.125. Accumulating 128 + q
+    instead of q - z rounds 2048 * 136 + 137 / 128 to a multiple of 1/32 and
+    returns 0.
+    """
+    M, K, N, G = 16, 2048, 1024, 32
+    tile = hybrid_module._gfx1151_bf16_deferred_tile(M, N, K, G)
+    assert tile is not None, "case no longer reaches the deferred-scale kernel"
+    x = torch.zeros((M, K), dtype=torch.float32)
+    big, small = (0, 1) if big_first else (1, 0)
+    x[:, big::G] = 2048.0
+    x[:, small::G] = 1.0 / 128
+    x = x.to(device=device, dtype=torch.bfloat16)
+    w_int4 = torch.full((N, K), 8, dtype=torch.int32)
+    w_int4[:, small::G] = 9
+    b_q = hybrid_module.pack_int4_exllama_shuffle(w_int4).to(device)
+    scales = torch.full((N, K // G), 0.25, device=device, dtype=torch.bfloat16)
+    out = torch.empty((M, N), device=device, dtype=torch.bfloat16)
+    hybrid_module._triton_w4a16_bf16_deferred_gemm(x, b_q, scales, G, 8, None, out, tile)
+    assert torch.all(out == 0.125), out.unique()
+
+
 # ---------------------------------------------------------------------------
 # pack_int4_exllama_shuffle round-trips correctly
 # ---------------------------------------------------------------------------
