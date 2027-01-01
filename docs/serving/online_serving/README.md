@@ -28,6 +28,9 @@ We currently support the following OpenAI APIs:
 ## Anthropic APIs
 
 - Anthropic messages API (`/v1/messages`, `/v1/messages/count_tokens`)
+    - These endpoints and `/v1/messages/render` reject non-null `chat_template`
+      overrides, including those inside `chat_template_kwargs`, even with
+      `--trust-request-chat-template`. Configure the server with `--chat-template` instead.
     - `max_tokens=0` (Anthropic's prompt-cache pre-warming request) is rejected
       with a 400. vLLM samples at least one token per request, so warm the cache
       with `max_tokens=1` instead.

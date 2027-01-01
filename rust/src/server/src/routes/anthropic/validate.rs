@@ -38,6 +38,18 @@ fn reject_unsupported_fields(request: &MessagesRequest) -> Result<(), ApiError> 
 }
 
 pub(super) fn validate_messages_input(input: &MessagesInput) -> Result<(), ApiError> {
+    if input.chat_template.is_some()
+        || input
+            .chat_template_kwargs
+            .as_ref()
+            .and_then(|kwargs| kwargs.get("chat_template"))
+            .is_some_and(|template| !template.is_null())
+    {
+        bail_invalid_request!(
+            param = "chat_template",
+            "This endpoint does not support chat_template overrides. Configure the server with --chat-template instead."
+        );
+    }
     validate_context_edits(input.context_management.as_ref())?;
     if input.model.is_empty() {
         bail_invalid_request!(param = "model", "model must be non-empty");
