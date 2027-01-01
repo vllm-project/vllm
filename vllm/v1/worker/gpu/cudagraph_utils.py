@@ -600,17 +600,25 @@ class CudaGraphManager:
         effective_loras = self._resolve_effective_loras(num_active_loras)
         if self._graphs_captured and num_tokens > 0:
             candidates = self._candidates.get((num_tokens, effective_loras), [])
+            graph_num_reqs = num_reqs
             if uniform_token_count is not None:
                 decode_descs = self._decode_descs.get(
                     (uniform_token_count, effective_loras, num_ubatches), []
                 )
                 n = cdiv(num_tokens, uniform_token_count)
+                # PCP shards whole decode requests. Only graph lookup uses the
+                # local extent. DP still needs the global count for draft steps.
+                if (
+                    n < num_reqs
+                    and self.vllm_config.parallel_config.pcp_shard_decode_requests
+                ):
+                    graph_num_reqs = n
                 if n < len(decode_descs):
                     candidates = [decode_descs[n], *candidates]
             for desc in candidates:
                 if _is_compatible(
                     desc,
-                    num_reqs,
+                    graph_num_reqs,
                     num_tokens,
                     uniform_token_count,
                     effective_loras,

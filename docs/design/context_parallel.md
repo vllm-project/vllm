@@ -64,6 +64,10 @@ pcp_rank 3:                                    | C3 | C4 |
 
 For partitioned target-model decode under standalone PCP (`DCP = 1`), every PCP rank keeps a full replica of the KV cache for its TP head slice. Because no request's history is pinned to a single rank, vLLM distributes active decode requests round-robin across PCP ranks each step (`decode_ordinal % PCP`), letting ownership rotate freely as requests join or finish.
 
+PCP treats a step that adds exactly one prompt token to an existing context as a decode for partitioning and graph selection. For example, after a 4,096-token cache hit on a 4,097-token prompt, the remaining token and its three MTP slots stay together. With standalone PCP, one rank processes all four positions. With DCP, every PCP rank processes all four positions against its KV shard. A fresh one-token prompt and a two-token extension still use prefill attention.
+
+The request retains its global prefill state for sampling. When every request in a batch uses decode attention, the target model can replay a compatible decode CUDA graph, including with MTP. Draft model graph settings are unchanged.
+
 ![PCP Virtual Batch and Head-Tail partitioning flow](../assets/design/context_parallel/02-pcp-virtual-batch.svg)
 
 ### Why Full-KV Gather Instead of Ring Attention

@@ -81,7 +81,7 @@ class InputBatch:
     prefill_len_np: np.ndarray
     # [num_reqs]
     num_computed_prefill_tokens_np: np.ndarray
-    # [num_reqs] CPU bool array == (num_computed_prefill_tokens_np < prefill_len_np).
+    # Global requests track prefill progress. Local PCP rows track attention phase.
     is_prefilling_np: np.ndarray
     # == np.any(is_prefilling_np)
     has_prefill: bool

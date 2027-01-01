@@ -905,6 +905,47 @@ def test_pcp_routed_expert_replay_with_mtp(
         np.testing.assert_array_equal(replay_rows[:cached], cold_rows[:cached])
 
 
+@pytest.mark.skipif(
+    VLLM_MULTI_NODE or not current_platform.is_device_capability_family(100),
+    reason="The sparse MLA replay fixture uses single-node Blackwell GPUs.",
+)
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.parametrize("dcp_size", [1, 2])
+def test_pcp_cached_prompt_tail_full_graph_with_mtp(
+    vllm_runner, pcp_mtp_checkpoint, sparse_pcp_args, dcp_size
+):
+    """Isolate the cached step so a later decode cannot hide a graph miss."""
+    prompt = TokensPrompt(prompt_token_ids=[2 + i % 997 for i in range(1025)])
+    params = SamplingParams(temperature=0, max_tokens=1, detokenize=False)
+    with vllm_runner(
+        pcp_mtp_checkpoint,
+        **sparse_pcp_args,
+        decode_context_parallel_size=dcp_size,
+        compilation_config={
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "decode_cudagraph_capture_request_sizes": [1, 2, 4, 8],
+        },
+        speculative_config={"method": "mtp", "num_speculative_tokens": 3},
+    ) as runner:
+        llm = runner.get_llm()
+
+        def full_decode_tokens():
+            return sum(
+                metric.sum
+                for metric in llm.get_metrics()
+                if metric.name == "vllm:cudagraph_step_tokens"
+                and metric.labels.get("runtime_mode") == "FULL"
+                and metric.labels.get("batch") == "decode"
+            )
+
+        (cold,) = llm.generate([prompt], params, use_tqdm=False)
+        before = full_decode_tokens()
+        (warm,) = llm.generate([prompt], params, use_tqdm=False)
+        assert warm.num_cached_tokens == 1024
+        assert warm.outputs[0].token_ids == cold.outputs[0].token_ids
+        assert full_decode_tokens() - before == 4  # One prompt token and three drafts.
+
+
 def _mooncake_control_port() -> int:
     # Keep both ports out of the range used by Mooncake's bind(0) event sockets.
     with open("/proc/sys/net/ipv4/ip_local_port_range") as f:

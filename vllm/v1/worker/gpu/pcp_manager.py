@@ -26,9 +26,22 @@ from vllm.v1.worker.gpu.input_batch import (
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.dp_utils import DPSyncState
+    from vllm.v1.worker.gpu.model_runner import BatchReqState
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
 logger = init_logger(__name__)
+
+
+def get_prefill_mask(batch: "BatchReqState | InputBatch") -> np.ndarray:
+    """Return attention phases in the batch's current request order."""
+    if batch.prefill_runs_as_decode_np is None:
+        return batch.is_prefilling_np
+    if batch.prefill_runs_as_decode_np.shape != batch.is_prefilling_np.shape:
+        raise ValueError(
+            "Prefill overrides must match the request phase mask: "
+            f"{batch.prefill_runs_as_decode_np.shape} != {batch.is_prefilling_np.shape}"
+        )
+    return batch.is_prefilling_np & ~batch.prefill_runs_as_decode_np
 
 
 @dataclass(frozen=True, slots=True)
@@ -342,7 +355,7 @@ class PCPManager:
     ) -> int:
         if padded_num_reqs is None:
             return num_local_reqs
-        if input_batch.has_prefill:
+        if not input_batch.decode_graph_eligible:
             raise RuntimeError("PCP FULL graphs require a decode-only batch.")
         assert padded_num_reqs >= num_local_reqs, (
             "PCP graph request capacity must cover the rank-local batch: "
@@ -371,14 +384,21 @@ class PCPManager:
 
         num_scheduled_tokens = global_batch.num_scheduled_tokens
         num_computed_tokens = global_batch.num_computed_tokens_np
-        is_prefilling = global_batch.is_prefilling_np
+        is_prefilling = get_prefill_mask(global_batch)
 
+        max_query_len = global_batch.max_query_len
         padded_num_tokens = None
         padded_num_reqs = None
         if batch_desc.cg_mode != CUDAGraphMode.NONE:
             padded_num_tokens = batch_desc.num_tokens
             if batch_desc.cg_mode == CUDAGraphMode.FULL:
                 padded_num_reqs = batch_desc.num_reqs
+                # An idle rank cannot infer the captured width from its rows.
+                max_query_len = (
+                    batch_desc.max_query_len
+                    or batch_desc.uniform_token_count
+                    or max_query_len
+                )
 
         segments_by_rank, per_rank_num_tokens = self._build_batch_layout(
             num_scheduled_tokens,
@@ -513,12 +533,13 @@ class PCPManager:
         local_num_computed_prefill_tokens_np = np.minimum(
             local_start_pos_np, local_prefill_len_np
         )
-        real_local_is_prefilling_np = (
-            local_num_computed_prefill_tokens_np < local_prefill_len_np
-        )
         local_is_prefilling_np = np.zeros(num_reqs_after_padding, dtype=np.bool_)
-        local_is_prefilling_np[:num_local_reqs] = real_local_is_prefilling_np
-        local_has_prefill = bool(local_is_prefilling_np.any())
+        # Even fragments inside draft slots inherit the request's attention phase.
+        # An idle rank's zero-length placeholder stays unmarked.
+        if num_local_tokens:
+            local_is_prefilling_np[:num_local_reqs] = is_prefilling[
+                local_to_global_batch_req_idx_np
+            ]
         seq_lens_cpu_upper_bound_np = np.zeros(num_reqs_after_padding, dtype=np.int32)
         seq_lens_cpu_upper_bound_np[:num_local_reqs] = (
             local_start_pos_np + local_num_scheduled_tokens
@@ -574,9 +595,9 @@ class PCPManager:
             prefill_len_np=local_prefill_len_np,
             num_computed_prefill_tokens_np=local_num_computed_prefill_tokens_np,
             is_prefilling_np=local_is_prefilling_np,
+            max_query_len=max_query_len,
             max_seq_len_np=None,
-            has_prefill=local_has_prefill,
-            decode_graph_eligible=not local_has_prefill,
+            has_prefill=bool(local_is_prefilling_np.any()),
             prefill_runs_as_decode_np=None,
             input_ids=input_buffers.input_ids[:num_local_tokens_padded],
             positions=input_buffers.positions[:num_local_tokens_padded],
