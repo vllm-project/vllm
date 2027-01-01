@@ -364,6 +364,12 @@ steps:
   source_file_dependencies:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
+  - rust/src/turn-detection
+  - rust/Cargo.toml
+  - rust/Cargo.lock
+  - rust-toolchain.toml
+  - tools/build_rust.py
+  - tools/build_rust.sh
   - tests/entrypoints/unit_tests/speech_to_text
   - tests/entrypoints/e2e/conftest.py
   - tests/entrypoints/e2e/speech_to_text
