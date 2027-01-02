@@ -42,7 +42,7 @@ import threading
 import time
 import uuid
 from array import array
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Iterator
 from contextlib import suppress
 from typing import Any
@@ -134,6 +134,9 @@ class KVCacheSnapshot:
         self._generation = 0
         self._batch = 0
         self._references = 0
+        # Resident blocks the last export left out, by cache spec kind and
+        # reason.
+        self.left_out: Counter[tuple[str | None, str]] = Counter()
 
     def __len__(self) -> int:
         return len(self._live)
@@ -386,13 +389,17 @@ class KVCacheSnapshot:
         tokens. Count each store toward residency in a live scope of that
         group. If the group has no live scope, keep a temporary GPU copy
         until all descendants and remaining references have been stored.
-        Skip blocks that cannot be rebuilt and their descendants.
+        Skip blocks that cannot be rebuilt and their descendants, and count
+        them in `left_out`.
         """
         # Most blocks have one child, so only branch points allocate a list.
         first_child: dict[ExternalBlockHash, ExternalBlockHash] = {}
         more_children: dict[ExternalBlockHash, list[ExternalBlockHash]] = {}
         roots: list[ExternalBlockHash] = []
+        unbuildable: list[ExternalBlockHash] = []
         for h, record in self._records.items():
+            if record.conflict or not record.tokens:
+                unbuildable.append(h)
             if record.parent is None:
                 roots.append(h)
             elif record.parent not in first_child:
@@ -413,6 +420,32 @@ class KVCacheSnapshot:
         def buildable(h: ExternalBlockHash) -> bool:
             record = self._records[h]
             return bool(record.tokens) and not record.conflict
+
+        def count_left_out() -> Counter[tuple[str | None, str]]:
+            """Count resident blocks that cannot be rebuilt.
+
+            Each walk stops at the next block that is unbuildable by itself,
+            as that one starts its own, so every block is visited once.
+            """
+            left_out: Counter[tuple[str | None, str]] = Counter()
+            for top in unbuildable:
+                conflict = self._records[top].conflict
+                pending = [(top, "conflicting inputs" if conflict else "no tokens")]
+                while pending:
+                    h, reason = pending.pop()
+                    groups = {scope[1] for scope, _ in live_by_hash.get(h, ())}
+                    left_out.update(
+                        (kind, reason)
+                        for kind in {self._groups.get(g, (None,))[0] for g in groups}
+                    )
+                    if h in first_child:
+                        children = [first_child[h], *more_children.get(h, ())]
+                        pending.extend(
+                            (c, "ancestor left out") for c in children if buildable(c)
+                        )
+            return left_out
+
+        self.left_out = count_left_out()
 
         def scopes(h: ExternalBlockHash) -> tuple[_Scope, ...]:
             record = self._records[h]
@@ -676,6 +709,15 @@ class KVEventSnapshotRecorder:
                     chunks.append(chunk)
                 reply[0] = self._seq.to_bytes(8, "big", signed=True)
                 reply.extend(chunks)
+                if left_out := self._snapshot.left_out:
+                    logger.info(
+                        "KV snapshot at sequence %d leaves out resident blocks: %s",
+                        self._seq,
+                        ", ".join(
+                            f"{count} {kind or 'unknown kind'} ({reason})"
+                            for (kind, reason), count in left_out.most_common()
+                        ),
+                    )
             except Exception:
                 logger.exception(
                     "KV snapshot export failed; snapshots are unavailable "
